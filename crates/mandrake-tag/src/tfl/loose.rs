@@ -24,6 +24,23 @@ pub fn read_loose_tag(bytes: &[u8]) -> Result<(GorTagHeader, Vec<u8>), M2Error> 
     Ok((header, payload.to_vec()))
 }
 
+fn is_os_metadata_file(path: &str) -> bool {
+    let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name == ".DS_Store"
+        || name.starts_with("._")
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+}
+
+fn is_os_metadata_dir(path: &str) -> bool {
+    let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    (name.starts_with('.') && name != ".256") || name == "__MACOSX"
+}
+
 pub fn loose_archive(dir: &Path) -> Result<TagArchive, M2Error> {
     let vfs = mandrake_common::game_vfs();
     let is_dir = |p: &str| vfs.exists(p) && !vfs.is_file(p);
@@ -31,8 +48,12 @@ pub fn loose_archive(dir: &Path) -> Result<TagArchive, M2Error> {
     let dir = dir.to_string_lossy();
     if is_dir(&dir) {
         for group in vfs.list_dir(&dir) {
-            if is_dir(&group) {
-                files.extend(vfs.list_dir(&group).into_iter().filter(|f| vfs.is_file(f)));
+            if is_dir(&group) && !is_os_metadata_dir(&group) {
+                files.extend(
+                    vfs.list_dir(&group)
+                        .into_iter()
+                        .filter(|f| vfs.is_file(f) && !is_os_metadata_file(f)),
+                );
             }
         }
     }
@@ -44,4 +65,100 @@ pub fn loose_archive(dir: &Path) -> Result<TagArchive, M2Error> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(TagArchive::from_tfl_tags("tags/Local", tags))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use mandrake_common::FourCC;
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "mandrake_tfl_loose_{label}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_loose_tag(name: &str, group: FourCC, id: FourCC, payload: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; GorTagHeader::SIZE + payload.len()];
+        let name_bytes = name.as_bytes();
+        let copy_len = name_bytes.len().min(31);
+        buf[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+        buf[0x20..0x24].copy_from_slice(&group.0);
+        buf[0x24..0x28].copy_from_slice(&id.0);
+        buf[0x30..0x34].copy_from_slice(&(GorTagHeader::SIZE as u32).to_be_bytes());
+        buf[0x34..0x38].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        buf[0x3c..0x40].copy_from_slice(&GorTagHeader::SIGNATURE.0);
+        buf[GorTagHeader::SIZE..].copy_from_slice(payload);
+        buf
+    }
+
+    #[test]
+    fn loose_archive_ignores_os_metadata_files_and_dirs() {
+        let tmp = TempDir::new("ignore_metadata");
+        let local_dir = tmp.0.join("tags/Local");
+        let group_256 = local_dir.join(".256");
+        fs::create_dir_all(&group_256).unwrap();
+
+        let group = FourCC(*b".256");
+        let id = FourCC(*b"tst1");
+        let payload = b"collection payload";
+        fs::write(
+            group_256.join("valid_tag"),
+            make_loose_tag("valid", group, id, payload),
+        )
+        .unwrap();
+
+        for junk in [".DS_Store", "._bar", "Thumbs.db", "Desktop.ini"] {
+            fs::write(group_256.join(junk), b"not a myth tag").unwrap();
+        }
+
+        for meta_dir in [".Spotlight-V100", ".Trashes", "__MACOSX"] {
+            let dir = local_dir.join(meta_dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("junk"), b"not a myth tag").unwrap();
+        }
+
+        let archive = loose_archive(&local_dir).expect("loose_archive should ignore metadata");
+        assert_eq!(archive.tag_count(), 1);
+        let entry = archive
+            .find_tag_by_id(group, id)
+            .expect("valid tag in .256 should be loaded");
+        assert_eq!(archive.get_tag_data(entry).unwrap(), payload);
+    }
+
+    #[test]
+    fn loose_archive_errors_on_corrupt_tag_file() {
+        let tmp = TempDir::new("corrupt_tag");
+        let local_dir = tmp.0.join("tags/Local");
+        let group_256 = local_dir.join(".256");
+        fs::create_dir_all(&group_256).unwrap();
+        fs::write(group_256.join("corrupt_tag"), b"not a myth tag").unwrap();
+
+        let err = loose_archive(&local_dir).expect_err("corrupt non-metadata tag must error");
+        assert!(
+            matches!(err, M2Error::TagParse(_)),
+            "expected TagParse error, got {err:?}"
+        );
+    }
 }

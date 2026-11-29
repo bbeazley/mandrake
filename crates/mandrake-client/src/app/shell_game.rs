@@ -684,9 +684,15 @@ impl Myth2Scene {
         self.pending_map = None;
         self.pending_args = None;
         self.drop_map(host);
+        #[cfg(not(target_arch = "wasm32"))]
+        let message = error.clone();
         if let Some(menu) = self.menu.as_mut() {
             let requests = menu.game_event(GameEvent::LoadFailed(error));
             self.perform(host, requests, event_loop);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::folder_picker::allows_native_dialogs(&host.args) {
+            crate::folder_picker::show_error_dialog("Failed to load level", &message);
         }
     }
 

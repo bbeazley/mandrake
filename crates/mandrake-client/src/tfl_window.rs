@@ -2096,12 +2096,18 @@ impl TflApp {
         self.load = LoadFlow::Idle;
         self.end_live_game();
         self.game = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let message = error.clone();
         if let Some(menus) = self.menus.as_mut() {
             menus.clear_held_input();
             menus
                 .session
                 .game_event(mandrake_session::GameEvent::LoadFailed(error));
             menus.dialogs.reset();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::folder_picker::allows_native_dialogs(&self.args) {
+            crate::folder_picker::show_error_dialog("Failed to load level", &message);
         }
     }
 
@@ -2220,11 +2226,16 @@ impl TflApp {
                 self.last_tick = Instant::now();
             }
             Err(e) => {
-                tracing::error!("TFL menus: {e}");
+                let message = format!("{e:#}");
+                tracing::error!("TFL menus: {message}");
                 menus
                     .session
-                    .game_event(mandrake_session::GameEvent::LoadFailed(e.to_string()));
+                    .game_event(mandrake_session::GameEvent::LoadFailed(message.clone()));
                 menus.dialogs.reset();
+                #[cfg(not(target_arch = "wasm32"))]
+                if crate::folder_picker::allows_native_dialogs(&self.args) {
+                    crate::folder_picker::show_error_dialog("Failed to load level", &message);
+                }
             }
         }
     }
@@ -2253,12 +2264,17 @@ impl TflApp {
                 self.start_network_game(net);
             }
             Err(e) => {
-                tracing::error!("TFL menus: the network game's map: {e}");
+                let message = format!("{e:#}");
+                tracing::error!("TFL menus: the network game's map: {message}");
                 menus
                     .session
-                    .game_event(mandrake_session::GameEvent::LoadFailed(e.to_string()));
+                    .game_event(mandrake_session::GameEvent::LoadFailed(message.clone()));
                 let _ = menus.pump(None);
                 menus.dialogs.reset();
+                #[cfg(not(target_arch = "wasm32"))]
+                if crate::folder_picker::allows_native_dialogs(&self.args) {
+                    crate::folder_picker::show_error_dialog("Failed to load level", &message);
+                }
             }
         }
     }

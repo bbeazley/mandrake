@@ -28,6 +28,11 @@ pub enum ArchiveSource {
     Memory(Vec<u8>),
     /// Dynamic seekable reader (e.g. file on disk).
     Reader(Mutex<Box<dyn SeekableRead + Send>>),
+    /// Reopened on demand so indexing many archives does not hold open file descriptors.
+    LazyPath {
+        vfs: &'static dyn VirtualFileSystem,
+        path: String,
+    },
 }
 
 impl fmt::Debug for ArchiveSource {
@@ -35,6 +40,7 @@ impl fmt::Debug for ArchiveSource {
         match self {
             Self::Memory(buf) => write!(f, "ArchiveSource::Memory({} bytes)", buf.len()),
             Self::Reader(_) => write!(f, "ArchiveSource::Reader(..)"),
+            Self::LazyPath { path, .. } => write!(f, "ArchiveSource::LazyPath({path:?})"),
         }
     }
 }
@@ -89,6 +95,27 @@ impl TagArchive {
     pub fn open(vfs: &dyn VirtualFileSystem, path: &str) -> Result<Self, M2Error> {
         let reader = vfs.open_reader(path)?;
         Self::from_reader(reader)
+    }
+
+    pub fn open_lazy(vfs: &'static dyn VirtualFileSystem, path: &str) -> Result<Self, M2Error> {
+        let mut reader = vfs.open_reader(path)?;
+        let source_len = reader.seek(SeekFrom::End(0))?;
+        let (header, entry_tags, tags, format) = Self::parse_directory(&mut reader)?;
+        drop(reader);
+        let index_by_id = Self::build_index(&tags);
+        Ok(Self {
+            header,
+            entry_tags,
+            tags,
+            index_by_id,
+            source: ArchiveSource::LazyPath {
+                vfs,
+                path: path.to_owned(),
+            },
+            source_len,
+            overrides: Vec::new(),
+            format,
+        })
     }
 
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, M2Error> {
@@ -459,22 +486,40 @@ impl TagArchive {
                 Ok(bytes[start..end].to_vec())
             }
             ArchiveSource::Reader(reader_mutex) => {
-                let len = self.source_len;
-                if offset.checked_add(size as u64).is_none_or(|end| end > len) {
-                    return Err(M2Error::TagParse(format!(
-                        "tag '{}' range [{offset}..+{size}] exceeds archive size {len}",
-                        entry.name
-                    )));
-                }
+                self.check_range(entry, offset, size)?;
                 let mut reader = reader_mutex.lock().map_err(|e| {
                     M2Error::TagParse(format!("failed to lock archive reader: {e}"))
                 })?;
-                reader.seek(SeekFrom::Start(offset))?;
-                let mut buffer = vec![0u8; size];
-                reader.read_exact(&mut buffer)?;
-                Ok(buffer)
+                Self::read_range(&mut **reader, offset, size)
+            }
+            ArchiveSource::LazyPath { vfs, path } => {
+                self.check_range(entry, offset, size)?;
+                let mut reader = vfs.open_reader(path)?;
+                Self::read_range(&mut *reader, offset, size)
             }
         }
+    }
+
+    fn check_range(&self, entry: &TagEntry, offset: u64, size: usize) -> Result<(), M2Error> {
+        let len = self.source_len;
+        if offset.checked_add(size as u64).is_none_or(|end| end > len) {
+            return Err(M2Error::TagParse(format!(
+                "tag '{}' range [{offset}..+{size}] exceeds archive size {len}",
+                entry.name
+            )));
+        }
+        Ok(())
+    }
+
+    fn read_range(
+        reader: &mut dyn SeekableRead,
+        offset: u64,
+        size: usize,
+    ) -> Result<Vec<u8>, M2Error> {
+        reader.seek(SeekFrom::Start(offset))?;
+        let mut buffer = vec![0u8; size];
+        reader.read_exact(&mut buffer)?;
+        Ok(buffer)
     }
 }
 
@@ -483,7 +528,7 @@ mod tests {
     use super::*;
 
     /// A monolith with the given `(group, id, payload)` tags.
-    fn monolith(tags: &[(&[u8; 4], &[u8; 4], &[u8])]) -> TagArchive {
+    fn monolith_bytes(tags: &[(&[u8; 4], &[u8; 4], &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         SBMonoHeader {
             r#type: 1,
@@ -525,7 +570,36 @@ mod tests {
         for (_, _, data) in tags {
             out.extend_from_slice(data);
         }
-        TagArchive::from_bytes(out).unwrap()
+        out
+    }
+
+    fn monolith(tags: &[(&[u8; 4], &[u8; 4], &[u8])]) -> TagArchive {
+        TagArchive::from_bytes(monolith_bytes(tags)).unwrap()
+    }
+
+    #[test]
+    fn open_lazy_reads_full_and_prefix_data_on_demand() {
+        static VFS: std::sync::LazyLock<mandrake_common::MemoryVfs> =
+            std::sync::LazyLock::new(mandrake_common::MemoryVfs::new);
+        let bytes = monolith_bytes(&[
+            (b"mesh", b"aaaa", b"hello lazy world"),
+            (b"stli", b"zero", b""),
+        ]);
+        VFS.insert("plugins/lazy_test", bytes);
+
+        let archive = TagArchive::open_lazy(&*VFS, "plugins/lazy_test").unwrap();
+        assert_eq!(archive.tag_count(), 2);
+
+        let mesh = archive
+            .find_tag_by_id(FourCC::new(*b"mesh"), FourCC::new(*b"aaaa"))
+            .unwrap();
+        assert_eq!(archive.get_tag_data(mesh).unwrap(), b"hello lazy world");
+        assert_eq!(archive.read_tag_prefix(mesh, 5).unwrap(), b"hello");
+
+        let empty = archive
+            .find_tag_by_id(FourCC::new(*b"stli"), FourCC::new(*b"zero"))
+            .unwrap();
+        assert_eq!(archive.get_tag_data(empty).unwrap(), b"");
     }
 
     #[test]

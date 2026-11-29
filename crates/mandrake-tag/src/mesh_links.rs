@@ -189,7 +189,7 @@ pub struct CampaignTags {
 impl CampaignTags {
     pub fn open(game_dir: &Path) -> Self {
         let vfs = mandrake_common::game_vfs();
-        let open = |path: &Path| TagArchive::open(vfs, &path.to_string_lossy()).ok();
+        let open = |path: &Path| TagArchive::open_lazy(vfs, &path.to_string_lossy()).ok();
         let base = engine_tag_files(game_dir, &[])
             .paths
             .iter()
@@ -768,10 +768,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("m2-mesh-links-test-{}", std::process::id()));
         let tags_dir = dir.join("tags");
         let plugins_dir = dir.join("plugins");
+        let small_path = tags_dir.join("small install");
+        let plugin_path = plugins_dir.join("A plugin");
         std::fs::create_dir_all(&tags_dir).unwrap();
         std::fs::create_dir_all(&plugins_dir).unwrap();
         std::fs::write(
-            tags_dir.join("small install"),
+            &small_path,
             monolith(
                 3,
                 0,
@@ -784,7 +786,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            plugins_dir.join("A plugin"),
+            &plugin_path,
             monolith(
                 1,
                 0,
@@ -799,6 +801,9 @@ mod tests {
         let set_mode = |path: &Path, mode| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         };
+        for path in [&small_path, &plugin_path] {
+            set_mode(path, 0o444);
+        }
         for path in [&tags_dir, &plugins_dir, &dir] {
             set_mode(path, 0o555);
         }
@@ -807,13 +812,25 @@ mod tests {
         let tags = CampaignTags::open(&dir);
         assert_eq!(tags.base_entries.len(), 1);
         assert_eq!(tags.plugins.len(), 1);
-        let modes = open_modes_under(&std::fs::canonicalize(&dir).unwrap());
-        assert_eq!(modes, [0, 0], "the two files, both O_RDONLY");
+        let canon = std::fs::canonicalize(&dir).unwrap();
+        assert!(
+            open_modes_under(&canon).is_empty(),
+            "lazy archives must not hold open file descriptors"
+        );
+        assert!(tags.base_search().mesh_header(tag(b"l1  ")).is_some());
+        assert!(tags.plugin_search(0).mesh_header(tag(b"lvl1")).is_some());
+        assert!(
+            open_modes_under(&canon).is_empty(),
+            "lazy tag reads must close temporary file descriptors"
+        );
         drop(tags);
         assert_eq!(snapshot(&dir), before);
 
         for path in [&dir, &tags_dir, &plugins_dir] {
             set_mode(path, 0o755);
+        }
+        for path in [&small_path, &plugin_path] {
+            set_mode(path, 0o644);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

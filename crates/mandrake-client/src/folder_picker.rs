@@ -9,10 +9,21 @@ use mandrake_tag::tfl::Game;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub(crate) fn allows_native_dialogs(args: &Args) -> bool {
+    !cfg!(test) && allows_native_dialogs_for_args(args)
+}
+
+fn allows_native_dialogs_for_args(args: &Args) -> bool {
+    !args.headless
+        && args.screenshot.is_none()
+        && args.session_script.is_empty()
+        && args.rebuild_first.is_empty()
+}
+
 /// Ensures game data exists for an interactive run. Returns `Ok(true)` to continue launching, or
 /// `Ok(false)` if the user cancelled the folder picker.
 pub(crate) fn ensure_game_data(args: &mut Args) -> anyhow::Result<bool> {
-    if cfg!(test) || args.headless || args.screenshot.is_some() {
+    if !allows_native_dialogs(args) {
         return Ok(true);
     }
 
@@ -186,16 +197,96 @@ fn pick_folder(prompt: &str) -> Option<PathBuf> {
     }
 }
 
-/// Shows a short native message box (best-effort; falls back to stderr).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DialogKind {
+    Warning,
+    Error,
+}
+
+fn sanitize_dialog_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\0', "")
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn powershell_string_expr(text: &str) -> String {
+    let clean =
+        sanitize_dialog_text(text).replace(['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'], "'");
+    let parts: Vec<String> = clean
+        .split('\n')
+        .map(|line| format!("'{}'", line.replace('\'', "''")))
+        .collect();
+    if parts.len() == 1 {
+        parts.into_iter().next().unwrap_or_else(|| "''".to_owned())
+    } else {
+        format!("({})", parts.join(" + [char]10 + "))
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn powershell_message_box_script(title: &str, message: &str, kind: DialogKind) -> String {
+    let t = powershell_string_expr(title);
+    let m = powershell_string_expr(message);
+    let icon = match kind {
+        DialogKind::Warning => "Warning",
+        DialogKind::Error => "Error",
+    };
+    format!(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         [System.Windows.Forms.MessageBox]::Show({m}, {t}, \
+         [System.Windows.Forms.MessageBoxButtons]::OK, \
+         [System.Windows.Forms.MessageBoxIcon]::{icon}) | Out-Null"
+    )
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn escape_applescript_string(text: &str) -> String {
+    let clean = sanitize_dialog_text(text);
+    let mut out = String::with_capacity(clean.len());
+    for ch in clean.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn applescript_alert_script(title: &str, message: &str, kind: DialogKind) -> String {
+    let t = escape_applescript_string(title);
+    let m = escape_applescript_string(message);
+    let severity = match kind {
+        DialogKind::Warning => "warning",
+        DialogKind::Error => "critical",
+    };
+    format!(
+        "display alert \"{t}\" message \"{m}\" as {severity} buttons {{\"OK\"}} default button \"OK\""
+    )
+}
+
+pub(crate) fn show_error_dialog(title: &str, message: &str) {
+    if cfg!(test) {
+        return;
+    }
+    show_dialog(title, message, DialogKind::Error);
+}
+
 fn show_notice(title: &str, message: &str) {
+    if !cfg!(test) {
+        show_dialog(title, message, DialogKind::Warning);
+    }
+    eprintln!("{title}: {message}");
+}
+
+fn show_dialog(title: &str, message: &str, kind: DialogKind) {
     #[cfg(target_os = "windows")]
     {
-        let t = title.replace('\'', "''");
-        let m = message.replace('\'', "''").replace('\n', "`n");
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             [System.Windows.Forms.MessageBox]::Show('{m}', '{t}') | Out-Null"
-        );
+        let script = powershell_message_box_script(title, message, kind);
         let _ = Command::new("powershell.exe")
             .args([
                 "-NoProfile",
@@ -210,33 +301,45 @@ fn show_notice(title: &str, message: &str) {
 
     #[cfg(target_os = "macos")]
     {
-        let t = title.replace('\\', "\\\\").replace('"', "\\\"");
-        let m = message.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display dialog \"{m}\" with title \"{t}\" buttons {{\"OK\"}} default button \"OK\""
-        );
+        let script = applescript_alert_script(title, message, kind);
         let _ = Command::new("osascript").args(["-e", &script]).status();
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        let title = sanitize_dialog_text(title);
+        let message = sanitize_dialog_text(message);
+        let (zenity_flag, kdialog_flag) = match kind {
+            DialogKind::Warning => ("--warning", "--sorry"),
+            DialogKind::Error => ("--error", "--error"),
+        };
         if Command::new("zenity")
-            .args(["--warning", "--title", title, "--text", message])
+            .args([
+                zenity_flag,
+                "--no-markup",
+                "--title",
+                &title,
+                "--text",
+                &message,
+            ])
             .status()
             .is_err()
         {
             let _ = Command::new("kdialog")
-                .args(["--sorry", message, "--title", title])
+                .args([kdialog_flag, &message, "--title", &title])
                 .status();
         }
     }
-
-    eprintln!("{title}: {message}");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::ScriptStep;
+    use clap::Parser;
 
     #[test]
     fn normalize_myth2_dir_accepts_parent_or_tags_subfolder() {
@@ -250,5 +353,67 @@ mod tests {
         assert_eq!(normalize_myth2_dir(&tags), base);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn native_dialogs_suppressed_in_tests_and_non_interactive_modes() {
+        let interactive = Args::parse_from(["mandrake"]);
+        assert!(!allows_native_dialogs(&interactive));
+        assert!(allows_native_dialogs_for_args(&interactive));
+
+        let mut headless = interactive.clone();
+        headless.headless = true;
+        assert!(!allows_native_dialogs_for_args(&headless));
+
+        let mut screenshot = interactive.clone();
+        screenshot.screenshot = Some(PathBuf::from("out.png"));
+        assert!(!allows_native_dialogs_for_args(&screenshot));
+
+        let mut scripted = interactive.clone();
+        scripted.session_script = vec![ScriptStep::FailNextLoad];
+        assert!(!allows_native_dialogs_for_args(&scripted));
+
+        let mut rebuild = interactive;
+        rebuild.rebuild_first = vec!["01 willow creek".to_owned()];
+        assert!(!allows_native_dialogs_for_args(&rebuild));
+
+        show_error_dialog("Failed to load level", "test error");
+    }
+
+    #[test]
+    fn applescript_escapes_quotes_backslashes_and_newlines() {
+        let escaped = escape_applescript_string("path \"C:\\Users\\a\"\r\nline\t2\0");
+        assert_eq!(escaped, "path \\\"C:\\\\Users\\\\a\\\"\\nline\\t2");
+
+        let script = applescript_alert_script(
+            "Failed to load level",
+            "missing \"01 willow\"\npath: C:\\tags\\small",
+            DialogKind::Error,
+        );
+        assert_eq!(
+            script,
+            "display alert \"Failed to load level\" message \"missing \\\"01 willow\\\"\\npath: C:\\\\tags\\\\small\" as critical buttons {\"OK\"} default button \"OK\""
+        );
+    }
+
+    #[test]
+    fn powershell_escapes_quotes_newlines_and_special_chars() {
+        assert_eq!(
+            powershell_string_expr("it's $(not-eval) \\path"),
+            "'it''s $(not-eval) \\path'"
+        );
+        assert_eq!(
+            powershell_string_expr("line 1\r\nline '2'\0"),
+            "('line 1' + [char]10 + 'line ''2''')"
+        );
+
+        let script = powershell_message_box_script(
+            "Failed to load level",
+            "can't open tag\nC:\\Myth II\\tags",
+            DialogKind::Error,
+        );
+        assert!(script.contains("('can''t open tag' + [char]10 + 'C:\\Myth II\\tags')"));
+        assert!(script.contains("'Failed to load level'"));
+        assert!(script.contains("[System.Windows.Forms.MessageBoxIcon]::Error"));
     }
 }

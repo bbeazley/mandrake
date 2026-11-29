@@ -3,6 +3,7 @@
 //! Myth II 3D Client, the native binary: the logger and the command line, then [`mandrake_client::run`].
 
 fn main() -> anyhow::Result<()> {
+    raise_nofile_limit();
     mandrake_client::init_audio_env();
     // Stderr: a map's end prints the carnage report on stdout, which holds nothing else.
     tracing_subscriber::fmt()
@@ -14,3 +15,51 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|e| e.exit());
     mandrake_client::run(args)
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn raise_nofile_limit() {
+    #[cfg(target_os = "macos")]
+    type Rlim = u64;
+    #[cfg(target_os = "linux")]
+    type Rlim = std::ffi::c_ulong;
+
+    #[cfg(target_os = "macos")]
+    const RLIMIT_NOFILE: std::ffi::c_int = 8;
+    #[cfg(target_os = "linux")]
+    const RLIMIT_NOFILE: std::ffi::c_int = 7;
+
+    // macOS Finder-launched apps start with a soft limit of 256; 10240 (OPEN_MAX) is the highest
+    // soft limit accepted by setrlimit on older macOS releases.
+    const TARGET_NOFILE: Rlim = 10_240;
+
+    #[repr(C)]
+    struct Rlimit {
+        rlim_cur: Rlim,
+        rlim_max: Rlim,
+    }
+
+    unsafe extern "C" {
+        fn getrlimit(resource: std::ffi::c_int, rlp: *mut Rlimit) -> std::ffi::c_int;
+        fn setrlimit(resource: std::ffi::c_int, rlp: *const Rlimit) -> std::ffi::c_int;
+    }
+
+    let mut lim = Rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `lim` is a valid out-pointer matching the platform's `struct rlimit` layout.
+    if unsafe { getrlimit(RLIMIT_NOFILE, &mut lim) } != 0 {
+        return;
+    }
+    let target = lim.rlim_max.min(TARGET_NOFILE);
+    if lim.rlim_cur < target {
+        lim.rlim_cur = target;
+        // SAFETY: `lim` points to a valid `struct rlimit` with `rlim_cur <= rlim_max`.
+        unsafe {
+            setrlimit(RLIMIT_NOFILE, &lim);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn raise_nofile_limit() {}
