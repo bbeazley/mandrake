@@ -20,7 +20,8 @@ use mandrake_render::{TextureAtlas, create_atlas_from_images_with_offsets};
 use mandrake_sim::Simulation;
 use mandrake_tag::collection::{CollectionTag, CorePermutations};
 use mandrake_tag::{
-    ConnectorTag, InterfaceColorTable, MeshConnectorList, MeshTag, MonsterSequenceSlot, TagArchive,
+    BoundDetailCollection, ConnectorTag, DetailCollection, InterfaceColorTable, MeshConnectorList,
+    MeshTag, MonsterSequenceSlot, TagArchive,
 };
 use mandrake_view::{billboard::BillboardInstance, selection};
 use std::collections::BTreeMap;
@@ -144,11 +145,12 @@ impl ClientSpriteManager {
         );
         let atlas = create_atlas_from_images_with_offsets(device, queue, layout, &images, &offsets);
         info!(
-            "Team colours: {} rows taken after the map load drawn, {} sprite images in a {}x{} px texture",
+            "Team colours: {} rows taken after the map load drawn, {} sprite images in a {}x{}x{} px texture",
             cache.rows.len(),
             images.len(),
             atlas.width,
-            atlas.height
+            atlas.height,
+            atlas.layers
         );
         cache.atlas = Some(atlas);
     }
@@ -166,6 +168,39 @@ impl ClientSpriteManager {
         engine_groups: Option<&corpse::EngineDeathGroups<'_>>,
         mons_postprocess: mandrake_sim::mons_postprocess::MonsPostprocess,
         team_colours: &team_colours::TeamColours,
+    ) -> Self {
+        Self::build_with_hd_sprites(
+            device,
+            queue,
+            layout,
+            small_archive,
+            large_archive,
+            mesh_tag,
+            connectors,
+            interface_collection,
+            engine_groups,
+            mons_postprocess,
+            team_colours,
+            false,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_hd_sprites(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        small_archive: &TagArchive,
+        large_archive: Option<&TagArchive>,
+        mesh_tag: &MeshTag,
+        connectors: &MeshConnectorList,
+        interface_collection: Option<&CollectionTag>,
+        engine_groups: Option<&corpse::EngineDeathGroups<'_>>,
+        mons_postprocess: mandrake_sim::mons_postprocess::MonsPostprocess,
+        team_colours: &team_colours::TeamColours,
+        hd_sprites: bool,
+        hd_sprite_packs: &[Arc<TagArchive>],
     ) -> Self {
         let bounds_tags = |group: [u8; 4], id: FourCC| {
             let from = |a: &TagArchive| {
@@ -563,7 +598,7 @@ impl ClientSpriteManager {
             warn!("Interface collection not loaded; no move markers");
         }
 
-        let particle_visual = particle_tags(small_archive, large_archive, mesh_tag).and_then(
+        let mut particle_visual = particle_tags(small_archive, large_archive, mesh_tag).and_then(
             |(definition, collection)| {
                 let coll = get_collection(collection)?;
                 let index = usize::try_from(definition.sequence).ok()?;
@@ -671,6 +706,42 @@ impl ClientSpriteManager {
             }
         }
 
+        let (detail_of, hd_size_ratios) = if hd_sprites {
+            substitute_hd_sprites(
+                small_archive,
+                large_archive,
+                hd_sprite_packs,
+                &mut get_collection,
+                &atlas_of,
+                &mut images,
+                &mut offsets,
+            )
+        } else {
+            (BTreeMap::new(), BTreeMap::new())
+        };
+        if !hd_size_ratios.is_empty() {
+            for visual in scenery_visuals.values_mut() {
+                apply_hd_size_ratios(&mut visual.frames, &hd_size_ratios);
+                if let Some(remains) = visual.remains.as_deref_mut() {
+                    apply_hd_size_ratios(&mut remains.frames, &hd_size_ratios);
+                }
+            }
+            for visual in unit_visuals.values_mut() {
+                for seq in visual.sequences.values_mut() {
+                    apply_hd_size_ratios(&mut seq.frames, &hd_size_ratios);
+                }
+            }
+            for seq in corpse_sprites.sequences.values_mut() {
+                apply_hd_size_ratios(&mut seq.frames, &hd_size_ratios);
+            }
+            if let Some((visual, _, _, _)) = &mut particle_visual {
+                apply_hd_size_ratios(&mut visual.frames, &hd_size_ratios);
+            }
+            for (_, visual, _) in &mut local_visuals {
+                apply_hd_size_ratios(&mut visual.frames, &hd_size_ratios);
+            }
+        }
+
         let drawn_permutations: BTreeMap<FourCC, &std::collections::BTreeSet<usize>> = team_colours
             .base_permutations
             .iter()
@@ -681,6 +752,7 @@ impl ClientSpriteManager {
             &|core, p| drawn_permutations.get(&core).is_none_or(|s| s.contains(&p)),
             &core_archives,
             &mut get_collection,
+            &detail_of,
             &atlas_of,
             &mut images,
             &mut offsets,
@@ -708,6 +780,7 @@ impl ClientSpriteManager {
                     coll,
                     &core_archives,
                     &mut get_collection,
+                    &detail_of,
                     &atlas_of,
                     &mut images,
                     &mut offsets,
@@ -734,6 +807,7 @@ impl ClientSpriteManager {
             &unit_sprites,
             &core_archives,
             &mut get_collection,
+            &detail_of,
             &atlas_of,
         );
         let team_rows: std::collections::BTreeSet<(FourCC, i16)> =
@@ -776,9 +850,10 @@ impl ClientSpriteManager {
             )
         });
         info!(
-            "Loaded real game sprite atlas: {}x{} px, {} frames ({} scenery archetypes, {} unit archetypes)",
+            "Loaded real game sprite atlas: {}x{}x{} px, {} frames ({} scenery archetypes, {} unit archetypes)",
             atlas.width,
             atlas.height,
+            atlas.layers,
             atlas.frame_count(),
             scenery_visuals.len(),
             unit_visuals.len()
@@ -854,11 +929,140 @@ pub(crate) fn frame_flags(flags: &[u32], frames: usize) -> impl Fn(usize, usize)
     move |view, frame| flags.get(view * frames + frame).copied().unwrap_or(0)
 }
 
+fn hd_registration_offset(
+    bound: &BoundDetailCollection,
+    bitmap_idx: usize,
+    f: &mandrake_tag::BitmapFrame,
+    hd_w: u16,
+    hd_h: u16,
+) -> (i16, i16) {
+    if let Some(bref) = bound.bitmap_ref(bitmap_idx) {
+        return bref.hd_registration_point(f.offset_x, f.offset_y, f.width, f.height, hd_w, hd_h);
+    }
+    let ox = (f64::from(f.offset_x) * f64::from(hd_w) / f64::from(f.width.max(1))).round() as i16;
+    let oy = (f64::from(f.offset_y) * f64::from(hd_h) / f64::from(f.height.max(1))).round() as i16;
+    (ox, oy)
+}
+
+fn apply_hd_size_ratios(frames: &mut [FrameVisual], ratios: &BTreeMap<usize, [f32; 2]>) {
+    for frame in frames {
+        for view in frame.views.iter_mut().flatten() {
+            if let Some(&[rx, ry]) = ratios.get(&view.atlas_index) {
+                view.world_size[0] *= rx;
+                view.world_size[1] *= ry;
+            }
+        }
+    }
+}
+
+fn find_detail_collection(
+    small_archive: &TagArchive,
+    large_archive: Option<&TagArchive>,
+    hd_sprite_packs: &[Arc<TagArchive>],
+    coll_id: FourCC,
+    coll: &CollectionTag,
+) -> Option<Arc<BoundDetailCollection>> {
+    let d256 = FourCC::new(*b"d256");
+    let mut candidates = Vec::new();
+    for archive in hd_sprite_packs
+        .iter()
+        .map(Arc::as_ref)
+        .chain(std::iter::once(small_archive))
+        .chain(large_archive)
+    {
+        for entry in archive.find_tags_by_subgroup(d256, coll_id) {
+            if let Ok(bytes) = archive.get_tag_data(entry)
+                && let Ok(detail) = DetailCollection::from_bytes(&bytes)
+            {
+                candidates.push(detail);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let c_bytes =
+        crate::map_load::find_tag_data(small_archive, large_archive, *b".256", coll_id, true)?;
+    BoundDetailCollection::bind_many(&candidates, coll, &c_bytes).map(Arc::new)
+}
+
+fn substitute_hd_sprites(
+    small_archive: &TagArchive,
+    large_archive: Option<&TagArchive>,
+    hd_sprite_packs: &[Arc<TagArchive>],
+    get_collection: &mut dyn FnMut(FourCC) -> Option<Arc<CollectionTag>>,
+    atlas_of: &BTreeMap<(FourCC, usize), usize>,
+    images: &mut [image::RgbaImage],
+    offsets: &mut [(i16, i16)],
+) -> (
+    BTreeMap<FourCC, Arc<BoundDetailCollection>>,
+    BTreeMap<usize, [f32; 2]>,
+) {
+    let coll_ids: std::collections::BTreeSet<FourCC> =
+        atlas_of.keys().map(|&(coll_id, _)| coll_id).collect();
+    let mut detail_of = BTreeMap::new();
+    for coll_id in coll_ids {
+        let Some(coll) = get_collection(coll_id) else {
+            continue;
+        };
+        if let Some(bound) = find_detail_collection(
+            small_archive,
+            large_archive,
+            hd_sprite_packs,
+            coll_id,
+            &coll,
+        ) {
+            detail_of.insert(coll_id, bound);
+        }
+    }
+    let mut replaced = 0usize;
+    let mut per_coll: BTreeMap<FourCC, usize> = BTreeMap::new();
+    let mut size_ratios: BTreeMap<usize, [f32; 2]> = BTreeMap::new();
+    for (&(coll_id, bitmap_idx), &atlas_idx) in atlas_of {
+        let Some(bound) = detail_of.get(&coll_id) else {
+            continue;
+        };
+        let Some(coll) = get_collection(coll_id) else {
+            continue;
+        };
+        let Some(f) = coll.frame(bitmap_idx) else {
+            continue;
+        };
+        let Some(hd) = bound.decode_for_bitmap(bitmap_idx, &coll.hue_changes, None) else {
+            continue;
+        };
+        if let Some(img) =
+            image::RgbaImage::from_raw(u32::from(hd.width), u32::from(hd.height), hd.rgba)
+        {
+            images[atlas_idx] = img;
+            offsets[atlas_idx] = hd_registration_offset(bound, bitmap_idx, f, hd.width, hd.height);
+            if let Some(bref) = bound.bitmap_ref(bitmap_idx) {
+                let ratio = bref.world_size_ratio(f.width, f.height, hd.width, hd.height);
+                if ratio != [1.0, 1.0] {
+                    size_ratios.insert(atlas_idx, ratio);
+                }
+            }
+            replaced += 1;
+            *per_coll.entry(coll_id).or_default() += 1;
+        }
+    }
+    let summary: Vec<String> = per_coll.iter().map(|(id, n)| format!("{id}:{n}")).collect();
+    info!(
+        "HD sprites: substituted {} bitmaps across {} collections ({})",
+        replaced,
+        detail_of.len(),
+        summary.join(", ")
+    );
+    (detail_of, size_ratios)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_permuted_sprites(
     sources: &[(FourCC, FourCC)],
     drawn: &dyn Fn(FourCC, usize) -> bool,
     core_archives: &[&TagArchive],
     get_collection: &mut dyn FnMut(FourCC) -> Option<std::sync::Arc<CollectionTag>>,
+    detail_of: &BTreeMap<FourCC, Arc<BoundDetailCollection>>,
     atlas_of: &BTreeMap<(FourCC, usize), usize>,
     images: &mut Vec<image::RgbaImage>,
     offsets: &mut Vec<(i16, i16)>,
@@ -888,14 +1092,16 @@ pub(crate) fn decode_permuted_sprites(
         let Some(bitmaps) = bitmaps_of.get(&coll_id) else {
             continue;
         };
+        let detail = detail_of.get(&coll_id).map(Arc::as_ref);
         for p in (0..core.len()).filter(|&p| drawn(core_id, p)) {
-            let palette = coll.permutation_palette(&core, p);
+            let colors = core.colors(p, coll.hue_changes.len());
+            let palette = coll.palette_of_colors(&colors);
             let mut out = PaletteDecode {
                 decoded: &mut decoded,
                 images,
                 offsets,
             };
-            for (base, index) in out.decode(coll_id, &coll, bitmaps, &palette) {
+            for (base, index) in out.decode(coll_id, &coll, detail, bitmaps, &palette, &colors) {
                 permuted.insert((core_id, base, p), index);
             }
         }
@@ -915,6 +1121,7 @@ pub(crate) fn decode_flag_tables(
     coll_id: FourCC,
     core_archives: &[&TagArchive],
     get_collection: &mut dyn FnMut(FourCC) -> Option<std::sync::Arc<CollectionTag>>,
+    detail_of: &BTreeMap<FourCC, Arc<BoundDetailCollection>>,
     atlas_of: &BTreeMap<(FourCC, usize), usize>,
     images: &mut Vec<image::RgbaImage>,
     offsets: &mut Vec<(i16, i16)>,
@@ -934,18 +1141,20 @@ pub(crate) fn decode_flag_tables(
         .map(|(&(_, bitmap), &index)| (bitmap, index))
         .collect();
     let base = core.colors(0, coll.hue_changes.len());
+    let detail = detail_of.get(&coll_id).map(Arc::as_ref);
     let mut decoded = BTreeMap::new();
     for (team, colours) in tables.teams.iter().enumerate() {
         let Some((primary, secondary)) = *colours else {
             continue;
         };
-        let palette = coll.palette_of_colors(&coll.team_colors(&base, primary, secondary));
+        let colors = coll.team_colors(&base, primary, secondary);
+        let palette = coll.palette_of_colors(&colors);
         let mut decode = PaletteDecode {
             decoded: &mut decoded,
             images,
             offsets,
         };
-        for (b, index) in decode.decode(coll_id, &coll, &bitmaps, &palette) {
+        for (b, index) in decode.decode(coll_id, &coll, detail, &bitmaps, &palette, &colors) {
             out.insert((b, team as i16), index);
         }
     }
@@ -970,10 +1179,13 @@ impl PaletteDecode<'_> {
         &mut self,
         coll_id: FourCC,
         coll: &CollectionTag,
+        detail: Option<&BoundDetailCollection>,
         bitmaps: &[(usize, usize)],
         palette: &[[u8; 4]],
+        target_colors: &[[u16; 4]],
     ) -> Vec<(usize, usize)> {
-        if palette == coll.palette.as_slice() {
+        let has_active_hue = target_colors.iter().any(|c| c[3] & 4 == 0);
+        if palette == coll.palette.as_slice() && !(detail.is_some() && has_active_hue) {
             return Vec::new();
         }
         let palette_key: std::sync::Arc<[[u8; 4]]> = std::sync::Arc::from(palette);
@@ -989,16 +1201,34 @@ impl PaletteDecode<'_> {
             let index = match self.decoded.get(&key) {
                 Some(&i) => i,
                 None => {
-                    let Some(img) = image::RgbaImage::from_raw(
-                        f.width.max(1) as u32,
-                        f.height.max(1) as u32,
-                        sprite_texels(f, palette, &coll.color_table),
-                    ) else {
-                        continue;
+                    let (img, offset) = if let Some(d) = detail
+                        && let Some(hd) =
+                            d.decode_for_bitmap(bitmap, &coll.hue_changes, Some(target_colors))
+                    {
+                        let Some(img) = image::RgbaImage::from_raw(
+                            u32::from(hd.width),
+                            u32::from(hd.height),
+                            hd.rgba,
+                        ) else {
+                            continue;
+                        };
+                        (
+                            img,
+                            hd_registration_offset(d, bitmap, f, hd.width, hd.height),
+                        )
+                    } else {
+                        let Some(img) = image::RgbaImage::from_raw(
+                            f.width.max(1) as u32,
+                            f.height.max(1) as u32,
+                            sprite_texels(f, palette, &coll.color_table),
+                        ) else {
+                            continue;
+                        };
+                        (img, (f.offset_x, f.offset_y))
                     };
                     let i = self.images.len();
                     self.images.push(img);
-                    self.offsets.push((f.offset_x, f.offset_y));
+                    self.offsets.push(offset);
                     self.decoded.insert(key, i);
                     i
                 }
@@ -1013,6 +1243,7 @@ impl PaletteDecode<'_> {
 pub(crate) struct TeamUnitSprites {
     coll_id: FourCC,
     coll: std::sync::Arc<CollectionTag>,
+    detail: Option<Arc<BoundDetailCollection>>,
     core: CorePermutations,
     bitmaps: Vec<(usize, usize)>,
 }
@@ -1023,6 +1254,7 @@ pub(crate) fn team_unit_sprites(
     unit_sprites: &BTreeMap<FourCC, std::collections::BTreeSet<usize>>,
     core_archives: &[&TagArchive],
     get_collection: &mut dyn FnMut(FourCC) -> Option<std::sync::Arc<CollectionTag>>,
+    detail_of: &BTreeMap<FourCC, Arc<BoundDetailCollection>>,
     atlas_of: &BTreeMap<(FourCC, usize), usize>,
 ) -> BTreeMap<FourCC, TeamUnitSprites> {
     let tags: std::collections::BTreeSet<FourCC> =
@@ -1055,6 +1287,7 @@ pub(crate) fn team_unit_sprites(
             TeamUnitSprites {
                 coll_id,
                 coll,
+                detail: detail_of.get(&coll_id).cloned(),
                 core,
                 bitmaps,
             },
@@ -1077,15 +1310,21 @@ pub(crate) fn decode_team_rows(
             continue;
         };
         let base = src.core.colors(row.base, src.coll.hue_changes.len());
-        let palette =
-            src.coll
-                .palette_of_colors(&src.coll.team_colors(&base, row.primary, row.secondary));
+        let colors = src.coll.team_colors(&base, row.primary, row.secondary);
+        let palette = src.coll.palette_of_colors(&colors);
         let mut decode = PaletteDecode {
             decoded: &mut decoded,
             images,
             offsets,
         };
-        for (base, index) in decode.decode(src.coll_id, &src.coll, &src.bitmaps, &palette) {
+        for (base, index) in decode.decode(
+            src.coll_id,
+            &src.coll,
+            src.detail.as_deref(),
+            &src.bitmaps,
+            &palette,
+            &colors,
+        ) {
             out.insert((unit, player, base), index);
         }
     }

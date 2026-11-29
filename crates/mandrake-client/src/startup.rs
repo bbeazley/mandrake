@@ -33,6 +33,7 @@ pub(crate) struct Startup {
     pub(crate) mesh_data: Vec<u8>,
     pub(crate) terrain_texture: Option<TerrainTexture>,
     pub(crate) landscape_detail: Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>>,
+    pub(crate) hd_sprite_packs: Vec<std::sync::Arc<TagArchive>>,
     pub(crate) archive: TagArchive,
     pub(crate) large_archive: Option<TagArchive>,
     pub(crate) connectors: MeshConnectorList,
@@ -101,6 +102,10 @@ fn flag_or_saved<F: Copy, S>(
 
 pub(crate) fn detail_textures_wanted(args: &Args) -> bool {
     crate::args::detail_textures_enabled(args.detail_textures, None)
+}
+
+pub(crate) fn hd_sprites_wanted(args: &Args) -> bool {
+    crate::args::hd_sprites_enabled(args.hd_sprites, None)
 }
 
 pub(crate) fn vsync_wanted(args: &Args) -> (bool, &'static str) {
@@ -221,7 +226,13 @@ fn start_level_of(
         .and_then(mandrake_session::films::read_header)
         .map(mandrake_session::films::player_names)
         .unwrap_or_default();
-    let enhancement_packs = crate::map_load::enhancement_packs(&args.archive, &args.plugin);
+    let want_detail = detail_textures_wanted(args);
+    let want_hd_sprites = hd_sprites_wanted(args);
+    let enhancement_packs = crate::map_load::enhancement_packs(
+        &args.archive,
+        &args.plugin,
+        want_detail || want_hd_sprites,
+    );
     let film_plugin_names = game_plugin_names(
         replay_recording.as_ref().map(|r| {
             r.header
@@ -271,27 +282,42 @@ fn start_level_of(
         &film_plugins,
     )?;
     VIEW_BARS.init(|| open_view_bars(&args.archive), interface.control_bar);
-    let landscape_detail = detail_textures_wanted(args)
-        .then(|| {
-            let vfs = mandrake_common::game_vfs();
-            let packs: Vec<TagArchive> = enhancement_packs
-                .iter()
-                .filter_map(|(_, p)| match TagArchive::open(vfs, &p.to_string_lossy()) {
-                    Ok(a) => Some(a),
+    let opened_packs: Vec<std::sync::Arc<TagArchive>> = if want_detail || want_hd_sprites {
+        let vfs = mandrake_common::game_vfs();
+        enhancement_packs
+            .iter()
+            .filter_map(
+                |(name, p)| match TagArchive::open(vfs, &p.to_string_lossy()) {
+                    Ok(a) => {
+                        info!("Loaded enhancement pack '{name}'");
+                        Some(std::sync::Arc::new(a))
+                    }
                     Err(e) => {
-                        warn!("Detail textures: {}: {e}", p.display());
+                        warn!("Enhancement pack {}: {e}", p.display());
                         None
                     }
-                })
-                .collect();
-            let search: Vec<&TagArchive> = packs
+                },
+            )
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let landscape_detail = want_detail
+        .then(|| {
+            let search: Vec<&TagArchive> = opened_packs
                 .iter()
+                .map(|a| a.as_ref())
                 .chain(std::iter::once(&archive))
                 .chain(large_archive.as_ref())
                 .collect();
             crate::map_load::load_landscape_detail(&search, &mesh_tag)
         })
         .flatten();
+    let hd_sprite_packs = if want_hd_sprites {
+        opened_packs
+    } else {
+        Vec::new()
+    };
 
     info!(
         "Loaded mesh '{}' (id: {}): dimensions {}x{} (submeshes: {}x{}), total cells: {}, markers: {}, palettes: {}",
@@ -433,6 +459,7 @@ fn start_level_of(
         mesh_data,
         terrain_texture,
         landscape_detail,
+        hd_sprite_packs,
         archive,
         large_archive,
         connectors,

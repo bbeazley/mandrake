@@ -4,6 +4,7 @@ pub mod archive;
 pub mod archive_writer;
 pub mod collection;
 pub mod connector;
+pub mod detail_collection;
 pub mod detail_map;
 pub mod dialog;
 pub mod font;
@@ -43,6 +44,9 @@ pub use collection::{
     TerrainTexture, displayed_views, hsv_to_rgb, mirror_view, rgb_to_hsv, view_for_relative_angle,
 };
 pub use connector::{ConnectorTag, MeshConnector, MeshConnectorList};
+pub use detail_collection::{
+    BoundDetailCollection, DetailBitmap, DetailBitmapRef, DetailCollection, DetailHueChange,
+};
 pub use detail_map::{DetailMap, DetailMapEntry, DetailTexture};
 pub use dialog::{DialogDefinition, DialogItem, Rect, parse_ditl};
 pub use font::{

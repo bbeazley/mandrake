@@ -29,6 +29,11 @@ jobs:
             os: macos-15
             target: aarch64-apple-darwin
             ext: zip
+          - name: macos-x86_64
+            os: macos-15
+            target: x86_64-apple-darwin
+            cross: "true"
+            ext: zip
           - name: linux-x86_64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
@@ -41,7 +46,7 @@ jobs:
             ext: tar.gz
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Determine release version
         id: version
@@ -74,7 +79,7 @@ jobs:
           cargo install --locked cargo-zigbuild
 
       - name: Run self-contained tests
-        if: matrix.name != 'windows-arm64'
+        if: matrix.name != 'windows-arm64' && matrix.cross != 'true'
         run: cargo test --workspace --locked
 
       - name: Run self-contained tests (Windows ARM64)
@@ -117,8 +122,12 @@ jobs:
           NAME="mandrake-${VER}-${{ matrix.name }}"
           STAGE="dist/${NAME}"
           APP="${STAGE}/Mandrake.app"
+          BIN="target/${{ matrix.target }}/release/mandrake"
+          lipo -info "${BIN}"
+          EXPECTED_ARCH="$( [ "${{ matrix.target }}" = "x86_64-apple-darwin" ] && echo x86_64 || echo arm64 )"
+          [ "$(lipo -archs "${BIN}")" = "${EXPECTED_ARCH}" ]
           mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
-          cp "target/${{ matrix.target }}/release/mandrake" "${APP}/Contents/MacOS/mandrake"
+          cp "${BIN}" "${APP}/Contents/MacOS/mandrake"
           chmod +x "${APP}/Contents/MacOS/mandrake"
           cp "crates/mandrake-client/assets/mandrake.icns" "${APP}/Contents/Resources/mandrake.icns"
           cat > "${APP}/Contents/Info.plist" <<EOF
@@ -167,7 +176,7 @@ jobs:
           tar -C dist/stage --owner=0 --group=0 -czf "dist/${NAME}.tar.gz" mandrake
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mandrake-${{ matrix.name }}
           path: dist/mandrake-*.${{ matrix.ext }}
@@ -178,7 +187,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -190,14 +199,14 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Upload checksums artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: checksums
           path: release-assets/SHA256SUMS.txt
 
       - name: Create Draft GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           draft: true
           generate_release_notes: true

@@ -460,7 +460,7 @@ pub fn set_values(path: &Path, table: TablePath, values: &[(&str, Value)]) -> Re
     crate::config_store::write_replacing(path, "toml.new", &new).map_err(|e| e.to_string())
 }
 
-pub const PRESET_KEYS: [(&str, &str); 14] = [
+pub const PRESET_KEYS: [(&str, &str); 15] = [
     ("ui_filter", "--ui-filter"),
     ("ui_scale", "--ui-scale"),
     ("sprite_filter", "--sprite-filter"),
@@ -471,6 +471,7 @@ pub const PRESET_KEYS: [(&str, &str); 14] = [
     ("water", "--water"),
     ("water_maps", "--water-maps"),
     ("detail_textures", "--detail-textures"),
+    ("hd_sprites", "--hd-sprites"),
     ("vsync", "--vsync"),
     ("ten_bit", "--ten-bit"),
     ("hdr", "--hdr"),

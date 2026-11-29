@@ -164,6 +164,7 @@ impl BillboardInstance {
         flip_x: bool,
     ) -> Self {
         Self::new(position, size, frame.uv_min, frame.uv_max)
+            .with_layer(frame.layer)
             .with_screen_aligned(true)
             .with_anchor_and_flip(
                 frame.offset_x,
@@ -172,6 +173,15 @@ impl BillboardInstance {
                 frame.height,
                 flip_x,
             )
+    }
+
+    pub fn with_layer(mut self, layer: u32) -> Self {
+        self.shade_xyz[3] = layer as f32;
+        self
+    }
+
+    pub fn layer(&self) -> u32 {
+        self.shade_xyz[3].round() as u32
     }
 
     pub fn interface_rect(depth_anchor: [f32; 3], rect: PixelRect, color: [f32; 4]) -> Self {
@@ -451,7 +461,7 @@ impl BillboardInstance {
         let (kpqr, xyz) = crate::media::tint_factors(tint);
         self.flags |= BILLBOARD_FLAG_SHADE;
         self.shade_kpqr = kpqr;
-        self.shade_xyz = xyz;
+        self.shade_xyz = [xyz[0], xyz[1], xyz[2], self.shade_xyz[3]];
         self
     }
 
@@ -589,6 +599,7 @@ pub struct AtlasFrame {
     pub height: u32,
     pub offset_x: i16,
     pub offset_y: i16,
+    pub layer: u32,
 }
 
 pub fn sprite_mip_sizes(w: u32, h: u32) -> Vec<(u32, u32)> {
@@ -703,29 +714,81 @@ pub fn engine_sprite_quad(
     ]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtlasPlacement {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub layer: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AtlasLayout {
     pub width: u32,
     pub height: u32,
-    pub placements: Vec<(u32, u32, u32, u32)>,
+    pub layers: u32,
+    pub placements: Vec<AtlasPlacement>,
 }
 
 pub fn pack_shelves(sizes: &[(u32, u32)], width: u32) -> AtlasLayout {
     let mut placements = Vec::with_capacity(sizes.len());
     let (mut x, mut y, mut row_h) = (0u32, 0u32, 0u32);
     for &(w, h) in sizes {
-        if x + w > width {
+        if x > 0 && x + w > width {
             x = 0;
             y += row_h;
             row_h = 0;
         }
-        placements.push((x, y, w, h));
+        placements.push(AtlasPlacement {
+            x,
+            y,
+            width: w,
+            height: h,
+            layer: 0,
+        });
         x += w;
         row_h = row_h.max(h);
     }
     AtlasLayout {
         width,
         height: (y + row_h).max(1),
+        layers: 1,
+        placements,
+    }
+}
+
+pub fn pack_shelves_paged(sizes: &[(u32, u32)], page_width: u32, page_height: u32) -> AtlasLayout {
+    let mut placements = Vec::with_capacity(sizes.len());
+    let (mut layer, mut x, mut y, mut row_h) = (0u32, 0u32, 0u32, 0u32);
+    let mut max_h = 1u32;
+    for &(w, h) in sizes {
+        if x > 0 && x + w > page_width {
+            x = 0;
+            y += row_h;
+            row_h = 0;
+        }
+        if y > 0 && y + h > page_height {
+            layer += 1;
+            x = 0;
+            y = 0;
+            row_h = 0;
+        }
+        placements.push(AtlasPlacement {
+            x,
+            y,
+            width: w,
+            height: h,
+            layer,
+        });
+        x += w;
+        row_h = row_h.max(h);
+        max_h = max_h.max(y + row_h);
+    }
+    AtlasLayout {
+        width: page_width,
+        height: max_h,
+        layers: layer + 1,
         placements,
     }
 }
@@ -736,7 +799,16 @@ pub fn pack_shelves_ffdh(sizes: &[(u32, u32)], width: u32) -> AtlasLayout {
         let (sa, sb) = (sizes[a], sizes[b]);
         sb.1.cmp(&sa.1).then(sb.0.cmp(&sa.0)).then(a.cmp(&b))
     });
-    let mut placements = vec![(0, 0, 0, 0); sizes.len()];
+    let mut placements = vec![
+        AtlasPlacement {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            layer: 0,
+        };
+        sizes.len()
+    ];
     let mut shelves: Vec<(u32, u32, u32)> = Vec::new();
     let mut bottom = 0u32;
     for i in order {
@@ -757,18 +829,28 @@ pub fn pack_shelves_ffdh(sizes: &[(u32, u32)], width: u32) -> AtlasLayout {
                 (0, y)
             }
         };
-        placements[i] = (x, y, w, h);
+        placements[i] = AtlasPlacement {
+            x,
+            y,
+            width: w,
+            height: h,
+            layer: 0,
+        };
     }
     AtlasLayout {
         width,
         height: bottom.max(1),
+        layers: 1,
         placements,
     }
 }
 
+const ATLAS_PAGE_CAP: u32 = 4096;
+
 pub fn atlas_layout(sizes: &[(u32, u32)], max_dim: u32) -> AtlasLayout {
     let widest = sizes.iter().map(|s| s.0).max().unwrap_or(1);
-    let start = 1024u32.max(widest);
+    let tallest = sizes.iter().map(|s| s.1).max().unwrap_or(1);
+    let start = 1024u32.min(max_dim).max(widest);
     let widths = || {
         let mut width = start;
         std::iter::from_fn(move || {
@@ -784,25 +866,21 @@ pub fn atlas_layout(sizes: &[(u32, u32)], max_dim: u32) -> AtlasLayout {
             Some(w)
         })
     };
-    let mut in_order = None;
     for width in widths() {
         let layout = pack_shelves(sizes, width);
         if layout.height <= max_dim {
             return layout;
         }
-        in_order = Some(layout);
     }
-    let mut densest: Option<AtlasLayout> = None;
     for width in widths() {
         let layout = pack_shelves_ffdh(sizes, width);
         if layout.height <= max_dim {
             return layout;
         }
-        densest = Some(layout);
     }
-    densest
-        .or(in_order)
-        .unwrap_or_else(|| pack_shelves(sizes, start))
+    let page_w = ATLAS_PAGE_CAP.min(max_dim).max(widest);
+    let page_h = ATLAS_PAGE_CAP.min(max_dim).max(tallest);
+    pack_shelves_paged(sizes, page_w, page_h)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

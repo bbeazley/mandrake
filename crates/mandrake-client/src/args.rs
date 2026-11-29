@@ -47,6 +47,12 @@ pub(crate) enum DetailTextures {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum HdSprites {
+    On,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum DetailShadows {
     On,
     Off,
@@ -775,6 +781,15 @@ pub struct Args {
     #[arg(
         long,
         value_enum,
+        help = "Substitute a plugin's high-resolution sprite collections (d256 tags, such as \
+                Magma's HD Megapack or Twice Born): on or off. Without this option: hd_sprites \
+                in the settings file, else off"
+    )]
+    pub(crate) hd_sprites: Option<HdSprites>,
+
+    #[arg(
+        long,
+        value_enum,
         help = "How in-game sprites are sampled while magnified, instead of what --sampling says \
                 (developer option, not parity): linear (the engine's GL_LINEAR), sharp \
                 (even texel blocks, antialiased seams), nearest or lanczos2 (4x4 texels, smooth \
@@ -1283,6 +1298,13 @@ pub(crate) fn detail_textures_enabled(flag: Option<DetailTextures>, saved: Optio
     }
 }
 
+pub(crate) fn hd_sprites_enabled(flag: Option<HdSprites>, saved: Option<bool>) -> bool {
+    match flag {
+        Some(flag) => flag == HdSprites::On,
+        None => saved.unwrap_or(false),
+    }
+}
+
 pub(crate) fn vsync_wanted(flag: Option<Vsync>, saved: Option<bool>) -> (bool, &'static str) {
     match (flag, saved) {
         (Some(flag), _) => (flag == Vsync::On, "--vsync"),
@@ -1614,6 +1636,22 @@ mod fog_tests {
         ]));
         assert!(!enabled(&["--reflection-soft-edge", "off"]));
         assert!(Args::try_parse_from(["mandrake", "--reflection-soft-edge", "maybe"]).is_err());
+    }
+
+    #[test]
+    fn hd_sprites_is_off_by_default_and_flag_overrides_saved() {
+        let enabled = |extra: &[&str], saved: Option<bool>| {
+            let mut argv = vec!["mandrake"];
+            argv.extend_from_slice(extra);
+            let a = Args::try_parse_from(argv).unwrap();
+            hd_sprites_enabled(a.hd_sprites, saved)
+        };
+        assert!(!enabled(&[], None));
+        assert!(enabled(&[], Some(true)));
+        assert!(!enabled(&[], Some(false)));
+        assert!(enabled(&["--hd-sprites", "on"], Some(false)));
+        assert!(!enabled(&["--hd-sprites", "off"], Some(true)));
+        assert!(Args::try_parse_from(["mandrake", "--hd-sprites", "maybe"]).is_err());
     }
 
     #[test]

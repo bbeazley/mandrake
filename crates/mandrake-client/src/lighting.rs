@@ -468,7 +468,7 @@ mod tests {
         assert!(!config.has_map("00tm"));
 
         let layer = config.resolve_layer("cr01", &LightingLayer::default());
-        assert_eq!(layer.darkness, Some(0.96));
+        assert_eq!(layer.darkness, Some(0.65));
         assert_eq!(layer.ambient_color, Some([0.50, 0.58, 0.74]));
         assert_eq!(layer.light_intensity, Some(0.65));
 
@@ -499,7 +499,7 @@ mod tests {
 
         let (amb, enabled) = resolve_ambient(Lighting::On, None, None, "cr01");
         assert!(enabled);
-        assert_eq!(amb, [0.50 * 0.96, 0.58 * 0.96, 0.74 * 0.96]);
+        assert_eq!(amb, [0.50 * 0.65, 0.58 * 0.65, 0.74 * 0.65]);
 
         let (amb, enabled) = resolve_ambient(Lighting::On, Some(0.4), None, "cr01");
         assert!(enabled);

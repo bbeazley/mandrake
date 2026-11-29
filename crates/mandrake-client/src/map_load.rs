@@ -277,7 +277,14 @@ fn extract_landscape_texture(
 
 const TYPE_ENHANCEMENT: i16 = 6;
 
-pub(crate) fn enhancement_packs(archive_path: &Path, names: &[String]) -> Vec<(String, PathBuf)> {
+pub(crate) fn enhancement_packs(
+    archive_path: &Path,
+    names: &[String],
+    auto_discover: bool,
+) -> Vec<(String, PathBuf)> {
+    if !auto_discover && names.is_empty() {
+        return Vec::new();
+    }
     let Some(dir) = archive_path
         .parent()
         .and_then(Path::parent)
@@ -297,7 +304,7 @@ pub(crate) fn enhancement_packs(archive_path: &Path, names: &[String]) -> Vec<(S
         })
         .collect();
     packs.sort();
-    names
+    let explicit: Vec<(String, PathBuf)> = names
         .iter()
         .filter_map(|n| {
             packs
@@ -305,7 +312,11 @@ pub(crate) fn enhancement_packs(archive_path: &Path, names: &[String]) -> Vec<(S
                 .find(|(_, name)| name.eq_ignore_ascii_case(n))
                 .map(|(p, _)| (n.clone(), p.clone()))
         })
-        .collect()
+        .collect();
+    if !explicit.is_empty() || !auto_discover {
+        return explicit;
+    }
+    packs.into_iter().map(|(p, name)| (name, p)).collect()
 }
 
 pub(crate) fn load_landscape_detail(

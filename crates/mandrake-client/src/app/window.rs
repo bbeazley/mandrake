@@ -65,6 +65,7 @@ impl ClientApp {
             mesh_data,
             terrain_texture,
             landscape_detail,
+            hd_sprite_packs,
             archive,
             large_archive,
             connectors,
@@ -113,6 +114,8 @@ impl ClientApp {
         }
         app.film_names = film_names;
         app.landscape_detail = landscape_detail;
+        app.hd_sprites = shell.view().hd_sprites;
+        app.hd_sprite_packs = hd_sprite_packs;
         app.observer.min_zoom = crate::start_camera::start_min_zoom(
             &mesh_data,
             &crate::start_camera::StartTeams::of(&app.sim),

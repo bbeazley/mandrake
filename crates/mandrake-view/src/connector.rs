@@ -4,6 +4,7 @@ use crate::billboard::{AtlasFrame, BILLBOARD_FLAG_CONNECTOR, BillboardInstance};
 pub struct ConnectorStrip {
     pub uv_min: [f32; 2],
     pub uv_max: [f32; 2],
+    pub layer: u32,
     pub below_attach: f32,
     pub height: f32,
 }
@@ -20,6 +21,7 @@ impl ConnectorStrip {
         Self {
             uv_min: frame.uv_min,
             uv_max: frame.uv_max,
+            layer: frame.layer,
             below_attach: top / world_one,
             height: (top + bottom) / world_one,
         }
@@ -65,6 +67,7 @@ pub fn connector_span_instances(
                 anchor: [b[0] - a[0], b[2] - a[2]],
                 ..BillboardInstance::default()
             }
+            .with_layer(strip.layer)
         })
         .collect()
 }
@@ -82,6 +85,7 @@ mod tests {
             height: 32,
             offset_x: 20,
             offset_y: 36,
+            layer: 0,
         };
         ConnectorStrip::from_atlas_frame(&frame, instance_rect_vertical(36, 32, 0xa_0000), 512.0)
     }

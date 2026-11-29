@@ -139,7 +139,7 @@ impl ClientApp {
         );
 
         let billboard_renderer = shared.billboards.sharing_pipelines(&device, &queue);
-        let mut sprite_mgr = ClientSpriteManager::build(
+        let mut sprite_mgr = ClientSpriteManager::build_with_hd_sprites(
             &device,
             &queue,
             &billboard_renderer.texture_bind_group_layout,
@@ -151,6 +151,8 @@ impl ClientApp {
             Some(&corpse::EngineDeathGroups::of(&self.sim.engine)),
             object_bounds::mons_postprocess_of(&self.sim),
             &self.scenery_objects.team_colours,
+            self.hd_sprites,
+            &self.hd_sprite_packs,
         );
         sprite_mgr.interface_colors = self.interface_colors.clone();
         sprite_mgr.scenery_objects = self.scenery_objects.clone();

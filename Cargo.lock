@@ -303,7 +303,7 @@ checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -405,7 +405,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -679,7 +679,7 @@ checksum = "ea5190182e6915eb873ddbc16e23b711b6eb1f9c00a0d0a3a91b5f6228475225"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1057,7 +1057,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "m2-rec-dump"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "m2-tag-dump"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -1089,11 +1089,11 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "mandrake-audio"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "mandrake-client"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-common"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1136,7 +1136,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-dialogs"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "image",
  "mandrake-common",
@@ -1150,14 +1150,14 @@ dependencies = [
 
 [[package]]
 name = "mandrake-math"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "mandrake-net"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "mandrake-common",
  "mandrake-rec",
@@ -1165,7 +1165,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-rec"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "byteorder",
  "mandrake-common",
@@ -1174,7 +1174,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-render"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bytemuck",
  "image",
@@ -1188,7 +1188,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-server"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "mandrake-common",
@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-session"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "mandrake-common",
  "mandrake-net",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-sim"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "mandrake-common",
  "mandrake-math",
@@ -1228,14 +1228,14 @@ dependencies = [
 
 [[package]]
 name = "mandrake-smacker"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "mandrake-common",
 ]
 
 [[package]]
 name = "mandrake-tag"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "byteorder",
  "mandrake-common",
@@ -1245,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-tfl-sim"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "mandrake-common",
  "mandrake-math",
@@ -1257,7 +1257,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-view"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bytemuck",
  "mandrake-common",
@@ -1267,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-web"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "mandrake-client",
  "mandrake-common",
@@ -1894,9 +1894,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
 name = "pkg-config"
@@ -2242,7 +2242,7 @@ checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2412,9 +2412,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.9"
+version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d78c8dee4c7bf0e14673097256fed6142ce9d3b85a408189d07482442145823b"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2467,7 +2467,7 @@ checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2745,7 +2745,7 @@ dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
  "wasm-bindgen-shared",
 ]
 

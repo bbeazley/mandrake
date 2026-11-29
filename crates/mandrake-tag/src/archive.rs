@@ -394,6 +394,18 @@ impl TagArchive {
             .collect()
     }
 
+    pub fn find_tags_by_subgroup(&self, tag_type: FourCC, subgroup: FourCC) -> Vec<&TagEntry> {
+        let target = u32::from_be_bytes(*subgroup.as_bytes());
+        self.tags
+            .iter()
+            .filter(|t| {
+                t.tag_type == tag_type
+                    && (t.header.user_data == target
+                        || (t.header.user_data == 0 && t.tag_id == subgroup))
+            })
+            .collect()
+    }
+
     /// Read the binary data payload for a tag entry.
     pub fn get_tag_data(&self, entry: &TagEntry) -> Result<Vec<u8>, M2Error> {
         match entry.layer {

@@ -11,6 +11,7 @@ pub(crate) struct ViewSettings {
     pub(crate) water: Option<args::Water>,
     pub(crate) water_maps: Vec<String>,
     pub(crate) detail_textures: bool,
+    pub(crate) hd_sprites: bool,
     pub(crate) translucent_bars: bool,
     pub(crate) smoothing: bool,
     pub(crate) sprite_interpolation: bool,
@@ -45,6 +46,7 @@ impl ViewSettings {
             water: a.water,
             water_maps: a.water_maps.clone(),
             detail_textures: crate::startup::detail_textures_wanted(a),
+            hd_sprites: crate::startup::hd_sprites_wanted(a),
             translucent_bars: a.translucent_bars,
             smoothing: tfl_switch(crate::settings::load_tfl_smoothing, "TFL is drawn smoothed")
                 .unwrap_or(true),

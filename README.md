@@ -12,9 +12,9 @@ Play the full solo campaigns, load your plugins and third-party maps, host or jo
 - **Full Myth II (1.8.5) & TFL (1.5) playability:** Solo campaigns with veterans, saved games, cutscenes, plugins/third-party maps, and complete original UI/menus.
 - **Multiplayer & 1.8.5 compatibility:** TCP/IP and LAN multiplayer that interoperates with original 1.8.5 peers, plus deterministic film recording and tick-for-tick replay of original films.
 - **Modern graphics & retro authenticity:** Hardware-accelerated rendering via `wgpu` (Vulkan, DirectX 12, Metal) with Modern-Retro defaults (sharp sprites, Lanczos-2 UI scaling, height fog, dynamic lighting, enhanced water, and automatic TFL locomotion sprite interpolation) — or switch to the authentic original 1.8.5 / TFL 1.5 look with one flag.
-- **Portable & cross-platform:** Native builds for Windows (x86_64 & ARM64), macOS (Apple Silicon), and Linux (x86_64, ARM64, and Steam Deck), plus a self-hosted dedicated server and WebGPU browser client.
+- **Portable & cross-platform:** Native builds for Windows (x86_64 & ARM64), macOS (Apple Silicon & Intel), and Linux (x86_64, ARM64, and Steam Deck), plus a self-hosted dedicated server and WebGPU browser client.
 
-**[Download the latest release](https://github.com/bbeazley/mandrake/releases/latest)** — prebuilt portable archives for **Windows (x86_64 & ARM64)**, **macOS (Apple Silicon)**, and **Linux (x86_64 & ARM64 / Steam Deck)**.
+**[Download the latest release](https://github.com/bbeazley/mandrake/releases/latest)** — prebuilt portable archives for **Windows (x86_64 & ARM64)**, **macOS (Apple Silicon & Intel)**, and **Linux (x86_64 & ARM64 / Steam Deck)**.
 
 > **Game data is not included.** You need your own legal copy of **Myth II: Soulblighter patched to 1.8.5** (and **Myth: The Fallen Lords 1.5** if you want to play TFL). You can update an existing Myth II or TFL installation using the official patches from [Project Magma](https://projectmagma.net/).
 

@@ -2199,6 +2199,7 @@ mod tests {
                 height: 64,
                 offset_x: 0,
                 offset_y: 0,
+                layer: 0,
             },
             AtlasFrame {
                 index: 1,
@@ -2208,6 +2209,7 @@ mod tests {
                 height: 64,
                 offset_x: 0,
                 offset_y: 0,
+                layer: 0,
             },
         ];
 

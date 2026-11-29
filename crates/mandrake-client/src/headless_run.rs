@@ -30,6 +30,7 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         mesh_data,
         terrain_texture,
         landscape_detail,
+        hd_sprite_packs,
         archive,
         large_archive,
         connectors,
@@ -670,6 +671,7 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         &landscape_edits,
         &mesh_ripple,
         args.ten_bit == Some(args::TenBit::On),
+        (view.hd_sprites, &hd_sprite_packs),
     )?;
     info!("SUCCESS: Rendered frame saved to {:?}", output_path);
     Ok(())

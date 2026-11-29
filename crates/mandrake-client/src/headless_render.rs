@@ -88,6 +88,7 @@ pub(crate) fn render_headless_frame(
     landscape_edits: &[corpse::LandscapeEdit],
     mesh_ripple: &crate::mesh_ripple::MeshRipple,
     ten_bit: bool,
+    (hd_sprites, hd_sprite_packs): (bool, &[std::sync::Arc<TagArchive>]),
 ) -> anyhow::Result<()> {
     let camera = &crate::screenshot::frame_camera(camera);
     pollster::block_on(async {
@@ -118,7 +119,7 @@ pub(crate) fn render_headless_frame(
             mesh_tag,
         );
         let mut billboard_renderer = BillboardRenderer::new(&device, &queue, &config);
-        let mut sprite_mgr = ClientSpriteManager::build(
+        let mut sprite_mgr = ClientSpriteManager::build_with_hd_sprites(
             &device,
             &queue,
             &billboard_renderer.texture_bind_group_layout,
@@ -130,6 +131,8 @@ pub(crate) fn render_headless_frame(
             Some(&corpse::EngineDeathGroups::of(&sim.engine)),
             object_bounds::mons_postprocess_of(sim),
             &scenery_objects.team_colours,
+            hd_sprites,
+            hd_sprite_packs,
         );
         sprite_mgr.projfx_log = projfx_log;
         sprite_mgr.interface_colors = interface_colors.cloned();

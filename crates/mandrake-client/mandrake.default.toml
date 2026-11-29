@@ -68,6 +68,8 @@
 
 # Plugin detail textures on the landscape (--detail-textures); off by default.
 # detail_textures = false
+# Plugin high-res sprites (d256 tags, --hd-sprites); off by default.
+# hd_sprites = false
 # Wait for the display's refresh (--vsync); off by default.
 # vsync = false
 # A 10-bit surface where the GPU and the display server offer one (--ten-bit); on by default.
@@ -437,7 +439,7 @@ softness = 0.5
 
 # Salvation
 [lighting.map.cr01]
-darkness = 0.96
+darkness = 0.65
 ambient_color = [0.50, 0.58, 0.74]
 light_intensity = 0.65
 

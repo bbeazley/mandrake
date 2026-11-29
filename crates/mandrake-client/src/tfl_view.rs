@@ -157,7 +157,7 @@ fn tfl_landscape_detail(
 ) -> Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>> {
     let vfs = mandrake_common::game_vfs();
     let packs: Vec<mandrake_tag::TagArchive> =
-        crate::map_load::enhancement_packs(&args.archive, &args.plugin)
+        crate::map_load::enhancement_packs(&args.archive, &args.plugin, true)
             .iter()
             .filter_map(|(_, p)| mandrake_tag::TagArchive::open(vfs, &p.to_string_lossy()).ok())
             .collect();

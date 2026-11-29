@@ -310,11 +310,13 @@ fn the_window_keys_are_preset_keys() {
         (FpsCap::Auto, "the default")
     );
     let file = read(
-        "[display]\ndetail_textures = true\nvsync = \"on\"\nten_bit = false\nfps_cap = 144\n",
+        "[display]\ndetail_textures = true\nhd_sprites = true\nvsync = \"on\"\nten_bit = false\nfps_cap = 144\n",
         &[],
     );
     assert_eq!(file.detail_textures, Some(DetailTextures::On));
     assert!(crate::startup::detail_textures_wanted(&file));
+    assert_eq!(file.hd_sprites, Some(crate::args::HdSprites::On));
+    assert!(crate::startup::hd_sprites_wanted(&file));
     assert_eq!(
         crate::startup::vsync_wanted(&file),
         (true, "the settings file")

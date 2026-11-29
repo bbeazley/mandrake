@@ -35,6 +35,7 @@ pub struct TextureAtlas {
     pub bind_group: wgpu::BindGroup,
     pub width: u32,
     pub height: u32,
+    pub layers: u32,
     pub frames: Vec<AtlasFrame>,
 }
 
@@ -123,6 +124,17 @@ pub fn write_rgba8_rows(
     width: u32,
     height: u32,
 ) {
+    write_rgba8_rows_layer(queue, texture, 0, pixels, width, height);
+}
+
+pub fn write_rgba8_rows_layer(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    layer: u32,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+) {
     if width == 0 || height == 0 {
         return;
     }
@@ -139,7 +151,7 @@ pub fn write_rgba8_rows(
             wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d { x: 0, y, z: 0 },
+                origin: wgpu::Origin3d { x: 0, y, z: layer },
                 aspect: wgpu::TextureAspect::All,
             },
             &pixels[start..start + rows as usize * row],
@@ -189,7 +201,10 @@ pub fn create_texture_from_rgba(
         write_rgba8_rows(queue, &texture, img.as_raw(), img.width(), img.height());
     }
 
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("Sprite Sampler"),
         address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -245,28 +260,31 @@ pub fn create_atlas_from_images(
     create_atlas_from_images_with_offsets(device, queue, layout, images, &dummy_offsets)
 }
 
-pub fn build_atlas_image(
+pub fn build_atlas_pages(
     images: &[image::RgbaImage],
     offsets: &[(i16, i16)],
     max_dim: u32,
-) -> (image::RgbaImage, Vec<AtlasFrame>) {
+) -> (Vec<image::RgbaImage>, Vec<AtlasFrame>) {
     let layout = atlas_layout(&atlas_cell_sizes(images), max_dim);
     if layout.width > max_dim || layout.height > max_dim {
         tracing::error!(
-            "Sprite atlas {}x{} px exceeds the device's {} px texture limit",
+            "Sprite atlas {}x{}x{} px exceeds the device's {} px texture limit",
             layout.width,
             layout.height,
+            layout.layers,
             max_dim
         );
     }
     let (atlas_w, atlas_h) = (layout.width, layout.height);
-    let mut atlas_img = image::RgbaImage::new(atlas_w, atlas_h);
-    for (img, &(cx, cy, _, _)) in images.iter().zip(layout.placements.iter()) {
+    let mut pages: Vec<image::RgbaImage> = (0..layout.layers)
+        .map(|_| image::RgbaImage::new(atlas_w, atlas_h))
+        .collect();
+    for (img, p) in images.iter().zip(layout.placements.iter()) {
         let cell = atlas_cell_image(img);
-        image::imageops::replace(&mut atlas_img, &cell, cx.into(), cy.into());
+        image::imageops::replace(&mut pages[p.layer as usize], &cell, p.x.into(), p.y.into());
     }
     let frames = atlas_frames(images, offsets, &layout);
-    (atlas_img, frames)
+    (pages, frames)
 }
 
 fn atlas_cell_sizes(images: &[image::RgbaImage]) -> Vec<(u32, u32)> {
@@ -299,8 +317,8 @@ fn atlas_frames(
         .iter()
         .zip(layout.placements.iter())
         .enumerate()
-        .map(|(idx, (img, &(cx, cy, _, _)))| {
-            let (x, y) = (cx + 1, cy + 1);
+        .map(|(idx, (img, p))| {
+            let (x, y) = (p.x + 1, p.y + 1);
             let (w, h) = (img.width().max(1), img.height().max(1));
             let (off_x, off_y) = offsets.get(idx).copied().unwrap_or((0, 0));
             AtlasFrame {
@@ -314,6 +332,7 @@ fn atlas_frames(
                 height: h,
                 offset_x: off_x,
                 offset_y: off_y,
+                layer: p.layer,
             }
         })
         .collect()
@@ -334,7 +353,31 @@ pub fn grow_atlas_from_images_with_offsets(
     images: &[image::RgbaImage],
     offsets: &[(i16, i16)],
 ) -> TextureAtlas {
-    let rebuild = || create_atlas_from_images_with_offsets(device, queue, layout, images, offsets);
+    grow_atlas_from_images_with_offsets_max_dim(
+        device,
+        queue,
+        layout,
+        old,
+        images,
+        offsets,
+        atlas_max_dim(device),
+    )
+}
+
+pub fn grow_atlas_from_images_with_offsets_max_dim(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    old: &TextureAtlas,
+    images: &[image::RgbaImage],
+    offsets: &[(i16, i16)],
+    max_dim: u32,
+) -> TextureAtlas {
+    let rebuild = || {
+        create_atlas_from_images_with_offsets_max_dim(
+            device, queue, layout, images, offsets, max_dim,
+        )
+    };
     let kept = old.frames.len();
     let prefix = kept > 0
         && kept <= images.len()
@@ -348,11 +391,11 @@ pub fn grow_atlas_from_images_with_offsets(
         return rebuild();
     }
     let sizes = atlas_cell_sizes(images);
-    let Some(after) = grown_layout((old.width, old.height), &sizes, kept, atlas_max_dim(device))
+    let Some(after) = grown_layout((old.width, old.height, old.layers), &sizes, kept, max_dim)
     else {
         return rebuild();
     };
-    let texture = create_atlas_texture(device, after.width, after.height);
+    let texture = create_atlas_texture(device, after.width, after.height, after.layers);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("Atlas Growth"),
     });
@@ -362,17 +405,21 @@ pub fn grow_atlas_from_images_with_offsets(
         wgpu::Extent3d {
             width: old.width,
             height: old.height,
-            depth_or_array_layers: 1,
+            depth_or_array_layers: old.layers,
         },
     );
     queue.submit(std::iter::once(encoder.finish()));
-    for (img, &(cx, cy, _, _)) in images[kept..].iter().zip(&after.placements[kept..]) {
+    for (img, p) in images[kept..].iter().zip(&after.placements[kept..]) {
         let cell = atlas_cell_image(img);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d { x: cx, y: cy, z: 0 },
+                origin: wgpu::Origin3d {
+                    x: p.x,
+                    y: p.y,
+                    z: p.layer,
+                },
                 aspect: wgpu::TextureAspect::All,
             },
             cell.as_raw(),
@@ -389,33 +436,47 @@ pub fn grow_atlas_from_images_with_offsets(
         );
     }
     let frames = atlas_frames(images, offsets, &after);
-    atlas_from_texture(device, layout, texture, after.width, after.height, frames)
+    atlas_from_texture(
+        device,
+        layout,
+        texture,
+        after.width,
+        after.height,
+        after.layers,
+        frames,
+    )
 }
 
 fn grown_layout(
-    old_size: (u32, u32),
+    old_size: (u32, u32, u32),
     sizes: &[(u32, u32)],
     kept: usize,
     max_dim: u32,
 ) -> Option<AtlasLayout> {
     let before = atlas_layout(&sizes[..kept], max_dim);
     let after = atlas_layout(sizes, max_dim);
-    let same = (before.width, before.height) == old_size
+    let same = (before.width, before.height, before.layers) == old_size
         && after.width == before.width
         && after.height >= before.height
+        && after.layers >= before.layers
         && after.width <= max_dim
         && after.height <= max_dim
         && after.placements[..kept] == before.placements[..];
     same.then_some(after)
 }
 
-fn create_atlas_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+fn create_atlas_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    layers: u32,
+) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Atlas Sprite Texture"),
         size: wgpu::Extent3d {
             width: width.max(1),
             height: height.max(1),
-            depth_or_array_layers: 1,
+            depth_or_array_layers: layers.max(1),
         },
         mip_level_count: 1,
         sample_count: 1,
@@ -434,9 +495,13 @@ fn atlas_from_texture(
     texture: wgpu::Texture,
     width: u32,
     height: u32,
+    layers: u32,
     frames: Vec<AtlasFrame>,
 ) -> TextureAtlas {
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("Atlas Sampler"),
         address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -466,6 +531,7 @@ fn atlas_from_texture(
         bind_group,
         width,
         height,
+        layers: layers.max(1),
         frames,
     }
 }
@@ -476,6 +542,24 @@ pub fn create_atlas_from_images_with_offsets(
     layout: &wgpu::BindGroupLayout,
     images: &[image::RgbaImage],
     offsets: &[(i16, i16)],
+) -> TextureAtlas {
+    create_atlas_from_images_with_offsets_max_dim(
+        device,
+        queue,
+        layout,
+        images,
+        offsets,
+        atlas_max_dim(device),
+    )
+}
+
+pub fn create_atlas_from_images_with_offsets_max_dim(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    images: &[image::RgbaImage],
+    offsets: &[(i16, i16)],
+    max_dim: u32,
 ) -> TextureAtlas {
     if images.is_empty() {
         let img = image::RgbaImage::new(1, 1);
@@ -489,15 +573,38 @@ pub fn create_atlas_from_images_with_offsets(
             bind_group,
             width: 1,
             height: 1,
+            layers: 1,
             frames: Vec::new(),
         };
     }
 
-    let (atlas_img, frames) = build_atlas_image(images, offsets, atlas_max_dim(device));
-    let (atlas_w, atlas_h) = atlas_img.dimensions();
-    let texture = create_atlas_texture(device, atlas_w, atlas_h);
-    write_rgba8_rows(queue, &texture, atlas_img.as_raw(), atlas_w, atlas_h);
-    atlas_from_texture(device, layout, texture, atlas_w, atlas_h, frames)
+    let atlas_layout = atlas_layout(&atlas_cell_sizes(images), max_dim);
+    if atlas_layout.width > max_dim || atlas_layout.height > max_dim {
+        tracing::error!(
+            "Sprite atlas {}x{}x{} px exceeds the device's {} px texture limit",
+            atlas_layout.width,
+            atlas_layout.height,
+            atlas_layout.layers,
+            max_dim
+        );
+    }
+    let (atlas_w, atlas_h, layers) = (atlas_layout.width, atlas_layout.height, atlas_layout.layers);
+    let texture = create_atlas_texture(device, atlas_w, atlas_h, layers);
+    let mut page = image::RgbaImage::new(atlas_w, atlas_h);
+    for layer in 0..layers {
+        if layer > 0 {
+            page.as_mut().fill(0);
+        }
+        for (img, p) in images.iter().zip(atlas_layout.placements.iter()) {
+            if p.layer == layer {
+                let cell = atlas_cell_image(img);
+                image::imageops::replace(&mut page, &cell, p.x.into(), p.y.into());
+            }
+        }
+        write_rgba8_rows_layer(queue, &texture, layer, page.as_raw(), atlas_w, atlas_h);
+    }
+    let frames = atlas_frames(images, offsets, &atlas_layout);
+    atlas_from_texture(device, layout, texture, atlas_w, atlas_h, layers, frames)
 }
 
 pub fn downsample_mip_level(src: &image::RgbaImage, w: u32, h: u32) -> image::RgbaImage {
@@ -614,7 +721,7 @@ impl BillboardRenderer {
                         visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
                             multisampled: false,
                         },
                         count: None,
@@ -1066,15 +1173,35 @@ mod tests {
             .map(|i| (20 + i % 37 * 7, 30 + i % 11 * 9))
             .collect();
         let old = super::atlas_layout(&sizes[..120], 8192);
-        let grown = super::grown_layout((old.width, old.height), &sizes[..200], 120, 8192).unwrap();
+        let grown = super::grown_layout(
+            (old.width, old.height, old.layers),
+            &sizes[..200],
+            120,
+            8192,
+        )
+        .unwrap();
         assert_eq!(grown.placements[..120], old.placements[..]);
         assert_eq!(grown, super::atlas_layout(&sizes[..200], 8192));
         assert!(
-            super::grown_layout((old.width, old.height + 1), &sizes[..200], 120, 8192).is_none()
+            super::grown_layout(
+                (old.width, old.height + 1, old.layers),
+                &sizes[..200],
+                120,
+                8192
+            )
+            .is_none()
         );
         let tall = vec![(1000u32, 300u32); 40];
         let narrow = super::atlas_layout(&tall[..3], 1024);
-        assert!(super::grown_layout((narrow.width, narrow.height), &tall[..5], 3, 1024).is_none());
+        let spilled = super::grown_layout(
+            (narrow.width, narrow.height, narrow.layers),
+            &tall[..5],
+            3,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(spilled.layers, 2);
+        assert_eq!(spilled.placements[..3], narrow.placements[..]);
     }
 
     #[test]
@@ -1082,16 +1209,16 @@ mod tests {
         let sizes = vec![(256u32, 300u32); 140];
         assert_eq!(super::pack_shelves(&sizes, 1024).height, 35 * 300);
         let l = super::atlas_layout(&sizes, 8192);
-        assert_eq!((l.width, l.height), (2048, 18 * 300));
+        assert_eq!((l.width, l.height, l.layers), (2048, 18 * 300, 1));
         assert!(
             l.placements
                 .iter()
-                .all(|&(x, y, w, h)| x + w <= 2048 && y + h <= l.height)
+                .all(|p| p.x + p.width <= 2048 && p.y + p.height <= l.height && p.layer == 0)
         );
         let small = super::atlas_layout(&sizes[..8], 8192);
-        assert_eq!((small.width, small.height), (1024, 600));
+        assert_eq!((small.width, small.height, small.layers), (1024, 600, 1));
         let wide = super::atlas_layout(&[(1500, 10)], 8192);
-        assert_eq!(wide.width, 1500);
+        assert_eq!((wide.width, wide.layers), (1500, 1));
     }
 
     #[test]
@@ -1101,21 +1228,132 @@ mod tests {
             .collect();
         assert_eq!(super::pack_shelves(&sizes, 8192).height, 16 * 1000);
         let l = super::atlas_layout(&sizes, 8192);
-        assert_eq!((l.width, l.height), (8000, 8 * 1000 + 8 * 10));
+        assert_eq!((l.width, l.height, l.layers), (8000, 8 * 1000 + 8 * 10, 1));
         assert_eq!(l.placements.len(), sizes.len());
-        for (i, &(x, y, w, h)) in l.placements.iter().enumerate() {
-            assert_eq!((w, h), sizes[i]);
-            assert!(x + w <= l.width && y + h <= l.height);
-            for &(x2, y2, w2, h2) in &l.placements[..i] {
-                assert!(x + w <= x2 || x2 + w2 <= x || y + h <= y2 || y2 + h2 <= y);
+        for (i, p) in l.placements.iter().enumerate() {
+            assert_eq!((p.width, p.height), sizes[i]);
+            assert!(p.x + p.width <= l.width && p.y + p.height <= l.height && p.layer == 0);
+            for p2 in &l.placements[..i] {
+                assert!(
+                    p.x + p.width <= p2.x
+                        || p2.x + p2.width <= p.x
+                        || p.y + p.height <= p2.y
+                        || p2.y + p2.height <= p.y
+                );
             }
         }
         let filled = super::pack_shelves_ffdh(&[(600, 500), (500, 400), (400, 20)], 1024);
         assert_eq!(
             filled.placements,
-            vec![(0, 0, 600, 500), (0, 500, 500, 400), (600, 0, 400, 20)]
+            vec![
+                AtlasPlacement {
+                    x: 0,
+                    y: 0,
+                    width: 600,
+                    height: 500,
+                    layer: 0,
+                },
+                AtlasPlacement {
+                    x: 0,
+                    y: 500,
+                    width: 500,
+                    height: 400,
+                    layer: 0,
+                },
+                AtlasPlacement {
+                    x: 600,
+                    y: 0,
+                    width: 400,
+                    height: 20,
+                    layer: 0,
+                },
+            ]
         );
         assert_eq!(filled.height, 900);
+    }
+
+    #[test]
+    fn atlas_layout_spills_into_multiple_pages_within_max_dim() {
+        let sizes = vec![(64u32, 64u32); 37];
+        let l = super::atlas_layout(&sizes, 256);
+        assert_eq!(l.width, 256);
+        assert_eq!(l.height, 256);
+        assert_eq!(l.layers, 3);
+        assert_eq!(l.placements.len(), 37);
+        for (i, p) in l.placements.iter().enumerate() {
+            assert_eq!((p.width, p.height), (64, 64));
+            assert!(p.x + p.width <= 256 && p.y + p.height <= 256);
+            assert!(p.layer < l.layers);
+            for p2 in &l.placements[..i] {
+                if p.layer == p2.layer {
+                    assert!(
+                        p.x + p.width <= p2.x
+                            || p2.x + p2.width <= p.x
+                            || p.y + p.height <= p2.y
+                            || p2.y + p2.height <= p.y
+                    );
+                }
+            }
+        }
+        assert_eq!(l.placements[0].layer, 0);
+        assert_eq!(l.placements[15].layer, 0);
+        assert_eq!(l.placements[16].layer, 1);
+        assert_eq!(l.placements[32].layer, 2);
+
+        let opaque = |w, h, c: u8| image::RgbaImage::from_pixel(w, h, image::Rgba([c, c, c, 255]));
+        let images: Vec<_> = (0..25u8).map(|i| opaque(40, 40, 50 + i * 5)).collect();
+        let (pages, frames) = build_atlas_pages(&images, &[], 256);
+        assert!(pages.len() >= 2);
+        assert!(pages.iter().all(|p| p.width() <= 256 && p.height() <= 256));
+        assert!(frames.iter().any(|f| f.layer == 0));
+        assert!(frames.iter().any(|f| f.layer >= 1));
+        for (f, img) in frames.iter().zip(&images) {
+            let page = &pages[f.layer as usize];
+            let x0 = (f.uv_min[0] * page.width() as f32).round() as u32;
+            let y0 = (f.uv_min[1] * page.height() as f32).round() as u32;
+            assert_eq!(page.get_pixel(x0, y0), img.get_pixel(0, 0));
+            assert_eq!(page.get_pixel(x0 - 1, y0 - 1).0, [0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn grown_layout_and_gpu_atlas_grow_across_page_boundaries() {
+        let sizes = vec![(64u32, 64u32); 37];
+        let p1 = super::atlas_layout(&sizes[..12], 256);
+        assert_eq!((p1.width, p1.height, p1.layers), (256, 192, 1));
+        let p2 =
+            super::grown_layout((p1.width, p1.height, p1.layers), &sizes[..20], 12, 256).unwrap();
+        assert_eq!((p2.width, p2.height, p2.layers), (256, 256, 2));
+        assert_eq!(p2.placements[..12], p1.placements[..]);
+        assert_eq!(p2, super::atlas_layout(&sizes[..20], 256));
+
+        let p3 =
+            super::grown_layout((p2.width, p2.height, p2.layers), &sizes[..37], 20, 256).unwrap();
+        assert_eq!((p3.width, p3.height, p3.layers), (256, 256, 3));
+        assert_eq!(p3.placements[..20], p2.placements[..]);
+        assert_eq!(p3, super::atlas_layout(&sizes[..37], 256));
+    }
+
+    #[test]
+    fn billboard_instance_layer_survives_shade_reflection_and_submerged() {
+        let frame = AtlasFrame {
+            index: 7,
+            uv_min: [0.1, 0.2],
+            uv_max: [0.3, 0.4],
+            width: 32,
+            height: 32,
+            offset_x: 16,
+            offset_y: 32,
+            layer: 3,
+        };
+        let base = BillboardInstance::from_atlas_frame(&frame, [1.0, 0.5, 2.0], [1.0, 1.0], false);
+        assert_eq!(base.layer(), 3);
+        let shaded = base.with_shade([63, 10, 20, 30, 40, 50, 60, 70]);
+        assert_eq!(shaded.layer(), 3);
+        let refl = base.reflection(0.0, 0.0, true, [63, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(refl.layer(), 3);
+        let sub = base.with_media_clip(0.0).submerged_copy(0xe000);
+        assert_eq!(sub.layer(), 3);
     }
 
     use super::*;
@@ -1157,7 +1395,9 @@ mod tests {
             opaque(1, 1, 50),
             opaque(64, 2, 10),
         ];
-        let (atlas, frames) = build_atlas_image(&images, &[], 8192);
+        let (pages, frames) = build_atlas_pages(&images, &[], 8192);
+        assert_eq!(pages.len(), 1);
+        let atlas = &pages[0];
         let mut owner = vec![usize::MAX; (atlas.width() * atlas.height()) as usize];
         for (f, img) in frames.iter().zip(images.iter()) {
             let x0 = (f.uv_min[0] * atlas.width() as f32).round() as u32;
@@ -1923,6 +2163,7 @@ mod tests {
             height: 80,
             offset_x: 25,
             offset_y: 60,
+            layer: 0,
         };
 
         let unflipped =
@@ -1957,6 +2198,7 @@ mod tests {
             height: 20,
             offset_x: 5,
             offset_y: 21,
+            layer: 0,
         };
         let inst = BillboardInstance::from_atlas_frame(&frame, [0.0; 3], [1.0, 2.0], false);
         let (_, y) = inst.effective_quad_bounds();

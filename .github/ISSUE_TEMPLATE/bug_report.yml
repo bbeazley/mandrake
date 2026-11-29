@@ -10,6 +10,7 @@ body:
         - Windows x86_64
         - Windows ARM64
         - macOS Apple Silicon
+        - macOS Intel
         - Linux x86_64
         - Linux ARM64
         - Steam Deck (SteamOS)
