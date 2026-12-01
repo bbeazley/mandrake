@@ -80,6 +80,7 @@ pub const MONS_DEF_FLAG_PASSES_OVER: u32 = 0x0000_0010;
 pub const MONS_DEF_FLAG_UNDEAD: u32 = 0x0000_0400;
 pub const MONS_DEF_FLAG_CANNOT_BE_AUTOTARGETED: u32 = 0x0000_0800;
 pub const MONS_DEF_FLAG_GIANT: u32 = 0x0000_1000;
+pub const MONS_DEF_FLAG_INVISIBLE_ON_OVERHEAD_MAP: u32 = 0x0001_0000;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MonsterAttackDef {
@@ -263,6 +264,10 @@ impl MonsterDef {
 
     pub fn is_ambient(&self) -> bool {
         self.ambient_life_tag.is_some() || self.monster_class() == 5
+    }
+
+    pub fn is_invisible_on_overhead_map(&self) -> bool {
+        (self.flags & MONS_DEF_FLAG_INVISIBLE_ON_OVERHEAD_MAP) != 0
     }
 
     pub fn explode_threshold(&self) -> u16 {
@@ -473,6 +478,7 @@ pub struct MeshEffectDef {
     pub wavelength: i16,
     pub speed: i16,
     pub initial_distance: i16,
+    pub camera_shake: i16,
 }
 
 pub struct M3Data {
@@ -1143,6 +1149,7 @@ impl M3Data {
                     wavelength: be_i16(&b, 0x08).unwrap_or(0),
                     speed: be_i16(&b, 0x0a).unwrap_or(0),
                     initial_distance: be_i16(&b, 0x0c).unwrap_or(0),
+                    camera_shake: be_i16(&b, 0x0e).unwrap_or(-1),
                 },
             );
         }

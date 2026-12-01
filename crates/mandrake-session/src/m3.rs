@@ -27,6 +27,7 @@ pub const M3_CUTSCENE_LEVEL: FourCC = FourCC(*b"07cm");
 pub const M3_LAST_LEVEL: FourCC = FourCC(*b"25tr");
 pub const M3_CAMPAIGN_END_ART: FourCC = FourCC(*b"epil");
 pub const M3_CAMPAIGN_END_TEXT: FourCC = FourCC(*b"epil");
+pub const M3_CAMPAIGN_END_CUTSCENE: FourCC = FourCC(*b"cx15");
 pub const M3_PROGRESS_FILE: &str = "m3-progress.txt";
 pub const M3_MAX_VISITED: usize = 300;
 pub const M3_LAST_RECORDING_FILE: &[u8] = b"Last Recording";
@@ -142,11 +143,21 @@ pub struct M3LevelHeader {
     pub defeat_text: Option<FourCC>,
     pub victory_audio: Option<FourCC>,
     pub defeat_audio: Option<FourCC>,
+    pub victory_scroll_step_ticks: u16,
+    pub defeat_scroll_step_ticks: u16,
+    pub pre_briefing_cutscenes: [Option<FourCC>; 2],
+    pub post_briefing_cutscene: Option<FourCC>,
 }
 
 impl M3LevelHeader {
     pub fn from_mesh(data: &[u8]) -> Option<Self> {
         let h = M3MeshHeader::from_bytes(data).ok()?;
+        let victory_scroll_step_ticks = data
+            .get(0x240..0x242)
+            .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
+        let defeat_scroll_step_ticks = data
+            .get(0x242..0x244)
+            .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
         Some(Self {
             flags: h.flags,
             starting_locations: h.starting_locations,
@@ -168,8 +179,44 @@ impl M3LevelHeader {
             defeat_text: h.defeat_text,
             victory_audio: h.victory_audio,
             defeat_audio: h.defeat_audio,
+            victory_scroll_step_ticks,
+            defeat_scroll_step_ticks,
+            pre_briefing_cutscenes: h.pre_briefing_cutscenes,
+            post_briefing_cutscene: h.post_briefing_cutscene,
         })
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M3CutsceneSlide {
+    pub jpeg: FourCC,
+    pub hold_ticks: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M3Cutscene {
+    pub tag: FourCC,
+    pub audio: Option<FourCC>,
+    pub text: Option<Text>,
+    pub scroll_step_ticks: i32,
+    pub slides: Vec<M3CutsceneSlide>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum M3AfterCutscene {
+    PreBriefing {
+        level: FourCC,
+        difficulty: i16,
+        start: LevelStart,
+        remaining: Vec<M3Cutscene>,
+        post: Option<M3Cutscene>,
+    },
+    PostBriefing {
+        level: FourCC,
+        difficulty: i16,
+        start: LevelStart,
+    },
+    CampaignEnd,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,6 +307,78 @@ pub fn level_briefing(archive: &TagArchive, level: FourCC) -> Option<Briefing> {
         text: Text(text),
         captions: Vec::new(),
         narration: Some(level),
+    })
+}
+
+fn trim_stli_line(raw: &[u8]) -> &[u8] {
+    let mut s = raw;
+    while let Some(&b) = s.first() {
+        if b == 0 || b.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if b == 0 || b.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn parse_fourcc_bytes(raw: &[u8]) -> Option<FourCC> {
+    let s = trim_stli_line(raw);
+    if s.len() == 4 {
+        Some(FourCC([s[0], s[1], s[2], s[3]]))
+    } else {
+        None
+    }
+}
+
+pub fn parse_m3_cutscene(archive: &TagArchive, tag: FourCC) -> Option<M3Cutscene> {
+    let lines = m3_string_lines(archive, tag);
+    if lines.len() < 4 {
+        return None;
+    }
+    let audio = parse_fourcc_bytes(&lines[0]);
+    let text = parse_fourcc_bytes(&lines[1])
+        .and_then(|text_id| m3_text(archive, text_id))
+        .filter(|t| !t.is_empty())
+        .map(Text);
+    let scroll_step_ticks = std::str::from_utf8(trim_stli_line(&lines[2]))
+        .ok()
+        .and_then(|s| s.parse::<i32>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(5);
+
+    let mut slides = Vec::new();
+    for line in &lines[3..] {
+        let trimmed = trim_stli_line(line);
+        if trimmed.len() < 6 {
+            continue;
+        }
+        let jpeg = FourCC([trimmed[0], trimmed[1], trimmed[2], trimmed[3]]);
+        let ticks_str = std::str::from_utf8(trim_stli_line(&trimmed[5..])).ok();
+        let Some(hold_ticks) = ticks_str.and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if hold_ticks == 0 {
+            continue;
+        }
+        slides.push(M3CutsceneSlide { jpeg, hold_ticks });
+    }
+    if slides.is_empty() {
+        return None;
+    }
+    Some(M3Cutscene {
+        tag,
+        audio,
+        text,
+        scroll_step_ticks,
+        slides,
     })
 }
 
@@ -379,11 +498,14 @@ pub fn look_up_film(archive: &TagArchive, game: &mut FilmGame) {
     game.plugins_missing = false;
     game.plugins_present = true;
     game.map_name = None;
+    game.map_subtitle = None;
     game.version_of_id = i16::MAX;
     let Some(header) = level_header(archive, game.mesh) else {
         return;
     };
     game.map_name = Some(Text(level_name(archive, game.mesh, &header)));
+    let subtitle = level_subtitle(archive, &header);
+    game.map_subtitle = (!subtitle.is_empty()).then_some(Text(subtitle));
     game.art = header.level_picture_256;
     game.starting_locations = header.starting_locations;
 }
@@ -405,6 +527,13 @@ fn game_from_m3_header(archive: &TagArchive, header: &M3RecordingHeader) -> Film
                 checksum: p.checksum as i32,
             })
             .collect(),
+        players: header
+            .players
+            .iter()
+            .filter(|p| !p.name.is_empty())
+            .map(|p| Text(p.name.as_bytes().to_vec()))
+            .collect(),
+        date: Text(header.timestamp.as_bytes().to_vec()),
         ..FilmGame::default()
     };
     look_up_film(archive, &mut game);
@@ -601,7 +730,14 @@ pub fn scan_m3_films(
             } else {
                 header.name.as_bytes().to_vec()
             };
-            let game = game_from_m3_header(archive, &header);
+            let mut game = game_from_m3_header(archive, &header);
+            if game.date.0.is_empty() {
+                let modified = file_mtime_secs(&path);
+                if modified > 0 {
+                    let zone = crate::saves::LocalZone::system();
+                    game.date = Text(crate::saves::date_string(modified, &zone).into_bytes());
+                }
+            }
             let film = FilmFile {
                 path,
                 file_name: file_name.clone(),
@@ -738,6 +874,8 @@ pub struct M3Game {
     pub(crate) carry: Option<Box<dyn LevelCarry>>,
     pub(crate) level: Option<(FourCC, i16)>,
     pub(crate) pending_start: Option<(FourCC, i16, LevelStart)>,
+    pub(crate) pending_post_cutscene: Option<M3Cutscene>,
+    pub(crate) pending_after_campaign_end: Option<Box<crate::session::AfterMap>>,
     pub(crate) epilogue: Option<PostgameChoice>,
 }
 
@@ -797,6 +935,8 @@ impl M3Game {
             carry: None,
             level: None,
             pending_start: None,
+            pending_post_cutscene: None,
+            pending_after_campaign_end: None,
             epilogue: None,
         }
     }

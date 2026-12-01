@@ -20,12 +20,21 @@ pub struct M3ShadowMapUniforms {
 }
 
 impl M3ShadowMapUniforms {
-    pub const MAP_SIZE: u32 = 2048;
+    pub const MAP_SIZE: u32 = 4096;
 
     pub fn from_light_and_target(
         light: &M3GlobalLight,
         target: [f32; 3],
         half_extent: f32,
+    ) -> Self {
+        Self::from_light_and_target_with_size(light, target, half_extent, Self::MAP_SIZE)
+    }
+
+    pub fn from_light_and_target_with_size(
+        light: &M3GlobalLight,
+        target: [f32; 3],
+        half_extent: f32,
+        map_size: u32,
     ) -> Self {
         let mut sun = light.sun_dir;
         if sun[1] < 0.2 {
@@ -62,8 +71,9 @@ impl M3ShadowMapUniforms {
         let right = norm(cross(forward, up_ref));
         let up = cross(right, forward);
 
-        let extent = half_extent.clamp(12.0, 64.0);
-        let texel = (2.0 * extent) / (Self::MAP_SIZE as f32);
+        let map_size = map_size.max(256) as f32;
+        let extent = half_extent.clamp(6.0, 48.0);
+        let texel = (2.0 * extent) / map_size;
         let rx = (dot(target, right) / texel).floor() * texel;
         let ry = (dot(target, up) / texel).floor() * texel;
         let rz = dot(target, forward);
@@ -122,7 +132,7 @@ impl M3ShadowMapUniforms {
         Self {
             light_view_proj,
             shadow_color: sc,
-            shadow_params: [1.0 / Self::MAP_SIZE as f32, 0.0008, 0.85, 0.0],
+            shadow_params: [1.0 / map_size, 0.00025, 0.88, 0.0],
         }
     }
 }
@@ -135,6 +145,7 @@ pub struct M3ShadowMapRenderer {
     uniform_buffer: wgpu::Buffer,
     caster_bind_group: wgpu::BindGroup,
     receiver_bind_group: wgpu::BindGroup,
+    map_size: u32,
     has_casters: AtomicBool,
 }
 
@@ -156,11 +167,12 @@ impl M3ShadowMapRenderer {
         model_renderer: &M3ModelRenderer,
         config: &RenderPipelineConfig,
     ) -> Self {
+        let map_size = M3ShadowMapUniforms::MAP_SIZE.min(device.limits().max_texture_dimension_2d);
         let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("M3 Directional Shadow Map"),
             size: wgpu::Extent3d {
-                width: M3ShadowMapUniforms::MAP_SIZE,
-                height: M3ShadowMapUniforms::MAP_SIZE,
+                width: map_size,
+                height: map_size,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -182,8 +194,12 @@ impl M3ShadowMapRenderer {
             ..Default::default()
         });
 
-        let default_u =
-            M3ShadowMapUniforms::from_light_and_target(&M3GlobalLight::default(), [0.0; 3], 24.0);
+        let default_u = M3ShadowMapUniforms::from_light_and_target_with_size(
+            &M3GlobalLight::default(),
+            [0.0; 3],
+            16.0,
+            map_size,
+        );
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("M3 Shadow Map Uniform Buffer"),
             contents: bytemuck::bytes_of(&default_u),
@@ -290,8 +306,8 @@ impl M3ShadowMapRenderer {
             depth_compare: Some(wgpu::CompareFunction::Less),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState {
-                constant: 2,
-                slope_scale: 1.5,
+                constant: 1,
+                slope_scale: 0.5,
                 clamp: 0.0,
             },
         });
@@ -410,6 +426,7 @@ impl M3ShadowMapRenderer {
             uniform_buffer,
             caster_bind_group,
             receiver_bind_group,
+            map_size,
             has_casters: AtomicBool::new(false),
         }
     }
@@ -421,7 +438,12 @@ impl M3ShadowMapRenderer {
         target: [f32; 3],
         half_extent: f32,
     ) {
-        let u = M3ShadowMapUniforms::from_light_and_target(light, target, half_extent);
+        let u = M3ShadowMapUniforms::from_light_and_target_with_size(
+            light,
+            target,
+            half_extent,
+            self.map_size,
+        );
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&u));
     }
 
@@ -550,5 +572,44 @@ mod tests {
         let u_overcast = M3ShadowMapUniforms::from_light_and_target(&overcast, [0.0; 3], 24.0);
         let u_harsh = M3ShadowMapUniforms::from_light_and_target(&harsh_sun, [0.0; 3], 24.0);
         assert!(u_overcast.shadow_color[3] < u_harsh.shadow_color[3]);
+    }
+
+    #[test]
+    fn shadow_map_uniforms_scale_texel_size_and_clamp_tight_extent() {
+        let light = M3GlobalLight::default();
+        assert_eq!(M3ShadowMapUniforms::MAP_SIZE, 4096);
+
+        let u_default = M3ShadowMapUniforms::from_light_and_target(&light, [1.0, 0.0, 2.0], 10.0);
+        let u_explicit = M3ShadowMapUniforms::from_light_and_target_with_size(
+            &light,
+            [1.0, 0.0, 2.0],
+            10.0,
+            4096,
+        );
+        assert_eq!(u_default, u_explicit);
+        assert!((u_default.shadow_params[0] - 1.0 / 4096.0).abs() < 1e-7);
+
+        let u_half = M3ShadowMapUniforms::from_light_and_target_with_size(
+            &light,
+            [1.0, 0.0, 2.0],
+            10.0,
+            2048,
+        );
+        assert!((u_half.shadow_params[0] - 1.0 / 2048.0).abs() < 1e-7);
+
+        let u_clamped_low = M3ShadowMapUniforms::from_light_and_target(&light, [0.0; 3], 2.0);
+        let u_min = M3ShadowMapUniforms::from_light_and_target(&light, [0.0; 3], 6.0);
+        assert_eq!(u_clamped_low.light_view_proj, u_min.light_view_proj);
+
+        let u_clamped_high = M3ShadowMapUniforms::from_light_and_target(&light, [0.0; 3], 80.0);
+        let u_max = M3ShadowMapUniforms::from_light_and_target(&light, [0.0; 3], 48.0);
+        assert_eq!(u_clamped_high.light_view_proj, u_max.light_view_proj);
+
+        let u_tight = M3ShadowMapUniforms::from_light_and_target(&light, [0.0; 3], 8.0);
+        let u_wide = M3ShadowMapUniforms::from_light_and_target(&light, [0.0; 3], 24.0);
+        assert!(
+            u_tight.light_view_proj[0][0].abs() > u_wide.light_view_proj[0][0].abs() * 2.5,
+            "tighter frustum should increase light-space scale for finer texel density"
+        );
     }
 }

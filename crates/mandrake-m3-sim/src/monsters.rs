@@ -822,6 +822,11 @@ pub(crate) fn spawn_skan_event_projectiles_with_id(
     events: &[SkanProjEvent],
     mut datum_ids: Option<&mut crate::setup::DatumIds>,
 ) -> Vec<usize> {
+    let parent_visual_owner = (objects[obj_idx].owner_type == 3)
+        .then_some(objects[obj_idx].owner_index)
+        .flatten()
+        .and_then(|pi| projectiles.get(pi))
+        .and_then(|p| p.visual_owner);
     let mut spawned = Vec::new();
     for &ev in events {
         let mut spawn_pos = ev.pos;
@@ -870,6 +875,9 @@ pub(crate) fn spawn_skan_event_projectiles_with_id(
             datum_ids.as_deref_mut(),
         ) {
             projectiles[pidx].target_monster = auto_target_monster;
+            if projectiles[pidx].visual_owner.is_none() {
+                projectiles[pidx].visual_owner = parent_visual_owner;
+            }
             if let Some(pdef) = data.proj_defs.get(&ev.proj_tag) {
                 if (pdef.tag.flags & crate::data::PROJ_FLAG_MARK_TARGET) != 0
                     && let Some(toi) = auto_target_obj
@@ -1724,6 +1732,7 @@ pub(crate) fn spawn_internal_prgr_with_id(
         vel: [0, 0, 0],
         owner_monster: Some(mi),
         owner_object: Some(obj_idx),
+        visual_owner: None,
     };
     crate::projectiles::spawn_projectile_group_with_params_and_sound_id(
         data,
@@ -3247,6 +3256,7 @@ pub(crate) fn update_monsters_ctx(
     let projectiles = &mut *ctx.projectiles;
     let explosions = &mut ctx.explosions;
     let team_stats = &mut *ctx.team_stats;
+    let visual_events = &mut ctx.visual_events;
     let sound = &mut ctx.sound;
     let mesh_effects = &mut ctx.mesh_effects;
     let mut local_scratch = crate::pathfinding::PathScratch::default();
@@ -3592,7 +3602,7 @@ pub(crate) fn update_monsters_ctx(
                                 projectiles,
                                 explosions: explosions.as_deref_mut(),
                                 team_stats,
-                                visual_events: None,
+                                visual_events: visual_events.as_deref_mut(),
                                 sound: sound.as_mut().map(|s| crate::snapshot::M3SoundSink {
                                     tick: s.tick,
                                     events: s.events,
@@ -3700,7 +3710,7 @@ pub(crate) fn update_monsters_ctx(
                 projectiles,
                 explosions: explosions.as_deref_mut(),
                 team_stats,
-                visual_events: None,
+                visual_events: visual_events.as_deref_mut(),
                 sound: sound.as_mut().map(|s| crate::snapshot::M3SoundSink {
                     tick: s.tick,
                     events: s.events,

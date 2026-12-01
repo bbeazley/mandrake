@@ -293,7 +293,7 @@ impl Session {
                     art_sequence: choice.art_sequence,
                     ambient: Some(choice.ambient),
                     exits: choice.exits.clone(),
-                    save_film: None,
+                    ..Postgame::default()
                 };
                 let tfl = self.tfl_mut();
                 tfl.level = Some((level, difficulty));
@@ -685,6 +685,7 @@ impl Session {
         let cutscene = Cutscene {
             name: format!("moov {}", movie.id),
             movie: Some(movie),
+            m3: None,
         };
         self.state = State::Cutscene(cutscene, AfterFilm::Tfl(then));
     }

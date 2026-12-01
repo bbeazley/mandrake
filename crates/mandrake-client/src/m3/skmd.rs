@@ -5,7 +5,7 @@ use mandrake_m3_render::tree_sway::SkmdSwayMesh;
 use mandrake_m3_render::{M3GpuStaticPart, M3ModelRenderer};
 use mandrake_m3_sim::{M3MonsterSnapshot, M3ProjectileSnapshot};
 use mandrake_tag::TagArchive;
-use mandrake_tag::m3::{SkanTag, SkmdTag};
+use mandrake_tag::m3::{SkanTag, SkmdTag, TxstTag};
 use mandrake_view::m3::{
     PreparedSkmdPart, SkanPoseBlend, resolve_skan_state_anim, skan_animation_frame_count,
 };
@@ -32,6 +32,7 @@ pub(super) struct CachedSkmdPart {
 
 pub(super) struct CachedSkmdPose {
     pub(super) buffers: Vec<wgpu::Buffer>,
+    pub(super) all_bones: Vec<Vec<[[f32; 4]; 4]>>,
     pub(super) attach_bones: Vec<Vec<[[f32; 4]; 4]>>,
     pub(super) lpgr_bones: Vec<Vec<[[f32; 4]; 4]>>,
     pub(super) last_used_frame: u64,
@@ -135,6 +136,7 @@ impl CachedSkmd {
             }
         }
         let mut buffers = Vec::with_capacity(self.parts.len());
+        let mut all_bones = Vec::with_capacity(self.parts.len());
         let mut attach_bones = Vec::with_capacity(self.parts.len());
         let mut lpgr_bones = Vec::with_capacity(self.parts.len());
         for part in &self.parts {
@@ -154,11 +156,13 @@ impl CachedSkmd {
                 .filter_map(|&(bi, _)| bones.get(bi).copied())
                 .collect();
             lpgr_bones.push(lpgr_mats);
+            all_bones.push(bones);
         }
         self.pose_cache.insert(
             key,
             CachedSkmdPose {
                 buffers,
+                all_bones,
                 attach_bones,
                 lpgr_bones,
                 last_used_frame: frame_id,
@@ -179,6 +183,75 @@ pub(super) struct PlacedModel {
     pub(super) primary_color: Option<[u8; 3]>,
     pub(super) secondary_color: Option<[u8; 3]>,
     pub(super) instance_bg: wgpu::BindGroup,
+}
+
+pub(super) const TXST_LAYER_TYPE_MASK: u16 = 0xff00;
+pub(super) const TXST_LAYER_SELF_ILLUM: u16 = 0x0500;
+pub(super) const TXST_LAYER_ENVMAP_GLOSS: u16 = 0x0600;
+
+pub(super) fn decode_txst_material_mask(
+    archive: &TagArchive,
+    id: FourCC,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let data = tag_data(archive, b"txst", id)?;
+    let txst = TxstTag::from_bytes(&data).ok()?;
+    let stack = txst.stacks.first()?;
+    let glow_tex = stack
+        .textures
+        .iter()
+        .find(|t| (t.flags & TXST_LAYER_TYPE_MASK) == TXST_LAYER_SELF_ILLUM);
+    let gloss_tex = stack
+        .textures
+        .iter()
+        .find(|t| (t.flags & TXST_LAYER_TYPE_MASK) == TXST_LAYER_ENVMAP_GLOSS);
+    if glow_tex.is_none() && gloss_tex.is_none() {
+        return None;
+    }
+
+    let glow = glow_tex.and_then(|t| {
+        t.decode_luma()
+            .ok()
+            .map(|l| (u32::from(t.width), u32::from(t.height), l))
+    });
+    let gloss = gloss_tex.and_then(|t| {
+        t.decode_luma()
+            .ok()
+            .map(|l| (u32::from(t.width), u32::from(t.height), l))
+    });
+
+    let (w, h) = match (&glow, &gloss) {
+        (Some((gw, gh, _)), Some((sw, sh, _))) => ((*gw).max(*sw), (*gh).max(*sh)),
+        (Some((gw, gh, _)), None) => (*gw, *gh),
+        (None, Some((sw, sh, _))) => (*sw, *sh),
+        (None, None) => return None,
+    };
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    let sample = |layer: &Option<(u32, u32, Vec<u8>)>, x: u32, y: u32| -> u8 {
+        let Some((lw, lh, data)) = layer else {
+            return 0;
+        };
+        if *lw == 0 || *lh == 0 {
+            return 0;
+        }
+        let sx = if *lw == w { x } else { (x * *lw) / w };
+        let sy = if *lh == h { y } else { (y * *lh) / h };
+        data.get((sy * *lw + sx) as usize).copied().unwrap_or(0)
+    };
+
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) as usize) * 4;
+            rgba[idx] = sample(&glow, x, y);
+            rgba[idx + 1] = sample(&gloss, x, y);
+            rgba[idx + 2] = 0;
+            rgba[idx + 3] = 255;
+        }
+    }
+    Some((w, h, rgba))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -210,6 +283,7 @@ pub(super) fn load_skmd_gpu(
     let mut parts = Vec::new();
     let mut attachments = Vec::new();
     let mut initial_buffers = Vec::new();
+    let mut initial_all_bones = Vec::new();
     let mut initial_attach_bones = Vec::new();
     let mut initial_lpgr_bones = Vec::new();
 
@@ -254,10 +328,18 @@ pub(super) fn load_skmd_gpu(
             .iter()
             .filter_map(|&(bi, _)| bones.get(bi).copied())
             .collect();
+        let mask = part
+            .texture_stack
+            .and_then(|id| decode_txst_material_mask(archive, id));
+        let mask_ref = mask
+            .as_ref()
+            .map(|(mw, mh, mrgba)| (*mw, *mh, mrgba.as_slice()));
         let tex_bg = part
             .texture_stack
             .and_then(|id| decode_txst_part_rgba(archive, id, primary_color, secondary_color))
-            .map(|(w, h, rgba)| renderer.create_texture_bind_group(device, queue, w, h, &rgba))
+            .map(|(w, h, rgba)| {
+                renderer.create_texture_bind_group_with_mask(device, queue, w, h, &rgba, mask_ref)
+            })
             .unwrap_or_else(|| {
                 renderer.create_texture_bind_group(device, queue, 1, 1, &[200, 200, 200, 255])
             });
@@ -278,6 +360,7 @@ pub(super) fn load_skmd_gpu(
             lpgr_attachments,
         });
         initial_buffers.push(vb);
+        initial_all_bones.push(bones);
         initial_attach_bones.push(attach_mats);
         initial_lpgr_bones.push(lpgr_mats);
     }
@@ -289,6 +372,7 @@ pub(super) fn load_skmd_gpu(
         (default_anim, 0),
         CachedSkmdPose {
             buffers: initial_buffers,
+            all_bones: initial_all_bones,
             attach_bones: initial_attach_bones,
             lpgr_bones: initial_lpgr_bones,
             last_used_frame: 0,

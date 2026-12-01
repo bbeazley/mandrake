@@ -18,11 +18,20 @@ var t_diffuse: texture_2d<f32>;
 @group(1) @binding(1)
 var s_diffuse: sampler;
 
+@group(1) @binding(2)
+var t_material_mask: texture_2d<f32>;
+
 @group(2) @binding(0)
 var<uniform> model: M3ModelUniforms;
 
 @group(3) @binding(0)
 var<uniform> m3_light: M3LightUniforms;
+
+@group(3) @binding(1)
+var t_envmap: texture_2d<f32>;
+
+@group(3) @binding(2)
+var s_envmap: sampler;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -38,6 +47,7 @@ struct VertexOutput {
     @location(2) normal: vec3<f32>,
     @location(3) alpha: f32,
     @location(4) vertex_light: vec3<f32>,
+    @location(5) env_uv: vec2<f32>,
 };
 
 @vertex
@@ -67,19 +77,24 @@ fn vs_main(in: VertexInput) -> VertexOutput {
         vec3<f32>(0.0),
         vec3<f32>(1.0),
     );
+
+    let view_raw = model.model_matrix[3].xyz - scene.camera_pos.xyz;
+    let view_len = length(view_raw);
+    var v_dir = vec3<f32>(0.0, 0.0, 1.0);
+    if (view_len > 1.0e-5) {
+        v_dir = view_raw / view_len;
+    }
+    let refl = v_dir - n * (2.0 * dot(n, v_dir));
+    let rm = vec3<f32>(-refl.x, refl.z, refl.y + 1.0);
+    let inv_m = 0.5 / max(length(rm), 1.0e-5);
+    out.env_uv = vec2<f32>(rm.x * inv_m, rm.y * inv_m);
+
     out.uv = in.uv;
     out.alpha = in.alpha;
     return out;
 }
 
-@fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let tex = textureSample(t_diffuse, s_diffuse, in.uv);
-    let alpha = tex.a * in.alpha * model.tint.a;
-    if (alpha < 0.5) {
-        discard;
-    }
-
+fn shade_model(in: VertexOutput, tex: vec4<f32>, apply_envmap: bool) -> vec3<f32> {
     var light_srgb = in.vertex_light;
 
     let count = min(scene.light_params.x, 16u);
@@ -90,11 +105,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             if (lp.w > 0.001) {
                 let to_light = lp.xyz - in.world_pos;
                 let dist_sq = dot(to_light, to_light);
-                if (dist_sq < lp.w * lp.w) {
+                let rad_sq = lp.w * lp.w;
+                if (dist_sq < rad_sq) {
                     let dist = sqrt(dist_sq);
                     let lc = scene.lights[i].color;
-                    let atten = 1.0 - (dist / lp.w);
-                    let ndl = max(dot(n, to_light / max(dist, 0.001)), 0.25);
+                    let atten = 1.0 - (dist_sq / rad_sq);
+                    let ndl = max(dot(n, to_light / max(dist, 0.001)), 0.0);
                     light_srgb += lc.rgb * (lc.w * atten * ndl);
                 }
             }
@@ -102,8 +118,34 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let light_clamped = clamp(light_srgb, vec3<f32>(0.0), vec3<f32>(1.0));
-    var color_srgb = tex.rgb * model.tint.rgb * light_clamped;
+    let mask = textureSample(t_material_mask, s_diffuse, in.uv);
+    let lit = mix(light_clamped, vec3<f32>(1.0), mask.r);
+    var color_srgb = tex.rgb * model.tint.rgb * lit;
+    if (apply_envmap && mask.g > 0.001) {
+        let env_rgb = textureSample(t_envmap, s_envmap, in.env_uv).rgb;
+        color_srgb = min(color_srgb + env_rgb * mask.g, vec3<f32>(1.0));
+    }
     let f = height_fog_factor(in.clip_position, in.world_pos);
-    color_srgb = mix(scene.fog.rgb, color_srgb, f);
+    return mix(scene.fog.rgb, color_srgb, f);
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let tex = textureSample(t_diffuse, s_diffuse, in.uv);
+    let alpha = tex.a * in.alpha * model.tint.a;
+    if (alpha < 0.5) {
+        discard;
+    }
+    let color_srgb = shade_model(in, tex, true);
     return scene_out(vec4<f32>(srgb_to_linear(color_srgb), 1.0));
+}
+
+@fragment
+fn fs_main_translucent(in: VertexOutput) -> @location(0) vec4<f32> {
+    let tex = textureSample(t_diffuse, s_diffuse, in.uv);
+    if (tex.a * in.alpha < 0.5) {
+        discard;
+    }
+    let color_srgb = shade_model(in, tex, false);
+    return scene_out(vec4<f32>(srgb_to_linear(color_srgb), clamp(model.tint.a, 0.0, 1.0)));
 }

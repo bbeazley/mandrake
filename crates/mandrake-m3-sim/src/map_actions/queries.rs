@@ -13,7 +13,8 @@ use crate::projectiles::M3Projectile;
 use crate::rng::M3Rng;
 use crate::setup::{M3Monster, M3Object};
 use crate::snapshot::{
-    M3CameraHint, M3FadeState, M3GameOutcome, M3GameOutcomeKind, M3NarrationEvent, M3SoundEvent,
+    M3CameraAction, M3CameraHint, M3CameraMove, M3CameraShake, M3CameraTarget, M3FadeState,
+    M3GameOutcome, M3GameOutcomeKind, M3NarrationEvent, M3SoundEvent,
 };
 
 use super::tactics::{SpatialGroup, ntrp_segment_count, ntrp_segment_point};
@@ -1145,8 +1146,8 @@ impl MapActionRuntime {
         let g = self.param_first(idx, b"gree").map_or(0.0, fixed_to_f32);
         let b = self.param_first(idx, b"blue").map_or(0.0, fixed_to_f32);
         let alpha = self.param_first(idx, b"alph").map_or(1.0, fixed_to_f32);
-        let fade_in_ticks = self.param_first(idx, b"inti").unwrap_or(60);
-        let fade_out_ticks = self.param_first(idx, b"outi").unwrap_or(0);
+        let fade_in_ticks = self.param_first(idx, b"inti").unwrap_or(0).max(0);
+        let fade_out_ticks = self.param_first(idx, b"outi").unwrap_or(1).max(0);
         self.active_fade = Some(M3FadeState {
             color: [r, g, b],
             alpha,
@@ -1194,20 +1195,77 @@ impl MapActionRuntime {
     }
 
     pub(super) fn execute_obmo(&mut self, idx: usize, tick: i32) -> u32 {
+        let mode = self.param_first(idx, b"mode");
+        let control_flags: u16 = match mode {
+            Some(-1) => 0,
+            Some(m) if (0..16).contains(&m) => 1u16 << (m as u32),
+            _ => 0,
+        };
+
         let mut dest_vals = Vec::new();
         self.collect_param_values(idx, b"dest", 0, &mut dest_vals);
-        if dest_vals.len() >= 2 {
-            let facing = self.param_first(idx, b"faci").unwrap_or(0) as u16;
-            let zoom = self.param_first(idx, b"zoom");
-            let duration_fixed = self.param_first(idx, b"tfcm").unwrap_or(0);
+        let dest = (dest_vals.len() >= 2).then(|| [dest_vals[0], dest_vals[1]]);
+        let facing = self.param_first(idx, b"faci").map(|v| v as u16);
+        let zoom = self.param_first(idx, b"zoom");
+        let move_time_fixed = self.param_first(idx, b"tfcm");
+
+        if let Some(dest_xy) = dest {
             self.last_camera_hint = Some(M3CameraHint {
                 tick: tick.max(0) as u32,
-                dest: [dest_vals[0], dest_vals[1]],
-                facing,
+                dest: dest_xy,
+                facing: facing.unwrap_or(0),
                 zoom,
-                duration_fixed,
+                duration_fixed: move_time_fixed.unwrap_or(0),
             });
         }
+
+        let (keep_control, movement) = if (control_flags & 2) != 0 {
+            let keep = self.param_flag(idx, b"drco");
+            let save_current = self.param_flag(idx, b"save");
+            let target = if self.param_flag(idx, b"rest") {
+                M3CameraTarget::RestoreSaved
+            } else {
+                M3CameraTarget::Point { dest, facing, zoom }
+            };
+            (
+                Some(keep),
+                Some(M3CameraMove {
+                    target,
+                    save_current,
+                    linear_speed: self.param_first(idx, b"line"),
+                    angular_speed: self.param_first(idx, b"angu"),
+                    zoom_speed: self.param_first(idx, b"zint"),
+                    max_time_fixed: self.param_first(idx, b"time"),
+                    move_time_fixed,
+                }),
+            )
+        } else {
+            (None, None)
+        };
+
+        let shake = if self.param_flag(idx, b"shak") {
+            let duration_ticks = self
+                .param_first(idx, b"dura")
+                .map_or(-1, |dura| ((i64::from(dura) * 30) >> 16) as i32);
+            let intensity = self.param_first(idx, b"inte").unwrap_or(-1);
+            Some(M3CameraShake {
+                intensity,
+                duration_ticks,
+            })
+        } else {
+            None
+        };
+
+        let seq = self.camera_action_seq;
+        self.camera_action_seq = self.camera_action_seq.wrapping_add(1);
+        self.camera_actions.push(M3CameraAction {
+            seq,
+            tick: tick.max(0) as u32,
+            control_flags,
+            keep_control,
+            movement,
+            shake,
+        });
         2
     }
 

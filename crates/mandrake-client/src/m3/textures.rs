@@ -150,13 +150,6 @@ pub(super) fn decode_txst_m3_spri_rgba_at(
     Some((u32::from(tex.width), u32::from(tex.height), rgba))
 }
 
-pub(super) fn decode_txst_sprite_rgba(
-    archive: &TagArchive,
-    id: FourCC,
-) -> Option<(u32, u32, Vec<u8>)> {
-    decode_txst_sprite_rgba_at(archive, id, 0, 0)
-}
-
 pub(super) fn load_m3_ground_marker_renderer(
     archive: &TagArchive,
     device: &wgpu::Device,

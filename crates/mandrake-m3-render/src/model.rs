@@ -83,12 +83,14 @@ pub struct M3GpuStaticPart {
 
 pub struct M3ModelRenderer {
     pub pipeline: wgpu::RenderPipeline,
+    pub alpha_pipeline: wgpu::RenderPipeline,
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
     pub model_bind_group_layout: wgpu::BindGroupLayout,
     pub light_bind_group_layout: wgpu::BindGroupLayout,
     pub light_buffer: wgpu::Buffer,
     pub light_bind_group: wgpu::BindGroup,
     pub default_texture_bind_group: wgpu::BindGroup,
+    default_mask_view: wgpu::TextureView,
     pub sampler: wgpu::Sampler,
     pending_texture_alpha: Mutex<Vec<(wgpu::BindGroup, bool)>>,
 }
@@ -129,6 +131,16 @@ impl M3ModelRenderer {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -150,32 +162,35 @@ impl M3ModelRenderer {
         let light_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("M3 Light Uniform Bind Group Layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                }],
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
             });
-
-        let default_light = M3LightUniforms::from(&M3GlobalLight::default());
-        let light_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("M3 Global Light Buffer"),
-            contents: bytemuck::bytes_of(&default_light),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let light_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("M3 Global Light Bind Group"),
-            layout: &light_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: light_buffer.as_entire_binding(),
-            }],
-        });
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("M3 Model Sampler"),
@@ -189,6 +204,37 @@ impl M3ModelRenderer {
             ..Default::default()
         });
 
+        let default_light = M3LightUniforms::from(&M3GlobalLight::default());
+        let light_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("M3 Global Light Buffer"),
+            contents: bytemuck::bytes_of(&default_light),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let default_env_view = Self::upload_rgba_texture_view(
+            device,
+            queue,
+            1,
+            1,
+            &[0, 0, 0, 255],
+            "M3 Default Envmap",
+        );
+        let light_bind_group = Self::create_light_bind_group(
+            device,
+            &light_bind_group_layout,
+            &light_buffer,
+            &default_env_view,
+            &sampler,
+        );
+
+        let default_mask_view = Self::upload_rgba_texture_view(
+            device,
+            queue,
+            1,
+            1,
+            &[0, 0, 0, 255],
+            "M3 Default Material Mask",
+        );
+
         let default_texture_bind_group = Self::create_texture_bind_group_with(
             device,
             queue,
@@ -197,6 +243,7 @@ impl M3ModelRenderer {
             1,
             1,
             &[255, 255, 255, 255],
+            &default_mask_view,
         );
 
         let shader_src = Self::shader_src();
@@ -260,14 +307,59 @@ impl M3ModelRenderer {
             cache: None,
         });
 
+        let alpha_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("M3 Model Translucent Pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(ModelVertex::desc())],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main_translucent"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: scene_constants(config.target_format),
+                    ..Default::default()
+                },
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: config.depth_format.map(|format| wgpu::DepthStencilState {
+                format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         Self {
             pipeline,
+            alpha_pipeline,
             texture_bind_group_layout,
             model_bind_group_layout,
             light_bind_group_layout,
             light_buffer,
             light_bind_group,
             default_texture_bind_group,
+            default_mask_view,
             sampler,
             pending_texture_alpha: Mutex::new(Vec::new()),
         }
@@ -278,15 +370,60 @@ impl M3ModelRenderer {
         queue.write_buffer(&self.light_buffer, 0, bytemuck::bytes_of(&u));
     }
 
-    fn create_texture_bind_group_with(
+    pub fn set_envmap(
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layout: &wgpu::BindGroupLayout,
-        sampler: &wgpu::Sampler,
         width: u32,
         height: u32,
         rgba: &[u8],
+    ) {
+        let env_view =
+            Self::upload_rgba_texture_view(device, queue, width, height, rgba, "M3 Envmap");
+        self.light_bind_group = Self::create_light_bind_group(
+            device,
+            &self.light_bind_group_layout,
+            &self.light_buffer,
+            &env_view,
+            &self.sampler,
+        );
+    }
+
+    fn create_light_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        light_buffer: &wgpu::Buffer,
+        env_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("M3 Global Light Bind Group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: light_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(env_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+
+    fn upload_rgba_texture_view(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        label: &str,
+    ) -> wgpu::TextureView {
         let fallback = [255u8, 255, 255, 255];
         let (w, h, pixels) = if validate_rgba_texture(device, width, height, rgba) {
             (width, height, rgba)
@@ -302,7 +439,7 @@ impl M3ModelRenderer {
             depth_or_array_layers: 1,
         };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("M3 Model Texture"),
+            label: Some(label),
             size,
             mip_level_count: mip_levels.len() as u32,
             sample_count: 1,
@@ -333,7 +470,22 @@ impl M3ModelRenderer {
                 },
             );
         }
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        texture.create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_texture_bind_group_with(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        mask_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let view =
+            Self::upload_rgba_texture_view(device, queue, width, height, rgba, "M3 Model Texture");
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("M3 Model Texture Bind Group"),
             layout,
@@ -345,6 +497,10 @@ impl M3ModelRenderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(mask_view),
                 },
             ],
         })
@@ -358,8 +514,24 @@ impl M3ModelRenderer {
         height: u32,
         rgba: &[u8],
     ) -> wgpu::BindGroup {
+        self.create_texture_bind_group_with_mask(device, queue, width, height, rgba, None)
+    }
+
+    pub fn create_texture_bind_group_with_mask(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        mask: Option<(u32, u32, &[u8])>,
+    ) -> wgpu::BindGroup {
         let valid = validate_rgba_texture(device, width, height, rgba);
         let alpha_tested = valid && rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 128);
+        let uploaded_mask = mask.map(|(mw, mh, mrgba)| {
+            Self::upload_rgba_texture_view(device, queue, mw, mh, mrgba, "M3 Model Material Mask")
+        });
+        let mask_view = uploaded_mask.as_ref().unwrap_or(&self.default_mask_view);
         let bg = Self::create_texture_bind_group_with(
             device,
             queue,
@@ -368,6 +540,7 @@ impl M3ModelRenderer {
             width,
             height,
             rgba,
+            mask_view,
         );
         if let Ok(mut pending) = self.pending_texture_alpha.lock() {
             if pending.len() >= 64 {
@@ -513,10 +686,34 @@ impl M3ModelRenderer {
         scene_bind_group: &'a wgpu::BindGroup,
         draws: &'a [(&'a M3GpuStaticPart, &'a wgpu::Buffer, &'a wgpu::BindGroup)],
     ) {
+        self.draw_posed_instances_with_pipeline(&self.pipeline, pass, scene_bind_group, draws);
+    }
+
+    pub fn draw_posed_instances_translucent<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        scene_bind_group: &'a wgpu::BindGroup,
+        draws: &'a [(&'a M3GpuStaticPart, &'a wgpu::Buffer, &'a wgpu::BindGroup)],
+    ) {
+        self.draw_posed_instances_with_pipeline(
+            &self.alpha_pipeline,
+            pass,
+            scene_bind_group,
+            draws,
+        );
+    }
+
+    fn draw_posed_instances_with_pipeline<'a>(
+        &'a self,
+        pipeline: &'a wgpu::RenderPipeline,
+        pass: &mut wgpu::RenderPass<'a>,
+        scene_bind_group: &'a wgpu::BindGroup,
+        draws: &'a [(&'a M3GpuStaticPart, &'a wgpu::Buffer, &'a wgpu::BindGroup)],
+    ) {
         if draws.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, scene_bind_group, &[]);
         pass.set_bind_group(3, &self.light_bind_group, &[]);
         let mut last_tex: Option<&wgpu::BindGroup> = None;

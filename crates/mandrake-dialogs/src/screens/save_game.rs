@@ -245,6 +245,7 @@ mod tests {
             name: Text(b"Test".to_vec()),
             snapshot: None,
             replace: Some(Text(b"Test".to_vec())),
+            ..SaveGame::default()
         };
         let input = FrameInput {
             now_ms: 0,

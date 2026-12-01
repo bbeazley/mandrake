@@ -12,6 +12,7 @@ pub mod projectiles;
 pub mod rng;
 pub mod setup;
 pub mod snapshot;
+pub mod sniffing;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -34,11 +35,13 @@ pub use projectiles::{
 pub use rng::{Draw, M3Rng};
 pub use setup::{InitializerSlot, M3Monster, M3Object};
 pub use snapshot::{
-    M3CameraHint, M3CarnageReport, M3FadeState, M3GameOutcome, M3GameOutcomeKind,
-    M3LocalLightSnapshot, M3MonsterSnapshot, M3NarrationEvent, M3ProjectileSnapshot,
-    M3ScenerySnapshot, M3SimSnapshot, M3SoundEvent, M3SoundSink, M3TeamCarnageRow,
-    M3UnitCarnageRow,
+    M3AttachedSkmdSnapshot, M3CameraAction, M3CameraHint, M3CameraMove, M3CameraShake,
+    M3CameraTarget, M3CarnageReport, M3FadeState, M3GameOutcome, M3GameOutcomeKind,
+    M3LightningSnapshot, M3LocalLightSnapshot, M3MeshCellHeight, M3MeshEffectSnapshot,
+    M3MonsterSnapshot, M3NarrationEvent, M3ProjectileSnapshot, M3ScenerySnapshot, M3SimSnapshot,
+    M3SoundEvent, M3SoundSink, M3TeamCarnageRow, M3UnitCarnageRow,
 };
+pub use sniffing::{M3InputAction, M3Sniffed};
 
 pub const SYNC_SNAPSHOT_MASK: u32 = 0x1ff;
 
@@ -226,6 +229,10 @@ impl M3Sim {
         std::mem::take(&mut self.map_actions.narration_events)
     }
 
+    pub fn drain_camera_actions(&mut self) -> Vec<M3CameraAction> {
+        std::mem::take(&mut self.map_actions.camera_actions)
+    }
+
     pub fn drain_blood_marks(&mut self) -> Vec<M3BloodMark> {
         std::mem::take(&mut self.visual_events.blood_marks)
     }
@@ -248,13 +255,18 @@ impl M3Sim {
             projectiles: &mut self.projectiles,
             explosions: Some(&mut self.explosions),
             team_stats: &mut self.team_stats,
-            visual_events: None,
+            visual_events: Some(&mut self.visual_events),
             sound: Some(Self::make_sound_sink(self.tick, &mut self.sound_events)),
             mesh_effects: Some(&mut self.mesh_effects),
             datum_ids: Some(&mut self.map_actions.datum_ids),
             fire: None,
             scenery_grid: None,
         }
+    }
+
+    pub fn kill_monster(&mut self, monster_index: usize, death_kind: u32) {
+        let mut ctx = self.sim_ctx_without_fire();
+        projectiles::kill_monster_ctx(&mut ctx, monster_index, death_kind, None, None);
     }
 
     pub fn step(&mut self) -> Result<(), Stop> {
@@ -265,6 +277,7 @@ impl M3Sim {
         self.sound_events.clear();
         self.map_actions.sound_events.clear();
         self.map_actions.narration_events.clear();
+        self.map_actions.camera_actions.clear();
         if self.tick != 0 && (self.tick & SYNC_SNAPSHOT_MASK) == 0 {
             self.sync_tick = self.tick;
             self.sync_seed = self.rng.state();
@@ -272,6 +285,9 @@ impl M3Sim {
         self.execute_tick_commands()?;
         self.visual_events
             .sprite_contrails
+            .retain(|ev| self.tick.saturating_sub(ev.tick) <= 60);
+        self.visual_events
+            .lpgr_spawns
             .retain(|ev| self.tick.saturating_sub(ev.tick) <= 60);
         if self.map_actions.datum_ids.scenery_dirty {
             self.scenery_grid.sync(&self.objects, &self.data.skmd_defs);
@@ -315,7 +331,7 @@ impl M3Sim {
                 projectiles: &mut self.projectiles,
                 explosions: Some(&mut self.explosions),
                 team_stats: &mut self.team_stats,
-                visual_events: None,
+                visual_events: Some(&mut self.visual_events),
                 sound: Some(Self::make_sound_sink(self.tick, &mut self.sound_events)),
                 mesh_effects: Some(&mut self.mesh_effects),
                 datum_ids: None,
@@ -341,7 +357,9 @@ impl M3Sim {
             &mut self.objects,
             &self.monsters,
             Some(&self.map_actions.datum_ids.object_grid),
+            Some(&mut self.visual_events),
         );
+        self.map_actions.lpgr_spawns.clear();
         self.map_actions.update(
             self.tick,
             &mut self.data,
@@ -357,6 +375,10 @@ impl M3Sim {
             &mut self.mons_counters,
             &mut self.initializers,
         );
+        for (x, y, z, facing, lpgr_tag, unit_tag) in self.map_actions.lpgr_spawns.drain(..) {
+            self.visual_events
+                .emit_lpgr_spawn(self.tick, [x, y, z], facing, lpgr_tag, unit_tag);
+        }
         setup::flush_impassable_updates(
             &mut self.data,
             &self.objects,
@@ -442,6 +464,52 @@ impl M3Sim {
             }
         }
         Ok(())
+    }
+
+    pub fn monster_impassable_mask(&self, monster_id: i16) -> Option<u16> {
+        let monster = self.monsters.iter().find(|m| {
+            m.identifier == monster_id && m.alive && (m.flags & monsters::MONS_FLAG_INACTIVE) == 0
+        })?;
+        self.data
+            .monster_defs
+            .get(&monster.monster_tag)
+            .map(data::MonsterDef::impassable_mask)
+    }
+
+    pub fn selection_impassable_mask(&self, unit_ids: &[i16]) -> u16 {
+        let mut combined = 0xffffu16;
+        let mut any = false;
+        for &id in unit_ids {
+            if let Some(mask) = self.monster_impassable_mask(id) {
+                combined &= mask;
+                any = true;
+            }
+        }
+        if any { combined } else { 0 }
+    }
+
+    pub fn is_point_impassable_for_mask(&self, impassable_mask: u16, x: i32, y: i32) -> bool {
+        let mesh = &self.data.mesh.mesh;
+        let col = x >> 9;
+        let row = y >> 9;
+        if col < 0
+            || row < 0
+            || col >= i32::from(mesh.cell_width)
+            || row >= i32::from(mesh.cell_height)
+        {
+            return true;
+        }
+        let idx = row as usize * usize::from(mesh.cell_width) + col as usize;
+        if idx >= mesh.cells.len() {
+            return true;
+        }
+        let terrain = monsters::get_mesh_terrain_type(mesh, x, y);
+        terrain >= 16 || (impassable_mask & (1u16 << terrain)) != 0
+    }
+
+    pub fn is_point_impassable_for_selection(&self, unit_ids: &[i16], x: i32, y: i32) -> bool {
+        let mask = self.selection_impassable_mask(unit_ids);
+        self.is_point_impassable_for_mask(mask, x, y)
     }
 }
 

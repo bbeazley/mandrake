@@ -3,8 +3,8 @@ use mandrake_session::{Action, Narration, Postgame, Screen, SoundCue};
 
 use super::modals::{SaveFilmModal, follow_save_film};
 use super::{
-    DIBA, TEXT_COLOR, advance_prologue_scroll, is_skip_event, open_panel, set_jpeg_background,
-    style_button,
+    CANVAS, DIBA, TEXT_COLOR, advance_prologue_scroll, is_skip_event, open_panel,
+    set_jpeg_background, style_button,
 };
 use crate::core::{DialogStack, dialog_flags};
 use crate::resources::Resources;
@@ -15,6 +15,10 @@ pub const INGE: FourCC = FourCC(*b"inge");
 
 const BUTTON_ART: FourCC = FourCC(*b"SFB1");
 const EPILOGUE_JPEG: FourCC = FourCC(*b"epil");
+const REPORT_WHITE: [u16; 3] = [0xffff; 3];
+const REPORT_BASE_WIDTH: i32 = 330;
+const REPORT_SCALE_X: f32 = CANVAS.0 as f32 / 640.0;
+const REPORT_SCALE_Y: f32 = CANVAS.1 as f32 / 480.0;
 
 pub const QUIT: i16 = 1;
 pub const SAVE_FILM: i16 = 2;
@@ -25,17 +29,21 @@ pub const REPORT_ITEM: i16 = 1099;
 pub const PROLOGUE_ITEM: i16 = 2222;
 
 pub const INGE_PROLOGUE: i16 = 1;
-const SCROLL_STEP_TICKS: i32 = 4;
+const DEFAULT_SCROLL_STEP_TICKS: i32 = 3;
+const TICKS_PER_SECOND: f32 = 30.0;
+const PROLOGUE_STEP_PX: f32 = CANVAS.1 as f32 / 768.0;
 const SOUND_FADE_TICKS: u16 = 15;
 
 fn narration_text_for(data: &Postgame, res: &Resources) -> Option<Vec<u8>> {
-    let audio = data.ambient?;
-    let bytes = audio.0;
-    let text_id = match &bytes[2..4] {
-        b"ss" => FourCC([bytes[0], bytes[1], b's', b'v']),
-        b"ff" => FourCC([bytes[0], bytes[1], b'f', b'a']),
-        _ => return None,
-    };
+    let text_id = data.narration_text.or_else(|| {
+        let audio = data.ambient?;
+        let bytes = audio.0;
+        match &bytes[2..4] {
+            b"ss" => Some(FourCC([bytes[0], bytes[1], b's', b'v'])),
+            b"ff" => Some(FourCC([bytes[0], bytes[1], b'f', b'a'])),
+            _ => None,
+        }
+    })?;
     let mut raw = res.tag(FourCC(*b"text"), text_id)?;
     while raw.last() == Some(&0) {
         raw.pop();
@@ -80,13 +88,29 @@ pub fn open(
     dialog.set_default_item(default);
     dialog.set_cancel_item(if exits.quit { QUIT } else { default });
 
+    let heading_font = res
+        .m3_font(4)
+        .or_else(|| res.m3_font(3))
+        .or_else(|| res.font(3))
+        .cloned();
+    let table_font = res
+        .m3_font(2)
+        .or_else(|| res.m3_font(3))
+        .or_else(|| res.font(0))
+        .cloned();
     if let Some((item, report)) = dialog.control_mut(REPORT_ITEM).and_then(|c| c.report_mut()) {
+        report.set_fonts(item, heading_font, table_font);
+        report.set_scale(item, REPORT_SCALE_X, REPORT_SCALE_Y, REPORT_BASE_WIDTH);
         report.set_page(item, data.report.epilogue.as_ref());
-        report.set_colors(item, [TEXT_COLOR; 3]);
+        report.set_colors(item, [REPORT_WHITE; 3]);
     }
 
     let has_prologue = if let Some(text) = narration_text_for(data, res) {
-        let family = res.m3_font(2).or_else(|| res.font(0)).cloned();
+        let family = res
+            .m3_font(5)
+            .or_else(|| res.m3_font(2))
+            .or_else(|| res.font(0))
+            .cloned();
         if let (Some(family), Some((item, prol))) = (
             family,
             dialog
@@ -102,10 +126,17 @@ pub fn open(
         false
     };
 
+    let scroll_step_ticks = if data.narration_scroll_step_ticks > 0 {
+        i32::from(data.narration_scroll_step_ticks)
+    } else {
+        DEFAULT_SCROLL_STEP_TICKS
+    };
+
     stack.push(dialog);
     Some(Box::new(PostgameScreen {
-        ambient_started: false,
+        narration_started: false,
         has_prologue,
+        scroll_step_ticks,
         clock_ms: None,
         credit: 0,
         save_modal: None,
@@ -113,8 +144,9 @@ pub fn open(
 }
 
 struct PostgameScreen {
-    ambient_started: bool,
+    narration_started: bool,
     has_prologue: bool,
+    scroll_step_ticks: i32,
     clock_ms: Option<u64>,
     credit: i32,
     save_modal: Option<SaveFilmModal>,
@@ -126,11 +158,11 @@ impl OpenScreen for PostgameScreen {
             return;
         };
 
-        if !self.ambient_started {
-            self.ambient_started = true;
+        if !self.narration_started {
+            self.narration_started = true;
             self.clock_ms = Some(frame.input.now_ms);
             if let Some(ambient) = data.ambient {
-                frame.out.sounds.push(SoundCue::Ambient(ambient));
+                frame.out.sounds.push(SoundCue::Narration(ambient));
             }
         }
 
@@ -152,27 +184,32 @@ impl OpenScreen for PostgameScreen {
                     .input
                     .now_ms
                     .saturating_sub(self.clock_ms.unwrap_or(frame.input.now_ms));
+                let px_per_sec =
+                    (TICKS_PER_SECOND / self.scroll_step_ticks as f32) * PROLOGUE_STEP_PX;
                 advance_prologue_scroll(
                     dialog,
                     PROLOGUE_ITEM,
                     &mut self.credit,
                     frame.ticks,
-                    SCROLL_STEP_TICKS,
+                    self.scroll_step_ticks,
                     elapsed_ms,
-                    7.5,
+                    px_per_sec,
                 );
             }
         }
 
         for hit in frame.hits.iter().filter(|h| h.dialog == INSU) {
-            let action = match hit.item {
-                QUIT => Some(Action::QuitToMenu),
-                SAVE_FILM => Some(Action::SaveFilm),
-                REVERT => Some(Action::LastSavedGame),
-                RESTART => Some(Action::RestartLevel),
-                NEXT_LEVEL => Some(Action::NextLevel),
-                _ => None,
+            let (action, stops_narration) = match hit.item {
+                QUIT => (Some(Action::QuitToMenu), true),
+                SAVE_FILM => (Some(Action::SaveFilm), false),
+                REVERT => (Some(Action::LastSavedGame), true),
+                RESTART => (Some(Action::RestartLevel), true),
+                NEXT_LEVEL => (Some(Action::NextLevel), true),
+                _ => (None, false),
             };
+            if stops_narration {
+                frame.out.sounds.push(SoundCue::Stop);
+            }
             if let Some(action) = action {
                 frame.out.actions.push(action);
             }
@@ -252,14 +289,16 @@ impl OpenScreen for CampaignEndScreen {
             self.over = true;
         } else if let Some(dialog) = frame.stack.find_mut(INGE) {
             let elapsed_ms = now_ms.saturating_sub(self.clock_ms.unwrap_or(now_ms));
+            let px_per_sec =
+                (TICKS_PER_SECOND / DEFAULT_SCROLL_STEP_TICKS as f32) * PROLOGUE_STEP_PX;
             let done = advance_prologue_scroll(
                 dialog,
                 INGE_PROLOGUE,
                 &mut self.credit,
                 frame.ticks,
-                SCROLL_STEP_TICKS,
+                DEFAULT_SCROLL_STEP_TICKS,
                 elapsed_ms,
-                7.5,
+                px_per_sec,
             );
             if done && !sound_busy {
                 self.over = true;

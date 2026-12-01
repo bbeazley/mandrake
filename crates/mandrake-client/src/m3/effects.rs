@@ -1,25 +1,27 @@
 use std::collections::HashMap;
 
 use mandrake_common::FourCC;
+use mandrake_m3_render::lpgr::LPGR_FLAG_HAS_LIFESPAN;
 use mandrake_m3_render::{
-    LPGR_FLAG_DECREMENT_TARGET_ON_DEATH, LpgrDef, LpgrGroup, LpgrGroupState,
-    M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, M3GroundMarkerDraw, PhysDef, SpriDef,
+    LPGR_FLAG_DECREMENT_TARGET_ON_DEATH, LocalRng, LpgrDef, LpgrGroup, LpgrGroupState,
+    M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, M3GroundMarkerDraw, M3LightningBoltDraw, M3LightningDef,
+    M3LightningRenderer, M3LightningTextureSlot, PhysDef, SpriDef,
 };
 #[cfg(test)]
 use mandrake_m3_render::{
     LPGR_FLAG_DIES_BELOW_SURFACE, LPGR_FLAG_DIES_WHEN_EMPTY, LPGR_FLAG_USE_OWNER_COLOR,
 };
-use mandrake_m3_sim::M3SimSnapshot;
-use mandrake_render::{BillboardRenderer, TextureAtlas, create_atlas_from_images_with_offsets};
+use mandrake_m3_sim::{M3LightningSnapshot, M3SimSnapshot};
+use mandrake_render::{
+    BillboardRenderer, RenderPipelineConfig, TextureAtlas, create_atlas_from_images_with_offsets,
+};
 use mandrake_tag::TagArchive;
-use mandrake_tag::m3::{GrspTag, SpriTag};
+use mandrake_tag::m3::{GrspTag, SpriTag, TxstTag};
 use mandrake_view::billboard::BillboardInstance;
 
 use super::map::{M3Map, tag_data};
 use super::skmd::{BoneEffectTag, interpolate_fixed_pos, m3_fixed_f32_to_world, m3_fixed_to_world};
-use super::textures::{
-    decode_txst_m3_spri_rgba_at, decode_txst_sprite_rgba, decode_txst_sprite_rgba_at,
-};
+use super::textures::decode_txst_m3_spri_rgba_at;
 
 pub(super) const M3_GROUND_MARKER_LIFETIME_TICKS: u32 = 20;
 pub(super) const M3_MAX_GROUND_MARKERS: usize = 256;
@@ -579,16 +581,18 @@ pub(super) struct M3GrspSlotData {
     pub(super) img_idx: usize,
     pub(super) base_w: f32,
     pub(super) base_h: f32,
+    pub(super) anchor: [f32; 2],
     pub(super) density: u16,
     pub(super) mask_w: usize,
     pub(super) mask_h: usize,
     pub(super) mask_pixels: Vec<u8>,
+    pub(super) colors: Vec<[f32; 4]>,
+    pub(super) scales: Vec<f32>,
 }
 
 pub(super) struct M3GrspSystem {
     pub(super) atlas: TextureAtlas,
     pub(super) slots: Vec<M3GrspSlotData>,
-    pub(super) tint: [f32; 4],
     pub(super) last_chunk: Option<(i32, i32)>,
     pub(super) instances_buf: DynamicBillboardBuffer,
     pub(super) scratch_instances: Vec<BillboardInstance>,
@@ -602,9 +606,46 @@ pub(super) fn grsp_hash(mut x: u32) -> u32 {
     x ^ (x >> 16)
 }
 
+pub(super) fn sample_grsp_keyframe(
+    colors: &[[f32; 4]],
+    scales: &[f32],
+    phase: f32,
+) -> ([f32; 4], f32) {
+    let color = match colors.len() {
+        0 => [1.0; 4],
+        1 => colors[0],
+        n => {
+            let scaled = phase.clamp(0.0, 0.999_999) * n as f32;
+            let i0 = (scaled as usize) % n;
+            let i1 = (i0 + 1) % n;
+            let t = scaled.fract();
+            let c0 = colors[i0];
+            let c1 = colors[i1];
+            [
+                (c0[0] + (c1[0] - c0[0]) * t).clamp(0.0, 1.0),
+                (c0[1] + (c1[1] - c0[1]) * t).clamp(0.0, 1.0),
+                (c0[2] + (c1[2] - c0[2]) * t).clamp(0.0, 1.0),
+                (c0[3] + (c1[3] - c0[3]) * t).clamp(0.0, 1.0),
+            ]
+        }
+    };
+    let scale = match scales.len() {
+        0 => 1.0,
+        1 => scales[0].max(0.05),
+        n => {
+            let scaled = phase.clamp(0.0, 0.999_999) * n as f32;
+            let i0 = (scaled as usize) % n;
+            let i1 = (i0 + 1) % n;
+            let t = scaled.fract();
+            (scales[i0] + (scales[i1] - scales[i0]) * t).max(0.05)
+        }
+    };
+    (color, scale)
+}
+
 impl M3GrspSystem {
     pub(super) const CHUNK_RADIUS: i32 = 3;
-    pub(super) const MAX_VISIBLE_INSTANCES: usize = 24_000;
+    pub(super) const MAX_VISIBLE_INSTANCES: usize = 48_000;
 
     pub(super) fn new(
         map: &M3Map,
@@ -639,7 +680,12 @@ impl M3GrspSystem {
             let Some(txst_id) = layer.texture_stack else {
                 continue;
             };
-            let Some((w, h, rgba)) = decode_txst_sprite_rgba(&map.archive, txst_id) else {
+            let Some((w, h, rgba)) = decode_txst_m3_spri_rgba_at(
+                &map.archive,
+                txst_id,
+                layer.stack_index as usize,
+                layer.texture_index as usize,
+            ) else {
                 continue;
             };
             let Some(img) = image::RgbaImage::from_raw(w, h, rgba) else {
@@ -672,8 +718,16 @@ impl M3GrspSystem {
                 .iter()
                 .map(|p| p[1])
                 .fold(f32::NEG_INFINITY, f32::max);
-            let base_w = (max_x - min_x).abs().clamp(0.12, 2.5);
-            let base_h = (max_y - min_y).abs().clamp(0.12, 2.5);
+            let base_w = (max_x - min_x).abs().max(0.05);
+            let base_h = (max_y - min_y).abs().max(0.05);
+            let anchor_x = (-min_x / base_w).clamp(0.0, 1.0);
+            let anchor_y = (-min_y / base_h).clamp(0.0, 1.0);
+
+            let (colors, scales) = if let Some(anim) = spri.animations.first() {
+                (anim.colors.clone(), anim.scales.clone())
+            } else {
+                (vec![[1.0; 4]], vec![1.0])
+            };
 
             let img_idx = images.len();
             images.push(img);
@@ -682,10 +736,13 @@ impl M3GrspSystem {
                 img_idx,
                 base_w,
                 base_h,
+                anchor: [anchor_x, anchor_y],
                 density: slot.density,
                 mask_w: usize::from(mask.width),
                 mask_h: usize::from(mask.height),
                 mask_pixels: mask.pixels,
+                colors,
+                scales,
             });
         }
 
@@ -700,26 +757,10 @@ impl M3GrspSystem {
             &images,
             &offsets,
         );
-        let tint = [
-            (map.light.shadow_color[0]
-                + map.light.ambient_color[0]
-                + map.light.sun_color[0] * 0.20)
-                .clamp(0.18, 1.0),
-            (map.light.shadow_color[1]
-                + map.light.ambient_color[1]
-                + map.light.sun_color[1] * 0.20)
-                .clamp(0.18, 1.0),
-            (map.light.shadow_color[2]
-                + map.light.ambient_color[2]
-                + map.light.sun_color[2] * 0.20)
-                .clamp(0.18, 1.0),
-            1.0,
-        ];
 
         Some(Self {
             atlas,
             slots,
-            tint,
             last_chunk: None,
             instances_buf: DynamicBillboardBuffer::default(),
             scratch_instances: Vec::new(),
@@ -749,67 +790,93 @@ impl M3GrspSystem {
         }
         self.last_chunk = Some(chunk);
 
-        let min_x = ((chunk.0 - Self::CHUNK_RADIUS) * 16).clamp(0, cw);
-        let max_x = ((chunk.0 + Self::CHUNK_RADIUS + 1) * 16).clamp(0, cw);
-        let min_y = ((chunk.1 - Self::CHUNK_RADIUS) * 16).clamp(0, ch);
-        let max_y = ((chunk.1 + Self::CHUNK_RADIUS + 1) * 16).clamp(0, ch);
+        let max_chunk_x = (cw - 1) >> 4;
+        let max_chunk_y = (ch - 1) >> 4;
+        let mut chunks: Vec<(i32, i32, i32)> = Vec::new();
+        for dy in -Self::CHUNK_RADIUS..=Self::CHUNK_RADIUS {
+            let cy_c = chunk.1 + dy;
+            if cy_c < 0 || cy_c > max_chunk_y {
+                continue;
+            }
+            for dx in -Self::CHUNK_RADIUS..=Self::CHUNK_RADIUS {
+                let cx_c = chunk.0 + dx;
+                if cx_c < 0 || cx_c > max_chunk_x {
+                    continue;
+                }
+                chunks.push((dx * dx + dy * dy, cx_c, cy_c));
+            }
+        }
+        chunks.sort_unstable_by_key(|&(d2, cx_c, cy_c)| (d2, cy_c, cx_c));
 
         self.scratch_instances.clear();
-        for (slot_idx, slot) in self.slots.iter().enumerate() {
-            let Some(frame) = self.atlas.frames.get(slot.img_idx) else {
-                continue;
-            };
-            let trials = usize::from(slot.density).min(64);
-            for cy in min_y..max_y {
-                let my = ((cy as usize) * slot.mask_h / (ch as usize)).min(slot.mask_h - 1);
-                for cx in min_x..max_x {
-                    if self.scratch_instances.len() >= Self::MAX_VISIBLE_INSTANCES {
-                        break;
-                    }
-                    let mx = slot.mask_w
-                        - 1
-                        - ((cx as usize) * slot.mask_w / (cw as usize)).min(slot.mask_w - 1);
-                    let luma = slot.mask_pixels[my * slot.mask_w + mx];
-                    if luma < 8 {
-                        continue;
-                    }
-                    let threshold = u32::from(luma) * 257;
-                    let cell_seed = (cx as u32).wrapping_mul(374_761_393)
-                        ^ (cy as u32).wrapping_mul(668_265_263)
-                        ^ (slot_idx as u32).wrapping_mul(2_246_822_519);
-                    for t in 0..trials {
-                        let h = grsp_hash(
-                            cell_seed.wrapping_add((t as u32).wrapping_mul(1_640_531_527)),
-                        );
-                        if (h & 0xffff) >= threshold {
-                            continue;
-                        }
-                        let h2 = grsp_hash(h ^ 0x9e37_79b9);
-                        let jx = ((h2 & 0x1ff) as f32) / 512.0;
-                        let jz = (((h2 >> 9) & 0x1ff) as f32) / 512.0;
-                        let scale = 0.85 + (((h2 >> 18) & 0xff) as f32 / 255.0) * 0.35;
-                        let col = cx as f32 + jx;
-                        let row = cy as f32 + jz;
-                        let y = mesh.terrain_height_at(col, row);
-                        self.scratch_instances.push(BillboardInstance {
-                            position: [half_w - col, y, row - half_d],
-                            flags: M3_BILLBOARD_FLAG_CYLINDRICAL,
-                            size: [slot.base_w * scale, slot.base_h * scale],
-                            uv_min: frame.uv_min,
-                            uv_max: frame.uv_max,
-                            tint: self.tint,
-                            anchor: [0.5, 1.0],
-                            media: [0.0; 4],
-                            shade_kpqr: [1.0, 0.0, 0.0, 0.0],
-                            shade_xyz: [0.0; 4],
-                        });
+        for &(_, cx_c, cy_c) in &chunks {
+            if self.scratch_instances.len() >= Self::MAX_VISIBLE_INSTANCES {
+                break;
+            }
+            let min_x = (cx_c * 16).clamp(0, cw);
+            let max_x = ((cx_c + 1) * 16).clamp(0, cw);
+            let min_y = (cy_c * 16).clamp(0, ch);
+            let max_y = ((cy_c + 1) * 16).clamp(0, ch);
+
+            for (slot_idx, slot) in self.slots.iter().enumerate() {
+                let Some(frame) = self.atlas.frames.get(slot.img_idx) else {
+                    continue;
+                };
+                let trials = usize::from(slot.density).min(64);
+                for cy in min_y..max_y {
+                    let my = ((cy as usize) * slot.mask_h / (ch as usize)).min(slot.mask_h - 1);
+                    for cx in min_x..max_x {
                         if self.scratch_instances.len() >= Self::MAX_VISIBLE_INSTANCES {
                             break;
                         }
+                        let mx = slot.mask_w
+                            - 1
+                            - ((cx as usize) * slot.mask_w / (cw as usize)).min(slot.mask_w - 1);
+                        let luma = slot.mask_pixels[my * slot.mask_w + mx];
+                        if luma < 8 {
+                            continue;
+                        }
+                        let threshold = u32::from(luma) * 257;
+                        let cell_seed = (cx as u32).wrapping_mul(374_761_393)
+                            ^ (cy as u32).wrapping_mul(668_265_263)
+                            ^ (slot_idx as u32).wrapping_mul(2_246_822_519);
+                        for t in 0..trials {
+                            let h = grsp_hash(
+                                cell_seed.wrapping_add((t as u32).wrapping_mul(1_640_531_527)),
+                            );
+                            if (h & 0xffff) >= threshold {
+                                continue;
+                            }
+                            let h2 = grsp_hash(h ^ 0x9e37_79b9);
+                            let jx = ((h2 & 0x1ff) as f32) / 512.0;
+                            let jz = (((h2 >> 9) & 0x1ff) as f32) / 512.0;
+                            let phase = (((h2 >> 18) & 0xff) as f32) / 256.0;
+                            let (tint, kf_scale) =
+                                sample_grsp_keyframe(&slot.colors, &slot.scales, phase);
+                            let col = cx as f32 + jx;
+                            let row = cy as f32 + jz;
+                            let y = mesh.terrain_height_at(col, row);
+                            self.scratch_instances.push(BillboardInstance {
+                                position: [half_w - col, y, row - half_d],
+                                flags: M3_BILLBOARD_FLAG_CYLINDRICAL
+                                    | M3_BILLBOARD_FLAG_PREMULT_ADDITIVE,
+                                size: [slot.base_w * kf_scale, slot.base_h * kf_scale],
+                                uv_min: frame.uv_min,
+                                uv_max: frame.uv_max,
+                                tint,
+                                anchor: slot.anchor,
+                                media: [0.0; 4],
+                                shade_kpqr: [1.0, 0.0, 0.0, 0.0],
+                                shade_xyz: [0.0; 4],
+                            });
+                            if self.scratch_instances.len() >= Self::MAX_VISIBLE_INSTANCES {
+                                break;
+                            }
+                        }
                     }
-                }
-                if self.scratch_instances.len() >= Self::MAX_VISIBLE_INSTANCES {
-                    break;
+                    if self.scratch_instances.len() >= Self::MAX_VISIBLE_INSTANCES {
+                        break;
+                    }
                 }
             }
         }
@@ -820,13 +887,156 @@ impl M3GrspSystem {
     }
 }
 
+const M3_WEATHER_BOX_CELLS: f32 = 32.0;
+const M3_WEATHER_MAX_SPLASHES: usize = 96;
+
+pub(super) fn effective_weather_density(clock_density: Option<u16>, density_mult: i16) -> u16 {
+    let base = i32::from(clock_density.unwrap_or(0xffff));
+    ((base * i32::from(density_mult)) >> 8).clamp(0, 0xffff) as u16
+}
+
+pub(super) fn target_weather_count(def_count: i16, eff_density: u16) -> usize {
+    ((i32::from(def_count.max(0)) * i32::from(eff_density)) >> 16).max(0) as usize
+}
+
+pub(super) struct M3WeatherSplashEmitter {
+    pub(super) desc: LpgrEmitterDesc,
+    pub(super) spri: CachedSpri,
+    pub(super) groups: Vec<LpgrGroup>,
+    pub(super) rng: LocalRng,
+    pub(super) last_tick: Option<u32>,
+}
+
 pub(super) struct M3WeatherRain {
     pub(super) atlas: TextureAtlas,
     pub(super) def: crate::particles::ParticleDefinition,
-    pub(super) base_size: [f32; 2],
-    pub(super) last_key: Option<(u32, [u32; 3])>,
+    pub(super) spri: CachedSpri,
+    pub(super) splash: Option<M3WeatherSplashEmitter>,
     pub(super) instances_buf: DynamicBillboardBuffer,
     pub(super) scratch_instances: Vec<BillboardInstance>,
+}
+
+struct WeatherSpriSample {
+    frame_idx: usize,
+    size: [f32; 2],
+    anchor: [f32; 2],
+    color: [f32; 4],
+    rot_rad: f32,
+}
+
+fn sample_spri_weather_frame(spri: &CachedSpri, phase_ticks: f32) -> Option<WeatherSpriSample> {
+    let anim = spri.def.anims.first()?;
+    let nkf = anim.colors.len();
+    if nkf == 0 {
+        return None;
+    }
+    let total_dur: f32 = anim
+        .durations
+        .iter()
+        .take(nkf)
+        .map(|&d| d.max(1) as f32)
+        .sum();
+    let mut rem = if total_dur > 0.0 {
+        phase_ticks.rem_euclid(total_dur)
+    } else {
+        0.0
+    };
+    let mut kf = 0usize;
+    let mut frac = 0.0f32;
+    for i in 0..nkf {
+        let d = anim.durations.get(i).copied().unwrap_or(1).max(1) as f32;
+        if rem < d || i + 1 == nkf {
+            kf = i;
+            frac = (rem / d).clamp(0.0, 1.0);
+            break;
+        }
+        rem -= d;
+    }
+    let next_kf = if kf + 1 < nkf {
+        kf + 1
+    } else if (anim.flags & 2) != 0 {
+        kf
+    } else {
+        0
+    };
+    let c0 = anim.colors[kf];
+    let c1 = anim.colors[next_kf];
+    let color = [
+        c0[0] + (c1[0] - c0[0]) * frac,
+        c0[1] + (c1[1] - c0[1]) * frac,
+        c0[2] + (c1[2] - c0[2]) * frac,
+        c0[3] + (c1[3] - c0[3]) * frac,
+    ];
+    let s0 = anim.scales.get(kf).copied().unwrap_or(1.0);
+    let s1 = anim.scales.get(next_kf).copied().unwrap_or(s0);
+    let scale = (s0 + (s1 - s0) * frac).max(1e-4);
+    let r0 = anim.rotations_rad.get(kf).copied().unwrap_or(0.0);
+    let r1 = anim.rotations_rad.get(next_kf).copied().unwrap_or(r0);
+    let rot_rad = -(r0 + (r1 - r0) * frac).rem_euclid(std::f32::consts::TAU);
+
+    let layer_idx = anim.layer_indices.get(kf).copied().unwrap_or(0);
+    let layer = spri
+        .def
+        .layers
+        .get(layer_idx)
+        .or_else(|| spri.def.layers.first())?;
+    let frame_idx = spri
+        .layer_frames
+        .get(layer_idx.min(spri.layer_frames.len().saturating_sub(1)))
+        .copied()
+        .flatten()?;
+    Some(WeatherSpriSample {
+        frame_idx,
+        size: [layer.base_size[0] * scale, layer.base_size[1] * scale],
+        anchor: layer.anchor,
+        color,
+        rot_rad,
+    })
+}
+
+fn normalize_weather_splash_spri(spri: &mut SpriDef, lpgr: &LpgrDef) {
+    if (lpgr.flags & LPGR_FLAG_HAS_LIFESPAN) == 0 || lpgr.lifespan_base <= 0 {
+        return;
+    }
+    for anim in &mut spri.anims {
+        let len = anim.durations.len();
+        if len < 2 || (anim.flags & 2) == 0 || anim.loop_count > 1 {
+            continue;
+        }
+        let prefix_dur: i32 = anim.durations[..len - 1]
+            .iter()
+            .copied()
+            .fold(0i32, |acc, d| acc.saturating_add(d.max(0)));
+        let remaining = lpgr.lifespan_base.saturating_sub(prefix_dur);
+        let last_dur = anim.durations[len - 1];
+        if remaining <= 0 || last_dur <= remaining {
+            continue;
+        }
+        // The retail splash sprite's final keyframe is a clamped hold longer than the particle's
+        // lifespan, which otherwise freezes the ripple until it pops out. Turn that tail into a
+        // continuous outward expansion and fade-out over the remaining lifespan.
+        anim.durations[len - 1] = remaining;
+        let last_layer = anim.layer_indices.last().copied().unwrap_or(0);
+        let last_rot = anim.rotations_rad.last().copied().unwrap_or(0.0);
+        let last_scale = anim.scales.last().copied().unwrap_or(1.0);
+        let prev_scale = anim.scales[len - 2];
+        let end_scale = if last_scale > prev_scale {
+            last_scale + (last_scale - prev_scale) * 2.0
+        } else {
+            last_scale * 1.5
+        };
+        anim.layer_indices.push(last_layer);
+        anim.durations.push(1);
+        anim.colors.push([0.0, 0.0, 0.0, 0.0]);
+        anim.rotations_rad.push(last_rot);
+        anim.scales.push(end_scale);
+    }
+}
+
+fn cell_has_open_water(cell: &mandrake_tag::Myth2Cell) -> bool {
+    (cell.flags & 0x4000) == 0
+        && (cell.flags & 0x1800) != 0
+        && cell.media_height > cell.physical_height
 }
 
 impl M3WeatherRain {
@@ -838,147 +1048,285 @@ impl M3WeatherRain {
     ) -> Option<Self> {
         let weather_id = map.mesh.weather_tag?;
         let part_raw = tag_data(&map.archive, b"part", weather_id)?;
-        let def = crate::particles::ParticleDefinition::parse(&part_raw)?;
-        let spri_raw = tag_data(&map.archive, b"spri", def.collection_reference)?;
-        let spri = SpriTag::from_bytes(&spri_raw).ok()?;
-        let layer = spri.layers.first()?;
-        let txst_id = layer.texture_stack?;
-        let (w, h, rgba) = decode_txst_sprite_rgba_at(
+        let def = crate::particles::ParticleDefinition::parse_m3(&part_raw)?;
+        let mut images = Vec::new();
+        let mut offsets = Vec::new();
+        let spri = load_spri_into_atlas(
             &map.archive,
-            txst_id,
-            layer.stack_index as usize,
-            layer.texture_index as usize,
+            def.collection_reference,
+            &mut images,
+            &mut offsets,
         )?;
-        let img = image::RgbaImage::from_raw(w, h, rgba)?;
-        let min_x = layer
-            .quad_xy
-            .iter()
-            .map(|p| p[0])
-            .fold(f32::INFINITY, f32::min);
-        let max_x = layer
-            .quad_xy
-            .iter()
-            .map(|p| p[0])
-            .fold(f32::NEG_INFINITY, f32::max);
-        let min_y = layer
-            .quad_xy
-            .iter()
-            .map(|p| p[1])
-            .fold(f32::INFINITY, f32::min);
-        let max_y = layer
-            .quad_xy
-            .iter()
-            .map(|p| p[1])
-            .fold(f32::NEG_INFINITY, f32::max);
-        let scale = if def.scale > 0 {
-            f32::from(def.scale) / 256.0
-        } else {
-            1.0
-        };
-        let base_w = ((max_x - min_x).abs().clamp(0.04, 1.5)) * scale * 0.45;
-        let base_h = ((max_y - min_y).abs().clamp(0.15, 2.5)) * scale * 1.15;
+        let splash = def.splash_group.and_then(|splash_id| {
+            let chain = walk_lpgr_chain(&map.archive, splash_id);
+            let desc = chain.sprites.first().copied()?;
+            let mut splash_spri =
+                load_spri_into_atlas(&map.archive, desc.sprite_tag, &mut images, &mut offsets)?;
+            normalize_weather_splash_spri(&mut splash_spri.def, &desc.def);
+            Some(M3WeatherSplashEmitter {
+                desc,
+                spri: splash_spri,
+                groups: Vec::new(),
+                rng: LocalRng::new(u32::from_be_bytes(weather_id.0) ^ 0x51a5_0001),
+                last_tick: None,
+            })
+        });
         let atlas = create_atlas_from_images_with_offsets(
             device,
             queue,
             &billboard_renderer.texture_bind_group_layout,
-            &[img],
-            &[((w / 2) as i16, (h / 2) as i16)],
+            &images,
+            &offsets,
         );
         Some(Self {
             atlas,
             def,
-            base_size: [base_w, base_h],
-            last_key: None,
+            spri,
+            splash,
             instances_buf: DynamicBillboardBuffer::default(),
             scratch_instances: Vec::new(),
         })
     }
 
+    pub(super) fn is_snow(&self) -> bool {
+        self.spri
+            .def
+            .layers
+            .first()
+            .is_some_and(|l| l.base_size[0] > 0.0 && l.base_size[1] <= l.base_size[0] * 1.5)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn update(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         billboard_renderer: &mut BillboardRenderer,
+        mesh: &mandrake_tag::mesh::MeshTag,
+        camera_eye: [f32; 3],
         camera_target: [f32; 3],
         sim_tick: u32,
+        render_alpha: f32,
+        snapshot: Option<&M3SimSnapshot>,
     ) {
-        let key = (
-            sim_tick,
-            [
-                camera_target[0].to_bits(),
-                camera_target[1].to_bits(),
-                camera_target[2].to_bits(),
-            ],
-        );
-        if self.last_key == Some(key) {
-            return;
-        }
-        let Some(frame) = self.atlas.frames.first() else {
-            return;
-        };
-        self.last_key = Some(key);
-        let grid = f32::from(self.def.grid.max(4));
+        let clock_density = snapshot.and_then(|s| s.particle_clock_density);
+        let density_mult = snapshot.map_or(0x100, |s| s.particle_density_mult);
+        let wind = snapshot.map_or([0, 0, 0], |s| s.wind_velocity);
+        let eff_density = effective_weather_density(clock_density, density_mult);
+        let count = target_weather_count(self.def.count, eff_density);
+
         let top = f32::from(self.def.top) / 512.0;
         let floor = f32::from(self.def.floor) / 512.0;
         let height_span = (top - floor).max(2.0);
-        let count = ((self.def.count.max(1) as usize) / 24).clamp(8, 32);
-        let t = sim_tick as f32;
-        let vx_base = self.def.velocity[0] as f32 / (65536.0 * 512.0);
-        let vz_base = self.def.velocity[1] as f32 / (65536.0 * 512.0);
-        let vy_base = self.def.velocity[2] as f32 / (65536.0 * 512.0);
+        let t = sim_tick as f32 + render_alpha.clamp(0.0, 1.0);
+
+        let vx_base = (self.def.velocity[0] + wind[0]) as f32 / (65536.0 * 512.0);
+        let vz_base = (self.def.velocity[1] + wind[1]) as f32 / (65536.0 * 512.0);
+        let vy_base = (self.def.velocity[2] + wind[2]) as f32 / (65536.0 * 512.0);
         let vx_range = self.def.velocity_range[0] as f32 / (65536.0 * 512.0);
         let vz_range = self.def.velocity_range[1] as f32 / (65536.0 * 512.0);
+        let vy_range = self.def.velocity_range[2] as f32 / (65536.0 * 512.0);
 
-        let tile_x0 = (camera_target[0] / grid).floor() as i32 - 2;
-        let tile_z0 = (camera_target[2] / grid).floor() as i32 - 2;
+        let fwd_raw = [
+            camera_target[0] - camera_eye[0],
+            camera_target[1] - camera_eye[1],
+            camera_target[2] - camera_eye[2],
+        ];
+        let fwd_len =
+            (fwd_raw[0] * fwd_raw[0] + fwd_raw[1] * fwd_raw[1] + fwd_raw[2] * fwd_raw[2]).sqrt();
+        let fwd = if fwd_len > 1e-4 {
+            [
+                fwd_raw[0] / fwd_len,
+                fwd_raw[1] / fwd_len,
+                fwd_raw[2] / fwd_len,
+            ]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+
+        let min_depth = (self.def.min_depth as f32 / 512.0).max(0.0);
+        let fade_start = (self.def.fade_start as f32 / 512.0).max(min_depth);
+        let fade_end = (self.def.fade_end as f32 / 512.0).max(fade_start + 1.0);
+
+        let box_x0 = camera_target[0] - M3_WEATHER_BOX_CELLS * 0.5;
+        let box_z0 = camera_target[2] - M3_WEATHER_BOX_CELLS * 0.5;
+
         self.scratch_instances.clear();
-        let tint = [0.65, 0.72, 0.68, 0.20];
 
         for i in 0..count {
             let h1 = grsp_hash((i as u32).wrapping_mul(2_654_435_761) ^ 0x517c_c1b7);
             let h2 = grsp_hash(h1 ^ 0x9e37_79b9);
+            let h3 = grsp_hash(h2 ^ 0x85eb_ca6b);
             let rx = ((h1 & 0xffff) as f32) / 65536.0;
             let rz = (((h1 >> 16) & 0xffff) as f32) / 65536.0;
             let ry = ((h2 & 0xffff) as f32) / 65536.0;
-            let rvx = (((h2 >> 16) & 0xff) as f32) / 255.0;
-            let rvz = (((h2 >> 24) & 0xff) as f32) / 255.0;
+            let rvx = (((h2 >> 16) & 0xff) as f32) / 256.0;
+            let rvz = (((h2 >> 24) & 0xff) as f32) / 256.0;
+            let rvy = ((h3 & 0xff) as f32) / 256.0;
+            let anim_phase = (((h3 >> 8) & 0xffff) as f32) * (1.0 / 64.0);
 
-            let vx = vx_base + rvx * vx_range;
-            let vz = vz_base + rvz * vz_range;
-            let vy = if vy_base.abs() > 1e-4 { vy_base } else { -0.25 };
+            let vx = vx_base + if vx_range > 0.0 { rvx * vx_range } else { 0.0 };
+            let vz = vz_base + if vz_range > 0.0 { rvz * vz_range } else { 0.0 };
+            let vy = vy_base + if vy_range > 0.0 { rvy * vy_range } else { 0.0 };
 
-            let lx = (rx * grid - vx * t).rem_euclid(grid);
-            let lz = (rz * grid + vz * t).rem_euclid(grid);
+            let wx = box_x0
+                + (rx * M3_WEATHER_BOX_CELLS - vx * t - box_x0).rem_euclid(M3_WEATHER_BOX_CELLS);
+            let wz = box_z0
+                + (rz * M3_WEATHER_BOX_CELLS + vz * t - box_z0).rem_euclid(M3_WEATHER_BOX_CELLS);
             let ly = floor + (ry * height_span + vy * t).rem_euclid(height_span);
+            let wy = camera_target[1] + ly;
 
-            for tz in tile_z0..=(tile_z0 + 4) {
-                for tx in tile_x0..=(tile_x0 + 4) {
-                    let wx = tx as f32 * grid + lx;
-                    let wz = tz as f32 * grid + lz;
-                    let dx = wx - camera_target[0];
-                    let dz = wz - camera_target[2];
-                    if dx * dx + dz * dz > 22.0 * 22.0 {
-                        continue;
-                    }
-                    self.scratch_instances.push(BillboardInstance {
-                        position: [wx, camera_target[1] + ly, wz],
-                        flags: M3_BILLBOARD_FLAG_CYLINDRICAL,
-                        size: self.base_size,
-                        uv_min: frame.uv_min,
-                        uv_max: frame.uv_max,
-                        tint,
-                        anchor: [0.5, 0.5],
-                        media: [0.0; 4],
-                        shade_kpqr: [1.0, 0.0, 0.0, 0.0],
-                        shade_xyz: [0.0; 4],
-                    });
-                }
+            let depth = (wx - camera_eye[0]) * fwd[0]
+                + (wy - camera_eye[1]) * fwd[1]
+                + (wz - camera_eye[2]) * fwd[2];
+            if depth < min_depth || depth >= fade_end {
+                continue;
             }
+            let fade = if depth > fade_start {
+                ((fade_end - depth) / (fade_end - fade_start)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+
+            let Some(sample) = sample_spri_weather_frame(&self.spri, t + anim_phase) else {
+                continue;
+            };
+            let Some(frame) = self.atlas.frames.get(sample.frame_idx) else {
+                continue;
+            };
+            self.scratch_instances.push(BillboardInstance {
+                position: [wx, wy, wz],
+                flags: M3_BILLBOARD_FLAG_PREMULT_ADDITIVE,
+                size: sample.size,
+                uv_min: frame.uv_min,
+                uv_max: frame.uv_max,
+                tint: [
+                    sample.color[0] * fade,
+                    sample.color[1] * fade,
+                    sample.color[2] * fade,
+                    0.0,
+                ],
+                anchor: sample.anchor,
+                media: [sample.rot_rad, 0.0, 0.0, 0.0],
+                shade_kpqr: [1.0, 0.0, 0.0, 0.0],
+                shade_xyz: [0.0; 4],
+            });
         }
+
+        self.update_splashes(mesh, camera_target, sim_tick, render_alpha, eff_density);
 
         let _ = billboard_renderer;
         self.instances_buf
             .upload(device, queue, &self.scratch_instances);
+    }
+
+    fn update_splashes(
+        &mut self,
+        mesh: &mandrake_tag::mesh::MeshTag,
+        camera_target: [f32; 3],
+        sim_tick: u32,
+        render_alpha: f32,
+        eff_density: u16,
+    ) {
+        let Some(splash) = self.splash.as_mut() else {
+            return;
+        };
+        let cw = i32::from(mesh.cell_width);
+        let ch = i32::from(mesh.cell_height);
+        if cw <= 0 || ch <= 0 {
+            return;
+        }
+        let half_w = f32::from(mesh.cell_width) * 0.5;
+        let half_d = f32::from(mesh.cell_height) * 0.5;
+
+        let ticks_to_step = match splash.last_tick {
+            None => 24,
+            Some(prev) if sim_tick < prev => {
+                splash.groups.clear();
+                24
+            }
+            Some(prev) => (sim_tick - prev).min(15),
+        };
+        splash.last_tick = Some(sim_tick);
+
+        let period = self.def.splash_period.max(1) as u32;
+        let tries = (self.def.splash_tries.max(0) as usize)
+            .saturating_mul(8)
+            .min(32);
+        let spawn_threshold = if eff_density == 0 || tries == 0 {
+            0
+        } else {
+            (u32::from(eff_density) / period).min(0xffff)
+        };
+
+        for _ in 0..ticks_to_step {
+            for g in &mut splash.groups {
+                g.step_tick(Some(&splash.spri.def), |fx, fy| {
+                    surface_z_fixed(mesh, fx, fy)
+                });
+            }
+            splash.groups.retain(|g| g.state != LpgrGroupState::Dead);
+
+            if spawn_threshold > 0 && splash.groups.len() < M3_WEATHER_MAX_SPLASHES {
+                for _ in 0..tries {
+                    if splash.groups.len() >= M3_WEATHER_MAX_SPLASHES {
+                        break;
+                    }
+                    let rx = f32::from(splash.rng.next_u16()) / 65536.0;
+                    let rz = f32::from(splash.rng.next_u16()) / 65536.0;
+                    let wx = camera_target[0] + (rx - 0.5) * M3_WEATHER_BOX_CELLS;
+                    let wz = camera_target[2] + (rz - 0.5) * M3_WEATHER_BOX_CELLS;
+                    let col = (half_w - wx).floor() as i32;
+                    let row = (wz + half_d).floor() as i32;
+                    if col < 0 || col >= cw || row < 0 || row >= ch {
+                        continue;
+                    }
+                    let cell_idx = (row as usize) * (cw as usize) + (col as usize);
+                    let Some(cell) = mesh.cells.get(cell_idx) else {
+                        continue;
+                    };
+                    if !cell_has_open_water(cell) {
+                        continue;
+                    }
+                    if u32::from(splash.rng.next_u16()) >= spawn_threshold {
+                        continue;
+                    }
+                    let origin = [
+                        ((half_w - wx) * 512.0).round() as i32,
+                        ((wz + half_d) * 512.0).round() as i32,
+                        i32::from(cell.media_height),
+                    ];
+                    let seed =
+                        u32::from(splash.rng.next_u16()) | (u32::from(splash.rng.next_u16()) << 16);
+                    let mut group = LpgrGroup::new(
+                        splash.desc.def,
+                        splash.desc.phys,
+                        Some(&splash.spri.def),
+                        origin,
+                        0,
+                        None,
+                        seed,
+                    );
+                    group.step_tick(Some(&splash.spri.def), |fx, fy| {
+                        surface_z_fixed(mesh, fx, fy)
+                    });
+                    splash.groups.push(group);
+                }
+            }
+        }
+
+        for g in &splash.groups {
+            g.emit_billboards(
+                &splash.spri.def,
+                |layer_idx| {
+                    let frame_idx = splash.spri.layer_frames.get(layer_idx).copied().flatten()?;
+                    self.atlas.frames.get(frame_idx)
+                },
+                |fx, fy, fz| m3_fixed_f32_to_world(mesh, fx, fy, fz),
+                render_alpha,
+                &mut self.scratch_instances,
+            );
+        }
     }
 }
 
@@ -1048,11 +1396,13 @@ impl M3DynamicEffects {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_detached(
         &mut self,
         archive: &TagArchive,
         mesh: &mandrake_tag::mesh::MeshTag,
         world_pos: [f32; 3],
+        facing: u16,
         chain: &LpgrChainInfo,
         owner_color: Option<[u8; 3]>,
         seed_base: u32,
@@ -1074,7 +1424,7 @@ impl M3DynamicEffects {
                 desc.phys,
                 spri_def,
                 origin_fixed,
-                0,
+                facing,
                 owner_color,
                 seed,
             );
@@ -1259,10 +1609,15 @@ impl M3DynamicEffects {
 pub(super) struct ProjectileSpriVariant {
     pub(super) img_idx: usize,
     pub(super) base_size: [f32; 2],
+    pub(super) layer_img_indices: Vec<usize>,
+    pub(super) layer_base_sizes: Vec<[f32; 2]>,
+    pub(super) layer_anchors: Vec<[f32; 2]>,
     pub(super) colors: Vec<[f32; 4]>,
     pub(super) scales: Vec<f32>,
+    pub(super) rotations_rad: Vec<f32>,
     pub(super) durations: Vec<u32>,
     pub(super) lifetime_ticks: u32,
+    pub(super) one_shot: bool,
 }
 
 #[derive(Clone)]
@@ -1274,6 +1629,8 @@ pub(super) struct ProjectilePendingSpri {
     pub(super) pos: [f32; 3],
     pub(super) img_idx: usize,
     pub(super) size: [f32; 2],
+    pub(super) anchor: [f32; 2],
+    pub(super) rot_rad: f32,
     pub(super) tint: [f32; 4],
 }
 
@@ -1281,6 +1638,8 @@ pub(super) struct M3ProjectileSprites {
     pub(super) images: Vec<image::RgbaImage>,
     pub(super) offsets: Vec<(i16, i16)>,
     pub(super) spri_entries: HashMap<FourCC, Option<ProjectileSpriEntry>>,
+    pub(super) proj_birth_ticks: HashMap<usize, (FourCC, u32)>,
+    pub(super) last_tick: Option<u32>,
     pub(super) atlas: Option<TextureAtlas>,
     pub(super) dirty: bool,
     pub(super) instances_buf: DynamicBillboardBuffer,
@@ -1294,6 +1653,8 @@ impl M3ProjectileSprites {
             images: Vec::new(),
             offsets: Vec::new(),
             spri_entries: HashMap::new(),
+            proj_birth_ticks: HashMap::new(),
+            last_tick: None,
             atlas: None,
             dirty: false,
             instances_buf: DynamicBillboardBuffer::default(),
@@ -1309,12 +1670,12 @@ impl M3ProjectileSprites {
     ) -> Option<&ProjectileSpriEntry> {
         if !self.spri_entries.contains_key(&spri_id) {
             let loaded = tag_data(archive, b"spri", spri_id)
-                .and_then(|raw| SpriTag::from_bytes(&raw).ok())
+                .and_then(|raw| SpriDef::from_bytes(&raw))
                 .and_then(|spri| {
-                    let mut layer_entries: Vec<Option<(usize, [f32; 2])>> =
-                        Vec::with_capacity(spri.layers.len());
+                    let mut layer_entries = Vec::with_capacity(spri.layers.len());
                     for layer in &spri.layers {
-                        let loaded_layer = layer.texture_stack.and_then(|txst_id| {
+                        let loaded_layer = layer.texture_stack.and_then(|txst_bytes| {
+                            let txst_id = FourCC::new(txst_bytes);
                             let (w, h, rgba) = decode_txst_m3_spri_rgba_at(
                                 archive,
                                 txst_id,
@@ -1322,78 +1683,76 @@ impl M3ProjectileSprites {
                                 layer.texture_index as usize,
                             )?;
                             let img = image::RgbaImage::from_raw(w, h, rgba)?;
-                            let min_x = layer
-                                .quad_xy
-                                .iter()
-                                .map(|p| p[0])
-                                .fold(f32::INFINITY, f32::min);
-                            let max_x = layer
-                                .quad_xy
-                                .iter()
-                                .map(|p| p[0])
-                                .fold(f32::NEG_INFINITY, f32::max);
-                            let min_y = layer
-                                .quad_xy
-                                .iter()
-                                .map(|p| p[1])
-                                .fold(f32::INFINITY, f32::min);
-                            let max_y = layer
-                                .quad_xy
-                                .iter()
-                                .map(|p| p[1])
-                                .fold(f32::NEG_INFINITY, f32::max);
-                            let bw = (max_x - min_x).abs().clamp(0.08, 4.0);
-                            let bh = (max_y - min_y).abs().clamp(0.08, 4.0);
+                            let bw = layer.base_size[0].clamp(0.08, 4.0);
+                            let bh = layer.base_size[1].clamp(0.08, 4.0);
                             let idx = self.images.len();
                             self.images.push(img);
                             self.offsets.push(((w / 2) as i16, (h / 2) as i16));
                             self.dirty = true;
-                            Some((idx, [bw, bh]))
+                            Some((idx, [bw, bh], layer.anchor))
                         });
                         layer_entries.push(loaded_layer);
                     }
 
+                    let first_valid = layer_entries.iter().flatten().next().copied();
                     let mut variants = Vec::new();
-                    for anim in &spri.animations {
-                        let layer_idx = anim.layer_indices.first().copied().unwrap_or(0) as usize;
-                        let Some(&(img_idx, base_size)) = layer_entries
-                            .get(layer_idx)
+                    for anim in &spri.anims {
+                        let first_layer_idx = anim.layer_indices.first().copied().unwrap_or(0);
+                        let Some((img_idx, base_size, fallback_anchor)) = layer_entries
+                            .get(first_layer_idx)
                             .and_then(Option::as_ref)
-                            .or_else(|| layer_entries.iter().flatten().next())
+                            .copied()
+                            .or(first_valid)
                         else {
                             continue;
                         };
-                        let dur_sum: u32 = anim
-                            .durations
-                            .iter()
-                            .copied()
-                            .fold(0u32, u32::saturating_add);
-                        let lifetime_ticks = if dur_sum > 0 {
-                            dur_sum
-                        } else if anim.duration > 0 {
-                            anim.duration
-                        } else {
-                            12
-                        };
+                        let mut layer_img_indices = Vec::with_capacity(anim.layer_indices.len());
+                        let mut layer_base_sizes = Vec::with_capacity(anim.layer_indices.len());
+                        let mut layer_anchors = Vec::with_capacity(anim.layer_indices.len());
+                        for &li in &anim.layer_indices {
+                            let (l_idx, l_sz, l_anc) = layer_entries
+                                .get(li)
+                                .and_then(Option::as_ref)
+                                .copied()
+                                .unwrap_or((img_idx, base_size, fallback_anchor));
+                            layer_img_indices.push(l_idx);
+                            layer_base_sizes.push(l_sz);
+                            layer_anchors.push(l_anc);
+                        }
+                        let durations: Vec<u32> =
+                            anim.durations.iter().map(|&d| d.max(0) as u32).collect();
+                        let dur_sum: u32 =
+                            durations.iter().copied().fold(0u32, u32::saturating_add);
+                        let lifetime_ticks = if dur_sum > 0 { dur_sum } else { 12 };
                         variants.push(ProjectileSpriVariant {
                             img_idx,
                             base_size,
+                            layer_img_indices,
+                            layer_base_sizes,
+                            layer_anchors,
                             colors: anim.colors.clone(),
                             scales: anim.scales.clone(),
-                            durations: anim.durations.clone(),
+                            rotations_rad: anim.rotations_rad.clone(),
+                            durations,
                             lifetime_ticks,
+                            one_shot: (anim.flags & 2) != 0,
                         });
                     }
                     if variants.is_empty()
-                        && let Some(&(img_idx, base_size)) = layer_entries.iter().flatten().next()
+                        && let Some((img_idx, base_size, anchor)) = first_valid
                     {
                         variants.push(ProjectileSpriVariant {
                             img_idx,
                             base_size,
+                            layer_img_indices: vec![img_idx],
+                            layer_base_sizes: vec![base_size],
+                            layer_anchors: vec![anchor],
                             colors: vec![[1.0, 1.0, 1.0, 1.0]],
                             scales: vec![1.0],
+                            rotations_rad: vec![0.0],
                             durations: vec![12],
                             lifetime_ticks: 12,
+                            one_shot: false,
                         });
                     }
                     if variants.is_empty() {
@@ -1424,6 +1783,10 @@ impl M3ProjectileSprites {
         let mut pending = std::mem::take(&mut self.scratch_pending);
         pending.clear();
         let sim_tick = snapshot.tick;
+        if self.last_tick.is_some_and(|prev| sim_tick < prev) {
+            self.proj_birth_ticks.clear();
+        }
+        self.last_tick = Some(sim_tick);
 
         for ev in &snapshot.sprite_contrails {
             let age = sim_tick.saturating_sub(ev.tick);
@@ -1443,32 +1806,61 @@ impl M3ProjectileSprites {
             if age > variant.lifetime_ticks {
                 continue;
             }
-            let t = (age as f32 + 0.5) / (variant.lifetime_ticks as f32 + 1.0);
+            let t = ((age as f32) + alpha.clamp(0.0, 1.0)) / (variant.lifetime_ticks as f32 + 1.0);
+            let kf_len = variant.colors.len().max(1);
+            let (i0, i1, frac) = keyframe_segment(&variant.durations, kf_len, t);
             let kf_scale = sample_keyframe_scale(&variant.scales, &variant.durations, t).max(0.15);
             let tint = sample_keyframe_color(&variant.colors, &variant.durations, t);
             if tint[3] <= 0.01 && tint[0] <= 0.01 && tint[1] <= 0.01 && tint[2] <= 0.01 {
                 continue;
             }
+            let img_idx = variant
+                .layer_img_indices
+                .get(i0)
+                .copied()
+                .unwrap_or(variant.img_idx);
+            let base_size = variant
+                .layer_base_sizes
+                .get(i0)
+                .copied()
+                .unwrap_or(variant.base_size);
+            let anchor = variant.layer_anchors.get(i0).copied().unwrap_or([0.5, 0.5]);
+            let r0 = variant.rotations_rad.get(i0).copied().unwrap_or(0.0);
+            let r1 = variant.rotations_rad.get(i1).copied().unwrap_or(r0);
+            let rot_rad = -(r0 + (r1 - r0) * frac).rem_euclid(std::f32::consts::TAU);
             pending.push(ProjectilePendingSpri {
                 pos: world_pos,
-                img_idx: variant.img_idx,
-                size: [
-                    variant.base_size[0] * kf_scale,
-                    variant.base_size[1] * kf_scale,
-                ],
+                img_idx,
+                size: [base_size[0] * kf_scale, base_size[1] * kf_scale],
+                anchor,
+                rot_rad,
                 tint,
             });
         }
 
+        let mut seen_sprite_projs: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
         for (proj_idx, p) in snapshot.projectiles.iter().enumerate() {
+            if p.skmd_tag.is_some() {
+                continue;
+            }
             let Some(spri_id) = p.spri_tag else {
                 continue;
             };
+            seen_sprite_projs.insert(p.object_index);
+            let birth_tick = match self.proj_birth_ticks.get(&p.object_index).copied() {
+                Some((tag, bt)) if tag == p.proj_tag => bt,
+                _ => {
+                    self.proj_birth_ticks
+                        .insert(p.object_index, (p.proj_tag, sim_tick));
+                    sim_tick
+                }
+            };
             let prev_p = prev_snapshot.and_then(|ps| {
                 let &pi = prev_proj_lookup.get(&p.object_index)?;
-                ps.projectiles
-                    .get(pi)
-                    .filter(|pp| pp.proj_tag == p.proj_tag)
+                ps.projectiles.get(pi).filter(|pp| {
+                    pp.proj_tag == p.proj_tag && pp.object_generation == p.object_generation
+                })
             });
             let (world_pos, _) = interpolate_fixed_pos(
                 &map.mesh.mesh,
@@ -1485,24 +1877,50 @@ impl M3ProjectileSprites {
                 continue;
             };
             let variant = &entry.variants[proj_idx % entry.variants.len()];
-            let t = 0.35f32;
-            let kf_scale = sample_keyframe_scale(&variant.scales, &variant.durations, t).max(0.25);
+            let age_f = sim_tick.saturating_sub(birth_tick) as f32 + alpha.clamp(0.0, 1.0);
+            let span = variant.lifetime_ticks.max(1) as f32;
+            let t = if variant.one_shot {
+                (age_f / span).clamp(0.0, 1.0)
+            } else {
+                (age_f / span).fract()
+            };
+            let kf_len = variant.colors.len().max(1);
+            let (i0, i1, frac) = keyframe_segment(&variant.durations, kf_len, t);
+            let kf_scale = sample_keyframe_scale(&variant.scales, &variant.durations, t).max(0.05);
             let tint = sample_keyframe_color(&variant.colors, &variant.durations, t);
             let scale = if p.scale > 0 {
                 f32::from(p.scale) / 256.0
             } else {
                 1.0
             };
+            let img_idx = variant
+                .layer_img_indices
+                .get(i0)
+                .copied()
+                .unwrap_or(variant.img_idx);
+            let base_size = variant
+                .layer_base_sizes
+                .get(i0)
+                .copied()
+                .unwrap_or(variant.base_size);
+            let anchor = variant.layer_anchors.get(i0).copied().unwrap_or([0.5, 0.5]);
+            let r0 = variant.rotations_rad.get(i0).copied().unwrap_or(0.0);
+            let r1 = variant.rotations_rad.get(i1).copied().unwrap_or(r0);
+            let rot_rad = -(r0 + (r1 - r0) * frac).rem_euclid(std::f32::consts::TAU);
             pending.push(ProjectilePendingSpri {
                 pos: world_pos,
-                img_idx: variant.img_idx,
+                img_idx,
                 size: [
-                    variant.base_size[0] * kf_scale * scale,
-                    variant.base_size[1] * kf_scale * scale,
+                    base_size[0] * kf_scale * scale,
+                    base_size[1] * kf_scale * scale,
                 ],
+                anchor,
+                rot_rad,
                 tint,
             });
         }
+        self.proj_birth_ticks
+            .retain(|k, _| seen_sprite_projs.contains(k));
 
         if self.dirty && !self.images.is_empty() {
             self.atlas = Some(create_atlas_from_images_with_offsets(
@@ -1529,8 +1947,8 @@ impl M3ProjectileSprites {
                     uv_min: frame.uv_min,
                     uv_max: frame.uv_max,
                     tint: item.tint,
-                    anchor: [0.5, 0.5],
-                    media: [0.0; 4],
+                    anchor: item.anchor,
+                    media: [item.rot_rad, 0.0, 0.0, 0.0],
                     shade_kpqr: [1.0, 0.0, 0.0, 0.0],
                     shade_xyz: [0.0; 4],
                 });
@@ -1636,27 +2054,325 @@ pub(super) fn m3_terrain_type_at(
         return None;
     }
     let idx = row as usize * usize::from(mesh.cell_width) + col as usize;
-    let cell = mesh.cells.get(idx)?;
-    let (hi, lo) = cell.terrain_types();
-    let sx = x & 0x1ff;
-    let sy = y & 0x1ff;
-    let low_tri = if ((col ^ row) & 1) != 0 {
-        sy >= 0x200 - sx
-    } else {
-        sy <= sx
-    };
-    Some(usize::from(if low_tri { lo } else { hi }))
+    if idx >= mesh.cells.len() {
+        return None;
+    }
+    Some(mandrake_m3_sim::monsters::get_mesh_terrain_type(mesh, x, y))
 }
 
 pub(super) fn m3_marker_kind_for_slot(
     mesh: &mandrake_tag::mesh::MeshTag,
     x: i32,
     y: i32,
+    impassable_mask: u16,
     default_kind: M3GroundMarkerKind,
 ) -> M3GroundMarkerKind {
     match m3_terrain_type_at(mesh, x, y) {
-        None | Some(1 | 7) => M3GroundMarkerKind::Impassable,
-        Some(_) => default_kind,
+        Some(terrain) if terrain < 16 && (impassable_mask & (1u16 << terrain)) == 0 => default_kind,
+        _ => M3GroundMarkerKind::Impassable,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CachedLightningDef {
+    pub(super) def: M3LightningDef,
+    pub(super) body_slot: Option<M3LightningTextureSlot>,
+    pub(super) branch_slot: Option<M3LightningTextureSlot>,
+}
+
+pub(super) struct M3LightningSystem {
+    pub(super) renderer: M3LightningRenderer,
+    pub(super) defs: HashMap<FourCC, CachedLightningDef>,
+    pub(super) scratch_draws: Vec<M3LightningBoltDraw>,
+    pub(super) rng: LocalRng,
+}
+
+impl M3LightningSystem {
+    pub(super) fn new(
+        archive: &TagArchive,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene_bind_group_layout: &wgpu::BindGroupLayout,
+        config: &RenderPipelineConfig,
+    ) -> Option<Self> {
+        let mut defs = HashMap::new();
+        let mut slot_cache: HashMap<(FourCC, usize), M3LightningTextureSlot> = HashMap::new();
+        let mut layers: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+        let mut txst_cache: HashMap<FourCC, Option<TxstTag>> = HashMap::new();
+
+        let mut resolve_slot = |txst_id: FourCC,
+                                stack_index: i16|
+         -> Option<M3LightningTextureSlot> {
+            let stack_idx = usize::try_from(stack_index).ok()?;
+            if let Some(&slot) = slot_cache.get(&(txst_id, stack_idx)) {
+                return Some(slot);
+            }
+            let txst = txst_cache
+                .entry(txst_id)
+                .or_insert_with(|| {
+                    tag_data(archive, b"txst", txst_id).and_then(|d| TxstTag::from_bytes(&d).ok())
+                })
+                .as_ref()?;
+            let stack = txst.stacks.get(stack_idx)?;
+            let tex = stack.textures.first()?;
+            let rgba = tex.decode_rgba().ok()?;
+            let w = u32::from(tex.width);
+            let h = u32::from(tex.height);
+            let layer = u32::try_from(layers.len()).ok()?;
+            layers.push((w, h, rgba));
+            let slot = M3LightningTextureSlot {
+                layer,
+                aspect_shift: M3LightningTextureSlot::aspect_shift_for_dims(w, h),
+            };
+            slot_cache.insert((txst_id, stack_idx), slot);
+            Some(slot)
+        };
+
+        for entry in archive.find_tags_by_type(FourCC(*b"ligh")) {
+            let Ok(raw) = archive.get_tag_data(entry) else {
+                continue;
+            };
+            let Some(def) = M3LightningDef::from_bytes(&raw) else {
+                continue;
+            };
+            let txst_id = FourCC::new(def.txst_tag);
+            let body_slot = resolve_slot(txst_id, def.body_stack_index);
+            let branch_slot = resolve_slot(txst_id, def.branch_stack_index);
+            if body_slot.is_none() && branch_slot.is_none() {
+                continue;
+            }
+            defs.insert(
+                entry.tag_id,
+                CachedLightningDef {
+                    def,
+                    body_slot,
+                    branch_slot,
+                },
+            );
+        }
+
+        if defs.is_empty() || layers.is_empty() {
+            return None;
+        }
+        let renderer =
+            M3LightningRenderer::new(device, queue, scene_bind_group_layout, config, &layers)?;
+        Some(Self {
+            renderer,
+            defs,
+            scratch_draws: Vec::new(),
+            rng: LocalRng::new(0x4c49_4748),
+        })
+    }
+
+    pub(super) fn update(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh: &mandrake_tag::mesh::MeshTag,
+        bolts: &[M3LightningSnapshot],
+        camera_pos: [f32; 3],
+    ) {
+        if bolts.is_empty() {
+            self.renderer.clear();
+            return;
+        }
+        self.scratch_draws.clear();
+        for bolt in bolts {
+            let Some(&cached) = self.defs.get(&bolt.ligh_tag) else {
+                continue;
+            };
+            self.scratch_draws.push(M3LightningBoltDraw {
+                def: cached.def,
+                body_slot: cached.body_slot,
+                branch_slot: cached.branch_slot,
+                origin: bolt.origin,
+                dest: bolt.dest,
+                cp1: bolt.cp1,
+                cp2: bolt.cp2,
+                age: bolt.age,
+                state_ticks: bolt.state_ticks,
+                state: bolt.state,
+                segments: bolt.segments,
+            });
+        }
+        if self.scratch_draws.is_empty() {
+            self.renderer.clear();
+            return;
+        }
+        self.renderer.update(
+            device,
+            queue,
+            (mesh.cell_width, mesh.cell_height),
+            &self.scratch_draws,
+            camera_pos,
+            &mut self.rng,
+        );
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.renderer.clear();
+    }
+
+    pub(super) fn has_vertices(&self) -> bool {
+        self.renderer.has_vertices()
+    }
+}
+
+const MONSTER_FLAG_AIRBORNE_MASK: u32 = 0x0c;
+const DEFAULT_FOOTPRINT_RADIUS_FIXED: i32 = 128;
+
+#[derive(Clone, Copy, Debug)]
+struct MonsterFootprintProps {
+    grounded: bool,
+    radius_fixed: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MonsterFootprintTrack {
+    last_x: i32,
+    last_y: i32,
+    accum_dist: i32,
+    left_foot: bool,
+    last_seen_tick: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FootprintStamp {
+    pub(super) fixed_x: i32,
+    pub(super) fixed_y: i32,
+    pub(super) intensity: u8,
+}
+
+pub(super) struct M3FootprintTracker {
+    mons_cache: HashMap<FourCC, MonsterFootprintProps>,
+    tracks: HashMap<usize, MonsterFootprintTrack>,
+    last_tick: Option<u32>,
+    rng: LocalRng,
+}
+
+impl Default for M3FootprintTracker {
+    fn default() -> Self {
+        Self {
+            mons_cache: HashMap::new(),
+            tracks: HashMap::new(),
+            last_tick: None,
+            rng: LocalRng::new(0x4650_524e),
+        }
+    }
+}
+
+impl M3FootprintTracker {
+    fn monster_props(&mut self, archive: &TagArchive, mons_tag: FourCC) -> MonsterFootprintProps {
+        *self.mons_cache.entry(mons_tag).or_insert_with(|| {
+            let Some(raw) = tag_data(archive, b"mons", mons_tag) else {
+                return MonsterFootprintProps {
+                    grounded: true,
+                    radius_fixed: DEFAULT_FOOTPRINT_RADIUS_FIXED,
+                };
+            };
+            let Ok(mons) = mandrake_tag::m3::M3MonsterVisuals::from_bytes(&raw) else {
+                return MonsterFootprintProps {
+                    grounded: true,
+                    radius_fixed: DEFAULT_FOOTPRINT_RADIUS_FIXED,
+                };
+            };
+            let grounded = (mons.flags & MONSTER_FLAG_AIRBORNE_MASK) == 0;
+            MonsterFootprintProps {
+                grounded,
+                radius_fixed: DEFAULT_FOOTPRINT_RADIUS_FIXED,
+            }
+        })
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        archive: &TagArchive,
+        snap: &M3SimSnapshot,
+        out: &mut Vec<FootprintStamp>,
+    ) -> bool {
+        out.clear();
+        let rewound = self.last_tick.is_some_and(|prev| snap.tick < prev);
+        if rewound {
+            self.tracks.clear();
+            self.last_tick = None;
+        }
+        if self.last_tick == Some(snap.tick) {
+            return false;
+        }
+        self.last_tick = Some(snap.tick);
+
+        for m in &snap.monsters {
+            if !m.alive || !m.active || m.submerged {
+                self.tracks.remove(&m.monster_index);
+                continue;
+            }
+            let props = self.monster_props(archive, m.mons_tag);
+            if !props.grounded {
+                continue;
+            }
+            let radius = if m.scale > 0 {
+                (props.radius_fixed * i32::from(m.scale)) >> 8
+            } else {
+                props.radius_fixed
+            }
+            .max(48);
+
+            let Some(track) = self.tracks.get_mut(&m.monster_index) else {
+                self.tracks.insert(
+                    m.monster_index,
+                    MonsterFootprintTrack {
+                        last_x: m.x,
+                        last_y: m.y,
+                        accum_dist: 0,
+                        left_foot: (m.monster_index & 1) != 0,
+                        last_seen_tick: snap.tick,
+                    },
+                );
+                continue;
+            };
+
+            let dx = m.x.saturating_sub(track.last_x);
+            let dy = m.y.saturating_sub(track.last_y);
+            track.last_x = m.x;
+            track.last_y = m.y;
+            track.last_seen_tick = snap.tick;
+
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let step = (dx as f32).hypot(dy as f32).round() as i32;
+            if step > 1024 {
+                track.accum_dist = 0;
+                continue;
+            }
+
+            track.accum_dist = track.accum_dist.saturating_add(step);
+            let stride = ((radius * 3) / 2).clamp(128, 256);
+            let lateral = (radius / 2).clamp(32, 192) as f32;
+
+            while track.accum_dist >= stride {
+                track.accum_dist -= stride;
+                track.left_foot = !track.left_foot;
+                let side_angle =
+                    m.facing
+                        .wrapping_add(if track.left_foot { 0x4000 } else { 0xc000 });
+                let radians = (f32::from(side_angle) / 65536.0) * std::f32::consts::TAU;
+                let fx = m.x.saturating_add((radians.cos() * lateral).round() as i32);
+                let fy = m.y.saturating_add((radians.sin() * lateral).round() as i32);
+                let jitter = (self.rng.next_u16() & 15) as u8;
+                out.push(FootprintStamp {
+                    fixed_x: fx,
+                    fixed_y: fy,
+                    intensity: 80u8.saturating_add(jitter),
+                });
+            }
+        }
+
+        if (snap.tick & 63) == 0 {
+            self.tracks.retain(|_, t| t.last_seen_tick == snap.tick);
+        }
+
+        rewound
     }
 }
 
@@ -1777,5 +2493,66 @@ mod tests {
             ),
             "lpgr without dies_below_surface must remain lit"
         );
+    }
+
+    #[test]
+    fn grsp_keyframe_sampling_interpolates_color_and_scale() {
+        let colors = [[0.15, 0.25, 0.0, 0.0], [0.0, 0.25, 0.1, 0.0]];
+        let scales = [0.75, 1.25];
+
+        let (c0, s0) = sample_grsp_keyframe(&colors, &scales, 0.0);
+        assert_eq!(c0, [0.15, 0.25, 0.0, 0.0]);
+        assert!((s0 - 0.75).abs() < 1e-5);
+
+        let (cmid, smid) = sample_grsp_keyframe(&colors, &scales, 0.25);
+        assert!((cmid[0] - 0.075).abs() < 1e-5);
+        assert!((cmid[1] - 0.25).abs() < 1e-5);
+        assert!((cmid[2] - 0.05).abs() < 1e-5);
+        assert_eq!(cmid[3], 0.0);
+        assert!((smid - 1.0).abs() < 1e-5);
+
+        let (def_c, def_s) = sample_grsp_keyframe(&[], &[], 0.5);
+        assert_eq!(def_c, [1.0; 4]);
+        assert_eq!(def_s, 1.0);
+    }
+
+    #[test]
+    fn weather_density_and_count_apply_mult_and_clock() {
+        assert_eq!(effective_weather_density(None, 0x100), 0xffff);
+        assert_eq!(effective_weather_density(Some(0x8000), 0x100), 0x8000);
+        assert_eq!(effective_weather_density(None, 0x080), 0x7fff);
+        assert_eq!(effective_weather_density(None, 0), 0);
+        assert_eq!(effective_weather_density(Some(0x8000), 0x200), 0xffff);
+
+        assert_eq!(target_weather_count(600, 0xffff), 599);
+        assert_eq!(target_weather_count(600, 0x8000), 300);
+        assert_eq!(target_weather_count(600, 0), 0);
+    }
+
+    #[test]
+    fn cell_has_open_water_requires_media_flags_and_surface_above_terrain() {
+        let mut cell = mandrake_tag::Myth2Cell {
+            physical_height: -1248,
+            media_height: -1152,
+            flags: 0x0066,
+            ..Default::default()
+        };
+        assert!(!cell_has_open_water(&cell));
+
+        cell.flags = 0x0800;
+        assert!(cell_has_open_water(&cell));
+
+        cell.flags = 0x1000;
+        assert!(cell_has_open_water(&cell));
+
+        cell.flags = 0x3800;
+        assert!(cell_has_open_water(&cell));
+
+        cell.flags = 0x4800;
+        assert!(!cell_has_open_water(&cell));
+
+        cell.flags = 0x3800;
+        cell.media_height = cell.physical_height;
+        assert!(!cell_has_open_water(&cell));
     }
 }

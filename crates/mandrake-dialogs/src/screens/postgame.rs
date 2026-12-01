@@ -309,7 +309,7 @@ mod tests {
                 save_film,
                 quit: true,
             },
-            save_film: None,
+            ..Postgame::default()
         }
     }
 

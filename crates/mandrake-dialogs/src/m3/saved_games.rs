@@ -1,13 +1,15 @@
 use mandrake_common::FourCC;
-use mandrake_session::{Action, Overlay, SaveGame, SavedGames, Screen, Snapshot, Text};
+use mandrake_session::{
+    Action, Overlay, SaveDetails, SaveGame, SavedGames, Screen, Snapshot, Text,
+};
 use mandrake_tag::font::text_flags;
 
 use super::modals::follow_yesno;
 use super::{
-    DIBA, PARCHMENT_HEADER_INK, PARCHMENT_INK, open_panel, open_parchment_panel,
+    DIBA, PARCHMENT_HEADER_INK, PARCHMENT_INK, format_difficulty, open_panel, open_parchment_panel,
     set_preview_snapshot, style_button_colored, style_parchment_list, style_static_colored,
 };
-use crate::core::{DialogStack, dialog_flags};
+use crate::core::{Dialog, DialogStack, dialog_flags};
 use crate::resources::Resources;
 use crate::screens::{OpenScreen, ScreenFrame};
 
@@ -81,6 +83,82 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 
 fn snap_key(snap: Option<&Snapshot>) -> Option<SnapKey> {
     snap.map(|s| (s.width, s.height, s.rgba.len(), hash_bytes(&s.rgba)))
+}
+
+fn difficulty_prefix(res: &mut Resources) -> Vec<u8> {
+    // Work around `bina:savg` item 8 referencing `;load;4` ("Delete") instead of `;load;3`.
+    let prefix = res.raw_string_line(FourCC(*b"load"), 3);
+    if prefix.is_empty() {
+        b"DIFFICULTY:".to_vec()
+    } else {
+        prefix.to_vec()
+    }
+}
+
+fn format_difficulty_line(prefix: &[u8], difficulty: Option<i16>, res: &mut Resources) -> Vec<u8> {
+    let Some(diff) = difficulty else {
+        return Vec::new();
+    };
+    let label = format_difficulty(diff, res);
+    let mut out = prefix.to_vec();
+    if !label.is_empty() {
+        out.push(b' ');
+        out.extend_from_slice(&label);
+    }
+    out
+}
+
+fn apply_save_details(
+    dialog: &mut Dialog,
+    items: [i16; 4],
+    diff_prefix: &[u8],
+    details: Option<&SaveDetails>,
+    fallback_date: &[u8],
+    res: &mut Resources,
+) {
+    let [level_id, level_date_id, save_date_id, diff_id] = items;
+    if let Some(d) = details {
+        dialog.set_static_text(level_id, &d.level.0);
+        dialog.set_static_text(level_date_id, &d.level_date.0);
+        let save_date = if d.save_date.0.is_empty() {
+            fallback_date
+        } else {
+            &d.save_date.0
+        };
+        dialog.set_static_text(save_date_id, save_date);
+        let diff = format_difficulty_line(diff_prefix, d.difficulty, res);
+        dialog.set_static_text(diff_id, &diff);
+    } else {
+        dialog.set_static_text(level_id, b"");
+        dialog.set_static_text(level_date_id, b"");
+        dialog.set_static_text(save_date_id, fallback_date);
+        dialog.set_static_text(diff_id, b"");
+    }
+}
+
+fn format_replace_prompt(existing: &[u8], res: &mut Resources) -> (Vec<u8>, Vec<u8>) {
+    let title = res.raw_string_line(FourCC(*b"save"), 5).to_vec();
+    let title = if title.is_empty() {
+        b"Saved Game Already Exists".to_vec()
+    } else {
+        title
+    };
+    let template = res.raw_string_line(FourCC(*b"save"), 6);
+    let msg = if let Some(pos) = template.windows(2).position(|w| w == b"%s") {
+        let mut out = Vec::with_capacity(template.len() - 2 + existing.len());
+        out.extend_from_slice(&template[..pos]);
+        out.extend_from_slice(existing);
+        out.extend_from_slice(&template[pos + 2..]);
+        out
+    } else if !template.is_empty() {
+        template.to_vec()
+    } else {
+        let mut out = b"Replace \"".to_vec();
+        out.extend_from_slice(existing);
+        out.extend_from_slice(b"\"?");
+        out
+    };
+    (title, msg)
 }
 
 pub fn open_load(
@@ -165,10 +243,13 @@ pub fn open_load(
         stack.push(loaf);
     }
 
+    let diff_prefix = difficulty_prefix(res);
     let mut screen = LoadScreen {
         names: Vec::new(),
         selected: None,
         date: Text::default(),
+        details: None,
+        diff_prefix,
         snapshot: None,
         delete_open: false,
     };
@@ -180,6 +261,8 @@ struct LoadScreen {
     names: Vec<Text>,
     selected: Option<usize>,
     date: Text,
+    details: Option<SaveDetails>,
+    diff_prefix: Vec<u8>,
     snapshot: Option<SnapKey>,
     delete_open: bool,
 }
@@ -198,9 +281,11 @@ impl LoadScreen {
             }
         }
 
-        if self.selected != data.selected || self.date != data.date {
+        if self.selected != data.selected || self.date != data.date || self.details != data.details
+        {
             self.selected = data.selected;
             self.date = data.date.clone();
+            self.details = data.details.clone();
             if let Some(loae) = stack.find_mut(LOAE)
                 && let Some(list) = loae.list_mut(LOAE_LIST)
             {
@@ -216,7 +301,14 @@ impl LoadScreen {
                     .map(|n| n.0.as_slice())
                     .unwrap_or(&[]);
                 loag.set_static_text(LOAG_NAME, name);
-                loag.set_static_text(LOAG_SAVE_DATE, &data.date.0);
+                apply_save_details(
+                    loag,
+                    [LOAG_LEVEL, LOAG_LEVEL_DATE, LOAG_SAVE_DATE, LOAG_DIFFICULTY],
+                    &self.diff_prefix,
+                    data.details.as_ref(),
+                    &data.date.0,
+                    res,
+                );
             }
         }
 
@@ -385,8 +477,13 @@ pub fn open_save(
         stack.push(savf);
     }
 
+    let diff_prefix = difficulty_prefix(res);
+    let selected_row = data.names.iter().position(|n| n.0 == data.name.0);
     let mut screen = SaveScreen {
         names: Vec::new(),
+        selected_row,
+        shown_details: None,
+        diff_prefix,
         snapshot: None,
         last_name: data.name.0.clone(),
         replace_open: false,
@@ -397,15 +494,39 @@ pub fn open_save(
 
 struct SaveScreen {
     names: Vec<Text>,
+    selected_row: Option<usize>,
+    shown_details: Option<SaveDetails>,
+    diff_prefix: Vec<u8>,
     snapshot: Option<SnapKey>,
     last_name: Vec<u8>,
     replace_open: bool,
 }
 
 impl SaveScreen {
+    fn sync_details(&mut self, data: &SaveGame, res: &mut Resources, stack: &mut DialogStack) {
+        let active = self
+            .selected_row
+            .and_then(|r| data.save_details.get(r))
+            .or(data.details.as_ref());
+        if self.shown_details.as_ref() != active {
+            self.shown_details = active.cloned();
+            if let Some(savg) = stack.find_mut(SAVG) {
+                apply_save_details(
+                    savg,
+                    [SAVG_LEVEL, SAVG_LEVEL_DATE, SAVG_SAVE_DATE, SAVG_DIFFICULTY],
+                    &self.diff_prefix,
+                    active,
+                    b"",
+                    res,
+                );
+            }
+        }
+    }
+
     fn sync(&mut self, data: &SaveGame, res: &mut Resources, stack: &mut DialogStack) {
         if self.names != data.names {
             self.names = data.names.clone();
+            self.selected_row = data.names.iter().position(|n| n.0 == self.last_name);
             if let Some(save) = stack.find_mut(SAVE)
                 && let Some(list) = save.list_mut(SAVE_LIST)
             {
@@ -413,8 +534,13 @@ impl SaveScreen {
                 for (row, name) in data.names.iter().enumerate() {
                     list.add_row(&name.0, row as i32, true);
                 }
+                match self.selected_row {
+                    Some(row) => list.select(row),
+                    None => list.clear_selection(),
+                }
             }
         }
+        self.sync_details(data, res, stack);
         let key = snap_key(data.snapshot.as_ref());
         if self.snapshot != key {
             self.snapshot = key;
@@ -437,18 +563,7 @@ impl OpenScreen for SaveScreen {
         if follow_yesno(
             &mut self.replace_open,
             data.replace.as_ref(),
-            |existing, res| {
-                let title = res.raw_string_line(FourCC(*b"save"), 5).to_vec();
-                let title = if title.is_empty() {
-                    b"Saved Game Already Exists".to_vec()
-                } else {
-                    title
-                };
-                let mut msg = b"Replace \"".to_vec();
-                msg.extend_from_slice(&existing.0);
-                msg.extend_from_slice(b"\"?");
-                (title, msg)
-            },
+            |existing, res| format_replace_prompt(&existing.0, res),
             Action::ReplaceSave,
             frame.res,
             frame.stack,
@@ -469,10 +584,14 @@ impl OpenScreen for SaveScreen {
                         .find(SAVE)
                         .and_then(|d| d.selected_list_value(SAVE_LIST))
                         .and_then(|v| usize::try_from(v).ok());
-                    if let Some(name) = row.and_then(|r| data.names.get(r)) {
+                    if let Some(r) = row
+                        && let Some(name) = data.names.get(r)
+                    {
+                        self.selected_row = Some(r);
                         if let Some(save) = frame.stack.find_mut(SAVE) {
                             save.set_edit_text(SAVE_EDIT, &name.0);
                         }
+                        self.sync_details(data, frame.res, frame.stack);
                         if double_click && mandrake_session::saves::save_name_ok(&name.0) {
                             frame.out.actions.push(Action::SaveGameAs(name.clone()));
                         }
@@ -504,6 +623,8 @@ impl OpenScreen for SaveScreen {
                 self.last_name
                     .extend_from_slice(save.edit_text_slice(SAVE_EDIT));
             }
+            self.selected_row = data.names.iter().position(|n| n.0 == self.last_name);
+            self.sync_details(data, frame.res, frame.stack);
             if let Some(savg) = frame.stack.find_mut(SAVG) {
                 savg.set_static_text(SAVG_NAME, &self.last_name);
                 savg.set_enabled_if(
@@ -557,6 +678,8 @@ mod tests {
             names: Vec::new(),
             selected: None,
             date: Text::default(),
+            details: None,
+            diff_prefix: b"DIFFICULTY:".to_vec(),
             snapshot: None,
             delete_open: false,
         };
@@ -568,7 +691,7 @@ mod tests {
             snapshot: Some(snap_a),
             can_open: true,
             delete: true,
-            delete_save: None,
+            ..SavedGames::default()
         };
         screen.sync(&data, &mut res, &mut stack);
         let _ = stack.redraw_with_static(&res, 0);
@@ -594,6 +717,9 @@ mod tests {
         let (mut res, mut stack) = make_preview_stack(SAVF);
         let mut screen = SaveScreen {
             names: Vec::new(),
+            selected_row: None,
+            shown_details: None,
+            diff_prefix: b"DIFFICULTY:".to_vec(),
             snapshot: None,
             last_name: Vec::new(),
             replace_open: false,
@@ -603,7 +729,7 @@ mod tests {
             names: vec![Text(b"Save A".to_vec())],
             name: Text(b"Save A".to_vec()),
             snapshot: Some(snap_a),
-            replace: None,
+            ..SaveGame::default()
         };
         screen.sync(&data, &mut res, &mut stack);
         let _ = stack.redraw_with_static(&res, 0);

@@ -285,6 +285,7 @@ fn accelerate_scenery(
             vel: [0, 0, 0],
             owner_monster: None,
             owner_object: Some(obj_idx),
+            visual_owner: None,
         };
         crate::projectiles::spawn_projectile_group_ctx(ctx, pg, obj_idx, params);
     }
@@ -320,6 +321,11 @@ fn apply_tain_capture(ctx: &mut M3SimCtx<'_>, victim_idx: usize, source: DamageS
         .get(&ctx.monsters[victim_idx].monster_tag);
     if mons_def.is_some_and(|d| (d.flags & 0x0100_0000) != 0) {
         return;
+    }
+    if let Some(ve) = ctx.visual_events.as_deref_mut()
+        && let Some(att) = source.attacker_idx
+    {
+        ve.tain_holder = Some(att);
     }
     let victim_team = ctx.monsters[victim_idx].team;
     crate::projectiles::kill_monster_ctx(ctx, victim_idx, 0x30, None, Some((source.origin, 0)));
@@ -438,6 +444,7 @@ fn damage_monster_ctx(
     let projectiles = &mut *ctx.projectiles;
     let explosions = &mut ctx.explosions;
     let team_stats = &mut *ctx.team_stats;
+    let visual_events = &mut ctx.visual_events;
     let sound = &mut ctx.sound;
     let mesh_effects = &mut ctx.mesh_effects;
     let datum_ids = &mut ctx.datum_ids;
@@ -477,7 +484,7 @@ fn damage_monster_ctx(
                 projectiles,
                 explosions: explosions.as_deref_mut(),
                 team_stats,
-                visual_events: None,
+                visual_events: visual_events.as_deref_mut(),
                 sound: sound.as_mut().map(|s| crate::snapshot::M3SoundSink {
                     tick: s.tick,
                     events: s.events,
@@ -504,7 +511,7 @@ fn damage_monster_ctx(
                     projectiles,
                     explosions: explosions.as_deref_mut(),
                     team_stats,
-                    visual_events: None,
+                    visual_events: visual_events.as_deref_mut(),
                     sound: sound.as_mut().map(|s| crate::snapshot::M3SoundSink {
                         tick: s.tick,
                         events: s.events,
@@ -742,7 +749,7 @@ fn damage_monster_ctx(
                     projectiles,
                     explosions: explosions.as_deref_mut(),
                     team_stats,
-                    visual_events: None,
+                    visual_events: visual_events.as_deref_mut(),
                     sound: sound.as_mut().map(|s| crate::snapshot::M3SoundSink {
                         tick: s.tick,
                         events: s.events,
@@ -801,7 +808,7 @@ fn damage_monster_ctx(
                 projectiles,
                 explosions: explosions.as_deref_mut(),
                 team_stats,
-                visual_events: None,
+                visual_events: visual_events.as_deref_mut(),
                 sound: sound.as_mut().map(|s| crate::snapshot::M3SoundSink {
                     tick: s.tick,
                     events: s.events,

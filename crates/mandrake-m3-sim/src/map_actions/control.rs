@@ -153,6 +153,7 @@ impl MapActionRuntime {
                                     vel: [0, 0, 0],
                                     owner_monster: Some(mi),
                                     owner_object: Some(oi),
+                                    visual_owner: None,
                                 };
                                 let mut fallback_stats = HashMap::new();
                                 let stats =
@@ -190,6 +191,20 @@ impl MapActionRuntime {
                             objects[oi].hover_height = 0;
                         } else if matches!(vis_mode, 1 | 2) {
                             let _ = rng.draw(SITE_CTRL_VISI);
+                            let oi = monsters[mi].object_index;
+                            let lpgr_tag = if vis_mode == 2 {
+                                FourCC(*b"taeg")
+                            } else {
+                                FourCC(*b"teio")
+                            };
+                            self.lpgr_spawns.push((
+                                objects[oi].x,
+                                objects[oi].y,
+                                objects[oi].z,
+                                objects[oi].facing,
+                                lpgr_tag,
+                                Some(monsters[mi].unit_tag),
+                            ));
                         }
                     }
                 }

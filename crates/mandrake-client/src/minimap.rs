@@ -4,6 +4,8 @@ use crate::world_view::{MinimapStart, MinimapView, WorldView};
 
 pub const VISIBILITY_STENCILS: [(i32, i32); 4] = [(20, 22), (26, 28), (10, 12), (36, 38)];
 
+pub const M3_VISIBILITY_STENCILS: [(i32, i32); 3] = [(19, 23), (25, 29), (9, 11)];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StencilRow {
     x_offset: i32,
@@ -71,6 +73,7 @@ pub struct Visibility {
     width: i32,
     height: i32,
     stencils: Vec<Vec<StencilRow>>,
+    stencil_radii: Vec<i32>,
     accumulating: Vec<u32>,
     pub visible: Vec<u32>,
     pub explored: Vec<u32>,
@@ -81,14 +84,16 @@ pub struct Visibility {
 
 impl Visibility {
     pub fn new(width: i32, height: i32) -> Self {
+        Self::with_stencils(width, height, &VISIBILITY_STENCILS)
+    }
+
+    pub fn with_stencils(width: i32, height: i32, stencils: &[(i32, i32)]) -> Self {
         let words = (width * height / 4 / 4).max(0) as usize;
         Self {
             width,
             height,
-            stencils: VISIBILITY_STENCILS
-                .iter()
-                .map(|&(i, o)| build_stencil(i, o))
-                .collect(),
+            stencils: stencils.iter().map(|&(i, o)| build_stencil(i, o)).collect(),
+            stencil_radii: stencils.iter().map(|&(_, o)| o).collect(),
             accumulating: vec![0; words],
             visible: vec![0; words],
             explored: vec![0; words],
@@ -96,6 +101,34 @@ impl Visibility {
             sum: (0, 0),
             count: 0,
         }
+    }
+
+    pub fn reset_accumulating(&mut self) {
+        self.accumulating.fill(0);
+        self.reset_counters();
+    }
+
+    pub fn rasterize_cell(&mut self, stencil: usize, x: i32, y: i32) {
+        self.rasterize(stencil, x, y);
+    }
+
+    pub fn commit_frame(&mut self, center_override: Option<(i16, i16)>) {
+        if self.count == 0 {
+            self.reset_counters();
+            return;
+        }
+        if let Some(c) = center_override {
+            self.center = c;
+        } else {
+            let n = self.count as i16 as i32;
+            self.center = ((self.sum.0 / n) as i16, (self.sum.1 / n) as i16);
+        }
+        for (e, a) in self.explored.iter_mut().zip(&self.accumulating) {
+            *e |= *a;
+        }
+        std::mem::swap(&mut self.accumulating, &mut self.visible);
+        self.accumulating.fill(0);
+        self.reset_counters();
     }
 
     fn word_index(&self, x: i32, y: i32) -> usize {
@@ -147,7 +180,7 @@ impl Visibility {
         let Some(rows) = self.stencils.get(stencil) else {
             return;
         };
-        let radius = VISIBILITY_STENCILS[stencil].1;
+        let radius = self.stencil_radii[stencil];
         let (x0, mut cy) = (x - radius, y - radius);
         for k in 0..rows.len() {
             let row = &self.stencils[stencil][k];
@@ -554,7 +587,7 @@ pub fn centring_offset(w: i32, h: i32, x: (i16, i16), y: (i16, i16)) -> (i16, i1
     )
 }
 
-const CORNER_ROWS: [usize; 4] = [4, 2, 1, 1];
+pub(crate) const CORNER_ROWS: [usize; 4] = [4, 2, 1, 1];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fill {

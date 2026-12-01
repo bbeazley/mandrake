@@ -4,7 +4,7 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Mutex, mpsc};
 
-use mandrake_audio::{EngineChannelStatus, SharedAudio, SoundBuffer};
+use mandrake_audio::{EngineChannelStatus, REVERB_PRESETS, ReverbPreset, SharedAudio, SoundBuffer};
 use mandrake_common::FourCC;
 use mandrake_m3_sim::M3SoundEvent;
 use mandrake_session::SoundCue;
@@ -527,9 +527,16 @@ pub(crate) fn m3_listener(mesh: &MeshTag, camera: &Camera) -> SoundListener {
     SoundListener::from_observer(location, facing)
 }
 
+pub(crate) fn m3_reverb_preset(mesh_reverb: Option<i32>) -> Option<&'static ReverbPreset> {
+    let index = mesh_reverb.and_then(|v| usize::try_from(v).ok())?;
+    REVERB_PRESETS.get(index)
+}
+
 pub(crate) struct M3AudioPlayer {
     audio: Option<SharedAudio>,
     sound: MapSound,
+    reverb_preset: Option<&'static ReverbPreset>,
+    reverb_synced: bool,
 }
 
 impl M3AudioPlayer {
@@ -540,17 +547,21 @@ impl M3AudioPlayer {
         _game_dir: &Path,
     ) -> Self {
         let mut manager = SoundManager::new(LOCAL_SEED);
+        manager.sound_3d = true;
         manager.map_size = (
             i32::from(mesh.mesh.cell_width),
             i32::from(mesh.mesh.cell_height),
         );
+        let reverb_preset = m3_reverb_preset(mesh.mesh.reverb);
         let mut sound = MapSound::with_manager(manager);
+        sound.mesh_reverb = reverb_preset.and(mesh.mesh.reverb);
         if let Some(entry) = archive.find_tag_by_id(FourCC(*b"soli"), M3_GAME_SOUND_LIST)
             && let Ok(raw) = archive.get_tag_data(entry)
         {
             sound.game_sound_tags = parse_soli_tags(&raw);
         }
-        if audio.is_some() {
+        if let Some(audio) = audio.as_ref() {
+            audio.set_reverb(reverb_preset);
             let archives = [archive];
             let mut resolver = archive_resolver(&archives);
             if let Some(amso_id) = mesh.ambient_sound_tag {
@@ -580,7 +591,21 @@ impl M3AudioPlayer {
                 }
             }
         }
-        Self { audio, sound }
+        Self {
+            audio,
+            sound,
+            reverb_preset,
+            reverb_synced: false,
+        }
+    }
+
+    fn sync_reverb(&mut self, audio: &SharedAudio) {
+        if !self.reverb_synced {
+            self.reverb_synced = true;
+            if audio.reverb_preset().as_ref() != self.reverb_preset {
+                audio.set_reverb(self.reverb_preset);
+            }
+        }
     }
 
     fn resolve_sound(&mut self, archive: &TagArchive, sound_id: FourCC) -> Option<usize> {
@@ -608,6 +633,7 @@ impl M3AudioPlayer {
             let location = ev.position.map(m3_point_to_sound_world);
             self.sound
                 .play_object(index, location, None, [0; 3], listener, &audio);
+            self.sync_reverb(&audio);
         }
     }
 
@@ -636,6 +662,7 @@ impl M3AudioPlayer {
             && let Some(sound_idx) = self.resolve_sound(archive, sound_id)
         {
             self.sound.play_game_sound(sound_idx, listener, &audio);
+            self.sync_reverb(&audio);
         }
         Some(sound_id)
     }
@@ -645,12 +672,15 @@ impl M3AudioPlayer {
             return;
         };
         self.sound.update(ticks, listener, &audio);
+        self.sync_reverb(&audio);
     }
 
     pub(crate) fn stop_all(&mut self) {
         if let Some(audio) = self.audio.as_ref() {
             audio.stop_all();
+            audio.set_reverb(None);
         }
+        self.reverb_synced = false;
     }
 }
 
@@ -730,5 +760,59 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m3_reverb_preset_maps_valid_indices_and_disables_absent_or_invalid() {
+        assert_eq!(m3_reverb_preset(None), None);
+        assert_eq!(m3_reverb_preset(Some(-1)), None);
+        assert_eq!(m3_reverb_preset(Some(REVERB_PRESETS.len() as i32)), None);
+        assert_eq!(m3_reverb_preset(Some(99)), None);
+        for id in [0, 6, 8, 15, 18, 19, 25] {
+            assert_eq!(
+                m3_reverb_preset(Some(id)),
+                Some(&REVERB_PRESETS[id as usize])
+            );
+        }
+    }
+
+    #[test]
+    fn m3_audio_wires_map_reverb_and_disables_when_absent() {
+        let archive = TagArchive::from_tfl_tags("empty", Vec::new());
+        let dir = Path::new(".");
+        let listener = m3_listener(
+            &dummy_m3_mesh().mesh,
+            &Camera::new([0.0, 0.0, 0.0], 10.0, 0.0, 0.6),
+        );
+
+        let mut cave_mesh = dummy_m3_mesh();
+        cave_mesh.mesh.reverb = Some(8);
+        let shared = SharedAudio::new(44_100, 1.0);
+        let mut player = M3AudioPlayer::new(Some(shared.clone()), &archive, &cave_mesh, dir);
+        assert!(player.sound.manager.sound_3d);
+        assert_eq!(shared.reverb_preset(), Some(REVERB_PRESETS[8]));
+        player.update(1, &listener);
+        assert_eq!(shared.reverb_preset(), Some(REVERB_PRESETS[8]));
+        player.stop_all();
+        assert_eq!(shared.reverb_preset(), None);
+
+        let mut generic_mesh = dummy_m3_mesh();
+        generic_mesh.mesh.reverb = Some(0);
+        let shared = SharedAudio::new(44_100, 1.0);
+        let mut player = M3AudioPlayer::new(Some(shared.clone()), &archive, &generic_mesh, dir);
+        assert_eq!(shared.reverb_preset(), Some(REVERB_PRESETS[0]));
+        player.update(1, &listener);
+        assert_eq!(shared.reverb_preset(), Some(REVERB_PRESETS[0]));
+
+        for disabled in [None, Some(-1), Some(99)] {
+            let mut no_reverb_mesh = dummy_m3_mesh();
+            no_reverb_mesh.mesh.reverb = disabled;
+            let shared = SharedAudio::new(44_100, 1.0);
+            let mut player =
+                M3AudioPlayer::new(Some(shared.clone()), &archive, &no_reverb_mesh, dir);
+            assert_eq!(shared.reverb_preset(), None);
+            player.update(1, &listener);
+            assert_eq!(shared.reverb_preset(), None);
+        }
     }
 }

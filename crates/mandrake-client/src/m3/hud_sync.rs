@@ -26,13 +26,16 @@ pub(super) const SCRIPT_FADE_OPAQUE_THRESHOLD: f32 = 0.99;
 pub(super) const MONSTER_ACTION_DYING: u8 = 13;
 pub(super) const MONSTER_ACTION_DEAD: u8 = 14;
 pub(super) fn compute_script_fade(fade: M3FadeState, sim_tick: u32) -> Option<M3ScreenFade> {
+    let in_t = fade.fade_in_ticks.max(0) as f32;
+    let out_t = fade.fade_out_ticks.max(0) as f32;
+    if in_t <= 0.0 && out_t <= 0.0 {
+        return None;
+    }
     let elapsed = sim_tick.saturating_sub(fade.start_tick) as f32;
-    let in_t = fade.fade_in_ticks.max(1) as f32;
-    let alpha = if elapsed <= in_t {
+    let alpha = if in_t > 0.0 && elapsed < in_t {
         (elapsed / in_t) * fade.alpha
-    } else if fade.fade_out_ticks > 0 {
+    } else if out_t > 0.0 {
         let out_elapsed = elapsed - in_t;
-        let out_t = fade.fade_out_ticks as f32;
         if out_elapsed >= out_t {
             return None;
         }
@@ -40,10 +43,7 @@ pub(super) fn compute_script_fade(fade: M3FadeState, sim_tick: u32) -> Option<M3
     } else {
         fade.alpha
     };
-    (alpha > 0.001).then_some(M3ScreenFade {
-        color: fade.color,
-        alpha: alpha.clamp(0.0, 1.0),
-    })
+    (alpha > 0.001).then_some(M3ScreenFade::world(fade.color, alpha.clamp(0.0, 1.0)))
 }
 
 pub(super) const M3_ENTRY_FADE_IN_DURATION: Duration =
@@ -112,6 +112,7 @@ pub(super) fn compose_entry_fade(
             other.color[2] * weight,
         ],
         alpha: out_alpha,
+        under_hud: false,
     })
 }
 
@@ -236,12 +237,15 @@ pub(super) fn update_hud_units_interpolated_with_set(
         } else {
             selected.contains(&m.monster_id)
         };
+        let hidden_on_minimap =
+            m.team_index != 0 && snapshot.minimap_hidden_mons_tags.contains(&m.mons_tag);
         out.push(M3HudUnit {
             world_pos,
             cell_pos,
+            mons_tag: m.mons_tag,
             team: m.team_index,
             controllable: m.controllable,
-            is_ambient: m.is_ambient,
+            is_ambient: m.is_ambient || hidden_on_minimap,
             submerged: m.submerged,
             selected: is_selected,
             hovered: hovered == Some(m.monster_id),
@@ -304,6 +308,163 @@ pub(super) fn read_stli_strings(archive: &TagArchive, id: FourCC) -> Vec<String>
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+pub(super) fn read_stli_raw_lines(archive: &TagArchive, id: FourCC) -> Vec<String> {
+    let Some(raw) = tag_data(archive, b"stli", id) else {
+        return Vec::new();
+    };
+    let Ok(list) = mandrake_tag::StringListTag::from_bytes(&raw) else {
+        return Vec::new();
+    };
+    list.strings
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct M3NotificationStrings {
+    pub(super) speed_title: String,
+    pub(super) speed_labels: Vec<String>,
+    pub(super) game_paused: String,
+    pub(super) resume: String,
+    pub(super) on_label: String,
+    pub(super) off_label: String,
+    pub(super) fps_title: String,
+    pub(super) created_preset: String,
+    pub(super) preset_units_fmt: String,
+}
+
+impl Default for M3NotificationStrings {
+    fn default() -> Self {
+        Self {
+            speed_title: "Game Speed".to_owned(),
+            speed_labels: [
+                "Stopped", "1/16th", "1/8th", "1/4th", "Half", "Normal", "Double", "4x", "8x",
+                "16x",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            game_paused: "GAME PAUSED".to_owned(),
+            resume: "Resume".to_owned(),
+            on_label: "ON".to_owned(),
+            off_label: "OFF".to_owned(),
+            fps_title: "Frame Rate Debug".to_owned(),
+            created_preset: "Created Preset".to_owned(),
+            preset_units_fmt: "%d Units".to_owned(),
+        }
+    }
+}
+
+impl M3NotificationStrings {
+    pub(super) fn from_archive(archive: &TagArchive) -> Self {
+        let mut out = Self::default();
+        let inrs = read_stli_raw_lines(archive, FourCC(*b"inrs"));
+        if let Some(title) = inrs.first().filter(|s| !s.is_empty()) {
+            out.speed_title = title.clone();
+        }
+        if inrs.len() > 1 {
+            let labels: Vec<String> = inrs[1..]
+                .iter()
+                .take_while(|s| !s.is_empty())
+                .cloned()
+                .collect();
+            if !labels.is_empty() {
+                out.speed_labels = labels;
+            }
+        }
+        let inga = read_stli_raw_lines(archive, FourCC(*b"inga"));
+        if let Some(paused) = inga.get(3).filter(|s| !s.is_empty()) {
+            out.game_paused = paused.clone();
+        }
+        if let Some(resume) = inga.get(11).filter(|s| !s.is_empty()) {
+            out.resume = resume.clone();
+        }
+        let inct = read_stli_raw_lines(archive, FourCC(*b"inct"));
+        if let Some(on) = inct.get(1).filter(|s| !s.is_empty()) {
+            out.on_label = on.clone();
+        }
+        if let Some(off) = inct.get(2).filter(|s| !s.is_empty()) {
+            out.off_label = off.clone();
+        }
+        let infk = read_stli_raw_lines(archive, FourCC(*b"infk"));
+        if let Some(fps) = infk.get(8).filter(|s| !s.is_empty()) {
+            out.fps_title = fps.clone();
+        }
+        let insp = read_stli_raw_lines(archive, FourCC(*b"insp"));
+        if let Some(created) = insp.first().filter(|s| !s.is_empty()) {
+            out.created_preset = created.clone();
+        }
+        if let Some(units_fmt) = insp.get(1).filter(|s| !s.is_empty()) {
+            out.preset_units_fmt = units_fmt.clone();
+        }
+        out
+    }
+
+    pub(super) fn speed_notification(&self, speed_index: usize) -> (String, String) {
+        let value = self
+            .speed_labels
+            .get(speed_index)
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| {
+                let mult = crate::game_speed::GAME_SPEEDS
+                    .get(speed_index)
+                    .copied()
+                    .unwrap_or(0x100)
+                    >> 8;
+                format!("{mult}x")
+            });
+        (self.speed_title.clone(), value)
+    }
+
+    pub(super) fn pause_notification(&self, paused: bool) -> (String, Option<String>) {
+        if paused {
+            (self.game_paused.clone(), None)
+        } else {
+            (self.resume.clone(), None)
+        }
+    }
+
+    pub(super) fn quicksave_notification(&self, succeeded: bool) -> (String, String) {
+        let status = if succeeded { "Saved" } else { "Failed" };
+        ("Quicksave".to_owned(), status.to_owned())
+    }
+
+    pub(super) fn screenshot_notification(&self) -> (String, Option<String>) {
+        ("Screenshot Saved".to_owned(), None)
+    }
+
+    pub(super) fn toggle_notification(&self, label: &str, enabled: bool) -> (String, String) {
+        let value = if enabled {
+            self.on_label.clone()
+        } else {
+            self.off_label.clone()
+        };
+        (label.to_owned(), value)
+    }
+
+    pub(super) fn fps_notification(&self, enabled: bool) -> (String, String) {
+        self.toggle_notification(&self.fps_title, enabled)
+    }
+
+    pub(super) fn preset_created_notification(
+        &self,
+        group_idx: usize,
+        unit_count: usize,
+    ) -> (String, String) {
+        let slot = (group_idx + 1) % 10;
+        let title = format!("{} {}", self.created_preset, slot);
+        let value = if self.preset_units_fmt.contains("%d") {
+            self.preset_units_fmt
+                .replacen("%d", &unit_count.to_string(), 1)
+        } else {
+            format!("{unit_count} Units")
+        };
+        (title, value)
+    }
 }
 
 pub(super) fn load_m3_unit_names(archive: &TagArchive) -> HashMap<FourCC, M3UnitNameEntry> {
@@ -370,7 +531,7 @@ pub(super) const M3_CASUALTY_VOICE_COOLDOWN_TICKS: u32 = 90;
 
 #[derive(Default)]
 pub(super) struct M3CasualtyTracker {
-    pub(super) alive_friendly: std::collections::HashSet<i16>,
+    pub(super) alive_friendly: std::collections::HashSet<i32>,
     pub(super) initialized: bool,
     pub(super) banner_until_tick: Option<u32>,
     pub(super) banner_plural: bool,
@@ -379,28 +540,19 @@ pub(super) struct M3CasualtyTracker {
 }
 
 impl M3CasualtyTracker {
-    pub(super) fn observe_team_units(
-        &mut self,
-        tick: u32,
-        friendly_units: impl Iterator<Item = (i16, bool)>,
-    ) {
+    fn observe_alive_keys(&mut self, tick: u32, alive_keys: impl Iterator<Item = i32>) {
+        let current_alive: std::collections::HashSet<i32> = alive_keys.collect();
         if !self.initialized {
-            for (id, alive) in friendly_units {
-                if alive {
-                    self.alive_friendly.insert(id);
-                }
-            }
+            self.alive_friendly = current_alive;
             self.initialized = true;
             return;
         }
-        let mut deaths: usize = 0;
-        for (id, alive) in friendly_units {
-            if alive {
-                self.alive_friendly.insert(id);
-            } else if self.alive_friendly.remove(&id) {
-                deaths += 1;
-            }
-        }
+        let deaths = self
+            .alive_friendly
+            .iter()
+            .filter(|id| !current_alive.contains(id))
+            .count();
+        self.alive_friendly = current_alive;
         if deaths > 0 {
             self.banner_until_tick = Some(tick.saturating_add(M3_CASUALTY_BANNER_TICKS));
             let plural = deaths > 1;
@@ -427,14 +579,27 @@ impl M3CasualtyTracker {
         }
     }
 
+    pub(super) fn observe_team_units(
+        &mut self,
+        tick: u32,
+        friendly_units: impl Iterator<Item = (i16, bool)>,
+    ) {
+        self.observe_alive_keys(
+            tick,
+            friendly_units.filter_map(|(id, alive)| alive.then_some(i32::from(id))),
+        );
+    }
+
     pub(super) fn observe_snapshot(&mut self, snapshot: &M3SimSnapshot, team: i16) {
-        self.observe_team_units(
+        // Key by stable slot index because killed monsters clear their datum identifier to 0
+        // and shocked living monsters can have their datum identifier reassigned.
+        self.observe_alive_keys(
             snapshot.tick,
             snapshot
                 .monsters
                 .iter()
-                .filter(|m| m.team_index == team && !m.is_ambient)
-                .map(|m| (m.monster_id, m.alive)),
+                .filter(|m| m.team_index == team && !m.is_ambient && m.alive)
+                .map(|m| m.monster_index as i32),
         );
     }
 
@@ -549,29 +714,40 @@ pub(super) fn initial_m3_hud_state(map: &M3Map, snapshot: Option<&M3SimSnapshot>
                 let y = m.z as f32 / 512.0;
                 let pal = unit_palettes.get(m.palette_index as usize);
                 let team = pal.map_or(0, |p| p.team_index());
-                let is_ambient = pal.is_some_and(|p| {
+                let (mons_tag, is_ambient) = pal.map_or((FourCC::new([0; 4]), false), |p| {
                     let Some(u_raw) = tag_data(&map.archive, b"unit", p.tag_id) else {
-                        return false;
+                        return (FourCC::new([0; 4]), false);
                     };
                     let Ok(unit) = M3UnitTag::from_bytes(&u_raw) else {
-                        return false;
+                        return (FourCC::new([0; 4]), false);
                     };
                     let Some(m_raw) = tag_data(&map.archive, b"mons", unit.monster_tag) else {
-                        return false;
+                        return (unit.monster_tag, false);
                     };
                     let has_amb_tag = m_raw.len() >= 0x190
                         && m_raw[0x18c..0x190] != [0xff, 0xff, 0xff, 0xff]
                         && m_raw[0x18c..0x190] != [0, 0, 0, 0];
+                    let mons_flags = m_raw
+                        .get(0..4)
+                        .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                    let hidden_on_minimap = team != 0
+                        && (mons_flags
+                            & mandrake_m3_sim::data::MONS_DEF_FLAG_INVISIBLE_ON_OVERHEAD_MAP)
+                            != 0;
                     let mclass = m_raw
                         .get(0x1b6..0x1b8)
                         .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
-                    has_amb_tag || mclass == 5 || mclass == 6
+                    (
+                        unit.monster_tag,
+                        has_amb_tag || mclass == 5 || mclass == 6 || hidden_on_minimap,
+                    )
                 });
                 let controllable =
                     team == 0 && !is_ambient && pal.is_none_or(|p| (p.flags & 0x1) == 0);
                 M3HudUnit {
                     world_pos: [half_w - col, y, row - half_d],
                     cell_pos: (col, row),
+                    mons_tag,
                     team,
                     controllable,
                     is_ambient,
@@ -615,6 +791,11 @@ pub(super) fn subtitle_tracker_from_snapshot(
         {
             tracker.push(ev.tick, sub);
         }
+    }
+    if tracker.current(snapshot.tick).is_none()
+        && let Some(sub) = snapshot.subtitle.as_deref().filter(|s| !s.is_empty())
+    {
+        tracker.push(snapshot.tick, sub);
     }
     tracker
 }
@@ -911,6 +1092,50 @@ mod tests {
     }
 
     #[test]
+    fn casualty_tracker_detects_death_with_cleared_id_and_ignores_reassigned_id() {
+        let mut unit_a = make_monster(10, 0, 0, 0, true, *b"warr");
+        let unit_b = make_monster(20, 0, 0, 0, true, *b"warr");
+        let mut snap = test_snapshot(vec![unit_a.clone(), unit_b.clone()]);
+        snap.tick = 10;
+
+        let mut tracker = M3CasualtyTracker::default();
+        tracker.observe_snapshot(&snap, 0);
+        assert_eq!(tracker.current(10), None);
+
+        unit_a.monster_id = 99;
+        let mut shocked = test_snapshot(vec![unit_a.clone(), unit_b.clone()]);
+        shocked.tick = 20;
+        tracker.observe_snapshot(&shocked, 0);
+        assert_eq!(
+            tracker.current(20),
+            None,
+            "reassigning a living unit's datum identifier must not trigger a false casualty"
+        );
+        assert_eq!(tracker.poll_voice(20 + M3_CASUALTY_COALESCE_TICKS), None);
+
+        unit_a.alive = false;
+        unit_a.active = false;
+        unit_a.monster_id = 0;
+        let mut killed = test_snapshot(vec![unit_a, unit_b]);
+        killed.tick = 30;
+        tracker.observe_snapshot(&killed, 0);
+        assert_eq!(tracker.current(30).as_deref(), Some("Casualty."));
+        assert_eq!(
+            tracker.poll_voice(30 + M3_CASUALTY_COALESCE_TICKS),
+            Some(M3_GAME_SOUND_CASUALTY)
+        );
+
+        let mut team_tracker = M3CasualtyTracker::default();
+        team_tracker.observe_team_units(0, [(10, true), (20, true)].into_iter());
+        team_tracker.observe_team_units(5, [(0, false), (20, true)].into_iter());
+        assert_eq!(team_tracker.current(5).as_deref(), Some("Casualty."));
+        assert_eq!(
+            team_tracker.poll_voice(5 + M3_CASUALTY_COALESCE_TICKS),
+            Some(M3_GAME_SOUND_CASUALTY)
+        );
+    }
+
+    #[test]
     fn hud_unit_indicators_interpolate_between_prev_and_cur_snapshots() {
         let map = test_map();
         let mut prev_m = make_monster(7, 4096, 6144, 0, true, *b"bers");
@@ -1022,6 +1247,88 @@ mod tests {
         assert_eq!(
             compose_entry_fade(Some(M3ScreenFade::to_white(0.75)), 0.0),
             Some(M3ScreenFade::to_white(0.75))
+        );
+    }
+
+    #[test]
+    fn script_fade_with_zero_fade_in_starts_opaque_and_fades_out() {
+        let fade = M3FadeState {
+            color: [0.0, 0.0, 0.0],
+            alpha: 1.0,
+            fade_in_ticks: 0,
+            fade_out_ticks: 60,
+            start_tick: 0,
+        };
+        assert_eq!(
+            compute_script_fade(fade, 0),
+            Some(M3ScreenFade::world([0.0, 0.0, 0.0], 1.0))
+        );
+        let mid = compute_script_fade(fade, 30).expect("midway through fade-out");
+        assert!(mid.under_hud);
+        assert!((mid.alpha - 0.5).abs() < 0.01);
+        assert_eq!(compute_script_fade(fade, 60), None);
+
+        let mut prev_alpha = 1.0_f32;
+        for tick in 0..=60 {
+            let entry_alpha = (1.0 - (tick as f32 / 15.0)).clamp(0.0, 1.0);
+            let combined = compose_entry_fade(compute_script_fade(fade, tick), entry_alpha)
+                .map_or(0.0, |f| f.alpha);
+            assert!(
+                combined <= prev_alpha + 1e-4,
+                "fade alpha increased from {prev_alpha} to {combined} at tick {tick}"
+            );
+            prev_alpha = combined;
+        }
+        assert_eq!(prev_alpha, 0.0);
+    }
+
+    #[test]
+    fn subtitle_tracker_from_snapshot_preserves_active_subtitle_after_trigger_tick() {
+        let map = test_map();
+        let mut snap = test_snapshot(Vec::new());
+        snap.tick = 90;
+        snap.subtitle = Some("Mjarin. So now you make your move.".to_owned());
+
+        let tracker = subtitle_tracker_from_snapshot(&map.archive, &snap);
+        assert_eq!(
+            tracker.current(90),
+            Some(("Mjarin. So now you make your move.", 255))
+        );
+
+        let hud = initial_m3_hud_state(&map, Some(&snap));
+        assert_eq!(
+            hud.subtitle.as_deref(),
+            Some("Mjarin. So now you make your move.")
+        );
+        assert_eq!(hud.subtitle_alpha, 255);
+    }
+
+    #[test]
+    fn minimap_hidden_mons_flag_hides_non_allied_only() {
+        let map = test_map();
+        let hidden_tag = FourCC(*b"12wp");
+        let enemy_tag = FourCC(*b"thmy");
+
+        let ally_with_flag = make_monster(1, 4096, 4096, 0, true, hidden_tag.0);
+        let gate_obj = make_monster(2, 6144, 6144, 2, false, hidden_tag.0);
+        let real_enemy = make_monster(3, 8192, 8192, 1, false, enemy_tag.0);
+
+        let mut snap = test_snapshot(vec![ally_with_flag, gate_obj, real_enemy]);
+        snap.minimap_hidden_mons_tags = vec![hidden_tag];
+
+        let units = hud_units_from_snapshot(&map.mesh.mesh, &snap, &[], None);
+        assert_eq!(units.len(), 3);
+        assert!(
+            !units[0].is_ambient,
+            "allied team-0 unit must keep its minimap blip"
+        );
+        assert!(
+            units[1].is_ambient,
+            "non-allied unit with invisible-on-overhead-map flag must be hidden from minimap blips"
+        );
+        assert!(
+            !units[2].is_ambient,
+            "normal enemy unit must remain visible as a red minimap blip"
         );
     }
 }

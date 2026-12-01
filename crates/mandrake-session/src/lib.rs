@@ -41,7 +41,7 @@ pub use saves::{SaveFile, SaveFolder};
 pub use screen::{
     Briefing, Cutscene, DeleteFilm, DeleteSave, Difficulty, FilmDetails, Films, Hints,
     INTRO_CUTSCENE, LevelEntry, MainMenu, MenuTrack, Narration, NewGame, Overlay, Paused, Postgame,
-    PostgameExits, RenameFilm, Restoring, SaveFilm, SaveGame, SavedGames, Screen,
+    PostgameExits, RenameFilm, Restoring, SaveDetails, SaveFilm, SaveGame, SavedGames, Screen,
 };
 pub use session::Session;
 pub use text::Text;

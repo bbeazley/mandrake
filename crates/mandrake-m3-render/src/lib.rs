@@ -1,5 +1,6 @@
 pub mod detail;
 pub mod ground_marker;
+pub mod lightning;
 pub mod lpgr;
 pub mod model;
 pub mod selection;
@@ -13,6 +14,10 @@ pub use detail::{M3DetailRenderer, M3DetailTextures, M3DetailUniforms};
 pub use ground_marker::{
     M3_GROUND_MARKER_HALF_EXTENT_FIXED, M3GroundMarkerDraw, M3GroundMarkerRenderer,
     M3GroundMarkerVertex, build_ground_marker_vertices,
+};
+pub use lightning::{
+    M3LightningBoltDraw, M3LightningDef, M3LightningRenderer, M3LightningTextureSlot,
+    M3LightningVertex, build_lightning_vertices, build_lightning_vertices_into,
 };
 pub use lpgr::{
     LPGR_FLAG_DECREMENT_TARGET_ON_DEATH, LPGR_FLAG_DIES_BELOW_SURFACE, LPGR_FLAG_DIES_WHEN_EMPTY,

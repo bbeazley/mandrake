@@ -10,6 +10,54 @@ use crate::util::{normalize_vec2, validate_rgba_texture};
 
 const MAX_WATER_GRID_VERTICES: usize = 4_194_304;
 
+pub fn m3_cell_render_height(cell: &mandrake_tag::Myth2Cell) -> i32 {
+    i32::from(cell.physical_height) + i32::from(cell.model_index) + 1
+}
+
+pub(crate) fn apply_m3_render_heights(
+    vertices: &mut [mandrake_render::TerrainVertex],
+    mesh: &mandrake_tag::MeshTag,
+) {
+    let cw = usize::from(mesh.cell_width);
+    let ch = usize::from(mesh.cell_height);
+    if cw == 0 || ch == 0 {
+        return;
+    }
+    let Some(cell_count) = cw.checked_mul(ch) else {
+        return;
+    };
+    if mesh.cells.len() < cell_count {
+        return;
+    }
+    let vw = cw + 1;
+    let vh = ch + 1;
+    if vertices.len() == vw * vh {
+        for (i, v) in vertices.iter_mut().enumerate() {
+            let c = (i % vw).min(cw - 1);
+            let r = (i / vw).min(ch - 1);
+            if let Some(cell) = mesh.cell_at(c, r) {
+                v.position[1] = m3_cell_render_height(cell) as f32 / 512.0;
+            }
+        }
+        return;
+    }
+    let half_w = cw as f32 * 0.5;
+    let half_d = ch as f32 * 0.5;
+    let max_c = (cw - 1) as isize;
+    let max_r = (ch - 1) as isize;
+    for v in vertices.iter_mut() {
+        let col = half_w - v.position[0];
+        let row = v.position[2] + half_d;
+        let c0 = (col.floor() as isize).clamp(0, max_c) as usize;
+        let c1 = (col.ceil() as isize).clamp(0, max_c) as usize;
+        let r0 = (row.floor() as isize).clamp(0, max_r) as usize;
+        let r1 = (row.ceil() as isize).clamp(0, max_r) as usize;
+        let h0 = mesh.cell_at(c0, r0).map_or(0, m3_cell_render_height) as f32;
+        let h1 = mesh.cell_at(c1, r1).map_or(0, m3_cell_render_height) as f32;
+        v.position[1] = (h0 + h1) * 0.5 / 512.0;
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
 pub struct M3WaterVertex {
@@ -53,6 +101,8 @@ pub struct M3WaterRenderer {
     pub index_buffer: wgpu::Buffer,
     pub num_indices: u32,
     uniforms: M3WaterUniforms,
+    water_vertices: Vec<M3WaterVertex>,
+    vert_map: Vec<u32>,
 }
 
 impl M3WaterRenderer {
@@ -113,31 +163,39 @@ impl M3WaterRenderer {
         texture.create_view(&wgpu::TextureViewDescriptor::default())
     }
 
+    #[cfg(test)]
     pub(crate) fn build_water_geometry(
         mesh: &mandrake_tag::MeshTag,
     ) -> (Vec<M3WaterVertex>, Vec<u32>) {
+        let (vertices, indices, _) = Self::build_water_geometry_with_map(mesh);
+        (vertices, indices)
+    }
+
+    fn build_water_geometry_with_map(
+        mesh: &mandrake_tag::MeshTag,
+    ) -> (Vec<M3WaterVertex>, Vec<u32>, Vec<u32>) {
         let cw = usize::from(mesh.cell_width);
         let ch = usize::from(mesh.cell_height);
         if cw == 0 || ch == 0 {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new());
         }
         let Some(cell_count) = cw.checked_mul(ch) else {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new());
         };
         if mesh.cells.len() < cell_count {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new());
         }
         let Some(vw) = cw.checked_add(1) else {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new());
         };
         let Some(vh) = ch.checked_add(1) else {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new());
         };
         let Some(grid_verts) = vw.checked_mul(vh) else {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new());
         };
         if grid_verts > MAX_WATER_GRID_VERTICES {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new());
         }
 
         let half_w = cw as f32 * 0.5;
@@ -168,7 +226,7 @@ impl M3WaterRenderer {
                     r as f32 - half_d,
                 ],
                 cell_xy: [c as f32, r as f32],
-                phys_height: f32::from(cell.physical_height) / 512.0,
+                phys_height: m3_cell_render_height(&cell) as f32 / 512.0,
             });
             vert_map[slot] = idx;
             Some(idx)
@@ -198,7 +256,7 @@ impl M3WaterRenderer {
             }
         }
 
-        (vertices, indices)
+        (vertices, indices, vert_map)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -354,11 +412,11 @@ impl M3WaterRenderer {
             }],
         });
 
-        let (vertices, indices) = Self::build_water_geometry(mesh);
+        let (vertices, indices, vert_map) = Self::build_water_geometry_with_map(mesh);
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("M3 Water Vertex Buffer"),
             contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("M3 Water Index Buffer"),
@@ -431,6 +489,8 @@ impl M3WaterRenderer {
             index_buffer,
             num_indices: indices.len() as u32,
             uniforms,
+            water_vertices: vertices,
+            vert_map,
         }
     }
 
@@ -439,17 +499,174 @@ impl M3WaterRenderer {
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
     }
 
+    pub fn patch_ripple_heights(
+        &mut self,
+        queue: &wgpu::Queue,
+        mesh: &mandrake_tag::MeshTag,
+        cell_updates: &[(usize, i16, i16)],
+    ) {
+        let cw = usize::from(mesh.cell_width);
+        let ch = usize::from(mesh.cell_height);
+        if cw == 0 || ch == 0 || self.water_vertices.is_empty() || cell_updates.is_empty() {
+            return;
+        }
+        let vw = cw + 1;
+        let mut min_v = usize::MAX;
+        let mut max_v = 0usize;
+        let mut update_corner =
+            |vc: usize, vr: usize, phys_h: i16, media_h: i16, model_index: i16| {
+                let slot = vr * vw + vc;
+                if let Some(&mapped) = self.vert_map.get(slot)
+                    && mapped != u32::MAX
+                {
+                    let vi = mapped as usize;
+                    if let Some(v) = self.water_vertices.get_mut(vi) {
+                        let new_y = f32::from(media_h) / 512.0;
+                        let new_phys =
+                            (i32::from(phys_h) + i32::from(model_index) + 1) as f32 / 512.0;
+                        if (v.position[1] - new_y).abs() > 1e-6
+                            || (v.phys_height - new_phys).abs() > 1e-6
+                        {
+                            v.position[1] = new_y;
+                            v.phys_height = new_phys;
+                            min_v = min_v.min(vi);
+                            max_v = max_v.max(vi);
+                        }
+                    }
+                }
+            };
+        for &(cell_idx, phys_h, media_h) in cell_updates {
+            let Some(cell) = mesh.cells.get(cell_idx) else {
+                continue;
+            };
+            let c = cell_idx % cw;
+            let r = cell_idx / cw;
+            update_corner(c, r, phys_h, media_h, cell.model_index);
+            if c + 1 == cw {
+                update_corner(cw, r, phys_h, media_h, cell.model_index);
+            }
+            if r + 1 == ch {
+                update_corner(c, ch, phys_h, media_h, cell.model_index);
+            }
+            if c + 1 == cw && r + 1 == ch {
+                update_corner(cw, ch, phys_h, media_h, cell.model_index);
+            }
+        }
+        if min_v <= max_v {
+            let byte_offset = (min_v * std::mem::size_of::<M3WaterVertex>()) as u64;
+            queue.write_buffer(
+                &self.vertex_buffer,
+                byte_offset,
+                bytemuck::cast_slice(&self.water_vertices[min_v..=max_v]),
+            );
+        }
+    }
+
+    pub fn mesh_has_render_height_offsets(mesh: &mandrake_tag::MeshTag) -> bool {
+        mesh.cells.iter().any(|cell| cell.model_index != -1)
+    }
+
+    pub fn build_lowered_terrain_vertices(
+        terrain_mesh: &TerrainMesh,
+        mesh: &mandrake_tag::MeshTag,
+    ) -> Vec<mandrake_render::TerrainVertex> {
+        let mut lowered = terrain_mesh.lowered_vertices(mesh);
+        apply_m3_render_heights(&mut lowered, mesh);
+        lowered
+    }
+
+    pub fn create_lowered_terrain_buffer_from_vertices(
+        device: &wgpu::Device,
+        vertices: &[mandrake_render::TerrainVertex],
+    ) -> wgpu::Buffer {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("M3 Lowered Terrain Vertex Buffer"),
+            contents: bytemuck::cast_slice(vertices),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        })
+    }
+
     pub fn create_lowered_terrain_buffer(
         device: &wgpu::Device,
         terrain_mesh: &TerrainMesh,
         mesh: &mandrake_tag::MeshTag,
     ) -> wgpu::Buffer {
-        let lowered = terrain_mesh.lowered_vertices(mesh);
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("M3 Lowered Terrain Vertex Buffer"),
-            contents: bytemuck::cast_slice(&lowered),
-            usage: wgpu::BufferUsages::VERTEX,
-        })
+        let lowered = Self::build_lowered_terrain_vertices(terrain_mesh, mesh);
+        Self::create_lowered_terrain_buffer_from_vertices(device, &lowered)
+    }
+
+    pub fn patch_terrain_ripple_heights(
+        vertices: &mut [mandrake_render::TerrainVertex],
+        mesh: &mandrake_tag::MeshTag,
+        cell_updates: &[(usize, i16, i16)],
+    ) -> Option<(usize, usize)> {
+        let cw = usize::from(mesh.cell_width);
+        let ch = usize::from(mesh.cell_height);
+        if cw == 0 || ch == 0 || cell_updates.is_empty() {
+            return None;
+        }
+        let vw = cw + 1;
+        let vh = ch + 1;
+        if vertices.len() != vw * vh {
+            return None;
+        }
+        let mut min_r = usize::MAX;
+        let mut max_r = 0usize;
+        let mut min_c = usize::MAX;
+        let mut max_c = 0usize;
+        let mut changed = false;
+
+        for &(cell_idx, phys_h, _media_h) in cell_updates {
+            let Some(cell) = mesh.cells.get(cell_idx) else {
+                continue;
+            };
+            let c = cell_idx % cw;
+            let r = cell_idx / cw;
+            let new_y = (i32::from(phys_h) + i32::from(cell.model_index) + 1) as f32 / 512.0;
+            let mut set_v = |vc: usize, vr: usize| {
+                let vi = vr * vw + vc;
+                if (vertices[vi].position[1] - new_y).abs() > 1e-6 {
+                    vertices[vi].position[1] = new_y;
+                    changed = true;
+                    min_c = min_c.min(vc);
+                    max_c = max_c.max(vc);
+                    min_r = min_r.min(vr);
+                    max_r = max_r.max(vr);
+                }
+            };
+            set_v(c, r);
+            if c + 1 == cw {
+                set_v(cw, r);
+            }
+            if r + 1 == ch {
+                set_v(c, ch);
+            }
+            if c + 1 == cw && r + 1 == ch {
+                set_v(cw, ch);
+            }
+        }
+        if !changed {
+            return None;
+        }
+        Some((min_r * vw + min_c, max_r * vw + max_c))
+    }
+
+    pub fn upload_terrain_ripple_slice(
+        queue: &wgpu::Queue,
+        buffer: &wgpu::Buffer,
+        vertices: &[mandrake_render::TerrainVertex],
+        start: usize,
+        end: usize,
+    ) {
+        if start > end || end >= vertices.len() {
+            return;
+        }
+        let byte_offset = (start * std::mem::size_of::<mandrake_render::TerrainVertex>()) as u64;
+        queue.write_buffer(
+            buffer,
+            byte_offset,
+            bytemuck::cast_slice(&vertices[start..=end]),
+        );
     }
 
     pub fn draw<'a>(
@@ -514,5 +731,118 @@ mod tests {
         let truncated = minimal_mesh(16, 16, 4);
         let (v, i) = M3WaterRenderer::build_water_geometry(&truncated);
         assert!(v.is_empty() && i.is_empty());
+    }
+
+    #[test]
+    fn m3_cell_render_height_adds_signed_offset_plus_one() {
+        let mut cell = mandrake_tag::Myth2Cell {
+            physical_height: 128,
+            model_index: -1,
+            ..Default::default()
+        };
+        assert_eq!(m3_cell_render_height(&cell), 128);
+
+        cell.model_index = -1956;
+        assert_eq!(m3_cell_render_height(&cell), -1827);
+
+        cell.model_index = 255;
+        assert_eq!(m3_cell_render_height(&cell), 384);
+    }
+
+    #[test]
+    fn apply_m3_render_heights_lowers_bridge_riverbed_cells() {
+        let mut mesh = minimal_mesh(2, 2, 4);
+        for cell in &mut mesh.cells {
+            cell.physical_height = 512;
+            cell.model_index = -1;
+        }
+        mesh.cells[0].physical_height = 128;
+        mesh.cells[0].model_index = -1956;
+
+        let mut verts = Vec::new();
+        for r in 0..=2 {
+            for c in 0..=2 {
+                verts.push(mandrake_render::TerrainVertex {
+                    position: [1.0 - c as f32, 0.0, r as f32 - 1.0],
+                    uv: [0.0, 0.0],
+                    cell_flags: 0,
+                });
+            }
+        }
+        apply_m3_render_heights(&mut verts, &mesh);
+
+        assert!((verts[0].position[1] - (-1827.0 / 512.0)).abs() < 1e-5);
+        assert!((verts[1].position[1] - 1.0).abs() < 1e-5);
+
+        let mut midpoint = [mandrake_render::TerrainVertex {
+            position: [0.5, 0.0, -1.0],
+            uv: [0.0, 0.0],
+            cell_flags: 0,
+        }];
+        apply_m3_render_heights(&mut midpoint, &mesh);
+        let expected_mid = ((-1827.0 + 512.0) * 0.5) / 512.0;
+        assert!((midpoint[0].position[1] - expected_mid).abs() < 1e-5);
+    }
+
+    #[test]
+    fn patch_terrain_ripple_heights_updates_target_vertices_and_returns_dirty_span() {
+        let mut mesh = minimal_mesh(2, 2, 4);
+        for cell in &mut mesh.cells {
+            cell.physical_height = 512;
+            cell.model_index = -1;
+        }
+        let mut verts = Vec::new();
+        for r in 0..=2 {
+            for c in 0..=2 {
+                verts.push(mandrake_render::TerrainVertex {
+                    position: [1.0 - c as f32, 0.0, r as f32 - 1.0],
+                    uv: [0.0, 0.0],
+                    cell_flags: 0,
+                });
+            }
+        }
+        apply_m3_render_heights(&mut verts, &mesh);
+
+        let unchanged =
+            M3WaterRenderer::patch_terrain_ripple_heights(&mut verts, &mesh, &[(0, 512, 0)]);
+        assert_eq!(unchanged, None);
+
+        let span =
+            M3WaterRenderer::patch_terrain_ripple_heights(&mut verts, &mesh, &[(3, 1024, 0)]);
+        assert_eq!(span, Some((4, 8)));
+        assert!((verts[4].position[1] - 2.0).abs() < 1e-5);
+        assert!((verts[8].position[1] - 2.0).abs() < 1e-5);
+        assert!((verts[0].position[1] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn build_water_geometry_uses_render_height_for_optical_depth() {
+        let mut mesh = minimal_mesh(2, 2, 4);
+        for cell in &mut mesh.cells {
+            cell.physical_height = 128;
+            cell.media_height = -672;
+            cell.model_index = -1956;
+            cell.flags = 0x3d66;
+        }
+        let (verts, indices) = M3WaterRenderer::build_water_geometry(&mesh);
+        assert!(!verts.is_empty());
+        assert!(!indices.is_empty());
+        for v in &verts {
+            assert!((v.position[1] - (-672.0 / 512.0)).abs() < 1e-5);
+            assert!((v.phys_height - (-1827.0 / 512.0)).abs() < 1e-5);
+            assert!(v.position[1] > v.phys_height);
+        }
+    }
+
+    #[test]
+    fn mesh_has_render_height_offsets_detects_non_sentinel_cells() {
+        let mut mesh = minimal_mesh(2, 2, 4);
+        for cell in &mut mesh.cells {
+            cell.model_index = -1;
+        }
+        assert!(!M3WaterRenderer::mesh_has_render_height_offsets(&mesh));
+
+        mesh.cells[2].model_index = -512;
+        assert!(M3WaterRenderer::mesh_has_render_height_offsets(&mesh));
     }
 }

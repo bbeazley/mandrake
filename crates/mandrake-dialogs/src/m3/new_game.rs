@@ -37,6 +37,16 @@ pub const NEWR_TICK_WEAK: i16 = 7;
 pub const NEWR_TICK_MIGHTY: i16 = 8;
 pub const NEWR_TICK_LEGENDARY: i16 = 9;
 
+const DIFFICULTY_MAX_STOP: i32 = 2;
+
+fn difficulty_to_stop(difficulty: i16) -> i32 {
+    i32::from(difficulty / 2).clamp(0, DIFFICULTY_MAX_STOP)
+}
+
+fn stop_to_difficulty(stop: i32) -> i16 {
+    (stop.clamp(0, DIFFICULTY_MAX_STOP) * 2) as i16
+}
+
 pub fn open(
     data: &NewGame,
     res: &mut Resources,
@@ -59,7 +69,7 @@ pub fn open(
         res,
     );
     style_button(&mut newl, NEWL_PLUGINS, PLUGINS_ART, 2, res);
-    newl.set_enabled(NEWL_PLUGINS, data.tagsets);
+    newl.set_enabled(NEWL_PLUGINS, false);
     style_parchment_list(&mut newl, NEWL_LIST, res);
     newl.set_focus(NEWL_LIST);
     stack.push(newl);
@@ -84,24 +94,27 @@ pub fn open(
             res,
         );
     }
-    for id in [
-        NEWR_DIFF_LABEL,
-        NEWR_TICK_WEAK,
-        NEWR_TICK_MIGHTY,
-        NEWR_TICK_LEGENDARY,
+    for (id, flags) in [
+        (NEWR_DIFF_LABEL, text_flags::COLOR_CODES),
+        (NEWR_TICK_WEAK, text_flags::COLOR_CODES),
+        (
+            NEWR_TICK_MIGHTY,
+            text_flags::COLOR_CODES | text_flags::CENTER,
+        ),
+        (
+            NEWR_TICK_LEGENDARY,
+            text_flags::COLOR_CODES | text_flags::RIGHT,
+        ),
     ] {
-        style_static_colored(
-            &mut newr,
-            id,
-            3,
-            PARCHMENT_HEADER_INK,
-            Some(text_flags::COLOR_CODES),
-            res,
-        );
+        style_static_colored(&mut newr, id, 3, PARCHMENT_HEADER_INK, Some(flags), res);
     }
-    let max_diff = data.difficulties.len().saturating_sub(1).max(4) as i32;
     if let Some((item, slider)) = newr.control_mut(NEWR_SLIDER).and_then(|c| c.slider_mut()) {
-        slider.set_range_and_value(item, 0, max_diff, i32::from(data.difficulty));
+        slider.set_range_and_value(
+            item,
+            0,
+            DIFFICULTY_MAX_STOP,
+            difficulty_to_stop(data.difficulty),
+        );
     }
     newr.set_default_item(NEWR_OK);
     newr.set_cancel_item(NEWR_CANCEL);
@@ -185,10 +198,13 @@ impl NewGameScreen {
                 && let Some((item, slider)) =
                     newr.control_mut(NEWR_SLIDER).and_then(|c| c.slider_mut())
             {
-                slider.set_value(item, i32::from(data.difficulty));
+                slider.set_value(item, difficulty_to_stop(data.difficulty));
             }
         }
 
+        if let Some(newl) = stack.find_mut(NEWL) {
+            newl.set_enabled_if(NEWL_PLUGINS, false);
+        }
         if let Some(newr) = stack.find_mut(NEWR) {
             newr.set_enabled_if(NEWR_OK, data.can_start);
         }
@@ -210,7 +226,7 @@ impl OpenScreen for NewGameScreen {
         if let Some(newr) = frame.stack.find(NEWR)
             && let Some(slider) = newr.control(NEWR_SLIDER).and_then(|c| c.slider())
         {
-            let val = slider.value() as i16;
+            let val = stop_to_difficulty(slider.value());
             if val != self.difficulty {
                 self.difficulty = val;
                 frame.out.actions.push(Action::ChooseDifficulty(val));
@@ -239,7 +255,7 @@ impl OpenScreen for NewGameScreen {
                         .find(NEWR)
                         .and_then(|d| d.control(NEWR_SLIDER))
                         .and_then(|c| c.slider())
-                        .map(|s| s.value() as i16)
+                        .map(|s| stop_to_difficulty(s.value()))
                     {
                         frame.out.actions.push(Action::ChooseDifficulty(val));
                     }
@@ -253,5 +269,27 @@ impl OpenScreen for NewGameScreen {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn difficulty_and_slider_stops_round_trip() {
+        assert_eq!(difficulty_to_stop(-1), 0);
+        assert_eq!(difficulty_to_stop(0), 0);
+        assert_eq!(difficulty_to_stop(1), 0);
+        assert_eq!(difficulty_to_stop(2), 1);
+        assert_eq!(difficulty_to_stop(3), 1);
+        assert_eq!(difficulty_to_stop(4), 2);
+        assert_eq!(difficulty_to_stop(99), 2);
+
+        assert_eq!(stop_to_difficulty(-1), 0);
+        assert_eq!(stop_to_difficulty(0), 0);
+        assert_eq!(stop_to_difficulty(1), 2);
+        assert_eq!(stop_to_difficulty(2), 4);
+        assert_eq!(stop_to_difficulty(5), 4);
     }
 }

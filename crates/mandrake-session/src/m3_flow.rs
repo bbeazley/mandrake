@@ -4,17 +4,20 @@ use mandrake_common::FourCC;
 use tracing::info;
 
 use super::tfl_flow::films_own;
-use super::{AfterMap, OpenOverlay, Session, State};
+use super::{AfterFilm, AfterMap, OpenOverlay, Session, State};
 use crate::action::{Action, GameEvent, GameStart, LevelStart, Request};
 use crate::catalog::Catalog;
 use crate::m3::{
-    M3_FIRST_LEVEL, M3_MAX_VISITED, M3_TRAINING_LEVEL, M3Game, NO_PLUGIN, epilogue_level,
-    level_briefing, level_header, level_hints, level_subtitle, solo_levels,
+    M3_CAMPAIGN_END_CUTSCENE, M3_CUTSCENE_LEVEL, M3_FIRST_LEVEL, M3_MAX_VISITED, M3_TRAINING_LEVEL,
+    M3AfterCutscene, M3Cutscene, M3Game, NO_PLUGIN, epilogue_level, level_briefing, level_header,
+    level_hints, level_subtitle, parse_m3_cutscene, solo_levels,
 };
 use crate::progress::Progress;
 use crate::report::{EpiloguePage, PostgameReport};
 use crate::rules::{self, PostgameChoice, PostgameRule};
-use crate::screen::{Films, Hints, LevelEntry, NewGame, Paused, Postgame, Restoring, SavedGames};
+use crate::screen::{
+    Cutscene, Films, Hints, LevelEntry, NewGame, Paused, Postgame, Restoring, SavedGames,
+};
 use crate::text::Text;
 use crate::tfl::LevelCarry;
 
@@ -156,11 +159,21 @@ impl Session {
                     self.m3_mark_visited(next);
                 }
                 let ambient = (choice.ambient != FourCC([0; 4])).then_some(choice.ambient);
+                let (narration_text, narration_scroll_step_ticks) =
+                    level_header(&self.m3_mut().archive, level).map_or((None, 0), |h| {
+                        if choice.won {
+                            (h.victory_text, h.victory_scroll_step_ticks)
+                        } else {
+                            (h.defeat_text, h.defeat_scroll_step_ticks)
+                        }
+                    });
                 let page = Postgame {
                     report,
                     art: Some(choice.art),
                     art_sequence: choice.art_sequence,
                     ambient,
+                    narration_text,
+                    narration_scroll_step_ticks,
                     exits: choice.exits.clone(),
                     save_film: None,
                 };
@@ -287,9 +300,29 @@ impl Session {
                 self.myth2_act(action);
                 self.m3_film_rules();
             }
+            (
+                State::Cutscene(_, AfterFilm::M3(_)),
+                Action::NarrationDone | Action::BriefingDone,
+            ) => {
+                self.m3_cutscene_done();
+            }
             (State::Briefing(_), Action::BriefingDone | Action::NarrationDone) => {
-                if let Some((level, difficulty, start)) = self.m3_mut().pending_start.take() {
-                    self.m3_load_level(level, difficulty, start);
+                let m3 = self.m3_mut();
+                let pending_start = m3.pending_start.take();
+                let post = m3.pending_post_cutscene.take();
+                if let Some((level, difficulty, start)) = pending_start {
+                    if let Some(cutscene) = post {
+                        self.m3_play_cutscene(
+                            cutscene,
+                            M3AfterCutscene::PostBriefing {
+                                level,
+                                difficulty,
+                                start,
+                            },
+                        );
+                    } else {
+                        self.m3_load_level(level, difficulty, start);
+                    }
                 } else {
                     self.m3_main_menu();
                 }
@@ -300,7 +333,14 @@ impl Session {
                 else {
                     unreachable!("matched above");
                 };
-                self.state = State::Postgame(after);
+                if let Some(cutscene) =
+                    parse_m3_cutscene(&self.m3_mut().archive, M3_CAMPAIGN_END_CUTSCENE)
+                {
+                    self.m3_mut().pending_after_campaign_end = Some(Box::new(after));
+                    self.m3_play_cutscene(cutscene, M3AfterCutscene::CampaignEnd);
+                } else {
+                    self.state = State::Postgame(after);
+                }
             }
             (State::CampaignEnd(..), Action::QuitToMenu | Action::Cancel) => {
                 self.m3_main_menu();
@@ -470,6 +510,9 @@ impl Session {
             (State::Playing(Some(OpenOverlay::SaveGame(_))), GameEvent::Snapshot(snapshot)) => {
                 self.snapshot_taken(snapshot);
             }
+            (State::Cutscene(_, AfterFilm::M3(_)), GameEvent::CutsceneOver) => {
+                self.m3_cutscene_done();
+            }
             (State::Restoring(_) | State::Playing(_), GameEvent::LoadFailed(error)) => {
                 tracing::error!(%error, "Myth III menus: level failed to load");
                 self.autosave_next = false;
@@ -486,6 +529,8 @@ impl Session {
         let (films, has_m3_saves) = {
             let m3 = self.m3_mut();
             m3.pending_start = None;
+            m3.pending_post_cutscene = None;
+            m3.pending_after_campaign_end = None;
             (m3.has_films(), m3.has_saves())
         };
         self.saves.any = has_m3_saves;
@@ -568,17 +613,136 @@ impl Session {
     }
 
     fn m3_begin_level(&mut self, level: FourCC, difficulty: i16, start: LevelStart) {
+        let (mut pre, post) = {
+            let archive = &self.m3_mut().archive;
+            let Some(header) = level_header(archive, level) else {
+                self.m3_load_level(level, difficulty, start);
+                return;
+            };
+            let pre: Vec<M3Cutscene> = header
+                .pre_briefing_cutscenes
+                .into_iter()
+                .flatten()
+                .filter_map(|tag| parse_m3_cutscene(archive, tag))
+                .collect();
+            let post = header
+                .post_briefing_cutscene
+                .and_then(|tag| parse_m3_cutscene(archive, tag));
+            (pre, post)
+        };
+
+        if !pre.is_empty() {
+            let first = pre.remove(0);
+            let m3 = self.m3_mut();
+            m3.level = Some((level, difficulty));
+            m3.pending_start = Some((level, difficulty, start));
+            m3.pending_post_cutscene = None;
+            self.game.mesh = Some(level);
+            self.game.difficulty = difficulty;
+            self.game.film = None;
+            self.game.restore = false;
+            self.m3_play_cutscene(
+                first,
+                M3AfterCutscene::PreBriefing {
+                    level,
+                    difficulty,
+                    start,
+                    remaining: pre,
+                    post,
+                },
+            );
+        } else {
+            self.m3_enter_briefing_or_load(level, difficulty, start, post);
+        }
+    }
+
+    fn m3_enter_briefing_or_load(
+        &mut self,
+        level: FourCC,
+        difficulty: i16,
+        start: LevelStart,
+        post: Option<M3Cutscene>,
+    ) {
         if let Some(briefing) = level_briefing(&self.m3_mut().archive, level) {
             let m3 = self.m3_mut();
             m3.level = Some((level, difficulty));
             m3.pending_start = Some((level, difficulty, start));
+            m3.pending_post_cutscene = post;
             self.game.mesh = Some(level);
             self.game.difficulty = difficulty;
             self.game.film = None;
             self.game.restore = false;
             self.state = State::Briefing(briefing);
+        } else if let Some(cutscene) = post {
+            self.m3_play_cutscene(
+                cutscene,
+                M3AfterCutscene::PostBriefing {
+                    level,
+                    difficulty,
+                    start,
+                },
+            );
         } else {
             self.m3_load_level(level, difficulty, start);
+        }
+    }
+
+    fn m3_play_cutscene(&mut self, cutscene: M3Cutscene, after: M3AfterCutscene) {
+        let name = cutscene.tag.to_string();
+        self.state = State::Cutscene(
+            Cutscene {
+                name,
+                movie: None,
+                m3: Some(cutscene),
+            },
+            AfterFilm::M3(after),
+        );
+    }
+
+    fn m3_cutscene_done(&mut self) {
+        let State::Cutscene(_, AfterFilm::M3(after)) =
+            std::mem::replace(&mut self.state, State::MainMenu)
+        else {
+            return;
+        };
+        match after {
+            M3AfterCutscene::PreBriefing {
+                level,
+                difficulty,
+                start,
+                mut remaining,
+                post,
+            } => {
+                if !remaining.is_empty() {
+                    let next = remaining.remove(0);
+                    self.m3_play_cutscene(
+                        next,
+                        M3AfterCutscene::PreBriefing {
+                            level,
+                            difficulty,
+                            start,
+                            remaining,
+                            post,
+                        },
+                    );
+                } else {
+                    self.m3_enter_briefing_or_load(level, difficulty, start, post);
+                }
+            }
+            M3AfterCutscene::PostBriefing {
+                level,
+                difficulty,
+                start,
+            } => {
+                self.m3_load_level(level, difficulty, start);
+            }
+            M3AfterCutscene::CampaignEnd => {
+                if let Some(after_map) = self.m3_mut().pending_after_campaign_end.take() {
+                    self.state = State::Postgame(*after_map);
+                } else {
+                    self.m3_main_menu();
+                }
+            }
         }
     }
 
@@ -637,7 +801,7 @@ impl Session {
             && self
                 .m3()
                 .and_then(|m| m.level)
-                .is_some_and(|(level, _)| level != M3_TRAINING_LEVEL)
+                .is_some_and(|(level, _)| level != M3_TRAINING_LEVEL && level != M3_CUTSCENE_LEVEL)
     }
 
     fn m3_hints_for_current_level(&self) -> Option<Hints> {

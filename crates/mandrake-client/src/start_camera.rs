@@ -5,7 +5,7 @@ use mandrake_common::FourCC;
 use mandrake_sim::Simulation;
 use mandrake_tag::{MarkerEntry, MeshTag, TagArchive};
 use mandrake_view::camera::myth_observer::ObserverPhysicsConstants;
-use mandrake_view::camera::{Camera, myth_observer};
+use mandrake_view::camera::{Camera, ObserverLimits, myth_observer};
 use tracing::{info, warn};
 
 const LEGACY_ZOOM: f32 = 18.0;
@@ -164,8 +164,26 @@ pub(crate) fn initial_camera_with(
     teams: &StartTeams,
     cell_size: f32,
 ) -> Camera {
+    initial_camera_with_limits(mesh_tag, args, teams, cell_size, None)
+}
+
+pub(crate) fn initial_camera_with_limits(
+    mesh_tag: &MeshTag,
+    args: &Args,
+    teams: &StartTeams,
+    cell_size: f32,
+    limits: Option<&ObserverLimits>,
+) -> Camera {
     let observer = start_observer_marker(mesh_tag, teams);
-    if let Some((col, row, facing, zoom)) = start_observer(mesh_tag, args, teams, cell_size) {
+    if let Some((mut col, mut row, facing, zoom)) = start_observer(mesh_tag, args, teams, cell_size)
+    {
+        if args.observer.is_none()
+            && let Some(limits) = limits
+        {
+            let [low_y, low_x, high_y, high_x] = limits.edges(facing);
+            col = col.max(low_x).min(high_x);
+            row = row.max(low_y).min(high_y);
+        }
         let ground = |c: f32, r: f32| mesh_tag.terrain_height_at(c / cell_size, r / cell_size);
         let ([ec, er, ez], pitch) = myth_observer::eye_and_pitch(col, row, facing, zoom, ground);
         let half_w = mesh_tag.cell_width as f32 * cell_size * 0.5;

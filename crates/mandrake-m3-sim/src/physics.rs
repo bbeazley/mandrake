@@ -1153,7 +1153,7 @@ pub fn update_mesh_effects(
     objects: &mut [M3Object],
     monsters: &[crate::setup::M3Monster],
 ) {
-    update_mesh_effects_with_grid(data, effects, objects, monsters, None);
+    update_mesh_effects_with_grid(data, effects, objects, monsters, None, None);
 }
 
 pub(crate) fn update_mesh_effects_with_grid(
@@ -1162,12 +1162,14 @@ pub(crate) fn update_mesh_effects_with_grid(
     objects: &mut [M3Object],
     monsters: &[crate::setup::M3Monster],
     object_grid: Option<&crate::setup::ObjectCellGrid>,
+    mut visual_events: Option<&mut crate::projectiles::M3ProjectileVisualEvents>,
 ) {
     let w = i32::from(data.mesh.mesh.cell_width);
     let h = i32::from(data.mesh.mesh.cell_height);
     if w <= 0 || h <= 0 || data.mesh.mesh.cells.is_empty() {
         return;
     }
+    let mut any_height_changed = false;
     for slot in effects.iter_mut() {
         let Some(mut effect) = *slot else {
             continue;
@@ -1221,19 +1223,21 @@ pub(crate) fn update_mesh_effects_with_grid(
                 if (def.flags & 1) != 0 {
                     delta = delta.wrapping_neg();
                 }
+                let cell_idx = (y as usize) * (w as usize) + (x as usize);
                 let cell_flags = {
-                    let Some(cell) = data
-                        .mesh
-                        .mesh
-                        .cells
-                        .get_mut((y as usize) * (w as usize) + (x as usize))
-                    else {
+                    let Some(cell) = data.mesh.mesh.cells.get_mut(cell_idx) else {
                         continue;
                     };
                     if (cell.flags & 0x1800) == 0 {
                         cell.physical_height = cell.physical_height.wrapping_add(delta);
                     } else {
                         cell.media_height = cell.media_height.wrapping_add(delta);
+                    }
+                    if delta != 0 {
+                        any_height_changed = true;
+                        if let Some(ve) = visual_events.as_deref_mut() {
+                            ve.touched_mesh_cells.insert(cell_idx);
+                        }
                     }
                     cell.flags
                 };
@@ -1278,6 +1282,9 @@ pub(crate) fn update_mesh_effects_with_grid(
         }
         effect.time = effect.time.wrapping_add(1);
         *slot = Some(effect);
+    }
+    if any_height_changed && let Some(ve) = visual_events {
+        ve.mesh_height_epoch = ve.mesh_height_epoch.wrapping_add(1);
     }
 }
 
@@ -1406,6 +1413,7 @@ mod tests {
             owner_type: 0,
             owner_index: None,
             dormant_proj_tag: None,
+            dormant_visual_owner: None,
             active_proj_tag: None,
             scenery_tag: None,
             scenery_impassable: false,
@@ -1517,6 +1525,7 @@ mod tests {
             owner_type: 1,
             owner_index: None,
             dormant_proj_tag: None,
+            dormant_visual_owner: None,
             active_proj_tag: None,
             scenery_tag: None,
             scenery_impassable: false,

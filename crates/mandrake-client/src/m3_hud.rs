@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::app::cursor::CursorBitmap;
 use crate::ui_scale::{UiFilter, UiScale};
 use mandrake_common::FourCC;
 use mandrake_render::{InterfaceScaler, OverlayDraw, OverlayImage, OverlayLayer, OverlayRenderer};
@@ -44,9 +45,10 @@ const SEQ_ICON_CROWN: i32 = 41;
 const SEQ_ICON_COMET: i32 = 42;
 const SEQ_ICON_VETERAN: i32 = 43;
 
-const MESH_FLAG_OVERHEAD_SCROLLS: u32 = 0x0008_0000;
-const MESH_FLAG_OVERHEAD_FULL_SIZE: u32 = 0x0800_0000;
-const OVERHEAD_SCROLL_WINDOW_PX: f32 = 128.0;
+const MESH_FLAG_EXPLORED_MAP: u32 = 0x0008_0000;
+const MESH_FLAG_UNCLAMPED_WINDOW: u32 = 0x0800_0000;
+const OVERHEAD_SCROLL_WINDOW_PX: i32 = 128;
+const OVERHEAD_MAP_ALPHA: u8 = 191;
 
 const TOP_BAR_BASE_HEIGHT: i32 = 102;
 const LEFT_CAP_BASE_WIDTH: i32 = 98;
@@ -61,11 +63,18 @@ const COLOR_TITLE_TEXT: RgbColor = [0xf200, 0xec00, 0xd800];
 const COLOR_BUTTON_TEXT: RgbColor = [0xf000, 0xe400, 0xc000];
 const COLOR_UNIT_SET_ASSIGNED: RgbColor = [0xffff, 0xffff, 0xffff];
 const COLOR_UNIT_SET_UNASSIGNED: RgbColor = [0x0000, 0x0000, 0x0000];
-const COLOR_SUBTITLE_TEXT: RgbColor = [0xffff, 0xffff, 0xffff];
+const COLOR_SUBTITLE_TEXT: RgbColor = [0xbf00, 0xbf00, 0xbf00];
 const COLOR_EVENT_BANNER_TEXT: RgbColor = [0xf200, 0xec00, 0xd800];
+const COLOR_POPUP_TEXT: RgbColor = [0xf200, 0xec00, 0xd800];
 const COLOR_STATUS_BAR_TEXT: RgbColor = [0xffff, 0xffff, 0xffff];
+const POPUP_BASE_HEIGHT: i32 = 22;
+const POPUP_EXTRA_WIDTH: i32 = 50;
+const POPUP_GAP: i32 = 20;
+const POPUP_PAD_X: i32 = 10;
+const POPUP_SINGLE_PAD: i32 = 32;
+const POPUP_BAND_TRANSPARENCY: u32 = 0x8000;
 const STATUS_BAR_FILL_ARGB: u32 = 0xffbe_bebe;
-const STATUS_BAR_TINT: [u8; 3] = [191, 191, 191];
+const HUD_CHROME_TINT: [u8; 3] = [191, 191, 191];
 const FRUSTUM_COLOR: [u8; 3] = [235, 220, 45];
 const MINIMAP_BORDER_COLOR: [u8; 3] = [38, 34, 24];
 const MINIMAP_PEN_COLOR: [u8; 3] = [255, 0, 0];
@@ -76,6 +85,7 @@ const MINIMAP_STROKE_MIN_STEP_SQ: f32 = 0.04;
 pub struct M3HudUnit {
     pub world_pos: [f32; 3],
     pub cell_pos: (f32, f32),
+    pub mons_tag: FourCC,
     pub team: i16,
     pub controllable: bool,
     pub is_ambient: bool,
@@ -90,6 +100,7 @@ pub struct M3HudUnit {
 pub struct M3ScreenFade {
     pub color: [f32; 3],
     pub alpha: f32,
+    pub under_hud: bool,
 }
 
 impl M3ScreenFade {
@@ -97,6 +108,7 @@ impl M3ScreenFade {
         Self {
             color: [1.0, 1.0, 1.0],
             alpha,
+            under_hud: false,
         }
     }
 
@@ -104,6 +116,15 @@ impl M3ScreenFade {
         Self {
             color: [0.0, 0.0, 0.0],
             alpha,
+            under_hud: false,
+        }
+    }
+
+    pub const fn world(color: [f32; 3], alpha: f32) -> Self {
+        Self {
+            color,
+            alpha,
+            under_hud: true,
         }
     }
 }
@@ -157,6 +178,104 @@ impl M3SubtitleTracker {
     }
 }
 
+pub const M3_POPUP_SPEED_HOLD_TICKS: u32 = 15;
+pub const M3_POPUP_ACTION_HOLD_TICKS: u32 = 45;
+pub const M3_POPUP_FADE_TICKS: u32 = 7;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M3HudPopup {
+    pub title: String,
+    pub value: Option<String>,
+    pub band_alpha: u8,
+    pub text_alpha: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct M3PopupTracker {
+    title: Option<String>,
+    value: Option<String>,
+    start_tick: u32,
+    hold_ticks: u32,
+}
+
+impl M3PopupTracker {
+    pub fn push(
+        &mut self,
+        now_tick: u32,
+        title: impl Into<String>,
+        value: Option<String>,
+        hold_ticks: u32,
+    ) {
+        let title = title.into();
+        let value = value.filter(|v| !v.is_empty());
+        if title.is_empty() && value.is_none() {
+            return;
+        }
+        self.title = Some(title);
+        self.value = value;
+        self.start_tick = now_tick;
+        self.hold_ticks = hold_ticks.max(1);
+    }
+
+    pub fn current(&self, now_tick: u32) -> Option<M3HudPopup> {
+        let title = self.title.as_deref()?;
+        let elapsed = now_tick.saturating_sub(self.start_tick);
+        let total = self.hold_ticks.saturating_add(M3_POPUP_FADE_TICKS);
+        if elapsed >= total {
+            return None;
+        }
+        let (band_t, text_t) = if elapsed <= self.hold_ticks {
+            (POPUP_BAND_TRANSPARENCY as u16, 0u16)
+        } else {
+            let past = elapsed - self.hold_ticks;
+            let fade = (past << 16) / M3_POPUP_FADE_TICKS;
+            ((POPUP_BAND_TRANSPARENCY + fade / 2) as u16, fade as u16)
+        };
+        Some(M3HudPopup {
+            title: title.to_owned(),
+            value: self.value.clone(),
+            band_alpha: mandrake_render::overlay::transparency_alpha(band_t),
+            text_alpha: mandrake_render::overlay::transparency_alpha(text_t),
+        })
+    }
+
+    pub fn clear(&mut self) {
+        self.title = None;
+        self.value = None;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum M3CursorKind {
+    Default,
+    Attack,
+    Hand,
+    Scroll,
+    Unit,
+    Invalid,
+}
+
+impl M3CursorKind {
+    const COUNT: usize = 6;
+
+    const fn slot(self) -> usize {
+        match self {
+            Self::Default => 0,
+            Self::Attack => 1,
+            Self::Hand => 2,
+            Self::Scroll => 3,
+            Self::Unit => 4,
+            Self::Invalid => 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct M3HudCursor {
+    pub pos: (f32, f32),
+    pub kind: M3CursorKind,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct M3HudState {
     pub title_lines: Vec<String>,
@@ -164,8 +283,12 @@ pub struct M3HudState {
     pub subtitle: Option<String>,
     pub subtitle_alpha: u8,
     pub event_banner: Option<String>,
+    pub console_prompt: Option<(String, String)>,
+    pub popup: Option<M3HudPopup>,
     pub paused: bool,
     pub hints_open: bool,
+    pub inventory_open: bool,
+    pub carried_artifact_text: Option<String>,
     pub overhead_map_visible: bool,
     pub minimap_pen_active: bool,
     pub minimap_strokes: Vec<Vec<(f32, f32)>>,
@@ -180,6 +303,7 @@ pub struct M3HudState {
     pub formation_line: Option<([f32; 2], [f32; 2])>,
     pub fade: Option<M3ScreenFade>,
     pub fps_text: Option<String>,
+    pub cursor: Option<M3HudCursor>,
 }
 
 impl Default for M3HudState {
@@ -190,8 +314,12 @@ impl Default for M3HudState {
             subtitle: None,
             subtitle_alpha: 255,
             event_banner: None,
+            console_prompt: None,
+            popup: None,
             paused: false,
             hints_open: false,
+            inventory_open: false,
+            carried_artifact_text: None,
             overhead_map_visible: true,
             minimap_pen_active: false,
             minimap_strokes: Vec::new(),
@@ -206,6 +334,7 @@ impl Default for M3HudState {
             formation_line: None,
             fade: None,
             fps_text: None,
+            cursor: None,
         }
     }
 }
@@ -411,6 +540,7 @@ pub struct M3HudLayout {
     pub bottom_buttons: Vec<Rect>,
     pub subtitle_bar: Rect,
     pub event_banner_bar: Rect,
+    pub console_prompt_bar: Rect,
 }
 
 fn scale_px(v: i32, s: f32) -> i32 {
@@ -495,13 +625,24 @@ impl M3HudLayout {
             .map(|&r| scale_rect(r, bobb_x, bobb_y, scale))
             .collect();
 
-        let sub_h = scale_px(28, scale).max(20);
-        let sub_bottom = bottom_bar.top - scale_px(2, scale).max(1);
+        let sub_h = scale_px(20, scale).max(16);
+        let sub_bottom = bottom_bar.top - scale_px(3, scale).max(1);
         let subtitle_bar = Rect::new(sub_bottom - sub_h, 0, sub_bottom, vw);
 
         let event_h = scale_px(20, scale).max(16);
         let event_bottom = bottom_bar.top - scale_px(3, scale).max(1);
         let event_banner_bar = Rect::new(event_bottom - event_h, 0, event_bottom, vw);
+
+        let prompt_pad = scale_px(4, scale).max(2);
+        let prompt_h = scale_px(22, scale).max(18);
+        let prompt_bottom = (bottom_bar.top - prompt_pad).max(prompt_h);
+        let prompt_right = (vw - prompt_pad).max(prompt_pad + 1);
+        let console_prompt_bar = Rect::new(
+            (prompt_bottom - prompt_h).max(0),
+            prompt_pad,
+            prompt_bottom,
+            prompt_right,
+        );
 
         Self {
             viewport,
@@ -519,6 +660,7 @@ impl M3HudLayout {
             bottom_buttons,
             subtitle_bar,
             event_banner_bar,
+            console_prompt_bar,
         }
     }
 
@@ -684,6 +826,7 @@ impl M3HudLayout {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct MinimapView {
     rect: Rect,
+    base_bottom: i32,
     src: [i32; 4],
     u0: f32,
     v0: f32,
@@ -695,6 +838,7 @@ impl MinimapView {
     fn full(rect: Rect, art_dims: (u32, u32)) -> Self {
         Self {
             rect,
+            base_bottom: rect.bottom,
             src: [0, 0, art_dims.0.max(1) as i32, art_dims.1.max(1) as i32],
             u0: 0.0,
             v0: 0.0,
@@ -704,49 +848,51 @@ impl MinimapView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn compute(
+    fn compute_explored(
         layout: &M3HudLayout,
         ui: UiScale,
         overhead_scrolling: bool,
         art_dims: (u32, u32),
-        cell_width: u16,
-        cell_height: u16,
-        camera_target: [f32; 3],
+        window: (i32, i32),
+        scroll: (i16, i16),
+        offset: (i16, i16),
     ) -> Self {
-        if !overhead_scrolling {
-            return Self::full(layout.minimap, art_dims);
-        }
         let art_w = art_dims.0.max(1) as i32;
         let art_h = art_dims.1.max(1) as i32;
-        let win_px_w = (OVERHEAD_SCROLL_WINDOW_PX as i32).min(art_w).max(1);
-        let win_px_h = (OVERHEAD_SCROLL_WINDOW_PX as i32).min(art_h).max(1);
-        let vw_f = ui.logical.0.max(1) as f32;
-        let vh_f = ui.logical.1.max(1) as f32;
-        let mm_w = (win_px_w as f32 * vw_f / 1024.0).round().clamp(48.0, 240.0) as i32;
-        let mm_h = (win_px_h as f32 * vh_f / 768.0).round().clamp(48.0, 240.0) as i32;
-        let rect = Rect::new(
-            layout.minimap.top,
-            (layout.minimap.right - mm_w).max(0),
-            layout.minimap.top + mm_h,
-            layout.minimap.right,
-        );
-        let cw = f32::from(cell_width.max(1));
-        let ch = f32::from(cell_height.max(1));
-        let cam_cell_x = (cw * 0.5 - camera_target[0]).clamp(0.0, cw);
-        let cam_cell_y = (camera_target[2] + ch * 0.5).clamp(0.0, ch);
-        let cam_u = 1.0 - cam_cell_x / cw;
-        let cam_v = cam_cell_y / ch;
-        let max_x = (art_w - win_px_w).max(0);
-        let max_y = (art_h - win_px_h).max(0);
-        let src_x = ((cam_u * art_w as f32).round() as i32 - win_px_w / 2).clamp(0, max_x);
-        let src_y = ((cam_v * art_h as f32).round() as i32 - win_px_h / 2).clamp(0, max_y);
+        let win_w = window.0.clamp(1, art_w);
+        let win_h = window.1.clamp(1, art_h);
+        let (mm_w, mm_h) = if overhead_scrolling {
+            let vw_f = ui.logical.0.max(1) as f32;
+            let vh_f = ui.logical.1.max(1) as f32;
+            (
+                (win_w as f32 * vw_f / 1024.0).round().clamp(48.0, 240.0) as i32,
+                (win_h as f32 * vh_f / 768.0).round().clamp(48.0, 240.0) as i32,
+            )
+        } else {
+            (
+                layout.minimap.width().max(1),
+                layout.minimap.height().max(1),
+            )
+        };
+        let base_left = (layout.minimap.right - mm_w).max(0);
+        let base_top = layout.minimap.top;
+        let base_bottom = base_top + mm_h;
+        let scale_x = mm_w as f32 / win_w as f32;
+        let scale_y = mm_h as f32 / win_h as f32;
+        let off_x = (f32::from(offset.0) * scale_x).round() as i32;
+        let off_y = (f32::from(offset.1) * scale_y).round() as i32;
+        let left = base_left + off_x;
+        let top = base_top + off_y;
+        let sx = i32::from(scroll.0).clamp(0, (art_w - win_w).max(0));
+        let sy = i32::from(scroll.1).clamp(0, (art_h - win_h).max(0));
         Self {
-            rect,
-            src: [src_x, src_y, win_px_w, win_px_h],
-            u0: src_x as f32 / art_w as f32,
-            v0: src_y as f32 / art_h as f32,
-            win_u: win_px_w as f32 / art_w as f32,
-            win_v: win_px_h as f32 / art_h as f32,
+            rect: Rect::new(top, left, top + mm_h, left + mm_w),
+            base_bottom,
+            src: [0, 0, win_w, win_h],
+            u0: sx as f32 / art_w as f32,
+            v0: sy as f32 / art_h as f32,
+            win_u: win_w as f32 / art_w as f32,
+            win_v: win_h as f32 / art_h as f32,
         }
     }
 
@@ -881,6 +1027,19 @@ fn load_locale(archive: &TagArchive) -> TextLocale {
         .and_then(|e| archive.get_tag_data(e).ok())
         .map(|d| TextLocale::from_stli_bytes(&d))
         .unwrap_or_else(|| TextLocale::from_stli_bytes(&[]))
+}
+
+fn load_m3_visibility_stencils(archive: &TagArchive) -> HashMap<FourCC, i16> {
+    let mut out = HashMap::new();
+    for entry in archive.find_tags_by_type(FourCC(*b"mons")) {
+        let Ok(raw) = archive.get_tag_data(entry) else {
+            continue;
+        };
+        if let Some(b) = raw.get(0x1f0..0x1f2) {
+            out.insert(entry.tag_id, i16::from_be_bytes([b[0], b[1]]));
+        }
+    }
+    out
 }
 
 fn load_overhead_map_rgba(
@@ -1239,6 +1398,7 @@ fn render_top_bar_bitmap(
     hints_pressed: bool,
     paused: bool,
     hints_open: bool,
+    inventory_text: Option<&str>,
 ) -> Bitmap32 {
     let w = bar_width.max(defs.left_cap_width + defs.right_bar_width + 1);
     let h = defs.top_bar_height;
@@ -1470,7 +1630,26 @@ fn render_top_bar_bitmap(
                     locale,
                 );
                 let second_y = start_y + line_h + 2;
-                if summary.total_kills > 0
+                if let Some(inv_text) = inventory_text {
+                    let bytes = encode_mac_roman(inv_text);
+                    font::draw_string(
+                        &mut bmp,
+                        Rect::new(
+                            second_y,
+                            text_left,
+                            (second_y + line_h + 2).min(body_bottom),
+                            text_right,
+                        ),
+                        TextClip::SameAsRect,
+                        body_fam,
+                        STYLE_PLAIN,
+                        &bytes,
+                        COLOR_BUTTON_TEXT,
+                        text_flags::SHADOW,
+                        0,
+                        locale,
+                    );
+                } else if summary.total_kills > 0
                     && let Some(art) = art
                     && second_y + 22 <= body_bottom
                 {
@@ -1899,16 +2078,57 @@ fn render_status_bar_bitmap(
     bmp
 }
 
+fn event_banner_bitmap_height(
+    min_height: i32,
+    font_body: Option<&FontFamily>,
+    locale: &TextLocale,
+    text: &str,
+) -> i32 {
+    let min_h = min_height.max(1);
+    let Some(fam) = font_body else {
+        return min_h;
+    };
+    let bytes = encode_mac_roman(text);
+    let text_h = font::string_height(fam, STYLE_PLAIN, &bytes, i32::MAX / 4, locale);
+    (text_h + SUBTITLE_PAD_Y * 2).max(min_h)
+}
+
+fn console_prompt_height(
+    min_height: i32,
+    font_body: Option<&FontFamily>,
+    locale: &TextLocale,
+    left: &str,
+    right: &str,
+) -> i32 {
+    let min_h = min_height.max(1);
+    let Some(fam) = font_body else {
+        return min_h;
+    };
+    let left_h = if left.is_empty() {
+        0
+    } else {
+        let bytes = encode_mac_roman(left);
+        font::string_height(fam, STYLE_PLAIN, &bytes, i32::MAX / 4, locale)
+    };
+    let right_h = if right.is_empty() {
+        0
+    } else {
+        let bytes = encode_mac_roman(right);
+        font::string_height(fam, STYLE_PLAIN, &bytes, i32::MAX / 4, locale)
+    };
+    (left_h.max(right_h) + SUBTITLE_PAD_Y * 2).max(min_h)
+}
+
 fn render_event_banner_bitmap(
     width: i32,
     height: i32,
-    font_small: Option<&FontFamily>,
+    font_body: Option<&FontFamily>,
     locale: &TextLocale,
     text: &str,
 ) -> Bitmap32 {
     let mut bmp = Bitmap32::new(width.max(1), height.max(1), 0xff00_0000);
-    if let Some(fam) = font_small {
-        let rect = Rect::new(2, 3, height - 1, width - 6);
+    if let Some(fam) = font_body {
+        let rect = Rect::new(2, 3, (height - 1).max(3), (width - 6).max(4));
         let bytes = encode_mac_roman(text);
         font::draw_string(
             &mut bmp,
@@ -1926,9 +2146,10 @@ fn render_event_banner_bitmap(
     bmp
 }
 
-const SUBTITLE_PAD_X: i32 = 16;
-const SUBTITLE_PAD_Y: i32 = 6;
+const SUBTITLE_PAD_X: i32 = 3;
+const SUBTITLE_PAD_Y: i32 = 3;
 const SUBTITLE_MAX_HEIGHT: i32 = 220;
+const SUBTITLE_BG_ARGB: u32 = 0xff00_0000;
 
 fn fps_frame_rect(layout: &M3HudLayout, minimap_bottom: Option<i32>) -> Rect {
     let gap = scale_px(6, layout.scale).max(4);
@@ -1964,7 +2185,7 @@ fn render_subtitle_bitmap(
 ) -> Bitmap32 {
     let w = width.max(1);
     let h = height.max(1);
-    let mut bmp = Bitmap32::new(w, h, 0xc800_0000);
+    let mut bmp = Bitmap32::new(w, h, SUBTITLE_BG_ARGB);
     if let Some(fam) = font_body {
         let wrap_w = (w - SUBTITLE_PAD_X * 2).max(1);
         let bytes = encode_mac_roman(text);
@@ -1992,50 +2213,154 @@ fn render_subtitle_bitmap(
     bmp
 }
 
+fn popup_band_rect(
+    layout: &M3HudLayout,
+    font_body: Option<&FontFamily>,
+    locale: &TextLocale,
+    title: &str,
+    value: Option<&str>,
+) -> Rect {
+    let vw = layout.viewport.0.max(1) as i32;
+    let vh = layout.viewport.1.max(1) as i32;
+    let title_bytes = encode_mac_roman(title);
+    let value_bytes = value.filter(|v| !v.is_empty()).map(encode_mac_roman);
+    let (width, height) = if let Some(fam) = font_body {
+        let title_w = font::string_width(fam, STYLE_PLAIN, &title_bytes, locale);
+        let w = if let Some(ref vb) = value_bytes {
+            let val_w = font::string_width(fam, STYLE_PLAIN, vb, locale);
+            let avg = if title_bytes.is_empty() {
+                0
+            } else {
+                title_w / title_bytes.len() as i32
+            };
+            title_w + avg + POPUP_EXTRA_WIDTH + val_w
+        } else {
+            title_w + POPUP_SINGLE_PAD
+        };
+        let line_h = font::string_height(fam, STYLE_PLAIN, &title_bytes, vw.max(1), locale);
+        let h = (line_h + 6).max(scale_px(POPUP_BASE_HEIGHT, layout.scale).max(16));
+        (w.clamp(64, (vw - 16).max(64)), h)
+    } else {
+        let chars = title.len() + value.map_or(0, |v| v.len() + 4);
+        let w = ((chars as i32) * 8 + POPUP_SINGLE_PAD).clamp(64, (vw - 16).max(64));
+        (w, scale_px(POPUP_BASE_HEIGHT, layout.scale).max(16))
+    };
+    let x = ((vw - width) / 2).max(0);
+    let min_top = layout.unit_set_bar.bottom + scale_px(8, layout.scale).max(4);
+    let max_top =
+        (layout.subtitle_bar.top - height - scale_px(8, layout.scale).max(4)).max(min_top);
+    let y = ((vh - height) / 3).clamp(min_top, max_top);
+    Rect::new(y, x, y + height, x + width)
+}
+
+fn draw_popup_bitmap(
+    width: i32,
+    height: i32,
+    font_body: Option<&FontFamily>,
+    locale: &TextLocale,
+    title: &str,
+    value: Option<&str>,
+    background: u32,
+) -> Bitmap32 {
+    let w = width.max(1);
+    let h = height.max(1);
+    let mut bmp = Bitmap32::new(w, h, background);
+    let Some(fam) = font_body else {
+        return bmp;
+    };
+    let title_bytes = encode_mac_roman(title);
+    let pad = POPUP_PAD_X.min(w / 4);
+    let inner_right = (w - pad).max(pad + 1);
+    if let Some(val) = value.filter(|v| !v.is_empty()) {
+        let val_bytes = encode_mac_roman(val);
+        let (pen, _) = font::draw_string(
+            &mut bmp,
+            Rect::new(0, pad, h, inner_right),
+            TextClip::SameAsRect,
+            fam,
+            STYLE_PLAIN,
+            &title_bytes,
+            COLOR_POPUP_TEXT,
+            text_flags::MIDDLE,
+            0,
+            locale,
+        );
+        let val_left = (pen + POPUP_GAP).min(inner_right.saturating_sub(1));
+        font::draw_string(
+            &mut bmp,
+            Rect::new(0, val_left, h, inner_right),
+            TextClip::SameAsRect,
+            fam,
+            STYLE_PLAIN,
+            &val_bytes,
+            COLOR_POPUP_TEXT,
+            text_flags::MIDDLE | text_flags::RIGHT,
+            0,
+            locale,
+        );
+    } else {
+        font::draw_string(
+            &mut bmp,
+            Rect::new(0, pad, h, inner_right),
+            TextClip::SameAsRect,
+            fam,
+            STYLE_PLAIN,
+            &title_bytes,
+            COLOR_POPUP_TEXT,
+            text_flags::MIDDLE | text_flags::CENTER,
+            0,
+            locale,
+        );
+    }
+    bmp
+}
+
+fn render_popup_rgba(
+    width: i32,
+    height: i32,
+    font_body: Option<&FontFamily>,
+    locale: &TextLocale,
+    title: &str,
+    value: Option<&str>,
+) -> (u32, u32, Vec<u8>) {
+    let black = draw_popup_bitmap(width, height, font_body, locale, title, value, 0xff00_0000);
+    let white = draw_popup_bitmap(width, height, font_body, locale, title, value, 0xffff_ffff);
+    (
+        black.width as u32,
+        black.height as u32,
+        crate::command_bar::coverage_rgba(&black, &white),
+    )
+}
+
+// The original engine draws a fixed-footprint ground trapezoid in cell space
+// (ahead, side) relative to the observer eye and yaw, independent of pitch or aspect.
+const OVERHEAD_FRUSTUM_OFFSETS: [(f32, f32); 4] =
+    [(30.0, -15.0), (30.0, 15.0), (-5.0, 7.0), (-5.0, -7.0)];
+
 pub fn project_camera_frustum_cells(
     camera: &Camera,
-    aspect: f32,
+    _aspect: f32,
     cell_width: u16,
     cell_height: u16,
 ) -> Option<[(f32, f32); 4]> {
-    let vp = camera.view_proj_matrix(aspect);
-    let inv_vp = vp.inverse()?;
-    let plane_y = camera.target[1];
-    let half_w = f32::from(cell_width) * 0.5;
-    let half_d = f32::from(cell_height) * 0.5;
-    let ndc_corners = [[-1.0f32, 1.0], [1.0, 1.0], [1.0, -1.0], [-1.0, -1.0]];
-    let mut out = [(0.0f32, 0.0f32); 4];
-    for (i, [nx, ny]) in ndc_corners.into_iter().enumerate() {
-        let near = inv_vp.transform_point3([nx, ny, 0.0]);
-        let far = inv_vp.transform_point3([nx, ny, 1.0]);
-        let dir = [far[0] - near[0], far[1] - near[1], far[2] - near[2]];
-        let hit = if dir[1].abs() > 1e-4 {
-            let t = ((plane_y - near[1]) / dir[1]).clamp(0.0, 400.0);
-            [near[0] + dir[0] * t, near[2] + dir[2] * t]
-        } else {
-            [camera.target[0], camera.target[2]]
-        };
-        let cell_x = (half_w - hit[0]).clamp(0.0, f32::from(cell_width));
-        let cell_y = (hit[1] + half_d).clamp(0.0, f32::from(cell_height));
-        out[i] = (cell_x, cell_y);
+    if cell_width == 0 || cell_height == 0 {
+        return None;
     }
-    let mut cx = 0.0f32;
-    let mut cy = 0.0f32;
-    for &(x, y) in &out {
-        cx += x;
-        cy += y;
-    }
-    cx *= 0.25;
-    cy *= 0.25;
-    // The original engine's overhead frustum spans a wider ground footprint than the
-    // perspective near-to-target intersection alone.
-    const FRUSTUM_FOOTPRINT_SCALE: f32 = 1.48;
     let cw = f32::from(cell_width);
     let ch = f32::from(cell_height);
-    for corner in &mut out {
-        corner.0 = (cx + (corner.0 - cx) * FRUSTUM_FOOTPRINT_SCALE).clamp(0.0, cw);
-        corner.1 = (cy + (corner.1 - cy) * FRUSTUM_FOOTPRINT_SCALE).clamp(0.0, ch);
-    }
+    let eye = camera.eye_position();
+    let origin_x = cw * 0.5 - eye[0];
+    let origin_y = eye[2] + ch * 0.5;
+    let (sin_yaw, cos_yaw) = camera.yaw.sin_cos();
+    let fwd_x = sin_yaw;
+    let fwd_y = -cos_yaw;
+    let side_x = cos_yaw;
+    let side_y = sin_yaw;
+    let out = OVERHEAD_FRUSTUM_OFFSETS.map(|(ahead, side)| {
+        let cell_x = (origin_x + fwd_x * ahead + side_x * side).clamp(0.0, cw);
+        let cell_y = (origin_y + fwd_y * ahead + side_y * side).clamp(0.0, ch);
+        (cell_x, cell_y)
+    });
     Some(out)
 }
 
@@ -2240,6 +2565,8 @@ struct TopBarKey {
     hints_pressed: bool,
     paused: bool,
     hints_open: bool,
+    inventory_open: bool,
+    carried_artifact_text: Option<String>,
 }
 
 impl TopBarKey {
@@ -2255,6 +2582,8 @@ impl TopBarKey {
         hints_pressed: bool,
         paused: bool,
         hints_open: bool,
+        inventory_open: bool,
+        carried_artifact_text: Option<&str>,
     ) -> bool {
         self.width == width
             && self.pause_hovered == pause_hovered
@@ -2263,6 +2592,8 @@ impl TopBarKey {
             && self.hints_pressed == hints_pressed
             && self.paused == paused
             && self.hints_open == hints_open
+            && self.inventory_open == inventory_open
+            && self.carried_artifact_text.as_deref() == carried_artifact_text
             && self.title_lines.as_slice() == title_lines
             && self.selected_summary.as_ref() == selected_summary
     }
@@ -2326,6 +2657,56 @@ impl SubtitleKey {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct PopupKey {
+    viewport: (u32, u32),
+    title: String,
+    value: Option<String>,
+}
+
+impl PopupKey {
+    fn matches(&self, viewport: (u32, u32), title: &str, value: Option<&str>) -> bool {
+        self.viewport == viewport && self.title == title && self.value.as_deref() == value
+    }
+}
+
+const STIN_ID: FourCC = FourCC(*b"stin");
+const STIN_CURSOR_SEQUENCE: i32 = 3;
+
+fn load_m3_cursor_images(
+    overlay: &OverlayRenderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    archive: &TagArchive,
+) -> [Option<(OverlayImage, (i32, i32))>; M3CursorKind::COUNT] {
+    let mut slots: [Option<(OverlayImage, (i32, i32))>; M3CursorKind::COUNT] =
+        std::array::from_fn(|_| None);
+    let upload = |bmp: CursorBitmap| {
+        let img = overlay.create_image(device, queue, bmp.size.0, bmp.size.1, &bmp.rgba);
+        (img, bmp.hot)
+    };
+    if let Some(default_bmp) = CursorBitmap::m3_default_from_archive(archive) {
+        slots[M3CursorKind::Default.slot()] = Some(upload(default_bmp));
+    }
+    if let Some(entry) = archive.find_tag_by_id(FourCC(*b".256"), STIN_ID)
+        && let Ok(data) = archive.get_tag_data(entry)
+        && let Some(art) = InterfaceArt::from_bytes(data)
+    {
+        for (kind, view) in [
+            (M3CursorKind::Hand, 2),
+            (M3CursorKind::Attack, 3),
+            (M3CursorKind::Scroll, 4),
+            (M3CursorKind::Unit, 5),
+            (M3CursorKind::Invalid, 6),
+        ] {
+            if let Some(bmp) = CursorBitmap::of_art_frame(&art, STIN_CURSOR_SEQUENCE, view, 0) {
+                slots[kind.slot()] = Some(upload(bmp));
+            }
+        }
+    }
+    slots
+}
+
 pub struct M3HudGpu {
     overlay: OverlayRenderer,
     scaler: InterfaceScaler,
@@ -2342,13 +2723,23 @@ pub struct M3HudGpu {
     strings: M3HudStrings,
     cell_width: u16,
     cell_height: u16,
+    overhead_explored_only: bool,
     overhead_scrolling: bool,
     overhead_art_dims: (u32, u32),
+    overhead_window: (i32, i32),
+    overhead_source_rgba: Option<Vec<u8>>,
+    overhead_overlay_rgba: Vec<u8>,
+    overhead_scroll: (i16, i16),
+    overhead_offset: (i16, i16),
+    overhead_overlay_dirty: bool,
+    mons_stencils: HashMap<FourCC, i16>,
+    visibility: crate::minimap::Visibility,
+    visibility_initialized: bool,
+    last_vis_sig: Vec<(i32, i32, i16, bool)>,
     white: OverlayImage,
     minimap_img: Option<OverlayImage>,
     minimap_overlay_img: Option<OverlayImage>,
     minimap_overlay_rgba: Vec<u8>,
-    ally_positions_scratch: Vec<(f32, f32)>,
     top_bar_img: Option<OverlayImage>,
     top_bar_key: Option<TopBarKey>,
     unit_set_img: Option<OverlayImage>,
@@ -2363,7 +2754,12 @@ pub struct M3HudGpu {
     subtitle_key: Option<SubtitleKey>,
     event_banner_img: Option<OverlayImage>,
     event_banner_key: Option<SubtitleKey>,
+    popup_img: Option<(Rect, OverlayImage)>,
+    popup_key: Option<PopupKey>,
+    console_prompt_img: Option<(Rect, OverlayImage)>,
+    console_prompt_key: Option<PopupKey>,
     fps: crate::hud::FpsOverlay,
+    cursors: [Option<(OverlayImage, (i32, i32))>; M3CursorKind::COUNT],
     hovered: Option<HudButton>,
     pressed: Option<HudButton>,
     dragging_minimap: bool,
@@ -2433,14 +2829,38 @@ impl M3HudGpu {
                     .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
             })
             .unwrap_or(0);
-        let overhead_scrolling = (mesh_flags & MESH_FLAG_OVERHEAD_SCROLLS) != 0
-            && (mesh_flags & MESH_FLAG_OVERHEAD_FULL_SIZE) == 0;
+        let overhead_explored_only = (mesh_flags & MESH_FLAG_EXPLORED_MAP) != 0;
+        let overhead_scrolling =
+            overhead_explored_only && (mesh_flags & MESH_FLAG_UNCLAMPED_WINDOW) == 0;
         let overhead_rgba = load_overhead_map_rgba(archive, mesh, fallback_landscape);
         let overhead_art_dims = overhead_rgba
             .as_ref()
             .map_or((154, 154), |(w, h, _)| ((*w).max(1), (*h).max(1)));
-        let minimap_img = overhead_rgba
-            .map(|(w, h, rgba)| overlay.create_image_filtered(device, queue, w, h, &rgba, true));
+        let overhead_window = if overhead_scrolling {
+            (
+                (overhead_art_dims.0 as i32).clamp(1, OVERHEAD_SCROLL_WINDOW_PX),
+                (overhead_art_dims.1 as i32).clamp(1, OVERHEAD_SCROLL_WINDOW_PX),
+            )
+        } else {
+            (overhead_art_dims.0 as i32, overhead_art_dims.1 as i32)
+        };
+        let (overhead_source_rgba, minimap_img) = match overhead_rgba {
+            Some((_, _, rgba)) if overhead_explored_only => (Some(rgba), None),
+            Some((w, h, rgba)) => {
+                let img = overlay.create_image_filtered(device, queue, w, h, &rgba, true);
+                (Some(rgba), Some(img))
+            }
+            None => (None, None),
+        };
+        let cell_width = mesh.mesh.cell_width.max(1);
+        let cell_height = mesh.mesh.cell_height.max(1);
+        let mons_stencils = load_m3_visibility_stencils(archive);
+        let visibility = crate::minimap::Visibility::with_stencils(
+            i32::from(cell_width),
+            i32::from(cell_height),
+            &crate::minimap::M3_VISIBILITY_STENCILS,
+        );
+        let cursors = load_m3_cursor_images(&overlay, device, queue, archive);
 
         Self {
             overlay,
@@ -2456,15 +2876,25 @@ impl M3HudGpu {
             font_small,
             locale,
             strings,
-            cell_width: mesh.mesh.cell_width.max(1),
-            cell_height: mesh.mesh.cell_height.max(1),
+            cell_width,
+            cell_height,
+            overhead_explored_only,
             overhead_scrolling,
             overhead_art_dims,
+            overhead_window,
+            overhead_source_rgba,
+            overhead_overlay_rgba: Vec::new(),
+            overhead_scroll: (0, 0),
+            overhead_offset: (0, 0),
+            overhead_overlay_dirty: overhead_explored_only,
+            mons_stencils,
+            visibility,
+            visibility_initialized: false,
+            last_vis_sig: Vec::new(),
             white,
             minimap_img,
             minimap_overlay_img: None,
             minimap_overlay_rgba: Vec::new(),
-            ally_positions_scratch: Vec::new(),
             top_bar_img: None,
             top_bar_key: None,
             unit_set_img: None,
@@ -2479,7 +2909,12 @@ impl M3HudGpu {
             subtitle_key: None,
             event_banner_img: None,
             event_banner_key: None,
+            popup_img: None,
+            popup_key: None,
+            console_prompt_img: None,
+            console_prompt_key: None,
             fps: crate::hud::FpsOverlay::default(),
+            cursors,
             hovered: None,
             pressed: None,
             dragging_minimap: false,
@@ -2507,6 +2942,184 @@ impl M3HudGpu {
         }
     }
 
+    fn minimap_point_explored(&self, lx: f32, ly: f32, view: MinimapView) -> bool {
+        if !self.overhead_explored_only {
+            return true;
+        }
+        let (win_w, win_h) = self.overhead_window;
+        if win_w <= 0 || win_h <= 0 || self.overhead_overlay_rgba.is_empty() {
+            return false;
+        }
+        let rw = view.rect.width().max(1) as f32;
+        let rh = view.rect.height().max(1) as f32;
+        let ox = (((lx - view.rect.left as f32) * win_w as f32) / rw).floor() as i32;
+        let oy = (((ly - view.rect.top as f32) * win_h as f32) / rh).floor() as i32;
+        if ox < 0 || oy < 0 || ox >= win_w || oy >= win_h {
+            return false;
+        }
+        let idx = ((oy * win_w + ox) as usize) * 4 + 3;
+        self.overhead_overlay_rgba.get(idx).copied().unwrap_or(0) > 0
+    }
+
+    fn sync_visibility(&mut self, units: &[M3HudUnit]) {
+        let mut sig = Vec::new();
+        for u in units {
+            if u.team != 0 || u.is_ambient {
+                continue;
+            }
+            let stencil = if u.submerged {
+                2
+            } else {
+                self.mons_stencils.get(&u.mons_tag).copied().unwrap_or(0)
+            };
+            if !(0..crate::minimap::M3_VISIBILITY_STENCILS.len() as i16).contains(&stencil) {
+                continue;
+            }
+            let cx = u.cell_pos.0.floor() as i32;
+            let cy = u.cell_pos.1.floor() as i32;
+            sig.push((cx, cy, stencil, u.controllable));
+        }
+        if self.visibility_initialized && sig == self.last_vis_sig {
+            return;
+        }
+        self.last_vis_sig = sig;
+        self.visibility.reset_accumulating();
+        let mut sum_owned = (0i32, 0i32);
+        let mut count_owned = 0i32;
+        let mut sum_other = (0i32, 0i32);
+        let mut count_other = 0i32;
+        for &(cx, cy, stencil, controllable) in &self.last_vis_sig {
+            self.visibility.rasterize_cell(stencil as usize, cx, cy);
+            if controllable {
+                sum_owned.0 += cx;
+                sum_owned.1 += cy;
+                count_owned += 1;
+            } else {
+                sum_other.0 += cx;
+                sum_other.1 += cy;
+                count_other += 1;
+            }
+        }
+        let center_override = if count_owned > 0 {
+            Some((
+                (sum_owned.0 / count_owned) as i16,
+                (sum_owned.1 / count_owned) as i16,
+            ))
+        } else if count_other > 0 {
+            Some((
+                (sum_other.0 / count_other) as i16,
+                (sum_other.1 / count_other) as i16,
+            ))
+        } else {
+            None
+        };
+        self.visibility.commit_frame(center_override);
+        self.visibility_initialized = true;
+        if self.overhead_explored_only {
+            self.overhead_overlay_dirty = true;
+        }
+    }
+
+    fn rebuild_explored_overlay(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let Some(src) = self.overhead_source_rgba.as_deref() else {
+            return;
+        };
+        let mw = i32::from(self.cell_width).max(1);
+        let mh = i32::from(self.cell_height).max(1);
+        let map_w = self.overhead_art_dims.0.max(1) as i32;
+        let map_h = self.overhead_art_dims.1.max(1) as i32;
+        let (win_w, win_h) = (
+            self.overhead_window.0.clamp(1, map_w),
+            self.overhead_window.1.clamp(1, map_h),
+        );
+        let step_x = (mw << 16) / map_w;
+        let step_y = (mh << 16) / map_h;
+        let (cx, cy) = (
+            i32::from(self.visibility.center.0),
+            i32::from(self.visibility.center.1),
+        );
+        let map_cx = (mw - cx) * map_w / mw;
+        let map_cy = cy * map_h / mh;
+        let sx = (map_cx - win_w / 2).clamp(0, (map_w - win_w).max(0));
+        let sy = (map_cy - win_h / 2).clamp(0, (map_h - win_h).max(0));
+        let copy_w = win_w.min(map_w - sx).max(0);
+        let copy_h = win_h.min(map_h - sy).max(0);
+        self.overhead_scroll = (sx as i16, sy as i16);
+
+        let byte_len = (win_w as usize) * (win_h as usize) * 4;
+        self.overhead_overlay_rgba.resize(byte_len, 0);
+        self.overhead_overlay_rgba.fill(0);
+
+        let (mut x0, mut x1, mut y0, mut y1) = (i16::MAX, i16::MIN, i16::MAX, i16::MIN);
+        let mut acc_y = step_y * sy;
+        for row in 0..copy_h {
+            let cell_y = acc_y >> 16;
+            let mut acc_x = (mw << 16) - 1 - sx * step_x;
+            for x in 0..copy_w {
+                let cell_x = acc_x >> 16;
+                if self.visibility.is_explored(cell_x, cell_y) {
+                    let src_i = (((row + sy) * map_w + sx + x) as usize) * 4;
+                    let dst_i = ((row * win_w + x) as usize) * 4;
+                    if let (Some(s), Some(d)) = (
+                        src.get(src_i..src_i + 4),
+                        self.overhead_overlay_rgba.get_mut(dst_i..dst_i + 4),
+                    ) {
+                        d.copy_from_slice(s);
+                    }
+                    let (xi, ri) = (x as i16, row as i16);
+                    x0 = x0.min(xi);
+                    x1 = x1.max(xi);
+                    y0 = y0.min(ri);
+                    y1 = y1.max(ri);
+                }
+                acc_x -= step_x;
+            }
+            acc_y += step_y;
+        }
+
+        let (w_us, h_us) = (win_w as usize, win_h as usize);
+        if w_us >= 8 && h_us >= 8 {
+            for (k, &n) in crate::minimap::CORNER_ROWS.iter().enumerate() {
+                for (row, left) in [
+                    (k, 0),
+                    (h_us - 1 - k, 0),
+                    (k, w_us - n),
+                    (h_us - 1 - k, w_us - n),
+                ] {
+                    for x in left..(left + n).min(w_us) {
+                        let dst_i = (row * w_us + x) * 4;
+                        self.overhead_overlay_rgba[dst_i..dst_i + 4].fill(0);
+                    }
+                }
+            }
+        }
+
+        self.overhead_offset = if x0 <= x1 && y0 <= y1 {
+            crate::minimap::centring_offset(copy_w, copy_h, (x0, x1), (y0, y1))
+        } else {
+            (0, 0)
+        };
+
+        let w = win_w as u32;
+        let h = win_h as u32;
+        match self.minimap_img.as_ref() {
+            Some(img) if img.width == w && img.height == h => {
+                OverlayRenderer::update_image(queue, img, &self.overhead_overlay_rgba);
+            }
+            _ => {
+                self.minimap_img = Some(self.overlay.create_image_filtered(
+                    device,
+                    queue,
+                    w,
+                    h,
+                    &self.overhead_overlay_rgba,
+                    true,
+                ));
+            }
+        }
+        self.overhead_overlay_dirty = false;
+    }
+
     pub fn on_mouse_down(
         &mut self,
         x: f32,
@@ -2531,6 +3144,11 @@ impl M3HudGpu {
             return M3HudAction::Consumed;
         }
         if let M3HudAction::MinimapJump { cell_x, cell_y } = action {
+            if let Some(view) = self.last_minimap_view
+                && !self.minimap_point_explored(lx as f32, ly as f32, view)
+            {
+                return M3HudAction::None;
+            }
             if state.minimap_pen_active {
                 self.drawing_minimap = true;
                 return M3HudAction::MinimapDrawStart { cell_x, cell_y };
@@ -2724,6 +3342,8 @@ impl M3HudGpu {
                 hints_pressed,
                 state.paused,
                 state.hints_open,
+                state.inventory_open,
+                state.carried_artifact_text.as_deref(),
             )
         }) {
             let portrait_art = state.selected_summary.as_ref().and_then(|s| {
@@ -2731,6 +3351,16 @@ impl M3HudGpu {
                     .and_then(|id| self.portraits.get(&id))
                     .or_else(|| self.portraits.get(&UPIC_ID))
             });
+            let inventory_text = if state.inventory_open {
+                Some(
+                    state
+                        .carried_artifact_text
+                        .as_deref()
+                        .unwrap_or("Inventory: Empty"),
+                )
+            } else {
+                state.carried_artifact_text.as_deref()
+            };
             let bmp = render_top_bar_bitmap(
                 top_bar_logical_w,
                 &self.defs,
@@ -2751,6 +3381,7 @@ impl M3HudGpu {
                 hints_pressed,
                 state.paused,
                 state.hints_open,
+                inventory_text,
             );
             Self::upload_or_update(
                 &self.overlay,
@@ -2771,6 +3402,8 @@ impl M3HudGpu {
                 hints_pressed,
                 paused: state.paused,
                 hints_open: state.hints_open,
+                inventory_open: state.inventory_open,
+                carried_artifact_text: state.carried_artifact_text.clone(),
             });
         }
 
@@ -2938,16 +3571,24 @@ impl M3HudGpu {
 
         if let Some(banner) = state.event_banner.as_deref().filter(|s| !s.is_empty()) {
             let banner_w = layout.event_banner_bar.width();
-            let banner_h = layout.event_banner_bar.height();
+            let banner_base_h = layout.event_banner_bar.height();
             if !self
                 .event_banner_key
                 .as_ref()
-                .is_some_and(|k| k.matches(banner_w, banner_h, banner))
+                .is_some_and(|k| k.matches(banner_w, banner_base_h, banner))
             {
+                let banner_font = select_status_body_font(
+                    banner_w,
+                    self.font_small.as_ref(),
+                    self.font_title.as_ref(),
+                    self.font_large.as_ref(),
+                );
+                let banner_h =
+                    event_banner_bitmap_height(banner_base_h, banner_font, &self.locale, banner);
                 let bmp = render_event_banner_bitmap(
                     banner_w,
                     banner_h,
-                    self.font_small.as_ref().or(self.font_title.as_ref()),
+                    banner_font,
                     &self.locale,
                     banner,
                 );
@@ -2962,10 +3603,107 @@ impl M3HudGpu {
                 );
                 self.event_banner_key = Some(SubtitleKey {
                     width: banner_w,
-                    height: banner_h,
+                    height: banner_base_h,
                     text: banner.to_owned(),
                 });
             }
+        }
+
+        if let Some(popup) = state.popup.as_ref().filter(|p| p.text_alpha > 0) {
+            if !self
+                .popup_key
+                .as_ref()
+                .is_some_and(|k| k.matches(layout.viewport, &popup.title, popup.value.as_deref()))
+            {
+                let popup_font = select_status_body_font(
+                    layout.viewport.0 as i32,
+                    self.font_small.as_ref(),
+                    self.font_title.as_ref(),
+                    self.font_large.as_ref(),
+                );
+                let band = popup_band_rect(
+                    &layout,
+                    popup_font,
+                    &self.locale,
+                    &popup.title,
+                    popup.value.as_deref(),
+                );
+                let (w, h, rgba) = render_popup_rgba(
+                    band.width(),
+                    band.height(),
+                    popup_font,
+                    &self.locale,
+                    &popup.title,
+                    popup.value.as_deref(),
+                );
+                let img = self.overlay.create_image(device, queue, w, h, &rgba);
+                self.popup_img = Some((band, img));
+                self.popup_key = Some(PopupKey {
+                    viewport: layout.viewport,
+                    title: popup.title.clone(),
+                    value: popup.value.clone(),
+                });
+            }
+        } else if self.popup_key.is_some() {
+            self.popup_img = None;
+            self.popup_key = None;
+        }
+
+        if let Some((left, right)) = state
+            .console_prompt
+            .as_ref()
+            .filter(|(l, r)| !l.is_empty() || !r.is_empty())
+        {
+            if !self
+                .console_prompt_key
+                .as_ref()
+                .is_some_and(|k| k.matches(layout.viewport, left, Some(right.as_str())))
+            {
+                let prompt_font = select_status_body_font(
+                    layout.viewport.0 as i32,
+                    self.font_small.as_ref(),
+                    self.font_title.as_ref(),
+                    self.font_large.as_ref(),
+                );
+                let base_band = layout.console_prompt_bar;
+                let prompt_h = console_prompt_height(
+                    base_band.height(),
+                    prompt_font,
+                    &self.locale,
+                    left,
+                    right,
+                );
+                let band = Rect::new(
+                    (base_band.bottom - prompt_h).max(0),
+                    base_band.left,
+                    base_band.bottom,
+                    base_band.right,
+                );
+                let (w, h, rgba) = render_popup_rgba(
+                    band.width(),
+                    band.height(),
+                    prompt_font,
+                    &self.locale,
+                    left,
+                    Some(right.as_str()),
+                );
+                let img = self.overlay.create_image(device, queue, w, h, &rgba);
+                self.console_prompt_img = Some((band, img));
+                self.console_prompt_key = Some(PopupKey {
+                    viewport: layout.viewport,
+                    title: left.clone(),
+                    value: Some(right.clone()),
+                });
+            }
+        } else if self.console_prompt_key.is_some() {
+            self.console_prompt_img = None;
+            self.console_prompt_key = None;
+        }
+
+        self.sync_visibility(&state.units);
+        if state.overhead_map_visible && self.overhead_explored_only && self.overhead_overlay_dirty
+        {
+            self.rebuild_explored_overlay(device, queue);
         }
 
         let mut world_draws: Vec<OverlayDraw<'_>> = Vec::with_capacity(16);
@@ -3028,18 +3766,22 @@ impl M3HudGpu {
         let mut minimap_bottom: Option<i32> = None;
 
         if state.overhead_map_visible {
-            let mm_view = MinimapView::compute(
-                &layout,
-                ui,
-                self.overhead_scrolling,
-                self.overhead_art_dims,
-                self.cell_width,
-                self.cell_height,
-                camera.target,
-            );
+            let mm_view = if self.overhead_explored_only {
+                MinimapView::compute_explored(
+                    &layout,
+                    ui,
+                    self.overhead_scrolling,
+                    self.overhead_art_dims,
+                    self.overhead_window,
+                    self.overhead_scroll,
+                    self.overhead_offset,
+                )
+            } else {
+                MinimapView::full(layout.minimap, self.overhead_art_dims)
+            };
             self.last_minimap_view = Some(mm_view);
             let mm = mm_view.rect;
-            minimap_bottom = Some(mm.bottom);
+            minimap_bottom = Some(mm_view.base_bottom);
             let map_cell_to_px = |cell_x: f32, cell_y: f32| -> (i32, i32) {
                 mm_view.cell_to_px(cell_x, cell_y, self.cell_width, self.cell_height)
             };
@@ -3050,10 +3792,10 @@ impl M3HudGpu {
                     image: img,
                     src: mm_view.src,
                     dst: [mm.left, mm.top, mm.width(), mm.height()],
-                    alpha: 175,
+                    alpha: OVERHEAD_MAP_ALPHA,
                     tint: [255, 255, 255],
                 });
-            } else {
+            } else if !self.overhead_explored_only {
                 hud_draws.push(OverlayDraw::fill(
                     OverlayLayer::PostRasterization(4),
                     &self.white,
@@ -3062,7 +3804,6 @@ impl M3HudGpu {
                     180,
                 ));
             }
-            const MINIMAP_SIGHT_RADIUS_SQ: f32 = 24.0 * 24.0;
             let mm_w = mm.width().max(1);
             let mm_h = mm.height().max(1);
             let byte_len = (mm_w as usize) * (mm_h as usize) * 4;
@@ -3071,23 +3812,14 @@ impl M3HudGpu {
             let origin = (mm.left, mm.top);
             let mut has_minimap_overlay = false;
 
-            self.ally_positions_scratch.clear();
-            for u in &state.units {
-                if u.team == 0 && !u.is_ambient {
-                    self.ally_positions_scratch.push(u.cell_pos);
-                }
-            }
             for u in &state.units {
                 if u.is_ambient || (u.submerged && u.team != 0) {
                     continue;
                 }
                 if u.team != 0 {
-                    let spotted = self.ally_positions_scratch.iter().any(|&(ax, ay)| {
-                        let dx = ax - u.cell_pos.0;
-                        let dy = ay - u.cell_pos.1;
-                        dx * dx + dy * dy <= MINIMAP_SIGHT_RADIUS_SQ
-                    });
-                    if !spotted {
+                    let cx = u.cell_pos.0.floor() as i32;
+                    let cy = u.cell_pos.1.floor() as i32;
+                    if !self.visibility.is_visible(cx, cy) {
                         continue;
                     }
                 }
@@ -3232,8 +3964,8 @@ impl M3HudGpu {
                 image: img,
                 src: [0, 0, img.width as i32, img.height as i32],
                 dst,
-                alpha: 204,
-                tint: [255, 255, 255],
+                alpha: 255,
+                tint: HUD_CHROME_TINT,
             });
         }
         if let Some(img) = self.unit_set_img.as_ref() {
@@ -3245,8 +3977,8 @@ impl M3HudGpu {
                 image: img,
                 src: [0, 0, img.width as i32, img.height as i32],
                 dst,
-                alpha: 196,
-                tint: [255, 255, 255],
+                alpha: 255,
+                tint: HUD_CHROME_TINT,
             });
         }
         if let Some(img) = self.map_buttons_img.as_ref() {
@@ -3258,8 +3990,8 @@ impl M3HudGpu {
                 image: img,
                 src: [0, 0, img.width as i32, img.height as i32],
                 dst,
-                alpha: 196,
-                tint: [255, 255, 255],
+                alpha: 255,
+                tint: HUD_CHROME_TINT,
             });
         }
         if state.status_bar_visible
@@ -3274,7 +4006,7 @@ impl M3HudGpu {
                 src: [0, 0, img.width as i32, img.height as i32],
                 dst,
                 alpha: 255,
-                tint: STATUS_BAR_TINT,
+                tint: HUD_CHROME_TINT,
             });
         }
         if let Some(img) = self.bottom_bar_img.as_ref() {
@@ -3286,10 +4018,12 @@ impl M3HudGpu {
                 image: img,
                 src: [0, 0, img.width as i32, img.height as i32],
                 dst,
-                alpha: 196,
-                tint: [255, 255, 255],
+                alpha: 255,
+                tint: HUD_CHROME_TINT,
             });
         }
+        let bar_gap = scale_px(3, layout.scale).max(1);
+        let mut lower_band_top: Option<i32> = None;
         if state.subtitle.as_deref().is_some_and(|s| !s.is_empty())
             && state.subtitle_alpha > 0
             && let Some(img) = self.subtitle_img.as_ref()
@@ -3298,6 +4032,7 @@ impl M3HudGpu {
             let h = (img.height as i32).max(r.height());
             let top = (r.bottom - h).max(0);
             let dst = [r.left, top, r.width(), h];
+            lower_band_top = Some(top);
             hud_content.push(dst);
             hud_draws.push(OverlayDraw {
                 layer: OverlayLayer::Dialog,
@@ -3312,7 +4047,11 @@ impl M3HudGpu {
             && let Some(img) = self.event_banner_img.as_ref()
         {
             let r = layout.event_banner_bar;
-            let dst = [r.left, r.top, r.width(), r.height()];
+            let h = (img.height as i32).max(r.height());
+            let bottom = lower_band_top.map_or(r.bottom, |t| (t - bar_gap).max(h));
+            let top = (bottom - h).max(0);
+            let dst = [r.left, top, r.width(), h];
+            lower_band_top = Some(top);
             hud_content.push(dst);
             hud_draws.push(OverlayDraw {
                 layer: OverlayLayer::Dialog,
@@ -3323,27 +4062,119 @@ impl M3HudGpu {
                 tint: [255, 255, 255],
             });
         }
-
-        let fade_draw = state.fade.filter(|f| f.alpha > 0.0).map(|fade| {
-            let alpha = (fade.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-            let tint = [
-                (fade.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                (fade.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                (fade.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-            ];
-            OverlayDraw::fill(
+        if state.console_prompt.is_some()
+            && let Some((band, img)) = self.console_prompt_img.as_ref()
+        {
+            let h = (img.height as i32).max(band.height());
+            let bottom = lower_band_top.map_or(band.bottom, |t| (t - bar_gap).max(h));
+            let top = (bottom - h).max(0);
+            let dst = [band.left, top, band.width(), h];
+            hud_content.push(dst);
+            hud_draws.push(OverlayDraw::fill(
                 OverlayLayer::Dialog,
                 &self.white,
-                [0, 0, viewport.0 as i32, viewport.1 as i32],
-                tint,
-                alpha,
+                dst,
+                [0, 0, 0],
+                128,
+            ));
+            hud_draws.push(OverlayDraw {
+                layer: OverlayLayer::Dialog,
+                image: img,
+                src: [0, 0, img.width as i32, img.height as i32],
+                dst,
+                alpha: 255,
+                tint: [255, 255, 255],
+            });
+        }
+        if let Some(popup) = state.popup.as_ref().filter(|p| p.text_alpha > 0)
+            && let Some((band, img)) = self.popup_img.as_ref()
+        {
+            let dst = [band.left, band.top, band.width(), band.height()];
+            hud_content.push(dst);
+            if popup.band_alpha > 0 {
+                hud_draws.push(OverlayDraw::fill(
+                    OverlayLayer::Dialog,
+                    &self.white,
+                    dst,
+                    [0, 0, 0],
+                    popup.band_alpha,
+                ));
+            }
+            hud_draws.push(OverlayDraw {
+                layer: OverlayLayer::Dialog,
+                image: img,
+                src: [0, 0, img.width as i32, img.height as i32],
+                dst,
+                alpha: popup.text_alpha,
+                tint: [255, 255, 255],
+            });
+        }
+
+        let (under_hud_fade, over_hud_fade) = match state.fade.filter(|f| f.alpha > 0.0) {
+            Some(fade) => {
+                let alpha = (fade.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let tint = [
+                    (fade.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (fade.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (fade.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                ];
+                let layer = if fade.under_hud {
+                    OverlayLayer::PostRasterization(0)
+                } else {
+                    OverlayLayer::Dialog
+                };
+                let draw = OverlayDraw::fill(
+                    layer,
+                    &self.white,
+                    [0, 0, viewport.0 as i32, viewport.1 as i32],
+                    tint,
+                    alpha,
+                );
+                if fade.under_hud {
+                    (Some(draw), None)
+                } else {
+                    (None, Some(draw))
+                }
+            }
+            None => (None, None),
+        };
+        if let Some(fade_draw) = under_hud_fade {
+            world_draws.insert(0, fade_draw);
+        }
+
+        let cursor_entry = state.cursor.and_then(|c| {
+            self.cursors[c.kind.slot()]
+                .as_ref()
+                .or_else(|| self.cursors[M3CursorKind::Default.slot()].as_ref())
+                .map(|(img, hot)| (c.pos, img, *hot))
+        });
+        let cursor_draw_unscaled = cursor_entry.map(|(pos, img, hot)| {
+            OverlayDraw::at(
+                OverlayLayer::Dialog,
+                img,
+                pos.0.floor() as i32 - hot.0,
+                pos.1.floor() as i32 - hot.1,
+                0xff,
+            )
+        });
+        let cursor_draw_logical = cursor_entry.map(|(pos, img, hot)| {
+            let logical = ui.to_logical(pos.0, pos.1);
+            OverlayDraw::at(
+                OverlayLayer::Dialog,
+                img,
+                logical.0 - hot.0,
+                logical.1 - hot.1,
+                0xff,
             )
         });
 
         if !ui.is_scaled() {
             world_draws.extend(hud_draws);
-            if let Some(fade_draw) = fade_draw {
+            if let Some(fade_draw) = over_hud_fade {
                 world_draws.push(fade_draw);
+            }
+            if let Some(cursor_draw) = cursor_draw_unscaled {
+                world_draws.push(cursor_draw);
             }
             self.overlay
                 .encode(device, queue, encoder, target, viewport, &world_draws);
@@ -3352,15 +4183,40 @@ impl M3HudGpu {
                 self.overlay
                     .encode(device, queue, encoder, target, viewport, &world_draws);
             }
+            if over_hud_fade.is_none()
+                && let Some(cursor_draw) = cursor_draw_logical
+            {
+                hud_content.push(cursor_draw.dst);
+                hud_draws.push(cursor_draw);
+            }
             let layer = self.scaler.layer_view(device, ui.logical);
             self.overlay
                 .encode_cleared(device, queue, encoder, layer, ui.logical, &hud_draws);
             let filter = InterfaceFilter::from(ui.filter(ui_filter));
             self.scaler
                 .composite_content(queue, encoder, target, viewport, filter, &hud_content);
-            if let Some(fade_draw) = fade_draw {
+            if let Some(fade_draw) = over_hud_fade {
                 self.overlay
                     .encode(device, queue, encoder, target, viewport, &[fade_draw]);
+                if let Some(cursor_draw) = cursor_draw_logical {
+                    let layer = self.scaler.layer_view(device, ui.logical);
+                    self.overlay.encode_cleared(
+                        device,
+                        queue,
+                        encoder,
+                        layer,
+                        ui.logical,
+                        &[cursor_draw],
+                    );
+                    self.scaler.composite_content(
+                        queue,
+                        encoder,
+                        target,
+                        viewport,
+                        filter,
+                        &[cursor_draw.dst],
+                    );
+                }
             }
         }
     }
@@ -3478,16 +4334,45 @@ mod tests {
 
         let defs = M3HudDialogDefs::default();
         let layout = M3HudLayout::compute((640, 480), &defs, 1.0);
-        // Smaller cell_x corresponds to positive world X (right side of the minimap).
         let (px_low, _) = layout.cell_to_minimap_px(16.0, 64.0, 128, 128);
         let (px_high, _) = layout.cell_to_minimap_px(112.0, 64.0, 128, 128);
         assert!(px_low > px_high);
 
-        // Rotating camera yaw rotates the projected minimap frustum centroid.
         let cam_rot = Camera::new([0.0, 0.0, 0.0], 20.0, 1.2, 0.7);
         let corners_rot =
             project_camera_frustum_cells(&cam_rot, 16.0 / 9.0, 128, 128).expect("rotated frustum");
         assert_ne!(corners[0], corners_rot[0]);
+    }
+
+    #[test]
+    fn frustum_trapezoid_stays_compact_across_pitches_and_aspects() {
+        let dist = |a: (f32, f32), b: (f32, f32)| -> f32 {
+            ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
+        };
+        for pitch in [0.27, 0.35, 0.45, 0.54, 0.7, 1.1] {
+            for aspect in [4.0 / 3.0, 16.0 / 9.0] {
+                let cam = Camera::new([0.0, 0.0, 0.0], 18.0, 0.85, pitch);
+                let c =
+                    project_camera_frustum_cells(&cam, aspect, 256, 256).expect("frustum corners");
+                let far_w = dist(c[0], c[1]);
+                let near_w = dist(c[2], c[3]);
+                let far_mid = ((c[0].0 + c[1].0) * 0.5, (c[0].1 + c[1].1) * 0.5);
+                let near_mid = ((c[2].0 + c[3].0) * 0.5, (c[2].1 + c[3].1) * 0.5);
+                let depth = dist(far_mid, near_mid);
+                assert!(
+                    (far_w - 30.0).abs() < 1e-3,
+                    "pitch={pitch} aspect={aspect} far_w={far_w}"
+                );
+                assert!(
+                    (near_w - 14.0).abs() < 1e-3,
+                    "pitch={pitch} aspect={aspect} near_w={near_w}"
+                );
+                assert!(
+                    (depth - 35.0).abs() < 1e-3,
+                    "pitch={pitch} aspect={aspect} depth={depth}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3889,12 +4774,21 @@ mod tests {
         for &(w, h) in &[(640u32, 480u32), (1280, 720), (1920, 1080)] {
             let ui = UiScale::new(crate::ui_scale::UiScaleMode::Native, w, h);
             let layout = M3HudLayout::compute_for_ui(ui, &defs, 1.0);
-            let center_view =
-                MinimapView::compute(&layout, ui, true, (256, 256), 256, 256, [0.0, 0.0, 0.0]);
+            let center_view = MinimapView::compute_explored(
+                &layout,
+                ui,
+                true,
+                (256, 256),
+                (128, 128),
+                (64, 64),
+                (0, 0),
+            );
             assert!(center_view.rect.left >= 0);
             assert!(center_view.rect.right <= w as i32);
             assert_eq!(center_view.rect.right, layout.minimap.right);
-            assert_eq!(center_view.src, [64, 64, 128, 128]);
+            assert_eq!(center_view.src, [0, 0, 128, 128]);
+            assert!((center_view.u0 - 0.25).abs() < 1e-6);
+            assert!((center_view.v0 - 0.25).abs() < 1e-6);
 
             let (px, py) = center_view.cell_to_px(128.0, 128.0, 256, 256);
             let (rx, ry) = center_view
@@ -3903,29 +4797,31 @@ mod tests {
             assert!((rx - 128.0).abs() < 2.5, "{w}x{h} rx={rx}");
             assert!((ry - 128.0).abs() < 2.5, "{w}x{h} ry={ry}");
 
-            let tl_view = MinimapView::compute(
+            let tl_view = MinimapView::compute_explored(
                 &layout,
                 ui,
                 true,
                 (256, 256),
-                256,
-                256,
-                [-128.0, 0.0, -128.0],
+                (128, 128),
+                (-10, -10),
+                (0, 0),
             );
-            assert_eq!(tl_view.src[0], 0);
-            assert_eq!(tl_view.src[1], 0);
-            assert_eq!(tl_view.src[2], 128);
-            assert_eq!(tl_view.src[3], 128);
+            assert_eq!(tl_view.u0, 0.0);
+            assert_eq!(tl_view.v0, 0.0);
 
-            let br_view =
-                MinimapView::compute(&layout, ui, true, (256, 256), 256, 256, [128.0, 0.0, 128.0]);
-            assert_eq!(br_view.src[0], 128);
-            assert_eq!(br_view.src[1], 128);
-            assert_eq!(br_view.src[2], 128);
-            assert_eq!(br_view.src[3], 128);
+            let br_view = MinimapView::compute_explored(
+                &layout,
+                ui,
+                true,
+                (256, 256),
+                (128, 128),
+                (200, 200),
+                (0, 0),
+            );
+            assert!((br_view.u0 - 0.5).abs() < 1e-6);
+            assert!((br_view.v0 - 0.5).abs() < 1e-6);
 
-            let full_view =
-                MinimapView::compute(&layout, ui, false, (160, 160), 128, 128, [0.0, 0.0, 0.0]);
+            let full_view = MinimapView::full(layout.minimap, (160, 160));
             assert_eq!(full_view.rect, layout.minimap);
             assert_eq!(full_view.src, [0, 0, 160, 160]);
         }
@@ -3964,9 +4860,16 @@ mod tests {
             M3HudAction::ClearMinimapDrawings
         );
 
-        let full_view = MinimapView::compute(&layout, ui, false, (160, 160), 128, 128, [0.0; 3]);
-        let scroll_view =
-            MinimapView::compute(&layout, ui, true, (256, 256), 256, 256, [0.0, 0.0, 0.0]);
+        let full_view = MinimapView::full(layout.minimap, (160, 160));
+        let scroll_view = MinimapView::compute_explored(
+            &layout,
+            ui,
+            true,
+            (256, 256),
+            (128, 128),
+            (64, 64),
+            (0, 0),
+        );
         for (view, cw, ch) in [(full_view, 128u16, 128u16), (scroll_view, 256u16, 256u16)] {
             let cx = (view.rect.left + view.rect.right) as f32 * 0.5;
             let cy = (view.rect.top + view.rect.bottom) as f32 * 0.5;
@@ -4014,6 +4917,8 @@ mod tests {
             hints_pressed: false,
             paused: false,
             hints_open: false,
+            inventory_open: false,
+            carried_artifact_text: None,
         };
         assert!(top.matches(
             640,
@@ -4024,7 +4929,9 @@ mod tests {
             true,
             false,
             false,
-            false
+            false,
+            false,
+            None,
         ));
         assert!(!top.matches(
             641,
@@ -4035,9 +4942,13 @@ mod tests {
             true,
             false,
             false,
-            false
+            false,
+            false,
+            None,
         ));
-        assert!(!top.matches(640, &titles, None, false, false, true, false, false, false));
+        assert!(!top.matches(
+            640, &titles, None, false, false, true, false, false, false, false, None,
+        ));
         assert!(!top.matches(
             640,
             &["Other".to_owned()],
@@ -4047,7 +4958,35 @@ mod tests {
             true,
             false,
             false,
-            false
+            false,
+            false,
+            None,
+        ));
+        assert!(!top.matches(
+            640,
+            &titles,
+            Some(&summary),
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            None,
+        ));
+        assert!(!top.matches(
+            640,
+            &titles,
+            Some(&summary),
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            Some("Artifact: Tain"),
         ));
 
         let status = StatusBarKey {
@@ -4117,5 +5056,51 @@ mod tests {
         assert!(resample_fallback_overhead_rgba(256, 256, &short).is_none());
         assert!(resample_fallback_overhead_rgba(u32::MAX, u32::MAX, &short).is_none());
         assert!(resample_fallback_overhead_rgba(0, 256, &short).is_none());
+    }
+
+    #[test]
+    fn popup_tracker_holds_fades_and_expires() {
+        let mut tracker = M3PopupTracker::default();
+        assert_eq!(tracker.current(0), None);
+        tracker.push(
+            100,
+            "Game Speed",
+            Some("Double".to_owned()),
+            M3_POPUP_SPEED_HOLD_TICKS,
+        );
+        let held = tracker.current(100).expect("active at start");
+        assert_eq!(held.title, "Game Speed");
+        assert_eq!(held.value.as_deref(), Some("Double"));
+        assert_eq!(held.text_alpha, 255);
+        assert_eq!(held.band_alpha, 127);
+
+        let end_hold = tracker
+            .current(100 + M3_POPUP_SPEED_HOLD_TICKS)
+            .expect("still held at hold boundary");
+        assert_eq!(end_hold.text_alpha, 255);
+        assert_eq!(end_hold.band_alpha, 127);
+
+        let mut prev_text = end_hold.text_alpha;
+        let mut prev_band = end_hold.band_alpha;
+        for step in 1..M3_POPUP_FADE_TICKS {
+            let fading = tracker
+                .current(100 + M3_POPUP_SPEED_HOLD_TICKS + step)
+                .expect("visible during fade");
+            assert!(fading.text_alpha < prev_text);
+            assert!(fading.band_alpha < prev_band);
+            prev_text = fading.text_alpha;
+            prev_band = fading.band_alpha;
+        }
+        assert_eq!(
+            tracker.current(100 + M3_POPUP_SPEED_HOLD_TICKS + M3_POPUP_FADE_TICKS),
+            None
+        );
+
+        tracker.push(200, "", None, M3_POPUP_SPEED_HOLD_TICKS);
+        assert_eq!(tracker.current(200), None);
+        tracker.push(200, "GAME PAUSED", None, M3_POPUP_ACTION_HOLD_TICKS);
+        assert!(tracker.current(200).is_some());
+        tracker.clear();
+        assert_eq!(tracker.current(200), None);
     }
 }

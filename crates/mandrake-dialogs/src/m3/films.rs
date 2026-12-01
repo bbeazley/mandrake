@@ -9,6 +9,7 @@ use super::{
     DIBA, PARCHMENT_HEADER_INK, PARCHMENT_INK, format_difficulty, open_panel, open_parchment_panel,
     set_preview_art, style_button_colored, style_parchment_list, style_static_colored,
 };
+use crate::controls::list::list_flags;
 use crate::core::{DialogStack, dialog_flags};
 use crate::resources::Resources;
 use crate::screens::{OpenScreen, ScreenFrame};
@@ -93,6 +94,9 @@ pub fn open(
     style_button_colored(&mut filp, FILP_SAVE, SAVE_ART, 3, PARCHMENT_HEADER_INK, res);
     style_parchment_list(&mut filp, FILP_LIST, res);
     style_parchment_list(&mut filp, FILP_PLAYERS, res);
+    if let Some(players) = filp.list_mut(FILP_PLAYERS) {
+        players.set_flag(list_flags::NO_ROW_CLICKS, true);
+    }
     filp.set_focus(FILP_LIST);
     stack.push(filp);
 
@@ -191,6 +195,16 @@ impl FilmsScreen {
 
         if self.details != data.details {
             self.details = data.details.clone();
+            if let Some(filp) = stack.find_mut(FILP)
+                && let Some(players) = filp.list_mut(FILP_PLAYERS)
+            {
+                players.clear();
+                if let Some(details) = &data.details {
+                    for (row, player) in details.game.players.iter().enumerate() {
+                        players.add_row(&player.0, row as i32, true);
+                    }
+                }
+            }
             if let Some(filn) = stack.find_mut(FILN) {
                 if let Some(details) = &data.details {
                     filn.set_static_text(FILN_NAME, &details.name.0);
@@ -201,7 +215,7 @@ impl FilmsScreen {
                         .map(|m| m.0.as_slice())
                         .unwrap_or(&[]);
                     filn.set_static_text(FILN_MAP, map);
-                    filn.set_static_text(FILN_DATE, b"");
+                    filn.set_static_text(FILN_DATE, &details.game.date.0);
                     let diff_name = format_difficulty(details.game.difficulty, res);
                     let mut diff = self.diff_prefix.clone();
                     if !diff_name.is_empty() {

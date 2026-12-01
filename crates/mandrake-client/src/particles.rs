@@ -99,6 +99,12 @@ impl ParticleDefinition {
         def.first_bitmap = true;
         Some(def)
     }
+
+    pub fn parse_m3(d: &[u8]) -> Option<Self> {
+        let mut def = Self::parse(d)?;
+        def.count = i16::from_be_bytes([d[0x16], d[0x17]]).clamp(0, 2048);
+        Some(def)
+    }
 }
 
 pub fn observer_intensity(
@@ -1239,5 +1245,16 @@ mod tests {
         assert!(field.load_state("0 0 0 0 0 -10 0 0 0 0").is_err());
         assert!(field.load_state("0 0 0 0 999999 0 0 0 0 0").is_err());
         assert_eq!(field.load_state("0 0 0 0 10 20 30 0 0 0").unwrap(), 1);
+    }
+
+    #[test]
+    fn parse_m3_preserves_counts_above_256_without_changing_myth2_parse() {
+        let mut raw = vec![0u8; 0x84];
+        raw[0x16..0x18].copy_from_slice(&600i16.to_be_bytes());
+        raw[0x5c..0x5e].copy_from_slice(&8i16.to_be_bytes());
+        let m2 = ParticleDefinition::parse(&raw).expect("parse myth2");
+        let m3 = ParticleDefinition::parse_m3(&raw).expect("parse m3");
+        assert_eq!(m2.count, 256);
+        assert_eq!(m3.count, 600);
     }
 }

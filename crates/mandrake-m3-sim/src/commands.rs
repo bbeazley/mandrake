@@ -4,6 +4,9 @@ use mandrake_rec::command::CommandPacket;
 use mandrake_rec::m3::{M3Command, decode_m3_command};
 
 use crate::M3Sim;
+use crate::data::{
+    ATTACK_FLAG_ALWAYS_IN_RANGE, ATTACK_FLAG_USES_AMMO, ATTACK_FLAG3C_FRIENDLY, MonsterAttackDef,
+};
 use crate::formations::set_monster_waypoints;
 use crate::monsters::{
     ACTION_ACTION_16, MONS_FLAG_HAS_TARGET, MONS_FLAG_INACTIVE, MONS_FLAG_STOP,
@@ -21,6 +24,13 @@ pub const GENERAL_ACTION_SPECIAL: u16 = 3;
 pub const GENERAL_ACTION_GUARD: u16 = 4;
 pub const GENERAL_ACTION_TAUNT: u16 = 5;
 pub const GENERAL_ACTION_CELEBRATE: u16 = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum M3SpecialAbilityKind {
+    None,
+    Instant,
+    Targeted,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum M3PlayerCommand {
@@ -59,6 +69,26 @@ pub enum M3PlayerCommand {
         unit_ids: Vec<i16>,
         target_id: Option<i16>,
         target_pos: Option<[i32; 3]>,
+    },
+    PickUp {
+        unit_ids: Vec<i16>,
+        object_index: i16,
+        object_identifier: i16,
+    },
+    ObjectActivation {
+        unit_ids: Vec<i16>,
+        object_index: i16,
+        object_identifier: i16,
+        activate: bool,
+    },
+    Rotate {
+        unit_ids: Vec<i16>,
+        delta_angle: i16,
+        pivot: (i32, i32),
+        flags: u16,
+    },
+    Taunt {
+        unit_ids: Vec<i16>,
     },
 }
 
@@ -101,6 +131,24 @@ impl M3Sim {
                 target_id,
                 target_pos,
             } => self.issue_special(&unit_ids, target_id, target_pos),
+            M3PlayerCommand::PickUp {
+                unit_ids,
+                object_index,
+                object_identifier,
+            } => self.issue_pick_up(&unit_ids, object_index, object_identifier),
+            M3PlayerCommand::ObjectActivation {
+                unit_ids,
+                object_index,
+                object_identifier,
+                activate,
+            } => self.issue_object_activation(&unit_ids, object_index, object_identifier, activate),
+            M3PlayerCommand::Rotate {
+                unit_ids,
+                delta_angle,
+                pivot,
+                flags,
+            } => self.issue_rotate(&unit_ids, delta_angle, pivot, flags),
+            M3PlayerCommand::Taunt { unit_ids } => self.issue_taunt(&unit_ids),
         }
     }
 
@@ -782,5 +830,107 @@ impl M3Sim {
         } else {
             self.apply_general_command(GENERAL_ACTION_SPECIAL, &units);
         }
+    }
+
+    pub fn issue_pick_up(&mut self, unit_ids: &[i16], object_index: i16, object_identifier: i16) {
+        let units = self.take_player_command_subjects_i16(unit_ids);
+        if let Some(obj_idx) = self.resolve_command_object(object_index, object_identifier) {
+            for mi in units {
+                set_monster_pick_up_object_index(
+                    &self.data,
+                    &mut self.objects,
+                    &mut self.monsters,
+                    mi,
+                    obj_idx,
+                );
+            }
+        }
+    }
+
+    pub fn issue_object_activation(
+        &mut self,
+        unit_ids: &[i16],
+        object_index: i16,
+        object_identifier: i16,
+        activate: bool,
+    ) {
+        let units = self.take_player_command_subjects_i16(unit_ids);
+        if let Some(obj_idx) = self.resolve_command_object(object_index, object_identifier) {
+            for mi in units {
+                set_monster_activate_object_index(
+                    &mut self.objects,
+                    &mut self.monsters,
+                    mi,
+                    obj_idx,
+                    activate,
+                );
+            }
+        }
+    }
+
+    pub fn issue_rotate(
+        &mut self,
+        unit_ids: &[i16],
+        delta_angle: i16,
+        pivot: (i32, i32),
+        flags: u16,
+    ) {
+        let units = self.take_player_command_subjects_i16(unit_ids);
+        self.apply_rotation_command(&units, flags, delta_angle, pivot.0, pivot.1);
+    }
+
+    pub fn issue_taunt(&mut self, unit_ids: &[i16]) {
+        let units = self.take_player_command_subjects_i16(unit_ids);
+        self.apply_general_command(GENERAL_ACTION_TAUNT, &units);
+    }
+
+    fn available_special_attack(&self, mi: usize) -> Option<&MonsterAttackDef> {
+        let m = self.monsters.get(mi)?;
+        if !m.alive
+            || (m.flags & (MONS_FLAG_INACTIVE | MONS_FLAG_UNCONTROLLABLE)) != 0
+            || (m.flags2 & 0x4100) != 0
+        {
+            return None;
+        }
+        let def = self.data.monster_defs.get(&m.monster_tag)?;
+        def.attacks.iter().find(|atk| {
+            atk.is_valid()
+                && atk.is_special()
+                && ((atk.flags & 0x20) == 0 || m.carried_object.is_some())
+                && ((atk.flags & ATTACK_FLAG_USES_AMMO) == 0 || m.ammo_remaining >= 1)
+                && (atk.mana_cost <= 0 || m.mana >= atk.mana_cost)
+        })
+    }
+
+    pub fn special_ability_kind(&self, unit_ids: &[i16]) -> M3SpecialAbilityKind {
+        let mut kind = M3SpecialAbilityKind::None;
+        for mi in self.resolve_alive_units(unit_ids.iter().copied()) {
+            let Some(atk) = self.available_special_attack(mi) else {
+                continue;
+            };
+            let unit_kind = if (atk.flags & ATTACK_FLAG_ALWAYS_IN_RANGE) != 0 {
+                M3SpecialAbilityKind::Instant
+            } else {
+                M3SpecialAbilityKind::Targeted
+            };
+            if kind == M3SpecialAbilityKind::None {
+                kind = unit_kind;
+            } else if kind != unit_kind {
+                return M3SpecialAbilityKind::None;
+            }
+        }
+        kind
+    }
+
+    pub fn special_against_friendlies(&self, unit_ids: &[i16]) -> Vec<i16> {
+        let mut out = Vec::new();
+        for mi in self.resolve_alive_units(unit_ids.iter().copied()) {
+            if let Some(atk) = self.available_special_attack(mi)
+                && (atk.flags_3c & ATTACK_FLAG3C_FRIENDLY) != 0
+            {
+                out.push(self.monsters[mi].identifier);
+            }
+        }
+        out
     }
 }

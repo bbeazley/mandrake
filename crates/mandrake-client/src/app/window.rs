@@ -454,7 +454,7 @@ fn zoom_screen(window: Option<&winit::window::Window>, own: (u32, u32)) -> (u32,
     let Some(window) = window else {
         return own;
     };
-    if window.fullscreen().is_some() || window.is_maximized() {
+    if crate::app::shell::is_window_fullscreen(window) || window.is_maximized() {
         return own;
     }
     window.current_monitor().map_or(own, |monitor| {

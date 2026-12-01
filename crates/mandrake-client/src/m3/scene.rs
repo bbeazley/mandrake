@@ -31,9 +31,10 @@ use crate::m3_hud::{M3HudGpu, M3HudState};
 use crate::ui_scale::{UiFilter, UiScale};
 
 use super::effects::{
-    DynamicBoneEffect, DynamicEffectOwner, DynamicLpgrInput, DynamicLpgrKey, LpgrChainInfo,
-    M3DynamicEffects, M3EffectSystem, M3GrspSystem, M3ProjectileSprites, M3WeatherRain,
-    TrackedProjectile, build_effect_system, mons_ambient_lpgr_tag, walk_lpgr_chain,
+    DynamicBoneEffect, DynamicEffectOwner, DynamicLpgrInput, DynamicLpgrKey, FootprintStamp,
+    LpgrChainInfo, M3DynamicEffects, M3EffectSystem, M3FootprintTracker, M3GrspSystem,
+    M3LightningSystem, M3ProjectileSprites, M3WeatherRain, TrackedProjectile, build_effect_system,
+    mons_ambient_lpgr_tag, walk_lpgr_chain,
 };
 use super::hud_sync::{MONSTER_ACTION_DEAD, MONSTER_ACTION_DYING};
 use super::map::{M3LocalLight, M3Map, SkmdCacheKey, collect_placed_models_and_lights, tag_data};
@@ -45,10 +46,6 @@ use super::skmd::{
 use super::textures::{load_m3_ground_marker_renderer, load_m3_selection_renderer};
 
 pub(super) const BASE_MODEL_CULL_RADIUS: f32 = 40.0;
-pub(super) struct M3WaterState {
-    pub(super) renderer: M3WaterRenderer,
-    pub(super) lowered_terrain_vb: wgpu::Buffer,
-}
 
 pub(super) struct DynamicModelSlot {
     pub(super) buffer: wgpu::Buffer,
@@ -96,12 +93,45 @@ pub(super) fn light_sort_key(pl: &PointLight, cam_target: [f32; 3]) -> f32 {
     ((pl.pos[0] - cam_target[0]).powi(2) + (pl.pos[2] - cam_target[2]).powi(2)).sqrt() - pl.pos[3]
 }
 
+const MESH_ENVMAP_TXST_OFFSET: usize = 0x208;
+const DEFAULT_ENVMAP_TXST: FourCC = FourCC(*b"chro");
+
+pub(super) fn load_m3_mesh_envmap_rgba(
+    archive: &TagArchive,
+    mesh_id: FourCC,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let mesh_env_id = tag_data(archive, b"mesh", mesh_id).and_then(|raw| {
+        let bytes: [u8; 4] = raw
+            .get(MESH_ENVMAP_TXST_OFFSET..MESH_ENVMAP_TXST_OFFSET + 4)?
+            .try_into()
+            .ok()?;
+        if bytes == [0xff; 4] || bytes == [0; 4] {
+            None
+        } else {
+            Some(FourCC(bytes))
+        }
+    });
+    let decode = |id: FourCC| -> Option<(u32, u32, Vec<u8>)> {
+        let data = tag_data(archive, b"txst", id)?;
+        let txst = TxstTag::from_bytes(&data).ok()?;
+        let tex = txst.stacks.first()?.textures.first()?;
+        let rgba = tex.decode_rgba().ok()?;
+        Some((u32::from(tex.width), u32::from(tex.height), rgba))
+    };
+    mesh_env_id
+        .and_then(decode)
+        .or_else(|| decode(DEFAULT_ENVMAP_TXST))
+}
+
 pub(super) struct M3GpuScene {
     pub(super) terrain_renderer: TerrainRenderer,
     pub(super) m3_detail: Option<M3DetailRenderer>,
     pub(super) m3_model_renderer: M3ModelRenderer,
     pub(super) shadow_map: M3ShadowMapRenderer,
-    pub(super) water: Option<M3WaterState>,
+    pub(super) water: Option<M3WaterRenderer>,
+    pub(super) lowered_terrain_vb: Option<wgpu::Buffer>,
+    pub(super) lowered_terrain_verts: Option<Vec<mandrake_render::TerrainVertex>>,
+    pub(super) applied_mesh_height_epoch: u64,
     pub(super) billboard_renderer: BillboardRenderer,
     pub(super) terrain_mesh: TerrainMesh,
     pub(super) landscape_tex: Option<LandscapeTexture>,
@@ -109,6 +139,9 @@ pub(super) struct M3GpuScene {
     pub(super) stain_txst_cache: HashMap<FourCC, Vec<(u32, u32, Vec<u8>)>>,
     pub(super) painted_blood_marks: usize,
     pub(super) painted_ground_stains: usize,
+    pub(super) footprint_tracker: M3FootprintTracker,
+    pub(super) scratch_footprints: Vec<FootprintStamp>,
+    pub(super) scratch_stain_dirty: Vec<mandrake_view::landscape::PixelRect>,
     pub(super) render_frame_id: u64,
     pub(super) skmd_cache: Vec<CachedSkmd>,
     pub(super) skmd_indices: HashMap<SkmdCacheKey, Option<usize>>,
@@ -118,6 +151,7 @@ pub(super) struct M3GpuScene {
     pub(super) lpgr_cache: HashMap<FourCC, std::sync::Arc<LpgrChainInfo>>,
     pub(super) extinguished_lpgrs: std::collections::HashSet<DynamicLpgrKey>,
     pub(super) last_lpgr_tick: u32,
+    pub(super) last_lpgr_spawn_id: u64,
     pub(super) proj_flags: HashMap<FourCC, u32>,
     pub(super) proj_contrail_lpgr: HashMap<FourCC, Option<FourCC>>,
     pub(super) proj_detonation_lpgr: HashMap<FourCC, Option<FourCC>>,
@@ -137,6 +171,7 @@ pub(super) struct M3GpuScene {
     pub(super) scratch_visible_static: Vec<VisibleStaticEntry>,
     pub(super) scratch_visible_scenery: Vec<VisibleModelEntry>,
     pub(super) scratch_visible_dynamic: Vec<VisibleModelEntry>,
+    pub(super) scratch_visible_translucent: Vec<VisibleModelEntry>,
     pub(super) scratch_dynamic_lpgrs: Vec<DynamicBoneEffect>,
     pub(super) scratch_static_attachments: Vec<StaticAttachmentEntry>,
     pub(super) scratch_dynamic_emitters: Vec<DynamicLpgrInput>,
@@ -144,6 +179,7 @@ pub(super) struct M3GpuScene {
     pub(super) scratch_detached_lights: Vec<DetachedLightEntry>,
     pub(super) scratch_mana_by_hud_unit: Vec<Option<f32>>,
     pub(super) scratch_selection_units: Vec<M3SelectionUnitDraw>,
+    pub(super) target_object_highlight: Option<M3SelectionUnitDraw>,
     pub(super) tree_sway: HashMap<usize, TreeSwayInstance>,
     pub(super) explosion_tracker: ExplosionWaveTracker,
     pub(super) last_sway_tick: Option<u32>,
@@ -153,6 +189,7 @@ pub(super) struct M3GpuScene {
     pub(super) effects: Option<M3EffectSystem>,
     pub(super) dynamic_effects: M3DynamicEffects,
     pub(super) proj_sprites: M3ProjectileSprites,
+    pub(super) lightning: Option<M3LightningSystem>,
     pub(super) ground_markers: Option<M3GroundMarkerRenderer>,
     pub(super) selection_rings: Option<M3SelectionRenderer>,
     pub(super) scen_count: usize,
@@ -182,7 +219,7 @@ impl M3GpuScene {
         };
 
         let terrain_renderer = TerrainRenderer::new(device, queue, &config);
-        let m3_model_renderer = M3ModelRenderer::new(
+        let mut m3_model_renderer = M3ModelRenderer::new(
             device,
             queue,
             &terrain_renderer.uniform_bind_group_layout,
@@ -240,24 +277,27 @@ impl M3GpuScene {
                         &water_params,
                         &textures,
                     );
-                    let lowered_terrain_vb = M3WaterRenderer::create_lowered_terrain_buffer(
-                        device,
-                        &terrain_mesh,
-                        &map.mesh.mesh,
-                    );
                     let layer_count = textures.iter().filter(|t| t.is_some()).count();
                     info!(
                         "Myth III: water surface enabled ({} indices, {} txst layers)",
                         renderer.num_indices, layer_count
                     );
-                    M3WaterState {
-                        renderer,
-                        lowered_terrain_vb,
-                    }
+                    renderer
                 })
         } else {
             None
         };
+
+        let lowered_terrain_vb =
+            if water.is_some() || M3WaterRenderer::mesh_has_render_height_offsets(&map.mesh.mesh) {
+                Some(M3WaterRenderer::create_lowered_terrain_buffer(
+                    device,
+                    &terrain_mesh,
+                    &map.mesh.mesh,
+                ))
+            } else {
+                None
+            };
 
         let terrain_txst = map
             .mesh
@@ -313,6 +353,10 @@ impl M3GpuScene {
         ));
 
         m3_model_renderer.update_light(queue, &map.light);
+        if let Some((ew, eh, ergba)) = load_m3_mesh_envmap_rgba(&map.archive, map.mesh.mesh.mesh_id)
+        {
+            m3_model_renderer.set_envmap(device, queue, ew, eh, &ergba);
+        }
 
         let (
             skmd_cache,
@@ -360,6 +404,13 @@ impl M3GpuScene {
             &terrain_renderer.uniform_bind_group_layout,
             &overlay_pipeline_config,
         );
+        let lightning = M3LightningSystem::new(
+            &map.archive,
+            device,
+            queue,
+            &terrain_renderer.uniform_bind_group_layout,
+            &overlay_pipeline_config,
+        );
 
         let clear_color = wgpu::Color {
             r: f64::from(map.light.shadow_color[0]),
@@ -384,6 +435,9 @@ impl M3GpuScene {
             m3_model_renderer,
             shadow_map,
             water,
+            lowered_terrain_vb,
+            lowered_terrain_verts: None,
+            applied_mesh_height_epoch: 0,
             billboard_renderer,
             terrain_mesh,
             landscape_tex,
@@ -391,6 +445,9 @@ impl M3GpuScene {
             stain_txst_cache: HashMap::new(),
             painted_blood_marks: 0,
             painted_ground_stains: 0,
+            footprint_tracker: M3FootprintTracker::default(),
+            scratch_footprints: Vec::new(),
+            scratch_stain_dirty: Vec::new(),
             render_frame_id: 0,
             skmd_cache,
             skmd_indices,
@@ -400,6 +457,7 @@ impl M3GpuScene {
             lpgr_cache: HashMap::new(),
             extinguished_lpgrs: std::collections::HashSet::new(),
             last_lpgr_tick: 0,
+            last_lpgr_spawn_id: 0,
             proj_flags: HashMap::new(),
             proj_contrail_lpgr: HashMap::new(),
             proj_detonation_lpgr: HashMap::new(),
@@ -419,6 +477,7 @@ impl M3GpuScene {
             scratch_visible_static: Vec::new(),
             scratch_visible_scenery: Vec::new(),
             scratch_visible_dynamic: Vec::new(),
+            scratch_visible_translucent: Vec::new(),
             scratch_dynamic_lpgrs: Vec::new(),
             scratch_static_attachments: Vec::new(),
             scratch_dynamic_emitters: Vec::new(),
@@ -426,6 +485,7 @@ impl M3GpuScene {
             scratch_detached_lights: Vec::new(),
             scratch_mana_by_hud_unit: Vec::new(),
             scratch_selection_units: Vec::new(),
+            target_object_highlight: None,
             tree_sway: HashMap::new(),
             explosion_tracker: ExplosionWaveTracker::default(),
             last_sway_tick: None,
@@ -435,6 +495,7 @@ impl M3GpuScene {
             effects,
             dynamic_effects: M3DynamicEffects::new(),
             proj_sprites: M3ProjectileSprites::new(),
+            lightning,
             ground_markers,
             selection_rings,
             scen_count,
@@ -442,6 +503,7 @@ impl M3GpuScene {
             grsp,
             weather_rain,
             hud,
+            // The original Myth III renderer does not apply the legacy mesh header fog fields.
             fog: MeshFog::default(),
             clear_color,
         }
@@ -743,6 +805,7 @@ impl M3GpuScene {
         primary_color: Option<[u8; 3]>,
         secondary_color: Option<[u8; 3]>,
         attached_parts: &[u16],
+        runtime_attached: Option<&[mandrake_m3_sim::M3AttachedSkmdSnapshot]>,
         seed: usize,
         sim_tick: u32,
         depth: usize,
@@ -759,36 +822,79 @@ impl M3GpuScene {
         let Some(parent_part) = parent_cached.parts.get(parent_part_idx) else {
             return;
         };
-        if parent_part.skmd_attachments.is_empty() {
-            return;
-        }
         let parent_scale = parent_part.prepared.part_scale();
-        let pending: Vec<(FourCC, [[f32; 4]; 4])> = match parent_pose_ref {
-            PoseBufferRef::Cached(parent_pose_key) => {
-                let Some(attach_mats) = parent_cached
-                    .pose_cache
-                    .get(&parent_pose_key)
-                    .and_then(|p| p.attach_bones.get(parent_part_idx))
-                else {
-                    return;
-                };
-                parent_part
+        let pending: Vec<(FourCC, i16, [[f32; 4]; 4])> = if let Some(runtime) = runtime_attached {
+            if runtime.is_empty() {
+                return;
+            }
+            match parent_pose_ref {
+                PoseBufferRef::Cached(parent_pose_key) => {
+                    let Some(all_mats) = parent_cached
+                        .pose_cache
+                        .get(&parent_pose_key)
+                        .and_then(|p| p.all_bones.get(parent_part_idx))
+                    else {
+                        return;
+                    };
+                    runtime
+                        .iter()
+                        .filter_map(|att| {
+                            let m = all_mats.get(usize::from(att.bone_slot)).copied()?;
+                            Some((att.skmd_tag, att.skmd_part as i16, m))
+                        })
+                        .collect()
+                }
+                PoseBufferRef::DynamicVb(_) => runtime
+                    .iter()
+                    .filter_map(|att| {
+                        let m = self
+                            .scratch_bones
+                            .get(usize::from(att.bone_slot))
+                            .copied()?;
+                        Some((att.skmd_tag, att.skmd_part as i16, m))
+                    })
+                    .collect(),
+            }
+        } else {
+            if parent_part.skmd_attachments.is_empty() {
+                return;
+            }
+            match parent_pose_ref {
+                PoseBufferRef::Cached(parent_pose_key) => {
+                    let Some(attach_mats) = parent_cached
+                        .pose_cache
+                        .get(&parent_pose_key)
+                        .and_then(|p| p.attach_bones.get(parent_part_idx))
+                    else {
+                        return;
+                    };
+                    parent_part
+                        .skmd_attachments
+                        .iter()
+                        .zip(attach_mats.iter())
+                        .enumerate()
+                        .map(|(att_i, (&(_, child_id), &bone_zup))| {
+                            let req_part = attached_parts.get(att_i).map_or(-1, |&p| p as i16);
+                            (child_id, req_part, bone_zup)
+                        })
+                        .collect()
+                }
+                PoseBufferRef::DynamicVb(_) => parent_part
                     .skmd_attachments
                     .iter()
-                    .zip(attach_mats.iter())
-                    .map(|(&(_, child_id), &bone_zup)| (child_id, bone_zup))
-                    .collect()
+                    .enumerate()
+                    .filter_map(|(att_i, &(bi, child_id))| {
+                        let req_part = attached_parts.get(att_i).map_or(-1, |&p| p as i16);
+                        self.scratch_bones
+                            .get(bi)
+                            .copied()
+                            .map(|m| (child_id, req_part, m))
+                    })
+                    .collect(),
             }
-            PoseBufferRef::DynamicVb(_) => parent_part
-                .skmd_attachments
-                .iter()
-                .filter_map(|&(bi, child_id)| {
-                    self.scratch_bones.get(bi).copied().map(|m| (child_id, m))
-                })
-                .collect(),
         };
 
-        for (att_i, (child_id, bone_zup)) in pending.into_iter().enumerate() {
+        for (att_i, (child_id, child_req_part, bone_zup)) in pending.into_iter().enumerate() {
             let Some(child_skmd_idx) = self.ensure_skmd(
                 archive,
                 child_id,
@@ -802,7 +908,6 @@ impl M3GpuScene {
             };
             let child_seed = seed.wrapping_mul(31).wrapping_add(att_i);
             let child_cached = &mut self.skmd_cache[child_skmd_idx];
-            let child_req_part = attached_parts.get(att_i).map_or(-1, |&p| p as i16);
             let child_part_idx = child_cached.pick_part_index(child_req_part, child_seed);
             let child_scale = child_cached
                 .parts
@@ -859,6 +964,7 @@ impl M3GpuScene {
                 primary_color,
                 secondary_color,
                 &[],
+                None,
                 child_seed,
                 sim_tick,
                 depth + 1,
@@ -888,6 +994,42 @@ impl M3GpuScene {
                 .create_dynamic_instance_bind_group(device, uniforms);
             self.dynamic_slots
                 .push(DynamicModelSlot { buffer, bind_group });
+        }
+    }
+
+    fn upload_stain_dirty_rects(
+        queue: &wgpu::Queue,
+        surface: &M3TerrainStainSurface,
+        tex: &LandscapeTexture,
+        dirty_rects: &[mandrake_view::landscape::PixelRect],
+    ) {
+        if dirty_rects.is_empty() {
+            return;
+        }
+        if dirty_rects.len() > 32 {
+            let mut min_x = u32::MAX;
+            let mut min_y = u32::MAX;
+            let mut max_x = 0u32;
+            let mut max_y = 0u32;
+            for r in dirty_rects {
+                min_x = min_x.min(r.x);
+                min_y = min_y.min(r.y);
+                max_x = max_x.max(r.x + r.width);
+                max_y = max_y.max(r.y + r.height);
+            }
+            let union = mandrake_view::landscape::PixelRect {
+                x: min_x,
+                y: min_y,
+                width: max_x.saturating_sub(min_x),
+                height: max_y.saturating_sub(min_y),
+            };
+            let region = surface.region_rgba(union);
+            tex.write_region(queue, union, &region);
+        } else {
+            for &rect in dirty_rects {
+                let region = surface.region_rgba(rect);
+                tex.write_region(queue, rect, &region);
+            }
         }
     }
 
@@ -959,31 +1101,44 @@ impl M3GpuScene {
                 dirty_rects.push(rect);
             }
         }
-        if dirty_rects.len() > 32 {
-            let mut min_x = u32::MAX;
-            let mut min_y = u32::MAX;
-            let mut max_x = 0u32;
-            let mut max_y = 0u32;
-            for r in &dirty_rects {
-                min_x = min_x.min(r.x);
-                min_y = min_y.min(r.y);
-                max_x = max_x.max(r.x + r.width);
-                max_y = max_y.max(r.y + r.height);
-            }
-            let union = mandrake_view::landscape::PixelRect {
-                x: min_x,
-                y: min_y,
-                width: max_x.saturating_sub(min_x),
-                height: max_y.saturating_sub(min_y),
-            };
-            let region = surface.region_rgba(union);
-            tex.write_region(queue, union, &region);
-        } else {
-            for rect in dirty_rects {
-                let region = surface.region_rgba(rect);
-                tex.write_region(queue, rect, &region);
-            }
+        Self::upload_stain_dirty_rects(queue, surface, tex, &dirty_rects);
+    }
+
+    pub(super) fn update_footprints(
+        &mut self,
+        queue: &wgpu::Queue,
+        map: &M3Map,
+        snap: &M3SimSnapshot,
+    ) {
+        let rewound =
+            self.footprint_tracker
+                .advance(&map.archive, snap, &mut self.scratch_footprints);
+        let snow_weather = self
+            .weather_rain
+            .as_ref()
+            .is_some_and(M3WeatherRain::is_snow);
+        let (Some(surface), Some(tex)) =
+            (self.terrain_stains.as_mut(), self.landscape_tex.as_ref())
+        else {
+            return;
+        };
+        self.scratch_stain_dirty.clear();
+        if rewound {
+            surface.clear_footprints(&mut self.scratch_stain_dirty);
         }
+        for fp in &self.scratch_footprints {
+            surface.apply_footprint(
+                &map.mesh.mesh,
+                fp.fixed_x,
+                fp.fixed_y,
+                fp.intensity,
+                snap.tick,
+                snow_weather,
+                &mut self.scratch_stain_dirty,
+            );
+        }
+        surface.fade_footprints(snap.tick, &mut self.scratch_stain_dirty);
+        Self::upload_stain_dirty_rects(queue, surface, tex, &self.scratch_stain_dirty);
     }
 
     fn collect_base_lights(
@@ -1036,6 +1191,7 @@ impl M3GpuScene {
         visible_static: &mut Vec<VisibleStaticEntry>,
         visible_scenery: &mut Vec<VisibleModelEntry>,
         visible_dynamic: &mut Vec<VisibleModelEntry>,
+        visible_translucent: &mut Vec<VisibleModelEntry>,
         dynamic_lpgrs: &mut Vec<DynamicBoneEffect>,
     ) {
         for (idx, p) in self.placed_models.iter().enumerate() {
@@ -1096,6 +1252,7 @@ impl M3GpuScene {
                 pcol,
                 scol,
                 &[],
+                None,
                 seed,
                 sim_tick,
                 0,
@@ -1144,6 +1301,7 @@ impl M3GpuScene {
                 &[]
             };
             self.paint_stains(queue, map, new_blood, new_stains);
+            self.update_footprints(queue, map, snap);
 
             if self.last_sway_tick.is_some_and(|prev| snap.tick < prev) {
                 self.tree_sway.clear();
@@ -1171,7 +1329,7 @@ impl M3GpuScene {
                     .advance(&self.scratch_sway_inputs, &mut self.scratch_sway_waves);
             }
 
-            for s in &snap.scenery {
+            for (scenery_idx, s) in snap.scenery.iter().enumerate() {
                 if !s.alive {
                     self.tree_sway.remove(&s.object_index);
                     continue;
@@ -1269,24 +1427,62 @@ impl M3GpuScene {
                     );
                     let vb_idx = self.upload_dynamic_vb(device, queue, &mut vb_cursor);
                     PoseBufferRef::DynamicVb(vb_idx)
+                } else if let Some(cur_anim) = s.anim_index {
+                    let prev_s = interp_prev.and_then(|ps| {
+                        ps.scenery
+                            .get(scenery_idx)
+                            .filter(|prev| prev.object_index == s.object_index)
+                            .or_else(|| {
+                                ps.scenery
+                                    .binary_search_by_key(&s.object_index, |prev| prev.object_index)
+                                    .ok()
+                                    .map(|i| &ps.scenery[i])
+                            })
+                    });
+                    let frame_count = self.skmd_cache[skmd_idx].skan.as_ref().map_or(1, |sk| {
+                        skan_animation_frame_count(sk, usize::from(cur_anim))
+                    });
+                    let pose = interpolate_skan_pose(
+                        prev_s.and_then(|ps| ps.anim_index),
+                        prev_s.map_or(s.frame_index, |ps| ps.frame_index),
+                        prev_s.map_or(s.frame_frac, |ps| ps.frame_frac),
+                        prev_s.and_then(|ps| ps.prev_anim),
+                        prev_s.map_or(s.blend_weight, |ps| ps.blend_weight),
+                        cur_anim,
+                        s.frame_index,
+                        s.frame_frac,
+                        s.prev_anim,
+                        s.prev_frame,
+                        s.blend_weight,
+                        s.anim_clamped,
+                        frame_count,
+                        alpha,
+                    );
+                    self.skin_or_cache_pose(
+                        device,
+                        queue,
+                        skmd_idx,
+                        part_idx,
+                        pose,
+                        frame_id,
+                        &mut vb_cursor,
+                    )
                 } else {
                     let cached = &mut self.skmd_cache[skmd_idx];
-                    let frame = if cached.default_frame_count > 1 {
-                        sim_tick as usize
-                            + (s.object_index.wrapping_mul(17).wrapping_add(3)
-                                % cached.default_frame_count)
-                    } else {
-                        0
-                    };
                     PoseBufferRef::Cached(cached.ensure_pose(
                         device,
                         &self.m3_model_renderer,
                         cached.default_anim,
-                        frame,
+                        0,
                         frame_id,
                     ))
                 };
-                visible_scenery.push((slot_cursor, skmd_idx, part_idx, pose_ref));
+                let scenery_target = if s.sway || (s.animating && s.anim_index.is_some()) {
+                    &mut *visible_dynamic
+                } else {
+                    &mut *visible_scenery
+                };
+                scenery_target.push((slot_cursor, skmd_idx, part_idx, pose_ref));
                 slot_cursor += 1;
 
                 self.emit_attached_skmds(
@@ -1301,11 +1497,12 @@ impl M3GpuScene {
                     None,
                     None,
                     &s.attached_skmd_parts,
+                    Some(&s.attached_skmds),
                     s.object_index,
                     sim_tick,
                     0,
                     &mut slot_cursor,
-                    visible_scenery,
+                    scenery_target,
                     dynamic_lpgrs,
                 );
             }
@@ -1430,6 +1627,7 @@ impl M3GpuScene {
                     pcol,
                     scol,
                     &m.attached_skmd_parts,
+                    Some(&m.attached_skmds),
                     m.monster_index,
                     sim_tick,
                     0,
@@ -1440,19 +1638,16 @@ impl M3GpuScene {
             }
 
             for (proj_idx, p) in snap.projectiles.iter().enumerate() {
-                if p.spri_tag.is_some() {
-                    continue;
-                }
                 let Some(skmd_id) = p.skmd_tag else {
                     continue;
                 };
                 let prev_p = interp_prev.and_then(|ps| {
                     let &pi = self.prev_proj_lookup.get(&p.object_index)?;
-                    ps.projectiles
-                        .get(pi)
-                        .filter(|pp| pp.proj_tag == p.proj_tag)
+                    ps.projectiles.get(pi).filter(|pp| {
+                        pp.proj_tag == p.proj_tag && pp.object_generation == p.object_generation
+                    })
                 });
-                let (world_pos, base_yaw, vel) =
+                let (mut world_pos, base_yaw, vel) =
                     interpolate_projectile_transform(&map.mesh.mesh, prev_p, p, alpha);
                 let dx = world_pos[0] - cam_target[0];
                 let dz = world_pos[2] - cam_target[2];
@@ -1467,11 +1662,28 @@ impl M3GpuScene {
                 else {
                     continue;
                 };
-                let scale = if p.scale > 0 {
+                let mut scale = if p.scale > 0 {
                     f32::from(p.scale) / 256.0
                 } else {
                     1.0
                 };
+                let mut fade_alpha = 1.0f32;
+                if p.fade_counter >= 0 {
+                    let prev_fade = prev_p
+                        .filter(|pp| pp.fade_counter >= 0)
+                        .map_or(f32::from(p.fade_counter), |pp| f32::from(pp.fade_counter));
+                    let fade_f = prev_fade + (f32::from(p.fade_counter) - prev_fade) * alpha;
+                    let t = (fade_f * 0.025).clamp(0.0, 1.0);
+                    let remain = 1.0 - t;
+                    scale *= remain;
+                    fade_alpha = remain;
+                    if let Some(tp) = snap.tain_pos {
+                        let tain_world = m3_fixed_to_world(&map.mesh.mesh, tp[0], tp[1], tp[2]);
+                        world_pos[0] += (tain_world[0] - world_pos[0]) * t;
+                        world_pos[1] += (tain_world[1] - world_pos[1]) * t;
+                        world_pos[2] += (tain_world[2] - world_pos[2]) * t;
+                    }
+                }
                 let flags = *self.proj_flags.entry(p.proj_tag).or_insert_with(|| {
                     tag_data(&map.archive, b"proj", p.proj_tag)
                         .and_then(|raw| M3ProjectileTag::from_bytes(p.proj_tag, &raw).ok())
@@ -1491,7 +1703,8 @@ impl M3GpuScene {
                     (base_yaw, 0.0)
                 };
                 let matrix = m3_model_matrix_ypr(world_pos, yaw, pitch, 0.0, scale);
-                let model_u = M3ModelUniforms::from_matrix(matrix);
+                let mut model_u = M3ModelUniforms::from_matrix(matrix);
+                model_u.tint[3] = fade_alpha;
                 self.ensure_dynamic_slot(device, queue, slot_cursor, &model_u);
                 let part_idx =
                     self.skmd_cache[skmd_idx].pick_part_index(p.skmd_part as i16, proj_idx);
@@ -1550,7 +1763,11 @@ impl M3GpuScene {
                         )
                     })
                 };
-                visible_dynamic.push((slot_cursor, skmd_idx, part_idx, pose_ref));
+                if fade_alpha < 0.999 {
+                    visible_translucent.push((slot_cursor, skmd_idx, part_idx, pose_ref));
+                } else {
+                    visible_dynamic.push((slot_cursor, skmd_idx, part_idx, pose_ref));
+                }
                 slot_cursor += 1;
 
                 let owner = DynamicEffectOwner::Projectile(p.object_index);
@@ -1578,6 +1795,7 @@ impl M3GpuScene {
                     pcol,
                     scol,
                     &p.attached_skmd_parts,
+                    Some(&p.attached_skmds),
                     proj_idx,
                     sim_tick,
                     0,
@@ -1611,6 +1829,7 @@ impl M3GpuScene {
         snapshot: Option<&M3SimSnapshot>,
         prev_snapshot: Option<&M3SimSnapshot>,
         alpha: f32,
+        cam_eye: [f32; 3],
         cam_target: [f32; 3],
         cull_radius_sq: f32,
         sim_tick: u32,
@@ -1623,11 +1842,40 @@ impl M3GpuScene {
         if rewound {
             self.extinguished_lpgrs.clear();
             self.active_projectiles.clear();
+            self.last_lpgr_spawn_id = 0;
             self.dynamic_effects.reset();
         }
         self.last_lpgr_tick = sim_tick;
 
         if let Some(snap) = snapshot {
+            let mut spawned_lpgr_tags_this_step: Vec<FourCC> = Vec::new();
+            for ev in &snap.lpgr_spawns {
+                if ev.id <= self.last_lpgr_spawn_id {
+                    continue;
+                }
+                self.last_lpgr_spawn_id = ev.id;
+                let world_pos = m3_fixed_to_world(&map.mesh.mesh, ev.x, ev.y, ev.z);
+                let owner_color = ev
+                    .unit_tag
+                    .and_then(|ut| self.unit_team_colors(&map.archive, ut).0);
+                let chain =
+                    std::sync::Arc::clone(self.lpgr_cache.entry(ev.lpgr_tag).or_insert_with(
+                        || std::sync::Arc::new(walk_lpgr_chain(&map.archive, ev.lpgr_tag)),
+                    ));
+                let seed = self.next_detached_seed;
+                self.next_detached_seed = self.next_detached_seed.wrapping_add(1);
+                self.dynamic_effects.spawn_detached(
+                    &map.archive,
+                    &map.mesh.mesh,
+                    world_pos,
+                    ev.facing,
+                    &chain,
+                    owner_color,
+                    seed,
+                );
+                spawned_lpgr_tags_this_step.push(ev.lpgr_tag);
+            }
+
             let interp_prev = prev_snapshot.filter(|ps| ps.tick < snap.tick);
             if let Some(ps) = interp_prev {
                 let lookup_key = (ps.tick, ps.projectiles.len());
@@ -1652,9 +1900,9 @@ impl M3GpuScene {
             for (proj_idx, p) in snap.projectiles.iter().enumerate() {
                 let prev_p = interp_prev.and_then(|ps| {
                     let &pi = self.prev_proj_lookup.get(&p.object_index)?;
-                    ps.projectiles
-                        .get(pi)
-                        .filter(|pp| pp.proj_tag == p.proj_tag)
+                    ps.projectiles.get(pi).filter(|pp| {
+                        pp.proj_tag == p.proj_tag && pp.object_generation == p.object_generation
+                    })
                 });
                 let (world_pos, _, _) =
                     interpolate_projectile_transform(&map.mesh.mesh, prev_p, p, alpha);
@@ -1692,6 +1940,9 @@ impl M3GpuScene {
                         else {
                             continue;
                         };
+                        if spawned_lpgr_tags_this_step.contains(&lpgr_tag) {
+                            continue;
+                        }
                         let chain =
                             std::sync::Arc::clone(self.lpgr_cache.entry(lpgr_tag).or_insert_with(
                                 || std::sync::Arc::new(walk_lpgr_chain(&map.archive, lpgr_tag)),
@@ -1702,6 +1953,7 @@ impl M3GpuScene {
                             &map.archive,
                             &map.mesh.mesh,
                             last_pos,
+                            0,
                             &chain,
                             owner_color,
                             seed,
@@ -1849,8 +2101,12 @@ impl M3GpuScene {
                 device,
                 queue,
                 &mut self.billboard_renderer,
+                &map.mesh.mesh,
+                cam_eye,
                 cam_target,
                 sim_tick,
+                alpha,
+                snapshot,
             );
         }
     }
@@ -1884,6 +2140,10 @@ impl M3GpuScene {
             uniforms.light_params[0] = light_count as u32;
         }
         self.terrain_renderer.update_uniforms(queue, uniforms);
+    }
+
+    pub(super) fn set_target_object_highlight(&mut self, highlight: Option<M3SelectionUnitDraw>) {
+        self.target_object_highlight = highlight;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1937,9 +2197,12 @@ impl M3GpuScene {
                     selected: u.selected,
                     hovered: u.hovered,
                     submerged: u.submerged,
-                    health_fraction: u.health_fraction,
+                    health_fraction: Some(u.health_fraction),
                     mana_fraction,
                 });
+            }
+            if let Some(hl) = self.target_object_highlight {
+                self.scratch_selection_units.push(hl);
             }
             sr.update(
                 device,
@@ -1962,12 +2225,13 @@ impl M3GpuScene {
         camera: &Camera,
         map: &M3Map,
         draw_list: &[(&M3GpuStaticPart, &wgpu::Buffer, &wgpu::BindGroup)],
+        translucent_draw_list: &[(&M3GpuStaticPart, &wgpu::Buffer, &wgpu::BindGroup)],
         dynamic_start: usize,
     ) {
         let cam_target = camera.target;
-        // Static scenery trees have their ground darkening baked into the landscape lightmap;
-        // only dynamic actors cast projected shadow-map silhouettes onto terrain.
-        let shadow_extent = (camera.distance * 1.8).clamp(18.0, 48.0);
+        // Static structures have their ground darkening baked into the landscape lightmap;
+        // swaying trees and dynamic actors cast projected shadow-map silhouettes onto terrain.
+        let shadow_extent = (camera.distance * 1.15).clamp(6.0, 32.0);
         self.shadow_map
             .update(queue, &map.light, cam_target, shadow_extent);
         self.shadow_map
@@ -1999,9 +2263,9 @@ impl M3GpuScene {
             });
 
             let terrain_vb = self
-                .water
+                .lowered_terrain_vb
                 .as_ref()
-                .map_or(&self.terrain_mesh.vertex_buffer, |w| &w.lowered_terrain_vb);
+                .unwrap_or(&self.terrain_mesh.vertex_buffer);
             if let Some(detail) = &self.m3_detail {
                 detail.render_terrain(
                     &mut pass,
@@ -2031,6 +2295,11 @@ impl M3GpuScene {
                 &self.terrain_renderer.uniform_bind_group,
                 draw_list,
             );
+            self.m3_model_renderer.draw_posed_instances_translucent(
+                &mut pass,
+                &self.terrain_renderer.uniform_bind_group,
+                translucent_draw_list,
+            );
         }
     }
 
@@ -2053,6 +2322,7 @@ impl M3GpuScene {
             && self.dynamic_effects.atlas.is_some();
         let has_proj_sprites = self.proj_sprites.instances_buf.as_slice().is_some()
             && self.proj_sprites.atlas.is_some();
+        let has_lightning = self.lightning.as_ref().is_some_and(|l| l.has_vertices());
         let has_rain = self
             .weather_rain
             .as_ref()
@@ -2070,6 +2340,7 @@ impl M3GpuScene {
             || has_effects
             || has_dynamic_effects
             || has_proj_sprites
+            || has_lightning
             || has_rain
             || has_ground_markers
             || has_selection_rings
@@ -2098,9 +2369,7 @@ impl M3GpuScene {
                 multiview_mask: None,
             });
             if let Some(water) = &self.water {
-                water
-                    .renderer
-                    .draw(&mut pass, &self.terrain_renderer.uniform_bind_group);
+                water.draw(&mut pass, &self.terrain_renderer.uniform_bind_group);
             }
             if let Some(gm) = &self.ground_markers
                 && gm.has_vertices()
@@ -2158,6 +2427,13 @@ impl M3GpuScene {
                     count,
                 );
             }
+            if let Some(lightning) = &self.lightning
+                && lightning.has_vertices()
+            {
+                lightning
+                    .renderer
+                    .draw(&mut pass, &self.terrain_renderer.uniform_bind_group);
+            }
             if let Some(rain) = &self.weather_rain
                 && let Some((buf, count)) = rain.instances_buf.as_slice()
             {
@@ -2200,7 +2476,36 @@ impl M3GpuScene {
         let t_sec = (sim_tick as f32 - (1.0 - alpha)).max(0.0) / 30.0;
 
         if let Some(water) = self.water.as_mut() {
-            water.renderer.update_time(queue, t_sec);
+            water.update_time(queue, t_sec);
+        }
+
+        if let Some(snap) = snapshot
+            && snap.mesh_height_epoch != self.applied_mesh_height_epoch
+            && !snap.mesh_cell_heights.is_empty()
+        {
+            let updates: Vec<(usize, i16, i16)> = snap
+                .mesh_cell_heights
+                .iter()
+                .map(|c| (c.cell_index, c.physical_height, c.media_height))
+                .collect();
+            let verts = self.lowered_terrain_verts.get_or_insert_with(|| {
+                M3WaterRenderer::build_lowered_terrain_vertices(&self.terrain_mesh, &map.mesh.mesh)
+            });
+            let dirty_range =
+                M3WaterRenderer::patch_terrain_ripple_heights(verts, &map.mesh.mesh, &updates);
+            if let Some(vb) = self.lowered_terrain_vb.as_ref() {
+                if let Some((start, end)) = dirty_range {
+                    M3WaterRenderer::upload_terrain_ripple_slice(queue, vb, verts, start, end);
+                }
+            } else {
+                self.lowered_terrain_vb = Some(
+                    M3WaterRenderer::create_lowered_terrain_buffer_from_vertices(device, verts),
+                );
+            }
+            if let Some(water) = self.water.as_mut() {
+                water.patch_ripple_heights(queue, &map.mesh.mesh, &updates);
+            }
+            self.applied_mesh_height_epoch = snap.mesh_height_epoch;
         }
 
         let cam_target = camera.target;
@@ -2220,6 +2525,8 @@ impl M3GpuScene {
         visible_scenery.clear();
         let mut visible_dynamic = std::mem::take(&mut self.scratch_visible_dynamic);
         visible_dynamic.clear();
+        let mut visible_translucent = std::mem::take(&mut self.scratch_visible_translucent);
+        visible_translucent.clear();
         let mut dynamic_lpgrs = std::mem::take(&mut self.scratch_dynamic_lpgrs);
         dynamic_lpgrs.clear();
 
@@ -2241,6 +2548,7 @@ impl M3GpuScene {
             &mut visible_static,
             &mut visible_scenery,
             &mut visible_dynamic,
+            &mut visible_translucent,
             &mut dynamic_lpgrs,
         );
 
@@ -2251,6 +2559,11 @@ impl M3GpuScene {
             snapshot,
             prev_snapshot,
             alpha,
+            [
+                uniforms.camera_pos[0],
+                uniforms.camera_pos[1],
+                uniforms.camera_pos[2],
+            ],
             cam_target,
             cull_radius_sq,
             sim_tick,
@@ -2275,6 +2588,18 @@ impl M3GpuScene {
             camera.yaw,
             t_sec,
         );
+        if let Some(lightning) = self.lightning.as_mut() {
+            if let Some(snap) = snapshot {
+                let cam_pos = [
+                    uniforms.camera_pos[0],
+                    uniforms.camera_pos[1],
+                    uniforms.camera_pos[2],
+                ];
+                lightning.update(device, queue, &map.mesh.mesh, &snap.lightning, cam_pos);
+            } else {
+                lightning.clear();
+            }
+        }
 
         let mut draw_list: Vec<(&M3GpuStaticPart, &wgpu::Buffer, &wgpu::BindGroup)> =
             Vec::with_capacity(
@@ -2333,6 +2658,28 @@ impl M3GpuScene {
             }
         }
 
+        let mut translucent_draw_list: Vec<(&M3GpuStaticPart, &wgpu::Buffer, &wgpu::BindGroup)> =
+            Vec::with_capacity(visible_translucent.len());
+        for &(slot_idx, skmd_idx, part_idx, pose_ref) in &visible_translucent {
+            let cached = &self.skmd_cache[skmd_idx];
+            let vb = match pose_ref {
+                PoseBufferRef::Cached(pose_key) => cached
+                    .pose_cache
+                    .get(&pose_key)
+                    .and_then(|pose| pose.buffers.get(part_idx)),
+                PoseBufferRef::DynamicVb(vb_idx) => {
+                    self.dynamic_vb_slots.get(vb_idx).map(|s| &s.buffer)
+                }
+            };
+            if let (Some(part), Some(vb), Some(slot)) = (
+                cached.parts.get(part_idx),
+                vb,
+                self.dynamic_slots.get(slot_idx),
+            ) {
+                translucent_draw_list.push((&part.gpu, vb, &slot.bind_group));
+            }
+        }
+
         self.encode_main_pass(
             queue,
             encoder,
@@ -2341,15 +2688,18 @@ impl M3GpuScene {
             camera,
             map,
             &draw_list,
+            &translucent_draw_list,
             dynamic_start,
         );
         self.encode_billboard_pass(encoder, interface, depth);
 
-        let draw_count = draw_list.len();
+        let draw_count = draw_list.len() + translucent_draw_list.len();
         drop(draw_list);
+        drop(translucent_draw_list);
         self.scratch_visible_static = visible_static;
         self.scratch_visible_scenery = visible_scenery;
         self.scratch_visible_dynamic = visible_dynamic;
+        self.scratch_visible_translucent = visible_translucent;
 
         self.hud.render(
             device, queue, encoder, interface, ui, ui_filter, camera, hud_state,

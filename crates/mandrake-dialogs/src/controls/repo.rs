@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use mandrake_session::{EpiloguePage, ReportSection, SectionKind};
-use mandrake_tag::font::{self, Bitmap32, RgbColor, TextClip, text_flags};
+use mandrake_tag::font::{self, Bitmap32, FontFamily, RgbColor, TextClip, text_flags};
 use mandrake_tag::{DialogItem, Rect};
 
 use super::{ControlProc, DrawContext, ItemState};
@@ -83,6 +85,11 @@ pub struct Report {
     heading_color: RgbColor,
     header_color: RgbColor,
     row_color: RgbColor,
+    heading_font: Option<Arc<FontFamily>>,
+    table_font: Option<Arc<FontFamily>>,
+    scale_x: f32,
+    scale_y: f32,
+    heading_width: i32,
     page: Option<Encoded>,
 }
 
@@ -92,6 +99,11 @@ impl Report {
             heading_color: WHITE,
             header_color: WHITE,
             row_color: WHITE,
+            heading_font: None,
+            table_font: None,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            heading_width: HEADING_WIDTH,
             page: None,
         }
     }
@@ -105,27 +117,59 @@ impl Report {
         self.heading_color = colors[2];
         item.dirty = true;
     }
+
+    pub fn set_fonts(
+        &mut self,
+        item: &mut ItemState,
+        heading_font: Option<Arc<FontFamily>>,
+        table_font: Option<Arc<FontFamily>>,
+    ) {
+        self.heading_font = heading_font;
+        self.table_font = table_font;
+        item.dirty = true;
+    }
+
+    pub fn set_scale(
+        &mut self,
+        item: &mut ItemState,
+        scale_x: f32,
+        scale_y: f32,
+        heading_width: i32,
+    ) {
+        self.scale_x = scale_x;
+        self.scale_y = scale_y;
+        self.heading_width = heading_width;
+        item.dirty = true;
+    }
 }
 
 impl ControlProc for Report {
     fn draw(&self, item: &ItemState, ctx: &DrawContext<'_>, bitmap: &mut Bitmap32) {
         let (Some(page), Some(heading_font), Some(table_font)) = (
             &self.page,
-            ctx.res.font(HEADING_FONT),
-            ctx.res.font(TABLE_FONT),
+            self.heading_font
+                .as_ref()
+                .or_else(|| ctx.res.font(HEADING_FONT)),
+            self.table_font
+                .as_ref()
+                .or_else(|| ctx.res.font(TABLE_FONT)),
         ) else {
             return;
         };
+        let heading_width = (self.heading_width as f32 * self.scale_x) as i32;
+        let heading_height = (HEADING_HEIGHT as f32 * self.scale_y) as i32;
+        let row_height = (ROW_HEIGHT as f32 * self.scale_y) as i32;
+        let section_gap = (SECTION_GAP as f32 * self.scale_y) as i32;
         let mut strings = page.strings.iter().map(Vec::as_slice);
         let mut y = item.rect.top;
         for section in &page.sections {
             let rect = Rect::new(
                 y,
                 item.rect.left,
-                y + section.rows * ROW_HEIGHT + HEADING_HEIGHT,
-                item.rect.left + HEADING_WIDTH,
+                y + section.rows * row_height + heading_height,
+                item.rect.left + heading_width,
             );
-            y = rect.bottom + SECTION_GAP;
+            y = rect.bottom + section_gap;
             font::draw_string(
                 bitmap,
                 rect,
@@ -139,7 +183,7 @@ impl ControlProc for Report {
                 ctx.res.locale(),
             );
             for row in 0..section.rows {
-                let top = rect.top + HEADING_HEIGHT + row * ROW_HEIGHT;
+                let top = rect.top + heading_height + row * row_height;
                 let color = if row == 0 {
                     self.header_color
                 } else {
@@ -151,9 +195,10 @@ impl ControlProc for Report {
                     } else {
                         text_flags::SHADOW | text_flags::RIGHT
                     };
+                    let scaled_right = (*right as f32 * self.scale_x) as i32;
                     font::draw_string(
                         bitmap,
-                        Rect::new(top, rect.left, top + ROW_HEIGHT, rect.left + right),
+                        Rect::new(top, rect.left, top + row_height, rect.left + scaled_right),
                         TextClip::None,
                         table_font,
                         font::STYLE_PLAIN,

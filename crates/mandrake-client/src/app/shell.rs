@@ -18,9 +18,9 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
-use winit::keyboard::{ModifiersState, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::monitor::MonitorHandle;
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{Window, WindowId};
 
 pub(super) const MENU_HIDDEN_WAKE: Duration = Duration::from_millis(100);
 const MONITOR_CHECK: Duration = Duration::from_secs(1);
@@ -35,6 +35,8 @@ pub(crate) struct ShellGpu {
     pub(crate) canvas: Option<mandrake_render::FrameCanvas>,
     pub(super) queue: wgpu::Queue,
     pub(super) device: wgpu::Device,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) device_type: wgpu::DeviceType,
     pub(super) instance: wgpu::Instance,
     pub(super) budget_surface: String,
     pub(super) renderers: std::cell::OnceCell<crate::app::gpu::MapRenderers>,
@@ -205,6 +207,8 @@ impl ShellGpu {
             canvas,
             queue,
             device,
+            #[cfg(not(target_arch = "wasm32"))]
+            device_type: info.device_type,
             instance,
             budget_surface,
             renderers: std::cell::OnceCell::new(),
@@ -225,6 +229,70 @@ impl ShellGpu {
 
 pub(crate) const fn cursor_grab(wants: bool, fullscreen: bool, focused: bool) -> bool {
     wants && fullscreen && focused
+}
+
+fn cursor_grab_on(wants: bool, fullscreen: bool, focused: bool, os: &str, web: bool) -> bool {
+    !web && os != "macos" && cursor_grab(wants, fullscreen, focused)
+}
+
+pub(crate) fn is_window_fullscreen(window: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::WindowExtMacOS;
+        window.simple_fullscreen() || window.fullscreen().is_some()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.fullscreen().is_some()
+    }
+}
+
+fn set_window_fullscreen(window: &Window, fullscreen: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::WindowExtMacOS;
+        if fullscreen {
+            if !is_window_fullscreen(window) && window.current_monitor().is_some() {
+                window.set_simple_fullscreen(true);
+            }
+        } else {
+            if window.simple_fullscreen() {
+                window.set_simple_fullscreen(false);
+            }
+            if window.fullscreen().is_some() {
+                window.set_fullscreen(None);
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use winit::window::Fullscreen;
+        window.set_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
+    }
+}
+
+fn is_macos_fullscreen_shortcut(code: KeyCode, modifiers: ModifiersState) -> bool {
+    let ctrl = modifiers.control_key();
+    let shift = modifiers.shift_key();
+    let alt = modifiers.alt_key();
+    let cmd = modifiers.super_key();
+    match code {
+        KeyCode::KeyF => ctrl && cmd && !alt && !shift,
+        KeyCode::Enter => (cmd || alt) && !ctrl && !shift,
+        _ => false,
+    }
+}
+
+fn is_fullscreen_shortcut(
+    controls: &Controls,
+    code: KeyCode,
+    modifiers: ModifiersState,
+    os: &str,
+) -> bool {
+    if os == "macos" && is_macos_fullscreen_shortcut(code, modifiers) {
+        return true;
+    }
+    myth_key(code).is_some_and(|key| controls.toggles_fullscreen(key, binding_modifiers(modifiers)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -616,12 +684,13 @@ impl ShellHost {
         let Some(window) = &self.window else {
             return;
         };
-        let want = !cfg!(target_arch = "wasm32")
-            && cursor_grab(
-                wants,
-                window.fullscreen().is_some(),
-                self.window_facts.focused,
-            );
+        let want = cursor_grab_on(
+            wants,
+            is_window_fullscreen(window),
+            self.window_facts.focused,
+            std::env::consts::OS,
+            cfg!(target_arch = "wasm32"),
+        );
         if want == self.cursor_grabbed {
             return;
         }
@@ -644,6 +713,19 @@ impl ShellHost {
                 }
             ),
             Err(e) => warn!("Cursor grab ({want}): {e}"),
+        }
+    }
+
+    fn release_cursor_grab(&mut self) {
+        if !self.cursor_grabbed {
+            return;
+        }
+        self.cursor_grabbed = false;
+        if let Some(window) = &self.window {
+            match window.set_cursor_grab(winit::window::CursorGrabMode::None) {
+                Ok(()) => info!("Cursor grab: released"),
+                Err(e) => warn!("Cursor grab (false): {e}"),
+            }
         }
     }
 
@@ -761,6 +843,11 @@ impl ShellHost {
 
     pub(super) fn gpu(&self) -> Option<&ShellGpu> {
         self.gpu.as_ref()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn gpu_device_type(&self) -> Option<wgpu::DeviceType> {
+        self.gpu.as_ref().map(|g| g.device_type)
     }
 
     fn present_initial_black(&mut self) {
@@ -1090,12 +1177,12 @@ impl ShellHost {
             info!("Fullscreen: not in a --frame-budget run");
             return;
         }
-        let next = window
-            .fullscreen()
-            .is_none()
-            .then_some(Fullscreen::Borderless(None));
-        info!("Fullscreen: {}", if next.is_some() { "on" } else { "off" });
-        window.set_fullscreen(next);
+        let next = !is_window_fullscreen(window);
+        info!("Fullscreen: {}", if next { "on" } else { "off" });
+        set_window_fullscreen(window, next);
+        if !next {
+            self.release_cursor_grab();
+        }
     }
 
     pub(super) fn set_fullscreen(&mut self, fullscreen: bool) {
@@ -1106,10 +1193,12 @@ impl ShellHost {
         if self.args.frame_budget.is_some() || cfg!(target_arch = "wasm32") {
             return;
         }
-        if window.fullscreen().is_some() != fullscreen {
-            let next = fullscreen.then_some(Fullscreen::Borderless(None));
+        if is_window_fullscreen(window) != fullscreen {
             info!("Fullscreen: {}", if fullscreen { "on" } else { "off" });
-            window.set_fullscreen(next);
+            set_window_fullscreen(window, fullscreen);
+            if !fullscreen {
+                self.release_cursor_grab();
+            }
         }
     }
 
@@ -1127,13 +1216,7 @@ impl ShellHost {
         else {
             return false;
         };
-        let Some(key) = myth_key(*code) else {
-            return false;
-        };
-        if !self
-            .controls
-            .toggles_fullscreen(key, binding_modifiers(self.modifiers))
-        {
+        if !is_fullscreen_shortcut(&self.controls, *code, self.modifiers, std::env::consts::OS) {
             return false;
         }
         if *state == ElementState::Pressed && !*repeat {
@@ -1183,9 +1266,10 @@ impl ApplicationHandler for Shell {
         #[cfg(not(target_arch = "wasm32"))]
         let window_attrs =
             window_attrs.with_inner_size(PhysicalSize::new(host.args.width, host.args.height));
+        let start_fullscreen = opens_fullscreen(host.fullscreen_setting, &host.args);
+        #[cfg(not(target_os = "macos"))]
         let window_attrs = window_attrs.with_fullscreen(
-            opens_fullscreen(host.fullscreen_setting, &host.args)
-                .then_some(Fullscreen::Borderless(None)),
+            start_fullscreen.then_some(winit::window::Fullscreen::Borderless(None)),
         );
         let open_hidden = opens_hidden();
         let window_attrs = if open_hidden {
@@ -1197,6 +1281,10 @@ impl ApplicationHandler for Shell {
         match event_loop.create_window(window_attrs) {
             Ok(window) => {
                 let window = Arc::new(window);
+                #[cfg(target_os = "macos")]
+                if start_fullscreen {
+                    set_window_fullscreen(&window, true);
+                }
                 host.window = Some(window.clone());
                 scene.on_window(host, &window);
                 if let Err(e) = host.init_gpu(scene.as_mut(), window.clone()) {
@@ -1228,6 +1316,10 @@ impl ApplicationHandler for Shell {
                 host.modifiers = modifiers.state();
             }
             host.window_facts.observe(&event);
+            if matches!(event, WindowEvent::Focused(false)) {
+                host.modifiers = ModifiersState::empty();
+                host.release_cursor_grab();
+            }
             if !host.fullscreen_key(&event) {
                 if matches!(
                     event,
@@ -1374,5 +1466,88 @@ mod tests {
         for os in ["linux", "macos", "freebsd", "unknown"] {
             assert!(!opens_hidden_on(os), "{os} should open visible");
         }
+    }
+
+    #[test]
+    fn macos_fullscreen_shortcuts_and_non_macos_isolation() {
+        let controls = Controls::defaults();
+        let ctrl_cmd = ModifiersState::CONTROL | ModifiersState::SUPER;
+        let cmd = ModifiersState::SUPER;
+        let alt = ModifiersState::ALT;
+        let empty = ModifiersState::empty();
+
+        assert!(is_fullscreen_shortcut(
+            &controls,
+            KeyCode::KeyF,
+            ctrl_cmd,
+            "macos"
+        ));
+        assert!(is_fullscreen_shortcut(
+            &controls,
+            KeyCode::Enter,
+            cmd,
+            "macos"
+        ));
+        assert!(is_fullscreen_shortcut(
+            &controls,
+            KeyCode::Enter,
+            alt,
+            "macos"
+        ));
+        assert!(is_fullscreen_shortcut(
+            &controls,
+            KeyCode::F11,
+            alt,
+            "macos"
+        ));
+
+        for (code, mods) in [
+            (KeyCode::Enter, empty),
+            (KeyCode::Enter, ModifiersState::SHIFT),
+            (KeyCode::Enter, ModifiersState::CONTROL),
+            (KeyCode::KeyF, empty),
+            (KeyCode::KeyF, cmd),
+            (KeyCode::KeyF, ModifiersState::CONTROL),
+            (KeyCode::KeyF, ctrl_cmd | ModifiersState::SHIFT),
+            (KeyCode::Tab, cmd),
+            (KeyCode::Tab, alt),
+        ] {
+            assert!(
+                !is_fullscreen_shortcut(&controls, code, mods, "macos"),
+                "{code:?} with {mods:?} should not toggle fullscreen on macOS"
+            );
+        }
+
+        for os in ["linux", "windows"] {
+            assert!(!is_fullscreen_shortcut(
+                &controls,
+                KeyCode::KeyF,
+                ctrl_cmd,
+                os
+            ));
+            assert!(!is_fullscreen_shortcut(&controls, KeyCode::Enter, cmd, os));
+            assert!(!is_fullscreen_shortcut(&controls, KeyCode::Enter, alt, os));
+            assert!(is_fullscreen_shortcut(&controls, KeyCode::F11, alt, os));
+        }
+    }
+
+    #[test]
+    fn cursor_grab_is_disabled_on_macos_and_web() {
+        assert!(cursor_grab_on(true, true, true, "linux", false));
+        assert!(cursor_grab_on(true, true, true, "windows", false));
+        assert!(!cursor_grab_on(true, true, true, "macos", false));
+        assert!(!cursor_grab_on(true, true, true, "linux", true));
+        assert!(!cursor_grab_on(true, true, false, "linux", false));
+        assert!(!cursor_grab_on(true, false, true, "linux", false));
+    }
+
+    #[test]
+    fn release_cursor_grab_clears_grabbed_state() {
+        use clap::Parser;
+        let args = Args::parse_from(["mandrake", "--mute"]);
+        let mut host = ShellHost::new(args);
+        host.cursor_grabbed = true;
+        host.release_cursor_grab();
+        assert!(!host.cursor_grabbed);
     }
 }

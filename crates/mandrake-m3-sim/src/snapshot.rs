@@ -5,8 +5,10 @@ use mandrake_common::FourCC;
 
 use crate::M3Sim;
 use crate::monsters::MONS_FLAG_INACTIVE;
-use crate::physics::{OBJ_FLAG_INACTIVE, OBJ_FLAG_SUBMERGED};
-use crate::projectiles::{M3BloodMark, M3GroundStain, M3SpriteContrailEvent};
+use crate::physics::{OBJ_FLAG_INACTIVE, OBJ_FLAG_SUBMERGED, distance_3d};
+use crate::projectiles::{
+    M3BloodMark, M3GroundStain, M3LightningState, M3LpgrSpawnEvent, M3SpriteContrailEvent,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum M3GameOutcomeKind {
@@ -68,6 +70,72 @@ pub struct M3CameraHint {
     pub duration_fixed: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum M3CameraTarget {
+    Point {
+        dest: Option<[i32; 2]>,
+        facing: Option<u16>,
+        zoom: Option<i32>,
+    },
+    RestoreSaved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct M3CameraMove {
+    pub target: M3CameraTarget,
+    pub save_current: bool,
+    pub linear_speed: Option<i32>,
+    pub angular_speed: Option<i32>,
+    pub zoom_speed: Option<i32>,
+    pub max_time_fixed: Option<i32>,
+    pub move_time_fixed: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct M3CameraShake {
+    pub intensity: i32,
+    pub duration_ticks: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct M3CameraAction {
+    pub seq: u32,
+    pub tick: u32,
+    pub control_flags: u16,
+    pub keep_control: Option<bool>,
+    pub movement: Option<M3CameraMove>,
+    pub shake: Option<M3CameraShake>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct M3AttachedSkmdSnapshot {
+    pub bone_slot: u16,
+    pub skmd_tag: FourCC,
+    pub skmd_part: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct M3MeshEffectSnapshot {
+    pub def_tag: FourCC,
+    pub center_cell_x: i16,
+    pub center_cell_y: i16,
+    pub time: i32,
+    pub flags: u32,
+    pub amplitude: i16,
+    pub radius: i16,
+    pub wavelength: i16,
+    pub speed: i16,
+    pub initial_distance: i16,
+    pub camera_shake: i16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct M3MeshCellHeight {
+    pub cell_index: usize,
+    pub physical_height: i16,
+    pub media_height: i16,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct M3MonsterSnapshot {
     pub monster_index: usize,
@@ -91,6 +159,7 @@ pub struct M3MonsterSnapshot {
     pub skmd_tag: Option<FourCC>,
     pub skmd_part: u16,
     pub attached_skmd_parts: Vec<u16>,
+    pub attached_skmds: Vec<M3AttachedSkmdSnapshot>,
     pub skan_tag: Option<FourCC>,
     pub anim_index: Option<u16>,
     pub frame_index: i16,
@@ -108,6 +177,7 @@ pub struct M3MonsterSnapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct M3ProjectileSnapshot {
     pub object_index: usize,
+    pub object_generation: u32,
     pub x: i32,
     pub y: i32,
     pub z: i32,
@@ -127,13 +197,15 @@ pub struct M3ProjectileSnapshot {
     pub anim_clamped: bool,
     pub skmd_part: u16,
     pub attached_skmd_parts: Vec<u16>,
+    pub attached_skmds: Vec<M3AttachedSkmdSnapshot>,
     pub team_index: Option<i16>,
     pub unit_tag: Option<FourCC>,
     pub spri_tag: Option<FourCC>,
     pub scale: i16,
+    pub fade_counter: i8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct M3ScenerySnapshot {
     pub object_index: usize,
     pub x: i32,
@@ -145,9 +217,18 @@ pub struct M3ScenerySnapshot {
     pub min_z: i16,
     pub max_z: i16,
     pub sway: bool,
+    pub animating: bool,
     pub skmd_tag: Option<FourCC>,
     pub skmd_part: u16,
     pub attached_skmd_parts: Vec<u16>,
+    pub attached_skmds: Vec<M3AttachedSkmdSnapshot>,
+    pub anim_index: Option<u16>,
+    pub frame_index: i16,
+    pub frame_frac: f32,
+    pub prev_anim: Option<u16>,
+    pub prev_frame: i16,
+    pub blend_weight: f32,
+    pub anim_clamped: bool,
     pub alive: bool,
 }
 
@@ -173,22 +254,64 @@ pub struct M3LocalLightSnapshot {
     pub tag: FourCC,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct M3LightningSnapshot {
+    pub ligh_tag: FourCC,
+    pub origin: [i32; 3],
+    pub dest: [i32; 3],
+    pub cp1: [i32; 3],
+    pub cp2: [i32; 3],
+    pub age: i32,
+    pub state_ticks: i32,
+    pub travel_ticks: i32,
+    pub state: i16,
+    pub segments: i16,
+}
+
+impl M3LightningSnapshot {
+    fn from_state(bolt: &M3LightningState) -> Self {
+        let dist = distance_3d(bolt.origin, bolt.dest);
+        Self {
+            ligh_tag: bolt.ligh_tag,
+            origin: bolt.origin,
+            dest: bolt.dest,
+            cp1: bolt.cp1,
+            cp2: bolt.cp2,
+            age: bolt.age,
+            state_ticks: bolt.state_ticks,
+            travel_ticks: bolt.travel_ticks,
+            state: bolt.state,
+            segments: (dist / 128) as i16,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct M3SimSnapshot {
     pub tick: u32,
     pub game_over: Option<M3GameOutcome>,
     pub monsters: Vec<M3MonsterSnapshot>,
+    pub minimap_hidden_mons_tags: Vec<FourCC>,
     pub projectiles: Vec<M3ProjectileSnapshot>,
     pub scenery: Vec<M3ScenerySnapshot>,
     pub explosions: Vec<M3ExplosionSnapshot>,
+    pub lightning: Vec<M3LightningSnapshot>,
+    pub mesh_effects: Vec<M3MeshEffectSnapshot>,
+    pub mesh_height_epoch: u64,
+    pub mesh_cell_heights: Vec<M3MeshCellHeight>,
+    pub tain_pos: Option<[i32; 3]>,
     pub wind_velocity: [i32; 3],
+    pub particle_clock_density: Option<u16>,
+    pub particle_density_mult: i16,
     pub local_lights: Vec<M3LocalLightSnapshot>,
     pub blood_marks: Vec<M3BloodMark>,
     pub ground_stains: Vec<M3GroundStain>,
     pub sprite_contrails: Vec<M3SpriteContrailEvent>,
+    pub lpgr_spawns: Vec<M3LpgrSpawnEvent>,
     pub subtitle: Option<String>,
     pub fade: Option<M3FadeState>,
     pub camera_hint: Option<M3CameraHint>,
+    pub camera_actions: Vec<M3CameraAction>,
     pub narration_events: Vec<M3NarrationEvent>,
     pub sound_events: Vec<M3SoundEvent>,
 }
@@ -308,6 +431,15 @@ impl M3Sim {
                     skmd_tag,
                     skmd_part: obj.skmd_part,
                     attached_skmd_parts: obj.attached_skmd_parts.to_vec_fast(),
+                    attached_skmds: obj
+                        .attached_skmds
+                        .iter()
+                        .map(|a| M3AttachedSkmdSnapshot {
+                            bone_slot: a.bone_slot,
+                            skmd_tag: a.skmd_tag,
+                            skmd_part: a.skmd_part,
+                        })
+                        .collect(),
                     skan_tag,
                     anim_index: obj.current_anim,
                     frame_index: obj.current_frame,
@@ -381,6 +513,7 @@ impl M3Sim {
             });
             M3ProjectileSnapshot {
                 object_index,
+                object_generation: obj.generation,
                 x: obj.x,
                 y: obj.y,
                 z: obj.z,
@@ -400,10 +533,20 @@ impl M3Sim {
                 anim_clamped,
                 skmd_part: obj.skmd_part,
                 attached_skmd_parts: obj.attached_skmd_parts.to_vec_fast(),
+                attached_skmds: obj
+                    .attached_skmds
+                    .iter()
+                    .map(|a| M3AttachedSkmdSnapshot {
+                        bone_slot: a.bone_slot,
+                        skmd_tag: a.skmd_tag,
+                        skmd_part: a.skmd_part,
+                    })
+                    .collect(),
                 team_index,
                 unit_tag,
                 spri_tag,
                 scale: obj.scale,
+                fade_counter: obj.fade_counter,
             }
         };
 
@@ -423,38 +566,90 @@ impl M3Sim {
                 )
             })
             .collect();
-        projectiles.extend(self.visual_events.dormant_projectiles.iter().map(|d| {
-            build_proj_snap(
-                d.def_tag,
-                d.object_index,
-                d.owner_monster,
-                d.visual_owner,
-                0,
-                0,
-                0,
-            )
-        }));
+        projectiles.extend(
+            self.visual_events
+                .dormant_projectiles
+                .iter()
+                .filter(|d| {
+                    self.objects
+                        .get(d.object_index)
+                        .is_some_and(|o| o.owner_type == 4 && o.dormant_proj_tag == Some(d.def_tag))
+                })
+                .map(|d| {
+                    build_proj_snap(
+                        d.def_tag,
+                        d.object_index,
+                        d.owner_monster,
+                        d.visual_owner,
+                        0,
+                        0,
+                        0,
+                    )
+                }),
+        );
 
         let scenery = self
             .objects
             .iter()
             .enumerate()
             .filter(|(_, o)| o.scenery_tag.is_some() && (o.owner_type == 1 || o.owner_type == 0))
-            .map(|(oi, o)| M3ScenerySnapshot {
-                object_index: oi,
-                x: o.x,
-                y: o.y,
-                z: o.z,
-                facing: o.facing,
-                scale: o.scale,
-                col_radius: o.col_radius,
-                min_z: o.min_z,
-                max_z: o.max_z,
-                sway: o.sway,
-                skmd_tag: o.skmd_tag,
-                skmd_part: o.skmd_part,
-                attached_skmd_parts: o.attached_skmd_parts.to_vec_fast(),
-                alive: (o.flags & OBJ_FLAG_INACTIVE) == 0,
+            .map(|(oi, o)| {
+                let (
+                    anim_index,
+                    frame_index,
+                    frame_frac,
+                    prev_anim,
+                    prev_frame,
+                    blend_weight,
+                    anim_clamped,
+                ) = if let Some(anim) = o.current_anim {
+                    (
+                        Some(anim),
+                        o.current_frame,
+                        (o.anim_accum as f32 / 65536.0).clamp(0.0, 1.0),
+                        o.prev_anim,
+                        o.prev_frame,
+                        o.blend_weight.clamp(0.0, 1.0),
+                        o.current_state < 0,
+                    )
+                } else if let Some(prev) = o.prev_anim {
+                    (Some(prev), o.prev_frame, 0.0, None, 0, 0.0, true)
+                } else {
+                    (None, 0, 0.0, None, 0, 0.0, false)
+                };
+                M3ScenerySnapshot {
+                    object_index: oi,
+                    x: o.x,
+                    y: o.y,
+                    z: o.z,
+                    facing: o.facing,
+                    scale: o.scale,
+                    col_radius: o.col_radius,
+                    min_z: o.min_z,
+                    max_z: o.max_z,
+                    sway: o.sway,
+                    animating: o.animating_scenery,
+                    skmd_tag: o.skmd_tag,
+                    skmd_part: o.skmd_part,
+                    attached_skmd_parts: o.attached_skmd_parts.to_vec_fast(),
+                    attached_skmds: o
+                        .attached_skmds
+                        .iter()
+                        .map(|a| M3AttachedSkmdSnapshot {
+                            bone_slot: a.bone_slot,
+                            skmd_tag: a.skmd_tag,
+                            skmd_part: a.skmd_part,
+                        })
+                        .collect(),
+                    anim_index,
+                    frame_index,
+                    frame_frac,
+                    prev_anim,
+                    prev_frame,
+                    blend_weight,
+                    anim_clamped,
+                    alive: (o.flags & OBJ_FLAG_INACTIVE) == 0,
+                }
             })
             .collect();
 
@@ -476,6 +671,67 @@ impl M3Sim {
             })
             .collect();
 
+        let mut lightning = Vec::new();
+        for proj in &self.projectiles {
+            for bolt in &proj.orphaned_lightning {
+                lightning.push(M3LightningSnapshot::from_state(bolt));
+            }
+            if let Some(bolt) = proj.lightning.as_ref() {
+                lightning.push(M3LightningSnapshot::from_state(bolt));
+            }
+        }
+
+        let mesh_effects: Vec<M3MeshEffectSnapshot> = self
+            .mesh_effects
+            .iter()
+            .flatten()
+            .filter_map(|e| {
+                let def = self.data.meef_defs.get(&e.def_tag)?;
+                Some(M3MeshEffectSnapshot {
+                    def_tag: e.def_tag,
+                    center_cell_x: e.center_cell_x,
+                    center_cell_y: e.center_cell_y,
+                    time: e.time,
+                    flags: def.flags,
+                    amplitude: def.amplitude,
+                    radius: def.radius,
+                    wavelength: def.wavelength,
+                    speed: def.speed,
+                    initial_distance: def.initial_distance,
+                    camera_shake: def.camera_shake,
+                })
+            })
+            .collect();
+
+        let mesh_height_epoch = self.visual_events.mesh_height_epoch;
+        let mesh_cell_heights: Vec<M3MeshCellHeight> = self
+            .visual_events
+            .touched_mesh_cells
+            .iter()
+            .filter_map(|&cell_index| {
+                let cell = self.data.mesh.mesh.cells.get(cell_index)?;
+                Some(M3MeshCellHeight {
+                    cell_index,
+                    physical_height: cell.physical_height,
+                    media_height: cell.media_height,
+                })
+            })
+            .collect();
+
+        let tain_pos = self.visual_events.tain_holder.and_then(|mi| {
+            let m = self.monsters.get(mi)?;
+            let obj = self.objects.get(m.object_index)?;
+            let angle = f64::from(obj.facing) * std::f64::consts::TAU / 65536.0;
+            let r = f64::from(obj.col_radius);
+            let x = obj.x.wrapping_add((angle.cos() * r).round() as i32);
+            let y = obj.y.wrapping_add((angle.sin() * r).round() as i32);
+            let z = obj
+                .z
+                .wrapping_add(i32::from(obj.min_z))
+                .wrapping_add((i32::from(obj.max_z) - i32::from(obj.min_z)) / 2);
+            Some([x, y, z])
+        });
+
         let wind_velocity = self
             .model_animations
             .as_ref()
@@ -483,21 +739,42 @@ impl M3Sim {
 
         let local_lights = self.cached_local_lights.clone();
 
+        let mut minimap_hidden_mons_tags: Vec<FourCC> = self
+            .data
+            .monster_defs
+            .iter()
+            .filter_map(|(&tag, def)| def.is_invisible_on_overhead_map().then_some(tag))
+            .collect();
+        minimap_hidden_mons_tags.sort_unstable();
+
         M3SimSnapshot {
             tick: self.tick,
             game_over: self.map_actions.game_outcome,
             monsters,
+            minimap_hidden_mons_tags,
             projectiles,
             scenery,
             explosions,
+            lightning,
+            mesh_effects,
+            mesh_height_epoch,
+            mesh_cell_heights,
+            tain_pos,
             wind_velocity,
+            particle_clock_density: self
+                .particle_clock
+                .as_ref()
+                .map(crate::setup::ParticleClockState::current_density),
+            particle_density_mult: self.map_actions.particle_density_mult,
             local_lights,
             blood_marks: self.visual_events.blood_marks.clone(),
             ground_stains: self.visual_events.ground_stains.clone(),
             sprite_contrails: self.visual_events.sprite_contrails.clone(),
+            lpgr_spawns: self.visual_events.lpgr_spawns.clone(),
             subtitle: self.map_actions.active_subtitle.clone(),
             fade: self.map_actions.active_fade,
             camera_hint: self.map_actions.last_camera_hint,
+            camera_actions: self.map_actions.camera_actions.clone(),
             narration_events: self.map_actions.narration_events.clone(),
             sound_events: self.sound_events.clone(),
         }

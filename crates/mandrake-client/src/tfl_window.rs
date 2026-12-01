@@ -1443,11 +1443,27 @@ fn net_quit_dialog(host: bool) -> mandrake_session::Paused {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+enum SpriteCachePhase {
+    Prompt {
+        archive: std::sync::Arc<mandrake_tag::TagArchive>,
+        cache_dir: std::path::PathBuf,
+        prompt: Option<mandrake_dialogs::tfl::TflSpriteCachePrompt>,
+    },
+    Generating {
+        generator: Box<crate::sprite_interp_gen::TflSpriteCacheGen>,
+        screen: Option<mandrake_dialogs::tfl::TflProgressScreen>,
+        next_step_at: Instant,
+    },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct SpriteCacheOverlay {
-    generator: crate::sprite_interp_gen::TflSpriteCacheGen,
-    screen: Option<mandrake_dialogs::tfl::TflProgressScreen>,
+    phase: SpriteCachePhase,
     gpu: Option<MenuGpu>,
     pending_game: Option<(TflMap, Option<TflReplay>)>,
+    events: Vec<UiEvent>,
+    modifiers: ModifiersState,
+    is_integrated_or_cpu: bool,
 }
 
 pub(crate) struct TflApp {
@@ -1526,11 +1542,9 @@ impl TflApp {
             && setup.view.sprite_interpolation
             && let (Some(archive), Some(cache_dir)) =
                 (tfl_tags.clone(), crate::sprite_interp::cache_dir("tfl"))
-            && let Some(generator) =
-                crate::sprite_interp_gen::TflSpriteCacheGen::start(archive.clone(), cache_dir)
+            && crate::sprite_interp_gen::TflSpriteCacheGen::missing_count(&archive, &cache_dir) > 0
         {
-            let screen = mandrake_dialogs::tfl::TflProgressScreen::new(archive);
-            Some((generator, screen))
+            Some((archive, cache_dir))
         } else {
             None
         };
@@ -1568,11 +1582,17 @@ impl TflApp {
             )
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let sprite_gen = sprite_gen_init.map(|(generator, screen)| SpriteCacheOverlay {
-            generator,
-            screen,
+        let sprite_gen = sprite_gen_init.map(|(archive, cache_dir)| SpriteCacheOverlay {
+            phase: SpriteCachePhase::Prompt {
+                archive,
+                cache_dir,
+                prompt: None,
+            },
             gpu: None,
             pending_game,
+            events: Vec::new(),
+            modifiers: ModifiersState::empty(),
+            is_integrated_or_cpu: false,
         });
         #[cfg(target_arch = "wasm32")]
         let _ = pending_game;
@@ -3669,19 +3689,248 @@ impl TflApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn disable_tfl_sprite_interpolation(&mut self) {
+        self.view.sprite_interpolation = false;
+        crate::sprite_interp::install(false);
+        if let Some(path) = crate::settings::user_settings_path()
+            && let Err(e) = crate::settings::save_tfl_sprite_interpolation(&path, false)
+        {
+            tracing::warn!(
+                "TFL: failed saving sprite_interpolation = false to {}: {e}",
+                path.display()
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_sprite_cache_overlay(&mut self) {
+        let pending = self.sprite_gen.take().and_then(|o| o.pending_game);
+        if let Some((map, replay)) = pending {
+            self.game = Some(GameView::new_with_tags(
+                &self.args,
+                &self.view,
+                map,
+                replay,
+                self.tfl_tags.clone(),
+            ));
+        }
+        self.last_tick = Instant::now();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn draw_overlay_cursor(&mut self, frame: &mut SceneFrame<'_>) {
+        if let (Some(cursor), Some(at)) = (self.cursor.as_mut(), self.mouse) {
+            let ui_filter = frame.ui.filter(self.ui_filter).into();
+            cursor.draw(
+                frame.device,
+                frame.queue,
+                frame.formats.interface,
+                frame.encoder,
+                frame.interface,
+                &frame.ui,
+                at,
+                ui_filter,
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sprite_cache_event(&mut self, event: &WindowEvent) {
+        let Some(overlay) = self.sprite_gen.as_mut() else {
+            return;
+        };
+        let fit = CanvasFit::new(self.size, CANVAS);
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = fit.to_canvas(position.x.floor() as i32, position.y.floor() as i32);
+                overlay.events.push(UiEvent::PointerMoved { x, y });
+            }
+            WindowEvent::ModifiersChanged(m) => overlay.modifiers = m.state(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                let pressed = event.state == ElementState::Pressed;
+                crate::app::shell_menu::key_events(
+                    event.physical_key,
+                    pressed,
+                    event.repeat,
+                    event.text.as_deref(),
+                    overlay.modifiers,
+                    &mut overlay.events,
+                );
+            }
+            WindowEvent::Focused(false) => {
+                overlay.modifiers = ModifiersState::empty();
+            }
+            other => overlay
+                .events
+                .extend(crate::app::shell_menu::ui_event(other)),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn step_sprite_cache_gen(&mut self, frame: &mut SceneFrame<'_>) -> bool {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let menu_filter = self.menu_filter;
         let Some(overlay) = self.sprite_gen.as_mut() else {
             return false;
         };
-        let step = overlay.generator.step(
-            frame.device,
-            frame.queue,
-            std::time::Duration::from_millis(25),
-        );
-        match step {
-            crate::sprite_interp_gen::StepResult::Working => {
-                let (status, frac) = overlay.generator.status();
-                if let Some(screen) = overlay.screen.as_mut() {
+        let events = std::mem::take(&mut overlay.events);
+
+        enum Action {
+            Continue,
+            StartBuild,
+            SkipOrCancel,
+            Finish,
+        }
+
+        let action = match &mut overlay.phase {
+            SpriteCachePhase::Prompt {
+                archive, prompt, ..
+            } => {
+                if prompt.is_none() {
+                    *prompt = mandrake_dialogs::tfl::TflSpriteCachePrompt::new(
+                        std::sync::Arc::clone(archive),
+                        overlay.is_integrated_or_cpu,
+                    );
+                }
+                let Some(prompt_dialog) = prompt.as_mut() else {
+                    self.finish_sprite_cache_overlay();
+                    return false;
+                };
+                match prompt_dialog.handle_events(&events, now_ms) {
+                    Some(mandrake_dialogs::tfl::SpriteCachePromptChoice::BuildCache) => {
+                        Action::StartBuild
+                    }
+                    Some(mandrake_dialogs::tfl::SpriteCachePromptChoice::Skip) => {
+                        Action::SkipOrCancel
+                    }
+                    None => {
+                        let menu_gpu = overlay.gpu.get_or_insert_with(|| {
+                            MenuGpu::new(&InterfaceFrame {
+                                device: frame.device,
+                                queue: frame.queue,
+                                encoder: frame.encoder,
+                                target: frame.interface,
+                                format: frame.formats.interface,
+                                size: frame.size,
+                            })
+                        });
+                        menu_gpu.draw(
+                            &mut InterfaceFrame {
+                                device: frame.device,
+                                queue: frame.queue,
+                                encoder: frame.encoder,
+                                target: frame.interface,
+                                format: frame.formats.interface,
+                                size: frame.size,
+                            },
+                            prompt_dialog.menu_canvas(),
+                            menu_filter,
+                        );
+                        Action::Continue
+                    }
+                }
+            }
+            SpriteCachePhase::Generating {
+                generator,
+                screen,
+                next_step_at,
+            } => {
+                if let Some(screen) = screen.as_mut()
+                    && screen.handle_events(&events, now_ms)
+                {
+                    Action::SkipOrCancel
+                } else {
+                    let now = Instant::now();
+                    let step = if now >= *next_step_at {
+                        let step_start = Instant::now();
+                        let res = generator.step(
+                            frame.device,
+                            frame.queue,
+                            std::time::Duration::from_millis(25),
+                        );
+                        if matches!(res, crate::sprite_interp_gen::StepResult::Working) {
+                            let cooldown = crate::sprite_interp_gen::adaptive_step_cooldown(
+                                step_start.elapsed(),
+                            );
+                            *next_step_at = Instant::now() + cooldown;
+                        }
+                        Some(res)
+                    } else {
+                        None
+                    };
+                    match step {
+                        None | Some(crate::sprite_interp_gen::StepResult::Working) => {
+                            let (status, frac) = generator.status();
+                            if let Some(screen) = screen.as_mut() {
+                                screen.update(&status, frac);
+                                let menu_gpu = overlay.gpu.get_or_insert_with(|| {
+                                    MenuGpu::new(&InterfaceFrame {
+                                        device: frame.device,
+                                        queue: frame.queue,
+                                        encoder: frame.encoder,
+                                        target: frame.interface,
+                                        format: frame.formats.interface,
+                                        size: frame.size,
+                                    })
+                                });
+                                menu_gpu.draw(
+                                    &mut InterfaceFrame {
+                                        device: frame.device,
+                                        queue: frame.queue,
+                                        encoder: frame.encoder,
+                                        target: frame.interface,
+                                        format: frame.formats.interface,
+                                        size: frame.size,
+                                    },
+                                    screen.menu_canvas(),
+                                    menu_filter,
+                                );
+                            }
+                            Action::Continue
+                        }
+                        Some(crate::sprite_interp_gen::StepResult::Done { generated, elapsed }) => {
+                            println!(
+                                "TFL: generated {generated} sprite interpolation cache files in {:.2}s",
+                                elapsed.as_secs_f64()
+                            );
+                            Action::Finish
+                        }
+                        Some(crate::sprite_interp_gen::StepResult::Failed(err)) => {
+                            tracing::warn!(
+                                "TFL: sprite interpolation cache generation failed ({err}); continuing with drawn frames"
+                            );
+                            Action::Finish
+                        }
+                    }
+                }
+            }
+        };
+
+        match action {
+            Action::Continue => {
+                self.draw_overlay_cursor(frame);
+                true
+            }
+            Action::StartBuild => {
+                let Some(overlay) = self.sprite_gen.as_mut() else {
+                    return false;
+                };
+                let (archive, cache_dir) = match &overlay.phase {
+                    SpriteCachePhase::Prompt {
+                        archive, cache_dir, ..
+                    } => (std::sync::Arc::clone(archive), cache_dir.clone()),
+                    SpriteCachePhase::Generating { .. } => return true,
+                };
+                let Some(generator) = crate::sprite_interp_gen::TflSpriteCacheGen::start(
+                    std::sync::Arc::clone(&archive),
+                    cache_dir,
+                ) else {
+                    self.finish_sprite_cache_overlay();
+                    return false;
+                };
+                let mut screen = mandrake_dialogs::tfl::TflProgressScreen::new(archive);
+                let (status, frac) = generator.status();
+                if let Some(screen) = screen.as_mut() {
                     screen.update(&status, frac);
                     let menu_gpu = overlay.gpu.get_or_insert_with(|| {
                         MenuGpu::new(&InterfaceFrame {
@@ -3703,44 +3952,24 @@ impl TflApp {
                             size: frame.size,
                         },
                         screen.menu_canvas(),
-                        self.menu_filter,
+                        menu_filter,
                     );
                 }
+                overlay.phase = SpriteCachePhase::Generating {
+                    generator: Box::new(generator),
+                    screen,
+                    next_step_at: Instant::now(),
+                };
+                self.draw_overlay_cursor(frame);
                 true
             }
-            crate::sprite_interp_gen::StepResult::Done { generated, elapsed } => {
-                println!(
-                    "TFL: generated {generated} sprite interpolation cache files in {:.2}s",
-                    elapsed.as_secs_f64()
-                );
-                let pending = self.sprite_gen.take().and_then(|o| o.pending_game);
-                if let Some((map, replay)) = pending {
-                    self.game = Some(GameView::new_with_tags(
-                        &self.args,
-                        &self.view,
-                        map,
-                        replay,
-                        self.tfl_tags.clone(),
-                    ));
-                }
-                self.last_tick = Instant::now();
+            Action::SkipOrCancel => {
+                self.disable_tfl_sprite_interpolation();
+                self.finish_sprite_cache_overlay();
                 false
             }
-            crate::sprite_interp_gen::StepResult::Failed(err) => {
-                tracing::warn!(
-                    "TFL: sprite interpolation cache generation failed ({err}); continuing with drawn frames"
-                );
-                let pending = self.sprite_gen.take().and_then(|o| o.pending_game);
-                if let Some((map, replay)) = pending {
-                    self.game = Some(GameView::new_with_tags(
-                        &self.args,
-                        &self.view,
-                        map,
-                        replay,
-                        self.tfl_tags.clone(),
-                    ));
-                }
-                self.last_tick = Instant::now();
+            Action::Finish => {
+                self.finish_sprite_cache_overlay();
                 false
             }
         }
@@ -4265,6 +4494,17 @@ impl GameScene for TflApp {
         !self.system_arrow
     }
 
+    fn on_gpu(&mut self, host: &ShellHost, _late: bool) {
+        let _ = host;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(overlay) = self.sprite_gen.as_mut() {
+            overlay.is_integrated_or_cpu = matches!(
+                host.gpu_device_type(),
+                Some(wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu)
+            );
+        }
+    }
+
     fn on_event(
         &mut self,
         host: &mut ShellHost,
@@ -4318,6 +4558,11 @@ impl FrameScene for TflApp {
             WindowEvent::CursorLeft { .. } => self.mouse = None,
             WindowEvent::Focused(false) => self.mouse = None,
             _ => {}
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.sprite_gen.is_some() {
+            self.sprite_cache_event(event);
+            return;
         }
         if self.game.is_none() {
             self.menu_event(event);

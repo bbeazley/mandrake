@@ -72,6 +72,8 @@ pub struct MeefTag {
 impl MeefTag {
     pub const BASE_SIZE: usize = 36;
     pub const PATCH_SIZE: usize = 40;
+    pub const FLAG_INVERT: u32 = 1;
+    pub const FLAG_SPRITES: u32 = 2;
 
     pub fn from_bytes(data: &[u8]) -> Result<Self, M2Error> {
         if data.len() != Self::BASE_SIZE && data.len() != Self::PATCH_SIZE {
@@ -88,5 +90,64 @@ impl MeefTag {
             params,
             extension,
         })
+    }
+
+    pub fn amplitude(&self) -> i16 {
+        self.params[0]
+    }
+
+    pub fn radius(&self) -> i16 {
+        self.params[1]
+    }
+
+    pub fn wavelength(&self) -> i16 {
+        self.params[2]
+    }
+
+    pub fn speed(&self) -> i16 {
+        self.params[3]
+    }
+
+    pub fn initial_distance(&self) -> i16 {
+        self.params[4]
+    }
+
+    pub fn camera_shake(&self) -> i16 {
+        self.params[5]
+    }
+
+    pub fn invert(&self) -> bool {
+        (self.flags & Self::FLAG_INVERT) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meef_tag_accessors_match_big_endian_layout() {
+        let mut raw = [0u8; MeefTag::PATCH_SIZE];
+        raw[0..4].copy_from_slice(&MeefTag::FLAG_INVERT.to_be_bytes());
+        raw[4..6].copy_from_slice(&205i16.to_be_bytes());
+        raw[6..8].copy_from_slice(&1024i16.to_be_bytes());
+        raw[8..10].copy_from_slice(&256i16.to_be_bytes());
+        raw[10..12].copy_from_slice(&51i16.to_be_bytes());
+        raw[12..14].copy_from_slice(&16i16.to_be_bytes());
+        raw[14..16].copy_from_slice(&(-1i16).to_be_bytes());
+        raw[36..40].copy_from_slice(&42u32.to_be_bytes());
+
+        let base = MeefTag::from_bytes(&raw[..MeefTag::BASE_SIZE]).expect("parse 36B meef");
+        assert!(base.invert());
+        assert_eq!(base.amplitude(), 205);
+        assert_eq!(base.radius(), 1024);
+        assert_eq!(base.wavelength(), 256);
+        assert_eq!(base.speed(), 51);
+        assert_eq!(base.initial_distance(), 16);
+        assert_eq!(base.camera_shake(), -1);
+        assert_eq!(base.extension, None);
+
+        let patch = MeefTag::from_bytes(&raw).expect("parse 40B meef");
+        assert_eq!(patch.extension, Some(42));
     }
 }

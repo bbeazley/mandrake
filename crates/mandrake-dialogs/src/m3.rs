@@ -15,6 +15,7 @@ use crate::screens::{OpenScreen, ScreenFrame, ScreenKind};
 use crate::{InterfaceFilter, InterfacePicture, Layer, MenuCanvas};
 
 pub mod briefing;
+pub mod cutscene;
 pub mod films;
 pub mod main_menu;
 pub mod modals;
@@ -46,6 +47,7 @@ pub struct M3Dialogs {
     backdrop: Option<briefing::BackdropState>,
     fade_to_black: Option<briefing::FadeHandle>,
     last_fade_bits: u32,
+    last_opacity_sig: u64,
     canvas_size: (u32, u32),
     canvas: OnceCell<Bitmap32>,
     static_canvas: Bitmap32,
@@ -77,6 +79,7 @@ impl M3Dialogs {
             backdrop: None,
             fade_to_black: None,
             last_fade_bits: 0,
+            last_opacity_sig: 0,
             canvas_size: CANVAS,
             canvas: OnceCell::new(),
             static_canvas: Bitmap32::new(CANVAS.0 as i32, CANVAS.1 as i32, CANVAS_BLACK),
@@ -129,6 +132,7 @@ impl M3Dialogs {
         self.backdrop = None;
         self.fade_to_black = None;
         self.last_fade_bits = 0;
+        self.last_opacity_sig = 0;
         self.tick = None;
         self.prologue_scroll = None;
         self.canvas.take();
@@ -415,11 +419,19 @@ impl FrontEnd for M3Dialogs {
             self.canvas.take();
         }
         let (any_dirty, static_dirty) = self.stack.redraw_with_static(&self.res, now_tick);
-        if any_dirty {
+        let opacity_sig = self
+            .stack
+            .iter()
+            .fold(0u64, |acc, d| acc.rotate_left(9) ^ u64::from(d.opacity()));
+        let opacity_changed = opacity_sig != self.last_opacity_sig;
+        if opacity_changed {
+            self.last_opacity_sig = opacity_sig;
+        }
+        if any_dirty || opacity_changed {
             self.revision += 1;
             self.canvas.take();
         }
-        if static_dirty {
+        if static_dirty || opacity_changed {
             self.static_revision = self.revision;
         }
         self.prologue_scroll = self.stack.iter().find_map(|d| {
@@ -454,6 +466,7 @@ fn open_screen(
             overlay: Some(Overlay::SaveGame(data)),
         } => (saved_games::open_save(data, res, stack), None, None),
         Screen::Briefing(data) => briefing::open_with_backdrop(data, res, stack),
+        Screen::Cutscene(data) => cutscene::open_with_fade(data, res, stack),
         Screen::Postgame(data) => (postgame::open(data, res, stack), None, None),
         Screen::CampaignEnd(data) => (postgame::open_campaign_end(data, res, stack), None, None),
         Screen::FilmReport(data) => (
@@ -470,7 +483,6 @@ fn open_screen(
         Screen::Restoring(data) => (overlays::open_restoring(data, res, stack), None, None),
         Screen::Playing { overlay: None }
         | Screen::Loading
-        | Screen::Cutscene(_)
         | Screen::Net(_)
         | Screen::Preferences(_)
         | Screen::Quit

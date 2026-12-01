@@ -1433,6 +1433,10 @@ impl MapActionRuntime {
         };
         let case = case_vals[0] as i16;
         if case == 1 {
+            return if self.overhead_map_visible { 2 } else { 0 };
+        }
+        if case == 0 {
+            self.sniffer = None;
             return 0;
         }
         let mut flags = 8u32;

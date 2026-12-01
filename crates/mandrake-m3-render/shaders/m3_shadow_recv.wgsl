@@ -46,22 +46,13 @@ fn fs_main(in: ShadowRecvOutput) -> @location(0) vec4<f32> {
     }
 
     let texel = shadow.shadow_params.x;
-    let r1 = texel * 1.4;
-    let r2 = texel * 2.8;
+    let r = texel * 0.65;
     var lit = textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv, depth) * 2.0;
-    lit += textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv + vec2<f32>(-r1, -r1), depth);
-    lit += textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv + vec2<f32>( r1, -r1), depth);
-    lit += textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv + vec2<f32>(-r1,  r1), depth);
-    lit += textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv + vec2<f32>( r1,  r1), depth);
-    lit += textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv + vec2<f32>(-r2,  0.0), depth);
-    lit += textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv + vec2<f32>( r2,  0.0), depth);
-    lit += textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv + vec2<f32>( 0.0, -r2), depth);
-    lit += textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv + vec2<f32>( 0.0,  r2), depth);
-    lit += textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv + vec2<f32>(-r2 * 0.7, -r2 * 0.7), depth);
-    lit += textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv + vec2<f32>( r2 * 0.7, -r2 * 0.7), depth);
-    lit += textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv + vec2<f32>(-r2 * 0.7,  r2 * 0.7), depth);
-    lit += textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv + vec2<f32>( r2 * 0.7,  r2 * 0.7), depth);
-    lit = lit / 14.0;
+    lit += textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv + vec2<f32>(-r, -r), depth);
+    lit += textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv + vec2<f32>( r, -r), depth);
+    lit += textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv + vec2<f32>(-r,  r), depth);
+    lit += textureSampleCompareLevel(t_shadow_map, s_shadow_cmp, uv + vec2<f32>( r,  r), depth);
+    lit = lit / 6.0;
 
     let edge = max(abs(ndc.x), abs(ndc.y));
     let edge_fade = 1.0 - smoothstep(shadow.shadow_params.z, 1.0, edge);

@@ -3,9 +3,12 @@ use std::path::PathBuf;
 use mandrake_m3_sim::{M3PlayerCommand, M3Sim};
 use mandrake_rec::command::{
     AttackLocationCommand, CommandPacket, CommandPayload, CommandType, GeneralCommand,
-    MovementCommand, TargetCommand, TickCommands, Waypoint,
+    MovementCommand, PickUpCommand, TargetCommand, TickCommands, Waypoint,
 };
-use mandrake_rec::m3::{M3PlayerInfo, M3Recording, M3RecordingHeader, M3Thumbnail};
+use mandrake_rec::m3::{
+    M3_WIRE_OBJECT_ACTIVATION, M3_WIRE_ROTATION, M3PlayerInfo, M3Recording, M3RecordingHeader,
+    M3Thumbnail,
+};
 use tracing::{info, warn};
 
 pub(super) struct M3LiveRecorder {
@@ -268,7 +271,7 @@ impl M3LiveRecorder {
                         player_index: 0,
                         command_type: CommandType::Target,
                         payload: CommandPayload::Target(TargetCommand {
-                            flags: 1,
+                            flags: 2,
                             unit_ids: ids_u16(unit_ids),
                             target_ids: vec![*tid as u16],
                         }),
@@ -301,6 +304,66 @@ impl M3LiveRecorder {
                     }
                 }
             }
+            M3PlayerCommand::PickUp {
+                unit_ids,
+                object_index,
+                object_identifier,
+            } => CommandPacket {
+                tick,
+                player_index: 0,
+                command_type: CommandType::PickUp,
+                payload: CommandPayload::PickUp(PickUpCommand {
+                    flags: 0,
+                    object_index: *object_index,
+                    object_identifier: *object_identifier,
+                    unit_ids: ids_u16(unit_ids),
+                }),
+                raw_payload: Vec::new(),
+            },
+            M3PlayerCommand::ObjectActivation {
+                unit_ids,
+                object_index,
+                object_identifier,
+                activate,
+            } => {
+                let mut raw = Vec::with_capacity(10 + unit_ids.len() * 2);
+                raw.extend_from_slice(&u16::from(*activate).to_be_bytes());
+                raw.extend_from_slice(&0u16.to_be_bytes());
+                raw.extend_from_slice(&object_index.to_be_bytes());
+                raw.extend_from_slice(&object_identifier.to_be_bytes());
+                raw.extend_from_slice(&(unit_ids.len() as i16).to_be_bytes());
+                for &uid in unit_ids {
+                    raw.extend_from_slice(&(uid as u16).to_be_bytes());
+                }
+                CommandPacket::parse(tick, 0, M3_WIRE_OBJECT_ACTIVATION, &raw)
+            }
+            M3PlayerCommand::Rotate {
+                unit_ids,
+                delta_angle,
+                pivot,
+                flags,
+            } => {
+                let mut raw = Vec::with_capacity(14 + unit_ids.len() * 2);
+                raw.extend_from_slice(&flags.to_be_bytes());
+                raw.extend_from_slice(&delta_angle.to_be_bytes());
+                raw.extend_from_slice(&pivot.0.to_be_bytes());
+                raw.extend_from_slice(&pivot.1.to_be_bytes());
+                raw.extend_from_slice(&(unit_ids.len() as i16).to_be_bytes());
+                for &uid in unit_ids {
+                    raw.extend_from_slice(&(uid as u16).to_be_bytes());
+                }
+                CommandPacket::parse(tick, 0, M3_WIRE_ROTATION, &raw)
+            }
+            M3PlayerCommand::Taunt { unit_ids } => CommandPacket {
+                tick,
+                player_index: 0,
+                command_type: CommandType::General,
+                payload: CommandPayload::General(GeneralCommand {
+                    action: mandrake_m3_sim::commands::GENERAL_ACTION_TAUNT,
+                    unit_ids: ids_u16(unit_ids),
+                }),
+                raw_payload: Vec::new(),
+            },
         };
         self.push_packet(packet);
     }

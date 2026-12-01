@@ -94,7 +94,7 @@ pub struct M3SelectionUnitDraw {
     pub selected: bool,
     pub hovered: bool,
     pub submerged: bool,
-    pub health_fraction: f32,
+    pub health_fraction: Option<f32>,
     pub mana_fraction: Option<f32>,
 }
 
@@ -533,10 +533,12 @@ fn build_vitality_column_vertices_into(
             || !unit.cell_xy[1].is_finite()
             || !unit.radius_cells.is_finite()
             || !unit.height_cells.is_finite()
-            || !unit.health_fraction.is_finite()
         {
             continue;
         }
+        let Some(health_fraction) = unit.health_fraction.filter(|v| v.is_finite()) else {
+            continue;
+        };
         let alpha_mult: f32 = if unit.selected { 1.0 } else { 0.33 };
         let radius = unit.radius_cells.clamp(0.25, MAX_SELECTION_RADIUS_CELLS);
         let cyl_r = ((radius * 512.0).floor() * 0.002_967_359 * 0.09 * 0.95).max(0.05);
@@ -548,7 +550,7 @@ fn build_vitality_column_vertices_into(
             + (SOCKET_OFFSET_RIGHT * cam_u[0] + SOCKET_OFFSET_DOWN * cam_v[0]) * radius;
         let vit_row = unit.cell_xy[1]
             + (SOCKET_OFFSET_RIGHT * cam_u[1] + SOCKET_OFFSET_DOWN * cam_v[1]) * radius;
-        let f = unit.health_fraction.clamp(0.0, 1.0);
+        let f = health_fraction.clamp(0.0, 1.0);
         let r_col = ((1.0 - f) * 1.25).clamp(0.0, 1.0);
         let vit_fill_color = [
             r_col,
@@ -884,7 +886,7 @@ mod tests {
             selected: true,
             hovered: false,
             submerged: false,
-            health_fraction: 0.75,
+            health_fraction: Some(0.75),
             mana_fraction: None,
         };
         let verts =
@@ -927,7 +929,7 @@ mod tests {
             selected: true,
             hovered: false,
             submerged: false,
-            health_fraction: 1.0,
+            health_fraction: Some(1.0),
             mana_fraction: None,
         };
         let verts =
@@ -973,7 +975,7 @@ mod tests {
             selected: true,
             hovered: false,
             submerged: false,
-            health_fraction: 0.5,
+            health_fraction: Some(0.5),
             mana_fraction: None,
         };
         let verts = build_vitality_column_vertices(
@@ -1055,7 +1057,7 @@ mod tests {
             selected: true,
             hovered: false,
             submerged: false,
-            health_fraction: 1.0,
+            health_fraction: Some(1.0),
             mana_fraction: None,
         };
         let caster = M3SelectionUnitDraw {
@@ -1127,7 +1129,7 @@ mod tests {
             selected: true,
             hovered: false,
             submerged: false,
-            health_fraction: 1.0,
+            health_fraction: Some(1.0),
             mana_fraction: None,
         };
         let huge_unit = M3SelectionUnitDraw {
@@ -1138,7 +1140,7 @@ mod tests {
             selected: true,
             hovered: false,
             submerged: false,
-            health_fraction: 1.0,
+            health_fraction: Some(1.0),
             mana_fraction: None,
         };
         let anim = M3SelectionAnimState::at_tick(0);
@@ -1147,5 +1149,40 @@ mod tests {
         let huge_rings = build_selection_ring_vertices(&mesh, &[huge_unit], 0.0, anim, 7);
         assert!(!huge_rings.is_empty());
         assert!(huge_rings.len() <= 15 * 15 * 6 * 2);
+    }
+
+    #[test]
+    fn non_monster_object_highlight_emits_blue_rings_without_vitality_column() {
+        let mesh = flat_mesh(16, 16, 512);
+        let object_ring = M3SelectionUnitDraw {
+            cell_xy: [8.0, 8.0],
+            radius_cells: 0.5,
+            height_cells: 0.0,
+            team_kind: M3SelectionTeamKind::UncontrollableAlly,
+            selected: true,
+            hovered: false,
+            submerged: false,
+            health_fraction: None,
+            mana_fraction: None,
+        };
+        let anim = M3SelectionAnimState::at_tick(3);
+        let rings = build_selection_ring_vertices(&mesh, &[object_ring], 0.0, anim, 7);
+        let cols = build_vitality_column_vertices(&mesh, &[object_ring], 0.0, anim, 7);
+        assert!(
+            cols.is_empty(),
+            "interactive object highlight must not emit a vitality column"
+        );
+        let glow: Vec<_> = rings
+            .iter()
+            .filter(|v| v.layer == SEST_LAYER_GLOW_RING)
+            .collect();
+        let dir: Vec<_> = rings
+            .iter()
+            .filter(|v| v.layer == SEST_LAYER_UNIT_RING)
+            .collect();
+        assert!(!glow.is_empty());
+        assert!(!dir.is_empty());
+        assert_eq!(glow[0].color, [0.0, 0.0, 1.0, 128.0 / 255.0]);
+        assert_eq!(dir[0].color, [0.0, 0.0, 1.0, 128.0 / 255.0]);
     }
 }

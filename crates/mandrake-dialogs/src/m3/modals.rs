@@ -32,6 +32,8 @@ const SAFE_OK_FALLBACK: FourCC = FourCC(*b"insj");
 pub const PUT_OK: i16 = 1;
 pub const PUT_CANCEL: i16 = 2;
 pub const PUT_EDIT: i16 = 3;
+pub const PUT_NAME_LABEL: i16 = 4;
+pub const PUT_HEADER: i16 = 5;
 pub const PUT_LIST: i16 = 999;
 
 pub fn open_yesno(
@@ -188,6 +190,16 @@ impl NameModal {
             res,
         );
         style_button_colored(&mut dialog, PUT_OK, ok_art, 3, PARCHMENT_HEADER_INK, res);
+        for id in [PUT_HEADER, PUT_NAME_LABEL] {
+            style_static_colored(
+                &mut dialog,
+                id,
+                3,
+                PARCHMENT_HEADER_INK,
+                Some(text_flags::COLOR_CODES),
+                res,
+            );
+        }
         dialog.set_edit_text(PUT_EDIT, initial_name);
         dialog.set_default_item(PUT_OK);
         dialog.set_cancel_item(PUT_CANCEL);

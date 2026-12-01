@@ -74,6 +74,18 @@ pub struct M3SpriteContrailEvent {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct M3LpgrSpawnEvent {
+    pub id: u64,
+    pub tick: u32,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub facing: u16,
+    pub lpgr_tag: FourCC,
+    pub unit_tag: Option<FourCC>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct M3DormantProjectile {
     pub def_tag: FourCC,
     pub object_index: usize,
@@ -86,8 +98,36 @@ pub struct M3ProjectileVisualEvents {
     pub blood_marks: Vec<M3BloodMark>,
     pub ground_stains: Vec<M3GroundStain>,
     pub sprite_contrails: Vec<M3SpriteContrailEvent>,
+    pub lpgr_spawns: Vec<M3LpgrSpawnEvent>,
     pub dormant_projectiles: Vec<M3DormantProjectile>,
     pub(crate) total_ground_stains: usize,
+    pub(crate) next_lpgr_spawn_id: u64,
+    pub(crate) tain_holder: Option<usize>,
+    pub(crate) touched_mesh_cells: std::collections::BTreeSet<usize>,
+    pub(crate) mesh_height_epoch: u64,
+}
+
+impl M3ProjectileVisualEvents {
+    pub(crate) fn emit_lpgr_spawn(
+        &mut self,
+        tick: u32,
+        pos: [i32; 3],
+        facing: u16,
+        lpgr_tag: FourCC,
+        unit_tag: Option<FourCC>,
+    ) {
+        self.next_lpgr_spawn_id = self.next_lpgr_spawn_id.wrapping_add(1);
+        self.lpgr_spawns.push(M3LpgrSpawnEvent {
+            id: self.next_lpgr_spawn_id,
+            tick,
+            x: pos[0],
+            y: pos[1],
+            z: pos[2],
+            facing,
+            lpgr_tag,
+            unit_tag,
+        });
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +225,7 @@ pub struct ProjectileGroupParams {
     pub vel: [i16; 3],
     pub owner_monster: Option<usize>,
     pub owner_object: Option<usize>,
+    pub visual_owner: Option<(i16, FourCC)>,
 }
 
 pub(crate) const MAX_PROJECTILES: usize = 16_384;
@@ -251,6 +292,7 @@ fn adopt_dormant_projectile_object(
         woke.owner_type = 3;
         woke.owner_index = Some(proj_idx);
         woke.dormant_proj_tag = None;
+        woke.dormant_visual_owner = None;
         objects[dst_obj_idx] = woke;
         free_projectile_object(datum_ids.as_deref_mut(), objects, tmp_obj_idx);
     } else {
@@ -258,6 +300,7 @@ fn adopt_dormant_projectile_object(
         dst.owner_type = 3;
         dst.owner_index = Some(proj_idx);
         dst.dormant_proj_tag = None;
+        dst.dormant_visual_owner = None;
     }
     if let Some(d) = datum_ids {
         d.object_grid.update_object(objects, dst_obj_idx);
@@ -278,6 +321,7 @@ pub(crate) fn wake_dormant_projectile(
 ) -> Option<usize> {
     let old_ref = objects.get(obj_idx)?;
     let def_tag = old_ref.dormant_proj_tag?;
+    let dormant_visual_owner = old_ref.dormant_visual_owner;
     let spawn = ProjectileSpawn {
         x: old_ref.x,
         y: old_ref.y,
@@ -300,6 +344,7 @@ pub(crate) fn wake_dormant_projectile(
     )?;
     adopt_dormant_projectile_object(objects, projectiles, datum_ids, obj_idx, pi, 0x0010_0400);
     projectiles[pi].owner_monster = None;
+    projectiles[pi].visual_owner = dormant_visual_owner;
     projectiles[pi].owner_team = owner_team;
     Some(pi)
 }
@@ -799,6 +844,7 @@ fn spawn_projectile_with_inherited_skmd(
             owner_type: 3,
             owner_index: None,
             dormant_proj_tag: None,
+            dormant_visual_owner: None,
             active_proj_tag: Some(proj_tag),
             scenery_tag: None,
             scenery_impassable: false,
@@ -906,6 +952,7 @@ pub fn spawn_projectile_group(
         vel: [0, 0, 0],
         owner_monster: None,
         owner_object: None,
+        visual_owner: None,
     };
     spawn_projectile_group_with_params(
         data,
@@ -1083,6 +1130,9 @@ fn spawn_projectile_group_part(
         objects[p_obj].pitch = src_pitch;
         objects[p_obj].roll = src_roll;
         projectiles[pidx].owner_monster = resolved_owner_monster;
+        if params.visual_owner.is_some() {
+            projectiles[pidx].visual_owner = params.visual_owner;
+        }
         objects[p_obj].owner_object = resolved_owner_object;
         if (params.flags & 0x4) != 0 {
             projectiles[pidx].flags |= 0x6;
@@ -1193,6 +1243,17 @@ fn animate_and_process_skan_events(ctx: &mut M3SimCtx<'_>, obj_idx: usize) {
         ctx.sound.as_mut(),
     );
     if !skan_events.is_empty() {
+        let parent_visual_owner = (ctx.objects[obj_idx].owner_type == 3)
+            .then_some(ctx.objects[obj_idx].owner_index)
+            .flatten()
+            .and_then(|pi| ctx.projectiles.get(pi))
+            .and_then(|p| {
+                p.visual_owner.or_else(|| {
+                    p.owner_monster
+                        .and_then(|mi| ctx.monsters.get(mi))
+                        .map(|m| (m.team, m.unit_tag))
+                })
+            });
         let spawned = crate::monsters::spawn_skan_event_projectiles_with_id(
             ctx.data,
             ctx.rng,
@@ -1203,6 +1264,9 @@ fn animate_and_process_skan_events(ctx: &mut M3SimCtx<'_>, obj_idx: usize) {
             ctx.datum_ids.as_deref_mut(),
         );
         for pidx in spawned {
+            if ctx.projectiles[pidx].visual_owner.is_none() {
+                ctx.projectiles[pidx].visual_owner = parent_visual_owner;
+            }
             detonate_if_immediate_depth(ctx, pidx, 0);
         }
     }
@@ -1249,6 +1313,39 @@ fn spawn_projectile_group_depth(
                 [src_x, src_y, src_z]
             };
             sink.emit(soun, Some(pos));
+        }
+        if let Some(lpgr_tag) = prgr.local_group
+            && let Some(events) = ctx.visual_events.as_deref_mut()
+        {
+            let obj = &ctx.objects[src_obj_index];
+            let surface_z = crate::physics::get_mesh_height(
+                &ctx.data.mesh.mesh,
+                obj.x,
+                obj.y,
+                crate::physics::MeshHeightMode::Physical,
+            );
+            let dz_abs = (obj.z - surface_z).abs();
+            let z_adj = if dz_abs > i32::from(obj.max_z) {
+                (i32::from(obj.min_z) + i32::from(obj.max_z)) / 2
+            } else {
+                i32::from(obj.min_z) + dz_abs + 25
+            };
+            let unit_tag = params
+                .owner_monster
+                .or_else(|| (obj.owner_type == 2).then_some(obj.owner_index).flatten())
+                .and_then(|mi| ctx.monsters.get(mi))
+                .map(|m| m.unit_tag);
+            events.next_lpgr_spawn_id = events.next_lpgr_spawn_id.wrapping_add(1);
+            events.lpgr_spawns.push(M3LpgrSpawnEvent {
+                id: events.next_lpgr_spawn_id,
+                tick: ctx.tick,
+                x: obj.x,
+                y: obj.y,
+                z: obj.z.wrapping_add(z_adj),
+                facing: obj.facing,
+                lpgr_tag,
+                unit_tag,
+            });
         }
     }
 
@@ -1465,6 +1562,11 @@ fn dud_projectile_depth(ctx: &mut M3SimCtx<'_>, proj_idx: usize, depth: usize) {
         let owner_monster = ctx.projectiles[proj_idx].owner_monster;
         let owner_object =
             owner_monster.and_then(|mi| ctx.monsters.get(mi).map(|m| m.object_index));
+        let visual_owner = ctx.projectiles[proj_idx].visual_owner.or_else(|| {
+            owner_monster
+                .and_then(|mi| ctx.monsters.get(mi))
+                .map(|m| (m.team, m.unit_tag))
+        });
         let params = ProjectileGroupParams {
             flags: 0x201,
             origin: [x, y, z],
@@ -1472,6 +1574,7 @@ fn dud_projectile_depth(ctx: &mut M3SimCtx<'_>, proj_idx: usize, depth: usize) {
             vel: [vx, vy, vz],
             owner_monster,
             owner_object,
+            visual_owner,
         };
         spawn_projectile_group_depth(ctx, sec_group, obj_idx, params, depth + 1);
     }
@@ -1577,6 +1680,7 @@ fn dud_projectile_with_sound(
 
     if let Some(sec_group) = def.tag.secondary_group {
         let owner_monster = projectiles[proj_idx].owner_monster;
+        let visual_owner = projectiles[proj_idx].visual_owner;
         let params = ProjectileGroupParams {
             flags: 0x201,
             origin: [x, y, z],
@@ -1584,6 +1688,7 @@ fn dud_projectile_with_sound(
             vel: [vx, vy, vz],
             owner_monster,
             owner_object: None,
+            visual_owner,
         };
         spawn_projectile_group_with_params_and_sound(
             data,
@@ -1766,6 +1871,11 @@ fn detonate_projectile_depth(
         let owner_monster = ctx.projectiles[proj_idx].owner_monster;
         let owner_object =
             owner_monster.and_then(|mi| ctx.monsters.get(mi).map(|m| m.object_index));
+        let visual_owner = ctx.projectiles[proj_idx].visual_owner.or_else(|| {
+            owner_monster
+                .and_then(|mi| ctx.monsters.get(mi))
+                .map(|m| (m.team, m.unit_tag))
+        });
         let params = ProjectileGroupParams {
             flags: prgr_flags,
             origin,
@@ -1773,6 +1883,7 @@ fn detonate_projectile_depth(
             vel: [0, 0, 0],
             owner_monster,
             owner_object,
+            visual_owner,
         };
         spawn_projectile_group_depth(ctx, det_group, obj_idx, params, depth + 1);
     }
@@ -2552,6 +2663,7 @@ pub(crate) fn update_projectiles_ctx(ctx: &mut M3SimCtx<'_>) {
                             ],
                             owner_monster: None,
                             owner_object: None,
+                            visual_owner: None,
                         };
                         spawn_projectile_group_ctx(ctx, pg, obj_idx, params);
                     }
@@ -2693,6 +2805,7 @@ pub(crate) fn update_projectiles_ctx(ctx: &mut M3SimCtx<'_>) {
             3 => {
                 ctx.objects[obj_idx].owner_type = 4;
                 ctx.objects[obj_idx].dormant_proj_tag = Some(def_tag);
+                ctx.objects[obj_idx].dormant_visual_owner = ctx.projectiles[idx].visual_owner;
                 ctx.objects[obj_idx].active_proj_tag = None;
                 ctx.objects[obj_idx].flags |= 0x110;
                 if let Some(events) = ctx.visual_events.as_deref_mut() {
@@ -2741,14 +2854,19 @@ pub(crate) fn kill_monster_ctx(
     dmg: Option<&crate::data::DamageDef>,
     impact: Option<([i32; 3], i32)>,
 ) {
-    let (mons_tag, obj_idx, victim_action) = {
+    let (mons_tag, obj_idx, victim_action, dead_visual) = {
         let m = &mut ctx.monsters[monster_index];
         if !m.alive {
             return;
         }
         m.alive = false;
         m.flags |= crate::monsters::MONS_FLAG_INACTIVE;
-        (m.monster_tag, m.object_index, m.action)
+        (
+            m.monster_tag,
+            m.object_index,
+            m.action,
+            (m.team, m.unit_tag),
+        )
     };
     let Some(mons) = ctx.data.monster_defs.get(&mons_tag) else {
         ctx.objects[obj_idx].flags |= crate::physics::OBJ_FLAG_INACTIVE;
@@ -2780,6 +2898,7 @@ pub(crate) fn kill_monster_ctx(
         vel: [0, 0, 0],
         owner_monster: None,
         owner_object: None,
+        visual_owner: Some(dead_visual),
     };
 
     if ctx.objects[obj_idx].is_skeletal {
@@ -2936,10 +3055,6 @@ pub(crate) fn kill_monster_ctx(
         monster_index,
         impact.is_some(),
     );
-    let dead_visual = (
-        ctx.monsters[monster_index].team,
-        ctx.monsters[monster_index].unit_tag,
-    );
     for p in ctx.projectiles.iter_mut() {
         let owned_by_dead = p.owner_monster == Some(monster_index)
             || ctx
@@ -2954,6 +3069,17 @@ pub(crate) fn kill_monster_ctx(
         }
         if p.target_monster == Some(monster_index) {
             p.target_monster = None;
+        }
+    }
+    if let Some(events) = ctx.visual_events.as_deref_mut() {
+        for d in &mut events.dormant_projectiles {
+            if d.owner_monster == Some(monster_index) {
+                d.visual_owner.get_or_insert(dead_visual);
+                d.owner_monster = None;
+                if let Some(obj) = ctx.objects.get_mut(d.object_index) {
+                    obj.dormant_visual_owner.get_or_insert(dead_visual);
+                }
+            }
         }
     }
     ctx.monsters[monster_index].identifier = 0;

@@ -13,7 +13,7 @@ use crate::saves::{self, SaveFile, SaveFolder};
 use crate::screen::{
     Briefing, Cutscene, DeleteFilm, DeleteSave, FilmDetails, Films, ForcedGameplay, Hints,
     INTRO_CUTSCENE, MainMenu, Narration, NewGame, Overlay, Paused, Postgame, RenameFilm, Restoring,
-    SaveFilm, SaveGame, SavedGames, Screen,
+    SaveDetails, SaveFilm, SaveGame, SavedGames, Screen,
 };
 #[path = "m3_flow.rs"]
 mod m3_flow;
@@ -23,6 +23,15 @@ mod net_flow;
 mod tfl_flow;
 
 pub const RESTORE_TICKS_PER_STEP: u32 = 0x708;
+
+fn save_details_of(save: &SaveFile) -> SaveDetails {
+    SaveDetails {
+        level: save.game.map_name.clone().unwrap_or_default(),
+        level_date: save.game.map_subtitle.clone().unwrap_or_default(),
+        save_date: save.date.clone(),
+        difficulty: Some(save.game.difficulty),
+    }
+}
 
 #[derive(Debug)]
 pub struct Session {
@@ -119,6 +128,7 @@ enum AfterFilm {
     Load,
     Show(Box<State>),
     Tfl(crate::tfl::AfterMovie),
+    M3(crate::m3::M3AfterCutscene),
 }
 
 #[derive(Debug)]
@@ -132,7 +142,7 @@ enum OpenOverlay {
 }
 
 #[derive(Debug)]
-struct AfterMap {
+pub(crate) struct AfterMap {
     screen: Postgame,
     next_mesh: Option<FourCC>,
     skip_mesh: Option<FourCC>,
@@ -1029,6 +1039,7 @@ impl Session {
         }
         if let State::Playing(Some(OpenOverlay::SaveGame(prompt))) = &mut self.state {
             prompt.names = self.saves.saves.iter().map(|s| s.name.clone()).collect();
+            prompt.save_details = self.saves.saves.iter().map(save_details_of).collect();
         }
         if self.saved_games_mut().is_some() {
             let row = (!self.saves.saves.is_empty()).then_some(0);
@@ -1068,6 +1079,7 @@ impl Session {
             selected: row,
             snapshot: chosen.and_then(|s| s.snapshot.clone()),
             date: chosen.map(|s| s.date.clone()).unwrap_or_default(),
+            details: chosen.map(save_details_of),
             can_open: chosen.is_some_and(|s| s.game.plugins_present && s.game.map_name.is_some()),
             delete: true,
             delete_save: None,
@@ -1165,15 +1177,30 @@ impl Session {
         }
     }
 
+    fn current_save_details(&self) -> Option<SaveDetails> {
+        let m3 = self.m3.as_ref()?;
+        let (level, difficulty) = m3.level?;
+        let header = crate::m3::level_header(&m3.archive, level)?;
+        Some(SaveDetails {
+            level: crate::text::Text(crate::m3::level_name(&m3.archive, level, &header)),
+            level_date: crate::text::Text(crate::m3::level_subtitle(&m3.archive, &header)),
+            save_date: crate::text::Text::default(),
+            difficulty: Some(difficulty),
+        })
+    }
+
     fn open_save_game(&mut self) {
         let name = match &self.last_saved {
             Some(save) if !save.name.0.starts_with(saves::AUTOSAVE_PREFIX) => save.name.clone(),
             _ => self.saves.new_name.clone(),
         };
+        let details = self.current_save_details();
         let prompt = SaveGame {
             names: self.saves.saves.iter().map(|s| s.name.clone()).collect(),
             name,
             snapshot: None,
+            details,
+            save_details: self.saves.saves.iter().map(save_details_of).collect(),
             replace: None,
         };
         self.state = State::Playing(Some(OpenOverlay::SaveGame(prompt)));
@@ -1492,7 +1519,14 @@ impl Session {
     fn play_cutscene(&mut self, name: String, after: AfterFilm) {
         self.requests
             .push(Request::PlayCutscene { name: name.clone() });
-        self.state = State::Cutscene(Cutscene { name, movie: None }, after);
+        self.state = State::Cutscene(
+            Cutscene {
+                name,
+                movie: None,
+                m3: None,
+            },
+            after,
+        );
     }
 
     fn cutscene_over(&mut self) {
@@ -1500,7 +1534,7 @@ impl Session {
             return;
         };
         match after {
-            AfterFilm::MainMenu | AfterFilm::Tfl(_) => {}
+            AfterFilm::MainMenu | AfterFilm::Tfl(_) | AfterFilm::M3(_) => {}
             AfterFilm::Load => self.load_level(),
             AfterFilm::Show(state) => {
                 self.state = *state;
@@ -1628,7 +1662,7 @@ impl Session {
                 art_sequence: choice.art_sequence,
                 ambient: Some(choice.ambient),
                 exits: choice.exits,
-                save_film: None,
+                ..Postgame::default()
             },
             next_mesh: choice.next_mesh,
             skip_mesh: choice.skip_mesh,

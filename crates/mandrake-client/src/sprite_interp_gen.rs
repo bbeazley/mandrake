@@ -692,7 +692,28 @@ pub(crate) struct TflSpriteCacheGen {
     status_text: String,
 }
 
+pub(crate) fn adaptive_step_cooldown(step_elapsed: Duration) -> Duration {
+    const FAST_STEP_BUDGET: Duration = Duration::from_millis(35);
+    const MIN_COOLDOWN: Duration = Duration::from_millis(20);
+    const MAX_COOLDOWN: Duration = Duration::from_millis(150);
+    if step_elapsed <= FAST_STEP_BUDGET {
+        Duration::ZERO
+    } else {
+        (step_elapsed / 2).clamp(MIN_COOLDOWN, MAX_COOLDOWN)
+    }
+}
+
 impl TflSpriteCacheGen {
+    pub(crate) fn missing_count(archive: &TagArchive, cache_dir: &Path) -> usize {
+        discover_tfl_locomotion(archive)
+            .into_iter()
+            .filter(|plan| {
+                let path = cache_dir.join(cache_file_name(plan.id));
+                read_header_hash(&path) != Some(plan.hash)
+            })
+            .count()
+    }
+
     /// Checks all TFL unit locomotion collections against `cache_dir`. Returns `None` immediately
     /// when every collection already has a valid `.m2si` cache file.
     pub(crate) fn start(archive: Arc<TagArchive>, cache_dir: PathBuf) -> Option<Self> {
@@ -967,6 +988,35 @@ impl TflSpriteCacheGen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_step_cooldown_is_zero_when_fast_and_bounded_when_slow() {
+        assert_eq!(adaptive_step_cooldown(Duration::ZERO), Duration::ZERO);
+        assert_eq!(
+            adaptive_step_cooldown(Duration::from_millis(20)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            adaptive_step_cooldown(Duration::from_millis(35)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            adaptive_step_cooldown(Duration::from_millis(36)),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            adaptive_step_cooldown(Duration::from_millis(100)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            adaptive_step_cooldown(Duration::from_millis(250)),
+            Duration::from_millis(125)
+        );
+        assert_eq!(
+            adaptive_step_cooldown(Duration::from_millis(500)),
+            Duration::from_millis(150)
+        );
+    }
 
     #[test]
     fn policy_uses_legs_held_for_berserk_and_g_otherwise() {

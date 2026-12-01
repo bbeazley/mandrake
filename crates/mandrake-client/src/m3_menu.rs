@@ -27,6 +27,7 @@ use mandrake_view::interface_picture::{InterfaceFilter, InterfacePicture};
 use winit::event::WindowEvent;
 use winit::keyboard::ModifiersState;
 
+use crate::app::cursor::{CursorBitmap, SoftwareCursor};
 use crate::app::input::WheelNotches;
 use crate::app::menu_sound::NO_MENU_MUSIC;
 use crate::args::Args;
@@ -177,6 +178,7 @@ fn launch_of(start: &GameStart) -> M3Launch {
 enum MenuScreenTag {
     MainMenu,
     SubMenu,
+    Cutscene,
     Briefing,
     Postgame,
     CampaignEnd,
@@ -191,6 +193,7 @@ impl MenuScreenTag {
         match screen {
             Screen::MainMenu(_) => Self::MainMenu,
             Screen::NewGame(_) | Screen::Films(_) | Screen::SavedGames(_) => Self::SubMenu,
+            Screen::Cutscene(_) => Self::Cutscene,
             Screen::Briefing(_) => Self::Briefing,
             Screen::Postgame(_) => Self::Postgame,
             Screen::CampaignEnd(_) => Self::CampaignEnd,
@@ -218,6 +221,8 @@ pub(crate) struct M3Menus {
     pending_launch: Option<M3Launch>,
     prompt_snapshot: Option<Snapshot>,
     menu_filter: InterfaceFilter,
+    cursor: Option<SoftwareCursor>,
+    cursor_in_window: bool,
     last_cursor: Option<(i32, i32)>,
     last_compact_overlay: bool,
     last_overlay_fit: Option<CanvasFit>,
@@ -275,6 +280,7 @@ impl M3Menus {
             let entry = dialogs_archive.find_tag_by_id(group, id)?;
             dialogs_archive.get_tag_data(entry).ok()
         });
+        let cursor = CursorBitmap::m3_default_from_archive(&archive).map(SoftwareCursor::new);
         let sound = M3MenuSound::new(audio, archive, game_dir.to_path_buf(), seed);
         let dialogs = M3Dialogs::with_resources(dialogs_res).with_menu_filter(menu_filter);
         let last_screen = MenuScreenTag::of(&session.screen());
@@ -294,6 +300,8 @@ impl M3Menus {
             pending_launch: None,
             prompt_snapshot: None,
             menu_filter,
+            cursor,
+            cursor_in_window: false,
             last_cursor: None,
             last_compact_overlay: false,
             last_overlay_fit: None,
@@ -318,8 +326,17 @@ impl M3Menus {
         )
     }
 
+    pub(crate) fn has_cursor(&self) -> bool {
+        self.cursor.is_some()
+    }
+
     pub(crate) fn record_cursor(&mut self, x: i32, y: i32) {
         self.last_cursor = Some((x, y));
+        self.cursor_in_window = true;
+    }
+
+    pub(crate) fn clear_cursor(&mut self) {
+        self.cursor_in_window = false;
     }
 
     pub(crate) fn our_films_dir(&self) -> Option<&Path> {
@@ -375,11 +392,19 @@ impl M3Menus {
                 );
             }
             WindowEvent::Focused(false) => {
+                self.cursor_in_window = false;
                 self.clear_input();
+            }
+            WindowEvent::CursorEntered { .. } => {
+                self.cursor_in_window = true;
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor_in_window = false;
             }
             other => {
                 if let WindowEvent::CursorMoved { position, .. } = other {
                     self.last_cursor = Some((position.x.floor() as i32, position.y.floor() as i32));
+                    self.cursor_in_window = true;
                 }
                 if let Some(ev) = crate::app::shell_menu::ui_event(other) {
                     self.events.push(ev);
@@ -407,6 +432,9 @@ impl M3Menus {
                     self.sound.play_ui_sfx(M3_UI_SOUND_MENU_OUT);
                 }
                 _ => {}
+            }
+            if prev == MenuScreenTag::Postgame && tag != MenuScreenTag::Postgame {
+                self.sound.stop();
             }
             if tag == MenuScreenTag::CampaignEnd && self.music_enabled {
                 self.sound
@@ -666,10 +694,28 @@ impl M3Menus {
             self.dialogs.picture(frame.size)
         };
         presenter.draw(frame, picture, self.menu_filter);
+        if self.cursor_in_window
+            && let Some(at) = self.last_cursor
+            && let Some(cursor) = self.cursor.as_mut()
+        {
+            cursor.draw(
+                frame.device,
+                frame.queue,
+                frame.format,
+                frame.encoder,
+                frame.target,
+                &ui,
+                at,
+                self.menu_filter,
+            );
+        }
     }
 
     pub(crate) fn release_gpu(&mut self) {
         self.presenter = None;
+        if let Some(cursor) = &mut self.cursor {
+            cursor.release_gpu();
+        }
     }
 
     pub(crate) fn stop_sound(&mut self) {
@@ -985,12 +1031,50 @@ pub(crate) fn write_m3_save_file(
     })
 }
 
+fn m3_unit_display_name(archive: &TagArchive, unit_tag: FourCC, count: u32) -> Vec<u8> {
+    let mons_tag = archive
+        .find_tag_by_id(FourCC(*b"unit"), unit_tag)
+        .and_then(|e| archive.get_tag_data(e).ok())
+        .and_then(|raw| mandrake_tag::m3::M3UnitTag::from_bytes(&raw).ok())
+        .map(|u| u.monster_tag)
+        .unwrap_or(unit_tag);
+
+    if let Some(entry) = archive.find_tag_by_id(FourCC(*b"mons"), mons_tag) {
+        if let Ok(raw) = archive.get_tag_data(entry)
+            && let Some(b) = raw.get(0x1a8..0x1ac)
+        {
+            let stli_id = FourCC([b[0], b[1], b[2], b[3]]);
+            if stli_id.0 != [0; 4] && stli_id.0 != [0xff; 4] {
+                let lines = m3_string_lines(archive, stli_id);
+                let idx = usize::from(count != 1);
+                if let Some(name) = lines
+                    .get(idx)
+                    .or_else(|| lines.first())
+                    .filter(|s| !s.is_empty())
+                {
+                    return name.clone();
+                }
+            }
+        }
+        return entry.name.as_bytes().to_vec();
+    }
+
+    archive
+        .find_tag_by_id(FourCC(*b"unit"), unit_tag)
+        .map_or_else(
+            || unit_tag.as_str().as_bytes().to_vec(),
+            |e| e.name.as_bytes().to_vec(),
+        )
+}
+
 pub(crate) fn epilogue_page_from_carnage(
     archive: &TagArchive,
     mesh_id: FourCC,
     difficulty: i16,
     report: &M3CarnageReport,
 ) -> EpiloguePage {
+    const MAX_TABLE_ROWS: usize = 5;
+
     let map_name = level_header(archive, mesh_id)
         .map(|h| level_name(archive, mesh_id, &h))
         .unwrap_or_else(|| mesh_id.as_str().as_bytes().to_vec());
@@ -1027,23 +1111,31 @@ pub(crate) fn epilogue_page_from_carnage(
     }
 
     let total_survivors: u32 = by_unit.values().map(|v| v.0).sum();
+    let total_friendly_damage: u32 = by_unit.values().map(|v| v.1).sum();
     if !by_unit.is_empty() {
         let heading_text = if total_survivors == 1 {
             "1 Survivor".to_owned()
         } else {
             format!("{total_survivors} Survivors")
         };
-        let rows = by_unit
+        let mut sorted: Vec<(FourCC, (u32, u32, u32, u32))> = by_unit.into_iter().collect();
+        sorted.sort_by(|a, b| b.1.1.cmp(&a.1.1).then_with(|| a.0.0.cmp(&b.0.0)));
+        sorted.truncate(MAX_TABLE_ROWS);
+        let rows = sorted
             .into_iter()
             .map(|(tag, (alive, dmg, kills, losses))| {
-                let unit_name = archive
-                    .find_tag_by_id(FourCC(*b"unit"), tag)
-                    .map_or_else(|| tag.as_str().to_owned(), |e| e.name.clone());
+                let total = alive.saturating_add(losses);
+                let unit_name = m3_unit_display_name(archive, tag, total);
+                let pct = if total_friendly_damage > 0 {
+                    (f64::from(dmg) * 100.0) / f64::from(total_friendly_damage)
+                } else {
+                    0.0
+                };
                 vec![
-                    Text(format!("{alive} {unit_name}").into_bytes()),
-                    Text(dmg.to_string().into_bytes()),
+                    Text(unit_name),
+                    Text(format!("{pct:.1}%").into_bytes()),
                     Text(kills.to_string().into_bytes()),
-                    Text(losses.to_string().into_bytes()),
+                    Text(format!("{losses}/{total}").into_bytes()),
                 ]
             })
             .collect();
@@ -1060,6 +1152,34 @@ pub(crate) fn epilogue_page_from_carnage(
         });
     }
 
+    let mut enemy_dead: BTreeMap<FourCC, u32> = BTreeMap::new();
+    for u in report
+        .units
+        .iter()
+        .filter(|u| u.team_index != 0 && !u.alive)
+    {
+        *enemy_dead.entry(u.unit_tag).or_insert(0) += 1;
+    }
+    let total_enemy_dead: u32 = enemy_dead.values().sum();
+    if total_enemy_dead > 0 {
+        let mut sorted: Vec<(FourCC, u32)> = enemy_dead.into_iter().collect();
+        sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.0.cmp(&b.0.0)));
+        sorted.truncate(MAX_TABLE_ROWS);
+        let rows = sorted
+            .into_iter()
+            .map(|(tag, dead)| {
+                let unit_name = m3_unit_display_name(archive, tag, dead);
+                vec![Text(unit_name), Text(dead.to_string().into_bytes())]
+            })
+            .collect();
+        sections.push(ReportSection {
+            kind: SectionKind::Kills,
+            heading: Text(format!("{total_enemy_dead} Kills").into_bytes()),
+            columns: vec![label(7, b"Unit"), label(8, b"Dead")],
+            rows,
+        });
+    }
+
     let team0 = report.teams.iter().find(|t| t.team_index == 0);
     let dmg_dealt = team0.map_or(0, |t| t.damage_dealt);
     let dmg_taken = team0.map_or(0, |t| t.damage_taken);
@@ -1067,7 +1187,7 @@ pub(crate) fn epilogue_page_from_carnage(
     let casualties = team0.map_or(0, |t| t.casualties);
 
     let dmg_heading = if dmg_taken == 0 {
-        label(10, b"No Damage Taken")
+        label(21, b"No Damage Taken")
     } else {
         Text(format!("Damage Ratio {:.2}:1", dmg_dealt as f64 / dmg_taken as f64).into_bytes())
     };
@@ -1079,7 +1199,7 @@ pub(crate) fn epilogue_page_from_carnage(
     });
 
     let (kill_heading, no_casualties) = if casualties == 0 {
-        (label(11, b"No Casualties!"), true)
+        (label(22, b"No Casualties!"), true)
     } else {
         (
             Text(format!("Kill Ratio {:.2}:1", kills as f64 / casualties as f64).into_bytes()),

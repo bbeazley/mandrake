@@ -16,6 +16,7 @@ pub struct M3MeshHeader {
     pub flags: u32,
     pub weather_tag: Option<FourCC>,
     pub starting_locations: i32,
+    pub edge_margins: [i16; 4],
     pub ambient_sound_tag: Option<FourCC>,
     pub string_list_tag: Option<FourCC>,
     pub overhead_map_tag: Option<FourCC>,
@@ -38,6 +39,12 @@ pub struct M3MeshHeader {
     pub defeat_text: Option<FourCC>,
     pub victory_audio: Option<FourCC>,
     pub defeat_audio: Option<FourCC>,
+    pub pre_briefing_cutscenes: [Option<FourCC>; 2],
+    pub post_briefing_cutscene: Option<FourCC>,
+}
+
+fn optional_cutscene_fourcc(data: &[u8], offset: usize) -> Option<FourCC> {
+    optional_fourcc(data, offset).filter(|id| id.0 != *b"____")
 }
 
 impl M3MeshHeader {
@@ -58,6 +65,12 @@ impl M3MeshHeader {
             flags: be_u32(data, 0x4c).unwrap(),
             weather_tag: optional_fourcc(data, 0x50),
             starting_locations: be_i32(data, 0x54).unwrap(),
+            edge_margins: [
+                be_i16(data, 0x74).unwrap(),
+                be_i16(data, 0x76).unwrap(),
+                be_i16(data, 0x78).unwrap(),
+                be_i16(data, 0x7a).unwrap(),
+            ],
             ambient_sound_tag: optional_fourcc(data, 0x7c),
             string_list_tag: optional_fourcc(data, 0x8c),
             overhead_map_tag: optional_fourcc(data, 0x94),
@@ -80,6 +93,11 @@ impl M3MeshHeader {
             defeat_text: optional_fourcc(data, 0x234),
             victory_audio: optional_fourcc(data, 0x238),
             defeat_audio: optional_fourcc(data, 0x23c),
+            pre_briefing_cutscenes: [
+                optional_cutscene_fourcc(data, 0x244),
+                optional_cutscene_fourcc(data, 0x248),
+            ],
+            post_briefing_cutscene: optional_cutscene_fourcc(data, 0x24c),
         })
     }
 }
@@ -345,11 +363,21 @@ mod tests {
         raw[0x00..0x04].copy_from_slice(b"terr");
         raw[0x4c..0x50].copy_from_slice(&0x1234_5678u32.to_be_bytes());
         raw[0x54..0x58].copy_from_slice(&4i32.to_be_bytes());
+        raw[0x74..0x76].copy_from_slice(&8i16.to_be_bytes());
+        raw[0x76..0x78].copy_from_slice(&10i16.to_be_bytes());
+        raw[0x78..0x7a].copy_from_slice(&12i16.to_be_bytes());
+        raw[0x7a..0x7c].copy_from_slice(&14i16.to_be_bytes());
         raw[0x228..0x22c].copy_from_slice(b"vpic");
+        raw[0x244..0x248].copy_from_slice(b"act2");
+        raw[0x248..0x24c].copy_from_slice(b"____");
+        raw[0x24c..0x250].copy_from_slice(b"cx04");
         let hdr = M3MeshHeader::from_bytes(&raw).expect("parse header");
         assert_eq!(hdr.terrain_txst, Some(FourCC(*b"terr")));
         assert_eq!(hdr.flags, 0x1234_5678);
         assert_eq!(hdr.starting_locations, 4);
+        assert_eq!(hdr.edge_margins, [8, 10, 12, 14]);
         assert_eq!(hdr.victory_jpeg, Some(FourCC(*b"vpic")));
+        assert_eq!(hdr.pre_briefing_cutscenes, [Some(FourCC(*b"act2")), None]);
+        assert_eq!(hdr.post_briefing_cutscene, Some(FourCC(*b"cx04")));
     }
 }

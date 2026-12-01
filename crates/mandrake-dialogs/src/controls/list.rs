@@ -923,6 +923,16 @@ impl List {
         };
         let (color, flags) = match self.kind {
             Kind::Plain => return,
+            Kind::Players if self.players.is_empty() => {
+                let color = if row.selected {
+                    c[7]
+                } else if enabled {
+                    c[3]
+                } else {
+                    c[4]
+                };
+                (color, 0)
+            }
             Kind::Players | Kind::Chat => {
                 let art = lobby_rows::RowArt {
                     family,

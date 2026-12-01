@@ -169,6 +169,15 @@ pub fn load_tfl_sprite_interpolation(path: &Path) -> Result<Option<bool>, String
     load_tfl_switch(path, TFL_SPRITE_INTERPOLATION_KEY)
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn save_tfl_sprite_interpolation(path: &Path, enabled: bool) -> Result<(), String> {
+    crate::conf::set_values(
+        path,
+        &[DISPLAY_TABLE, TFL_TABLE],
+        &[(TFL_SPRITE_INTERPOLATION_KEY, enabled.into())],
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DownloadSettings {
     pub allow: bool,
@@ -568,6 +577,28 @@ mod tests {
             Ok(Some(true))
         );
         assert!(parse_tfl_switch("[display.tfl]\nsprite_interpolation = 2\n", key).is_err());
+    }
+
+    #[test]
+    fn saves_tfl_sprite_interpolation_preserving_existing_entries() {
+        let dir = std::env::temp_dir().join(format!("m2-tfl-interp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("mandrake.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        let initial = "# user comment\n[display]\nui_zoom = 150\n\n[display.tfl]\nsmoothing = false\n\n[sound]\nvolume = 0.75\n";
+        std::fs::write(&path, initial).unwrap();
+
+        save_tfl_sprite_interpolation(&path, false).unwrap();
+        assert_eq!(load_tfl_sprite_interpolation(&path), Ok(Some(false)));
+        assert_eq!(load_ui_zoom(&path), Ok(Some(150)));
+        assert_eq!(load_tfl_smoothing(&path), Ok(Some(false)));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# user comment\n"), "{text}");
+        assert!(text.contains("volume = 0.75\n"), "{text}");
+
+        save_tfl_sprite_interpolation(&path, true).unwrap();
+        assert_eq!(load_tfl_sprite_interpolation(&path), Ok(Some(true)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

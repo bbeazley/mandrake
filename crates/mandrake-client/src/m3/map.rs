@@ -10,7 +10,7 @@ use mandrake_tag::m3::{
     GlliTag, LoliTag, M3MeshTag, M3MonsterVisuals, M3SceneryTag, M3UnitTag, open_m3_tags,
 };
 use mandrake_tag::{ObjectDefinition, TagArchive};
-use mandrake_view::camera::{Camera, ObserverController};
+use mandrake_view::camera::{Camera, ObserverController, ObserverLimits};
 use mandrake_view::m3::{M3GlobalLight, M3LocalLightParams, m3_model_matrix};
 use tracing::{info, warn};
 
@@ -170,11 +170,28 @@ pub(super) fn start_camera(map: &M3Map, args: &Args) -> Camera {
         local_team: 0,
         players: Vec::new(),
     };
-    let mut cam = crate::start_camera::initial_camera_with(&map.mesh.mesh, args, &teams, 1.0);
+    let limits = observer_limits(&map.mesh);
+    let mut cam = crate::start_camera::initial_camera_with_limits(
+        &map.mesh.mesh,
+        args,
+        &teams,
+        1.0,
+        Some(&limits),
+    );
     // Myth III uses a centered perspective frustum rather than Myth II's off-center 2/7 shift.
     cam.principal_offset_y = 0.0;
     cam.near = 1.0;
     cam
+}
+
+pub(super) fn observer_limits(mesh: &M3MeshTag) -> ObserverLimits {
+    ObserverLimits {
+        half_width: f32::from(mesh.mesh.cell_width) * 0.5,
+        half_height: f32::from(mesh.mesh.cell_height) * 0.5,
+        width: mesh.mesh.cell_width as i16,
+        height: mesh.mesh.cell_height as i16,
+        margins: mesh.header.edge_margins,
+    }
 }
 
 pub(super) fn place_camera_at(
@@ -560,5 +577,102 @@ mod tests {
             Args::parse_from(["mandrake", "--game", "myth3", "--seed", "987654321"]);
         assert_eq!(resolve_solo_seed(&explicit_args, true), 987_654_321);
         assert_eq!(resolve_solo_seed(&explicit_args, false), 987_654_321);
+    }
+
+    #[test]
+    fn start_camera_clamps_oob_observer_marker_and_respects_cli_override() {
+        let mut raw_mesh = vec![0u8; mandrake_tag::m3::M3MeshTag::HEADER_SIZE + 32 * 32 * 32];
+        raw_mesh[0x08..0x0a].copy_from_slice(&1u16.to_be_bytes());
+        raw_mesh[0x0a..0x0c].copy_from_slice(&1u16.to_be_bytes());
+        raw_mesh[0x18..0x1c]
+            .copy_from_slice(&(mandrake_tag::m3::M3MeshTag::HEADER_SIZE as u32).to_be_bytes());
+        raw_mesh[0x1c..0x20].copy_from_slice(&((32 * 32 * 32) as u32).to_be_bytes());
+        raw_mesh[0x74..0x76].copy_from_slice(&100i16.to_be_bytes());
+        raw_mesh[0x76..0x78].copy_from_slice(&20i16.to_be_bytes());
+        raw_mesh[0x78..0x7a].copy_from_slice(&20i16.to_be_bytes());
+        raw_mesh[0x7a..0x7c].copy_from_slice(&20i16.to_be_bytes());
+
+        let mut m3_mesh = mandrake_tag::m3::M3MeshTag::from_bytes(&raw_mesh).expect("valid mesh");
+        m3_mesh.mesh.cell_width = 256;
+        m3_mesh.mesh.cell_height = 256;
+        m3_mesh
+            .mesh
+            .palettes
+            .push(mandrake_tag::MarkerPaletteEntry {
+                marker_type: mandrake_tag::MarkerPaletteEntry::TYPE_OBSERVER,
+                flags: 0,
+                tag_id: FourCC::new(*b"obsv"),
+                user_data: [0u8; 24],
+            });
+        m3_mesh.mesh.markers.push(mandrake_tag::MarkerEntry {
+            flags: 0,
+            marker_type: mandrake_tag::MarkerPaletteEntry::TYPE_OBSERVER,
+            palette_index: 0,
+            marker_id: 0,
+            difficulty_flags: 0,
+            x: (117.7 * 512.0) as i32,
+            y: (49.2 * 512.0) as i32,
+            z: 0,
+            yaw: 0,
+            pitch: 0,
+            roll: 0,
+            type_data: [0u8; 32],
+        });
+
+        let limits = observer_limits(&m3_mesh);
+        let teams = crate::start_camera::StartTeams {
+            mode: 2,
+            local_team: 0,
+            players: Vec::new(),
+        };
+        let default_args = Args::parse_from(["mandrake", "--game", "myth3"]);
+
+        let unclamped =
+            crate::start_camera::initial_camera_with(&m3_mesh.mesh, &default_args, &teams, 1.0);
+        let unclamped_row = unclamped.eye_position()[2] + limits.half_height;
+        assert!(
+            (unclamped_row - 49.2).abs() < 0.05,
+            "initial_camera_with without limits must stay unclamped, got {unclamped_row:.3}"
+        );
+
+        let clamped = crate::start_camera::initial_camera_with_limits(
+            &m3_mesh.mesh,
+            &default_args,
+            &teams,
+            1.0,
+            Some(&limits),
+        );
+        let facing = (clamped.yaw - std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
+        let [low_y, low_x, _high_y, high_x] = limits.edges(facing);
+        let clamped_col = limits.half_width - clamped.eye_position()[0];
+        let clamped_row = clamped.eye_position()[2] + limits.half_height;
+        assert!(
+            clamped_col >= low_x - 1e-3 && clamped_col <= high_x + 1e-3,
+            "clamped_col={clamped_col:.3} outside [{low_x:.3}, {high_x:.3}]"
+        );
+        assert!(
+            (clamped_row - low_y).abs() < 1e-3,
+            "clamped_row={clamped_row:.3} expected low_y={low_y:.3}"
+        );
+
+        let override_args = Args::parse_from([
+            "mandrake",
+            "--game",
+            "myth3",
+            "--observer",
+            "117.7,49.2,0.0,0.0",
+        ]);
+        let overridden = crate::start_camera::initial_camera_with_limits(
+            &m3_mesh.mesh,
+            &override_args,
+            &teams,
+            1.0,
+            Some(&limits),
+        );
+        let override_row = overridden.eye_position()[2] + limits.half_height;
+        assert!(
+            (override_row - 49.2).abs() < 0.05,
+            "explicit --observer override must not be clamped, got {override_row:.3}"
+        );
     }
 }

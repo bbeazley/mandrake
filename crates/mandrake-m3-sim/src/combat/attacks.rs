@@ -729,6 +729,7 @@ pub(super) fn fire_monster_attack_ctx(ctx: &mut M3SimCtx<'_>, mi: usize) {
     let projectiles = &mut *ctx.projectiles;
     let explosions = &mut ctx.explosions;
     let team_stats = &mut *ctx.team_stats;
+    let visual_events = &mut ctx.visual_events;
     let sound = &mut ctx.sound;
     let datum_ids = &mut ctx.datum_ids;
     let mesh_effects = &mut ctx.mesh_effects;
@@ -1004,7 +1005,7 @@ pub(super) fn fire_monster_attack_ctx(ctx: &mut M3SimCtx<'_>, mi: usize) {
                         projectiles,
                         explosions: explosions.as_deref_mut(),
                         team_stats,
-                        visual_events: None,
+                        visual_events: visual_events.as_deref_mut(),
                         sound: sound.as_mut().map(|s| crate::snapshot::M3SoundSink {
                             tick: s.tick,
                             events: s.events,
@@ -1096,7 +1097,7 @@ pub(super) fn fire_monster_attack_ctx(ctx: &mut M3SimCtx<'_>, mi: usize) {
                         projectiles,
                         explosions: explosions.as_deref_mut(),
                         team_stats,
-                        visual_events: None,
+                        visual_events: visual_events.as_deref_mut(),
                         sound: sound.as_mut().map(|s| crate::snapshot::M3SoundSink {
                             tick: s.tick,
                             events: s.events,
@@ -1169,7 +1170,7 @@ pub(super) fn fire_monster_attack_ctx(ctx: &mut M3SimCtx<'_>, mi: usize) {
                     projectiles,
                     explosions: explosions.as_deref_mut(),
                     team_stats,
-                    visual_events: None,
+                    visual_events: visual_events.as_deref_mut(),
                     sound: sound.as_mut().map(|s| crate::snapshot::M3SoundSink {
                         tick: s.tick,
                         events: s.events,
@@ -1249,6 +1250,7 @@ pub(super) fn fire_interrupted_monster_attack(ctx: &mut M3SimCtx<'_>, mi: usize)
     let projectiles = &mut *ctx.projectiles;
     let explosions = &mut ctx.explosions;
     let team_stats = &mut *ctx.team_stats;
+    let visual_events = &mut ctx.visual_events;
     let sound = &mut ctx.sound;
     let datum_ids = &mut ctx.datum_ids;
     if (monsters[mi].flags & 0x2000) != 0 {
@@ -1403,7 +1405,7 @@ pub(super) fn fire_interrupted_monster_attack(ctx: &mut M3SimCtx<'_>, mi: usize)
                             projectiles,
                             explosions: explosions.as_deref_mut(),
                             team_stats,
-                            visual_events: None,
+                            visual_events: visual_events.as_deref_mut(),
                             sound: sound.as_mut().map(|s| crate::snapshot::M3SoundSink {
                                 tick: s.tick,
                                 events: s.events,

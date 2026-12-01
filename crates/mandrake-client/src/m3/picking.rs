@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use mandrake_common::FourCC;
-use mandrake_m3_sim::{M3MonsterSnapshot, M3PlayerCommand, M3SimSnapshot};
+use mandrake_m3_sim::monsters::{monster_can_activate_object, monster_could_pick_up_object};
+use mandrake_m3_sim::physics::OBJ_FLAG_INACTIVE;
+use mandrake_m3_sim::{M3MonsterSnapshot, M3PlayerCommand, M3Sim, M3SimSnapshot};
 use mandrake_tag::TagArchive;
 use mandrake_tag::m3::{SkanTag, SkmdTag};
 use mandrake_view::camera::Camera;
@@ -338,6 +340,152 @@ pub(super) fn select_same_type_on_screen(
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum M3InteractiveObjectPick {
+    PickUp {
+        object_index: i16,
+        object_identifier: i16,
+    },
+    Activate {
+        object_index: i16,
+        object_identifier: i16,
+        activate: bool,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pick_interactive_object_at_screen(
+    sim: &M3Sim,
+    mesh: &mandrake_tag::mesh::MeshTag,
+    camera: &Camera,
+    viewport: (u32, u32),
+    cursor: (f32, f32),
+    unit_ids: &[i16],
+    slop_px: f32,
+) -> Option<M3InteractiveObjectPick> {
+    if unit_ids.is_empty() {
+        return None;
+    }
+    let subjects: Vec<usize> = unit_ids
+        .iter()
+        .filter_map(|&uid| {
+            sim.monsters
+                .iter()
+                .position(|m| m.identifier == uid && m.alive)
+        })
+        .collect();
+    if subjects.is_empty() {
+        return None;
+    }
+
+    let aspect = viewport.0 as f32 / viewport.1.max(1) as f32;
+    let vp = camera.view_proj_matrix(aspect);
+    let res_scale = (viewport.1 as f32 / 720.0).max(1.0);
+    let effective_slop = slop_px.max(0.0) * res_scale;
+    let min_dim = 16.0 * res_scale;
+
+    let mut best_direct: Option<(f32, M3InteractiveObjectPick)> = None;
+    let mut best_near: Option<(f32, f32, M3InteractiveObjectPick)> = None;
+
+    for (obj_idx, obj) in sim.objects.iter().enumerate() {
+        if (obj.flags & OBJ_FLAG_INACTIVE) != 0 || obj.owner_type == 0 {
+            continue;
+        }
+        let can_pick_up = subjects.iter().any(|&mi| {
+            monster_could_pick_up_object(
+                &sim.data,
+                &sim.objects,
+                &sim.monsters,
+                mi,
+                obj_idx,
+                obj.generation,
+            ) != 0
+        });
+        let pick = if can_pick_up {
+            M3InteractiveObjectPick::PickUp {
+                object_index: obj_idx as i16,
+                object_identifier: obj.identifier,
+            }
+        } else if monster_can_activate_object(&sim.objects, obj_idx, true) {
+            M3InteractiveObjectPick::Activate {
+                object_index: obj_idx as i16,
+                object_identifier: obj.identifier,
+                activate: true,
+            }
+        } else if monster_can_activate_object(&sim.objects, obj_idx, false) {
+            M3InteractiveObjectPick::Activate {
+                object_index: obj_idx as i16,
+                object_identifier: obj.identifier,
+                activate: false,
+            }
+        } else {
+            continue;
+        };
+
+        let center = m3_fixed_to_world(mesh, obj.x, obj.y, obj.z);
+        let r = (f32::from(obj.col_radius.max(0)) / 512.0).max(0.35);
+        let y0 = center[1] + f32::from(obj.min_z) / 512.0;
+        let y1 = (center[1] + f32::from(obj.max_z) / 512.0).max(y0 + 0.6);
+        let corners = [
+            [center[0] - r, y0, center[2] - r],
+            [center[0] + r, y0, center[2] - r],
+            [center[0] - r, y1, center[2] - r],
+            [center[0] + r, y1, center[2] - r],
+            [center[0] - r, y0, center[2] + r],
+            [center[0] + r, y0, center[2] + r],
+            [center[0] - r, y1, center[2] + r],
+            [center[0] + r, y1, center[2] + r],
+        ];
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut min_depth = f32::INFINITY;
+        let mut any = false;
+        for c in corners {
+            if let Some((sx, sy, depth)) = project_world_to_screen_vp(&vp, viewport, c) {
+                min_x = min_x.min(sx);
+                max_x = max_x.max(sx);
+                min_y = min_y.min(sy);
+                max_y = max_y.max(sy);
+                min_depth = min_depth.min(depth);
+                any = true;
+            }
+        }
+        if !any {
+            continue;
+        }
+        if max_x - min_x < min_dim {
+            let cx = 0.5 * (min_x + max_x);
+            min_x = cx - 0.5 * min_dim;
+            max_x = cx + 0.5 * min_dim;
+        }
+        if max_y - min_y < min_dim {
+            let cy = 0.5 * (min_y + max_y);
+            min_y = cy - 0.5 * min_dim;
+            max_y = cy + 0.5 * min_dim;
+        }
+        let dx = (min_x - cursor.0).max(cursor.0 - max_x).max(0.0);
+        let dy = (min_y - cursor.1).max(cursor.1 - max_y).max(0.0);
+        let outside = dx.max(dy);
+        if outside <= 0.0 {
+            if best_direct.is_none_or(|(best_d, _)| min_depth < best_d) {
+                best_direct = Some((min_depth, pick));
+            }
+        } else if outside <= effective_slop
+            && best_near.is_none_or(|(best_out, best_d, _)| {
+                outside < best_out || (outside == best_out && min_depth < best_d)
+            })
+        {
+            best_near = Some((outside, min_depth, pick));
+        }
+    }
+
+    best_direct
+        .map(|(_, p)| p)
+        .or_else(|| best_near.map(|(_, _, p)| p))
+}
+
 pub(super) fn command_for_bottom_button(
     button_idx: usize,
     unit_ids: Vec<i16>,
@@ -346,15 +494,12 @@ pub(super) fn command_for_bottom_button(
         return None;
     }
     match button_idx {
-        0 => Some(M3PlayerCommand::Special {
-            unit_ids,
-            target_id: None,
-            target_pos: None,
-        }),
-        1 | 6 => Some(M3PlayerCommand::Guard { unit_ids }),
-        2 | 5 => Some(M3PlayerCommand::Retreat { unit_ids }),
+        // Buttons 0..=2 are multiplayer team commands (Detach, Whisper, Ally).
+        0..=2 => None,
         3 => Some(M3PlayerCommand::Stop { unit_ids }),
-        4 => Some(M3PlayerCommand::Scatter { unit_ids }),
+        4 => Some(M3PlayerCommand::Guard { unit_ids }),
+        5 => Some(M3PlayerCommand::Scatter { unit_ids }),
+        6 => Some(M3PlayerCommand::Retreat { unit_ids }),
         7 => Some(M3PlayerCommand::Special {
             unit_ids,
             target_id: None,
@@ -439,6 +584,7 @@ pub(super) struct M3SelectionWorld<'a> {
     pub(super) camera: &'a Camera,
     pub(super) viewport: (u32, u32),
     pub(super) snap: &'a M3SimSnapshot,
+    pub(super) sim: Option<&'a M3Sim>,
     pub(super) pick_bounds: &'a M3PickBoundsCache,
     pub(super) selected: Vec<u32>,
 }
@@ -537,6 +683,17 @@ impl SelectionWorld for M3SelectionWorld<'_> {
             .any(|m| m.active && !monster_is_hidden_submerged_enemy(m) && m.monster_id == target_id)
     }
 
+    fn special_against_friendlies(&mut self, selection: &[u32]) -> Vec<u32> {
+        let Some(sim) = self.sim else {
+            return Vec::new();
+        };
+        let ids: Vec<i16> = selection.iter().map(|&id| id as i16).collect();
+        sim.special_against_friendlies(&ids)
+            .into_iter()
+            .filter_map(|id| (id >= 0).then_some(id as u32))
+            .collect()
+    }
+
     fn all_controlled(&mut self, selection: &[u32]) -> bool {
         selection.iter().all(|&id| {
             let target_id = id as i16;
@@ -608,6 +765,9 @@ mod tests {
 
     #[test]
     fn bottom_bar_order_mapping_and_facing_angle() {
+        for idx in 0..=2 {
+            assert_eq!(command_for_bottom_button(idx, vec![1, 2]), None);
+        }
         assert_eq!(
             command_for_bottom_button(3, vec![1, 2]),
             Some(M3PlayerCommand::Stop {
@@ -616,15 +776,23 @@ mod tests {
         );
         assert_eq!(
             command_for_bottom_button(4, vec![1]),
-            Some(M3PlayerCommand::Scatter { unit_ids: vec![1] })
-        );
-        assert_eq!(
-            command_for_bottom_button(6, vec![1]),
             Some(M3PlayerCommand::Guard { unit_ids: vec![1] })
         );
         assert_eq!(
             command_for_bottom_button(5, vec![1]),
+            Some(M3PlayerCommand::Scatter { unit_ids: vec![1] })
+        );
+        assert_eq!(
+            command_for_bottom_button(6, vec![1]),
             Some(M3PlayerCommand::Retreat { unit_ids: vec![1] })
+        );
+        assert_eq!(
+            command_for_bottom_button(7, vec![1]),
+            Some(M3PlayerCommand::Special {
+                unit_ids: vec![1],
+                target_id: None,
+                target_pos: None,
+            })
         );
         assert_eq!(
             command_for_bottom_button(12, vec![1, 2]),
@@ -633,6 +801,7 @@ mod tests {
                 formation: 4,
             })
         );
+        assert_eq!(command_for_bottom_button(18, vec![1]), None);
         assert_eq!(command_for_bottom_button(3, vec![]), None);
 
         assert_eq!(facing_angle_between((0, 0), (512, 0)), 0);
@@ -915,6 +1084,7 @@ mod tests {
             camera: &camera,
             viewport,
             snap: &snap,
+            sim: None,
             pick_bounds: &bounds,
             selected: Vec::new(),
         };

@@ -28,6 +28,7 @@ pub enum Screen<'a> {
 pub struct Cutscene {
     pub name: String,
     pub movie: Option<crate::tfl::TflMovie>,
+    pub m3: Option<crate::m3::M3Cutscene>,
 }
 
 pub const INTRO_CUTSCENE: &str = "prologue.smk";
@@ -156,11 +157,21 @@ pub struct NetPause {
     pub can_rehost: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SaveDetails {
+    pub level: Text,
+    pub level_date: Text,
+    pub save_date: Text,
+    pub difficulty: Option<i16>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SaveGame {
     pub names: Vec<Text>,
     pub name: Text,
     pub snapshot: Option<Snapshot>,
+    pub details: Option<SaveDetails>,
+    pub save_details: Vec<SaveDetails>,
     pub replace: Option<Text>,
 }
 
@@ -177,6 +188,8 @@ pub struct Postgame {
     pub art: Option<FourCC>,
     pub art_sequence: i16,
     pub ambient: Option<FourCC>,
+    pub narration_text: Option<FourCC>,
+    pub narration_scroll_step_ticks: u16,
     pub exits: PostgameExits,
     pub save_film: Option<SaveFilm>,
 }
@@ -238,6 +251,7 @@ pub struct SavedGames {
     pub selected: Option<usize>,
     pub snapshot: Option<Snapshot>,
     pub date: Text,
+    pub details: Option<SaveDetails>,
     pub can_open: bool,
     pub delete: bool,
     pub delete_save: Option<DeleteSave>,

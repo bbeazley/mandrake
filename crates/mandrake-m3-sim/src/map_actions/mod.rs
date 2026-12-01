@@ -19,7 +19,9 @@ use crate::monsters::MONS_FLAG_INACTIVE;
 use crate::projectiles::M3Projectile;
 use crate::rng::M3Rng;
 use crate::setup::{M3Monster, M3Object};
-use crate::snapshot::{M3CameraHint, M3FadeState, M3GameOutcome, M3NarrationEvent, M3SoundEvent};
+use crate::snapshot::{
+    M3CameraAction, M3CameraHint, M3FadeState, M3GameOutcome, M3NarrationEvent, M3SoundEvent,
+};
 
 pub const SITE_MA_RESET_DELAY: u32 = 40;
 pub const SITE_DEER_FLEE_TIMER: u32 = 41;
@@ -407,16 +409,21 @@ pub struct MapActionRuntime {
     param_buf: Vec<u8>,
     pub game_outcome: Option<M3GameOutcome>,
     pub sound_events: Vec<M3SoundEvent>,
+    pub lpgr_spawns: Vec<(i32, i32, i32, u16, FourCC, Option<FourCC>)>,
     pub narration_events: Vec<M3NarrationEvent>,
     pub active_subtitle: Option<String>,
     pub active_fade: Option<M3FadeState>,
+    pub particle_density_mult: i16,
     pub last_camera_hint: Option<M3CameraHint>,
+    pub camera_actions: Vec<M3CameraAction>,
+    pub(super) camera_action_seq: u32,
     tuni_most_subjects: HashMap<usize, i16>,
     tuni_initial_count: HashMap<usize, i16>,
     tuni_vitality_at_start: HashMap<usize, i32>,
     scenery_by_marker_id: HashMap<i16, usize>,
     spawned_monster_markers: HashSet<i16>,
-    sniffer: Option<SnifferState>,
+    pub(crate) sniffer: Option<SnifferState>,
+    pub(crate) overhead_map_visible: bool,
     trigger_stack: Vec<usize>,
     pending_attacks: Vec<PendingAttack>,
     pub datum_ids: crate::setup::DatumIds,
@@ -596,23 +603,28 @@ impl MapActionRuntime {
             param_buf,
             game_outcome: None,
             sound_events: Vec::new(),
+            lpgr_spawns: Vec::new(),
             narration_events: Vec::new(),
             active_subtitle: None,
             active_fade: None,
+            particle_density_mult: 0x100,
             last_camera_hint: None,
+            camera_actions: Vec::new(),
+            camera_action_seq: 0,
             tuni_most_subjects: HashMap::new(),
             tuni_initial_count: HashMap::new(),
             tuni_vitality_at_start: HashMap::new(),
             scenery_by_marker_id,
             spawned_monster_markers,
             sniffer: None,
+            overhead_map_visible: false,
             trigger_stack: Vec::new(),
             pending_attacks: Vec::new(),
             datum_ids: crate::setup::DatumIds::default(),
         }
     }
 
-    fn find_by_id(&self, id: u16) -> Option<usize> {
+    pub(crate) fn find_by_id(&self, id: u16) -> Option<usize> {
         if id == 0 {
             return None;
         }
@@ -1358,7 +1370,10 @@ impl MapActionRuntime {
                     }
                     touched = true;
                 }
-                if self.param_flag(idx, b"mult") {
+                if let Some(mult_fixed) = self.param_first(idx, b"mult") {
+                    self.particle_density_mult = (mult_fixed >> 8) as i16;
+                    touched = true;
+                } else if self.param_flag(idx, b"mult") {
                     touched = true;
                 }
                 if touched { 2 } else { 0 }
@@ -1724,16 +1739,21 @@ mod tests {
             param_buf,
             game_outcome: None,
             sound_events: Vec::new(),
+            lpgr_spawns: Vec::new(),
             narration_events: Vec::new(),
             active_subtitle: None,
             active_fade: None,
+            particle_density_mult: 0x100,
             last_camera_hint: None,
+            camera_actions: Vec::new(),
+            camera_action_seq: 0,
             tuni_most_subjects: HashMap::new(),
             tuni_initial_count: HashMap::new(),
             tuni_vitality_at_start: HashMap::new(),
             scenery_by_marker_id: HashMap::new(),
             spawned_monster_markers: HashSet::new(),
             sniffer: None,
+            overhead_map_visible: false,
             trigger_stack: Vec::new(),
             pending_attacks: Vec::new(),
             datum_ids: crate::setup::DatumIds::default(),
@@ -1950,5 +1970,116 @@ mod tests {
             .push(param(b"subj", TYPE_MONSTERS, vec![1; 40_000]));
         rt_buf.sync_param_buf(0);
         assert_eq!(rt_buf.actions[0].param_size, prev_size);
+    }
+
+    #[test]
+    fn obmo_parses_mode_time_drco_line_save_restore_and_shake() {
+        use crate::snapshot::{M3CameraMove, M3CameraShake, M3CameraTarget};
+
+        let mut rt = make_runtime(vec![
+            make_action(
+                1,
+                TAG_OBMO,
+                0,
+                vec![
+                    param(b"mode", 5, vec![1]),
+                    param(b"dest", 13, vec![10_240, 20_480]),
+                    param(b"faci", 4, vec![0x4000]),
+                    param(b"zoom", 8, vec![0x1_0000]),
+                    param(b"line", 6, vec![64]),
+                    param(b"angu", 5, vec![8]),
+                    param(b"zint", 8, vec![0x200]),
+                    param(b"time", 8, vec![2 << 16]),
+                    param(b"tfcm", 8, vec![3 << 16]),
+                    param(b"drco", 0, vec![1]),
+                    param(b"save", 0, vec![1]),
+                ],
+            ),
+            make_action(
+                2,
+                TAG_OBMO,
+                0,
+                vec![param(b"mode", 5, vec![1]), param(b"rest", 0, vec![1])],
+            ),
+            make_action(
+                3,
+                TAG_OBMO,
+                0,
+                vec![
+                    param(b"mode", 5, vec![0]),
+                    param(b"shak", 0, vec![1]),
+                    param(b"dura", 8, vec![4 << 16]),
+                    param(b"inte", 6, vec![192]),
+                ],
+            ),
+            make_action(
+                4,
+                TAG_OBMO,
+                0,
+                vec![param(b"mode", 5, vec![-1]), param(b"shak", 0, vec![1])],
+            ),
+            make_action(5, TAG_OBMO, 0, vec![param(b"mode", 5, vec![2])]),
+        ]);
+
+        assert_eq!(rt.execute_obmo(0, 10), 2);
+        assert_eq!(rt.execute_obmo(1, 10), 2);
+        assert_eq!(rt.execute_obmo(2, 20), 2);
+        assert_eq!(rt.execute_obmo(3, 30), 2);
+        assert_eq!(rt.execute_obmo(4, 40), 2);
+
+        assert_eq!(rt.camera_actions.len(), 5);
+        assert_eq!(rt.camera_actions[0].seq, 0);
+        assert_eq!(rt.camera_actions[0].tick, 10);
+        assert_eq!(rt.camera_actions[0].control_flags, 2);
+        assert_eq!(rt.camera_actions[0].keep_control, Some(true));
+        assert_eq!(
+            rt.camera_actions[0].movement,
+            Some(M3CameraMove {
+                target: M3CameraTarget::Point {
+                    dest: Some([10_240, 20_480]),
+                    facing: Some(0x4000),
+                    zoom: Some(0x1_0000),
+                },
+                save_current: true,
+                linear_speed: Some(64),
+                angular_speed: Some(8),
+                zoom_speed: Some(0x200),
+                max_time_fixed: Some(2 << 16),
+                move_time_fixed: Some(3 << 16),
+            })
+        );
+        assert_eq!(rt.camera_actions[0].shake, None);
+
+        assert_eq!(rt.camera_actions[1].seq, 1);
+        assert_eq!(rt.camera_actions[1].control_flags, 2);
+        assert_eq!(rt.camera_actions[1].keep_control, Some(false));
+        assert_eq!(
+            rt.camera_actions[1].movement.map(|m| m.target),
+            Some(M3CameraTarget::RestoreSaved)
+        );
+
+        assert_eq!(rt.camera_actions[2].seq, 2);
+        assert_eq!(rt.camera_actions[2].control_flags, 1);
+        assert_eq!(rt.camera_actions[2].movement, None);
+        assert_eq!(
+            rt.camera_actions[2].shake,
+            Some(M3CameraShake {
+                intensity: 192,
+                duration_ticks: 120,
+            })
+        );
+
+        assert_eq!(rt.camera_actions[3].seq, 3);
+        assert_eq!(rt.camera_actions[3].control_flags, 0);
+        assert_eq!(
+            rt.camera_actions[3].shake,
+            Some(M3CameraShake {
+                intensity: -1,
+                duration_ticks: -1,
+            })
+        );
+
+        assert_eq!(rt.camera_actions[4].seq, 4);
+        assert_eq!(rt.camera_actions[4].control_flags, 4);
     }
 }
