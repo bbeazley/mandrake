@@ -1,8 +1,9 @@
 # The client (mandrake-client)
 
 `crates/mandrake-client` is the game: window, input, camera, menus, sound, drawing and network play,
-around one deterministic simulation (`mandrake_sim::Simulation`, or `mandrake_tfl_sim::TflSim` for The Fallen
-Lords). It is a **library**, so the browser runs the same code (see [web.md](web.md)).
+around one deterministic simulation (`mandrake_sim::Simulation`, `mandrake_tfl_sim::TflSim` for The
+Fallen Lords, or `mandrake_m3_sim::M3Sim` for Myth III). It is a **library**, so the browser runs
+the same code (see [web.md](web.md)).
 `src/main.rs` is the native start: it sets up a `tracing` logger on stderr, then calls
 `mandrake_client::run` with `mandrake_client::parse_command_line`'s arguments: the command line with the
 settings file's `[display]` keys for the flags it doesn't give (`conf::parse_args`).
@@ -11,11 +12,13 @@ settings file's `[display]` keys for the flags it doesn't give (`conf::parse_arg
 
 `run(args)` decides what kind of run this is, in this order:
 
-1. **Which game.** `tfl_game::chosen_game(&args)` returns `mandrake_tag::tfl::Game`. It is `Myth2` or
-   `Tfl`, from `--game`, from a `--replay` that is a TFL film, or from a `--tfl-data` folder that
-   holds TFL data; with nothing deciding it, Soulblighter (nothing asks). A TFL
-   run continues in `tfl_view::run_tfl` and its window, `tfl_window::TflApp`. TFL shares the shell,
-   dialogs, input, settings and renderers with Myth II, but has its own sim and world adapter.
+1. **Which game.** `tfl_game::chosen_game(&args)` returns `mandrake_tag::tfl::Game`. It is `Myth2`,
+   `Tfl`, or `Myth3`, from `--game`, from `--m3-data` or `--archive .../tags/small.tag` holding
+   Myth III data, from a `--replay` that is a TFL film, or from a `--tfl-data` folder that holds
+   TFL data; with nothing deciding it, Soulblighter (nothing asks). A TFL run continues in
+   `tfl_view::run_tfl` and its window, `tfl_window::TflApp`. A Myth III run continues in
+   `m3_view::run_m3` (`m3/window.rs`) and its window, `M3WindowApp` (see [myth3.md](myth3.md)).
+   Both share the shell, controls, settings, and audio mixer with Myth II.
 2. **Tool exits.** `--write-default-conf` writes the shipped settings file and exits. (Before
    it, `conf::migrate` builds `mandrake.toml` from the old per-kind files once, and
    `conf::set_in_use` records the `--conf` file for what the client writes.)
@@ -67,10 +70,11 @@ files. Its own settings live in the user's config folder.
   `ShellHost` owns the window, the wgpu device and surface (`ShellGpu`), the audio device,
   fullscreen, the frame cap (`app::fps_cap`), vsync, the screenshot key and the window title.
 - The game inside the window is a `GameScene` (`app/game_scene.rs`). The shell gives it the input it
-  doesn't handle itself, and calls it once per frame. There are two implementations:
+  doesn't handle itself, and calls it once per frame. There are three implementations:
   - `app::myth2_scene::Myth2Scene`: Myth II's menus (`app::shell_menu::Menu`) and its current map
     (`app::ClientApp`). Loading between them is run by `app::shell_game::LoadFlow`.
   - `tfl_window::TflApp`: The Fallen Lords.
+  - `m3::window::M3WindowApp`: Myth III: The Wolf Age (see [myth3.md](myth3.md)).
 - `ClientApp` (`app/mod.rs`) is **one loaded map**: the sim, the film being replayed or recorded,
   the camera, the selection, the HUD, the sound and the GPU state. Its behaviour is split into one
   file per job, each with its own `impl ClientApp`:
@@ -246,4 +250,5 @@ kills and losses) on **stdout**. Everything else goes to stderr.
 | Network | `net_game.rs`, `net_game_orders.rs`, `net_game_download.rs` |
 | Tools | `headless_run.rs`, `headless.rs`, `headless_render.rs`, `screenshot.rs`, `film_report.rs`, `app/frame_budget.rs` |
 | The Fallen Lords | `tfl_view.rs`, `tfl_window.rs`, `tfl_live.rs`, `tfl_input.rs`, `tfl_hud.rs`, `tfl_menu.rs`, `tfl_sound.rs`, `tfl_models.rs`, `tfl_objects.rs`, and the other `tfl_*.rs` files (see [tfl.md](tfl.md)) |
+| Myth III | `m3/` (`window.rs`, `scene.rs`, `map.rs`, `skmd.rs`, `textures.rs`, `effects.rs`, `picking.rs`, `hud_sync.rs`, `recording.rs`), `m3_view.rs`, `m3_hud.rs`, `m3_menu.rs`, `m3_audio.rs` (see [myth3.md](myth3.md)) |
 | Browser | `web.rs`, `clock.rs` |

@@ -628,6 +628,22 @@ impl TerrainRenderer {
         self.render_terrain_indices(render_pass, mesh, texture_bind_group, 0..mesh.num_indices);
     }
 
+    pub fn render_terrain_with<'a>(
+        &'a self,
+        render_pass: &mut wgpu::RenderPass<'a>,
+        mesh: &'a TerrainMesh,
+        texture_bind_group: Option<&'a wgpu::BindGroup>,
+        vertex_buffer: &'a wgpu::Buffer,
+    ) {
+        self.render_terrain_indices_from(
+            render_pass,
+            mesh,
+            texture_bind_group,
+            0..mesh.num_indices,
+            vertex_buffer,
+        );
+    }
+
     pub fn render_terrain_media<'a>(
         &'a self,
         render_pass: &mut wgpu::RenderPass<'a>,

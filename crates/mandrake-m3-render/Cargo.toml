@@ -1,0 +1,16 @@
+[package]
+name = "mandrake-m3-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mandrake-render.workspace = true
+mandrake-tag.workspace = true
+mandrake-view.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+naga = { version = "30.0", features = ["wgsl-in", "glsl-out"] }

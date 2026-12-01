@@ -10,6 +10,7 @@ use std::sync::{OnceLock, RwLock};
 
 /// The settings file's `[game]` `myth2_data` and `tfl_data` ([`set_from_settings`]).
 static FROM_SETTINGS: RwLock<(Option<PathBuf>, Option<PathBuf>)> = RwLock::new((None, None));
+static MYTH3_FROM_SETTINGS: RwLock<Option<PathBuf>> = RwLock::new(None);
 
 /// Records the settings file's data folders (its `[game]` `myth2_data`, `tfl_data`, already made
 /// absolute or relative to the current folder), for [`myth2_dir`] and [`tfl_dir`] below their
@@ -18,6 +19,16 @@ pub fn set_from_settings(myth2: Option<PathBuf>, tfl: Option<PathBuf>) {
     if let Ok(mut from) = FROM_SETTINGS.write() {
         *from = (myth2, tfl);
     }
+}
+
+pub fn set_myth3_from_settings(myth3: Option<PathBuf>) {
+    if let Ok(mut from) = MYTH3_FROM_SETTINGS.write() {
+        *from = myth3;
+    }
+}
+
+fn myth3_from_settings() -> Option<PathBuf> {
+    MYTH3_FROM_SETTINGS.read().ok().and_then(|f| f.clone())
 }
 
 fn from_settings() -> (Option<PathBuf>, Option<PathBuf>) {
@@ -116,6 +127,26 @@ pub fn tfl_dir() -> PathBuf {
         .get_or_init(|| proton_install("Myth_TFL"))
         .clone()
         .unwrap_or_else(|| PathBuf::from("Myth_TFL"))
+}
+
+pub fn myth3_dir() -> PathBuf {
+    if let Some(dir) = env_or(std::env::var_os("MYTH3_DATA_DIR"), myth3_from_settings()) {
+        return dir;
+    }
+    if let Some(exe_dir) = portable_exe_dir() {
+        if exe_dir.join("tags").join("small.tag").is_file() {
+            return exe_dir;
+        }
+        let beside = exe_dir.join("Myth III - The Wolf Age");
+        if beside.join("tags").join("small.tag").is_file() {
+            return beside;
+        }
+    }
+    static PROTON_M3: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PROTON_M3
+        .get_or_init(|| proton_install("MumboJumbo/Myth III - The Wolf Age"))
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("Myth III - The Wolf Age"))
 }
 
 /// `folder` under `Program Files (x86)` of a Steam Proton prefix that holds a `tags` folder.

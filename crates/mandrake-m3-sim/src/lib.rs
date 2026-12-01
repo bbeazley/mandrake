@@ -1,0 +1,456 @@
+pub mod combat;
+pub mod commands;
+pub mod ctx;
+pub mod data;
+pub mod fire;
+pub mod formations;
+pub mod map_actions;
+pub mod monsters;
+pub mod pathfinding;
+pub mod physics;
+pub mod projectiles;
+pub mod rng;
+pub mod setup;
+pub mod snapshot;
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use mandrake_common::FourCC;
+use mandrake_tag::TagArchive;
+use mandrake_tag::m3::open_m3_tags;
+
+pub use combat::TeamCombatStats;
+pub use commands::M3PlayerCommand;
+pub use ctx::M3SimCtx;
+pub use data::{M3Data, MONSTER_SOUND_SLOTS, m3_dir, m3_films_dir, resolve_monster_group_sound};
+pub use mandrake_common::Stop;
+pub use map_actions::MapActionRuntime;
+pub use monsters::ModelAnimationState;
+pub use projectiles::{
+    M3BloodMark, M3DormantProjectile, M3GroundStain, M3Projectile, M3ProjectileVisualEvents,
+    M3SpriteContrailEvent,
+};
+pub use rng::{Draw, M3Rng};
+pub use setup::{InitializerSlot, M3Monster, M3Object};
+pub use snapshot::{
+    M3CameraHint, M3CarnageReport, M3FadeState, M3GameOutcome, M3GameOutcomeKind,
+    M3LocalLightSnapshot, M3MonsterSnapshot, M3NarrationEvent, M3ProjectileSnapshot,
+    M3ScenerySnapshot, M3SimSnapshot, M3SoundEvent, M3SoundSink, M3TeamCarnageRow,
+    M3UnitCarnageRow,
+};
+
+pub const SYNC_SNAPSHOT_MASK: u32 = 0x1ff;
+
+pub struct M3Sim {
+    pub data: M3Data,
+    pub rng: M3Rng,
+    pub difficulty: i16,
+    pub tick: u32,
+    pub sync_tick: u32,
+    pub sync_seed: u32,
+    pub sync_checks_passed: u32,
+    pub last_sync_tick: Option<u32>,
+    pub objects: Vec<M3Object>,
+    pub monsters: Vec<M3Monster>,
+    pub projectiles: Vec<M3Projectile>,
+    pub explosions: Vec<combat::M3Explosion>,
+    pub mesh_effects: Vec<Option<physics::M3MeshEffect>>,
+    pub visual_events: M3ProjectileVisualEvents,
+    pub sound_events: Vec<M3SoundEvent>,
+    pub map_actions: MapActionRuntime,
+    pub model_animations: Option<ModelAnimationState>,
+    pub particle_clock: Option<setup::ParticleClockState>,
+    pub fire: fire::FireState,
+    pub mons_counters: HashMap<FourCC, i16>,
+    pub initializers: Vec<InitializerSlot>,
+    pub team_stats: HashMap<i16, TeamCombatStats>,
+    pub player_formations: [formations::FormationDefinition; 16],
+    pub(crate) next_command_block: usize,
+    pub(crate) pending_player_commands: Vec<M3PlayerCommand>,
+    pub(crate) scenery_grid: physics::SceneryCollisionGrid,
+    pub(crate) cached_local_lights: Vec<M3LocalLightSnapshot>,
+    pub(crate) path_scratch: pathfinding::PathScratch,
+}
+
+impl M3Sim {
+    pub fn new(game_dir: &Path, film_bytes: &[u8]) -> Result<Self, Stop> {
+        Self::new_with_recording(game_dir, film_bytes, false)
+    }
+
+    pub fn new_recording(game_dir: &Path, film_bytes: &[u8]) -> Result<Self, Stop> {
+        Self::new_with_recording(game_dir, film_bytes, true)
+    }
+
+    pub fn new_with_archive(archive: &TagArchive, film_bytes: &[u8]) -> Result<Self, Stop> {
+        let data = M3Data::load_bytes_from_archive(archive, film_bytes)?;
+        Ok(Self::from_data(data, false))
+    }
+
+    pub fn new_recording_with_archive(
+        archive: &TagArchive,
+        film_bytes: &[u8],
+    ) -> Result<Self, Stop> {
+        let data = M3Data::load_bytes_from_archive(archive, film_bytes)?;
+        Ok(Self::from_data(data, true))
+    }
+
+    pub fn from_recording(
+        archive: &TagArchive,
+        film: mandrake_rec::m3::M3Recording,
+    ) -> Result<Self, Stop> {
+        let data = M3Data::load_from_archive(archive, film)?;
+        Ok(Self::from_data(data, false))
+    }
+
+    pub fn new_solo(
+        archive: &TagArchive,
+        mesh_id: FourCC,
+        difficulty: u8,
+        random_seed: u32,
+    ) -> Result<Self, String> {
+        let data = M3Data::load_solo(archive, mesh_id, difficulty, random_seed)?;
+        Ok(Self::from_data(data, false))
+    }
+
+    pub fn new_solo_from_dir(
+        game_dir: &Path,
+        mesh_id: FourCC,
+        difficulty: u8,
+        random_seed: u32,
+    ) -> Result<Self, String> {
+        let archive = open_m3_tags(game_dir).map_err(|e| format!("open archives: {e}"))?;
+        Self::new_solo(&archive, mesh_id, difficulty, random_seed)
+    }
+
+    fn new_with_recording(game_dir: &Path, film_bytes: &[u8], record: bool) -> Result<Self, Stop> {
+        let data = M3Data::load(game_dir, film_bytes)?;
+        Ok(Self::from_data(data, record))
+    }
+
+    fn from_data(mut data: M3Data, record: bool) -> Self {
+        let initial_seed = data.film.header.initial_seed;
+        let mut rng = M3Rng::with_recording(initial_seed, record);
+        let mut fire = fire::FireState::new(&data, &mut rng);
+        let model_animations = monsters::init_model_animations(data.wind_def, &mut rng);
+        data.wind_velocity = wind_velocity_from_state(&model_animations);
+        let mut setup = setup::set_up_map(&mut data, &mut rng);
+        data.particle_density_current = setup
+            .particle_clock
+            .as_ref()
+            .map_or(0, setup::ParticleClockState::current_density);
+        let mut map_actions = MapActionRuntime::from_data(&data, &setup.monsters, &setup.objects);
+        map_actions.datum_ids = setup.datum_ids;
+        let mut projectiles = setup.projectiles;
+        let mut explosions = Vec::new();
+        let mut team_stats = HashMap::new();
+        let mut mesh_effects = Vec::new();
+        map_actions.update(
+            0,
+            &mut data,
+            &mut rng,
+            &mut setup.objects,
+            &mut setup.monsters,
+            &mut projectiles,
+            &mut explosions,
+            &mut team_stats,
+            &mut mesh_effects,
+            &mut fire,
+            &mut setup.particle_clock,
+            &mut setup.mons_counters,
+            &mut setup.initializers,
+        );
+        data.particle_density_current = setup
+            .particle_clock
+            .as_ref()
+            .map_or(0, setup::ParticleClockState::current_density);
+
+        let initial_sounds = map_actions.sound_events.clone();
+        let mut scenery_grid = physics::SceneryCollisionGrid::new(&data.mesh.mesh);
+        scenery_grid.sync(&setup.objects, &data.skmd_defs);
+        map_actions.datum_ids.scenery_dirty = false;
+        let cached_local_lights = data
+            .mesh
+            .local_proj_group_markers()
+            .filter_map(|marker| {
+                let pal = data
+                    .mesh
+                    .local_proj_group_palettes()
+                    .nth(marker.palette_index as usize)?;
+                Some(M3LocalLightSnapshot {
+                    x: marker.x,
+                    y: marker.y,
+                    z: marker.z,
+                    tag: pal.tag_id,
+                })
+            })
+            .collect();
+        Self {
+            difficulty: data.film.header.difficulty,
+            tick: 0,
+            sync_tick: 0,
+            sync_seed: initial_seed,
+            sync_checks_passed: 0,
+            last_sync_tick: None,
+            objects: setup.objects,
+            monsters: setup.monsters,
+            projectiles,
+            explosions,
+            mesh_effects,
+            visual_events: M3ProjectileVisualEvents::default(),
+            sound_events: initial_sounds,
+            map_actions,
+            model_animations,
+            particle_clock: setup.particle_clock,
+            fire,
+            mons_counters: setup.mons_counters,
+            initializers: setup.initializers,
+            team_stats,
+            player_formations: [data.formation_def; 16],
+            next_command_block: 0,
+            pending_player_commands: Vec::new(),
+            scenery_grid,
+            cached_local_lights,
+            path_scratch: pathfinding::PathScratch::default(),
+            data,
+            rng,
+        }
+    }
+
+    pub fn drain_sound_events(&mut self) -> Vec<M3SoundEvent> {
+        self.map_actions.sound_events.clear();
+        std::mem::take(&mut self.sound_events)
+    }
+
+    pub fn drain_narration_events(&mut self) -> Vec<M3NarrationEvent> {
+        std::mem::take(&mut self.map_actions.narration_events)
+    }
+
+    pub fn drain_blood_marks(&mut self) -> Vec<M3BloodMark> {
+        std::mem::take(&mut self.visual_events.blood_marks)
+    }
+
+    pub fn drain_ground_stains(&mut self) -> Vec<M3GroundStain> {
+        std::mem::take(&mut self.visual_events.ground_stains)
+    }
+
+    fn make_sound_sink(tick: u32, events: &mut Vec<M3SoundEvent>) -> M3SoundSink<'_> {
+        M3SoundSink { tick, events }
+    }
+
+    fn sim_ctx_without_fire(&mut self) -> M3SimCtx<'_> {
+        M3SimCtx {
+            tick: self.tick,
+            data: &self.data,
+            rng: &mut self.rng,
+            objects: &mut self.objects,
+            monsters: &mut self.monsters,
+            projectiles: &mut self.projectiles,
+            explosions: Some(&mut self.explosions),
+            team_stats: &mut self.team_stats,
+            visual_events: None,
+            sound: Some(Self::make_sound_sink(self.tick, &mut self.sound_events)),
+            mesh_effects: Some(&mut self.mesh_effects),
+            datum_ids: Some(&mut self.map_actions.datum_ids),
+            fire: None,
+            scenery_grid: None,
+        }
+    }
+
+    pub fn step(&mut self) -> Result<(), Stop> {
+        self.map_actions
+            .datum_ids
+            .object_grid
+            .sync_positions(&self.objects);
+        self.sound_events.clear();
+        self.map_actions.sound_events.clear();
+        self.map_actions.narration_events.clear();
+        if self.tick != 0 && (self.tick & SYNC_SNAPSHOT_MASK) == 0 {
+            self.sync_tick = self.tick;
+            self.sync_seed = self.rng.state();
+        }
+        self.execute_tick_commands()?;
+        self.visual_events
+            .sprite_contrails
+            .retain(|ev| self.tick.saturating_sub(ev.tick) <= 60);
+        if self.map_actions.datum_ids.scenery_dirty {
+            self.scenery_grid.sync(&self.objects, &self.data.skmd_defs);
+            self.map_actions.datum_ids.scenery_dirty = false;
+        }
+        {
+            let mut ctx = M3SimCtx {
+                tick: self.tick,
+                data: &self.data,
+                rng: &mut self.rng,
+                objects: &mut self.objects,
+                monsters: &mut self.monsters,
+                projectiles: &mut self.projectiles,
+                explosions: Some(&mut self.explosions),
+                team_stats: &mut self.team_stats,
+                visual_events: Some(&mut self.visual_events),
+                sound: Some(Self::make_sound_sink(self.tick, &mut self.sound_events)),
+                mesh_effects: Some(&mut self.mesh_effects),
+                datum_ids: Some(&mut self.map_actions.datum_ids),
+                fire: Some(&mut self.fire),
+                scenery_grid: Some(&self.scenery_grid),
+            };
+            projectiles::update_projectiles_ctx(&mut ctx);
+        }
+        setup::flush_impassable_updates(
+            &mut self.data,
+            &self.objects,
+            &mut self.map_actions.datum_ids,
+        );
+        {
+            let winning_team = self.map_actions.game_outcome.map(|o| match o.kind {
+                M3GameOutcomeKind::Victory => 0i16,
+                M3GameOutcomeKind::Defeat => 1i16,
+            });
+            let mut ctx = M3SimCtx {
+                tick: self.tick,
+                data: &self.data,
+                rng: &mut self.rng,
+                objects: &mut self.objects,
+                monsters: &mut self.monsters,
+                projectiles: &mut self.projectiles,
+                explosions: Some(&mut self.explosions),
+                team_stats: &mut self.team_stats,
+                visual_events: None,
+                sound: Some(Self::make_sound_sink(self.tick, &mut self.sound_events)),
+                mesh_effects: Some(&mut self.mesh_effects),
+                datum_ids: None,
+                fire: None,
+                scenery_grid: None,
+            };
+            monsters::update_monsters_ctx(
+                &mut ctx,
+                winning_team,
+                Some(&mut self.map_actions),
+                Some(&self.fire),
+                Some(&mut self.path_scratch),
+            );
+        }
+        setup::flush_impassable_updates(
+            &mut self.data,
+            &self.objects,
+            &mut self.map_actions.datum_ids,
+        );
+        physics::update_mesh_effects_with_grid(
+            &mut self.data,
+            &mut self.mesh_effects,
+            &mut self.objects,
+            &self.monsters,
+            Some(&self.map_actions.datum_ids.object_grid),
+        );
+        self.map_actions.update(
+            self.tick,
+            &mut self.data,
+            &mut self.rng,
+            &mut self.objects,
+            &mut self.monsters,
+            &mut self.projectiles,
+            &mut self.explosions,
+            &mut self.team_stats,
+            &mut self.mesh_effects,
+            &mut self.fire,
+            &mut self.particle_clock,
+            &mut self.mons_counters,
+            &mut self.initializers,
+        );
+        setup::flush_impassable_updates(
+            &mut self.data,
+            &self.objects,
+            &mut self.map_actions.datum_ids,
+        );
+        self.data.particle_density_current = self
+            .particle_clock
+            .as_ref()
+            .map_or(0, setup::ParticleClockState::current_density);
+        self.sound_events
+            .extend(self.map_actions.sound_events.iter().copied());
+        {
+            let mut ctx = self.sim_ctx_without_fire();
+            combat::update_explosions_ctx(&mut ctx);
+        }
+        setup::flush_impassable_updates(
+            &mut self.data,
+            &self.objects,
+            &mut self.map_actions.datum_ids,
+        );
+        if let (Some(def), Some(clock)) = (self.data.particle_clock_def, &mut self.particle_clock) {
+            clock.update(def, &mut self.rng);
+            self.data.particle_density_current = clock.current_density();
+        }
+        {
+            let mut ctx = M3SimCtx {
+                tick: self.tick,
+                data: &self.data,
+                rng: &mut self.rng,
+                objects: &mut self.objects,
+                monsters: &mut self.monsters,
+                projectiles: &mut self.projectiles,
+                explosions: Some(&mut self.explosions),
+                team_stats: &mut self.team_stats,
+                visual_events: None,
+                sound: Some(Self::make_sound_sink(self.tick, &mut self.sound_events)),
+                mesh_effects: Some(&mut self.mesh_effects),
+                datum_ids: Some(&mut self.map_actions.datum_ids),
+                fire: None,
+                scenery_grid: None,
+            };
+            fire::update_fire(&mut ctx, &mut self.fire);
+        }
+        setup::flush_impassable_updates(
+            &mut self.data,
+            &self.objects,
+            &mut self.map_actions.datum_ids,
+        );
+        for &oi in &self.map_actions.datum_ids.animating_scenery_indices {
+            if let Some(obj) = self.objects.get_mut(oi)
+                && (obj.flags & physics::OBJ_FLAG_INACTIVE) == 0
+                && obj.owner_type == 1
+                && obj.animating_scenery
+                && obj.skmd_tag.is_some()
+            {
+                monsters::step_skan_animation(&self.data, &mut self.rng, obj);
+            }
+        }
+        monsters::update_model_animations(&mut self.model_animations, &mut self.rng);
+        self.data.wind_velocity = wind_velocity_from_state(&self.model_animations);
+        self.tick = self.tick.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn run_to_tick(&mut self, target_tick: u32) -> Result<(), Stop> {
+        while self.tick <= target_tick {
+            let prev = self.tick;
+            self.step()?;
+            if self.tick == prev {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn run_to_end(&mut self) -> Result<(), Stop> {
+        let end = self.data.film.header.end_tick;
+        while self.tick < end {
+            let prev = self.tick;
+            self.step()?;
+            if self.tick == prev {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn wind_velocity_from_state(state: &Option<monsters::ModelAnimationState>) -> [i16; 3] {
+    state.as_ref().map_or([0, 0, 0], |w| {
+        [
+            (w.current[0] >> 16) as i16,
+            (w.current[1] >> 16) as i16,
+            (w.current[2] >> 16) as i16,
+        ]
+    })
+}

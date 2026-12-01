@@ -136,9 +136,16 @@ impl Session {
         self.tfl_event(GameEvent::FilmsListed(folder));
     }
 
-    pub fn tfl_walk_to_level(&mut self, level: &str, difficulty: i16) -> Result<(), String> {
-        self.tfl_main_menu();
-        if level.as_bytes() == TFL_TRAINING_LEVEL.0 {
+    pub(super) fn walk_to_solo_level(
+        &mut self,
+        level: &str,
+        difficulty: i16,
+        training: FourCC,
+        game_name: &str,
+        to_main_menu: fn(&mut Self),
+    ) -> Result<(), String> {
+        to_main_menu(self);
+        if level.as_bytes() == training.0 {
             self.act(Action::Tutorial);
             return Ok(());
         }
@@ -159,13 +166,92 @@ impl Session {
             })
             .map(|l| l.mesh);
         let Some(level_id) = found else {
-            self.tfl_main_menu();
-            return Err(format!("--play: no solo level of TFL is {level:?}"));
+            to_main_menu(self);
+            return Err(format!("--play: no solo level of {game_name} is {level:?}"));
         };
         self.act(Action::ChooseLevel(level_id));
         self.act(Action::ChooseDifficulty(difficulty));
         self.act(Action::StartLevel);
         Ok(())
+    }
+
+    pub(super) fn selected_film_path(&self) -> Option<&std::path::Path> {
+        let State::Films(films) = &self.state else {
+            return None;
+        };
+        films
+            .selected
+            .and_then(|row| self.films.films.get(row))
+            .map(|f| f.path.as_path())
+    }
+
+    pub(super) fn disable_film_edits_unless(&mut self, ours: bool) {
+        if let State::Films(films) = &mut self.state
+            && !ours
+        {
+            films.delete = false;
+            films.rename = false;
+        }
+    }
+
+    pub(super) fn mark_level_visited(
+        &mut self,
+        level: FourCC,
+        plugin: i32,
+        max_visited: usize,
+        label: &str,
+    ) -> bool {
+        if self.progress.mark_visited_up_to(level, plugin, max_visited) {
+            info!("{label}: {level} visited");
+            self.progress_changed = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn begin_restore_saved_game(
+        &mut self,
+        save: &crate::saves::SaveFile,
+        start: LevelStart,
+        next_state: State,
+        label: &str,
+    ) -> (FourCC, i16) {
+        let (level, difficulty) = (save.game.mesh, save.game.difficulty);
+        info!(
+            "{label}: restoring {} ({level}, tick {})",
+            save.name.to_plain_utf8(),
+            save.end_tick
+        );
+        self.game.mesh = Some(level);
+        self.game.difficulty = difficulty;
+        self.game.film = Some(save.path.clone());
+        self.game.restore = true;
+        self.restoring = (save.name.clone(), save.end_tick);
+        self.set_last_saved(Some(save.clone()));
+        self.requests.push(Request::LoadGame(GameStart {
+            start,
+            mesh: level,
+            difficulty,
+            plugins: Vec::new(),
+            veterans: Vec::new(),
+            reset_rankings: false,
+            film: Some(save.path.clone()),
+            restore: true,
+            net: None,
+        }));
+        self.state = next_state;
+        (level, difficulty)
+    }
+
+    pub fn tfl_walk_to_level(&mut self, level: &str, difficulty: i16) -> Result<(), String> {
+        self.walk_to_solo_level(
+            level,
+            difficulty,
+            TFL_TRAINING_LEVEL,
+            "TFL",
+            Self::tfl_main_menu,
+        )
     }
 
     pub fn tfl_level_over(
@@ -269,6 +355,24 @@ impl Session {
                 self.state = State::SavedGames(crate::SavedGames::default());
                 self.requests.push(Request::ListSaves);
             }
+            (State::MainMenu, Action::OpenPreferences) if self.main_menu.preferences => {
+                self.state = State::Preferences;
+            }
+            (State::Preferences, Action::SavePreferences(prefs)) => {
+                self.preferences = *prefs;
+                self.requests
+                    .push(Request::SavePreferences(Box::new(self.preferences.clone())));
+                self.tfl_main_menu();
+            }
+            (State::Preferences, Action::SaveControls(controls)) => {
+                self.preferences.controls = *controls;
+                self.requests.push(Request::SaveControls(Box::new(
+                    self.preferences.controls.clone(),
+                )));
+            }
+            (State::Preferences, Action::CancelPreferences | Action::Cancel) => {
+                self.tfl_main_menu();
+            }
             (State::MainMenu, Action::Quit) => {
                 self.state = State::Quit;
                 self.requests.push(Request::Exit);
@@ -320,7 +424,7 @@ impl Session {
                     self.tfl_enter_level(level, difficulty);
                 }
             }
-            (State::Films(films), action) if tfl_films_own(films, &action) => match action {
+            (State::Films(films), action) if films_own(films, &action) => match action {
                 Action::ViewFilm if films.can_view && !films.find_plugins => {
                     let row = films.selected;
                     if let Some(film) = row.and_then(|row| self.films.films.get(row)) {
@@ -525,7 +629,7 @@ impl Session {
             intro,
             saved_games: self.saves.any,
             multiplayer: self.networking.is_some(),
-            preferences: false,
+            preferences: true,
             music: self.catalog.menu_music.clone(),
         };
         self.state = State::MainMenu;
@@ -537,29 +641,17 @@ impl Session {
     }
 
     fn tfl_film_rules(&mut self) {
-        let ours = match (&self.state, &self.tfl) {
-            (State::Films(films), Some(tfl)) => films
-                .selected
-                .and_then(|row| self.films.films.get(row))
-                .is_some_and(|f| tfl.is_our_film(&f.path)),
-            _ => return,
-        };
-        if let State::Films(films) = &mut self.state
-            && !ours
-        {
-            films.delete = false;
-            films.rename = false;
+        if let Some(tfl) = self.tfl.as_ref() {
+            let ours = self
+                .selected_film_path()
+                .is_some_and(|p| tfl.is_our_film(p));
+            self.disable_film_edits_unless(ours);
         }
     }
 
     fn tfl_mark_visited(&mut self, level: FourCC) {
-        if self
-            .progress
-            .mark_visited_up_to(level, NO_PLUGIN, TFL_MAX_VISITED)
-        {
-            info!("TFL progress: {level} played");
+        if self.mark_level_visited(level, NO_PLUGIN, TFL_MAX_VISITED, "TFL progress") {
             self.tfl_mut().prefs.visited.push(level);
-            self.progress_changed = true;
         }
     }
 
@@ -638,31 +730,9 @@ impl Session {
     }
 
     pub(super) fn tfl_continue_saved_game(&mut self, save: &crate::saves::SaveFile) {
-        let (level, difficulty) = (save.game.mesh, save.game.difficulty);
-        info!(
-            "TFL: reverting to {} ({level}, tick {})",
-            save.name.to_plain_utf8(),
-            save.end_tick
-        );
-        self.tfl_mut().level = Some((level, difficulty));
-        self.game.mesh = Some(level);
-        self.game.difficulty = difficulty;
-        self.game.film = Some(save.path.clone());
-        self.game.restore = true;
-        self.restoring = (save.name.clone(), save.end_tick);
-        self.set_last_saved(Some(save.clone()));
-        self.requests.push(Request::LoadGame(GameStart {
-            start: LevelStart::default(),
-            mesh: level,
-            difficulty,
-            plugins: Vec::new(),
-            veterans: Vec::new(),
-            reset_rankings: false,
-            film: Some(save.path.clone()),
-            restore: true,
-            net: None,
-        }));
-        self.state = State::Loading;
+        let level_diff =
+            self.begin_restore_saved_game(save, LevelStart::default(), State::Loading, "TFL");
+        self.tfl_mut().level = Some(level_diff);
     }
 
     fn tfl_load_film(&mut self, path: std::path::PathBuf) {
@@ -747,7 +817,7 @@ impl Session {
     }
 }
 
-fn tfl_films_own(films: &Films, action: &Action) -> bool {
+pub(super) fn films_own(films: &Films, action: &Action) -> bool {
     films.save_film.is_none()
         && films.delete_film.is_none()
         && films.rename_film.is_none()

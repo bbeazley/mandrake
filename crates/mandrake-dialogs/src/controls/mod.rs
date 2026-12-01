@@ -5,6 +5,7 @@ pub mod color_picker;
 pub mod edit;
 pub mod game;
 pub mod icon_popup;
+pub mod key_list;
 pub mod list;
 pub mod lobby_rows;
 pub mod mpll;
@@ -12,6 +13,7 @@ pub mod numb;
 pub mod progress;
 pub mod prol;
 pub mod repo;
+pub mod slider;
 pub mod snapshot;
 pub mod static_text;
 pub mod tab;
@@ -150,6 +152,8 @@ pub enum Behaviour {
     ColorPicker(color_picker::ColorPicker),
     IconPopup(icon_popup::IconPopup),
     DoubleArrow(numb::DoubleArrow),
+    Slider(slider::Slider),
+    KeyList(key_list::KeyList),
     Other,
 }
 
@@ -210,6 +214,8 @@ impl Control {
             b"snap" => Behaviour::Snapshot(snapshot::SnapshotItem::default()),
             b"prog" => Behaviour::Progress(progress::ProgressBar::new(res)),
             b"numb" => Behaviour::DoubleArrow(numb::DoubleArrow::new(&mut control.item, res)),
+            b"slid" => Behaviour::Slider(slider::Slider::new(&mut control.item, res)),
+            b"keyl" => Behaviour::KeyList(key_list::KeyList::new(res)),
             _ => Behaviour::Other,
         };
         control
@@ -233,6 +239,8 @@ impl Control {
             Behaviour::ColorPicker(c) => c,
             Behaviour::IconPopup(c) => c,
             Behaviour::DoubleArrow(c) => c,
+            Behaviour::Slider(c) => c,
+            Behaviour::KeyList(c) => c,
             Behaviour::Other => return None,
         })
     }
@@ -255,6 +263,8 @@ impl Control {
             Behaviour::ColorPicker(c) => Some(c),
             Behaviour::IconPopup(c) => Some(c),
             Behaviour::DoubleArrow(c) => Some(c),
+            Behaviour::Slider(c) => Some(c),
+            Behaviour::KeyList(c) => Some(c),
             Behaviour::Other => None,
         };
         (&mut self.item, proc)
@@ -421,6 +431,20 @@ impl Control {
         }
     }
 
+    pub fn key_list(&self) -> Option<&key_list::KeyList> {
+        match &self.behaviour {
+            Behaviour::KeyList(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    pub fn key_list_mut(&mut self) -> Option<(&mut ItemState, &mut key_list::KeyList)> {
+        match &mut self.behaviour {
+            Behaviour::KeyList(c) => Some((&mut self.item, c)),
+            _ => None,
+        }
+    }
+
     pub fn double_arrow_mut(&mut self) -> Option<(&mut ItemState, &mut numb::DoubleArrow)> {
         match &mut self.behaviour {
             Behaviour::DoubleArrow(c) => Some((&mut self.item, c)),
@@ -431,6 +455,20 @@ impl Control {
     pub fn double_arrow(&self) -> Option<&numb::DoubleArrow> {
         match &self.behaviour {
             Behaviour::DoubleArrow(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    pub fn slider(&self) -> Option<&slider::Slider> {
+        match &self.behaviour {
+            Behaviour::Slider(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn slider_mut(&mut self) -> Option<(&mut ItemState, &mut slider::Slider)> {
+        match &mut self.behaviour {
+            Behaviour::Slider(s) => Some((&mut self.item, s)),
             _ => None,
         }
     }

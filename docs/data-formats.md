@@ -225,7 +225,9 @@ share), `model_hit` (integer model transforms and the segment-vs-model test used
 line of fire and the renderer), `sound_manager` (the original sound manager: channel allocation,
 ambient sources, 3D gain, behind a `SoundChannelBackend` trait; see [audio.md](audio.md)), `hud`
 (layout rules of the status bar, control bar and minimap), `tag_files` and `tagset` (section 4),
-`mesh_links` (what the menus need from tag files), `pix0r1` (an image codec).
+`mesh_links` (what the menus need from tag files), `pix0r1` (an image codec), `tfl` (TFL `.gor`
+archives and tags; see [tfl.md](tfl.md)), and `m3` (Myth III `dng2` archives and `skmd`/`skan`/
+`txst`/`spri`/`grsp`/`jpeg`/`glli`/`loli`/`meef` tags; see [myth3.md](myth3.md)).
 
 Unless stated, offsets below are from the start of the payload.
 

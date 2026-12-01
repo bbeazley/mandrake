@@ -4,19 +4,19 @@
 
 # Mandrake
 
-A modern, cross-platform open-source game engine (written in Rust) for playing Bungie's ***Myth II: Soulblighter*** and ***Myth: The Fallen Lords*** on modern hardware.
+A modern, cross-platform open-source game engine (written in Rust) for playing Bungie's ***Myth II: Soulblighter***, ***Myth: The Fallen Lords***, and MumboJumbo's ***Myth III: The Wolf Age*** on modern hardware.
 
 Play the full solo campaigns, load your plugins and third-party maps, host or join TCP/IP and LAN multiplayer games (including cross-play with original 1.8.5 clients), and record or watch films — all powered by a modern `wgpu` renderer (Vulkan, DirectX 12, Metal) with optional Modern-Retro visual enhancements.
 
 ### Highlights
-- **Full Myth II (1.8.5) & TFL (1.5) playability:** Solo campaigns with veterans, saved games, cutscenes, plugins/third-party maps, and complete original UI/menus.
+- **Full Myth II (1.8.5), TFL (1.5) & Myth III (1.3.1) playability:** Solo campaigns with veterans, saved games, cutscenes, plugins/third-party maps, and complete original UI/menus across all three games.
 - **Multiplayer & 1.8.5 compatibility:** TCP/IP and LAN multiplayer that interoperates with original 1.8.5 peers, plus deterministic film recording and tick-for-tick replay of original films.
-- **Modern graphics & retro authenticity:** Hardware-accelerated rendering via `wgpu` (Vulkan, DirectX 12, Metal) with Modern-Retro defaults (sharp sprites, Lanczos-2 UI scaling, height fog, dynamic lighting, enhanced water, and automatic TFL locomotion sprite interpolation) — or switch to the authentic original 1.8.5 / TFL 1.5 look with one flag.
+- **Modern graphics & retro authenticity:** Hardware-accelerated rendering via `wgpu` (Vulkan, DirectX 12, Metal) with Modern-Retro defaults (sharp sprites, Lanczos-2 UI scaling, height fog, dynamic lighting, enhanced water, automatic TFL locomotion sprite interpolation, and skeletal 3D models with shadow mapping for Myth III) — or switch to the authentic original 1.8.5 / TFL 1.5 look with one flag.
 - **Portable & cross-platform:** Native builds for Windows (x86_64 & ARM64), macOS (Apple Silicon & Intel), and Linux (x86_64, ARM64, and Steam Deck), plus a self-hosted dedicated server and WebGPU browser client.
 
 **[Download the latest release](https://github.com/bbeazley/mandrake/releases/latest)** — prebuilt portable archives for **Windows (x86_64 & ARM64)**, **macOS (Apple Silicon & Intel)**, and **Linux (x86_64 & ARM64 / Steam Deck)**.
 
-> **Game data is not included.** You need your own legal copy of **Myth II: Soulblighter patched to 1.8.5** (and **Myth: The Fallen Lords 1.5** if you want to play TFL). You can update an existing Myth II or TFL installation using the official patches from [Project Magma](https://projectmagma.net/).
+> **Game data is not included.** You need your own legal copy of **Myth II: Soulblighter patched to 1.8.5**, **Myth: The Fallen Lords 1.5** (to play TFL), or **Myth III: The Wolf Age patched to 1.3.1** (FlyingFlip patch, to play Myth III). You can update an existing Myth II or TFL installation using the official patches from [Project Magma](https://projectmagma.net/).
 
 ---
 
@@ -72,12 +72,27 @@ If TFL isn't found automatically, Mandrake prompts you to pick your `Myth_TFL` f
 
 ---
 
+## Playing *Myth III: The Wolf Age* (1.3.1)
+
+Mandrake plays *Myth III: The Wolf Age* (patched to 1.3.1 / FlyingFlip) from the same executable using the `--game myth3` launch flag:
+
+- **Windows:** Right-click `mandrake.exe` → **Create shortcut** → right-click the shortcut → **Properties** → append `--game myth3` to the **Target** field (e.g. `"C:\Games\Myth II\mandrake.exe" --game myth3`).
+- **macOS:** Launch from Terminal or an Automator/Shortcuts app:
+  ```bash
+  open -a /path/to/Mandrake.app --args --game myth3
+  ```
+- **Linux / Steam Deck:** Run `./mandrake.sh --game myth3`, or add `--game myth3` to the Steam shortcut's **Launch Options**.
+
+If Myth III isn't found automatically (via `MYTH3_DATA_DIR`, `[game] myth3_data`, beside the executable, or in a Steam Proton prefix), Mandrake prompts you to pick your Myth III folder (containing `tags/small.tag` and `plugins/ffPatch.tag`) and saves it to `[game] myth3_data` in `mandrake.toml`. You can also pass `--m3-data DIR` directly.
+
+---
+
 ## Steam Deck (Gaming Mode)
 
 1. In Desktop Mode, extract the Linux x86_64 archive into your Myth II folder (or to `~/Games/mandrake` with your Myth II data in `~/Games/mandrake/data`).
 2. In Steam (Desktop Mode): **Games → Add a Non-Steam Game to My Library → Browse** and select `mandrake.sh` (set the file filter to *All Files*).
 3. Open **Properties → Compatibility** and leave no compatibility tool forced (or choose *Steam Linux Runtime*). **Do not use Proton** — Mandrake is a native Linux binary and will crash under Proton.
-4. *(Optional)* Add launch options such as `--game tfl` or `--conf mandrake.original.toml`.
+4. *(Optional)* Add launch options such as `--game tfl`, `--game myth3`, or `--conf mandrake.original.toml`.
 5. Switch back to Gaming Mode and select a mouse-and-keyboard Steam Input layout (e.g. *Keyboard (WASD) and Mouse* with trackpad as mouse).
 
 ---
@@ -126,8 +141,9 @@ Run `mandrake --help` for the full list. Common flags:
 | Option | Effect |
 |---|---|
 | `--archive PATH` | Path to `tags/small install` (overrides auto-detection) |
-| `--game tfl` | Launch *Myth: The Fallen Lords* |
+| `--game tfl` / `--game myth3` | Launch *Myth: The Fallen Lords* or *Myth III: The Wolf Age* |
 | `--tfl-data DIR` | Path to your `Myth_TFL` folder |
+| `--m3-data DIR` | Path to your Myth III folder (containing `tags/small.tag`) |
 | `--conf FILE` | Use an alternate config file (e.g. `mandrake.original.toml`) |
 | `--write-default-conf FILE` | Write all shipped settings with comments, then exit |
 | `--play MESH --difficulty 0..4` | Jump straight into a solo level (e.g. `cr01`) |
@@ -185,4 +201,4 @@ Mandrake's source code is dual-licensed under either of:
 
 at your option. Third-party crate and model notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-*Myth II: Soulblighter* and *Myth: The Fallen Lords* game data (tags, maps, sounds, artwork) remain the property of their respective owners and are not included in this repository.
+*Myth II: Soulblighter*, *Myth: The Fallen Lords*, and *Myth III: The Wolf Age* game data (tags, maps, sounds, artwork) remain the property of their respective owners and are not included in this repository.

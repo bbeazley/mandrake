@@ -71,7 +71,12 @@ fn sprite_basis(instance: InstanceInput) -> array<vec3<f32>, 2> {
 
 fn sprite_corner(instance: InstanceInput, corner: vec2<f32>) -> vec3<f32> {
     let basis = sprite_basis(instance);
-    let offset = sprite_offset(instance, corner);
+    var offset = sprite_offset(instance, corner);
+    if ((instance.flags & 2097152u) != 0u && instance.media.x != 0.0) {
+        let c = cos(instance.media.x);
+        let s = sin(instance.media.x);
+        offset = vec2<f32>(offset.x * c - offset.y * s, offset.x * s + offset.y * c);
+    }
     return instance.position + (basis[0] * offset.x) + (basis[1] * offset.y);
 }
 
@@ -671,6 +676,11 @@ fn shade_sprite(in: VertexOutput) -> vec4<f32> {
         let l = dot(vec3<f32>(0.4, 0.6, 0.2), color.rgb);
         let s = color.rgb * in.shade_kpqr.x + color.a * in.shade_kpqr.yzw + l * in.shade_xyz.xyz;
         color = vec4<f32>(s, color.a);
+    }
+
+    if ((in.flags & 2097152u) != 0u) {
+        let out_c = vec4<f32>(color.rgb * in.tint.rgb, color.a * in.tint.a);
+        return clamp(out_c, vec4<f32>(0.0), vec4<f32>(1.0));
     }
 
     color = color * in.tint.a;

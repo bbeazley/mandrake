@@ -123,6 +123,7 @@ pub struct List {
     family: Option<Arc<FontFamily>>,
     baie: Option<Arc<InterfaceArt>>,
     colors: [RgbColor; 10],
+    no_shadow: bool,
     typed: Vec<u8>,
     typed_tick: u64,
     wants_focus: bool,
@@ -255,6 +256,7 @@ impl List {
             family,
             baie: res.art(BAIE),
             colors: std::array::from_fn(|i| res.dialog_color(i as i32)),
+            no_shadow: false,
             typed: Vec::new(),
             typed_tick: 0,
             wants_focus: false,
@@ -268,6 +270,38 @@ impl List {
         } else {
             self.flags &= !flag;
         }
+    }
+
+    pub fn set_font(&mut self, family: Option<Arc<FontFamily>>) {
+        if let Some(f) = family {
+            let lh = f.font(font::STYLE_PLAIN).line_height();
+            self.family = Some(f);
+            if lh > 0 {
+                self.line_height = lh;
+                for row in &mut self.rows {
+                    row.height = lh;
+                }
+                self.layout();
+            }
+        }
+    }
+
+    pub fn set_row_colors(
+        &mut self,
+        normal: RgbColor,
+        disabled: RgbColor,
+        selected_bg: RgbColor,
+        selected_fg: RgbColor,
+    ) {
+        self.colors[3] = normal;
+        self.colors[4] = disabled;
+        self.colors[5] = normal;
+        self.colors[6] = selected_bg;
+        self.colors[7] = selected_fg;
+    }
+
+    pub fn set_no_shadow(&mut self, no_shadow: bool) {
+        self.no_shadow = no_shadow;
     }
 
     pub const fn set_double_click_item(&mut self, item: i16) {
@@ -882,7 +916,11 @@ impl List {
             );
             fill_rect(bitmap, c[6], area, 0x4000);
         }
-        let shadow = if row.selected { 0 } else { text_flags::SHADOW };
+        let shadow = if row.selected || self.no_shadow {
+            0
+        } else {
+            text_flags::SHADOW
+        };
         let (color, flags) = match self.kind {
             Kind::Plain => return,
             Kind::Players | Kind::Chat => {

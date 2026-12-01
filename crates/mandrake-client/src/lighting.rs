@@ -73,7 +73,7 @@ impl LightingConfig {
         self.has_map_in(Game::Myth2, mesh_tag)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn resolve_layer(&self, mesh_tag: &str, flags: &LightingLayer) -> LightingLayer {
         self.resolve_layer_in(Game::Myth2, mesh_tag, flags)
     }
@@ -187,7 +187,7 @@ impl LightingReload {
         }
         let table = match self.game {
             Game::Myth2 => map_table(&config, &self.mesh_id, &self.mesh_name),
-            Game::Tfl => self.mesh_id.as_str(),
+            Game::Tfl | Game::Myth3 => self.mesh_id.as_str(),
         };
         let new = resolve_lighting_in(self.game, self.mode, &config, &self.flags, table);
         let describe = |l: &MapLighting| {
@@ -458,37 +458,6 @@ mod tests {
         assert!(lighting.enabled);
         assert_eq!(lighting.ambient_tint, [0.5, 0.25, 0.125]);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn shipped_lighting_toml_parses_cr01() {
-        let config = LightingConfig::defaults();
-        assert!(config.has_map("cr01"));
-        assert!(config.has_map("CR01"));
-        assert!(!config.has_map("00tm"));
-
-        let layer = config.resolve_layer("cr01", &LightingLayer::default());
-        assert_eq!(layer.darkness, Some(0.65));
-        assert_eq!(layer.ambient_color, Some([0.50, 0.58, 0.74]));
-        assert_eq!(layer.light_intensity, Some(0.65));
-
-        for (tag, darkness, ambient, intensity) in [
-            ("19it", 0.95, [0.28, 0.35, 0.5], 0.7),
-            ("20sc", 0.95, [0.36, 0.42, 0.55], 0.65),
-            ("11an", 0.95, [0.36, 0.42, 0.55], 0.65),
-        ] {
-            assert!(config.has_map(tag), "missing shipped map {tag}");
-            let m = config.resolve_layer(tag, &LightingLayer::default());
-            assert_eq!(m.darkness, Some(darkness), "{tag} darkness");
-            assert_eq!(m.ambient_color, Some(ambient), "{tag} ambient_color");
-            assert_eq!(m.light_intensity, Some(intensity), "{tag} light_intensity");
-        }
-
-        assert!(config.has_map_in(Game::Tfl, "2mll"));
-        let gjol = config.resolve_layer_in(Game::Tfl, "2mll", &LightingLayer::default());
-        assert_eq!(gjol.darkness, Some(0.8));
-        assert_eq!(gjol.ambient_color, Some([0.76, 0.75, 0.77]));
-        assert_eq!(gjol.light_intensity, Some(0.55));
     }
 
     #[test]

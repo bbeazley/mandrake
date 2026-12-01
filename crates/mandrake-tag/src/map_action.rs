@@ -1,7 +1,7 @@
 use mandrake_common::FourCC;
 
-pub const PARAMETER_TYPE_WIDTHS: [usize; 21] = [
-    1, 1, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4, 8, 16, 2, 2, 2, 12, 2, 2,
+pub const PARAMETER_TYPE_WIDTHS: [usize; 23] = [
+    1, 1, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4, 8, 16, 2, 2, 2, 12, 2, 2, 2, 4,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,12 +31,15 @@ pub struct MapActionRecord {
     pub delay_range: i32,
     pub field_1c: u16,
     pub time: i32,
+    pub param_offset: u32,
+    pub param_size: u16,
     pub parameters: Vec<MapActionParameter>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MeshMapActions {
     pub actions: Vec<MapActionRecord>,
+    pub param_buffer_le: Vec<u8>,
 }
 
 fn be_i16(d: &[u8], o: usize) -> Option<i16> {
@@ -63,6 +66,7 @@ impl MeshMapActions {
         let n = count as usize;
         let records_bytes = n.checked_mul(0x40).ok_or_else(short)?;
         let buffer = records.get(records_bytes..).ok_or_else(short)?;
+        let mut param_buffer_le = buffer.to_vec();
         let mut actions = Vec::with_capacity(n);
         for i in 0..n {
             let r = &records[i * 0x40..(i + 1) * 0x40];
@@ -91,6 +95,22 @@ impl MeshMapActions {
                 let bytes = width.checked_mul(pc.max(0) as usize).ok_or_else(short)?;
                 let raw_end = name_end.checked_add(bytes).ok_or_else(short)?;
                 let raw = buffer.get(name_end..raw_end).ok_or_else(short)?;
+                param_buffer_le[o..o + 2].reverse();
+                param_buffer_le[o + 2..name_start].reverse();
+                param_buffer_le[name_start..name_end].reverse();
+                match width {
+                    1 => {}
+                    2 => {
+                        for chunk in param_buffer_le[name_end..raw_end].as_chunks_mut::<2>().0 {
+                            chunk.reverse();
+                        }
+                    }
+                    _ => {
+                        for chunk in param_buffer_le[name_end..raw_end].as_chunks_mut::<4>().0 {
+                            chunk.reverse();
+                        }
+                    }
+                }
                 let values = match width {
                     1 => raw.iter().map(|&b| i32::from(b)).collect(),
                     2 => raw
@@ -127,10 +147,15 @@ impl MeshMapActions {
                 delay_range: be_u32(r, 0x10).ok_or_else(short)? as i32,
                 field_1c: be_i16(r, 0x1c).ok_or_else(short)? as u16,
                 time: be_u32(r, 0x3c).ok_or_else(short)? as i32,
+                param_offset: poff as u32,
+                param_size: psize as u16,
                 parameters,
             });
         }
-        Ok(Self { actions })
+        Ok(Self {
+            actions,
+            param_buffer_le,
+        })
     }
 }
 
@@ -176,5 +201,77 @@ mod tests {
         assert_eq!(r.parameters[0].values, vec![10001, 10002, -2]);
         assert_eq!(r.parameters[1].name, FourCC::new(*b"cent"));
         assert_eq!(r.parameters[1].values, vec![81969, 84117]);
+        assert_eq!((r.param_offset, r.param_size), (0, 32));
+        assert_eq!(a.param_buffer_le.len(), 32);
+        assert_eq!(
+            i16::from_le_bytes(a.param_buffer_le[0..2].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            i16::from_le_bytes(a.param_buffer_le[2..4].try_into().unwrap()),
+            3
+        );
+        assert_eq!(
+            u32::from_le_bytes(a.param_buffer_le[4..8].try_into().unwrap()),
+            u32::from_be_bytes(*b"subj")
+        );
+        assert_eq!(
+            i16::from_le_bytes(a.param_buffer_le[8..10].try_into().unwrap()),
+            10001
+        );
+        assert_eq!(
+            i32::from_le_bytes(a.param_buffer_le[24..28].try_into().unwrap()),
+            81969
+        );
+        assert_eq!(
+            i32::from_le_bytes(a.param_buffer_le[28..32].try_into().unwrap()),
+            84117
+        );
+    }
+
+    #[test]
+    fn parses_m3_parameter_types_21_and_22_and_rejects_23() {
+        let build = |params: &[u8]| {
+            let mut d = vec![0u8; 1024];
+            d[0x80..0x84].copy_from_slice(&1u32.to_be_bytes());
+            d[0x84..0x88].copy_from_slice(&0u32.to_be_bytes());
+            let mut rec = vec![0u8; 0x40];
+            rec[0..2].copy_from_slice(&1u16.to_be_bytes());
+            rec[0x14..0x16].copy_from_slice(&2i16.to_be_bytes());
+            rec[0x16..0x18].copy_from_slice(&(params.len() as i16).to_be_bytes());
+            let size = (rec.len() + params.len()) as u32;
+            d[0x88..0x8c].copy_from_slice(&size.to_be_bytes());
+            d.extend_from_slice(&rec);
+            d.extend_from_slice(params);
+            d
+        };
+
+        let mut params = Vec::new();
+        params.extend_from_slice(&21i16.to_be_bytes());
+        params.extend_from_slice(&3i16.to_be_bytes());
+        params.extend_from_slice(b"scid");
+        for v in [10i16, -2, 42] {
+            params.extend_from_slice(&v.to_be_bytes());
+        }
+        params.extend_from_slice(&[0, 0]);
+        params.extend_from_slice(&22i16.to_be_bytes());
+        params.extend_from_slice(&1i16.to_be_bytes());
+        params.extend_from_slice(b"scen");
+        params.extend_from_slice(b"tree");
+
+        let parsed = MeshMapActions::from_mesh_bytes(&build(&params)).unwrap();
+        let p = &parsed.actions[0].parameters;
+        assert_eq!(p[0].kind, 21);
+        assert_eq!(p[0].values, vec![10, -2, 42]);
+        assert_eq!(p[1].kind, 22);
+        assert_eq!(p[1].values, vec![i32::from_be_bytes(*b"tree")]);
+
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&23i16.to_be_bytes());
+        bad.extend_from_slice(&1i16.to_be_bytes());
+        bad.extend_from_slice(b"bad!");
+        bad.extend_from_slice(&0u32.to_be_bytes());
+        let err = MeshMapActions::from_mesh_bytes(&build(&bad)).unwrap_err();
+        assert!(err.contains("parameter type 23"), "unexpected err: {err}");
     }
 }

@@ -7,10 +7,14 @@ use crate::tfl::gor::read_gor_directory;
 pub enum Game {
     Myth2,
     Tfl,
+    Myth3,
 }
 
 impl Game {
     pub fn detect(game_dir: &Path) -> Option<Self> {
+        if crate::m3::is_m3_data_dir(game_dir) {
+            return Some(Self::Myth3);
+        }
         let vfs = mandrake_common::game_vfs();
         let tags = game_dir.join("tags");
         let tags = tags.to_string_lossy();
@@ -53,6 +57,7 @@ impl Game {
         match self {
             Self::Myth2 => "myth2",
             Self::Tfl => "tfl",
+            Self::Myth3 => "myth3",
         }
     }
 }
@@ -64,7 +69,10 @@ impl std::str::FromStr for Game {
         match s.to_ascii_lowercase().as_str() {
             "myth2" | "myth ii" | "soulblighter" => Ok(Self::Myth2),
             "tfl" | "fallen lords" => Ok(Self::Tfl),
-            _ => Err(format!("unknown game '{s}' (expected myth2 or tfl)")),
+            "myth3" | "myth iii" | "wolf age" => Ok(Self::Myth3),
+            _ => Err(format!(
+                "unknown game '{s}' (expected myth2, tfl, or myth3)"
+            )),
         }
     }
 }
@@ -75,10 +83,10 @@ mod tests {
 
     #[test]
     fn names_round_trip() {
-        for g in [Game::Myth2, Game::Tfl] {
+        for g in [Game::Myth2, Game::Tfl, Game::Myth3] {
             assert_eq!(g.as_str().parse::<Game>(), Ok(g));
         }
-        assert!("myth3".parse::<Game>().is_err());
+        assert!("myth4".parse::<Game>().is_err());
     }
 
     #[test]

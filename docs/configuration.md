@@ -9,6 +9,7 @@ key is logged as a warning and skipped. It is never fatal.
 
 | Table | What | Loaded by | Read again |
 |---|---|---|---|
+| `[game]` | default game (`soulblighter`/`tfl`/`myth3`) and data folders (`myth2_data`, `tfl_data`, `myth3_data`) | `conf::parse_game` (`GameTable`) | at the start |
 | `[controls]` (+ `controls.left_handed.toml`) | Myth II's key bindings and mouse options | `controls::load` | at the start |
 | `[interface]` | windows, menus, cutscenes | `interface_config::load` | at the start |
 | `[fog]` | the height fog | `fog_config::load_native` | live |
@@ -324,6 +325,9 @@ preference files, and `settings::save_progress` refuses to write inside the game
 | `ui_scale`, `ui_filter`, `sprite_filter`, `sampling`, `lighting`, `fog`, `detail_shadows`, `water`, `water_maps` | The command-line settings of a whole setup (`conf::PRESET_KEYS`), each as its flag takes it (`true`/`false` for on/off; a list for `water_maps`) | the flag of that name |
 | `[net]` `name`, `team`, `address`, `port`, `icon`, `colors` | The player's network identity: name and team (Latin-1, up to 31 bytes), last address and port, icon number, eight colour numbers. Written by the network dialogs (`settings::save_net_settings`) | `--net-name` |
 
-In the config folder, `progress.txt` holds the campaign progress (`mandrake_session::Progress::to_text`). On a
-first run with no such file, progress is imported once from the original game's
-`preferences/game 2`, read-only. Plugin downloads go to `<config>/myth2-sourceport/downloads/`.
+In the config folder, `progress.txt` holds the Myth II campaign progress
+(`mandrake_session::Progress::to_text`), `m3-progress.txt` (`mandrake_session::m3::M3_PROGRESS_FILE`)
+holds Myth III campaign progress (imported once from Myth III's `preferences/game`, read-only), and
+TFL progress lives in its own file. On a first Myth II run with no `progress.txt`, progress is
+imported once from the original game's `preferences/game 2`, read-only. Plugin downloads go to
+`<config>/myth2-sourceport/downloads/`.

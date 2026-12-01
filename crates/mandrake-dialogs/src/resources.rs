@@ -14,6 +14,16 @@ use mandrake_view::interface_bitmap::InterfaceArt;
 pub const BAIE: FourCC = FourCC(*b"baie");
 const DIALOG_COLORS_SEQUENCE: i32 = 13;
 
+pub const M3_FONT_COUNT: usize = 6;
+pub const M3_FONT_IDS: [FourCC; M3_FONT_COUNT] = [
+    FourCC(*b"m3s1"),
+    FourCC(*b"m3s2"),
+    FourCC(*b"m3s3"),
+    FourCC(*b"m3s4"),
+    FourCC(*b"m3s5"),
+    FourCC(*b"m3s6"),
+];
+
 type TagSource = Box<dyn Fn(FourCC, FourCC) -> Option<Vec<u8>>>;
 type BesideSource = Box<dyn Fn(FourCC, FourCC, (FourCC, FourCC)) -> Option<Vec<u8>>>;
 type BesideArt = HashMap<(FourCC, (FourCC, FourCC)), Option<Arc<InterfaceArt>>>;
@@ -28,7 +38,9 @@ pub struct Resources {
     plugin_art: HashMap<(Vec<String>, FourCC), Option<Arc<InterfaceArt>>>,
     art: HashMap<FourCC, Option<Arc<InterfaceArt>>>,
     strings: HashMap<FourCC, Vec<Vec<u8>>>,
+    raw_strings: HashMap<FourCC, Vec<Vec<u8>>>,
     fonts: [Option<Arc<FontFamily>>; INTERFACE_FONT_COUNT],
+    m3_fonts: [Option<Arc<FontFamily>>; M3_FONT_COUNT],
     locale: TextLocale,
     random: LocalRandom,
     last_track: Option<FourCC>,
@@ -66,6 +78,11 @@ impl Resources {
             }
             Some(Arc::new(family))
         });
+        let m3_fonts = std::array::from_fn(|i| {
+            FontFamily::load(M3_FONT_IDS[i], |id| source(FourCC(*b"font"), id))
+                .ok()
+                .map(Arc::new)
+        });
         let locale = source(FourCC(*b"stli"), font::TEXT_LOCALE_ID).map_or_else(
             || TextLocale::from_stli_bytes(&[]),
             |d| TextLocale::from_stli_bytes(&d),
@@ -78,7 +95,9 @@ impl Resources {
             plugin_art: HashMap::new(),
             art: HashMap::new(),
             strings: HashMap::new(),
+            raw_strings: HashMap::new(),
             fonts,
+            m3_fonts,
             locale,
             random: LocalRandom::new(0),
             last_track: None,
@@ -164,6 +183,15 @@ impl Resources {
         if let Some(ditl) = (self.source)(FourCC(*b"ditl"), id) {
             def.apply_ditl(&ditl);
         }
+        let mut stli_cache: HashMap<FourCC, Vec<Vec<u8>>> = HashMap::new();
+        def.resolve_stli_refs(|stli_id, index| {
+            let lines = stli_cache.entry(stli_id).or_insert_with(|| {
+                (self.source)(FourCC(*b"stli"), stli_id)
+                    .map(|d| mandrake_tag::dialog::parse_stli_lines_raw(&d))
+                    .unwrap_or_default()
+            });
+            lines.get(index).cloned()
+        });
         Some(def)
     }
 
@@ -185,6 +213,33 @@ impl Resources {
 
     pub fn string_line(&mut self, id: FourCC, index: usize) -> &[u8] {
         self.string_list(id).get(index).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn raw_string_list(&mut self, id: FourCC) -> &[Vec<u8>] {
+        let source = &self.source;
+        self.raw_strings
+            .entry(id)
+            .or_insert_with(|| {
+                source(FourCC(*b"stli"), id)
+                    .map(|d| mandrake_tag::dialog::parse_stli_lines_raw(&d))
+                    .unwrap_or_default()
+            })
+            .as_slice()
+    }
+
+    pub fn raw_string_line(&mut self, id: FourCC, index: usize) -> &[u8] {
+        self.raw_string_list(id)
+            .get(index)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn resolve_stli_name(&mut self, name: &[u8]) -> Vec<u8> {
+        if let Some((stli_id, index)) = mandrake_tag::dialog::parse_stli_ref(name)
+            && let Some(line) = self.raw_string_list(stli_id).get(index)
+        {
+            return line.clone();
+        }
+        name.to_vec()
     }
 
     pub fn set_wall_clock(&mut self, clock: WallClockSource) {
@@ -210,6 +265,10 @@ impl Resources {
 
     pub fn font(&self, index: usize) -> Option<&Arc<FontFamily>> {
         self.fonts.get(index)?.as_ref()
+    }
+
+    pub fn m3_font(&self, index: usize) -> Option<&Arc<FontFamily>> {
+        self.m3_fonts.get(index)?.as_ref()
     }
 
     pub fn locale(&self) -> &TextLocale {
@@ -340,5 +399,64 @@ mod tests {
         let mut res = Resources::from_source(|_, _| None);
         res.set_wall_clock(Box::new(|| 1_700_000_000));
         assert_eq!(res.unix_secs(12_345), 1_700_000_000);
+    }
+
+    #[test]
+    fn dialog_expands_stli_refs_and_caches_raw_string_lists() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+
+        let mut bina = vec![0, 1, 0, 2, 0, 0, 0, 0, 0, 100, 0, 100];
+        for id in [1u8, 2] {
+            bina.extend_from_slice(b"butt");
+            bina.extend_from_slice(&[0, 0, 0, id, 0, 0, 0, 0, 0, 0, 0, 0]);
+            bina.extend_from_slice(&[0, 0, 0, 0, 0, 20, 0, 50]);
+        }
+        bina.extend_from_slice(b";newg;2\0;mult;2\0");
+
+        let mut res = Resources::from_source(move |group, id| {
+            if group == FourCC(*b"bina") && id == FourCC(*b"newr") {
+                return Some(bina.clone());
+            }
+            if group == FourCC(*b"stli") && id == FourCC(*b"newg") {
+                counter.fetch_add(1, Ordering::Relaxed);
+                return Some(b"New Game\nEPISODE NAMES:\n\nDIFFICULTY:\n".to_vec());
+            }
+            if group == FourCC(*b"stli") && id == FourCC(*b"mult") {
+                return Some(b"A\r\rC\r".to_vec());
+            }
+            None
+        });
+
+        let def = res.dialog(FourCC(*b"newr")).unwrap();
+        assert_eq!(def.items[0].name, b"DIFFICULTY:");
+        assert_eq!(def.items[1].name, b"C");
+
+        assert_eq!(res.raw_string_line(FourCC(*b"newg"), 2), b"DIFFICULTY:");
+        assert_eq!(res.resolve_stli_name(b";newg;1"), b"EPISODE NAMES:");
+        assert_eq!(res.resolve_stli_name(b"Literal"), b"Literal");
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn m3_fonts_load_into_slots_when_present() {
+        let mut minimal_font = vec![0u8; 0x40];
+        minimal_font[0x04..0x06].copy_from_slice(&10i16.to_be_bytes());
+        minimal_font[0x06..0x08].copy_from_slice(&2i16.to_be_bytes());
+        minimal_font[0x10..0x14].copy_from_slice(&0x40u32.to_be_bytes());
+        for i in 0..4 {
+            minimal_font[0x18 + i * 4..0x1c + i * 4].copy_from_slice(&[0xff; 4]);
+        }
+        let res = Resources::from_source(move |group, id| {
+            if group == FourCC(*b"font") && M3_FONT_IDS.contains(&id) {
+                return Some(minimal_font.clone());
+            }
+            None
+        });
+        for i in 0..M3_FONT_COUNT {
+            assert!(res.m3_font(i).is_some(), "missing m3 font slot {i}");
+        }
+        assert!(res.m3_font(M3_FONT_COUNT).is_none());
     }
 }

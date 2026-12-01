@@ -11,6 +11,7 @@ pub mod font;
 pub mod header;
 pub mod hud;
 pub mod interface;
+pub mod m3;
 pub mod map_action;
 pub mod media;
 pub mod mesh;

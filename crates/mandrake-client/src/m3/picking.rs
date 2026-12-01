@@ -1,0 +1,925 @@
+use std::collections::HashMap;
+
+use mandrake_common::FourCC;
+use mandrake_m3_sim::{M3MonsterSnapshot, M3PlayerCommand, M3SimSnapshot};
+use mandrake_tag::TagArchive;
+use mandrake_tag::m3::{SkanTag, SkmdTag};
+use mandrake_view::camera::Camera;
+use mandrake_view::m3::{PreparedSkmdPart, m3_model_matrix, resolve_skan_state_anim};
+use mandrake_view::selection::PixelRect;
+
+use crate::controls::{ControlAction, Controls, HeldKeys, MythKey};
+use crate::picking::{ray_terrain_intersection, unproject_cursor};
+use crate::selection_input::{
+    self, ActionBuilder, MonsterPick, PollState, PressTarget, SelectionWorld,
+};
+
+use super::map::tag_data;
+use super::skmd::{m3_fixed_to_world, transform_point};
+
+pub(super) fn world_to_m3_fixed(mesh: &mandrake_tag::mesh::MeshTag, world: [f32; 3]) -> (i32, i32) {
+    let half_w = f32::from(mesh.cell_width) * 0.5;
+    let half_d = f32::from(mesh.cell_height) * 0.5;
+    let col = half_w - world[0];
+    let row = world[2] + half_d;
+    ((col * 512.0).round() as i32, (row * 512.0).round() as i32)
+}
+
+pub(super) fn facing_angle_between(from_fixed: (i32, i32), to_fixed: (i32, i32)) -> u16 {
+    let dx = (to_fixed.0 - from_fixed.0) as f32;
+    let dy = (to_fixed.1 - from_fixed.1) as f32;
+    if dx.abs() < 1e-3 && dy.abs() < 1e-3 {
+        return 0;
+    }
+    let turns = (dy.atan2(dx) / std::f32::consts::TAU).rem_euclid(1.0);
+    (turns * 65536.0).round() as u16
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct M3LocalBounds {
+    pub(super) min: [f32; 3],
+    pub(super) max: [f32; 3],
+}
+
+impl M3LocalBounds {
+    pub(super) const DEFAULT: Self = Self {
+        min: [-0.45, 0.0, -0.45],
+        max: [0.45, 1.8, 0.45],
+    };
+
+    pub(super) fn corners(self) -> [[f32; 3]; 8] {
+        let [x0, y0, z0] = self.min;
+        let [x1, y1, z1] = self.max;
+        [
+            [x0, y0, z0],
+            [x1, y0, z0],
+            [x0, y1, z0],
+            [x1, y1, z0],
+            [x0, y0, z1],
+            [x1, y0, z1],
+            [x0, y1, z1],
+            [x1, y1, z1],
+        ]
+    }
+}
+
+#[derive(Default)]
+pub(super) struct M3PickBoundsCache {
+    pub(super) by_skmd: HashMap<FourCC, Option<M3LocalBounds>>,
+}
+
+impl M3PickBoundsCache {
+    pub(super) fn ensure_for_monsters(
+        &mut self,
+        archive: &TagArchive,
+        monsters: &[M3MonsterSnapshot],
+    ) {
+        for m in monsters {
+            let Some(skmd_id) = m.skmd_tag else {
+                continue;
+            };
+            self.by_skmd
+                .entry(skmd_id)
+                .or_insert_with(|| compute_skmd_local_bounds(archive, skmd_id));
+        }
+    }
+
+    pub(super) fn get(&self, skmd_tag: Option<FourCC>) -> M3LocalBounds {
+        skmd_tag
+            .and_then(|id| self.by_skmd.get(&id).copied().flatten())
+            .unwrap_or(M3LocalBounds::DEFAULT)
+    }
+}
+
+pub(super) fn compute_skmd_local_bounds(
+    archive: &TagArchive,
+    skmd_id: FourCC,
+) -> Option<M3LocalBounds> {
+    let raw = tag_data(archive, b"skmd", skmd_id)?;
+    let skmd = SkmdTag::from_bytes(&raw).ok()?;
+    let skan = skmd
+        .skan_tag
+        .and_then(|id| tag_data(archive, b"skan", id))
+        .and_then(|d| SkanTag::from_bytes(&d).ok());
+    let default_anim = skan
+        .as_ref()
+        .and_then(|s| resolve_skan_state_anim(s, "idle"))
+        .unwrap_or(0);
+
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for part in &skmd.parts {
+        let Some(prepared) = PreparedSkmdPart::from_part(part) else {
+            continue;
+        };
+        let verts = prepared.skin_frame(skan.as_ref(), default_anim, 0);
+        for v in verts {
+            let p = v.position;
+            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                for axis in 0..3 {
+                    min[axis] = min[axis].min(p[axis]);
+                    max[axis] = max[axis].max(p[axis]);
+                }
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    if max[0] - min[0] < 0.25 {
+        let mid = 0.5 * (min[0] + max[0]);
+        min[0] = mid - 0.125;
+        max[0] = mid + 0.125;
+    }
+    if max[1] - min[1] < 0.4 {
+        max[1] = min[1] + 0.4;
+    }
+    if max[2] - min[2] < 0.25 {
+        let mid = 0.5 * (min[2] + max[2]);
+        min[2] = mid - 0.125;
+        max[2] = mid + 0.125;
+    }
+    Some(M3LocalBounds { min, max })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ProjectedMonsterBounds {
+    pub(super) min_x: f32,
+    pub(super) max_x: f32,
+    pub(super) min_y: f32,
+    pub(super) max_y: f32,
+    pub(super) min_depth: f32,
+}
+
+pub(super) fn project_world_to_screen_vp(
+    vp: &mandrake_view::camera::Mat4,
+    viewport: (u32, u32),
+    world_pos: [f32; 3],
+) -> Option<(f32, f32, f32)> {
+    let clip = vp.transform_point3(world_pos);
+    if !clip[0].is_finite() || !clip[1].is_finite() || clip[2] < 0.0 || clip[2] > 1.0 {
+        return None;
+    }
+    let sx = (clip[0] * 0.5 + 0.5) * viewport.0 as f32;
+    let sy = (0.5 - clip[1] * 0.5) * viewport.1 as f32;
+    Some((sx, sy, clip[2]))
+}
+
+pub(super) fn project_world_to_screen(
+    camera: &Camera,
+    viewport: (u32, u32),
+    world_pos: [f32; 3],
+) -> Option<(f32, f32, f32)> {
+    let aspect = viewport.0 as f32 / viewport.1.max(1) as f32;
+    let vp = camera.view_proj_matrix(aspect);
+    project_world_to_screen_vp(&vp, viewport, world_pos)
+}
+
+pub(super) fn project_monster_screen_bounds(
+    m: &M3MonsterSnapshot,
+    mesh: &mandrake_tag::mesh::MeshTag,
+    vp: &mandrake_view::camera::Mat4,
+    viewport: (u32, u32),
+    local_bounds: M3LocalBounds,
+) -> Option<ProjectedMonsterBounds> {
+    let feet = m3_fixed_to_world(mesh, m.x, m.y, m.z);
+    let scale = if m.scale > 0 {
+        f32::from(m.scale) / 256.0
+    } else {
+        1.0
+    };
+    let model = m3_model_matrix(feet, m.facing, scale);
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut min_depth = f32::INFINITY;
+    let mut any = false;
+    for corner in local_bounds.corners() {
+        let world = transform_point(&model, corner);
+        if let Some((sx, sy, depth)) = project_world_to_screen_vp(vp, viewport, world) {
+            min_x = min_x.min(sx);
+            max_x = max_x.max(sx);
+            min_y = min_y.min(sy);
+            max_y = max_y.max(sy);
+            min_depth = min_depth.min(depth);
+            any = true;
+        }
+    }
+    any.then_some(ProjectedMonsterBounds {
+        min_x,
+        max_x,
+        min_y,
+        max_y,
+        min_depth,
+    })
+}
+
+pub(super) fn monster_is_hidden_submerged_enemy(m: &M3MonsterSnapshot) -> bool {
+    m.submerged && m.team_index != 0
+}
+
+pub(super) fn pick_monster_at_screen<'a>(
+    monsters: &'a [M3MonsterSnapshot],
+    mesh: &mandrake_tag::mesh::MeshTag,
+    camera: &Camera,
+    viewport: (u32, u32),
+    cursor: (f32, f32),
+    slop_px: f32,
+    bounds: &M3PickBoundsCache,
+) -> Option<&'a M3MonsterSnapshot> {
+    let aspect = viewport.0 as f32 / viewport.1.max(1) as f32;
+    let vp = camera.view_proj_matrix(aspect);
+    let res_scale = (viewport.1 as f32 / 720.0).max(1.0);
+    let effective_slop = slop_px.max(0.0) * res_scale;
+    let min_w = 12.0 * res_scale;
+    let min_h = 16.0 * res_scale;
+
+    let mut best_direct: Option<(f32, &M3MonsterSnapshot)> = None;
+    let mut best_near: Option<(f32, f32, &M3MonsterSnapshot)> = None;
+
+    for m in monsters {
+        if !m.active || m.is_ambient || monster_is_hidden_submerged_enemy(m) {
+            continue;
+        }
+        let Some(proj) =
+            project_monster_screen_bounds(m, mesh, &vp, viewport, bounds.get(m.skmd_tag))
+        else {
+            continue;
+        };
+        let mut min_x = proj.min_x;
+        let mut max_x = proj.max_x;
+        let mut min_y = proj.min_y;
+        let mut max_y = proj.max_y;
+        if max_x - min_x < min_w {
+            let cx = 0.5 * (min_x + max_x);
+            min_x = cx - 0.5 * min_w;
+            max_x = cx + 0.5 * min_w;
+        }
+        if max_y - min_y < min_h {
+            let cy = 0.5 * (min_y + max_y);
+            min_y = cy - 0.5 * min_h;
+            max_y = cy + 0.5 * min_h;
+        }
+        let dx = (min_x - cursor.0).max(cursor.0 - max_x).max(0.0);
+        let dy = (min_y - cursor.1).max(cursor.1 - max_y).max(0.0);
+        let outside = dx.max(dy);
+        if outside <= 0.0 {
+            if best_direct.is_none_or(|(best_d, _)| proj.min_depth < best_d) {
+                best_direct = Some((proj.min_depth, m));
+            }
+        } else if outside <= effective_slop
+            && best_near.is_none_or(|(best_out, best_d, _)| {
+                outside < best_out || (outside == best_out && proj.min_depth < best_d)
+            })
+        {
+            best_near = Some((outside, proj.min_depth, m));
+        }
+    }
+    best_direct
+        .map(|(_, m)| m)
+        .or_else(|| best_near.map(|(_, _, m)| m))
+}
+
+pub(super) fn select_monsters_in_box(
+    monsters: &[M3MonsterSnapshot],
+    mesh: &mandrake_tag::mesh::MeshTag,
+    camera: &Camera,
+    viewport: (u32, u32),
+    rect: [f32; 4],
+    bounds: &M3PickBoundsCache,
+) -> Vec<i16> {
+    let min_x = rect[0].min(rect[2]);
+    let max_x = rect[0].max(rect[2]);
+    let min_y = rect[1].min(rect[3]);
+    let max_y = rect[1].max(rect[3]);
+    let aspect = viewport.0 as f32 / viewport.1.max(1) as f32;
+    let vp = camera.view_proj_matrix(aspect);
+    monsters
+        .iter()
+        .filter(|m| m.active && m.controllable && !m.is_ambient && m.team_index == 0)
+        .filter_map(|m| {
+            let proj =
+                project_monster_screen_bounds(m, mesh, &vp, viewport, bounds.get(m.skmd_tag))?;
+            (proj.max_x >= min_x
+                && proj.min_x <= max_x
+                && proj.max_y >= min_y
+                && proj.min_y <= max_y)
+                .then_some(m.monster_id)
+        })
+        .collect()
+}
+
+pub(super) fn select_same_type_on_screen(
+    monsters: &[M3MonsterSnapshot],
+    mesh: &mandrake_tag::mesh::MeshTag,
+    camera: &Camera,
+    viewport: (u32, u32),
+    unit_tag: FourCC,
+) -> Vec<i16> {
+    let vw = viewport.0 as f32;
+    let vh = viewport.1 as f32;
+    monsters
+        .iter()
+        .filter(|m| {
+            m.active
+                && m.controllable
+                && !m.is_ambient
+                && m.team_index == 0
+                && m.unit_tag == unit_tag
+        })
+        .filter_map(|m| {
+            let feet = m3_fixed_to_world(mesh, m.x, m.y, m.z);
+            let (sx, sy, _) = project_world_to_screen(camera, viewport, feet)?;
+            (sx >= 0.0 && sx <= vw && sy >= 0.0 && sy <= vh).then_some(m.monster_id)
+        })
+        .collect()
+}
+
+pub(super) fn command_for_bottom_button(
+    button_idx: usize,
+    unit_ids: Vec<i16>,
+) -> Option<M3PlayerCommand> {
+    if unit_ids.is_empty() {
+        return None;
+    }
+    match button_idx {
+        0 => Some(M3PlayerCommand::Special {
+            unit_ids,
+            target_id: None,
+            target_pos: None,
+        }),
+        1 | 6 => Some(M3PlayerCommand::Guard { unit_ids }),
+        2 | 5 => Some(M3PlayerCommand::Retreat { unit_ids }),
+        3 => Some(M3PlayerCommand::Stop { unit_ids }),
+        4 => Some(M3PlayerCommand::Scatter { unit_ids }),
+        7 => Some(M3PlayerCommand::Special {
+            unit_ids,
+            target_id: None,
+            target_pos: None,
+        }),
+        8..=17 => Some(M3PlayerCommand::Formation {
+            unit_ids,
+            formation: (button_idx - 8) as i16,
+        }),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct M3MouseState {
+    pub(super) cursor: (i32, i32),
+    pub(super) left: bool,
+    pub(super) right: bool,
+    pub(super) left_pressed: bool,
+    pub(super) right_pressed: bool,
+    pub(super) press_cursor: Option<(i32, i32)>,
+    pub(super) actions: ActionBuilder,
+}
+
+impl M3MouseState {
+    pub(super) fn press(&mut self, left: bool) {
+        self.press_cursor = Some(self.cursor);
+        if left {
+            self.left = true;
+            self.left_pressed = true;
+        } else {
+            self.right = true;
+            self.right_pressed = true;
+        }
+    }
+
+    pub(super) fn release(&mut self, left: bool) {
+        if left {
+            self.left = false;
+        } else {
+            self.right = false;
+        }
+    }
+
+    pub(super) fn clear_buttons(&mut self) {
+        self.left = false;
+        self.right = false;
+        self.left_pressed = false;
+        self.right_pressed = false;
+        self.press_cursor = None;
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        size: (u32, u32),
+        keys: &HeldKeys,
+        controls: &Controls,
+        clear_selection: bool,
+    ) -> selection_input::InputAction {
+        let cursor = self.press_cursor.take().unwrap_or(self.cursor);
+        let clamp = |v: i32, limit: u32| v.clamp(0, limit.saturating_sub(1) as i32) as i16;
+        let mods = keys.modifiers();
+        let state = PollState {
+            cursor: (clamp(cursor.0, size.0), clamp(cursor.1, size.1)),
+            left: self.left || self.left_pressed,
+            right: self.right || self.right_pressed,
+            alt: mods.alt,
+            option: keys.is_down(MythKey::OPTION),
+            control: mods.ctrl,
+            shift: mods.shift,
+            clear_selection,
+            attack_ground: controls.is_held(ControlAction::AttackGround, keys),
+        };
+        self.left_pressed = false;
+        self.right_pressed = false;
+        self.actions.poll(state)
+    }
+}
+
+pub(super) struct M3SelectionWorld<'a> {
+    pub(super) mesh: &'a mandrake_tag::mesh::MeshTag,
+    pub(super) camera: &'a Camera,
+    pub(super) viewport: (u32, u32),
+    pub(super) snap: &'a M3SimSnapshot,
+    pub(super) pick_bounds: &'a M3PickBoundsCache,
+    pub(super) selected: Vec<u32>,
+}
+
+impl SelectionWorld for M3SelectionWorld<'_> {
+    fn press_target(&mut self, cursor: (i16, i16)) -> PressTarget {
+        let pos = (f32::from(cursor.0), f32::from(cursor.1));
+        if let Some(m) = pick_monster_at_screen(
+            &self.snap.monsters,
+            self.mesh,
+            self.camera,
+            self.viewport,
+            pos,
+            8.0,
+            self.pick_bounds,
+        ) {
+            let id = u32::from(m.monster_id.max(0) as u16);
+            let pick = if m.controllable && m.team_index == 0 {
+                MonsterPick::own(id, self.selected.contains(&id))
+            } else {
+                MonsterPick::enemy(id)
+            };
+            return PressTarget::Unit(pick);
+        }
+        self.polygon_target(cursor)
+    }
+
+    fn band_units(&mut self, rect: PixelRect) -> Vec<u32> {
+        select_monsters_in_box(
+            &self.snap.monsters,
+            self.mesh,
+            self.camera,
+            self.viewport,
+            [
+                rect.left as f32,
+                rect.top as f32,
+                rect.right as f32,
+                rect.bottom as f32,
+            ],
+            self.pick_bounds,
+        )
+        .into_iter()
+        .filter_map(|id| (id >= 0).then_some(id as u32))
+        .collect()
+    }
+
+    fn gesture_point(&mut self, cursor: (i16, i16)) -> Option<(i32, i32)> {
+        let (origin, dir) = unproject_cursor(
+            f32::from(cursor.0),
+            f32::from(cursor.1),
+            self.viewport.0,
+            self.viewport.1,
+            self.camera,
+        );
+        let world = ray_terrain_intersection(origin, dir, self.mesh)?;
+        Some(world_to_m3_fixed(self.mesh, world))
+    }
+
+    fn unit_location(&mut self, id: u32) -> Option<(i32, i32)> {
+        let target_id = id as i16;
+        self.snap
+            .monsters
+            .iter()
+            .find(|m| m.active && m.monster_id == target_id)
+            .map(|m| (m.x, m.y))
+    }
+
+    fn same_type_flood(&mut self, base: u32) -> Vec<u32> {
+        let base_id = base as i16;
+        let Some(unit_tag) = self
+            .snap
+            .monsters
+            .iter()
+            .find(|m| m.active && m.monster_id == base_id)
+            .map(|m| m.unit_tag)
+        else {
+            return vec![base];
+        };
+        select_same_type_on_screen(
+            &self.snap.monsters,
+            self.mesh,
+            self.camera,
+            self.viewport,
+            unit_tag,
+        )
+        .into_iter()
+        .filter_map(|id| (id >= 0).then_some(id as u32))
+        .collect()
+    }
+
+    fn monster_visible(&mut self, id: u32) -> bool {
+        let target_id = id as i16;
+        self.snap
+            .monsters
+            .iter()
+            .any(|m| m.active && !monster_is_hidden_submerged_enemy(m) && m.monster_id == target_id)
+    }
+
+    fn all_controlled(&mut self, selection: &[u32]) -> bool {
+        selection.iter().all(|&id| {
+            let target_id = id as i16;
+            self.snap.monsters.iter().any(|m| {
+                m.active && m.controllable && m.team_index == 0 && m.monster_id == target_id
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    use super::super::hud_sync::*;
+
+    use super::super::picking::*;
+
+    use super::super::test_support::*;
+
+    #[test]
+    fn picking_box_select_and_same_type_selection() {
+        let map = test_map();
+        let camera = Camera::new([0.0, 0.0, 0.0], 18.0, 0.0, 0.7);
+        let viewport = (1280, 720);
+        let center_fixed = world_to_m3_fixed(&map.mesh.mesh, [0.0, 0.0, 0.0]);
+        let right_fixed = world_to_m3_fixed(&map.mesh.mesh, [2.0, 0.0, 0.0]);
+        let enemy_fixed = world_to_m3_fixed(&map.mesh.mesh, [-2.0, 0.0, 0.0]);
+
+        let monsters = vec![
+            make_monster(1, center_fixed.0, center_fixed.1, 0, true, *b"warr"),
+            make_monster(2, right_fixed.0, right_fixed.1, 0, true, *b"warr"),
+            make_monster(3, enemy_fixed.0, enemy_fixed.1, 1, false, *b"myrk"),
+        ];
+
+        let bounds = M3PickBoundsCache::default();
+        let (sx, sy, _) = project_world_to_screen(&camera, viewport, [0.0, 0.5, 0.0])
+            .expect("center monster projects on screen");
+        let picked = pick_monster_at_screen(
+            &monsters,
+            &map.mesh.mesh,
+            &camera,
+            viewport,
+            (sx, sy),
+            8.0,
+            &bounds,
+        )
+        .expect("picks center monster");
+        assert_eq!(picked.monster_id, 1);
+
+        let boxed = select_monsters_in_box(
+            &monsters,
+            &map.mesh.mesh,
+            &camera,
+            viewport,
+            [0.0, 0.0, 1280.0, 720.0],
+            &bounds,
+        );
+        assert_eq!(boxed, vec![1, 2]);
+
+        let same_type = select_same_type_on_screen(
+            &monsters,
+            &map.mesh.mesh,
+            &camera,
+            viewport,
+            FourCC::new(*b"warr"),
+        );
+        assert_eq!(same_type, vec![1, 2]);
+    }
+
+    #[test]
+    fn bottom_bar_order_mapping_and_facing_angle() {
+        assert_eq!(
+            command_for_bottom_button(3, vec![1, 2]),
+            Some(M3PlayerCommand::Stop {
+                unit_ids: vec![1, 2]
+            })
+        );
+        assert_eq!(
+            command_for_bottom_button(4, vec![1]),
+            Some(M3PlayerCommand::Scatter { unit_ids: vec![1] })
+        );
+        assert_eq!(
+            command_for_bottom_button(6, vec![1]),
+            Some(M3PlayerCommand::Guard { unit_ids: vec![1] })
+        );
+        assert_eq!(
+            command_for_bottom_button(5, vec![1]),
+            Some(M3PlayerCommand::Retreat { unit_ids: vec![1] })
+        );
+        assert_eq!(
+            command_for_bottom_button(12, vec![1, 2]),
+            Some(M3PlayerCommand::Formation {
+                unit_ids: vec![1, 2],
+                formation: 4,
+            })
+        );
+        assert_eq!(command_for_bottom_button(3, vec![]), None);
+
+        assert_eq!(facing_angle_between((0, 0), (512, 0)), 0);
+        assert_eq!(facing_angle_between((0, 0), (0, 512)), 0x4000);
+        assert_eq!(facing_angle_between((0, 0), (-512, 0)), 0x8000);
+        assert_eq!(facing_angle_between((0, 0), (0, -512)), 0xc000);
+    }
+
+    #[test]
+    fn world_to_m3_fixed_round_trip_and_raycast_matches_x_flip() {
+        let map = test_map();
+        let mesh = &map.mesh.mesh;
+        let half_w = f32::from(mesh.cell_width) * 0.5;
+        let half_d = f32::from(mesh.cell_height) * 0.5;
+
+        for &(fx, fy, fz) in &[
+            (0, 0, 0),
+            (512 * 16, 512 * 16, 0),
+            (512 * 5 + 128, 512 * 23 + 384, 512 * 2),
+            (512 * 31, 512, -256),
+        ] {
+            let w = m3_fixed_to_world(mesh, fx, fy, fz);
+            assert!((w[0] - (half_w - fx as f32 / 512.0)).abs() < 1e-4);
+            assert!((w[2] - (fy as f32 / 512.0 - half_d)).abs() < 1e-4);
+            let (rx, ry) = world_to_m3_fixed(mesh, w);
+            assert_eq!((rx, ry), (fx, fy));
+        }
+
+        let low_col = m3_fixed_to_world(mesh, 512 * 4, 512 * 16, 0);
+        let high_col = m3_fixed_to_world(mesh, 512 * 20, 512 * 16, 0);
+        assert!(low_col[0] > high_col[0]);
+
+        let camera = Camera::new([0.0, 0.0, 0.0], 18.0, 0.0, 0.7);
+        let viewport = (1280, 720);
+        let target_world = [3.5, 0.0, -2.5];
+        let (sx, sy, _) =
+            project_world_to_screen(&camera, viewport, target_world).expect("target projects");
+        let (origin, dir) = unproject_cursor(sx, sy, viewport.0, viewport.1, &camera);
+        let hit = ray_terrain_intersection(origin, dir, mesh).expect("ray hits terrain");
+        let expected = world_to_m3_fixed(mesh, target_world);
+        let actual = world_to_m3_fixed(mesh, hit);
+        assert!((actual.0 - expected.0).abs() <= 160);
+        assert!((actual.1 - expected.1).abs() <= 160);
+    }
+
+    #[test]
+    fn picking_hits_feet_torso_and_head_at_1080p_and_4k_zoomed_in() {
+        let map = test_map();
+        let mesh = &map.mesh.mesh;
+        let skmd_id = FourCC::new(*b"tall");
+        let mut bounds = M3PickBoundsCache::default();
+        bounds.by_skmd.insert(
+            skmd_id,
+            Some(M3LocalBounds {
+                min: [-0.5, 0.0, -0.5],
+                max: [0.5, 2.2, 0.5],
+            }),
+        );
+
+        let pos_fixed = world_to_m3_fixed(mesh, [0.0, 0.0, 0.0]);
+        let mut unit = make_monster(7, pos_fixed.0, pos_fixed.1, 0, true, *b"warr");
+        unit.skmd_tag = Some(skmd_id);
+        unit.scale = 384;
+        let monsters = vec![unit];
+
+        for &(vw, vh) in &[(1920u32, 1080u32), (3840u32, 2160u32)] {
+            let viewport = (vw, vh);
+            let camera = Camera::new([0.0, 1.5, 0.0], 7.0, 0.0, 0.35);
+            let vp = camera.view_proj_matrix(vw as f32 / vh as f32);
+            let proj = project_monster_screen_bounds(
+                &monsters[0],
+                mesh,
+                &vp,
+                viewport,
+                bounds.get(monsters[0].skmd_tag),
+            )
+            .expect("unit bounds project on screen");
+            let screen_h = proj.max_y - proj.min_y;
+            assert!(
+                screen_h > 150.0,
+                "expected zoomed-in height > 150px at {vw}x{vh}, got {screen_h:.1}"
+            );
+
+            for &(label, wy) in &[("feet", 0.1), ("torso", 1.65), ("head", 3.2)] {
+                let (sx, sy, _) = project_world_to_screen(&camera, viewport, [0.0, wy, 0.0])
+                    .expect("sample point projects");
+                let hit = pick_monster_at_screen(
+                    &monsters,
+                    mesh,
+                    &camera,
+                    viewport,
+                    (sx, sy),
+                    0.0,
+                    &bounds,
+                );
+                assert_eq!(
+                    hit.map(|m| m.monster_id),
+                    Some(7),
+                    "expected hit at {label} ({sx:.1}, {sy:.1}) on {vw}x{vh} (h={screen_h:.1})"
+                );
+            }
+
+            let miss_points = [
+                (proj.min_x - 80.0, 0.5 * (proj.min_y + proj.max_y)),
+                (proj.max_x + 80.0, 0.5 * (proj.min_y + proj.max_y)),
+                (0.5 * (proj.min_x + proj.max_x), proj.min_y - 80.0),
+                (0.5 * (proj.min_x + proj.max_x), proj.max_y + 80.0),
+            ];
+            for (mx, my) in miss_points {
+                assert!(
+                    pick_monster_at_screen(
+                        &monsters,
+                        mesh,
+                        &camera,
+                        viewport,
+                        (mx, my),
+                        8.0,
+                        &bounds
+                    )
+                    .is_none(),
+                    "expected miss at ({mx:.1}, {my:.1}) outside bounds on {vw}x{vh}"
+                );
+            }
+
+            let head_box = [
+                proj.min_x + 5.0,
+                proj.min_y + 5.0,
+                proj.max_x - 5.0,
+                proj.min_y + 25.0,
+            ];
+            assert_eq!(
+                select_monsters_in_box(&monsters, mesh, &camera, viewport, head_box, &bounds),
+                vec![7]
+            );
+            let miss_box = [
+                proj.max_x + 40.0,
+                proj.min_y,
+                proj.max_x + 120.0,
+                proj.max_y,
+            ];
+            assert!(
+                select_monsters_in_box(&monsters, mesh, &camera, viewport, miss_box, &bounds)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn picking_prefers_closer_overlapping_unit_and_direct_hit_over_slop() {
+        let map = test_map();
+        let mesh = &map.mesh.mesh;
+        let bounds = M3PickBoundsCache::default();
+        let viewport = (1920, 1080);
+        let camera = Camera::new([0.0, 0.8, 0.0], 10.0, 0.0, 0.25);
+
+        let near_fixed = world_to_m3_fixed(mesh, [0.0, 0.0, 1.0]);
+        let far_fixed = world_to_m3_fixed(mesh, [0.0, 0.0, -1.0]);
+        let near = make_monster(10, near_fixed.0, near_fixed.1, 0, true, *b"warr");
+        let far = make_monster(20, far_fixed.0, far_fixed.1, 1, false, *b"myrk");
+
+        let (sx, sy, _) = project_world_to_screen(&camera, viewport, [0.0, 0.9, 1.0])
+            .expect("near torso projects");
+        for order in [
+            &[far.clone(), near.clone()][..],
+            &[near.clone(), far.clone()][..],
+        ] {
+            let picked =
+                pick_monster_at_screen(order, mesh, &camera, viewport, (sx, sy), 8.0, &bounds)
+                    .expect("picks overlapping unit");
+            assert_eq!(picked.monster_id, 10);
+        }
+
+        let mut tall_far = far;
+        tall_far.scale = 512;
+        let (head_x, head_y, _) = project_world_to_screen(&camera, viewport, [0.0, 3.4, -1.0])
+            .expect("tall far head projects");
+        let pair = [near, tall_far];
+        let picked_head = pick_monster_at_screen(
+            &pair,
+            mesh,
+            &camera,
+            viewport,
+            (head_x, head_y),
+            8.0,
+            &bounds,
+        )
+        .expect("direct hit on tall far head");
+        assert_eq!(picked_head.monster_id, 20);
+    }
+
+    #[test]
+    fn submerged_enemy_hidden_from_picking_and_hud_while_allied_and_surfaced_visible() {
+        let map = test_map();
+        let viewport = (1024u32, 768u32);
+        let camera = Camera {
+            target: [0.0, 0.0, 0.0],
+            distance: 20.0,
+            pitch: 0.7,
+            ..Default::default()
+        };
+
+        let mut submerged_enemy = make_monster(1, 0, 0, 1, false, *b"wigh");
+        submerged_enemy.submerged = true;
+        let surfaced_enemy = make_monster(2, 2048, 0, 1, false, *b"wigh");
+        let mut submerged_ally = make_monster(3, -2048, 0, 0, true, *b"berz");
+        submerged_ally.submerged = true;
+
+        let snap = test_snapshot(vec![
+            submerged_enemy.clone(),
+            surfaced_enemy.clone(),
+            submerged_ally.clone(),
+        ]);
+
+        let hud_units = hud_units_from_snapshot(&map.mesh.mesh, &snap, &[], None);
+        assert_eq!(
+            hud_units.len(),
+            2,
+            "submerged enemy must be omitted from HUD units while surfaced enemy and submerged ally remain"
+        );
+        assert!(hud_units.iter().any(|u| u.team == 1 && !u.submerged));
+        assert!(hud_units.iter().any(|u| u.team == 0 && u.submerged));
+
+        let bounds = M3PickBoundsCache::default();
+        let project_center = |m: &M3MonsterSnapshot| {
+            let feet = m3_fixed_to_world(&map.mesh.mesh, m.x, m.y, m.z);
+            let (sx, sy, _) =
+                project_world_to_screen(&camera, viewport, feet).expect("project monster");
+            (sx, sy)
+        };
+
+        let sub_enemy_px = project_center(&submerged_enemy);
+        assert!(
+            pick_monster_at_screen(
+                &snap.monsters,
+                &map.mesh.mesh,
+                &camera,
+                viewport,
+                sub_enemy_px,
+                6.0,
+                &bounds,
+            )
+            .is_none(),
+            "submerged enemy must not be pickable"
+        );
+
+        let surf_enemy_px = project_center(&surfaced_enemy);
+        assert_eq!(
+            pick_monster_at_screen(
+                &snap.monsters,
+                &map.mesh.mesh,
+                &camera,
+                viewport,
+                surf_enemy_px,
+                6.0,
+                &bounds,
+            )
+            .map(|m| m.monster_id),
+            Some(2),
+            "surfaced enemy must be pickable"
+        );
+
+        let sub_ally_px = project_center(&submerged_ally);
+        assert_eq!(
+            pick_monster_at_screen(
+                &snap.monsters,
+                &map.mesh.mesh,
+                &camera,
+                viewport,
+                sub_ally_px,
+                6.0,
+                &bounds,
+            )
+            .map(|m| m.monster_id),
+            Some(3),
+            "submerged allied unit must remain pickable"
+        );
+
+        let mut world = M3SelectionWorld {
+            mesh: &map.mesh.mesh,
+            camera: &camera,
+            viewport,
+            snap: &snap,
+            pick_bounds: &bounds,
+            selected: Vec::new(),
+        };
+        assert!(!world.monster_visible(1));
+        assert!(world.monster_visible(2));
+        assert!(world.monster_visible(3));
+    }
+}

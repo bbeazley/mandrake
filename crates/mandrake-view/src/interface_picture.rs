@@ -61,12 +61,23 @@ impl PrologueGpuLayer<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct BackdropGpuLayer<'a> {
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: &'a [u8],
+    pub uv_crop: [f32; 4],
+}
+
 pub struct MenuCanvas<'a> {
     pub canvas: &'a Bitmap32,
     pub revision: u64,
     pub size: (u32, u32),
+    pub backdrop: Option<BackdropGpuLayer<'a>>,
     pub prologue: Option<PrologueGpuLayer<'a>>,
     pub scroll: Option<(Rect, f32, i32, bool)>,
+    pub fade_to_black: f32,
 }
 
 #[derive(Debug, Clone, Copy)]

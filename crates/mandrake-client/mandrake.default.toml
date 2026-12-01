@@ -484,6 +484,12 @@ darkness = 0.8
 ambient_color = [0.76, 0.75, 0.77]
 light_intensity = 0.55
 
+# TFL, The Road North: the same overcast, rainy late afternoon over the marsh.
+[lighting.tfl.map.3mll]
+darkness = 0.8
+ambient_color = [0.76, 0.75, 0.77]
+light_intensity = 0.55
+
 # ---------------------------------------------------------------------------------------------
 # [water]: the enhanced water (--water enhanced), off by default (read at each map's load). An
 # unknown key or a bad value is logged and skipped.

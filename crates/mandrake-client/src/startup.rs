@@ -511,6 +511,87 @@ mod tests {
     }
 
     #[test]
+    fn enhancement_packs_auto_discover_and_explicit_precedence() {
+        let root =
+            std::env::temp_dir().join(format!("m2-enhancement-packs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tags_dir = root.join("tags");
+        let plugins_dir = root.join("plugins");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        let archive = tags_dir.join("small install");
+        std::fs::write(&archive, []).unwrap();
+
+        let write_mono = |name: &str, header_type: i16| {
+            let mut buf = [0u8; mandrake_tag::header::SBMonoHeader::SIZE];
+            buf[0..2].copy_from_slice(&header_type.to_be_bytes());
+            let path = plugins_dir.join(name);
+            std::fs::write(&path, buf).unwrap();
+            path
+        };
+
+        let pack_b = write_mono("Pack B", 6);
+        let pack_a = write_mono("Pack A", 6);
+        let _game_plugin = write_mono("Game Mod", 2);
+
+        assert!(
+            crate::map_load::enhancement_packs(&archive, &[], false).is_empty(),
+            "off by default when auto_discover is false"
+        );
+        assert!(
+            crate::map_load::enhancement_packs(&archive, &["Game Mod".to_owned()], false)
+                .is_empty(),
+            "non-enhancement plugin is not returned"
+        );
+
+        let auto = crate::map_load::enhancement_packs(&archive, &[], true);
+        assert_eq!(
+            auto,
+            vec![
+                ("Pack A".to_owned(), pack_a.clone()),
+                ("Pack B".to_owned(), pack_b.clone()),
+            ],
+            "auto-discovers all TYPE_ENHANCEMENT packs sorted deterministically"
+        );
+        assert!(
+            game_plugin_names(None, &[], &auto).is_empty(),
+            "auto-discovered enhancement packs never enter the simulation plugin list"
+        );
+
+        let game_only = vec!["Game Mod".to_owned()];
+        let auto_with_game = crate::map_load::enhancement_packs(&archive, &game_only, true);
+        assert_eq!(auto_with_game, auto);
+        assert_eq!(
+            game_plugin_names(None, &game_only, &auto_with_game),
+            game_only,
+            "game plugins stay in the simulation list while enhancement packs stay out"
+        );
+
+        let explicit_args = vec!["pack b".to_owned(), "Game Mod".to_owned()];
+        let explicit = crate::map_load::enhancement_packs(&archive, &explicit_args, true);
+        assert_eq!(
+            explicit,
+            vec![("pack b".to_owned(), pack_b.clone())],
+            "explicit --plugin enhancement pack takes precedence over auto-discovery"
+        );
+        assert_eq!(
+            game_plugin_names(None, &explicit_args, &explicit),
+            game_only,
+            "explicit enhancement pack is stripped from the simulation plugin list"
+        );
+
+        let reversed_args = vec!["Pack B".to_owned(), "Pack A".to_owned()];
+        let reversed = crate::map_load::enhancement_packs(&archive, &reversed_args, true);
+        assert_eq!(
+            reversed,
+            vec![("Pack B".to_owned(), pack_b), ("Pack A".to_owned(), pack_a),],
+            "explicit --plugin order is preserved"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn solo_simulation_sets_carried_initializers_and_rankings() {
         let mut args = Args::try_parse_from(["mandrake", "--play", "l1"]).unwrap();
         let ranking = PermanentRanking {

@@ -180,6 +180,7 @@ enum Shown {
     NetBarrier,
     NetEnd,
     NetNotice(notice::Kind),
+    Preferences,
 }
 
 const NARRATION_STYLE: BriefingStyle = BriefingStyle {
@@ -260,8 +261,10 @@ impl TflDialogs {
             canvas: &self.static_canvas,
             revision: self.static_revision,
             size: CANVAS,
+            backdrop: None,
             prologue,
             scroll: self.prologue_scroll,
+            fade_to_black: 0.0,
         }
     }
 
@@ -301,6 +304,7 @@ impl TflDialogs {
             Screen::Net(NetScreen::EndBarrier { .. }) => Shown::NetBarrier,
             Screen::Net(n) if let Some(kind) = notice::kind(&n) => Shown::NetNotice(kind),
             Screen::Net(n) if net::is_tfl_screen(&n) => Shown::Net,
+            Screen::Preferences(_) => Shown::Preferences,
             _ => return out,
         };
         self.stack.place((CANVAS.0 as i32, CANVAS.1 as i32));
@@ -342,7 +346,8 @@ impl TflDialogs {
             | Shown::NetLobby
             | Shown::NetBarrier
             | Shown::NetEnd
-            | Shown::NetNotice(_) => {
+            | Shown::NetNotice(_)
+            | Shown::Preferences => {
                 self.shared_frame(&screen, input, now_tick, ticks as i32, &hits, &mut out);
             }
         }
@@ -426,6 +431,21 @@ impl TflDialogs {
             Screen::MainMenu(menu) => {
                 self.main =
                     main_menu::open_with(&layout(tfl), menu, &mut self.res, &mut self.stack);
+            }
+            Screen::Preferences(prefs) => {
+                let menu = MainMenu {
+                    preferences: true,
+                    ..behind(tfl)
+                };
+                if let Some(d) = main_menu::dialog(&layout(tfl), &menu, &mut self.res) {
+                    self.stack.push(d);
+                }
+                self.shared = crate::screens::preferences::open_modal(
+                    prefs,
+                    true,
+                    &mut self.res,
+                    &mut self.stack,
+                );
             }
             Screen::NewGame(new_game) => {
                 if let Some(d) = main_menu::dialog(&layout(tfl), &behind(tfl), &mut self.res) {
@@ -811,8 +831,10 @@ impl TflProgressScreen {
             canvas: &self.canvas,
             revision: self.revision,
             size: CANVAS,
+            backdrop: None,
             prologue: None,
             scroll: None,
+            fade_to_black: 0.0,
         }
     }
 }

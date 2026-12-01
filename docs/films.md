@@ -5,7 +5,9 @@ This part covers the crate `mandrake-rec` (`crates/mandrake-rec`, crate name `ma
 film is replayed through `mandrake-sim`, how the SYNC command in a film is used to detect divergence
 (a "SYNC miss"), and the saved game file, which is a film with one more block. The inspection
 tool `tools/m2-rec-dump` is described at the end. TFL films share the command stream but have
-their own header; they live in `mandrake_rec::tfl` and are described in [tfl.md](tfl.md).
+their own header; they live in `mandrake_rec::tfl` and are described in [tfl.md](tfl.md). Myth III
+films and saves also share the command stream with a `0x13a8`-byte header and 320x240 thumbnail;
+they live in `mandrake_rec::m3` and are described in [myth3.md](myth3.md).
 
 Everything in these files is **big-endian**. Strings are Mac Roman bytes
 (`mandrake_rec::mac_roman`, re-exported from `mandrake_common`), NUL-terminated inside fixed fields. Decoding
@@ -28,6 +30,7 @@ replay options).
 | `mandrake_rec::writer` | `Recorder`, `NewGameData`, `SoloNewGame`, `recording_header`, the tag header, file naming, payload encoders |
 | `mandrake_rec::saved_game` | `SavedGame`, `SavedGameHeader`, `Snapshot`, `ConsoleLine` |
 | `mandrake_rec::tfl` | TFL films (`TflFilmHeader`, `TflNewGame`, `tfl_recording_header`), see [tfl.md](tfl.md) |
+| `mandrake_rec::m3` | Myth III films and saves (`M3Recording`, `M3RecordingHeader`, `M3Thumbnail`, `M3MonsterInitializer`, `decode_m3_command`), see [myth3.md](myth3.md) |
 
 `mandrake-rec` depends only on `mandrake-common`, `mandrake-math`, `byteorder`, `thiserror`, `tracing` and `serde`.
 It never reads game data; every function works on bytes. Parse errors are

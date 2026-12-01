@@ -5,6 +5,7 @@ use crate::progress::VisitedLevel;
 use crate::screen::{LevelEntry, PostgameExits};
 
 pub const TUTORIAL: FourCC = FourCC(*b"00tm");
+pub const M3_TUTORIAL: FourCC = FourCC(*b"00tr");
 pub const FALLBACK_POST_ART: FourCC = FourCC(*b"inge");
 const AMBIENT_WIN: FourCC = FourCC(*b"wisc");
 const AMBIENT_LOSS: FourCC = FourCC(*b"losc");
@@ -147,6 +148,14 @@ pub const TFL_EPILOGUE: EpilogueRules = EpilogueRules {
     fallback_art: None,
     ambient_win: FourCC(*b"scwi"),
     ambient_loss: FourCC(*b"sclo"),
+    quit_on_win: true,
+};
+
+pub const M3_EPILOGUE: EpilogueRules = EpilogueRules {
+    tutorial: Some(M3_TUTORIAL),
+    fallback_art: None,
+    ambient_win: FourCC([0; 4]),
+    ambient_loss: FourCC([0; 4]),
     quit_on_win: true,
 };
 

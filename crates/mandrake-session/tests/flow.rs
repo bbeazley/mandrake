@@ -125,9 +125,9 @@ fn the_menu_comes_first_and_buttons_with_no_feature_are_disabled() {
     let Screen::MainMenu(menu) = s.screen() else {
         panic!("not the menu");
     };
-    assert!(menu.new_game && menu.tutorial);
+    assert!(menu.new_game && menu.tutorial && menu.preferences);
     assert!(!menu.multiplayer && !menu.saved_games && !menu.films);
-    assert!(!menu.intro && !menu.preferences);
+    assert!(!menu.intro);
     assert_eq!(menu.music[0].tag, FourCC(*b"mamm"));
     assert!(s.front_end_has_input());
 }
@@ -138,6 +138,40 @@ fn menu_new_game_opens_new_game_and_asks_nothing() {
     s.act(Action::NewGame { all_levels: false });
     assert!(matches!(s.screen(), Screen::NewGame(_)));
     assert!(s.take_requests().is_empty());
+}
+
+#[test]
+fn menu_preferences_open_cancel_and_save() {
+    let mut s = session();
+    let initial = mandrake_session::PreferencesState {
+        master_volume_pct: 80,
+        ..Default::default()
+    };
+    s.set_preferences(initial.clone());
+
+    s.act(Action::OpenPreferences);
+    assert_eq!(s.screen(), Screen::Preferences(&initial));
+    assert!(s.take_requests().is_empty());
+
+    s.act(Action::CancelPreferences);
+    assert!(matches!(s.screen(), Screen::MainMenu(_)));
+    assert!(s.take_requests().is_empty());
+
+    s.act(Action::OpenPreferences);
+    let mut updated = initial.clone();
+    updated.apply_preset(mandrake_session::PreferencesPreset::TwiceBornHd);
+    assert_eq!(
+        updated.preset(),
+        mandrake_session::PreferencesPreset::TwiceBornHd
+    );
+    updated.master_volume_pct = 125;
+    s.act(Action::SavePreferences(Box::new(updated.clone())));
+    assert!(matches!(s.screen(), Screen::MainMenu(_)));
+    assert_eq!(s.preferences(), &updated);
+    assert_eq!(
+        s.take_requests(),
+        vec![Request::SavePreferences(Box::new(updated))]
+    );
 }
 
 #[test]

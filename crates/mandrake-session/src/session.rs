@@ -15,6 +15,8 @@ use crate::screen::{
     INTRO_CUTSCENE, MainMenu, Narration, NewGame, Overlay, Paused, Postgame, RenameFilm, Restoring,
     SaveFilm, SaveGame, SavedGames, Screen,
 };
+#[path = "m3_flow.rs"]
+mod m3_flow;
 #[path = "net_flow.rs"]
 mod net_flow;
 #[path = "tfl_flow.rs"]
@@ -55,6 +57,8 @@ pub struct Session {
     game_kind: crate::net::GameKind,
     tfl_data: crate::net::DataChecksums,
     tfl: Option<Box<crate::tfl::TflGame>>,
+    m3: Option<Box<crate::m3::M3Game>>,
+    preferences: crate::preferences::PreferencesState,
 }
 
 #[derive(Debug)]
@@ -105,6 +109,7 @@ enum State {
     Restoring(Restoring),
     Cutscene(Cutscene, AfterFilm),
     Net(net_flow::NetState),
+    Preferences,
     Quit,
 }
 
@@ -143,7 +148,7 @@ impl Session {
             saved_games: false,
             films: false,
             intro: false,
-            preferences: false,
+            preferences: true,
             music: catalog.menu_music.clone(),
         };
         let game = GameSetup {
@@ -182,7 +187,17 @@ impl Session {
             game_kind: crate::net::GameKind::Myth2,
             tfl_data: [0, mandrake_net::tfl::NO_PLUGIN],
             tfl: None,
+            m3: None,
+            preferences: crate::preferences::PreferencesState::default(),
         }
+    }
+
+    pub fn set_preferences(&mut self, preferences: crate::preferences::PreferencesState) {
+        self.preferences = preferences;
+    }
+
+    pub fn preferences(&self) -> &crate::preferences::PreferencesState {
+        &self.preferences
     }
 
     pub fn set_tfl(&mut self, data: crate::net::DataChecksums) {
@@ -226,11 +241,17 @@ impl Session {
             State::Net(state) => {
                 Screen::Net(net_flow::screen(state, self.net.as_ref(), self.show_ping))
             }
+            State::Preferences => Screen::Preferences(&self.preferences),
             State::Quit => Screen::Quit,
         }
     }
 
     pub fn act(&mut self, action: Action) {
+        if self.m3.is_some() {
+            self.m3_act(action);
+            self.save_progress_if_changed();
+            return;
+        }
         let tfl_net = self.tfl.is_some() && self.tfl_networked(Some(&action));
         if self.tfl.is_some() && !tfl_net {
             self.tfl_act(action);
@@ -282,6 +303,22 @@ impl Session {
                 Action::CloseReport => self.state = State::MainMenu,
                 action => tracing::debug!(?action, screen = "film report", "session: ignored"),
             },
+            State::Preferences => match action {
+                Action::SavePreferences(prefs) => {
+                    self.preferences = *prefs;
+                    self.requests
+                        .push(Request::SavePreferences(Box::new(self.preferences.clone())));
+                    self.state = State::MainMenu;
+                }
+                Action::SaveControls(controls) => {
+                    self.preferences.controls = *controls;
+                    self.requests.push(Request::SaveControls(Box::new(
+                        self.preferences.controls.clone(),
+                    )));
+                }
+                Action::CancelPreferences | Action::Cancel => self.state = State::MainMenu,
+                action => tracing::debug!(?action, screen = "preferences", "session: ignored"),
+            },
             state => {
                 tracing::debug!(?action, screen = state.name(), "session: ignored");
             }
@@ -303,6 +340,9 @@ impl Session {
             }
             Action::ReplayIntro if self.main_menu.intro => {
                 self.play_cutscene(INTRO_CUTSCENE.to_owned(), AfterFilm::MainMenu);
+            }
+            Action::OpenPreferences if self.main_menu.preferences => {
+                self.state = State::Preferences;
             }
             Action::Quit => {
                 self.state = State::Quit;
@@ -646,7 +686,9 @@ impl Session {
                     if matches!(self.state, State::Playing(_)) {
                         self.requests.push(Request::DropGame);
                     }
-                    if self.tfl.is_some() {
+                    if self.m3.is_some() {
+                        self.m3_continue_saved_game(&save);
+                    } else if self.tfl.is_some() {
                         self.tfl_continue_saved_game(&save);
                     } else {
                         self.continue_saved_game(&save);
@@ -659,6 +701,11 @@ impl Session {
     }
 
     pub fn game_event(&mut self, event: GameEvent) {
+        if self.m3.is_some() {
+            self.m3_event(event);
+            self.save_progress_if_changed();
+            return;
+        }
         if self.tfl.is_some() {
             if matches!(event, GameEvent::Net(_)) || self.tfl_networked(None) {
                 self.myth2_game_event(event);
@@ -766,7 +813,7 @@ impl Session {
     }
 
     fn save_film_as(&mut self, name: crate::text::Text) {
-        let is_tfl = self.tfl.is_some();
+        let no_ext = self.tfl.is_some() || self.m3.is_some();
         let prompt = match &mut self.state {
             State::Postgame(after) => &mut after.screen.save_film,
             State::Films(films) => &mut films.save_film,
@@ -775,7 +822,7 @@ impl Session {
         let Some(open) = prompt else {
             return;
         };
-        let ok = if is_tfl {
+        let ok = if no_ext {
             !name.0.eq_ignore_ascii_case(films::tfl::LAST_RECORDING_FILE)
                 && !name.0.eq_ignore_ascii_case(&open.last_name.0)
                 && saves::save_name_ok(&name.0)
@@ -833,7 +880,7 @@ impl Session {
         let Some((_, film)) = self.chosen_film() else {
             return;
         };
-        let initial = if self.tfl.is_some() {
+        let initial = if self.tfl.is_some() || self.m3.is_some() {
             film.file_name.clone()
         } else {
             films::display_name(&film.file_name)
@@ -849,8 +896,8 @@ impl Session {
     }
 
     fn rename_film_as(&mut self, name: &crate::text::Text) {
-        let is_tfl = self.tfl.is_some();
-        let ok = if is_tfl {
+        let no_ext = self.tfl.is_some() || self.m3.is_some();
+        let ok = if no_ext {
             !name.0.eq_ignore_ascii_case(films::tfl::LAST_RECORDING_FILE)
                 && saves::save_name_ok(&name.0)
         } else {
@@ -884,7 +931,7 @@ impl Session {
             self.renamed(None);
             return;
         }
-        self.rename_tag_name = if is_tfl {
+        self.rename_tag_name = if no_ext {
             mandrake_rec::writer::save_names(&name.0)
                 .map(|(tag_name, _, _)| crate::text::Text(tag_name))
         } else {
@@ -1003,6 +1050,8 @@ impl Session {
         if let State::Playing(overlay) = &mut self.state {
             *overlay = None;
             self.requests.push(Request::SetPaused(false));
+        } else if self.m3.is_some() {
+            self.m3_main_menu();
         } else {
             self.state = State::MainMenu;
         }
@@ -1663,6 +1712,7 @@ impl State {
             State::Restoring(_) => "restoring",
             State::Cutscene(..) => "cutscene",
             State::Net(state) => net_flow::name(state),
+            State::Preferences => "preferences",
             State::Quit => "quit",
         }
     }

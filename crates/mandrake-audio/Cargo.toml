@@ -5,3 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+nanomp3.workspace = true
+
+[dev-dependencies]
+mandrake-common.workspace = true
+mandrake-tag.workspace = true

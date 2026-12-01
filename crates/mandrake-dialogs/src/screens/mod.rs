@@ -1,5 +1,6 @@
 pub mod briefing;
 pub mod campaign_end;
+pub mod controls;
 pub mod end_barrier;
 pub mod film_manage;
 pub mod film_report;
@@ -19,6 +20,7 @@ pub mod paused;
 pub mod plugins_download;
 pub mod plugins_missing;
 pub mod postgame;
+pub mod preferences;
 pub mod restoring;
 pub mod save_film;
 pub mod save_game;
@@ -74,6 +76,7 @@ pub enum ScreenKind {
     NetPostgame,
     EndBarrier,
     Net,
+    Preferences,
     Quit,
 }
 
@@ -122,6 +125,7 @@ impl ScreenKind {
             Screen::Net(NetScreen::Postgame(..)) => Self::NetPostgame,
             Screen::Net(NetScreen::EndBarrier { .. }) => Self::EndBarrier,
             Screen::Net(_) => Self::Net,
+            Screen::Preferences(_) => Self::Preferences,
             Screen::Quit => Self::Quit,
         }
     }
@@ -187,6 +191,7 @@ pub fn open(
         Screen::Net(net @ NetScreen::GameOptions(_)) => game_options::open(net, res, stack),
         Screen::Net(net @ NetScreen::Postgame(..)) => net_postgame::open(net, res, stack),
         Screen::Net(NetScreen::EndBarrier { .. }) => end_barrier::open(res, stack),
+        Screen::Preferences(data) => preferences::open(data, res, stack),
         Screen::Playing { overlay: None } | Screen::Cutscene(_) | Screen::Net(_) | Screen::Quit => {
             None
         }

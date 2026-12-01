@@ -356,9 +356,6 @@ fn opens_hidden() -> bool {
     opens_hidden_on(std::env::consts::OS)
 }
 
-// On Windows, winit shows the window at its initial size before switching to fullscreen and
-// initializing the GPU, flashing a white box. Other platforms stay visible (Wayland won't
-// configure a hidden window).
 fn opens_hidden_on(os: &str) -> bool {
     os == "windows"
 }
@@ -918,8 +915,6 @@ impl ShellHost {
             }
             return;
         }
-        // Only switch surface format live when both old and new surfaces are canvas-backed,
-        // keeping all scene and interface pipelines valid on CANVAS_FORMAT.
         if gpu.canvas.is_some()
             && window_surface::SurfaceFormats::choose(desired.format, false).canvas()
         {
@@ -1101,6 +1096,21 @@ impl ShellHost {
             .then_some(Fullscreen::Borderless(None));
         info!("Fullscreen: {}", if next.is_some() { "on" } else { "off" });
         window.set_fullscreen(next);
+    }
+
+    pub(super) fn set_fullscreen(&mut self, fullscreen: bool) {
+        self.fullscreen_setting = fullscreen;
+        let Some(window) = &self.window else {
+            return;
+        };
+        if self.args.frame_budget.is_some() || cfg!(target_arch = "wasm32") {
+            return;
+        }
+        if window.fullscreen().is_some() != fullscreen {
+            let next = fullscreen.then_some(Fullscreen::Borderless(None));
+            info!("Fullscreen: {}", if fullscreen { "on" } else { "off" });
+            window.set_fullscreen(next);
+        }
     }
 
     fn fullscreen_key(&mut self, event: &WindowEvent) -> bool {

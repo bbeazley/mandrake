@@ -57,6 +57,11 @@ pub enum UiEvent {
     },
     /// Typed text, for an edit box.
     Text(char),
+    /// Physical key by Myth II engine key code (0..100), for keybinding capture.
+    RawKey {
+        code: u8,
+        pressed: bool,
+    },
     Wheel(i32),
 }
 

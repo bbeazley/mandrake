@@ -4,6 +4,7 @@
 pub(crate) mod binary;
 pub mod command;
 pub mod header;
+pub mod m3;
 #[cfg(test)]
 #[path = "../../mandrake-common/tests/support/require_data.rs"]
 pub(crate) mod test_data;

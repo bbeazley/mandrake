@@ -9,8 +9,9 @@ reasons are written down.
 
 Use the Nix dev shell from `flake.nix` (`nix develop`), or install what it lists. It provides
 stable Rust with the `wasm32-unknown-unknown` target, `wasm-bindgen-cli` pinned to the crate
-version, binaryen, nasm, and the Vulkan, Wayland, X11 and ALSA libraries. `MYTH2_DATA_DIR` names
-the Myth II 1.8.5 folder you supply. The game data is not part of this repository.
+version, binaryen, nasm, and the Vulkan, Wayland, X11 and ALSA libraries. `MYTH2_DATA_DIR`,
+`TFL_DATA_DIR`, and `MYTH3_DATA_DIR` name the Myth II 1.8.5, TFL 1.5, and Myth III 1.3.1 folders
+you supply. The game data is not part of this repository.
 
 ```bash
 cargo build --workspace
@@ -23,21 +24,25 @@ cargo test -p mandrake-sim                                            # while wo
 
 Rules for builds and tests:
 
-- The tests in this tree need no game data, so they pass with `MYTH2_DATA_DIR` unset.
+- The tests in this tree need no game data, so they pass with `MYTH2_DATA_DIR`, `TFL_DATA_DIR`,
+  and `MYTH3_DATA_DIR` unset.
 - When you add a test, keep it self-contained. If it needs input, use a small synthetic fixture
   inside the crate.
-- `mandrake-sim`'s integration tests are one binary, `crates/mandrake-sim/tests/all/main.rs`. A new file in
-  `tests/all/` runs only if `main.rs` lists it with a `mod` line.
+- Integration tests for each sim crate are one binary each: `crates/mandrake-sim/tests/all/main.rs`,
+  `crates/mandrake-tfl-sim/tests/all/main.rs` (except `tests/float_targets.rs`), and
+  `crates/mandrake-m3-sim/tests/all/main.rs`. A new file in `tests/all/` runs only if `main.rs`
+  lists it with a `mod` line.
 - Run the client with your data (see [README.md](README.md)), for example:
   `cargo run --release -p mandrake-client -- --archive "$MYTH2_DATA_DIR/tags/small install"`.
 
 ## Determinism: what must not change
 
-The simulation must make the same decisions as the original 1.8.5 engine, in the same order, with
+The simulation must make the same decisions as the original engine, in the same order, with
 the same random draws. Films recorded by the original game must replay to their end, and network
-games with original peers must not go out of sync. Any change to `mandrake-sim`, `mandrake-tfl-sim`, `mandrake-rec`,
-`mandrake-math` or the parts of `mandrake-tag` that the sim reads (unit, projectile, object and mesh
-definitions) needs a film check.
+games with original 1.8.5 peers must not go out of sync. Any change to `mandrake-sim`,
+`mandrake-tfl-sim`, `mandrake-m3-sim`, `mandrake-rec`, `mandrake-math` or the parts of
+`mandrake-tag` that the sim reads (unit, projectile, object, skeletal, and mesh definitions) needs
+a film check.
 
 Rules for simulation code:
 
@@ -100,13 +105,15 @@ of that budget and measure it with `mandrake --replay FILM --frame-budget 10` (s
 
 ## Boundaries worth keeping
 
-- **No platform code in the sims.** `mandrake-sim` and `mandrake-tfl-sim` have no window, GPU, audio or
-  sockets.
+- **No platform code in the sims.** `mandrake-sim`, `mandrake-tfl-sim`, and `mandrake-m3-sim` have
+  no window, GPU, audio or sockets.
 - **The session sees only the network's data.** `mandrake-session` uses `mandrake-net`'s data types, never its
   sockets.
-- **`mandrake-view` and `mandrake-dialogs` have no wgpu.**
-- **Shared code comes before copies.** The Fallen Lords reuses Myth II's shell, dialogs, input,
-  settings and renderers. Extend the shared code rather than copying it into `tfl_*` files.
+- **`mandrake-view` and `mandrake-dialogs` have no wgpu.** GPU passes live in `mandrake-render` and
+  `mandrake-m3-render`.
+- **Shared code comes before copies.** The Fallen Lords and Myth III reuse Myth II's shell, dialogs,
+  input, settings, audio mixer, and shared renderers where possible. Extend the shared code rather
+  than copying it into game-specific files.
 - **Settings live in TOML files.** There is no Preferences screen. A new option gets a command-line
   flag and, where it should persist, a key in the matching `*.default.toml`. Document the key in
   `docs/configuration.md`.

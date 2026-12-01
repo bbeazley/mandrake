@@ -11,6 +11,7 @@ use crate::device3d::Listener3d;
 use crate::mixer::{
     ChannelSpace, ENGINE_CHANNEL_COUNT, EngineChannelStatus, SoundBuffer, SpatialAudioMixer,
 };
+use crate::mp3::DecodedMp3;
 use crate::reverb::{Reverb, ReverbPreset};
 
 fn resample_from_rate(buffer: &SoundBuffer, from_rate: u32, to_rate: u32) -> SoundBuffer {
@@ -148,6 +149,12 @@ impl SharedAudio {
     pub fn channel_queue(&self, channel: usize, buffer: &SoundBuffer, pitch: f32) {
         let resampled = Arc::new(resample_buffer_with_pitch(buffer, self.device_rate, pitch));
         self.channel_queue_resampled(channel, resampled);
+    }
+
+    /// Resample a decoded MP3 track to the device rate and queue it on engine channel `channel`.
+    pub fn channel_queue_mp3(&self, channel: usize, mp3: &DecodedMp3) {
+        let buffer = mp3.to_sound_buffer();
+        self.channel_queue(channel, &buffer, 1.0);
     }
 
     /// Set engine channel `channel`'s left/right gains (1.0 = unity).

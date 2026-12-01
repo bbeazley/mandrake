@@ -20,6 +20,7 @@ pub enum Screen<'a> {
     Restoring(&'a Restoring),
     Cutscene(&'a Cutscene),
     Net(crate::net::NetScreen<'a>),
+    Preferences(&'a crate::preferences::PreferencesState),
     Quit,
 }
 

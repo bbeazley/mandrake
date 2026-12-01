@@ -2,10 +2,14 @@
 
 ## mandrake-audio: the mixer
 
-`crates/mandrake-audio` is a pure software mixer. It has no I/O and no device backend, and depends only
-on `mandrake-common`, `thiserror` and `tracing`. Its entry point is `SharedAudio` (`output.rs`), which
-wraps an `Arc<Mutex<AudioEngine>>` together with the device sample rate. The audio callback calls
+`crates/mandrake-audio` is a pure software mixer. It has no device backend and depends only on
+`nanomp3` (for MP3 decoding). Its entry point is `SharedAudio` (`output.rs`), which wraps an
+`Arc<Mutex<AudioEngine>>` together with the device sample rate. The audio callback calls
 `SharedAudio::fill_stereo(out)` to fetch interleaved stereo `f32` samples.
+
+`mandrake_audio::mp3` (`decode_mp3_file`, `decode_mp3_bytes`, `DecodedMp3`, `Mp3Stream`, and
+`SharedAudio::channel_queue_mp3`) decodes MP3 tracks for Myth III's `movies/*.mp3` music and
+narration.
 
 ### Two models in one mixer (`mixer.rs`, `SpatialAudioMixer`)
 
@@ -110,6 +114,11 @@ it through `set_listener`.
 **The Fallen Lords.** `tfl_menu_music.rs` defines `TflMusic`, and `tfl_sound.rs` defines
 `TflLevelSound`. TFL levels reuse `MapSound` with TFL's sound rules (`SoundRules::TFL`, which has
 fewer one-shot channels).
+
+**Myth III.** `m3_audio.rs` handles both level audio (reusing `SoundManager` and `SharedAudio` for
+3D one-shots and ambient sound markers) and `M3MenuSound` (menu music, briefing narration, and
+epilogue tracks decoded from `movies/*.mp3` via `decode_m3_mp3` / `mandrake_audio::decode_mp3_file`,
+plus UI sound effects). See [myth3.md](myth3.md).
 
 ## Cutscenes
 

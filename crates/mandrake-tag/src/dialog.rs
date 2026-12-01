@@ -157,6 +157,19 @@ impl DialogDefinition {
         }
     }
 
+    pub fn resolve_stli_refs<F>(&mut self, mut lookup: F)
+    where
+        F: FnMut(FourCC, usize) -> Option<Vec<u8>>,
+    {
+        for item in &mut self.items {
+            if let Some((tag_id, index)) = parse_stli_ref(&item.name)
+                && let Some(resolved) = lookup(tag_id, index)
+            {
+                item.name = resolved;
+            }
+        }
+    }
+
     pub fn width(&self) -> i32 {
         self.rect.width()
     }
@@ -190,6 +203,54 @@ pub fn parse_ditl(d: &[u8]) -> Vec<Vec<u8>> {
         v.pop();
     }
     v
+}
+
+pub fn parse_stli_lines_raw(data: &[u8]) -> Vec<Vec<u8>> {
+    let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+    let bytes = &data[..end];
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                lines.push(expand_line_breaks(&bytes[start..i]));
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                start = i;
+            }
+            b'\n' => {
+                if i > start {
+                    lines.push(expand_line_breaks(&bytes[start..i]));
+                }
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < bytes.len() {
+        lines.push(expand_line_breaks(&bytes[start..]));
+    }
+    lines
+}
+
+pub fn parse_stli_ref(name: &[u8]) -> Option<(FourCC, usize)> {
+    if name.len() < 7 || name[0] != b';' || name[5] != b';' {
+        return None;
+    }
+    let id = FourCC([name[1], name[2], name[3], name[4]]);
+    let index = std::str::from_utf8(&name[6..])
+        .ok()?
+        .parse::<usize>()
+        .ok()?;
+    Some((id, index))
 }
 
 #[cfg(test)]
@@ -245,5 +306,54 @@ mod tests {
         assert_eq!((r.width(), r.height()), (842, 14));
         assert_eq!(r.offset(1, 1), Rect::new(8, 31, 22, 873));
         assert!(r.contains(30, 7) && !r.contains(872, 7) && !r.contains(30, 21));
+    }
+
+    #[test]
+    fn stli_raw_lines_and_ref_expansion() {
+        assert_eq!(
+            parse_stli_lines_raw(b"one\r\rtwo|rnext\r\0ignored"),
+            vec![b"one".to_vec(), b"".to_vec(), b"two\r\nnext".to_vec()]
+        );
+        assert_eq!(
+            parse_stli_lines_raw(b"New Game\nEPISODE NAMES:\n\nDIFFICULTY:\nWeak\n\nCancel\nOK\n"),
+            vec![
+                b"New Game".to_vec(),
+                b"EPISODE NAMES:".to_vec(),
+                b"DIFFICULTY:".to_vec(),
+                b"Weak".to_vec(),
+                b"Cancel".to_vec(),
+                b"OK".to_vec(),
+            ]
+        );
+        assert_eq!(
+            parse_stli_lines_raw(b"a\r\nb\r\n"),
+            vec![b"a".to_vec(), b"b".to_vec()]
+        );
+        assert!(parse_stli_lines_raw(b"").is_empty());
+
+        assert_eq!(parse_stli_ref(b";newg;6"), Some((FourCC(*b"newg"), 6)));
+        assert_eq!(parse_stli_ref(b";inga;11"), Some((FourCC(*b"inga"), 11)));
+        assert_eq!(parse_stli_ref(b";short;1"), None);
+        assert_eq!(parse_stli_ref(b";newg;"), None);
+        assert_eq!(parse_stli_ref(b";newg;x"), None);
+        assert_eq!(parse_stli_ref(b"Cancel"), None);
+
+        let mut d = vec![0, 1, 0, 2, 0, 0, 0, 0, 1, 0, 1, 0];
+        for id in [1u8, 2] {
+            d.extend_from_slice(b"butt");
+            d.extend_from_slice(&[0, 0, 0, id, 0, 0, 0, 0, 0, 0, 0, 0]);
+            d.extend_from_slice(&[0, 0, 0, 0, 0, 10, 0, 10]);
+        }
+        d.extend_from_slice(b";newg;2\0Literal\0");
+        let mut def = DialogDefinition::from_bytes(&d).unwrap();
+        def.resolve_stli_refs(|id, idx| {
+            if id == FourCC(*b"newg") && idx == 2 {
+                Some(b"DIFFICULTY:".to_vec())
+            } else {
+                None
+            }
+        });
+        assert_eq!(def.items[0].name, b"DIFFICULTY:");
+        assert_eq!(def.items[1].name, b"Literal");
     }
 }

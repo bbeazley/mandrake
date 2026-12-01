@@ -35,6 +35,11 @@ mod interface_setup;
 mod landscape_edit;
 mod lighting;
 mod lightning_draw;
+mod m3;
+mod m3_audio;
+pub mod m3_hud;
+mod m3_menu;
+mod m3_view;
 mod map_load;
 mod model_effects;
 mod model_instances;
@@ -155,11 +160,17 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
     if !folder_picker::ensure_game_data(&mut args)? {
         return Ok(());
     }
-    if let (mandrake_tag::tfl::Game::Tfl, Some(dir)) = tfl_game::chosen_game(&args) {
-        if args.net_host.is_some() || args.net_join.is_some() {
-            return tfl_net::run(&args, &dir);
+    match tfl_game::chosen_game(&args) {
+        (mandrake_tag::tfl::Game::Tfl, Some(dir)) => {
+            if args.net_host.is_some() || args.net_join.is_some() {
+                return tfl_net::run(&args, &dir);
+            }
+            return tfl_view::run_tfl(&args, &dir);
         }
-        return tfl_view::run_tfl(&args, &dir);
+        (mandrake_tag::tfl::Game::Myth3, Some(dir)) => {
+            return m3_view::run_m3(&args, &dir);
+        }
+        _ => {}
     }
     if let Some(path) = args
         .film_report

@@ -174,10 +174,10 @@ pub struct Args {
         long,
         value_name = "GAME",
         value_parser = parse_game,
-        help = "The game: soulblighter (Myth II: Soulblighter, the default; myth2 also works) or \
-                tfl (Myth: The Fallen Lords). Without it, the settings file's [game] game; \
-                without that, a --replay that is a TFL film, or a --tfl-data folder that holds \
-                TFL's data, means tfl, and anything else soulblighter"
+        help = "The game: soulblighter (Myth II: Soulblighter, the default; myth2 also works), \
+                tfl (Myth: The Fallen Lords), or myth3 (Myth III: The Wolf Age). Without it, the \
+                settings file's [game] game; without that, a --replay or data folder holding TFL \
+                or Myth III data selects it, and anything else soulblighter"
     )]
     pub(crate) game: Option<mandrake_tag::tfl::Game>,
 
@@ -189,6 +189,14 @@ pub struct Args {
                 tags/Local/RECO"
     )]
     pub(crate) tfl_data: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Myth III's game folder, the one holding tags/small.tag (default: MYTH3_DATA_DIR, \
+                else the settings file's [game] myth3_data, else Myth III in a Steam Proton prefix)"
+    )]
+    pub(crate) m3_data: Option<PathBuf>,
 
     #[arg(
         long,
@@ -772,20 +780,20 @@ pub struct Args {
     #[arg(
         long,
         value_enum,
-        help = "The Fallen Lords: draw Myth II 1.8.5's detail shadows under its objects (on, the \
-                default) or TFL 1.5's shadow bitmaps (off). Myth II always draws its detail \
-                shadows, as 1.8.5 does"
-    )]
-    pub(crate) detail_shadows: Option<DetailShadows>,
-
-    #[arg(
-        long,
-        value_enum,
         help = "Substitute a plugin's high-resolution sprite collections (d256 tags, such as \
                 Magma's HD Megapack or Twice Born): on or off. Without this option: hd_sprites \
                 in the settings file, else off"
     )]
     pub(crate) hd_sprites: Option<HdSprites>,
+
+    #[arg(
+        long,
+        value_enum,
+        help = "The Fallen Lords: draw Myth II 1.8.5's detail shadows under its objects (on, the \
+                default) or TFL 1.5's shadow bitmaps (off). Myth II always draws its detail \
+                shadows, as 1.8.5 does"
+    )]
+    pub(crate) detail_shadows: Option<DetailShadows>,
 
     #[arg(
         long,
@@ -1233,7 +1241,7 @@ impl TflExtras {
 
 pub(crate) fn parse_game(text: &str) -> Result<mandrake_tag::tfl::Game, String> {
     text.parse()
-        .map_err(|_| format!("unknown game '{text}' (expected soulblighter or tfl)"))
+        .map_err(|_| format!("unknown game '{text}' (expected soulblighter, tfl, or myth3)"))
 }
 
 fn parse_fog_color(text: &str) -> Result<[f32; 3], String> {

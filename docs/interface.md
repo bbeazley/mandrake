@@ -190,8 +190,9 @@ The window side has three layers:
 
 - **The shell** (`app/shell.rs`): `Shell` and `ShellHost` own the window, the GPU, the audio
   device, fullscreen, the frame cap and screenshots.
-- **The scene** (`app/game_scene.rs`): the game inside the window is a `GameScene`. That is either
-  `Myth2Scene` (`app/myth2_scene.rs`) or `TflApp` (`tfl_window.rs`).
+- **The scene** (`app/game_scene.rs`): the game inside the window is a `GameScene`. That is
+  `Myth2Scene` (`app/myth2_scene.rs`), `TflApp` (`tfl_window.rs`), or `M3WindowApp`
+  (`m3/window.rs`).
 - **Each frame**, `Myth2Scene::session_frame` (`app/shell_game.rs`) runs:
   1. `Menu::step` (`app/shell_menu.rs`) builds the `FrameInput` from the queued `UiEvent`s. It
      calls `front_end.frame(&session.screen(), &input)`, applies the actions with `Session::act`,
@@ -246,4 +247,6 @@ These are drawn by the client into overlay layers, using the original game's int
   inputs.
 
 The Fallen Lords' status bar (`tfl_hud.rs`) reuses `mandrake_dialogs::core::Dialog`, `Resources` and
-`ThreeSlice`.
+`ThreeSlice`. Myth III's menus use `mandrake_dialogs::m3::M3Dialogs` (which implements `FrontEnd`
+on a `1600x1200` canvas, bridged by `m3_menu.rs`), and its in-game bars, overhead map, and unit
+sets live in `m3_hud.rs` (see [myth3.md](myth3.md)).

@@ -2,6 +2,7 @@ pub mod canvas;
 pub mod controls;
 pub mod core;
 pub mod fade;
+pub mod m3;
 pub mod resources;
 pub mod screens;
 pub mod slices;
@@ -11,7 +12,7 @@ pub(crate) mod test_data;
 pub mod tfl;
 
 pub use mandrake_view::interface_picture::{
-    InterfaceFilter, InterfaceLayer as Layer, InterfacePicture, MenuCanvas,
+    BackdropGpuLayer, InterfaceFilter, InterfaceLayer as Layer, InterfacePicture, MenuCanvas,
 };
 
 use std::cell::OnceCell;
@@ -167,8 +168,10 @@ impl EngineDialogs {
                     canvas: d.bitmap(),
                     revision: self.static_revision,
                     size: dialog_size,
+                    backdrop: None,
                     prologue: prologue.map(|(_, p)| p),
                     scroll,
+                    fade_to_black: 0.0,
                 })
             } else if self.kind == Some(ScreenKind::Loading)
                 && size != self.canvas_size
@@ -178,16 +181,20 @@ impl EngineDialogs {
                     canvas: bitmap,
                     revision: self.static_revision,
                     size: *dialog_size,
+                    backdrop: None,
                     prologue: None,
                     scroll: None,
+                    fade_to_black: 0.0,
                 })
             } else {
                 InterfacePicture::Menu(MenuCanvas {
                     canvas: &self.static_canvas,
                     revision: self.static_revision,
                     size: self.canvas_size,
+                    backdrop: None,
                     prologue: prologue.map(|(_, p)| p),
                     scroll: self.prologue_scroll,
+                    fade_to_black: 0.0,
                 })
             }
         } else {

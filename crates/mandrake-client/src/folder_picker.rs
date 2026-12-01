@@ -75,6 +75,37 @@ pub(crate) fn ensure_game_data(args: &mut Args) -> anyhow::Result<bool> {
                 );
             }
         }
+        Game::Myth3 => {
+            let dir = tfl_dir.unwrap_or_else(mandrake_common::data_dirs::myth3_dir);
+            if Game::detect(&dir) == Some(Game::Myth3) {
+                return Ok(true);
+            }
+            let prompt = "Myth III game data not found. Select your Myth III folder (containing tags/small.tag):";
+            loop {
+                let Some(picked) = pick_folder(prompt) else {
+                    return Ok(false);
+                };
+                let dir = if Game::detect(&picked) == Some(Game::Myth3) {
+                    picked
+                } else if let Some(parent) = picked.parent()
+                    && Game::detect(parent) == Some(Game::Myth3)
+                {
+                    parent.to_path_buf()
+                } else {
+                    picked
+                };
+                if Game::detect(&dir) == Some(Game::Myth3) {
+                    save_game_dir("myth3_data", &dir);
+                    mandrake_common::data_dirs::set_myth3_from_settings(Some(dir.clone()));
+                    args.m3_data = Some(dir);
+                    return Ok(true);
+                }
+                show_notice(
+                    "Mandrake — Myth III Data Not Found",
+                    "That folder does not contain Myth III tag archives (tags/small.tag).\nPlease select your Myth III - The Wolf Age folder.",
+                );
+            }
+        }
     }
 }
 

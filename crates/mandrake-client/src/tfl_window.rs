@@ -1204,6 +1204,8 @@ struct Menus {
     on_black: bool,
     pending: Option<TflLaunch>,
     net: crate::tfl_net::menu::TflMenuNet,
+    pending_prefs: Option<mandrake_session::PreferencesState>,
+    pending_controls: Option<mandrake_session::ControlsPreferences>,
 }
 
 struct MoviePlaying {
@@ -1233,9 +1235,15 @@ impl Menus {
         );
         let audio = audio.filter(|_| !args.mute);
         let audio_for_movies = audio.clone();
-        let cutscene_hd = crate::interface_config::load(args.conf.as_deref(), false)
-            .with_cutscene_hd(args.cutscene_hd.map(|hd| hd == crate::args::CutsceneHd::On))
-            .cutscene_hd;
+        let interface = crate::interface_config::load(args.conf.as_deref(), false)
+            .with_cutscene_hd(args.cutscene_hd.map(|hd| hd == crate::args::CutsceneHd::On));
+        let cutscene_hd = interface.cutscene_hd;
+        let view = ViewSettings::of(args);
+        let vol = crate::settings::sound_volume(args.master_volume);
+        let (controls, _) = crate::controls::tfl::load(args.conf.as_deref());
+        session.set_preferences(crate::conf::preferences::from_runtime(
+            args, &view, &interface, vol, &controls,
+        ));
         let flags = crate::app::sound::sound_preference_flags(&args.archive);
         session.tfl_set_menu_music(flags & NO_MENU_MUSIC == 0);
         if let Some((level, code)) = std::env::var("M2_TFL_EPILOGUE")
@@ -1293,6 +1301,8 @@ impl Menus {
             on_black: false,
             pending,
             net,
+            pending_prefs: None,
+            pending_controls: None,
         })
     }
 
@@ -1400,6 +1410,11 @@ impl Menus {
             self.sound.cue(cue, now_ms);
         }
         for action in out.actions {
+            if let mandrake_session::Action::SavePreferences(ref prefs) = action {
+                self.pending_prefs = Some((**prefs).clone());
+            } else if let mandrake_session::Action::SaveControls(ref controls) = action {
+                self.pending_controls = Some((**controls).clone());
+            }
             self.session.act(action);
             if let Some(launch) = self.pump(None) {
                 return Some(launch);
@@ -1954,7 +1969,51 @@ impl TflApp {
     fn step_load(&mut self) {
         let now = self.load_clock();
         if matches!(self.load, LoadFlow::Idle) && self.game.is_none() {
-            match self.menus.as_mut().and_then(Menus::frame) {
+            let launch = self.menus.as_mut().and_then(Menus::frame);
+            if let Some(controls) = self.menus.as_mut().and_then(|m| m.pending_controls.take()) {
+                if !self.args.headless
+                    && self.args.screenshot.is_none()
+                    && let Some(path) = crate::conf::in_use()
+                    && let Err(e) = crate::conf::preferences::save_controls(&path, &controls, true)
+                {
+                    tracing::warn!("controls: cannot save {}: {e}", path.display());
+                }
+                crate::conf::preferences::apply_controls_to_runtime(&controls, &mut self.controls);
+            }
+            if let Some(prefs) = self.menus.as_mut().and_then(|m| m.pending_prefs.take()) {
+                if !self.args.headless
+                    && self.args.screenshot.is_none()
+                    && let Some(path) = crate::conf::in_use()
+                {
+                    if let Err(e) = crate::conf::preferences::save_preferences(&path, &prefs) {
+                        tracing::warn!("preferences: cannot save {}: {e}", path.display());
+                    }
+                    if let Err(e) =
+                        crate::conf::preferences::save_controls(&path, &prefs.controls, true)
+                    {
+                        tracing::warn!("controls: cannot save {}: {e}", path.display());
+                    }
+                }
+                let mut interface = crate::interface_config::load(self.args.conf.as_deref(), false);
+                crate::conf::preferences::apply_to_runtime(
+                    &prefs,
+                    &mut self.args,
+                    &mut self.view,
+                    &mut interface,
+                );
+                crate::conf::preferences::apply_controls_to_runtime(
+                    &prefs.controls,
+                    &mut self.controls,
+                );
+                if let Some(menus) = self.menus.as_mut() {
+                    menus.cutscene_hd = interface.cutscene_hd;
+                }
+                if let Some(audio) = self.audio.as_ref() {
+                    let vol = f32::from(prefs.master_volume_pct.min(150)) / 100.0;
+                    audio.audio.set_master_volume(vol);
+                }
+            }
+            match launch {
                 Some(TflLaunch::Quit) => self.launch(TflLaunch::Quit),
                 Some(launch)
                     if self

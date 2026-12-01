@@ -303,7 +303,7 @@ checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -405,7 +405,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -679,7 +679,7 @@ checksum = "ea5190182e6915eb873ddbc16e23b711b6eb1f9c00a0d0a3a91b5f6228475225"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -1057,7 +1057,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "m2-rec-dump"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "m2-tag-dump"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1089,11 +1089,16 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "mandrake-audio"
-version = "0.1.6"
+version = "0.2.0"
+dependencies = [
+ "mandrake-common",
+ "mandrake-tag",
+ "nanomp3",
+]
 
 [[package]]
 name = "mandrake-client"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1103,6 +1108,8 @@ dependencies = [
  "mandrake-audio",
  "mandrake-common",
  "mandrake-dialogs",
+ "mandrake-m3-render",
+ "mandrake-m3-sim",
  "mandrake-math",
  "mandrake-net",
  "mandrake-rec",
@@ -1128,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-common"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1136,7 +1143,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-dialogs"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "image",
  "mandrake-common",
@@ -1149,15 +1156,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "mandrake-m3-render"
+version = "0.2.0"
+dependencies = [
+ "bytemuck",
+ "image",
+ "mandrake-render",
+ "mandrake-tag",
+ "mandrake-view",
+ "naga",
+ "wgpu",
+]
+
+[[package]]
+name = "mandrake-m3-sim"
+version = "0.2.0"
+dependencies = [
+ "mandrake-common",
+ "mandrake-math",
+ "mandrake-rec",
+ "mandrake-tag",
+]
+
+[[package]]
 name = "mandrake-math"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "mandrake-net"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "mandrake-common",
  "mandrake-rec",
@@ -1165,7 +1195,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-rec"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "byteorder",
  "mandrake-common",
@@ -1174,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-render"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "image",
@@ -1188,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-server"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "mandrake-common",
@@ -1205,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-session"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "mandrake-common",
  "mandrake-net",
@@ -1216,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-sim"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "mandrake-common",
  "mandrake-math",
@@ -1228,24 +1258,25 @@ dependencies = [
 
 [[package]]
 name = "mandrake-smacker"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "mandrake-common",
 ]
 
 [[package]]
 name = "mandrake-tag"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "byteorder",
  "mandrake-common",
  "mandrake-math",
  "serde",
+ "zune-jpeg",
 ]
 
 [[package]]
 name = "mandrake-tfl-sim"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "mandrake-common",
  "mandrake-math",
@@ -1257,7 +1288,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-view"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "mandrake-common",
@@ -1267,7 +1298,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-web"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "mandrake-client",
  "mandrake-common",
@@ -1368,6 +1399,21 @@ dependencies = [
  "rustc-hash",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "nanomp3"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "acd9a8d0592a17ee5211aae2f976e6dc2f6846135d1f49665b3f19a7afd23435"
+dependencies = [
+ "nanomp3-core",
+]
+
+[[package]]
+name = "nanomp3-core"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63fa2238e662d3d3c1a71168b3278f23422cf9bf76f6943ee6b1c2581d74eb5c"
 
 [[package]]
 name = "nasm-rs"
@@ -1894,9 +1940,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pkg-config"
@@ -2242,7 +2288,7 @@ checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -2412,9 +2458,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.10"
+version = "3.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+checksum = "d78c8dee4c7bf0e14673097256fed6142ce9d3b85a408189d07482442145823b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2467,7 +2513,7 @@ checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -2745,7 +2791,7 @@ dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.9",
  "wasm-bindgen-shared",
 ]
 
@@ -3452,3 +3498,18 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zune-core"
+version = "0.4.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f423a2c17029964870cfaabb1f13dfab7d092a62a29a89264f4d36990ca414a"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29ce2c8a9384ad323cf564b67da86e21d3cfdff87908bc1223ed5c99bc792713"
+dependencies = [
+ "zune-core",
+]

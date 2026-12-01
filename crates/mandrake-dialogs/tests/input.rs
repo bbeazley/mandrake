@@ -222,10 +222,16 @@ fn enabled_follows_the_session_and_drops_a_press() {
 }
 
 #[test]
-fn a_working_button_with_no_action_yet_is_only_logged() {
+fn preferences_button_and_shortcut_open_preferences() {
     let mut rig = Rig::new();
-    assert!(rig.run(&[to(PREFERENCES), DOWN, UP]).is_empty());
-    assert!(rig.run(&[key(UiKey::Char('p'), true)]).is_empty());
+    assert_eq!(
+        rig.run(&[to(PREFERENCES), DOWN, UP]),
+        vec![Action::OpenPreferences]
+    );
+    assert_eq!(
+        rig.run(&[key(UiKey::Char('p'), true)]),
+        vec![Action::OpenPreferences]
+    );
 }
 
 #[test]

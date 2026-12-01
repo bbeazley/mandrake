@@ -44,6 +44,9 @@ pub use screen_fade::ScreenFade;
 pub use uniforms::{MAX_LIGHTS, PointLight, SceneUniforms, TextureSampling};
 pub use vertex::{OccluderVertex, TerrainVertex};
 
+pub const SCENE_UNIFORMS_WGSL: &str = include_str!("../shaders/scene_uniforms.wgsl");
+pub const FOG_WGSL: &str = include_str!("../shaders/fog.wgsl");
+
 pub fn scene_constants(format: wgpu::TextureFormat) -> &'static [(&'static str, f64)] {
     if format.is_srgb() {
         &[]

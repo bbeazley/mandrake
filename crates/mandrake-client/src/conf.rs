@@ -336,8 +336,10 @@ the control bar, Ctrl +/- zoom and the multiplayer name here.\n";
 pub enum Value {
     Bool(bool),
     Int(i64),
+    Float(f64),
     Str(String),
     Ints(Vec<i64>),
+    Strs(Vec<String>),
 }
 
 impl From<bool> for Value {
@@ -369,9 +371,14 @@ impl Value {
         match self {
             Self::Bool(b) => b.to_string(),
             Self::Int(i) => i.to_string(),
+            Self::Float(f) => format!("{f:.2}"),
             Self::Str(s) => toml_string(s),
             Self::Ints(v) => {
                 let v: Vec<String> = v.iter().map(i64::to_string).collect();
+                format!("[{}]", v.join(", "))
+            }
+            Self::Strs(v) => {
+                let v: Vec<String> = v.iter().map(|s| toml_string(s)).collect();
                 format!("[{}]", v.join(", "))
             }
         }
@@ -504,6 +511,9 @@ pub fn preset_flags(display: &str) -> (Vec<(&'static str, [String; 2])>, Vec<Str
         let Some(item) = doc.as_table().get(key) else {
             continue;
         };
+        if item.as_array().is_some_and(|a| a.is_empty()) {
+            continue;
+        }
         match flag_word(item) {
             Some(word) => flags.push((key, [flag.to_owned(), word])),
             None => problems.push(format!("`{key}` must be what {flag} takes")),
@@ -552,6 +562,7 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
         eprintln!("game: {}: {p}; left out", path.display());
     }
     mandrake_common::data_dirs::set_from_settings(game.myth2_data.clone(), game.tfl_data.clone());
+    mandrake_common::data_dirs::set_myth3_from_settings(game.myth3_data.clone());
     let display = table_text(&text, &["display"]);
     let (flags, problems) = preset_flags(&display);
     for p in problems {
@@ -742,6 +753,7 @@ pub struct GameTable {
     pub game: Option<mandrake_tag::tfl::Game>,
     pub myth2_data: Option<PathBuf>,
     pub tfl_data: Option<PathBuf>,
+    pub myth3_data: Option<PathBuf>,
 }
 
 pub fn game_folder(value: &str, folder: Option<&Path>, home: Option<&Path>) -> PathBuf {
@@ -777,11 +789,12 @@ pub fn parse_game(text: &str, folder: Option<&Path>) -> (GameTable, Vec<String>)
             },
             ("myth2_data", Some(w)) => table.myth2_data = Some(dir(w)),
             ("tfl_data", Some(w)) => table.tfl_data = Some(dir(w)),
-            ("game" | "myth2_data" | "tfl_data", None) => {
+            ("myth3_data", Some(w)) => table.myth3_data = Some(dir(w)),
+            ("game" | "myth2_data" | "tfl_data" | "myth3_data", None) => {
                 problems.push(format!("`{key}` must be a non-empty string"))
             }
             _ => problems.push(format!(
-                "unknown key `{key}` (expected game, myth2_data or tfl_data)"
+                "unknown key `{key}` (expected game, myth2_data, tfl_data or myth3_data)"
             )),
         }
     }
@@ -888,6 +901,7 @@ pub fn write_defaults(path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) mod layered;
+pub(crate) mod preferences;
 
 #[cfg(test)]
 mod tests;

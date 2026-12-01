@@ -354,6 +354,51 @@ pub struct LandscapeDetail {
 
 use mandrake_tag::pix0r1::Pix0r1Image;
 
+pub const MAX_MIP_TEXTURE_DIM: u32 = 8192;
+
+pub fn build_rgba_mip_chain(w: u32, h: u32, rgba: Vec<u8>) -> Option<Vec<(u32, u32, Vec<u8>)>> {
+    if w == 0 || h == 0 || w > MAX_MIP_TEXTURE_DIM || h > MAX_MIP_TEXTURE_DIM {
+        return None;
+    }
+    let expected = usize::try_from(w)
+        .ok()?
+        .checked_mul(usize::try_from(h).ok()?)?
+        .checked_mul(4)?;
+    if rgba.len() != expected {
+        return None;
+    }
+    let mut levels = vec![(w, h, rgba)];
+    loop {
+        let (lw, lh, prev) = levels.last()?;
+        if *lw == 1 && *lh == 1 {
+            break;
+        }
+        let (nw, nh) = ((*lw / 2).max(1), (*lh / 2).max(1));
+        let lw_u = *lw as usize;
+        let lh_u = *lh as usize;
+        let nw_u = nw as usize;
+        let nh_u = nh as usize;
+        let next_len = nw_u.checked_mul(nh_u)?.checked_mul(4)?;
+        let mut next = vec![0u8; next_len];
+        for y in 0..nh_u {
+            for x in 0..nw_u {
+                let dst = (y * nw_u + x) * 4;
+                for ch in 0..4 {
+                    let mut sum = 0u32;
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let sx = (2 * x + dx).min(lw_u - 1);
+                        let sy = (2 * y + dy).min(lh_u - 1);
+                        sum += u32::from(prev[(sy * lw_u + sx) * 4 + ch]);
+                    }
+                    next[dst + ch] = ((sum + 2) / 4) as u8;
+                }
+            }
+        }
+        levels.push((nw, nh, next));
+    }
+    Some(levels)
+}
+
 impl LandscapeDetail {
     pub fn new(
         map: &DetailMap,
@@ -420,35 +465,14 @@ impl LandscapeDetail {
             .flat_map(|p| [p[0], p[1], p[2], 255])
             .collect();
         if (t.width, t.height) != (w, h) {
-            let img = image::RgbaImage::from_raw(t.width, t.height, rgba).expect("dtex size");
-            rgba = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle)
-                .into_raw();
-        }
-        let mut levels = vec![(w, h, rgba)];
-        loop {
-            let (lw, lh, prev) = levels.last().expect("level 0");
-            if *lw == 1 && *lh == 1 {
-                break;
+            if let Some(img) = image::RgbaImage::from_raw(t.width, t.height, rgba) {
+                rgba = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle)
+                    .into_raw();
+            } else {
+                return Vec::new();
             }
-            let (nw, nh) = ((lw / 2).max(1), (lh / 2).max(1));
-            let (lw, lh) = (*lw as usize, *lh as usize);
-            let mut next = vec![0u8; (nw * nh * 4) as usize];
-            for y in 0..nh as usize {
-                for x in 0..nw as usize {
-                    for ch in 0..4 {
-                        let mut sum = 0u32;
-                        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                            let sx = (2 * x + dx).min(lw - 1);
-                            let sy = (2 * y + dy).min(lh - 1);
-                            sum += u32::from(prev[(sy * lw + sx) * 4 + ch]);
-                        }
-                        next[(y * nw as usize + x) * 4 + ch] = ((sum + 2) / 4) as u8;
-                    }
-                }
-            }
-            levels.push((nw, nh, next));
         }
-        levels
+        build_rgba_mip_chain(w, h, rgba).unwrap_or_default()
     }
 }
 
@@ -588,5 +612,21 @@ mod tests {
         assert!(layer_weight(w, 0, 1) && layer_weight(w, 1, 2) && layer_weight(w, 2, 0));
         assert_eq!(layer_word(3, 3, 3), 0x0000_0607);
         assert_eq!(layer_count(0x4003_022a), 2);
+    }
+
+    #[test]
+    fn build_rgba_mip_chain_validates_and_downsamples() {
+        assert!(build_rgba_mip_chain(0, 4, vec![]).is_none());
+        assert!(build_rgba_mip_chain(4, 0, vec![]).is_none());
+        assert!(build_rgba_mip_chain(MAX_MIP_TEXTURE_DIM + 1, 1, vec![]).is_none());
+        assert!(build_rgba_mip_chain(u32::MAX, u32::MAX, vec![]).is_none());
+        assert!(build_rgba_mip_chain(4, 4, vec![0u8; 4 * 4 * 4 - 1]).is_none());
+
+        let chain = build_rgba_mip_chain(4, 4, vec![128u8; 4 * 4 * 4]).expect("valid 4x4");
+        assert_eq!(chain.len(), 3);
+        assert_eq!((chain[0].0, chain[0].1), (4, 4));
+        assert_eq!((chain[1].0, chain[1].1), (2, 2));
+        assert_eq!((chain[2].0, chain[2].1), (1, 1));
+        assert_eq!(chain[2].2, vec![128, 128, 128, 128]);
     }
 }

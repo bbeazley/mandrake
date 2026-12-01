@@ -36,6 +36,7 @@ geometry, camera and draw-order rules as plain data, so they can be tested witho
 | `interface_picture` | `InterfacePicture`, `MenuCanvas`, `InterfaceLayer`, `InterfaceFilter` (`Sharp`, `Nearest`, `Linear`, `Lanczos2`, `Fsr1`) |
 | `canvas_fit` | `CanvasFit`: fits a menu canvas into the window |
 | `rotation` | `port_model_matrix`: converts the original game's 3x3 fixed-point model matrix to a 4x4 |
+| `m3` | Myth III GPU-free skeletal skinning (`skinning`), `glli`/`loli` lighting (`lighting`), terrain/detail/lightmap builders (`terrain`), water parameters (`water`), ground-sprite scatter (`grsp`), and math (`math`); see [myth3.md](myth3.md) |
 
 "Category" numbers (2, 4, ...) are the original engine's render categories. Category 2 is
 landscape-coplanar model polygons. Category 4 is reflections of sprites and models in water.
@@ -70,6 +71,11 @@ landscape-coplanar model polygons. Category 4 is reflections of sprites and mode
 - `ambient_tint`, `light_params` and `lights` (prototype point lights; at most 8 are used).
 
 It is built with `SceneUniforms::from_camera(..)` followed by the `with_*` builders.
+
+Myth III's skeletal 3D models, directional shadow maps, multi-layer detail terrain, water, and 3D
+selection rings live in the sibling crate `mandrake-m3-render` (with shaders in
+`crates/mandrake-m3-render/shaders/m3_*.wgsl`), built on `mandrake-render` and `mandrake-view::m3`.
+See [myth3.md](myth3.md).
 
 ### Shaders (`crates/mandrake-render/shaders/`)
 

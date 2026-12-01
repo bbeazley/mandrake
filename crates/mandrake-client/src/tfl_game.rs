@@ -13,7 +13,25 @@ use tracing::info;
 
 pub(crate) fn chosen_game(args: &Args) -> (Game, Option<PathBuf>) {
     let tfl_dir = args.tfl_data.clone().unwrap_or_else(default_tfl_dir);
+    let m3_dir = args
+        .m3_data
+        .clone()
+        .unwrap_or_else(mandrake_common::data_dirs::myth3_dir);
     let game = args.game.unwrap_or_else(|| {
+        let m3_folder = args
+            .m3_data
+            .as_deref()
+            .is_some_and(|d| Game::detect(d) == Some(Game::Myth3));
+        let archive_is_m3 = args
+            .archive
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("small.tag"))
+            && args
+                .archive
+                .parent()
+                .and_then(|p| p.parent())
+                .is_some_and(|d| Game::detect(d) == Some(Game::Myth3));
         let tfl_film = args
             .replay
             .as_deref()
@@ -22,7 +40,9 @@ pub(crate) fn chosen_game(args: &Args) -> (Game, Option<PathBuf>) {
             .tfl_data
             .as_deref()
             .is_some_and(|d| Game::detect(d) == Some(Game::Tfl));
-        if tfl_film || tfl_folder {
+        if m3_folder || archive_is_m3 {
+            Game::Myth3
+        } else if tfl_film || tfl_folder {
             Game::Tfl
         } else {
             Game::Myth2
@@ -30,6 +50,25 @@ pub(crate) fn chosen_game(args: &Args) -> (Game, Option<PathBuf>) {
     });
     match game {
         Game::Tfl => (game, Some(tfl_dir)),
+        Game::Myth3 => {
+            let dir = if args.m3_data.is_some() {
+                m3_dir
+            } else if args
+                .archive
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("small.tag"))
+            {
+                args.archive
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf)
+                    .unwrap_or(m3_dir)
+            } else {
+                m3_dir
+            };
+            (game, Some(dir))
+        }
         Game::Myth2 => (game, None),
     }
 }

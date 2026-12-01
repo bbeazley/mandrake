@@ -111,6 +111,7 @@ pub(crate) fn section(game: Game) -> &'static str {
     match game {
         Game::Myth2 => "map",
         Game::Tfl => "tfl.map",
+        Game::Myth3 => "myth3.map",
     }
 }
 
@@ -118,6 +119,7 @@ pub(crate) fn map_key(game: Game, mesh_tag: &str) -> String {
     match game {
         Game::Myth2 => mesh_tag.to_owned(),
         Game::Tfl => format!("tfl.{mesh_tag}"),
+        Game::Myth3 => format!("myth3.{mesh_tag}"),
     }
 }
 

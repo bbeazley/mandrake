@@ -12,6 +12,8 @@ pub mod button_flags {
     pub const STICKS: u32 = 0x02;
     pub const ICON: u32 = 0x04;
     pub const STATE_WHEN_DISABLED: u32 = 0x08;
+    pub const TOP_LEFT: u32 = 0x10;
+    pub const NO_SHADOW: u32 = 0x20;
 }
 
 const CHECKBOX_SEQUENCE: i32 = 1;
@@ -115,17 +117,24 @@ impl Button {
             self.text_rect.left += 8 + bitmap.width;
         }
         let o = self.original;
-        let (cx, cy) = (o.left + o.width() / 2, o.top + o.height() / 2);
         let mut rect = o;
-        for n in 0..art.frames(sequence) * self.states {
-            let Some((bitmap, inst)) = art.bitmap(sequence, -1, n) else {
-                continue;
-            };
-            let (x, y) = (cx - inst.origin.0 as i32, cy - inst.origin.1 as i32);
-            rect.left = rect.left.min(x);
-            rect.top = rect.top.min(y);
-            rect.right = rect.right.max(x + bitmap.width);
-            rect.bottom = rect.bottom.max(y + bitmap.height);
+        if self.flags & button_flags::TOP_LEFT != 0 {
+            if let Some((bitmap, _)) = art.bitmap(sequence, 0, 0) {
+                rect.right = rect.right.max(o.left + bitmap.width);
+                rect.bottom = rect.bottom.max(o.top + bitmap.height);
+            }
+        } else {
+            let (cx, cy) = (o.left + o.width() / 2, o.top + o.height() / 2);
+            for n in 0..art.frames(sequence) * self.states {
+                let Some((bitmap, inst)) = art.bitmap(sequence, -1, n) else {
+                    continue;
+                };
+                let (x, y) = (cx - inst.origin.0 as i32, cy - inst.origin.1 as i32);
+                rect.left = rect.left.min(x);
+                rect.top = rect.top.min(y);
+                rect.right = rect.right.max(x + bitmap.width);
+                rect.bottom = rect.bottom.max(y + bitmap.height);
+            }
         }
         item.rect = rect;
     }
@@ -188,6 +197,13 @@ impl Button {
         self.color = color;
         item.dirty = true;
     }
+
+    pub fn set_font(&mut self, item: &mut ItemState, family: Option<Arc<font::FontFamily>>) {
+        if family.is_some() {
+            self.family = family;
+            item.dirty = true;
+        }
+    }
 }
 
 impl ControlProc for Button {
@@ -226,8 +242,13 @@ impl ControlProc for Button {
         let transparency = transparency.max(0) as u32;
         let Some(art) = &self.art else { return };
         let mut rect = self.original;
-        let (mut draw_flags, mut offset) = (placement::REGISTRATION, 0);
-        let text_flags = if self.flags & button_flags::ICON != 0 {
+        let top_left = self.flags & button_flags::TOP_LEFT != 0;
+        let (mut draw_flags, mut offset) = if top_left {
+            (placement::LEFT | placement::TOP, 0)
+        } else {
+            (placement::REGISTRATION, 0)
+        };
+        let mut text_flags = if self.flags & button_flags::ICON != 0 {
             rect.right = self.text_rect.left;
             text_flags::SHADOW
         } else if self.flags & button_flags::SHAPE_LEFT != 0 {
@@ -239,10 +260,24 @@ impl ControlProc for Button {
         } else {
             text_flags::CENTER | text_flags::MIDDLE | text_flags::SHADOW
         };
+        if self.flags & button_flags::NO_SHADOW != 0 {
+            text_flags &= !text_flags::SHADOW;
+        }
         let view = if item.enabled() || self.flags & button_flags::STATE_WHEN_DISABLED != 0 {
             self.state
         } else {
             0
+        };
+        let (seq, draw_view, draw_frame) = if top_left {
+            if item.pressed && art.coll.sequence((self.sequence + 1) as usize).is_some() {
+                (self.sequence + 1, 0, 0)
+            } else if item.pressed && art.frames(self.sequence) > 1 {
+                (self.sequence, view, 1)
+            } else {
+                (self.sequence, view, 0)
+            }
+        } else {
+            (self.sequence, view, item.pressed as i32)
         };
         let recoloured = self
             .replacement_colors
@@ -252,9 +287,9 @@ impl ControlProc for Button {
             bitmap,
             art,
             recoloured.as_deref().unwrap_or(art.palette()),
-            self.sequence,
-            view,
-            item.pressed as i32,
+            seq,
+            draw_view,
+            draw_frame,
             rect,
             draw_flags,
             offset,

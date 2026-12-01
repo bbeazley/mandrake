@@ -4,7 +4,9 @@ use mandrake_common::FourCC;
 use mandrake_session::{UiEvent, UiKey};
 use mandrake_tag::font::Bitmap32;
 use mandrake_tag::{DialogDefinition, DialogItem, Rect};
-use mandrake_view::interface_bitmap::{BACKGROUND_ORDER, InterfaceArt, tile_and_bevel_rectangle};
+use mandrake_view::interface_bitmap::{
+    BACKGROUND_ORDER, InterfaceArt, copy_bitmap, tile_and_bevel_rectangle,
+};
 
 use crate::controls::{Behaviour, Click, Control, DrawContext, Key, item_flags};
 use crate::resources::{BAIE, Resources};
@@ -18,6 +20,7 @@ pub mod dialog_flags {
     pub const CENTERED_ACROSS: u16 = 0x100;
     pub const CENTERED_DOWN: u16 = 0x200;
     pub const MODAL: u16 = 0x18;
+    pub const TRANSPARENT: u16 = 0x8000;
 }
 
 const DEFAULT_BACKGROUND: i32 = 5;
@@ -49,6 +52,8 @@ pub struct Dialog {
     tracking: i16,
     pending: Option<Pending>,
     background: Option<(Arc<InterfaceArt>, i32)>,
+    direct_background: bool,
+    opacity: u8,
     slices: Option<ThreeSlice>,
     background_drawn: Option<Vec<u32>>,
     background_draws: u32,
@@ -92,6 +97,8 @@ impl Dialog {
             tracking: -1,
             pending: None,
             background,
+            direct_background: false,
+            opacity: 255,
             slices: None,
             background_drawn: None,
             background_draws: 0,
@@ -160,9 +167,41 @@ impl Dialog {
 
     pub fn set_background(&mut self, art: Option<Arc<InterfaceArt>>, sequence: i32) {
         self.background = art.map(|a| (a, sequence));
+        self.direct_background = false;
         self.slices = None;
         self.background_drawn = None;
         self.dirty = true;
+    }
+
+    pub fn set_background_direct(&mut self, art: Option<Arc<InterfaceArt>>, sequence: i32) {
+        if let Some(a) = art.as_ref()
+            && let Some((bm, _)) = a.bitmap(sequence, 0, 0)
+        {
+            let new_w = self.bitmap.width.max(bm.width);
+            let new_h = self.bitmap.height.max(bm.height);
+            if new_w != self.bitmap.width || new_h != self.bitmap.height {
+                self.bounds = Rect::new(
+                    self.bounds.top,
+                    self.bounds.left,
+                    self.bounds.top + new_h,
+                    self.bounds.left + new_w,
+                );
+                self.bitmap = Bitmap32::new(new_w, new_h, 0xff00_0000);
+            }
+        }
+        self.background = art.map(|a| (a, sequence));
+        self.direct_background = true;
+        self.slices = None;
+        self.background_drawn = None;
+        self.dirty = true;
+    }
+
+    pub fn set_opacity(&mut self, opacity: u8) {
+        self.opacity = opacity;
+    }
+
+    pub const fn opacity(&self) -> u8 {
+        self.opacity
     }
 
     pub fn set_background_three_slice(
@@ -173,6 +212,73 @@ impl Dialog {
     ) {
         self.set_background(art, sequence);
         self.slices = Some(slice);
+    }
+
+    pub fn set_background_rgba(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        self.background = None;
+        self.slices = None;
+        let (dw, dh) = (
+            self.bitmap.width.max(0) as usize,
+            self.bitmap.height.max(0) as usize,
+        );
+        let mut drawn = vec![0xff00_0000u32; dw * dh];
+        let (sw, sh) = (width as usize, height as usize);
+        if dw > 0 && dh > 0 && sw > 0 && sh > 0 && rgba.len() >= sw * sh * 4 {
+            let pack = |r: u8, g: u8, b: u8, a: u8| -> u32 {
+                if a == 255 {
+                    0xff00_0000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+                } else {
+                    let a = u32::from(a);
+                    let r = (u32::from(r) * a + 127) / 255;
+                    let g = (u32::from(g) * a + 127) / 255;
+                    let b = (u32::from(b) * a + 127) / 255;
+                    0xff00_0000 | (r << 16) | (g << 8) | b
+                }
+            };
+            if sw == dw && sh == dh {
+                let (chunks, _) = rgba.as_chunks::<4>();
+                for (dst, px) in drawn.iter_mut().zip(chunks) {
+                    *dst = pack(px[0], px[1], px[2], px[3]);
+                }
+            } else {
+                for dy in 0..dh {
+                    let sy = ((dy as f32 + 0.5) * sh as f32 / dh as f32 - 0.5)
+                        .clamp(0.0, (sh - 1) as f32);
+                    let y0 = sy.floor() as usize;
+                    let y1 = (y0 + 1).min(sh - 1);
+                    let fy = sy - y0 as f32;
+                    for dx in 0..dw {
+                        let sx = ((dx as f32 + 0.5) * sw as f32 / dw as f32 - 0.5)
+                            .clamp(0.0, (sw - 1) as f32);
+                        let x0 = sx.floor() as usize;
+                        let x1 = (x0 + 1).min(sw - 1);
+                        let fx = sx - x0 as f32;
+                        let sample = |x: usize, y: usize| -> [f32; 4] {
+                            let o = (y * sw + x) * 4;
+                            [
+                                f32::from(rgba[o]),
+                                f32::from(rgba[o + 1]),
+                                f32::from(rgba[o + 2]),
+                                f32::from(rgba[o + 3]),
+                            ]
+                        };
+                        let c00 = sample(x0, y0);
+                        let c10 = sample(x1, y0);
+                        let c01 = sample(x0, y1);
+                        let c11 = sample(x1, y1);
+                        let lerp = |i: usize| -> u8 {
+                            let top = c00[i] + (c10[i] - c00[i]) * fx;
+                            let bot = c01[i] + (c11[i] - c01[i]) * fx;
+                            (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8
+                        };
+                        drawn[dy * dw + dx] = pack(lerp(0), lerp(1), lerp(2), lerp(3));
+                    }
+                }
+            }
+        }
+        self.background_drawn = Some(drawn);
+        self.background_draws += 1;
+        self.dirty = true;
     }
 
     pub fn background_draws(&self) -> u32 {
@@ -621,9 +727,28 @@ impl Dialog {
             if let Some(drawn) = &self.background_drawn {
                 self.bitmap.pixels.copy_from_slice(drawn);
             } else {
-                self.bitmap.pixels.fill(0xff00_0000);
+                let clear = if self.flags & dialog_flags::TRANSPARENT != 0 {
+                    0x0000_0000
+                } else {
+                    0xff00_0000
+                };
+                self.bitmap.pixels.fill(clear);
                 if let (Some((art, sequence)), Some(slice)) = (&self.background, &self.slices) {
                     draw_three_slice(&mut self.bitmap, art, *sequence, slice);
+                } else if self.direct_background {
+                    if let Some((art, sequence)) = &self.background
+                        && let Some((bm, _)) = art.bitmap(*sequence, 0, 0)
+                    {
+                        copy_bitmap(
+                            &mut self.bitmap,
+                            bm,
+                            art.palette(),
+                            0,
+                            0,
+                            Rect::new(0, 0, h, w),
+                            0,
+                        );
+                    }
                 } else if let Some((art, sequence)) = &self.background {
                     tile_and_bevel_rectangle(
                         &mut self.bitmap,
@@ -747,6 +872,7 @@ pub struct DialogStack {
     last_press: Option<(u64, i32, i32)>,
     double_clicked: bool,
     newest_item_first: bool,
+    multi_panel: bool,
 }
 
 impl DialogStack {
@@ -757,6 +883,13 @@ impl DialogStack {
     pub fn tfl() -> Self {
         Self {
             newest_item_first: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn m3() -> Self {
+        Self {
+            multi_panel: true,
             ..Self::default()
         }
     }
@@ -794,8 +927,22 @@ impl DialogStack {
         self.dialogs.last_mut()
     }
 
+    pub fn find(&self, id: FourCC) -> Option<&Dialog> {
+        self.dialogs.iter().rev().find(|d| d.id == id)
+    }
+
     pub fn find_mut(&mut self, id: FourCC) -> Option<&mut Dialog> {
         self.dialogs.iter_mut().rev().find(|d| d.id == id)
+    }
+
+    fn active_floor(&self) -> usize {
+        if !self.multi_panel {
+            return self.dialogs.len().saturating_sub(1);
+        }
+        self.dialogs
+            .iter()
+            .rposition(|d| d.visible && d.flags & dialog_flags::MODAL != 0)
+            .unwrap_or(0)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Dialog> {
@@ -845,13 +992,52 @@ impl DialogStack {
             _ => {}
         }
         let pointer = *pointer;
-        let Some(d) = self.dialogs.last_mut().filter(|d| d.visible) else {
-            return;
-        };
-        if d.pending.is_some() {
+        if !self.multi_panel {
+            let Some(d) = self.dialogs.last_mut().filter(|d| d.visible) else {
+                return;
+            };
+            if d.pending.is_some() {
+                return;
+            }
+            let (x, y) = (pointer.x - d.bounds.left, pointer.y - d.bounds.top);
+            match *event {
+                UiEvent::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    shift,
+                    alt,
+                } => d.key_down(
+                    &Key {
+                        key,
+                        repeat,
+                        shift,
+                        alt,
+                        now_tick: self.now_tick,
+                    },
+                    hits,
+                ),
+                UiEvent::Text(ch) => d.text(ch, hits),
+                UiEvent::Wheel(delta) => d.wheel(delta, x, y),
+                _ if mouse => {
+                    let input = MouseInput {
+                        shift: self.shift_held,
+                        double,
+                        now_tick: self.now_tick,
+                    };
+                    d.mouse(x, y, press, pointer.held, input);
+                }
+                _ => {}
+            }
             return;
         }
-        let (x, y) = (pointer.x - d.bounds.left, pointer.y - d.bounds.top);
+        let floor = self.active_floor();
+        if self.dialogs[floor..]
+            .iter()
+            .any(|d| d.visible && d.pending.is_some())
+        {
+            return;
+        }
         match *event {
             UiEvent::Key {
                 key,
@@ -859,25 +1045,108 @@ impl DialogStack {
                 repeat,
                 shift,
                 alt,
-            } => d.key_down(
-                &Key {
+            } => {
+                let k = Key {
                     key,
                     repeat,
                     shift,
                     alt,
                     now_tick: self.now_tick,
-                },
-                hits,
-            ),
-            UiEvent::Text(ch) => d.text(ch, hits),
-            UiEvent::Wheel(delta) => d.wheel(delta, x, y),
-            _ if mouse => {
-                let input = MouseInput {
-                    shift: self.shift_held,
-                    double,
-                    now_tick: self.now_tick,
                 };
-                d.mouse(x, y, press, pointer.held, input);
+                if !repeat {
+                    for d in self.dialogs[floor..].iter_mut().rev() {
+                        if d.visible && d.press_by_key(&k) {
+                            return;
+                        }
+                    }
+                }
+                let target = self.dialogs[floor..]
+                    .iter()
+                    .rposition(|d| d.visible && d.focus != -1)
+                    .map(|rel| floor + rel)
+                    .or_else(|| {
+                        self.dialogs[floor..]
+                            .iter()
+                            .rposition(|d| d.visible)
+                            .map(|rel| floor + rel)
+                    });
+                if let Some(idx) = target {
+                    self.dialogs[idx].key_down(&k, hits);
+                }
+            }
+            UiEvent::Text(ch) => {
+                let target = self.dialogs[floor..]
+                    .iter()
+                    .rposition(|d| d.visible && d.focus != -1)
+                    .map(|rel| floor + rel)
+                    .or_else(|| {
+                        self.dialogs[floor..]
+                            .iter()
+                            .rposition(|d| d.visible)
+                            .map(|rel| floor + rel)
+                    });
+                if let Some(idx) = target {
+                    self.dialogs[idx].text(ch, hits);
+                }
+            }
+            UiEvent::Wheel(delta) => {
+                let under = self.dialogs[floor..]
+                    .iter()
+                    .rposition(|d| {
+                        d.visible
+                            && d.bounds.contains(pointer.x, pointer.y)
+                            && d.hit_test(pointer.x - d.bounds.left, pointer.y - d.bounds.top)
+                                .is_some()
+                    })
+                    .map(|rel| floor + rel)
+                    .or_else(|| {
+                        self.dialogs[floor..]
+                            .iter()
+                            .rposition(|d| d.visible && d.focus != -1)
+                            .map(|rel| floor + rel)
+                    });
+                if let Some(idx) = under {
+                    let d = &mut self.dialogs[idx];
+                    let (x, y) = (pointer.x - d.bounds.left, pointer.y - d.bounds.top);
+                    d.wheel(delta, x, y);
+                }
+            }
+            _ if mouse => {
+                let tracking_idx = self.dialogs[floor..]
+                    .iter()
+                    .rposition(|d| d.visible && d.tracking != -1)
+                    .map(|rel| floor + rel);
+                let target_idx = if let Some(idx) = tracking_idx {
+                    Some(idx)
+                } else if press {
+                    self.dialogs[floor..]
+                        .iter()
+                        .rposition(|d| {
+                            d.visible
+                                && d.bounds.contains(pointer.x, pointer.y)
+                                && d.hit_test(pointer.x - d.bounds.left, pointer.y - d.bounds.top)
+                                    .is_some()
+                        })
+                        .map(|rel| floor + rel)
+                        .or_else(|| {
+                            self.dialogs[floor..]
+                                .iter()
+                                .rposition(|d| d.visible && d.bounds.contains(pointer.x, pointer.y))
+                                .map(|rel| floor + rel)
+                        })
+                } else {
+                    None
+                };
+                if let Some(idx) = target_idx {
+                    let input = MouseInput {
+                        shift: self.shift_held,
+                        double,
+                        now_tick: self.now_tick,
+                    };
+                    let d = &mut self.dialogs[idx];
+                    let (x, y) = (pointer.x - d.bounds.left, pointer.y - d.bounds.top);
+                    d.mouse(x, y, press, pointer.held, input);
+                }
             }
             _ => {}
         }
@@ -892,7 +1161,22 @@ impl DialogStack {
             d.tick(ticks, now_tick, hits);
         }
         let (pointer, shift) = (self.pointer, self.shift_held);
-        if let Some(d) = self.dialogs.last_mut().filter(|d| d.visible)
+        let floor = self.active_floor();
+        if self.multi_panel {
+            if let Some(d) = self.dialogs[floor..]
+                .iter_mut()
+                .rev()
+                .find(|d| d.visible && d.pending.is_none() && d.tracking != -1)
+            {
+                let (x, y) = (pointer.x - d.bounds.left, pointer.y - d.bounds.top);
+                let input = MouseInput {
+                    shift,
+                    double: false,
+                    now_tick,
+                };
+                d.mouse(x, y, false, pointer.held, input);
+            }
+        } else if let Some(d) = self.dialogs.last_mut().filter(|d| d.visible)
             && d.pending.is_none()
             && d.tracking != -1
         {
@@ -941,6 +1225,52 @@ pub(crate) fn blit(canvas: &mut Bitmap32, at: Rect, src: &Bitmap32) {
         let from = (y * src.width + src_x) as usize;
         let to = (cy * canvas.width + x0) as usize;
         canvas.pixels[to..to + w].copy_from_slice(&src.pixels[from..from + w]);
+    }
+}
+
+pub(crate) fn blit_alpha_opacity(canvas: &mut Bitmap32, at: Rect, src: &Bitmap32, opacity: u8) {
+    if opacity == 0 || src.width <= 0 || src.height <= 0 || canvas.width <= 0 || canvas.height <= 0
+    {
+        return;
+    }
+    let x0 = at.left.max(0);
+    let x1 = (at.left + src.width).min(canvas.width);
+    if x1 <= x0 {
+        return;
+    }
+    let w = (x1 - x0) as usize;
+    let src_x = x0 - at.left;
+    let y0 = (-at.top).max(0);
+    let y1 = src.height.min(canvas.height - at.top);
+    let op = u32::from(opacity);
+    for y in y0..y1 {
+        let cy = y + at.top;
+        let from = (y * src.width + src_x) as usize;
+        let to = (cy * canvas.width + x0) as usize;
+        let dst_row = &mut canvas.pixels[to..to + w];
+        let src_row = &src.pixels[from..from + w];
+        for (dst, &px) in dst_row.iter_mut().zip(src_row) {
+            let pa = px >> 24;
+            if pa == 0 {
+                continue;
+            }
+            let a = if op == 255 { pa } else { (pa * op + 127) / 255 };
+            if a == 0xff {
+                *dst = px;
+            } else if a != 0 {
+                let inv = 255 - a;
+                let dr = (*dst >> 16) & 0xff;
+                let dg = (*dst >> 8) & 0xff;
+                let db = *dst & 0xff;
+                let sr = (px >> 16) & 0xff;
+                let sg = (px >> 8) & 0xff;
+                let sb = px & 0xff;
+                let r = (sr * a + dr * inv + 127) / 255;
+                let g = (sg * a + dg * inv + 127) / 255;
+                let b = (sb * a + db * inv + 127) / 255;
+                *dst = 0xff00_0000 | (r << 16) | (g << 8) | b;
+            }
+        }
     }
 }
 
@@ -1124,5 +1454,43 @@ mod hit_tests {
         assert!(!dialog.is_dirty());
         dialog.wheel(-1, 150, 150);
         assert!(dialog.is_dirty());
+    }
+
+    #[test]
+    fn set_background_rgba_draws_exact_and_scaled_and_blends_alpha() {
+        let mut res = Resources::new(TagLookup::empty());
+        let def = DialogDefinition {
+            version: 1,
+            rect: Rect::new(0, 0, 2, 2),
+            items: Vec::new(),
+        };
+        let mut dialog = Dialog::new(
+            &def,
+            FourCC(*b"insu"),
+            dialog_flags::NO_BACKGROUND,
+            &mut res,
+        );
+        let rgba_2x2 = [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 200, 100, 50, 128,
+        ];
+        dialog.set_background_rgba(2, 2, &rgba_2x2);
+        assert_eq!(dialog.background_draws(), 1);
+        dialog.redraw(&res, 0);
+        assert_eq!(dialog.bitmap().get(0, 0), 0xffff_0000);
+        assert_eq!(dialog.bitmap().get(1, 0), 0xff00_ff00);
+        assert_eq!(dialog.bitmap().get(0, 1), 0xff00_00ff);
+        let blended = dialog.bitmap().get(1, 1);
+        assert_eq!(blended >> 24, 0xff);
+        assert!(((blended >> 16) & 0xff) >= 99 && ((blended >> 16) & 0xff) <= 101);
+
+        let rgba_1x1 = [0x12, 0x34, 0x56, 255];
+        dialog.set_background_rgba(1, 1, &rgba_1x1);
+        assert_eq!(dialog.background_draws(), 2);
+        dialog.redraw(&res, 0);
+        for y in 0..2 {
+            for x in 0..2 {
+                assert_eq!(dialog.bitmap().get(x, y), 0xff12_3456);
+            }
+        }
     }
 }

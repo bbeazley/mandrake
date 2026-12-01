@@ -18,6 +18,7 @@ const BLACK: RgbColor = [0, 0, 0];
 pub enum Format {
     Integer,
     Time,
+    Labels(&'static [&'static str]),
 }
 
 impl Format {
@@ -28,6 +29,12 @@ impl Format {
                 let v = value.clamp(0, TIME_MAX);
                 format!("{}:{:02}", v / 1800, v % 1800 / 30).into_bytes()
             }
+            Self::Labels(labels) => labels
+                .get(value.max(0) as usize)
+                .copied()
+                .unwrap_or("")
+                .as_bytes()
+                .to_vec(),
         }
     }
 }
@@ -43,6 +50,7 @@ pub struct DoubleArrow {
     deltas: Vec<(i32, i32)>,
     format: Format,
     reversed: bool,
+    wrapping: bool,
     color: RgbColor,
     family: Option<Arc<font::FontFamily>>,
 }
@@ -83,6 +91,7 @@ impl DoubleArrow {
             deltas: Vec::new(),
             format: Format::Integer,
             reversed: false,
+            wrapping: false,
             color: res.dialog_color(1),
             family: res.font(0).cloned(),
         }
@@ -120,6 +129,10 @@ impl DoubleArrow {
 
     pub const fn set_reversed(&mut self, reversed: bool) {
         self.reversed = reversed;
+    }
+
+    pub const fn set_wrapping(&mut self, wrapping: bool) {
+        self.wrapping = wrapping;
     }
 
     fn step(&self, up: bool) -> i32 {
@@ -203,9 +216,9 @@ impl ControlProc for DoubleArrow {
         } else {
             let next = self.value + self.step(up);
             if next < self.min {
-                self.min
+                if self.wrapping { self.max } else { self.min }
             } else if next > self.max {
-                self.max
+                if self.wrapping { self.min } else { self.max }
             } else {
                 next
             }
@@ -239,6 +252,7 @@ mod tests {
             deltas: deltas.to_vec(),
             format: Format::Time,
             reversed: false,
+            wrapping: false,
             color: BLACK,
             family: None,
         };

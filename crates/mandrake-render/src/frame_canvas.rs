@@ -186,7 +186,6 @@ impl FrameCanvas {
         (texture, bind_group)
     }
 
-    /// Updates the scRGB HDR decode scale, or disables it when `None`.
     pub fn set_hdr(&self, queue: &wgpu::Queue, sdr_white_scale: Option<f32>) {
         let params = PresentParams::from_hdr(sdr_white_scale);
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));

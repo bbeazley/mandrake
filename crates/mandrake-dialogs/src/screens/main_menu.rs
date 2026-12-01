@@ -96,6 +96,7 @@ const fn action(item: i16, shift_held: bool) -> Option<Action> {
         SAVED_GAMES => Some(Action::OpenSavedGames),
         MULTIPLAYER => Some(Action::Multiplayer),
         INTRO => Some(Action::ReplayIntro),
+        PREFERENCES => Some(Action::OpenPreferences),
         QUIT => Some(Action::Quit),
         _ => None,
     }

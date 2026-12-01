@@ -7,8 +7,10 @@ members = [
     "crates/mandrake-rec",
     "crates/mandrake-sim",
     "crates/mandrake-tfl-sim",
+    "crates/mandrake-m3-sim",
     "crates/mandrake-view",
     "crates/mandrake-render",
+    "crates/mandrake-m3-render",
     "crates/mandrake-audio",
     "crates/mandrake-smacker",
     "crates/mandrake-session",
@@ -22,7 +24,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -38,6 +40,8 @@ clap = { version = "4.5", features = ["derive"] }
 wgpu = "30.0"
 winit = "0.30"
 image = { version = "0.25", default-features = false, features = ["png"] }
+zune-jpeg = "0.4"
+nanomp3 = { version = "0.2", default-features = false, features = ["std"] }
 bytemuck = { version = "1.21", features = ["derive"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
@@ -47,8 +51,10 @@ mandrake-tag = { path = "crates/mandrake-tag" }
 mandrake-rec = { path = "crates/mandrake-rec" }
 mandrake-sim = { path = "crates/mandrake-sim" }
 mandrake-tfl-sim = { path = "crates/mandrake-tfl-sim" }
+mandrake-m3-sim = { path = "crates/mandrake-m3-sim" }
 mandrake-view = { path = "crates/mandrake-view" }
 mandrake-render = { path = "crates/mandrake-render" }
+mandrake-m3-render = { path = "crates/mandrake-m3-render" }
 mandrake-audio = { path = "crates/mandrake-audio" }
 mandrake-smacker = { path = "crates/mandrake-smacker" }
 mandrake-session = { path = "crates/mandrake-session" }
@@ -65,6 +71,9 @@ opt-level = 2
 [profile.dev.package.mandrake-tfl-sim]
 opt-level = 2
 
+[profile.dev.package.mandrake-m3-sim]
+opt-level = 2
+
 [profile.dev.package.mandrake-tag]
 opt-level = 2
 
@@ -72,6 +81,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.mandrake-rec]
+opt-level = 2
+
+[profile.dev.package.nanomp3-core]
 opt-level = 2
 
 [profile.dev.package.rav1d]

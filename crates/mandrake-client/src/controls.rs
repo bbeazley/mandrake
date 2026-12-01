@@ -802,6 +802,10 @@ impl Controls {
         self.bindings.get(&action).map_or(&[], Vec::as_slice)
     }
 
+    pub fn set_bindings(&mut self, action: ControlAction, bindings: Vec<Binding>) {
+        self.bindings.insert(action, bindings);
+    }
+
     pub fn is_held(&self, action: ControlAction, keys: &HeldKeys) -> bool {
         let mods = keys.modifiers();
         self.bindings(action)
