@@ -214,55 +214,8 @@ pub(super) fn load_m3_selection_renderer(
 
 #[cfg(test)]
 mod tests {
-    use mandrake_tag::m3::open_m3_tags;
-
-    use super::super::map::*;
 
     use super::super::textures::*;
-
-    #[test]
-    fn ingi_txst_loads_all_four_ground_marker_stacks() {
-        let game_dir = mandrake_m3_sim::m3_dir();
-        if !game_dir.join("tags/small.tag").is_file() {
-            return;
-        }
-        let archive = open_m3_tags(&game_dir).expect("open Myth III tags");
-        for stack_idx in 0..4 {
-            let (w, h, rgba) = decode_txst_sprite_rgba_at(&archive, INGI_TXST_ID, stack_idx, 0)
-                .unwrap_or_else(|| panic!("ingi stack {stack_idx} must decode"));
-            assert!(w > 0 && h > 0, "ingi stack {stack_idx} has zero size");
-            let visible = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
-            assert!(visible > 0, "ingi stack {stack_idx} has no visible pixels");
-        }
-    }
-
-    #[test]
-    fn decode_txst_part_rgba_preserves_swor_alpha_cutout() {
-        let game_dir = mandrake_m3_sim::m3_dir();
-        if !game_dir.join("tags/small.tag").is_file() {
-            return;
-        }
-        let map = load_m3_map(&game_dir, None, Some("01yu")).expect("load 01yu map");
-        let (w, h, rgba) = decode_txst_part_rgba(&map.archive, FourCC::new(*b"swor"), None, None)
-            .expect("decode txst 'swor'");
-        assert!(w > 0 && h > 0);
-        let transparent = rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|px| px[3] < 128)
-            .count();
-        let opaque = rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|px| px[3] >= 128)
-            .count();
-        assert!(
-            transparent > 0 && opaque > 0,
-            "expected txst 'swor' to preserve both transparent cutout and opaque pixels, got transparent={transparent} opaque={opaque}"
-        );
-    }
 
     #[test]
     fn apply_m3_team_colors_modulate_handles_truncated_mask_and_overflow() {

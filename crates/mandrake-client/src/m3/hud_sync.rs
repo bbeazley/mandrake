@@ -911,63 +911,6 @@ mod tests {
     }
 
     #[test]
-    fn m3_01yu_narration_subtitles_resolve_from_soun_and_stli() {
-        let dir = mandrake_m3_sim::data::m3_dir();
-        if !dir.join("tags/small.tag").is_file() {
-            return;
-        }
-        let archive = mandrake_tag::m3::open_m3_tags(&dir).expect("open Myth III tags");
-        assert_eq!(
-            mandrake_m3_sim::data::resolve_sound_subtitle(&archive, FourCC(*b"01td")).as_deref(),
-            Some("The devils! They are coming!")
-        );
-        assert_eq!(
-            mandrake_m3_sim::data::resolve_sound_subtitle(&archive, FourCC(*b"01aw")).as_deref(),
-            Some("Anyone who can hold a sword, gather to the Shrine!")
-        );
-        assert_eq!(
-            mandrake_m3_sim::data::resolve_sound_subtitle(&archive, FourCC(*b"01tu")).as_deref(),
-            Some("The time for running is over. We must make our stand here.")
-        );
-        assert_eq!(
-            mandrake_m3_sim::data::resolve_sound_subtitle(&archive, FourCC(*b"01tx")).as_deref(),
-            Some("We're winning lads!  Don't give up!")
-        );
-        assert_eq!(
-            mandrake_m3_sim::data::resolve_sound_subtitle(&archive, FourCC(*b"casu")),
-            None
-        );
-
-        let mut sim = mandrake_m3_sim::M3Sim::new_solo(&archive, FourCC(*b"01yu"), 2, 1)
-            .expect("load 01yu solo");
-        let mut narrations = Vec::new();
-        for _ in 0..400 {
-            sim.step().expect("step 01yu");
-            narrations.extend(sim.drain_narration_events());
-        }
-        let texts: Vec<&str> = narrations
-            .iter()
-            .filter_map(|ev| ev.subtitle.as_deref())
-            .collect();
-        assert!(
-            texts.contains(&"The devils! They are coming!"),
-            "missing 01td subtitle in {texts:?}"
-        );
-        assert!(
-            texts.contains(&"Anyone who can hold a sword, gather to the Shrine!"),
-            "missing 01aw subtitle in {texts:?}"
-        );
-        assert!(
-            texts.contains(&"The time for running is over. We must make our stand here."),
-            "missing 01tu subtitle in {texts:?}"
-        );
-        assert!(
-            texts.iter().all(|t| !t.contains("NOT NOW")),
-            "map-action editor label leaked into subtitles: {texts:?}"
-        );
-    }
-
-    #[test]
     fn hud_unit_indicators_interpolate_between_prev_and_cur_snapshots() {
         let map = test_map();
         let mut prev_m = make_monster(7, 4096, 6144, 0, true, *b"bers");

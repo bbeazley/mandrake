@@ -12,36 +12,6 @@ use crate::setup::{M3Monster, M3Object};
 use super::*;
 
 impl MapActionRuntime {
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn execute_ctrl(
-        &mut self,
-        idx: usize,
-        data: &M3Data,
-        rng: &mut M3Rng,
-        objects: &mut Vec<M3Object>,
-        monsters: &mut Vec<M3Monster>,
-        projectiles: &mut Vec<M3Projectile>,
-        mons_counters: &mut HashMap<FourCC, i16>,
-        initializers: &mut [crate::setup::InitializerSlot],
-    ) -> u32 {
-        self.execute_ctrl_with_combat(
-            idx,
-            0,
-            data,
-            rng,
-            objects,
-            monsters,
-            projectiles,
-            None,
-            None,
-            None,
-            None,
-            mons_counters,
-            initializers,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_ctrl_with_combat(
         &mut self,

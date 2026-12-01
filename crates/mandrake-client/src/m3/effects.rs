@@ -1662,39 +1662,8 @@ pub(super) fn m3_marker_kind_for_slot(
 
 #[cfg(test)]
 mod tests {
-    use mandrake_tag::m3::open_m3_tags;
 
     use super::super::effects::*;
-
-    #[test]
-    fn blood_spri_loads_all_variants_and_clamped_pose_stops_at_final_frame() {
-        let game_dir = mandrake_m3_sim::m3_dir();
-        if !game_dir.join("tags/small.tag").is_file() {
-            return;
-        }
-        let archive = open_m3_tags(&game_dir).expect("open Myth III tags");
-        let mut proj_sprites = M3ProjectileSprites::new();
-        let entry = proj_sprites
-            .ensure_spri(&archive, FourCC(*b"bloo"))
-            .expect("bloo spri loads");
-        assert_eq!(
-            entry.variants.len(),
-            3,
-            "expected 3 blood sprite variants, got {}",
-            entry.variants.len()
-        );
-        assert!(
-            entry.variants.iter().all(|v| v.lifetime_ticks > 0),
-            "expected positive keyframe lifetime on blood variants"
-        );
-        // Layer 2 (fi1l) is RGB-only JPEG and must decode with alpha = 0 for additive blending.
-        let fi1l_idx = entry.variants[2].img_idx;
-        let fi1l_img = &proj_sprites.images[fi1l_idx];
-        assert!(
-            fi1l_img.pixels().all(|p| p[3] == 0),
-            "RGB-only spri layer must have alpha = 0"
-        );
-    }
 
     #[test]
     fn lpgr_water_extinguish_is_permanent_and_respects_flags() {

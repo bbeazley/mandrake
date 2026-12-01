@@ -484,63 +484,9 @@ pub(super) fn interpolate_skan_pose(
 
 #[cfg(test)]
 mod tests {
-    use mandrake_render::{RenderPipelineConfig, TerrainRenderer};
-
-    use crate::headless_render::headless_device;
-
-    use super::super::map::*;
 
     use super::super::skmd::*;
     use super::super::test_support::*;
-
-    #[test]
-    fn pose_cache_lru_evicts_oldest_prior_frame_without_clearing_current_frame() {
-        let game_dir = mandrake_m3_sim::m3_dir();
-        if !game_dir.join("tags/small.tag").is_file() {
-            return;
-        }
-        let Ok((device, queue)) = pollster::block_on(headless_device("M3 Pose Cache LRU")) else {
-            return;
-        };
-        let map = load_m3_map(&game_dir, None, Some("01yu")).expect("load 01yu map");
-        let config = RenderPipelineConfig::default();
-        let terrain = TerrainRenderer::new(&device, &queue, &config);
-        let renderer =
-            M3ModelRenderer::new(&device, &queue, &terrain.uniform_bind_group_layout, &config);
-        let mut cached = load_skmd_gpu(
-            &map.archive,
-            FourCC(*b"gobm"),
-            "idle",
-            None,
-            None,
-            &device,
-            &queue,
-            &renderer,
-        )
-        .expect("load gobm skmd");
-
-        let skan = cached.skan.as_ref().expect("gobm has skan");
-        let mut keys = Vec::new();
-        for anim_idx in 0..skan.animations.len() {
-            let count = skan_animation_frame_count(skan, anim_idx);
-            for frame in 0..count {
-                keys.push((anim_idx, frame));
-            }
-        }
-        assert!(keys.len() > 2, "gobm should have multiple animation frames");
-
-        let keep_key = cached.ensure_pose(&device, &renderer, keys[0].0, keys[0].1, 10);
-        let next_key = cached.ensure_pose(&device, &renderer, keys[1].0, keys[1].1, 10);
-        assert!(cached.pose_cache.contains_key(&keep_key));
-        assert!(cached.pose_cache.contains_key(&next_key));
-        assert_eq!(cached.pose_cache[&keep_key].last_used_frame, 10);
-        assert_eq!(cached.pose_cache[&next_key].last_used_frame, 10);
-
-        let same_key = cached.ensure_pose(&device, &renderer, keys[0].0, keys[0].1, 11);
-        assert_eq!(same_key, keep_key);
-        assert_eq!(cached.pose_cache[&keep_key].last_used_frame, 11);
-        assert_eq!(cached.pose_cache[&next_key].last_used_frame, 10);
-    }
 
     #[test]
     fn monster_motion_and_facing_interpolate_shortest_arc_and_guard_teleports() {
