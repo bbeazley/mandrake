@@ -467,9 +467,10 @@ pub fn set_values(path: &Path, table: TablePath, values: &[(&str, Value)]) -> Re
     crate::config_store::write_replacing(path, "toml.new", &new).map_err(|e| e.to_string())
 }
 
-pub const PRESET_KEYS: [(&str, &str); 15] = [
+pub const PRESET_KEYS: [(&str, &str); 16] = [
     ("ui_filter", "--ui-filter"),
     ("ui_scale", "--ui-scale"),
+    ("resolution_scale", "--resolution-scale"),
     ("sprite_filter", "--sprite-filter"),
     ("sampling", "--sampling"),
     ("lighting", "--lighting"),
@@ -484,6 +485,9 @@ pub const PRESET_KEYS: [(&str, &str); 15] = [
     ("hdr", "--hdr"),
     ("fps_cap", "--fps-cap"),
 ];
+
+pub const SOUND_PRESET_KEYS: [(&str, &str); 2] =
+    [("sound_3d", "--3d-sound"), ("reverb", "--reverb")];
 
 fn flag_word(item: &toml_edit::Item) -> Option<String> {
     let value = item.as_value()?;
@@ -501,13 +505,16 @@ fn flag_word(item: &toml_edit::Item) -> Option<String> {
     }
 }
 
-pub fn preset_flags(display: &str) -> (Vec<(&'static str, [String; 2])>, Vec<String>) {
+fn table_preset_flags(
+    table: &str,
+    keys: &[(&'static str, &'static str)],
+) -> (Vec<(&'static str, [String; 2])>, Vec<String>) {
     let mut flags = Vec::new();
     let mut problems = Vec::new();
-    let Ok(doc) = toml_edit::Document::parse(display.to_owned()) else {
+    let Ok(doc) = toml_edit::Document::parse(table.to_owned()) else {
         return (flags, problems);
     };
-    for (key, flag) in PRESET_KEYS {
+    for &(key, flag) in keys {
         let Some(item) = doc.as_table().get(key) else {
             continue;
         };
@@ -522,6 +529,14 @@ pub fn preset_flags(display: &str) -> (Vec<(&'static str, [String; 2])>, Vec<Str
     (flags, problems)
 }
 
+pub fn preset_flags(display: &str) -> (Vec<(&'static str, [String; 2])>, Vec<String>) {
+    table_preset_flags(display, &PRESET_KEYS)
+}
+
+pub fn sound_preset_flags(sound: &str) -> (Vec<(&'static str, [String; 2])>, Vec<String>) {
+    table_preset_flags(sound, &SOUND_PRESET_KEYS)
+}
+
 pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
     use clap::{CommandFactory, FromArgMatches};
     let fail =
@@ -534,7 +549,7 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
     {
         return Err(fail(format!("--conf: {}: no such file", path.display())));
     }
-    let headless = args.headless || args.screenshot.is_some();
+    let headless = args.is_headless();
     ensure_default_conf(args.conf.as_deref(), headless);
     let Some(path) = to_read(args.conf.as_deref(), headless) else {
         mandrake_common::data_dirs::set_from_settings(None, None);
@@ -568,24 +583,31 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
     for p in problems {
         eprintln!("display: {}: {p}; left out", path.display());
     }
+    let sound = table_text(&text, &["sound"]);
+    let (sound_flags, sound_problems) = sound_preset_flags(&sound);
+    for p in sound_problems {
+        eprintln!("sound: {}: {p}; left out", path.display());
+    }
     let program = words.first().cloned().unwrap_or_else(|| "mandrake".into());
     let mut taken: Vec<OsString> = Vec::new();
     let mut from_conf = Vec::new();
-    for (id, [flag, word]) in flags {
-        if matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine) {
-            continue;
-        }
-        let one = [program.clone(), flag.clone().into(), word.clone().into()];
-        match Args::try_parse_from(one) {
-            Ok(_) => {
-                taken.extend([flag.into(), word.into()]);
-                from_conf.push(id);
+    for (section, section_flags) in [("display", flags), ("sound", sound_flags)] {
+        for (id, [flag, word]) in section_flags {
+            if matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine) {
+                continue;
             }
-            Err(e) => eprintln!(
-                "display: {}: `{id}` = {word:?}: {}; left out",
-                path.display(),
-                e.kind()
-            ),
+            let one = [program.clone(), flag.clone().into(), word.clone().into()];
+            match Args::try_parse_from(one) {
+                Ok(_) => {
+                    taken.extend([flag.into(), word.into()]);
+                    from_conf.push(id);
+                }
+                Err(e) => eprintln!(
+                    "{section}: {}: `{id}` = {word:?}: {}; left out",
+                    path.display(),
+                    e.kind()
+                ),
+            }
         }
     }
     if !taken.is_empty() {
@@ -901,7 +923,6 @@ pub fn write_defaults(path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) mod layered;
-pub(crate) mod preferences;
 
 #[cfg(test)]
 mod tests;

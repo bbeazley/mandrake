@@ -7,21 +7,9 @@ fn surface_depth(in: WaterVertexOutput) -> f32 {
 }
 
 fn smooth_floor(cr_in: vec2<f32>) -> f32 {
-    let dims = vec2<i32>(textureDimensions(t_floor));
-    let last = dims - vec2<i32>(1);
-    let cr = clamp(cr_in, vec2<f32>(0.0), vec2<f32>(last));
-    let base = floor(cr);
-    let wx = catmull_rom_weights(cr.x - base.x);
-    let wy = catmull_rom_weights(cr.y - base.y);
-    let first = vec2<i32>(base) - vec2<i32>(1);
-    var floor_height = 0.0;
-    for (var j = 0; j < 4; j++) {
-        for (var i = 0; i < 4; i++) {
-            let at = clamp(first + vec2<i32>(i, j), vec2<i32>(0), last);
-            floor_height += wx[i] * wy[j] * textureLoad(t_floor, at, 0).x;
-        }
-    }
-    return floor_height;
+    let dims = vec2<f32>(textureDimensions(t_smooth_floor));
+    let uv = (clamp(cr_in * 4.0, vec2<f32>(0.0), dims - vec2<f32>(1.0)) + vec2<f32>(0.5)) / dims;
+    return textureSampleLevel(t_smooth_floor, s_clamp_linear, uv, 0.0).x;
 }
 
 fn swash(world: vec3<f32>, footprint: f32) -> f32 {

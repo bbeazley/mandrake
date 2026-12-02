@@ -364,25 +364,16 @@ pub(crate) fn key_events(
     held: ModifiersState,
     out: &mut Vec<UiEvent>,
 ) {
-    if let PhysicalKey::Code(code) = code {
-        if let Some(key) = ui_key(code) {
-            out.push(UiEvent::Key {
-                key,
-                pressed,
-                repeat,
-                shift: held.shift_key(),
-                alt: held.alt_key(),
-            });
-        }
-        if pressed
-            && !repeat
-            && let Some(raw) = crate::app::input::myth_key(code)
-        {
-            out.push(UiEvent::RawKey {
-                code: raw.0,
-                pressed,
-            });
-        }
+    if let PhysicalKey::Code(code) = code
+        && let Some(key) = ui_key(code)
+    {
+        out.push(UiEvent::Key {
+            key,
+            pressed,
+            repeat,
+            shift: held.shift_key(),
+            alt: held.alt_key(),
+        });
     }
     if pressed && !held.alt_key() && !held.control_key() {
         out.extend(
@@ -460,17 +451,6 @@ impl Menu {
         menu.progress_path = path.filter(|_| can_save);
         menu.script = args.session_script.iter().copied().collect();
         menu.tags = Some(tags);
-        let view = crate::app::view_settings::ViewSettings::of(args);
-        let vol = crate::settings::sound_volume(args.master_volume);
-        let (controls, _) = crate::controls::load(args.conf.as_deref(), false);
-        menu.session
-            .set_preferences(crate::conf::preferences::from_runtime(
-                args,
-                &view,
-                &menu.config,
-                vol,
-                &controls,
-            ));
         menu.after_session();
         if let (true, Some(save)) = (args.session, &args.replay)
             && is_saved_game(save)
@@ -1427,30 +1407,14 @@ pub(crate) mod tests {
             shift: false,
             alt: true,
         };
-        assert_eq!(
-            key(KeyCode::KeyQ, Some("q"), ModifiersState::ALT),
-            [
-                alt_q,
-                UiEvent::RawKey {
-                    code: 0x1f,
-                    pressed: true
-                }
-            ]
-        );
+        assert_eq!(key(KeyCode::KeyQ, Some("q"), ModifiersState::ALT), [alt_q]);
         let shift_a = key(KeyCode::KeyA, Some("A"), ModifiersState::SHIFT);
-        assert!(shift_a.contains(&UiEvent::Text('A')));
-        assert!(
-            !key(KeyCode::Escape, Some("\u{1b}"), ModifiersState::empty())
-                .iter()
-                .any(|e| matches!(e, UiEvent::Text(_)))
-        );
+        assert_eq!(shift_a[1], UiEvent::Text('A'));
         assert_eq!(
-            key(KeyCode::F1, None, ModifiersState::empty()),
-            [UiEvent::RawKey {
-                code: 0x01,
-                pressed: true
-            }]
+            key(KeyCode::Escape, Some("\u{1b}"), ModifiersState::empty()).len(),
+            1
         );
+        assert!(key(KeyCode::F1, None, ModifiersState::empty()).is_empty());
         assert_eq!(ui_key(KeyCode::NumpadEnter), Some(UiKey::Return));
     }
 }

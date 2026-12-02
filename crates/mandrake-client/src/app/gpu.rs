@@ -95,12 +95,26 @@ impl ClientApp {
             budget.gpu_resized(width, height);
         }
 
-        let depth_view = create_depth_view(&device, width, height);
-
         let formats = crate::window_surface::SurfaceFormats::of(&surface_config);
+        let mut scene_scale = None;
+        let scene_size = mandrake_render::SceneScaleTarget::ensure(
+            &mut scene_scale,
+            &device,
+            (width, height),
+            self.resolution_scale,
+            formats.scene,
+            formats.interface,
+        )
+        .map_or((width, height), mandrake_render::SceneScaleTarget::size);
+        let depth_view = if scene_scale.is_none() {
+            create_depth_view(&device, width, height)
+        } else {
+            create_depth_view(&device, 1, 1)
+        };
+
         let render_config = RenderPipelineConfig {
-            width,
-            height,
+            width: scene_size.0,
+            height: scene_size.1,
             target_format: formats.scene,
             depth_format: Some(wgpu::TextureFormat::Depth32Float),
         };
@@ -315,6 +329,7 @@ impl ClientApp {
             landscape_edits_applied: 0,
             stain_random: LocalRandom::new(0),
             depth_texture_view: depth_view,
+            scene_scale,
             reflection_edge,
             water,
             ripple_sources: Default::default(),

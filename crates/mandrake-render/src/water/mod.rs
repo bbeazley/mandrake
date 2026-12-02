@@ -44,6 +44,7 @@ pub struct WaterShading {
     shelter: Option<Shelter>,
     min_wavelength: f32,
     floor_texture: wgpu::Texture,
+    smooth_floor_texture: wgpu::Texture,
     map_colors: wgpu::Texture,
     cell_light: wgpu::Texture,
     color_mode: WaterColorMode,
@@ -110,6 +111,39 @@ impl WaterShading {
             format: wgpu::TextureFormat::Rgba32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+        });
+        let (sw, sh) = smooth_floor_dims(w, h);
+        let smooth_floor_usage = if cfg!(test) {
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+        } else {
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+        };
+        let smooth_floor_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Water Smooth Floor Heights"),
+            size: wgpu::Extent3d {
+                width: sw,
+                height: sh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R16Float,
+            usage: smooth_floor_usage,
+            view_formats: &[],
+        });
+        let smooth_floor_view =
+            smooth_floor_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let clamp_linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Water Clamp Linear Sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
         });
 
         let wobble = surface.wobble;
@@ -271,6 +305,8 @@ impl WaterShading {
             layer: layer.create_view(&wgpu::TextureViewDescriptor::default()),
             submerged: submerged.create_view(&wgpu::TextureViewDescriptor::default()),
             submerged_height: submerged_height.create_view(&wgpu::TextureViewDescriptor::default()),
+            smooth_floor: smooth_floor_view,
+            clamp_linear_sampler,
         };
         let bind_groups = bindings.groups(device);
         let pipelines = WaterPipelines::new(device, terrain, &layout, settings, display_format);
@@ -303,6 +339,7 @@ impl WaterShading {
                 )
             }),
             floor_texture,
+            smooth_floor_texture,
             map_colors,
             cell_light,
             color_mode: settings.color_mode,
@@ -662,6 +699,27 @@ impl WaterShading {
                 depth_or_array_layers: 1,
             },
         );
+        let (sw, sh) = smooth_floor_dims(w, h);
+        let smooth = upsample_smooth_floor(w, h, floor);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.smooth_floor_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&smooth),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(sw * 2),
+                rows_per_image: Some(sh),
+            },
+            wgpu::Extent3d {
+                width: sw,
+                height: sh,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 
     pub fn update(&mut self, queue: &wgpu::Queue, local_time: i32) {
@@ -826,4 +884,72 @@ struct WaterIndices {
     indices: wgpu::Buffer,
     media: u32,
     near: u32,
+}
+
+pub(super) const SMOOTH_FLOOR_SCALE: u32 = 4;
+
+const CATMULL_WEIGHTS: [[f32; 4]; 4] = [
+    [0.0, 1.0, 0.0, 0.0],
+    [-0.0703125, 0.8671875, 0.2265625, -0.0234375],
+    [-0.0625, 0.5625, 0.5625, -0.0625],
+    [-0.0234375, 0.2265625, 0.8671875, -0.0703125],
+];
+
+pub(super) fn smooth_floor_dims(w: u32, h: u32) -> (u32, u32) {
+    (
+        w.saturating_sub(1) * SMOOTH_FLOOR_SCALE + 1,
+        h.saturating_sub(1) * SMOOTH_FLOOR_SCALE + 1,
+    )
+}
+
+pub(super) fn upsample_smooth_floor(w: u32, h: u32, floor: &[[f32; 4]]) -> Vec<u16> {
+    let (sw, sh) = smooth_floor_dims(w, h);
+    let (w, h, sw, sh) = (w as usize, h as usize, sw as usize, sh as usize);
+    if w == 0 || h == 0 || floor.len() < w * h {
+        return vec![0; sw * sh];
+    }
+    let last_c = (w - 1) as isize;
+    let last_r = (h - 1) as isize;
+    let mut horiz = vec![0.0f32; sw * h];
+    for r in 0..h {
+        let row_in = &floor[r * w..(r + 1) * w];
+        let row_out = &mut horiz[r * sw..(r + 1) * sw];
+        for (sx, dst) in row_out.iter_mut().enumerate() {
+            let c = (sx / 4) as isize;
+            let phase = sx % 4;
+            if phase == 0 {
+                *dst = row_in[c as usize][0];
+            } else {
+                let wt = CATMULL_WEIGHTS[phase];
+                let s = |i: isize| row_in[i.clamp(0, last_c) as usize][0];
+                *dst = wt[0] * s(c - 1) + wt[1] * s(c) + wt[2] * s(c + 1) + wt[3] * s(c + 2);
+            }
+        }
+    }
+    let mut out = vec![0u16; sw * sh];
+    for sy in 0..sh {
+        let r = (sy / 4) as isize;
+        let phase = sy % 4;
+        let out_row = &mut out[sy * sw..(sy + 1) * sw];
+        if phase == 0 {
+            let src_row = &horiz[r as usize * sw..(r as usize + 1) * sw];
+            for (dst, &v) in out_row.iter_mut().zip(src_row.iter()) {
+                *dst = crate::rife46::f32_to_f16(v);
+            }
+        } else {
+            let wt = CATMULL_WEIGHTS[phase];
+            let r0 = (r - 1).clamp(0, last_r) as usize * sw;
+            let r1 = r.clamp(0, last_r) as usize * sw;
+            let r2 = (r + 1).clamp(0, last_r) as usize * sw;
+            let r3 = (r + 2).clamp(0, last_r) as usize * sw;
+            for sx in 0..sw {
+                let v = wt[0] * horiz[r0 + sx]
+                    + wt[1] * horiz[r1 + sx]
+                    + wt[2] * horiz[r2 + sx]
+                    + wt[3] * horiz[r3 + sx];
+                out_row[sx] = crate::rife46::f32_to_f16(v);
+            }
+        }
+    }
+    out
 }

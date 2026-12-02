@@ -239,6 +239,7 @@ fn accelerate_scenery(
                     );
                     let obj = &mut objects[obj_idx];
                     obj.skmd_tag = s.destroyed_skmd;
+                    obj.skelmodel_id = 0;
                     obj.skmd_part = skmd_part;
                     obj.txst_perm = txst_perm;
                     obj.attached_skmd_parts = attached_skmd_parts;
@@ -308,6 +309,63 @@ fn accelerate_scenery(
     }
 }
 
+fn compute_weighted_damage(
+    data: &M3Data,
+    mons_def: Option<&MonsterDef>,
+    fallback_max_hp: i16,
+    dealt: i32,
+) -> i32 {
+    if dealt <= 0 {
+        return 0;
+    }
+    let max_hp = mons_def
+        .and_then(|d| d.object_tag)
+        .and_then(|t| data.object_defs.get(&t))
+        .map(|o| i32::from(o.radius))
+        .filter(|&r| r > 0)
+        .unwrap_or_else(|| i32::from(fallback_max_hp));
+    if max_hp <= 0 {
+        return 0;
+    }
+    let cost = mons_def.map_or(1, |d| i32::from(d.i16_at(0x1f6)));
+    if cost <= 0 {
+        return 0;
+    }
+    ((dealt << 8) / max_hp).wrapping_mul(cost)
+}
+
+fn record_weighted_damage(
+    team_stats: &mut HashMap<i16, TeamCombatStats>,
+    attacker_team: i16,
+    victim_team: i16,
+    weighted_damage: i32,
+) {
+    if weighted_damage == 0 {
+        return;
+    }
+    if let (Ok(att), Ok(vic)) = (usize::try_from(attacker_team), usize::try_from(victim_team))
+        && att < 16
+        && vic < 16
+    {
+        let st = team_stats.entry(attacker_team).or_default();
+        st.weighted_damage_to[vic] = st.weighted_damage_to[vic].saturating_add(weighted_damage);
+    }
+}
+
+fn record_team_kill(
+    team_stats: &mut HashMap<i16, TeamCombatStats>,
+    attacker_team: i16,
+    victim_team: i16,
+) {
+    if let (Ok(att), Ok(vic)) = (usize::try_from(attacker_team), usize::try_from(victim_team))
+        && att < 16
+        && vic < 16
+    {
+        let st = team_stats.entry(attacker_team).or_default();
+        st.kills_to[vic] = st.kills_to[vic].saturating_add(1);
+    }
+}
+
 fn apply_tain_capture(ctx: &mut M3SimCtx<'_>, victim_idx: usize, source: DamageSource) {
     if victim_idx >= ctx.monsters.len()
         || !ctx.monsters[victim_idx].alive
@@ -328,17 +386,24 @@ fn apply_tain_capture(ctx: &mut M3SimCtx<'_>, victim_idx: usize, source: DamageS
         ve.tain_holder = Some(att);
     }
     let victim_team = ctx.monsters[victim_idx].team;
+    let remaining_hp =
+        i32::from(ctx.objects[ctx.monsters[victim_idx].object_index].vitality).max(0);
+    let fallback_max = ctx.objects[ctx.monsters[victim_idx].object_index].max_vitality;
+    let weighted = compute_weighted_damage(ctx.data, mons_def, fallback_max, remaining_hp);
     crate::projectiles::kill_monster_ctx(ctx, victim_idx, 0x30, None, Some((source.origin, 0)));
     ctx.team_stats.entry(victim_team).or_default().casualties += 1;
     if let Some(att) = source.attacker_idx
         && att < ctx.monsters.len()
-        && source.attacker_team != victim_team
     {
-        ctx.monsters[att].kills = ctx.monsters[att].kills.saturating_add(1);
-        ctx.team_stats
-            .entry(source.attacker_team)
-            .or_default()
-            .kills += 1;
+        record_weighted_damage(ctx.team_stats, source.attacker_team, victim_team, weighted);
+        record_team_kill(ctx.team_stats, source.attacker_team, victim_team);
+        if source.attacker_team != victim_team {
+            ctx.monsters[att].kills = ctx.monsters[att].kills.saturating_add(1);
+            ctx.team_stats
+                .entry(source.attacker_team)
+                .or_default()
+                .kills += 1;
+        }
     }
 }
 
@@ -378,6 +443,8 @@ pub(super) fn step_monster_being_healed(ctx: &mut M3SimCtx<'_>, mi: usize) {
     } else {
         done = true;
     }
+
+    crate::monsters::spawn_internal_prgr_ctx(ctx, mi, *b"inhe");
 
     if done && ctx.monsters[mi].timer_b2 < 0 {
         if heal_fraction != 0 {
@@ -497,6 +564,26 @@ fn damage_monster_ctx(
             fire_interrupted_monster_attack(&mut ictx, victim_idx);
         }
         set_monster_action(data, rng, objects, monsters, victim_idx, ACTION_DYING, 0xff);
+        let mut hctx = M3SimCtx {
+            tick,
+            data,
+            rng,
+            objects,
+            monsters,
+            projectiles,
+            explosions: explosions.as_deref_mut(),
+            team_stats,
+            visual_events: visual_events.as_deref_mut(),
+            sound: sound.as_mut().map(|s| crate::snapshot::M3SoundSink {
+                tick: s.tick,
+                events: s.events,
+            }),
+            mesh_effects: mesh_effects.as_deref_mut(),
+            datum_ids: datum_ids.as_deref_mut(),
+            fire: None,
+            scenery_grid: None,
+        };
+        crate::monsters::spawn_internal_prgr_ctx(&mut hctx, victim_idx, *b"inhs");
         return Some((None, obj_idx));
     }
     if dmg.damage_type == DAMAGE_TYPE_HOLDING {
@@ -686,6 +773,9 @@ fn damage_monster_ctx(
         {
             monsters[att].damage_dealt = monsters[att].damage_dealt.saturating_add(dealt as u32);
             team_stats.entry(attacker_team).or_default().damage_dealt += dealt as u32;
+            let weighted =
+                compute_weighted_damage(data, mons_def, objects[obj_idx].max_vitality, dealt);
+            record_weighted_damage(team_stats, attacker_team, victim_team, weighted);
         }
     }
 
@@ -829,26 +919,28 @@ fn damage_monster_ctx(
         team_stats.entry(victim_team).or_default().casualties += 1;
         if let Some(att) = attacker_idx
             && att < monsters.len()
-            && attacker_team != victim_team
         {
-            monsters[att].kills = monsters[att].kills.saturating_add(1);
-            let pts = mons_def.map_or(0, |d| i32::from(d.i16_at(0x1ba)).abs());
-            let cur = i32::from(monsters[att].experience as i8);
-            monsters[att].experience = (cur + pts).min(0x7f) as i16;
-            team_stats.entry(attacker_team).or_default().kills += 1;
-            if let Some(sink) = sound.as_mut()
-                && mons_def.is_none_or(|d| (d.flags & 0x80000) == 0)
-                && let Some(att_def) = data.monster_defs.get(&monsters[att].monster_tag)
-            {
-                let kill_sound_type =
-                    if mons_def.is_some_and(|d| (d.flags & MONS_DEF_FLAG_UNDEAD) != 0) {
-                        15
-                    } else {
-                        13
-                    };
-                if let Some(soun) = att_def.sound_for(kill_sound_type) {
-                    let ao = &objects[monsters[att].object_index];
-                    sink.emit(soun, Some([ao.x, ao.y, ao.z]));
+            record_team_kill(team_stats, attacker_team, victim_team);
+            if attacker_team != victim_team {
+                monsters[att].kills = monsters[att].kills.saturating_add(1);
+                let pts = mons_def.map_or(0, |d| i32::from(d.i16_at(0x1ba)).abs());
+                let cur = i32::from(monsters[att].experience as i8);
+                monsters[att].experience = (cur + pts).min(0x7f) as i16;
+                team_stats.entry(attacker_team).or_default().kills += 1;
+                if let Some(sink) = sound.as_mut()
+                    && mons_def.is_none_or(|d| (d.flags & 0x80000) == 0)
+                    && let Some(att_def) = data.monster_defs.get(&monsters[att].monster_tag)
+                {
+                    let kill_sound_type =
+                        if mons_def.is_some_and(|d| (d.flags & MONS_DEF_FLAG_UNDEAD) != 0) {
+                            15
+                        } else {
+                            13
+                        };
+                    if let Some(soun) = att_def.sound_for(kill_sound_type) {
+                        let ao = &objects[monsters[att].object_index];
+                        sink.emit(soun, Some([ao.x, ao.y, ao.z]));
+                    }
                 }
             }
         }

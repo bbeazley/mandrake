@@ -1,14 +1,19 @@
 mod effects;
+mod game_scene;
+mod headless;
 mod hud_sync;
+mod input;
 mod map;
 mod picking;
 mod recording;
 mod scene;
+mod shell;
 mod skmd;
 mod textures;
-mod window;
+#[cfg(test)]
+mod window_tests;
 
-pub(crate) use window::run_m3;
+pub(crate) use shell::run_m3;
 
 #[cfg(test)]
 mod test_support {
@@ -53,6 +58,7 @@ mod test_support {
             monster_index: id as usize,
             monster_id: id,
             object_index: id as usize,
+            skelmodel_id: 0,
             x,
             y,
             z: 0,
@@ -81,6 +87,7 @@ mod test_support {
             blend_weight: 0.0,
             scale: 256,
             action: 1,
+            ammo_remaining: 0,
             kills: 0,
             damage_dealt: 0,
             damage_taken: 0,

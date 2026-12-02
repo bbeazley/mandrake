@@ -17,6 +17,7 @@ members = [
     "crates/mandrake-net",
     "crates/mandrake-dialogs",
     "crates/mandrake-client",
+    "crates/mandrake-launcher",
     "crates/mandrake-web",
     "crates/mandrake-server",
     "tools/m2-tag-dump",

@@ -417,3 +417,118 @@ fn the_window_keys_are_preset_keys() {
     assert_eq!(hdr_bad.fog, Some(crate::args::Fog::Off));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn resolution_scale_toml_preset_key_parses_and_cli_wins() {
+    let dir = scratch("resolution-scale");
+    let path = dir.join("mandrake.toml");
+    let conf = path.to_str().unwrap();
+    let read = |text: &str, extra: &[&str]| {
+        std::fs::write(&path, text).unwrap();
+        let mut all = vec!["--conf", conf];
+        all.extend_from_slice(extra);
+        parse_args(words(&all)).unwrap()
+    };
+    assert!((read("[display]\n", &[]).resolution_scale - 1.0).abs() < 1e-6);
+    for (raw, expected) in [
+        ("100", 1.0),
+        ("75", 0.75),
+        ("\"50%\"", 0.5),
+        ("0.5", 0.5),
+        ("\"150%\"", 1.5),
+        ("200", 2.0),
+        ("2.0", 2.0),
+        ("\"native\"", 1.0),
+    ] {
+        let a = read(&format!("[display]\nresolution_scale = {raw}\n"), &[]);
+        assert!(
+            (a.resolution_scale - expected).abs() < 1e-6,
+            "{raw} -> {}",
+            a.resolution_scale
+        );
+    }
+    let cli = read(
+        "[display]\nresolution_scale = 50\n",
+        &["--resolution-scale", "150%"],
+    );
+    assert!((cli.resolution_scale - 1.5).abs() < 1e-6);
+    let bad = read("[display]\nresolution_scale = 500\nfog = \"off\"\n", &[]);
+    assert!((bad.resolution_scale - 1.0).abs() < 1e-6);
+    assert_eq!(bad.fog, Some(crate::args::Fog::Off));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn sound_toml_keys_parse_and_cli_wins() {
+    use crate::args::{ReverbMode, Sound3d};
+    let dir = scratch("sound-conf");
+    let path = dir.join("mandrake.toml");
+    let conf = path.to_str().unwrap();
+    let read = |text: &str, extra: &[&str]| {
+        std::fs::write(&path, text).unwrap();
+        let mut all = vec!["--conf", conf];
+        all.extend_from_slice(extra);
+        parse_args(words(&all)).unwrap()
+    };
+
+    let empty = read("[sound]\n", &[]);
+    assert_eq!(empty.sound_3d, None);
+    assert_eq!(empty.reverb, None);
+    assert!(empty.sound_3d_enabled());
+    assert_eq!(empty.reverb_mode(), ReverbMode::Auto);
+
+    for (raw, expected) in [
+        ("true", Sound3d::On),
+        ("false", Sound3d::Off),
+        ("\"on\"", Sound3d::On),
+        ("\"off\"", Sound3d::Off),
+        ("\"true\"", Sound3d::On),
+        ("\"false\"", Sound3d::Off),
+    ] {
+        let a = read(&format!("[sound]\nsound_3d = {raw}\n"), &[]);
+        assert_eq!(a.sound_3d, Some(expected), "{raw}");
+    }
+
+    for (raw, expected) in [
+        ("\"auto\"", ReverbMode::Auto),
+        ("\"on\"", ReverbMode::On),
+        ("\"off\"", ReverbMode::Off),
+        ("true", ReverbMode::On),
+        ("false", ReverbMode::Off),
+    ] {
+        let a = read(&format!("[sound]\nreverb = {raw}\n"), &[]);
+        assert_eq!(a.reverb, Some(expected), "{raw}");
+    }
+
+    let cli = read(
+        "[sound]\nsound_3d = false\nreverb = \"off\"\n",
+        &["--3d-sound", "true", "--reverb", "on"],
+    );
+    assert_eq!(cli.sound_3d, Some(Sound3d::On));
+    assert_eq!(cli.reverb, Some(ReverbMode::On));
+
+    let partial = read(
+        "[sound]\nsound_3d = false\nreverb = \"on\"\n",
+        &["--reverb", "auto"],
+    );
+    assert_eq!(partial.sound_3d, Some(Sound3d::Off));
+    assert_eq!(partial.reverb, Some(ReverbMode::Auto));
+
+    let bad = read("[sound]\nsound_3d = 42\nreverb = \"cave\"\n", &[]);
+    assert_eq!(bad.sound_3d, None);
+    assert_eq!(bad.reverb, None);
+    assert!(bad.sound_3d_enabled());
+    assert_eq!(bad.reverb_mode(), ReverbMode::Auto);
+
+    assert!(DEFAULT_CONF_TOML.contains("# sound_3d = true"));
+    assert!(DEFAULT_CONF_TOML.contains("# reverb = \"auto\""));
+    let shipped = read(DEFAULT_CONF_TOML, &[]);
+    assert_eq!(shipped.sound_3d, None);
+    assert_eq!(shipped.reverb, None);
+
+    let mr = read(MODERNRETRO_CONF_TOML, &[]);
+    assert_eq!(mr.sound_3d, Some(Sound3d::On));
+    assert_eq!(mr.reverb, Some(ReverbMode::Auto));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -1,0 +1,78 @@
+pub mod app;
+pub mod controls;
+pub mod folders;
+pub mod launch;
+pub mod launcher_state;
+pub mod os_integration;
+pub mod per_map;
+pub mod png_out;
+pub mod presets;
+pub mod toml_patch;
+pub mod user_dirs;
+
+use std::path::PathBuf;
+
+use crate::app::LauncherApp;
+
+#[derive(Clone, Debug, Default)]
+pub struct LauncherCli {
+    pub config_dir: Option<PathBuf>,
+    pub capture_tabs_dir: Option<PathBuf>,
+}
+
+pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<LauncherCli, String> {
+    let mut cli = LauncherCli::default();
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--config-dir" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--config-dir requires a path".to_owned())?;
+                cli.config_dir = Some(PathBuf::from(val));
+            }
+            "--capture-tabs" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--capture-tabs requires an output directory".to_owned())?;
+                cli.capture_tabs_dir = Some(PathBuf::from(val));
+            }
+            "-h" | "--help" => {
+                return Err(
+                    "Usage: mandrake-launcher [--config-dir DIR] [--capture-tabs DIR]".to_owned(),
+                );
+            }
+            other => {
+                return Err(format!("Unknown argument: {other}"));
+            }
+        }
+    }
+    Ok(cli)
+}
+
+pub fn run() -> Result<(), String> {
+    let cli = parse_cli(std::env::args())?;
+    let config_dir = cli
+        .config_dir
+        .or_else(user_dirs::resolve_config_dir)
+        .ok_or_else(|| "Cannot determine configuration directory".to_owned())?;
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Mandrake Launcher")
+            .with_inner_size([980.0, 720.0])
+            .with_min_inner_size([780.0, 560.0]),
+        ..Default::default()
+    };
+
+    let capture_dir = cli.capture_tabs_dir;
+    eframe::run_native(
+        "Mandrake Launcher",
+        options,
+        Box::new(move |cc| {
+            LauncherApp::configure_style(&cc.egui_ctx);
+            Ok(Box::new(LauncherApp::new(config_dir, capture_dir)))
+        }),
+    )
+    .map_err(|e| format!("Launcher UI error: {e}"))
+}

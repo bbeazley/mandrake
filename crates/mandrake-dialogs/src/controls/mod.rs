@@ -5,7 +5,6 @@ pub mod color_picker;
 pub mod edit;
 pub mod game;
 pub mod icon_popup;
-pub mod key_list;
 pub mod list;
 pub mod lobby_rows;
 pub mod mpll;
@@ -153,7 +152,6 @@ pub enum Behaviour {
     IconPopup(icon_popup::IconPopup),
     DoubleArrow(numb::DoubleArrow),
     Slider(slider::Slider),
-    KeyList(key_list::KeyList),
     Other,
 }
 
@@ -215,7 +213,6 @@ impl Control {
             b"prog" => Behaviour::Progress(progress::ProgressBar::new(res)),
             b"numb" => Behaviour::DoubleArrow(numb::DoubleArrow::new(&mut control.item, res)),
             b"slid" => Behaviour::Slider(slider::Slider::new(&mut control.item, res)),
-            b"keyl" => Behaviour::KeyList(key_list::KeyList::new(res)),
             _ => Behaviour::Other,
         };
         control
@@ -240,7 +237,6 @@ impl Control {
             Behaviour::IconPopup(c) => c,
             Behaviour::DoubleArrow(c) => c,
             Behaviour::Slider(c) => c,
-            Behaviour::KeyList(c) => c,
             Behaviour::Other => return None,
         })
     }
@@ -264,7 +260,6 @@ impl Control {
             Behaviour::IconPopup(c) => Some(c),
             Behaviour::DoubleArrow(c) => Some(c),
             Behaviour::Slider(c) => Some(c),
-            Behaviour::KeyList(c) => Some(c),
             Behaviour::Other => None,
         };
         (&mut self.item, proc)
@@ -427,20 +422,6 @@ impl Control {
     pub fn icon_popup(&self) -> Option<&icon_popup::IconPopup> {
         match &self.behaviour {
             Behaviour::IconPopup(c) => Some(c),
-            _ => None,
-        }
-    }
-
-    pub fn key_list(&self) -> Option<&key_list::KeyList> {
-        match &self.behaviour {
-            Behaviour::KeyList(c) => Some(c),
-            _ => None,
-        }
-    }
-
-    pub fn key_list_mut(&mut self) -> Option<(&mut ItemState, &mut key_list::KeyList)> {
-        match &mut self.behaviour {
-            Behaviour::KeyList(c) => Some((&mut self.item, c)),
             _ => None,
         }
     }

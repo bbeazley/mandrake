@@ -1,0 +1,675 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use mandrake_common::FourCC;
+use mandrake_rec::saved_game::Snapshot;
+use tracing::{info, warn};
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+
+use crate::app::game_scene::{FrameScene, GameScene, SceneFrame};
+use crate::app::shell::{Shell, ShellHost, run_event_loop};
+use crate::args::Args;
+use crate::audio_out::AudioLink;
+use crate::clock::Instant;
+use crate::controls::{self, Controls};
+use crate::game_speed::GAME_SPEEDS;
+use crate::ui_scale::UiFilter;
+
+use super::map::{M3Map, load_m3_map, load_m3_map_by_id};
+use super::recording::M3LiveRecorder;
+
+use super::game_scene::{DEFAULT_SPEED_INDEX, M3OverlayRequest, M3WindowApp};
+use super::headless::run_m3_headless;
+
+pub(super) const M3_RESTORE_FRAME_BUDGET: Duration = Duration::from_millis(25);
+
+pub(super) enum M3Mode {
+    Menu,
+    Restoring {
+        app: Box<M3WindowApp>,
+        target_tick: u32,
+    },
+    Game(Box<M3WindowApp>),
+}
+
+pub(super) struct M3ShellApp {
+    pub(super) args: Args,
+    pub(super) game_dir: PathBuf,
+    pub(super) controls: Controls,
+    pub(super) audio: Option<AudioLink>,
+    pub(super) ui_filter: Option<UiFilter>,
+    pub(super) menus: crate::m3_menu::M3Menus,
+    pub(super) mode: M3Mode,
+    pub(super) size: (u32, u32),
+    pub(super) pending_snapshot: bool,
+    pub(super) pending_saves: Vec<crate::m3_menu::M3SaveRequest>,
+    pub(super) window: Option<std::sync::Arc<winit::window::Window>>,
+    pub(super) os_cursor_hidden: bool,
+    pub(super) exit: bool,
+}
+
+impl M3ShellApp {
+    pub(super) fn new(
+        args: Args,
+        game_dir: PathBuf,
+        controls: Controls,
+        audio: Option<AudioLink>,
+        ui_filter: Option<UiFilter>,
+        menu_filter: mandrake_view::interface_picture::InterfaceFilter,
+    ) -> anyhow::Result<Self> {
+        let menus = crate::m3_menu::M3Menus::new(&game_dir, &args, audio.clone(), menu_filter)?;
+        Ok(Self::with_menus(
+            args, game_dir, controls, audio, ui_filter, menus,
+        ))
+    }
+
+    pub(super) fn with_menus(
+        args: Args,
+        game_dir: PathBuf,
+        controls: Controls,
+        audio: Option<AudioLink>,
+        ui_filter: Option<UiFilter>,
+        menus: crate::m3_menu::M3Menus,
+    ) -> Self {
+        let size = (args.width, args.height);
+        Self {
+            args,
+            game_dir,
+            controls,
+            audio,
+            ui_filter,
+            menus,
+            mode: M3Mode::Menu,
+            size,
+            pending_snapshot: false,
+            pending_saves: Vec::new(),
+            window: None,
+            os_cursor_hidden: false,
+            exit: false,
+        }
+    }
+
+    pub(super) fn drop_active_game(&mut self) {
+        self.pending_snapshot = false;
+        self.pending_saves.clear();
+        match std::mem::replace(&mut self.mode, M3Mode::Menu) {
+            M3Mode::Game(mut app) => {
+                app.finish();
+                app.release_gpu();
+            }
+            M3Mode::Restoring { mut app, .. } => {
+                app.audio.stop_all();
+                app.release_gpu();
+            }
+            M3Mode::Menu => {}
+        }
+    }
+
+    pub(super) fn write_save_now(
+        &mut self,
+        req: crate::m3_menu::M3SaveRequest,
+        snapshot: Option<Snapshot>,
+    ) {
+        let is_quicksave = matches!(req, crate::m3_menu::M3SaveRequest::Quicksave);
+        let Some(saves_dir) = self.menus.our_saves_dir().map(Path::to_path_buf) else {
+            warn!("Myth III: no saves directory configured");
+            if is_quicksave && let M3Mode::Game(app) = &mut self.mode {
+                app.notify_quicksave(false);
+            }
+            let step = self.menus.notify_game_saved(None);
+            self.apply_menu_step(step);
+            return;
+        };
+        let name = match req {
+            crate::m3_menu::M3SaveRequest::Named(name) => name,
+            crate::m3_menu::M3SaveRequest::Autosave => self.menus.autosave_name(),
+            crate::m3_menu::M3SaveRequest::Quicksave => self.menus.quicksave_name(),
+        };
+        let saved = if let M3Mode::Game(app) = &self.mode {
+            app.build_save_recording(snapshot).and_then(|mut rec| {
+                match crate::m3_menu::write_m3_save_file(
+                    &saves_dir,
+                    &app.map.archive,
+                    &name,
+                    &mut rec,
+                ) {
+                    Ok(file) => {
+                        info!(
+                            "Myth III: saved game '{}' at tick {} -> {}",
+                            file.name.to_plain_utf8(),
+                            file.end_tick,
+                            file.path.display()
+                        );
+                        Some(file)
+                    }
+                    Err(e) => {
+                        warn!("Myth III: failed to write saved game: {e}");
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        if is_quicksave && let M3Mode::Game(app) = &mut self.mode {
+            app.notify_quicksave(saved.is_some());
+        }
+        let step = self.menus.notify_game_saved(saved);
+        self.apply_menu_step(step);
+    }
+
+    pub(super) fn apply_menu_step(&mut self, step: crate::m3_menu::M3MenuStep) {
+        if step.drop_game {
+            self.drop_active_game();
+        }
+        if let Some(paused) = step.paused
+            && let M3Mode::Game(app) = &mut self.mode
+        {
+            app.hud_state.paused = paused;
+        }
+        if step.take_snapshot {
+            self.pending_snapshot = true;
+        }
+        for req in step.save_game {
+            match req {
+                crate::m3_menu::M3SaveRequest::Named(name) => {
+                    let snap = self.menus.take_prompt_snapshot();
+                    self.write_save_now(crate::m3_menu::M3SaveRequest::Named(name), snap);
+                }
+                other => self.pending_saves.push(other),
+            }
+        }
+        if let Some(launch) = step.launch {
+            match launch {
+                crate::m3_menu::M3Launch::Quit => {
+                    self.drop_active_game();
+                    self.menus.stop_sound();
+                    self.exit = true;
+                }
+                crate::m3_menu::M3Launch::Level { level, difficulty } => {
+                    self.launch_level(level, difficulty);
+                }
+                crate::m3_menu::M3Launch::Film(path) => {
+                    self.launch_film(&path, false);
+                }
+                crate::m3_menu::M3Launch::Restore(path) => {
+                    self.launch_film(&path, true);
+                }
+            }
+        }
+    }
+
+    pub(super) fn launch_level(&mut self, level: FourCC, difficulty: i16) {
+        self.menus.stop_sound();
+        self.drop_active_game();
+        match load_m3_map_by_id(&self.game_dir, level) {
+            Ok(map) => {
+                let mut args = self.args.clone();
+                args.difficulty = difficulty;
+                args.replay = None;
+                args.mesh = Some(level.as_str().to_owned());
+                let mut app = M3WindowApp::new(
+                    args,
+                    map,
+                    self.controls.clone(),
+                    self.audio.clone(),
+                    self.ui_filter,
+                );
+                app.managed_by_menus = true;
+                app.size = self.size;
+                app.set_last_recording_dir(self.menus.our_films_dir().map(Path::to_path_buf));
+                app.begin_entry_fade();
+                self.mode = M3Mode::Game(Box::new(app));
+                let step = self.menus.notify_loaded();
+                self.apply_menu_step(step);
+            }
+            Err(err) => {
+                warn!("Myth III: failed to load level {level}: {err}");
+                let step = self.menus.notify_load_failed(err.to_string());
+                self.apply_menu_step(step);
+            }
+        }
+    }
+
+    pub(super) fn launch_film(&mut self, path: &Path, restore: bool) {
+        self.menus.stop_sound();
+        self.drop_active_game();
+        match load_m3_map(&self.game_dir, Some(path), None) {
+            Ok(map) => {
+                let mut args = self.args.clone();
+                args.replay = Some(path.to_path_buf());
+                args.mesh = None;
+                let mut app = M3WindowApp::new(
+                    args,
+                    map,
+                    self.controls.clone(),
+                    self.audio.clone(),
+                    self.ui_filter,
+                );
+                app.managed_by_menus = true;
+                app.size = self.size;
+                if restore {
+                    let target_tick = app.sim.as_ref().map_or(0, |s| s.data.film.header.end_tick);
+                    self.mode = M3Mode::Restoring {
+                        app: Box::new(app),
+                        target_tick,
+                    };
+                    if target_tick == 0 {
+                        let _ = self.step_restore(M3_RESTORE_FRAME_BUDGET);
+                    }
+                } else {
+                    app.begin_entry_fade();
+                    self.mode = M3Mode::Game(Box::new(app));
+                    let step = self.menus.notify_loaded();
+                    self.apply_menu_step(step);
+                }
+            }
+            Err(err) => {
+                warn!("Myth III: failed to load film {}: {err}", path.display());
+                let step = self.menus.notify_load_failed(err.to_string());
+                self.apply_menu_step(step);
+            }
+        }
+    }
+
+    pub(super) fn step_restore(&mut self, budget: Duration) -> bool {
+        let started = Instant::now();
+        let (done, tick, err) = match &mut self.mode {
+            M3Mode::Restoring { app, target_tick } => {
+                let target = *target_tick;
+                if let Some(sim) = app.sim.as_mut() {
+                    let mut failed = None;
+                    while sim.tick < target {
+                        if let Err(stop) = sim.step() {
+                            failed = Some(stop.reason);
+                            break;
+                        }
+                        if started.elapsed() >= budget {
+                            break;
+                        }
+                    }
+                    (sim.tick >= target && failed.is_none(), sim.tick, failed)
+                } else {
+                    (false, 0, Some("Myth III restore: missing sim".to_owned()))
+                }
+            }
+            _ => return false,
+        };
+
+        if let Some(reason) = err {
+            warn!("Myth III restore failed at tick {tick}: {reason}");
+            self.drop_active_game();
+            let step = self.menus.notify_load_failed(reason);
+            self.apply_menu_step(step);
+            return false;
+        }
+
+        let step = self.menus.notify_restoring(tick);
+        self.apply_menu_step(step);
+
+        if !done {
+            return true;
+        }
+
+        if let M3Mode::Restoring { mut app, .. } = std::mem::replace(&mut self.mode, M3Mode::Menu) {
+            let films_dir = self.menus.our_films_dir().map(Path::to_path_buf);
+            if let Some(sim) = app.sim.as_ref() {
+                app.sim_tick = sim.tick;
+                app.latest_snapshot = Some(sim.snapshot());
+                app.prev_snapshot = None;
+                app.recording = M3LiveRecorder::from_restored(sim, films_dir);
+            }
+            app.is_replay = false;
+            app.hud_state.status_bar_visible = false;
+            app.sync_hud_from_snapshot();
+            app.begin_entry_fade();
+            self.mode = M3Mode::Game(app);
+            let step = self.menus.notify_loaded();
+            self.apply_menu_step(step);
+        }
+        false
+    }
+
+    pub(super) fn finish_active_game_to_postgame(&mut self) {
+        let M3Mode::Game(mut app) = std::mem::replace(&mut self.mode, M3Mode::Menu) else {
+            return;
+        };
+        let report = app.postgame_report();
+        app.finish();
+        app.release_gpu();
+        self.menus.clear_input();
+        let step = self.menus.notify_map_over(report);
+        self.apply_menu_step(step);
+    }
+    pub(super) fn set_os_cursor_visible(&mut self, visible: bool) {
+        let want_hidden = !visible && self.menus.has_cursor();
+        if self.os_cursor_hidden != want_hidden {
+            if let Some(window) = &self.window {
+                window.set_cursor_visible(!want_hidden);
+            }
+            self.os_cursor_hidden = want_hidden;
+        }
+    }
+}
+
+impl GameScene for M3ShellApp {
+    fn opening_title(&self) -> Option<String> {
+        Some(self.title())
+    }
+
+    fn hides_system_cursor(&self) -> bool {
+        self.menus.has_cursor()
+    }
+
+    fn on_window(&mut self, _host: &ShellHost, window: &std::sync::Arc<winit::window::Window>) {
+        self.window = Some(std::sync::Arc::clone(window));
+        if self.hides_system_cursor() {
+            window.set_cursor_visible(false);
+            self.os_cursor_hidden = true;
+        }
+    }
+
+    fn finish(&mut self) {
+        self.set_os_cursor_visible(true);
+        self.menus.stop_sound();
+        self.drop_active_game();
+    }
+
+    fn on_event(&mut self, host: &mut ShellHost, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        host.scene_event(self, event_loop, event);
+    }
+
+    fn on_wait(&mut self, host: &mut ShellHost, event_loop: &ActiveEventLoop) {
+        host.scene_wait(self, event_loop);
+    }
+
+    fn release_gpu(&mut self) -> bool {
+        self.set_os_cursor_visible(true);
+        self.window = None;
+        self.menus.release_gpu();
+        match &mut self.mode {
+            M3Mode::Game(app) | M3Mode::Restoring { app, .. } => {
+                app.release_gpu();
+            }
+            M3Mode::Menu => {}
+        }
+        true
+    }
+}
+
+impl FrameScene for M3ShellApp {
+    fn title(&self) -> String {
+        match &self.mode {
+            M3Mode::Menu => crate::m3_menu::M3_MENU_TITLE.to_owned(),
+            M3Mode::Restoring { app, .. } | M3Mode::Game(app) => app.title(),
+        }
+    }
+
+    fn window_event(&mut self, event: &WindowEvent, size: (u32, u32)) {
+        self.size = size;
+        match event {
+            WindowEvent::CursorEntered { .. } => {
+                self.set_os_cursor_visible(false);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.set_os_cursor_visible(false);
+                self.menus
+                    .record_cursor(position.x.floor() as i32, position.y.floor() as i32);
+            }
+            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => {
+                self.set_os_cursor_visible(true);
+                self.menus.clear_cursor();
+            }
+            _ => {}
+        }
+        if matches!(self.mode, M3Mode::Menu | M3Mode::Restoring { .. }) || self.menus.has_overlay()
+        {
+            self.menus.on_window_event(event);
+            return;
+        }
+        if let M3Mode::Game(app) = &mut self.mode {
+            app.window_event(event, size);
+            if let Some(req) = app.take_pending_menu_overlay() {
+                let step = match req {
+                    M3OverlayRequest::Pause => self.menus.open_pause(),
+                    M3OverlayRequest::Hints => self.menus.open_hints(),
+                    M3OverlayRequest::Quicksave => self.menus.quicksave(),
+                };
+                self.apply_menu_step(step);
+            }
+        }
+    }
+
+    fn frame(&mut self, frame: SceneFrame<'_>) {
+        self.size = frame.size;
+        if matches!(self.mode, M3Mode::Restoring { .. }) {
+            let still_restoring = self.step_restore(M3_RESTORE_FRAME_BUDGET);
+            if still_restoring || matches!(self.mode, M3Mode::Menu) {
+                let step = self.menus.step(frame.ui);
+                self.apply_menu_step(step);
+                let mut iface = mandrake_render::InterfaceFrame {
+                    device: frame.device,
+                    queue: frame.queue,
+                    encoder: frame.encoder,
+                    target: frame.interface,
+                    format: frame.formats.interface,
+                    size: frame.size,
+                };
+                self.menus.draw(&mut iface, frame.ui, true);
+                return;
+            }
+        }
+
+        if matches!(self.mode, M3Mode::Menu) {
+            let step = self.menus.step(frame.ui);
+            self.apply_menu_step(step);
+            if matches!(self.mode, M3Mode::Menu | M3Mode::Restoring { .. }) {
+                let mut iface = mandrake_render::InterfaceFrame {
+                    device: frame.device,
+                    queue: frame.queue,
+                    encoder: frame.encoder,
+                    target: frame.interface,
+                    format: frame.formats.interface,
+                    size: frame.size,
+                };
+                self.menus.draw(&mut iface, frame.ui, true);
+                return;
+            }
+        }
+
+        if self.menus.has_overlay() {
+            let step = self.menus.step(frame.ui);
+            self.apply_menu_step(step);
+            if matches!(self.mode, M3Mode::Menu | M3Mode::Restoring { .. }) {
+                let _ = self.menus.step(frame.ui);
+                let mut iface = mandrake_render::InterfaceFrame {
+                    device: frame.device,
+                    queue: frame.queue,
+                    encoder: frame.encoder,
+                    target: frame.interface,
+                    format: frame.formats.interface,
+                    size: frame.size,
+                };
+                self.menus.draw(&mut iface, frame.ui, true);
+                return;
+            }
+        }
+
+        if self.pending_snapshot || !self.pending_saves.is_empty() {
+            let captured = if let M3Mode::Game(app) = &mut self.mode {
+                Some(app.capture_thumbnail(frame.device, frame.queue, frame.formats))
+            } else {
+                None
+            };
+            if std::mem::take(&mut self.pending_snapshot)
+                && let Some(snap) = captured.clone()
+            {
+                let step = self.menus.notify_snapshot(snap);
+                self.apply_menu_step(step);
+            }
+            let pending = std::mem::take(&mut self.pending_saves);
+            for req in pending {
+                self.write_save_now(req, captured.clone());
+            }
+        }
+
+        if let M3Mode::Game(app) = &self.mode
+            && app.wants_exit()
+        {
+            self.finish_active_game_to_postgame();
+            let _ = self.menus.step(frame.ui);
+            let mut iface = mandrake_render::InterfaceFrame {
+                device: frame.device,
+                queue: frame.queue,
+                encoder: frame.encoder,
+                target: frame.interface,
+                format: frame.formats.interface,
+                size: frame.size,
+            };
+            self.menus.draw(&mut iface, frame.ui, true);
+            return;
+        }
+
+        let SceneFrame {
+            device,
+            queue,
+            encoder,
+            color,
+            interface,
+            size,
+            formats,
+            ui,
+        } = frame;
+
+        if let M3Mode::Game(app) = &mut self.mode {
+            app.suppress_hud_cursor = self.menus.has_overlay();
+            app.frame(SceneFrame {
+                device,
+                queue,
+                encoder,
+                color,
+                interface,
+                size,
+                formats,
+                ui,
+            });
+            if self.menus.has_overlay() {
+                let mut iface = mandrake_render::InterfaceFrame {
+                    device,
+                    queue,
+                    encoder,
+                    target: interface,
+                    format: formats.interface,
+                    size,
+                };
+                self.menus.draw(&mut iface, ui, false);
+            }
+        }
+    }
+
+    fn wants_exit(&self) -> bool {
+        self.exit
+    }
+
+    fn shot_info(&self, size: (u32, u32)) -> crate::screenshot::ShotInfo {
+        match &self.mode {
+            M3Mode::Game(app) | M3Mode::Restoring { app, .. } => app.shot_info(size),
+            M3Mode::Menu => crate::screenshot::ShotInfo {
+                film: None,
+                mesh: crate::m3_menu::M3_MENU_TITLE.to_owned(),
+                mesh_id: String::new(),
+                difficulty: None,
+                tick: 0,
+                subtitle: None,
+                size,
+                observer: [0.0; 6],
+                view_camera: [0.0; 6],
+                game_speed: GAME_SPEEDS[DEFAULT_SPEED_INDEX],
+                paused: false,
+                selection: Vec::new(),
+                fraction: 0,
+                sampling: format!("{:?}", self.args.sampling),
+                fog: self.args.fog.unwrap_or(crate::args::Fog::Engine),
+                fog_seconds: 0.0,
+                reflection_soft_edge: false,
+                hover: None,
+                caps_lock: false,
+                overhead_map: false,
+                ui_scale: None,
+                argv: std::env::args().collect(),
+                cwd: std::env::current_dir().ok(),
+            },
+        }
+    }
+}
+
+pub(crate) fn opens_m3_menus(args: &Args) -> bool {
+    crate::args::wants_menu(args)
+}
+
+pub(super) fn run_m3_menu_window(args: &Args, game_dir: &Path) -> anyhow::Result<()> {
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let (controls, _) = controls::load(args.conf.as_deref(), false);
+    let mut host = ShellHost::new(args.clone());
+    let dir = game_dir.to_path_buf();
+    let scene = host.make_scene(
+        |args, setup| {
+            Ok(Box::new(M3ShellApp::new(
+                args.clone(),
+                dir,
+                controls.clone(),
+                setup.audio,
+                setup.view.ui_filter,
+                setup.menu_filter,
+            )?))
+        },
+        controls.clone(),
+    )?;
+    let shell = Shell::new(host, scene);
+    let shell = run_event_loop(event_loop, shell)?;
+    match shell.and_then(|mut s| s.take_failure()) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+pub(super) fn run_m3_window(args: &Args, map: M3Map) -> anyhow::Result<()> {
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let (controls, _) = controls::load(args.conf.as_deref(), false);
+    let mut host = ShellHost::new(args.clone());
+    let scene = host.make_scene(
+        |args, setup| {
+            let mut app = M3WindowApp::new(
+                args.clone(),
+                map,
+                controls.clone(),
+                setup.audio,
+                setup.view.ui_filter,
+            );
+            app.set_last_recording_dir(crate::m3_menu::our_m3_films_dir());
+            Ok(Box::new(app))
+        },
+        controls.clone(),
+    )?;
+    let shell = Shell::new(host, scene);
+    let shell = run_event_loop(event_loop, shell)?;
+    match shell.and_then(|mut s| s.take_failure()) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn run_m3(args: &Args, game_dir: &Path) -> anyhow::Result<()> {
+    if opens_m3_menus(args) {
+        return run_m3_menu_window(args, game_dir);
+    }
+    let map = load_m3_map(game_dir, args.replay.as_deref(), args.mesh.as_deref())?;
+    if args.is_headless() {
+        run_m3_headless(args, &map)
+    } else {
+        run_m3_window(args, map)
+    }
+}

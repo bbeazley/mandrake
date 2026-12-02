@@ -1748,6 +1748,25 @@ pub(crate) fn spawn_internal_prgr_with_id(
     );
 }
 
+pub(crate) fn spawn_internal_prgr_ctx(ctx: &mut crate::ctx::M3SimCtx<'_>, mi: usize, tag: [u8; 4]) {
+    let prgr_tag = FourCC(tag);
+    if !ctx.data.prgr_defs.contains_key(&prgr_tag) {
+        return;
+    }
+    let obj_idx = ctx.monsters[mi].object_index;
+    let o = &ctx.objects[obj_idx];
+    let params = crate::projectiles::ProjectileGroupParams {
+        flags: 0,
+        origin: [o.x, o.y, o.z],
+        speed: 0,
+        vel: [0, 0, 0],
+        owner_monster: Some(mi),
+        owner_object: Some(obj_idx),
+        visual_owner: None,
+    };
+    crate::projectiles::spawn_projectile_group_ctx(ctx, prgr_tag, obj_idx, params);
+}
+
 pub fn monster_paralyzed(
     data: &M3Data,
     rng: &mut M3Rng,
@@ -3586,6 +3605,15 @@ pub(crate) fn update_monsters_ctx(
                             | crate::data::PROJ_FLAG_DETONATES_WITHOUT_TARGET))
                         != 0
                     {
+                        crate::projectiles::emit_immediate_proj_lpgr(
+                            tick,
+                            data,
+                            objects,
+                            monsters,
+                            projectiles,
+                            pidx,
+                            visual_events.as_deref_mut(),
+                        );
                         let hit_monster = projectiles[pidx].target_monster;
                         let hit_object =
                             hit_monster.and_then(|tmi| monsters.get(tmi).map(|m| m.object_index));

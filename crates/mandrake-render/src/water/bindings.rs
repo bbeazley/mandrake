@@ -14,6 +14,8 @@ pub(super) struct WaterBindings {
     /// The submerged layer: colour and height.
     pub(super) submerged: wgpu::TextureView,
     pub(super) submerged_height: wgpu::TextureView,
+    pub(super) smooth_floor: wgpu::TextureView,
+    pub(super) clamp_linear_sampler: wgpu::Sampler,
 }
 
 impl WaterBindings {
@@ -68,6 +70,14 @@ impl WaterBindings {
                     wgpu::BindGroupEntry {
                         binding: 10,
                         resource: view(&self.submerged_height),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: view(&self.smooth_floor),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: wgpu::BindingResource::Sampler(&self.clamp_linear_sampler),
                     },
                 ],
             })
@@ -210,6 +220,22 @@ pub(super) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 11,
+                visibility: fragment,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 12,
+                visibility: fragment,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
         ],

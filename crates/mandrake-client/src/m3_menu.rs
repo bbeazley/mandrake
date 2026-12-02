@@ -15,7 +15,9 @@ use mandrake_session::m3::{
     M3_LAST_RECORDING_FILE, M3_PROGRESS_FILE, M3Game, M3Prefs, films_dir, level_header, level_name,
     look_up_film, m3_string, m3_string_lines,
 };
-use mandrake_session::report::{EpiloguePage, PostgameReport, ReportSection, SectionKind};
+use mandrake_session::report::{
+    EpiloguePage, FilmPages, Graph, GraphLine, PostgameReport, RankRow, ReportSection, SectionKind,
+};
 use mandrake_session::saves::{LocalZone, SaveFile, autosave_name, date_string, quicksave_name};
 use mandrake_session::{
     Action, FrameInput, FrontEnd, GameEvent, GameStart, Overlay, Progress, Request, Screen,
@@ -1216,6 +1218,264 @@ pub(crate) fn epilogue_page_from_carnage(
     EpiloguePage {
         title: Text(title),
         sections,
+    }
+}
+
+fn default_m3_team_color(team: i16) -> [u16; 3] {
+    match team {
+        0 => [0xffff, 0xffff, 0xffff],
+        1 => [0x4000, 0x4000, 0x4000],
+        2 => [0x4000, 0x0000, 0x0000],
+        _ => [0x8000, 0x8000, 0x8000],
+    }
+}
+
+fn resolve_player_color(color: [u16; 3], team: i16) -> [u16; 3] {
+    if color == [0, 0, 0] {
+        default_m3_team_color(team)
+    } else {
+        color
+    }
+}
+
+pub(crate) fn film_pages_from_sim(sim: &mandrake_m3_sim::M3Sim) -> FilmPages {
+    let header = &sim.data.film.header;
+    let report = sim.carnage_report();
+    let stats = &sim.statistics;
+    let game_type = header.game_type;
+    let rank_columns = mandrake_m3_sim::m3_ranking_columns(game_type);
+
+    struct PlayerEntry {
+        name: String,
+        team: i16,
+        primary: [u16; 3],
+        secondary: [u16; 3],
+    }
+
+    let mut players: Vec<PlayerEntry> = header
+        .players
+        .iter()
+        .filter(|p| p.field_02 == 0 && p.team >= 0 && !p.name.is_empty())
+        .map(|p| PlayerEntry {
+            name: p.name.clone(),
+            team: p.team,
+            primary: resolve_player_color(p.primary_color, p.team),
+            secondary: resolve_player_color(p.secondary_color, p.team),
+        })
+        .collect();
+
+    if players.is_empty() {
+        let active_teams: Vec<i16> = report.teams.iter().map(|t| t.team_index).collect();
+        let fallback_players: Vec<_> = header
+            .players
+            .iter()
+            .filter(|p| p.field_02 == 0 && !p.name.is_empty())
+            .collect();
+        if !fallback_players.is_empty() {
+            for (idx, p) in fallback_players.into_iter().enumerate() {
+                let team = active_teams.get(idx).copied().unwrap_or(idx as i16);
+                players.push(PlayerEntry {
+                    name: p.name.clone(),
+                    team,
+                    primary: resolve_player_color(p.primary_color, team),
+                    secondary: resolve_player_color(p.secondary_color, team),
+                });
+            }
+        } else {
+            let team = active_teams.first().copied().unwrap_or(0);
+            players.push(PlayerEntry {
+                name: "Light".to_owned(),
+                team,
+                primary: default_m3_team_color(team),
+                secondary: default_m3_team_color(team),
+            });
+        }
+    }
+
+    let mut team_order: Vec<i16> = Vec::new();
+    for p in &players {
+        if !team_order.contains(&p.team) {
+            team_order.push(p.team);
+        }
+    }
+
+    let team_metrics = |team: i16| -> (u32, u32, i32, u32) {
+        let survivors = sim.non_ambient_survivors(team);
+        let row = report.teams.iter().find(|t| t.team_index == team);
+        let kills = row.map_or(0, |t| t.kills);
+        let losses = row.map_or(0, |t| t.casualties);
+        let net_dmg = stats.team_net_damage(team);
+        (survivors, kills, net_dmg, losses)
+    };
+
+    let victory = report
+        .outcome
+        .is_some_and(|o| o.kind == mandrake_m3_sim::M3GameOutcomeKind::Victory);
+    team_order.sort_by(|&a, &b| {
+        let a_win = victory && a == 0;
+        let b_win = victory && b == 0;
+        let (sa, ka, da, _) = team_metrics(a);
+        let (sb, kb, db, _) = team_metrics(b);
+        b_win
+            .cmp(&a_win)
+            .then_with(|| kb.cmp(&ka))
+            .then_with(|| db.cmp(&da))
+            .then_with(|| sb.cmp(&sa))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut rank = Vec::new();
+    let mut perm_rows = Vec::new();
+
+    for (team_rank, &team) in team_order.iter().enumerate() {
+        let members: Vec<&PlayerEntry> = players.iter().filter(|p| p.team == team).collect();
+        if members.is_empty() {
+            continue;
+        }
+        let (survivors, kills, net_dmg, losses) = team_metrics(team);
+        let dmg_display = mandrake_m3_sim::format_m3_damage(net_dmg);
+        let first_cell = match game_type {
+            0 => dmg_display.to_string(),
+            _ => String::new(),
+        };
+        let in_team = members.len() > 1;
+        if in_team {
+            let lead = members[0];
+            let cells = (0u8..8)
+                .map(|bit| {
+                    if rank_columns & (1 << bit) == 0 {
+                        return Text::default();
+                    }
+                    match bit {
+                        0 => Text::from_plain_utf8(&first_cell),
+                        1 => Text::from_plain_utf8(&lead.name),
+                        4 => Text::from_plain_utf8(&survivors.to_string()),
+                        5 => Text::from_plain_utf8(&kills.to_string()),
+                        6 => Text::from_plain_utf8(&dmg_display.to_string()),
+                        7 => Text::from_plain_utf8(&losses.to_string()),
+                        _ => Text::default(),
+                    }
+                })
+                .collect();
+            rank.push(RankRow {
+                color: lead.primary,
+                team: true,
+                in_team: false,
+                cells,
+            });
+        }
+        let place = if team_order.len() == 1
+            && report
+                .outcome
+                .is_some_and(|o| o.kind == mandrake_m3_sim::M3GameOutcomeKind::Defeat)
+        {
+            1usize
+        } else {
+            team_rank
+        };
+        let points = 0x10000i32 / (place as i32 + 1);
+        let score = points as f32 * 1.525_878_9e-5;
+        let mut places = [0u16; 3];
+        if place < 3 {
+            places[place] = 1;
+        }
+        for p in members {
+            let cells = (0u8..8)
+                .map(|bit| {
+                    if rank_columns & (1 << bit) == 0 {
+                        return Text::default();
+                    }
+                    match bit {
+                        0 => Text::from_plain_utf8(&first_cell),
+                        1 => Text::from_plain_utf8(&p.name),
+                        4 => Text::from_plain_utf8(&survivors.to_string()),
+                        5 => Text::from_plain_utf8(&kills.to_string()),
+                        6 => Text::from_plain_utf8(&dmg_display.to_string()),
+                        7 => Text::from_plain_utf8(&losses.to_string()),
+                        _ => Text::default(),
+                    }
+                })
+                .collect();
+            rank.push(RankRow {
+                color: if in_team { p.secondary } else { p.primary },
+                team: false,
+                in_team,
+                cells,
+            });
+
+            perm_rows.push(RankRow {
+                color: p.primary,
+                team: false,
+                in_team: false,
+                cells: vec![
+                    Text::from_plain_utf8(&format!("{score:2.2}")),
+                    Text::from_plain_utf8(&p.name),
+                    Text::from_plain_utf8(&places[0].to_string()),
+                    Text::from_plain_utf8(&places[1].to_string()),
+                    Text::from_plain_utf8(&places[2].to_string()),
+                    Text::from_plain_utf8(&kills.to_string()),
+                    Text::from_plain_utf8(&dmg_display.to_string()),
+                    Text::from_plain_utf8(&losses.to_string()),
+                ],
+            });
+        }
+    }
+
+    let mut graph_teams: Vec<(i16, [u16; 3])> = Vec::new();
+    for p in &header.players {
+        if p.team >= 0 && !graph_teams.iter().any(|(t, _)| *t == p.team) {
+            graph_teams.push((p.team, resolve_player_color(p.primary_color, p.team)));
+        }
+    }
+    for row in &report.teams {
+        if row.team_index >= 0 && !graph_teams.iter().any(|(t, _)| *t == row.team_index) {
+            graph_teams.push((row.team_index, default_m3_team_color(row.team_index)));
+        }
+    }
+    if graph_teams.is_empty() {
+        graph_teams.push((0, default_m3_team_color(0)));
+    }
+    graph_teams.sort_by_key(|(t, _)| *t);
+
+    let local_team = header
+        .players
+        .get(usize::try_from(header.local_player).unwrap_or(0))
+        .map(|p| p.team)
+        .filter(|&t| t >= 0)
+        .or_else(|| team_order.first().copied())
+        .unwrap_or(0);
+
+    let sample_count = i32::from(stats.sample.max(1));
+    let graphs = (0i16..5)
+        .map(|graph| {
+            let valid = match graph {
+                0 => game_type == 10,
+                1 | 2 | 4 => true,
+                _ => false,
+            };
+            valid.then(|| Graph {
+                count: sample_count,
+                period: i32::from(stats.period),
+                tick: i32::from(stats.counter),
+                lines: graph_teams
+                    .iter()
+                    .map(|&(team, color)| GraphLine {
+                        color,
+                        values: (0..sample_count as usize)
+                            .map(|s| stats.graph_value(graph, s, team, local_team))
+                            .collect(),
+                    })
+                    .collect(),
+            })
+        })
+        .collect();
+
+    FilmPages {
+        game_type,
+        rank_columns,
+        rank,
+        perm: Some(perm_rows),
+        graphs,
     }
 }
 

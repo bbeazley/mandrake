@@ -65,9 +65,19 @@ impl M3LocalBounds {
     }
 }
 
+const OBJ_FLAG_UNPICKABLE: u32 = 0x2000_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct M3SkmdPickCylinder {
+    pub(super) radius_fixed: i32,
+    pub(super) min_z_fixed: i32,
+    pub(super) max_z_fixed: i32,
+}
+
 #[derive(Default)]
 pub(super) struct M3PickBoundsCache {
     pub(super) by_skmd: HashMap<FourCC, Option<M3LocalBounds>>,
+    pub(super) pick_cylinders_by_skmd: HashMap<FourCC, Vec<M3SkmdPickCylinder>>,
 }
 
 impl M3PickBoundsCache {
@@ -91,6 +101,41 @@ impl M3PickBoundsCache {
             .and_then(|id| self.by_skmd.get(&id).copied().flatten())
             .unwrap_or(M3LocalBounds::DEFAULT)
     }
+
+    pub(super) fn pick_cylinder(
+        &mut self,
+        archive: &TagArchive,
+        skmd_tag: FourCC,
+        part_index: u16,
+    ) -> Option<M3SkmdPickCylinder> {
+        let parts = self
+            .pick_cylinders_by_skmd
+            .entry(skmd_tag)
+            .or_insert_with(|| load_skmd_pick_cylinders(archive, skmd_tag));
+        parts.get(usize::from(part_index)).copied()
+    }
+}
+
+fn read_be_i32(bytes: &[u8], offset: usize) -> Option<i32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn load_skmd_pick_cylinders(archive: &TagArchive, skmd_id: FourCC) -> Vec<M3SkmdPickCylinder> {
+    let Some(raw) = tag_data(archive, b"skmd", skmd_id) else {
+        return Vec::new();
+    };
+    let Ok(skmd) = SkmdTag::from_bytes(&raw) else {
+        return Vec::new();
+    };
+    skmd.parts
+        .iter()
+        .map(|part| M3SkmdPickCylinder {
+            radius_fixed: read_be_i32(&part.raw_data, 0x44).unwrap_or(0),
+            min_z_fixed: read_be_i32(&part.raw_data, 0x48).unwrap_or(0),
+            max_z_fixed: read_be_i32(&part.raw_data, 0x4c).unwrap_or(0),
+        })
+        .collect()
 }
 
 pub(super) fn compute_skmd_local_bounds(
@@ -353,15 +398,109 @@ pub(super) enum M3InteractiveObjectPick {
     },
 }
 
+fn object_pick_cylinder_world(
+    archive: &TagArchive,
+    bounds: &mut M3PickBoundsCache,
+    obj: &mandrake_m3_sim::setup::M3Object,
+    center: [f32; 3],
+) -> Option<(f32, f32, f32)> {
+    let (radius, min_z, max_z) = if let Some(skmd_tag) = obj.skmd_tag {
+        let cyl = bounds.pick_cylinder(archive, skmd_tag, obj.skmd_part)?;
+        let scale = if obj.scale > 0 {
+            f32::from(obj.scale) / (512.0 * 256.0)
+        } else {
+            1.0 / 512.0
+        };
+        (
+            cyl.radius_fixed as f32 * scale,
+            cyl.min_z_fixed as f32 * scale,
+            cyl.max_z_fixed as f32 * scale,
+        )
+    } else {
+        (
+            f32::from(obj.col_radius) / 512.0,
+            f32::from(obj.min_z) / 512.0,
+            f32::from(obj.max_z) / 512.0,
+        )
+    };
+    if radius <= 0.0 || max_z <= min_z {
+        return None;
+    }
+    Some((radius, center[1] + min_z, center[1] + max_z))
+}
+
+fn ray_vertical_cylinder_intersection(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    center: [f32; 3],
+    radius: f32,
+    y_min: f32,
+    y_max: f32,
+) -> Option<f32> {
+    if radius <= 0.0 || y_max <= y_min {
+        return None;
+    }
+    let ox = origin[0] - center[0];
+    let oz = origin[2] - center[2];
+    let r2 = radius * radius;
+    if ox * ox + oz * oz <= r2 && origin[1] >= y_min && origin[1] <= y_max {
+        return Some(0.0);
+    }
+
+    let mut best_t: Option<f32> = None;
+    let mut consider = |t: f32| {
+        if t >= 0.0 && best_t.is_none_or(|b| t < b) {
+            best_t = Some(t);
+        }
+    };
+
+    let dx = dir[0];
+    let dz = dir[2];
+    let a = dx * dx + dz * dz;
+    if a > 1e-8 {
+        let b = 2.0 * (ox * dx + oz * dz);
+        let c = ox * ox + oz * oz - r2;
+        let disc = b * b - 4.0 * a * c;
+        if disc >= 0.0 {
+            let sqrt_disc = disc.sqrt();
+            let inv_2a = 0.5 / a;
+            for t in [(-b - sqrt_disc) * inv_2a, (-b + sqrt_disc) * inv_2a] {
+                if t >= 0.0 {
+                    let y = origin[1] + t * dir[1];
+                    if y >= y_min && y <= y_max {
+                        consider(t);
+                    }
+                }
+            }
+        }
+    }
+
+    if dir[1].abs() > 1e-8 {
+        for cap_y in [y_min, y_max] {
+            let t = (cap_y - origin[1]) / dir[1];
+            if t >= 0.0 {
+                let px = ox + t * dx;
+                let pz = oz + t * dz;
+                if px * px + pz * pz <= r2 {
+                    consider(t);
+                }
+            }
+        }
+    }
+
+    best_t
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pick_interactive_object_at_screen(
     sim: &M3Sim,
+    archive: &TagArchive,
     mesh: &mandrake_tag::mesh::MeshTag,
     camera: &Camera,
     viewport: (u32, u32),
     cursor: (f32, f32),
     unit_ids: &[i16],
-    slop_px: f32,
+    bounds: &mut M3PickBoundsCache,
 ) -> Option<M3InteractiveObjectPick> {
     if unit_ids.is_empty() {
         return None;
@@ -378,35 +517,30 @@ pub(super) fn pick_interactive_object_at_screen(
         return None;
     }
 
-    let aspect = viewport.0 as f32 / viewport.1.max(1) as f32;
-    let vp = camera.view_proj_matrix(aspect);
-    let res_scale = (viewport.1 as f32 / 720.0).max(1.0);
-    let effective_slop = slop_px.max(0.0) * res_scale;
-    let min_dim = 16.0 * res_scale;
+    let (origin, raw_dir) = unproject_cursor(cursor.0, cursor.1, viewport.0, viewport.1, camera);
+    let len = (raw_dir[0] * raw_dir[0] + raw_dir[1] * raw_dir[1] + raw_dir[2] * raw_dir[2]).sqrt();
+    if len <= 1e-8 {
+        return None;
+    }
+    let dir = [raw_dir[0] / len, raw_dir[1] / len, raw_dir[2] / len];
+    let terrain_t = ray_terrain_intersection(origin, dir, mesh).map_or(f32::INFINITY, |hit| {
+        let dx = hit[0] - origin[0];
+        let dy = hit[1] - origin[1];
+        let dz = hit[2] - origin[2];
+        (dx * dir[0] + dy * dir[1] + dz * dir[2]).max(0.0)
+    });
 
-    let mut best_direct: Option<(f32, M3InteractiveObjectPick)> = None;
-    let mut best_near: Option<(f32, f32, M3InteractiveObjectPick)> = None;
+    let mut best: Option<(f32, M3InteractiveObjectPick)> = None;
 
     for (obj_idx, obj) in sim.objects.iter().enumerate() {
-        if (obj.flags & OBJ_FLAG_INACTIVE) != 0 || obj.owner_type == 0 {
+        if (obj.flags & (OBJ_FLAG_INACTIVE | OBJ_FLAG_UNPICKABLE)) != 0
+            || !obj.is_skeletal
+            || obj.owner_type == 0
+            || obj.owner_type == 2
+        {
             continue;
         }
-        let can_pick_up = subjects.iter().any(|&mi| {
-            monster_could_pick_up_object(
-                &sim.data,
-                &sim.objects,
-                &sim.monsters,
-                mi,
-                obj_idx,
-                obj.generation,
-            ) != 0
-        });
-        let pick = if can_pick_up {
-            M3InteractiveObjectPick::PickUp {
-                object_index: obj_idx as i16,
-                object_identifier: obj.identifier,
-            }
-        } else if monster_can_activate_object(&sim.objects, obj_idx, true) {
+        let pick = if monster_can_activate_object(&sim.objects, obj_idx, true) {
             M3InteractiveObjectPick::Activate {
                 object_index: obj_idx as i16,
                 object_identifier: obj.identifier,
@@ -418,72 +552,39 @@ pub(super) fn pick_interactive_object_at_screen(
                 object_identifier: obj.identifier,
                 activate: false,
             }
+        } else if subjects.iter().all(|&mi| {
+            monster_could_pick_up_object(
+                &sim.data,
+                &sim.objects,
+                &sim.monsters,
+                mi,
+                obj_idx,
+                obj.generation,
+            ) != 0
+        }) {
+            M3InteractiveObjectPick::PickUp {
+                object_index: obj_idx as i16,
+                object_identifier: obj.identifier,
+            }
         } else {
             continue;
         };
 
         let center = m3_fixed_to_world(mesh, obj.x, obj.y, obj.z);
-        let r = (f32::from(obj.col_radius.max(0)) / 512.0).max(0.35);
-        let y0 = center[1] + f32::from(obj.min_z) / 512.0;
-        let y1 = (center[1] + f32::from(obj.max_z) / 512.0).max(y0 + 0.6);
-        let corners = [
-            [center[0] - r, y0, center[2] - r],
-            [center[0] + r, y0, center[2] - r],
-            [center[0] - r, y1, center[2] - r],
-            [center[0] + r, y1, center[2] - r],
-            [center[0] - r, y0, center[2] + r],
-            [center[0] + r, y0, center[2] + r],
-            [center[0] - r, y1, center[2] + r],
-            [center[0] + r, y1, center[2] + r],
-        ];
-        let mut min_x = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        let mut min_depth = f32::INFINITY;
-        let mut any = false;
-        for c in corners {
-            if let Some((sx, sy, depth)) = project_world_to_screen_vp(&vp, viewport, c) {
-                min_x = min_x.min(sx);
-                max_x = max_x.max(sx);
-                min_y = min_y.min(sy);
-                max_y = max_y.max(sy);
-                min_depth = min_depth.min(depth);
-                any = true;
-            }
-        }
-        if !any {
+        let Some((radius, y_min, y_max)) = object_pick_cylinder_world(archive, bounds, obj, center)
+        else {
             continue;
-        }
-        if max_x - min_x < min_dim {
-            let cx = 0.5 * (min_x + max_x);
-            min_x = cx - 0.5 * min_dim;
-            max_x = cx + 0.5 * min_dim;
-        }
-        if max_y - min_y < min_dim {
-            let cy = 0.5 * (min_y + max_y);
-            min_y = cy - 0.5 * min_dim;
-            max_y = cy + 0.5 * min_dim;
-        }
-        let dx = (min_x - cursor.0).max(cursor.0 - max_x).max(0.0);
-        let dy = (min_y - cursor.1).max(cursor.1 - max_y).max(0.0);
-        let outside = dx.max(dy);
-        if outside <= 0.0 {
-            if best_direct.is_none_or(|(best_d, _)| min_depth < best_d) {
-                best_direct = Some((min_depth, pick));
-            }
-        } else if outside <= effective_slop
-            && best_near.is_none_or(|(best_out, best_d, _)| {
-                outside < best_out || (outside == best_out && min_depth < best_d)
-            })
-        {
-            best_near = Some((outside, min_depth, pick));
+        };
+        let Some(t) = ray_vertical_cylinder_intersection(origin, dir, center, radius, y_min, y_max)
+        else {
+            continue;
+        };
+        if t <= terrain_t + 1e-4 && best.is_none_or(|(best_t, _)| t < best_t) {
+            best = Some((t, pick));
         }
     }
 
-    best_direct
-        .map(|(_, p)| p)
-        .or_else(|| best_near.map(|(_, _, p)| p))
+    best.map(|(_, p)| p)
 }
 
 pub(super) fn command_for_bottom_button(
@@ -1091,5 +1192,49 @@ mod tests {
         assert!(!world.monster_visible(1));
         assert!(world.monster_visible(2));
         assert!(world.monster_visible(3));
+    }
+
+    #[test]
+    fn ray_vertical_cylinder_intersection_hits_side_cap_and_rejects_near_miss() {
+        let center = [0.0, 1.0, 0.0];
+        let hit_side = ray_vertical_cylinder_intersection(
+            [0.0, 1.5, 4.0],
+            [0.0, 0.0, -1.0],
+            center,
+            0.5,
+            1.0,
+            2.0,
+        );
+        assert!((hit_side.expect("side hit") - 3.5).abs() < 1e-5);
+
+        let hit_cap = ray_vertical_cylinder_intersection(
+            [0.2, 5.0, 0.0],
+            [0.0, -1.0, 0.0],
+            center,
+            0.5,
+            1.0,
+            2.0,
+        );
+        assert!((hit_cap.expect("top cap hit") - 3.0).abs() < 1e-5);
+
+        let miss_outside = ray_vertical_cylinder_intersection(
+            [0.51, 1.5, 4.0],
+            [0.0, 0.0, -1.0],
+            center,
+            0.5,
+            1.0,
+            2.0,
+        );
+        assert_eq!(miss_outside, None);
+
+        let miss_above = ray_vertical_cylinder_intersection(
+            [0.0, 2.05, 4.0],
+            [0.0, 0.0, -1.0],
+            center,
+            0.5,
+            1.0,
+            2.0,
+        );
+        assert_eq!(miss_above, None);
     }
 }

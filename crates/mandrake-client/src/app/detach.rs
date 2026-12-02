@@ -15,16 +15,23 @@ pub(crate) const DETACH_PROMPTS: (usize, usize) = (14, 15);
 const ROW_HEIGHT: i32 = 22;
 const ROW_WIDTH: i32 = 290;
 const ROW_RIGHT_INSET: i32 = 0x126;
+const INVENTORY_ROW_WIDTH: i32 = 435;
+const INVENTORY_ROW_RIGHT_INSET: i32 = 0x1b7;
 const ROW_PITCH: i32 = 0x1a;
 const FADE_MS: i32 = 0xfa;
+const INVENTORY_EAGER_FADE_MS: i32 = 0x226;
 const BAND_TRANSPARENCY: u16 = 0x8000;
 pub(crate) const MENU_TEAMMATES: i32 = 0;
+pub(crate) const MENU_ALLIANCES: i32 = 1;
+pub(crate) const MENU_INVENTORY: i32 = 2;
+pub(crate) const MENU_INVENTORY_EAGER_FADE: i32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ConsoleMenu {
     mode: i32,
     fading: bool,
     deadline: i32,
+    eager_slot: i32,
     in_mode: bool,
 }
 
@@ -34,9 +41,19 @@ impl Default for ConsoleMenu {
             mode: -1,
             fading: false,
             deadline: 0,
+            eager_slot: command_bar::INVENTORY_SLOT_MIXED,
             in_mode: false,
         }
     }
+}
+
+fn is_menu_selection_mode(selection_mode: i16) -> bool {
+    matches!(
+        selection_mode,
+        SELECTION_MODE_DETACH
+            | command_bar::SELECTION_MODE_ALLY
+            | command_bar::SELECTION_MODE_INVENTORY
+    )
 }
 
 impl ConsoleMenu {
@@ -50,8 +67,19 @@ impl ConsoleMenu {
         self.deadline = now + FADE_MS;
     }
 
+    pub(crate) fn set_inventory_eager_fade(&mut self, slot: i32, now: i32) {
+        self.fading = true;
+        self.mode = MENU_INVENTORY_EAGER_FADE;
+        self.eager_slot = slot;
+        self.deadline = now + INVENTORY_EAGER_FADE_MS;
+    }
+
+    pub(crate) fn eager_slot(&self) -> i32 {
+        self.eager_slot
+    }
+
     pub(crate) fn follow_mode(&mut self, selection_mode: i16, now: i32) {
-        let in_mode = selection_mode == SELECTION_MODE_DETACH;
+        let in_mode = is_menu_selection_mode(selection_mode);
         if self.in_mode && !in_mode && self.mode != -1 && !self.fading {
             self.set(-1, now);
         }
@@ -81,7 +109,9 @@ impl ConsoleMenu {
 pub(crate) struct MenuRow {
     pub place: i32,
     pub others: i32,
-    pub fill: [u16; 3],
+    pub width: i32,
+    pub right_inset: i32,
+    pub fill: Option<[u16; 3]>,
     pub name: Vec<u8>,
     pub share: Vec<u8>,
 }
@@ -120,7 +150,9 @@ pub(crate) fn menu_rows(w: &EngineWorld, statistics: &Statistics) -> Vec<MenuRow
         rows.push(MenuRow {
             place: rows.len() as i32,
             others,
-            fill: [c[0], c[1], c[2]],
+            width: ROW_WIDTH,
+            right_inset: ROW_RIGHT_INSET,
+            fill: Some([c[0], c[1], c[2]]),
             name: line,
             share: format!("{share}%").into_bytes(),
         });
@@ -128,15 +160,100 @@ pub(crate) fn menu_rows(w: &EngineWorld, statistics: &Statistics) -> Vec<MenuRow
     rows
 }
 
+pub(crate) fn alliance_menu_rows(
+    w: &EngineWorld,
+    film_names: &[(mandrake_session::Text, mandrake_session::Text)],
+) -> Vec<MenuRow> {
+    let local_team = w.local_team();
+    let players = &w.players;
+    let total_teams = players.teams.iter().filter(|t| t.players != 0).count() as i32;
+    let mut rows = Vec::new();
+    for (team_idx, team) in players.teams.iter().enumerate() {
+        if team_idx as i16 == local_team || team.players == 0 || team.flags & 1 != 0 {
+            continue;
+        }
+        let captain = usize::try_from(team.player).ok();
+        let allied = w.teams_are_allied(local_team, team_idx as i16);
+        let label = captain
+            .and_then(|c| {
+                let name = if team.players > 1 {
+                    film_names
+                        .get(c)
+                        .map(|(_, t)| t.0.as_slice())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    film_names
+                        .get(c)
+                        .map(|(p, _)| p.0.as_slice())
+                        .filter(|s| !s.is_empty())
+                };
+                name.or_else(|| {
+                    players
+                        .names
+                        .get(c)
+                        .map(|n| &n[..n.iter().position(|&b| b == 0).unwrap_or(n.len())])
+                })
+            })
+            .unwrap_or(&[][..]);
+        let mut line = format!("{}. ", rows.len() + 1).into_bytes();
+        line.push(if allied { 0xc3 } else { b' ' });
+        line.extend_from_slice(label);
+        let c = captain
+            .and_then(|c| players.colors.get(c))
+            .map_or([0; 4], |c| c[0]);
+        rows.push(MenuRow {
+            place: rows.len() as i32,
+            others: total_teams,
+            width: ROW_WIDTH,
+            right_inset: ROW_RIGHT_INSET,
+            fill: Some([c[0], c[1], c[2]]),
+            name: line,
+            share: Vec::new(),
+        });
+    }
+    rows
+}
+
+pub(crate) fn inventory_menu_rows(
+    inv: &command_bar::SelectionInventory,
+    active_override: Option<i32>,
+) -> Vec<MenuRow> {
+    let active = active_override.unwrap_or(inv.active_unique);
+    let total = inv.items.len() as i32;
+    let mut rows = Vec::with_capacity(inv.items.len() + 2);
+    rows.push(MenuRow {
+        place: -2,
+        others: total + 1,
+        width: INVENTORY_ROW_WIDTH,
+        right_inset: INVENTORY_ROW_RIGHT_INSET,
+        fill: None,
+        name: b"Inventory:".to_vec(),
+        share: Vec::new(),
+    });
+    for slot in -1..total {
+        let is_active = slot == active;
+        rows.push(MenuRow {
+            place: slot,
+            others: total + 1,
+            width: INVENTORY_ROW_WIDTH,
+            right_inset: INVENTORY_ROW_RIGHT_INSET,
+            fill: is_active.then_some([0, 0, 0]),
+            name: inv.format_slot(slot, true, is_active, true, true),
+            share: Vec::new(),
+        });
+    }
+    rows
+}
+
 pub(crate) fn row_rect(frame: Rect, row: &MenuRow) -> Rect {
-    let x = frame.right - ROW_RIGHT_INSET;
+    let x = frame.right - row.right_inset;
     let y = frame.bottom + (row.place - row.others - 1) * ROW_PITCH;
-    Rect::new(y, x, y + ROW_HEIGHT, x + ROW_WIDTH)
+    Rect::new(y, x, y + ROW_HEIGHT, x + row.width)
 }
 
 fn draw_row(tags: &PromptTags, row: &MenuRow, background: u32) -> Bitmap32 {
-    let mut bmp = Bitmap32::new(ROW_WIDTH, ROW_HEIGHT, background);
-    let mut rect = Rect::new(0, 0, ROW_HEIGHT, ROW_WIDTH);
+    let mut bmp = Bitmap32::new(row.width, ROW_HEIGHT, background);
+    let mut rect = Rect::new(0, 0, ROW_HEIGHT, row.width);
     let white = [0xffff; 3];
     let mut text = |rect: Rect, s: &[u8], flags: u32| {
         font::draw_string(
@@ -152,8 +269,10 @@ fn draw_row(tags: &PromptTags, row: &MenuRow, background: u32) -> Bitmap32 {
             &tags.locale,
         );
     };
-    text(rect, &row.share, text_flags::MIDDLE | text_flags::RIGHT);
-    rect.right -= font::string_width(&tags.family, font::STYLE_PLAIN, &row.share, &tags.locale);
+    if !row.share.is_empty() {
+        text(rect, &row.share, text_flags::MIDDLE | text_flags::RIGHT);
+        rect.right -= font::string_width(&tags.family, font::STYLE_PLAIN, &row.share, &tags.locale);
+    }
     text(rect, &row.name, text_flags::MIDDLE);
     bmp
 }
@@ -278,7 +397,157 @@ impl ClientApp {
         self.detach_menu.set(-1, at);
         self.detach_menu
             .follow_mode(command_bar::SELECTION_MODE_NORMAL, at);
-        info!("Detach Units: a mouse press ends mode 7");
+        info!("Menu selection mode ended by mouse press");
+    }
+
+    pub(super) fn ally_menu_open(&mut self) {
+        let at = self.menu_now();
+        self.detach_menu.set(MENU_ALLIANCES, at);
+        self.detach_menu
+            .follow_mode(command_bar::SELECTION_MODE_ALLY, at);
+    }
+
+    pub(super) fn ally_menu_close(&mut self) {
+        let at = self.menu_now();
+        self.detach_menu.set(-1, at);
+        self.detach_menu
+            .follow_mode(command_bar::SELECTION_MODE_NORMAL, at);
+    }
+
+    pub(crate) fn selection_inventory(&self) -> Option<command_bar::SelectionInventory> {
+        let hud = self.hud.as_ref()?;
+        let monsters = self.selected_monsters();
+        command_bar::SelectionInventory::from_selection(
+            &self.sim.engine,
+            &monsters,
+            hud.tags_lookup(),
+            false,
+            &self.inventory_slot_overrides,
+        )
+    }
+
+    pub(crate) fn sync_control_bar_inventory(&mut self) {
+        let use_bar = self.controls.options.use_control_bar_inventory;
+        if !use_bar {
+            if let Some(shown) = self
+                .hud
+                .as_mut()
+                .and_then(crate::hud::Hud::exit_control_bar_inventory)
+            {
+                crate::region_view::VIEW_BARS.set_control_bar(shown);
+            }
+            return;
+        }
+        let open = self
+            .hud
+            .as_ref()
+            .is_some_and(crate::hud::Hud::control_bar_inventory_open);
+        if !open {
+            return;
+        }
+        let inv = self.selection_inventory();
+        if let Some(hud) = self.hud.as_mut() {
+            hud.set_control_bar_inventory_items(inv);
+        }
+    }
+
+    pub(super) fn inventory_press(&mut self) {
+        if self.controls.options.use_control_bar_inventory {
+            let inv = self.selection_inventory();
+            let Some(shown) = self.hud.as_mut().and_then(|h| {
+                h.set_control_bar_inventory_items(inv);
+                h.toggle_control_bar_inventory()
+            }) else {
+                return;
+            };
+            crate::region_view::VIEW_BARS.set_control_bar(shown);
+            return;
+        }
+        self.clear_local_order_marks(false);
+        let game = self.sim.engine.mode != 0;
+        if self.selected_unit_ids.is_empty() || self.selection_machine.looking() || !game {
+            return;
+        }
+        if self.selection_inventory().is_none() {
+            return;
+        }
+        let at = self.menu_now();
+        if let Some(h) = self.hud.as_mut() {
+            let (left, right) = h
+                .prompt_tags()
+                .map(|t| t.selection_prompts(command_bar::INVENTORY_STRINGS))
+                .unwrap_or_default();
+            h.console
+                .set(&left, &right, command_bar::SELECTION_MODE_INVENTORY);
+        }
+        self.detach_menu.set(MENU_INVENTORY, at);
+        self.detach_menu
+            .follow_mode(command_bar::SELECTION_MODE_INVENTORY, at);
+    }
+
+    pub(super) fn inventory_select_slot(&mut self, slot: i32, drop: bool, from_menu: bool) -> bool {
+        let Some(inv) = self.selection_inventory() else {
+            if from_menu {
+                self.clear_local_order_marks(true);
+            }
+            return false;
+        };
+        if slot >= inv.items.len() as i32 || slot < command_bar::INVENTORY_SLOT_NONE {
+            return false;
+        }
+        let changed = if drop {
+            slot >= 0
+                && inv
+                    .items
+                    .get(slot as usize)
+                    .is_some_and(|item| item.droppable)
+        } else {
+            true
+        };
+        if changed && !drop {
+            let w = &self.sim.engine;
+            for &id in &self.selected_unit_ids {
+                if let Some(m) = w.monster_index_by_identifier(id as u16) {
+                    let carried = w.combat(m).carried;
+                    self.inventory_slot_overrides.insert(id, (carried, slot));
+                }
+            }
+            info!(
+                "Inventory: selected slot {slot} for {} unit(s)",
+                self.selected_unit_ids.len()
+            );
+        } else if changed && drop {
+            info!(
+                "Inventory: drop requested for slot {slot} on {} unit(s)",
+                self.selected_unit_ids.len()
+            );
+        }
+        if from_menu {
+            self.clear_local_order_marks(true);
+            let at = self.menu_now();
+            if changed {
+                self.detach_menu.set_inventory_eager_fade(slot, at);
+            } else {
+                self.detach_menu.set(-1, at);
+            }
+            self.detach_menu
+                .follow_mode(command_bar::SELECTION_MODE_NORMAL, at);
+        }
+        self.sync_control_bar_inventory();
+        changed
+    }
+
+    pub(super) fn inventory_number(&mut self, number: usize) -> bool {
+        if self.selection_mode() != command_bar::SELECTION_MODE_INVENTORY {
+            return false;
+        }
+        let slot = if number == 9 {
+            command_bar::INVENTORY_SLOT_NONE
+        } else {
+            number as i32
+        };
+        self.inventory_select_slot(slot, false, true);
+        true
     }
 }
 
@@ -305,7 +574,11 @@ pub(crate) fn log_owners(sim: &mandrake_sim::Simulation) {
 #[derive(Default)]
 pub(crate) struct MenuImages {
     key: Option<(Vec<MenuRow>, Rect)>,
-    rows: Vec<(Rect, [u8; 3], mandrake_render::overlay::OverlayImage)>,
+    rows: Vec<(
+        Rect,
+        Option<[u8; 3]>,
+        mandrake_render::overlay::OverlayImage,
+    )>,
     white: Option<mandrake_render::overlay::OverlayImage>,
 }
 
@@ -331,7 +604,7 @@ impl MenuImages {
             .iter()
             .map(|row| {
                 let (w, h, rgba) = row_rgba(tags, row);
-                let fill = row.fill.map(|c| (c >> 8) as u8);
+                let fill = row.fill.map(|rgb| rgb.map(|c| (c >> 8) as u8));
                 (
                     row_rect(frame, row),
                     fill,
@@ -354,13 +627,15 @@ impl MenuImages {
         };
         let mut draws = Vec::new();
         for (r, fill, image) in &self.rows {
-            draws.push(OverlayDraw::fill(
-                layer,
-                white,
-                [r.left, r.top, r.right - r.left, r.bottom - r.top],
-                *fill,
-                transparency_alpha(band),
-            ));
+            if let Some(rgb) = fill {
+                draws.push(OverlayDraw::fill(
+                    layer,
+                    white,
+                    [r.left, r.top, r.right - r.left, r.bottom - r.top],
+                    *rgb,
+                    transparency_alpha(band),
+                ));
+            }
             draws.push(OverlayDraw::at(
                 layer,
                 image,
@@ -438,7 +713,9 @@ mod tests {
         let row = |place| MenuRow {
             place,
             others: 2,
-            fill: [0; 3],
+            width: ROW_WIDTH,
+            right_inset: ROW_RIGHT_INSET,
+            fill: Some([0; 3]),
             name: Vec::new(),
             share: Vec::new(),
         };

@@ -13,6 +13,7 @@ pub mod rng;
 pub mod setup;
 pub mod snapshot;
 pub mod sniffing;
+pub mod statistics;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -29,8 +30,8 @@ pub use mandrake_common::Stop;
 pub use map_actions::MapActionRuntime;
 pub use monsters::ModelAnimationState;
 pub use projectiles::{
-    M3BloodMark, M3DormantProjectile, M3GroundStain, M3Projectile, M3ProjectileVisualEvents,
-    M3SpriteContrailEvent,
+    M3BloodMark, M3DormantProjectile, M3GroundStain, M3LpgrTargetBounds, M3Projectile,
+    M3ProjectileVisualEvents, M3SpriteContrailEvent,
 };
 pub use rng::{Draw, M3Rng};
 pub use setup::{InitializerSlot, M3Monster, M3Object};
@@ -42,6 +43,10 @@ pub use snapshot::{
     M3SoundEvent, M3SoundSink, M3TeamCarnageRow, M3UnitCarnageRow,
 };
 pub use sniffing::{M3InputAction, M3Sniffed};
+pub use statistics::{
+    M3_INITIAL_SAMPLE_PERIOD, M3_MAX_STAT_SAMPLES, M3_MAX_STAT_TEAMS, M3SampleMatrix, M3Statistics,
+    format_m3_damage, m3_ranking_columns,
+};
 
 pub const SYNC_SNAPSHOT_MASK: u32 = 0x1ff;
 
@@ -68,6 +73,7 @@ pub struct M3Sim {
     pub mons_counters: HashMap<FourCC, i16>,
     pub initializers: Vec<InitializerSlot>,
     pub team_stats: HashMap<i16, TeamCombatStats>,
+    pub statistics: M3Statistics,
     pub player_formations: [formations::FormationDefinition; 16],
     pub(crate) next_command_block: usize,
     pub(crate) pending_player_commands: Vec<M3PlayerCommand>,
@@ -209,6 +215,7 @@ impl M3Sim {
             mons_counters: setup.mons_counters,
             initializers: setup.initializers,
             team_stats,
+            statistics: M3Statistics::new(),
             player_formations: [data.formation_def; 16],
             next_command_block: 0,
             pending_player_commands: Vec::new(),
@@ -376,8 +383,14 @@ impl M3Sim {
             &mut self.initializers,
         );
         for (x, y, z, facing, lpgr_tag, unit_tag) in self.map_actions.lpgr_spawns.drain(..) {
-            self.visual_events
-                .emit_lpgr_spawn(self.tick, [x, y, z], facing, lpgr_tag, unit_tag);
+            self.visual_events.emit_lpgr_spawn(
+                self.tick,
+                [x, y, z],
+                facing,
+                lpgr_tag,
+                unit_tag,
+                None,
+            );
         }
         setup::flush_impassable_updates(
             &mut self.data,
@@ -439,6 +452,8 @@ impl M3Sim {
         }
         monsters::update_model_animations(&mut self.model_animations, &mut self.rng);
         self.data.wind_velocity = wind_velocity_from_state(&self.model_animations);
+        self.statistics
+            .record_tick(&self.team_stats, self.map_actions.game_outcome.is_some());
         self.tick = self.tick.saturating_add(1);
         Ok(())
     }

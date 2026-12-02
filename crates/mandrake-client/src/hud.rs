@@ -431,6 +431,7 @@ pub struct HudTags {
     pub chat_captions: Option<Vec<Vec<u8>>>,
     pub alliance_strings: Vec<Vec<u8>>,
     pub key_names: crate::key_bindings::KeyNames,
+    pub dialog_art: Option<Art>,
     status_caption_color: RgbColor,
     tags: TagLookup,
 }
@@ -454,6 +455,10 @@ impl HudTags {
         let fps_family = inte
             .font(FONT_SCREEN_LOW_RES)
             .and_then(|id| FontFamily::load(id, |id| tags.get(FourCC(*b"font"), id)).ok());
+        let dialog_art = load_art(&tags, DIALOG_COLLECTION_ID);
+        let status_caption_color = dialog_art
+            .as_ref()
+            .map_or(hud::DEFAULT_SEQUENCE_COLOR, |a| art_color(a, 13, 2));
         Ok(Self {
             status_dialog: DialogDefinition::from_bytes(&get(b"bina", hud::STATUS_BAR_ID)?)?,
             control_dialog: DialogDefinition::from_bytes(&get(b"bina", hud::CONTROL_BAR_ID)?)?,
@@ -489,8 +494,8 @@ impl HudTags {
                     keys: list(crate::key_bindings::KEY_NAMES_ID),
                 }
             },
-            status_caption_color: load_art(&tags, DIALOG_COLLECTION_ID)
-                .map_or(hud::DEFAULT_SEQUENCE_COLOR, |a| art_color(&a, 13, 2)),
+            dialog_art,
+            status_caption_color,
             tags,
         })
     }
@@ -558,7 +563,10 @@ pub struct Button {
     pub item: u32,
     pub kind: u8,
     pub rect: Rect,
+    pub hit_rect: Option<Rect>,
     pub sequence: i32,
+    pub use_dialog_art: bool,
+    pub text_color: Option<RgbColor>,
     pub state: i32,
     pub views: i32,
     pub transparency: u32,
@@ -573,6 +581,7 @@ pub enum HudEvent {
     Help { open: bool },
     OverheadMap { shown: bool },
     Command { kind: u8 },
+    Inventory { slot: i32 },
 }
 
 pub struct Bar {
@@ -613,6 +622,9 @@ pub struct Hud {
     pub fps: FpsDisplay,
     key_rows: Option<Vec<crate::key_bindings::KeyBindingRow>>,
     control_bar_shown: bool,
+    control_bar_inventory: bool,
+    control_bar_before_inventory: bool,
+    control_bar_inventory_data: Option<command_bar::SelectionInventory>,
     view_drop: i32,
     local_time: Option<i32>,
     control_bar_fixed: bool,
@@ -678,6 +690,9 @@ impl Hud {
             fps: FpsDisplay::default(),
             key_rows: None,
             control_bar_shown: true,
+            control_bar_inventory: false,
+            control_bar_before_inventory: true,
+            control_bar_inventory_data: None,
             view_drop: 0,
             local_time: None,
             control_bar_fixed: false,
@@ -738,6 +753,9 @@ impl Hud {
                 b.state = state;
             }
         }
+        if self.control_bar_inventory {
+            self.apply_control_bar_mode();
+        }
         self.tracking = None;
         self.status_revision += 1;
         self.control_revision += 1;
@@ -757,7 +775,10 @@ impl Hud {
                 item,
                 kind: 0,
                 rect,
+                hit_rect: None,
                 sequence: sequence as i32,
+                use_dialog_art: false,
+                text_color: None,
                 state: 0,
                 views: art.views(sequence as i32),
                 transparency,
@@ -829,7 +850,10 @@ impl Hud {
                     item: item as u32,
                     kind: e.kind,
                     rect,
+                    hit_rect: None,
                     sequence: e.sequence as i32,
+                    use_dialog_art: false,
+                    text_color: None,
                     state: 0,
                     views: art.views(e.sequence as i32),
                     transparency: 0,
@@ -1014,12 +1038,128 @@ impl Hud {
         self.status_revision += 1;
     }
 
+    fn inventory_button_hit_rect(art: &Art, sequence: i32, original: Rect) -> Rect {
+        let mut rect = original;
+        let cx = original.left + (original.right - original.left) / 2;
+        let cy = original.top + (original.bottom - original.top) / 2;
+        for frame in 0..2 {
+            let Some((bmp, inst)) = art.bitmap(sequence, 0, frame) else {
+                continue;
+            };
+            let left = cx - i32::from(inst.origin.0);
+            let top = cy - i32::from(inst.origin.1);
+            let right = left + bmp.width;
+            let bottom = top + bmp.height;
+            rect.left = rect.left.min(left);
+            rect.top = rect.top.min(top);
+            rect.right = rect.right.max(right);
+            rect.bottom = rect.bottom.max(bottom);
+        }
+        rect
+    }
+
+    fn apply_control_bar_mode(&mut self) {
+        self.control
+            .buttons
+            .retain(|b| b.item < command_bar::INVENTORY_BUTTON_FIRST_ITEM);
+        for b in &mut self.control.buttons {
+            b.visible = !self.control_bar_inventory;
+        }
+        if self.control_bar_inventory
+            && let Some(inv) = &self.control_bar_inventory_data
+        {
+            let specs = inv.control_bar_buttons(self.control.rect.width());
+            let dialog_art = self.tags.dialog_art.as_ref();
+            for spec in specs {
+                let (views, hit_rect) = match dialog_art {
+                    Some(art) => (
+                        art.views(spec.sequence),
+                        Some(Self::inventory_button_hit_rect(
+                            art,
+                            spec.sequence,
+                            spec.rect,
+                        )),
+                    ),
+                    None => (1, None),
+                };
+                self.control.buttons.push(Button {
+                    item: spec.item,
+                    kind: 0,
+                    rect: spec.rect,
+                    hit_rect,
+                    sequence: spec.sequence,
+                    use_dialog_art: true,
+                    text_color: Some(spec.color),
+                    state: 0,
+                    views,
+                    transparency: 0,
+                    caption: spec.caption,
+                    visible: true,
+                    enabled: true,
+                });
+            }
+        }
+        if matches!(self.tracking, Some((BarId::Control, idx)) if idx >= self.control.buttons.len() || !self.control.buttons[idx].visible)
+        {
+            self.tracking = None;
+        }
+        self.control_revision += 1;
+    }
+
+    pub fn control_bar_inventory_open(&self) -> bool {
+        self.control_bar_inventory
+    }
+
+    pub fn toggle_control_bar_inventory(&mut self) -> Option<bool> {
+        if self.control_bar_fixed {
+            return None;
+        }
+        if self.control_bar_inventory {
+            self.control_bar_inventory = false;
+            self.control_bar_shown = self.control_bar_before_inventory;
+        } else {
+            self.control_bar_before_inventory = self.control_bar_shown;
+            self.control_bar_shown = true;
+            self.control_bar_inventory = true;
+        }
+        self.apply_control_bar_mode();
+        Some(self.control_bar_shown)
+    }
+
+    pub fn exit_control_bar_inventory(&mut self) -> Option<bool> {
+        if !self.control_bar_inventory {
+            return None;
+        }
+        self.control_bar_inventory = false;
+        self.control_bar_shown = self.control_bar_before_inventory;
+        self.apply_control_bar_mode();
+        Some(self.control_bar_shown)
+    }
+
+    pub fn set_control_bar_inventory_items(
+        &mut self,
+        data: Option<command_bar::SelectionInventory>,
+    ) {
+        if self.control_bar_inventory_data != data {
+            self.control_bar_inventory_data = data;
+            if self.control_bar_inventory {
+                self.apply_control_bar_mode();
+            }
+        }
+    }
+
     pub fn set_control_bar_shown(&mut self, shown: bool) {
+        let was_inventory = self.control_bar_inventory;
+        self.control_bar_inventory = false;
         self.control_bar_shown = shown;
         if !shown && matches!(self.tracking, Some((BarId::Control, _))) {
             self.tracking = None;
         }
-        self.control_revision += 1;
+        if was_inventory {
+            self.apply_control_bar_mode();
+        } else {
+            self.control_revision += 1;
+        }
     }
 
     pub fn set_control_bar_fixed(&mut self, fixed: bool) {
@@ -1253,6 +1393,11 @@ impl Hud {
                 HudEvent::OverheadMap { shown: state == 1 }
             }
             (BarId::Status, _) => return None,
+            (BarId::Control, item) if item >= command_bar::INVENTORY_BUTTON_FIRST_ITEM => {
+                HudEvent::Inventory {
+                    slot: item as i32 - command_bar::INVENTORY_BUTTON_FIRST_ITEM as i32 - 1,
+                }
+            }
             (BarId::Control, _) => HudEvent::Command { kind },
         })
     }
@@ -1270,7 +1415,7 @@ impl Hud {
         let (lx, ly) = (x - bar.rect.left, y - bar.rect.top);
         bar.buttons
             .iter()
-            .position(|b| b.visible && b.enabled && b.rect.contains(lx, ly))
+            .position(|b| b.visible && b.enabled && b.hit_rect.unwrap_or(b.rect).contains(lx, ly))
             .map(|i| (id, i))
     }
 
@@ -1453,9 +1598,15 @@ impl Hud {
             } else {
                 (0, disabled_transparency(b.transparency))
             };
+            let btn_art = if b.use_dialog_art {
+                t.dialog_art.as_ref().unwrap_or(art)
+            } else {
+                art
+            };
+            let btn_color = b.text_color.unwrap_or(caption_color);
             interface_bitmap::draw_bitmap_from_sequence(
                 &mut bmp,
-                art,
+                btn_art,
                 b.sequence,
                 state,
                 pressed as i32,
@@ -1472,7 +1623,7 @@ impl Hud {
                     &t.family,
                     font::STYLE_PLAIN,
                     &b.caption,
-                    caption_color,
+                    btn_color,
                     CAPTION_FLAGS,
                     transparency,
                     &t.locale,

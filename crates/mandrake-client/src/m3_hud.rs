@@ -67,6 +67,10 @@ const COLOR_SUBTITLE_TEXT: RgbColor = [0xbf00, 0xbf00, 0xbf00];
 const COLOR_EVENT_BANNER_TEXT: RgbColor = [0xf200, 0xec00, 0xd800];
 const COLOR_POPUP_TEXT: RgbColor = [0xf200, 0xec00, 0xd800];
 const COLOR_STATUS_BAR_TEXT: RgbColor = [0xffff, 0xffff, 0xffff];
+const COLOR_AMMO_COUNT_TEXT: RgbColor = [0xf7f7, 0xe9e9, 0xa7a7];
+const TOP_BAR_ICON_Y: i32 = 4;
+const TOP_BAR_ICON_GAP: i32 = 5;
+const MAX_TOP_BAR_ICONS: usize = 12;
 const POPUP_BASE_HEIGHT: i32 = 22;
 const POPUP_EXTRA_WIDTH: i32 = 50;
 const POPUP_GAP: i32 = 20;
@@ -137,6 +141,8 @@ pub struct M3SelectedUnitSummary {
     pub portrait_tag: Option<FourCC>,
     pub total_kills: u32,
     pub is_veteran: bool,
+    pub single_selection: bool,
+    pub ammo_icon: Option<(FourCC, u16)>,
 }
 
 pub const M3_SUBTITLE_HOLD_TICKS: u32 = 90;
@@ -420,6 +426,7 @@ pub struct M3HudDialogDefs {
     pub header_rect: Rect,
     pub pause_rect: Rect,
     pub hints_rect: Rect,
+    pub ammo_count_rect: Rect,
     pub unit_set_rect: Rect,
     pub unit_set_items: Vec<Rect>,
     pub map_bar_rect: Rect,
@@ -462,6 +469,7 @@ impl Default for M3HudDialogDefs {
             header_rect: Rect::new(8, 4, 24, 1100),
             pause_rect: Rect::new(25, 10, 47, 68),
             hints_rect: Rect::new(50, 10, 72, 68),
+            ammo_count_rect: Rect::new(5, 1, 21, 77),
             unit_set_rect: Rect::new(96, 592, 118, 1008),
             unit_set_items,
             map_bar_rect: Rect::new(96, 1481, 118, 1595),
@@ -498,6 +506,8 @@ impl M3HudDialogDefs {
                     defs.pause_rect = item.rect;
                 } else if item.id == 2 {
                     defs.hints_rect = item.rect;
+                } else if item.id == 3 {
+                    defs.ammo_count_rect = item.rect;
                 }
             }
         }
@@ -1142,6 +1152,9 @@ pub struct M3SelectedUnitInfo<'a> {
     pub individual_name: Option<&'a str>,
     pub flavor: Option<&'a str>,
     pub portrait_tag: Option<FourCC>,
+    pub ammo_icon_tag: Option<FourCC>,
+    pub ammo_remaining: i8,
+    pub is_local_team: bool,
     pub vitality: i16,
     pub max_vitality: i16,
     pub kills: u32,
@@ -1175,6 +1188,11 @@ pub fn format_selected_unit_summary(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let ammo_icon = if u.is_local_team && u.ammo_remaining > 0 {
+            u.ammo_icon_tag.map(|tag| (tag, u.ammo_remaining as u16))
+        } else {
+            None
+        };
         return Some(M3SelectedUnitSummary {
             heading,
             details,
@@ -1182,6 +1200,8 @@ pub fn format_selected_unit_summary(
             portrait_tag: u.portrait_tag,
             total_kills: u.kills,
             is_veteran: u.kills >= 5,
+            single_selection: true,
+            ammo_icon,
         });
     }
 
@@ -1249,6 +1269,8 @@ pub fn format_selected_unit_summary(
         portrait_tag,
         total_kills,
         is_veteran: any_veteran,
+        single_selection: false,
+        ammo_icon: None,
     })
 }
 
@@ -1264,59 +1286,68 @@ fn hud_button_frame(enabled: bool, active: bool, hovered: bool, pressed: bool) -
     }
 }
 
-fn draw_kill_icons(
+fn draw_top_bar_icons(
     bmp: &mut Bitmap32,
-    art: &InterfaceArt,
-    mut x: i32,
-    y: i32,
-    max_x: i32,
-    total_kills: u32,
-    is_veteran: bool,
-) {
-    if is_veteran
-        && let Some((b, _)) = art.bitmap(SEQ_ICON_VETERAN, 0, 0)
-        && x + b.width <= max_x
+    art: Option<&InterfaceArt>,
+    ammo_icon_art: Option<&InterfaceArt>,
+    min_x: i32,
+    main_right: i32,
+    summary: &M3SelectedUnitSummary,
+) -> (i32, Option<u16>) {
+    if !summary.single_selection {
+        return (main_right, None);
+    }
+    let mut icons: Vec<(&InterfaceArt, i32)> = Vec::with_capacity(MAX_TOP_BAR_ICONS);
+    if let Some(igam) = art {
+        if summary.is_veteran && icons.len() < MAX_TOP_BAR_ICONS {
+            icons.push((igam, SEQ_ICON_VETERAN));
+        }
+        let mut rem = summary.total_kills;
+        for (value, seq) in [
+            (100, SEQ_ICON_COMET),
+            (25, SEQ_ICON_CROWN),
+            (5, SEQ_ICON_SHIELD1),
+            (1, SEQ_ICON_SWORD1),
+        ] {
+            while rem >= value && icons.len() < MAX_TOP_BAR_ICONS {
+                icons.push((igam, seq));
+                rem -= value;
+            }
+        }
+    }
+    let mut drawn_ammo_count = None;
+    if let Some((_, count)) = summary.ammo_icon
+        && count > 0
+        && let Some(icon_art) = ammo_icon_art
+        && icons.len() < MAX_TOP_BAR_ICONS
     {
+        icons.push((icon_art, 0));
+        drawn_ammo_count = Some(count);
+    }
+
+    let mut right_edge = main_right;
+    for &(icon_art, seq) in icons.iter().rev() {
+        let Some((b, _)) = icon_art.bitmap(seq, 0, 0) else {
+            continue;
+        };
+        let x = right_edge - b.width - TOP_BAR_ICON_GAP;
+        if x < min_x {
+            break;
+        }
         interface_bitmap::draw_bitmap_from_sequence(
             bmp,
-            art,
-            SEQ_ICON_VETERAN,
+            icon_art,
+            seq,
             0,
             0,
-            Rect::new(y, x, y + b.height, x + b.width),
+            Rect::new(TOP_BAR_ICON_Y, x, TOP_BAR_ICON_Y + b.height, x + b.width),
             placement::LEFT | placement::TOP,
             0,
             0,
         );
-        x += b.width + 4;
+        right_edge = x;
     }
-    let mut rem = total_kills;
-    let tiers = [
-        (100, SEQ_ICON_COMET),
-        (25, SEQ_ICON_CROWN),
-        (5, SEQ_ICON_SHIELD1),
-        (1, SEQ_ICON_SWORD1),
-    ];
-    for (value, seq) in tiers {
-        let Some((b, _)) = art.bitmap(seq, 0, 0) else {
-            continue;
-        };
-        while rem >= value && x + b.width <= max_x {
-            interface_bitmap::draw_bitmap_from_sequence(
-                bmp,
-                art,
-                seq,
-                0,
-                0,
-                Rect::new(y, x, y + b.height, x + b.width),
-                placement::LEFT | placement::TOP,
-                0,
-                0,
-            );
-            x += b.width + 2;
-            rem -= value;
-        }
-    }
+    (right_edge, drawn_ammo_count)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1349,21 +1380,25 @@ fn select_status_body_font<'a>(
     }
 }
 
-fn load_portrait_arts(archive: &TagArchive) -> HashMap<FourCC, InterfaceArt> {
-    let mut portraits = HashMap::new();
+fn load_mons_icon_arts(
+    archive: &TagArchive,
+    offset: usize,
+    extra: &[FourCC],
+) -> HashMap<FourCC, InterfaceArt> {
+    let mut arts = HashMap::new();
     let mut ids: Vec<FourCC> = Vec::new();
     for entry in archive.find_tags_by_type(FourCC(*b"mons")) {
         let Ok(raw) = archive.get_tag_data(entry) else {
             continue;
         };
-        if let Some(b) = raw.get(0x21c..0x220) {
+        if let Some(b) = raw.get(offset..offset + 4) {
             let id = FourCC([b[0], b[1], b[2], b[3]]);
             if id.0 != [0, 0, 0, 0] && id.0 != [0xff, 0xff, 0xff, 0xff] {
                 ids.push(id);
             }
         }
     }
-    ids.push(UPIC_ID);
+    ids.extend_from_slice(extra);
     ids.sort_by_key(|id| id.0);
     ids.dedup();
     for id in ids {
@@ -1371,10 +1406,18 @@ fn load_portrait_arts(archive: &TagArchive) -> HashMap<FourCC, InterfaceArt> {
             && let Ok(raw) = archive.get_tag_data(entry)
             && let Some(art) = InterfaceArt::from_bytes(raw)
         {
-            portraits.insert(id, art);
+            arts.insert(id, art);
         }
     }
-    portraits
+    arts
+}
+
+fn load_portrait_arts(archive: &TagArchive) -> HashMap<FourCC, InterfaceArt> {
+    load_mons_icon_arts(archive, 0x21c, &[UPIC_ID])
+}
+
+fn load_ammo_icon_arts(archive: &TagArchive) -> HashMap<FourCC, InterfaceArt> {
+    load_mons_icon_arts(archive, 0x228, &[])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1385,6 +1428,7 @@ fn render_top_bar_bitmap(
     scroll_up_art: Option<&InterfaceArt>,
     scroll_down_art: Option<&InterfaceArt>,
     portrait_art: Option<&InterfaceArt>,
+    ammo_icon_art: Option<&InterfaceArt>,
     font_large: Option<&FontFamily>,
     font_title: Option<&FontFamily>,
     font_small: Option<&FontFamily>,
@@ -1531,8 +1575,38 @@ fn render_top_bar_bitmap(
         }
     }
 
+    let main_right = w - defs.right_bar_width;
+    let (icons_left, drawn_ammo_count) = if let Some(summary) = selected_summary {
+        draw_top_bar_icons(
+            &mut bmp,
+            art,
+            ammo_icon_art,
+            defs.left_cap_width + defs.header_rect.left,
+            main_right,
+            summary,
+        )
+    } else {
+        (main_right, None)
+    };
+
     if let Some(fam) = font_small.or(font_title) {
         let right_x = w - defs.right_bar_width;
+        if let Some(count) = drawn_ammo_count {
+            let count_text = count.to_string();
+            let count_bytes = encode_mac_roman(&count_text);
+            font::draw_string(
+                &mut bmp,
+                defs.ammo_count_rect.offset(right_x, 0),
+                TextClip::SameAsRect,
+                fam,
+                STYLE_PLAIN,
+                &count_bytes,
+                COLOR_AMMO_COUNT_TEXT,
+                text_flags::SHADOW,
+                0,
+                locale,
+            );
+        }
         let caption_flags = text_flags::CENTER | text_flags::MIDDLE | text_flags::SHADOW;
         let pause_bytes = encode_mac_roman(&strings.pause);
         font::draw_string(
@@ -1567,7 +1641,9 @@ fn render_top_bar_bitmap(
         && !summary.heading.is_empty()
     {
         let header_left = defs.left_cap_width + defs.header_rect.left;
-        let header_right = (w - defs.right_bar_width - 8).max(header_left + 1);
+        let header_right = (icons_left - 4)
+            .min(w - defs.right_bar_width - 8)
+            .max(header_left + 1);
         let header_rect = Rect::new(
             defs.header_rect.top,
             header_left,
@@ -1648,19 +1724,6 @@ fn render_top_bar_bitmap(
                         text_flags::SHADOW,
                         0,
                         locale,
-                    );
-                } else if summary.total_kills > 0
-                    && let Some(art) = art
-                    && second_y + 22 <= body_bottom
-                {
-                    draw_kill_icons(
-                        &mut bmp,
-                        art,
-                        text_left,
-                        second_y,
-                        text_right,
-                        summary.total_kills,
-                        summary.is_veteran,
                     );
                 } else if let Some(mission_title) = title_lines.first() {
                     let bytes = encode_mac_roman(mission_title);
@@ -2716,6 +2779,7 @@ pub struct M3HudGpu {
     scroll_up_art: Option<InterfaceArt>,
     scroll_down_art: Option<InterfaceArt>,
     portraits: HashMap<FourCC, InterfaceArt>,
+    ammo_icons: HashMap<FourCC, InterfaceArt>,
     font_large: Option<FontFamily>,
     font_title: Option<FontFamily>,
     font_small: Option<FontFamily>,
@@ -2790,6 +2854,7 @@ impl M3HudGpu {
         let scroll_up_art = load_art(SCROLL_UP_ID);
         let scroll_down_art = load_art(SCROLL_DOWN_ID);
         let portraits = load_portrait_arts(archive);
+        let ammo_icons = load_ammo_icon_arts(archive);
         let font_large = load_font_family(
             archive,
             &[
@@ -2871,6 +2936,7 @@ impl M3HudGpu {
             scroll_up_art,
             scroll_down_art,
             portraits,
+            ammo_icons,
             font_large,
             font_title,
             font_small,
@@ -3351,6 +3417,11 @@ impl M3HudGpu {
                     .and_then(|id| self.portraits.get(&id))
                     .or_else(|| self.portraits.get(&UPIC_ID))
             });
+            let ammo_icon_art = state
+                .selected_summary
+                .as_ref()
+                .and_then(|s| s.ammo_icon)
+                .and_then(|(id, _)| self.ammo_icons.get(&id));
             let inventory_text = if state.inventory_open {
                 Some(
                     state
@@ -3368,6 +3439,7 @@ impl M3HudGpu {
                 self.scroll_up_art.as_ref(),
                 self.scroll_down_art.as_ref(),
                 portrait_art,
+                ammo_icon_art,
                 self.font_large.as_ref(),
                 self.font_title.as_ref(),
                 self.font_small.as_ref(),
@@ -4414,6 +4486,9 @@ mod tests {
             individual_name: Some("Connacht"),
             flavor: Some("“...the gathered wood carried upon his back...”"),
             portrait_tag: Some(FourCC(*b"PCoG")),
+            ammo_icon_tag: None,
+            ammo_remaining: 0,
+            is_local_team: true,
             vitality: 80,
             max_vitality: 100,
             kills: 6,
@@ -4436,6 +4511,9 @@ mod tests {
                 individual_name: Some("Alaric"),
                 flavor: Some("Guard flavor"),
                 portrait_tag: Some(FourCC(*b"PWar")),
+                ammo_icon_tag: None,
+                ammo_remaining: 0,
+                is_local_team: true,
                 vitality: 100,
                 max_vitality: 100,
                 kills: 2,
@@ -4446,6 +4524,9 @@ mod tests {
                 individual_name: Some("Ulrik"),
                 flavor: Some("Guard flavor"),
                 portrait_tag: Some(FourCC(*b"PWar")),
+                ammo_icon_tag: None,
+                ammo_remaining: 0,
+                is_local_team: true,
                 vitality: 50,
                 max_vitality: 100,
                 kills: 1,
@@ -4465,6 +4546,9 @@ mod tests {
                 individual_name: Some("Connacht"),
                 flavor: Some("Connacht flavor"),
                 portrait_tag: Some(FourCC(*b"PCoG")),
+                ammo_icon_tag: None,
+                ammo_remaining: 0,
+                is_local_team: true,
                 vitality: 100,
                 max_vitality: 100,
                 kills: 5,
@@ -4475,6 +4559,9 @@ mod tests {
                 individual_name: None,
                 flavor: None,
                 portrait_tag: Some(FourCC(*b"PBer")),
+                ammo_icon_tag: None,
+                ammo_remaining: 0,
+                is_local_team: true,
                 vitality: 100,
                 max_vitality: 100,
                 kills: 0,
@@ -4485,6 +4572,9 @@ mod tests {
                 individual_name: None,
                 flavor: None,
                 portrait_tag: Some(FourCC(*b"PBer")),
+                ammo_icon_tag: None,
+                ammo_remaining: 0,
+                is_local_team: true,
                 vitality: 50,
                 max_vitality: 100,
                 kills: 2,
@@ -4504,6 +4594,9 @@ mod tests {
                 individual_name: None,
                 flavor: None,
                 portrait_tag: None,
+                ammo_icon_tag: None,
+                ammo_remaining: 0,
+                is_local_team: true,
                 vitality: 100,
                 max_vitality: 100,
                 kills: 0,
@@ -4514,6 +4607,9 @@ mod tests {
                 individual_name: Some(""),
                 flavor: None,
                 portrait_tag: None,
+                ammo_icon_tag: None,
+                ammo_remaining: 0,
+                is_local_team: true,
                 vitality: 100,
                 max_vitality: 100,
                 kills: 0,
@@ -4905,6 +5001,8 @@ mod tests {
             total_kills: 3,
             is_veteran: true,
             portrait_tag: Some(FourCC(*b"upic")),
+            single_selection: true,
+            ammo_icon: None,
         };
         let titles = vec!["Mission One".to_owned()];
         let top = TopBarKey {

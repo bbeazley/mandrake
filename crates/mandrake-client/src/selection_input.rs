@@ -536,6 +536,7 @@ pub struct SelectionMachine {
     saved_selection: Vec<u32>,
     bounds: PixelRect,
     pub left_drag_bands: bool,
+    pub alternate_unit_selection: bool,
     pub right_click: RightClickMode,
     pub context: PressContext,
     pub presets: crate::local_input::PresetKeys,
@@ -560,6 +561,7 @@ impl Default for SelectionMachine {
             saved_selection: Vec::new(),
             bounds: PixelRect::new(0, 0, 0, 0),
             left_drag_bands: false,
+            alternate_unit_selection: false,
             right_click: RightClickMode::default(),
             context: PressContext::default(),
             presets: crate::local_input::PresetKeys::default(),
@@ -1177,6 +1179,13 @@ impl SelectionMachine {
         {
             if self.state == State::ClickPending {
                 self.state = State::Gesture;
+            } else if self.alternate_unit_selection {
+                self.saved_selection = selection.clone();
+                if !selection.is_empty() && !action.flags.test(SHIFT) && !action.flags.test(ALT) {
+                    self.state = State::Gesture;
+                } else {
+                    self.state = State::Band;
+                }
             } else {
                 if !action.flags.test(SHIFT) {
                     self.select_nothing(selection);
@@ -1277,11 +1286,20 @@ impl SelectionMachine {
                 State::ClickPending => self.state = State::Gesture,
                 State::BandArmed => {
                     let f = action.flags;
-                    if !f.test(SHIFT) && !f.test(ALT) {
-                        selection.clear();
+                    if self.alternate_unit_selection {
+                        self.saved_selection = selection.clone();
+                        if !selection.is_empty() && !f.test(SHIFT) && !f.test(ALT) {
+                            self.state = State::Gesture;
+                        } else {
+                            self.state = State::Band;
+                        }
+                    } else {
+                        if !f.test(SHIFT) && !f.test(ALT) {
+                            selection.clear();
+                        }
+                        self.saved_selection = selection.clone();
+                        self.state = State::Band;
                     }
-                    self.saved_selection = selection.clone();
-                    self.state = State::Band;
                 }
                 _ => {}
             }

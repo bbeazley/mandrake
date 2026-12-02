@@ -31,6 +31,9 @@ const SAMPLING_SOFTWARE: u32 = 1u;
 const SAMPLING_BICUBIC: u32 = 2u;
 const SAMPLING_SHARP: u32 = 3u;
 
+const SOFTWARE_NEIGHBOUR_DX: u32 = 0x91949464u;
+const SOFTWARE_NEIGHBOUR_DY: u32 = 0x6a955401u;
+
 fn software_landscape_grad(
     clip_position: vec4<f32>,
     uv: vec2<f32>,
@@ -43,15 +46,13 @@ fn software_landscape_grad(
     let t = at * vec2<f32>(dims);
     let texel = vec2<i32>(floor(t));
     let frac = vec2<i32>(floor((t - floor(t)) * 4.0));
-    var neighbour = array<vec2<i32>, 16>(
-        vec2<i32>(-1, 0), vec2<i32>(0, -1), vec2<i32>(1, -1), vec2<i32>(0, -1),
-        vec2<i32>(-1, -1), vec2<i32>(0, 0), vec2<i32>(0, 0), vec2<i32>(1, 0),
-        vec2<i32>(-1, 0), vec2<i32>(0, 0), vec2<i32>(0, 0), vec2<i32>(1, 1),
-        vec2<i32>(0, 1), vec2<i32>(-1, 1), vec2<i32>(0, 1), vec2<i32>(1, 0),
+    let shift = u32(frac.y * 4 + frac.x) * 2u;
+    let n = vec2<i32>(
+        i32((SOFTWARE_NEIGHBOUR_DX >> shift) & 3u) - 1,
+        i32((SOFTWARE_NEIGHBOUR_DY >> shift) & 3u) - 1,
     );
     let last = dims - vec2<i32>(1);
     let a = textureLoad(t_diffuse, clamp(texel, vec2<i32>(0), last), 0).rgb;
-    let n = neighbour[frac.y * 4 + frac.x];
     let b = textureLoad(t_diffuse, clamp(texel + n, vec2<i32>(0), last), 0).rgb;
     return (a + b) * 0.5;
 }

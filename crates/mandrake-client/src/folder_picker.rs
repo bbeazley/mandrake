@@ -14,10 +14,7 @@ pub(crate) fn allows_native_dialogs(args: &Args) -> bool {
 }
 
 fn allows_native_dialogs_for_args(args: &Args) -> bool {
-    !args.headless
-        && args.screenshot.is_none()
-        && args.session_script.is_empty()
-        && args.rebuild_first.is_empty()
+    !args.is_headless() && args.session_script.is_empty() && args.rebuild_first.is_empty()
 }
 
 /// Ensures game data exists for an interactive run. Returns `Ok(true)` to continue launching, or

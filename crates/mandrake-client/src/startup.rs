@@ -131,10 +131,7 @@ pub(crate) fn fps_cap_wanted(args: &Args) -> (crate::app::fps_cap::FpsCap, &'sta
 }
 
 pub(crate) fn start_game(args: &Args) -> anyhow::Result<Startup> {
-    let interface = interface_config::load(
-        args.conf.as_deref(),
-        args.headless || args.screenshot.is_some(),
-    );
+    let interface = interface_config::load(args.conf.as_deref(), args.is_headless());
     start_level(args, interface, &[])
 }
 

@@ -485,7 +485,7 @@ pub(crate) fn run(args: &Args, game_dir: &Path) -> anyhow::Result<()> {
         let started = Instant::now();
         let play = lobby(args)?;
         let net = TflNetWindow::new(args, play, started);
-        return crate::tfl_window::run_tfl_net_window(args, game_dir, net);
+        return crate::tfl::run_tfl_net_window(args, game_dir, net);
     }
     let played = run_peer(args, game_dir)?;
     println!(

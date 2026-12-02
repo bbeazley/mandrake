@@ -294,6 +294,7 @@ pub(super) struct M3UnitNameEntry {
     pub(super) individual_names: Vec<String>,
     pub(super) flavors: Vec<String>,
     pub(super) portrait_tag: Option<FourCC>,
+    pub(super) ammo_icon_tag: Option<FourCC>,
 }
 
 pub(super) fn read_stli_strings(archive: &TagArchive, id: FourCC) -> Vec<String> {
@@ -496,6 +497,7 @@ pub(super) fn load_m3_unit_names(archive: &TagArchive) -> HashMap<FourCC, M3Unit
             .map(|id| read_stli_strings(archive, id))
             .unwrap_or_default();
         let portrait_tag = read_id(0x21c);
+        let ammo_icon_tag = read_id(0x228);
         out.insert(
             entry.tag_id,
             M3UnitNameEntry {
@@ -504,6 +506,7 @@ pub(super) fn load_m3_unit_names(archive: &TagArchive) -> HashMap<FourCC, M3Unit
                 individual_names,
                 flavors,
                 portrait_tag,
+                ammo_icon_tag,
             },
         );
     }
@@ -668,6 +671,9 @@ pub(super) fn selected_summary_from_snapshot(
                     individual_name,
                     flavor,
                     portrait_tag: entry.portrait_tag,
+                    ammo_icon_tag: entry.ammo_icon_tag,
+                    ammo_remaining: m.ammo_remaining,
+                    is_local_team: m.team_index == 0,
                     vitality: m.vitality,
                     max_vitality: m.max_vitality,
                     kills: m.kills,
@@ -680,6 +686,9 @@ pub(super) fn selected_summary_from_snapshot(
                     individual_name: None,
                     flavor: None,
                     portrait_tag: None,
+                    ammo_icon_tag: None,
+                    ammo_remaining: m.ammo_remaining,
+                    is_local_team: m.team_index == 0,
                     vitality: m.vitality,
                     max_vitality: m.max_vitality,
                     kills: m.kills,
@@ -813,7 +822,7 @@ mod tests {
     use super::super::skmd::*;
     use super::super::test_support::*;
 
-    use super::super::window::*;
+    use super::super::game_scene::*;
 
     #[test]
     fn end_game_victory_white_and_defeat_black_fades_exit_cleanly() {

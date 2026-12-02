@@ -14,6 +14,7 @@ pub mod overlay;
 pub mod pipeline;
 pub mod reflection_edge;
 pub mod rife46;
+pub mod scene_scale;
 pub mod screen_fade;
 #[cfg(test)]
 #[path = "../../mandrake-common/tests/support/require_data.rs"]
@@ -40,6 +41,7 @@ pub use model::{
 pub use overlay::{OverlayDraw, OverlayImage, OverlayLayer, OverlayRenderer};
 pub use pipeline::{LandscapeTexture, RenderPipelineConfig, TerrainRenderer};
 pub use reflection_edge::ReflectionEdge;
+pub use scene_scale::{SceneScaleTarget, is_native_scale, scaled_dimensions};
 pub use screen_fade::ScreenFade;
 pub use uniforms::{MAX_LIGHTS, PointLight, SceneUniforms, TextureSampling};
 pub use vertex::{OccluderVertex, TerrainVertex};

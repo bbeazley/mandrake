@@ -33,18 +33,24 @@ impl M3LiveRecorder {
                 team: 0,
                 field_02: 0,
                 name: "Light".to_owned(),
+                primary_color: [0xffff, 0xffff, 0xffff],
+                secondary_color: [0xffff, 0xffff, 0xffff],
             },
             M3PlayerInfo {
                 slot: 1,
                 team: 1,
                 field_02: 1,
                 name: "Dark".to_owned(),
+                primary_color: [0x4000, 0x4000, 0x4000],
+                secondary_color: [0x4000, 0x4000, 0x4000],
             },
             M3PlayerInfo {
                 slot: 2,
                 team: 2,
                 field_02: 1,
                 name: "Neutral".to_owned(),
+                primary_color: [0x4000, 0x0000, 0x0000],
+                secondary_color: [0x4000, 0x0000, 0x0000],
             },
         ]
     }

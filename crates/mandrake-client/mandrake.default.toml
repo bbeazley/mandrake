@@ -48,6 +48,8 @@
 
 # The command line's settings (each as its flag takes it; on/off flags also take true/false):
 # ui_scale = "native"       # --ui-scale: native, a zoom level (1.5 or 150) or 768p
+# resolution_scale = 100    # --resolution-scale: 3D scene scale (25..=200 or 0.25..=2.0 or "native");
+#                           # HUD and menus stay at native resolution
 # ui_filter = "lanczos2"    # --ui-filter: sharp, nearest, linear or lanczos2
 # sprite_filter = "sharp"   # --sprite-filter: linear, sharp, nearest or lanczos2
 # sampling = "software"     # --sampling: software, linear, bicubic or sharp
@@ -121,13 +123,25 @@
 # address = ""
 
 # ---------------------------------------------------------------------------------------------
-# [sound]: the sound of both games (read at the start: restart for a change).
+# [sound]: the sound of all games (Myth II, The Fallen Lords, and Myth III; read at the start:
+# restart for a change).
 # ---------------------------------------------------------------------------------------------
 [sound]
 # volume: the master volume, a multiplier on everything the mixer plays: 0.0 is silent, 1.0 is
 # the games' own level (Myth II's as 1.8.5's, The Fallen Lords' as TFL 1.5's), above 1.0 louder,
 # where the loudest moments can clip. --master-volume wins for a run.
 # volume = 1.0
+# sound_3d: 3D spatial panning and Doppler across Myth II, The Fallen Lords, and Myth III
+# (overrides legacy preferences/sound). false uses 2D software panning and disables reverb.
+# --3d-sound on|off (or true|false) wins for a run.
+# sound_3d = true
+# reverb: EAX reverb when sound_3d is on. "auto" (default) enables EAX reverb only for maps
+# with an explicit non-zero preset (1..=21), keeping unconfigured (0) outdoor maps clean and
+# dry in both Myth II and Myth III; "on" enables full engine EAX reverb (Myth II falls back to
+# PLAIN for unconfigured 0 maps; Myth III uses explicit 1..=21; TFL has no mesh reverb field);
+# "off" disables EAX reverb while keeping 3D panning active. --reverb auto|on|off wins for a
+# run.
+# reverb = "auto"
 
 # ---------------------------------------------------------------------------------------------
 # [interface]: the windows, the menus and the cutscenes (read at the start: restart for a change).

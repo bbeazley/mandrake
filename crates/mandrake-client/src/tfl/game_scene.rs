@@ -1,0 +1,1954 @@
+use crate::{tfl_frame_parts, tfl_input, tfl_live, tfl_menu, tfl_sound};
+
+use super::scene::{TflFrame, TflMarkers, TflScene, start_camera};
+use crate::app::game_scene::{FrameScene, GameScene, SceneFrame};
+use crate::app::shell::ShellHost;
+use crate::app::shell_game::LoadFlow;
+use crate::app::view_settings::ViewSettings;
+use crate::args::Args;
+use crate::audio_out::AudioLink;
+use crate::camera_control::MotionClock;
+use crate::carnage_report::{EndStage, MapEnd};
+use crate::controls::{ControlAction, HeldKeys};
+use crate::move_marker::{LocalSprite, LocalSprites, TFL_MAX_LOCAL_SPRITES};
+use crate::object_history::{self, FRACTION_ONE};
+use crate::render_passes::WorldTargets;
+use crate::tfl_game::TflReplay;
+use crate::tfl_hud::{TflHud, TflHudSetup, TflHudView};
+use crate::tfl_map::TflMap;
+use crate::tfl_objects::TFL_CELL_SIZE;
+use crate::ui_scale::UiScale;
+use mandrake_common::FourCC;
+use mandrake_dialogs::canvas::CanvasFit;
+use mandrake_render::RenderPipelineConfig;
+use mandrake_render::{InterfaceScaler, OverlayDraw, OverlayImage, OverlayLayer, OverlayRenderer};
+use mandrake_session::UiEvent;
+use mandrake_sim::game_speed::{GameMode, GameSpeed};
+use mandrake_view::camera::Camera;
+use mandrake_view::camera::{CameraState, ObserverController};
+use mandrake_view::interface_picture::InterfaceFilter;
+use mandrake_view::selection::state::{HoverPick, HoverTracker};
+use std::time::Duration;
+
+use crate::clock::Instant;
+use tfl_frame_parts::Part;
+use tfl_menu::dialogs::{CANVAS, TflDialogs, TflQuitDialog};
+use tracing::{debug, info};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::keyboard::{KeyCode, PhysicalKey};
+
+use super::input::*;
+use super::shell::*;
+
+pub(super) const TICK: Duration = Duration::from_micros(33_333);
+
+pub(super) const CATCH_UP: Duration = Duration::from_millis(250);
+
+pub(super) fn catch_up_from(last_tick: Instant, now: Instant) -> Instant {
+    match now.checked_sub(CATCH_UP) {
+        Some(earliest) if earliest > last_tick => earliest,
+        _ => last_tick,
+    }
+}
+
+pub(super) fn camera_alpha(since_tick: Duration) -> f32 {
+    (since_tick.as_secs_f32() / TICK.as_secs_f32()).clamp(0.0, 1.0)
+}
+
+pub(super) struct Gpu<'a> {
+    pub(super) device: &'a wgpu::Device,
+    pub(super) queue: &'a wgpu::Queue,
+    pub(super) interface_format: wgpu::TextureFormat,
+    pub(super) ui: UiScale,
+    pub(super) ui_filter: InterfaceFilter,
+    pub(super) menu_filter: InterfaceFilter,
+}
+
+pub(super) struct GameView {
+    pub(super) map: TflMap,
+    pub(super) camera: Camera,
+    pub(super) observer: ObserverController,
+    pub(super) replay: Option<TflReplay>,
+    pub(super) speed: GameSpeed,
+    pub(super) paused: bool,
+    pub(super) typed: tfl_input::TypedKeys,
+    pub(super) presses: Vec<(ControlAction, bool)>,
+    pub(super) obmo: ObmoCamera,
+    pub(super) camera_control: crate::camera_control::CameraControl,
+    pub(super) scene: Option<TflScene>,
+    pub(super) live: Option<Live>,
+    pub(super) quit: Option<TflQuitDialog>,
+    pub(super) quit_events: Vec<UiEvent>,
+    pub(super) net_pause: Option<mandrake_session::Paused>,
+    pub(super) net_trade: Option<mandrake_session::screen::UnitTrading>,
+    pub(super) modeless_press: bool,
+    pub(super) quit_gpu: Option<LiveGpu>,
+    pub(super) film_sound: Option<tfl_sound::TflLevelSound>,
+    pub(super) hud: Option<TflHud>,
+    pub(super) hud_gpu: Option<HudGpu>,
+    pub(super) world: u64,
+    pub(super) smooth: bool,
+    pub(super) sound_rules: tfl_sound::TflSoundRules,
+    pub(super) camera_before: CameraState,
+    pub(super) render_camera: Camera,
+    pub(super) motion: MotionClock,
+    pub(super) motion_tick: Option<u32>,
+    pub(super) fraction: i32,
+    pub(super) film_end: Option<u32>,
+    pub(super) end: MapEnd,
+    pub(super) end_announced: bool,
+    pub(super) hover_frames: bool,
+    pub(super) hover: HoverTracker,
+    pub(super) look: Option<super::scene::TflLook>,
+    pub(super) snapshots: tfl_menu::TflSnapshots,
+    pub(super) snapshot_copy: Option<Option<crate::screenshot::Readback>>,
+    pub(super) restoring: Option<u32>,
+    pub(super) film_ui: Option<tfl_input::FilmInterface>,
+    pub(super) film_mouse: Mouse,
+    pub(super) film_time: u64,
+}
+
+pub(super) const RESTORE_FRAME_BUDGET: Duration = Duration::from_millis(100);
+
+pub(super) const END_GAME_TICKS: i32 = 300;
+
+pub(super) fn end_stage(replay: Option<&TflReplay>, film_end: Option<u32>) -> EndStage {
+    let Some(sim) = replay
+        .filter(|r| r.stop().is_none())
+        .and_then(TflReplay::sim)
+    else {
+        return EndStage::Playing;
+    };
+    match sim.map_actions.game.ended_at {
+        Some(at) => match END_GAME_TICKS - sim.tick.saturating_sub(at) as i32 {
+            left if left <= 0 => EndStage::Over,
+            left => EndStage::Live { ticks_left: left },
+        },
+        None if film_end.is_some_and(|end| sim.tick >= end) => EndStage::FilmFrozen,
+        None => EndStage::Playing,
+    }
+}
+
+pub(super) fn report_follows(game: &GameView) -> bool {
+    game.live.is_none()
+        && game
+            .replay
+            .as_ref()
+            .and_then(TflReplay::sim)
+            .is_some_and(|s| s.game_options & mandrake_common::game_options::COOPERATIVE == 0)
+}
+
+pub(super) fn steps_on(replay: Option<&TflReplay>, film_end: Option<u32>) -> bool {
+    !matches!(
+        end_stage(replay, film_end),
+        EndStage::Over | EndStage::FilmFrozen
+    )
+}
+
+pub(super) fn live_viewer(sim: &mandrake_tfl_sim::TflSim) -> crate::tfl_hud_selection::Viewer {
+    crate::tfl_hud_selection::Viewer {
+        player: sim.local_player() as i8,
+        team: sim.local_team().ok().flatten().unwrap_or(-1),
+    }
+}
+
+pub(super) struct HudGpu {
+    pub(super) overlay: OverlayRenderer,
+    pub(super) images: Vec<crate::hud::OverlayImageSlot>,
+    pub(super) scaler: InterfaceScaler,
+    pub(super) fps: crate::hud::FpsOverlay,
+    pub(super) minimap: crate::minimap::MinimapImages,
+    pub(super) minimap_revision: Option<u64>,
+}
+
+pub(super) fn sound_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("M2_TFL_SOUND_LOG").is_some())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn play_sounds(
+    sound: &mut tfl_sound::TflLevelSound,
+    map: &crate::tfl_map::TflMap,
+    scene: Option<&mut TflScene>,
+    replay: &mut Option<TflReplay>,
+    observer: &ObserverController,
+    stepped: u32,
+    voices: Vec<mandrake_tfl_sim::SoundEvent>,
+    hud: Option<&mut TflHud>,
+) {
+    let log = sound_log_enabled();
+    if log {
+        for v in &voices {
+            if let mandrake_tfl_sim::SoundKind::MonsterVoice(kind) = v.kind {
+                tracing::debug!(
+                    "TFL voice: tick {}: kind {kind} {:?} by object {:?}",
+                    v.tick,
+                    v.sound,
+                    v.object
+                );
+            }
+        }
+    }
+    let mut events = voices;
+    events.extend(
+        replay
+            .as_mut()
+            .map(TflReplay::take_sound_events)
+            .unwrap_or_default(),
+    );
+    let news = replay
+        .as_mut()
+        .and_then(TflReplay::sim_mut)
+        .map(|sim| (sim.tick, crate::tfl_net::interface_news(sim)));
+    let mut hud = hud;
+    if let (Some((tick, news)), Some(hud)) = (news.as_ref(), hud.as_deref_mut()) {
+        for sketch in &news.sketches {
+            if hud.sketch(sketch.flags, &sketch.points) {
+                events.push(crate::tfl_net::game_sound(
+                    *tick,
+                    crate::tfl_net::SKETCH_SOUND_SITE,
+                    crate::tfl_net::SKETCH_SOUND,
+                ));
+            }
+        }
+    }
+    let cells = (
+        map.tfl_mesh.cell_width as i32,
+        map.tfl_mesh.cell_height as i32,
+    );
+    let view = TflHudView::of_observer(observer.origin, observer.yaw, cells);
+    let height = (observer.origin[1] * crate::tfl_objects::WORLD_PER_RENDER_UNIT) as i32;
+    let listener = sound.listener([view.observer.0, view.observer.1, height], view.facing);
+    let local = scene.map(TflScene::take_local_sounds).unwrap_or_default();
+    sound.set_observer(replay.as_ref().is_some_and(TflReplay::observer));
+    sound.tick_with_local(
+        &events,
+        &local,
+        replay.as_ref().and_then(TflReplay::sim),
+        &map.archive,
+        &listener,
+        stepped,
+    );
+    let captions = sound.take_captions();
+    if let Some(hud) = hud {
+        for text in &captions {
+            hud.print(text);
+        }
+        for chat in news.iter().flat_map(|(_, n)| &n.chats) {
+            hud.chat(chat.player, &chat.text);
+        }
+    }
+    for p in sound.take_played() {
+        if log {
+            tracing::debug!(
+                "TFL sound: tick {}: {} on channel {} at {:?}, listener {:?}, volume {:#x} attenuated {:#x} left {:#x} right {:#x}",
+                p.tick,
+                p.sound,
+                p.channel,
+                p.location.map(|w| (w.x, w.y)),
+                (listener.location.x, listener.location.y, listener.facing),
+                p.volumes.volume,
+                p.volumes.attenuated,
+                p.volumes.left,
+                p.volumes.right
+            );
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+pub(super) enum LiveGame {
+    Solo(tfl_live::TflLive),
+    Net(Box<crate::tfl_net::TflNetWindow>),
+}
+
+impl LiveGame {
+    pub(super) fn tick(&self) -> u32 {
+        match self {
+            Self::Solo(l) => l.tick(),
+            Self::Net(n) => n.tick(),
+        }
+    }
+
+    pub(super) fn stop(&self) -> Option<String> {
+        match self {
+            Self::Solo(l) => l.stop().map(ToString::to_string),
+            Self::Net(n) => n.stop().map(str::to_string),
+        }
+    }
+
+    pub(super) fn give(&mut self, command: mandrake_rec::CommandPacket) -> bool {
+        match self {
+            Self::Solo(l) => l.give(command),
+            Self::Net(n) => crate::tfl_net::give(&mut n.play.net, &command),
+        }
+    }
+
+    pub(super) fn solo(&self) -> Option<&tfl_live::TflLive> {
+        match self {
+            Self::Solo(l) => Some(l),
+            Self::Net(_) => None,
+        }
+    }
+
+    pub(super) fn solo_mut(&mut self) -> Option<&mut tfl_live::TflLive> {
+        match self {
+            Self::Solo(l) => Some(l),
+            Self::Net(_) => None,
+        }
+    }
+
+    pub(super) fn net(&self) -> Option<&crate::tfl_net::TflNetWindow> {
+        match self {
+            Self::Solo(_) => None,
+            Self::Net(n) => Some(n),
+        }
+    }
+
+    pub(super) fn net_mut(&mut self) -> Option<&mut crate::tfl_net::TflNetWindow> {
+        match self {
+            Self::Solo(_) => None,
+            Self::Net(n) => Some(n),
+        }
+    }
+
+    pub(super) fn is_net(&self) -> bool {
+        matches!(self, Self::Net(_))
+    }
+}
+
+pub(super) struct Live {
+    pub(super) game: LiveGame,
+    pub(super) selection: tfl_input::TflSelection,
+    pub(super) sound: tfl_sound::TflLevelSound,
+    pub(super) mouse: Mouse,
+    pub(super) time: u64,
+    pub(super) local_sprites: LocalSprites,
+    pub(super) marker_collection: FourCC,
+    pub(super) game_time: i32,
+    pub(super) level: FourCC,
+    pub(super) difficulty: i16,
+}
+
+impl Live {
+    pub(super) fn start(
+        view: &GameView,
+        mut game: LiveGame,
+        args: &Args,
+        audio: Option<AudioLink>,
+        (level, difficulty): (FourCC, i16),
+    ) -> Self {
+        let sources = view
+            .replay
+            .as_ref()
+            .and_then(TflReplay::sim)
+            .map(|s| s.sound_sources().to_vec())
+            .unwrap_or_default();
+        let mut sound = tfl_sound::TflLevelSound::open_with_config(
+            &view.map,
+            &sources,
+            audio.filter(|_| !args.mute),
+            crate::app::sound::sound_preference_flags(&args.archive),
+            view.sound_rules,
+            args.sound_3d_enabled(),
+            args.reverb_mode(),
+        );
+        if let LiveGame::Solo(solo) = &mut game {
+            sound.set_restored_ambient_volumes(&solo.take_restored_ambient_volumes());
+        }
+        if game.is_net() {
+            sound.load_myth2_whisper(&args.archive);
+        }
+        println!("TFL game: sound: {}", sound.summary());
+        let mut selection = tfl_input::TflSelection::with_rules(selection_rules(args));
+        selection.strings = tfl_input::SelectionStrings::of_map(&view.map);
+        selection.chat_allowed = game.is_net();
+        let game_time = game.tick() as i32;
+        Self {
+            game,
+            selection,
+            sound,
+            mouse: Mouse::default(),
+            time: 0,
+            local_sprites: LocalSprites::with_capacity(TFL_MAX_LOCAL_SPRITES),
+            marker_collection: interface_collection(&view.map.archive),
+            game_time,
+            level,
+            difficulty,
+        }
+    }
+}
+
+pub(super) const SKETCH_COMMAND: u8 = 12;
+
+pub(crate) fn sketch_payload(flags: u16, points: &[u16]) -> Vec<u8> {
+    let mut p = flags.to_be_bytes().to_vec();
+    p.extend((points.len() as i16).to_be_bytes());
+    for w in points {
+        p.extend(w.to_be_bytes());
+    }
+    p
+}
+
+pub(super) fn net_news(
+    net: &crate::tfl_net::TflNetWindow,
+    frame: crate::tfl_net::WindowFrame,
+    mut hud: Option<&mut TflHud>,
+    sounds: &mut Vec<mandrake_tfl_sim::SoundEvent>,
+) {
+    let tick = net.tick();
+    for (chat, shown) in frame.chats {
+        let name = usize::try_from(chat.player)
+            .ok()
+            .and_then(|p| net.names.get(p))
+            .cloned()
+            .unwrap_or_default();
+        println!(
+            "TFL game: chat from player {} ({name}){} at tick {tick}: {}{}",
+            chat.player,
+            if chat.team_only { " to its team" } else { "" },
+            String::from_utf8_lossy(&chat.text),
+            if shown {
+                format!(", sound {:#x}", crate::tfl_net::chat_sound(chat.team_only))
+            } else {
+                " (not shown: another team's)".into()
+            }
+        );
+        if shown {
+            if let Some(h) = hud.as_deref_mut() {
+                h.chat(chat.player, &chat.text);
+            }
+            sounds.push(crate::tfl_net::game_sound(
+                tick,
+                crate::tfl_net::CHAT_SOUND_SITE,
+                crate::tfl_net::chat_sound(chat.team_only),
+            ));
+        }
+    }
+    for (player, name) in frame.dropped {
+        println!("TFL game: player {player} ({name}) left the game: dropped at tick {tick}");
+        if let Some(h) = hud.as_deref_mut() {
+            h.print(&net.left_line(&name));
+        }
+    }
+}
+
+pub(crate) fn drawn_world(
+    replay: Option<&TflReplay>,
+    fraction: i32,
+) -> crate::world_view::WorldView {
+    drawn_world_with_live(replay, fraction, None)
+}
+
+pub(super) fn drawn_world_with_live(
+    replay: Option<&TflReplay>,
+    fraction: i32,
+    live: Option<&crate::world_view::tfl::ObjectHistory>,
+) -> crate::world_view::WorldView {
+    replay.map_or_else(Default::default, |r| {
+        crate::world_view::tfl::pick_view(r, fraction, live)
+    })
+}
+
+pub(crate) struct LiveGpu {
+    pub(super) dialog_overlay: OverlayRenderer,
+    pub(super) dialog: Option<OverlayImage>,
+    pub(super) revision: u64,
+    pub(super) scaler: InterfaceScaler,
+}
+
+pub(super) fn selection_rules(args: &Args) -> crate::selection_input::SelectionRules {
+    let interface = crate::interface_config::load(args.conf.as_deref(), false);
+    let choice = interface.with_selection(args.selection).selection;
+    println!("TFL game: selection by {choice:?}'s rules");
+    choice.tfl_rules()
+}
+
+pub(super) fn speed_mode(game_mode: i16) -> GameMode {
+    match game_mode {
+        0 => GameMode::Film,
+        NETWORK_GAME_MODE => GameMode::Network,
+        _ => GameMode::Solo,
+    }
+}
+
+pub(crate) fn game_start_camera(map: &TflMap, args: &Args, replay: Option<&TflReplay>) -> Camera {
+    let network_team = replay
+        .and_then(TflReplay::sim)
+        .filter(|s| s.game_mode == NETWORK_GAME_MODE)
+        .and_then(|s| s.local_team().ok().flatten());
+    match network_team {
+        Some(team) => super::scene::network_start_camera(map, args, team),
+        None => start_camera(map, args),
+    }
+}
+
+impl GameView {
+    pub(super) fn modal(&self) -> bool {
+        self.quit
+            .as_ref()
+            .is_some_and(|q| q.modeless_rect().is_none())
+    }
+
+    pub(super) fn modeless_rect(&self) -> Option<[i32; 4]> {
+        self.quit.as_ref().and_then(TflQuitDialog::modeless_rect)
+    }
+
+    pub(super) fn new_with_tags(
+        args: &Args,
+        view: &ViewSettings,
+        map: TflMap,
+        replay: Option<TflReplay>,
+        tfl_tags: Option<std::sync::Arc<mandrake_tag::TagArchive>>,
+    ) -> Self {
+        let hud = tfl_tags
+            .or_else(|| {
+                crate::tfl_game::chosen_game(args)
+                    .1
+                    .and_then(|dir| mandrake_tag::tag_files::open_tfl_tags(&dir).ok())
+                    .map(std::sync::Arc::new)
+            })
+            .map(|archive| {
+                let setup = match replay
+                    .as_ref()
+                    .and_then(TflReplay::sim)
+                    .filter(|s| s.game_mode == NETWORK_GAME_MODE)
+                {
+                    Some(sim) => TflHudSetup::live_network(
+                        &map,
+                        sim.local_player(),
+                        sim.local_team().ok().flatten(),
+                    ),
+                    None => TflHudSetup::of_map(&map),
+                };
+                let mut hud = TflHud::new(archive, setup);
+                let interface = crate::interface_config::load(args.conf.as_deref(), false);
+                hud.set_status_bar(interface.status_bar);
+                hud.set_translucent_bars(view.translucent_bars);
+                hud
+            });
+        let camera = game_start_camera(&map, args, replay.as_ref());
+        let film_end = map.film.as_ref().map(|f| f.end_tick);
+        let mut observer = ObserverController::from_camera(&camera);
+        observer.constants = crate::start_camera::load_observer_physics_constants(&map.archive);
+        let mode = replay
+            .as_ref()
+            .and_then(TflReplay::sim)
+            .map_or(if map.film.is_some() { 0 } else { 2 }, |s| s.game_mode);
+        let teams = crate::start_camera::StartTeams {
+            mode,
+            ..crate::start_camera::StartTeams::solo()
+        };
+        observer.min_zoom = crate::start_camera::start_min_zoom(&[], &teams, false);
+        let mut camera_control = crate::camera_control::CameraControl::new_for_map(0, false);
+        let mesh_data = map.tag(b"mesh", map.mesh.mesh_id);
+        let speed = GameSpeed::for_map(
+            speed_mode(mode),
+            map.mesh.mesh_id,
+            mesh_data.as_deref().unwrap_or_default(),
+            args.game_speed,
+        );
+        match mesh_data {
+            Some(data) => camera_control.set_mesh_edges(
+                &data,
+                (map.mesh.cell_width, map.mesh.cell_height),
+                TFL_CELL_SIZE,
+            ),
+            None => info!("TFL: no mesh tag read; the camera has no edges"),
+        }
+        let look = super::scene::TflLook::new(args, &map, view, false);
+        Self {
+            map,
+            smooth: view.smoothing,
+            sound_rules: view.sound_rules,
+            hover_frames: view.hover_frames,
+            hover: HoverTracker::default(),
+            look: Some(look),
+            snapshots: tfl_menu::TflSnapshots::default(),
+            snapshot_copy: None,
+            restoring: None,
+            film_ui: None,
+            film_mouse: Mouse::default(),
+            film_time: 0,
+            camera_before: camera.current_state(),
+            render_camera: camera.clone(),
+            motion: MotionClock::default(),
+            motion_tick: None,
+            fraction: FRACTION_ONE,
+            film_end,
+            end: MapEnd::new(false),
+            end_announced: false,
+            camera,
+            observer,
+            replay,
+            speed,
+            paused: false,
+            typed: tfl_input::TypedKeys::default(),
+            presses: Vec::new(),
+            obmo: ObmoCamera::default(),
+            camera_control,
+            scene: None,
+            live: None,
+            quit: None,
+            quit_events: Vec::new(),
+            net_pause: None,
+            net_trade: None,
+            modeless_press: false,
+            quit_gpu: None,
+            film_sound: None,
+            hud,
+            hud_gpu: None,
+            world: 0,
+        }
+    }
+
+    pub(super) fn sniff_poll_with(&mut self, held: &mut Vec<u16>, key: i16) -> bool {
+        let presses = std::mem::take(&mut self.presses);
+        held.extend(presses.iter().filter_map(|(a, _)| a.engine_id()));
+        held.sort_unstable();
+        held.dedup();
+        let action = mandrake_tfl_sim::sniffing::InputAction {
+            key,
+            ..mandrake_tfl_sim::sniffing::InputAction::with_actions(held)
+        };
+        let cleared = self
+            .replay
+            .as_mut()
+            .is_some_and(|r| !r.sniff_action(&action));
+        if cleared {
+            if key != -1 || !presses.is_empty() {
+                println!(
+                    "TFL game: the sniffer cleared the poll (key {key}, presses {:?})",
+                    presses
+                        .iter()
+                        .map(|(a, _)| a.config_name())
+                        .collect::<Vec<_>>()
+                );
+            }
+        } else {
+            press_actions(self, presses);
+        }
+        cleared
+    }
+
+    pub(super) fn step_observer(
+        &mut self,
+        axes: mandrake_view::camera::myth_observer::ObserverAxes,
+        shift: bool,
+    ) {
+        self.observer.zoom_locked = shift;
+        self.camera_before = self.camera.current_state();
+        crate::camera_control::step_free_observer(
+            &self.camera_control,
+            &mut self.observer,
+            axes,
+            None,
+        );
+    }
+
+    pub(super) fn place_camera(&mut self) {
+        place_camera_at(&self.map, &self.observer, &mut self.camera);
+    }
+
+    pub(super) fn begin_frame(&mut self, since_tick: Duration, now_ms: u32) {
+        let alpha = camera_alpha(since_tick);
+        self.render_camera = if self.smooth && alpha < 1.0 {
+            self.camera.interpolate(&self.camera_before, alpha)
+        } else {
+            self.camera.clone()
+        };
+        self.fraction = match self.replay.as_ref() {
+            Some(r) if self.smooth => {
+                let speed = self
+                    .speed
+                    .speed()
+                    .min(mandrake_sim::game_speed::NORMAL_SPEED);
+                if self.motion_tick != Some(r.tick()) {
+                    self.motion_tick = Some(r.tick());
+                    let late = since_tick.as_millis().min(u128::from(now_ms)) as u32;
+                    self.motion.fraction(r.tick(), now_ms - late, speed);
+                }
+                object_history::frame_fraction(self.motion.fraction(r.tick(), now_ms, speed))
+            }
+            _ => FRACTION_ONE,
+        };
+    }
+}
+
+impl TflApp {
+    pub(super) fn tick(&mut self) {
+        self.quit_frame();
+        let now = Instant::now();
+        let mut ticks = 0;
+        let held = !matches!(self.load, LoadFlow::Idle);
+        if let Some(game) = self.game.as_mut() {
+            self.last_tick = catch_up_from(self.last_tick, now);
+            while !held && now.duration_since(self.last_tick) >= TICK {
+                if game.live.is_some()
+                    && let Some(sim) = game.replay.as_mut().and_then(TflReplay::sim_mut)
+                {
+                    let cells = (
+                        game.map.tfl_mesh.cell_width as i32,
+                        game.map.tfl_mesh.cell_height as i32,
+                    );
+                    game.obmo.consume(sim, &game.observer, cells);
+                }
+                let flags = ObmoCamera::flags(game.replay.as_ref(), game.live.is_some());
+                let locked = crate::camera_control::user_camera_locked_by(flags);
+                let edge = if locked || game.modal() {
+                    Default::default()
+                } else {
+                    crate::controls::tfl::edge_scroll(
+                        self.mouse.map(|(x, y)| (x as f32, y as f32)),
+                        self.size,
+                        &self.controls.options,
+                        game.live
+                            .as_ref()
+                            .map_or(game.film_mouse.left, |l| l.mouse.left),
+                    )
+                };
+                let edge_actions = crate::controls::tfl::edge_actions(&edge);
+                let mut axes =
+                    crate::controls::sum_axes(&[self.controls.keyboard_axes(&self.keys), edge]);
+                let keys = &self.keys;
+                let key = game.typed.poll(|k| keys.is_down(k));
+                if key == 0x0c
+                    && let Some(sim) = game.replay.as_mut().and_then(TflReplay::sim_mut)
+                {
+                    let on = sim.camera_control_flags & crate::camera_control::FLAG_TRACK == 0;
+                    sim.camera_control_flags ^= crate::camera_control::FLAG_TRACK;
+                    let list = game
+                        .map
+                        .tag(b"stli", mandrake_common::FourCC(*b"inct"))
+                        .and_then(|d| {
+                            mandrake_tag::tfl::TflStringList::from_tag(
+                                mandrake_common::FourCC(*b"stli"),
+                                1,
+                                &d,
+                            )
+                            .ok()
+                        })
+                        .map(|l| l.strings)
+                        .unwrap_or_default();
+                    let get = |i: usize| list.get(i).cloned().unwrap_or_default();
+                    let mut text = get(0);
+                    text.push(b' ');
+                    text.extend(get(if on { 1 } else { 2 }));
+                    println!(
+                        "TFL game: object tracking {} at tick {}: {:?}",
+                        if on { "on" } else { "off" },
+                        sim.tick,
+                        String::from_utf8_lossy(&text)
+                    );
+                    if let Some(hud) = game.hud.as_mut() {
+                        hud.print(&text);
+                    }
+                }
+                let cleared = if !locked && !game.modal() {
+                    self.held_actions.clear();
+                    self.held_actions.extend(
+                        ControlAction::ALL
+                            .iter()
+                            .filter(|&&a| {
+                                a != ControlAction::OverheadMap
+                                    && self.controls.is_held(a, &self.keys)
+                            })
+                            .chain(&edge_actions)
+                            .filter_map(|a| a.engine_id()),
+                    );
+                    game.sniff_poll_with(&mut self.held_actions, key)
+                } else {
+                    let presses = std::mem::take(&mut game.presses);
+                    press_actions(game, presses);
+                    false
+                };
+                if cleared || locked {
+                    axes = Default::default();
+                }
+                if locked {
+                    let tick = game.replay.as_ref().map_or(0, TflReplay::tick);
+                    let after = game
+                        .obmo
+                        .control(flags, &mut game.observer, &game.map, tick);
+                    if after != flags
+                        && let Some(sim) = game.replay.as_mut().and_then(TflReplay::sim_mut)
+                    {
+                        sim.camera_control_flags = after;
+                    }
+                    use crate::camera_control::{FLAG_MOVE, FLAG_TRACK};
+                    if after & FLAG_TRACK != 0
+                        && after & FLAG_MOVE == 0
+                        && let Some(sim) = game.replay.as_ref().and_then(TflReplay::sim)
+                    {
+                        let speed = if game.paused {
+                            0
+                        } else {
+                            i32::from(game.speed.speed())
+                        };
+                        game.obmo
+                            .track_poll(sim, speed, &mut game.observer, &game.map, &mut axes);
+                    }
+                }
+                let wheel = self.wheel.tick(self.controls.options.mouse_wheel);
+                if !locked {
+                    axes = crate::controls::sum_axes(&[axes, wheel]);
+                }
+                game.step_observer(axes, self.keys.modifiers().shift);
+                if edge != Default::default() {
+                    debug!(
+                        "TFL edge scroll: forward {} left {} -> observer origin {:?} yaw {}",
+                        edge.forward, edge.left, game.observer.origin, game.observer.yaw
+                    );
+                }
+                game.place_camera();
+                let before = game
+                    .replay
+                    .as_ref()
+                    .filter(|_| game.smooth)
+                    .map(|r| (r.tick(), crate::world_view::tfl::history(r)));
+                let ui = self.ui.unwrap_or_else(|| {
+                    UiScale::new(
+                        crate::ui_scale::UiScaleMode::Native,
+                        self.size.0,
+                        self.size.1,
+                    )
+                });
+                let live_history = before.as_ref().map(|(_, h)| h);
+                if let Some(live) = game.live.as_mut() {
+                    live.mouse.attack_ground = self
+                        .controls
+                        .is_held(ControlAction::AttackGround, &self.keys);
+                    live.mouse.recall_preset = self
+                        .controls
+                        .is_held(ControlAction::RecallSetPreset, &self.keys);
+                    live.mouse.number = ControlAction::PRESET_SELECTIONS
+                        .iter()
+                        .position(|&a| self.controls.is_held(a, &self.keys));
+                    Self::sync_common_mouse(&mut live.mouse, &self.controls, &self.keys);
+                    let options = &self.controls.options;
+                    live.selection.alternate_recall = options.alternate_preset_recall;
+                    live.selection.machine.left_drag_bands = options.left_click_doesnt_gesture;
+                    live.selection.machine.alternate_unit_selection =
+                        options.alternate_unit_selection;
+                    live.selection.machine.right_click =
+                        crate::app::input::right_click_mode(options.right_click);
+                    Self::live_tick_with(game, self.size, ui, cleared, locked, live_history);
+                    track(game);
+                    if let Some(sim) = game.replay.as_mut().and_then(TflReplay::sim_mut) {
+                        game.obmo.consume(
+                            sim,
+                            &game.observer,
+                            (
+                                game.map.tfl_mesh.cell_width as i32,
+                                game.map.tfl_mesh.cell_height as i32,
+                            ),
+                        );
+                    }
+                } else if game.replay.is_some() {
+                    Self::sync_common_mouse(&mut game.film_mouse, &self.controls, &self.keys);
+                    Self::film_poll_with(
+                        game,
+                        self.size,
+                        ui,
+                        || selection_rules(&self.args),
+                        cleared,
+                        locked,
+                        live_history,
+                    );
+                    let Some(r) = game.replay.as_mut() else {
+                        continue;
+                    };
+                    if let Some(hud) = game.hud.as_ref() {
+                        r.set_overhead_map_state(hud.map_state());
+                    }
+                    let mut stepped = 0;
+                    let paused = game.paused || game.quit.is_some();
+                    for _ in 0..game.speed.advance(1, paused) {
+                        if !steps_on(Some(r), game.film_end) || !r.step() {
+                            break;
+                        }
+                        stepped += 1;
+                    }
+                    track(game);
+                    if let (Some(film), Some(sim)) = (
+                        game.film_ui.as_mut(),
+                        game.replay.as_ref().and_then(TflReplay::sim),
+                    ) {
+                        film.selection.forget_removed(sim);
+                        if let Some(hud) = game.hud.as_mut() {
+                            hud.update_selection(
+                                sim,
+                                &film.selection.selected,
+                                crate::tfl_hud_selection::Viewer::FILM,
+                            );
+                        }
+                    }
+                    let Some(r) = game.replay.as_mut() else {
+                        continue;
+                    };
+                    let sound = game.film_sound.get_or_insert_with(|| {
+                        let sources = r
+                            .sim()
+                            .map(|s| s.sound_sources().to_vec())
+                            .unwrap_or_default();
+                        let link = self.audio.clone().filter(|_| !self.args.mute);
+                        let flags = crate::app::sound::sound_preference_flags(&self.args.archive);
+                        let sound = tfl_sound::TflLevelSound::open_with_config(
+                            &game.map,
+                            &sources,
+                            link,
+                            flags,
+                            game.sound_rules,
+                            self.args.sound_3d_enabled(),
+                            self.args.reverb_mode(),
+                        );
+                        println!("TFL film: sound: {}", sound.summary());
+                        sound
+                    });
+                    play_sounds(
+                        sound,
+                        &game.map,
+                        game.scene.as_mut(),
+                        &mut game.replay,
+                        &game.observer,
+                        stepped,
+                        Vec::new(),
+                        game.hud.as_mut(),
+                    );
+                }
+                if let (Some((tick, objects)), Some(r)) = (before, game.replay.as_mut())
+                    && r.tick() != tick
+                {
+                    r.record_history(objects);
+                }
+                if let Some(hud) = game.hud.as_mut() {
+                    let sim = match game.live.as_ref() {
+                        Some(live) => game
+                            .replay
+                            .as_ref()
+                            .and_then(TflReplay::sim)
+                            .map(|s| (live.game.tick(), s)),
+                        None => game
+                            .replay
+                            .as_ref()
+                            .and_then(|r| r.sim().map(|s| (r.tick(), s))),
+                    };
+                    let view = sim.map_or_else(crate::world_view::WorldView::default, |(t, s)| {
+                        crate::world_view::tfl::interface_view(s, t)
+                    });
+                    hud.update_owned(view);
+                    if let Some((_, s)) = sim {
+                        hud.update_scores(s);
+                    }
+                }
+                self.last_tick += TICK;
+                ticks += 1;
+                game.world += 1;
+            }
+            if let Some(net) = game.live.as_mut().and_then(|l| l.game.net_mut()) {
+                if ticks == 0 {
+                    let frame = net.frame(&mut game.replay, 0);
+                    let mut sounds = Vec::new();
+                    net_news(net, frame, game.hud.as_mut(), &mut sounds);
+                }
+                if net.host_gone && self.menus.is_none() {
+                    self.exit = true;
+                }
+            }
+            game.place_camera();
+            game.begin_frame(
+                now.duration_since(self.last_tick),
+                self.started.elapsed().as_millis() as u32,
+            );
+        }
+    }
+
+    #[allow(unused_mut)]
+    pub(super) fn draw(&mut self, mut frame: SceneFrame<'_>) {
+        self.size = frame.size;
+        self.ui = Some(frame.ui);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.step_sprite_cache_gen(&mut frame) {
+            return;
+        }
+        if let Some(p) = self.parts.as_mut() {
+            if self.game.is_none() {
+                p.restart();
+            }
+            p.begin();
+            if p.waits() {
+                let _ = frame.device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            p.lap(Part::GpuWait);
+            if p.done() {
+                let what = match self.game.as_ref() {
+                    Some(g) if g.live.is_some() => "live game",
+                    Some(g) if g.replay.is_some() => "film",
+                    _ => "map",
+                };
+                p.print(frame.size, what);
+                self.parts = None;
+                self.exit = true;
+            }
+        }
+        if self
+            .game
+            .as_ref()
+            .is_some_and(|g| g.end.finished(self.load_clock()))
+        {
+            self.finish_game();
+        }
+        self.step_load();
+        let fade = self.load.alpha(self.load_clock());
+        self.tick();
+        let end_fade = match self.game.as_mut() {
+            Some(g) => {
+                let stage = end_stage(g.replay.as_ref(), g.film_end);
+                if stage != EndStage::Playing && !g.end_announced {
+                    g.end_announced = true;
+                    println!(
+                        "TFL game: the end at tick {}: {stage:?}",
+                        g.replay.as_ref().map_or(0, TflReplay::tick)
+                    );
+                }
+                g.end.update(stage, self.started.elapsed().as_secs_f64());
+                if self.menus.is_some() && report_follows(g) {
+                    0.0
+                } else {
+                    g.end.alpha()
+                }
+            }
+            None => 0.0,
+        };
+        let fade = fade.max(end_fade);
+        lap(&mut self.parts, Part::Tick);
+        let size = frame.size;
+        let gpu = Gpu {
+            device: frame.device,
+            queue: frame.queue,
+            interface_format: frame.formats.interface,
+            ui: frame.ui,
+            ui_filter: frame.ui.filter(self.ui_filter).into(),
+            menu_filter: self.menu_filter,
+        };
+        let encoder = frame.encoder;
+        let interface = frame.interface;
+        let mouse = self.mouse;
+        let now_ms = self.started.elapsed().as_millis() as u32;
+        let caps_lock = self.caps_lock();
+        let restoring = self.game.as_ref().is_some_and(|g| g.restoring.is_some());
+        self.snapshot_read(&gpu, size);
+        let film_report = self
+            .menus
+            .as_ref()
+            .is_some_and(|m| matches!(m.session.screen(), mandrake_session::Screen::FilmReport(_)));
+        if !film_report || self.game.is_some() {
+            self.report_backdrop = None;
+        }
+        let backdrop = self.report_backdrop.is_some();
+        if backdrop {
+            self.game = self.report_backdrop.take();
+        }
+        match (self.game.as_mut(), self.menus.as_mut()) {
+            (_, Some(menus)) if restoring => {
+                draw_menus(&gpu, menus, encoder, interface, size, self.cutscene_filter);
+            }
+            (Some(game), _) => {
+                let scene_scale = mandrake_render::SceneScaleTarget::ensure(
+                    &mut self.scene_scale,
+                    gpu.device,
+                    size,
+                    self.view.resolution_scale,
+                    frame.formats.scene,
+                    gpu.interface_format,
+                );
+                let scene_size = scene_scale.map_or(size, mandrake_render::SceneScaleTarget::size);
+                let depth = match scene_scale {
+                    Some(scaled) => scaled.depth_view(),
+                    None => {
+                        if self.depth.as_ref().is_none_or(|(s, _)| *s != size) {
+                            let view =
+                                crate::render_passes::create_depth_view(gpu.device, size.0, size.1);
+                            self.depth = Some((size, view));
+                        }
+                        let Some((_, depth)) = self.depth.as_ref() else {
+                            return;
+                        };
+                        depth
+                    }
+                };
+                let scene = game.scene.get_or_insert_with(|| {
+                    let mut scene = TflScene::new(
+                        gpu.device,
+                        gpu.queue,
+                        &RenderPipelineConfig {
+                            width: size.0,
+                            height: size.1,
+                            target_format: frame.formats.scene,
+                            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+                        },
+                        gpu.interface_format,
+                        &game.map,
+                        game.replay.as_ref(),
+                    );
+                    if let Some(look) = game.look.take() {
+                        scene.set_look(look);
+                    }
+                    scene.set_frame_per_prepare();
+                    scene
+                });
+                let sim = game.replay.as_ref().and_then(TflReplay::sim);
+                let selection = game
+                    .live
+                    .as_ref()
+                    .map(|l| &l.selection)
+                    .or_else(|| game.film_ui.as_ref().map(|f| &f.selection));
+                let framed_monsters = selection
+                    .map(tfl_input::TflSelection::framed_monsters)
+                    .unwrap_or_default();
+                let hovered = match sim {
+                    Some(_) if game.hover_frames => {
+                        let pointer = mouse.filter(|_| {
+                            game.quit
+                                .as_ref()
+                                .is_none_or(|q| q.modeless_rect().is_some())
+                        });
+                        let (camera, fraction) = if game.smooth {
+                            (&game.render_camera, game.fraction)
+                        } else {
+                            (&game.camera, FRACTION_ONE)
+                        };
+                        let replay = game.replay.as_ref();
+                        let mesh = &game.map.mesh;
+                        game.hover.update(now_ms, pointer.is_some(), || {
+                            let world = drawn_world(replay, fraction);
+                            let view = tfl_input::View {
+                                camera,
+                                size,
+                                mesh,
+                                world: &world,
+                                models: None,
+                            };
+                            let slot = tfl_input::monster_under(&view, pointer?)?;
+                            Some(HoverPick {
+                                id: slot as u32,
+                                selected: framed_monsters.contains(&slot),
+                                monster: true,
+                            })
+                        });
+                        game.hover.hovered().map(|s| s as usize)
+                    }
+                    _ => None,
+                };
+                let ground_sprites = game
+                    .live
+                    .as_ref()
+                    .map_or(&[][..], |l| l.local_sprites.drawn(l.game_time));
+                let mut markers = tfl_markers_with(
+                    selection,
+                    sim,
+                    &framed_monsters,
+                    ground_sprites,
+                    hovered,
+                    caps_lock,
+                );
+                if let Some(band) = markers.band {
+                    markers.band = Some(crate::render_passes::scale_pixel_rect(
+                        band, size, scene_size,
+                    ));
+                }
+                scene.set_markers(
+                    game.hud.as_ref().and_then(TflHud::interface_colors),
+                    markers,
+                );
+                scene.set_glide(game.smooth);
+                scene.prepare_changed(
+                    gpu.device,
+                    gpu.queue,
+                    &game.map,
+                    game.replay.as_ref(),
+                    &game.render_camera,
+                    game.world,
+                    game.fraction,
+                );
+                if let Some(replay) = game.replay.as_mut() {
+                    let (stains, marks, orders, starts) = scene.consumed();
+                    replay.trim_consumed(stains, marks, orders, starts);
+                }
+                lap(&mut self.parts, Part::Prepare);
+                let world_targets = match scene_scale {
+                    Some(scaled) => WorldTargets {
+                        color: scaled.color_view(),
+                        interface: scaled.interface_view(),
+                        depth: scaled.depth_view(),
+                    },
+                    None => WorldTargets {
+                        color: frame.color,
+                        interface,
+                        depth,
+                    },
+                };
+                scene.encode(
+                    gpu.device,
+                    gpu.queue,
+                    encoder,
+                    &world_targets,
+                    scene_size,
+                    &game.render_camera,
+                );
+                if let Some(scaled) = scene_scale {
+                    scaled.blit(encoder, frame.color);
+                }
+                if game.snapshots.wanted() && game.snapshot_copy.is_none() {
+                    game.snapshot_copy = Some(crate::screenshot::Readback::encode(
+                        gpu.device,
+                        encoder,
+                        frame.color.texture(),
+                    ));
+                }
+                lap(&mut self.parts, Part::Encode);
+                let now_ms = self.started.elapsed().as_millis() as u32;
+                if let Some(hud) = game.hud.as_mut() {
+                    hud.set_held_keys(&self.controls, &self.keys, self.caps_lock_key.is_down());
+                    hud.update_speed_popup(game.speed.polls());
+                }
+                let outline = game
+                    .hud
+                    .as_ref()
+                    .is_some_and(|h| h.map_state() != 0)
+                    .then(|| scene.view_outline(&game.render_camera, size));
+                draw_hud(
+                    &gpu,
+                    game,
+                    encoder,
+                    interface,
+                    size,
+                    now_ms,
+                    &mut self.parts,
+                    outline.as_ref(),
+                );
+                draw_quit(&gpu, game, encoder, interface, size);
+                lap(&mut self.parts, Part::Live);
+            }
+            (None, Some(menus)) => {
+                draw_menus(&gpu, menus, encoder, interface, size, self.cutscene_filter);
+            }
+            (None, None) => {}
+        }
+        if backdrop {
+            self.report_backdrop = self.game.take();
+            if let (Some(game), Some(menus)) = (self.report_backdrop.as_mut(), self.menus.as_mut())
+            {
+                let report_gpu = game
+                    .quit_gpu
+                    .get_or_insert_with(|| LiveGpu::new(gpu.device, gpu.interface_format));
+                report_gpu.draw_report(
+                    (gpu.device, gpu.queue),
+                    &mut menus.dialogs,
+                    encoder,
+                    (interface, size),
+                    (gpu.menu_filter, gpu.ui),
+                );
+            }
+        }
+        if fade > 0.0 {
+            self.fade
+                .get_or_insert_with(|| {
+                    mandrake_render::ScreenFade::new(gpu.device, gpu.interface_format)
+                })
+                .encode(encoder, interface, fade);
+        }
+        let now = self.load_clock();
+        self.load.frame_drawn(now);
+        if let Some(g) = self.game.as_mut() {
+            g.end.frame_presented(end_fade);
+        }
+        let movie = self.menus.as_ref().is_some_and(|m| m.movie.is_some());
+        if let (Some(cursor), Some(at), false) = (self.cursor.as_mut(), self.mouse, movie) {
+            cursor.draw(
+                gpu.device,
+                gpu.queue,
+                gpu.interface_format,
+                encoder,
+                interface,
+                &gpu.ui,
+                at,
+                gpu.ui_filter,
+            );
+        }
+        lap(&mut self.parts, Part::Cursor);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_hud(
+    gpu: &Gpu<'_>,
+    game: &mut GameView,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    size: (u32, u32),
+    now_ms: u32,
+    parts: &mut Option<tfl_frame_parts::FrameParts>,
+    outline: Option<&crate::minimap::OutlineView>,
+) {
+    let paused = game.paused;
+    let trading = game.modeless_rect();
+    let Some(hud) = game.hud.as_mut() else {
+        return;
+    };
+    hud.set_paused(paused);
+    hud.set_trading(trading.map(|r| untr_drop(r, gpu.ui)));
+    let now = match game.live.as_ref() {
+        Some(live) => u64::from(live.game.tick()),
+        None => game.replay.as_ref().map_or(0, |r| u64::from(r.tick())),
+    };
+    let ui = gpu.ui;
+    let logical = (ui.logical.0 as i32, ui.logical.1 as i32);
+    hud.fps.frame_presented(now_ms);
+    let HudGpu {
+        overlay,
+        images,
+        scaler,
+        fps,
+        minimap,
+        minimap_revision,
+    } = game.hud_gpu.get_or_insert_with(|| HudGpu {
+        overlay: OverlayRenderer::new(gpu.device, gpu.interface_format),
+        images: Vec::new(),
+        scaler: InterfaceScaler::new(gpu.device, gpu.interface_format),
+        fps: crate::hud::FpsOverlay::default(),
+        minimap: Default::default(),
+        minimap_revision: None,
+    });
+    let fps_frame = hud.view_frame(logical);
+    let mut fps_buf = [0u8; 32];
+    let fps_text = hud.fps.write_text(&mut fps_buf);
+    fps.update(
+        overlay,
+        gpu.device,
+        gpu.queue,
+        fps_text,
+        fps_frame,
+        |text| hud.fps_image(logical, text),
+    );
+    let map_frame = hud
+        .map_frame(logical, outline)
+        .map(|(frame, map, revision)| {
+            if *minimap_revision != Some(revision) {
+                minimap.update(overlay, gpu.device, gpu.queue, map);
+                *minimap_revision = Some(revision);
+            }
+            frame
+        });
+    let layers = hud.layers(logical, now);
+    lap(parts, Part::HudLayers);
+    images.resize_with(layers.len().max(images.len()), Default::default);
+    for (slot, l) in images.iter_mut().zip(&layers) {
+        slot.sync(
+            overlay,
+            gpu.device,
+            gpu.queue,
+            l.revision,
+            (l.image.width as u32, l.image.height as u32),
+            || l.rgba(),
+        );
+    }
+    let map_draws = map_frame
+        .as_ref()
+        .map(|f| minimap.draws(f))
+        .unwrap_or_default();
+    let map_box = map_draws.iter().map(|d| d.dst).reduce(|a, b| {
+        let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
+        let (x1, y1) = (
+            (a[0] + a[2]).max(b[0] + b[2]),
+            (a[1] + a[3]).max(b[1] + b[3]),
+        );
+        [x0, y0, x1 - x0, y1 - y0]
+    });
+    let map_count = map_draws.len();
+    let draws: Vec<_> = map_draws
+        .into_iter()
+        .chain(images.iter().zip(&layers).filter_map(|(slot, l)| {
+            let image = slot.image()?;
+            Some(OverlayDraw::at(l.layer, image, l.x, l.y, l.alpha))
+        }))
+        .chain(fps.draw())
+        .collect();
+    if !ui.is_scaled() {
+        overlay.encode(gpu.device, gpu.queue, encoder, target, size, &draws);
+    } else {
+        let layer = scaler.layer_view(gpu.device, ui.logical);
+        overlay.encode_cleared(gpu.device, gpu.queue, encoder, layer, ui.logical, &draws);
+        let content: Vec<[i32; 4]> = map_box
+            .into_iter()
+            .chain(draws[map_count..].iter().map(|d| d.dst))
+            .collect();
+        scaler.composite_content(gpu.queue, encoder, target, size, gpu.ui_filter, &content);
+    }
+    lap(parts, Part::HudUpload);
+}
+
+pub(super) fn lap(parts: &mut Option<tfl_frame_parts::FrameParts>, part: Part) {
+    if let Some(p) = parts.as_mut() {
+        p.lap(part);
+    }
+}
+
+impl GameScene for TflApp {
+    fn opening_title(&self) -> Option<String> {
+        Some(self.title())
+    }
+
+    fn finish(&mut self) {
+        self.end_live_game();
+    }
+
+    fn hides_system_cursor(&self) -> bool {
+        !self.system_arrow
+    }
+
+    fn on_gpu(&mut self, host: &ShellHost, _late: bool) {
+        let _ = host;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(overlay) = self.sprite_gen.as_mut() {
+            overlay.is_integrated_or_cpu = matches!(
+                host.gpu_device_type(),
+                Some(wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu)
+            );
+        }
+    }
+
+    fn on_event(
+        &mut self,
+        host: &mut ShellHost,
+        event_loop: &winit::event_loop::ActiveEventLoop,
+        event: WindowEvent,
+    ) {
+        host.scene_event(self, event_loop, event);
+    }
+
+    fn on_wait(&mut self, host: &mut ShellHost, event_loop: &winit::event_loop::ActiveEventLoop) {
+        host.scene_wait(self, event_loop);
+        let net = self
+            .game
+            .as_ref()
+            .and_then(|g| g.live.as_ref())
+            .is_some_and(|l| l.game.is_net());
+        if net && host.hidden() {
+            self.tick();
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                crate::clock::Instant::now() + TICK / 4,
+            ));
+        }
+    }
+}
+
+impl FrameScene for TflApp {
+    fn title(&self) -> String {
+        self.window_title()
+    }
+
+    fn window_event(&mut self, event: &WindowEvent, size: (u32, u32)) {
+        self.size = size;
+        if let (WindowEvent::Focused(focused), Some(live)) = (
+            event,
+            self.game
+                .as_ref()
+                .and_then(|g| g.live.as_ref())
+                .filter(|l| l.game.is_net()),
+        ) {
+            info!(
+                "net: the window {} the focus at tick {}",
+                if *focused { "has" } else { "lost" },
+                live.game.tick()
+            );
+        }
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse = Some((position.x.floor() as i32, position.y.floor() as i32));
+                self.bar_moved();
+            }
+            WindowEvent::CursorLeft { .. } => self.mouse = None,
+            WindowEvent::Focused(false) => self.mouse = None,
+            _ => {}
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.sprite_gen.is_some() {
+            self.sprite_cache_event(event);
+            return;
+        }
+        if self.game.is_none() {
+            self.menu_event(event);
+        }
+        match event {
+            WindowEvent::KeyboardInput { event, .. } if self.game.is_some() => {
+                let mapped = crate::app::input::myth_key_for_event(
+                    event,
+                    self.controls.options.system_keyboard_layout,
+                );
+                let key_in = KeyIn {
+                    pressed: event.state == ElementState::Pressed,
+                    repeat: event.repeat,
+                    text: event.text.as_deref(),
+                };
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if self.live_key_with(code, mapped, key_in) {
+                        return;
+                    }
+                    if self.text_key(mapped, event) {
+                        return;
+                    }
+                    if code == KeyCode::F9 && event.state == ElementState::Pressed && !event.repeat
+                    {
+                        let on = crate::sprite_interp::toggle();
+                        println!("TFL: sprite in-betweens {}", if on { "on" } else { "off" });
+                        if let Some(game) = self.game.as_mut() {
+                            game.world += 1;
+                        }
+                        return;
+                    }
+                    if code == KeyCode::Escape && event.state == ElementState::Pressed {
+                        if self.menus.is_some() {
+                            self.leave_game();
+                        } else {
+                            self.exit = true;
+                        }
+                        return;
+                    }
+                } else if self.text_key(mapped, event) {
+                    return;
+                }
+                if let Some(key) = mapped {
+                    match event.state {
+                        ElementState::Pressed if !event.repeat => {
+                            if key.0 == mandrake_view::selection::state::CAPS_LOCK_KEY as u8 {
+                                self.caps_lock_key.press();
+                            }
+                            self.keys.press(key);
+                            self.press(key);
+                        }
+                        ElementState::Pressed => {
+                            self.keys.press(key);
+                            if self.game.as_ref().is_some_and(|g| g.live.is_some()) {
+                                let actions = self.controls.actions_for_press(key, &self.keys);
+                                self.double_tap_event(key, &actions, true);
+                            }
+                        }
+                        ElementState::Released => self.keys.release(key),
+                    }
+                }
+            }
+            WindowEvent::Focused(false) => {
+                self.keys = HeldKeys::default();
+                self.wheel.clear();
+                if let Some(game) = self.game.as_mut() {
+                    game.observer.stop();
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } if self.bar_click() => {}
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } if self.bar_release() => {}
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } if !self.controls.options.right_click_through_ui
+                && self.right_click_blocked_by_ui() => {}
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::ModifiersChanged(_)
+                if self.game.as_ref().is_some_and(|g| {
+                    g.live.is_some() || g.quit.is_some() || g.replay.is_some()
+                }) =>
+            {
+                self.live_mouse(event);
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.game.is_some() => {
+                let up = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => *y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                };
+                self.wheel_notch(up);
+            }
+            _ => {}
+        }
+    }
+
+    fn frame(&mut self, frame: SceneFrame<'_>) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() || n.is_multiple_of(1800) {
+                info!(
+                    "web: TFL frame {n}, menus {}, game {}",
+                    self.menus.is_some(),
+                    self.game.is_some()
+                );
+            }
+        }
+        self.draw(frame);
+    }
+
+    fn wants_exit(&self) -> bool {
+        self.exit
+    }
+
+    fn submitted(&mut self, submit_ms: f32, present_ms: f32) {
+        if let Some(p) = self.parts.as_mut() {
+            p.add(Part::Submit, submit_ms);
+            p.add(Part::Present, present_ms);
+        }
+    }
+
+    fn shot_info(&self, size: (u32, u32)) -> crate::screenshot::ShotInfo {
+        let game = self.game.as_ref();
+        let tick = game.map_or(0, |g| match g.live.as_ref() {
+            Some(live) => live.game.tick(),
+            None => g.replay.as_ref().map_or(0, TflReplay::tick),
+        });
+        let o = game.map(|g| &g.observer);
+        let camera = game.map(|g| {
+            if g.smooth {
+                &g.render_camera
+            } else {
+                &g.camera
+            }
+        });
+        let hud = game.and_then(|g| g.hud.as_ref());
+        let ui_scale = self.ui.and_then(|ui| match ui.zoom {
+            Some(percent) => Some(percent.to_string()),
+            None if ui.logical != ui.window => Some("768p".to_owned()),
+            None => None,
+        });
+        crate::screenshot::ShotInfo {
+            film: self.args.replay.clone(),
+            mesh: game.map_or_else(|| "tfl-menus".to_owned(), |g| g.map.mesh_name.clone()),
+            mesh_id: game.map_or_else(String::new, |g| g.map.mesh.mesh_id.to_string()),
+            difficulty: game
+                .and_then(|g| g.replay.as_ref())
+                .and_then(TflReplay::sim)
+                .map(|s| s.difficulty),
+            tick,
+            subtitle: hud.and_then(|h| crate::screenshot::newest_subtitle(h.console_log())),
+            size,
+            observer: o.map_or([0.0; 6], |o| {
+                [
+                    o.origin[0],
+                    o.origin[1],
+                    o.origin[2],
+                    o.yaw,
+                    o.base_elevation,
+                    o.zoom,
+                ]
+            }),
+            view_camera: camera.map_or([0.0; 6], |c| {
+                [
+                    c.target[0],
+                    c.target[1],
+                    c.target[2],
+                    c.distance,
+                    c.yaw,
+                    c.pitch,
+                ]
+            }),
+            game_speed: game.map_or(256, |g| g.speed.speed()),
+            paused: game.is_some_and(|g| g.paused),
+            selection: game
+                .and_then(|g| g.live.as_ref())
+                .map_or_else(Vec::new, |l| {
+                    l.selection.selected.iter().map(|&s| s as u32).collect()
+                }),
+            fraction: game.map_or(0, |g| g.fraction),
+            sampling: clap::ValueEnum::to_possible_value(&self.view.sampling)
+                .map_or_else(String::new, |v| v.get_name().to_owned()),
+            fog: if self.view.extras.fog {
+                crate::args::Fog::On
+            } else {
+                crate::args::Fog::Off
+            },
+            fog_seconds: 0.0,
+            reflection_soft_edge: self.view.reflection_soft_edge,
+            hover: game
+                .filter(|g| g.hover.hovered().is_some())
+                .and(self.mouse)
+                .map(|(x, y)| (x as f32, y as f32)),
+            caps_lock: self.caps_lock().is_some(),
+            overhead_map: hud.is_some_and(TflHud::map_shown),
+            ui_scale,
+            argv: std::env::args().collect(),
+            cwd: std::env::current_dir().ok(),
+        }
+    }
+
+    fn print_line(&mut self, line: &str) {
+        if let Some(hud) = self.game.as_mut().and_then(|g| g.hud.as_mut()) {
+            hud.print(line.as_bytes());
+        }
+    }
+}
+
+pub(super) const fn shows_system_cursor(drawn: bool) -> bool {
+    !drawn
+}
+
+pub(crate) fn tfl_markers(
+    selection: Option<&tfl_input::TflSelection>,
+    sim: Option<&mandrake_tfl_sim::TflSim>,
+    ground: &[LocalSprite],
+    hovered: Option<usize>,
+    caps_lock: Option<mandrake_view::selection::state::CapsLock>,
+) -> TflMarkers {
+    let monsters = selection
+        .map(tfl_input::TflSelection::framed_monsters)
+        .unwrap_or_default();
+    tfl_markers_with(selection, sim, &monsters, ground, hovered, caps_lock)
+}
+
+pub(super) fn tfl_markers_with(
+    selection: Option<&tfl_input::TflSelection>,
+    sim: Option<&mandrake_tfl_sim::TflSim>,
+    monsters: &[usize],
+    ground: &[LocalSprite],
+    hovered: Option<usize>,
+    caps_lock: Option<mandrake_view::selection::state::CapsLock>,
+) -> TflMarkers {
+    let mut framed = Vec::new();
+    if let Some(sim) = sim {
+        for &slot in monsters {
+            if let Some(m) = sim.monsters.get(slot) {
+                framed.push(TflFrame {
+                    object: m.object,
+                    monster: true,
+                    hovered_only: false,
+                    frame: true,
+                });
+            }
+        }
+        if let Some(object) = selection.and_then(tfl_input::TflSelection::framed_object)
+            && sim.objects.get(object).is_some_and(|o| o.identifier != 0)
+        {
+            framed.push(TflFrame {
+                object,
+                monster: false,
+                hovered_only: false,
+                frame: true,
+            });
+        }
+        if let Some(slot) = hovered.filter(|s| !monsters.contains(s) && tfl_input::live(sim, *s))
+            && let Some(m) = sim.monsters.get(slot)
+        {
+            framed.push(TflFrame {
+                object: m.object,
+                monster: true,
+                hovered_only: true,
+                frame: true,
+            });
+        }
+        if let Some(mode) = caps_lock {
+            let hovered = hovered.filter(|s| tfl_input::live(sim, *s));
+            let mut is_framed = vec![false; sim.monsters.len()];
+            for &slot in monsters {
+                if let Some(flag) = is_framed.get_mut(slot) {
+                    *flag = true;
+                }
+            }
+            for (slot, &already_framed) in is_framed.iter().enumerate() {
+                if already_framed || hovered == Some(slot) || !tfl_input::live(sim, slot) {
+                    continue;
+                }
+                if let Some(frame) = caps_lock_frame(sim, slot, mode) {
+                    framed.push(frame);
+                }
+            }
+        }
+    }
+    TflMarkers {
+        framed,
+        band: selection.and_then(|s| s.band),
+        gesture: selection.and_then(|s| s.gesture.clone()),
+        ground: ground.to_vec(),
+    }
+}
+
+pub(crate) fn caps_lock_frame(
+    sim: &mandrake_tfl_sim::TflSim,
+    slot: usize,
+    mode: mandrake_view::selection::state::CapsLock,
+) -> Option<TflFrame> {
+    use mandrake_view::selection::state as st;
+    let m = sim.monsters.get(slot)?;
+    let local_team = sim.local_team().ok().flatten().unwrap_or(-1);
+    let context = st::GameContext {
+        game_mode: u16::from(sim.game_mode == 1),
+        ..st::GameContext::single_player(local_team, crate::tfl_live::LOCAL_PLAYER as i8)
+    };
+    let alliances = st::Alliances::new(16);
+    let monster = st::MonsterInterface {
+        team: m.team as i8,
+        player: m.player,
+        flags: 0,
+        flags8: 0,
+        definition_flags: 0,
+        definition_class: 0,
+    };
+    let state = st::overlay_state(
+        &context,
+        &alliances,
+        st::OverlayObject {
+            flags: 0,
+            monster: Some(&monster),
+        },
+        Some(mode),
+    )?;
+    Some(TflFrame {
+        object: m.object,
+        monster: true,
+        hovered_only: true,
+        frame: state.frame,
+    })
+}
+
+pub(super) fn untr_drop(rect: [i32; 4], ui: UiScale) -> i32 {
+    let fit = untr_fit(ui);
+    let bottom = f64::from(fit.origin.1) + f64::from(rect[1] + rect[3]) * fit.factor;
+    (bottom * f64::from(ui.logical.1) / f64::from(ui.window.1.max(1)))
+        .ceil()
+        .max(0.0) as i32
+}
+
+pub(crate) fn quit_fit(quit: Option<&TflQuitDialog>, ui: UiScale) -> CanvasFit {
+    if quit.is_some_and(|q| q.modeless_rect().is_some()) {
+        untr_fit(ui)
+    } else {
+        quit_dialog_fit(ui)
+    }
+}
+
+pub(crate) fn untr_fit(ui: UiScale) -> CanvasFit {
+    let mut fit = quit_dialog_fit(ui);
+    fit.origin.1 = 0;
+    fit
+}
+
+pub(crate) fn quit_dialog_fit(ui: UiScale) -> CanvasFit {
+    crate::ui_scale::dialog_fit(ui, CANVAS)
+}
+
+impl LiveGpu {
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        Self {
+            dialog_overlay: OverlayRenderer::new(device, format),
+            dialog: None,
+            revision: u64::MAX,
+            scaler: InterfaceScaler::new(device, format),
+        }
+    }
+
+    pub(crate) fn draw_quit(
+        &mut self,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        quit: &TflQuitDialog,
+        encoder: &mut wgpu::CommandEncoder,
+        (target, size): (&wgpu::TextureView, (u32, u32)),
+        (filter, ui): (InterfaceFilter, UiScale),
+    ) {
+        let Self {
+            dialog_overlay,
+            dialog,
+            revision,
+            scaler,
+        } = self;
+        if *revision != quit.revision() {
+            let rgba = quit.canvas().to_rgba();
+            match dialog.as_ref() {
+                Some(i) => OverlayRenderer::update_image(queue, i, &rgba),
+                None => {
+                    *dialog =
+                        Some(dialog_overlay.create_image(device, queue, CANVAS.0, CANVAS.1, &rgba));
+                }
+            }
+            *revision = quit.revision();
+        }
+        if let Some(i) = dialog.as_ref() {
+            let b = quit.bounds();
+            let mut draw = OverlayDraw::at(OverlayLayer::Dialog, i, b.left, b.top, 0xff);
+            draw.src = [b.left, b.top, b.right - b.left, b.bottom - b.top];
+            draw.dst = draw.src;
+            let layer = scaler.layer_view(device, CANVAS);
+            dialog_overlay.encode_cleared(device, queue, encoder, layer, CANVAS, &[draw]);
+            let fit = quit_fit(Some(quit), ui);
+            scaler.composite_into(
+                queue,
+                encoder,
+                target,
+                Some([fit.origin.0, fit.origin.1, fit.size.0, fit.size.1]),
+                size,
+                filter,
+            );
+        }
+    }
+
+    pub(crate) fn draw_report(
+        &mut self,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        dialogs: &mut TflDialogs,
+        encoder: &mut wgpu::CommandEncoder,
+        (target, size): (&wgpu::TextureView, (u32, u32)),
+        (filter, ui): (InterfaceFilter, UiScale),
+    ) {
+        let Some(b) = dialogs.stack().iter().map(|d| d.bounds()).reduce(|a, b| {
+            mandrake_tag::Rect::new(
+                a.top.min(b.top),
+                a.left.min(b.left),
+                a.bottom.max(b.bottom),
+                a.right.max(b.right),
+            )
+        }) else {
+            return;
+        };
+        let Self {
+            dialog_overlay,
+            dialog,
+            revision,
+            scaler,
+        } = self;
+        let canvas = dialogs.menu_canvas();
+        if *revision != canvas.revision {
+            let rgba = canvas.canvas.to_rgba();
+            match dialog.as_ref() {
+                Some(i) => OverlayRenderer::update_image(queue, i, &rgba),
+                None => {
+                    *dialog =
+                        Some(dialog_overlay.create_image(device, queue, CANVAS.0, CANVAS.1, &rgba));
+                }
+            }
+            *revision = canvas.revision;
+        }
+        let Some(i) = dialog.as_ref() else {
+            return;
+        };
+        let mut draw = OverlayDraw::at(OverlayLayer::Dialog, i, b.left, b.top, 0xff);
+        draw.src = [b.left, b.top, b.right - b.left, b.bottom - b.top];
+        draw.dst = draw.src;
+        let layer = scaler.layer_view(device, CANVAS);
+        dialog_overlay.encode_cleared(device, queue, encoder, layer, CANVAS, &[draw]);
+        let fit = quit_dialog_fit(ui);
+        scaler.composite_into(
+            queue,
+            encoder,
+            target,
+            Some([fit.origin.0, fit.origin.1, fit.size.0, fit.size.1]),
+            size,
+            filter,
+        );
+    }
+}

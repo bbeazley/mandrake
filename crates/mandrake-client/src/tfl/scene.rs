@@ -1,7 +1,6 @@
 use crate::app::view_settings::ViewSettings;
 use crate::args::Args;
 use crate::corpse::StainSequence;
-use crate::headless_render::{Offscreen, headless_device};
 use crate::object_history::FRACTION_ONE;
 use crate::object_sprites::{DrawnObject, ObjectDraw, ObjectFrame, SurfaceReflection, object_draw};
 use crate::overlays::{
@@ -13,8 +12,8 @@ use crate::render_passes::{
 };
 use crate::scenery_billboards::ObjectShadow;
 use crate::tfl_game::{FrameTime, TflReplay};
-use crate::tfl_hud::{TflHud, TflHudSetup, TflHudView};
-use crate::tfl_map::{TflMap, load_tfl_map};
+use crate::tfl_hud::TflHudView;
+use crate::tfl_map::TflMap;
 use crate::tfl_models::TflModels;
 use crate::tfl_objects::{
     TFL_CELL_SIZE, TflObjectSprites, TflSprites, WORLD_PER_RENDER_UNIT, tfl_sprites,
@@ -33,70 +32,14 @@ use mandrake_view::landscape::{LandscapeTexels, ShadeOverlay};
 use mandrake_view::projectile::EngineViewRows;
 use mandrake_view::selection::{ObjectBounds, PixelRect};
 use mandrake_view::{billboard::BillboardInstance, camera::Camera};
-use std::path::Path;
 use tracing::info;
 
-const LOCAL_TEAM: i16 = 0;
+pub(super) const LOCAL_TEAM: i16 = 0;
 
 use crate::tfl_lightning::TflBolts;
 use crate::tfl_local_projectiles::TflLocal;
 
-const FIRST_VIEW_SIZE: (u32, u32) = (1024, 768);
-
-pub(crate) fn run_tfl(args: &Args, game_dir: &Path) -> anyhow::Result<()> {
-    let map = load_tfl_map(game_dir, args.replay.as_deref(), args.mesh.as_deref())?;
-    let Some(out) = args.screenshot.as_deref() else {
-        let replay = if crate::tfl_window::opens_menus(args) {
-            None
-        } else {
-            TflReplay::new(game_dir, &map)
-        };
-        return crate::tfl_window::run_tfl_window(args, map, replay);
-    };
-    let mut replay = TflReplay::new(game_dir, &map);
-    if let Some(r) = replay.as_mut() {
-        r.run(args.ticks);
-        println!("TFL film frame at {}", r.status());
-    }
-    let camera = start_camera(&map, args);
-    let mut hud = mandrake_tag::tag_files::open_tfl_tags(game_dir)
-        .ok()
-        .map(|archive| TflHud::new(archive, TflHudSetup::of_map(&map)));
-    if let Some(h) = hud.as_mut() {
-        h.set_status_bar(crate::interface_config::load(args.conf.as_deref(), true).status_bar);
-        let mut view = replay
-            .as_ref()
-            .and_then(|r| Some(crate::world_view::tfl::interface_view(r.sim()?, r.tick())))
-            .unwrap_or_default();
-        let tick = view.tick;
-        view.tick = 0;
-        h.update(&view);
-        view.tick = tick;
-        h.update(&view);
-        if args.key_bindings {
-            let controls = crate::controls::tfl::load(args.conf.as_deref()).0;
-            h.set_key_bindings(Some(&controls));
-            for row in h.key_rows().unwrap_or_default() {
-                info!(
-                    "Key binding: {:?} {:?}",
-                    String::from_utf8_lossy(&row.action),
-                    String::from_utf8_lossy(&row.key)
-                );
-            }
-        }
-    }
-    render_tfl_frame(&map, replay.as_ref(), &camera, args, out, hud.as_mut())?;
-    info!(
-        "TFL frame of {} ('{}', mesh {}) written to {}",
-        map.film
-            .as_ref()
-            .map_or_else(|| "no film".to_string(), |f| format!("film '{}'", f.name)),
-        map.mesh_name,
-        map.mesh.mesh_id,
-        out.display()
-    );
-    Ok(())
-}
+pub(super) const FIRST_VIEW_SIZE: (u32, u32) = (1024, 768);
 
 pub(crate) fn start_camera(map: &TflMap, args: &Args) -> Camera {
     let teams = crate::start_camera::StartTeams {
@@ -151,7 +94,7 @@ pub(crate) fn tfl_landscape_texels(
     LandscapeTexels::with_table(tex, &table)
 }
 
-fn tfl_landscape_detail(
+pub(super) fn tfl_landscape_detail(
     args: &Args,
     map: &TflMap,
 ) -> Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>> {
@@ -167,13 +110,14 @@ fn tfl_landscape_detail(
 }
 
 pub(crate) struct TflLook {
-    view: ViewSettings,
-    fog: Option<crate::fog::MapFog>,
-    lighting: Option<crate::lighting::MapLighting>,
-    fog_reload: Option<crate::fog::FogReload>,
-    lighting_reload: Option<crate::lighting::LightingReload>,
-    detail: Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>>,
-    water: Option<mandrake_view::water::WaterSettings>,
+    pub(super) view: ViewSettings,
+    pub(super) fog: Option<crate::fog::MapFog>,
+    pub(super) lighting: Option<crate::lighting::MapLighting>,
+    pub(super) fog_reload: Option<crate::fog::FogReload>,
+    pub(super) lighting_reload: Option<crate::lighting::LightingReload>,
+    pub(super) detail: Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>>,
+    pub(super) water: Option<mandrake_view::water::WaterSettings>,
+    pub(super) fog_seconds_override: Option<f32>,
 }
 
 impl TflLook {
@@ -237,10 +181,11 @@ impl TflLook {
             lighting_reload,
             detail,
             water,
+            fog_seconds_override: None,
         }
     }
 
-    fn poll_reloads(&mut self) {
+    pub(super) fn poll_reloads(&mut self) {
         if let (Some(reload), Some(fog)) = (self.fog_reload.as_mut(), self.fog.as_mut()) {
             reload.poll(fog);
         }
@@ -251,7 +196,7 @@ impl TflLook {
         }
     }
 
-    fn lit(&self) -> Option<&crate::lighting::MapLighting> {
+    pub(super) fn lit(&self) -> Option<&crate::lighting::MapLighting> {
         self.lighting.as_ref().filter(|l| l.enabled)
     }
 
@@ -271,6 +216,7 @@ impl TflLook {
             lighting_reload: None,
             detail: None,
             water: None,
+            fog_seconds_override: None,
         }
     }
 
@@ -278,10 +224,18 @@ impl TflLook {
         self.view.extras.detail_shadows
     }
 
-    fn world_look<'a>(&'a self, lights: &'a [mandrake_render::PointLight]) -> WorldLook<'a> {
+    pub(super) fn world_look<'a>(
+        &'a self,
+        lights: &'a [mandrake_render::PointLight],
+    ) -> WorldLook<'a> {
         WorldLook {
             filtering: WorldFiltering::tfl(self.view.sampling, self.view.sprite_filter),
-            fog: self.fog.as_ref().map(|f| (f, f.seconds_now())),
+            fog: self.fog.as_ref().map(|f| {
+                (
+                    f,
+                    self.fog_seconds_override.unwrap_or_else(|| f.seconds_now()),
+                )
+            }),
             lighting: self.lit().map(|l| SceneLighting {
                 ambient_tint: l.ambient_tint,
                 enabled: true,
@@ -291,12 +245,12 @@ impl TflLook {
     }
 }
 
-fn glide_allowed() -> bool {
+pub(super) fn glide_allowed() -> bool {
     static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ALLOWED.get_or_init(|| std::env::var("M2_TFL_GLIDE").map_or(true, |v| v != "0"))
 }
 
-fn glide(drawn: &mut DrawnObject, replay: &TflReplay, fraction: i32) {
+pub(super) fn glide(drawn: &mut DrawnObject, replay: &TflReplay, fraction: i32) {
     let tick = replay.tick();
     let Some([x, y, z]) = replay
         .stride(drawn.object as usize)
@@ -309,7 +263,7 @@ fn glide(drawn: &mut DrawnObject, replay: &TflReplay, fraction: i32) {
     drawn.position = crate::tfl_objects::world_render_position(drawn.world, replay.cells_across());
 }
 
-fn glide_height(z: i32, drawn: &DrawnObject, tick: u32, fraction: i32) -> i16 {
+pub(super) fn glide_height(z: i32, drawn: &DrawnObject, tick: u32, fraction: i32) -> i16 {
     let index = drawn.object as usize;
     let float_height_at = |t: u32| crate::world_view::tfl::drawn_height(0, drawn.flags, index, t);
     let (before, live) = (
@@ -321,61 +275,62 @@ fn glide_height(z: i32, drawn: &DrawnObject, tick: u32, fraction: i32) -> i16 {
 }
 
 pub(crate) struct TflScene {
-    terrain_renderer: TerrainRenderer,
-    model_renderer: ModelRenderer,
-    billboard_renderer: BillboardRenderer,
-    terrain_mesh: TerrainMesh,
-    waves: Option<crate::tfl_landscape::TflWaves>,
-    ground: Option<TflGround>,
-    models: TflModels,
-    sprites: TflSprites,
-    atlas: mandrake_render::TextureAtlas,
-    atlas_images: usize,
-    drawn: Vec<(BillboardInstance, Option<BillboardInstance>, ObjectRule)>,
-    cell_flags: Vec<mandrake_tag::tfl::TflCell>,
-    ground_tick: Option<u32>,
-    translucent_batch: TranslucentBatch,
-    first_pass_batch: TranslucentBatch,
-    prepared: Option<(u64, Camera, i32)>,
-    cells: (u32, u32),
-    model_reflections: mandrake_render::ReflectionBatch,
-    reflection_tint: [u8; 8],
-    ground_glow: bool,
-    glow: Vec<crate::scenery_billboards::ObjectShadow>,
-    lights: Vec<mandrake_render::PointLight>,
-    fires: Option<crate::lighting::tfl::TflFires>,
-    ripple: Option<crate::tfl_landscape::Waves>,
-    interface_colors: Option<InterfaceColorTable>,
-    markers: TflMarkers,
-    framed: Vec<Framed>,
-    weather: Option<TflWeather>,
-    weather_tried: bool,
-    look: TflLook,
-    reflection_edge: Option<((u32, u32), mandrake_render::ReflectionEdge)>,
-    detail_applied: bool,
-    water: Option<crate::tfl_water::TflWater>,
-    water_followed: bool,
-    water_time: FrameTime,
-    local: Option<TflLocal>,
-    local_tried: bool,
-    fixed_frames: bool,
-    glide: bool,
-    bolts: TflBolts,
-    bolts_random: LocalRandom,
-    view_size: (u32, u32),
-    shadows: Option<Vec<ObjectShadow>>,
-    sight_cache: Option<(u32, bool, Option<crate::world_view::ViewSight>)>,
-    lit_projectiles: std::collections::HashSet<usize>,
+    pub(super) terrain_renderer: TerrainRenderer,
+    pub(super) model_renderer: ModelRenderer,
+    pub(super) billboard_renderer: BillboardRenderer,
+    pub(super) terrain_mesh: TerrainMesh,
+    pub(super) waves: Option<crate::tfl_landscape::TflWaves>,
+    pub(super) ground: Option<TflGround>,
+    pub(super) models: TflModels,
+    pub(super) sprites: TflSprites,
+    pub(super) atlas: mandrake_render::TextureAtlas,
+    pub(super) atlas_images: usize,
+    pub(super) drawn: Vec<(BillboardInstance, Option<BillboardInstance>, ObjectRule)>,
+    pub(super) cell_flags: Vec<mandrake_tag::tfl::TflCell>,
+    pub(super) ground_tick: Option<u32>,
+    pub(super) translucent_batch: TranslucentBatch,
+    pub(super) first_pass_batch: TranslucentBatch,
+    pub(super) prepared: Option<(u64, Camera, i32)>,
+    pub(super) cells: (u32, u32),
+    pub(super) model_reflections: mandrake_render::ReflectionBatch,
+    pub(super) reflection_tint: [u8; 8],
+    pub(super) ground_glow: bool,
+    pub(super) glow: Vec<crate::scenery_billboards::ObjectShadow>,
+    pub(super) lights: Vec<mandrake_render::PointLight>,
+    pub(super) fires: Option<crate::lighting::tfl::TflFires>,
+    pub(super) ripple: Option<crate::tfl_landscape::Waves>,
+    pub(super) interface_colors: Option<InterfaceColorTable>,
+    pub(super) markers: TflMarkers,
+    pub(super) framed: Vec<Framed>,
+    pub(super) weather: Option<TflWeather>,
+    pub(super) weather_tried: bool,
+    pub(super) look: TflLook,
+    pub(super) reflection_edge: Option<((u32, u32), mandrake_render::ReflectionEdge)>,
+    pub(super) detail_applied: bool,
+    pub(super) water: Option<crate::tfl_water::TflWater>,
+    pub(super) water_followed: bool,
+    pub(super) water_time: FrameTime,
+    pub(super) water_clock_override: Option<(f64, f32, bool)>,
+    pub(super) local: Option<TflLocal>,
+    pub(super) local_tried: bool,
+    pub(super) fixed_frames: bool,
+    pub(super) glide: bool,
+    pub(super) bolts: TflBolts,
+    pub(super) bolts_random: LocalRandom,
+    pub(super) view_size: (u32, u32),
+    pub(super) shadows: Option<Vec<ObjectShadow>>,
+    pub(super) sight_cache: Option<(u32, bool, Option<crate::world_view::ViewSight>)>,
+    pub(super) lit_projectiles: std::collections::HashSet<usize>,
 }
 
-struct TflGround {
-    stains: TflStains,
-    texture: mandrake_render::LandscapeTexture,
-    shadows: Vec<ObjectShadow>,
+pub(super) struct TflGround {
+    pub(super) stains: TflStains,
+    pub(super) texture: mandrake_render::LandscapeTexture,
+    pub(super) shadows: Vec<ObjectShadow>,
 }
 
 impl TflGround {
-    fn paint(
+    pub(super) fn paint(
         &mut self,
         queue: &wgpu::Queue,
         map: &TflMap,
@@ -393,7 +348,7 @@ impl TflGround {
         }
     }
 
-    fn shade(&mut self, queue: &wgpu::Queue, shadows: Vec<ObjectShadow>) {
+    pub(super) fn shade(&mut self, queue: &wgpu::Queue, shadows: Vec<ObjectShadow>) {
         if shadows.is_empty() && self.shadows.is_empty() {
             return;
         }
@@ -415,7 +370,7 @@ impl TflGround {
     }
 }
 
-fn object_shadow(
+pub(super) fn object_shadow(
     sprites: &TflSprites,
     sim: &mandrake_tfl_sim::TflSim,
     (o, rule): (&DrawnObject, &ObjectRule),
@@ -462,16 +417,17 @@ fn object_shadow(
     ))
 }
 
-const OBJECT_NO_SHADOW: u32 = 0x20_0000;
+pub(super) const OBJECT_NO_SHADOW: u32 = 0x20_0000;
 
-type RemappedStain = (StainSequence, [u8; 256]);
+pub(super) type RemappedStain = (StainSequence, [u8; 256]);
 
 pub(crate) struct TflStains {
-    texels: LandscapeTexels,
-    sequences: std::collections::BTreeMap<(mandrake_common::FourCC, i16), Option<RemappedStain>>,
-    random: LocalRandom,
-    painted: usize,
-    marks_painted: usize,
+    pub(super) texels: LandscapeTexels,
+    pub(super) sequences:
+        std::collections::BTreeMap<(mandrake_common::FourCC, i16), Option<RemappedStain>>,
+    pub(super) random: LocalRandom,
+    pub(super) painted: usize,
+    pub(super) marks_painted: usize,
 }
 
 impl TflStains {
@@ -539,7 +495,7 @@ impl TflStains {
         dirty
     }
 
-    fn paint_stain(
+    pub(super) fn paint_stain(
         &mut self,
         map: &TflMap,
         s: &mandrake_tfl_sim::stains::Stain,
@@ -566,7 +522,7 @@ impl TflStains {
             .apply_stain_remapped(bitmap, remap, (s.world[0], s.world[1]), mirror, is_media)
     }
 
-    fn paint_mark(
+    pub(super) fn paint_mark(
         &mut self,
         mark: &mandrake_tfl_sim::stains::Mark,
         is_media: &dyn Fn(i32, i32) -> bool,
@@ -587,9 +543,9 @@ impl TflStains {
     }
 }
 
-const TFL_FOOTPRINT_SHADE: u8 = 0x28;
+pub(super) const TFL_FOOTPRINT_SHADE: u8 = 0x28;
 
-fn tag_blend_table(data: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn tag_blend_table(data: &[u8]) -> Option<Vec<u8>> {
     let word = |at: usize| {
         data.get(at..at + 4)
             .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
@@ -602,7 +558,7 @@ fn tag_blend_table(data: &[u8]) -> Option<Vec<u8>> {
         .map(<[u8]>::to_vec)
 }
 
-fn shared_random<'a>(
+pub(super) fn shared_random<'a>(
     local: &'a mut Option<TflLocal>,
     ground: &'a mut Option<TflGround>,
     bolts: &'a mut LocalRandom,
@@ -614,21 +570,21 @@ fn shared_random<'a>(
     }
 }
 
-const WEATHER_WARM_UP_TICKS: u32 = 300;
+pub(super) const WEATHER_WARM_UP_TICKS: u32 = 300;
 
-struct TflWeather {
-    field: crate::particles::ParticleField,
-    wind: Option<crate::particles::LocalWind>,
-    visual: crate::unit_anim::SequenceVisual,
-    flags: Vec<u32>,
-    scale: i16,
-    sprites: Option<crate::particles::ParticleSprites>,
-    tick: u32,
-    fraction: i32,
+pub(super) struct TflWeather {
+    pub(super) field: crate::particles::ParticleField,
+    pub(super) wind: Option<crate::particles::LocalWind>,
+    pub(super) visual: crate::unit_anim::SequenceVisual,
+    pub(super) flags: Vec<u32>,
+    pub(super) scale: i16,
+    pub(super) sprites: Option<crate::particles::ParticleSprites>,
+    pub(super) tick: u32,
+    pub(super) fraction: i32,
 }
 
 impl TflWeather {
-    fn new(
+    pub(super) fn new(
         map: &TflMap,
         replay: &TflReplay,
         sprites: &mut TflSprites,
@@ -678,7 +634,7 @@ impl TflWeather {
         Some(w)
     }
 
-    fn follow(&mut self, replay: &TflReplay, eye: (i32, i32), random: &mut LocalRandom) {
+    pub(super) fn follow(&mut self, replay: &TflReplay, eye: (i32, i32), random: &mut LocalRandom) {
         let now = replay.tick();
         if now <= self.tick {
             return;
@@ -701,7 +657,7 @@ impl TflWeather {
         self.tick = now;
     }
 
-    fn billboards(
+    pub(super) fn billboards(
         &self,
         camera: &Camera,
         size: (u32, u32),
@@ -733,7 +689,7 @@ impl TflWeather {
         )
     }
 
-    fn make_sprites(&mut self, atlas: &mandrake_render::TextureAtlas) {
+    pub(super) fn make_sprites(&mut self, atlas: &mandrake_render::TextureAtlas) {
         self.sprites = Some(crate::particles::ParticleSprites::with_pixel_scale(
             &self.visual,
             crate::sprite_manager::frame_flags(&self.flags, self.visual.frames.len().max(1)),
@@ -779,12 +735,12 @@ pub(crate) fn tfl_region(
     )
 }
 
-fn observer_view(camera: &Camera, cells: (u32, u32)) -> TflHudView {
+pub(super) fn observer_view(camera: &Camera, cells: (u32, u32)) -> TflHudView {
     let o = mandrake_view::camera::ObserverController::from_camera(camera);
     TflHudView::of_observer(o.origin, o.yaw, (cells.0 as i32, cells.1 as i32))
 }
 
-fn weather_density(replay: &TflReplay, (x, y): (i32, i32)) -> u16 {
+pub(super) fn weather_density(replay: &TflReplay, (x, y): (i32, i32)) -> u16 {
     replay
         .sim()
         .and_then(|s| {
@@ -796,7 +752,7 @@ fn weather_density(replay: &TflReplay, (x, y): (i32, i32)) -> u16 {
         .unwrap_or(0)
 }
 
-const OBJECT_FLIPPED: u32 = 0x4_0000;
+pub(super) const OBJECT_FLIPPED: u32 = 0x4_0000;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TflMarkers {
@@ -815,19 +771,19 @@ pub(crate) struct TflFrame {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Framed {
+pub(super) struct Framed {
     #[allow(dead_code)]
-    object: usize,
-    position: [f32; 3],
-    bounds: ObjectBounds,
-    flipped: bool,
-    monster: Option<TflMonsterOverlay>,
-    hovered_only: bool,
-    frame: bool,
-    submerged: bool,
+    pub(super) object: usize,
+    pub(super) position: [f32; 3],
+    pub(super) bounds: ObjectBounds,
+    pub(super) flipped: bool,
+    pub(super) monster: Option<TflMonsterOverlay>,
+    pub(super) hovered_only: bool,
+    pub(super) frame: bool,
+    pub(super) submerged: bool,
 }
 
-fn framed_of(
+pub(super) fn framed_of(
     units: &[crate::world_view::ViewUnit],
     replay: &TflReplay,
     frame: &TflFrame,
@@ -854,9 +810,9 @@ fn framed_of(
     Some((pick.bounds, Some(overlay)))
 }
 
-const RULES: &ClientRules = &ClientRules::TFL;
+pub(super) const RULES: &ClientRules = &ClientRules::TFL;
 
-fn in_water(
+pub(super) fn in_water(
     sim: &mandrake_tfl_sim::TflSim,
     cell: Option<&mandrake_tag::tfl::TflCell>,
     x: i32,
@@ -867,7 +823,7 @@ fn in_water(
     })
 }
 
-fn reflection_tint(media: Option<&[u8]>) -> [u8; 8] {
+pub(super) fn reflection_tint(media: Option<&[u8]>) -> [u8; 8] {
     use mandrake_view::media::{ENGINE_SHADING_SLOTS, ShadingSlot, build_tinting_shader};
     let slot3 = media
         .and_then(ShadingSlot::media_reflection)
@@ -875,7 +831,7 @@ fn reflection_tint(media: Option<&[u8]>) -> [u8; 8] {
     build_tinting_shader(slot3, 0, [0; 3], slot3)
 }
 
-fn reflection_ripple(
+pub(super) fn reflection_ripple(
     waves: Option<&crate::tfl_landscape::Waves>,
     time: FrameTime,
     o: &DrawnObject,
@@ -1000,6 +956,7 @@ impl TflScene {
             water: None,
             water_followed: false,
             water_time: FrameTime::whole(0),
+            water_clock_override: None,
             local: None,
             local_tried: false,
             fixed_frames: true,
@@ -1047,7 +1004,23 @@ impl TflScene {
         self.water_followed = false;
     }
 
-    fn follow_water(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, map: &TflMap) {
+    pub(crate) fn set_capture_clock(
+        &mut self,
+        fog_seconds: f32,
+        water_seconds: f64,
+        water_dt: f32,
+        flush_water: bool,
+    ) {
+        self.look.fog_seconds_override = Some(fog_seconds);
+        self.water_clock_override = Some((water_seconds, water_dt, flush_water));
+    }
+
+    pub(super) fn follow_water(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        map: &TflMap,
+    ) {
         if std::mem::replace(&mut self.water_followed, true) {
             return;
         }
@@ -1067,7 +1040,7 @@ impl TflScene {
         });
     }
 
-    fn follow_soft_edge(&mut self, device: &wgpu::Device, (w, h): (u32, u32)) {
+    pub(super) fn follow_soft_edge(&mut self, device: &wgpu::Device, (w, h): (u32, u32)) {
         if !self.look.view.reflection_soft_edge {
             self.reflection_edge = None;
             return;
@@ -1114,7 +1087,7 @@ impl TflScene {
         crate::tfl_minimap::view_outline(camera, size, self.cells, &self.cell_flags)
     }
 
-    fn eye_world(&self, camera: &Camera) -> (i32, i32) {
+    pub(super) fn eye_world(&self, camera: &Camera) -> (i32, i32) {
         let [ex, _, ez] = camera.eye_position();
         let half_w = self.cells.0 as f32 * TFL_CELL_SIZE * 0.5;
         let half_d = self.cells.1 as f32 * TFL_CELL_SIZE * 0.5;
@@ -1150,7 +1123,7 @@ impl TflScene {
         self.prepared = Some((world, camera.clone(), fraction));
     }
 
-    fn follow_ground(
+    pub(super) fn follow_ground(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1364,6 +1337,7 @@ impl TflScene {
                 encoder,
                 (size, self.water_time),
                 self.fixed_frames,
+                self.water_clock_override,
             );
         }
         self.look.poll_reloads();
@@ -1432,7 +1406,7 @@ impl TflScene {
         );
     }
 
-    fn paint_ground(&mut self, queue: &wgpu::Queue, map: &TflMap, r: &TflReplay) {
+    pub(super) fn paint_ground(&mut self, queue: &wgpu::Queue, map: &TflMap, r: &TflReplay) {
         let taken = self
             .local
             .as_mut()
@@ -1465,7 +1439,7 @@ impl TflScene {
         }
     }
 
-    fn objects(
+    pub(super) fn objects(
         &mut self,
         map: &TflMap,
         replay: Option<&TflReplay>,
@@ -1575,7 +1549,7 @@ impl TflScene {
         objects
     }
 
-    fn follow_lights(
+    pub(super) fn follow_lights(
         &mut self,
         map: &TflMap,
         replay: Option<&TflReplay>,
@@ -1626,7 +1600,7 @@ impl TflScene {
         );
     }
 
-    fn follow_effects(
+    pub(super) fn follow_effects(
         &mut self,
         map: &TflMap,
         r: &TflReplay,
@@ -1696,7 +1670,7 @@ impl TflScene {
         }
     }
 
-    fn grow_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    pub(super) fn grow_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if self.sprites.take_grown(&mut self.atlas_images) {
             info!(
                 "TFL: {} bitmaps; the atlas is made again",
@@ -1729,7 +1703,7 @@ impl TflScene {
         }
     }
 
-    fn lists(&mut self, camera: &Camera, size: (u32, u32)) -> WorldLists {
+    pub(super) fn lists(&mut self, camera: &Camera, size: (u32, u32)) -> WorldLists {
         let mut lists = WorldLists {
             objects: Vec::with_capacity(self.drawn.len()),
             ..Default::default()
@@ -1791,7 +1765,7 @@ impl TflScene {
     }
 }
 
-fn headless_tfl_controls(args: &Args) -> crate::controls::Controls {
+pub(super) fn headless_tfl_controls(args: &Args) -> crate::controls::Controls {
     crate::conf::load_table(
         crate::conf::to_read(args.conf.as_deref(), true),
         &["tfl", "controls"],
@@ -1799,147 +1773,4 @@ fn headless_tfl_controls(args: &Args) -> crate::controls::Controls {
         crate::controls::Controls::tfl_with_override,
     )
     .0
-}
-
-pub(crate) fn render_tfl_frame(
-    map: &TflMap,
-    replay: Option<&TflReplay>,
-    camera: &Camera,
-    args: &Args,
-    output_path: &Path,
-    hud: Option<&mut TflHud>,
-) -> anyhow::Result<()> {
-    let camera = &crate::screenshot::frame_camera(camera);
-    let (width, height) = (args.width, args.height);
-    pollster::block_on(async {
-        let (device, queue) = headless_device("TFL Headless Device").await?;
-        let config = RenderPipelineConfig {
-            width,
-            height,
-            target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            depth_format: Some(wgpu::TextureFormat::Depth32Float),
-        };
-        let interface_format = BillboardRenderer::interface_view_format(config.target_format);
-        let mut scene = TflScene::new(&device, &queue, &config, interface_format, map, replay);
-        scene.set_look(TflLook::new(args, map, &ViewSettings::of(args), true));
-        let controls = args.caps_lock.then(|| headless_tfl_controls(args));
-        let caps_lock = controls
-            .as_ref()
-            .map(|c| crate::interface_state::caps_lock_mode(c.options.caps_lock));
-        if args.hover.is_some() || caps_lock.is_some() {
-            let sim = replay.and_then(TflReplay::sim);
-            let hovered = args.hover.as_deref().and_then(|h| {
-                let &[x, y] = h else {
-                    return None;
-                };
-                let world = crate::tfl_window::drawn_world(replay, FRACTION_ONE);
-                let view = crate::tfl_input::View {
-                    camera,
-                    size: (width, height),
-                    mesh: &map.mesh,
-                    world: &world,
-                    models: None,
-                };
-                let hovered = crate::tfl_input::monster_under(&view, (x as i32, y as i32));
-                println!("TFL hover at ({x}, {y}): monster {hovered:?}");
-                hovered
-            });
-            let markers = crate::tfl_window::tfl_markers(None, sim, &[], hovered, caps_lock);
-            if caps_lock.is_some() {
-                println!(
-                    "TFL Caps Lock {caps_lock:?}: {} framed",
-                    markers.framed.len()
-                );
-            }
-            scene.set_markers(hud.as_deref().and_then(TflHud::interface_colors), markers);
-        }
-        scene.prepare(&device, &queue, map, replay, camera, FRACTION_ONE);
-        let outline = scene.view_outline(camera, (width, height));
-        let target = Offscreen::new(&device, (width, height), interface_format);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("TFL Render Encoder"),
-        });
-        scene.encode(
-            &device,
-            &queue,
-            &mut encoder,
-            &target.views(),
-            (width, height),
-            camera,
-        );
-        let mut pixels = target.read(&device, &queue, encoder)?;
-        if let Some(hud) = hud {
-            if let Some(controls) = controls.as_ref() {
-                hud.set_held_keys(controls, &Default::default(), true);
-            }
-            let mut frame = mandrake_tag::font::Bitmap32::new(width as i32, height as i32, 0);
-            for (p, c) in frame.pixels.iter_mut().zip(pixels.as_chunks::<4>().0) {
-                *p = 0xff00_0000 | u32::from(c[0]) << 16 | u32::from(c[1]) << 8 | u32::from(c[2]);
-            }
-            hud.compose(&mut frame, Some(&outline), 0);
-            pixels = frame.to_rgba();
-        }
-        image::save_buffer(
-            output_path,
-            &pixels,
-            width,
-            height,
-            image::ExtendedColorType::Rgba8,
-        )?;
-        anyhow::Ok(())
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::tfl_objects::render_position;
-    use mandrake_tag::mesh::MarkerEntry;
-
-    #[test]
-    fn objects_show_by_the_local_team_s_sight() {
-        let sight_rule = |f, b, e| crate::world_view::ClientRules::TFL.sight.rule(f, b, e);
-        assert_eq!(sight_rule(0, 0, true), None);
-        assert_eq!(sight_rule(0, 1, true), Some(false));
-        assert_eq!(sight_rule(0, 3, true), Some(true));
-        assert_eq!(sight_rule(0x1000_0000, 3, true), Some(false));
-        assert_eq!(sight_rule(0x100, 0, true), Some(true));
-        assert_eq!(sight_rule(0x400_0100, 0, true), None);
-        assert_eq!(sight_rule(0x200, 3, true), None);
-        assert_eq!(sight_rule(0, 3, false), None);
-    }
-
-    #[test]
-    fn the_reflection_shading_is_slot_3_from_the_media() {
-        let mut header = vec![0u8; 0x80];
-        assert_eq!(
-            super::reflection_tint(Some(&header)),
-            [255, 0, 0, 0, 0, 0, 0, 0]
-        );
-        header[0x58..0x5a].copy_from_slice(&0x80u16.to_be_bytes());
-        header[0x5e..0x60].copy_from_slice(&0x8000u16.to_be_bytes());
-        let tint = super::reflection_tint(Some(&header));
-        assert_eq!(tint, super::reflection_tint(None));
-        assert_eq!(tint[..4], [127, 0, 0, 63]);
-    }
-
-    #[test]
-    fn a_marker_is_placed_at_1024_world_units_a_cell() {
-        let mut m = MarkerEntry {
-            flags: 0,
-            marker_type: 3,
-            palette_index: 0,
-            marker_id: 0,
-            difficulty_flags: 0,
-            x: 1024 * 10,
-            y: 1024 * 20,
-            z: 512,
-            yaw: 0,
-            pitch: 0,
-            roll: 0,
-            type_data: [0; 32],
-        };
-        assert_eq!(render_position(&m, (80, 80)), [60.0, 1.0, -40.0]);
-        m.x = 0;
-        assert_eq!(render_position(&m, (80, 80))[0], 80.0);
-    }
 }

@@ -24,6 +24,9 @@ use std::path::PathBuf;
 use tracing::{info, warn};
 
 pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
+    if let Some(spec) = args.capture_spec() {
+        return crate::headless_video::run_myth2_video_capture(args, start, spec);
+    }
     let Startup {
         interface,
         mesh_tag,
@@ -670,7 +673,10 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         local_projectiles.as_ref(),
         &landscape_edits,
         &mesh_ripple,
-        args.ten_bit == Some(args::TenBit::On),
+        (
+            args.ten_bit == Some(args::TenBit::On),
+            view.resolution_scale,
+        ),
         (view.hd_sprites, &hd_sprite_packs),
     )?;
     info!("SUCCESS: Rendered frame saved to {:?}", output_path);

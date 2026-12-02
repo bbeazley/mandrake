@@ -42,6 +42,7 @@ pub const SELECTION_MODE_SPECIAL: i16 = 3;
 
 pub const SELECTION_MODE_PRESET: i16 = 0;
 pub const SELECTION_MODE_ALLY: i16 = 8;
+pub const SELECTION_MODE_INVENTORY: i16 = 9;
 pub const SELECTION_MODE_FORMATION_KEY: i16 = 12;
 pub const SELECTION_MODE_FORMATION_KEY_IN_PLACE: i16 = 13;
 
@@ -129,6 +130,299 @@ pub const ATTACK_GROUND_STRINGS: (usize, usize) = (4, 5);
 pub const SPECIAL_ABILITY_STRINGS: (usize, usize) = (6, 7);
 
 pub const ALLY_STRINGS: (usize, usize) = (16, 17);
+pub const INVENTORY_STRINGS: (usize, usize) = (18, 19);
+
+pub const INVENTORY_BUTTON_FIRST_ITEM: u32 = 18;
+pub const INVENTORY_BUTTON_COUNT: usize = 10;
+pub const INVENTORY_SLOT_NONE: i32 = -1;
+pub const INVENTORY_SLOT_MIXED: i32 = -2;
+pub const INVENTORY_ACTIVE_COLOR: RgbColor = [0xffff, 0xffff, 0x7777];
+pub const INVENTORY_INACTIVE_COLOR: RgbColor = [0xffff, 0xffff, 0xffff];
+pub const INVENTORY_BUTTON_MIN_WIDTH: i32 = 66;
+pub const INVENTORY_BUTTON_MAX_WIDTH: i32 = 128;
+pub const INVENTORY_BUTTON_GAP: i32 = 16;
+pub const INVENTORY_BUTTON_TOP: i32 = 8;
+pub const INVENTORY_BUTTON_BOTTOM: i32 = 24;
+pub const INVENTORY_BUTTON_SEQ_NARROW: i32 = 8;
+pub const INVENTORY_BUTTON_SEQ_WIDE: i32 = 11;
+
+const MONS_HAS_INVENTORY: u32 = 0x20_0000;
+const MONS_DEAD_OR_HIDDEN: u32 = 0x4000_0000;
+const ARTIFACT_CANNOT_SWITCH: u32 = 0x20;
+const ARTIFACT_CANNOT_DROP: u32 = 0x40;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InventoryItem {
+    pub projectile: FourCC,
+    pub name: Vec<u8>,
+    pub count: u16,
+    pub droppable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SelectionInventory {
+    pub none_label: Vec<u8>,
+    pub items: Vec<InventoryItem>,
+    pub active_unique: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InventoryButtonSpec {
+    pub item: u32,
+    pub slot: i32,
+    pub rect: Rect,
+    pub sequence: i32,
+    pub caption: Vec<u8>,
+    pub color: RgbColor,
+}
+
+fn raw_tag_ref(data: &[u8], offset: usize) -> Option<FourCC> {
+    let bytes: [u8; 4] = data.get(offset..offset + 4)?.try_into().ok()?;
+    let v = u32::from_be_bytes(bytes);
+    (v != 0 && v != u32::MAX).then_some(FourCC(bytes))
+}
+
+fn artifact_bytes<'a>(
+    w: &'a EngineWorld,
+    tags: &TagLookup,
+    projectile: FourCC,
+) -> Option<std::borrow::Cow<'a, [u8]>> {
+    let proj_raw = tags.get(FourCC(*b"proj"), projectile)?;
+    let arti_tag = raw_tag_ref(&proj_raw, 0x78)?;
+    if let Some((_, bytes)) = w.catalog.artifacts.iter().find(|(t, _)| *t == arti_tag) {
+        return Some(std::borrow::Cow::Borrowed(bytes.as_slice()));
+    }
+    tags.get(FourCC(*b"arti"), arti_tag)
+        .map(std::borrow::Cow::Owned)
+}
+
+fn artifact_flags(arti: &[u8]) -> u32 {
+    arti.get(0..4)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u32::from_be_bytes)
+}
+
+fn artifact_name(arti: &[u8], tags: &TagLookup) -> Option<Vec<u8>> {
+    let stli = raw_tag_ref(arti, 0x94)?;
+    let data = tags.get(FourCC(*b"stli"), stli)?;
+    let list = crate::unit_info::string_list(&data);
+    list.into_iter().next().filter(|s| !s.is_empty())
+}
+
+fn monster_none_label(mons_raw: &[u8], tags: &TagLookup) -> Vec<u8> {
+    raw_tag_ref(mons_raw, 0x1a8)
+        .and_then(|stli| tags.get(FourCC(*b"stli"), stli))
+        .and_then(|data| {
+            let list = crate::unit_info::string_list(&data);
+            (list.len() > 2).then(|| list[2].clone())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| b"None".to_vec())
+}
+
+impl SelectionInventory {
+    pub fn from_selection(
+        w: &EngineWorld,
+        selection: &[usize],
+        tags: &TagLookup,
+        ignore_unswitchable: bool,
+        overrides: &std::collections::HashMap<u32, (i16, i32)>,
+    ) -> Option<Self> {
+        if selection.is_empty() {
+            return None;
+        }
+        let mut shared: Option<Vec<FourCC>> = None;
+        let mut none_label: Option<Vec<u8>> = None;
+        let mut active_state: Option<Option<Option<FourCC>>> = None;
+
+        for &m_idx in selection {
+            let m = w.monsters.get(m_idx)?;
+            if m.identifier == -1 || m.flags & MONS_DEAD_OR_HIDDEN != 0 {
+                continue;
+            }
+            let def = w.monster_definitions.get(m.definition)?;
+            let eval = crate::selection_rules::evaluate_monster(w, m_idx);
+            if m.flags_8 & 0x1000 != 0 || def.field_1b6 == 5 || eval & 1 == 0 {
+                return None;
+            }
+            if def.flags & MONS_HAS_INVENTORY == 0 {
+                return None;
+            }
+            let c = w.combat(m_idx);
+            if c.inventory.len <= 0 {
+                return None;
+            }
+            if none_label.is_none() {
+                none_label = Some(monster_none_label(&def.ai.raw, tags));
+            }
+            let mut monster_projs = Vec::with_capacity(c.inventory.objects().len());
+            let mut carried_proj: Option<FourCC> = None;
+            for &obj_idx in c.inventory.objects() {
+                let Some(p) = w
+                    .projectiles
+                    .iter()
+                    .find(|p| p.object.index == i32::from(obj_idx) && p.object.kind == 4)
+                else {
+                    continue;
+                };
+                if obj_idx == c.carried {
+                    if !ignore_unswitchable
+                        && let Some(arti) = artifact_bytes(w, tags, p.definition)
+                        && artifact_flags(&arti) & ARTIFACT_CANNOT_SWITCH != 0
+                    {
+                        return None;
+                    }
+                    carried_proj = Some(p.definition);
+                }
+                monster_projs.push(p.definition);
+            }
+            if monster_projs.is_empty() {
+                return None;
+            }
+            let unit_id = u32::from(m.identifier as u16);
+            let effective_carried = match overrides.get(&unit_id) {
+                Some(&(sim_carried, slot)) if sim_carried == c.carried => {
+                    if slot < 0 {
+                        None
+                    } else {
+                        let mut uniq = Vec::new();
+                        for &proj in &monster_projs {
+                            if !uniq.contains(&proj) {
+                                uniq.push(proj);
+                            }
+                        }
+                        uniq.get(slot as usize).copied()
+                    }
+                }
+                _ => carried_proj,
+            };
+            match &mut shared {
+                None => shared = Some(monster_projs),
+                Some(common) => {
+                    let mut remaining = monster_projs;
+                    common.retain(|proj| {
+                        if let Some(pos) = remaining.iter().position(|p| p == proj) {
+                            remaining.swap_remove(pos);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if common.is_empty() {
+                        return None;
+                    }
+                }
+            }
+            active_state = Some(match active_state {
+                None => Some(effective_carried),
+                Some(Some(prev)) if prev == effective_carried => Some(prev),
+                _ => None,
+            });
+        }
+
+        let common = shared.filter(|v| !v.is_empty())?;
+        let mut items: Vec<InventoryItem> = Vec::new();
+        for proj in common {
+            if let Some(existing) = items.iter_mut().find(|it| it.projectile == proj) {
+                existing.count = existing.count.saturating_add(1);
+            } else {
+                let arti = artifact_bytes(w, tags, proj);
+                let droppable = arti
+                    .as_deref()
+                    .is_none_or(|a| artifact_flags(a) & ARTIFACT_CANNOT_DROP == 0);
+                let name = arti
+                    .as_deref()
+                    .and_then(|a| artifact_name(a, tags))
+                    .unwrap_or_else(|| b"Carried Projectile".to_vec());
+                items.push(InventoryItem {
+                    projectile: proj,
+                    name,
+                    count: 1,
+                    droppable,
+                });
+            }
+        }
+        let active_unique = match active_state.flatten() {
+            Some(None) => INVENTORY_SLOT_NONE,
+            Some(Some(proj)) => items
+                .iter()
+                .position(|it| it.projectile == proj)
+                .map_or(INVENTORY_SLOT_MIXED, |i| i as i32),
+            None => INVENTORY_SLOT_MIXED,
+        };
+        Some(Self {
+            none_label: none_label.unwrap_or_else(|| b"None".to_vec()),
+            items,
+            active_unique,
+        })
+    }
+
+    pub fn format_slot(
+        &self,
+        slot: i32,
+        include_number: bool,
+        include_check: bool,
+        pad_check: bool,
+        include_count: bool,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        if include_number {
+            out.extend_from_slice(format!("{}.", slot + 1).as_bytes());
+        }
+        if include_check {
+            out.push(0xc3);
+        } else if pad_check {
+            out.extend_from_slice(b"|x\xc3");
+        }
+        if slot == INVENTORY_SLOT_NONE {
+            out.extend_from_slice(&self.none_label);
+        } else if let Some(item) = usize::try_from(slot).ok().and_then(|i| self.items.get(i)) {
+            out.extend_from_slice(&item.name);
+            if include_count && item.count > 1 {
+                out.extend_from_slice(format!(" (x{})", item.count).as_bytes());
+            }
+        } else {
+            out.extend_from_slice(b"Carried Projectile");
+        }
+        out
+    }
+
+    pub fn control_bar_buttons(&self, bar_width: i32) -> Vec<InventoryButtonSpec> {
+        let count = (self.items.len() + 1).min(INVENTORY_BUTTON_COUNT);
+        if count == 0 {
+            return Vec::new();
+        }
+        let n = count as i32;
+        let raw_w = (bar_width - INVENTORY_BUTTON_GAP * (n + 1)) / n;
+        let btn_w = raw_w.clamp(INVENTORY_BUTTON_MIN_WIDTH, INVENTORY_BUTTON_MAX_WIDTH);
+        let stride = btn_w + INVENTORY_BUTTON_GAP;
+        let sequence = if btn_w == INVENTORY_BUTTON_MIN_WIDTH {
+            INVENTORY_BUTTON_SEQ_NARROW
+        } else {
+            INVENTORY_BUTTON_SEQ_WIDE
+        };
+        let mut x = INVENTORY_BUTTON_GAP;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let slot = i as i32 - 1;
+            let color = if self.active_unique == slot {
+                INVENTORY_ACTIVE_COLOR
+            } else {
+                INVENTORY_INACTIVE_COLOR
+            };
+            out.push(InventoryButtonSpec {
+                item: INVENTORY_BUTTON_FIRST_ITEM + i as u32,
+                slot,
+                rect: Rect::new(INVENTORY_BUTTON_TOP, x, INVENTORY_BUTTON_BOTTOM, x + btn_w),
+                sequence,
+                caption: self.format_slot(slot, false, false, false, true),
+                color,
+            });
+            x += stride;
+        }
+        out
+    }
+}
 
 pub const CHAT_MODE_TEAM: i16 = 5;
 pub const CHAT_MODE_ALL: i16 = 6;
@@ -842,5 +1136,176 @@ mod tests {
     fn coverage_image_clamps_empty_and_negative_dimensions() {
         let (w, h, rgba) = coverage_image(-10, 0, |_| {});
         assert_eq!((w, h, rgba.len()), (1, 1, 4));
+    }
+
+    #[test]
+    fn selection_inventory_control_bar_layout_matches_width_thresholds() {
+        let inv = SelectionInventory {
+            none_label: b"None".to_vec(),
+            items: vec![
+                InventoryItem {
+                    projectile: FourCC(*b"dwsc"),
+                    name: b"Satchel Charge".to_vec(),
+                    count: 2,
+                    droppable: true,
+                },
+                InventoryItem {
+                    projectile: FourCC(*b"hrot"),
+                    name: b"Healing Root".to_vec(),
+                    count: 1,
+                    droppable: false,
+                },
+            ],
+            active_unique: 0,
+        };
+        let wide = inv.control_bar_buttons(640);
+        assert_eq!(wide.len(), 3);
+        assert_eq!(wide[0].item, INVENTORY_BUTTON_FIRST_ITEM);
+        assert_eq!(wide[0].slot, INVENTORY_SLOT_NONE);
+        assert_eq!(wide[0].caption, b"None");
+        assert_eq!(wide[0].color, INVENTORY_INACTIVE_COLOR);
+        assert_eq!(wide[0].sequence, INVENTORY_BUTTON_SEQ_WIDE);
+        assert_eq!(wide[0].rect, Rect::new(8, 16, 24, 144));
+        assert_eq!(wide[1].item, INVENTORY_BUTTON_FIRST_ITEM + 1);
+        assert_eq!(wide[1].slot, 0);
+        assert_eq!(wide[1].caption, b"Satchel Charge (x2)");
+        assert_eq!(wide[1].color, INVENTORY_ACTIVE_COLOR);
+        assert_eq!(wide[1].rect, Rect::new(8, 160, 24, 288));
+        assert_eq!(wide[2].slot, 1);
+        assert_eq!(wide[2].caption, b"Healing Root");
+        assert_eq!(wide[2].color, INVENTORY_INACTIVE_COLOR);
+
+        let narrow_inv = SelectionInventory {
+            none_label: b"None".to_vec(),
+            items: (0..9)
+                .map(|i| InventoryItem {
+                    projectile: FourCC([b'p', b'0' + i, b'0', b'0']),
+                    name: format!("Item {i}").into_bytes(),
+                    count: 1,
+                    droppable: true,
+                })
+                .collect(),
+            active_unique: INVENTORY_SLOT_NONE,
+        };
+        let narrow = narrow_inv.control_bar_buttons(640);
+        assert_eq!(narrow.len(), 10);
+        assert_eq!(narrow[0].sequence, INVENTORY_BUTTON_SEQ_NARROW);
+        assert_eq!(narrow[0].rect, Rect::new(8, 16, 24, 82));
+        assert_eq!(narrow[0].color, INVENTORY_ACTIVE_COLOR);
+        assert_eq!(narrow[1].rect, Rect::new(8, 98, 24, 164));
+    }
+
+    #[test]
+    fn selection_inventory_intersects_multi_unit_duplicates_and_respects_flags() {
+        let mut w = EngineWorld::default();
+        w.mode = 2;
+        w.local_player = 0;
+        w.players.players.push(mandrake_sim::players::Player {
+            flags: 0,
+            field_09: 0,
+            team: 0,
+            field_0b: 0,
+            id: 0,
+        });
+        w.players.teams.push(mandrake_sim::players::Team {
+            flags: 0,
+            players: 1,
+            player: 0,
+        });
+        let mut raw_mons = vec![0u8; 0x300];
+        raw_mons[0..4].copy_from_slice(&MONS_HAS_INVENTORY.to_be_bytes());
+        let mdef =
+            mandrake_sim::engine_rng::MonsterDefinition::from_bytes(FourCC(*b"test"), &raw_mons)
+                .expect("monster def");
+        w.monster_definitions.push(mdef);
+
+        let proj_a = FourCC(*b"prja");
+        let proj_b = FourCC(*b"prjb");
+        let add_proj = |w: &mut EngineWorld, index: i32, def: FourCC| {
+            let mut object = mandrake_sim::engine_rng::EngineObject::new(index, FourCC(*b"test"));
+            object.kind = 4;
+            w.projectiles
+                .push(mandrake_sim::engine_rng::EngineProjectile {
+                    marker: 0,
+                    identifier: index as i16,
+                    definition: def,
+                    first_draw: 0,
+                    object,
+                    position: (0, 0),
+                    elevation: 0,
+                    facing: 0,
+                    charge_time: 0,
+                    cell_link: 0,
+                });
+        };
+        add_proj(&mut w, 10, proj_a);
+        add_proj(&mut w, 11, proj_a);
+        add_proj(&mut w, 12, proj_b);
+        add_proj(&mut w, 20, proj_a);
+        add_proj(&mut w, 21, proj_b);
+
+        let add_monster = |w: &mut EngineWorld, id: i16, carried: i16, slots: &[i16]| {
+            let idx = w.monsters.len();
+            w.monsters.push(mandrake_sim::engine_rng::EngineMonster {
+                index: idx,
+                identifier: id,
+                first_draw: 0,
+                definition: 0,
+                object: mandrake_sim::engine_rng::EngineObject::new(idx as i32, FourCC(*b"test")),
+                mode: 1,
+                anim_state: 0x1a,
+                speed: 0,
+                position: (0, 0),
+                flags: 0,
+                flags_8: 0,
+                ambient: None,
+                unmodelled: None,
+                mirrored: false,
+                team: 0,
+                owner: 0,
+                facing: 0,
+                impassable: 0,
+                neighbours: 0,
+                formation: Default::default(),
+                cell_link: 0,
+                flying_height: 0,
+            });
+            let mut inv = mandrake_sim::attack_ai::Inventory::default();
+            for &s in slots {
+                inv.push(s);
+            }
+            w.combat.push(mandrake_sim::attack_ai::MonsterCombat {
+                carried,
+                inventory_size: 9,
+                inventory: inv,
+                ..Default::default()
+            });
+        };
+        add_monster(&mut w, 1, 10, &[10, 11, 12]);
+        add_monster(&mut w, 2, 20, &[20, 21]);
+
+        let tags = TagLookup::open(&mandrake_tag::EngineTagFiles::default());
+        let overrides = std::collections::HashMap::new();
+        let inv = SelectionInventory::from_selection(&w, &[0, 1], &tags, false, &overrides)
+            .expect("shared inventory");
+        assert_eq!(inv.none_label, b"None");
+        assert_eq!(inv.items.len(), 2);
+        assert_eq!(inv.items[0].projectile, proj_a);
+        assert_eq!(inv.items[0].count, 1);
+        assert_eq!(inv.items[1].projectile, proj_b);
+        assert_eq!(inv.items[1].count, 1);
+        assert_eq!(inv.active_unique, 0);
+
+        let single = SelectionInventory::from_selection(&w, &[0], &tags, false, &overrides)
+            .expect("single monster inventory");
+        assert_eq!(single.items[0].count, 2);
+        assert_eq!(
+            single.format_slot(0, true, true, true, true),
+            b"1.\xc3Carried Projectile (x2)"
+        );
+        assert_eq!(
+            single.format_slot(INVENTORY_SLOT_NONE, true, false, true, true),
+            b"0.|x\xc3None"
+        );
     }
 }

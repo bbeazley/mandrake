@@ -30,6 +30,7 @@ mod game_files;
 mod headless;
 mod headless_render;
 mod headless_run;
+mod headless_video;
 mod interface_config;
 mod interface_setup;
 mod landscape_edit;
@@ -39,7 +40,6 @@ mod m3;
 mod m3_audio;
 pub mod m3_hud;
 mod m3_menu;
-mod m3_view;
 mod map_load;
 mod model_effects;
 mod model_instances;
@@ -55,6 +55,7 @@ mod sprite_interp_gen;
 mod sprite_manager;
 mod start_camera;
 mod startup;
+mod tfl;
 mod tfl_frame_parts;
 mod tfl_game;
 #[allow(dead_code)]
@@ -73,9 +74,7 @@ mod tfl_models;
 mod tfl_net;
 mod tfl_objects;
 mod tfl_sound;
-mod tfl_view;
 mod tfl_water;
-mod tfl_window;
 mod unit_billboards;
 mod water_bed;
 mod water_config;
@@ -113,6 +112,7 @@ mod team_colours;
 mod ui_scale;
 mod unit_anim;
 mod unit_info;
+mod video_capture;
 mod win_hdr;
 mod window_surface;
 
@@ -160,15 +160,18 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
     if !folder_picker::ensure_game_data(&mut args)? {
         return Ok(());
     }
+    if let Some(values) = &args.view_camera {
+        screenshot::set_view_camera(values)?;
+    }
     match tfl_game::chosen_game(&args) {
         (mandrake_tag::tfl::Game::Tfl, Some(dir)) => {
             if args.net_host.is_some() || args.net_join.is_some() {
                 return tfl_net::run(&args, &dir);
             }
-            return tfl_view::run_tfl(&args, &dir);
+            return tfl::run_tfl(&args, &dir);
         }
         (mandrake_tag::tfl::Game::Myth3, Some(dir)) => {
-            return m3_view::run_m3(&args, &dir);
+            return m3::run_m3(&args, &dir);
         }
         _ => {}
     }
@@ -178,10 +181,6 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
         .filter(|_| args.rebuild_first.is_empty())
     {
         film_report::start(path)?;
-    }
-
-    if let Some(values) = &args.view_camera {
-        screenshot::set_view_camera(values)?;
     }
 
     info!("Initializing Myth II 3D Client...");
@@ -219,7 +218,7 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
     }
 
     let start = start_game(&args)?;
-    if args.headless || args.screenshot.is_some() {
+    if args.is_headless() {
         return run_headless(args, start);
     }
     let result = run_window(args, start);

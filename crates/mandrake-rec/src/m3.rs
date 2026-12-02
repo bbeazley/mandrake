@@ -21,12 +21,18 @@ pub struct M3PlayerInfo {
     pub team: i16,
     pub field_02: i16,
     pub name: String,
+    #[serde(default)]
+    pub primary_color: [u16; 3],
+    #[serde(default)]
+    pub secondary_color: [u16; 3],
 }
 
 impl M3PlayerInfo {
     pub const SIZE: usize = 0xb0;
     pub const NAME_OFFSET: usize = 0x30;
     pub const NAME_MAX: usize = 64;
+    pub const PRIMARY_COLOR_OFFSET: usize = 0x94;
+    pub const SECONDARY_COLOR_OFFSET: usize = 0x9c;
 
     fn parse(slot: usize, data: &[u8]) -> Self {
         Self {
@@ -34,6 +40,16 @@ impl M3PlayerInfo {
             team: be_i16(data, 0),
             field_02: be_i16(data, 2),
             name: c_string_trimmed(&data[Self::NAME_OFFSET..Self::NAME_OFFSET + Self::NAME_MAX]),
+            primary_color: [
+                be_u16(data, Self::PRIMARY_COLOR_OFFSET),
+                be_u16(data, Self::PRIMARY_COLOR_OFFSET + 2),
+                be_u16(data, Self::PRIMARY_COLOR_OFFSET + 4),
+            ],
+            secondary_color: [
+                be_u16(data, Self::SECONDARY_COLOR_OFFSET),
+                be_u16(data, Self::SECONDARY_COLOR_OFFSET + 2),
+                be_u16(data, Self::SECONDARY_COLOR_OFFSET + 4),
+            ],
         }
     }
 
@@ -45,6 +61,18 @@ impl M3PlayerInfo {
         let name = crate::mac_roman::encode(&self.name);
         let len = name.len().min(Self::NAME_MAX - 1);
         out[Self::NAME_OFFSET..Self::NAME_OFFSET + len].copy_from_slice(&name[..len]);
+        for i in 0..3 {
+            put_u16(
+                &mut out,
+                Self::PRIMARY_COLOR_OFFSET + i * 2,
+                self.primary_color[i],
+            );
+            put_u16(
+                &mut out,
+                Self::SECONDARY_COLOR_OFFSET + i * 2,
+                self.secondary_color[i],
+            );
+        }
         out
     }
 }
@@ -824,12 +852,16 @@ mod tests {
                     team: 0,
                     field_02: 0,
                     name: "Light".to_owned(),
+                    primary_color: [0xffff, 0xffff, 0xffff],
+                    secondary_color: [0xffff, 0xffff, 0xffff],
                 },
                 M3PlayerInfo {
                     slot: 1,
                     team: 1,
                     field_02: 1,
                     name: "Dark".to_owned(),
+                    primary_color: [0x4000, 0x4000, 0x4000],
+                    secondary_color: [0x4000, 0x4000, 0x4000],
                 },
             ],
             thumbnail: Some(M3Thumbnail::from_rgba(320, 240, &rgba)),

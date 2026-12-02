@@ -993,6 +993,15 @@ pub(super) fn fire_monster_attack_ctx(ctx: &mut M3SimCtx<'_>, mi: usize) {
                     let toi = monsters[tmi].object_index;
                     objects[toi].flags |= 0x0200_0000;
                 }
+                crate::projectiles::emit_immediate_proj_lpgr(
+                    tick,
+                    data,
+                    objects,
+                    monsters,
+                    projectiles,
+                    pidx,
+                    visual_events.as_deref_mut(),
+                );
                 if proj_target.is_some()
                     || (proj_def.tag.flags & PROJ_FLAG_DETONATES_WITHOUT_TARGET) != 0
                 {
@@ -1088,6 +1097,15 @@ pub(super) fn fire_monster_attack_ctx(ctx: &mut M3SimCtx<'_>, mi: usize) {
                     );
                     spawned_pidx = None;
                 } else if (proj_def.tag.flags & PROJ_FLAG_DETONATES_WITHOUT_TARGET) != 0 {
+                    crate::projectiles::emit_immediate_proj_lpgr(
+                        tick,
+                        data,
+                        objects,
+                        monsters,
+                        projectiles,
+                        pidx,
+                        visual_events.as_deref_mut(),
+                    );
                     let mut dctx = M3SimCtx {
                         tick,
                         data,
@@ -1161,6 +1179,15 @@ pub(super) fn fire_monster_attack_ctx(ctx: &mut M3SimCtx<'_>, mi: usize) {
                 objects[toi].flags |= 0x0200_0000;
             }
             if (proj_def.tag.flags & PROJ_FLAG_DETONATES_WITHOUT_TARGET) != 0 {
+                crate::projectiles::emit_immediate_proj_lpgr(
+                    tick,
+                    data,
+                    objects,
+                    monsters,
+                    projectiles,
+                    pidx,
+                    visual_events.as_deref_mut(),
+                );
                 let mut dctx = M3SimCtx {
                     tick,
                     data,
@@ -1395,6 +1422,15 @@ pub(super) fn fire_interrupted_monster_attack(ctx: &mut M3SimCtx<'_>, mi: usize)
                     & (PROJ_FLAG_DETONATES_AT_CREATION | PROJ_FLAG_DETONATES_WITHOUT_TARGET))
                     != 0
                 {
+                    crate::projectiles::emit_immediate_proj_lpgr(
+                        tick,
+                        data,
+                        objects,
+                        monsters,
+                        projectiles,
+                        pidx,
+                        visual_events.as_deref_mut(),
+                    );
                     if (proj_def.tag.flags & PROJ_FLAG_DETONATES_WITHOUT_TARGET) != 0 {
                         let mut dctx = M3SimCtx {
                             tick,

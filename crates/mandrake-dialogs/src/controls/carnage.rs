@@ -129,6 +129,7 @@ pub struct CarnageText {
     graphs: Vec<Vec<u8>>,
     family: Option<Arc<FontFamily>>,
     locale: Arc<TextLocale>,
+    m3: bool,
 }
 
 fn strings(res: &Resources, id: FourCC) -> Vec<Vec<u8>> {
@@ -145,6 +146,18 @@ impl CarnageText {
             graphs: strings(res, GRAPH_TITLES),
             family: res.font(0).cloned(),
             locale: Arc::new(res.locale().clone()),
+            m3: false,
+        }
+    }
+
+    pub fn new_m3(res: &Resources) -> Self {
+        Self {
+            rank: strings(res, RANK_STRINGS),
+            perm: strings(res, PERM_STRINGS),
+            graphs: strings(res, GRAPH_TITLES),
+            family: res.m3_font(2).or_else(|| res.font(0)).cloned(),
+            locale: Arc::new(res.locale().clone()),
+            m3: true,
         }
     }
 
@@ -170,6 +183,16 @@ impl CarnageText {
             9 | 14 | 15 => self.rank_string(8),
             _ => Vec::new(),
         };
+        if self.m3 {
+            let sample: &[u8] = match game_type {
+                0 | 7 | 8 | 10 | 11 | 12 => b"-123456-",
+                1 | 2 | 5 | 6 | 13 => b"-123-",
+                3 | 4 => b"--123456789--",
+                9 => b"-99:99-",
+                _ => b"",
+            };
+            return (title, self.width(sample));
+        }
         let width = match game_type {
             0 => 0x32,
             1 | 2 => 0xd,
@@ -196,15 +219,34 @@ impl CarnageText {
         let has = |bit: u8| mask & (1 << bit) != 0;
         let (first_title, first_width) = self.first_column(pages.game_type);
         let widths: Vec<i32> = (1..7)
-            .map(|i| self.width(&self.rank_string(i)) + GAP)
+            .map(|i| {
+                let mut w = self.width(&self.rank_string(i));
+                if self.m3 {
+                    let cell = i + 1;
+                    for row in &pages.rank {
+                        if let Some(t) = row.cells.get(cell) {
+                            w = w.max(self.width(&t.0));
+                        }
+                    }
+                }
+                w + GAP
+            })
             .collect();
-        let mut name = bounds.width() - 0x14 - first_width;
+        let mut name = if self.m3 {
+            bounds.width() - 15 - if has(0) { first_width + GAP } else { 0 }
+        } else {
+            bounds.width() - 0x14 - first_width
+        };
         for bit in 2u8..8 {
             if has(bit) {
                 name -= widths[usize::from(bit) - 2] + GAP;
             }
         }
-        let name = name.max(0x26);
+        let name = if self.m3 {
+            name.max(180)
+        } else {
+            name.max(0x26)
+        };
         (0u8..8)
             .filter(|&bit| has(bit))
             .map(|bit| {
@@ -235,10 +277,21 @@ impl CarnageText {
                 .fold(self.width(&self.perm_string(string)), i32::max)
                 + GAP
         };
+        let score_width = if self.m3 { widest(0, 1) } else { 0x28 };
         let places: Vec<i32> = (0..3).map(|i| widest(2 + i, 5 + i)).collect();
         let (kills, damage, losses) = (widest(5, 2), widest(6, 3), widest(7, 4));
-        let name = (bounds.width() - 0x5a - kills - damage - losses - places.iter().sum::<i32>())
-            .max(0x5a);
+        let name = if self.m3 {
+            (bounds.width()
+                - 15
+                - (score_width + GAP)
+                - (kills + GAP)
+                - (damage + GAP)
+                - (losses + GAP)
+                - places.iter().map(|&w| w + GAP).sum::<i32>())
+            .max(180)
+        } else {
+            (bounds.width() - 0x5a - kills - damage - losses - places.iter().sum::<i32>()).max(0x5a)
+        };
         let column = |cell, string, width, advance, name| Column {
             cell,
             heading: self.perm_string(string),
@@ -247,7 +300,7 @@ impl CarnageText {
             name,
         };
         let mut columns = vec![
-            column(0, 1, 0x28, 0x2d, false),
+            column(0, 1, score_width, score_width + GAP, false),
             column(1, 0, name, name + GAP, true),
         ];
         for (i, &w) in places.iter().enumerate() {
@@ -296,6 +349,11 @@ impl CarnageHeader {
     pub fn set_page(&mut self, item: &mut ItemState, page: Page, rows: Option<&StatsRows>) {
         self.page = page;
         self.columns = rows.map(|r| r.columns.clone()).unwrap_or_default();
+        item.dirty = true;
+    }
+
+    pub fn set_text(&mut self, item: &mut ItemState, text: CarnageText) {
+        self.text = text;
         item.dirty = true;
     }
 }

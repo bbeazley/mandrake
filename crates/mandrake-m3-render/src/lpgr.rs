@@ -29,6 +29,15 @@ pub const LPGR_FLAG_SPAWN_ONE_PER_TICK: u32 = 0x0080_0000;
 pub const LPGR_FLAG_USE_OWNER_COLOR: u32 = 0x0800_0000;
 pub const LPGR_FLAG_IS_MODEL: u32 = 0x1000_0000;
 pub const LPGR_FLAG_IS_SPRITE: u32 = 0x4000_0000;
+pub const LPGR_FLAG_RADIAL_ROTATION: u32 = 0x8000_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LpgrTargetBounds {
+    pub origin_fixed: [i32; 3],
+    pub radius: i16,
+    pub min_z: i16,
+    pub max_z: i16,
+}
 
 const TELEPORT_THRESHOLD_FIXED: i32 = 4 * 512;
 
@@ -524,6 +533,7 @@ pub struct LpgrGroup {
     pub def: LpgrDef,
     pub phys: Option<PhysDef>,
     pub origin_fixed: [i32; 3],
+    pub target_bounds: Option<LpgrTargetBounds>,
     pub z_offset_accum: i32,
     pub z_vel_accum: i32,
     pub facing: u16,
@@ -551,6 +561,29 @@ impl LpgrGroup {
         facing: u16,
         owner_color: Option<[u8; 3]>,
         seed: u32,
+    ) -> Self {
+        Self::new_with_target_bounds(
+            def,
+            phys,
+            spri,
+            origin_fixed,
+            facing,
+            owner_color,
+            seed,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_target_bounds(
+        def: LpgrDef,
+        phys: Option<PhysDef>,
+        spri: Option<&SpriDef>,
+        origin_fixed: [i32; 3],
+        facing: u16,
+        owner_color: Option<[u8; 3]>,
+        seed: u32,
+        target_bounds: Option<LpgrTargetBounds>,
     ) -> Self {
         let mut rng = LocalRng::new(seed);
         let z_off = i32::from(def.z_offset);
@@ -610,6 +643,7 @@ impl LpgrGroup {
             def,
             phys,
             origin_fixed: init_origin,
+            target_bounds,
             z_offset_accum: z_off,
             z_vel_accum: i32::from(def.z_vel),
             facing,
@@ -887,14 +921,40 @@ impl LpgrGroup {
                     vy = ry;
                 }
                 let (c, s) = trig_q14(ang);
-                let mut ox = mul_q14(r, c);
-                let mut oy = mul_q14(r, s);
+                let (mut ox, mut oy, oz) = if (flags & 1) != 0
+                    && let Some(tb) = self.target_bounds
+                    && tb.radius >= 0
+                {
+                    let z_span = i32::from(tb.max_z) - i32::from(tb.min_z);
+                    let z_rand = if z_span > 0 {
+                        self.rng.range_i32(z_span)
+                    } else {
+                        0
+                    };
+                    (
+                        tb.origin_fixed[0]
+                            .wrapping_sub(self.origin_fixed[0])
+                            .wrapping_add(mul_q14(i32::from(tb.radius), c)),
+                        tb.origin_fixed[1]
+                            .wrapping_sub(self.origin_fixed[1])
+                            .wrapping_add(mul_q14(i32::from(tb.radius), s)),
+                        tb.origin_fixed[2]
+                            .wrapping_sub(self.origin_fixed[2])
+                            .wrapping_add(i32::from(tb.min_z))
+                            .wrapping_add(z_rand),
+                    )
+                } else {
+                    (mul_q14(r, c), mul_q14(r, s), 0)
+                };
                 if (flags & 2) != 0 {
                     let (rx, ry) = rotate_offset_xy(ox, oy, self.facing);
                     ox = rx;
                     oy = ry;
                 }
-                ([ox, oy, 0], ParticlePhysState::Linear { vel: [vx, vy, vz] })
+                (
+                    [ox, oy, oz],
+                    ParticlePhysState::Linear { vel: [vx, vy, vz] },
+                )
             }
             Some(PhysDef::Spiral {
                 ang_vel_base,
@@ -1345,8 +1405,30 @@ impl LpgrGroup {
     pub fn emit_billboards<'a, F, G>(
         &self,
         spri: &SpriDef,
+        frame_for_layer: F,
+        fixed_to_world: G,
+        render_alpha: f32,
+        out: &mut Vec<BillboardInstance>,
+    ) where
+        F: FnMut(usize) -> Option<&'a AtlasFrame>,
+        G: FnMut(f32, f32, f32) -> [f32; 3],
+    {
+        self.emit_billboards_oriented(
+            spri,
+            frame_for_layer,
+            fixed_to_world,
+            None,
+            render_alpha,
+            out,
+        );
+    }
+
+    pub fn emit_billboards_oriented<'a, F, G>(
+        &self,
+        spri: &SpriDef,
         mut frame_for_layer: F,
         mut fixed_to_world: G,
+        camera_basis: Option<([f32; 3], [f32; 3])>,
         render_alpha: f32,
         out: &mut Vec<BillboardInstance>,
     ) where
@@ -1359,6 +1441,7 @@ impl LpgrGroup {
         let alpha = render_alpha.clamp(0.0, 1.0);
         let group_fade = self.group_fade;
         let [or, og, ob] = self.owner_color;
+        let radial_rot = (self.def.flags & LPGR_FLAG_RADIAL_ROTATION) != 0;
 
         for p in &self.particles {
             let Some(anim) = spri.anims.get(p.anim_idx) else {
@@ -1379,7 +1462,7 @@ impl LpgrGroup {
             let frac = if dur <= 0 {
                 0.0
             } else {
-                (1.0 - (p.kf_ticks_left as f32 - alpha) / dur as f32).clamp(0.0, 1.0)
+                (1.0 - (p.kf_ticks_left as f32 + (1.0 - alpha)) / dur as f32).clamp(0.0, 1.0)
             };
 
             let c0 = anim.colors[kf];
@@ -1400,9 +1483,31 @@ impl LpgrGroup {
                 continue;
             }
 
+            let cur = p.world_fixed();
+            let prev = p.prev_world_fixed;
+            let ix = prev[0] as f32 + (cur[0] - prev[0]) as f32 * alpha;
+            let iy = prev[1] as f32 + (cur[1] - prev[1]) as f32 * alpha;
+            let iz = prev[2] as f32 + (cur[2] - prev[2]) as f32 * alpha;
+            let position = fixed_to_world(ix, iy, iz);
+
             let r0 = anim.rotations_rad.get(kf).copied().unwrap_or(0.0);
             let r1 = anim.rotations_rad.get(next_kf).copied().unwrap_or(r0);
-            let rot_rad = -(r0 + (r1 - r0) * frac).rem_euclid(TAU);
+            let mut rot_rad = -(r0 + (r1 - r0) * frac);
+            if radial_rot && let Some((cam_right, cam_up)) = camera_basis {
+                let d_world = [
+                    -(p.offset_fixed[0] as f32) / 512.0,
+                    p.offset_fixed[2] as f32 / 512.0,
+                    p.offset_fixed[1] as f32 / 512.0,
+                ];
+                let rx = d_world[0] * cam_right[0]
+                    + d_world[1] * cam_right[1]
+                    + d_world[2] * cam_right[2];
+                let ry = d_world[0] * cam_up[0] + d_world[1] * cam_up[1] + d_world[2] * cam_up[2];
+                if rx * rx + ry * ry > 1e-8 {
+                    rot_rad += (-rx).atan2(ry);
+                }
+            }
+            rot_rad = rot_rad.rem_euclid(TAU);
 
             let layer_idx = anim.layer_indices.get(kf).copied().unwrap_or(0);
             let Some(layer) = spri.layers.get(layer_idx).or_else(|| spri.layers.first()) else {
@@ -1412,13 +1517,6 @@ impl LpgrGroup {
             else {
                 continue;
             };
-
-            let cur = p.world_fixed();
-            let prev = p.prev_world_fixed;
-            let ix = prev[0] as f32 + (cur[0] - prev[0]) as f32 * alpha;
-            let iy = prev[1] as f32 + (cur[1] - prev[1]) as f32 * alpha;
-            let iz = prev[2] as f32 + (cur[2] - prev[2]) as f32 * alpha;
-            let position = fixed_to_world(ix, iy, iz);
 
             out.push(BillboardInstance {
                 position,
@@ -1744,5 +1842,149 @@ mod tests {
             group.step_tick(None, |_, _| 0);
             group.step_tick(None, |_, _| 0);
         }
+    }
+
+    #[test]
+    fn linear_phys_flag_1_spawns_on_target_object_cylinder_instead_of_initial_radius() {
+        let def = LpgrDef {
+            flags: LPGR_FLAG_IS_SPRITE | LPGR_FLAG_HAS_LIFESPAN,
+            sprite_tag: Some(*b"exhd"),
+            physics_tag: Some(*b"exhd"),
+            scale_base: 256,
+            scale_delta: 0,
+            target_count_base: 12,
+            target_count_delta: 0,
+            initial_radius_base: 1024,
+            initial_radius_delta: 512,
+            lifespan_base: 10,
+            lifespan_delta: 0,
+            z_offset: 0,
+            fade_in_base: 0,
+            fade_in_delta: 0,
+            fade_out_base: 0,
+            fade_out_delta: 0,
+            duration_base: 0,
+            duration_delta: 0,
+            z_vel: 0,
+            z_accel: 0,
+            delay_base: 0,
+            delay_delta: 0,
+            next_lpgr_tag: None,
+            local_light_tag: None,
+        };
+        let phys = PhysDef::Linear {
+            flags: 3,
+            accel: [0, 0, 0],
+            vel: [0, 0, 0],
+            vel_delta: [0, 0, 0],
+            accel_delta: [0, 0, 0],
+        };
+        let origin = [10_000, 10_000, 1_000];
+        let bounds = LpgrTargetBounds {
+            origin_fixed: origin,
+            radius: 51,
+            min_z: 10,
+            max_z: 90,
+        };
+        let group = LpgrGroup::new_with_target_bounds(
+            def,
+            Some(phys),
+            None,
+            origin,
+            0x2000,
+            None,
+            77,
+            Some(bounds),
+        );
+        assert_eq!(group.particles.len(), 12);
+        for p in &group.particles {
+            let r = ((p.offset_fixed[0] as f64).hypot(p.offset_fixed[1] as f64)) as i32;
+            assert!(
+                r <= 56,
+                "expected particle inside target cylinder radius ~51, got r={r}"
+            );
+            assert!(
+                (10..=90).contains(&p.offset_fixed[2]),
+                "expected particle z within [10, 90], got {}",
+                p.offset_fixed[2]
+            );
+        }
+    }
+
+    #[test]
+    fn radial_rotation_flag_orients_billboards_outward_and_preserves_short_kf0() {
+        let spri = test_spri(
+            &[2, 2, 1],
+            &[1.5, 2.0, 2.5],
+            &[
+                [1.0, 1.0, 1.0, 0.0],
+                [1.0, 0.8, 0.2, 0.0],
+                [0.3, 0.1, 0.01, 0.0],
+            ],
+            2,
+        );
+        let def = LpgrDef {
+            flags: LPGR_FLAG_IS_SPRITE | LPGR_FLAG_RADIAL_ROTATION | LPGR_FLAG_HAS_LIFESPAN,
+            sprite_tag: Some(*b"exhd"),
+            physics_tag: None,
+            scale_base: 256,
+            scale_delta: 0,
+            target_count_base: 1,
+            target_count_delta: 0,
+            initial_radius_base: 0,
+            initial_radius_delta: 0,
+            lifespan_base: 7,
+            lifespan_delta: 0,
+            z_offset: 0,
+            fade_in_base: 0,
+            fade_in_delta: 0,
+            fade_out_base: 0,
+            fade_out_delta: 0,
+            duration_base: 0,
+            duration_delta: 0,
+            z_vel: 0,
+            z_accel: 0,
+            delay_base: 0,
+            delay_delta: 0,
+            next_lpgr_tag: None,
+            local_light_tag: None,
+        };
+        let mut group = LpgrGroup::new(def, None, Some(&spri), [10_000, 10_000, 1_000], 0, None, 3);
+        group.step_tick(Some(&spri), |_, _| 0);
+        group.particles[0].offset_fixed = [-512, 0, 0];
+
+        let dummy_frame = AtlasFrame {
+            index: 0,
+            uv_min: [0.0, 0.0],
+            uv_max: [1.0, 1.0],
+            width: 32,
+            height: 32,
+            offset_x: 16,
+            offset_y: 16,
+            layer: 0,
+        };
+        let mut out = Vec::new();
+        let to_world = |x: f32, y: f32, z: f32| [-x / 512.0, z / 512.0, y / 512.0];
+        let cam_basis = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        group.emit_billboards_oriented(
+            &spri,
+            |_| Some(&dummy_frame),
+            to_world,
+            Some(cam_basis),
+            1.0,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert!(
+            (out[0].tint[2] - 0.6).abs() < 1e-3,
+            "short kf[0] white core must not be skipped at render_alpha=1.0, got tint={:?}",
+            out[0].tint
+        );
+        let expected_rot = (-1.0f32).atan2(0.0).rem_euclid(TAU);
+        assert!(
+            (out[0].media[0] - expected_rot).abs() < 1e-3,
+            "expected radial rotation {expected_rot}, got {}",
+            out[0].media[0]
+        );
     }
 }

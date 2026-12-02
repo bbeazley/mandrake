@@ -802,10 +802,6 @@ impl Controls {
         self.bindings.get(&action).map_or(&[], Vec::as_slice)
     }
 
-    pub fn set_bindings(&mut self, action: ControlAction, bindings: Vec<Binding>) {
-        self.bindings.insert(action, bindings);
-    }
-
     pub fn is_held(&self, action: ControlAction, keys: &HeldKeys) -> bool {
         let mods = keys.modifiers();
         self.bindings(action)
@@ -844,13 +840,37 @@ impl Controls {
     }
 
     pub fn keyboard_axes(&self, keys: &HeldKeys) -> ObserverAxes {
-        let held = |a| if self.is_held(a, keys) { 1.0 } else { 0.0 };
+        let on = |a| self.is_held(a, keys);
+        let axis = |pos: bool, neg: bool| (pos as u8 as f32) - (neg as u8 as f32);
+        let orbit_zoom = on(ControlAction::OrbitZoomModifier);
+        let move_fwd = on(ControlAction::MoveForward);
+        let move_bwd = on(ControlAction::MoveBackward);
+        let turn_l = on(ControlAction::TurnLeft);
+        let turn_r = on(ControlAction::TurnRight);
+        let orbit_l = on(ControlAction::OrbitLeft);
+        let orbit_r = on(ControlAction::OrbitRight);
+        let zoom_in = on(ControlAction::ZoomIn);
+        let zoom_out = on(ControlAction::ZoomOut);
         ObserverAxes {
-            forward: held(ControlAction::MoveForward) - held(ControlAction::MoveBackward),
-            left: held(ControlAction::MoveLeft) - held(ControlAction::MoveRight),
-            turn_left: held(ControlAction::TurnLeft) - held(ControlAction::TurnRight),
-            orbit_left: held(ControlAction::OrbitLeft) - held(ControlAction::OrbitRight),
-            zoom_in: held(ControlAction::ZoomIn) - held(ControlAction::ZoomOut),
+            forward: if orbit_zoom {
+                0.0
+            } else {
+                axis(move_fwd, move_bwd)
+            },
+            left: axis(on(ControlAction::MoveLeft), on(ControlAction::MoveRight)),
+            turn_left: if orbit_zoom {
+                0.0
+            } else {
+                axis(turn_l, turn_r)
+            },
+            orbit_left: axis(
+                orbit_l || (orbit_zoom && turn_l),
+                orbit_r || (orbit_zoom && turn_r),
+            ),
+            zoom_in: axis(
+                zoom_in || (orbit_zoom && move_fwd),
+                zoom_out || (orbit_zoom && move_bwd),
+            ),
         }
     }
 }
@@ -1519,6 +1539,64 @@ mod tests {
             (0.0, 0.0, 0.0, 0.0)
         );
         assert_eq!(axes(&["Up Arrow", "Left Arrow"]), ObserverAxes::default());
+    }
+
+    #[test]
+    fn test_orbit_zoom_modifier_remaps_move_and_turn_to_zoom_and_orbit() {
+        let c = Controls::defaults();
+        let axes = |keys: &[&str]| c.keyboard_axes(&held(keys));
+
+        assert_eq!(axes(&["Keypad 0"]), ObserverAxes::default());
+
+        let fwd = axes(&["Keypad 0", "W"]);
+        assert_eq!(
+            (fwd.forward, fwd.zoom_in, fwd.turn_left, fwd.orbit_left),
+            (0.0, 1.0, 0.0, 0.0)
+        );
+        let bwd = axes(&["Keypad 0", "S"]);
+        assert_eq!((bwd.forward, bwd.zoom_in), (0.0, -1.0));
+
+        let left = axes(&["Keypad 0", "A"]);
+        assert_eq!(
+            (left.turn_left, left.orbit_left, left.forward, left.zoom_in),
+            (0.0, 1.0, 0.0, 0.0)
+        );
+        let right = axes(&["Keypad 0", "D"]);
+        assert_eq!((right.turn_left, right.orbit_left), (0.0, -1.0));
+
+        let pan = axes(&["Keypad 0", "Z"]);
+        assert_eq!((pan.left, pan.orbit_left, pan.zoom_in), (1.0, 0.0, 0.0));
+        assert_eq!(axes(&["Keypad 0", "X"]).left, -1.0);
+
+        assert_eq!(axes(&["Keypad 0", "W", "C"]).zoom_in, 1.0);
+        assert_eq!(axes(&["Keypad 0", "A", "Q"]).orbit_left, 1.0);
+        assert_eq!(axes(&["Keypad 0", "W", "S"]).zoom_in, 0.0);
+        assert_eq!(axes(&["Keypad 0", "A", "D"]).orbit_left, 0.0);
+
+        let (rebound, diags) = Controls::with_override(
+            "[bindings]\norbit_zoom_modifier = \"Keypad Period\"\n",
+            "user.toml",
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(
+            rebound
+                .keyboard_axes(&held(&["Keypad Period", "W"]))
+                .zoom_in,
+            1.0
+        );
+        assert_eq!(
+            rebound.keyboard_axes(&held(&["Keypad 0", "W"])).forward,
+            1.0
+        );
+
+        let (unbound, diags) =
+            Controls::with_override("[bindings]\norbit_zoom_modifier = []\n", "user.toml");
+        assert!(diags.is_empty(), "{diags:?}");
+        let u = unbound.keyboard_axes(&held(&["Keypad 0", "W", "A"]));
+        assert_eq!(
+            (u.forward, u.turn_left, u.zoom_in, u.orbit_left),
+            (1.0, 1.0, 0.0, 0.0)
+        );
     }
 
     #[test]

@@ -401,7 +401,8 @@ pub(super) fn collect_placed_models_and_lights(
                     for &spri_id in &chain.sprites {
                         raw_emitters.push((att_world, spri_id, phase, primary_color));
                     }
-                    for &(_, loli_id) in &chain.lights {
+                    for light in &chain.lights {
+                        let loli_id = light.loli_tag;
                         if let Some(loli_raw) = tag_data(&map.archive, b"loli", loli_id)
                             && let Ok(loli) = LoliTag::from_bytes(&loli_raw)
                         {
@@ -410,7 +411,7 @@ pub(super) fn collect_placed_models_and_lights(
                                 base: PointLight {
                                     pos: [
                                         att_world[0],
-                                        att_world[1] + 0.35,
+                                        att_world[1] + light.z_offset + 0.35,
                                         att_world[2],
                                         lp.radius_cells,
                                     ],

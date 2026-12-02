@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
 use mandrake_common::FourCC;
-use mandrake_m3_render::lpgr::LPGR_FLAG_HAS_LIFESPAN;
+use mandrake_m3_render::lpgr::{LPGR_FLAG_HAS_DURATION, LPGR_FLAG_HAS_LIFESPAN};
 use mandrake_m3_render::{
     LPGR_FLAG_DECREMENT_TARGET_ON_DEATH, LocalRng, LpgrDef, LpgrGroup, LpgrGroupState,
-    M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, M3GroundMarkerDraw, M3LightningBoltDraw, M3LightningDef,
-    M3LightningRenderer, M3LightningTextureSlot, PhysDef, SpriDef,
+    LpgrTargetBounds, M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, M3GroundMarkerDraw, M3LightningBoltDraw,
+    M3LightningDef, M3LightningRenderer, M3LightningTextureSlot, PhysDef, SpriDef,
 };
 #[cfg(test)]
 use mandrake_m3_render::{
@@ -16,7 +16,7 @@ use mandrake_render::{
     BillboardRenderer, RenderPipelineConfig, TextureAtlas, create_atlas_from_images_with_offsets,
 };
 use mandrake_tag::TagArchive;
-use mandrake_tag::m3::{GrspTag, SpriTag, TxstTag};
+use mandrake_tag::m3::{GrspTag, LoliTag, SpriTag, TxstTag};
 use mandrake_view::billboard::BillboardInstance;
 
 use super::map::{M3Map, tag_data};
@@ -44,15 +44,68 @@ pub(super) struct LpgrEmitterDesc {
     pub(super) is_gas: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct LpgrChainLight {
+    pub(super) sprite_idx: Option<usize>,
+    pub(super) loli_tag: FourCC,
+    pub(super) z_offset: f32,
+    pub(super) lifespan_ticks: i32,
+}
+
 #[derive(Clone)]
 pub(super) struct LpgrChainInfo {
     pub(super) sprites: Vec<LpgrEmitterDesc>,
-    pub(super) lights: Vec<(Option<usize>, FourCC)>,
+    pub(super) lights: Vec<LpgrChainLight>,
     pub(super) z_offset: f32,
     #[cfg(test)]
     pub(super) dies_below_surface: bool,
     #[cfg(test)]
     pub(super) dies_when_empty: bool,
+}
+
+pub(super) fn camera_basis_from_eye_target(
+    eye: [f32; 3],
+    target: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let to_cam = [eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]];
+    let len = (to_cam[0] * to_cam[0] + to_cam[1] * to_cam[1] + to_cam[2] * to_cam[2]).sqrt();
+    let dir = if len > 1e-4 {
+        [to_cam[0] / len, to_cam[1] / len, to_cam[2] / len]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let rx = dir[2];
+    let rz = -dir[0];
+    let rlen = (rx * rx + rz * rz).sqrt();
+    let cam_right = if rlen > 1e-4 {
+        [rx / rlen, 0.0, rz / rlen]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let cam_up = [
+        dir[1] * cam_right[2] - dir[2] * cam_right[1],
+        dir[2] * cam_right[0] - dir[0] * cam_right[2],
+        dir[0] * cam_right[1] - dir[1] * cam_right[0],
+    ];
+    (cam_right, cam_up)
+}
+
+pub(super) fn sort_billboards_back_to_front(
+    instances: &mut [BillboardInstance],
+    camera_eye: [f32; 3],
+) {
+    if instances.len() <= 1 {
+        return;
+    }
+    instances.sort_by(|a, b| {
+        let da = (a.position[0] - camera_eye[0]).powi(2)
+            + (a.position[1] - camera_eye[1]).powi(2)
+            + (a.position[2] - camera_eye[2]).powi(2);
+        let db = (b.position[0] - camera_eye[0]).powi(2)
+            + (b.position[1] - camera_eye[1]).powi(2)
+            + (b.position[2] - camera_eye[2]).powi(2);
+        db.total_cmp(&da)
+    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,6 +114,7 @@ pub(super) enum DynamicEffectOwner {
     Scenery(usize),
     Monster(i16),
     Projectile(usize),
+    SkelModel(u64),
 }
 
 pub(super) type DynamicLpgrKey = (DynamicEffectOwner, FourCC, usize, usize);
@@ -147,52 +201,6 @@ pub(super) fn surface_z_fixed(mesh: &mandrake_tag::mesh::MeshTag, fx: i32, fy: i
         fy,
         mandrake_m3_sim::physics::MeshHeightMode::Surface,
     )
-}
-
-pub(super) fn keyframe_segment(durations: &[u32], len: usize, t: f32) -> (usize, usize, f32) {
-    if len <= 1 {
-        return (0, 0, 0.0);
-    }
-    let total: u32 = durations.iter().take(len - 1).copied().sum();
-    if total == 0 {
-        let scaled = t.clamp(0.0, 1.0) * (len - 1) as f32;
-        let i0 = (scaled.floor() as usize).min(len - 1);
-        let i1 = (i0 + 1).min(len - 1);
-        return (i0, i1, scaled - scaled.floor());
-    }
-    let target = t.clamp(0.0, 1.0) * total as f32;
-    let mut acc = 0.0f32;
-    for i in 0..(len - 1) {
-        let d = durations.get(i).copied().unwrap_or(0) as f32;
-        if d > 0.0 && target <= acc + d {
-            return (i, i + 1, ((target - acc) / d).clamp(0.0, 1.0));
-        }
-        acc += d;
-    }
-    (len - 1, len - 1, 0.0)
-}
-
-pub(super) fn sample_keyframe_color(colors: &[[f32; 4]], durations: &[u32], t: f32) -> [f32; 4] {
-    if colors.is_empty() {
-        return [0.45, 0.25, 0.0, 0.0];
-    }
-    let (i0, i1, f) = keyframe_segment(durations, colors.len(), t);
-    let a = colors[i0];
-    let b = colors[i1];
-    [
-        a[0] + (b[0] - a[0]) * f,
-        a[1] + (b[1] - a[1]) * f,
-        a[2] + (b[2] - a[2]) * f,
-        a[3] + (b[3] - a[3]) * f,
-    ]
-}
-
-pub(super) fn sample_keyframe_scale(scales: &[f32], durations: &[u32], t: f32) -> f32 {
-    if scales.is_empty() {
-        return 1.0;
-    }
-    let (i0, i1, f) = keyframe_segment(durations, scales.len(), t);
-    scales[i0] + (scales[i1] - scales[i0]) * f
 }
 
 #[derive(Default)]
@@ -439,7 +447,20 @@ pub(super) fn walk_lpgr_chain(archive: &TagArchive, start: FourCC) -> LpgrChainI
             });
         }
         if let Some(loli_bytes) = def.local_light_tag {
-            lights.push((sprite_idx, FourCC::new(loli_bytes)));
+            let lifespan_ticks =
+                if (def.flags & LPGR_FLAG_HAS_LIFESPAN) != 0 && def.lifespan_base > 0 {
+                    def.lifespan_base
+                } else if (def.flags & LPGR_FLAG_HAS_DURATION) != 0 && def.duration_base > 0 {
+                    def.duration_base
+                } else {
+                    0
+                };
+            lights.push(LpgrChainLight {
+                sprite_idx,
+                loli_tag: FourCC::new(loli_bytes),
+                z_offset: node_z_offset,
+                lifespan_ticks,
+            });
         }
         cur = def.next_lpgr_tag.map(FourCC::new);
     }
@@ -890,9 +911,51 @@ impl M3GrspSystem {
 const M3_WEATHER_BOX_CELLS: f32 = 32.0;
 const M3_WEATHER_MAX_SPLASHES: usize = 96;
 
+pub(super) fn effective_weather_density_at(
+    clock_density: Option<u16>,
+    density_mult: i16,
+    spatial_density: [i16; 4],
+    mesh_cells: (u16, u16),
+    obs_cell: (i32, i32),
+) -> u16 {
+    let base = i64::from(clock_density.unwrap_or(0xffff));
+    let width = i32::from(mesh_cells.0);
+    let height = i32::from(mesh_cells.1);
+    let spatial = if width > 0 && height > 0 {
+        let cx = obs_cell.0.clamp(0, width) as i16;
+        let cy = obs_cell.1.clamp(0, height) as i16;
+        let x_frac = ((i32::from(cx) << 8) / width) as i16;
+        let x_dens = spatial_density[0].wrapping_add(
+            (((i32::from(spatial_density[1]) - i32::from(spatial_density[0])) * i32::from(x_frac))
+                >> 8) as i16,
+        );
+        let y_frac = ((i32::from(cy) << 8) / height) as i16;
+        let y_dens = spatial_density[2].wrapping_add(
+            (((i32::from(spatial_density[3]) - i32::from(spatial_density[2])) * i32::from(y_frac))
+                >> 8) as i16,
+        );
+        ((base * i64::from(x_dens) * i64::from(y_dens)) >> 16).clamp(0, 0xffff)
+    } else {
+        base
+    };
+    ((spatial * i64::from(density_mult)) >> 8).clamp(0, 0xffff) as u16
+}
+
+#[cfg(test)]
 pub(super) fn effective_weather_density(clock_density: Option<u16>, density_mult: i16) -> u16 {
-    let base = i32::from(clock_density.unwrap_or(0xffff));
-    ((base * i32::from(density_mult)) >> 8).clamp(0, 0xffff) as u16
+    effective_weather_density_at(clock_density, density_mult, [0x100; 4], (0, 0), (0, 0))
+}
+
+fn parse_weather_spatial_density(part_raw: &[u8]) -> [i16; 4] {
+    if part_raw.len() < 0x3c {
+        return [0x100; 4];
+    }
+    [
+        i16::from_be_bytes([part_raw[0x34], part_raw[0x35]]),
+        i16::from_be_bytes([part_raw[0x36], part_raw[0x37]]),
+        i16::from_be_bytes([part_raw[0x38], part_raw[0x39]]),
+        i16::from_be_bytes([part_raw[0x3a], part_raw[0x3b]]),
+    ]
 }
 
 pub(super) fn target_weather_count(def_count: i16, eff_density: u16) -> usize {
@@ -910,6 +973,7 @@ pub(super) struct M3WeatherSplashEmitter {
 pub(super) struct M3WeatherRain {
     pub(super) atlas: TextureAtlas,
     pub(super) def: crate::particles::ParticleDefinition,
+    pub(super) spatial_density: [i16; 4],
     pub(super) spri: CachedSpri,
     pub(super) splash: Option<M3WeatherSplashEmitter>,
     pub(super) instances_buf: DynamicBillboardBuffer,
@@ -1049,6 +1113,7 @@ impl M3WeatherRain {
         let weather_id = map.mesh.weather_tag?;
         let part_raw = tag_data(&map.archive, b"part", weather_id)?;
         let def = crate::particles::ParticleDefinition::parse_m3(&part_raw)?;
+        let spatial_density = parse_weather_spatial_density(&part_raw);
         let mut images = Vec::new();
         let mut offsets = Vec::new();
         let spri = load_spri_into_atlas(
@@ -1081,6 +1146,7 @@ impl M3WeatherRain {
         Some(Self {
             atlas,
             def,
+            spatial_density,
             spri,
             splash,
             instances_buf: DynamicBillboardBuffer::default(),
@@ -1112,7 +1178,19 @@ impl M3WeatherRain {
         let clock_density = snapshot.and_then(|s| s.particle_clock_density);
         let density_mult = snapshot.map_or(0x100, |s| s.particle_density_mult);
         let wind = snapshot.map_or([0, 0, 0], |s| s.wind_velocity);
-        let eff_density = effective_weather_density(clock_density, density_mult);
+        let cw = i32::from(mesh.cell_width);
+        let ch = i32::from(mesh.cell_height);
+        let half_w = f32::from(mesh.cell_width) * 0.5;
+        let half_d = f32::from(mesh.cell_height) * 0.5;
+        let obs_col = (half_w - camera_eye[0]).floor() as i32;
+        let obs_row = (camera_eye[2] + half_d).floor() as i32;
+        let eff_density = effective_weather_density_at(
+            clock_density,
+            density_mult,
+            self.spatial_density,
+            (mesh.cell_width, mesh.cell_height),
+            (obs_col, obs_row),
+        );
         let count = target_weather_count(self.def.count, eff_density);
 
         let top = f32::from(self.def.top) / 512.0;
@@ -1173,6 +1251,21 @@ impl M3WeatherRain {
                 + (rx * M3_WEATHER_BOX_CELLS - vx * t - box_x0).rem_euclid(M3_WEATHER_BOX_CELLS);
             let wz = box_z0
                 + (rz * M3_WEATHER_BOX_CELLS + vz * t - box_z0).rem_euclid(M3_WEATHER_BOX_CELLS);
+            if cw > 0 && ch > 0 {
+                let col = (half_w - wx).floor() as i32;
+                let row = (wz + half_d).floor() as i32;
+                if col < 0 || col >= cw || row < 0 || row >= ch {
+                    continue;
+                }
+                let cell_idx = (row as usize) * (cw as usize) + (col as usize);
+                if mesh
+                    .cells
+                    .get(cell_idx)
+                    .is_some_and(|c| (c.flags & 0x4000) != 0)
+                {
+                    continue;
+                }
+            }
             let ly = floor + (ry * height_span + vy * t).rem_euclid(height_span);
             let wy = camera_target[1] + ly;
 
@@ -1347,12 +1440,47 @@ pub(super) struct DetachedLpgr {
     pub(super) loli_tag: Option<FourCC>,
 }
 
+pub(super) struct DetachedLight {
+    pub(super) world_pos: [f32; 3],
+    pub(super) z_offset: f32,
+    pub(super) phase: f32,
+    pub(super) loli_tag: FourCC,
+    pub(super) age_ticks: u32,
+    pub(super) fade_in_ticks: u32,
+    pub(super) hold_ticks: u32,
+    pub(super) fade_out_ticks: u32,
+}
+
+impl DetachedLight {
+    pub(super) fn intensity_scale(&self) -> f32 {
+        let total = self.fade_in_ticks + self.hold_ticks + self.fade_out_ticks;
+        if total == 0 || self.age_ticks >= total {
+            return 0.0;
+        }
+        if self.fade_in_ticks > 0 && self.age_ticks < self.fade_in_ticks {
+            ((self.age_ticks + 1) as f32 / self.fade_in_ticks as f32).clamp(0.0, 1.0)
+        } else if self.age_ticks < self.fade_in_ticks + self.hold_ticks {
+            1.0
+        } else if self.fade_out_ticks > 0 {
+            let elapsed = self.age_ticks - self.fade_in_ticks - self.hold_ticks;
+            (1.0 - elapsed as f32 / self.fade_out_ticks as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub(super) fn is_alive(&self) -> bool {
+        self.age_ticks < self.fade_in_ticks + self.hold_ticks + self.fade_out_ticks
+    }
+}
+
 pub(super) struct M3DynamicEffects {
     pub(super) images: Vec<image::RgbaImage>,
     pub(super) offsets: Vec<(i16, i16)>,
     pub(super) spri_cache: HashMap<FourCC, Option<CachedSpri>>,
     pub(super) groups: HashMap<DynamicLpgrKey, (FourCC, LpgrGroup)>,
     pub(super) detached_groups: Vec<DetachedLpgr>,
+    pub(super) detached_standalone_lights: Vec<DetachedLight>,
     pub(super) last_tick: Option<u32>,
     pub(super) atlas: Option<TextureAtlas>,
     pub(super) dirty: bool,
@@ -1369,6 +1497,7 @@ impl M3DynamicEffects {
             spri_cache: HashMap::new(),
             groups: HashMap::new(),
             detached_groups: Vec::new(),
+            detached_standalone_lights: Vec::new(),
             last_tick: None,
             atlas: None,
             dirty: false,
@@ -1381,6 +1510,7 @@ impl M3DynamicEffects {
     pub(super) fn reset(&mut self) {
         self.groups.clear();
         self.detached_groups.clear();
+        self.detached_standalone_lights.clear();
         self.last_tick = None;
     }
 
@@ -1406,6 +1536,8 @@ impl M3DynamicEffects {
         chain: &LpgrChainInfo,
         owner_color: Option<[u8; 3]>,
         seed_base: u32,
+        start_fade_out: bool,
+        target_bounds: Option<LpgrTargetBounds>,
     ) {
         let origin_fixed = lpgr_world_to_fixed(mesh, world_pos);
         for (chain_idx, desc) in chain.sprites.iter().copied().enumerate() {
@@ -1419,7 +1551,7 @@ impl M3DynamicEffects {
                 .wrapping_mul(0x9e37_79b9)
                 .wrapping_add((chain_idx as u32).wrapping_mul(0x85eb_ca6b))
                 ^ 0x1339_0001;
-            let group = LpgrGroup::new(
+            let mut group = LpgrGroup::new_with_target_bounds(
                 desc.def,
                 desc.phys,
                 spri_def,
@@ -1427,32 +1559,69 @@ impl M3DynamicEffects {
                 facing,
                 owner_color,
                 seed,
+                target_bounds,
             );
-            let loli_tag = chain
+            if start_fade_out {
+                group.begin_fade_out();
+            }
+            let light_match = chain
                 .lights
                 .iter()
-                .find_map(|&(sidx, loli)| (sidx == Some(chain_idx)).then_some(loli));
+                .find(|l| l.sprite_idx == Some(chain_idx));
             self.detached_groups.push(DetachedLpgr {
                 world_pos,
-                z_offset: chain.z_offset,
+                z_offset: light_match.map_or(chain.z_offset, |l| l.z_offset),
                 phase: (seed_base as f32) * 0.73 + (chain_idx as f32) * 0.41,
                 sprite_tag: desc.sprite_tag,
                 group,
-                loli_tag,
+                loli_tag: light_match.map(|l| l.loli_tag),
+            });
+        }
+        for (light_idx, light) in chain
+            .lights
+            .iter()
+            .copied()
+            .filter(|l| l.sprite_idx.is_none())
+            .enumerate()
+        {
+            let (fade_in, fade_out) = tag_data(archive, b"loli", light.loli_tag)
+                .and_then(|raw| LoliTag::from_bytes(&raw).ok())
+                .map_or((3u32, 30u32), |loli| {
+                    (
+                        u32::from(loli.words[0]).max(1),
+                        u32::from(loli.words[1]).max(1),
+                    )
+                });
+            let life = u32::try_from(light.lifespan_ticks.max(0)).unwrap_or(0);
+            let hold_ticks = life.saturating_sub(fade_in + fade_out).min(12);
+            self.detached_standalone_lights.push(DetachedLight {
+                world_pos,
+                z_offset: light.z_offset,
+                phase: (seed_base as f32) * 0.73 + (light_idx as f32) * 0.61,
+                loli_tag: light.loli_tag,
+                age_ticks: 0,
+                fade_in_ticks: fade_in,
+                hold_ticks,
+                fade_out_ticks: fade_out,
             });
         }
     }
 
     pub(super) fn detached_lights(
         &self,
-    ) -> impl Iterator<Item = ([f32; 3], f32, f32, FourCC)> + '_ {
-        self.detached_groups.iter().filter_map(|d| {
+    ) -> impl Iterator<Item = ([f32; 3], f32, f32, FourCC, f32)> + '_ {
+        let from_groups = self.detached_groups.iter().filter_map(|d| {
             if d.group.state == LpgrGroupState::Dead {
                 return None;
             }
             let loli = d.loli_tag?;
-            Some((d.world_pos, d.z_offset, d.phase, loli))
-        })
+            Some((d.world_pos, d.z_offset, d.phase, loli, d.group.group_fade))
+        });
+        let standalone = self.detached_standalone_lights.iter().filter_map(|l| {
+            let scale = l.intensity_scale();
+            (scale > 1e-4).then_some((l.world_pos, l.z_offset, l.phase, l.loli_tag, scale))
+        });
+        from_groups.chain(standalone)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1465,10 +1634,15 @@ impl M3DynamicEffects {
         mesh: &mandrake_tag::mesh::MeshTag,
         emitters: &[DynamicLpgrInput],
         extinguished: &mut std::collections::HashSet<DynamicLpgrKey>,
+        camera_eye: [f32; 3],
+        camera_target: [f32; 3],
         sim_tick: u32,
         render_alpha: f32,
     ) {
-        if emitters.is_empty() && self.detached_groups.is_empty() {
+        if emitters.is_empty()
+            && self.detached_groups.is_empty()
+            && self.detached_standalone_lights.is_empty()
+        {
             self.groups.clear();
             self.last_tick = Some(sim_tick);
             self.instances_buf.clear();
@@ -1487,21 +1661,31 @@ impl M3DynamicEffects {
             ));
             self.dirty = false;
         }
-        let Some(atlas) = self.atlas.as_ref() else {
-            self.instances_buf.clear();
-            return;
-        };
 
         let dt = match self.last_tick {
             None => 0,
             Some(prev) if sim_tick < prev => {
                 self.groups.clear();
                 self.detached_groups.clear();
+                self.detached_standalone_lights.clear();
                 0
             }
             Some(prev) => (sim_tick - prev).min(15),
         };
         self.last_tick = Some(sim_tick);
+
+        if dt > 0 {
+            for light in &mut self.detached_standalone_lights {
+                light.age_ticks = light.age_ticks.saturating_add(dt);
+            }
+            self.detached_standalone_lights
+                .retain(DetachedLight::is_alive);
+        }
+
+        let Some(atlas) = self.atlas.as_ref() else {
+            self.instances_buf.clear();
+            return;
+        };
 
         self.scratch_active_keys.clear();
         for (idx, inp) in emitters.iter().enumerate() {
@@ -1568,18 +1752,20 @@ impl M3DynamicEffects {
                 .retain(|d| d.group.state != LpgrGroupState::Dead);
         }
 
+        let cam_basis = camera_basis_from_eye_target(camera_eye, camera_target);
         self.scratch_instances.clear();
         for (spri_tag, group) in self.groups.values() {
             let Some(Some(spri)) = self.spri_cache.get(spri_tag) else {
                 continue;
             };
-            group.emit_billboards(
+            group.emit_billboards_oriented(
                 &spri.def,
                 |layer_idx| {
                     let frame_idx = spri.layer_frames.get(layer_idx).copied().flatten()?;
                     atlas.frames.get(frame_idx)
                 },
                 |fx, fy, fz| m3_fixed_f32_to_world(mesh, fx, fy, fz),
+                Some(cam_basis),
                 render_alpha,
                 &mut self.scratch_instances,
             );
@@ -1588,17 +1774,19 @@ impl M3DynamicEffects {
             let Some(Some(spri)) = self.spri_cache.get(&detached.sprite_tag) else {
                 continue;
             };
-            detached.group.emit_billboards(
+            detached.group.emit_billboards_oriented(
                 &spri.def,
                 |layer_idx| {
                     let frame_idx = spri.layer_frames.get(layer_idx).copied().flatten()?;
                     atlas.frames.get(frame_idx)
                 },
                 |fx, fy, fz| m3_fixed_f32_to_world(mesh, fx, fy, fz),
+                Some(cam_basis),
                 render_alpha,
                 &mut self.scratch_instances,
             );
         }
+        sort_billboards_back_to_front(&mut self.scratch_instances, camera_eye);
         let _ = billboard_renderer;
         self.instances_buf
             .upload(device, queue, &self.scratch_instances);
@@ -1617,7 +1805,59 @@ pub(super) struct ProjectileSpriVariant {
     pub(super) rotations_rad: Vec<f32>,
     pub(super) durations: Vec<u32>,
     pub(super) lifetime_ticks: u32,
+    pub(super) loop_count: i32,
     pub(super) one_shot: bool,
+    pub(super) timed_life: bool,
+}
+
+fn sample_spri_variant_at_ticks(
+    variant: &ProjectileSpriVariant,
+    age_f: f32,
+    is_contrail: bool,
+) -> Option<(usize, usize, f32)> {
+    let nkf = variant.colors.len();
+    if nkf == 0 {
+        return None;
+    }
+    if is_contrail {
+        if variant.timed_life && variant.loop_count > 0 && age_f >= variant.loop_count as f32 {
+            return None;
+        }
+        let max_loops = if variant.one_shot {
+            variant.loop_count.max(1) as f32
+        } else {
+            1.0
+        };
+        let total_life = (variant.lifetime_ticks.max(1) as f32) * max_loops;
+        if age_f >= total_life {
+            return None;
+        }
+    }
+    let span = variant.lifetime_ticks.max(1) as f32;
+    let mut rem = if variant.one_shot {
+        age_f.min(span)
+    } else {
+        age_f.rem_euclid(span)
+    };
+    let mut kf = 0usize;
+    let mut frac = 0.0f32;
+    for i in 0..nkf {
+        let d = variant.durations.get(i).copied().unwrap_or(1).max(1) as f32;
+        if rem < d || i + 1 == nkf {
+            kf = i;
+            frac = (rem / d).clamp(0.0, 1.0);
+            break;
+        }
+        rem -= d;
+    }
+    let next_kf = if kf + 1 < nkf {
+        kf + 1
+    } else if variant.one_shot {
+        kf
+    } else {
+        0
+    };
+    Some((kf, next_kf, frac))
 }
 
 #[derive(Clone)]
@@ -1735,7 +1975,9 @@ impl M3ProjectileSprites {
                             rotations_rad: anim.rotations_rad.clone(),
                             durations,
                             lifetime_ticks,
+                            loop_count: anim.loop_count,
                             one_shot: (anim.flags & 2) != 0,
+                            timed_life: (anim.flags & 4) != 0,
                         });
                     }
                     if variants.is_empty()
@@ -1752,7 +1994,9 @@ impl M3ProjectileSprites {
                             rotations_rad: vec![0.0],
                             durations: vec![12],
                             lifetime_ticks: 12,
+                            loop_count: 1,
                             one_shot: false,
+                            timed_life: false,
                         });
                     }
                     if variants.is_empty() {
@@ -1777,6 +2021,7 @@ impl M3ProjectileSprites {
         prev_snapshot: Option<&M3SimSnapshot>,
         prev_proj_lookup: &HashMap<usize, usize>,
         alpha: f32,
+        camera_eye: [f32; 3],
         camera_target: [f32; 3],
         cull_radius_sq: f32,
     ) {
@@ -1803,14 +2048,24 @@ impl M3ProjectileSprites {
                 ^ (ev.x as usize).wrapping_mul(224_682_251)
                 ^ (ev.y as usize).wrapping_mul(3_266_489_917);
             let variant = &entry.variants[hash % entry.variants.len()];
-            if age > variant.lifetime_ticks {
+            let age_f = age as f32 + alpha.clamp(0.0, 1.0);
+            let Some((i0, i1, frac)) = sample_spri_variant_at_ticks(variant, age_f, true) else {
+                continue;
+            };
+            let s0 = variant.scales.get(i0).copied().unwrap_or(1.0);
+            let s1 = variant.scales.get(i1).copied().unwrap_or(s0);
+            let kf_scale = s0 + (s1 - s0) * frac;
+            if kf_scale <= 1e-4 {
                 continue;
             }
-            let t = ((age as f32) + alpha.clamp(0.0, 1.0)) / (variant.lifetime_ticks as f32 + 1.0);
-            let kf_len = variant.colors.len().max(1);
-            let (i0, i1, frac) = keyframe_segment(&variant.durations, kf_len, t);
-            let kf_scale = sample_keyframe_scale(&variant.scales, &variant.durations, t).max(0.15);
-            let tint = sample_keyframe_color(&variant.colors, &variant.durations, t);
+            let c0 = variant.colors[i0];
+            let c1 = variant.colors[i1];
+            let tint = [
+                (c0[0] + (c1[0] - c0[0]) * frac).clamp(0.0, 1.0),
+                (c0[1] + (c1[1] - c0[1]) * frac).clamp(0.0, 1.0),
+                (c0[2] + (c1[2] - c0[2]) * frac).clamp(0.0, 1.0),
+                (c0[3] + (c1[3] - c0[3]) * frac).clamp(0.0, 1.0),
+            ];
             if tint[3] <= 0.01 && tint[0] <= 0.01 && tint[1] <= 0.01 && tint[2] <= 0.01 {
                 continue;
             }
@@ -1878,16 +2133,23 @@ impl M3ProjectileSprites {
             };
             let variant = &entry.variants[proj_idx % entry.variants.len()];
             let age_f = sim_tick.saturating_sub(birth_tick) as f32 + alpha.clamp(0.0, 1.0);
-            let span = variant.lifetime_ticks.max(1) as f32;
-            let t = if variant.one_shot {
-                (age_f / span).clamp(0.0, 1.0)
-            } else {
-                (age_f / span).fract()
+            let Some((i0, i1, frac)) = sample_spri_variant_at_ticks(variant, age_f, false) else {
+                continue;
             };
-            let kf_len = variant.colors.len().max(1);
-            let (i0, i1, frac) = keyframe_segment(&variant.durations, kf_len, t);
-            let kf_scale = sample_keyframe_scale(&variant.scales, &variant.durations, t).max(0.05);
-            let tint = sample_keyframe_color(&variant.colors, &variant.durations, t);
+            let s0 = variant.scales.get(i0).copied().unwrap_or(1.0);
+            let s1 = variant.scales.get(i1).copied().unwrap_or(s0);
+            let kf_scale = (s0 + (s1 - s0) * frac).max(0.0);
+            if kf_scale <= 1e-4 {
+                continue;
+            }
+            let c0 = variant.colors[i0];
+            let c1 = variant.colors[i1];
+            let tint = [
+                (c0[0] + (c1[0] - c0[0]) * frac).clamp(0.0, 1.0),
+                (c0[1] + (c1[1] - c0[1]) * frac).clamp(0.0, 1.0),
+                (c0[2] + (c1[2] - c0[2]) * frac).clamp(0.0, 1.0),
+                (c0[3] + (c1[3] - c0[3]) * frac).clamp(0.0, 1.0),
+            ];
             let scale = if p.scale > 0 {
                 f32::from(p.scale) / 256.0
             } else {
@@ -1954,6 +2216,7 @@ impl M3ProjectileSprites {
                 });
             }
         }
+        sort_billboards_back_to_front(&mut self.scratch_instances, camera_eye);
         self.scratch_pending = pending;
         let _ = billboard_renderer;
         self.instances_buf
@@ -2424,7 +2687,12 @@ mod tests {
 
         let torch_chain = LpgrChainInfo {
             sprites: Vec::new(),
-            lights: vec![(Some(0), FourCC(*b"02tl"))],
+            lights: vec![LpgrChainLight {
+                sprite_idx: Some(0),
+                loli_tag: FourCC(*b"02tl"),
+                z_offset: -31.0 / 512.0,
+                lifespan_ticks: 0,
+            }],
             z_offset: -31.0 / 512.0,
             dies_below_surface: true,
             dies_when_empty: true,
@@ -2554,5 +2822,67 @@ mod tests {
         cell.flags = 0x3800;
         cell.media_height = cell.physical_height;
         assert!(!cell_has_open_water(&cell));
+    }
+
+    #[test]
+    fn weather_spatial_density_matches_engine_gradient() {
+        let retail_02ra = [256, 13, 256, 256];
+        let west =
+            effective_weather_density_at(Some(0xffff), 0x100, retail_02ra, (256, 192), (16, 64));
+        let east_cave =
+            effective_weather_density_at(Some(0xffff), 0x100, retail_02ra, (256, 192), (220, 100));
+        assert!(west > 58_000, "expected heavy marsh rain, got {west}");
+        assert!(
+            east_cave < 16_000,
+            "expected strong east attenuation, got {east_cave}"
+        );
+
+        let half_y = [256, 256, 128, 128];
+        let half = effective_weather_density_at(Some(0xffff), 0x100, half_y, (256, 192), (128, 96));
+        assert_eq!(half, 0x7fff);
+
+        let stopped = effective_weather_density_at(
+            Some(0),
+            0x100,
+            [256, 256, 256, 256],
+            (256, 192),
+            (20, 64),
+        );
+        assert_eq!(stopped, 0);
+    }
+
+    #[test]
+    fn spri_contrail_sampling_honors_keyframe_durations_and_timed_life() {
+        let variant = ProjectileSpriVariant {
+            img_idx: 0,
+            base_size: [0.3, 0.3],
+            layer_img_indices: vec![0, 0, 0],
+            layer_base_sizes: vec![[0.3, 0.3]; 3],
+            layer_anchors: vec![[0.5, 0.5]; 3],
+            colors: vec![
+                [1.0, 1.0, 1.0, 0.0],
+                [1.0, 0.5, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ],
+            scales: vec![0.0, 1.0, 0.0],
+            rotations_rad: vec![0.0; 3],
+            durations: vec![4, 6, 10],
+            lifetime_ticks: 20,
+            loop_count: 8,
+            one_shot: false,
+            timed_life: true,
+        };
+        let (kf0, next0, f0) = sample_spri_variant_at_ticks(&variant, 2.0, true).expect("alive");
+        assert_eq!((kf0, next0), (0, 1));
+        assert!((f0 - 0.5).abs() < 1e-4);
+
+        let (kf1, next1, f1) = sample_spri_variant_at_ticks(&variant, 7.0, true).expect("alive");
+        assert_eq!((kf1, next1), (1, 2));
+        assert!((f1 - 0.5).abs() < 1e-4);
+
+        assert!(
+            sample_spri_variant_at_ticks(&variant, 8.0, true).is_none(),
+            "timed_life contrail must expire at loop_count ticks"
+        );
     }
 }

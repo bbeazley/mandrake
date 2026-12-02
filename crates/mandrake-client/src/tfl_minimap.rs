@@ -107,13 +107,9 @@ pub(crate) fn view_outline(
     cells: (u32, u32),
     ground: &[mandrake_tag::tfl::TflCell],
 ) -> OutlineView {
-    let view = crate::region_view::region_view_in(
-        camera,
-        crate::tfl_view::world_frame(cells),
-        size,
-        (0, 0),
-    );
-    let region = crate::tfl_view::tfl_region(camera, size, cells, ground);
+    let view =
+        crate::region_view::region_view_in(camera, crate::tfl::world_frame(cells), size, (0, 0));
+    let region = crate::tfl::tfl_region(camera, size, cells, ground);
     let (mut sum, mut n) = (0i64, 0i64);
     for row in region.first_row..=region.last_row {
         let Some(&(first, last)) = region.spans.get((row - region.first_row) as usize) else {

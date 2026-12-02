@@ -183,21 +183,24 @@ impl TflWater {
         encoder: &mut wgpu::CommandEncoder,
         (size, time): ((u32, u32), FrameTime),
         fixed: bool,
+        clock_override: Option<(f64, f32, bool)>,
     ) {
         self.shading.update(queue, time.live as i32);
         self.shading.ensure_reflection_layer(device, size);
-        let seconds = if fixed {
-            f64::from(time.live) / TICKS_PER_SECOND
-        } else {
-            self.started.elapsed().as_secs_f64()
+        let (seconds, flush_waves, override_dt) = match clock_override {
+            Some((sec, dt, flush)) => (sec, flush, Some(dt)),
+            None if fixed => (f64::from(time.live) / TICKS_PER_SECOND, true, None),
+            None => (self.started.elapsed().as_secs_f64(), false, None),
         };
         self.shading.set_wind(queue, seconds, None);
-        if fixed {
+        if flush_waves {
             self.shading.flush_waves(queue);
             self.shading.set_wind(queue, seconds, None);
         }
         if self.shading.has_ripples() {
-            let dt = if fixed {
+            let dt = if let Some(dt) = override_dt {
+                dt
+            } else if fixed {
                 (1.0 / TICKS_PER_SECOND) as f32
             } else {
                 self.last_step

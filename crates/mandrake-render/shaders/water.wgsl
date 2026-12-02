@@ -60,6 +60,12 @@ var t_submerged: texture_2d<f32>;
 @group(3) @binding(10)
 var t_submerged_height: texture_2d<f32>;
 
+@group(3) @binding(11)
+var t_smooth_floor: texture_2d<f32>;
+
+@group(3) @binding(12)
+var s_clamp_linear: sampler;
+
 struct WaterVertexOutput {
     @invariant @builtin(position) clip_position: vec4<f32>,
     @location(0) uv: vec2<f32>,

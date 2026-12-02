@@ -23,6 +23,8 @@ ui_filter = "lanczos2"
 sprite_filter = "sharp"
 sampling = "software"
 ui_scale = 200
+# 3D scene resolution scale (25..=200, 0.25..=2.0, or "native"); HUD stays at native resolution.
+# resolution_scale = 100
 # The look switches, both games.
 lighting = "on"
 fog = "on"
@@ -46,3 +48,11 @@ status_bar = "fit_width"
 # The Fallen Lords selects units by Myth II 1.8.5's rules (the shipped behaviour, stated), or
 # "tfl" by TFL 1.5's.
 selection = "myth2"
+
+[sound]
+# 3D spatial panning and Doppler across Myth II, The Fallen Lords, and Myth III (default true).
+# false uses 2D software panning and disables reverb.
+sound_3d = true
+# EAX reverb when sound_3d is on: "auto" (default: explicit map presets 1..=21 only, outdoor 0
+# maps dry), "on" (full engine EAX reverb), or "off" (dry with 3D panning).
+reverb = "auto"

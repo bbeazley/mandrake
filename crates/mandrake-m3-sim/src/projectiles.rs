@@ -74,6 +74,14 @@ pub struct M3SpriteContrailEvent {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct M3LpgrTargetBounds {
+    pub origin: [i32; 3],
+    pub radius: i16,
+    pub min_z: i16,
+    pub max_z: i16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct M3LpgrSpawnEvent {
     pub id: u64,
     pub tick: u32,
@@ -83,6 +91,8 @@ pub struct M3LpgrSpawnEvent {
     pub facing: u16,
     pub lpgr_tag: FourCC,
     pub unit_tag: Option<FourCC>,
+    pub start_fade_out: bool,
+    pub target_bounds: Option<M3LpgrTargetBounds>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +125,29 @@ impl M3ProjectileVisualEvents {
         facing: u16,
         lpgr_tag: FourCC,
         unit_tag: Option<FourCC>,
+        target_bounds: Option<M3LpgrTargetBounds>,
+    ) {
+        self.emit_lpgr_spawn_with_fade_out(
+            tick,
+            pos,
+            facing,
+            lpgr_tag,
+            unit_tag,
+            false,
+            target_bounds,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_lpgr_spawn_with_fade_out(
+        &mut self,
+        tick: u32,
+        pos: [i32; 3],
+        facing: u16,
+        lpgr_tag: FourCC,
+        unit_tag: Option<FourCC>,
+        start_fade_out: bool,
+        target_bounds: Option<M3LpgrTargetBounds>,
     ) {
         self.next_lpgr_spawn_id = self.next_lpgr_spawn_id.wrapping_add(1);
         self.lpgr_spawns.push(M3LpgrSpawnEvent {
@@ -126,6 +159,8 @@ impl M3ProjectileVisualEvents {
             facing,
             lpgr_tag,
             unit_tag,
+            start_fade_out,
+            target_bounds,
         });
     }
 }
@@ -272,6 +307,7 @@ fn adopt_dormant_projectile_object(
         woke.identifier = old.identifier;
         woke.flags |= old.flags & preserve_flag_mask;
         woke.generation = old.generation;
+        woke.skelmodel_id = old.skelmodel_id;
         woke.skmd_tag = old.skmd_tag;
         woke.is_skeletal = old.is_skeletal;
         woke.skmd_part = old.skmd_part;
@@ -408,9 +444,11 @@ pub(crate) fn spawn_projectile_with_id(
 
 struct InheritedSkmd {
     tag: FourCC,
+    skelmodel_id: u64,
     skmd_part: u16,
     txst_perm: u16,
     attached_skmd_parts: crate::setup::AttachedSkmdParts,
+    attached_skmds: Vec<crate::setup::AttachedSkmd>,
     root_used: bool,
     attached_used: Vec<bool>,
     current_state: i16,
@@ -434,9 +472,11 @@ impl InheritedSkmd {
             .map_or(so.attached_skmd_parts.len(), Vec::len);
         Some(Self {
             tag,
+            skelmodel_id: so.skelmodel_id,
             skmd_part: so.skmd_part,
             txst_perm: so.txst_perm,
             attached_skmd_parts: so.attached_skmd_parts.clone(),
+            attached_skmds: so.attached_skmds.clone(),
             root_used: false,
             attached_used: vec![false; attached_len],
             current_state: so.current_state,
@@ -490,9 +530,11 @@ pub(crate) fn spawn_projectile_inherited_attachment_with_id(
             .and_then(|pd| pd.tag.skmd_tag)
             .map(|tag| InheritedSkmd {
                 tag,
+                skelmodel_id: 0,
                 skmd_part: part,
                 txst_perm: 0,
                 attached_skmd_parts: crate::setup::AttachedSkmdParts::new(),
+                attached_skmds: Vec::new(),
                 root_used: false,
                 attached_used: Vec::new(),
                 current_state: -1,
@@ -807,6 +849,18 @@ fn spawn_projectile_with_inherited_skmd(
         }
     }
 
+    let (skelmodel_id, attached_skmds) = match inherited_same_skmd {
+        Some(inh) if inh.skelmodel_id != 0 => (inh.skelmodel_id, inh.attached_skmds.clone()),
+        _ => (
+            0,
+            crate::setup::build_initial_attached_skmds(
+                data,
+                proj.tag.skmd_tag,
+                skmd_part,
+                &attached_skmd_parts,
+            ),
+        ),
+    };
     let is_skeletal = proj
         .tag
         .skmd_tag
@@ -851,12 +905,7 @@ fn spawn_projectile_with_inherited_skmd(
             animating_scenery: false,
             sway: false,
             skmd_part,
-            attached_skmds: crate::setup::build_initial_attached_skmds(
-                data,
-                proj.tag.skmd_tag,
-                skmd_part,
-                &attached_skmd_parts,
-            ),
+            attached_skmds,
             attached_skmd_parts,
             txst_perm,
             flags: obj_flags,
@@ -876,6 +925,7 @@ fn spawn_projectile_with_inherited_skmd(
             anim_prev_facing: facing,
             cell_order,
             generation: 1,
+            skelmodel_id,
             artifact_charges: -1,
         },
     );
@@ -1202,6 +1252,48 @@ pub(crate) struct DetonationOpts {
     pub hit_object: Option<usize>,
 }
 
+pub(crate) fn emit_immediate_proj_lpgr(
+    tick: u32,
+    data: &M3Data,
+    objects: &[M3Object],
+    monsters: &[M3Monster],
+    projectiles: &[M3Projectile],
+    pidx: usize,
+    visual_events: Option<&mut M3ProjectileVisualEvents>,
+) {
+    let Some(events) = visual_events else {
+        return;
+    };
+    let proj = &projectiles[pidx];
+    let Some(lpgr_tag) = data
+        .proj_defs
+        .get(&proj.def_tag)
+        .and_then(|d| d.tag.local_proj_group)
+    else {
+        return;
+    };
+    let po = &objects[proj.object_index];
+    let unit_tag = proj.visual_owner.map(|(_, ut)| ut).or_else(|| {
+        proj.owner_monster
+            .and_then(|mi| monsters.get(mi))
+            .map(|m| m.unit_tag)
+    });
+    events.emit_lpgr_spawn_with_fade_out(
+        tick,
+        [po.x, po.y, po.z],
+        po.facing,
+        lpgr_tag,
+        unit_tag,
+        true,
+        Some(M3LpgrTargetBounds {
+            origin: [po.x, po.y, po.z],
+            radius: po.col_radius,
+            min_z: po.min_z,
+            max_z: po.max_z,
+        }),
+    );
+}
+
 fn detonate_if_immediate_depth(ctx: &mut M3SimCtx<'_>, pidx: usize, depth: usize) {
     let p_flags = ctx
         .data
@@ -1211,6 +1303,15 @@ fn detonate_if_immediate_depth(ctx: &mut M3SimCtx<'_>, pidx: usize, depth: usize
     if (p_flags & 0x8000_2000) == 0 {
         return;
     }
+    emit_immediate_proj_lpgr(
+        ctx.tick,
+        ctx.data,
+        ctx.objects,
+        ctx.monsters,
+        ctx.projectiles,
+        pidx,
+        ctx.visual_events.as_deref_mut(),
+    );
     let hit_monster = ctx.projectiles[pidx].target_monster;
     let hit_object = hit_monster.and_then(|mi| ctx.monsters.get(mi).map(|m| m.object_index));
     if (p_flags & 0x8000_0000) != 0 || hit_monster.is_some() {
@@ -1335,17 +1436,19 @@ fn spawn_projectile_group_depth(
                 .or_else(|| (obj.owner_type == 2).then_some(obj.owner_index).flatten())
                 .and_then(|mi| ctx.monsters.get(mi))
                 .map(|m| m.unit_tag);
-            events.next_lpgr_spawn_id = events.next_lpgr_spawn_id.wrapping_add(1);
-            events.lpgr_spawns.push(M3LpgrSpawnEvent {
-                id: events.next_lpgr_spawn_id,
-                tick: ctx.tick,
-                x: obj.x,
-                y: obj.y,
-                z: obj.z.wrapping_add(z_adj),
-                facing: obj.facing,
+            events.emit_lpgr_spawn(
+                ctx.tick,
+                [obj.x, obj.y, obj.z.wrapping_add(z_adj)],
+                obj.facing,
                 lpgr_tag,
                 unit_tag,
-            });
+                Some(M3LpgrTargetBounds {
+                    origin: [obj.x, obj.y, obj.z],
+                    radius: obj.col_radius,
+                    min_z: obj.min_z,
+                    max_z: obj.max_z,
+                }),
+            );
         }
     }
 

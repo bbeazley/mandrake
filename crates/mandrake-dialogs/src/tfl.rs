@@ -180,7 +180,6 @@ enum Shown {
     NetBarrier,
     NetEnd,
     NetNotice(notice::Kind),
-    Preferences,
 }
 
 const NARRATION_STYLE: BriefingStyle = BriefingStyle {
@@ -304,7 +303,6 @@ impl TflDialogs {
             Screen::Net(NetScreen::EndBarrier { .. }) => Shown::NetBarrier,
             Screen::Net(n) if let Some(kind) = notice::kind(&n) => Shown::NetNotice(kind),
             Screen::Net(n) if net::is_tfl_screen(&n) => Shown::Net,
-            Screen::Preferences(_) => Shown::Preferences,
             _ => return out,
         };
         self.stack.place((CANVAS.0 as i32, CANVAS.1 as i32));
@@ -346,8 +344,7 @@ impl TflDialogs {
             | Shown::NetLobby
             | Shown::NetBarrier
             | Shown::NetEnd
-            | Shown::NetNotice(_)
-            | Shown::Preferences => {
+            | Shown::NetNotice(_) => {
                 self.shared_frame(&screen, input, now_tick, ticks as i32, &hits, &mut out);
             }
         }
@@ -431,21 +428,6 @@ impl TflDialogs {
             Screen::MainMenu(menu) => {
                 self.main =
                     main_menu::open_with(&layout(tfl), menu, &mut self.res, &mut self.stack);
-            }
-            Screen::Preferences(prefs) => {
-                let menu = MainMenu {
-                    preferences: true,
-                    ..behind(tfl)
-                };
-                if let Some(d) = main_menu::dialog(&layout(tfl), &menu, &mut self.res) {
-                    self.stack.push(d);
-                }
-                self.shared = crate::screens::preferences::open_modal(
-                    prefs,
-                    true,
-                    &mut self.res,
-                    &mut self.stack,
-                );
             }
             Screen::NewGame(new_game) => {
                 if let Some(d) = main_menu::dialog(&layout(tfl), &behind(tfl), &mut self.res) {
@@ -794,9 +776,9 @@ impl TflSpriteCachePrompt {
         );
 
         let body: &[u8] = if is_integrated_or_cpu {
-            b"Mandrake can build a one-time sprite interpolation cache to smooth Myth: The Fallen Lords unit animations.\r\r|bIntegrated or software graphics detected:|p building the cache uses the GPU and may take several minutes.\r\rYou can change this setting anytime in Preferences (Sprite Interpolation)."
+            b"Mandrake can build a one-time sprite interpolation cache to smooth Myth: The Fallen Lords unit animations.\r\r|bIntegrated or software graphics detected:|p building the cache uses the GPU and may take several minutes.\r\rYou can change this setting anytime in the launcher (Sprite Interpolation)."
         } else {
-            b"Mandrake can build a one-time sprite interpolation cache to smooth Myth: The Fallen Lords unit animations.\r\rThis uses your GPU: it is fast on a discrete GPU, or may take several minutes on integrated graphics.\r\rYou can change this setting anytime in Preferences (Sprite Interpolation)."
+            b"Mandrake can build a one-time sprite interpolation cache to smooth Myth: The Fallen Lords unit animations.\r\rThis uses your GPU: it is fast on a discrete GPU, or may take several minutes on integrated graphics.\r\rYou can change this setting anytime in the launcher (Sprite Interpolation)."
         };
 
         let stat = FourCC(*b"stat");

@@ -113,8 +113,18 @@ pub(crate) fn load_map_sound(app: &mut ClientApp, args: &Args, ambient_tag: Opti
         eprintln!("[audio] map sounds: {}", map_sound.summary());
         let flags = sound_preference_flags(&args.archive);
         map_sound.apply_sound_preferences(flags);
+        let sound_3d = args.sound_3d_enabled();
+        let reverb_mode = args.reverb_mode();
+        map_sound.apply_sound_config(sound_3d, reverb_mode);
+        if let Some(out) = app.audio.as_ref() {
+            map_sound.sync_reverb(&out.audio);
+        }
+        let reverb_label = match map_sound.resolved_reverb_preset() {
+            Some(preset) => format!("preset {preset} ({reverb_mode:?})"),
+            None => format!("off ({reverb_mode:?})"),
+        };
         eprintln!(
-            "[audio] sound preference flags {flags}, 3D sound {}",
+            "[audio] sound preference flags {flags}, 3D sound {}, reverb {reverb_label}",
             if map_sound.manager.sound_3d {
                 "on"
             } else {
@@ -494,5 +504,13 @@ mod tests {
         assert!(voice_eligible(true, 3, 3));
         assert!(!voice_eligible(true, 0, 3));
         assert!(!voice_eligible(true, 0, -1));
+    }
+
+    #[test]
+    fn sound_preferences_default_to_3d_off_when_file_missing() {
+        let missing = Path::new("/nonexistent_mandrake_dir/tags/small install");
+        let flags = sound_preference_flags(missing);
+        assert_eq!(flags, DEFAULT_SOUND_PREFERENCE_FLAGS);
+        assert_eq!(flags & mandrake_tag::sound_manager::SOUND_PREFERENCE_3D, 0);
     }
 }

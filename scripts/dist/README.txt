@@ -1,27 +1,32 @@
-Mandrake @VERSION@ — Myth II: Soulblighter & Myth: The Fallen Lords Source Port
-===============================================================================
+Mandrake @VERSION@ — Myth II: Soulblighter, TFL & Myth III Source Port
+======================================================================
 
 Game data is NOT included. You need your own legal installation of:
   - Myth II: Soulblighter patched to 1.8.5 (https://projectmagma.net/)
-  - Myth: The Fallen Lords patched to 1.5 (optional, for --game tfl)
+  - Myth: The Fallen Lords patched to 1.5 (optional)
+  - Myth III: The Wolf Age patched to 1.3.1 / FlyingFlip (optional)
 
 Quick Start
 -----------
-1. Extract this archive directly into your Myth II folder (the folder holding
-   tags/, plugins/, recordings/, and so on):
+1. Extract this archive into your Myth II folder (the folder holding tags/,
+   plugins/, recordings/, and so on) — or into any folder of your choice:
 
      Myth II/
-       mandrake (or mandrake.exe / Mandrake.app)
+       mandrake-launcher (or mandrake-launcher.exe / Mandrake.app)
+       mandrake (or mandrake.exe)
        mandrake.original.toml
        tags/
        plugins/
        recordings/
 
-2. Double-click mandrake.exe (Windows), Mandrake.app (macOS), or ./mandrake.sh
-   (Linux / Steam Deck).
+2. Launch the graphical pre-game launcher:
+   - Windows: double-click mandrake-launcher.exe (or mandrake.exe directly)
+   - macOS: double-click Mandrake.app
+   - Linux / Steam Deck: run ./mandrake.sh (opens mandrake-launcher with no
+     arguments; passing any CLI flags launches ./mandrake directly)
 
-   If you run Mandrake from another folder, it will prompt you to select your
-   Myth II folder and save the location into mandrake.toml automatically.
+   The launcher lets you pick your Myth II / TFL / Myth III data folders,
+   choose or customize visual and control presets, and click Play.
 
 First-Launch Warnings (Unsigned Builds)
 ---------------------------------------
@@ -34,22 +39,25 @@ First-Launch Warnings (Unsigned Builds)
 Portable Settings & Cache
 -------------------------
 Mandrake is fully portable:
-- On first run, mandrake.toml is created automatically beside mandrake using
-  the Modern-Retro defaults (smooth visuals, Lanczos-2 UI, TFL smoothing).
+- Settings (mandrake.toml, launcher.toml, custom presets) live beside the
+  executables (or beside Mandrake.app on macOS).
+- On first run, Modern-Retro defaults are used (smooth visuals, Lanczos-2 UI,
+  TFL smoothing).
 - Caches (such as TFL sprite interpolation) are stored in cache/ beside
   mandrake.
-- To use the classic 1.8.5 / TFL 1.5 look instead, launch with:
-      --conf mandrake.original.toml
+- To launch mandrake directly with the classic 1.8.5 / TFL 1.5 look:
+      mandrake --conf mandrake.original.toml
 
-Playing Myth: The Fallen Lords (TFL 1.5)
-----------------------------------------
-Create a shortcut to mandrake with the launch option:
+Playing Myth: The Fallen Lords (TFL 1.5) & Myth III (1.3.1)
+-----------------------------------------------------------
+Select The Fallen Lords or Myth III in mandrake-launcher and browse to its
+folder, or launch mandrake directly with:
     --game tfl
+    --game myth3
 
-If your TFL folder is not beside mandrake, Mandrake will prompt you to pick it
-(or set [game] tfl_data = "/path/to/Myth_TFL" in mandrake.toml). On first TFL
-launch, Mandrake downloads the MIT-licensed RIFE v4.6 weights once and builds
-the sprite interpolation cache automatically.
+(On macOS, direct CLI flags go to Mandrake.app/Contents/MacOS/mandrake.)
+On first TFL launch, Mandrake downloads the MIT-licensed RIFE v4.6 weights
+once and builds the sprite interpolation cache automatically.
 
 Steam Deck (Gaming Mode)
 ------------------------
@@ -59,12 +67,14 @@ Steam Deck (Gaming Mode)
    mandrake.sh (set file filter to "All Files").
 3. Properties -> Compatibility: leave unchecked or choose "Steam Linux Runtime".
    Never force Proton (native Linux binaries will crash under Proton).
-4. Optional launch options: --game tfl  or  --conf mandrake.original.toml
+4. Leave Launch Options empty to open mandrake-launcher, or set direct flags
+   such as --game tfl, --game myth3, or --conf mandrake.original.toml to
+   skip the launcher and start the game directly.
 5. In Gaming Mode, use a mouse+keyboard Steam Input layout (trackpad as mouse).
 
 Licences
 --------
 Mandrake's source code is dual-licensed under MIT OR Apache-2.0 (LICENSE-MIT,
 LICENSE-APACHE). Third-party licences are in THIRD_PARTY_NOTICES.md.
-Myth II and Myth: The Fallen Lords game data remain the property of their
-respective owners.
+Myth II, Myth: The Fallen Lords, and Myth III game data remain the property
+of their respective owners.

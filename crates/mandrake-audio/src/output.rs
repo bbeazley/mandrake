@@ -88,6 +88,7 @@ pub fn resample_buffer_with_pitch(
 #[derive(Clone)]
 pub struct SharedAudio {
     engine: Arc<Mutex<SpatialAudioMixer>>,
+    reverb_generation: Arc<std::sync::atomic::AtomicU64>,
     device_rate: u32,
 }
 
@@ -99,6 +100,7 @@ impl SharedAudio {
         engine.master_volume = volume.max(0.0);
         Self {
             engine: Arc::new(Mutex::new(engine)),
+            reverb_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             device_rate,
         }
     }
@@ -185,8 +187,29 @@ impl SharedAudio {
 
     /// The reverb the located channels on the 3D device feed, at the device rate; `None` for none.
     pub fn set_reverb(&self, preset: Option<&ReverbPreset>) {
+        let _ = self.set_reverb_tracked(preset);
+    }
+
+    pub fn set_reverb_tracked(&self, preset: Option<&ReverbPreset>) -> u64 {
         let reverb = preset.map(|p| Reverb::new(*p, self.device_rate));
-        self.lock().set_reverb(reverb);
+        let mut engine = self.lock();
+        engine.set_reverb(reverb);
+        self.reverb_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
+    }
+
+    pub fn clear_reverb_if_generation(&self, generation: u64) {
+        let mut engine = self.lock();
+        if self
+            .reverb_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            == generation
+        {
+            engine.set_reverb(None);
+            self.reverb_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 
     /// Stop engine channel `channel`.
@@ -369,5 +392,18 @@ mod tests {
         let mut rest = vec![0.0f32; 2 * 1600];
         a.fill_stereo(&mut rest);
         assert_eq!(a.channel_status(0), EngineChannelStatus::Idle);
+    }
+
+    #[test]
+    fn reverb_generation_clears_only_matching_owner() {
+        let a = SharedAudio::new(48_000, 1.0);
+        let g1 = a.set_reverb_tracked(Some(&crate::REVERB_PRESETS[8]));
+        assert_eq!(a.reverb_preset(), Some(crate::REVERB_PRESETS[8]));
+        let g2 = a.set_reverb_tracked(Some(&crate::REVERB_PRESETS[13]));
+        assert_ne!(g1, g2);
+        a.clear_reverb_if_generation(g1);
+        assert_eq!(a.reverb_preset(), Some(crate::REVERB_PRESETS[13]));
+        a.clear_reverb_if_generation(g2);
+        assert_eq!(a.reverb_preset(), None);
     }
 }

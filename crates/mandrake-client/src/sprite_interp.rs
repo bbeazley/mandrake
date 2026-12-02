@@ -99,7 +99,7 @@ pub(crate) fn cache_base_from(
     }
     Some(
         os_cache_base?
-            .join("myth2-sourceport")
+            .join(crate::user_dirs::APP_DIR)
             .join("sprite-interp"),
     )
 }

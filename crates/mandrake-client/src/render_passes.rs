@@ -785,6 +785,35 @@ pub(crate) fn world_uniforms(
     }
 }
 
+pub(crate) fn scale_bars(bars: (i32, i32), native: (u32, u32), scaled: (u32, u32)) -> (i32, i32) {
+    if native == scaled || native.1 == 0 {
+        return bars;
+    }
+    let sy = scaled.1 as f32 / native.1 as f32;
+    (
+        (bars.0 as f32 * sy).round() as i32,
+        (bars.1 as f32 * sy).round() as i32,
+    )
+}
+
+pub(crate) fn scale_pixel_rect(
+    rect: mandrake_view::selection::PixelRect,
+    native: (u32, u32),
+    scaled: (u32, u32),
+) -> mandrake_view::selection::PixelRect {
+    if native == scaled || native.0 == 0 || native.1 == 0 {
+        return rect;
+    }
+    let sx = scaled.0 as f32 / native.0 as f32;
+    let sy = scaled.1 as f32 / native.1 as f32;
+    mandrake_view::selection::PixelRect::new(
+        (rect.left as f32 * sx).round() as i32,
+        (rect.top as f32 * sy).round() as i32,
+        (rect.right as f32 * sx).round() as i32,
+        (rect.bottom as f32 * sy).round() as i32,
+    )
+}
+
 pub(crate) fn create_depth_view(
     device: &wgpu::Device,
     width: u32,

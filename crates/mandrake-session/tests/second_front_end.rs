@@ -79,7 +79,6 @@ impl FrontEnd for PathPlayer {
                     Some(Action::QuitToMenu)
                 }
             }
-            Screen::Preferences(_) => Some(Action::CancelPreferences),
             Screen::Playing { overlay: None } | Screen::Loading | Screen::Quit => None,
         };
         self.played_sounds.extend(sounds.iter().copied());
@@ -128,9 +127,7 @@ impl FakeGame {
             | Request::Net(_)
             | Request::SaveNetPlayer(_)
             | Request::DescribeNetGame(_)
-            | Request::NetChatTo(..)
-            | Request::SavePreferences(_)
-            | Request::SaveControls(_) => {}
+            | Request::NetChatTo(..) => {}
             Request::Exit => self.exited = true,
         }
     }
@@ -193,7 +190,6 @@ fn label(screen: &Screen<'_>) -> &'static str {
         Screen::SavedGames(_) => "saved games",
         Screen::Restoring(_) => "restoring",
         Screen::Net(_) => "multiplayer",
-        Screen::Preferences(_) => "preferences",
         Screen::Quit => "quit",
     }
 }

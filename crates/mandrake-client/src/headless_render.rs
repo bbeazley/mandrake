@@ -19,7 +19,8 @@ use crate::projectile_local;
 use crate::projfx_log;
 use crate::region_view::{minimap_outline, view_bars};
 use crate::render_passes::{
-    BarTargets, PassRule, PassSkips, WorldPasses, WorldTargets, encode_bars,
+    BarTargets, PassRule, PassSkips, WorldPasses, WorldTargets, encode_bars, scale_bars,
+    scale_pixel_rect,
 };
 use crate::scenery;
 use crate::scenery_billboards::{
@@ -87,7 +88,7 @@ pub(crate) fn render_headless_frame(
     local_projectiles: Option<&projectile_local::LocalProjectiles>,
     landscape_edits: &[corpse::LandscapeEdit],
     mesh_ripple: &crate::mesh_ripple::MeshRipple,
-    ten_bit: bool,
+    (ten_bit, resolution_scale): (bool, f32),
     (hd_sprites, hd_sprite_packs): (bool, &[std::sync::Arc<TagArchive>]),
 ) -> anyhow::Result<()> {
     let camera = &crate::screenshot::frame_camera(camera);
@@ -302,12 +303,22 @@ pub(crate) fn render_headless_frame(
         let mut category2_batch = TranslucentBatch::new(&device);
         let mut reflection_batch = mandrake_render::ReflectionBatch::new(&device);
         let mut translucent_batch = TranslucentBatch::new(&device);
+        let mut scene_scale = None;
+        let scaled = mandrake_render::SceneScaleTarget::ensure(
+            &mut scene_scale,
+            &device,
+            (width, height),
+            resolution_scale,
+            config.target_format,
+            billboard_renderer.interface_format,
+        );
+        let scene_size = scaled.map_or((width, height), mandrake_render::SceneScaleTarget::size);
         let reflection_edge = reflection_soft_edge.then(|| {
             mandrake_render::ReflectionEdge::new(
                 &device,
                 &RenderPipelineConfig {
-                    width,
-                    height,
+                    width: scene_size.0,
+                    height: scene_size.1,
                     target_format: wgpu::TextureFormat::R8Unorm,
                     depth_format: Some(wgpu::TextureFormat::Depth32Float),
                 },
@@ -335,12 +346,12 @@ pub(crate) fn render_headless_frame(
                 sim,
                 world: &world,
                 camera,
-                size: (width, height),
-                bars: view_bars(&ui),
+                size: scene_size,
+                bars: scale_bars(view_bars(&ui), (width, height), scene_size),
                 animator: &unit_animator,
                 interface: &iface,
                 local_time: media::local_time(ticks),
-                band,
+                band: band.map(|b| scale_pixel_rect(b, (width, height), scene_size)),
                 gesture: None,
                 markers: markers.sprites,
                 particles: particle_field,
@@ -433,6 +444,14 @@ pub(crate) fn render_headless_frame(
             (width, height),
             gpu.billboard_renderer.interface_format,
         );
+        let world_targets = match scaled {
+            Some(s) => WorldTargets {
+                color: s.color_view(),
+                interface: s.interface_view(),
+                depth: s.depth_view(),
+            },
+            None => target.views(),
+        };
         if let Some(frames) = std::env::var("M2_WATER_TIMING")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
@@ -465,7 +484,7 @@ pub(crate) fn render_headless_frame(
                 encoder.write_timestamp(&set, 0);
                 let started = std::time::Instant::now();
                 if let Some(water) = water.as_mut() {
-                    water.ensure_reflection_layer(&device, (width, height));
+                    water.ensure_reflection_layer(&device, scene_size);
                     let seconds = f64::from(frame_index) / 60.0;
                     let wind = (sim.engine.wind.as_ref()).map(|w| w.velocity);
                     let wind = match turn {
@@ -485,7 +504,7 @@ pub(crate) fn render_headless_frame(
                 scene.encode(
                     &gpu,
                     &mut encoder,
-                    &target.views(),
+                    &world_targets,
                     terrain_tex_bg.as_ref(),
                     water.as_ref(),
                     WorldPasses {
@@ -495,6 +514,9 @@ pub(crate) fn render_headless_frame(
                     },
                     None,
                 );
+                if let Some(s) = scaled {
+                    s.blit(&mut encoder, &target.color);
+                }
                 encoder.write_timestamp(&set, 2);
                 encoder.resolve_query_set(&set, 0..3, &resolve, 0);
                 encoder.copy_buffer_to_buffer(&resolve, 0, &read, 0, 24);
@@ -527,7 +549,7 @@ pub(crate) fn render_headless_frame(
             );
         }
         if let Some(water) = water.as_mut() {
-            water.ensure_reflection_layer(&device, (width, height));
+            water.ensure_reflection_layer(&device, scene_size);
             let wind = (sim.engine.wind.as_ref()).map(|w| w.velocity);
             water.set_wind(&queue, f64::from(ticks) / 30.0, wind);
             water.flush_waves(&queue);
@@ -539,7 +561,7 @@ pub(crate) fn render_headless_frame(
         scene.encode(
             &gpu,
             &mut encoder,
-            &target.views(),
+            &world_targets,
             terrain_tex_bg.as_ref(),
             water.as_ref(),
             WorldPasses {
@@ -554,6 +576,9 @@ pub(crate) fn render_headless_frame(
             },
             None,
         );
+        if let Some(s) = scaled {
+            s.blit(&mut encoder, &target.color);
+        }
         let interface_view = &target.interface;
 
         if let Some(hud) = hud {
@@ -718,21 +743,30 @@ impl Offscreen {
         }
     }
 
-    pub(crate) fn read(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        mut encoder: wgpu::CommandEncoder,
-    ) -> anyhow::Result<Vec<u8>> {
+    pub(crate) fn create_staging_buffer(&self, device: &wgpu::Device) -> wgpu::Buffer {
         let (width, height) = (self.texture.width(), self.texture.height());
         let pixel = self.texture.format().block_copy_size(None).unwrap_or(4);
         let bytes_per_row = (width * pixel).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Staging Buffer"),
             size: u64::from(bytes_per_row) * u64::from(height),
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        })
+    }
+
+    pub(crate) fn read_into(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut encoder: wgpu::CommandEncoder,
+        staging: &wgpu::Buffer,
+        out: &mut Vec<u8>,
+    ) -> anyhow::Result<()> {
+        let (width, height) = (self.texture.width(), self.texture.height());
+        let pixel = self.texture.format().block_copy_size(None).unwrap_or(4);
+        let row_bytes = (width * pixel) as usize;
+        let bytes_per_row = (width * pixel).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
@@ -741,7 +775,7 @@ impl Offscreen {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
+                buffer: staging,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(bytes_per_row),
@@ -763,12 +797,30 @@ impl Offscreen {
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv()??;
         let data = slice.get_mapped_range()?;
-        let mut pixels = Vec::with_capacity((width * height * pixel) as usize);
-        for row in data.chunks_exact(bytes_per_row as usize) {
-            pixels.extend_from_slice(&row[..(width * pixel) as usize]);
+        let total = row_bytes * height as usize;
+        out.clear();
+        out.reserve(total);
+        if bytes_per_row as usize == row_bytes {
+            out.extend_from_slice(&data[..total]);
+        } else {
+            for row in data.chunks_exact(bytes_per_row as usize) {
+                out.extend_from_slice(&row[..row_bytes]);
+            }
         }
         drop(data);
         staging.unmap();
+        Ok(())
+    }
+
+    pub(crate) fn read(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: wgpu::CommandEncoder,
+    ) -> anyhow::Result<Vec<u8>> {
+        let staging = self.create_staging_buffer(device);
+        let mut pixels = Vec::new();
+        self.read_into(device, queue, encoder, &staging, &mut pixels)?;
         Ok(pixels)
     }
 }

@@ -21,8 +21,9 @@ pub use lightning::{
 };
 pub use lpgr::{
     LPGR_FLAG_DECREMENT_TARGET_ON_DEATH, LPGR_FLAG_DIES_BELOW_SURFACE, LPGR_FLAG_DIES_WHEN_EMPTY,
-    LPGR_FLAG_USE_OWNER_COLOR, LocalRng, LpgrDef, LpgrGroup, LpgrGroupState, LpgrParticle,
-    M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, PhysDef, SpriAnimDef, SpriDef, SpriLayerDef,
+    LPGR_FLAG_RADIAL_ROTATION, LPGR_FLAG_USE_OWNER_COLOR, LocalRng, LpgrDef, LpgrGroup,
+    LpgrGroupState, LpgrParticle, LpgrTargetBounds, M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, PhysDef,
+    SpriAnimDef, SpriDef, SpriLayerDef,
 };
 pub use model::{M3GpuStaticPart, M3LightUniforms, M3ModelRenderer, M3ModelUniforms};
 pub use selection::{

@@ -141,6 +141,7 @@ pub struct M3MonsterSnapshot {
     pub monster_index: usize,
     pub monster_id: i16,
     pub object_index: usize,
+    pub skelmodel_id: u64,
     pub x: i32,
     pub y: i32,
     pub z: i32,
@@ -169,6 +170,7 @@ pub struct M3MonsterSnapshot {
     pub blend_weight: f32,
     pub scale: i16,
     pub action: u8,
+    pub ammo_remaining: i8,
     pub kills: u32,
     pub damage_dealt: u32,
     pub damage_taken: u32,
@@ -178,6 +180,7 @@ pub struct M3MonsterSnapshot {
 pub struct M3ProjectileSnapshot {
     pub object_index: usize,
     pub object_generation: u32,
+    pub skelmodel_id: u64,
     pub x: i32,
     pub y: i32,
     pub z: i32,
@@ -413,6 +416,7 @@ impl M3Sim {
                     monster_index: mi,
                     monster_id: m.identifier,
                     object_index: m.object_index,
+                    skelmodel_id: obj.skelmodel_id,
                     x: obj.x,
                     y: obj.y,
                     z: obj.z,
@@ -449,6 +453,7 @@ impl M3Sim {
                     blend_weight: obj.blend_weight.clamp(0.0, 1.0),
                     scale: obj.scale,
                     action: m.action,
+                    ammo_remaining: m.ammo_remaining,
                     kills: m.kills,
                     damage_dealt: m.damage_dealt,
                     damage_taken: m.damage_taken,
@@ -514,6 +519,7 @@ impl M3Sim {
             M3ProjectileSnapshot {
                 object_index,
                 object_generation: obj.generation,
+                skelmodel_id: obj.skelmodel_id,
                 x: obj.x,
                 y: obj.y,
                 z: obj.z,
@@ -833,5 +839,20 @@ impl M3Sim {
             teams: by_team.into_values().collect(),
             units,
         }
+    }
+
+    pub fn non_ambient_survivors(&self, team: i16) -> u32 {
+        self.monsters
+            .iter()
+            .filter(|m| {
+                m.alive
+                    && m.team == team
+                    && !self
+                        .data
+                        .monster_defs
+                        .get(&m.monster_tag)
+                        .is_some_and(|d| matches!(d.i16_at(0x1b6), 5 | 6))
+            })
+            .count() as u32
     }
 }

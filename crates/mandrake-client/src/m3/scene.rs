@@ -83,7 +83,7 @@ pub(super) type LpgrLightEntry = (
     f32,
     std::sync::Arc<LpgrChainInfo>,
 );
-pub(super) type DetachedLightEntry = ([f32; 3], f32, f32, FourCC);
+pub(super) type DetachedLightEntry = ([f32; 3], f32, f32, FourCC, f32);
 
 pub(super) fn flicker_multiplier(t_sec: f32, phase: f32) -> f32 {
     0.92 + 0.08 * (t_sec * 11.0 + phase * 2.7).sin() + 0.05 * (t_sec * 19.0 + phase * 5.3).cos()
@@ -621,7 +621,7 @@ impl M3GpuScene {
             .and_then(|raw| LoliTag::from_bytes(&raw).ok())
             .or_else(|| {
                 let chain = walk_lpgr_chain(archive, tag_id);
-                let (_, first) = *chain.lights.first()?;
+                let first = chain.lights.first()?.loli_tag;
                 let raw = tag_data(archive, b"loli", first)?;
                 LoliTag::from_bytes(&raw).ok()
             })
@@ -1183,6 +1183,7 @@ impl M3GpuScene {
         snapshot: Option<&M3SimSnapshot>,
         prev_snapshot: Option<&M3SimSnapshot>,
         alpha: f32,
+        cam_eye: [f32; 3],
         cam_target: [f32; 3],
         cull_radius_sq: f32,
         sim_tick: u32,
@@ -1590,7 +1591,16 @@ impl M3GpuScene {
                 visible_dynamic.push((slot_cursor, skmd_idx, part_idx, pose_ref));
                 slot_cursor += 1;
 
-                let owner = DynamicEffectOwner::Monster(m.monster_id);
+                let owner = if m.skelmodel_id != 0 {
+                    DynamicEffectOwner::SkelModel(m.skelmodel_id)
+                } else {
+                    DynamicEffectOwner::Monster(m.monster_id)
+                };
+                let effect_seed = if m.skelmodel_id != 0 {
+                    m.skelmodel_id as usize
+                } else {
+                    m.monster_index
+                };
                 self.collect_part_lpgrs(
                     owner,
                     0,
@@ -1598,7 +1608,7 @@ impl M3GpuScene {
                     part_idx,
                     pose_ref,
                     matrix,
-                    m.monster_index,
+                    effect_seed,
                     pcol,
                     dynamic_lpgrs,
                 );
@@ -1610,7 +1620,7 @@ impl M3GpuScene {
                         slot: 0x1000,
                         pos: world_pos,
                         tag: BoneEffectTag::Lpgr(lpgr_tag),
-                        phase: (m.monster_index as f32) * 1.73 + 0.37,
+                        phase: (effect_seed as f32) * 1.73 + 0.37,
                         owner_color: pcol,
                     });
                 }
@@ -1628,7 +1638,7 @@ impl M3GpuScene {
                     scol,
                     &m.attached_skmd_parts,
                     Some(&m.attached_skmds),
-                    m.monster_index,
+                    effect_seed,
                     sim_tick,
                     0,
                     &mut slot_cursor,
@@ -1706,8 +1716,13 @@ impl M3GpuScene {
                 let mut model_u = M3ModelUniforms::from_matrix(matrix);
                 model_u.tint[3] = fade_alpha;
                 self.ensure_dynamic_slot(device, queue, slot_cursor, &model_u);
+                let effect_seed = if p.skelmodel_id != 0 {
+                    p.skelmodel_id as usize
+                } else {
+                    proj_idx
+                };
                 let part_idx =
-                    self.skmd_cache[skmd_idx].pick_part_index(p.skmd_part as i16, proj_idx);
+                    self.skmd_cache[skmd_idx].pick_part_index(p.skmd_part as i16, effect_seed);
                 let pose_ref = if let Some(cur_anim) = p.anim_index {
                     let frame_count = self.skmd_cache[skmd_idx]
                         .skan
@@ -1770,7 +1785,11 @@ impl M3GpuScene {
                 }
                 slot_cursor += 1;
 
-                let owner = DynamicEffectOwner::Projectile(p.object_index);
+                let owner = if p.skelmodel_id != 0 {
+                    DynamicEffectOwner::SkelModel(p.skelmodel_id)
+                } else {
+                    DynamicEffectOwner::Projectile(p.object_index)
+                };
                 self.collect_part_lpgrs(
                     owner,
                     0,
@@ -1778,7 +1797,7 @@ impl M3GpuScene {
                     part_idx,
                     pose_ref,
                     matrix,
-                    proj_idx,
+                    effect_seed,
                     pcol,
                     dynamic_lpgrs,
                 );
@@ -1796,7 +1815,7 @@ impl M3GpuScene {
                     scol,
                     &p.attached_skmd_parts,
                     Some(&p.attached_skmds),
-                    proj_idx,
+                    effect_seed,
                     sim_tick,
                     0,
                     &mut slot_cursor,
@@ -1814,6 +1833,7 @@ impl M3GpuScene {
                 interp_prev,
                 &self.prev_proj_lookup,
                 alpha,
+                cam_eye,
                 cam_target,
                 cull_radius_sq,
             );
@@ -1864,6 +1884,14 @@ impl M3GpuScene {
                     ));
                 let seed = self.next_detached_seed;
                 self.next_detached_seed = self.next_detached_seed.wrapping_add(1);
+                let target_bounds =
+                    ev.target_bounds
+                        .map(|tb| mandrake_m3_render::LpgrTargetBounds {
+                            origin_fixed: tb.origin,
+                            radius: tb.radius,
+                            min_z: tb.min_z,
+                            max_z: tb.max_z,
+                        });
                 self.dynamic_effects.spawn_detached(
                     &map.archive,
                     &map.mesh.mesh,
@@ -1872,6 +1900,8 @@ impl M3GpuScene {
                     &chain,
                     owner_color,
                     seed,
+                    ev.start_fade_out,
+                    target_bounds,
                 );
                 spawned_lpgr_tags_this_step.push(ev.lpgr_tag);
             }
@@ -1918,12 +1948,22 @@ impl M3GpuScene {
                     && let Some(lpgr_tag) =
                         self.resolve_proj_contrail_lpgr(&map.archive, p.proj_tag)
                 {
+                    let contrail_owner = if p.skelmodel_id != 0 {
+                        DynamicEffectOwner::SkelModel(p.skelmodel_id)
+                    } else {
+                        DynamicEffectOwner::Projectile(p.object_index)
+                    };
+                    let contrail_seed = if p.skelmodel_id != 0 {
+                        p.skelmodel_id as usize
+                    } else {
+                        proj_idx
+                    };
                     dynamic_lpgrs.push(DynamicBoneEffect {
-                        owner: DynamicEffectOwner::Projectile(p.object_index),
+                        owner: contrail_owner,
                         slot: 0x2000,
                         pos: world_pos,
                         tag: BoneEffectTag::Lpgr(lpgr_tag),
-                        phase: (proj_idx as f32) * 1.37 + 0.19,
+                        phase: (contrail_seed as f32) * 1.37 + 0.19,
                         owner_color: pcol,
                     });
                 }
@@ -1957,6 +1997,8 @@ impl M3GpuScene {
                             &chain,
                             owner_color,
                             seed,
+                            false,
+                            None,
                         );
                     }
                     self.scratch_next_projectiles = prev_active;
@@ -2030,27 +2072,35 @@ impl M3GpuScene {
             &map.mesh.mesh,
             &dynamic_emitters,
             &mut self.extinguished_lpgrs,
+            cam_eye,
+            cam_target,
             sim_tick,
             alpha,
         );
         self.scratch_dynamic_emitters = dynamic_emitters;
 
-        for ((owner, lpgr_tag, slot), pos, z_offset, phase, chain) in lpgr_lights.drain(..) {
-            for &(sprite_idx, loli_id) in &chain.lights {
-                if let Some(chain_idx) = sprite_idx
+        for ((owner, lpgr_tag, slot), pos, _chain_z_offset, phase, chain) in lpgr_lights.drain(..) {
+            for light in &chain.lights {
+                if let Some(chain_idx) = light.sprite_idx
                     && self
                         .extinguished_lpgrs
                         .contains(&(owner, lpgr_tag, slot, chain_idx))
                 {
                     continue;
                 }
-                if let Some((lp, flickers)) = self.resolve_loli_light(&map.archive, loli_id) {
+                if let Some((lp, flickers)) = self.resolve_loli_light(&map.archive, light.loli_tag)
+                {
                     let mut intensity = lp.intensity * 1.45;
                     if flickers {
                         intensity *= flicker_multiplier(t_sec, phase);
                     }
                     let pl = PointLight {
-                        pos: [pos[0], pos[1] + z_offset + 0.25, pos[2], lp.radius_cells],
+                        pos: [
+                            pos[0],
+                            pos[1] + light.z_offset + 0.25,
+                            pos[2],
+                            lp.radius_cells,
+                        ],
                         color: [lp.color[0], lp.color[1], lp.color[2], intensity],
                     };
                     candidate_lights.push((light_sort_key(&pl, cam_target), pl));
@@ -2061,9 +2111,9 @@ impl M3GpuScene {
         let mut detached_lights = std::mem::take(&mut self.scratch_detached_lights);
         detached_lights.clear();
         detached_lights.extend(self.dynamic_effects.detached_lights());
-        for (pos, z_offset, phase, loli_id) in detached_lights.drain(..) {
+        for (pos, z_offset, phase, loli_id, fade_scale) in detached_lights.drain(..) {
             if let Some((lp, flickers)) = self.resolve_loli_light(&map.archive, loli_id) {
-                let mut intensity = lp.intensity * 1.45;
+                let mut intensity = lp.intensity * 1.45 * fade_scale;
                 if flickers {
                     intensity *= flicker_multiplier(t_sec, phase);
                 }
@@ -2468,10 +2518,54 @@ impl M3GpuScene {
         ground_markers: &[M3GroundMarkerDraw],
         sim_tick: u32,
     ) -> usize {
+        self.render_scaled(
+            device,
+            queue,
+            encoder,
+            color,
+            interface,
+            depth,
+            None,
+            ui,
+            ui_filter,
+            camera,
+            map,
+            snapshot,
+            prev_snapshot,
+            alpha,
+            hud_state,
+            ground_markers,
+            sim_tick,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_scaled(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        interface: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        scene_scale: Option<&mandrake_render::SceneScaleTarget>,
+        ui: UiScale,
+        ui_filter: Option<UiFilter>,
+        camera: &Camera,
+        map: &M3Map,
+        snapshot: Option<&M3SimSnapshot>,
+        prev_snapshot: Option<&M3SimSnapshot>,
+        alpha: f32,
+        hud_state: &M3HudState,
+        ground_markers: &[M3GroundMarkerDraw],
+        sim_tick: u32,
+    ) -> usize {
         self.render_frame_id = self.render_frame_id.wrapping_add(1);
         let frame_id = self.render_frame_id;
         let alpha = alpha.clamp(0.0, 1.0);
         let (width, height) = ui.window;
+        let (scene_w, scene_h) =
+            scene_scale.map_or((width, height), mandrake_render::SceneScaleTarget::size);
         let aspect = width as f32 / height.max(1) as f32;
         let t_sec = (sim_tick as f32 - (1.0 - alpha)).max(0.0) / 30.0;
 
@@ -2513,8 +2607,13 @@ impl M3GpuScene {
         let cull_radius_sq = cull_radius * cull_radius;
 
         let mut uniforms = SceneUniforms::from_camera(camera, aspect)
-            .with_viewport(width, height)
+            .with_viewport(scene_w, scene_h)
             .with_fog(&self.fog);
+        let cam_eye = [
+            uniforms.camera_pos[0],
+            uniforms.camera_pos[1],
+            uniforms.camera_pos[2],
+        ];
         let mut candidate_lights = std::mem::take(&mut self.scratch_candidate_lights);
         candidate_lights.clear();
         self.collect_base_lights(map, snapshot, cam_target, t_sec, &mut candidate_lights);
@@ -2540,6 +2639,7 @@ impl M3GpuScene {
             snapshot,
             prev_snapshot,
             alpha,
+            cam_eye,
             cam_target,
             cull_radius_sq,
             sim_tick,
@@ -2680,18 +2780,29 @@ impl M3GpuScene {
             }
         }
 
+        let (scene_color, scene_interface, scene_depth) = match scene_scale {
+            Some(scaled) => (
+                scaled.color_view(),
+                scaled.interface_view(),
+                scaled.depth_view(),
+            ),
+            None => (color, interface, depth),
+        };
         self.encode_main_pass(
             queue,
             encoder,
-            color,
-            depth,
+            scene_color,
+            scene_depth,
             camera,
             map,
             &draw_list,
             &translucent_draw_list,
             dynamic_start,
         );
-        self.encode_billboard_pass(encoder, interface, depth);
+        self.encode_billboard_pass(encoder, scene_interface, scene_depth);
+        if let Some(scaled) = scene_scale {
+            scaled.blit(encoder, color);
+        }
 
         let draw_count = draw_list.len() + translucent_draw_list.len();
         drop(draw_list);

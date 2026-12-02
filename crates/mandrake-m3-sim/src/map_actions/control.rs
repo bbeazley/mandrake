@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use mandrake_common::FourCC;
 
 use crate::data::M3Data;
-use crate::monsters::MONS_FLAG_INACTIVE;
+use crate::monsters::{MONS_FLAG_CHASING, MONS_FLAG_HAS_TARGET, MONS_FLAG_INACTIVE};
 use crate::physics::OBJ_FLAG_INACTIVE;
 use crate::projectiles::{DEATH_NORMAL, M3Projectile};
 use crate::rng::M3Rng;
@@ -220,7 +220,8 @@ impl MapActionRuntime {
                     if matches!(invi_mode, 1..=3) {
                         let _ = rng.draw(SITE_CTRL_INVI);
                     }
-                    monsters[mi].flags |= MONS_FLAG_INACTIVE;
+                    monsters[mi].flags = (monsters[mi].flags | MONS_FLAG_INACTIVE)
+                        & !(MONS_FLAG_HAS_TARGET | MONS_FLAG_CHASING);
                     monsters[mi].target = None;
                     monsters[mi].waypoint_count = 0;
                     let oi = monsters[mi].object_index;
@@ -299,9 +300,6 @@ impl MapActionRuntime {
                         .is_some_and(crate::data::MonsterDef::is_ambient);
                     monsters[mi].controllable = monsters[mi].team == 0 && !is_ambient;
                     monsters[mi].flags2 &= !0x2;
-                    if dnat != Some(true) {
-                        monsters[mi].flags2 &= !0x8;
-                    }
                 }
             }
         }

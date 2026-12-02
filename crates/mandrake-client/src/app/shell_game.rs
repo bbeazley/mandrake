@@ -337,7 +337,13 @@ impl Myth2Scene {
         let pointer = app
             .dialog_ui()
             .to_logical(window_facts.cursor.0, window_facts.cursor.1);
-        let route = modeless_route(&event, pointer, rect, modeless_press);
+        let route = modeless_route(
+            &event,
+            pointer,
+            rect,
+            modeless_press,
+            app.controls.options.right_click_through_ui,
+        );
         if route != ModelessRoute::Game {
             let mapped = app.event_for_dialog(&event);
             menu.window_event(mapped.as_ref().unwrap_or(&event), *modifiers);
@@ -505,57 +511,6 @@ impl Myth2Scene {
                     }
                 }
                 Request::Exit => host.quit(self, event_loop),
-                Request::SavePreferences(prefs) => {
-                    if !host.args.headless
-                        && host.args.screenshot.is_none()
-                        && let Some(path) = crate::conf::in_use()
-                    {
-                        if let Err(e) = crate::conf::preferences::save_preferences(&path, &prefs) {
-                            tracing::warn!("preferences: cannot save {}: {e}", path.display());
-                        }
-                        if let Err(e) =
-                            crate::conf::preferences::save_controls(&path, &prefs.controls, false)
-                        {
-                            tracing::warn!("controls: cannot save {}: {e}", path.display());
-                        }
-                    }
-                    let mut interface = self
-                        .menu
-                        .as_ref()
-                        .map_or_else(interface_config::InterfaceConfig::defaults, |m| m.config);
-                    crate::conf::preferences::apply_to_runtime(
-                        &prefs,
-                        &mut host.args,
-                        &mut host.view,
-                        &mut interface,
-                    );
-                    crate::conf::preferences::apply_controls_to_runtime(
-                        &prefs.controls,
-                        &mut host.controls,
-                    );
-                    if let Some(menu) = self.menu.as_mut() {
-                        menu.config = interface;
-                    }
-                    if let Some(audio) = host.audio.as_ref() {
-                        let vol = f32::from(prefs.master_volume_pct.min(150)) / 100.0;
-                        audio.link().audio.set_master_volume(vol);
-                    }
-                    host.set_fullscreen(prefs.fullscreen);
-                }
-                Request::SaveControls(controls) => {
-                    if !host.args.headless
-                        && host.args.screenshot.is_none()
-                        && let Some(path) = crate::conf::in_use()
-                        && let Err(e) =
-                            crate::conf::preferences::save_controls(&path, &controls, false)
-                    {
-                        tracing::warn!("controls: cannot save {}: {e}", path.display());
-                    }
-                    crate::conf::preferences::apply_controls_to_runtime(
-                        &controls,
-                        &mut host.controls,
-                    );
-                }
                 request @ (Request::Net(_)
                 | Request::SaveNetPlayer(_)
                 | Request::DescribeNetGame(_)

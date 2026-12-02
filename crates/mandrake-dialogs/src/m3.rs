@@ -469,11 +469,7 @@ fn open_screen(
         Screen::Cutscene(data) => cutscene::open_with_fade(data, res, stack),
         Screen::Postgame(data) => (postgame::open(data, res, stack), None, None),
         Screen::CampaignEnd(data) => (postgame::open_campaign_end(data, res, stack), None, None),
-        Screen::FilmReport(data) => (
-            crate::screens::film_report::open(data, res, stack),
-            None,
-            None,
-        ),
+        Screen::FilmReport(data) => (postgame::open_film_report(data, res, stack), None, None),
         Screen::Playing {
             overlay: Some(Overlay::Paused(data)),
         } => (overlays::open_paused(data, res, stack), None, None),
@@ -484,7 +480,6 @@ fn open_screen(
         Screen::Playing { overlay: None }
         | Screen::Loading
         | Screen::Net(_)
-        | Screen::Preferences(_)
         | Screen::Quit
         | Screen::Playing {
             overlay: Some(Overlay::UnitTrading(_)),

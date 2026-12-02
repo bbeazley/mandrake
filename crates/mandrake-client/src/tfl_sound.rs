@@ -1,3 +1,4 @@
+use crate::args::ReverbMode;
 use crate::audio_out::AudioLink;
 use crate::console::SoundSubtitles;
 use crate::map_sound::{GameSounds, MapSound};
@@ -193,21 +194,25 @@ pub(crate) fn level_ambient(map: &TflMap) -> Option<(FourCC, mandrake_tag::Ambie
 }
 
 impl TflLevelSound {
-    pub(crate) fn open(
+    pub(crate) fn open_with_config(
         map: &TflMap,
         sources: &[SoundSource],
         link: Option<AudioLink>,
         flags: u16,
         rules: TflSoundRules,
+        sound_3d: bool,
+        reverb_mode: ReverbMode,
     ) -> Self {
-        let s = Self::open_with_preferences(map, sources, link, flags, rules);
+        let mut s = Self::open_with_preferences(map, sources, link, flags, rules);
+        s.apply_sound_config(sound_3d, reverb_mode);
         info!(
-            "TFL level sound: {rules:?}'s rules, sound preference flags {flags}, 3D sound {}, ambient sound {}",
+            "TFL level sound: {rules:?}'s rules, sound preference flags {flags}, 3D sound {}, reverb {:?}, ambient sound {}",
             if s.sound.manager.sound_3d {
                 "on"
             } else {
                 "off"
             },
+            s.sound.reverb_mode,
             if s.sound.manager.ambient_sound {
                 "on"
             } else {
@@ -215,6 +220,13 @@ impl TflLevelSound {
             }
         );
         s
+    }
+
+    pub(crate) fn apply_sound_config(&mut self, sound_3d: bool, reverb_mode: ReverbMode) {
+        self.sound.apply_sound_config(sound_3d, reverb_mode);
+        if let Some(link) = self.link.as_ref() {
+            self.sound.sync_reverb(&link.audio);
+        }
     }
 
     pub(crate) fn open_with_preferences(
@@ -382,6 +394,23 @@ impl TflLevelSound {
                 self.sound.manager.sources[i].volume = volume;
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn manager(&self) -> &SoundManager {
+        &self.sound.manager
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tick(
+        &mut self,
+        events: &[SoundEvent],
+        sim: Option<&TflSim>,
+        archive: &TagArchive,
+        listener: &SoundListener,
+        ticks: u32,
+    ) {
+        self.tick_with_local(events, &[], sim, archive, listener, ticks);
     }
 
     pub(crate) fn tick_with_local(
@@ -640,8 +669,17 @@ fn nearest_seen(
 
 #[cfg(test)]
 mod tests {
-
+    use super::*;
     use mandrake_tag::sound_manager::DEFAULT_SOUND_PREFERENCE_FLAGS;
+
+    use std::sync::Arc;
+
+    fn link() -> AudioLink {
+        AudioLink {
+            audio: mandrake_audio::SharedAudio::new(44_100, 1.0),
+            stats: Arc::new(crate::audio_out::CallbackStats::default()),
+        }
+    }
 
     #[test]
     fn the_default_preferences_are_the_engines() {
@@ -650,5 +688,156 @@ mod tests {
             crate::app::sound::sound_preference_flags(archive),
             DEFAULT_SOUND_PREFERENCE_FLAGS
         );
+    }
+
+    fn synthetic_soun_bytes() -> Vec<u8> {
+        let mut raw = vec![0u8; 64 + 32 + 32 + 34];
+        raw[0x06..0x08].copy_from_slice(&0xffffu16.to_be_bytes());
+        raw[0x0a..0x0c].copy_from_slice(&0x0100i16.to_be_bytes());
+        raw[0x0e..0x10].copy_from_slice(&0x0100i16.to_be_bytes());
+        raw[0x14..0x18].copy_from_slice(&96u32.to_be_bytes());
+        raw[0x18..0x1c].copy_from_slice(&66u32.to_be_bytes());
+        raw[0x24..0x28].copy_from_slice(&1u32.to_be_bytes());
+        raw[0x28..0x2c].copy_from_slice(&64u32.to_be_bytes());
+        raw[0x2c..0x30].copy_from_slice(&32u32.to_be_bytes());
+        let hdr = 96;
+        raw[hdr..hdr + 4].copy_from_slice(&1u32.to_be_bytes());
+        raw[hdr + 4..hdr + 6].copy_from_slice(&16u16.to_be_bytes());
+        raw[hdr + 6..hdr + 8].copy_from_slice(&1u16.to_be_bytes());
+        raw[hdr + 8..hdr + 10].copy_from_slice(&1u16.to_be_bytes());
+        raw[hdr + 12..hdr + 16].copy_from_slice(&0x5622_0000u32.to_be_bytes());
+        raw[hdr + 16..hdr + 20].copy_from_slice(&1u32.to_be_bytes());
+        raw[hdr + 32..hdr + 66].fill(0x5a);
+        raw
+    }
+
+    #[test]
+    fn tfl_sound_matrix_of_sound_3d_and_reverb_modes() {
+        let header = mandrake_tag::tfl::GorTagHeader {
+            name: "test".to_owned(),
+            name_bytes: [0; 32],
+            group: FourCC(*b"soun"),
+            id: FourCC(*b"test"),
+            reserved: 0,
+            version: 1,
+            unknown_2c: 0,
+            flags: 0,
+            offset: 0,
+            size: 0,
+            user_data: 0,
+        };
+        let archive = TagArchive::from_tfl_tags("synth", vec![(header, synthetic_soun_bytes())]);
+        let tfl_mesh = mandrake_tag::tfl::TflMesh {
+            landscape_tag: FourCC(*b"00tm"),
+            media_tag: None,
+            submesh_w: 4,
+            submesh_h: 4,
+            cell_width: 64,
+            cell_height: 64,
+            cells: Vec::new(),
+            palettes: Vec::new(),
+            markers: Vec::new(),
+            ambient_sound_tag: None,
+            map_action_count: 0,
+            string_list_tag: None,
+            postgame_tag: None,
+            pregame_tag: None,
+            overhead_tag: None,
+            next_mesh_tag: None,
+        };
+        let mesh = mandrake_tag::MeshTag {
+            mesh_id: FourCC(*b"00tm"),
+            landscape_tag: FourCC(*b"00tm"),
+            media_tag: FourCC(*b"00tm"),
+            submesh_w: 4,
+            submesh_h: 4,
+            cell_width: 64,
+            cell_height: 64,
+            total_cells: 0,
+            mesh_offset: 0,
+            mesh_size: 0,
+            cells: Vec::new(),
+            palette_count: 0,
+            palette_offset: 0,
+            marker_count: 0,
+            marker_offset: 0,
+            palettes: Vec::new(),
+            markers: Vec::new(),
+            string_list_tag: None,
+            overhead_tag: None,
+            pregame_story_tag: None,
+            postgame_tag: None,
+            next_mesh_id: None,
+            landscape_shading: Default::default(),
+            reverb: None,
+        };
+        let map = TflMap {
+            tfl_mesh,
+            mesh,
+            mesh_name: "test".to_owned(),
+            texture: None,
+            archive,
+            film: None,
+            film_bytes: None,
+        };
+
+        let cases = [
+            (true, ReverbMode::Auto, 0u16),
+            (true, ReverbMode::On, 0u16),
+            (true, ReverbMode::Off, 0u16),
+            (false, ReverbMode::Auto, 3u16),
+            (false, ReverbMode::On, 3u16),
+            (false, ReverbMode::Off, 3u16),
+        ];
+
+        for (sound_3d, reverb_mode, legacy_flags) in cases {
+            let link = self::link();
+            let audio = link.audio.clone();
+            audio.set_reverb(Some(&mandrake_audio::REVERB_PRESETS[8]));
+            let mut sound = TflLevelSound::open_with_config(
+                &map,
+                &[],
+                Some(link),
+                legacy_flags,
+                TflSoundRules::Myth2,
+                sound_3d,
+                reverb_mode,
+            );
+            assert_eq!(
+                sound.manager().sound_3d,
+                sound_3d,
+                "sound_3d config must override legacy preferences/sound flags"
+            );
+            assert_eq!(
+                audio.reverb_preset(),
+                None,
+                "TFL has no mesh reverb field so reverb must remain dry"
+            );
+
+            let listener = sound.listener([0x4000, 0x4000, 0], 0);
+            let event = SoundEvent {
+                tick: 1,
+                site: 0,
+                kind: SoundKind::SoundAction {
+                    action: 0,
+                    candidates: Vec::new(),
+                },
+                sound: Some(FourCC(*b"test")),
+                object: None,
+                world: Some([0x4200, 0x4000, 0]),
+                velocity: [0; 3],
+                volume: 0x100,
+            };
+            sound.tick(&[event], None, &map.archive, &listener, 1);
+            let played = sound.take_played();
+            assert_eq!(played.len(), 1);
+            let ch = played[0].channel;
+            if sound_3d {
+                assert!(audio.channel_space(ch).is_some());
+            } else {
+                assert_eq!(audio.channel_space(ch), None);
+            }
+            assert_eq!(audio.reverb_preset(), None);
+        }
     }
 }

@@ -18,10 +18,6 @@ pub enum Action {
     },
     Tutorial,
     ReplayIntro,
-    OpenPreferences,
-    SavePreferences(Box<crate::preferences::PreferencesState>),
-    SaveControls(Box<crate::preferences::ControlsPreferences>),
-    CancelPreferences,
     Quit,
     ChooseCampaign {
         index: usize,
@@ -133,8 +129,6 @@ pub enum Request {
     SaveNetPlayer(NetSettings),
     DescribeNetGame(Box<crate::films::FilmGame>),
     NetChatTo(crate::net::ChatTo, Text),
-    SavePreferences(Box<crate::preferences::PreferencesState>),
-    SaveControls(Box<crate::preferences::ControlsPreferences>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

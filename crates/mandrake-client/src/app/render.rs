@@ -6,7 +6,9 @@ use crate::interface_setup::world_frame;
 use crate::landscape_edit::apply_landscape_edit;
 use crate::model_instances::{animating_shadow_overlays, changed_animating_shadow_rects};
 use crate::region_view::{minimap_outline, view_bars};
-use crate::render_passes::{BarTargets, PassRule, WorldPasses, WorldTargets, encode_bars};
+use crate::render_passes::{
+    BarTargets, PassRule, WorldPasses, WorldTargets, encode_bars, scale_bars, scale_pixel_rect,
+};
 use crate::scenery_billboards::{
     ObjectShadow, SceneryPart, SceneryView, apply_reflection_ripples, generate_scenery_billboards,
 };
@@ -42,7 +44,7 @@ fn budget_scene(sim: &mandrake_sim::Simulation, billboards: usize, models: usize
 }
 
 #[derive(Default)]
-struct LandscapeUpload {
+pub(crate) struct LandscapeUpload {
     bytes: Vec<u8>,
     copies: Vec<(PixelRect, u64)>,
 }
@@ -52,7 +54,7 @@ impl LandscapeUpload {
         (rect.width as usize * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize)
     }
 
-    fn add(&mut self, rect: PixelRect, rgba: &[u8]) {
+    pub(crate) fn add(&mut self, rect: PixelRect, rgba: &[u8]) {
         let row = rect.width as usize * 4;
         let padded = Self::padded_row(rect);
         self.copies.push((rect, self.bytes.len() as u64));
@@ -62,7 +64,7 @@ impl LandscapeUpload {
         }
     }
 
-    fn encode(
+    pub(crate) fn encode(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -153,8 +155,9 @@ impl ClientApp {
         lap(&mut clock, Lap::Acquire);
 
         let target = window_surface::frame_texture(canvas, &frame);
+        let formats = window_surface::SurfaceFormats::of(&gpu.surface_config);
         let view = target.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(window_surface::SurfaceFormats::of(&gpu.surface_config).scene),
+            format: Some(formats.scene),
             ..Default::default()
         });
 
@@ -167,6 +170,15 @@ impl ClientApp {
         self.fog_seconds = self.fog.seconds_now();
         let local_time = media::local_time(self.sim.current_tick);
         let window = (gpu.surface_config.width, gpu.surface_config.height);
+        let scene_size = mandrake_render::SceneScaleTarget::ensure(
+            &mut gpu.scene_scale,
+            &gpu.device,
+            window,
+            self.resolution_scale,
+            formats.scene,
+            formats.interface,
+        )
+        .map_or(window, mandrake_render::SceneScaleTarget::size);
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -185,7 +197,7 @@ impl ClientApp {
 
         if let Some(water) = gpu.water.as_mut() {
             water.update(&gpu.queue, local_time);
-            water.ensure_reflection_layer(&gpu.device, window);
+            water.ensure_reflection_layer(&gpu.device, scene_size);
             water.set_wind(
                 &gpu.queue,
                 self.machine_clock.elapsed().as_secs_f64(),
@@ -256,12 +268,15 @@ impl ClientApp {
                 sim: &self.sim,
                 world: &world,
                 camera: &self.render_camera,
-                size: window,
-                bars: view_bars(&self.ui),
+                size: scene_size,
+                bars: scale_bars(view_bars(&self.ui), window, scene_size),
                 animator: &self.unit_animator,
                 interface: &self.interface,
                 local_time,
-                band: self.selection_machine.band_bounds(),
+                band: self
+                    .selection_machine
+                    .band_bounds()
+                    .map(|b| scale_pixel_rect(b, window, scene_size)),
                 gesture: self.move_gesture.as_ref(),
                 markers: &self.local_sprites,
                 particles: self.particle_field.as_ref(),
@@ -313,14 +328,22 @@ impl ClientApp {
             format: Some(myth2.billboard_renderer.interface_format),
             ..Default::default()
         });
-        scene.encode(
-            &myth2,
-            &mut encoder,
-            &WorldTargets {
+        let world_targets = match gpu.scene_scale.as_ref() {
+            Some(scaled) => WorldTargets {
+                color: scaled.color_view(),
+                interface: scaled.interface_view(),
+                depth: scaled.depth_view(),
+            },
+            None => WorldTargets {
                 color: &view,
                 interface: &interface_view,
                 depth: &gpu.depth_texture_view,
             },
+        };
+        scene.encode(
+            &myth2,
+            &mut encoder,
+            &world_targets,
             gpu.landscape.as_ref().map(|(_, t)| &t.bind_group),
             gpu.water.as_ref(),
             WorldPasses {
@@ -335,6 +358,9 @@ impl ClientApp {
             },
             timer,
         );
+        if let Some(scaled) = gpu.scene_scale.as_ref() {
+            scaled.blit(&mut encoder, &view);
+        }
         let world_readback = self
             .snapshot_wanted
             .is_some()
@@ -345,6 +371,24 @@ impl ClientApp {
             if self.hud_selection.as_ref() != Some(ids) {
                 hud.set_selection(world, ids);
                 self.hud_selection = Some(ids.clone());
+            }
+        }
+        if let Some(hud) = self.hud.as_mut() {
+            if !self.controls.options.use_control_bar_inventory {
+                if let Some(shown) = hud.exit_control_bar_inventory() {
+                    crate::region_view::VIEW_BARS.set_control_bar(shown);
+                }
+            } else if hud.control_bar_inventory_open() {
+                let monsters =
+                    crate::unit_info::selected_monsters(&self.sim.engine, &self.selected_unit_ids);
+                let inv = crate::command_bar::SelectionInventory::from_selection(
+                    &self.sim.engine,
+                    &monsters,
+                    hud.tags_lookup(),
+                    false,
+                    &self.inventory_slot_overrides,
+                );
+                hud.set_control_bar_inventory_items(inv);
             }
         }
         if let Some(hud) = self.hud.as_mut().filter(|_| !skips.interface) {
@@ -367,22 +411,51 @@ impl ClientApp {
             let now_ms = self.machine_clock.elapsed().as_millis() as i32;
             self.detach_menu
                 .follow_mode(hud.console.selection_mode, now_ms);
-            let menu = self
-                .detach_menu
-                .shown(now_ms)
-                .filter(|m| m.0 == detach::MENU_TEAMMATES);
+            let menu = self.detach_menu.shown(now_ms).filter(|m| {
+                matches!(
+                    m.0,
+                    detach::MENU_TEAMMATES
+                        | detach::MENU_ALLIANCES
+                        | detach::MENU_INVENTORY
+                        | detach::MENU_INVENTORY_EAGER_FADE
+                )
+            });
             let w = &self.sim.engine;
-            if let (Some(_), Some(stats), Some(tags)) =
-                (menu, self.sim.statistics(), hud.prompt_tags())
-            {
-                gpu.detach_menu_images.update(
-                    &gpu.overlay,
-                    &gpu.device,
-                    &gpu.queue,
-                    tags,
-                    detach::menu_rows(w, stats.statistics),
-                    hud.view_frame(),
-                );
+            if let (Some((mode, _, _)), Some(tags)) = (menu, hud.prompt_tags()) {
+                let rows = match mode {
+                    detach::MENU_TEAMMATES => self
+                        .sim
+                        .statistics()
+                        .map(|stats| detach::menu_rows(w, stats.statistics)),
+                    detach::MENU_ALLIANCES => Some(detach::alliance_menu_rows(w, &self.film_names)),
+                    detach::MENU_INVENTORY | detach::MENU_INVENTORY_EAGER_FADE => {
+                        let monsters =
+                            crate::unit_info::selected_monsters(w, &self.selected_unit_ids);
+                        crate::command_bar::SelectionInventory::from_selection(
+                            w,
+                            &monsters,
+                            hud.tags_lookup(),
+                            false,
+                            &self.inventory_slot_overrides,
+                        )
+                        .map(|inv| {
+                            let active = (mode == detach::MENU_INVENTORY_EAGER_FADE)
+                                .then(|| self.detach_menu.eager_slot());
+                            detach::inventory_menu_rows(&inv, active)
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(rows) = rows {
+                    gpu.detach_menu_images.update(
+                        &gpu.overlay,
+                        &gpu.device,
+                        &gpu.queue,
+                        tags,
+                        rows,
+                        hud.view_frame(),
+                    );
+                }
             }
             let ui = self.ui;
             let (size, origin) = world_frame(ui.logical.0, ui.logical.1);

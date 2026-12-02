@@ -381,7 +381,7 @@ mod tests {
     fn the_control_bar_is_saved_to_the_settings_file() {
         let dir = std::env::temp_dir().join(format!("m2-interface-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("myth2-sourceport").join("mandrake.toml");
+        let path = dir.join("mandrake").join("mandrake.toml");
 
         write_control_bar(&path, false).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();

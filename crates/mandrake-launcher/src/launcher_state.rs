@@ -1,0 +1,168 @@
+use std::path::Path;
+
+use mandrake_tag::tfl::Game;
+
+use crate::folders::game_cli_name;
+use crate::presets::PresetId;
+use crate::toml_patch::{Value, remove_file_keys, set_file_values};
+use crate::user_dirs::LAUNCHER_STATE_NAME;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LauncherState {
+    pub game: Game,
+    pub preset: PresetId,
+    pub myth2_preset: Option<PresetId>,
+    pub tfl_preset: Option<PresetId>,
+    pub myth3_preset: Option<PresetId>,
+    pub extra_args: String,
+}
+
+impl Default for LauncherState {
+    fn default() -> Self {
+        Self {
+            game: Game::Myth2,
+            preset: PresetId::default(),
+            myth2_preset: None,
+            tfl_preset: None,
+            myth3_preset: None,
+            extra_args: String::new(),
+        }
+    }
+}
+
+impl LauncherState {
+    pub fn load(config_dir: &Path) -> Self {
+        let path = config_dir.join(LAUNCHER_STATE_NAME);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        Self::parse(&text)
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let mut state = Self::default();
+        let Ok(doc) = toml_edit::Document::parse(text.to_owned()) else {
+            return state;
+        };
+        let Some(table) = doc.as_table().get("launcher").and_then(|i| i.as_table()) else {
+            return state;
+        };
+        if let Some(game_str) = table.get("game").and_then(|i| i.as_str())
+            && let Ok(game) = game_str.parse::<Game>()
+        {
+            state.game = game;
+        }
+        if let Some(preset_str) = table
+            .get("preset")
+            .or_else(|| table.get("last_preset"))
+            .and_then(|i| i.as_str())
+            && let Some(preset) = PresetId::parse_key(preset_str)
+        {
+            state.preset = preset;
+        }
+        if let Some(s) = table.get("myth2_preset").and_then(|i| i.as_str()) {
+            state.myth2_preset = PresetId::parse_key(s);
+        }
+        if let Some(s) = table.get("tfl_preset").and_then(|i| i.as_str()) {
+            state.tfl_preset = PresetId::parse_key(s);
+        }
+        if let Some(s) = table.get("myth3_preset").and_then(|i| i.as_str()) {
+            state.myth3_preset = PresetId::parse_key(s);
+        }
+        if let Some(extra) = table.get("extra_args").and_then(|i| i.as_str()) {
+            state.extra_args = extra.to_owned();
+        }
+        state
+    }
+
+    pub fn game_default_preset(&self, game: Game) -> Option<&PresetId> {
+        match game {
+            Game::Myth2 => self.myth2_preset.as_ref(),
+            Game::Tfl => self.tfl_preset.as_ref(),
+            Game::Myth3 => self.myth3_preset.as_ref(),
+        }
+    }
+
+    pub fn default_preset_for(&self, game: Game) -> PresetId {
+        self.game_default_preset(game).cloned().unwrap_or_default()
+    }
+
+    pub fn startup_preset(&self) -> PresetId {
+        self.game_default_preset(self.game)
+            .cloned()
+            .unwrap_or_else(|| self.preset.clone())
+    }
+
+    pub fn set_default_preset(&mut self, game: Game, preset: PresetId) {
+        match game {
+            Game::Myth2 => self.myth2_preset = Some(preset),
+            Game::Tfl => self.tfl_preset = Some(preset),
+            Game::Myth3 => self.myth3_preset = Some(preset),
+        }
+    }
+
+    pub fn on_preset_renamed(&mut self, old_name: &str, new_id: &PresetId) -> bool {
+        let mut changed = false;
+        if self.preset.custom_name() == Some(old_name) {
+            self.preset = new_id.clone();
+            changed = true;
+        }
+        for slot in [
+            &mut self.myth2_preset,
+            &mut self.tfl_preset,
+            &mut self.myth3_preset,
+        ] {
+            if slot.as_ref().and_then(PresetId::custom_name) == Some(old_name) {
+                *slot = Some(new_id.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn on_preset_deleted(&mut self, name: &str) -> bool {
+        let mut changed = false;
+        if self.preset.custom_name() == Some(name) {
+            self.preset = PresetId::default();
+            changed = true;
+        }
+        for slot in [
+            &mut self.myth2_preset,
+            &mut self.tfl_preset,
+            &mut self.myth3_preset,
+        ] {
+            if slot.as_ref().and_then(PresetId::custom_name) == Some(name) {
+                *slot = Some(PresetId::default());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn save(&self, config_dir: &Path) -> Result<(), String> {
+        let path = config_dir.join(LAUNCHER_STATE_NAME);
+        let preset_key = self.preset.serialize_key();
+        let mut set_pairs: Vec<(&str, Value)> = vec![
+            ("game", Value::from(game_cli_name(self.game))),
+            ("preset", Value::from(preset_key)),
+            ("extra_args", Value::from(self.extra_args.as_str())),
+        ];
+        let mut remove_keys: Vec<&str> = Vec::new();
+        for (key, slot) in [
+            ("myth2_preset", &self.myth2_preset),
+            ("tfl_preset", &self.tfl_preset),
+            ("myth3_preset", &self.myth3_preset),
+        ] {
+            if let Some(id) = slot {
+                set_pairs.push((key, Value::from(id.serialize_key())));
+            } else {
+                remove_keys.push(key);
+            }
+        }
+        set_file_values(&path, &["launcher"], &set_pairs)?;
+        if !remove_keys.is_empty() {
+            remove_file_keys(&path, &["launcher"], &remove_keys)?;
+        }
+        Ok(())
+    }
+}

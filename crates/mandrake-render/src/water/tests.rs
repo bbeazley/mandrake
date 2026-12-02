@@ -405,6 +405,265 @@ fn triangle_near_water_excludes_far_dry_triangles() {
     assert!(!triangle_near_water([3, 4, 5], &verts, (w, h), &info));
 }
 
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = u32::from(h & 0x8000) << 16;
+    let exp = (h >> 10) & 0x1f;
+    let frac = u32::from(h & 0x03ff);
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e = 127 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | ((e as u32) << 23) | ((m & 0x03ff) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | ((u32::from(exp) + 127 - 15) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+fn catmull_rom_reference(w: usize, h: usize, floor: &[[f32; 4]], cx: f32, cy: f32) -> f32 {
+    let weights = |t: f32| {
+        let t2 = t * t;
+        let t3 = t2 * t;
+        [
+            -0.5 * t + t2 - 0.5 * t3,
+            1.0 - 2.5 * t2 + 1.5 * t3,
+            0.5 * t + 2.0 * t2 - 1.5 * t3,
+            -0.5 * t2 + 0.5 * t3,
+        ]
+    };
+    let last_c = (w - 1) as i32;
+    let last_r = (h - 1) as i32;
+    let cx = cx.clamp(0.0, last_c as f32);
+    let cy = cy.clamp(0.0, last_r as f32);
+    let bx = cx.floor();
+    let by = cy.floor();
+    let wx = weights(cx - bx);
+    let wy = weights(cy - by);
+    let fx = bx as i32 - 1;
+    let fy = by as i32 - 1;
+    let mut sum = 0.0;
+    for (j, &wj) in wy.iter().enumerate() {
+        let r = (fy + j as i32).clamp(0, last_r) as usize;
+        for (i, &wi) in wx.iter().enumerate() {
+            let c = (fx + i as i32).clamp(0, last_c) as usize;
+            sum += wi * wj * floor[r * w + c][0];
+        }
+    }
+    sum
+}
+
+fn sample_smooth_floor_bilinear(sw: usize, sh: usize, smooth: &[u16], cx: f32, cy: f32) -> f32 {
+    let sx = (cx * SMOOTH_FLOOR_SCALE as f32).clamp(0.0, (sw - 1) as f32);
+    let sy = (cy * SMOOTH_FLOOR_SCALE as f32).clamp(0.0, (sh - 1) as f32);
+    let x0 = sx.floor() as usize;
+    let y0 = sy.floor() as usize;
+    let x1 = (x0 + 1).min(sw - 1);
+    let y1 = (y0 + 1).min(sh - 1);
+    let fx = sx - x0 as f32;
+    let fy = sy - y0 as f32;
+    let h00 = f16_to_f32(smooth[y0 * sw + x0]);
+    let h10 = f16_to_f32(smooth[y0 * sw + x1]);
+    let h01 = f16_to_f32(smooth[y1 * sw + x0]);
+    let h11 = f16_to_f32(smooth[y1 * sw + x1]);
+    let top = h00 + (h10 - h00) * fx;
+    let bot = h01 + (h11 - h01) * fx;
+    top + (bot - top) * fy
+}
+
+#[test]
+fn smooth_floor_upsample_matches_catmull_rom_on_grid_and_subcells() {
+    let (w, h) = (17u32, 13u32);
+    let floor: Vec<[f32; 4]> = (0..w * h)
+        .map(|i| {
+            let (c, r) = ((i % w) as f32, (i / w) as f32);
+            let height = 2.5 * (c * 0.45).sin() * (r * 0.35).cos() + 0.15 * c - 0.1 * r - 1.2;
+            [height, 0.0, 1.0, 1.0]
+        })
+        .collect();
+    let (sw, sh) = smooth_floor_dims(w, h);
+    assert_eq!((sw, sh), ((w - 1) * 4 + 1, (h - 1) * 4 + 1));
+    let smooth = upsample_smooth_floor(w, h, &floor);
+    assert_eq!(smooth.len(), (sw * sh) as usize);
+
+    let mut max_grid_err = 0.0f32;
+    let mut max_quarter_err = 0.0f32;
+    let mut max_subcell_err = 0.0f32;
+
+    for r in 0..h {
+        for c in 0..w {
+            let want = catmull_rom_reference(w as usize, h as usize, &floor, c as f32, r as f32);
+            let got =
+                sample_smooth_floor_bilinear(sw as usize, sh as usize, &smooth, c as f32, r as f32);
+            max_grid_err = max_grid_err.max((got - want).abs());
+        }
+    }
+    for sy in 0..sh {
+        for sx in 0..sw {
+            let cx = sx as f32 * 0.25;
+            let cy = sy as f32 * 0.25;
+            let want = catmull_rom_reference(w as usize, h as usize, &floor, cx, cy);
+            let got = sample_smooth_floor_bilinear(sw as usize, sh as usize, &smooth, cx, cy);
+            max_quarter_err = max_quarter_err.max((got - want).abs());
+        }
+    }
+    for r in 0..h - 1 {
+        for c in 0..w - 1 {
+            for &dy in &[0.125f32, 0.33, 0.625, 0.875] {
+                for &dx in &[0.125f32, 0.37, 0.625, 0.875] {
+                    let cx = c as f32 + dx;
+                    let cy = r as f32 + dy;
+                    let want = catmull_rom_reference(w as usize, h as usize, &floor, cx, cy);
+                    let got =
+                        sample_smooth_floor_bilinear(sw as usize, sh as usize, &smooth, cx, cy);
+                    max_subcell_err = max_subcell_err.max((got - want).abs());
+                }
+            }
+        }
+    }
+    for &(cx, cy) in &[(-1.5, -0.5), (w as f32 + 2.0, h as f32 + 1.0), (-0.1, 3.3)] {
+        let want = catmull_rom_reference(w as usize, h as usize, &floor, cx, cy);
+        let got = sample_smooth_floor_bilinear(sw as usize, sh as usize, &smooth, cx, cy);
+        assert!(
+            (got - want).abs() < 0.005,
+            "clamp ({cx}, {cy}): {got} vs {want}"
+        );
+    }
+
+    assert!(
+        max_grid_err < 0.002,
+        "grid vertex max error too large: {max_grid_err}"
+    );
+    assert!(
+        max_quarter_err < 0.002,
+        "quarter-cell max error too large: {max_quarter_err}"
+    );
+    assert!(
+        max_subcell_err < 0.02,
+        "sub-cell max error too large: {max_subcell_err}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn update_floor_updates_smooth_floor_texture() {
+    use std::task::{Context, Poll, Waker};
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let mut mesh = synthetic_mesh(6, 6, |_, _| -512);
+    mesh.cells[6 + 2].flags = 0x0800;
+    mesh.cells[6 + 2].media_height = 0;
+
+    let config = crate::pipeline::RenderPipelineConfig {
+        target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        width: 64,
+        height: 64,
+    };
+    let terrain = TerrainRenderer::new(&device, &queue, &config);
+    let billboards = crate::billboard::BillboardRenderer::new(&device, &queue, &config);
+    let surface = MediaSurface {
+        mesh_flags: 0,
+        wobble: MediaWobble::default(),
+    };
+    let settings = WaterSettings {
+        wind_ripples: false,
+        ripples: false,
+        ..Default::default()
+    };
+    let water = WaterShading::new(
+        &device,
+        &queue,
+        &terrain,
+        &mesh,
+        1.0,
+        surface,
+        &settings,
+        wgpu::TextureFormat::Rgba8Unorm,
+        &billboards,
+    );
+
+    let read_smooth_texel_0 = |water: &WaterShading| -> f32 {
+        let (sw, sh) = (
+            water.smooth_floor_texture.width(),
+            water.smooth_floor_texture.height(),
+        );
+        let padded_bpr = (sw * 2).div_ceil(256) * 256;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Smooth Floor Readback"),
+            size: u64::from(padded_bpr * sh),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &water.smooth_floor_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(sh),
+                },
+            },
+            wgpu::Extent3d {
+                width: sw,
+                height: sh,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let bits = u16::from_le_bytes([data[0], data[1]]);
+        drop(data);
+        staging.unmap();
+        f16_to_f32(bits)
+    };
+
+    assert!((read_smooth_texel_0(&water) - (-1.0)).abs() < 1e-3);
+    mesh.cells[0].physical_height = 1024;
+    water.update_floor(&queue, &mesh);
+    assert!((read_smooth_texel_0(&water) - 2.0).abs() < 1e-3);
+}
+
 #[test]
 #[ignore = "needs the game data; run with --ignored --nocapture"]
 fn stock_maps_report() {

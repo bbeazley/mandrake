@@ -120,6 +120,29 @@ impl MapLighting {
             tag,
         )
     }
+
+    pub(crate) fn at_map_load_headless(
+        args: &crate::args::Args,
+        mesh_tag: &MeshTag,
+        mesh_name: &str,
+    ) -> Self {
+        let config = if let Some(path) = args.conf.as_deref() {
+            let (config, _, diagnostics) = load_native(Some(path));
+            for d in &diagnostics {
+                eprintln!("lighting: {d}");
+            }
+            config
+        } else {
+            LightingConfig::defaults()
+        };
+        let tag = map_table(&config, mesh_tag.mesh_id.as_str(), mesh_name);
+        resolve_lighting(
+            args.lighting.unwrap_or_default(),
+            &config,
+            &flag_layer(args),
+            tag,
+        )
+    }
 }
 
 #[derive(Debug)]

@@ -88,6 +88,31 @@ pub(crate) struct CollectionPlan {
     pub(crate) sequences: Vec<(usize, usize)>,
 }
 
+fn view_is_interpolatable(coll: &CollectionTag, seq: &CollectionSequence, view: usize) -> bool {
+    let (sv, _) = seq.resolve_view(view);
+    let n = seq.frames_per_view as usize;
+    if n < 2 {
+        return false;
+    }
+    let mut any_opaque = false;
+    for f in 0..n {
+        let Some(fr) = seq.bitmap_index(sv, f).and_then(|i| coll.frame(i)) else {
+            return false;
+        };
+        if !fr.wide_pixels.is_empty() {
+            return false;
+        }
+        let len = fr.width as usize * fr.height as usize;
+        let Some(px) = fr.pixels.get(..len) else {
+            return false;
+        };
+        if px.iter().any(|&p| p > 0) {
+            any_opaque = true;
+        }
+    }
+    any_opaque
+}
+
 /// Discovers every TFL unit collection and its locomotion sequences (`mons` slot 1 when distinct
 /// from slot 0, plus sequences named walk/walking/run/running/move/slither/shuffle).
 pub(crate) fn discover_tfl_locomotion(archive: &TagArchive) -> Vec<CollectionPlan> {
@@ -139,6 +164,9 @@ pub(crate) fn discover_tfl_locomotion(archive: &TagArchive) -> Vec<CollectionPla
             } else {
                 n
             };
+            if !(0..stored).any(|v| view_is_interpolatable(&coll, s, v)) {
+                continue;
+            }
             seqs.push((s.index, stored));
         }
         if !seqs.is_empty() {
@@ -179,7 +207,7 @@ fn prepare_view_canvas(
         }
         let w = fr.width as usize;
         let h = fr.height as usize;
-        let mut px = fr.pixels[..w * h].to_vec();
+        let mut px = fr.pixels.get(..w * h)?.to_vec();
         let mut ox = i32::from(fr.offset_x);
         let oy = i32::from(fr.offset_y);
         if flip {
@@ -888,14 +916,12 @@ impl TflSpriteCacheGen {
             let plan = &self.missing[act.plan_idx];
 
             if act.seq_pos >= plan.sequences.len() {
-                if !act.entries.is_empty() {
-                    let path = self.cache_dir.join(cache_file_name(plan.id));
-                    if let Err(e) = write_m2si_atomic(&path, plan.hash, &act.entries) {
-                        tracing::warn!(
-                            "sprite interpolation: failed writing {}: {e}",
-                            path.display()
-                        );
-                    }
+                let path = self.cache_dir.join(cache_file_name(plan.id));
+                if let Err(e) = write_m2si_atomic(&path, plan.hash, &act.entries) {
+                    tracing::warn!(
+                        "sprite interpolation: failed writing {}: {e}",
+                        path.display()
+                    );
                 }
                 self.active = None;
                 if slice_start.elapsed() >= budget {
@@ -1114,5 +1140,74 @@ mod tests {
             "should cache rife46.m2rw beside game cache"
         );
         let _ = std::fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn view_is_interpolatable_skips_wide_transparent_and_missing_frames() {
+        use mandrake_tag::collection::{BitmapFrame, SequenceBounds};
+
+        let frame = |index: usize, pixels: Vec<u8>, wide_pixels: Vec<u16>| BitmapFrame {
+            index,
+            name: String::new(),
+            width: 2,
+            height: 1,
+            offset_x: 0,
+            offset_y: 0,
+            flags: 0,
+            pixel_data_offset: 0,
+            pixel_data_size: 0,
+            pixels,
+            wide_pixels,
+        };
+        let seq = |bitmap_indices: Vec<usize>, frames_per_view: u16| CollectionSequence {
+            index: 0,
+            name: "walk".to_string(),
+            flags: 0,
+            pixels_to_world: 1,
+            num_views: 1,
+            frames_per_view,
+            ticks_per_frame: 2,
+            key_frame: -1,
+            loop_frame: 0,
+            bitmap_indices,
+            shadow_indices: Vec::new(),
+            bounds: SequenceBounds::default(),
+        };
+        let coll = CollectionTag {
+            bitmap_count: 5,
+            pixels_to_world: 1,
+            palette: Vec::new(),
+            frames: vec![
+                frame(0, vec![0, 5], Vec::new()),
+                frame(1, vec![7, 0], Vec::new()),
+                frame(2, vec![0, 5], vec![0x0005, 0x0005]),
+                frame(3, vec![0, 0], Vec::new()),
+                frame(4, vec![0, 0], Vec::new()),
+            ],
+            sequences: Vec::new(),
+            shadow_descriptors: Vec::new(),
+            color_table: Vec::new(),
+            hue_changes: Vec::new(),
+            sequence_instance_flags: Vec::new(),
+            sequence_missing_bitmaps: Vec::new(),
+        };
+
+        assert!(view_is_interpolatable(&coll, &seq(vec![0, 1], 2), 0));
+        assert!(!view_is_interpolatable(&coll, &seq(vec![0, 2], 2), 0));
+        assert!(!view_is_interpolatable(&coll, &seq(vec![3, 4], 2), 0));
+        assert!(!view_is_interpolatable(&coll, &seq(vec![0, 99], 2), 0));
+        assert!(!view_is_interpolatable(&coll, &seq(vec![0], 1), 0));
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("m2-sprite-zero-entry-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let path = tmp_dir.join(cache_file_name(FourCC(*b"test")));
+        let hash = 0xdead_beef_cafe_babe;
+        write_m2si_atomic(&path, hash, &BTreeMap::new()).expect("write empty m2si");
+        assert_eq!(read_header_hash(&path), Some(hash));
+        let bytes = std::fs::read(&path).expect("read empty m2si");
+        let parsed = CollectionCache::parse(&bytes, hash).expect("parse empty m2si");
+        assert!(parsed.entries.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

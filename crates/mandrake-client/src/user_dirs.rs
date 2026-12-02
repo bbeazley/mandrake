@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-pub const APP_DIR: &str = "myth2-sourceport";
+pub const APP_DIR: &str = "mandrake";
 
 pub fn config_base_from(env: impl Fn(&str) -> Option<OsString>, windows: bool) -> Option<PathBuf> {
     env("XDG_CONFIG_HOME")
@@ -130,6 +130,19 @@ mod tests {
         assert_eq!(
             base(&empty_home, true),
             Some(PathBuf::from(r"C:\Users\b\AppData\Roaming"))
+        );
+        assert_eq!(APP_DIR, "mandrake");
+        assert_eq!(
+            config_dir_from(env(&[("XDG_CONFIG_HOME", "/x")]), false),
+            Some(PathBuf::from("/x/mandrake"))
+        );
+        assert_eq!(
+            config_dir_from(env(&[("HOME", "/h")]), false),
+            Some(PathBuf::from("/h/.config/mandrake"))
+        );
+        assert_eq!(
+            config_dir_from(env(&appdata_only), true),
+            Some(PathBuf::from(r"C:\Users\b\AppData\Roaming").join("mandrake"))
         );
     }
 

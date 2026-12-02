@@ -155,6 +155,7 @@ pub struct M3Object {
     pub anim_prev_facing: u16,
     pub cell_order: u32,
     pub generation: u32,
+    pub skelmodel_id: u64,
     pub artifact_charges: i8,
 }
 
@@ -579,6 +580,7 @@ pub struct DatumIds {
     pub next_monster_id: i16,
     pub next_object_id: i16,
     pub next_cell_order: u32,
+    pub next_skelmodel_id: u64,
     pub pending_impassable_updates: Vec<(i32, i32, i32, bool)>,
     pub(crate) occupied_object_ids: Box<[u64; 1024]>,
     pub(crate) lowest_free_object_slot: usize,
@@ -594,6 +596,7 @@ impl Default for DatumIds {
             next_monster_id: i16::MIN,
             next_object_id: i16::MIN,
             next_cell_order: 1,
+            next_skelmodel_id: 1,
             pending_impassable_updates: Vec::new(),
             occupied_object_ids: Box::new([0u64; 1024]),
             lowest_free_object_slot: 0,
@@ -635,6 +638,13 @@ impl DatumIds {
         let order = self.next_cell_order;
         self.next_cell_order = self.next_cell_order.wrapping_add(1);
         order
+    }
+
+    #[inline]
+    pub(crate) fn alloc_skelmodel_id(&mut self) -> u64 {
+        let id = self.next_skelmodel_id;
+        self.next_skelmodel_id = self.next_skelmodel_id.wrapping_add(1).max(1);
+        id
     }
 
     #[inline]
@@ -688,6 +698,9 @@ impl DatumIds {
     ) -> usize {
         let id = self.alloc_object_id_fast();
         obj.identifier = id;
+        if obj.skmd_tag.is_some() && obj.skelmodel_id == 0 {
+            obj.skelmodel_id = self.alloc_skelmodel_id();
+        }
         self.mark_object_id(id);
         let is_scenery = obj.scenery_tag.is_some();
         let is_anim_scenery =
@@ -818,6 +831,16 @@ pub(crate) fn alloc_object_slot(
         alloc_object_id(&mut fallback, objects)
     };
     obj.identifier = id;
+    if obj.skmd_tag.is_some() && obj.skelmodel_id == 0 {
+        let next = objects
+            .iter()
+            .map(|o| o.skelmodel_id)
+            .max()
+            .unwrap_or(0)
+            .wrapping_add(1)
+            .max(1);
+        obj.skelmodel_id = next;
+    }
     if let Some(idx) = objects.iter().position(|o| o.identifier == 0) {
         obj.generation = objects[idx].generation.wrapping_add(1);
         objects[idx] = obj;
@@ -1262,6 +1285,7 @@ fn spawn_object(
         anim_prev_facing: facing,
         cell_order: 0,
         generation: 1,
+        skelmodel_id: 0,
         artifact_charges: -1,
     }
 }

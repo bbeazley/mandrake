@@ -2,7 +2,9 @@ use crate::app::bar_reservation::BarReservation;
 use crate::app::fps_cap::{self, FpsCap, Pacer};
 use crate::app::frame_budget;
 use crate::app::game_scene::{Ended, FrameScene, GameScene, SceneFrame, SceneSetup};
+#[cfg(test)]
 use crate::app::input::myth_key;
+use crate::app::input::myth_key_for_event;
 use crate::app::sound::open_audio_device;
 use crate::app::view_settings::ViewSettings;
 use crate::args::Args;
@@ -283,16 +285,27 @@ fn is_macos_fullscreen_shortcut(code: KeyCode, modifiers: ModifiersState) -> boo
     }
 }
 
+fn is_fullscreen_shortcut_key(
+    controls: &Controls,
+    key: Option<crate::controls::MythKey>,
+    physical: Option<KeyCode>,
+    modifiers: ModifiersState,
+    os: &str,
+) -> bool {
+    if os == "macos" && physical.is_some_and(|code| is_macos_fullscreen_shortcut(code, modifiers)) {
+        return true;
+    }
+    key.is_some_and(|key| controls.toggles_fullscreen(key, binding_modifiers(modifiers)))
+}
+
+#[cfg(test)]
 fn is_fullscreen_shortcut(
     controls: &Controls,
     code: KeyCode,
     modifiers: ModifiersState,
     os: &str,
 ) -> bool {
-    if os == "macos" && is_macos_fullscreen_shortcut(code, modifiers) {
-        return true;
-    }
-    myth_key(code).is_some_and(|key| controls.toggles_fullscreen(key, binding_modifiers(modifiers)))
+    is_fullscreen_shortcut_key(controls, myth_key(code), Some(code), modifiers, os)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -758,14 +771,15 @@ impl ShellHost {
                 let pressed = match &event {
                     WindowEvent::KeyboardInput {
                         event:
-                            KeyEvent {
-                                physical_key: PhysicalKey::Code(code),
+                            key_event @ KeyEvent {
                                 state: ElementState::Pressed,
                                 repeat: false,
                                 ..
                             },
                         ..
-                    } => myth_key(*code),
+                    } => {
+                        myth_key_for_event(key_event, self.controls.options.system_keyboard_layout)
+                    }
                     _ => None,
                 };
                 let held = binding_modifiers(self.modifiers);
@@ -1185,41 +1199,28 @@ impl ShellHost {
         }
     }
 
-    pub(super) fn set_fullscreen(&mut self, fullscreen: bool) {
-        self.fullscreen_setting = fullscreen;
-        let Some(window) = &self.window else {
-            return;
-        };
-        if self.args.frame_budget.is_some() || cfg!(target_arch = "wasm32") {
-            return;
-        }
-        if is_window_fullscreen(window) != fullscreen {
-            info!("Fullscreen: {}", if fullscreen { "on" } else { "off" });
-            set_window_fullscreen(window, fullscreen);
-            if !fullscreen {
-                self.release_cursor_grab();
-            }
-        }
-    }
-
     fn fullscreen_key(&mut self, event: &WindowEvent) -> bool {
         let WindowEvent::KeyboardInput {
-            event:
-                KeyEvent {
-                    physical_key: PhysicalKey::Code(code),
-                    state,
-                    repeat,
-                    ..
-                },
-            ..
+            event: key_event, ..
         } = event
         else {
             return false;
         };
-        if !is_fullscreen_shortcut(&self.controls, *code, self.modifiers, std::env::consts::OS) {
+        let physical = match key_event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        let key = myth_key_for_event(key_event, self.controls.options.system_keyboard_layout);
+        if !is_fullscreen_shortcut_key(
+            &self.controls,
+            key,
+            physical,
+            self.modifiers,
+            std::env::consts::OS,
+        ) {
             return false;
         }
-        if *state == ElementState::Pressed && !*repeat {
+        if key_event.state == ElementState::Pressed && !key_event.repeat {
             self.toggle_fullscreen();
         }
         true

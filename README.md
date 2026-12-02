@@ -25,9 +25,9 @@ Play the full solo campaigns, load your plugins and third-party maps, host or jo
 1. **Download** the archive for your OS from the [Releases page](https://github.com/bbeazley/mandrake/releases/latest).
 2. **Extract** the archive directly into your `Myth II` folder (the folder containing `tags/`, `plugins/`, `recordings/`, etc.).
 3. **Run Mandrake:**
-   - **Windows:** double-click `mandrake.exe`
-   - **macOS:** double-click `Mandrake.app`
-   - **Linux / Steam Deck:** run `./mandrake.sh` (or `./mandrake`)
+   - **Windows:** double-click `mandrake-launcher.exe` (to pick games, data folders, presets, and controls) or `mandrake.exe` directly
+   - **macOS:** double-click `Mandrake.app` (opens the launcher)
+   - **Linux / Steam Deck:** run `./mandrake.sh` (opens `mandrake-launcher` with no arguments, or passes CLI flags directly to `./mandrake`)
 
 If you extract Mandrake into a separate folder instead, it will open a folder picker on first launch so you can point it at your `Myth II` folder — the path is saved automatically to `mandrake.toml`.
 
@@ -57,12 +57,12 @@ Mandrake is **fully portable**: its settings file (`mandrake.toml`) and caches (
 
 ## Playing *Myth: The Fallen Lords* (TFL 1.5)
 
-Mandrake plays *Myth: The Fallen Lords* from the same executable using the `--game tfl` launch flag:
+Mandrake plays *Myth: The Fallen Lords* from the same install — select **Myth: The Fallen Lords** in `mandrake-launcher`, or launch `mandrake` directly with `--game tfl`:
 
 - **Windows:** Right-click `mandrake.exe` → **Create shortcut** → right-click the shortcut → **Properties** → append `--game tfl` to the **Target** field (e.g. `"C:\Games\Myth II\mandrake.exe" --game tfl`).
-- **macOS:** Launch from Terminal or a tiny Automator/Shortcuts app:
+- **macOS:** Launch from Terminal:
   ```bash
-  open -a /path/to/Mandrake.app --args --game tfl
+  /path/to/Mandrake.app/Contents/MacOS/mandrake --game tfl
   ```
 - **Linux / Steam Deck:** Run `./mandrake.sh --game tfl`, or add `--game tfl` to the Steam shortcut's **Launch Options**.
 
@@ -74,12 +74,12 @@ If TFL isn't found automatically, Mandrake prompts you to pick your `Myth_TFL` f
 
 ## Playing *Myth III: The Wolf Age* (1.3.1)
 
-Mandrake plays *Myth III: The Wolf Age* (patched to 1.3.1 / FlyingFlip) from the same executable using the `--game myth3` launch flag:
+Mandrake plays *Myth III: The Wolf Age* (patched to 1.3.1 / FlyingFlip) from the same install — select **Myth III: The Wolf Age** in `mandrake-launcher`, or launch `mandrake` directly with `--game myth3`:
 
 - **Windows:** Right-click `mandrake.exe` → **Create shortcut** → right-click the shortcut → **Properties** → append `--game myth3` to the **Target** field (e.g. `"C:\Games\Myth II\mandrake.exe" --game myth3`).
-- **macOS:** Launch from Terminal or an Automator/Shortcuts app:
+- **macOS:** Launch from Terminal:
   ```bash
-  open -a /path/to/Mandrake.app --args --game myth3
+  /path/to/Mandrake.app/Contents/MacOS/mandrake --game myth3
   ```
 - **Linux / Steam Deck:** Run `./mandrake.sh --game myth3`, or add `--game myth3` to the Steam shortcut's **Launch Options**.
 
@@ -92,7 +92,7 @@ If Myth III isn't found automatically (via `MYTH3_DATA_DIR`, `[game] myth3_data`
 1. In Desktop Mode, extract the Linux x86_64 archive into your Myth II folder (or to `~/Games/mandrake` with your Myth II data in `~/Games/mandrake/data`).
 2. In Steam (Desktop Mode): **Games → Add a Non-Steam Game to My Library → Browse** and select `mandrake.sh` (set the file filter to *All Files*).
 3. Open **Properties → Compatibility** and leave no compatibility tool forced (or choose *Steam Linux Runtime*). **Do not use Proton** — Mandrake is a native Linux binary and will crash under Proton.
-4. *(Optional)* Add launch options such as `--game tfl`, `--game myth3`, or `--conf mandrake.original.toml`.
+4. *(Optional)* Leave **Launch Options** empty to open `mandrake-launcher`, or set flags such as `--game tfl`, `--game myth3`, or `--conf mandrake.original.toml` to launch `mandrake` directly.
 5. Switch back to Gaming Mode and select a mouse-and-keyboard Steam Input layout (e.g. *Keyboard (WASD) and Mouse* with trackpad as mouse).
 
 ---
@@ -121,8 +121,8 @@ Mandrake is written in **Rust (stable, edition 2024)**.
 ### Compile
 
 ```bash
-# Native client (outputs target/release/mandrake)
-cargo build --release --locked -p mandrake-client --bin mandrake
+# Native client and pre-game launcher (outputs target/release/mandrake and mandrake-launcher)
+cargo build --release --locked -p mandrake-client --bin mandrake -p mandrake-launcher --bin mandrake-launcher
 
 # Dedicated server & WebSocket proxy (self-hosted multiplayer)
 cargo build --release --locked -p mandrake-server --bin mandrake-server --bin mandrake-ws-proxy

@@ -30,6 +30,8 @@ pub struct TeamCombatStats {
     pub casualties: u32,
     pub damage_dealt: u32,
     pub damage_taken: u32,
+    pub weighted_damage_to: [i32; 16],
+    pub kills_to: [i32; 16],
 }
 
 fn team_has_monster_palette(data: &M3Data, team: i16, monster_tag: FourCC) -> bool {

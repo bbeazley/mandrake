@@ -67,7 +67,6 @@ pub struct Session {
     tfl_data: crate::net::DataChecksums,
     tfl: Option<Box<crate::tfl::TflGame>>,
     m3: Option<Box<crate::m3::M3Game>>,
-    preferences: crate::preferences::PreferencesState,
 }
 
 #[derive(Debug)]
@@ -118,7 +117,6 @@ enum State {
     Restoring(Restoring),
     Cutscene(Cutscene, AfterFilm),
     Net(net_flow::NetState),
-    Preferences,
     Quit,
 }
 
@@ -158,7 +156,7 @@ impl Session {
             saved_games: false,
             films: false,
             intro: false,
-            preferences: true,
+            preferences: false,
             music: catalog.menu_music.clone(),
         };
         let game = GameSetup {
@@ -198,16 +196,7 @@ impl Session {
             tfl_data: [0, mandrake_net::tfl::NO_PLUGIN],
             tfl: None,
             m3: None,
-            preferences: crate::preferences::PreferencesState::default(),
         }
-    }
-
-    pub fn set_preferences(&mut self, preferences: crate::preferences::PreferencesState) {
-        self.preferences = preferences;
-    }
-
-    pub fn preferences(&self) -> &crate::preferences::PreferencesState {
-        &self.preferences
     }
 
     pub fn set_tfl(&mut self, data: crate::net::DataChecksums) {
@@ -251,7 +240,6 @@ impl Session {
             State::Net(state) => {
                 Screen::Net(net_flow::screen(state, self.net.as_ref(), self.show_ping))
             }
-            State::Preferences => Screen::Preferences(&self.preferences),
             State::Quit => Screen::Quit,
         }
     }
@@ -313,22 +301,6 @@ impl Session {
                 Action::CloseReport => self.state = State::MainMenu,
                 action => tracing::debug!(?action, screen = "film report", "session: ignored"),
             },
-            State::Preferences => match action {
-                Action::SavePreferences(prefs) => {
-                    self.preferences = *prefs;
-                    self.requests
-                        .push(Request::SavePreferences(Box::new(self.preferences.clone())));
-                    self.state = State::MainMenu;
-                }
-                Action::SaveControls(controls) => {
-                    self.preferences.controls = *controls;
-                    self.requests.push(Request::SaveControls(Box::new(
-                        self.preferences.controls.clone(),
-                    )));
-                }
-                Action::CancelPreferences | Action::Cancel => self.state = State::MainMenu,
-                action => tracing::debug!(?action, screen = "preferences", "session: ignored"),
-            },
             state => {
                 tracing::debug!(?action, screen = state.name(), "session: ignored");
             }
@@ -350,9 +322,6 @@ impl Session {
             }
             Action::ReplayIntro if self.main_menu.intro => {
                 self.play_cutscene(INTRO_CUTSCENE.to_owned(), AfterFilm::MainMenu);
-            }
-            Action::OpenPreferences if self.main_menu.preferences => {
-                self.state = State::Preferences;
             }
             Action::Quit => {
                 self.state = State::Quit;
@@ -1746,7 +1715,6 @@ impl State {
             State::Restoring(_) => "restoring",
             State::Cutscene(..) => "cutscene",
             State::Net(state) => net_flow::name(state),
-            State::Preferences => "preferences",
             State::Quit => "quit",
         }
     }

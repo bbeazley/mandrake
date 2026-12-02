@@ -16,9 +16,10 @@ use tracing::{debug, info};
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
-use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
 
 const PIXELS_PER_WHEEL_NOTCH: f64 = 40.0;
+const BACKQUOTE_KEY: MythKey = MythKey(0x10);
 
 #[derive(Default)]
 pub(crate) struct WheelNotches {
@@ -184,6 +185,158 @@ pub(crate) fn myth_key(code: KeyCode) -> Option<MythKey> {
     MythKey::from_name(name)
 }
 
+fn named_myth_key(named: NamedKey) -> Option<MythKey> {
+    let name = match named {
+        NamedKey::Escape => "Escape",
+        NamedKey::F1 => "F1",
+        NamedKey::F2 => "F2",
+        NamedKey::F3 => "F3",
+        NamedKey::F4 => "F4",
+        NamedKey::F5 => "F5",
+        NamedKey::F6 => "F6",
+        NamedKey::F7 => "F7",
+        NamedKey::F8 => "F8",
+        NamedKey::F9 => "F9",
+        NamedKey::F10 => "F10",
+        NamedKey::F11 => "F11",
+        NamedKey::F12 => "F12",
+        NamedKey::F13 => "F13",
+        NamedKey::F14 => "F14",
+        NamedKey::F15 => "F15",
+        NamedKey::Backspace => "Delete",
+        NamedKey::Tab => "Tab",
+        NamedKey::CapsLock => "Caps Lock",
+        NamedKey::Enter => "Return",
+        NamedKey::Shift => "Shift",
+        NamedKey::Control => "Control",
+        NamedKey::Alt | NamedKey::Super | NamedKey::Meta => "Alt/Command",
+        NamedKey::Space => "Space",
+        NamedKey::ArrowUp => "Up Arrow",
+        NamedKey::ArrowDown => "Down Arrow",
+        NamedKey::ArrowLeft => "Left Arrow",
+        NamedKey::ArrowRight => "Right Arrow",
+        NamedKey::Insert | NamedKey::Help => "Help",
+        NamedKey::Home => "Home",
+        NamedKey::PageUp => "Page Up",
+        NamedKey::Delete => "Forward Delete",
+        NamedKey::End => "End",
+        NamedKey::PageDown => "Page Down",
+        NamedKey::NumLock => "Keypad Clear",
+        _ => return None,
+    };
+    MythKey::from_name(name)
+}
+
+fn char_myth_key(s: &str) -> Option<MythKey> {
+    let mut chars = s.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    if ch.is_ascii_alphabetic() {
+        let upper = [ch.to_ascii_uppercase() as u8];
+        return std::str::from_utf8(&upper)
+            .ok()
+            .and_then(MythKey::from_name);
+    }
+    let name = match ch {
+        '`' | '~' => "Backquote",
+        '1' => "1",
+        '2' => "2",
+        '3' => "3",
+        '4' => "4",
+        '5' => "5",
+        '6' => "6",
+        '7' => "7",
+        '8' => "8",
+        '9' => "9",
+        '0' => "0",
+        '-' | '_' => "Minus",
+        '=' | '+' => "Plus",
+        '[' | '{' => "Left Brace",
+        ']' | '}' => "Right Brace",
+        '\\' | '|' => "Backslash",
+        ';' | ':' => "Semicolon",
+        '\'' | '"' => "Quote",
+        ',' | '<' => "Less Than",
+        '.' | '>' => "Greater Than",
+        '/' | '?' => "Question Mark",
+        ' ' => "Space",
+        _ => return None,
+    };
+    MythKey::from_name(name)
+}
+
+fn logical_numpad_key(logical: &Key) -> Option<MythKey> {
+    let name = match logical {
+        Key::Character(s) => match s.as_str() {
+            "0" => "Keypad 0",
+            "1" => "Keypad 1",
+            "2" => "Keypad 2",
+            "3" => "Keypad 3",
+            "4" => "Keypad 4",
+            "5" => "Keypad 5",
+            "6" => "Keypad 6",
+            "7" => "Keypad 7",
+            "8" => "Keypad 8",
+            "9" => "Keypad 9",
+            "-" => "Keypad Minus",
+            "+" => "Keypad Plus",
+            "*" => "Keypad Asterisk",
+            "/" => "Keypad Slash",
+            "." => "Keypad Period",
+            "=" => "Keypad Equal",
+            _ => return None,
+        },
+        Key::Named(NamedKey::Enter) => "Keypad Enter",
+        Key::Named(NamedKey::NumLock | NamedKey::Clear) => "Keypad Clear",
+        _ => return None,
+    };
+    MythKey::from_name(name)
+}
+
+pub(crate) fn myth_key_with_layout(
+    logical: &Key,
+    location: KeyLocation,
+    physical: Option<KeyCode>,
+    system_keyboard_layout: bool,
+) -> Option<MythKey> {
+    if !system_keyboard_layout {
+        return physical.and_then(myth_key);
+    }
+    if location == KeyLocation::Numpad {
+        return physical
+            .and_then(myth_key)
+            .or_else(|| logical_numpad_key(logical));
+    }
+    match logical {
+        Key::Named(named) => named_myth_key(*named).or_else(|| physical.and_then(myth_key)),
+        Key::Character(s) => char_myth_key(s.as_str()).or_else(|| physical.and_then(myth_key)),
+        _ => physical.and_then(myth_key),
+    }
+}
+
+pub(crate) fn myth_key_for_event(
+    event: &KeyEvent,
+    system_keyboard_layout: bool,
+) -> Option<MythKey> {
+    let physical = match event.physical_key {
+        PhysicalKey::Code(code) => Some(code),
+        PhysicalKey::Unidentified(_) => None,
+    };
+    if !system_keyboard_layout {
+        return physical.and_then(myth_key);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let logical = {
+        use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+        event.key_without_modifiers()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let logical = event.logical_key.clone();
+    myth_key_with_layout(&logical, event.location, physical, true)
+}
+
 impl ClientApp {
     pub(crate) fn cursor_ground_point(&self) -> Option<[f32; 3]> {
         let (cx, cy) = self.current_cursor_pos;
@@ -223,6 +376,9 @@ impl ClientApp {
         let (left, right) = std::mem::take(&mut self.pressed_since_poll);
         let clamp = |v: f32, size: u32| v.clamp(0.0, size.saturating_sub(1) as f32) as i16;
         let keys = &self.held_keys;
+        let suppress_clear = self.selection_mode() == command_bar::SELECTION_MODE_INVENTORY
+            && !self.controls.options.tilde_ignores_inventory
+            && keys.is_down(BACKQUOTE_KEY);
         let poll = selection_input::PollState {
             cursor: (
                 clamp(self.current_cursor_pos.0, self.width),
@@ -234,7 +390,8 @@ impl ClientApp {
             option: keys.is_down(MythKey::OPTION),
             control: keys.is_down(MythKey::CONTROL),
             shift: keys.is_down(MythKey::SHIFT),
-            clear_selection: self.controls.is_held(ControlAction::ClearSelection, keys),
+            clear_selection: !suppress_clear
+                && self.controls.is_held(ControlAction::ClearSelection, keys),
             attack_ground: self.controls.is_held(ControlAction::AttackGround, keys),
         };
         self.selection_actions.poll(poll)
@@ -282,6 +439,7 @@ impl ClientApp {
         let selection_mode = self.selection_mode();
         let machine = &mut self.selection_machine;
         machine.left_drag_bands = self.controls.options.left_click_doesnt_gesture;
+        machine.alternate_unit_selection = self.controls.options.alternate_unit_selection;
         machine.context = selection_input::PressContext {
             game_type: (self.sim.engine.game_type),
             game_options_high: self.sim.game_options_high,
@@ -296,9 +454,11 @@ impl ClientApp {
         } else {
             (selection_input::LEFT_HELD, selection_input::RIGHT_HELD)
         };
-        let detach_exit = machine.context.selection_mode == super::detach::SELECTION_MODE_DETACH
-            && (action.flags.test(left) || action.flags.test(right));
-        let outcome = if detach_exit {
+        let menu_exit = matches!(
+            machine.context.selection_mode,
+            super::detach::SELECTION_MODE_DETACH | command_bar::SELECTION_MODE_ALLY
+        ) && (action.flags.test(left) || action.flags.test(right));
+        let outcome = if menu_exit {
             selection_input::Outcome::None
         } else {
             machine.update(&action, &mut world, &mut selection)
@@ -315,7 +475,7 @@ impl ClientApp {
         if replaced && let Some(h) = self.hud.as_mut() {
             h.console.clear();
         }
-        if detach_exit {
+        if menu_exit {
             self.detach_mouse_exit();
         }
         if after != before {
@@ -461,7 +621,14 @@ impl ClientApp {
         })
     }
 
-    fn press_key(&mut self, key: MythKey) {
+    pub(super) fn press_key(&mut self, key: MythKey) {
+        if key == BACKQUOTE_KEY
+            && self.selection_mode() == command_bar::SELECTION_MODE_INVENTORY
+            && !self.controls.options.tilde_ignores_inventory
+        {
+            self.inventory_select_slot(command_bar::INVENTORY_SLOT_NONE, false, true);
+            return;
+        }
         let shift = self.held_keys.modifiers().shift;
         let actions = self.controls.actions_for_press(key, &self.held_keys);
         self.number_key_event(key, &actions, false);
@@ -608,6 +775,8 @@ impl ClientApp {
                     | ControlAction::SpecialAbility
                     | ControlAction::ChatMessage
                     | ControlAction::DetachUnits
+                    | ControlAction::FormBreakAlliance
+                    | ControlAction::Inventory
             )
         {
             return;
@@ -710,6 +879,10 @@ impl ClientApp {
             }
             ControlAction::DisplayChat => {}
             ControlAction::DetachUnits => self.detach_press(),
+            ControlAction::FormBreakAlliance => {
+                self.bar_action(command_bar::BarAction::Ally, shift)
+            }
+            ControlAction::Inventory => self.inventory_press(),
             other => {
                 if let Some(number) = other.preset_index() {
                     self.number_press(number, shift);
@@ -777,6 +950,9 @@ impl ClientApp {
             return;
         }
         if self.detach_number(number, shift) {
+            return;
+        }
+        if self.inventory_number(number) {
             return;
         }
         let p = self.preset_poll(0);
@@ -851,10 +1027,24 @@ impl ClientApp {
                 E::AllyPick { number, shift } => {
                     let team =
                         command_bar::ally_pick(&mut self.sim, self.hud.as_mut(), number, shift);
+                    if team.is_some() {
+                        self.ally_menu_close();
+                    }
                     info!("Ally: number {number} picks team {team:?}");
                 }
             }
         }
+    }
+
+    fn minimap_contains(&self, x: i32, y: i32) -> bool {
+        let origin = world_frame(self.ui.logical.0, self.ui.logical.1).1;
+        self.minimap
+            .as_ref()
+            .is_some_and(|mm| mm.map.takes(x - origin.0, y - origin.1))
+    }
+
+    fn ui_blocks_right_click(&self, x: i32, y: i32) -> bool {
+        self.hud.as_ref().is_some_and(|h| h.bar_at(x, y).is_some()) || self.minimap_contains(x, y)
     }
 
     fn minimap_press(&mut self, x: i32, y: i32, pressed: bool) -> bool {
@@ -891,7 +1081,7 @@ impl ClientApp {
         }
     }
 
-    fn hud_event(&mut self, event: hud::HudEvent) {
+    pub(super) fn hud_event(&mut self, event: hud::HudEvent) {
         match event {
             hud::HudEvent::Pause => self.dispatch_press(ControlAction::PauseGame, false),
             hud::HudEvent::Help { open } => {
@@ -917,6 +1107,10 @@ impl ClientApp {
                     self.bar_action(action, shift);
                 }
             }
+            hud::HudEvent::Inventory { slot } => {
+                let shift = self.held_keys.modifiers().shift;
+                self.inventory_select_slot(slot, shift, false);
+            }
         }
     }
 
@@ -924,12 +1118,12 @@ impl ClientApp {
         self.hud.as_ref().is_some_and(|h| h.console.input.typing())
     }
 
-    fn typing_key(&mut self, code: KeyCode, text: Option<&str>, repeat: bool) {
-        if code == KeyCode::Escape && !repeat {
+    fn typing_key_myth(&mut self, key: Option<MythKey>, text: Option<&str>, repeat: bool) {
+        if key == Some(MythKey(0)) && !repeat {
             self.dispatch_press(ControlAction::PauseGame, false);
             return;
         }
-        if let Some(key) = myth_key(code) {
+        if let Some(key) = key {
             if !repeat && key.0 == selection::state::CAPS_LOCK_KEY as u8 {
                 self.caps_lock_key.press();
             }
@@ -947,7 +1141,7 @@ impl ClientApp {
             }
             self.update_display_chat((!repeat).then_some(key));
         }
-        self.chat_key(code, text);
+        self.chat_key_myth(key, text);
     }
 
     fn update_display_chat(&mut self, pressed: Option<MythKey>) {
@@ -962,8 +1156,8 @@ impl ClientApp {
         }
     }
 
-    fn chat_key(&mut self, code: KeyCode, text: Option<&str>) {
-        let Some(key) = myth_key(code) else {
+    fn chat_key_myth(&mut self, key: Option<MythKey>, text: Option<&str>) {
+        let Some(key) = key else {
             return;
         };
         let ch = text
@@ -1072,6 +1266,10 @@ impl ClientApp {
                 self.walking_orders.extend(selection.iter().copied());
                 info!("Formation movement for {} unit(s): {c:?}", selection.len());
             }
+            command_bar::BarOutcome::AllyMode => {
+                self.ally_menu_open();
+                info!("{action:?} for {} unit(s): AllyMode", selection.len());
+            }
             outcome => info!("{action:?} for {} unit(s): {outcome:?}", selection.len()),
         }
     }
@@ -1090,6 +1288,7 @@ impl ClientApp {
         }
         self.interface.order_hide.units.clear();
         self.selected_unit_ids = ids;
+        self.sync_control_bar_inventory();
     }
 
     fn select_all(&mut self) {
@@ -1274,8 +1473,7 @@ impl ClientApp {
         self.key_under_dialog(event, held);
         if let WindowEvent::KeyboardInput {
             event:
-                KeyEvent {
-                    physical_key: PhysicalKey::Code(code),
+                key_event @ KeyEvent {
                     state: ElementState::Pressed,
                     repeat: false,
                     ..
@@ -1284,21 +1482,19 @@ impl ClientApp {
         } = event
         {
             let mods = binding_modifiers(held);
-            let quits = myth_key(*code).is_some_and(|key| {
-                self.controls
-                    .actions_for_press_with(key, mods)
-                    .contains(&ControlAction::Quit)
-            });
+            let quits = myth_key_for_event(key_event, self.controls.options.system_keyboard_layout)
+                .is_some_and(|key| {
+                    self.controls
+                        .actions_for_press_with(key, mods)
+                        .contains(&ControlAction::Quit)
+                });
             if quits {
                 self.quit();
             }
         }
     }
 
-    fn key_event(&mut self, code: KeyCode, state: ElementState, repeat: bool) {
-        let Some(key) = myth_key(code) else {
-            return;
-        };
+    fn key_event_myth(&mut self, key: MythKey, state: ElementState, repeat: bool) {
         match state {
             ElementState::Pressed => {
                 let held = self.held_keys.modifiers();
@@ -1352,24 +1548,17 @@ impl ClientApp {
                 self.focused = false;
                 self.clear_held_input();
             }
-            WindowEvent::KeyboardInput {
-                event:
-                    KeyEvent {
-                        physical_key: PhysicalKey::Code(code),
-                        state,
-                        repeat,
-                        text,
-                        ..
-                    },
-                ..
-            } => {
-                if state == ElementState::Pressed && self.chat_typing() {
-                    self.typing_key(code, text.as_deref(), repeat);
+            WindowEvent::KeyboardInput { event, .. } => {
+                let key = myth_key_for_event(&event, self.controls.options.system_keyboard_layout);
+                if event.state == ElementState::Pressed && self.chat_typing() {
+                    self.typing_key_myth(key, event.text.as_deref(), event.repeat);
                     return;
                 }
-                self.key_event(code, state, repeat);
-                let pressed = state == ElementState::Pressed && !repeat;
-                self.update_display_chat(myth_key(code).filter(|_| pressed));
+                if let Some(key) = key {
+                    self.key_event_myth(key, event.state, event.repeat);
+                }
+                let pressed = event.state == ElementState::Pressed && !event.repeat;
+                self.update_display_chat(key.filter(|_| pressed));
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
@@ -1401,6 +1590,14 @@ impl ClientApp {
                         }
                     }
                     MouseButton::Right => {
+                        if pressed && !self.controls.options.right_click_through_ui {
+                            let (cx, cy) = self
+                                .ui
+                                .to_logical(self.current_cursor_pos.0, self.current_cursor_pos.1);
+                            if self.ui_blocks_right_click(cx, cy) {
+                                return;
+                            }
+                        }
                         self.mouse_right_down = pressed;
                         if pressed {
                             self.chat_click();
@@ -1535,8 +1732,7 @@ impl ClientApp {
     pub(crate) fn key_under_dialog(&mut self, event: &WindowEvent, held: ModifiersState) {
         let WindowEvent::KeyboardInput {
             event:
-                KeyEvent {
-                    physical_key: PhysicalKey::Code(code),
+                key_event @ KeyEvent {
                     state: ElementState::Pressed,
                     repeat,
                     ..
@@ -1546,22 +1742,23 @@ impl ClientApp {
         else {
             return;
         };
-        self.speed_key_under_dialog(*code, held);
+        let Some(key) = myth_key_for_event(key_event, self.controls.options.system_keyboard_layout)
+        else {
+            return;
+        };
+        self.speed_key_under_dialog_myth(key, held);
         if *repeat {
             return;
         }
-        self.zoom_key_under_dialog(*code, held);
-        self.quicksave_key_under_dialog(*code, held);
+        self.zoom_key_under_dialog_myth(key, held);
+        self.quicksave_key_under_dialog_myth(key, held);
     }
 
-    fn speed_key_under_dialog(&mut self, code: KeyCode, held: ModifiersState) {
+    fn speed_key_under_dialog_myth(&mut self, key: MythKey, held: ModifiersState) {
         if self.net.is_none() {
             return;
         }
         let mods = binding_modifiers(held);
-        let Some(key) = myth_key(code) else {
-            return;
-        };
         for action in self.controls.actions_for_press_with(key, mods) {
             match action {
                 ControlAction::GameSpeedDown => self.adjust_game_speed(false, mods.shift),
@@ -1571,24 +1768,23 @@ impl ClientApp {
         }
     }
 
-    fn quicksave_key_under_dialog(&mut self, code: KeyCode, held: ModifiersState) {
+    fn quicksave_key_under_dialog_myth(&mut self, key: MythKey, held: ModifiersState) {
         if !self.session_map || held.shift_key() || held.control_key() {
             return;
         }
         let mods = binding_modifiers(held);
-        let quicksave = myth_key(code).is_some_and(|key| {
-            self.controls
-                .actions_for_press_with(key, mods)
-                .contains(&ControlAction::Quicksave)
-        });
+        let quicksave = self
+            .controls
+            .actions_for_press_with(key, mods)
+            .contains(&ControlAction::Quicksave);
         if quicksave {
             self.dialog_ask = Some(DialogAsk::Quicksave);
         }
     }
 
-    fn zoom_key_under_dialog(&mut self, code: KeyCode, held: ModifiersState) {
+    fn zoom_key_under_dialog_myth(&mut self, key: MythKey, held: ModifiersState) {
         let held = binding_modifiers(held);
-        if let Some(delta) = myth_key(code).and_then(|key| ui_scale::zoom_key_delta(key, held)) {
+        if let Some(delta) = ui_scale::zoom_key_delta(key, held) {
             self.adjust_ui_zoom(delta);
         }
     }
@@ -1655,6 +1851,7 @@ pub(crate) fn modeless_route(
     pointer: (i32, i32),
     rect: [i32; 4],
     pressed_in_dialog: &mut bool,
+    right_click_through_ui: bool,
 ) -> ModelessRoute {
     let inside = pointer.0 >= rect[0]
         && pointer.0 < rect[0] + rect[2]
@@ -1664,6 +1861,10 @@ pub(crate) fn modeless_route(
         WindowEvent::CursorMoved { .. }
         | WindowEvent::CursorEntered { .. }
         | WindowEvent::CursorLeft { .. } => ModelessRoute::Both,
+        WindowEvent::MouseInput {
+            button: MouseButton::Right,
+            ..
+        } if right_click_through_ui => ModelessRoute::Game,
         WindowEvent::MouseInput {
             state: ElementState::Pressed,
             ..
@@ -1693,6 +1894,68 @@ pub(crate) fn modeless_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_keyboard_layout_switches_between_logical_and_physical_keys() {
+        let key_of = |ch: &str, physical: KeyCode, system: bool| {
+            myth_key_with_layout(
+                &Key::Character(ch.into()),
+                KeyLocation::Standard,
+                Some(physical),
+                system,
+            )
+        };
+        let named = |name: &str| MythKey::from_name(name);
+
+        assert_eq!(key_of("a", KeyCode::KeyQ, true), named("A"));
+        assert_eq!(key_of("a", KeyCode::KeyQ, false), named("Q"));
+        assert_eq!(key_of("z", KeyCode::KeyW, true), named("Z"));
+        assert_eq!(key_of("z", KeyCode::KeyW, false), named("W"));
+        assert_eq!(key_of("q", KeyCode::KeyA, true), named("Q"));
+        assert_eq!(key_of("q", KeyCode::KeyA, false), named("A"));
+        assert_eq!(key_of("w", KeyCode::KeyZ, true), named("W"));
+        assert_eq!(key_of("w", KeyCode::KeyZ, false), named("Z"));
+
+        assert_eq!(key_of("z", KeyCode::KeyY, true), named("Z"));
+        assert_eq!(key_of("z", KeyCode::KeyY, false), named("Y"));
+        assert_eq!(key_of("y", KeyCode::KeyZ, true), named("Y"));
+        assert_eq!(key_of("y", KeyCode::KeyZ, false), named("Z"));
+
+        assert_eq!(key_of("C", KeyCode::KeyC, true), named("C"));
+        assert_eq!(key_of("+", KeyCode::Equal, true), named("Plus"));
+        assert_eq!(key_of("~", KeyCode::Backquote, true), named("Backquote"));
+
+        assert_eq!(key_of("é", KeyCode::Digit2, true), named("2"));
+        assert_eq!(key_of("!", KeyCode::Digit1, true), named("1"));
+
+        assert_eq!(
+            myth_key_with_layout(
+                &Key::Character("0".into()),
+                KeyLocation::Numpad,
+                Some(KeyCode::Numpad0),
+                true,
+            ),
+            named("Keypad 0")
+        );
+        assert_eq!(
+            myth_key_with_layout(
+                &Key::Named(NamedKey::Insert),
+                KeyLocation::Numpad,
+                Some(KeyCode::Numpad0),
+                true,
+            ),
+            named("Keypad 0")
+        );
+        assert_eq!(
+            myth_key_with_layout(
+                &Key::Named(NamedKey::Escape),
+                KeyLocation::Standard,
+                None,
+                true,
+            ),
+            named("Escape")
+        );
+    }
 
     #[test]
     fn pixel_wheel_accumulates_before_emitting_a_notch() {

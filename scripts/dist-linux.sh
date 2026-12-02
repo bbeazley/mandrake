@@ -35,16 +35,23 @@ cd /tmp && tar xzf /in/mandrake.tar.gz && cd mandrake
 ln -s /game/data data
 echo "--- contents"; ls -l
 if [ -e /nix ]; then echo "FAIL: /nix exists in the container"; exit 1; fi
-echo "--- ldd mandrake"; ldd ./mandrake
-if ldd ./mandrake | grep -q '/nix/store\|not found'; then echo "FAIL: ldd"; exit 1; fi
-interp="$(readelf -l ./mandrake | sed -n 's/.*interpreter: \(.*\)]/\1/p')"
-echo "interpreter: $interp"
-[ "$interp" = /lib64/ld-linux-x86-64.so.2 ] || { echo "FAIL: interpreter"; exit 1; }
-if readelf -d ./mandrake | grep -qi 'rpath\|runpath'; then echo "FAIL: rpath"; exit 1; fi
-max="$(objdump -T ./mandrake | grep -o 'GLIBC_[0-9][0-9.]*' | sort -u -t_ -k2,2V | tail -1)"
-echo "max glibc symbol: $max"
-[ "$(printf '%s\n' "$max" GLIBC_2.31 | sort -t_ -k2,2V | tail -1)" = GLIBC_2.31 ] \
-    || { echo "FAIL: $max is newer than GLIBC_2.31"; exit 1; }
+for bin in ./mandrake ./mandrake-launcher; do
+    [ -x "$bin" ] || { echo "FAIL: missing $bin"; exit 1; }
+    echo "--- ldd $bin"; ldd "$bin"
+    if ldd "$bin" | grep -q '/nix/store\|not found'; then echo "FAIL: ldd $bin"; exit 1; fi
+    interp="$(readelf -l "$bin" | sed -n 's/.*interpreter: \(.*\)]/\1/p')"
+    echo "$bin interpreter: $interp"
+    [ "$interp" = /lib64/ld-linux-x86-64.so.2 ] || { echo "FAIL: interpreter $bin"; exit 1; }
+    if readelf -d "$bin" | grep -qi 'rpath\|runpath'; then echo "FAIL: rpath $bin"; exit 1; fi
+    max="$(objdump -T "$bin" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -u -t_ -k2,2V | tail -1)"
+    echo "$bin max glibc symbol: $max"
+    [ "$(printf '%s\n' "$max" GLIBC_2.31 | sort -t_ -k2,2V | tail -1)" = GLIBC_2.31 ] \
+        || { echo "FAIL: $bin $max is newer than GLIBC_2.31"; exit 1; }
+done
+echo "--- ./mandrake-launcher --help"
+launcher_help="$(./mandrake-launcher --help 2>&1 || true)"
+echo "$launcher_help"
+echo "$launcher_help" | grep -q 'Usage: mandrake-launcher' || { echo "FAIL: mandrake-launcher --help"; exit 1; }
 echo "--- ./mandrake.sh --help"; ./mandrake.sh --help | head -5
 # The headless run draws one frame of Down a Broken Path (le3e) after 30 ticks on Mesa's lavapipe
 # (the container has no GPU), which loads the tags, the sim and wgpu's dlopened Vulkan.
@@ -75,35 +82,42 @@ build() {
     unset NIX_LDFLAGS NIX_CFLAGS_COMPILE
     CARGO_TARGET_DIR="$target_dir" cargo-zigbuild rustc --locked --release -p mandrake-client \
         --bin mandrake --target "$triple.$glibc" -- -C link-arg=-Wl,--allow-shlib-undefined
+    CARGO_TARGET_DIR="$target_dir" cargo-zigbuild rustc --locked --release -p mandrake-launcher \
+        --bin mandrake-launcher --target "$triple.$glibc" -- -C link-arg=-Wl,--allow-shlib-undefined
     local bin="$target_dir/$triple/release/mandrake"
+    local launcher_bin="$target_dir/$triple/release/mandrake-launcher"
     [ -x "$bin" ] || die "no binary at $bin"
+    [ -x "$launcher_bin" ] || die "no binary at $launcher_bin"
 
     stage="$target_dir/stage"
     rm -rf "$stage"
     mkdir -p "$stage/mandrake"
     local out="$stage/mandrake"
     cp "$bin" "$out/mandrake"
-    strip "$out/mandrake"
+    cp "$launcher_bin" "$out/mandrake-launcher"
+    strip "$out/mandrake" "$out/mandrake-launcher"
     cp crates/mandrake-client/mandrake.default.toml crates/mandrake-client/mandrake.original.toml \
         crates/mandrake-client/mandrake.modernretro.toml "$out/"
     cp scripts/dist/mandrake.sh "$out/mandrake.sh"
     chmod 755 "$out/mandrake.sh"
     sed "s/@VERSION@/$ver/" scripts/dist/README.txt >"$out/README.txt"
-    cp LICENSE-MIT LICENSE-APACHE "$out/"
+    cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "$out/"
     CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" sh docker/third-party-licenses.sh client \
         >"$out/THIRD-PARTY-LICENSES"
 
-    if readelf -l "$out/mandrake" | grep -q /nix/store; then die "interpreter is in /nix/store"; fi
-    if readelf -d "$out/mandrake" | grep -qi 'rpath\|runpath'; then die "binary has an rpath"; fi
-    local max
-    max="$(max_glibc "$out/mandrake")"
-    [ "$(printf '%s\n' "$max" "GLIBC_$glibc" | sort -t_ -k2,2V | tail -1)" = "GLIBC_$glibc" ] \
-        || die "$max is newer than GLIBC_$glibc"
+    local max b
+    for b in "$out/mandrake" "$out/mandrake-launcher"; do
+        if readelf -l "$b" | grep -q /nix/store; then die "$(basename "$b") interpreter is in /nix/store"; fi
+        if readelf -d "$b" | grep -qi 'rpath\|runpath'; then die "$(basename "$b") has an rpath"; fi
+        max="$(max_glibc "$b")"
+        [ "$(printf '%s\n' "$max" "GLIBC_$glibc" | sort -t_ -k2,2V | tail -1)" = "GLIBC_$glibc" ] \
+            || die "$(basename "$b") $max is newer than GLIBC_$glibc"
+        echo "$(basename "$b") max glibc symbol: $max"
+        echo "$(basename "$b") needed: $(readelf -d "$b" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | xargs)"
+    done
 
     mkdir -p "$dist"
     tar -C "$stage" --owner=0 --group=0 -czf "$dist/$name.tar.gz" mandrake
-    echo "max glibc symbol: $max"
-    echo "needed: $(readelf -d "$out/mandrake" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | xargs)"
     ls -l "$dist/$name.tar.gz"
 }
 

@@ -1440,6 +1440,7 @@ mod tests {
             anim_prev_facing: 0,
             cell_order: 0,
             generation: 1,
+            skelmodel_id: 0,
             artifact_charges: -1,
         };
         let mut child = parent.clone();
@@ -1552,6 +1553,7 @@ mod tests {
             anim_prev_facing: 0,
             cell_order: 0,
             generation: 1,
+            skelmodel_id: 0,
             artifact_charges: -1,
         };
         let mut p2 = [100, 0, 0];

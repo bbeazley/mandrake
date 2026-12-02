@@ -233,6 +233,7 @@ pub struct MonsterDef {
     pub prgr_entrance: Option<FourCC>,
     pub prgr_exit: Option<FourCC>,
     pub proj_ammo: Option<FourCC>,
+    pub ammo_icon_tag: Option<FourCC>,
     pub sound_tags: [Option<FourCC>; MONSTER_SOUND_SLOTS],
     pub sound_types: [i8; MONSTER_SOUND_SLOTS],
     pub anim_states: Vec<i16>,
@@ -1336,6 +1337,7 @@ impl M3Data {
                 let prgr_melee_death = optional_fourcc(0x1a4);
                 let prgr_blocked = optional_fourcc(0x1e8);
                 let proj_ammo = optional_fourcc(0x1ec);
+                let ammo_icon_tag = optional_fourcc(0x228);
                 let prgr_entrance = optional_fourcc(0x204);
                 let prgr_exit = optional_fourcc(0x208);
                 let has_name_list = be_fourcc_opt(&mb, 0x3e0).is_some();
@@ -1403,6 +1405,7 @@ impl M3Data {
                         prgr_entrance,
                         prgr_exit,
                         proj_ammo,
+                        ammo_icon_tag,
                         sound_tags,
                         sound_types,
                         anim_states,

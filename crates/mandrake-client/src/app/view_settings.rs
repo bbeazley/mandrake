@@ -18,6 +18,7 @@ pub(crate) struct ViewSettings {
     pub(crate) hover_frames: bool,
     pub(crate) sound_rules: crate::tfl_sound::TflSoundRules,
     pub(crate) tfl_selection_boxes: bool,
+    pub(crate) resolution_scale: f32,
 }
 
 fn tfl_switch(
@@ -71,6 +72,7 @@ impl ViewSettings {
                 })
                 .unwrap_or_default(),
             tfl_selection_boxes: a.tfl_selection_boxes,
+            resolution_scale: a.resolution_scale,
         }
     }
 

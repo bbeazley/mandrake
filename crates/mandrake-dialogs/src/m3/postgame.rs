@@ -1,19 +1,29 @@
+use std::sync::Arc;
+
 use mandrake_common::FourCC;
-use mandrake_session::{Action, Narration, Postgame, Screen, SoundCue};
+use mandrake_session::{Action, FilmPages, Narration, Postgame, PostgameReport, Screen, SoundCue};
+use mandrake_view::interface_bitmap::InterfaceArt;
 
 use super::modals::{SaveFilmModal, follow_save_film};
 use super::{
     CANVAS, DIBA, TEXT_COLOR, advance_prologue_scroll, is_skip_event, open_panel,
     set_jpeg_background, style_button,
 };
-use crate::core::{DialogStack, dialog_flags};
+use crate::controls::button::button_flags;
+use crate::controls::carnage::{CarnageText, Page};
+use crate::controls::list::list_flags;
+use crate::core::{Dialog, DialogStack, dialog_flags};
 use crate::resources::Resources;
 use crate::screens::{OpenScreen, ScreenFrame};
 
 pub const INSU: FourCC = FourCC(*b"insu");
 pub const INGE: FourCC = FourCC(*b"inge");
+pub const POCR: FourCC = FourCC(*b"pocr");
 
 const BUTTON_ART: FourCC = FourCC(*b"SFB1");
+const POCR_BG_ART: FourCC = FourCC(*b"infs");
+const POCR_TAB_ART: FourCC = FourCC(*b"JTab");
+const POCR_TAB_SEQUENCE: i32 = 3;
 const EPILOGUE_JPEG: FourCC = FourCC(*b"epil");
 const REPORT_WHITE: [u16; 3] = [0xffff; 3];
 const REPORT_BASE_WIDTH: i32 = 330;
@@ -27,6 +37,13 @@ pub const RESTART: i16 = 4;
 pub const NEXT_LEVEL: i16 = 5;
 pub const REPORT_ITEM: i16 = 1099;
 pub const PROLOGUE_ITEM: i16 = 2222;
+
+pub const POCR_OK: i16 = 1;
+pub const POCR_STATS: i16 = 2;
+pub const POCR_GRAPH: i16 = 3;
+pub const POCR_HEADER: i16 = 4;
+pub const POCR_FIRST_TAB: i16 = 5;
+pub const POCR_LAST_TAB: i16 = 11;
 
 pub const INGE_PROLOGUE: i16 = 1;
 const DEFAULT_SCROLL_STEP_TICKS: i32 = 3;
@@ -311,6 +328,205 @@ impl OpenScreen for CampaignEndScreen {
                 ticks: SOUND_FADE_TICKS,
             });
             frame.out.actions.push(Action::NarrationDone);
+        }
+    }
+}
+
+const fn pocr_page_of(tab: i16) -> Page {
+    match tab - POCR_FIRST_TAB {
+        0 => Page::Stats(0),
+        1 => Page::Stats(1),
+        t => Page::Graph(t - 2),
+    }
+}
+
+fn pocr_page_valid(pages: &FilmPages, page: Page) -> bool {
+    match page {
+        Page::Stats(0) => true,
+        Page::Stats(_) => pages.perm.is_some(),
+        Page::Graph(g) => usize::try_from(g)
+            .ok()
+            .and_then(|g| pages.graphs.get(g))
+            .is_some_and(Option::is_some),
+    }
+}
+
+pub fn open_film_report(
+    data: &PostgameReport,
+    res: &mut Resources,
+    stack: &mut DialogStack,
+) -> Option<Box<dyn OpenScreen>> {
+    let Some(def) = res.dialog(POCR) else {
+        return Some(Box::new(NoFilmReportDialog { answered: false }));
+    };
+    let mut dialog = Dialog::new(&def, POCR, dialog_flags::MODAL, res);
+    dialog.set_default_item(POCR_OK);
+    dialog.set_cancel_item(POCR_OK);
+    if let Some(art) = res.art(POCR_BG_ART) {
+        dialog.set_background(Some(art), 0);
+    }
+
+    let tab_art = res.art(POCR_TAB_ART);
+    let m3_font = res.m3_font(2).or_else(|| res.font(0)).cloned();
+    let tab_uses_views = tab_art
+        .as_ref()
+        .is_some_and(|art| art.views(POCR_TAB_SEQUENCE) > 1);
+    let tab_active_seq = if !tab_uses_views
+        && tab_art.as_ref().is_some_and(|art| {
+            art.coll
+                .sequence((POCR_TAB_SEQUENCE + 1) as usize)
+                .is_some()
+        }) {
+        POCR_TAB_SEQUENCE + 1
+    } else {
+        POCR_TAB_SEQUENCE
+    };
+
+    if let Some((item, button)) = dialog.control_mut(POCR_OK).and_then(|c| c.button_mut()) {
+        button.set_flags(button_flags::TOP_LEFT | button_flags::NO_SHADOW);
+        button.set_shape(item, tab_art.clone(), POCR_TAB_SEQUENCE);
+        button.set_text_color(item, TEXT_COLOR);
+        button.set_font(item, m3_font.clone());
+    }
+
+    if let Some(list) = dialog.list_mut(POCR_STATS) {
+        list.set_flag(list_flags::FRAME, true);
+        list.set_flag(list_flags::NO_ROW_CLICKS, true);
+        list.set_font(m3_font.clone());
+    }
+
+    let text = CarnageText::new_m3(res);
+    if let Some((item, header)) = dialog
+        .control_mut(POCR_HEADER)
+        .and_then(|c| c.carnage_header_mut())
+    {
+        header.set_text(item, text.clone());
+    }
+
+    let pages = data.pages.clone().unwrap_or_default();
+    for tab in POCR_FIRST_TAB..=POCR_LAST_TAB {
+        if let Some((item, button)) = dialog.control_mut(tab).and_then(|c| c.button_mut()) {
+            button
+                .set_flags(button_flags::TOP_LEFT | button_flags::NO_SHADOW | button_flags::STICKS);
+            button.set_shape(item, tab_art.clone(), POCR_TAB_SEQUENCE);
+            button.set_text_color(item, TEXT_COLOR);
+            button.set_font(item, m3_font.clone());
+        }
+        dialog.set_enabled(tab, pocr_page_valid(&pages, pocr_page_of(tab)));
+    }
+
+    let mut screen = FilmReportScreen {
+        text,
+        pages,
+        tab_art,
+        tab_uses_views,
+        tab_active_seq,
+    };
+    screen.show(&mut dialog, POCR_FIRST_TAB);
+    stack.push(dialog);
+    Some(Box::new(screen))
+}
+
+struct FilmReportScreen {
+    text: CarnageText,
+    pages: FilmPages,
+    tab_art: Option<Arc<InterfaceArt>>,
+    tab_uses_views: bool,
+    tab_active_seq: i32,
+}
+
+impl FilmReportScreen {
+    fn show(&mut self, dialog: &mut Dialog, tab: i16) {
+        let page = pocr_page_of(tab);
+        if pocr_page_valid(&self.pages, page) {
+            match page {
+                Page::Stats(n) => {
+                    dialog.set_visible(POCR_STATS, true);
+                    dialog.set_visible(POCR_GRAPH, false);
+                    let rows = dialog
+                        .control(POCR_STATS)
+                        .map(|c| self.text.stats_rows(&self.pages, n, c.item.rect));
+                    if let (Some(rows), Some(control)) =
+                        (rows.clone(), dialog.control_mut(POCR_STATS))
+                    {
+                        control.item.dirty = true;
+                        if let Some(list) = control.list_mut() {
+                            list.set_carnage_rows(rows);
+                        }
+                    }
+                    if let Some((item, header)) = dialog
+                        .control_mut(POCR_HEADER)
+                        .and_then(|c| c.carnage_header_mut())
+                    {
+                        header.set_page(item, page, rows.as_ref());
+                    }
+                }
+                Page::Graph(g) => {
+                    dialog.set_visible(POCR_STATS, false);
+                    dialog.set_visible(POCR_GRAPH, true);
+                    let shown = self.pages.graphs.get(g as usize).cloned().flatten();
+                    if let Some((item, graph)) = dialog
+                        .control_mut(POCR_GRAPH)
+                        .and_then(|c| c.carnage_graph_mut())
+                    {
+                        graph.set_graph(item, g, shown);
+                    }
+                    if let Some((item, header)) = dialog
+                        .control_mut(POCR_HEADER)
+                        .and_then(|c| c.carnage_header_mut())
+                    {
+                        header.set_page(item, page, None);
+                    }
+                }
+            }
+        }
+        for t in POCR_FIRST_TAB..=POCR_LAST_TAB {
+            let selected = t == tab;
+            if let Some((item, button)) = dialog.control_mut(t).and_then(|c| c.button_mut()) {
+                if self.tab_uses_views {
+                    button.set_state(item, i32::from(selected));
+                } else {
+                    let seq = if selected {
+                        self.tab_active_seq
+                    } else {
+                        POCR_TAB_SEQUENCE
+                    };
+                    button.set_shape(item, self.tab_art.clone(), seq);
+                    button.set_state(item, 0);
+                }
+            }
+        }
+    }
+}
+
+impl OpenScreen for FilmReportScreen {
+    fn frame(&mut self, screen: &Screen<'_>, frame: &mut ScreenFrame<'_>) {
+        let Screen::FilmReport(_) = screen else {
+            return;
+        };
+        let Some(dialog) = frame.stack.find_mut(POCR) else {
+            return;
+        };
+        for hit in frame.hits.iter().filter(|h| h.dialog == POCR) {
+            match hit.item {
+                POCR_OK => frame.out.actions.push(Action::CloseReport),
+                tab if (POCR_FIRST_TAB..=POCR_LAST_TAB).contains(&tab) => {
+                    self.show(dialog, tab);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+struct NoFilmReportDialog {
+    answered: bool,
+}
+
+impl OpenScreen for NoFilmReportDialog {
+    fn frame(&mut self, _screen: &Screen<'_>, frame: &mut ScreenFrame<'_>) {
+        if !std::mem::replace(&mut self.answered, true) {
+            frame.out.actions.push(Action::CloseReport);
         }
     }
 }

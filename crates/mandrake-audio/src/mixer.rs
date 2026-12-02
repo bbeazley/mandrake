@@ -49,7 +49,7 @@ impl EngineChannel {
     /// The gains and playback ratio `space` gives the front buffer for `listener`.
     fn spatial(space: &ChannelSpace, stereo: bool, listener: &Listener3d) -> ((f32, f32), f32) {
         let g = if space.gain.is_finite() {
-            space.gain
+            space.gain.max(0.0)
         } else {
             0.0
         };
@@ -455,7 +455,8 @@ impl SpatialAudioMixer {
                 } else {
                     1.0
                 };
-                send = (space.send && reverb && space.gain.is_finite()).then_some(space.gain);
+                send = (space.send && reverb && space.gain.is_finite() && space.gain > 0.0)
+                    .then_some(space.gain);
             }
             if send.is_some() && !send_ready {
                 self.send.clear();
@@ -805,6 +806,41 @@ mod tests {
         assert_eq!(m.reverb().map(|r| *r.preset()), Some(preset));
         assert!(m.reverb().unwrap().is_idle());
         let mut tail = vec![0.0; 2 * 48000];
+        m.mix(&mut tail);
+        assert!(tail.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn clearing_reverb_silences_tail_and_negative_gain_sends_nothing() {
+        let preset = crate::reverb_presets::REVERB_PRESETS[8];
+        let mut m = SpatialAudioMixer::new();
+        m.set_reverb(Some(Reverb::new(preset, 48000)));
+        m.engine_channel_set_space(
+            0,
+            ChannelSpace {
+                gain: -1.0,
+                place: Place3d::At {
+                    position: [5.0, 0.0, 0.0],
+                    velocity: [0.0; 3],
+                },
+                send: true,
+                unity_centre: false,
+            },
+        );
+        m.engine_channel_queue(0, mono(480));
+        let mut out = vec![0.0; 2 * 480];
+        m.mix(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert!(m.reverb().unwrap().is_idle());
+
+        m.engine_channel_set_space(0, located([5.0, 0.0, 0.0], [0.0; 3], true));
+        m.engine_channel_queue(0, mono(480));
+        m.mix(&mut out);
+        assert!(!m.reverb().unwrap().is_idle());
+
+        m.set_reverb(None);
+        assert!(m.reverb().is_none());
+        let mut tail = vec![0.0; 2 * 4800];
         m.mix(&mut tail);
         assert!(tail.iter().all(|&s| s == 0.0));
     }

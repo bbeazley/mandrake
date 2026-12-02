@@ -85,6 +85,23 @@ pub(crate) enum Lighting {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Sound3d {
+    #[default]
+    #[value(alias = "true")]
+    On,
+    #[value(alias = "false")]
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ReverbMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ForceEnd {
     pub(crate) win: bool,
@@ -241,6 +258,32 @@ pub struct Args {
 
     #[arg(long, help = "Render offscreen and save frame to PNG image")]
     pub(crate) screenshot: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "START:END",
+        value_parser = crate::video_capture::parse_capture_range,
+        requires = "capture_video",
+        help = "Headless video capture: inclusive simulation tick range START:END to record"
+    )]
+    pub(crate) capture_range: Option<crate::video_capture::CaptureRange>,
+
+    #[arg(
+        long,
+        value_name = "FPS",
+        default_value_t = 60,
+        value_parser = crate::video_capture::parse_capture_fps,
+        help = "Headless video capture frame rate (positive multiple of 30, e.g. 30, 60, 120)"
+    )]
+    pub(crate) capture_fps: u32,
+
+    #[arg(
+        long,
+        value_name = "OUT.mp4",
+        requires = "capture_range",
+        help = "Headless video capture: encode raw RGBA8 frames via ffmpeg to OUT.mp4"
+    )]
+    pub(crate) capture_video: Option<PathBuf>,
 
     #[arg(
         long,
@@ -557,6 +600,17 @@ pub struct Args {
     #[arg(
         long,
         value_name = "SCALE",
+        default_value = "100",
+        value_parser = parse_resolution_scale,
+        help = "3D scene resolution scale: 25..=200 (optional '%'), 0.25..=2.0, or 'native' \
+                (default: 100). Scales only the 3D world and resamples bilinearly before \
+                rendering crisp native-resolution 2D HUD and menus"
+    )]
+    pub(crate) resolution_scale: f32,
+
+    #[arg(
+        long,
+        value_name = "SCALE",
         help = "Interface scale. `native` (default, parity): the engine's interface at the \
                 window's resolution. A zoom level (developer option, not parity, as \
                 1.8.5's Pixel Zoom): 1, 1.25, 1.5, 1.75, 2, 2.5, 3 or 4, or in percent (150), \
@@ -592,7 +646,7 @@ pub struct Args {
         long,
         value_enum,
         help = "Whether a cutscene plays the HD film scripts/upscale-cutscenes.sh made of it \
-                ($XDG_DATA_HOME/myth2-sourceport/cutscenes-hd/<name>.ivf, with the .smk's sound) \
+                ($XDG_DATA_HOME/mandrake/cutscenes-hd/<name>.ivf, with the .smk's sound) \
                 when there is one with the .smk's frame count: on or off. Wins over the \
                 interface file's cutscene_hd (default true) for this run"
     )]
@@ -1111,6 +1165,25 @@ pub struct Args {
     pub(crate) master_volume: Option<f32>,
 
     #[arg(
+        long = "3d-sound",
+        value_enum,
+        help = "3D spatial panning and Doppler across Myth II, TFL, and Myth III: on (or true, \
+                the default) or off (or false, 2D software panning and disables reverb). Wins \
+                over [sound] sound_3d in the settings file"
+    )]
+    pub(crate) sound_3d: Option<Sound3d>,
+
+    #[arg(
+        long,
+        value_enum,
+        help = "EAX reverb when 3D sound is on: auto (default: only maps with an explicit \
+                preset 1..=21), on (full engine EAX reverb: Myth II falls back to PLAIN for \
+                unconfigured 0 maps, Myth III uses explicit 1..=21), or off (dry with 3D \
+                panning). Wins over [sound] reverb in the settings file"
+    )]
+    pub(crate) reverb: Option<ReverbMode>,
+
+    #[arg(
         long,
         help = "Debug: play this decoded `soun` tag id (e.g. 03vd) once at startup"
     )]
@@ -1122,7 +1195,7 @@ pub struct Args {
         help = "The settings file: every table of mandrake.default.toml, merged over the \
                 shipped values, and the [display] table's keys for the flags not given here. A \
                 bare name (mandrake.modernretro.toml) is looked up in the config folder \
-                ($XDG_CONFIG_HOME/myth2-sourceport, else ~/.config/myth2-sourceport), a path with \
+                ($XDG_CONFIG_HOME/mandrake, else ~/.config/mandrake), a path with \
                 a folder used as it is; it must exist. Default: mandrake.toml in the config \
                 folder, read in a window only (a headless run reads no file unless given this). \
                 What the client saves (control bar, Ctrl +/- zoom, multiplayer name) goes to it"
@@ -1239,6 +1312,36 @@ impl TflExtras {
     }
 }
 
+pub(crate) fn parse_resolution_scale(text: &str) -> Result<f32, String> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("native") {
+        return Ok(1.0);
+    }
+    let err = || {
+        format!(
+            "invalid resolution scale '{text}': expected 25..=200 (optional '%'), 0.25..=2.0, or 'native'"
+        )
+    };
+    if let Some(pct_str) = trimmed.strip_suffix('%') {
+        let v: f32 = pct_str.trim().parse().map_err(|_| err())?;
+        if !v.is_finite() || !(25.0..=200.0).contains(&v) {
+            return Err(err());
+        }
+        return Ok(v / 100.0);
+    }
+    let v: f32 = trimmed.parse().map_err(|_| err())?;
+    if !v.is_finite() {
+        return Err(err());
+    }
+    if (0.25..=2.0).contains(&v) {
+        Ok(v)
+    } else if (25.0..=200.0).contains(&v) {
+        Ok(v / 100.0)
+    } else {
+        Err(err())
+    }
+}
+
 pub(crate) fn parse_game(text: &str) -> Result<mandrake_tag::tfl::Game, String> {
     text.parse()
         .map_err(|_| format!("unknown game '{text}' (expected soulblighter, tfl, or myth3)"))
@@ -1347,9 +1450,32 @@ pub(crate) fn records_direct_game(a: &Args) -> bool {
         && a.replay.is_none()
         && !a.headless
         && a.screenshot.is_none()
+        && a.capture_video.is_none()
         && a.film_report.is_none()
         && a.frame_budget.is_none()
         && a.fps_report.is_none()
+}
+
+impl Args {
+    pub(crate) fn is_headless(&self) -> bool {
+        self.headless || self.screenshot.is_some() || self.capture_video.is_some()
+    }
+
+    pub(crate) fn capture_spec(&self) -> Option<crate::video_capture::CaptureSpec> {
+        Some(crate::video_capture::CaptureSpec {
+            range: self.capture_range?,
+            fps: self.capture_fps,
+            output: self.capture_video.clone()?,
+        })
+    }
+
+    pub(crate) fn sound_3d_enabled(&self) -> bool {
+        self.sound_3d.unwrap_or_default() == Sound3d::On
+    }
+
+    pub(crate) fn reverb_mode(&self) -> ReverbMode {
+        self.reverb.unwrap_or_default()
+    }
 }
 
 pub(crate) fn wants_menu(a: &Args) -> bool {
@@ -1359,8 +1485,7 @@ pub(crate) fn wants_menu(a: &Args) -> bool {
             && a.net_join.is_none()
             && a.net_host.is_none()
             && a.replay.is_none()
-            && !a.headless
-            && a.screenshot.is_none()
+            && !a.is_headless()
             && a.film_report.is_none()
             && a.frame_budget.is_none())
 }
@@ -1799,5 +1924,93 @@ mod water_maps_tests {
             "the list alone draws nothing"
         );
         assert!(!on(&["--water", "off", "--water-maps", "85tl"], "85tl"));
+    }
+}
+
+#[cfg(test)]
+mod resolution_scale_tests {
+    use super::*;
+
+    fn parse(extra: &[&str]) -> Result<f32, clap::Error> {
+        let mut argv = vec!["mandrake"];
+        argv.extend_from_slice(extra);
+        Args::try_parse_from(argv).map(|a| a.resolution_scale)
+    }
+
+    #[test]
+    fn resolution_scale_parses_valid_values() {
+        assert!((parse(&[]).unwrap() - 1.0).abs() < 1e-6);
+        assert!((parse(&["--resolution-scale", "100"]).unwrap() - 1.0).abs() < 1e-6);
+        assert!((parse(&["--resolution-scale", "100%"]).unwrap() - 1.0).abs() < 1e-6);
+        assert!((parse(&["--resolution-scale", "native"]).unwrap() - 1.0).abs() < 1e-6);
+        assert!((parse(&["--resolution-scale", "NATIVE"]).unwrap() - 1.0).abs() < 1e-6);
+        assert!((parse(&["--resolution-scale", "75"]).unwrap() - 0.75).abs() < 1e-6);
+        assert!((parse(&["--resolution-scale", "50%"]).unwrap() - 0.5).abs() < 1e-6);
+        assert!((parse(&["--resolution-scale", "0.5"]).unwrap() - 0.5).abs() < 1e-6);
+        assert!((parse(&["--resolution-scale", "0.25"]).unwrap() - 0.25).abs() < 1e-6);
+        assert!((parse(&["--resolution-scale", "25"]).unwrap() - 0.25).abs() < 1e-6);
+        assert!((parse(&["--resolution-scale", "25%"]).unwrap() - 0.25).abs() < 1e-6);
+        assert!((parse(&["--resolution-scale", "1.0"]).unwrap() - 1.0).abs() < 1e-6);
+        assert!((parse(&["--resolution-scale", "1.5"]).unwrap() - 1.5).abs() < 1e-6);
+        assert!((parse(&["--resolution-scale", "150%"]).unwrap() - 1.5).abs() < 1e-6);
+        assert!((parse(&["--resolution-scale", "200"]).unwrap() - 2.0).abs() < 1e-6);
+        assert!((parse(&["--resolution-scale", "200%"]).unwrap() - 2.0).abs() < 1e-6);
+        assert!((parse(&["--resolution-scale", "2.0"]).unwrap() - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolution_scale_rejects_out_of_range_and_invalid() {
+        for bad in [
+            "0", "0.1", "0.24", "2.01", "3", "24", "24%", "201", "201%", "0.5%", "2%", "-50",
+            "NaN", "inf", "half", "",
+        ] {
+            assert!(
+                parse(&["--resolution-scale", bad]).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod sound_flag_tests {
+    use super::*;
+
+    fn parse(extra: &[&str]) -> Result<Args, clap::Error> {
+        let mut argv = vec!["mandrake"];
+        argv.extend_from_slice(extra);
+        Args::try_parse_from(argv)
+    }
+
+    #[test]
+    fn sound_3d_and_reverb_defaults_and_cli_parsing() {
+        let def = parse(&[]).unwrap();
+        assert_eq!(def.sound_3d, None);
+        assert_eq!(def.reverb, None);
+        assert!(def.sound_3d_enabled());
+        assert_eq!(def.reverb_mode(), ReverbMode::Auto);
+
+        for (raw, expected) in [
+            ("on", Sound3d::On),
+            ("true", Sound3d::On),
+            ("off", Sound3d::Off),
+            ("false", Sound3d::Off),
+        ] {
+            let a = parse(&["--3d-sound", raw]).unwrap();
+            assert_eq!(a.sound_3d, Some(expected), "{raw}");
+            assert_eq!(a.sound_3d_enabled(), expected == Sound3d::On, "{raw}");
+        }
+        assert!(parse(&["--3d-sound", "maybe"]).is_err());
+
+        for (raw, expected) in [
+            ("auto", ReverbMode::Auto),
+            ("on", ReverbMode::On),
+            ("off", ReverbMode::Off),
+        ] {
+            let a = parse(&["--reverb", raw]).unwrap();
+            assert_eq!(a.reverb, Some(expected), "{raw}");
+            assert_eq!(a.reverb_mode(), expected, "{raw}");
+        }
+        assert!(parse(&["--reverb", "cave"]).is_err());
     }
 }

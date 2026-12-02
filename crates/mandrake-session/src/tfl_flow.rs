@@ -355,24 +355,6 @@ impl Session {
                 self.state = State::SavedGames(crate::SavedGames::default());
                 self.requests.push(Request::ListSaves);
             }
-            (State::MainMenu, Action::OpenPreferences) if self.main_menu.preferences => {
-                self.state = State::Preferences;
-            }
-            (State::Preferences, Action::SavePreferences(prefs)) => {
-                self.preferences = *prefs;
-                self.requests
-                    .push(Request::SavePreferences(Box::new(self.preferences.clone())));
-                self.tfl_main_menu();
-            }
-            (State::Preferences, Action::SaveControls(controls)) => {
-                self.preferences.controls = *controls;
-                self.requests.push(Request::SaveControls(Box::new(
-                    self.preferences.controls.clone(),
-                )));
-            }
-            (State::Preferences, Action::CancelPreferences | Action::Cancel) => {
-                self.tfl_main_menu();
-            }
             (State::MainMenu, Action::Quit) => {
                 self.state = State::Quit;
                 self.requests.push(Request::Exit);
@@ -629,7 +611,7 @@ impl Session {
             intro,
             saved_games: self.saves.any,
             multiplayer: self.networking.is_some(),
-            preferences: true,
+            preferences: false,
             music: self.catalog.menu_music.clone(),
         };
         self.state = State::MainMenu;

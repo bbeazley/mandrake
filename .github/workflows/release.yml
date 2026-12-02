@@ -86,19 +86,28 @@ jobs:
         if: matrix.name == 'windows-arm64'
         run: cargo test --workspace --locked -- --test-threads=1
 
-      - name: Build mandrake (Windows / macOS)
+      - name: Build mandrake and mandrake-launcher (Windows / macOS)
         if: matrix.zigbuild != 'true'
-        run: cargo build --release --locked -p mandrake-client --bin mandrake --target ${{ matrix.target }}
+        run: >
+          cargo build --release --locked
+          -p mandrake-client --bin mandrake
+          -p mandrake-launcher --bin mandrake-launcher
+          --target ${{ matrix.target }}
 
-      - name: Build mandrake (Linux glibc 2.31)
+      - name: Build mandrake and mandrake-launcher (Linux glibc 2.31)
         if: matrix.zigbuild == 'true'
         run: |
-          cargo zigbuild --release --locked -p mandrake-client --bin mandrake \
+          cargo zigbuild --release --locked \
+            -p mandrake-client --bin mandrake \
+            -p mandrake-launcher --bin mandrake-launcher \
             --target ${{ matrix.target }}.2.31
-          BIN="target/${{ matrix.target }}/release/mandrake"
-          MAX="$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -u -t_ -k2,2V | tail -1)"
-          echo "Max glibc symbol: $MAX"
-          [ "$(printf '%s\n' "$MAX" GLIBC_2.31 | sort -t_ -k2,2V | tail -1)" = GLIBC_2.31 ]
+          for BIN in \
+            "target/${{ matrix.target }}/release/mandrake" \
+            "target/${{ matrix.target }}/release/mandrake-launcher"; do
+            MAX="$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -u -t_ -k2,2V | tail -1)"
+            echo "$(basename "$BIN") max glibc symbol: $MAX"
+            [ "$(printf '%s\n' "$MAX" GLIBC_2.31 | sort -t_ -k2,2V | tail -1)" = GLIBC_2.31 ]
+          done
 
       - name: Package Windows archive
         if: runner.os == 'Windows'
@@ -109,6 +118,7 @@ jobs:
           $stage = "dist/$name"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/mandrake.exe" "$stage/mandrake.exe"
+          Copy-Item "target/${{ matrix.target }}/release/mandrake-launcher.exe" "$stage/mandrake-launcher.exe"
           Copy-Item "crates/mandrake-client/mandrake.original.toml" "$stage/"
           Copy-Item "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md" "$stage/"
           (Get-Content "scripts/dist/README.txt") -replace "@VERSION@", $ver | Set-Content "$stage/README.txt"
@@ -123,12 +133,16 @@ jobs:
           STAGE="dist/${NAME}"
           APP="${STAGE}/Mandrake.app"
           BIN="target/${{ matrix.target }}/release/mandrake"
-          lipo -info "${BIN}"
+          LAUNCHER_BIN="target/${{ matrix.target }}/release/mandrake-launcher"
           EXPECTED_ARCH="$( [ "${{ matrix.target }}" = "x86_64-apple-darwin" ] && echo x86_64 || echo arm64 )"
-          [ "$(lipo -archs "${BIN}")" = "${EXPECTED_ARCH}" ]
+          for B in "${BIN}" "${LAUNCHER_BIN}"; do
+            lipo -info "${B}"
+            [ "$(lipo -archs "${B}")" = "${EXPECTED_ARCH}" ]
+          done
           mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
           cp "${BIN}" "${APP}/Contents/MacOS/mandrake"
-          chmod +x "${APP}/Contents/MacOS/mandrake"
+          cp "${LAUNCHER_BIN}" "${APP}/Contents/MacOS/mandrake-launcher"
+          chmod +x "${APP}/Contents/MacOS/mandrake" "${APP}/Contents/MacOS/mandrake-launcher"
           cp "crates/mandrake-client/assets/mandrake.icns" "${APP}/Contents/Resources/mandrake.icns"
           cat > "${APP}/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -146,7 +160,7 @@ jobs:
             <key>CFBundleShortVersionString</key>
             <string>${SHORT_VER}</string>
             <key>CFBundleExecutable</key>
-            <string>mandrake</string>
+            <string>mandrake-launcher</string>
             <key>CFBundleIconFile</key>
             <string>mandrake.icns</string>
             <key>CFBundlePackageType</key>
@@ -168,7 +182,8 @@ jobs:
           STAGE="dist/stage/mandrake"
           mkdir -p "${STAGE}"
           cp "target/${{ matrix.target }}/release/mandrake" "${STAGE}/mandrake"
-          strip "${STAGE}/mandrake"
+          cp "target/${{ matrix.target }}/release/mandrake-launcher" "${STAGE}/mandrake-launcher"
+          strip "${STAGE}/mandrake" "${STAGE}/mandrake-launcher"
           cp crates/mandrake-client/mandrake.original.toml LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "${STAGE}/"
           cp scripts/dist/mandrake.sh "${STAGE}/mandrake.sh"
           chmod 755 "${STAGE}/mandrake.sh"

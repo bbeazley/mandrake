@@ -168,6 +168,7 @@ impl ClientApp {
             crate::water_config::load(args.conf.as_deref(), false, app.mesh_tag.mesh_id.as_str())
         });
         app.sprite_filter = view.sprite_filter;
+        app.resolution_scale = view.resolution_scale;
         app.ui = ui_scale::UiScale::new(app.ui_mode, width, height);
         if let ui_scale::UiScaleMode::Zoom(chosen) = app.ui_mode {
             info!(
@@ -429,7 +430,23 @@ impl ClientApp {
             let (width, height) = surface_extent(size);
             gpu.surface_config.width = width;
             gpu.surface_config.height = height;
-            gpu.depth_texture_view = size_targets(&gpu.device, size, gpu.reflection_edge.as_mut());
+            let formats = crate::window_surface::SurfaceFormats::of(&gpu.surface_config);
+            if let Some(scaled) = mandrake_render::SceneScaleTarget::ensure(
+                &mut gpu.scene_scale,
+                &gpu.device,
+                (width, height),
+                self.resolution_scale,
+                formats.scene,
+                formats.interface,
+            ) {
+                let scene_size = scaled.size();
+                if let Some(edge) = gpu.reflection_edge.as_mut() {
+                    edge.resize(&gpu.device, scene_size.0, scene_size.1);
+                }
+            } else {
+                gpu.depth_texture_view =
+                    size_targets(&gpu.device, size, gpu.reflection_edge.as_mut());
+            }
         }
     }
 }

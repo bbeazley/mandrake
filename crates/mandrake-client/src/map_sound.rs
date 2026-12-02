@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::args::ReverbMode;
 use mandrake_audio::dsound::DsoundChannel;
 use mandrake_audio::{
     ChannelSpace, EngineChannelStatus, Listener3d, Place3d, REVERB_PRESETS, SharedAudio,
@@ -413,7 +414,9 @@ pub struct MapSound {
     pitch: [i16; CHANNEL_COUNT],
     sources: [DeviceSource; CHANNEL_COUNT],
     pub mesh_reverb: Option<i32>,
-    reverb_on: Option<bool>,
+    pub reverb_mode: ReverbMode,
+    reverb_state: Option<(bool, ReverbMode, Option<i32>)>,
+    reverb_owner: Option<(SharedAudio, u64)>,
     half_extent: (f32, f32),
     observer_distance: f32,
     pending: Vec<(usize, WorldPoint)>,
@@ -439,7 +442,9 @@ impl MapSound {
             pitch: [FULL_VOLUME; CHANNEL_COUNT],
             sources: [DeviceSource::default(); CHANNEL_COUNT],
             mesh_reverb,
-            reverb_on: None,
+            reverb_mode: ReverbMode::Auto,
+            reverb_state: None,
+            reverb_owner: None,
             half_extent,
             observer_distance,
             pending: Vec::new(),
@@ -754,6 +759,15 @@ impl MapSound {
         self.manager.ambient_sound = flags & SOUND_PREFERENCE_AMBIENT != 0;
     }
 
+    pub fn apply_sound_config(&mut self, sound_3d: bool, reverb_mode: ReverbMode) {
+        self.manager.sound_3d = sound_3d;
+        self.reverb_mode = reverb_mode;
+    }
+
+    pub fn resolved_reverb_preset(&self) -> Option<usize> {
+        resolve_reverb_preset(self.manager.sound_3d, self.reverb_mode, self.mesh_reverb)
+    }
+
     pub fn play_sim_sounds(
         &mut self,
         events: &[CombatEvent],
@@ -893,20 +907,30 @@ impl MapSound {
         SoundListener::from_observer(location, facing)
     }
 
+    pub fn sync_reverb(&mut self, audio: &SharedAudio) {
+        let state = (self.manager.sound_3d, self.reverb_mode, self.mesh_reverb);
+        if self.reverb_state != Some(state) {
+            self.reverb_state = Some(state);
+            let preset = self
+                .resolved_reverb_preset()
+                .and_then(|i| REVERB_PRESETS.get(i));
+            let generation = audio.set_reverb_tracked(preset);
+            self.reverb_owner = preset.map(|_| (audio.clone(), generation));
+        }
+    }
+
+    pub fn stop_all(&mut self, audio: &SharedAudio) {
+        audio.stop_all();
+        audio.set_reverb(None);
+        self.reverb_state = None;
+        self.reverb_owner = None;
+    }
+
     fn give_device(&mut self, listener: &SoundListener, audio: &SharedAudio) {
-        let on = self.manager.sound_3d;
-        if on {
+        if self.manager.sound_3d {
             audio.set_listener_3d(device_listener(listener));
         }
-        if self.reverb_on != Some(on) {
-            self.reverb_on = Some(on);
-            let preset = self.mesh_reverb.map(reverb_preset);
-            if on && preset.is_none() {
-                tracing::warn!("3D sound: the mesh has no header, so no reverb");
-            }
-            let preset = preset.filter(|_| on).and_then(|i| REVERB_PRESETS.get(i));
-            audio.set_reverb(preset);
-        }
+        self.sync_reverb(audio);
     }
 
     pub fn play(
@@ -1012,6 +1036,32 @@ impl MapSound {
         self.with_backend(audio, |manager, backend| {
             manager.follow_objects(|o| sim.sound_object_place(o), backend);
         });
+    }
+}
+
+impl Drop for MapSound {
+    fn drop(&mut self) {
+        if let Some((audio, generation)) = self.reverb_owner.take() {
+            audio.clear_reverb_if_generation(generation);
+        }
+    }
+}
+
+pub fn resolve_reverb_preset(
+    sound_3d: bool,
+    reverb_mode: ReverbMode,
+    mesh_reverb: Option<i32>,
+) -> Option<usize> {
+    if !sound_3d {
+        return None;
+    }
+    match reverb_mode {
+        ReverbMode::Off => None,
+        ReverbMode::Auto => match mesh_reverb {
+            Some(id @ 1..=21) => Some(id as usize),
+            _ => None,
+        },
+        ReverbMode::On => mesh_reverb.map(reverb_preset),
     }
 }
 
@@ -1399,6 +1449,141 @@ mod tests {
         assert!(!gate(&visible, 0, at(16)), "the next word");
         assert!(!gate(&visible, 0, (-1, 517)));
         assert!(!gate(&visible, 0, (33 * 512, 517)));
+    }
+
+    #[test]
+    fn map_sound_defaults_dry_and_clears_reverb_on_stop_and_drop() {
+        let audio = SharedAudio::new(44_100, 1.0);
+        audio.set_reverb(Some(&REVERB_PRESETS[0]));
+
+        let mut dry_map = MapSound::load(&empty_mesh(96), None, &[], 10.0, 1);
+        dry_map.mesh_reverb = Some(13);
+        assert!(!dry_map.manager.sound_3d);
+        dry_map.sync_reverb(&audio);
+        assert_eq!(audio.reverb_preset(), None);
+
+        let mut reverb_map = MapSound::load(&empty_mesh(96), None, &[], 10.0, 2);
+        reverb_map.mesh_reverb = Some(13);
+        reverb_map.apply_sound_preferences(SOUND_PREFERENCE_3D | SOUND_PREFERENCE_AMBIENT);
+        reverb_map.sync_reverb(&audio);
+        assert_eq!(audio.reverb_preset(), Some(REVERB_PRESETS[13]));
+
+        reverb_map.stop_all(&audio);
+        assert_eq!(audio.reverb_preset(), None);
+
+        reverb_map.sync_reverb(&audio);
+        assert_eq!(audio.reverb_preset(), Some(REVERB_PRESETS[13]));
+        drop(reverb_map);
+        assert_eq!(audio.reverb_preset(), None);
+
+        let mut first = MapSound::load(&empty_mesh(96), None, &[], 10.0, 3);
+        first.mesh_reverb = Some(8);
+        first.apply_sound_preferences(SOUND_PREFERENCE_3D | SOUND_PREFERENCE_AMBIENT);
+        first.sync_reverb(&audio);
+        assert_eq!(audio.reverb_preset(), Some(REVERB_PRESETS[8]));
+
+        let mut second = MapSound::load(&empty_mesh(96), None, &[], 10.0, 4);
+        second.mesh_reverb = Some(13);
+        second.apply_sound_preferences(SOUND_PREFERENCE_3D | SOUND_PREFERENCE_AMBIENT);
+        second.sync_reverb(&audio);
+        assert_eq!(audio.reverb_preset(), Some(REVERB_PRESETS[13]));
+
+        drop(first);
+        assert_eq!(audio.reverb_preset(), Some(REVERB_PRESETS[13]));
+        drop(second);
+        assert_eq!(audio.reverb_preset(), None);
+    }
+
+    fn synthetic_soun_bytes() -> Vec<u8> {
+        let mut raw = vec![0u8; 64 + 32 + 32 + 34];
+        raw[0x06..0x08].copy_from_slice(&0xffffu16.to_be_bytes());
+        raw[0x0a..0x0c].copy_from_slice(&0x0100i16.to_be_bytes());
+        raw[0x0e..0x10].copy_from_slice(&0x0100i16.to_be_bytes());
+        raw[0x14..0x18].copy_from_slice(&96u32.to_be_bytes());
+        raw[0x18..0x1c].copy_from_slice(&66u32.to_be_bytes());
+        raw[0x24..0x28].copy_from_slice(&1u32.to_be_bytes());
+        raw[0x28..0x2c].copy_from_slice(&64u32.to_be_bytes());
+        raw[0x2c..0x30].copy_from_slice(&32u32.to_be_bytes());
+        let hdr = 96;
+        raw[hdr..hdr + 4].copy_from_slice(&1u32.to_be_bytes());
+        raw[hdr + 4..hdr + 6].copy_from_slice(&16u16.to_be_bytes());
+        raw[hdr + 6..hdr + 8].copy_from_slice(&1u16.to_be_bytes());
+        raw[hdr + 8..hdr + 10].copy_from_slice(&1u16.to_be_bytes());
+        raw[hdr + 12..hdr + 16].copy_from_slice(&0x5622_0000u32.to_be_bytes());
+        raw[hdr + 16..hdr + 20].copy_from_slice(&1u32.to_be_bytes());
+        raw[hdr + 32..hdr + 66].fill(0x5a);
+        raw
+    }
+
+    fn synthetic_soun_archive(id: FourCC) -> TagArchive {
+        let header = mandrake_tag::tfl::GorTagHeader {
+            name: "test".to_owned(),
+            name_bytes: [0; 32],
+            group: FourCC(*b"soun"),
+            id,
+            reserved: 0,
+            version: 1,
+            unknown_2c: 0,
+            flags: 0,
+            offset: 0,
+            size: 0,
+            user_data: 0,
+        };
+        TagArchive::from_tfl_tags("synth", vec![(header, synthetic_soun_bytes())])
+    }
+
+    #[test]
+    fn map_sound_matrix_of_sound_3d_and_reverb_modes() {
+        let archive = synthetic_soun_archive(FourCC(*b"test"));
+        let here = WorldPoint::new(48 * WORLD_ONE, 40 * WORLD_ONE, 256);
+        let listener = SoundListener {
+            location: WorldPoint::new(here.x, here.y + WORLD_ONE, 0),
+            facing: 0,
+        };
+
+        let cases = [
+            (true, ReverbMode::Auto, Some(0), None),
+            (true, ReverbMode::Auto, Some(8), Some(REVERB_PRESETS[8])),
+            (true, ReverbMode::On, Some(0), Some(REVERB_PRESETS[19])),
+            (true, ReverbMode::On, Some(8), Some(REVERB_PRESETS[8])),
+            (true, ReverbMode::Off, Some(0), None),
+            (true, ReverbMode::Off, Some(8), None),
+            (false, ReverbMode::Auto, Some(0), None),
+            (false, ReverbMode::Auto, Some(8), None),
+            (false, ReverbMode::On, Some(0), None),
+            (false, ReverbMode::On, Some(8), None),
+            (false, ReverbMode::Off, Some(0), None),
+            (false, ReverbMode::Off, Some(8), None),
+        ];
+
+        for (sound_3d, reverb_mode, mesh_reverb, expected_reverb) in cases {
+            let audio = SharedAudio::new(44_100, 1.0);
+            let mut sound = MapSound::load(&empty_mesh(96), None, &[], 10.0, 7);
+            sound.mesh_reverb = mesh_reverb;
+            sound.apply_sound_preferences(0);
+            sound.apply_sound_config(sound_3d, reverb_mode);
+            sound.sync_reverb(&audio);
+
+            assert_eq!(
+                audio.reverb_preset(),
+                expected_reverb,
+                "sound_3d={sound_3d} reverb={reverb_mode:?} mesh_reverb={mesh_reverb:?}"
+            );
+            assert_eq!(sound.manager.sound_3d, sound_3d);
+
+            let idx = sound.load_sound(FourCC(*b"test"), &[&archive]).unwrap();
+            let ch = sound
+                .play_with_flags(idx, here, 1, &listener, &audio)
+                .expect("sound queued");
+            if sound_3d {
+                let space = audio
+                    .channel_space(ch)
+                    .expect("3D channel space active when sound_3d=true");
+                assert!(matches!(space.place, Place3d::At { .. }));
+            } else {
+                assert_eq!(audio.channel_space(ch), None);
+            }
+        }
     }
 
     #[test]
