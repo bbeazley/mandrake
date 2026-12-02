@@ -595,7 +595,7 @@ pub fn extract_per_map_toml(full_toml: &str) -> String {
             }
         }
     }
-    out.trim_matches('\n').to_owned()
+    out.trim_matches(['\r', '\n']).to_owned()
 }
 
 pub fn validate_per_map_toml(snippet: &str) -> Result<(), PerMapError> {

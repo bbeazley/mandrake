@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,8 +11,8 @@ use mandrake_launcher::controls::{
 use mandrake_launcher::launch::run_mandrake_blocking;
 use mandrake_launcher::launcher_state::LauncherState;
 use mandrake_launcher::per_map::{
-    AppendBlockResult, MapEntry, PerMapBlockKind, PerMapGame, append_map_block,
-    extract_per_map_toml, generate_map_block, has_map_block, merge_per_map_toml,
+    AppendBlockResult, MapEntry, PerMapBlockKind, PerMapGame, SHIPPED_DEFAULT_CONF_TOML,
+    append_map_block, extract_per_map_toml, generate_map_block, has_map_block, merge_per_map_toml,
     shipped_per_map_defaults, validate_per_map_toml,
 };
 use mandrake_launcher::presets::{
@@ -303,14 +302,84 @@ darkness = 0.7
 }
 
 #[test]
+fn per_map_crlf_line_endings_round_trip() {
+    let to_crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+
+    let shipped_crlf = to_crlf(SHIPPED_DEFAULT_CONF_TOML);
+    let shipped_extracted = extract_per_map_toml(&shipped_crlf);
+    assert!(!shipped_extracted.starts_with('\r'));
+    assert!(!shipped_extracted.ends_with('\r'));
+    assert!(shipped_extracted.contains("[fog.default]"));
+    assert!(shipped_extracted.contains("[lighting.map.cr01]"));
+    assert!(shipped_extracted.contains("[water.map.85tl]"));
+    assert!(validate_per_map_toml(&shipped_extracted).is_ok());
+    assert!(merge_per_map_toml(&shipped_crlf, &shipped_extracted).is_ok());
+
+    let full_crlf = to_crlf(
+        "\
+# Global comment
+[display]
+ui_scale = 200
+
+# Fog comment
+[fog.map.cr01]
+opacity = 0.3
+
+[lighting.tfl.map.03di]
+darkness = 0.85
+
+[water.map.85tl]
+color_mode = \"color\"
+
+[net]
+name = \"PlayerOne\"
+",
+    );
+
+    let extracted = extract_per_map_toml(&full_crlf);
+    assert!(!extracted.starts_with('\r'));
+    assert!(!extracted.ends_with('\r'));
+    assert!(extracted.contains("# Fog comment"));
+    assert!(extracted.contains("[fog.map.cr01]"));
+    assert!(extracted.contains("[lighting.tfl.map.03di]"));
+    assert!(extracted.contains("[water.map.85tl]"));
+    assert!(!extracted.contains("[display]"));
+    assert!(!extracted.contains("[net]"));
+    assert!(validate_per_map_toml(&extracted).is_ok());
+
+    let replacement_crlf = to_crlf(
+        "\
+[fog.map.12mp]
+opacity = 0.55
+
+[lighting.map.cr01]
+darkness = 0.7
+",
+    );
+    assert!(validate_per_map_toml(&replacement_crlf).is_ok());
+
+    let merged = merge_per_map_toml(&full_crlf, &replacement_crlf).expect("merge crlf per-map");
+    assert!(merged.contains("# Global comment"));
+    assert!(merged.contains("ui_scale = 200"));
+    assert!(merged.contains("name = \"PlayerOne\""));
+    assert!(merged.contains("[fog.map.12mp]"));
+    assert!(merged.contains("[lighting.map.cr01]"));
+    assert!(!merged.contains("[fog.map.cr01]"));
+    assert!(!merged.contains("[water.map.85tl]"));
+
+    let re_extracted = extract_per_map_toml(&merged);
+    assert!(validate_per_map_toml(&re_extracted).is_ok());
+}
+
+#[test]
 fn run_mandrake_captures_nonzero_exit_and_stderr_tail() {
     #[cfg(unix)]
     {
         let cmd = mandrake_launcher::launch::LaunchCommand {
             program: PathBuf::from("sh"),
             args: vec![
-                OsString::from("-c"),
-                OsString::from("echo 'fatal: missing tag archive' >&2; exit 42"),
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from("echo 'fatal: missing tag archive' >&2; exit 42"),
             ],
         };
         let outcome = run_mandrake_blocking(&cmd);
