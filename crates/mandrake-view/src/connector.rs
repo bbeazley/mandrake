@@ -5,6 +5,7 @@ pub struct ConnectorStrip {
     pub uv_min: [f32; 2],
     pub uv_max: [f32; 2],
     pub layer: u32,
+    pub shard: u32,
     pub below_attach: f32,
     pub height: f32,
 }
@@ -22,6 +23,7 @@ impl ConnectorStrip {
             uv_min: frame.uv_min,
             uv_max: frame.uv_max,
             layer: frame.layer,
+            shard: frame.shard,
             below_attach: top / world_one,
             height: (top + bottom) / world_one,
         }
@@ -68,6 +70,7 @@ pub fn connector_span_instances(
                 ..BillboardInstance::default()
             }
             .with_layer(strip.layer)
+            .with_atlas_shard(strip.shard)
         })
         .collect()
 }
@@ -86,6 +89,7 @@ mod tests {
             offset_x: 20,
             offset_y: 36,
             layer: 0,
+            shard: 0,
         };
         ConnectorStrip::from_atlas_frame(&frame, instance_rect_vertical(36, 32, 0xa_0000), 512.0)
     }

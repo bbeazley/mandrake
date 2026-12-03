@@ -47,10 +47,32 @@ impl From<CutsceneFilter> for mandrake_view::interface_picture::InterfaceFilter 
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuArt {
     Interface800x600,
     Stock,
+    Plugin(String),
+}
+
+impl MenuArt {
+    pub fn parse(value: &str) -> Option<Self> {
+        if value.trim().is_empty() {
+            return None;
+        }
+        Some(match value {
+            "800x600" => Self::Interface800x600,
+            "stock" => Self::Stock,
+            _ => Self::Plugin(value.to_owned()),
+        })
+    }
+
+    pub fn plugin_name(&self) -> Option<&str> {
+        match self {
+            Self::Interface800x600 => Some(mandrake_tag::tag_files::INTERFACE_800X600),
+            Self::Stock => None,
+            Self::Plugin(name) => Some(name.as_str()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -84,7 +106,7 @@ impl SelectionChoice {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InterfaceConfig {
     pub fullscreen: bool,
     pub control_bar: bool,
@@ -124,6 +146,13 @@ impl InterfaceConfig {
     pub fn with_selection(self, flag: Option<SelectionChoice>) -> Self {
         Self {
             selection: flag.unwrap_or(self.selection),
+            ..self
+        }
+    }
+
+    pub fn with_menu_art(self, flag: Option<MenuArt>) -> Self {
+        Self {
+            menu_art: flag.unwrap_or(self.menu_art),
             ..self
         }
     }
@@ -243,10 +272,13 @@ fn parse_over(config: &mut InterfaceConfig, text: &str, source: &str) -> Vec<Dia
                         .to_owned(),
                 ),
             },
-            "menu_art" => match item.as_str() {
-                Some("800x600") => config.menu_art = MenuArt::Interface800x600,
-                Some("stock") => config.menu_art = MenuArt::Stock,
-                _ => report(at, "`menu_art` must be \"800x600\" or \"stock\"".to_owned()),
+            "menu_art" => match item.as_str().and_then(MenuArt::parse) {
+                Some(art) => config.menu_art = art,
+                None => report(
+                    at,
+                    "`menu_art` must be \"800x600\", \"stock\", or a non-empty interface plugin name"
+                        .to_owned(),
+                ),
             },
             "status_bar" => match item.as_str() {
                 Some("original") => config.status_bar = StatusBar::Original,
@@ -347,29 +379,29 @@ mod tests {
     fn a_film_has_no_control_bar() {
         let shown = InterfaceConfig::defaults();
         assert!(shown.control_bar);
-        assert!(!shown.for_game(true).control_bar);
-        assert!(shown.for_game(false).control_bar);
+        assert!(!shown.clone().for_game(true).control_bar);
+        assert!(shown.clone().for_game(false).control_bar);
         let hidden = InterfaceConfig {
             control_bar: false,
-            ..shown
+            ..shown.clone()
         };
-        assert!(!hidden.for_game(true).control_bar);
+        assert!(!hidden.clone().for_game(true).control_bar);
         assert!(!hidden.for_game(false).control_bar);
-        assert_eq!(shown.for_game(true).menu_art, shown.menu_art);
-        assert!(shown.for_game(true).film);
+        assert_eq!(shown.clone().for_game(true).menu_art, shown.menu_art);
+        assert!(shown.clone().for_game(true).film);
         assert!(!shown.for_game(false).film);
     }
 
     #[test]
     fn the_toggled_control_bar_outlasts_the_game() {
         let shown = InterfaceConfig::defaults();
-        assert_eq!(with_toggled_control_bar(shown, 0), shown);
-        assert!(!with_toggled_control_bar(shown, 1).control_bar);
+        assert_eq!(with_toggled_control_bar(shown.clone(), 0), shown);
+        assert!(!with_toggled_control_bar(shown.clone(), 1).control_bar);
         let hidden = InterfaceConfig {
             control_bar: false,
             ..shown
         };
-        assert!(with_toggled_control_bar(hidden, 2).control_bar);
+        assert!(with_toggled_control_bar(hidden.clone(), 2).control_bar);
         assert!(
             !with_toggled_control_bar(hidden, 2)
                 .for_game(true)
@@ -529,16 +561,18 @@ mod tests {
         assert_eq!(diags[1].line, Some(2));
         assert!(diags[1].message.contains("fsr_sharpness"), "{diags:?}");
 
-        assert_eq!(defaults.with_cutscene_filter(None), defaults);
-        let flagged = defaults.with_cutscene_filter(Some(CutsceneFilter::Lanczos2));
+        assert_eq!(defaults.clone().with_cutscene_filter(None), defaults);
+        let flagged = defaults
+            .clone()
+            .with_cutscene_filter(Some(CutsceneFilter::Lanczos2));
         assert_eq!(flagged.cutscene_filter, CutsceneFilter::Lanczos2);
         assert!(defaults.cutscene_hd);
         let (off, diags) = InterfaceConfig::with_override("cutscene_hd = false\n", "user");
         assert!(diags.is_empty(), "{diags:?}");
         assert!(!off.cutscene_hd);
         assert!(off.with_cutscene_hd(Some(true)).cutscene_hd);
-        assert!(!defaults.with_cutscene_hd(Some(false)).cutscene_hd);
-        assert!(defaults.with_cutscene_hd(None).cutscene_hd);
+        assert!(!defaults.clone().with_cutscene_hd(Some(false)).cutscene_hd);
+        assert!(defaults.clone().with_cutscene_hd(None).cutscene_hd);
         let (bad, diags) = InterfaceConfig::with_override("cutscene_hd = \"yes\"\n", "user");
         assert!(bad.cutscene_hd);
         assert!(diags[0].message.contains("cutscene_hd"), "{diags:?}");
@@ -591,6 +625,47 @@ mod tests {
             assert_eq!(config, InterfaceConfig::defaults());
             assert_eq!(diags.len(), 1, "{diags:?}");
             assert!(diags[0].message.contains("lanczos_sharpen"), "{diags:?}");
+        }
+    }
+
+    #[test]
+    fn menu_art_accepts_custom_plugin_and_rejects_empty() {
+        assert_eq!(
+            MenuArt::Interface800x600.plugin_name(),
+            Some(mandrake_tag::tag_files::INTERFACE_800X600)
+        );
+        assert_eq!(MenuArt::Stock.plugin_name(), None);
+        let custom = MenuArt::Plugin("Expansive Interface 1024x768".to_owned());
+        assert_eq!(custom.plugin_name(), Some("Expansive Interface 1024x768"));
+
+        let (config, diags) = InterfaceConfig::with_override(
+            "menu_art = \"Expansive Interface 1024x768\"\n",
+            "user.toml",
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(config.menu_art, custom);
+
+        assert_eq!(
+            InterfaceConfig::defaults()
+                .with_menu_art(Some(custom.clone()))
+                .menu_art,
+            custom
+        );
+        assert_eq!(config.clone().with_menu_art(None).menu_art, custom);
+        assert_eq!(
+            config.with_menu_art(Some(MenuArt::Stock)).menu_art,
+            MenuArt::Stock
+        );
+
+        for bad in [
+            "menu_art = \"\"\n",
+            "menu_art = \"   \"\n",
+            "menu_art = 1024\n",
+        ] {
+            let (config, diags) = InterfaceConfig::with_override(bad, "user.toml");
+            assert_eq!(config.menu_art, MenuArt::Interface800x600);
+            assert_eq!(diags.len(), 1, "{diags:?}");
+            assert!(diags[0].message.contains("menu_art"), "{diags:?}");
         }
     }
 

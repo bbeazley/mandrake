@@ -85,7 +85,7 @@ fn synthetic_m3_film_parses_and_rejects_malformed() {
     init[0x08..0x0c].copy_from_slice(b"alri");
     init[0x0c..0x10].copy_from_slice(b"alri");
     init[0x10] = 5;
-    init[0x16..0x1b].copy_from_slice(b"Alric");
+    init[0x54..0x59].copy_from_slice(b"Alric");
 
     let sync_payload = [0u8; 12];
     let mut move_payload = Vec::new();

@@ -677,6 +677,8 @@ pub(super) fn selected_summary_from_snapshot(
                     vitality: m.vitality,
                     max_vitality: m.max_vitality,
                     kills: m.kills,
+                    experience: m.experience,
+                    levels_survived: m.levels_survived,
                 }
             } else {
                 let fallback = fallbacks[idx].as_str();
@@ -692,6 +694,8 @@ pub(super) fn selected_summary_from_snapshot(
                     vitality: m.vitality,
                     max_vitality: m.max_vitality,
                     kills: m.kills,
+                    experience: m.experience,
+                    levels_survived: m.levels_survived,
                 }
             }
         })
@@ -769,18 +773,21 @@ pub(super) fn initial_m3_hud_state(map: &M3Map, snapshot: Option<&M3SimSnapshot>
             })
             .collect()
     };
-    let (subtitle, subtitle_alpha) = snapshot
-        .and_then(|s| {
+    let (subtitle, subtitle_alpha, dialogue_history) = snapshot
+        .map(|s| {
             let tracker = subtitle_tracker_from_snapshot(&map.archive, s);
-            tracker
+            let history = tracker.history().to_vec();
+            let (text, alpha) = tracker
                 .current(s.tick)
-                .map(|(text, alpha)| (text.to_owned(), alpha))
+                .map_or((None, 0), |(t, a)| (Some(t.to_owned()), a));
+            (text, alpha, history)
         })
-        .map_or((None, 0), |(t, a)| (Some(t), a));
+        .unwrap_or_else(|| (None, 0, Vec::new()));
     M3HudState {
         title_lines: load_m3_mission_title_lines(&map.archive, &map.mesh),
         subtitle,
         subtitle_alpha,
+        dialogue_history,
         team_vitality_pct: snapshot.map_or(100, |s| team_vitality_pct_from_snapshot(s, 0)),
         units,
         ..M3HudState::default()

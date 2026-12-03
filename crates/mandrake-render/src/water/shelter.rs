@@ -329,7 +329,7 @@ pub(super) struct Shelter {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) worker: Option<ShelterWorker>,
     /// The map and coverage, when computed on this thread.
-    pub(super) inline: Option<(ShelterMap, Vec<u8>)>,
+    pub(super) inline: Option<Box<(ShelterMap, Vec<u8>)>>,
 }
 
 /// [`ShelterMap::fetch`] with the coverage in `g`; the first one's histogram in the log.
@@ -389,7 +389,7 @@ impl Shelter {
                 return shelter;
             }
         }
-        shelter.inline = Some((map, coverage));
+        shelter.inline = Some(Box::new((map, coverage)));
         shelter
     }
 
@@ -413,7 +413,7 @@ impl Shelter {
             let _ = tx.send(job);
             return;
         }
-        if let Some((map, coverage)) = &self.inline {
+        if let Some((map, coverage)) = self.inline.as_deref() {
             let texels = shelter_texels(map, coverage, job);
             self.upload(queue, &texels);
             self.shown = job.0;

@@ -1,12 +1,15 @@
 use std::time::Duration;
 
-use winit::event::WindowEvent;
+use winit::event::{ElementState, WindowEvent};
 use winit::keyboard::KeyCode;
 
 use crate::app::game_scene::{FrameScene, GameScene};
 use crate::args::Args;
 use crate::clock::Instant;
-use crate::controls::{ControlAction, Controls};
+use crate::command_bar::{
+    SELECTION_MODE_ATTACK_GROUND, SELECTION_MODE_NORMAL, SELECTION_MODE_SPECIAL,
+};
+use crate::controls::{self, ControlAction, Controls};
 use crate::m3_hud::{M3_POPUP_ACTION_HOLD_TICKS, M3_POPUP_SPEED_HOLD_TICKS, M3HudAction};
 
 use clap::Parser;
@@ -235,4 +238,126 @@ fn hud_notifications_fire_for_speed_pause_quicksave_screenshot_and_toggles() {
     let p = app.hud_state.popup.as_ref().expect("preset popup");
     assert_eq!(p.title, "Created Preset 1");
     assert_eq!(p.value.as_deref(), Some("3 Units"));
+}
+
+#[test]
+fn m3_escape_opens_pause_on_first_press_and_cancels_targeting_modes() {
+    let args = Args::parse_from(["mandrake", "--game", "myth3"]);
+    let mut app = M3WindowApp::new(args, test_map(), Controls::default(), None, None);
+    app.managed_by_menus = true;
+    let unit_a = make_monster(1, 30 * 512, 30 * 512, 0, true, *b"warr");
+    let unit_b = make_monster(2, 32 * 512, 30 * 512, 0, true, *b"warr");
+    app.latest_snapshot = Some(test_snapshot(vec![unit_a, unit_b]));
+
+    app.selected_unit_ids.clear();
+    app.handle_key_input(KeyCode::Escape, ElementState::Pressed, false);
+    app.handle_key_input(KeyCode::Escape, ElementState::Released, false);
+    assert_eq!(
+        app.take_pending_menu_overlay(),
+        Some(M3OverlayRequest::Pause),
+        "first ESC with no units selected must open Pause"
+    );
+
+    app.selected_unit_ids = vec![1, 2];
+    app.handle_key_input(KeyCode::Escape, ElementState::Pressed, false);
+    app.handle_key_input(KeyCode::Escape, ElementState::Released, false);
+    assert_eq!(
+        app.take_pending_menu_overlay(),
+        Some(M3OverlayRequest::Pause),
+        "first ESC with units selected in normal mode must open Pause"
+    );
+    assert_eq!(
+        app.selected_unit_ids,
+        vec![1, 2],
+        "ESC must not clear unit selection"
+    );
+
+    app.selection_machine.context.selection_mode = SELECTION_MODE_ATTACK_GROUND;
+    app.sync_console_prompt();
+    assert!(app.hud_state.console_prompt.is_some());
+    app.handle_key_input(KeyCode::Escape, ElementState::Pressed, false);
+    assert_eq!(
+        app.selection_machine.context.selection_mode, SELECTION_MODE_NORMAL,
+        "first ESC in attack-ground mode must cancel targeting"
+    );
+    assert_eq!(app.hud_state.console_prompt, None);
+    assert_eq!(app.take_pending_menu_overlay(), None);
+    app.handle_key_input(KeyCode::Escape, ElementState::Pressed, true);
+    assert_eq!(
+        app.take_pending_menu_overlay(),
+        None,
+        "held ESC repeat must not immediately open Pause"
+    );
+    app.handle_key_input(KeyCode::Escape, ElementState::Released, false);
+    app.handle_key_input(KeyCode::Escape, ElementState::Pressed, false);
+    app.handle_key_input(KeyCode::Escape, ElementState::Released, false);
+    assert_eq!(
+        app.take_pending_menu_overlay(),
+        Some(M3OverlayRequest::Pause),
+        "subsequent ESC after cancelling attack-ground must open Pause"
+    );
+
+    app.selection_machine.context.selection_mode = SELECTION_MODE_SPECIAL;
+    app.hud_state.active_bottom_button = Some(7);
+    app.sync_console_prompt();
+    app.handle_key_input(KeyCode::Escape, ElementState::Pressed, false);
+    app.handle_key_input(KeyCode::Escape, ElementState::Released, false);
+    assert_eq!(
+        app.selection_machine.context.selection_mode, SELECTION_MODE_NORMAL,
+        "first ESC in special targeting mode must cancel targeting"
+    );
+    assert_eq!(app.take_pending_menu_overlay(), None);
+    app.handle_key_input(KeyCode::Escape, ElementState::Pressed, false);
+    app.handle_key_input(KeyCode::Escape, ElementState::Released, false);
+    assert_eq!(
+        app.take_pending_menu_overlay(),
+        Some(M3OverlayRequest::Pause),
+        "subsequent ESC after cancelling special targeting must open Pause"
+    );
+
+    app.apply_hud_action(M3HudAction::TogglePause);
+    assert_eq!(
+        app.take_pending_menu_overlay(),
+        Some(M3OverlayRequest::Pause),
+        "HUD pause action in menu-managed mode must request Pause overlay"
+    );
+}
+
+#[test]
+fn caps_lock_toggles_status_bars_and_ignores_repeats_and_options() {
+    let args = Args::parse_from(["mandrake", "--game", "myth3"]);
+    let mut app = M3WindowApp::new(args, test_map(), Controls::default(), None, None);
+    assert!(!app.show_all_status_bars());
+    assert!(!app.shot_info(app.size).caps_lock);
+
+    app.handle_key_input(KeyCode::CapsLock, ElementState::Pressed, false);
+    assert!(app.show_all_status_bars());
+    assert!(app.shot_info(app.size).caps_lock);
+
+    app.handle_key_input(KeyCode::CapsLock, ElementState::Pressed, true);
+    assert!(
+        app.show_all_status_bars(),
+        "key repeat on CapsLock must not toggle status bars"
+    );
+
+    app.handle_key_input(KeyCode::CapsLock, ElementState::Released, false);
+    assert!(
+        app.show_all_status_bars(),
+        "releasing CapsLock must keep status bars latched on"
+    );
+
+    app.controls.options.caps_lock = controls::CapsLock::HealthBars;
+    assert!(app.show_all_status_bars());
+
+    app.controls.options.caps_lock = controls::CapsLock::Ignored;
+    assert!(!app.show_all_status_bars());
+
+    app.controls.options.caps_lock = controls::CapsLock::SelectionBoxes;
+    app.handle_key_input(KeyCode::CapsLock, ElementState::Pressed, false);
+    assert!(!app.show_all_status_bars());
+    assert!(!app.shot_info(app.size).caps_lock);
+
+    let cli_args = Args::parse_from(["mandrake", "--game", "myth3", "--caps-lock"]);
+    let cli_app = M3WindowApp::new(cli_args, test_map(), Controls::default(), None, None);
+    assert!(cli_app.show_all_status_bars());
 }

@@ -85,8 +85,8 @@ pub use sound_manager::{
 };
 pub use stli::StringListTag;
 pub use tag_files::{
-    EngineTagFiles, TagLookup, engine_interface_tag_files, engine_tag_files, open_tfl_tags,
-    tfl_tag_files,
+    EngineTagFiles, TagLookup, engine_interface_tag_files, engine_interface_tag_files_with_plugin,
+    engine_tag_files, interface_plugins, open_tfl_tags, tfl_tag_files,
 };
 pub use tfl::Game;
 pub use unit::{

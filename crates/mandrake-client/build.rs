@@ -1,6 +1,7 @@
 //! Build script for mandrake-client:
 //! 1. Records the git commit for screenshot metadata (`M2_CLIENT_COMMIT`).
-//! 2. On Windows targets, embeds `assets/mandrake.ico` into `mandrake.exe`.
+//! 2. On Windows targets, embeds `assets/mandrake.ico` into `mandrake.exe` and
+//!    raises the main-thread stack reserve to 8 MB to match Linux and macOS.
 
 use std::env;
 use std::path::PathBuf;
@@ -46,6 +47,28 @@ fn embed_windows_icon() {
     }
 }
 
+const WINDOWS_MAIN_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn windows_stack_link_arg(target_os: &str, target_env: &str) -> Option<String> {
+    if target_os != "windows" {
+        return None;
+    }
+    match target_env {
+        "msvc" => Some(format!("/STACK:{WINDOWS_MAIN_STACK_BYTES}")),
+        "gnu" => Some(format!("-Wl,--stack,{WINDOWS_MAIN_STACK_BYTES}")),
+        _ => None,
+    }
+}
+
+fn configure_windows_stack() {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    // Windows defaults the main thread to a 1 MB stack, which overflows under DX12 shader compilation.
+    if let Some(arg) = windows_stack_link_arg(&target_os, &target_env) {
+        println!("cargo:rustc-link-arg-bin=mandrake={arg}");
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     // The branch's file moves with each commit, and HEAD with each switch.
@@ -59,4 +82,5 @@ fn main() {
     println!("cargo:rustc-env=M2_CLIENT_COMMIT={commit}");
 
     embed_windows_icon();
+    configure_windows_stack();
 }

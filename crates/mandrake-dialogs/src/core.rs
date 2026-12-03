@@ -919,6 +919,10 @@ impl DialogStack {
         self.dialogs.is_empty()
     }
 
+    pub fn bottom(&self) -> Option<&Dialog> {
+        self.dialogs.first()
+    }
+
     pub fn top(&self) -> Option<&Dialog> {
         self.dialogs.last()
     }

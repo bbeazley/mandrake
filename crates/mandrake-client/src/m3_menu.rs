@@ -7,7 +7,7 @@ use mandrake_common::FourCC;
 use mandrake_dialogs::m3::M3Dialogs;
 use mandrake_dialogs::resources::Resources;
 use mandrake_m3_sim::M3CarnageReport;
-use mandrake_rec::m3::{M3Recording, M3RecordingHeader};
+use mandrake_rec::m3::{M3MonsterInitializer, M3Recording, M3RecordingHeader};
 use mandrake_rec::saved_game::Snapshot;
 use mandrake_render::{InterfaceFrame, InterfacePresenter};
 use mandrake_session::films::FilmGame;
@@ -60,7 +60,11 @@ pub(crate) fn scale_overlay_dst(dst: [i32; 4], fit: CanvasFit) -> [i32; 4] {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum M3Launch {
-    Level { level: FourCC, difficulty: i16 },
+    Level {
+        level: FourCC,
+        difficulty: i16,
+        veterans: Vec<M3MonsterInitializer>,
+    },
     Film(PathBuf),
     Restore(PathBuf),
     Quit,
@@ -172,6 +176,7 @@ fn launch_of(start: &GameStart) -> M3Launch {
         None => M3Launch::Level {
             level: start.mesh,
             difficulty: start.difficulty,
+            veterans: start.veterans.iter().cloned().map(Into::into).collect(),
         },
     }
 }
@@ -742,10 +747,14 @@ impl M3Menus {
         step
     }
 
-    pub(crate) fn notify_map_over(&mut self, report: PostgameReport) -> M3MenuStep {
+    pub(crate) fn notify_map_over(
+        &mut self,
+        report: PostgameReport,
+        veterans: Vec<M3MonsterInitializer>,
+    ) -> M3MenuStep {
         self.session.game_event(GameEvent::MapOver {
             report,
-            veterans: Vec::new(),
+            veterans: veterans.into_iter().map(Into::into).collect(),
         });
         self.pump_requests()
     }
@@ -1027,19 +1036,34 @@ pub(crate) fn write_m3_save_file(
         date: Text(rec.header.timestamp.as_bytes().to_vec()),
         game,
         end_tick: rec.header.end_tick,
-        veterans: Vec::new(),
+        veterans: rec
+            .header
+            .monster_initializers
+            .iter()
+            .cloned()
+            .map(Into::into)
+            .collect(),
         snapshot,
         subgroup: id,
     })
 }
 
-fn m3_unit_display_name(archive: &TagArchive, unit_tag: FourCC, count: u32) -> Vec<u8> {
-    let mons_tag = archive
-        .find_tag_by_id(FourCC(*b"unit"), unit_tag)
-        .and_then(|e| archive.get_tag_data(e).ok())
-        .and_then(|raw| mandrake_tag::m3::M3UnitTag::from_bytes(&raw).ok())
-        .map(|u| u.monster_tag)
-        .unwrap_or(unit_tag);
+fn m3_monster_display_name(
+    archive: &TagArchive,
+    monster_tag: FourCC,
+    unit_tag: FourCC,
+    count: u32,
+) -> Vec<u8> {
+    let mons_tag = if monster_tag.0 != [0; 4] {
+        monster_tag
+    } else {
+        archive
+            .find_tag_by_id(FourCC(*b"unit"), unit_tag)
+            .and_then(|e| archive.get_tag_data(e).ok())
+            .and_then(|raw| mandrake_tag::m3::M3UnitTag::from_bytes(&raw).ok())
+            .map(|u| u.monster_tag)
+            .unwrap_or(unit_tag)
+    };
 
     if let Some(entry) = archive.find_tag_by_id(FourCC(*b"mons"), mons_tag) {
         if let Ok(raw) = archive.get_tag_data(entry)
@@ -1075,12 +1099,12 @@ pub(crate) fn epilogue_page_from_carnage(
     difficulty: i16,
     report: &M3CarnageReport,
 ) -> EpiloguePage {
-    const MAX_TABLE_ROWS: usize = 5;
+    const MAX_TABLE_ROWS: usize = 4;
 
     let map_name = level_header(archive, mesh_id)
         .map(|h| level_name(archive, mesh_id, &h))
         .unwrap_or_else(|| mesh_id.as_str().as_bytes().to_vec());
-    let diff_name = m3_string(archive, FourCC(*b"indl"), difficulty.max(0) as usize)
+    let diff_name = m3_string(archive, FourCC(*b"indl"), difficulty.clamp(0, 4) as usize)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| b"Mighty".to_vec());
     let mut title = map_name;
@@ -1100,44 +1124,80 @@ pub(crate) fn epilogue_page_from_carnage(
     };
 
     let mut sections = Vec::new();
-    let mut by_unit: BTreeMap<FourCC, (u32, u32, u32, u32)> = BTreeMap::new();
-    for u in report.units.iter().filter(|u| u.team_index == 0) {
-        let entry = by_unit.entry(u.unit_tag).or_insert((0, 0, 0, 0));
-        if u.alive {
-            entry.0 += 1;
-        } else {
-            entry.3 += 1;
-        }
-        entry.1 = entry.1.saturating_add(u.damage_dealt);
-        entry.2 = entry.2.saturating_add(u.kills);
+    let total_survivors: u32 = report
+        .units
+        .iter()
+        .filter(|u| {
+            u.team_index == 0 && u.alive && u.player_owned && !matches!(u.monster_class, 5 | 6)
+        })
+        .count() as u32;
+
+    struct FriendlyTally {
+        alive: u32,
+        dmg: u32,
+        kills: u32,
+        losses: u32,
+        class_6: bool,
+        unit_tag: FourCC,
     }
 
-    let total_survivors: u32 = by_unit.values().map(|v| v.0).sum();
-    let total_friendly_damage: u32 = by_unit.values().map(|v| v.1).sum();
-    if !by_unit.is_empty() {
+    let mut by_mons: BTreeMap<FourCC, FriendlyTally> = BTreeMap::new();
+    for u in report
+        .units
+        .iter()
+        .filter(|u| u.team_index == 0 && u.player_owned && !u.hidden_in_report)
+    {
+        let key = if u.monster_tag.0 != [0; 4] {
+            u.monster_tag
+        } else {
+            u.unit_tag
+        };
+        let entry = by_mons.entry(key).or_insert(FriendlyTally {
+            alive: 0,
+            dmg: 0,
+            kills: 0,
+            losses: 0,
+            class_6: u.monster_class == 6,
+            unit_tag: u.unit_tag,
+        });
+        if u.alive {
+            entry.alive += 1;
+        } else {
+            entry.losses += 1;
+        }
+        entry.dmg = entry.dmg.saturating_add(u.damage_dealt);
+        entry.kills = entry.kills.saturating_add(u.kills);
+        entry.class_6 = u.monster_class == 6;
+    }
+
+    let total_friendly_damage: u32 = by_mons.values().map(|v| v.dmg).sum();
+    let mut sorted_friendly: Vec<(FourCC, FriendlyTally)> = by_mons
+        .into_iter()
+        .filter(|(_, tally)| !tally.class_6)
+        .collect();
+    if !sorted_friendly.is_empty() {
         let heading_text = if total_survivors == 1 {
             "1 Survivor".to_owned()
         } else {
             format!("{total_survivors} Survivors")
         };
-        let mut sorted: Vec<(FourCC, (u32, u32, u32, u32))> = by_unit.into_iter().collect();
-        sorted.sort_by(|a, b| b.1.1.cmp(&a.1.1).then_with(|| a.0.0.cmp(&b.0.0)));
-        sorted.truncate(MAX_TABLE_ROWS);
-        let rows = sorted
+        sorted_friendly.sort_by(|a, b| b.1.dmg.cmp(&a.1.dmg).then_with(|| a.0.0.cmp(&b.0.0)));
+        sorted_friendly.truncate(MAX_TABLE_ROWS);
+        let rows = sorted_friendly
             .into_iter()
-            .map(|(tag, (alive, dmg, kills, losses))| {
-                let total = alive.saturating_add(losses);
-                let unit_name = m3_unit_display_name(archive, tag, total);
+            .map(|(mons_tag, tally)| {
+                let total = tally.alive.saturating_add(tally.losses);
+                let unit_name = m3_monster_display_name(archive, mons_tag, tally.unit_tag, total);
                 let pct = if total_friendly_damage > 0 {
-                    (f64::from(dmg) * 100.0) / f64::from(total_friendly_damage)
+                    (f64::from(tally.dmg) * 100.0) / f64::from(total_friendly_damage)
                 } else {
                     0.0
                 };
                 vec![
                     Text(unit_name),
                     Text(format!("{pct:.1}%").into_bytes()),
-                    Text(kills.to_string().into_bytes()),
-                    Text(format!("{losses}/{total}").into_bytes()),
+                    Text(tally.kills.to_string().into_bytes()),
+                    Text(format!("{}/{total}", tally.losses).into_bytes()),
                 ]
             })
             .collect();
@@ -1154,24 +1214,47 @@ pub(crate) fn epilogue_page_from_carnage(
         });
     }
 
-    let mut enemy_dead: BTreeMap<FourCC, u32> = BTreeMap::new();
+    struct EnemyTally {
+        dead: u32,
+        total: u32,
+        unit_tag: FourCC,
+    }
+
+    let mut enemy_by_mons: BTreeMap<FourCC, EnemyTally> = BTreeMap::new();
     for u in report
         .units
         .iter()
-        .filter(|u| u.team_index != 0 && !u.alive)
+        .filter(|u| u.team_index != 0 && u.player_owned && !u.hidden_in_report)
     {
-        *enemy_dead.entry(u.unit_tag).or_insert(0) += 1;
+        let key = if u.monster_tag.0 != [0; 4] {
+            u.monster_tag
+        } else {
+            u.unit_tag
+        };
+        let entry = enemy_by_mons.entry(key).or_insert(EnemyTally {
+            dead: 0,
+            total: 0,
+            unit_tag: u.unit_tag,
+        });
+        entry.total += 1;
+        if !u.alive {
+            entry.dead += 1;
+        }
     }
-    let total_enemy_dead: u32 = enemy_dead.values().sum();
+    let mut sorted_enemies: Vec<(FourCC, EnemyTally)> = enemy_by_mons
+        .into_iter()
+        .filter(|(_, tally)| tally.dead > 0)
+        .collect();
+    let total_enemy_dead: u32 = sorted_enemies.iter().map(|(_, t)| t.dead).sum();
     if total_enemy_dead > 0 {
-        let mut sorted: Vec<(FourCC, u32)> = enemy_dead.into_iter().collect();
-        sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.0.cmp(&b.0.0)));
-        sorted.truncate(MAX_TABLE_ROWS);
-        let rows = sorted
+        sorted_enemies.sort_by(|a, b| b.1.dead.cmp(&a.1.dead).then_with(|| a.0.0.cmp(&b.0.0)));
+        sorted_enemies.truncate(MAX_TABLE_ROWS);
+        let rows = sorted_enemies
             .into_iter()
-            .map(|(tag, dead)| {
-                let unit_name = m3_unit_display_name(archive, tag, dead);
-                vec![Text(unit_name), Text(dead.to_string().into_bytes())]
+            .map(|(mons_tag, tally)| {
+                let unit_name =
+                    m3_monster_display_name(archive, mons_tag, tally.unit_tag, tally.total);
+                vec![Text(unit_name), Text(tally.dead.to_string().into_bytes())]
             })
             .collect();
         sections.push(ReportSection {

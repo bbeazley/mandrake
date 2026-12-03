@@ -103,6 +103,31 @@ pub struct M3DormantProjectile {
     pub visual_owner: Option<(i16, FourCC)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct M3DeathVisualEvent {
+    pub tick: u32,
+    pub object_index: usize,
+    pub object_generation: u32,
+    pub monster_index: usize,
+    pub monster_tag: FourCC,
+    pub skelmodel_id: u64,
+    pub death_kind: u32,
+    pub is_gibbed: bool,
+    pub impact_origin: [i32; 3],
+    pub impact_speed: i32,
+    pub from_behind: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct M3ExplosionVisualEvent {
+    pub tick: u32,
+    pub origin: [i32; 3],
+    pub max_radius: i32,
+    pub strength: i32,
+    pub velocity_scale: i16,
+    pub damage_type: i16,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct M3ProjectileVisualEvents {
     pub blood_marks: Vec<M3BloodMark>,
@@ -110,6 +135,8 @@ pub struct M3ProjectileVisualEvents {
     pub sprite_contrails: Vec<M3SpriteContrailEvent>,
     pub lpgr_spawns: Vec<M3LpgrSpawnEvent>,
     pub dormant_projectiles: Vec<M3DormantProjectile>,
+    pub death_events: Vec<M3DeathVisualEvent>,
+    pub explosion_events: Vec<M3ExplosionVisualEvent>,
     pub(crate) total_ground_stains: usize,
     pub(crate) next_lpgr_spawn_id: u64,
     pub(crate) tain_holder: Option<usize>,
@@ -118,6 +145,21 @@ pub struct M3ProjectileVisualEvents {
 }
 
 impl M3ProjectileVisualEvents {
+    pub fn push_death_event(&mut self, event: M3DeathVisualEvent) {
+        self.death_events.push(event);
+    }
+
+    pub fn drain_death_events(&mut self) -> Vec<M3DeathVisualEvent> {
+        std::mem::take(&mut self.death_events)
+    }
+
+    pub fn push_explosion_event(&mut self, event: M3ExplosionVisualEvent) {
+        self.explosion_events.push(event);
+    }
+
+    pub fn drain_explosion_events(&mut self) -> Vec<M3ExplosionVisualEvent> {
+        std::mem::take(&mut self.explosion_events)
+    }
     pub(crate) fn emit_lpgr_spawn(
         &mut self,
         tick: u32,
@@ -358,6 +400,8 @@ pub(crate) fn wake_dormant_projectile(
     let old_ref = objects.get(obj_idx)?;
     let def_tag = old_ref.dormant_proj_tag?;
     let dormant_visual_owner = old_ref.dormant_visual_owner;
+    let orig_pitch = old_ref.pitch;
+    let orig_roll = old_ref.roll;
     let spawn = ProjectileSpawn {
         x: old_ref.x,
         y: old_ref.y,
@@ -379,6 +423,8 @@ pub(crate) fn wake_dormant_projectile(
         datum_ids.as_deref_mut(),
     )?;
     adopt_dormant_projectile_object(objects, projectiles, datum_ids, obj_idx, pi, 0x0010_0400);
+    objects[obj_idx].pitch = orig_pitch;
+    objects[obj_idx].roll = orig_roll;
     projectiles[pi].owner_monster = None;
     projectiles[pi].visual_owner = dormant_visual_owner;
     projectiles[pi].owner_team = owner_team;
@@ -865,6 +911,20 @@ fn spawn_projectile_with_inherited_skmd(
         .tag
         .skmd_tag
         .is_some_and(|id| data.skmd_defs.contains_key(&id));
+    let initial_pitch = if (def_flags & crate::data::PROJ_FLAG_ALIGN_VELOCITY) != 0
+        && (vx != 0 || vy != 0 || vz != 0)
+    {
+        let vx_i = i32::from(vx);
+        let vy_i = i32::from(vy);
+        let vz_i = i32::from(vz);
+        let horiz = crate::physics::isqrt(
+            vx_i.wrapping_mul(vx_i)
+                .wrapping_add(vy_i.wrapping_mul(vy_i)),
+        );
+        crate::physics::m3_arctangent(horiz, vz_i) as i16
+    } else {
+        0
+    };
     let cell_order = crate::setup::alloc_cell_order_opt(datum_ids.as_deref_mut(), objects);
     let object_index = crate::setup::alloc_object_slot_opt(
         objects,
@@ -881,7 +941,7 @@ fn spawn_projectile_with_inherited_skmd(
             vz,
             height_above_mesh: (z - ground_z) as i16,
             facing,
-            pitch: 0,
+            pitch: initial_pitch,
             roll: 0,
             scale,
             radius,
@@ -2455,8 +2515,127 @@ fn guide_projectile(
     }
 }
 
+fn advance_dormant_one_shot_animations(
+    data: &M3Data,
+    objects: &mut [M3Object],
+    dormant: &[M3DormantProjectile],
+) {
+    for d in dormant {
+        let Some(obj) = objects.get_mut(d.object_index) else {
+            continue;
+        };
+        if obj.owner_type != 4 || obj.dormant_proj_tag != Some(d.def_tag) || obj.current_state >= 0
+        {
+            continue;
+        }
+        let Some(cur_anim_idx) = obj.current_anim else {
+            continue;
+        };
+        let Some(skan_id) = obj
+            .skmd_tag
+            .and_then(|id| data.skmd_defs.get(&id))
+            .and_then(|s| s.skan_tag)
+        else {
+            continue;
+        };
+        let Some(skan) = data.skan_defs.get(&skan_id) else {
+            continue;
+        };
+        let Some(anim) = skan.animations.get(usize::from(cur_anim_idx)) else {
+            continue;
+        };
+        if (anim.flags & 0xa) != 0 {
+            continue;
+        }
+        let fps = data
+            .skan_meta
+            .get(&skan_id)
+            .and_then(|m| m.anim_fps.get(usize::from(cur_anim_idx)).copied())
+            .unwrap_or(0);
+        let prod = i32::from(fps).wrapping_mul(obj.anim_speed);
+        let step = (prod / 30) >> 8;
+        if step <= 0 {
+            continue;
+        }
+        let mut accum = obj.anim_accum.wrapping_add(step);
+        let mut finished = false;
+        loop {
+            if obj.current_frame < 0 {
+                obj.current_frame = 0;
+            }
+            if i32::from(obj.current_frame) >= i32::from(anim.frame_count) {
+                obj.prev_anim = Some(cur_anim_idx);
+                obj.prev_frame = anim.frame_count.saturating_sub(1) as i16;
+                obj.blend_weight = 1.0;
+                obj.current_anim = None;
+                obj.current_frame = -1;
+                obj.anim_accum = 0;
+                obj.anim_finished = true;
+                finished = true;
+                break;
+            }
+            if accum < 0x10000 {
+                break;
+            }
+            accum -= 0x10000;
+            obj.current_frame = obj.current_frame.wrapping_add(1);
+        }
+        if !finished {
+            obj.anim_accum = accum;
+            if obj.blend_weight > 0.0 && obj.blend_duration > 0.0 {
+                obj.blend_weight =
+                    (obj.blend_weight + (-1.0f32 / 30.0f32) / obj.blend_duration).max(0.0);
+            }
+        }
+    }
+}
+
+fn resolve_death_state_index(
+    data: &M3Data,
+    obj: &M3Object,
+    mons: &crate::data::MonsterDef,
+    death_slot: usize,
+) -> Option<i16> {
+    let state_idx = *mons.anim_states.get(death_slot)?;
+    let Some(skan_id) = obj
+        .skmd_tag
+        .and_then(|id| data.skmd_defs.get(&id))
+        .and_then(|s| s.skan_tag)
+    else {
+        return Some(state_idx);
+    };
+    let (Some(skan), Some(meta)) = (data.skan_defs.get(&skan_id), data.skan_meta.get(&skan_id))
+    else {
+        return Some(state_idx);
+    };
+    let is_valid_oneshot = |st: i16| -> bool {
+        let Ok(idx) = usize::try_from(st) else {
+            return false;
+        };
+        skan.states.get(idx).is_some_and(|s| s.total_weight > 0)
+            && meta
+                .state_flags
+                .get(idx)
+                .is_some_and(|&flags| (flags & 0x1) != 0)
+    };
+    if is_valid_oneshot(state_idx) {
+        return Some(state_idx);
+    }
+    for fallback_slot in [0x11usize, 0x10, 0x0f, 0x0e] {
+        if let Some(&fallback_st) = mons.anim_states.get(fallback_slot)
+            && is_valid_oneshot(fallback_st)
+        {
+            return Some(fallback_st);
+        }
+    }
+    Some(state_idx)
+}
+
 pub(crate) fn update_projectiles_ctx(ctx: &mut M3SimCtx<'_>) {
     update_lightning_projectiles(ctx);
+    if let Some(events) = ctx.visual_events.as_deref() {
+        advance_dormant_one_shot_animations(ctx.data, ctx.objects, &events.dormant_projectiles);
+    }
 
     let mut idx = 0usize;
     while idx < ctx.projectiles.len() {
@@ -2540,6 +2719,8 @@ pub(crate) fn update_projectiles_ctx(ctx: &mut M3SimCtx<'_>) {
                             contrail_tag = FourCC(*b"inst");
                         }
                         let o = &ctx.objects[obj_idx];
+                        let orig_pitch = o.pitch;
+                        let orig_roll = o.roll;
                         let spawn = ProjectileSpawn {
                             x: o.x,
                             y: o.y,
@@ -2549,7 +2730,7 @@ pub(crate) fn update_projectiles_ctx(ctx: &mut M3SimCtx<'_>) {
                             vy: o.vy,
                             vz: o.vz,
                         };
-                        let _ = spawn_projectile_with_id(
+                        if let Some(ci) = spawn_projectile_with_id(
                             ctx.data,
                             ctx.rng,
                             ctx.objects,
@@ -2558,7 +2739,11 @@ pub(crate) fn update_projectiles_ctx(ctx: &mut M3SimCtx<'_>) {
                             spawn,
                             None,
                             ctx.datum_ids.as_deref_mut(),
-                        );
+                        ) {
+                            let c_obj = ctx.projectiles[ci].object_index;
+                            ctx.objects[c_obj].pitch = orig_pitch;
+                            ctx.objects[c_obj].roll = orig_roll;
+                        }
                     }
                 } else if let Some(spri_tag) = def.tag.contrail_or_sprite_tag
                     && let Some(events) = ctx.visual_events.as_deref_mut()
@@ -2976,9 +3161,14 @@ pub(crate) fn kill_monster_ctx(
         return;
     };
 
+    let object_generation = ctx.objects[obj_idx].generation;
+    let skelmodel_id = ctx.objects[obj_idx].skelmodel_id;
+
     let mut prgr = mons.prgr_melee_death;
+    let mut is_gibbed = false;
     if prgr.is_none() {
         prgr = mons.prgr_exploding;
+        is_gibbed = prgr.is_some();
     } else if mons.prgr_exploding.is_some() {
         let prob = match death_kind {
             DEATH_EXPLODE => 0x4ccc,
@@ -2987,6 +3177,7 @@ pub(crate) fn kill_monster_ctx(
         };
         if ctx.rng.draw(SITE_KILL_EXPLODE) < prob {
             prgr = mons.prgr_exploding;
+            is_gibbed = true;
         }
     }
 
@@ -3004,8 +3195,9 @@ pub(crate) fn kill_monster_ctx(
         visual_owner: Some(dead_visual),
     };
 
+    let mut from_behind = false;
     if ctx.objects[obj_idx].is_skeletal {
-        let from_behind = {
+        from_behind = {
             let o = &ctx.objects[obj_idx];
             let t = trig_tables();
             let idx = (usize::from(o.facing.wrapping_add(0x20)) >> 6) & 0x3ff;
@@ -3040,7 +3232,9 @@ pub(crate) fn kill_monster_ctx(
                 }
             }
         };
-        if let Some(&state_idx) = mons.anim_states.get(death_slot) {
+        if let Some(state_idx) =
+            resolve_death_state_index(ctx.data, &ctx.objects[obj_idx], mons, death_slot)
+        {
             crate::monsters::set_object_skan_animation(
                 ctx.data,
                 ctx.rng,
@@ -3071,6 +3265,22 @@ pub(crate) fn kill_monster_ctx(
     }
     if victim_action == crate::monsters::ACTION_DYING {
         params.flags |= 0x10;
+    }
+
+    if let Some(events) = ctx.visual_events.as_deref_mut() {
+        events.push_death_event(M3DeathVisualEvent {
+            tick: ctx.tick,
+            object_index: obj_idx,
+            object_generation,
+            monster_index,
+            monster_tag: mons_tag,
+            skelmodel_id,
+            death_kind,
+            is_gibbed,
+            impact_origin: origin,
+            impact_speed: speed,
+            from_behind,
+        });
     }
 
     if let Some(pg) = prgr {

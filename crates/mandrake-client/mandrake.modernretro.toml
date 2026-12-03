@@ -40,6 +40,10 @@ water_maps = ["85tl", "85tk", "85tc"]
 smoothing = true
 hover_frames = true
 
+[display.m3]
+# Myth III with client-side 6-DOF ragdoll death physics, detached gear, and blast physics.
+ragdolls = true
+
 [interface]
 control_bar = false
 # The Fallen Lords' status bar across the top: "original" (640 pixels centred, as TFL 1.5) or

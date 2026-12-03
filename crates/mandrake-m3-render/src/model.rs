@@ -5,12 +5,37 @@ use mandrake_render::detail::build_rgba_mip_chain;
 use mandrake_render::model::MODEL_TEXTURE_ANISOTROPY;
 use mandrake_render::pipeline::RenderPipelineConfig;
 use mandrake_render::vertex::VertexLayout;
-use mandrake_render::{FOG_WGSL, SCENE_UNIFORMS_WGSL, scene_constants};
+use mandrake_render::{FOG_WGSL, PointLight, SCENE_UNIFORMS_WGSL, scene_constants};
 use mandrake_view::m3::M3GlobalLight;
 use mandrake_view::model::ModelVertex;
 use wgpu::util::DeviceExt;
 
 use crate::util::{normalize_vec3, validate_rgba_texture};
+
+pub const M3_MAX_LOCAL_LIGHTS: usize = 60;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
+pub struct M3LocalLightsUniforms {
+    pub count: [u32; 4],
+    pub lights: [PointLight; M3_MAX_LOCAL_LIGHTS],
+}
+
+impl Default for M3LocalLightsUniforms {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+impl M3LocalLightsUniforms {
+    pub fn from_slice(lights: &[PointLight]) -> Self {
+        let mut out = Self::zeroed();
+        let n = lights.len().min(M3_MAX_LOCAL_LIGHTS);
+        out.count[0] = n as u32;
+        out.lights[..n].copy_from_slice(&lights[..n]);
+        out
+    }
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
@@ -66,12 +91,206 @@ pub struct M3ModelUniforms {
 }
 
 impl M3ModelUniforms {
+    pub const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
+        wgpu::VertexAttribute {
+            offset: 0,
+            shader_location: 4,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 16,
+            shader_location: 5,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 32,
+            shader_location: 6,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 48,
+            shader_location: 7,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 64,
+            shader_location: 8,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+    ];
+
     pub fn from_matrix(model_matrix: [[f32; 4]; 4]) -> Self {
         Self {
             model_matrix,
             tint: [1.0, 1.0, 1.0, 1.0],
         }
     }
+
+    pub fn instance_buffer_layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &Self::INSTANCE_ATTRIBUTES,
+        }
+    }
+}
+
+pub struct M3InstanceBuffer {
+    buffer: wgpu::Buffer,
+    capacity: usize,
+    len: u32,
+    label: &'static str,
+}
+
+impl M3InstanceBuffer {
+    pub fn new(device: &wgpu::Device, initial_capacity: usize, label: &'static str) -> Self {
+        let capacity = initial_capacity.max(1);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (capacity * std::mem::size_of::<M3ModelUniforms>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            buffer,
+            capacity,
+            len: 0,
+            label,
+        }
+    }
+
+    pub fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[M3ModelUniforms],
+    ) {
+        self.len = instances.len() as u32;
+        if instances.is_empty() {
+            return;
+        }
+        if instances.len() > self.capacity {
+            self.capacity = instances.len().next_power_of_two().max(64);
+            self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(self.label),
+                size: (self.capacity * std::mem::size_of::<M3ModelUniforms>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(instances));
+    }
+
+    pub fn buffer(&self) -> &wgpu::Buffer {
+        &self.buffer
+    }
+
+    pub fn len(&self) -> u32 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+pub struct M3DynamicVertexBuffer {
+    buffer: wgpu::Buffer,
+    capacity_verts: usize,
+    staging: Vec<ModelVertex>,
+    upload_count: u64,
+    label: &'static str,
+}
+
+impl M3DynamicVertexBuffer {
+    pub fn new(device: &wgpu::Device, initial_capacity_verts: usize, label: &'static str) -> Self {
+        let capacity_verts = initial_capacity_verts.max(64);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (capacity_verts * std::mem::size_of::<ModelVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            buffer,
+            capacity_verts,
+            staging: Vec::new(),
+            upload_count: 0,
+            label,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.staging.clear();
+    }
+
+    pub fn byte_offset_for_verts(vert_count: usize) -> u64 {
+        (vert_count * std::mem::size_of::<ModelVertex>()) as u64
+    }
+
+    pub fn grown_capacity(required_verts: usize) -> usize {
+        required_verts.next_power_of_two().max(256)
+    }
+
+    pub fn push_vertices(&mut self, vertices: &[ModelVertex]) -> u64 {
+        let byte_offset = Self::byte_offset_for_verts(self.staging.len());
+        self.staging.extend_from_slice(vertices);
+        byte_offset
+    }
+
+    pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if self.staging.is_empty() {
+            return false;
+        }
+        if self.staging.len() > self.capacity_verts {
+            self.capacity_verts = Self::grown_capacity(self.staging.len());
+            self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(self.label),
+                size: Self::byte_offset_for_verts(self.capacity_verts),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.staging));
+        self.upload_count = self.upload_count.wrapping_add(1);
+        true
+    }
+
+    pub fn buffer(&self) -> &wgpu::Buffer {
+        &self.buffer
+    }
+
+    pub fn len_verts(&self) -> usize {
+        self.staging.len()
+    }
+
+    pub fn len_bytes(&self) -> usize {
+        self.staging.len() * std::mem::size_of::<ModelVertex>()
+    }
+
+    pub fn capacity_verts(&self) -> usize {
+        self.capacity_verts
+    }
+
+    pub fn upload_count(&self) -> u64 {
+        self.upload_count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.staging.is_empty()
+    }
+
+    pub fn staged_vertices(&self) -> &[ModelVertex] {
+        &self.staging
+    }
+}
+
+#[derive(Clone)]
+pub struct M3InstancedBatch<'a> {
+    pub part: &'a M3GpuStaticPart,
+    pub vertex_buffer: &'a wgpu::Buffer,
+    pub vertex_offset: u64,
+    pub instances: std::ops::Range<u32>,
 }
 
 pub struct M3GpuStaticPart {
@@ -85,9 +304,9 @@ pub struct M3ModelRenderer {
     pub pipeline: wgpu::RenderPipeline,
     pub alpha_pipeline: wgpu::RenderPipeline,
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
-    pub model_bind_group_layout: wgpu::BindGroupLayout,
     pub light_bind_group_layout: wgpu::BindGroupLayout,
     pub light_buffer: wgpu::Buffer,
+    pub local_lights_buffer: wgpu::Buffer,
     pub light_bind_group: wgpu::BindGroup,
     pub default_texture_bind_group: wgpu::BindGroup,
     default_mask_view: wgpu::TextureView,
@@ -144,21 +363,6 @@ impl M3ModelRenderer {
                 ],
             });
 
-        let model_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("M3 Model Uniform Bind Group Layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
-
         let light_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("M3 Light Uniform Bind Group Layout"),
@@ -189,6 +393,16 @@ impl M3ModelRenderer {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -210,6 +424,12 @@ impl M3ModelRenderer {
             contents: bytemuck::bytes_of(&default_light),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let default_local_lights = M3LocalLightsUniforms::default();
+        let local_lights_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("M3 Model Local Lights Buffer"),
+            contents: bytemuck::bytes_of(&default_local_lights),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
         let default_env_view = Self::upload_rgba_texture_view(
             device,
             queue,
@@ -224,6 +444,7 @@ impl M3ModelRenderer {
             &light_buffer,
             &default_env_view,
             &sampler,
+            &local_lights_buffer,
         );
 
         let default_mask_view = Self::upload_rgba_texture_view(
@@ -257,11 +478,15 @@ impl M3ModelRenderer {
             bind_group_layouts: &[
                 Some(scene_bind_group_layout),
                 Some(&texture_bind_group_layout),
-                Some(&model_bind_group_layout),
                 Some(&light_bind_group_layout),
             ],
             immediate_size: 0,
         });
+
+        let vertex_buffers = [
+            Some(ModelVertex::desc()),
+            Some(M3ModelUniforms::instance_buffer_layout()),
+        ];
 
         let constants = scene_constants(config.target_format);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -270,7 +495,7 @@ impl M3ModelRenderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                buffers: &[Some(ModelVertex::desc())],
+                buffers: &vertex_buffers,
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -313,7 +538,7 @@ impl M3ModelRenderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                buffers: &[Some(ModelVertex::desc())],
+                buffers: &vertex_buffers,
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -354,9 +579,9 @@ impl M3ModelRenderer {
             pipeline,
             alpha_pipeline,
             texture_bind_group_layout,
-            model_bind_group_layout,
             light_bind_group_layout,
             light_buffer,
+            local_lights_buffer,
             light_bind_group,
             default_texture_bind_group,
             default_mask_view,
@@ -368,6 +593,11 @@ impl M3ModelRenderer {
     pub fn update_light(&self, queue: &wgpu::Queue, light: &M3GlobalLight) {
         let u = M3LightUniforms::from(light);
         queue.write_buffer(&self.light_buffer, 0, bytemuck::bytes_of(&u));
+    }
+
+    pub fn update_local_lights(&self, queue: &wgpu::Queue, lights: &[PointLight]) {
+        let u = M3LocalLightsUniforms::from_slice(lights);
+        queue.write_buffer(&self.local_lights_buffer, 0, bytemuck::bytes_of(&u));
     }
 
     pub fn set_envmap(
@@ -386,6 +616,7 @@ impl M3ModelRenderer {
             &self.light_buffer,
             &env_view,
             &self.sampler,
+            &self.local_lights_buffer,
         );
     }
 
@@ -395,6 +626,7 @@ impl M3ModelRenderer {
         light_buffer: &wgpu::Buffer,
         env_view: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
+        local_lights_buffer: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("M3 Global Light Bind Group"),
@@ -411,6 +643,10 @@ impl M3ModelRenderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: local_lights_buffer.as_entire_binding(),
                 },
             ],
         })
@@ -517,7 +753,7 @@ impl M3ModelRenderer {
         self.create_texture_bind_group_with_mask(device, queue, width, height, rgba, None)
     }
 
-    pub fn create_texture_bind_group_with_mask(
+    pub fn create_texture_bind_group_with_mask_and_alpha(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -525,7 +761,7 @@ impl M3ModelRenderer {
         height: u32,
         rgba: &[u8],
         mask: Option<(u32, u32, &[u8])>,
-    ) -> wgpu::BindGroup {
+    ) -> (wgpu::BindGroup, bool) {
         let valid = validate_rgba_texture(device, width, height, rgba);
         let alpha_tested = valid && rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 128);
         let uploaded_mask = mask.map(|(mw, mh, mrgba)| {
@@ -542,6 +778,21 @@ impl M3ModelRenderer {
             rgba,
             mask_view,
         );
+        (bg, alpha_tested)
+    }
+
+    pub fn create_texture_bind_group_with_mask(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        mask: Option<(u32, u32, &[u8])>,
+    ) -> wgpu::BindGroup {
+        let (bg, alpha_tested) = self.create_texture_bind_group_with_mask_and_alpha(
+            device, queue, width, height, rgba, mask,
+        );
         if let Ok(mut pending) = self.pending_texture_alpha.lock() {
             if pending.len() >= 64 {
                 pending.clear();
@@ -549,59 +800,6 @@ impl M3ModelRenderer {
             pending.push((bg.clone(), alpha_tested));
         }
         bg
-    }
-
-    pub fn create_instance_bind_group(
-        &self,
-        device: &wgpu::Device,
-        uniforms: &M3ModelUniforms,
-    ) -> wgpu::BindGroup {
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("M3 Model Instance Buffer"),
-            contents: bytemuck::bytes_of(uniforms),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("M3 Model Instance Bind Group"),
-            layout: &self.model_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
-        })
-    }
-
-    pub fn create_dynamic_instance_bind_group(
-        &self,
-        device: &wgpu::Device,
-        uniforms: &M3ModelUniforms,
-    ) -> (wgpu::Buffer, wgpu::BindGroup) {
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("M3 Dynamic Model Instance Buffer"),
-            contents: bytemuck::bytes_of(uniforms),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("M3 Dynamic Model Instance Bind Group"),
-            layout: &self.model_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
-        });
-        (buffer, bind_group)
-    }
-
-    pub fn update_dynamic_instance(
-        &self,
-        queue: &wgpu::Queue,
-        buffer: &wgpu::Buffer,
-        uniforms: &M3ModelUniforms,
-    ) {
-        let bytes = bytemuck::bytes_of(uniforms);
-        if bytes.len() as u64 <= buffer.size() {
-            queue.write_buffer(buffer, 0, bytes);
-        }
     }
 
     pub fn upload_static_part(
@@ -680,64 +878,86 @@ impl M3ModelRenderer {
         }
     }
 
-    pub fn draw_posed_instances<'a>(
+    pub fn draw_instanced<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         scene_bind_group: &'a wgpu::BindGroup,
-        draws: &'a [(&'a M3GpuStaticPart, &'a wgpu::Buffer, &'a wgpu::BindGroup)],
+        instance_buffer: &'a wgpu::Buffer,
+        batches: &'a [M3InstancedBatch<'a>],
     ) {
-        self.draw_posed_instances_with_pipeline(&self.pipeline, pass, scene_bind_group, draws);
+        self.draw_instanced_groups(pass, scene_bind_group, &[(instance_buffer, batches)]);
     }
 
-    pub fn draw_posed_instances_translucent<'a>(
+    pub fn draw_instanced_groups<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         scene_bind_group: &'a wgpu::BindGroup,
-        draws: &'a [(&'a M3GpuStaticPart, &'a wgpu::Buffer, &'a wgpu::BindGroup)],
+        groups: &[(&'a wgpu::Buffer, &'a [M3InstancedBatch<'a>])],
     ) {
-        self.draw_posed_instances_with_pipeline(
+        self.draw_instanced_groups_with_pipeline(&self.pipeline, pass, scene_bind_group, groups);
+    }
+
+    pub fn draw_instanced_translucent<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        scene_bind_group: &'a wgpu::BindGroup,
+        instance_buffer: &'a wgpu::Buffer,
+        batches: &'a [M3InstancedBatch<'a>],
+    ) {
+        self.draw_instanced_groups_with_pipeline(
             &self.alpha_pipeline,
             pass,
             scene_bind_group,
-            draws,
+            &[(instance_buffer, batches)],
         );
     }
 
-    fn draw_posed_instances_with_pipeline<'a>(
+    fn draw_instanced_groups_with_pipeline<'a>(
         &'a self,
         pipeline: &'a wgpu::RenderPipeline,
         pass: &mut wgpu::RenderPass<'a>,
         scene_bind_group: &'a wgpu::BindGroup,
-        draws: &'a [(&'a M3GpuStaticPart, &'a wgpu::Buffer, &'a wgpu::BindGroup)],
+        groups: &[(&'a wgpu::Buffer, &'a [M3InstancedBatch<'a>])],
     ) {
-        if draws.is_empty() {
+        if groups.iter().all(|(_, batches)| batches.is_empty()) {
             return;
         }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, scene_bind_group, &[]);
-        pass.set_bind_group(3, &self.light_bind_group, &[]);
+        pass.set_bind_group(2, &self.light_bind_group, &[]);
         let mut last_tex: Option<&wgpu::BindGroup> = None;
-        let mut last_inst: Option<&wgpu::BindGroup> = None;
-        let mut last_vb: Option<&wgpu::Buffer> = None;
+        let mut last_vb: Option<(&wgpu::Buffer, u64)> = None;
         let mut last_ib: Option<&wgpu::Buffer> = None;
-        for &(part, vertex_buffer, instance_bg) in draws {
-            if last_tex != Some(&part.texture_bind_group) {
-                pass.set_bind_group(1, &part.texture_bind_group, &[]);
-                last_tex = Some(&part.texture_bind_group);
+        let mut last_inst_buf: Option<&wgpu::Buffer> = None;
+        for &(instance_buffer, batches) in groups {
+            if batches.is_empty() {
+                continue;
             }
-            if last_inst != Some(instance_bg) {
-                pass.set_bind_group(2, instance_bg, &[]);
-                last_inst = Some(instance_bg);
+            if last_inst_buf != Some(instance_buffer) {
+                pass.set_vertex_buffer(1, instance_buffer.slice(..));
+                last_inst_buf = Some(instance_buffer);
             }
-            if last_vb != Some(vertex_buffer) {
-                pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-                last_vb = Some(vertex_buffer);
+            for batch in batches {
+                if batch.instances.is_empty() {
+                    continue;
+                }
+                if last_tex != Some(&batch.part.texture_bind_group) {
+                    pass.set_bind_group(1, &batch.part.texture_bind_group, &[]);
+                    last_tex = Some(&batch.part.texture_bind_group);
+                }
+                if last_vb != Some((batch.vertex_buffer, batch.vertex_offset)) {
+                    pass.set_vertex_buffer(0, batch.vertex_buffer.slice(batch.vertex_offset..));
+                    last_vb = Some((batch.vertex_buffer, batch.vertex_offset));
+                }
+                if last_ib != Some(&batch.part.index_buffer) {
+                    pass.set_index_buffer(
+                        batch.part.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    last_ib = Some(&batch.part.index_buffer);
+                }
+                pass.draw_indexed(0..batch.part.index_count, 0, batch.instances.clone());
             }
-            if last_ib != Some(&part.index_buffer) {
-                pass.set_index_buffer(part.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                last_ib = Some(&part.index_buffer);
-            }
-            pass.draw_indexed(0..part.index_count, 0, 0..1);
         }
     }
 }
@@ -747,14 +967,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn m3_model_wgsl_parses_cleanly() {
+    fn m3_model_wgsl_parses_and_validates_all_entry_points() {
         let src = M3ModelRenderer::shader_src();
-        let module = naga::front::wgsl::parse_str(&src);
-        assert!(
-            module.is_ok(),
-            "M3 model WGSL parse failed: {:?}",
-            module.err()
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("M3 model WGSL parse failed: {e:?}"));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
         );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("M3 model WGSL validation failed: {e:?}"));
+        let eps: Vec<&str> = module
+            .entry_points
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        for expected in ["vs_main", "fs_main", "fs_main_translucent"] {
+            assert!(
+                eps.contains(&expected),
+                "missing entry point {expected}, found {eps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_uniforms_instance_layout_matches_struct_stride_and_locations() {
+        let layout = M3ModelUniforms::instance_buffer_layout();
+        assert_eq!(layout.array_stride, 80);
+        assert_eq!(layout.step_mode, wgpu::VertexStepMode::Instance);
+        assert_eq!(layout.attributes.len(), 5);
+        for (i, attr) in layout.attributes.iter().enumerate() {
+            assert_eq!(attr.offset, (i * 16) as u64);
+            assert_eq!(attr.shader_location, 4 + i as u32);
+            assert_eq!(attr.format, wgpu::VertexFormat::Float32x4);
+        }
     }
 
     #[test]
@@ -768,5 +1015,42 @@ mod tests {
         assert!((u.sun_dir[0] - 0.6).abs() < 1e-6);
         assert!((u.sun_dir[1] - 0.8).abs() < 1e-6);
         assert!((u.fill_dir[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dynamic_vertex_buffer_byte_offset_is_vertex_aligned_and_grows_power_of_two() {
+        let stride = std::mem::size_of::<ModelVertex>() as u64;
+        assert_eq!(stride % wgpu::VERTEX_ALIGNMENT, 0);
+        for verts in [0usize, 1, 3, 17, 128, 1025] {
+            let off = M3DynamicVertexBuffer::byte_offset_for_verts(verts);
+            assert_eq!(off, verts as u64 * stride);
+            assert_eq!(off % wgpu::VERTEX_ALIGNMENT, 0);
+        }
+        assert_eq!(M3DynamicVertexBuffer::grown_capacity(1), 256);
+        assert_eq!(M3DynamicVertexBuffer::grown_capacity(256), 256);
+        assert_eq!(M3DynamicVertexBuffer::grown_capacity(257), 512);
+        assert_eq!(M3DynamicVertexBuffer::grown_capacity(1000), 1024);
+    }
+
+    #[test]
+    fn local_lights_uniforms_packs_up_to_sixty_lights_and_clamps_overflow() {
+        let lights: Vec<PointLight> = (0..75)
+            .map(|i| PointLight {
+                pos: [i as f32, 2.0, -3.0, 8.0],
+                color: [1.0, 0.9, 0.8, 1.0],
+            })
+            .collect();
+        let u = M3LocalLightsUniforms::from_slice(&lights);
+        assert_eq!(u.count[0], M3_MAX_LOCAL_LIGHTS as u32);
+        assert_eq!(u.lights[0].pos[0], 0.0);
+        assert_eq!(
+            u.lights[M3_MAX_LOCAL_LIGHTS - 1].pos[0],
+            (M3_MAX_LOCAL_LIGHTS - 1) as f32
+        );
+
+        let few = M3LocalLightsUniforms::from_slice(&lights[..3]);
+        assert_eq!(few.count[0], 3);
+        assert_eq!(few.lights[2].pos[0], 2.0);
+        assert_eq!(few.lights[3].pos[3], 0.0);
     }
 }

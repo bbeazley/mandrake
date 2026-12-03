@@ -1385,7 +1385,7 @@ impl TflScene {
                 model_renderer: &self.model_renderer,
                 billboard_renderer: &self.billboard_renderer,
                 atlases: SpriteAtlases {
-                    atlas: &self.atlas.bind_group,
+                    atlas: &self.atlas,
                     team: None,
                 },
                 category2: &self.first_pass_batch,

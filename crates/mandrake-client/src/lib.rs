@@ -209,7 +209,8 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
         } else {
             net_game::join_and_wait(&args)?
         };
-        let interface = interface_config::load(args.conf.as_deref(), false);
+        let interface = interface_config::load(args.conf.as_deref(), false)
+            .with_menu_art(args.menu_art.clone());
         let film = net.film_header();
         let start = startup::start_network_level(&args, interface, film, net.role)?;
         let result = app::window::run_network_window(args, start, net);

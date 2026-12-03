@@ -14,6 +14,7 @@ use mandrake_m3_render::{
 use mandrake_m3_sim::{M3LightningSnapshot, M3SimSnapshot};
 use mandrake_render::{
     BillboardRenderer, RenderPipelineConfig, TextureAtlas, create_atlas_from_images_with_offsets,
+    grow_atlas_from_images_with_offsets,
 };
 use mandrake_tag::TagArchive;
 use mandrake_tag::m3::{GrspTag, LoliTag, SpriTag, TxstTag};
@@ -115,6 +116,7 @@ pub(super) enum DynamicEffectOwner {
     Monster(i16),
     Projectile(usize),
     SkelModel(u64),
+    VisualProp(u64),
 }
 
 pub(super) type DynamicLpgrKey = (DynamicEffectOwner, FourCC, usize, usize);
@@ -208,49 +210,10 @@ pub(super) struct DynamicBillboardBuffer {
     pub(super) buffer: Option<wgpu::Buffer>,
     pub(super) capacity: usize,
     pub(super) count: u32,
-    pub(super) scratch_bytes: Vec<u8>,
 }
 
 impl DynamicBillboardBuffer {
     pub(super) const INSTANCE_BYTES: usize = std::mem::size_of::<BillboardInstance>();
-
-    pub(super) fn encode_instances(&mut self, instances: &[BillboardInstance]) {
-        const _: () = assert!(std::mem::size_of::<BillboardInstance>() == 28 * 4);
-        self.scratch_bytes.clear();
-        self.scratch_bytes
-            .reserve(instances.len() * Self::INSTANCE_BYTES);
-        for inst in instances {
-            for v in inst.position {
-                self.scratch_bytes.extend_from_slice(&v.to_ne_bytes());
-            }
-            self.scratch_bytes
-                .extend_from_slice(&inst.flags.to_ne_bytes());
-            for v in inst.size {
-                self.scratch_bytes.extend_from_slice(&v.to_ne_bytes());
-            }
-            for v in inst.uv_min {
-                self.scratch_bytes.extend_from_slice(&v.to_ne_bytes());
-            }
-            for v in inst.uv_max {
-                self.scratch_bytes.extend_from_slice(&v.to_ne_bytes());
-            }
-            for v in inst.tint {
-                self.scratch_bytes.extend_from_slice(&v.to_ne_bytes());
-            }
-            for v in inst.anchor {
-                self.scratch_bytes.extend_from_slice(&v.to_ne_bytes());
-            }
-            for v in inst.media {
-                self.scratch_bytes.extend_from_slice(&v.to_ne_bytes());
-            }
-            for v in inst.shade_kpqr {
-                self.scratch_bytes.extend_from_slice(&v.to_ne_bytes());
-            }
-            for v in inst.shade_xyz {
-                self.scratch_bytes.extend_from_slice(&v.to_ne_bytes());
-            }
-        }
-    }
 
     pub(super) fn upload(
         &mut self,
@@ -262,7 +225,7 @@ impl DynamicBillboardBuffer {
         if instances.is_empty() {
             return;
         }
-        self.encode_instances(instances);
+        let bytes = mandrake_m3_render::billboard_instances_as_bytes(instances);
         if instances.len() > self.capacity || self.buffer.is_none() {
             let new_cap = instances.len().next_power_of_two().max(64);
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -271,11 +234,11 @@ impl DynamicBillboardBuffer {
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            queue.write_buffer(&buf, 0, &self.scratch_bytes);
+            queue.write_buffer(&buf, 0, bytes);
             self.buffer = Some(buf);
             self.capacity = new_cap;
         } else if let Some(buf) = self.buffer.as_ref() {
-            queue.write_buffer(buf, 0, &self.scratch_bytes);
+            queue.write_buffer(buf, 0, bytes);
         }
     }
 
@@ -970,12 +933,42 @@ pub(super) struct M3WeatherSplashEmitter {
     pub(super) last_tick: Option<u32>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct WeatherParticleSeed {
+    rx: f32,
+    rz: f32,
+    ry: f32,
+    rvx: f32,
+    rvz: f32,
+    rvy: f32,
+    anim_phase: f32,
+}
+
+impl WeatherParticleSeed {
+    fn from_index(i: usize) -> Self {
+        let h1 = grsp_hash((i as u32).wrapping_mul(2_654_435_761) ^ 0x517c_c1b7);
+        let h2 = grsp_hash(h1 ^ 0x9e37_79b9);
+        let h3 = grsp_hash(h2 ^ 0x85eb_ca6b);
+        Self {
+            rx: ((h1 & 0xffff) as f32) / 65536.0,
+            rz: (((h1 >> 16) & 0xffff) as f32) / 65536.0,
+            ry: ((h2 & 0xffff) as f32) / 65536.0,
+            rvx: (((h2 >> 16) & 0xff) as f32) / 256.0,
+            rvz: (((h2 >> 24) & 0xff) as f32) / 256.0,
+            rvy: ((h3 & 0xff) as f32) / 256.0,
+            anim_phase: (((h3 >> 8) & 0xffff) as f32) * (1.0 / 64.0),
+        }
+    }
+}
+
 pub(super) struct M3WeatherRain {
     pub(super) atlas: TextureAtlas,
     pub(super) def: crate::particles::ParticleDefinition,
     pub(super) spatial_density: [i16; 4],
     pub(super) spri: CachedSpri,
+    pub(super) spri_total_dur: f32,
     pub(super) splash: Option<M3WeatherSplashEmitter>,
+    pub(super) particle_seeds: Vec<WeatherParticleSeed>,
     pub(super) instances_buf: DynamicBillboardBuffer,
     pub(super) scratch_instances: Vec<BillboardInstance>,
 }
@@ -988,18 +981,28 @@ struct WeatherSpriSample {
     rot_rad: f32,
 }
 
-fn sample_spri_weather_frame(spri: &CachedSpri, phase_ticks: f32) -> Option<WeatherSpriSample> {
+fn weather_spri_total_dur(spri: &CachedSpri) -> f32 {
+    let Some(anim) = spri.def.anims.first() else {
+        return 0.0;
+    };
+    let nkf = anim.colors.len();
+    anim.durations
+        .iter()
+        .take(nkf)
+        .map(|&d| d.max(1) as f32)
+        .sum()
+}
+
+fn sample_spri_weather_frame(
+    spri: &CachedSpri,
+    total_dur: f32,
+    phase_ticks: f32,
+) -> Option<WeatherSpriSample> {
     let anim = spri.def.anims.first()?;
     let nkf = anim.colors.len();
     if nkf == 0 {
         return None;
     }
-    let total_dur: f32 = anim
-        .durations
-        .iter()
-        .take(nkf)
-        .map(|&d| d.max(1) as f32)
-        .sum();
     let mut rem = if total_dur > 0.0 {
         phase_ticks.rem_euclid(total_dur)
     } else {
@@ -1143,12 +1146,19 @@ impl M3WeatherRain {
             &images,
             &offsets,
         );
+        let spri_total_dur = weather_spri_total_dur(&spri);
+        let initial_count = def.count.max(0) as usize;
+        let particle_seeds = (0..initial_count)
+            .map(WeatherParticleSeed::from_index)
+            .collect();
         Some(Self {
             atlas,
             def,
             spatial_density,
             spri,
+            spri_total_dur,
             splash,
+            particle_seeds,
             instances_buf: DynamicBillboardBuffer::default(),
             scratch_instances: Vec::new(),
         })
@@ -1229,28 +1239,40 @@ impl M3WeatherRain {
         let box_x0 = camera_target[0] - M3_WEATHER_BOX_CELLS * 0.5;
         let box_z0 = camera_target[2] - M3_WEATHER_BOX_CELLS * 0.5;
 
+        if self.particle_seeds.len() < count {
+            let start = self.particle_seeds.len();
+            self.particle_seeds
+                .extend((start..count).map(WeatherParticleSeed::from_index));
+        }
         self.scratch_instances.clear();
+        let inv_fade_span = 1.0 / (fade_end - fade_start);
 
-        for i in 0..count {
-            let h1 = grsp_hash((i as u32).wrapping_mul(2_654_435_761) ^ 0x517c_c1b7);
-            let h2 = grsp_hash(h1 ^ 0x9e37_79b9);
-            let h3 = grsp_hash(h2 ^ 0x85eb_ca6b);
-            let rx = ((h1 & 0xffff) as f32) / 65536.0;
-            let rz = (((h1 >> 16) & 0xffff) as f32) / 65536.0;
-            let ry = ((h2 & 0xffff) as f32) / 65536.0;
-            let rvx = (((h2 >> 16) & 0xff) as f32) / 256.0;
-            let rvz = (((h2 >> 24) & 0xff) as f32) / 256.0;
-            let rvy = ((h3 & 0xff) as f32) / 256.0;
-            let anim_phase = (((h3 >> 8) & 0xffff) as f32) * (1.0 / 64.0);
-
-            let vx = vx_base + if vx_range > 0.0 { rvx * vx_range } else { 0.0 };
-            let vz = vz_base + if vz_range > 0.0 { rvz * vz_range } else { 0.0 };
-            let vy = vy_base + if vy_range > 0.0 { rvy * vy_range } else { 0.0 };
+        for seed in &self.particle_seeds[..count] {
+            let vx = vx_base
+                + if vx_range > 0.0 {
+                    seed.rvx * vx_range
+                } else {
+                    0.0
+                };
+            let vz = vz_base
+                + if vz_range > 0.0 {
+                    seed.rvz * vz_range
+                } else {
+                    0.0
+                };
+            let vy = vy_base
+                + if vy_range > 0.0 {
+                    seed.rvy * vy_range
+                } else {
+                    0.0
+                };
 
             let wx = box_x0
-                + (rx * M3_WEATHER_BOX_CELLS - vx * t - box_x0).rem_euclid(M3_WEATHER_BOX_CELLS);
+                + (seed.rx * M3_WEATHER_BOX_CELLS - vx * t - box_x0)
+                    .rem_euclid(M3_WEATHER_BOX_CELLS);
             let wz = box_z0
-                + (rz * M3_WEATHER_BOX_CELLS + vz * t - box_z0).rem_euclid(M3_WEATHER_BOX_CELLS);
+                + (seed.rz * M3_WEATHER_BOX_CELLS + vz * t - box_z0)
+                    .rem_euclid(M3_WEATHER_BOX_CELLS);
             if cw > 0 && ch > 0 {
                 let col = (half_w - wx).floor() as i32;
                 let row = (wz + half_d).floor() as i32;
@@ -1266,7 +1288,7 @@ impl M3WeatherRain {
                     continue;
                 }
             }
-            let ly = floor + (ry * height_span + vy * t).rem_euclid(height_span);
+            let ly = floor + (seed.ry * height_span + vy * t).rem_euclid(height_span);
             let wy = camera_target[1] + ly;
 
             let depth = (wx - camera_eye[0]) * fwd[0]
@@ -1276,12 +1298,14 @@ impl M3WeatherRain {
                 continue;
             }
             let fade = if depth > fade_start {
-                ((fade_end - depth) / (fade_end - fade_start)).clamp(0.0, 1.0)
+                ((fade_end - depth) * inv_fade_span).clamp(0.0, 1.0)
             } else {
                 1.0
             };
 
-            let Some(sample) = sample_spri_weather_frame(&self.spri, t + anim_phase) else {
+            let Some(sample) =
+                sample_spri_weather_frame(&self.spri, self.spri_total_dur, t + seed.anim_phase)
+            else {
                 continue;
             };
             let Some(frame) = self.atlas.frames.get(sample.frame_idx) else {
@@ -1432,6 +1456,8 @@ pub(super) struct DynamicLpgrInput {
 }
 
 pub(super) struct DetachedLpgr {
+    pub(super) chain_id: u64,
+    pub(super) chain_idx: usize,
     pub(super) world_pos: [f32; 3],
     pub(super) z_offset: f32,
     pub(super) phase: f32,
@@ -1480,6 +1506,7 @@ pub(super) struct M3DynamicEffects {
     pub(super) spri_cache: HashMap<FourCC, Option<CachedSpri>>,
     pub(super) groups: HashMap<DynamicLpgrKey, (FourCC, LpgrGroup)>,
     pub(super) detached_groups: Vec<DetachedLpgr>,
+    pub(super) next_chain_id: u64,
     pub(super) detached_standalone_lights: Vec<DetachedLight>,
     pub(super) last_tick: Option<u32>,
     pub(super) atlas: Option<TextureAtlas>,
@@ -1497,6 +1524,7 @@ impl M3DynamicEffects {
             spri_cache: HashMap::new(),
             groups: HashMap::new(),
             detached_groups: Vec::new(),
+            next_chain_id: 0,
             detached_standalone_lights: Vec::new(),
             last_tick: None,
             atlas: None,
@@ -1526,6 +1554,36 @@ impl M3DynamicEffects {
         }
     }
 
+    pub(super) fn flush_atlas(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        billboard_renderer: &BillboardRenderer,
+    ) {
+        if !self.dirty || self.images.is_empty() {
+            return;
+        }
+        let next_atlas = match self.atlas.as_ref() {
+            Some(old) => grow_atlas_from_images_with_offsets(
+                device,
+                queue,
+                &billboard_renderer.texture_bind_group_layout,
+                old,
+                &self.images,
+                &self.offsets,
+            ),
+            None => create_atlas_from_images_with_offsets(
+                device,
+                queue,
+                &billboard_renderer.texture_bind_group_layout,
+                &self.images,
+                &self.offsets,
+            ),
+        };
+        self.atlas = Some(next_atlas);
+        self.dirty = false;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_detached(
         &mut self,
@@ -1540,6 +1598,8 @@ impl M3DynamicEffects {
         target_bounds: Option<LpgrTargetBounds>,
     ) {
         let origin_fixed = lpgr_world_to_fixed(mesh, world_pos);
+        let chain_id = self.next_chain_id;
+        self.next_chain_id = self.next_chain_id.wrapping_add(1);
         for (chain_idx, desc) in chain.sprites.iter().copied().enumerate() {
             self.ensure_spri(archive, desc.sprite_tag);
             let spri_def = self
@@ -1569,6 +1629,8 @@ impl M3DynamicEffects {
                 .iter()
                 .find(|l| l.sprite_idx == Some(chain_idx));
             self.detached_groups.push(DetachedLpgr {
+                chain_id,
+                chain_idx,
                 world_pos,
                 z_offset: light_match.map_or(chain.z_offset, |l| l.z_offset),
                 phase: (seed_base as f32) * 0.73 + (chain_idx as f32) * 0.41,
@@ -1651,16 +1713,7 @@ impl M3DynamicEffects {
         for inp in emitters {
             self.ensure_spri(archive, inp.desc.sprite_tag);
         }
-        if self.dirty && !self.images.is_empty() {
-            self.atlas = Some(create_atlas_from_images_with_offsets(
-                device,
-                queue,
-                &billboard_renderer.texture_bind_group_layout,
-                &self.images,
-                &self.offsets,
-            ));
-            self.dirty = false;
-        }
+        self.flush_atlas(device, queue, billboard_renderer);
 
         let dt = match self.last_tick {
             None => 0,
@@ -1736,16 +1789,31 @@ impl M3DynamicEffects {
         self.groups.retain(|k, _| active_keys.contains(k));
 
         if dt > 0 {
-            for detached in &mut self.detached_groups {
-                let spri_def = self
-                    .spri_cache
-                    .get(&detached.sprite_tag)
-                    .and_then(Option::as_ref)
-                    .map(|s| &s.def);
-                for _ in 0..dt {
-                    detached
+            for _ in 0..dt {
+                let len = self.detached_groups.len();
+                for i in 0..len {
+                    let prev_state = self.detached_groups[i].group.state;
+                    let sprite_tag = self.detached_groups[i].sprite_tag;
+                    let spri_def = self
+                        .spri_cache
+                        .get(&sprite_tag)
+                        .and_then(Option::as_ref)
+                        .map(|s| &s.def);
+                    self.detached_groups[i]
                         .group
                         .step_tick(spri_def, |fx, fy| surface_z_fixed(mesh, fx, fy));
+                    let new_state = self.detached_groups[i].group.state;
+                    if matches!(prev_state, LpgrGroupState::FadeIn | LpgrGroupState::Active)
+                        && matches!(new_state, LpgrGroupState::FadeOut | LpgrGroupState::Dead)
+                    {
+                        let chain_id = self.detached_groups[i].chain_id;
+                        let chain_idx = self.detached_groups[i].chain_idx;
+                        for other in &mut self.detached_groups {
+                            if other.chain_id == chain_id && other.chain_idx > chain_idx {
+                                other.group.begin_fade_out();
+                            }
+                        }
+                    }
                 }
             }
             self.detached_groups
@@ -1863,6 +1931,21 @@ fn sample_spri_variant_at_ticks(
 #[derive(Clone)]
 pub(super) struct ProjectileSpriEntry {
     pub(super) variants: Vec<ProjectileSpriVariant>,
+    pub(super) max_contrail_age: u32,
+}
+
+fn variant_max_contrail_age(v: &ProjectileSpriVariant) -> u32 {
+    let max_loops = if v.one_shot {
+        v.loop_count.max(1) as u32
+    } else {
+        1
+    };
+    let span = v.lifetime_ticks.max(1).saturating_mul(max_loops);
+    if v.timed_life && v.loop_count > 0 {
+        span.min(v.loop_count as u32)
+    } else {
+        span
+    }
 }
 
 pub(super) struct ProjectilePendingSpri {
@@ -1879,6 +1962,7 @@ pub(super) struct M3ProjectileSprites {
     pub(super) offsets: Vec<(i16, i16)>,
     pub(super) spri_entries: HashMap<FourCC, Option<ProjectileSpriEntry>>,
     pub(super) proj_birth_ticks: HashMap<usize, (FourCC, u32)>,
+    pub(super) scratch_seen_projs: std::collections::HashSet<usize>,
     pub(super) last_tick: Option<u32>,
     pub(super) atlas: Option<TextureAtlas>,
     pub(super) dirty: bool,
@@ -1894,6 +1978,7 @@ impl M3ProjectileSprites {
             offsets: Vec::new(),
             spri_entries: HashMap::new(),
             proj_birth_ticks: HashMap::new(),
+            scratch_seen_projs: std::collections::HashSet::new(),
             last_tick: None,
             atlas: None,
             dirty: false,
@@ -1901,6 +1986,36 @@ impl M3ProjectileSprites {
             scratch_pending: Vec::new(),
             scratch_instances: Vec::new(),
         }
+    }
+
+    pub(super) fn flush_atlas(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        billboard_renderer: &BillboardRenderer,
+    ) {
+        if !self.dirty || self.images.is_empty() {
+            return;
+        }
+        let next_atlas = match self.atlas.as_ref() {
+            Some(old) => grow_atlas_from_images_with_offsets(
+                device,
+                queue,
+                &billboard_renderer.texture_bind_group_layout,
+                old,
+                &self.images,
+                &self.offsets,
+            ),
+            None => create_atlas_from_images_with_offsets(
+                device,
+                queue,
+                &billboard_renderer.texture_bind_group_layout,
+                &self.images,
+                &self.offsets,
+            ),
+        };
+        self.atlas = Some(next_atlas);
+        self.dirty = false;
     }
 
     pub(super) fn ensure_spri(
@@ -2002,7 +2117,15 @@ impl M3ProjectileSprites {
                     if variants.is_empty() {
                         None
                     } else {
-                        Some(ProjectileSpriEntry { variants })
+                        let max_contrail_age = variants
+                            .iter()
+                            .map(variant_max_contrail_age)
+                            .max()
+                            .unwrap_or(0);
+                        Some(ProjectileSpriEntry {
+                            variants,
+                            max_contrail_age,
+                        })
                     }
                 });
             self.spri_entries.insert(spri_id, loaded);
@@ -2024,31 +2147,52 @@ impl M3ProjectileSprites {
         camera_eye: [f32; 3],
         camera_target: [f32; 3],
         cull_radius_sq: f32,
+        camera_frustum: Option<&super::scene::Frustum>,
     ) {
         let mut pending = std::mem::take(&mut self.scratch_pending);
         pending.clear();
         let sim_tick = snapshot.tick;
-        if self.last_tick.is_some_and(|prev| sim_tick < prev) {
+        let rewound = self.last_tick.is_some_and(|prev| sim_tick < prev);
+        if rewound {
             self.proj_birth_ticks.clear();
         }
+        let tick_changed = self.last_tick != Some(sim_tick);
         self.last_tick = Some(sim_tick);
+        let alpha_clamped = alpha.clamp(0.0, 1.0);
 
+        let mut last_tag_max_age: Option<(FourCC, u32)> = None;
         for ev in &snapshot.sprite_contrails {
             let age = sim_tick.saturating_sub(ev.tick);
+            if let Some((prev_tag, max_age)) = last_tag_max_age
+                && prev_tag == ev.spri_tag
+                && age >= max_age
+            {
+                continue;
+            }
             let world_pos = m3_fixed_to_world(&map.mesh.mesh, ev.x, ev.y, ev.z);
             let dx = world_pos[0] - camera_target[0];
             let dz = world_pos[2] - camera_target[2];
             if dx * dx + dz * dz > cull_radius_sq {
                 continue;
             }
+            if let Some(frustum) = camera_frustum
+                && !frustum.intersects_sphere(world_pos, 4.0)
+            {
+                continue;
+            }
             let Some(entry) = self.ensure_spri(&map.archive, ev.spri_tag) else {
+                last_tag_max_age = Some((ev.spri_tag, 0));
                 continue;
             };
+            last_tag_max_age = Some((ev.spri_tag, entry.max_contrail_age));
+            if age >= entry.max_contrail_age {
+                continue;
+            }
             let hash = (ev.tick as usize).wrapping_mul(2_654_435_761)
                 ^ (ev.x as usize).wrapping_mul(224_682_251)
                 ^ (ev.y as usize).wrapping_mul(3_266_489_917);
             let variant = &entry.variants[hash % entry.variants.len()];
-            let age_f = age as f32 + alpha.clamp(0.0, 1.0);
+            let age_f = age as f32 + alpha_clamped;
             let Some((i0, i1, frac)) = sample_spri_variant_at_ticks(variant, age_f, true) else {
                 continue;
             };
@@ -2093,8 +2237,9 @@ impl M3ProjectileSprites {
             });
         }
 
-        let mut seen_sprite_projs: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
+        if tick_changed {
+            self.scratch_seen_projs.clear();
+        }
         for (proj_idx, p) in snapshot.projectiles.iter().enumerate() {
             if p.skmd_tag.is_some() {
                 continue;
@@ -2102,7 +2247,9 @@ impl M3ProjectileSprites {
             let Some(spri_id) = p.spri_tag else {
                 continue;
             };
-            seen_sprite_projs.insert(p.object_index);
+            if tick_changed {
+                self.scratch_seen_projs.insert(p.object_index);
+            }
             let birth_tick = match self.proj_birth_ticks.get(&p.object_index).copied() {
                 Some((tag, bt)) if tag == p.proj_tag => bt,
                 _ => {
@@ -2128,11 +2275,21 @@ impl M3ProjectileSprites {
             if dx * dx + dz * dz > cull_radius_sq {
                 continue;
             }
+            let scale = if p.scale > 0 {
+                f32::from(p.scale) / 256.0
+            } else {
+                1.0
+            };
+            if let Some(frustum) = camera_frustum
+                && !frustum.intersects_sphere(world_pos, 4.0 * scale.max(1.0))
+            {
+                continue;
+            }
             let Some(entry) = self.ensure_spri(&map.archive, spri_id) else {
                 continue;
             };
             let variant = &entry.variants[proj_idx % entry.variants.len()];
-            let age_f = sim_tick.saturating_sub(birth_tick) as f32 + alpha.clamp(0.0, 1.0);
+            let age_f = sim_tick.saturating_sub(birth_tick) as f32 + alpha_clamped;
             let Some((i0, i1, frac)) = sample_spri_variant_at_ticks(variant, age_f, false) else {
                 continue;
             };
@@ -2150,11 +2307,6 @@ impl M3ProjectileSprites {
                 (c0[2] + (c1[2] - c0[2]) * frac).clamp(0.0, 1.0),
                 (c0[3] + (c1[3] - c0[3]) * frac).clamp(0.0, 1.0),
             ];
-            let scale = if p.scale > 0 {
-                f32::from(p.scale) / 256.0
-            } else {
-                1.0
-            };
             let img_idx = variant
                 .layer_img_indices
                 .get(i0)
@@ -2181,19 +2333,12 @@ impl M3ProjectileSprites {
                 tint,
             });
         }
-        self.proj_birth_ticks
-            .retain(|k, _| seen_sprite_projs.contains(k));
-
-        if self.dirty && !self.images.is_empty() {
-            self.atlas = Some(create_atlas_from_images_with_offsets(
-                device,
-                queue,
-                &billboard_renderer.texture_bind_group_layout,
-                &self.images,
-                &self.offsets,
-            ));
-            self.dirty = false;
+        if tick_changed {
+            let seen = &self.scratch_seen_projs;
+            self.proj_birth_ticks.retain(|k, _| seen.contains(k));
         }
+
+        self.flush_atlas(device, queue, billboard_renderer);
         let Some(atlas) = self.atlas.as_ref() else {
             self.scratch_pending = pending;
             self.instances_buf.clear();
@@ -2202,18 +2347,22 @@ impl M3ProjectileSprites {
         self.scratch_instances.clear();
         for item in pending.drain(..) {
             if let Some(frame) = atlas.frames.get(item.img_idx) {
-                self.scratch_instances.push(BillboardInstance {
-                    position: item.pos,
-                    flags: M3_BILLBOARD_FLAG_PREMULT_ADDITIVE,
-                    size: item.size,
-                    uv_min: frame.uv_min,
-                    uv_max: frame.uv_max,
-                    tint: item.tint,
-                    anchor: item.anchor,
-                    media: [item.rot_rad, 0.0, 0.0, 0.0],
-                    shade_kpqr: [1.0, 0.0, 0.0, 0.0],
-                    shade_xyz: [0.0; 4],
-                });
+                self.scratch_instances.push(
+                    BillboardInstance {
+                        position: item.pos,
+                        flags: M3_BILLBOARD_FLAG_PREMULT_ADDITIVE,
+                        size: item.size,
+                        uv_min: frame.uv_min,
+                        uv_max: frame.uv_max,
+                        tint: item.tint,
+                        anchor: item.anchor,
+                        media: [item.rot_rad, 0.0, 0.0, 0.0],
+                        shade_kpqr: [1.0, 0.0, 0.0, 0.0],
+                        shade_xyz: [0.0; 4],
+                    }
+                    .with_layer(frame.layer)
+                    .with_atlas_shard(frame.shard),
+                );
             }
         }
         sort_billboards_back_to_front(&mut self.scratch_instances, camera_eye);
@@ -2524,6 +2673,12 @@ impl Default for M3FootprintTracker {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FootprintAdvance {
+    pub(super) stepped: bool,
+    pub(super) rewound: bool,
+}
+
 impl M3FootprintTracker {
     fn monster_props(&mut self, archive: &TagArchive, mons_tag: FourCC) -> MonsterFootprintProps {
         *self.mons_cache.entry(mons_tag).or_insert_with(|| {
@@ -2552,7 +2707,7 @@ impl M3FootprintTracker {
         archive: &TagArchive,
         snap: &M3SimSnapshot,
         out: &mut Vec<FootprintStamp>,
-    ) -> bool {
+    ) -> FootprintAdvance {
         out.clear();
         let rewound = self.last_tick.is_some_and(|prev| snap.tick < prev);
         if rewound {
@@ -2560,7 +2715,10 @@ impl M3FootprintTracker {
             self.last_tick = None;
         }
         if self.last_tick == Some(snap.tick) {
-            return false;
+            return FootprintAdvance {
+                stepped: false,
+                rewound: false,
+            };
         }
         self.last_tick = Some(snap.tick);
 
@@ -2635,7 +2793,10 @@ impl M3FootprintTracker {
             self.tracks.retain(|_, t| t.last_seen_tick == snap.tick);
         }
 
-        rewound
+        FootprintAdvance {
+            stepped: true,
+            rewound,
+        }
     }
 }
 

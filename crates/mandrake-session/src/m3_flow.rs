@@ -141,6 +141,8 @@ impl Session {
         match rule {
             PostgameRule::ToMenu => self.m3_main_menu(),
             PostgameRule::RestartFresh => {
+                self.veterans.clear();
+                self.veterans_backup.clear();
                 self.m3_load_level(level, difficulty, LevelStart::Restart);
             }
             PostgameRule::Undrawn(choice) => {
@@ -207,6 +209,8 @@ impl Session {
             }
             (State::MainMenu, Action::Tutorial) => {
                 self.set_last_saved(None);
+                self.veterans.clear();
+                self.veterans_backup.clear();
                 let m3 = self.m3_mut();
                 m3.carry = None;
                 let difficulty = m3.prefs.difficulty;
@@ -475,11 +479,16 @@ impl Session {
                     self.requests.push(Request::Autosave);
                 }
             }
-            (State::Playing(_), GameEvent::MapOver { report, .. }) => {
+            (State::Playing(_), GameEvent::MapOver { report, veterans }) => {
                 self.requests.push(Request::DropGame);
                 if self.game.film.take().is_some() {
                     self.state = State::FilmReport(report);
                     return;
+                }
+                if report.end_code == 1 {
+                    self.veterans = veterans;
+                } else {
+                    self.veterans.clone_from(&self.veterans_backup);
                 }
                 if let Some((level, difficulty)) = self.m3_level() {
                     self.m3_finish_level(level, difficulty, report);
@@ -595,6 +604,8 @@ impl Session {
     }
 
     fn m3_start_chosen_level(&mut self, level: FourCC, difficulty: i16) {
+        self.veterans.clear();
+        self.veterans_backup.clear();
         let m3 = self.m3_mut();
         m3.prefs.difficulty = difficulty;
         m3.carry = None;
@@ -747,6 +758,11 @@ impl Session {
     }
 
     fn m3_load_level(&mut self, level: FourCC, difficulty: i16, start: LevelStart) {
+        if matches!(start, LevelStart::Restart) {
+            self.veterans.clone_from(&self.veterans_backup);
+        } else {
+            self.veterans_backup.clone_from(&self.veterans);
+        }
         let m3 = self.m3_mut();
         m3.level = Some((level, difficulty));
         m3.pending_start = None;
@@ -759,7 +775,7 @@ impl Session {
             mesh: level,
             difficulty,
             plugins: Vec::new(),
-            veterans: Vec::new(),
+            veterans: self.veterans.clone(),
             reset_rankings: matches!(start, LevelStart::NewGame),
             film: None,
             restore: false,
@@ -786,6 +802,8 @@ impl Session {
     }
 
     pub(super) fn m3_continue_saved_game(&mut self, save: &crate::saves::SaveFile) {
+        self.veterans.clone_from(&save.veterans);
+        self.veterans_backup.clone_from(&save.veterans);
         let next_state = State::Restoring(Restoring {
             name: save.name.clone(),
             fraction: 0,

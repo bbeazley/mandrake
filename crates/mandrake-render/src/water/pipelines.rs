@@ -17,6 +17,7 @@ pub(super) struct WaterPipelines {
 }
 
 impl WaterPipelines {
+    #[inline(never)]
     pub(super) fn new(
         device: &wgpu::Device,
         terrain: &TerrainRenderer,

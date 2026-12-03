@@ -146,6 +146,7 @@ pub struct LauncherApp {
     saved_per_map_text: String,
     per_map_validation: Result<(), PerMapError>,
     map_catalog: MapCatalogCache,
+    interface_plugins_cache: (Option<PathBuf>, Vec<String>),
     per_map_game: PerMapGame,
     per_map_block_kind: PerMapBlockKind,
     per_map_selected_id: Option<String>,
@@ -230,6 +231,7 @@ impl LauncherApp {
             saved_per_map_text: loaded.per_map_toml,
             per_map_validation,
             map_catalog: MapCatalogCache::default(),
+            interface_plugins_cache: (None, Vec::new()),
             per_map_game,
             per_map_block_kind: PerMapBlockKind::Fog,
             per_map_selected_id: None,
@@ -560,6 +562,9 @@ impl LauncherApp {
     }
 
     fn apply_folder_path(&mut self, game: Game, raw: &str) {
+        if game == Game::Myth2 {
+            self.interface_plugins_cache = (None, Vec::new());
+        }
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             if let Err(e) = self.folders.clear_dir(&self.config_dir, game) {
@@ -588,6 +593,21 @@ impl LauncherApp {
                 self.error_notice = Some(format!("Failed to save folder: {e}"));
             }
         }
+    }
+
+    fn installed_interface_plugins(&mut self) -> Vec<String> {
+        let current_dir = self
+            .folders
+            .effective_dir(Game::Myth2)
+            .map(Path::to_path_buf);
+        if self.interface_plugins_cache.0 != current_dir {
+            let found = current_dir
+                .as_deref()
+                .map(mandrake_tag::tag_files::interface_plugins)
+                .unwrap_or_default();
+            self.interface_plugins_cache = (current_dir, found);
+        }
+        self.interface_plugins_cache.1.clone()
     }
 
     fn poll_background_tasks(&mut self, ctx: &egui::Context) {
@@ -1623,6 +1643,43 @@ impl LauncherApp {
             },
         );
 
+        ui.add_space(12.0);
+        Self::section_frame(
+            ui,
+            "Myth III — Display",
+            Some("Game-specific options used when launching Myth III: The Wolf Age."),
+            |ui| {
+                egui::Grid::new("display_m3_grid")
+                    .num_columns(2)
+                    .spacing([20.0, 8.0])
+                    .min_col_width(165.0)
+                    .show(ui, |ui| {
+                        let ragdoll_tip = "Client-side 6-DOF articulated ragdoll deaths, detached tumbling weapons and shields, and blast physics on corpses. Off by default and in Original; does not affect simulation, replays, or multiplayer.";
+                        ui.label("Ragdoll Death Physics").on_hover_text(ragdoll_tip);
+                        ui.vertical(|ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.prefs.m3_ragdolls,
+                                    "6-DOF ragdoll deaths, detached gear, and blast physics",
+                                )
+                                .on_hover_text(ragdoll_tip)
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.label(
+                                RichText::new(
+                                    "Client-side only; off by default and in Original.",
+                                )
+                                .small()
+                                .color(Color32::from_gray(155)),
+                            );
+                        });
+                        ui.end_row();
+                    });
+            },
+        );
+
         if changed {
             self.on_preferences_edited();
         }
@@ -1759,6 +1816,10 @@ impl LauncherApp {
         );
 
         ui.add_space(12.0);
+        let menu_art_choices = {
+            let installed = self.installed_interface_plugins();
+            menu_art_options(&installed, &self.prefs.menu_art)
+        };
         Self::section_frame(
             ui,
             "Myth II: Soulblighter — Interface",
@@ -1770,13 +1831,23 @@ impl LauncherApp {
                     .min_col_width(165.0)
                     .show(ui, |ui| {
                         ui.label("Menu Art");
-                        changed |= enum_combo(
-                            ui,
-                            "menu_art",
-                            &mut self.prefs.menu_art,
-                            &[MenuArtPref::Art800x600, MenuArtPref::Stock],
-                            MenuArtPref::label,
-                        );
+                        egui::ComboBox::from_id_salt("menu_art")
+                            .width(240.0)
+                            .selected_text(self.prefs.menu_art.label())
+                            .show_ui(ui, |ui| {
+                                for option in &menu_art_choices {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.prefs.menu_art,
+                                            option.clone(),
+                                            option.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
                         ui.end_row();
 
                         ui.label("HD Cutscenes");
@@ -3229,4 +3300,47 @@ fn enum_combo_with_tooltip<T: Copy + PartialEq>(
         });
     resp.response.on_hover_text(tooltip);
     changed
+}
+
+pub fn menu_art_options(installed_plugins: &[String], current: &MenuArtPref) -> Vec<MenuArtPref> {
+    let mut out = vec![MenuArtPref::Art800x600, MenuArtPref::Stock];
+    for name in installed_plugins {
+        if name.eq_ignore_ascii_case(mandrake_tag::tag_files::INTERFACE_800X600) {
+            continue;
+        }
+        out.push(MenuArtPref::Plugin(name.clone()));
+    }
+    if matches!(current, MenuArtPref::Plugin(_)) && !out.contains(current) {
+        out.push(current.clone());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_art_options_deduplicates_800x600_and_preserves_missing_selection() {
+        let installed = vec![
+            "Expansive Interface 1024x768".to_owned(),
+            mandrake_tag::tag_files::INTERFACE_800X600.to_owned(),
+            "Zeta HUD".to_owned(),
+        ];
+
+        let opts = menu_art_options(&installed, &MenuArtPref::Art800x600);
+        assert_eq!(
+            opts,
+            vec![
+                MenuArtPref::Art800x600,
+                MenuArtPref::Stock,
+                MenuArtPref::Plugin("Expansive Interface 1024x768".to_owned()),
+                MenuArtPref::Plugin("Zeta HUD".to_owned()),
+            ]
+        );
+
+        let missing = MenuArtPref::Plugin("Uninstalled Interface".to_owned());
+        let opts = menu_art_options(&installed, &missing);
+        assert_eq!(opts.last(), Some(&missing));
+    }
 }

@@ -603,6 +603,18 @@ impl GameView {
         }
     }
 
+    pub(super) fn camera_frame(&self) -> mandrake_view::model_surfaces::WorldFrame {
+        super::scene::world_frame((
+            u32::from(self.map.mesh.cell_width),
+            u32::from(self.map.mesh.cell_height),
+        ))
+    }
+
+    pub(super) fn observer_state(&self) -> crate::camera_control::ObserverState {
+        self.camera_control
+            .observer(&self.observer, self.camera_frame())
+    }
+
     pub(super) fn sniff_poll_with(&mut self, held: &mut Vec<u16>, key: i16) -> bool {
         let presses = std::mem::take(&mut self.presses);
         held.extend(presses.iter().filter_map(|(a, _)| a.engine_id()));
@@ -1615,7 +1627,7 @@ impl FrameScene for TflApp {
             Some(live) => live.game.tick(),
             None => g.replay.as_ref().map_or(0, TflReplay::tick),
         });
-        let o = game.map(|g| &g.observer);
+        let observer = game.map(GameView::observer_state);
         let camera = game.map(|g| {
             if g.smooth {
                 &g.render_camera
@@ -1640,16 +1652,7 @@ impl FrameScene for TflApp {
             tick,
             subtitle: hud.and_then(|h| crate::screenshot::newest_subtitle(h.console_log())),
             size,
-            observer: o.map_or([0.0; 6], |o| {
-                [
-                    o.origin[0],
-                    o.origin[1],
-                    o.origin[2],
-                    o.yaw,
-                    o.base_elevation,
-                    o.zoom,
-                ]
-            }),
+            observer: observer.map_or([0.0; 6], |o| [o.x, o.y, o.z, o.facing, o.pitch, o.zoom]),
             view_camera: camera.map_or([0.0; 6], |c| {
                 [
                     c.target[0],

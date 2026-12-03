@@ -109,10 +109,14 @@ fn the_shipped_presets_parse() {
             assert_eq!(args.sampling, Sampling::Linear);
             assert_eq!(args.ui_filter, Some(UiFilter::Nearest));
             assert!(interface.control_bar);
+            assert_eq!(args.m3_ragdolls, Some(crate::args::M3Ragdolls::Off));
+            assert!(!args.m3_ragdolls_enabled());
         } else {
             assert_eq!(args.ui_filter, Some(UiFilter::Lanczos2));
             assert_eq!(args.lighting, Some(crate::args::Lighting::On));
             assert!(!interface.control_bar);
+            assert_eq!(args.m3_ragdolls, Some(crate::args::M3Ragdolls::On));
+            assert!(args.m3_ragdolls_enabled());
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();
@@ -529,6 +533,77 @@ fn sound_toml_keys_parse_and_cli_wins() {
     let mr = read(MODERNRETRO_CONF_TOML, &[]);
     assert_eq!(mr.sound_3d, Some(Sound3d::On));
     assert_eq!(mr.reverb, Some(ReverbMode::Auto));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn m3_ragdolls_toml_key_parses_and_cli_wins() {
+    use crate::args::M3Ragdolls;
+    let dir = scratch("m3-ragdolls-conf");
+    let path = dir.join("mandrake.toml");
+    let conf = path.to_str().unwrap();
+    let read = |text: &str, extra: &[&str]| {
+        std::fs::write(&path, text).unwrap();
+        let mut all = vec!["--conf", conf];
+        all.extend_from_slice(extra);
+        parse_args(words(&all)).unwrap()
+    };
+
+    let empty = read("[display.m3]\n", &[]);
+    assert_eq!(empty.m3_ragdolls, None);
+    assert!(!empty.m3_ragdolls_enabled());
+
+    for (raw, expected) in [
+        ("true", M3Ragdolls::On),
+        ("false", M3Ragdolls::Off),
+        ("\"on\"", M3Ragdolls::On),
+        ("\"off\"", M3Ragdolls::Off),
+        ("\"true\"", M3Ragdolls::On),
+        ("\"false\"", M3Ragdolls::Off),
+    ] {
+        let a = read(&format!("[display.m3]\nragdolls = {raw}\n"), &[]);
+        assert_eq!(a.m3_ragdolls, Some(expected), "{raw}");
+        assert_eq!(a.m3_ragdolls_enabled(), expected == M3Ragdolls::On, "{raw}");
+    }
+
+    let cli_bare = read("[display.m3]\nragdolls = false\n", &["--m3-ragdolls"]);
+    assert_eq!(cli_bare.m3_ragdolls, Some(M3Ragdolls::On));
+    assert!(cli_bare.m3_ragdolls_enabled());
+
+    let cli_bare_with_other_conf = read(
+        "[display]\nfog = \"off\"\n[display.m3]\nragdolls = false\n",
+        &["--m3-ragdolls"],
+    );
+    assert_eq!(cli_bare_with_other_conf.m3_ragdolls, Some(M3Ragdolls::On));
+    assert!(cli_bare_with_other_conf.m3_ragdolls_enabled());
+    assert_eq!(cli_bare_with_other_conf.fog, Some(crate::args::Fog::Off));
+
+    let cli_off = read("[display.m3]\nragdolls = true\n", &["--m3-ragdolls", "off"]);
+    assert_eq!(cli_off.m3_ragdolls, Some(M3Ragdolls::Off));
+    assert!(!cli_off.m3_ragdolls_enabled());
+
+    let bad = read(
+        "[display]\nfog = \"off\"\n[display.m3]\nragdolls = 42\n",
+        &[],
+    );
+    assert_eq!(bad.m3_ragdolls, None);
+    assert!(!bad.m3_ragdolls_enabled());
+    assert_eq!(bad.fog, Some(crate::args::Fog::Off));
+
+    assert!(DEFAULT_CONF_TOML.contains("[display.m3]"));
+    assert!(DEFAULT_CONF_TOML.contains("# ragdolls = false"));
+    let shipped = read(DEFAULT_CONF_TOML, &[]);
+    assert_eq!(shipped.m3_ragdolls, None);
+    assert!(!shipped.m3_ragdolls_enabled());
+
+    let orig = read(include_str!("../../mandrake.original.toml"), &[]);
+    assert_eq!(orig.m3_ragdolls, Some(M3Ragdolls::Off));
+    assert!(!orig.m3_ragdolls_enabled());
+
+    let mr = read(MODERNRETRO_CONF_TOML, &[]);
+    assert_eq!(mr.m3_ragdolls, Some(M3Ragdolls::On));
+    assert!(mr.m3_ragdolls_enabled());
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

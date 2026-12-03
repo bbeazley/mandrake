@@ -261,8 +261,14 @@ pub fn ground_click(
     Ok(sent)
 }
 
-pub fn load_interface_collection(game_dir: &Path) -> Option<CollectionTag> {
-    let tags = TagLookup::open(&mandrake_tag::engine_interface_tag_files(game_dir, &[]));
+pub fn load_interface_collection_with_interface(
+    game_dir: &Path,
+    plugins: &[&str],
+    interface: Option<&str>,
+) -> Option<CollectionTag> {
+    let tags = TagLookup::open(&mandrake_tag::engine_interface_tag_files_with_plugin(
+        game_dir, plugins, interface,
+    ));
     let inte = tags.get(
         FourCC(*b"inte"),
         mandrake_tag::interface::STANDARD_INTERFACE_DEFINITION,

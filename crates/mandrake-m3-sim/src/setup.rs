@@ -209,6 +209,10 @@ pub struct M3Monster {
     pub damage_taken: u32,
     pub experience: i16,
     pub levels_survived: u8,
+    pub unit_perm: u8,
+    pub name_index: u8,
+    pub custom_name: String,
+    pub last_attacker: Option<(usize, i16)>,
     pub controllable: bool,
     pub is_winning_team: bool,
     pub map_action_waypoint_reached: bool,
@@ -1307,12 +1311,20 @@ fn take_initializer<'a>(
     unit_tag: FourCC,
     monster_tag: FourCC,
     team_index: i16,
-    players: &[mandrake_rec::m3::M3PlayerInfo],
+    data: &M3Data,
 ) -> Option<&'a M3MonsterInitializer> {
+    if (data.film.header.game_options_flags & 0x20) == 0 {
+        return None;
+    }
+    let players = &data.film.header.players;
     let matching_team = |pid: u32| {
-        players
-            .get(pid as usize)
-            .is_some_and(|p| p.team == team_index)
+        if players.is_empty() {
+            team_index == 0 && pid == 0
+        } else {
+            players
+                .get(pid as usize)
+                .is_some_and(|p| p.team == team_index)
+        }
     };
     let mut best: Option<usize> = None;
     for (idx, slot) in initializers.iter().enumerate() {
@@ -1322,11 +1334,18 @@ fn take_initializer<'a>(
         if slot.init.unit_tag != unit_tag && slot.init.monster_tag != monster_tag {
             continue;
         }
+        if !data
+            .unit_defs
+            .get(&slot.init.unit_tag)
+            .is_some_and(|u| data.monster_defs.contains_key(&u.monster_tag))
+        {
+            continue;
+        }
         if !matching_team(slot.init.player_id) {
             continue;
         }
         if let Some(b) = best {
-            if slot.init.experience > initializers[b].init.experience {
+            if (slot.init.experience as i8) > (initializers[b].init.experience as i8) {
                 best = Some(idx);
             }
         } else {
@@ -1593,12 +1612,19 @@ pub(crate) fn spawn_monster_from_marker(
     };
 
     let unit_perm_count = unit.flags_or_version as i32;
-    if unit_perm_count > 0 {
-        let use_init = init.is_some_and(|i| i32::from(i.permutation) < unit_perm_count);
-        if !use_init {
-            let _ = rng.draw_mod(SITE_MONSTER_UNIT_PERM, unit_perm_count);
+    let unit_perm = if unit_perm_count > 0 {
+        if let Some(i) = init.filter(|i| {
+            let p = i32::from(i.permutation as i8);
+            (0..unit_perm_count).contains(&p)
+        }) {
+            i.permutation
+        } else {
+            rng.draw_mod(SITE_MONSTER_UNIT_PERM, unit_perm_count)
+                .unwrap_or(0) as u8
         }
-    }
+    } else {
+        0x1f
+    };
 
     let facing = marker.yaw as u16;
     let mut obj = spawn_object(
@@ -1718,8 +1744,12 @@ pub(crate) fn spawn_monster_from_marker(
         kills: 0,
         damage_dealt: 0,
         damage_taken: 0,
-        experience: init.map_or(0, |i| i16::from(i.experience)),
+        experience: init.map_or(0, |i| i16::from(i.experience as i8)),
         levels_survived: init.map_or(0, |i| i.field_8f_plus_one),
+        unit_perm,
+        name_index: init.map_or(0, |i| i.name_index),
+        custom_name: init.map_or_else(String::new, |i| i.name.clone()),
+        last_attacker: None,
         controllable: pal.team_index() == 0 && (pal.flags & 0x1) == 0 && !mons.is_ambient(),
         is_winning_team: false,
         map_action_waypoint_reached: false,
@@ -1870,14 +1900,7 @@ pub(crate) fn spawn_monster_by_marker_id_with_inits(
         .get(&pal.tag_id)
         .map_or(FourCC([0; 4]), |u| u.monster_tag);
     let init = if (pal.flags & 4) != 0 {
-        take_initializer(
-            initializers,
-            pal.tag_id,
-            pal_mons_tag,
-            eff_team,
-            &data.film.header.players,
-        )
-        .cloned()
+        take_initializer(initializers, pal.tag_id, pal_mons_tag, eff_team, data).cloned()
     } else {
         None
     };
@@ -1990,13 +2013,8 @@ pub fn set_up_map(data: &mut M3Data, rng: &mut M3Rng) -> SetupResult {
             .map_or(FourCC([0; 4]), |u| u.monster_tag);
         let needs_init = (pal.flags & 4 != 0) || (pal.flags & 8 != 0 && marker.flags & 1 != 0);
         let init = if needs_init {
-            let found = take_initializer(
-                &mut initializers,
-                pal.tag_id,
-                pal_mons_tag,
-                eff_team,
-                &data.film.header.players,
-            );
+            let found =
+                take_initializer(&mut initializers, pal.tag_id, pal_mons_tag, eff_team, data);
             if found.is_none() && pal.flags & 8 != 0 {
                 continue;
             }

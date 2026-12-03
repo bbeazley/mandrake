@@ -131,7 +131,8 @@ pub(crate) fn fps_cap_wanted(args: &Args) -> (crate::app::fps_cap::FpsCap, &'sta
 }
 
 pub(crate) fn start_game(args: &Args) -> anyhow::Result<Startup> {
-    let interface = interface_config::load(args.conf.as_deref(), args.is_headless());
+    let interface = interface_config::load(args.conf.as_deref(), args.is_headless())
+        .with_menu_art(args.menu_art.clone());
     start_level(args, interface, &[])
 }
 
@@ -278,7 +279,16 @@ fn start_level_of(
         &mesh_query,
         &film_plugins,
     )?;
-    VIEW_BARS.init(|| open_view_bars(&args.archive), interface.control_bar);
+    VIEW_BARS.init(
+        || {
+            open_view_bars(
+                &args.archive,
+                &film_plugins,
+                interface.menu_art.plugin_name(),
+            )
+        },
+        interface.control_bar,
+    );
     let opened_packs: Vec<std::sync::Arc<TagArchive>> = if want_detail || want_hd_sprites {
         let vfs = mandrake_common::game_vfs();
         enhancement_packs
@@ -426,13 +436,23 @@ fn start_level_of(
         game.sim.set_combat_definitions(defs);
     }
 
-    let interface_colors =
-        load_interface_colors(&args.archive, &[Some(&archive), large_archive.as_ref()]);
+    let interface_colors = load_interface_colors(
+        &args.archive,
+        &[Some(&archive), large_archive.as_ref()],
+        &film_plugins,
+        interface.menu_art.plugin_name(),
+    );
     let interface_collection = args
         .archive
         .parent()
         .and_then(Path::parent)
-        .and_then(move_marker::load_interface_collection);
+        .and_then(|dir| {
+            move_marker::load_interface_collection_with_interface(
+                dir,
+                &film_plugins,
+                interface.menu_art.plugin_name(),
+            )
+        });
 
     let mut scenery_objects = std::mem::take(&mut game.scenery);
     let engine_idle = unit_anim::EngineIdleModel::new(&game.sim);

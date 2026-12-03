@@ -1,15 +1,17 @@
 use std::collections::HashMap;
 
 use mandrake_common::FourCC;
+use mandrake_m3_render::shadow_map::M3StaticOccluderKey;
 use mandrake_m3_render::tree_sway::{
     ExplosionWaveInput, ExplosionWaveSlice, ExplosionWaveTracker, TreeSwayInstance,
 };
 use mandrake_m3_render::{
-    M3DetailRenderer, M3GpuStaticPart, M3GroundMarkerDraw, M3GroundMarkerRenderer, M3ModelRenderer,
-    M3ModelUniforms, M3SelectionAnimState, M3SelectionRenderer, M3SelectionTeamKind,
-    M3SelectionUnitDraw, M3ShadowMapRenderer, M3TerrainStainSurface, M3WaterRenderer,
+    M3DetailRenderer, M3DynamicVertexBuffer, M3GroundMarkerDraw, M3GroundMarkerRenderer,
+    M3InstanceBuffer, M3InstancedBatch, M3ModelRenderer, M3ModelUniforms, M3SelectionAnimState,
+    M3SelectionRenderer, M3SelectionTeamKind, M3SelectionUnitDraw, M3ShadowMapRenderer,
+    M3ShadowMapUniforms, M3StainDirtyCoalescer, M3TerrainStainSurface, M3WaterRenderer,
 };
-use mandrake_m3_sim::M3SimSnapshot;
+use mandrake_m3_sim::{M3ProjectileSnapshot, M3SimSnapshot};
 use mandrake_render::{
     BillboardRenderer, LandscapeTexture, PointLight, RenderPipelineConfig, SceneUniforms,
     TerrainMesh, TerrainRenderer,
@@ -22,7 +24,7 @@ use mandrake_view::camera::Camera;
 use mandrake_view::m3::{
     M3LocalLightParams, M3WaterParams, SkanPoseBlend, build_m3_detail_map, build_m3_landscape_rgba,
     build_m3_terrain_lightmap_rgba, extract_m3_water_textures, m3_bone_matrix_yup, m3_mat4_mul,
-    m3_model_matrix, m3_model_matrix_ypr, skan_animation_frame_count,
+    m3_model_matrix_angles, m3_model_matrix_ypr, skan_animation_frame_count,
 };
 use mandrake_view::media::{MediaSurface, MediaWobble};
 use tracing::{info, warn};
@@ -36,45 +38,290 @@ use super::effects::{
     M3LightningSystem, M3ProjectileSprites, M3WeatherRain, TrackedProjectile, build_effect_system,
     mons_ambient_lpgr_tag, walk_lpgr_chain,
 };
-use super::hud_sync::{MONSTER_ACTION_DEAD, MONSTER_ACTION_DYING};
-use super::map::{M3LocalLight, M3Map, SkmdCacheKey, collect_placed_models_and_lights, tag_data};
+use super::map::{
+    M3LocalLight, M3Map, SkmdCacheKey, collect_placed_models_and_lights, loli_flickers, tag_data,
+};
 use super::picking::monster_is_hidden_submerged_enemy;
+use super::ragdoll::{M3RagdollManager, PendingVisualLpgr, RagdollResolve, VisualPropRenderItem};
 use super::skmd::{
-    BoneEffectTag, CachedSkmd, PlacedModel, interpolate_monster_transform,
-    interpolate_projectile_transform, interpolate_skan_pose, load_skmd_gpu, m3_fixed_to_world,
+    BoneEffectTag, CachedSkmd, POSE_SUBFRAME_STEPS, PlacedModel, SkmdPoseKey, TxstBindGroupCache,
+    interpolate_monster_transform, interpolate_projectile_transform, interpolate_skan_pose,
+    load_skmd_gpu_cached, m3_fixed_to_world, quantize_pose_frame, transform_point,
 };
 use super::textures::{load_m3_ground_marker_renderer, load_m3_selection_renderer};
 
 pub(super) const BASE_MODEL_CULL_RADIUS: f32 = 40.0;
+pub(super) const TINY_PROJECTILE_SHADOW_MIN_RADIUS: f32 = 0.05;
+pub(super) const RESTING_DEBRIS_SHADOW_MIN_RADIUS: f32 = 0.75;
 
-pub(super) struct DynamicModelSlot {
-    pub(super) buffer: wgpu::Buffer,
-    pub(super) bind_group: wgpu::BindGroup,
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Frustum {
+    planes: [[f32; 4]; 6],
+}
+
+impl Frustum {
+    pub(super) fn from_view_proj(m: [[f32; 4]; 4]) -> Self {
+        let row = |r: usize| [m[0][r], m[1][r], m[2][r], m[3][r]];
+        let r0 = row(0);
+        let r1 = row(1);
+        let r2 = row(2);
+        let r3 = row(3);
+        let add = |a: [f32; 4], b: [f32; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+        let sub = |a: [f32; 4], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+        let normalize = |p: [f32; 4]| {
+            let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+            if len > 1e-8 {
+                let inv = 1.0 / len;
+                [p[0] * inv, p[1] * inv, p[2] * inv, p[3] * inv]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        };
+        // WebGPU/Vulkan clip depth is [0, 1], so the near plane is row2 rather than row3 + row2.
+        Self {
+            planes: [
+                normalize(add(r3, r0)),
+                normalize(sub(r3, r0)),
+                normalize(add(r3, r1)),
+                normalize(sub(r3, r1)),
+                normalize(r2),
+                normalize(sub(r3, r2)),
+            ],
+        }
+    }
+
+    #[inline]
+    pub(super) fn intersects_sphere(&self, center: [f32; 3], radius: f32) -> bool {
+        let neg_r = -radius;
+        for p in &self.planes {
+            if p[0] * center[0] + p[1] * center[1] + p[2] * center[2] + p[3] < neg_r {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LocalBounds {
+    pub(super) center: [f32; 3],
+    pub(super) mesh_radius: f32,
+    pub(super) origin_radius: f32,
+}
+
+#[inline]
+fn transform_point_mat4(m: &[[f32; 4]; 4], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+        m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+        m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+    ]
+}
+
+#[inline]
+fn mat4_max_scale(m: &[[f32; 4]; 4]) -> f32 {
+    let sx = m[0][0] * m[0][0] + m[0][1] * m[0][1] + m[0][2] * m[0][2];
+    let sy = m[1][0] * m[1][0] + m[1][1] * m[1][1] + m[1][2] * m[1][2];
+    let sz = m[2][0] * m[2][0] + m[2][1] * m[2][1] + m[2][2] * m[2][2];
+    sx.max(sy).max(sz).sqrt()
+}
+
+#[inline]
+pub(super) fn projectile_casts_shadow(
+    p: &M3ProjectileSnapshot,
+    world_mesh_radius: f32,
+    fade_alpha: f32,
+) -> bool {
+    if fade_alpha < 0.999 || world_mesh_radius < TINY_PROJECTILE_SHADOW_MIN_RADIUS {
+        return false;
+    }
+    let resting = p.vx == 0 && p.vy == 0 && p.vz == 0;
+    !(resting && world_mesh_radius < RESTING_DEBRIS_SHADOW_MIN_RADIUS)
 }
 
 pub(super) type UnitTeamColors = (Option<[u8; 3]>, Option<[u8; 3]>);
 
-pub(super) struct DynamicVertexSlot {
-    pub(super) buffer: wgpu::Buffer,
-    pub(super) capacity_bytes: usize,
+pub(super) const POSE_BLEND_STEPS: u8 = 8;
+pub(super) const MAX_BLENDED_POSE_CACHE: usize = 256;
+pub(super) const BLENDED_POSE_STALE_FRAMES: u64 = 16;
+pub(super) const TREE_SWAY_BONE_EPS: f32 = 5e-4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct BlendedPoseKey {
+    pub(super) skmd_idx: usize,
+    pub(super) part_idx: usize,
+    pub(super) anim_index: usize,
+    pub(super) q_frame: u32,
+    pub(super) prev_anim: usize,
+    pub(super) prev_frame: usize,
+    pub(super) q_blend: u8,
+}
+
+pub(super) struct CachedBlendedPose {
+    pub(super) verts: Vec<mandrake_view::model::ModelVertex>,
+    pub(super) bones: Vec<[[f32; 4]; 4]>,
+    pub(super) last_used_frame: u64,
+    pub(super) version: u64,
+}
+
+pub(super) struct CachedTreeSway {
+    pub(super) skmd_idx: usize,
+    pub(super) part_idx: usize,
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) z: i32,
+    pub(super) facing: u16,
+    pub(super) instance: TreeSwayInstance,
+    pub(super) cached_verts: Vec<mandrake_view::model::ModelVertex>,
+    pub(super) cached_bones: Vec<[[f32; 4]; 4]>,
+    pub(super) cached_tick: Option<u32>,
+    pub(super) cached_q_alpha: u8,
+    pub(super) version: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DynamicArenaEntryId {
+    SwayTree { object_index: usize, version: u64 },
+    BlendedPose { key: BlendedPoseKey, version: u64 },
+    Ragdoll { version: u64 },
+}
+
+pub(super) fn bones_within_eps(a: &[[[f32; 4]; 4]], b: &[[[f32; 4]; 4]], eps: f32) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for (ma, mb) in a.iter().zip(b.iter()) {
+        for col in 0..4 {
+            for row in 0..4 {
+                if (ma[col][row] - mb[col][row]).abs() > eps {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum PoseBufferRef {
+    Cached(SkmdPoseKey),
+    DynamicArena(u64),
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum PoseBufferRef {
-    Cached((usize, usize)),
-    DynamicVb(usize),
+pub(super) struct VisibleModelEntry {
+    pub(super) skmd_idx: usize,
+    pub(super) part_idx: usize,
+    pub(super) pose_ref: PoseBufferRef,
+    pub(super) alpha_tested: bool,
+    pub(super) uniforms: M3ModelUniforms,
 }
 
-pub(super) type VisibleStaticEntry = (usize, (usize, usize));
-pub(super) type VisibleModelEntry = (usize, usize, usize, PoseBufferRef);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct InstancedBatchSpec {
+    pub(super) skmd_idx: usize,
+    pub(super) part_idx: usize,
+    pub(super) pose_ref: PoseBufferRef,
+    pub(super) start: u32,
+    pub(super) end: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CachedSceneryTransform {
+    pub(super) object_index: usize,
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) z: i32,
+    pub(super) facing: u16,
+    pub(super) pitch: i16,
+    pub(super) roll: i16,
+    pub(super) scale: i16,
+    pub(super) skmd_tag: FourCC,
+    pub(super) skmd_part: i16,
+    pub(super) sway: bool,
+    pub(super) animated_or_attached: bool,
+    pub(super) skmd_idx: usize,
+    pub(super) part_idx: usize,
+    pub(super) alpha_tested: bool,
+    pub(super) has_lpgr_attachments: bool,
+    pub(super) world_pos: [f32; 3],
+    pub(super) bound_center: [f32; 3],
+    pub(super) bound_radius: f32,
+    pub(super) uniforms: M3ModelUniforms,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CachedProjectileTransform {
+    pub(super) object_generation: u32,
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) z: i32,
+    pub(super) facing: u16,
+    pub(super) pitch: i16,
+    pub(super) roll: i16,
+    pub(super) scale: i16,
+    pub(super) skmd_tag: FourCC,
+    pub(super) skmd_part: u16,
+    pub(super) unit_tag: Option<FourCC>,
+    pub(super) skelmodel_id: u64,
+    pub(super) stable_tick: u32,
+    pub(super) skmd_idx: usize,
+    pub(super) part_idx: usize,
+    pub(super) alpha_tested: bool,
+    pub(super) has_lpgr_attachments: bool,
+    pub(super) has_skmd_attachments: bool,
+    pub(super) world_pos: [f32; 3],
+    pub(super) yaw: f32,
+    pub(super) pitch_rad: f32,
+    pub(super) roll_rad: f32,
+    pub(super) scale_f: f32,
+    pub(super) bound_radius: f32,
+    pub(super) casts_shadow: bool,
+    pub(super) uniforms: M3ModelUniforms,
+    pub(super) primary_color: Option<[u8; 3]>,
+    pub(super) secondary_color: Option<[u8; 3]>,
+}
+
+pub(super) fn pack_instanced_batches(
+    entries: &mut [VisibleModelEntry],
+    sort_opaque: bool,
+    uniforms_out: &mut Vec<M3ModelUniforms>,
+    batches_out: &mut Vec<InstancedBatchSpec>,
+) {
+    if sort_opaque {
+        entries.sort_by_key(|e| (e.alpha_tested, e.skmd_idx, e.part_idx, e.pose_ref));
+    }
+    for entry in entries.iter() {
+        let idx = uniforms_out.len() as u32;
+        uniforms_out.push(entry.uniforms);
+        if let Some(last) = batches_out.last_mut()
+            && last.skmd_idx == entry.skmd_idx
+            && last.part_idx == entry.part_idx
+            && last.pose_ref == entry.pose_ref
+            && last.end == idx
+        {
+            last.end = idx + 1;
+        } else {
+            batches_out.push(InstancedBatchSpec {
+                skmd_idx: entry.skmd_idx,
+                part_idx: entry.part_idx,
+                pose_ref: entry.pose_ref,
+                start: idx,
+                end: idx + 1,
+            });
+        }
+    }
+}
 pub(super) type StaticAttachmentEntry = (
     usize,
     usize,
-    (usize, usize),
+    SkmdPoseKey,
     [[f32; 4]; 4],
     Option<[u8; 3]>,
     Option<[u8; 3]>,
     usize,
+    bool,
+    bool,
 );
 pub(super) type LpgrLightEntry = (
     (DynamicEffectOwner, FourCC, usize),
@@ -123,6 +370,77 @@ pub(super) fn load_m3_mesh_envmap_rgba(
         .or_else(|| decode(DEFAULT_ENVMAP_TXST))
 }
 
+fn attached_child_world_matrices(
+    parent_world: [[f32; 4]; 4],
+    parent_lpgr_world: [[f32; 4]; 4],
+    bone_zup: [[f32; 4]; 4],
+    parent_scale: f32,
+    child_scale: f32,
+) -> ([[f32; 4]; 4], [[f32; 4]; 4]) {
+    // Attached skmd meshes inherit the parent's part scale instead of their own part.scale.
+    let rel_scale = if child_scale > 1e-6 {
+        parent_scale / child_scale
+    } else {
+        parent_scale
+    };
+    let mesh_bone_yup = m3_bone_matrix_yup(bone_zup, parent_scale, rel_scale);
+    let child_world = m3_mat4_mul(parent_world, mesh_bone_yup);
+    // Particle emitters evaluate attached bones in the child's own part.scale under the
+    // parent bone's unscaled rotation, so they do not inherit the mesh rel_scale ratio.
+    let lpgr_bone_yup = m3_bone_matrix_yup(bone_zup, parent_scale, 1.0);
+    let child_lpgr_world = m3_mat4_mul(parent_lpgr_world, lpgr_bone_yup);
+    (child_world, child_lpgr_world)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct UnitSelectionExtra {
+    mana_fraction: Option<f32>,
+    floats: bool,
+    alive: bool,
+    skmd_tag: Option<FourCC>,
+    skmd_part: u16,
+}
+
+fn parse_skmd_selection_bounds(data: &[u8]) -> Vec<(f32, f32)> {
+    if data.len() < mandrake_tag::m3::SkmdTag::HEADER_SIZE {
+        return Vec::new();
+    }
+    let part_count = u16::from_be_bytes([data[8], data[9]]) as usize;
+    if part_count > mandrake_tag::m3::SkmdTag::MAX_PARTS {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(part_count);
+    for i in 0..part_count {
+        let desc = 0x0c + i * 16;
+        let offset =
+            u32::from_be_bytes([data[desc], data[desc + 1], data[desc + 2], data[desc + 3]])
+                as usize;
+        let size = u32::from_be_bytes([
+            data[desc + 4],
+            data[desc + 5],
+            data[desc + 6],
+            data[desc + 7],
+        ]) as usize;
+        let Some(part) = offset
+            .checked_add(size)
+            .and_then(|end| data.get(offset..end))
+        else {
+            return Vec::new();
+        };
+        if part.len() < 0x5c {
+            out.push((0.0, 0.0));
+            continue;
+        }
+        let sel_r = i32::from_be_bytes([part[0x50], part[0x51], part[0x52], part[0x53]]);
+        let sel_min_z = i32::from_be_bytes([part[0x54], part[0x55], part[0x56], part[0x57]]);
+        let sel_max_z = i32::from_be_bytes([part[0x58], part[0x59], part[0x5a], part[0x5b]]);
+        let radius_cells = (sel_r as f32 / 512.0).max(0.0);
+        let height_cells = ((sel_max_z - sel_min_z) as f32 / 512.0).max(0.0);
+        out.push((radius_cells, height_cells));
+    }
+    out
+}
+
 pub(super) struct M3GpuScene {
     pub(super) terrain_renderer: TerrainRenderer,
     pub(super) m3_detail: Option<M3DetailRenderer>,
@@ -142,8 +460,11 @@ pub(super) struct M3GpuScene {
     pub(super) footprint_tracker: M3FootprintTracker,
     pub(super) scratch_footprints: Vec<FootprintStamp>,
     pub(super) scratch_stain_dirty: Vec<mandrake_view::landscape::PixelRect>,
+    pub(super) stain_coalescer: M3StainDirtyCoalescer,
     pub(super) render_frame_id: u64,
+    pub(super) txst_bind_group_cache: TxstBindGroupCache,
     pub(super) skmd_cache: Vec<CachedSkmd>,
+    pub(super) skmd_part_bounds: Vec<Vec<Option<LocalBounds>>>,
     pub(super) skmd_indices: HashMap<SkmdCacheKey, Option<usize>>,
     pub(super) unit_colors: HashMap<FourCC, UnitTeamColors>,
     pub(super) mons_ambient_lpgr: HashMap<FourCC, Option<FourCC>>,
@@ -152,15 +473,32 @@ pub(super) struct M3GpuScene {
     pub(super) extinguished_lpgrs: std::collections::HashSet<DynamicLpgrKey>,
     pub(super) last_lpgr_tick: u32,
     pub(super) last_lpgr_spawn_id: u64,
-    pub(super) proj_flags: HashMap<FourCC, u32>,
     pub(super) proj_contrail_lpgr: HashMap<FourCC, Option<FourCC>>,
     pub(super) proj_detonation_lpgr: HashMap<FourCC, Option<FourCC>>,
     pub(super) active_projectiles: HashMap<usize, TrackedProjectile>,
     pub(super) scratch_next_projectiles: HashMap<usize, TrackedProjectile>,
     pub(super) next_detached_seed: u32,
     pub(super) placed_models: Vec<PlacedModel>,
-    pub(super) dynamic_slots: Vec<DynamicModelSlot>,
-    pub(super) dynamic_vb_slots: Vec<DynamicVertexSlot>,
+    pub(super) static_instance_buffer: M3InstanceBuffer,
+    pub(super) static_occluder_instance_buffer: M3InstanceBuffer,
+    pub(super) dynamic_instance_buffer: M3InstanceBuffer,
+    pub(super) uploaded_static_uniforms: Vec<M3ModelUniforms>,
+    pub(super) uploaded_static_occluder_uniforms: Vec<M3ModelUniforms>,
+    pub(super) uploaded_static_occluder_specs: Vec<InstancedBatchSpec>,
+    pub(super) static_occluder_manifest_epoch: u64,
+    pub(super) static_upload_count: u64,
+    pub(super) scenery_transform_cache: Vec<Option<CachedSceneryTransform>>,
+    pub(super) proj_transform_cache: Vec<Option<CachedProjectileTransform>>,
+    pub(super) dynamic_vertex_buffer: M3DynamicVertexBuffer,
+    pub(super) blended_pose_cache: HashMap<BlendedPoseKey, CachedBlendedPose>,
+    pub(super) frame_blended_slices: HashMap<BlendedPoseKey, u64>,
+    pub(super) scratch_arena_manifest: Vec<DynamicArenaEntryId>,
+    pub(super) uploaded_arena_manifest: Vec<DynamicArenaEntryId>,
+    pub(super) next_arena_version: u64,
+    pub(super) pose_cache_hits: u64,
+    pub(super) pose_cache_misses: u64,
+    pub(super) tree_sway_cache_hits: u64,
+    pub(super) tree_sway_cache_misses: u64,
     pub(super) scratch_verts: Vec<mandrake_view::model::ModelVertex>,
     pub(super) scratch_bones: Vec<[[f32; 4]; 4]>,
     pub(super) scratch_skan_world: Vec<[[f32; 4]; 4]>,
@@ -168,19 +506,34 @@ pub(super) struct M3GpuScene {
     pub(super) prev_proj_lookup: HashMap<usize, usize>,
     pub(super) prev_proj_lookup_key: Option<(u32, usize)>,
     pub(super) scratch_candidate_lights: Vec<(f32, PointLight)>,
-    pub(super) scratch_visible_static: Vec<VisibleStaticEntry>,
     pub(super) scratch_visible_scenery: Vec<VisibleModelEntry>,
+    pub(super) scratch_shadow_static: Vec<VisibleModelEntry>,
     pub(super) scratch_visible_dynamic: Vec<VisibleModelEntry>,
+    pub(super) scratch_shadow_dynamic: Vec<VisibleModelEntry>,
     pub(super) scratch_visible_translucent: Vec<VisibleModelEntry>,
+    pub(super) scratch_static_uniforms: Vec<M3ModelUniforms>,
+    pub(super) scratch_static_occluder_uniforms: Vec<M3ModelUniforms>,
+    pub(super) scratch_dynamic_uniforms: Vec<M3ModelUniforms>,
+    pub(super) scratch_static_batch_specs: Vec<InstancedBatchSpec>,
+    pub(super) scratch_static_occluder_batch_specs: Vec<InstancedBatchSpec>,
+    pub(super) scratch_dynamic_batch_specs: Vec<InstancedBatchSpec>,
+    pub(super) scratch_shadow_dynamic_batch_specs: Vec<InstancedBatchSpec>,
+    pub(super) scratch_translucent_batch_specs: Vec<InstancedBatchSpec>,
     pub(super) scratch_dynamic_lpgrs: Vec<DynamicBoneEffect>,
     pub(super) scratch_static_attachments: Vec<StaticAttachmentEntry>,
     pub(super) scratch_dynamic_emitters: Vec<DynamicLpgrInput>,
     pub(super) scratch_lpgr_lights: Vec<LpgrLightEntry>,
     pub(super) scratch_detached_lights: Vec<DetachedLightEntry>,
-    pub(super) scratch_mana_by_hud_unit: Vec<Option<f32>>,
+    pub(super) scratch_visual_props: Vec<VisualPropRenderItem>,
+    pub(super) scratch_pending_visual_lpgrs: Vec<PendingVisualLpgr>,
+    pub(super) scratch_spawned_lpgr_tags: Vec<FourCC>,
+    pub(super) scratch_unit_selection_extras: Vec<UnitSelectionExtra>,
+    pub(super) skmd_selection_bounds: HashMap<FourCC, Vec<(f32, f32)>>,
+    pub(super) mons_selection_skmd: HashMap<FourCC, Option<FourCC>>,
     pub(super) scratch_selection_units: Vec<M3SelectionUnitDraw>,
     pub(super) target_object_highlight: Option<M3SelectionUnitDraw>,
-    pub(super) tree_sway: HashMap<usize, TreeSwayInstance>,
+    pub(super) show_all_status_bars: bool,
+    pub(super) tree_sway: HashMap<usize, CachedTreeSway>,
     pub(super) explosion_tracker: ExplosionWaveTracker,
     pub(super) last_sway_tick: Option<u32>,
     pub(super) scratch_sway_inputs: Vec<ExplosionWaveInput>,
@@ -448,8 +801,11 @@ impl M3GpuScene {
             footprint_tracker: M3FootprintTracker::default(),
             scratch_footprints: Vec::new(),
             scratch_stain_dirty: Vec::new(),
+            stain_coalescer: M3StainDirtyCoalescer::default(),
             render_frame_id: 0,
+            txst_bind_group_cache: TxstBindGroupCache::default(),
             skmd_cache,
+            skmd_part_bounds: Vec::new(),
             skmd_indices,
             unit_colors: HashMap::new(),
             mons_ambient_lpgr: HashMap::new(),
@@ -458,15 +814,48 @@ impl M3GpuScene {
             extinguished_lpgrs: std::collections::HashSet::new(),
             last_lpgr_tick: 0,
             last_lpgr_spawn_id: 0,
-            proj_flags: HashMap::new(),
             proj_contrail_lpgr: HashMap::new(),
             proj_detonation_lpgr: HashMap::new(),
             active_projectiles: HashMap::new(),
             scratch_next_projectiles: HashMap::new(),
             next_detached_seed: 1,
             placed_models,
-            dynamic_slots: Vec::new(),
-            dynamic_vb_slots: Vec::new(),
+            static_instance_buffer: M3InstanceBuffer::new(
+                device,
+                256,
+                "M3 Static Model Instance Buffer",
+            ),
+            static_occluder_instance_buffer: M3InstanceBuffer::new(
+                device,
+                256,
+                "M3 Static Occluder Instance Buffer",
+            ),
+            dynamic_instance_buffer: M3InstanceBuffer::new(
+                device,
+                256,
+                "M3 Dynamic Model Instance Buffer",
+            ),
+            uploaded_static_uniforms: Vec::new(),
+            uploaded_static_occluder_uniforms: Vec::new(),
+            uploaded_static_occluder_specs: Vec::new(),
+            static_occluder_manifest_epoch: 0,
+            static_upload_count: 0,
+            scenery_transform_cache: Vec::new(),
+            proj_transform_cache: Vec::new(),
+            dynamic_vertex_buffer: M3DynamicVertexBuffer::new(
+                device,
+                4096,
+                "M3 Dynamic Model Vertex Arena",
+            ),
+            blended_pose_cache: HashMap::new(),
+            frame_blended_slices: HashMap::new(),
+            scratch_arena_manifest: Vec::new(),
+            uploaded_arena_manifest: Vec::new(),
+            next_arena_version: 0,
+            pose_cache_hits: 0,
+            pose_cache_misses: 0,
+            tree_sway_cache_hits: 0,
+            tree_sway_cache_misses: 0,
             scratch_verts: Vec::new(),
             scratch_bones: Vec::new(),
             scratch_skan_world: Vec::new(),
@@ -474,18 +863,33 @@ impl M3GpuScene {
             prev_proj_lookup: HashMap::new(),
             prev_proj_lookup_key: None,
             scratch_candidate_lights: Vec::new(),
-            scratch_visible_static: Vec::new(),
             scratch_visible_scenery: Vec::new(),
+            scratch_shadow_static: Vec::new(),
             scratch_visible_dynamic: Vec::new(),
+            scratch_shadow_dynamic: Vec::new(),
             scratch_visible_translucent: Vec::new(),
+            scratch_static_uniforms: Vec::new(),
+            scratch_static_occluder_uniforms: Vec::new(),
+            scratch_dynamic_uniforms: Vec::new(),
+            scratch_static_batch_specs: Vec::new(),
+            scratch_static_occluder_batch_specs: Vec::new(),
+            scratch_dynamic_batch_specs: Vec::new(),
+            scratch_shadow_dynamic_batch_specs: Vec::new(),
+            scratch_translucent_batch_specs: Vec::new(),
             scratch_dynamic_lpgrs: Vec::new(),
             scratch_static_attachments: Vec::new(),
             scratch_dynamic_emitters: Vec::new(),
             scratch_lpgr_lights: Vec::new(),
             scratch_detached_lights: Vec::new(),
-            scratch_mana_by_hud_unit: Vec::new(),
+            scratch_visual_props: Vec::new(),
+            scratch_pending_visual_lpgrs: Vec::new(),
+            scratch_spawned_lpgr_tags: Vec::new(),
+            scratch_unit_selection_extras: Vec::new(),
+            skmd_selection_bounds: HashMap::new(),
+            mons_selection_skmd: HashMap::new(),
             scratch_selection_units: Vec::new(),
             target_object_highlight: None,
+            show_all_status_bars: false,
             tree_sway: HashMap::new(),
             explosion_tracker: ExplosionWaveTracker::default(),
             last_sway_tick: None,
@@ -586,19 +990,26 @@ impl M3GpuScene {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Option<usize> {
-        let key = (skmd_id, primary_color, secondary_color);
+        let (pcol, scol) = self.txst_bind_group_cache.canonical_colors(
+            archive,
+            skmd_id,
+            primary_color,
+            secondary_color,
+        );
+        let key = (skmd_id, pcol, scol);
         if let Some(&cached) = self.skmd_indices.get(&key) {
             return cached;
         }
-        let loaded = load_skmd_gpu(
+        let loaded = load_skmd_gpu_cached(
             archive,
             skmd_id,
             preferred_state,
-            primary_color,
-            secondary_color,
+            pcol,
+            scol,
             device,
             queue,
             &self.m3_model_renderer,
+            &mut self.txst_bind_group_cache,
         )
         .map(|gpu| {
             let idx = self.skmd_cache.len();
@@ -607,6 +1018,239 @@ impl M3GpuScene {
         });
         self.skmd_indices.insert(key, loaded);
         loaded
+    }
+
+    fn prewarm_lpgr_chain(&mut self, archive: &TagArchive, lpgr_id: FourCC) {
+        let chain = std::sync::Arc::clone(
+            self.lpgr_cache
+                .entry(lpgr_id)
+                .or_insert_with(|| std::sync::Arc::new(walk_lpgr_chain(archive, lpgr_id))),
+        );
+        for desc in &chain.sprites {
+            self.dynamic_effects.ensure_spri(archive, desc.sprite_tag);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prewarm_skmd_recursive(
+        &mut self,
+        archive: &TagArchive,
+        skmd_id: FourCC,
+        preferred_state: &str,
+        primary_color: Option<[u8; 3]>,
+        secondary_color: Option<[u8; 3]>,
+        depth: usize,
+        visited: &mut std::collections::HashSet<SkmdCacheKey>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        if depth >= 4 {
+            return;
+        }
+        let (pcol, scol) = self.txst_bind_group_cache.canonical_colors(
+            archive,
+            skmd_id,
+            primary_color,
+            secondary_color,
+        );
+        if !visited.insert((skmd_id, pcol, scol)) {
+            return;
+        }
+        let Some(skmd_idx) =
+            self.ensure_skmd(archive, skmd_id, preferred_state, pcol, scol, device, queue)
+        else {
+            return;
+        };
+        let mut child_skmds: Vec<FourCC> = Vec::new();
+        let mut child_lpgrs: Vec<FourCC> = Vec::new();
+        if let Some(cached) = self.skmd_cache.get(skmd_idx) {
+            for att in &cached.attachments {
+                if let BoneEffectTag::Lpgr(id) = att.tag {
+                    child_lpgrs.push(id);
+                }
+            }
+            for part in &cached.parts {
+                for &(_, child_id) in &part.skmd_attachments {
+                    child_skmds.push(child_id);
+                }
+                for &(_, eff_tag) in &part.lpgr_attachments {
+                    if let BoneEffectTag::Lpgr(id) = eff_tag {
+                        child_lpgrs.push(id);
+                    }
+                }
+            }
+        }
+        for lpgr_id in child_lpgrs {
+            self.prewarm_lpgr_chain(archive, lpgr_id);
+        }
+        for child_id in child_skmds {
+            self.prewarm_skmd_recursive(
+                archive,
+                child_id,
+                "idle",
+                pcol,
+                scol,
+                depth + 1,
+                visited,
+                device,
+                queue,
+            );
+        }
+    }
+
+    pub(super) fn prewarm_sim_assets(
+        &mut self,
+        map: &M3Map,
+        sim: &mandrake_m3_sim::M3Sim,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        let mut visited: std::collections::HashSet<SkmdCacheKey> = std::collections::HashSet::new();
+
+        for unit in sim.data.unit_defs.values() {
+            if let Some(mons) = sim.data.monster_defs.get(&unit.monster_tag)
+                && let Some(skmd_id) = mons.skmd_tag
+            {
+                self.prewarm_skmd_recursive(
+                    &map.archive,
+                    skmd_id,
+                    "idle",
+                    unit.primary_color,
+                    unit.secondary_color,
+                    0,
+                    &mut visited,
+                    device,
+                    queue,
+                );
+            }
+            if let Some(lpgr_id) = self.resolve_mons_ambient_lpgr(&map.archive, unit.monster_tag) {
+                self.prewarm_lpgr_chain(&map.archive, lpgr_id);
+            }
+        }
+
+        for &skmd_id in sim.data.skmd_defs.keys() {
+            self.prewarm_skmd_recursive(
+                &map.archive,
+                skmd_id,
+                "",
+                None,
+                None,
+                0,
+                &mut visited,
+                device,
+                queue,
+            );
+        }
+
+        for proj in sim.data.proj_defs.values() {
+            if let Some(spri_id) = proj.tag.contrail_or_sprite_tag {
+                self.proj_sprites.ensure_spri(&map.archive, spri_id);
+            }
+            if let Some(lpgr_id) = proj.tag.local_proj_group {
+                self.prewarm_lpgr_chain(&map.archive, lpgr_id);
+            }
+        }
+        for prgr in sim.data.prgr_defs.values() {
+            if let Some(lpgr_id) = prgr.local_group {
+                self.prewarm_lpgr_chain(&map.archive, lpgr_id);
+            }
+        }
+
+        self.dynamic_effects
+            .flush_atlas(device, queue, &self.billboard_renderer);
+        self.proj_sprites
+            .flush_atlas(device, queue, &self.billboard_renderer);
+    }
+
+    pub(super) fn ensure_part_bounds(&mut self, skmd_idx: usize, part_idx: usize) -> LocalBounds {
+        if self.skmd_part_bounds.len() <= skmd_idx {
+            self.skmd_part_bounds.resize_with(skmd_idx + 1, Vec::new);
+        }
+        let parts_bounds = &mut self.skmd_part_bounds[skmd_idx];
+        if parts_bounds.len() <= part_idx {
+            parts_bounds.resize(part_idx + 1, None);
+        }
+        if let Some(bounds) = parts_bounds[part_idx] {
+            return bounds;
+        }
+        let bounds = {
+            let cached = &self.skmd_cache[skmd_idx];
+            if let Some(part) = cached.parts.get(part_idx) {
+                let mut min_p = [f32::INFINITY; 3];
+                let mut max_p = [f32::NEG_INFINITY; 3];
+                let mut any = false;
+                let mut expand = |p: [f32; 3]| {
+                    any = true;
+                    for a in 0..3 {
+                        min_p[a] = min_p[a].min(p[a]);
+                        max_p[a] = max_p[a].max(p[a]);
+                    }
+                };
+                part.prepared.skin_from_bones_zup_into(
+                    part.prepared.bind_world(),
+                    &mut self.scratch_verts,
+                    &mut self.scratch_qv,
+                );
+                for v in &self.scratch_verts {
+                    expand(v.position);
+                }
+                if let Some(skan) = cached.skan.as_ref() {
+                    part.prepared.skin_pose_into(
+                        Some(skan),
+                        Some(&part.skan_bone_map),
+                        SkanPoseBlend::integer(cached.default_anim, 0, false),
+                        &mut self.scratch_verts,
+                        &mut self.scratch_bones,
+                        &mut self.scratch_skan_world,
+                        &mut self.scratch_qv,
+                    );
+                    for v in &self.scratch_verts {
+                        expand(v.position);
+                    }
+                }
+                let part_scale = part.prepared.part_scale();
+                for b in part.prepared.bind_world() {
+                    expand([
+                        b[3][0] * part_scale,
+                        b[3][2] * part_scale,
+                        -b[3][1] * part_scale,
+                    ]);
+                }
+                if !any {
+                    LocalBounds {
+                        center: [0.0; 3],
+                        mesh_radius: 0.0,
+                        origin_radius: 0.0,
+                    }
+                } else {
+                    let center = [
+                        (min_p[0] + max_p[0]) * 0.5,
+                        (min_p[1] + max_p[1]) * 0.5,
+                        (min_p[2] + max_p[2]) * 0.5,
+                    ];
+                    let hx = (max_p[0] - min_p[0]) * 0.5;
+                    let hy = (max_p[1] - min_p[1]) * 0.5;
+                    let hz = (max_p[2] - min_p[2]) * 0.5;
+                    let mesh_radius = (hx * hx + hy * hy + hz * hz).sqrt();
+                    let c_len =
+                        (center[0] * center[0] + center[1] * center[1] + center[2] * center[2])
+                            .sqrt();
+                    LocalBounds {
+                        center,
+                        mesh_radius,
+                        origin_radius: c_len + mesh_radius,
+                    }
+                }
+            } else {
+                LocalBounds {
+                    center: [0.0; 3],
+                    mesh_radius: 0.0,
+                    origin_radius: 0.0,
+                }
+            }
+        };
+        self.skmd_part_bounds[skmd_idx][part_idx] = Some(bounds);
+        bounds
     }
 
     pub(super) fn resolve_loli_light(
@@ -625,96 +1269,199 @@ impl M3GpuScene {
                 let raw = tag_data(archive, b"loli", first)?;
                 LoliTag::from_bytes(&raw).ok()
             })
-            .map(|loli| {
-                (
-                    M3LocalLightParams::from_loli(&loli),
-                    (loli.flags & 0x0f) != 0,
-                )
-            });
+            .map(|loli| (M3LocalLightParams::from_loli(&loli), loli_flickers(&loli)));
         self.loli_cache.insert(tag_id, resolved);
         resolved
     }
 
-    pub(super) fn upload_dynamic_vb(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ensure_cached_pose(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        vb_cursor: &mut usize,
-    ) -> usize {
-        let slot_idx = *vb_cursor;
-        *vb_cursor += 1;
-        let byte_len = std::mem::size_of_val(self.scratch_verts.as_slice());
-        if slot_idx < self.dynamic_vb_slots.len() {
-            if self.dynamic_vb_slots[slot_idx].capacity_bytes < byte_len {
-                let cap = byte_len.next_power_of_two().max(4096);
-                self.dynamic_vb_slots[slot_idx] = DynamicVertexSlot {
-                    buffer: self
-                        .m3_model_renderer
-                        .create_dynamic_vertex_buffer(device, cap),
-                    capacity_bytes: cap,
-                };
-            }
-            self.m3_model_renderer.update_dynamic_vertices(
-                queue,
-                &self.dynamic_vb_slots[slot_idx].buffer,
-                &self.scratch_verts,
-            );
+        skmd_idx: usize,
+        part_idx: usize,
+        anim_index: Option<usize>,
+        frame: f32,
+        clamp: bool,
+        frame_id: u64,
+    ) -> SkmdPoseKey {
+        let (key, hit) = self.skmd_cache[skmd_idx].ensure_pose_quantized(
+            device,
+            &self.m3_model_renderer,
+            part_idx,
+            anim_index,
+            frame,
+            clamp,
+            frame_id,
+            &mut self.scratch_verts,
+            &mut self.scratch_bones,
+            &mut self.scratch_skan_world,
+            &mut self.scratch_qv,
+        );
+        if hit {
+            self.pose_cache_hits = self.pose_cache_hits.wrapping_add(1);
         } else {
-            let cap = byte_len.next_power_of_two().max(4096);
-            let buffer = self
-                .m3_model_renderer
-                .create_dynamic_vertex_buffer(device, cap);
-            self.m3_model_renderer
-                .update_dynamic_vertices(queue, &buffer, &self.scratch_verts);
-            self.dynamic_vb_slots.push(DynamicVertexSlot {
-                buffer,
-                capacity_bytes: cap,
-            });
+            self.pose_cache_misses = self.pose_cache_misses.wrapping_add(1);
         }
-        slot_idx
+        key
+    }
+
+    pub(super) fn push_ragdoll_verts(&mut self) -> PoseBufferRef {
+        let byte_offset = self
+            .dynamic_vertex_buffer
+            .push_vertices(&self.scratch_verts);
+        self.next_arena_version = self.next_arena_version.wrapping_add(1);
+        self.scratch_arena_manifest
+            .push(DynamicArenaEntryId::Ragdoll {
+                version: self.next_arena_version,
+            });
+        PoseBufferRef::DynamicArena(byte_offset)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn skin_or_cache_pose(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         skmd_idx: usize,
         part_idx: usize,
         pose: SkanPoseBlend,
         frame_id: u64,
-        vb_cursor: &mut usize,
     ) -> PoseBufferRef {
-        let nearest = pose.frame.round();
-        let is_exact_integer = pose.blend_weight <= 1e-4 && (pose.frame - nearest).abs() <= 1e-4;
-        if is_exact_integer || self.skmd_cache[skmd_idx].skan.is_none() {
-            let frame_idx = nearest.max(0.0) as usize;
-            let key = self.skmd_cache[skmd_idx].ensure_pose_with_mode(
+        if self.skmd_cache[skmd_idx].skan.is_none() {
+            let key =
+                self.ensure_cached_pose(device, skmd_idx, part_idx, None, 0.0, false, frame_id);
+            return PoseBufferRef::Cached(key);
+        }
+        let q_blend =
+            (pose.blend_weight.clamp(0.0, 1.0) * f32::from(POSE_BLEND_STEPS)).round() as u8;
+        let valid_prev = if q_blend > 0 {
+            pose.prev_anim.and_then(|(pa_idx, pf_idx)| {
+                let skan = self.skmd_cache[skmd_idx].skan.as_ref()?;
+                let count = skan_animation_frame_count(skan, pa_idx);
+                (count > 0).then_some((pa_idx, pf_idx.min(count - 1)))
+            })
+        } else {
+            None
+        };
+        let Some((pa_idx, pf_idx)) = valid_prev else {
+            let key = self.ensure_cached_pose(
                 device,
-                &self.m3_model_renderer,
-                pose.anim_index,
-                frame_idx,
+                skmd_idx,
+                part_idx,
+                Some(pose.anim_index),
+                pose.frame,
                 pose.clamp,
                 frame_id,
             );
             return PoseBufferRef::Cached(key);
-        }
-        let cached = &self.skmd_cache[skmd_idx];
-        if let Some(part) = cached.parts.get(part_idx) {
-            part.prepared.skin_pose_into(
-                cached.skan.as_ref(),
-                Some(&part.skan_bone_map),
-                pose,
-                &mut self.scratch_verts,
-                &mut self.scratch_bones,
-                &mut self.scratch_skan_world,
-                &mut self.scratch_qv,
+        };
+        if q_blend >= POSE_BLEND_STEPS {
+            let key = self.ensure_cached_pose(
+                device,
+                skmd_idx,
+                part_idx,
+                Some(pa_idx),
+                pf_idx as f32,
+                true,
+                frame_id,
             );
-            let vb_idx = self.upload_dynamic_vb(device, queue, vb_cursor);
-            PoseBufferRef::DynamicVb(vb_idx)
-        } else {
-            PoseBufferRef::Cached((0, 0))
+            return PoseBufferRef::Cached(key);
         }
+
+        let count = self.skmd_cache[skmd_idx]
+            .skan
+            .as_ref()
+            .map_or(0, |s| skan_animation_frame_count(s, pose.anim_index));
+        let q_frame = quantize_pose_frame(pose.frame, count, pose.clamp);
+        let bkey = BlendedPoseKey {
+            skmd_idx,
+            part_idx,
+            anim_index: pose.anim_index,
+            q_frame,
+            prev_anim: pa_idx,
+            prev_frame: pf_idx,
+            q_blend,
+        };
+        if let Some(&byte_offset) = self.frame_blended_slices.get(&bkey) {
+            self.pose_cache_hits = self.pose_cache_hits.wrapping_add(1);
+            if let Some(cached) = self.blended_pose_cache.get(&bkey) {
+                self.scratch_bones.clear();
+                self.scratch_bones.extend_from_slice(&cached.bones);
+            }
+            return PoseBufferRef::DynamicArena(byte_offset);
+        }
+        if let Some(entry) = self.blended_pose_cache.get_mut(&bkey) {
+            self.pose_cache_hits = self.pose_cache_hits.wrapping_add(1);
+            entry.last_used_frame = frame_id;
+            let byte_offset = self.dynamic_vertex_buffer.push_vertices(&entry.verts);
+            self.scratch_arena_manifest
+                .push(DynamicArenaEntryId::BlendedPose {
+                    key: bkey,
+                    version: entry.version,
+                });
+            self.scratch_bones.clear();
+            self.scratch_bones.extend_from_slice(&entry.bones);
+            self.frame_blended_slices.insert(bkey, byte_offset);
+            return PoseBufferRef::DynamicArena(byte_offset);
+        }
+
+        let Some(part) = self.skmd_cache[skmd_idx].parts.get(part_idx) else {
+            return PoseBufferRef::Cached(SkmdPoseKey {
+                part_idx,
+                anim_index: None,
+                q_frame: 0,
+            });
+        };
+        self.pose_cache_misses = self.pose_cache_misses.wrapping_add(1);
+        let quantized_pose = SkanPoseBlend {
+            anim_index: pose.anim_index,
+            frame: q_frame as f32 / POSE_SUBFRAME_STEPS as f32,
+            clamp: false,
+            prev_anim: Some((pa_idx, pf_idx)),
+            blend_weight: f32::from(q_blend) / f32::from(POSE_BLEND_STEPS),
+        };
+        part.prepared.skin_pose_into(
+            self.skmd_cache[skmd_idx].skan.as_ref(),
+            Some(&part.skan_bone_map),
+            quantized_pose,
+            &mut self.scratch_verts,
+            &mut self.scratch_bones,
+            &mut self.scratch_skan_world,
+            &mut self.scratch_qv,
+        );
+        if self.blended_pose_cache.len() >= MAX_BLENDED_POSE_CACHE {
+            self.blended_pose_cache.retain(|_, v| {
+                frame_id.saturating_sub(v.last_used_frame) <= BLENDED_POSE_STALE_FRAMES
+            });
+            if self.blended_pose_cache.len() >= MAX_BLENDED_POSE_CACHE
+                && let Some(lru_key) = self
+                    .blended_pose_cache
+                    .iter()
+                    .filter(|(_, v)| v.last_used_frame < frame_id)
+                    .min_by_key(|(_, v)| v.last_used_frame)
+                    .map(|(&k, _)| k)
+            {
+                self.blended_pose_cache.remove(&lru_key);
+            }
+        }
+        self.next_arena_version = self.next_arena_version.wrapping_add(1);
+        let version = self.next_arena_version;
+        let byte_offset = self
+            .dynamic_vertex_buffer
+            .push_vertices(&self.scratch_verts);
+        self.scratch_arena_manifest
+            .push(DynamicArenaEntryId::BlendedPose { key: bkey, version });
+        self.blended_pose_cache.insert(
+            bkey,
+            CachedBlendedPose {
+                verts: self.scratch_verts.clone(),
+                bones: self.scratch_bones.clone(),
+                last_used_frame: frame_id,
+                version,
+            },
+        );
+        self.frame_blended_slices.insert(bkey, byte_offset);
+        PoseBufferRef::DynamicArena(byte_offset)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -742,10 +1489,7 @@ impl M3GpuScene {
         let part_scale = part.prepared.part_scale();
         match pose_ref {
             PoseBufferRef::Cached(pose_key) => {
-                let Some(lpgr_mats) = cached
-                    .pose_cache
-                    .get(&pose_key)
-                    .and_then(|p| p.lpgr_bones.get(part_idx))
+                let Some(lpgr_mats) = cached.pose_cache.get(&pose_key).map(|p| &p.lpgr_bones)
                 else {
                     return;
                 };
@@ -769,7 +1513,7 @@ impl M3GpuScene {
                     });
                 }
             }
-            PoseBufferRef::DynamicVb(_) => {
+            PoseBufferRef::DynamicArena(_) => {
                 for (att_i, &(bi, lpgr_tag)) in part.lpgr_attachments.iter().enumerate() {
                     let Some(&bone_zup) = self.scratch_bones.get(bi) else {
                         continue;
@@ -802,6 +1546,7 @@ impl M3GpuScene {
         parent_part_idx: usize,
         parent_pose_ref: PoseBufferRef,
         parent_world: [[f32; 4]; 4],
+        parent_lpgr_world: [[f32; 4]; 4],
         primary_color: Option<[u8; 3]>,
         secondary_color: Option<[u8; 3]>,
         attached_parts: &[u16],
@@ -809,8 +1554,8 @@ impl M3GpuScene {
         seed: usize,
         sim_tick: u32,
         depth: usize,
-        slot_cursor: &mut usize,
-        visible_dynamic: &mut Vec<(usize, usize, usize, PoseBufferRef)>,
+        mut main_target: Option<&mut Vec<VisibleModelEntry>>,
+        mut shadow_target: Option<&mut Vec<VisibleModelEntry>>,
         dynamic_lpgrs: &mut Vec<DynamicBoneEffect>,
     ) {
         if depth >= 4 {
@@ -832,7 +1577,7 @@ impl M3GpuScene {
                     let Some(all_mats) = parent_cached
                         .pose_cache
                         .get(&parent_pose_key)
-                        .and_then(|p| p.all_bones.get(parent_part_idx))
+                        .map(|p| &p.all_bones)
                     else {
                         return;
                     };
@@ -844,7 +1589,7 @@ impl M3GpuScene {
                         })
                         .collect()
                 }
-                PoseBufferRef::DynamicVb(_) => runtime
+                PoseBufferRef::DynamicArena(_) => runtime
                     .iter()
                     .filter_map(|att| {
                         let m = self
@@ -864,7 +1609,7 @@ impl M3GpuScene {
                     let Some(attach_mats) = parent_cached
                         .pose_cache
                         .get(&parent_pose_key)
-                        .and_then(|p| p.attach_bones.get(parent_part_idx))
+                        .map(|p| &p.attach_bones)
                     else {
                         return;
                     };
@@ -879,7 +1624,7 @@ impl M3GpuScene {
                         })
                         .collect()
                 }
-                PoseBufferRef::DynamicVb(_) => parent_part
+                PoseBufferRef::DynamicArena(_) => parent_part
                     .skmd_attachments
                     .iter()
                     .enumerate()
@@ -907,37 +1652,62 @@ impl M3GpuScene {
                 continue;
             };
             let child_seed = seed.wrapping_mul(31).wrapping_add(att_i);
-            let child_cached = &mut self.skmd_cache[child_skmd_idx];
-            let child_part_idx = child_cached.pick_part_index(child_req_part, child_seed);
-            let child_scale = child_cached
-                .parts
-                .get(child_part_idx)
-                .map_or(1.0, |p| p.prepared.part_scale());
-            let child_frame = if child_cached.default_frame_count > 1 {
-                sim_tick as usize
-            } else {
-                0
+            let (child_part_idx, child_scale, child_default_anim, child_frame, child_alpha_tested) = {
+                let child_cached = &self.skmd_cache[child_skmd_idx];
+                let child_part_idx = child_cached.pick_part_index(child_req_part, child_seed);
+                let child_scale = child_cached
+                    .parts
+                    .get(child_part_idx)
+                    .map_or(1.0, |p| p.prepared.part_scale());
+                let child_frame = if child_cached.default_frame_count > 1 {
+                    sim_tick as usize
+                } else {
+                    0
+                };
+                let child_alpha_tested = child_cached
+                    .parts
+                    .get(child_part_idx)
+                    .map(|p| p.gpu.alpha_tested);
+                (
+                    child_part_idx,
+                    child_scale,
+                    child_cached.default_anim,
+                    child_frame,
+                    child_alpha_tested,
+                )
             };
-            let child_pose_ref = PoseBufferRef::Cached(child_cached.ensure_pose(
+            let child_pose_ref = PoseBufferRef::Cached(self.ensure_cached_pose(
                 device,
-                &self.m3_model_renderer,
-                child_cached.default_anim,
-                child_frame,
+                child_skmd_idx,
+                child_part_idx,
+                Some(child_default_anim),
+                child_frame as f32,
+                false,
                 self.render_frame_id,
             ));
 
-            // Attached skmd models inherit the parent's part scale instead of their own part.scale.
-            let rel_scale = if child_scale > 1e-6 {
-                parent_scale / child_scale
-            } else {
-                parent_scale
-            };
-            let bone_yup = m3_bone_matrix_yup(bone_zup, parent_scale, rel_scale);
-            let child_world = m3_mat4_mul(parent_world, bone_yup);
-            let model_u = M3ModelUniforms::from_matrix(child_world);
-            self.ensure_dynamic_slot(device, queue, *slot_cursor, &model_u);
-            visible_dynamic.push((*slot_cursor, child_skmd_idx, child_part_idx, child_pose_ref));
-            *slot_cursor += 1;
+            let (child_world, child_lpgr_world) = attached_child_world_matrices(
+                parent_world,
+                parent_lpgr_world,
+                bone_zup,
+                parent_scale,
+                child_scale,
+            );
+            if let Some(alpha_tested) = child_alpha_tested {
+                let entry = VisibleModelEntry {
+                    skmd_idx: child_skmd_idx,
+                    part_idx: child_part_idx,
+                    pose_ref: child_pose_ref,
+                    alpha_tested,
+                    uniforms: M3ModelUniforms::from_matrix(child_world),
+                };
+                if let Some(target) = main_target.as_deref_mut() {
+                    target.push(entry);
+                }
+                if let Some(target) = shadow_target.as_deref_mut() {
+                    target.push(entry);
+                }
+            }
 
             let child_slot_base = (depth + 1) * 64 + att_i * 8;
             self.collect_part_lpgrs(
@@ -946,7 +1716,7 @@ impl M3GpuScene {
                 child_skmd_idx,
                 child_part_idx,
                 child_pose_ref,
-                child_world,
+                child_lpgr_world,
                 child_seed,
                 primary_color,
                 dynamic_lpgrs,
@@ -961,6 +1731,7 @@ impl M3GpuScene {
                 child_part_idx,
                 child_pose_ref,
                 child_world,
+                child_lpgr_world,
                 primary_color,
                 secondary_color,
                 &[],
@@ -968,68 +1739,10 @@ impl M3GpuScene {
                 child_seed,
                 sim_tick,
                 depth + 1,
-                slot_cursor,
-                visible_dynamic,
+                main_target.as_deref_mut(),
+                shadow_target.as_deref_mut(),
                 dynamic_lpgrs,
             );
-        }
-    }
-
-    pub(super) fn ensure_dynamic_slot(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        slot_idx: usize,
-        uniforms: &M3ModelUniforms,
-    ) {
-        if slot_idx < self.dynamic_slots.len() {
-            self.m3_model_renderer.update_dynamic_instance(
-                queue,
-                &self.dynamic_slots[slot_idx].buffer,
-                uniforms,
-            );
-        } else {
-            let (buffer, bind_group) = self
-                .m3_model_renderer
-                .create_dynamic_instance_bind_group(device, uniforms);
-            self.dynamic_slots
-                .push(DynamicModelSlot { buffer, bind_group });
-        }
-    }
-
-    fn upload_stain_dirty_rects(
-        queue: &wgpu::Queue,
-        surface: &M3TerrainStainSurface,
-        tex: &LandscapeTexture,
-        dirty_rects: &[mandrake_view::landscape::PixelRect],
-    ) {
-        if dirty_rects.is_empty() {
-            return;
-        }
-        if dirty_rects.len() > 32 {
-            let mut min_x = u32::MAX;
-            let mut min_y = u32::MAX;
-            let mut max_x = 0u32;
-            let mut max_y = 0u32;
-            for r in dirty_rects {
-                min_x = min_x.min(r.x);
-                min_y = min_y.min(r.y);
-                max_x = max_x.max(r.x + r.width);
-                max_y = max_y.max(r.y + r.height);
-            }
-            let union = mandrake_view::landscape::PixelRect {
-                x: min_x,
-                y: min_y,
-                width: max_x.saturating_sub(min_x),
-                height: max_y.saturating_sub(min_y),
-            };
-            let region = surface.region_rgba(union);
-            tex.write_region(queue, union, &region);
-        } else {
-            for &rect in dirty_rects {
-                let region = surface.region_rgba(rect);
-                tex.write_region(queue, rect, &region);
-            }
         }
     }
 
@@ -1048,7 +1761,7 @@ impl M3GpuScene {
         else {
             return;
         };
-        let mut dirty_rects: Vec<mandrake_view::landscape::PixelRect> = Vec::new();
+        self.scratch_stain_dirty.clear();
         for mark in blood_marks {
             if let Some(rect) = surface.apply_blood_mark(
                 &map.mesh.mesh,
@@ -1059,7 +1772,7 @@ impl M3GpuScene {
                 mark.b,
                 mark.intensity,
             ) {
-                dirty_rects.push(rect);
+                self.scratch_stain_dirty.push(rect);
             }
         }
         for stain in ground_stains {
@@ -1098,10 +1811,16 @@ impl M3GpuScene {
                 srgba,
                 orientation,
             ) {
-                dirty_rects.push(rect);
+                self.scratch_stain_dirty.push(rect);
             }
         }
-        Self::upload_stain_dirty_rects(queue, surface, tex, &dirty_rects);
+        self.stain_coalescer.upload_dirty_rects(
+            surface,
+            &self.scratch_stain_dirty,
+            |rect, rgba| {
+                tex.write_region(queue, rect, rgba);
+            },
+        );
     }
 
     pub(super) fn update_footprints(
@@ -1110,9 +1829,12 @@ impl M3GpuScene {
         map: &M3Map,
         snap: &M3SimSnapshot,
     ) {
-        let rewound =
-            self.footprint_tracker
-                .advance(&map.archive, snap, &mut self.scratch_footprints);
+        let adv = self
+            .footprint_tracker
+            .advance(&map.archive, snap, &mut self.scratch_footprints);
+        if !adv.stepped && !adv.rewound {
+            return;
+        }
         let snow_weather = self
             .weather_rain
             .as_ref()
@@ -1123,7 +1845,7 @@ impl M3GpuScene {
             return;
         };
         self.scratch_stain_dirty.clear();
-        if rewound {
+        if adv.rewound {
             surface.clear_footprints(&mut self.scratch_stain_dirty);
         }
         for fp in &self.scratch_footprints {
@@ -1138,7 +1860,13 @@ impl M3GpuScene {
             );
         }
         surface.fade_footprints(snap.tick, &mut self.scratch_stain_dirty);
-        Self::upload_stain_dirty_rects(queue, surface, tex, &self.scratch_stain_dirty);
+        self.stain_coalescer.upload_dirty_rects(
+            surface,
+            &self.scratch_stain_dirty,
+            |rect, rgba| {
+                tex.write_region(queue, rect, rgba);
+            },
+        );
     }
 
     fn collect_base_lights(
@@ -1149,13 +1877,6 @@ impl M3GpuScene {
         t_sec: f32,
         candidate_lights: &mut Vec<(f32, PointLight)>,
     ) {
-        for l in &self.local_lights {
-            let mut pl = l.base;
-            if l.flickers {
-                pl.color[3] *= flicker_multiplier(t_sec, l.phase);
-            }
-            candidate_lights.push((light_sort_key(&pl, cam_target), pl));
-        }
         if let Some(snap) = snapshot {
             for (idx, ll) in snap.local_lights.iter().enumerate() {
                 if let Some((lp, flickers)) = self.resolve_loli_light(&map.archive, ll.tag) {
@@ -1170,6 +1891,14 @@ impl M3GpuScene {
                     };
                     candidate_lights.push((light_sort_key(&pl, cam_target), pl));
                 }
+            }
+        } else {
+            for l in &self.local_lights {
+                let mut pl = l.base;
+                if l.flickers {
+                    pl.color[3] *= flicker_multiplier(t_sec, l.phase);
+                }
+                candidate_lights.push((light_sort_key(&pl, cam_target), pl));
             }
         }
     }
@@ -1186,60 +1915,124 @@ impl M3GpuScene {
         cam_eye: [f32; 3],
         cam_target: [f32; 3],
         cull_radius_sq: f32,
+        camera_frustum: &Frustum,
+        shadow_frustum: &Frustum,
         sim_tick: u32,
         frame_id: u64,
         rewound: bool,
-        visible_static: &mut Vec<VisibleStaticEntry>,
+        mut ragdolls: Option<&mut M3RagdollManager>,
         visible_scenery: &mut Vec<VisibleModelEntry>,
+        shadow_static: &mut Vec<VisibleModelEntry>,
         visible_dynamic: &mut Vec<VisibleModelEntry>,
+        shadow_dynamic: &mut Vec<VisibleModelEntry>,
         visible_translucent: &mut Vec<VisibleModelEntry>,
         dynamic_lpgrs: &mut Vec<DynamicBoneEffect>,
+        pending_visual_lpgrs: &mut Vec<PendingVisualLpgr>,
     ) {
-        for (idx, p) in self.placed_models.iter().enumerate() {
-            let dx = p.world_pos[0] - cam_target[0];
-            let dz = p.world_pos[2] - cam_target[2];
-            if dx * dx + dz * dz > cull_radius_sq {
-                continue;
-            }
-            let frame = if p.animated {
-                sim_tick as usize + p.frame_offset
-            } else {
-                0
-            };
-            let key = self.skmd_cache[p.skmd_idx].ensure_pose(
-                device,
-                &self.m3_model_renderer,
-                p.anim_index,
-                frame,
-                frame_id,
-            );
-            visible_static.push((idx, key));
+        self.dynamic_vertex_buffer.clear();
+        self.frame_blended_slices.clear();
+        self.scratch_arena_manifest.clear();
+        if rewound {
+            self.blended_pose_cache.clear();
+            self.uploaded_arena_manifest.clear();
         }
-
-        let mut slot_cursor = 0usize;
-        let mut vb_cursor = 0usize;
 
         let mut static_attachments = std::mem::take(&mut self.scratch_static_attachments);
         static_attachments.clear();
-        for &(idx, pose_key) in visible_static.iter() {
-            let p = &self.placed_models[idx];
-            if self.skmd_cache[p.skmd_idx]
-                .parts
-                .get(p.part_idx)
-                .is_some_and(|part| !part.skmd_attachments.is_empty())
-            {
-                static_attachments.push((
+        for idx in 0..self.placed_models.len() {
+            let (
+                world_pos,
+                skmd_idx,
+                part_idx,
+                model_matrix,
+                anim_index,
+                frame_offset,
+                animated,
+                primary_color,
+                secondary_color,
+            ) = {
+                let p = &self.placed_models[idx];
+                (
+                    p.world_pos,
                     p.skmd_idx,
                     p.part_idx,
-                    pose_key,
                     p.model_matrix,
+                    p.anim_index,
+                    p.frame_offset,
+                    p.animated,
                     p.primary_color,
                     p.secondary_color,
-                    idx,
-                ));
+                )
+            };
+            let dx = world_pos[0] - cam_target[0];
+            let dz = world_pos[2] - cam_target[2];
+            if dx * dx + dz * dz > cull_radius_sq {
+                continue;
+            }
+            let bounds = self.ensure_part_bounds(skmd_idx, part_idx);
+            let scale = mat4_max_scale(&model_matrix);
+            let bound_center = transform_point_mat4(&model_matrix, bounds.center);
+            let bound_radius = bounds.mesh_radius * scale * 1.25 + 1.0;
+            let in_camera = camera_frustum.intersects_sphere(bound_center, bound_radius);
+            let in_shadow = shadow_frustum.intersects_sphere(bound_center, bound_radius);
+            if !in_camera && !in_shadow {
+                continue;
+            }
+            let frame = if animated {
+                sim_tick as usize + frame_offset
+            } else {
+                0
+            };
+            let (key, hit) = self.skmd_cache[skmd_idx].ensure_pose_quantized(
+                device,
+                &self.m3_model_renderer,
+                part_idx,
+                anim_index,
+                frame as f32,
+                false,
+                frame_id,
+                &mut self.scratch_verts,
+                &mut self.scratch_bones,
+                &mut self.scratch_skan_world,
+                &mut self.scratch_qv,
+            );
+            if hit {
+                self.pose_cache_hits = self.pose_cache_hits.wrapping_add(1);
+            } else {
+                self.pose_cache_misses = self.pose_cache_misses.wrapping_add(1);
+            }
+            if let Some(part) = self.skmd_cache[skmd_idx].parts.get(part_idx) {
+                let entry = VisibleModelEntry {
+                    skmd_idx,
+                    part_idx,
+                    pose_ref: PoseBufferRef::Cached(key),
+                    alpha_tested: part.gpu.alpha_tested,
+                    uniforms: M3ModelUniforms::from_matrix(model_matrix),
+                };
+                if in_camera {
+                    visible_scenery.push(entry);
+                }
+                if in_shadow {
+                    shadow_static.push(entry);
+                }
+                if !part.skmd_attachments.is_empty() {
+                    static_attachments.push((
+                        skmd_idx,
+                        part_idx,
+                        key,
+                        model_matrix,
+                        primary_color,
+                        secondary_color,
+                        idx,
+                        in_camera,
+                        in_shadow,
+                    ));
+                }
             }
         }
-        for (skmd_idx, part_idx, pose_key, matrix, pcol, scol, seed) in static_attachments.drain(..)
+
+        for (skmd_idx, part_idx, pose_key, matrix, pcol, scol, seed, in_camera, in_shadow) in
+            static_attachments.drain(..)
         {
             self.emit_attached_skmds(
                 device,
@@ -1250,6 +2043,7 @@ impl M3GpuScene {
                 part_idx,
                 PoseBufferRef::Cached(pose_key),
                 matrix,
+                matrix,
                 pcol,
                 scol,
                 &[],
@@ -1257,8 +2051,8 @@ impl M3GpuScene {
                 seed,
                 sim_tick,
                 0,
-                &mut slot_cursor,
-                visible_scenery,
+                in_camera.then_some(&mut *visible_scenery),
+                in_shadow.then_some(&mut *shadow_static),
                 dynamic_lpgrs,
             );
         }
@@ -1266,6 +2060,7 @@ impl M3GpuScene {
 
         if rewound {
             self.prev_proj_lookup_key = None;
+            self.proj_transform_cache.clear();
         }
 
         if let Some(snap) = snapshot {
@@ -1330,6 +2125,10 @@ impl M3GpuScene {
                     .advance(&self.scratch_sway_inputs, &mut self.scratch_sway_waves);
             }
 
+            if self.scenery_transform_cache.len() < snap.scenery.len() {
+                self.scenery_transform_cache
+                    .resize(snap.scenery.len(), None);
+            }
             for (scenery_idx, s) in snap.scenery.iter().enumerate() {
                 if !s.alive {
                     self.tree_sway.remove(&s.object_index);
@@ -1341,13 +2140,13 @@ impl M3GpuScene {
                 if new_sway_tick
                     && s.sway
                     && !self.scratch_sway_waves.is_empty()
-                    && let Some(inst) = self.tree_sway.get_mut(&s.object_index)
+                    && let Some(entry) = self.tree_sway.get_mut(&s.object_index)
                 {
                     for wave in &self.scratch_sway_waves {
                         if let Some(speed) =
                             wave.knockback_for_tree(s.x, s.y, s.z, s.col_radius, s.min_z, s.max_z)
                         {
-                            inst.apply_explosion_impulse(
+                            entry.instance.apply_explosion_impulse(
                                 [s.x, s.y, s.z],
                                 s.min_z,
                                 s.max_z,
@@ -1357,31 +2156,183 @@ impl M3GpuScene {
                         }
                     }
                 }
-                let world_pos = m3_fixed_to_world(&map.mesh.mesh, s.x, s.y, s.z);
-                let dx = world_pos[0] - cam_target[0];
-                let dz = world_pos[2] - cam_target[2];
-                if dx * dx + dz * dz > cull_radius_sq {
-                    continue;
-                }
-                let Some(skmd_idx) =
-                    self.ensure_skmd(&map.archive, skmd_id, "", None, None, device, queue)
-                else {
-                    continue;
-                };
-                let scale = if s.scale > 0 {
-                    f32::from(s.scale) / 256.0
+                let animated_or_attached = s.anim_index.is_some() || !s.attached_skmds.is_empty();
+                let cached_xform = self.scenery_transform_cache[scenery_idx].filter(|c| {
+                    c.object_index == s.object_index
+                        && c.x == s.x
+                        && c.y == s.y
+                        && c.z == s.z
+                        && c.facing == s.facing
+                        && c.pitch == s.pitch
+                        && c.roll == s.roll
+                        && c.scale == s.scale
+                        && c.skmd_tag == skmd_id
+                        && c.skmd_part == s.skmd_part as i16
+                        && c.sway == s.sway
+                        && c.animated_or_attached == animated_or_attached
+                });
+                let (
+                    skmd_idx,
+                    part_idx,
+                    alpha_tested,
+                    has_lpgr_attachments,
+                    model_u,
+                    in_camera,
+                    in_shadow,
+                ) = if let Some(c) = cached_xform {
+                    let dx = c.world_pos[0] - cam_target[0];
+                    let dz = c.world_pos[2] - cam_target[2];
+                    if dx * dx + dz * dz > cull_radius_sq {
+                        continue;
+                    }
+                    let in_camera =
+                        camera_frustum.intersects_sphere(c.bound_center, c.bound_radius);
+                    let in_shadow =
+                        shadow_frustum.intersects_sphere(c.bound_center, c.bound_radius);
+                    if !in_camera && !in_shadow && !c.has_lpgr_attachments {
+                        continue;
+                    }
+                    (
+                        c.skmd_idx,
+                        c.part_idx,
+                        c.alpha_tested,
+                        c.has_lpgr_attachments,
+                        c.uniforms,
+                        in_camera,
+                        in_shadow,
+                    )
                 } else {
-                    1.0
+                    let world_pos = m3_fixed_to_world(&map.mesh.mesh, s.x, s.y, s.z);
+                    let dx = world_pos[0] - cam_target[0];
+                    let dz = world_pos[2] - cam_target[2];
+                    if dx * dx + dz * dz > cull_radius_sq {
+                        continue;
+                    }
+                    let Some(skmd_idx) =
+                        self.ensure_skmd(&map.archive, skmd_id, "", None, None, device, queue)
+                    else {
+                        continue;
+                    };
+                    if self.skmd_cache[skmd_idx].parts.is_empty() {
+                        self.scenery_transform_cache[scenery_idx] = None;
+                        if !self.skmd_cache[skmd_idx].attachments.is_empty() {
+                            let scale = if s.scale > 0 {
+                                f32::from(s.scale) / 256.0
+                            } else {
+                                1.0
+                            };
+                            let matrix =
+                                m3_model_matrix_angles(world_pos, s.facing, s.pitch, s.roll, scale);
+                            for (att_i, att) in
+                                self.skmd_cache[skmd_idx].attachments.iter().enumerate()
+                            {
+                                let pos = transform_point(&matrix, att.local_pos);
+                                let phase = (s.object_index as f32) * 1.73 + (att_i as f32) * 0.61;
+                                dynamic_lpgrs.push(DynamicBoneEffect {
+                                    owner: DynamicEffectOwner::Scenery(s.object_index),
+                                    slot: att_i,
+                                    pos,
+                                    tag: att.tag,
+                                    phase,
+                                    owner_color: None,
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    let part_idx = self.skmd_cache[skmd_idx]
+                        .pick_part_index(s.skmd_part as i16, s.object_index);
+                    let Some((alpha_tested, has_static_att, has_lpgr_attachments)) =
+                        self.skmd_cache[skmd_idx].parts.get(part_idx).map(|p| {
+                            (
+                                p.gpu.alpha_tested,
+                                !p.skmd_attachments.is_empty(),
+                                !p.lpgr_attachments.is_empty(),
+                            )
+                        })
+                    else {
+                        continue;
+                    };
+                    let scale = if s.scale > 0 {
+                        f32::from(s.scale) / 256.0
+                    } else {
+                        1.0
+                    };
+                    let matrix =
+                        m3_model_matrix_angles(world_pos, s.facing, s.pitch, s.roll, scale);
+                    let model_u = M3ModelUniforms::from_matrix(matrix);
+                    let bounds = self.ensure_part_bounds(skmd_idx, part_idx);
+                    let bound_center = transform_point_mat4(&matrix, bounds.center);
+                    let bound_radius = if s.sway || s.anim_index.is_some() {
+                        bounds.mesh_radius * scale * 1.40 + 1.0
+                    } else if has_static_att || !s.attached_skmds.is_empty() {
+                        bounds.mesh_radius * scale * 1.25 + 1.5
+                    } else {
+                        bounds.mesh_radius * scale * 1.05 + 0.5
+                    };
+                    self.scenery_transform_cache[scenery_idx] = Some(CachedSceneryTransform {
+                        object_index: s.object_index,
+                        x: s.x,
+                        y: s.y,
+                        z: s.z,
+                        facing: s.facing,
+                        pitch: s.pitch,
+                        roll: s.roll,
+                        scale: s.scale,
+                        skmd_tag: skmd_id,
+                        skmd_part: s.skmd_part as i16,
+                        sway: s.sway,
+                        animated_or_attached,
+                        skmd_idx,
+                        part_idx,
+                        alpha_tested,
+                        has_lpgr_attachments,
+                        world_pos,
+                        bound_center,
+                        bound_radius,
+                        uniforms: model_u,
+                    });
+                    let in_camera = camera_frustum.intersects_sphere(bound_center, bound_radius);
+                    let in_shadow = shadow_frustum.intersects_sphere(bound_center, bound_radius);
+                    if !in_camera && !in_shadow && !has_lpgr_attachments {
+                        continue;
+                    }
+                    (
+                        skmd_idx,
+                        part_idx,
+                        alpha_tested,
+                        has_lpgr_attachments,
+                        model_u,
+                        in_camera,
+                        in_shadow,
+                    )
                 };
-                let matrix = m3_model_matrix(world_pos, s.facing, scale);
-                let model_u = M3ModelUniforms::from_matrix(matrix);
-                self.ensure_dynamic_slot(device, queue, slot_cursor, &model_u);
-
-                if self.skmd_cache[skmd_idx].parts.is_empty() {
+                let matrix = model_u.model_matrix;
+                if !in_camera && !in_shadow {
+                    if has_lpgr_attachments {
+                        let pose_ref = PoseBufferRef::Cached(self.ensure_cached_pose(
+                            device,
+                            skmd_idx,
+                            part_idx,
+                            s.anim_index.map(usize::from),
+                            f32::from(s.frame_index) + s.frame_frac,
+                            s.anim_clamped,
+                            frame_id,
+                        ));
+                        self.collect_part_lpgrs(
+                            DynamicEffectOwner::Scenery(s.object_index),
+                            0,
+                            skmd_idx,
+                            part_idx,
+                            pose_ref,
+                            matrix,
+                            s.object_index,
+                            None,
+                            dynamic_lpgrs,
+                        );
+                    }
                     continue;
                 }
-                let part_idx =
-                    self.skmd_cache[skmd_idx].pick_part_index(s.skmd_part as i16, s.object_index);
                 let pose_ref = if s.sway
                     && self.skmd_cache[skmd_idx]
                         .parts
@@ -1389,14 +2340,39 @@ impl M3GpuScene {
                         .and_then(|p| p.sway_mesh.as_ref())
                         .is_some()
                 {
-                    let sway_mesh = self.skmd_cache[skmd_idx].parts[part_idx]
-                        .sway_mesh
-                        .as_ref()
-                        .unwrap();
-                    let was_new = !self.tree_sway.contains_key(&s.object_index);
-                    let inst = self.tree_sway.entry(s.object_index).or_insert_with(|| {
-                        TreeSwayInstance::new(sway_mesh, s.x, s.y, s.z, s.facing)
+                    let part = &self.skmd_cache[skmd_idx].parts[part_idx];
+                    let sway_mesh = part.sway_mesh.as_ref().unwrap();
+                    let need_attachments = !s.attached_skmds.is_empty()
+                        || !part.skmd_attachments.is_empty()
+                        || !part.lpgr_attachments.is_empty();
+                    let was_new = self.tree_sway.get(&s.object_index).is_none_or(|e| {
+                        e.skmd_idx != skmd_idx
+                            || e.part_idx != part_idx
+                            || e.x != s.x
+                            || e.y != s.y
+                            || e.z != s.z
+                            || e.facing != s.facing
                     });
+                    if was_new {
+                        self.tree_sway.insert(
+                            s.object_index,
+                            CachedTreeSway {
+                                skmd_idx,
+                                part_idx,
+                                x: s.x,
+                                y: s.y,
+                                z: s.z,
+                                facing: s.facing,
+                                instance: TreeSwayInstance::new(sway_mesh, s.x, s.y, s.z, s.facing),
+                                cached_verts: Vec::new(),
+                                cached_bones: Vec::new(),
+                                cached_tick: None,
+                                cached_q_alpha: u8::MAX,
+                                version: 0,
+                            },
+                        );
+                    }
+                    let entry = self.tree_sway.get_mut(&s.object_index).unwrap();
                     if was_new && new_sway_tick && !self.scratch_sway_waves.is_empty() {
                         for wave in &self.scratch_sway_waves {
                             if let Some(speed) = wave.knockback_for_tree(
@@ -1407,7 +2383,7 @@ impl M3GpuScene {
                                 s.min_z,
                                 s.max_z,
                             ) {
-                                inst.apply_explosion_impulse(
+                                entry.instance.apply_explosion_impulse(
                                     [s.x, s.y, s.z],
                                     s.min_z,
                                     s.max_z,
@@ -1417,17 +2393,65 @@ impl M3GpuScene {
                             }
                         }
                     }
-                    if inst.last_stepped_tick() != Some(snap.tick) {
-                        inst.step(sway_mesh, snap.tick, snap.wind_velocity);
+                    if entry.instance.last_stepped_tick() != Some(snap.tick) {
+                        entry
+                            .instance
+                            .step(sway_mesh, snap.tick, snap.wind_velocity);
                     }
-                    inst.interpolated_bones(alpha, &mut self.scratch_bones);
-                    sway_mesh.skin_with_bones(
-                        &self.scratch_bones,
-                        &mut self.scratch_verts,
-                        &mut self.scratch_qv,
-                    );
-                    let vb_idx = self.upload_dynamic_vb(device, queue, &mut vb_cursor);
-                    PoseBufferRef::DynamicVb(vb_idx)
+                    let q_alpha_4 = if entry.instance.has_blast() {
+                        (alpha * 4.0).round() as u8
+                    } else if entry.instance.max_bone_delta() > TREE_SWAY_BONE_EPS {
+                        ((alpha * 2.0).round() as u8) * 2
+                    } else {
+                        4
+                    };
+                    if entry.cached_tick == Some(snap.tick)
+                        && entry.cached_q_alpha == q_alpha_4
+                        && !entry.cached_verts.is_empty()
+                    {
+                        self.tree_sway_cache_hits = self.tree_sway_cache_hits.wrapping_add(1);
+                        if need_attachments {
+                            self.scratch_bones.clear();
+                            self.scratch_bones.extend_from_slice(&entry.cached_bones);
+                        }
+                    } else {
+                        entry.instance.interpolated_bones(
+                            f32::from(q_alpha_4) * 0.25,
+                            &mut self.scratch_bones,
+                        );
+                        let unchanged = !entry.cached_verts.is_empty()
+                            && bones_within_eps(
+                                &entry.cached_bones,
+                                &self.scratch_bones,
+                                TREE_SWAY_BONE_EPS,
+                            );
+                        if unchanged {
+                            self.tree_sway_cache_hits = self.tree_sway_cache_hits.wrapping_add(1);
+                        } else {
+                            self.tree_sway_cache_misses =
+                                self.tree_sway_cache_misses.wrapping_add(1);
+                            sway_mesh.skin_with_bones(
+                                &self.scratch_bones,
+                                &mut entry.cached_verts,
+                                &mut self.scratch_qv,
+                            );
+                            entry.cached_bones.clear();
+                            entry.cached_bones.extend_from_slice(&self.scratch_bones);
+                            self.next_arena_version = self.next_arena_version.wrapping_add(1);
+                            entry.version = self.next_arena_version;
+                        }
+                        entry.cached_tick = Some(snap.tick);
+                        entry.cached_q_alpha = q_alpha_4;
+                    }
+                    let byte_offset = self
+                        .dynamic_vertex_buffer
+                        .push_vertices(&entry.cached_verts);
+                    self.scratch_arena_manifest
+                        .push(DynamicArenaEntryId::SwayTree {
+                            object_index: s.object_index,
+                            version: entry.version,
+                        });
+                    PoseBufferRef::DynamicArena(byte_offset)
                 } else if let Some(cur_anim) = s.anim_index {
                     let prev_s = interp_prev.and_then(|ps| {
                         ps.scenery
@@ -1459,32 +2483,60 @@ impl M3GpuScene {
                         frame_count,
                         alpha,
                     );
-                    self.skin_or_cache_pose(
-                        device,
-                        queue,
-                        skmd_idx,
-                        part_idx,
-                        pose,
-                        frame_id,
-                        &mut vb_cursor,
+                    self.skin_or_cache_pose(device, skmd_idx, part_idx, pose, frame_id)
+                } else {
+                    // Original engine renders bind pose when a skeletal model has no active or held animation.
+                    PoseBufferRef::Cached(
+                        self.ensure_cached_pose(
+                            device, skmd_idx, part_idx, None, 0.0, false, frame_id,
+                        ),
+                    )
+                };
+                let entry = VisibleModelEntry {
+                    skmd_idx,
+                    part_idx,
+                    pose_ref,
+                    alpha_tested,
+                    uniforms: model_u,
+                };
+                let is_dynamic_scenery = s.sway || (s.animating && s.anim_index.is_some());
+                let (att_main, att_shadow) = if is_dynamic_scenery {
+                    if in_camera {
+                        visible_dynamic.push(entry);
+                    }
+                    if in_shadow {
+                        shadow_dynamic.push(entry);
+                    }
+                    (
+                        in_camera.then_some(&mut *visible_dynamic),
+                        in_shadow.then_some(&mut *shadow_dynamic),
                     )
                 } else {
-                    let cached = &mut self.skmd_cache[skmd_idx];
-                    PoseBufferRef::Cached(cached.ensure_pose(
-                        device,
-                        &self.m3_model_renderer,
-                        cached.default_anim,
+                    if in_camera {
+                        visible_scenery.push(entry);
+                    }
+                    if in_shadow {
+                        shadow_static.push(entry);
+                    }
+                    (
+                        in_camera.then_some(&mut *visible_scenery),
+                        in_shadow.then_some(&mut *shadow_static),
+                    )
+                };
+
+                if has_lpgr_attachments {
+                    self.collect_part_lpgrs(
+                        DynamicEffectOwner::Scenery(s.object_index),
                         0,
-                        frame_id,
-                    ))
-                };
-                let scenery_target = if s.sway || (s.animating && s.anim_index.is_some()) {
-                    &mut *visible_dynamic
-                } else {
-                    &mut *visible_scenery
-                };
-                scenery_target.push((slot_cursor, skmd_idx, part_idx, pose_ref));
-                slot_cursor += 1;
+                        skmd_idx,
+                        part_idx,
+                        pose_ref,
+                        matrix,
+                        s.object_index,
+                        None,
+                        dynamic_lpgrs,
+                    );
+                }
 
                 self.emit_attached_skmds(
                     device,
@@ -1495,6 +2547,7 @@ impl M3GpuScene {
                     part_idx,
                     pose_ref,
                     matrix,
+                    matrix,
                     None,
                     None,
                     &s.attached_skmd_parts,
@@ -1502,16 +2555,14 @@ impl M3GpuScene {
                     s.object_index,
                     sim_tick,
                     0,
-                    &mut slot_cursor,
-                    scenery_target,
+                    att_main,
+                    att_shadow,
                     dynamic_lpgrs,
                 );
             }
 
             for m in &snap.monsters {
-                let is_corpse = !m.alive
-                    && (m.action == MONSTER_ACTION_DYING || m.action == MONSTER_ACTION_DEAD);
-                if (!m.active && !is_corpse) || monster_is_hidden_submerged_enemy(m) {
+                if !m.active || monster_is_hidden_submerged_enemy(m) {
                     continue;
                 }
                 let Some(skmd_id) = m.skmd_tag else {
@@ -1529,6 +2580,14 @@ impl M3GpuScene {
                 if dx * dx + dz * dz > cull_radius_sq {
                     continue;
                 }
+                const COARSE_MONSTER_RADIUS: f32 = 12.0;
+                let coarse_in_cam =
+                    camera_frustum.intersects_sphere(world_pos, COARSE_MONSTER_RADIUS);
+                let coarse_in_shadow =
+                    shadow_frustum.intersects_sphere(world_pos, COARSE_MONSTER_RADIUS);
+                if !coarse_in_cam && !coarse_in_shadow {
+                    continue;
+                }
                 let (pcol, scol) = self.unit_team_colors(&map.archive, m.unit_tag);
                 let Some(skmd_idx) =
                     self.ensure_skmd(&map.archive, skmd_id, "idle", pcol, scol, device, queue)
@@ -1540,13 +2599,107 @@ impl M3GpuScene {
                 } else {
                     1.0
                 };
-                let matrix = m3_model_matrix_ypr(world_pos, yaw, 0.0, 0.0, scale);
-                let model_u = M3ModelUniforms::from_matrix(matrix);
-                self.ensure_dynamic_slot(device, queue, slot_cursor, &model_u);
-
                 let part_idx =
                     self.skmd_cache[skmd_idx].pick_part_index(m.skmd_part as i16, m.monster_index);
-                let pose_ref = if let Some(cur_anim) = m.anim_index {
+                let bounds = self.ensure_part_bounds(skmd_idx, part_idx);
+                let bound_center = [
+                    world_pos[0],
+                    world_pos[1] + bounds.center[1] * scale,
+                    world_pos[2],
+                ];
+                let horiz_off = bounds.center[0].hypot(bounds.center[2]) * scale;
+                let bound_radius = ((bounds.mesh_radius * scale + horiz_off) * 1.5 + 1.5).max(2.5);
+                let in_camera =
+                    coarse_in_cam && camera_frustum.intersects_sphere(bound_center, bound_radius);
+                let in_shadow = coarse_in_shadow
+                    && shadow_frustum.intersects_sphere(bound_center, bound_radius);
+                if !in_camera && !in_shadow {
+                    continue;
+                }
+                let mut matrix = m3_model_matrix_ypr(world_pos, yaw, 0.0, 0.0, scale);
+                let mut suppress_attachments = false;
+                let mut ragdoll_hidden = false;
+                let ragdoll_skinned = if let Some(rm) = ragdolls.as_deref_mut()
+                    && let Some(part) = self.skmd_cache[skmd_idx].parts.get(part_idx)
+                {
+                    let skan = self.skmd_cache[skmd_idx].skan.as_ref();
+                    let default_anim = self.skmd_cache[skmd_idx].default_anim;
+                    let default_frame_count = self.skmd_cache[skmd_idx].default_frame_count;
+                    let live_pose = if let Some(cur_anim) = m.anim_index {
+                        let frame_count = skan
+                            .map_or(1, |s| skan_animation_frame_count(s, usize::from(cur_anim)));
+                        interpolate_skan_pose(
+                            prev_m.and_then(|pm| pm.anim_index),
+                            prev_m.map_or(m.frame_index, |pm| pm.frame_index),
+                            prev_m.map_or(m.frame_frac, |pm| pm.frame_frac),
+                            prev_m.and_then(|pm| pm.prev_anim),
+                            prev_m.map_or(m.blend_weight, |pm| pm.blend_weight),
+                            cur_anim,
+                            m.frame_index,
+                            m.frame_frac,
+                            m.prev_anim,
+                            m.prev_frame,
+                            m.blend_weight,
+                            false,
+                            frame_count,
+                            alpha,
+                        )
+                    } else {
+                        let frame_index = sim_tick as usize
+                            + (m.monster_index.wrapping_mul(17) % default_frame_count.max(1));
+                        SkanPoseBlend::integer(default_anim, frame_index, false)
+                    };
+                    let scratch_skan_world = &mut self.scratch_skan_world;
+                    match rm.resolve_monster_bones(
+                        m.monster_index,
+                        m.skelmodel_id,
+                        skmd_id,
+                        part_idx,
+                        &part.prepared,
+                        |out_live| {
+                            part.prepared.evaluate_bones_zup_blended_into(
+                                skan,
+                                Some(&part.skan_bone_map),
+                                live_pose,
+                                scratch_skan_world,
+                                out_live,
+                            );
+                        },
+                        &mut self.scratch_bones,
+                    ) {
+                        RagdollResolve::Hidden => {
+                            ragdoll_hidden = true;
+                            false
+                        }
+                        RagdollResolve::Pose {
+                            matrix_override,
+                            suppress_attachments: sup,
+                        } => {
+                            suppress_attachments = sup;
+                            if let Some(ragdoll_matrix) = matrix_override {
+                                matrix = ragdoll_matrix;
+                            }
+                            part.prepared.skin_from_bones_zup_into(
+                                &self.scratch_bones,
+                                &mut self.scratch_verts,
+                                &mut self.scratch_qv,
+                            );
+                            true
+                        }
+                        RagdollResolve::Unmanaged => false,
+                    }
+                } else {
+                    false
+                };
+                if ragdoll_hidden {
+                    continue;
+                }
+                let ragdoll_pose_ref = ragdoll_skinned.then(|| self.push_ragdoll_verts());
+                let model_u = M3ModelUniforms::from_matrix(matrix);
+
+                let pose_ref = if let Some(pose_ref) = ragdoll_pose_ref {
+                    pose_ref
+                } else if let Some(cur_anim) = m.anim_index {
                     let frame_count = self.skmd_cache[skmd_idx]
                         .skan
                         .as_ref()
@@ -1563,33 +2716,45 @@ impl M3GpuScene {
                         m.prev_anim,
                         m.prev_frame,
                         m.blend_weight,
-                        is_corpse,
+                        false,
                         frame_count,
                         alpha,
                     );
-                    self.skin_or_cache_pose(
+                    self.skin_or_cache_pose(device, skmd_idx, part_idx, pose, frame_id)
+                } else {
+                    let default_anim = self.skmd_cache[skmd_idx].default_anim;
+                    let default_frame_count = self.skmd_cache[skmd_idx].default_frame_count;
+                    let frame_index = sim_tick as usize
+                        + (m.monster_index.wrapping_mul(17) % default_frame_count.max(1));
+                    PoseBufferRef::Cached(self.ensure_cached_pose(
                         device,
-                        queue,
                         skmd_idx,
                         part_idx,
-                        pose,
-                        frame_id,
-                        &mut vb_cursor,
-                    )
-                } else {
-                    let cached = &mut self.skmd_cache[skmd_idx];
-                    let frame_index = sim_tick as usize
-                        + (m.monster_index.wrapping_mul(17) % cached.default_frame_count.max(1));
-                    PoseBufferRef::Cached(cached.ensure_pose(
-                        device,
-                        &self.m3_model_renderer,
-                        cached.default_anim,
-                        frame_index,
+                        Some(default_anim),
+                        frame_index as f32,
+                        false,
                         frame_id,
                     ))
                 };
-                visible_dynamic.push((slot_cursor, skmd_idx, part_idx, pose_ref));
-                slot_cursor += 1;
+                if let Some(alpha_tested) = self.skmd_cache[skmd_idx]
+                    .parts
+                    .get(part_idx)
+                    .map(|p| p.gpu.alpha_tested)
+                {
+                    let entry = VisibleModelEntry {
+                        skmd_idx,
+                        part_idx,
+                        pose_ref,
+                        alpha_tested,
+                        uniforms: model_u,
+                    };
+                    if in_camera {
+                        visible_dynamic.push(entry);
+                    }
+                    if in_shadow {
+                        shadow_dynamic.push(entry);
+                    }
+                }
 
                 let owner = if m.skelmodel_id != 0 {
                     DynamicEffectOwner::SkelModel(m.skelmodel_id)
@@ -1625,105 +2790,353 @@ impl M3GpuScene {
                     });
                 }
 
-                self.emit_attached_skmds(
-                    device,
-                    queue,
-                    &map.archive,
-                    owner,
-                    skmd_idx,
-                    part_idx,
-                    pose_ref,
-                    matrix,
-                    pcol,
-                    scol,
-                    &m.attached_skmd_parts,
-                    Some(&m.attached_skmds),
-                    effect_seed,
-                    sim_tick,
-                    0,
-                    &mut slot_cursor,
-                    visible_dynamic,
-                    dynamic_lpgrs,
-                );
+                if !suppress_attachments {
+                    self.emit_attached_skmds(
+                        device,
+                        queue,
+                        &map.archive,
+                        owner,
+                        skmd_idx,
+                        part_idx,
+                        pose_ref,
+                        matrix,
+                        matrix,
+                        pcol,
+                        scol,
+                        &m.attached_skmd_parts,
+                        Some(&m.attached_skmds),
+                        effect_seed,
+                        sim_tick,
+                        0,
+                        in_camera.then_some(&mut *visible_dynamic),
+                        in_shadow.then_some(&mut *shadow_dynamic),
+                        dynamic_lpgrs,
+                    );
+                }
             }
 
             for (proj_idx, p) in snap.projectiles.iter().enumerate() {
                 let Some(skmd_id) = p.skmd_tag else {
                     continue;
                 };
-                let prev_p = interp_prev.and_then(|ps| {
-                    let &pi = self.prev_proj_lookup.get(&p.object_index)?;
-                    ps.projectiles.get(pi).filter(|pp| {
-                        pp.proj_tag == p.proj_tag && pp.object_generation == p.object_generation
-                    })
-                });
-                let (mut world_pos, base_yaw, vel) =
-                    interpolate_projectile_transform(&map.mesh.mesh, prev_p, p, alpha);
-                let dx = world_pos[0] - cam_target[0];
-                let dz = world_pos[2] - cam_target[2];
-                if dx * dx + dz * dz > cull_radius_sq {
-                    continue;
-                }
-                let (pcol, scol) = p
-                    .unit_tag
-                    .map_or((None, None), |ut| self.unit_team_colors(&map.archive, ut));
-                let Some(skmd_idx) =
-                    self.ensure_skmd(&map.archive, skmd_id, "", pcol, scol, device, queue)
-                else {
-                    continue;
-                };
-                let mut scale = if p.scale > 0 {
-                    f32::from(p.scale) / 256.0
+                let resting_unshaded = p.vx == 0 && p.vy == 0 && p.vz == 0 && p.fade_counter < 0;
+                let cached_proj = if resting_unshaded {
+                    self.proj_transform_cache
+                        .get(p.object_index)
+                        .copied()
+                        .flatten()
+                        .filter(|c| {
+                            c.object_generation == p.object_generation
+                                && c.x == p.x
+                                && c.y == p.y
+                                && c.z == p.z
+                                && c.facing == p.facing
+                                && c.pitch == p.pitch
+                                && c.roll == p.roll
+                                && c.scale == p.scale
+                                && c.skmd_tag == skmd_id
+                                && c.skmd_part == p.skmd_part
+                                && c.unit_tag == p.unit_tag
+                                && c.skelmodel_id == p.skelmodel_id
+                                && (snap.tick > c.stable_tick || alpha >= 0.9999)
+                        })
                 } else {
-                    1.0
+                    None
                 };
-                let mut fade_alpha = 1.0f32;
-                if p.fade_counter >= 0 {
-                    let prev_fade = prev_p
-                        .filter(|pp| pp.fade_counter >= 0)
-                        .map_or(f32::from(p.fade_counter), |pp| f32::from(pp.fade_counter));
-                    let fade_f = prev_fade + (f32::from(p.fade_counter) - prev_fade) * alpha;
-                    let t = (fade_f * 0.025).clamp(0.0, 1.0);
-                    let remain = 1.0 - t;
-                    scale *= remain;
-                    fade_alpha = remain;
-                    if let Some(tp) = snap.tain_pos {
-                        let tain_world = m3_fixed_to_world(&map.mesh.mesh, tp[0], tp[1], tp[2]);
-                        world_pos[0] += (tain_world[0] - world_pos[0]) * t;
-                        world_pos[1] += (tain_world[1] - world_pos[1]) * t;
-                        world_pos[2] += (tain_world[2] - world_pos[2]) * t;
+
+                let (
+                    world_pos,
+                    scale,
+                    fade_alpha,
+                    fade_t,
+                    pcol,
+                    scol,
+                    skmd_idx,
+                    part_idx,
+                    effect_seed,
+                    in_camera,
+                    in_shadow,
+                    alpha_tested_opt,
+                    has_lpgr_attachments,
+                    has_skmd_attachments,
+                    base_matrix,
+                    xform,
+                    prev_p,
+                ) = if let Some(c) = cached_proj {
+                    let dx = c.world_pos[0] - cam_target[0];
+                    let dz = c.world_pos[2] - cam_target[2];
+                    if dx * dx + dz * dz > cull_radius_sq {
+                        continue;
                     }
-                }
-                let flags = *self.proj_flags.entry(p.proj_tag).or_insert_with(|| {
-                    tag_data(&map.archive, b"proj", p.proj_tag)
-                        .and_then(|raw| M3ProjectileTag::from_bytes(p.proj_tag, &raw).ok())
-                        .map_or(0, |t| t.flags)
-                });
-                let (yaw, pitch) = if (flags & 0x200) != 0
-                    && (vel[0].abs() > 1e-4 || vel[1].abs() > 1e-4 || vel[2].abs() > 1e-4)
-                {
-                    let horiz = vel[0].hypot(vel[1]);
-                    let y = if horiz > 1e-4 {
-                        vel[1].atan2(vel[0])
+                    let bound_radius = c.bound_radius + if ragdolls.is_some() { 1.5 } else { 0.0 };
+                    let in_camera = camera_frustum.intersects_sphere(c.world_pos, bound_radius);
+                    let in_shadow = c.casts_shadow
+                        && shadow_frustum.intersects_sphere(c.world_pos, bound_radius);
+                    if !in_camera && !in_shadow {
+                        continue;
+                    }
+                    let effect_seed = if p.skelmodel_id != 0 {
+                        p.skelmodel_id as usize
                     } else {
-                        base_yaw
+                        proj_idx
                     };
-                    (y, vel[2].atan2(horiz))
+                    (
+                        c.world_pos,
+                        c.scale_f,
+                        1.0f32,
+                        0.0f32,
+                        c.primary_color,
+                        c.secondary_color,
+                        c.skmd_idx,
+                        c.part_idx,
+                        effect_seed,
+                        in_camera,
+                        in_shadow,
+                        Some(c.alpha_tested),
+                        c.has_lpgr_attachments,
+                        c.has_skmd_attachments,
+                        c.uniforms.model_matrix,
+                        super::skmd::ProjectileTransform {
+                            pos: c.world_pos,
+                            yaw: c.yaw,
+                            pitch: c.pitch_rad,
+                            roll: c.roll_rad,
+                        },
+                        Some(p),
+                    )
                 } else {
-                    (base_yaw, 0.0)
+                    let prev_p = interp_prev.and_then(|ps| {
+                        let &pi = self.prev_proj_lookup.get(&p.object_index)?;
+                        ps.projectiles.get(pi).filter(|pp| {
+                            pp.proj_tag == p.proj_tag && pp.object_generation == p.object_generation
+                        })
+                    });
+                    let xform = interpolate_projectile_transform(&map.mesh.mesh, prev_p, p, alpha);
+                    let mut world_pos = xform.pos;
+                    let mut scale = if p.scale > 0 {
+                        f32::from(p.scale) / 256.0
+                    } else {
+                        1.0
+                    };
+                    let mut fade_alpha = 1.0f32;
+                    let mut fade_t = 0.0f32;
+                    if p.fade_counter >= 0 {
+                        let prev_fade = prev_p
+                            .filter(|pp| pp.fade_counter >= 0)
+                            .map_or(f32::from(p.fade_counter), |pp| f32::from(pp.fade_counter));
+                        let fade_f = prev_fade + (f32::from(p.fade_counter) - prev_fade) * alpha;
+                        fade_t = (fade_f * 0.025).clamp(0.0, 1.0);
+                        let remain = 1.0 - fade_t;
+                        scale *= remain;
+                        fade_alpha = remain;
+                        if let Some(tp) = snap.tain_pos {
+                            let tain_world = m3_fixed_to_world(&map.mesh.mesh, tp[0], tp[1], tp[2]);
+                            world_pos[0] += (tain_world[0] - world_pos[0]) * fade_t;
+                            world_pos[1] += (tain_world[1] - world_pos[1]) * fade_t;
+                            world_pos[2] += (tain_world[2] - world_pos[2]) * fade_t;
+                        }
+                    }
+                    let dx = world_pos[0] - cam_target[0];
+                    let dz = world_pos[2] - cam_target[2];
+                    if dx * dx + dz * dz > cull_radius_sq {
+                        continue;
+                    }
+                    const COARSE_PROJ_RADIUS: f32 = 8.0;
+                    let coarse_in_cam =
+                        camera_frustum.intersects_sphere(world_pos, COARSE_PROJ_RADIUS);
+                    let coarse_in_shadow =
+                        shadow_frustum.intersects_sphere(world_pos, COARSE_PROJ_RADIUS);
+                    if !coarse_in_cam && !coarse_in_shadow {
+                        continue;
+                    }
+                    let (pcol, scol) = p
+                        .unit_tag
+                        .map_or((None, None), |ut| self.unit_team_colors(&map.archive, ut));
+                    let Some(skmd_idx) =
+                        self.ensure_skmd(&map.archive, skmd_id, "", pcol, scol, device, queue)
+                    else {
+                        continue;
+                    };
+                    let effect_seed = if p.skelmodel_id != 0 {
+                        p.skelmodel_id as usize
+                    } else {
+                        proj_idx
+                    };
+                    let part_idx =
+                        self.skmd_cache[skmd_idx].pick_part_index(p.skmd_part as i16, effect_seed);
+                    let bounds = self.ensure_part_bounds(skmd_idx, part_idx);
+                    let world_mesh_radius = bounds.mesh_radius * scale;
+                    let base_bound_radius = bounds.origin_radius * scale + 0.5;
+                    let bound_radius =
+                        base_bound_radius + if ragdolls.is_some() { 1.5 } else { 0.0 };
+                    let in_camera =
+                        coarse_in_cam && camera_frustum.intersects_sphere(world_pos, bound_radius);
+                    let casts_shadow = projectile_casts_shadow(p, world_mesh_radius, fade_alpha);
+                    let in_shadow = casts_shadow
+                        && coarse_in_shadow
+                        && shadow_frustum.intersects_sphere(world_pos, bound_radius);
+                    if !in_camera && !in_shadow {
+                        continue;
+                    }
+                    let (alpha_tested_opt, has_lpgr_attachments, has_skmd_attachments) = self
+                        .skmd_cache[skmd_idx]
+                        .parts
+                        .get(part_idx)
+                        .map_or((None, false, false), |part| {
+                            (
+                                Some(part.gpu.alpha_tested),
+                                !part.lpgr_attachments.is_empty(),
+                                !part.skmd_attachments.is_empty(),
+                            )
+                        });
+                    let base_matrix =
+                        m3_model_matrix_ypr(world_pos, xform.yaw, xform.pitch, xform.roll, scale);
+                    if resting_unshaded
+                        && let Some(alpha_tested) = alpha_tested_opt
+                        && prev_p.is_none_or(|pp| {
+                            pp.x == p.x
+                                && pp.y == p.y
+                                && pp.z == p.z
+                                && pp.facing == p.facing
+                                && pp.pitch == p.pitch
+                                && pp.roll == p.roll
+                        })
+                    {
+                        if self.proj_transform_cache.len() <= p.object_index {
+                            self.proj_transform_cache.resize(p.object_index + 1, None);
+                        }
+                        self.proj_transform_cache[p.object_index] =
+                            Some(CachedProjectileTransform {
+                                object_generation: p.object_generation,
+                                x: p.x,
+                                y: p.y,
+                                z: p.z,
+                                facing: p.facing,
+                                pitch: p.pitch,
+                                roll: p.roll,
+                                scale: p.scale,
+                                skmd_tag: skmd_id,
+                                skmd_part: p.skmd_part,
+                                unit_tag: p.unit_tag,
+                                skelmodel_id: p.skelmodel_id,
+                                stable_tick: snap.tick,
+                                skmd_idx,
+                                part_idx,
+                                alpha_tested,
+                                has_lpgr_attachments,
+                                has_skmd_attachments,
+                                world_pos,
+                                yaw: xform.yaw,
+                                pitch_rad: xform.pitch,
+                                roll_rad: xform.roll,
+                                scale_f: scale,
+                                bound_radius: base_bound_radius,
+                                casts_shadow,
+                                uniforms: M3ModelUniforms::from_matrix(base_matrix),
+                                primary_color: pcol,
+                                secondary_color: scol,
+                            });
+                    }
+                    (
+                        world_pos,
+                        scale,
+                        fade_alpha,
+                        fade_t,
+                        pcol,
+                        scol,
+                        skmd_idx,
+                        part_idx,
+                        effect_seed,
+                        in_camera,
+                        in_shadow,
+                        alpha_tested_opt,
+                        has_lpgr_attachments,
+                        has_skmd_attachments,
+                        base_matrix,
+                        xform,
+                        prev_p,
+                    )
                 };
-                let matrix = m3_model_matrix_ypr(world_pos, yaw, pitch, 0.0, scale);
+                let _ = world_pos;
+                let mut matrix_override_opt: Option<[[f32; 4]; 4]> = None;
+                let mut suppress_attachments = false;
+                let mut ragdoll_hidden = false;
+                let ragdoll_skinned = if let Some(rm) = ragdolls.as_deref_mut()
+                    && let Some(part) = self.skmd_cache[skmd_idx].parts.get(part_idx)
+                {
+                    match rm.resolve_projectile_bones(
+                        (p.object_index, p.object_generation),
+                        skmd_id,
+                        part_idx,
+                        &part.prepared,
+                        &mut self.scratch_bones,
+                    ) {
+                        RagdollResolve::Hidden => {
+                            ragdoll_hidden = true;
+                            false
+                        }
+                        RagdollResolve::Pose {
+                            matrix_override,
+                            suppress_attachments: sup,
+                        } => {
+                            suppress_attachments = sup;
+                            if let Some(mut ragdoll_matrix) = matrix_override {
+                                if p.fade_counter >= 0 {
+                                    for col in ragdoll_matrix.iter_mut().take(3) {
+                                        for entry in col.iter_mut().take(3) {
+                                            *entry *= fade_alpha;
+                                        }
+                                    }
+                                    if let Some(tp) = snap.tain_pos {
+                                        let tain_world =
+                                            m3_fixed_to_world(&map.mesh.mesh, tp[0], tp[1], tp[2]);
+                                        for axis in 0..3 {
+                                            ragdoll_matrix[3][axis] += (tain_world[axis]
+                                                - ragdoll_matrix[3][axis])
+                                                * fade_t;
+                                        }
+                                    }
+                                }
+                                matrix_override_opt = Some(ragdoll_matrix);
+                            }
+                            part.prepared.skin_from_bones_zup_into(
+                                &self.scratch_bones,
+                                &mut self.scratch_verts,
+                                &mut self.scratch_qv,
+                            );
+                            true
+                        }
+                        RagdollResolve::Unmanaged => {
+                            if p.fade_counter < 0
+                                && let Some((_smoothed_pos, smoothed_mat)) = rm
+                                    .resolve_sim_projectile_matrix_opt(
+                                        &map.archive,
+                                        &map.mesh,
+                                        prev_p,
+                                        p,
+                                        &xform,
+                                        alpha,
+                                        scale,
+                                    )
+                            {
+                                matrix_override_opt = Some(smoothed_mat);
+                            }
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if ragdoll_hidden {
+                    continue;
+                }
+                let matrix = matrix_override_opt.unwrap_or(base_matrix);
+                let ragdoll_pose_ref = ragdoll_skinned.then(|| self.push_ragdoll_verts());
                 let mut model_u = M3ModelUniforms::from_matrix(matrix);
                 model_u.tint[3] = fade_alpha;
-                self.ensure_dynamic_slot(device, queue, slot_cursor, &model_u);
-                let effect_seed = if p.skelmodel_id != 0 {
-                    p.skelmodel_id as usize
-                } else {
-                    proj_idx
-                };
-                let part_idx =
-                    self.skmd_cache[skmd_idx].pick_part_index(p.skmd_part as i16, effect_seed);
-                let pose_ref = if let Some(cur_anim) = p.anim_index {
+                let pose_ref = if let Some(pose_ref) = ragdoll_pose_ref {
+                    pose_ref
+                } else if let Some(cur_anim) = p.anim_index {
                     let frame_count = self.skmd_cache[skmd_idx]
                         .skan
                         .as_ref()
@@ -1744,84 +3157,189 @@ impl M3GpuScene {
                         frame_count,
                         alpha,
                     );
-                    self.skin_or_cache_pose(
-                        device,
-                        queue,
-                        skmd_idx,
-                        part_idx,
-                        pose,
-                        frame_id,
-                        &mut vb_cursor,
-                    )
+                    self.skin_or_cache_pose(device, skmd_idx, part_idx, pose, frame_id)
                 } else {
-                    let cached = &mut self.skmd_cache[skmd_idx];
-                    let frame = if cached.default_frame_count > 1 {
+                    let default_anim = self.skmd_cache[skmd_idx].default_anim;
+                    let default_frame_count = self.skmd_cache[skmd_idx].default_frame_count;
+                    let frame = if default_frame_count > 1 {
                         sim_tick as usize + proj_idx * 7
                     } else {
                         0
                     };
-                    PoseBufferRef::Cached(if p.anim_clamped {
-                        cached.ensure_pose_clamped(
-                            device,
-                            &self.m3_model_renderer,
-                            cached.default_anim,
-                            frame,
-                            frame_id,
-                        )
-                    } else {
-                        cached.ensure_pose(
-                            device,
-                            &self.m3_model_renderer,
-                            cached.default_anim,
-                            frame,
-                            frame_id,
-                        )
-                    })
+                    PoseBufferRef::Cached(self.ensure_cached_pose(
+                        device,
+                        skmd_idx,
+                        part_idx,
+                        Some(default_anim),
+                        frame as f32,
+                        p.anim_clamped,
+                        frame_id,
+                    ))
                 };
-                if fade_alpha < 0.999 {
-                    visible_translucent.push((slot_cursor, skmd_idx, part_idx, pose_ref));
-                } else {
-                    visible_dynamic.push((slot_cursor, skmd_idx, part_idx, pose_ref));
+                if let Some(alpha_tested) = alpha_tested_opt {
+                    let entry = VisibleModelEntry {
+                        skmd_idx,
+                        part_idx,
+                        pose_ref,
+                        alpha_tested,
+                        uniforms: model_u,
+                    };
+                    if fade_alpha < 0.999 {
+                        if in_camera {
+                            visible_translucent.push(entry);
+                        }
+                    } else {
+                        if in_camera {
+                            visible_dynamic.push(entry);
+                        }
+                        if in_shadow {
+                            shadow_dynamic.push(entry);
+                        }
+                    }
                 }
-                slot_cursor += 1;
 
                 let owner = if p.skelmodel_id != 0 {
                     DynamicEffectOwner::SkelModel(p.skelmodel_id)
                 } else {
                     DynamicEffectOwner::Projectile(p.object_index)
                 };
-                self.collect_part_lpgrs(
-                    owner,
-                    0,
-                    skmd_idx,
-                    part_idx,
-                    pose_ref,
-                    matrix,
-                    effect_seed,
-                    pcol,
-                    dynamic_lpgrs,
-                );
+                if has_lpgr_attachments {
+                    self.collect_part_lpgrs(
+                        owner,
+                        0,
+                        skmd_idx,
+                        part_idx,
+                        pose_ref,
+                        matrix,
+                        effect_seed,
+                        pcol,
+                        dynamic_lpgrs,
+                    );
+                }
 
-                self.emit_attached_skmds(
-                    device,
-                    queue,
-                    &map.archive,
-                    owner,
-                    skmd_idx,
-                    part_idx,
-                    pose_ref,
-                    matrix,
-                    pcol,
-                    scol,
-                    &p.attached_skmd_parts,
-                    Some(&p.attached_skmds),
-                    effect_seed,
-                    sim_tick,
-                    0,
-                    &mut slot_cursor,
-                    visible_dynamic,
-                    dynamic_lpgrs,
-                );
+                if !suppress_attachments && (has_skmd_attachments || !p.attached_skmds.is_empty()) {
+                    self.emit_attached_skmds(
+                        device,
+                        queue,
+                        &map.archive,
+                        owner,
+                        skmd_idx,
+                        part_idx,
+                        pose_ref,
+                        matrix,
+                        matrix,
+                        pcol,
+                        scol,
+                        &p.attached_skmd_parts,
+                        Some(&p.attached_skmds),
+                        effect_seed,
+                        sim_tick,
+                        0,
+                        in_camera.then_some(&mut *visible_dynamic),
+                        in_shadow.then_some(&mut *shadow_dynamic),
+                        dynamic_lpgrs,
+                    );
+                }
+            }
+
+            if let Some(rm) = ragdolls {
+                let mut visual_props = std::mem::take(&mut self.scratch_visual_props);
+                visual_props.clear();
+                visual_props.extend(rm.visual_props());
+                for vp in visual_props.drain(..) {
+                    let dx = vp.world_pos[0] - cam_target[0];
+                    let dz = vp.world_pos[2] - cam_target[2];
+                    if dx * dx + dz * dz > cull_radius_sq {
+                        continue;
+                    }
+                    const COARSE_PROP_RADIUS: f32 = 8.0;
+                    let coarse_in_cam =
+                        camera_frustum.intersects_sphere(vp.world_pos, COARSE_PROP_RADIUS);
+                    let coarse_in_shadow =
+                        shadow_frustum.intersects_sphere(vp.world_pos, COARSE_PROP_RADIUS);
+                    if !coarse_in_cam && !coarse_in_shadow {
+                        continue;
+                    }
+                    let (pcol, scol) = vp
+                        .unit_tag
+                        .map_or((None, None), |ut| self.unit_team_colors(&map.archive, ut));
+                    let Some(skmd_idx) = self.ensure_skmd(
+                        &map.archive,
+                        vp.skmd_id,
+                        "idle",
+                        pcol,
+                        scol,
+                        device,
+                        queue,
+                    ) else {
+                        continue;
+                    };
+                    let (part_idx, default_anim, alpha_tested) = {
+                        let cached = &self.skmd_cache[skmd_idx];
+                        let part_idx = cached.pick_part_index(vp.req_part, vp.seed);
+                        let alpha_tested = cached.parts.get(part_idx).map(|p| p.gpu.alpha_tested);
+                        (part_idx, cached.default_anim, alpha_tested)
+                    };
+                    let bounds = self.ensure_part_bounds(skmd_idx, part_idx);
+                    let scale = mat4_max_scale(&vp.world_matrix);
+                    let bound_center = transform_point_mat4(&vp.world_matrix, bounds.center);
+                    let world_mesh_radius = bounds.mesh_radius * scale;
+                    let bound_radius = world_mesh_radius + 0.5;
+                    let in_camera = coarse_in_cam
+                        && camera_frustum.intersects_sphere(bound_center, bound_radius);
+                    let casts_shadow = world_mesh_radius >= TINY_PROJECTILE_SHADOW_MIN_RADIUS
+                        && (vp.is_active || world_mesh_radius >= RESTING_DEBRIS_SHADOW_MIN_RADIUS);
+                    let in_shadow = casts_shadow
+                        && coarse_in_shadow
+                        && shadow_frustum.intersects_sphere(bound_center, bound_radius);
+                    if !in_camera && !in_shadow {
+                        continue;
+                    }
+                    let pose_ref = PoseBufferRef::Cached(self.ensure_cached_pose(
+                        device,
+                        skmd_idx,
+                        part_idx,
+                        Some(default_anim),
+                        0.0,
+                        false,
+                        frame_id,
+                    ));
+                    if let Some(alpha_tested) = alpha_tested {
+                        let entry = VisibleModelEntry {
+                            skmd_idx,
+                            part_idx,
+                            pose_ref,
+                            alpha_tested,
+                            uniforms: M3ModelUniforms::from_matrix(vp.world_matrix),
+                        };
+                        if in_camera {
+                            visible_dynamic.push(entry);
+                        }
+                        if in_shadow {
+                            shadow_dynamic.push(entry);
+                        }
+                    }
+
+                    if vp.is_active
+                        && let Some(lpgr_tag) = vp.contrail_lpgr
+                    {
+                        dynamic_lpgrs.push(DynamicBoneEffect {
+                            owner: DynamicEffectOwner::VisualProp(vp.id),
+                            slot: 0x3000,
+                            pos: vp.world_pos,
+                            tag: BoneEffectTag::Lpgr(lpgr_tag),
+                            phase: (vp.seed as f32) * 1.13 + 0.29,
+                            owner_color: pcol,
+                        });
+                    }
+                }
+                self.scratch_visual_props = visual_props;
+                let vis_blood = rm.drain_pending_blood_marks();
+                let vis_stains = rm.drain_pending_ground_stains();
+                if !vis_blood.is_empty() || !vis_stains.is_empty() {
+                    self.paint_stains(queue, map, &vis_blood, &vis_stains);
+                }
+                pending_visual_lpgrs.extend(rm.drain_pending_lpgrs());
             }
 
             self.proj_sprites.update(
@@ -1836,6 +3354,7 @@ impl M3GpuScene {
                 cam_eye,
                 cam_target,
                 cull_radius_sq,
+                Some(camera_frustum),
             );
         }
     }
@@ -1856,6 +3375,8 @@ impl M3GpuScene {
         rewound: bool,
         stepped: bool,
         t_sec: f32,
+        ragdolls: Option<&M3RagdollManager>,
+        pending_visual_lpgrs: &[PendingVisualLpgr],
         dynamic_lpgrs: &mut Vec<DynamicBoneEffect>,
         candidate_lights: &mut Vec<(f32, PointLight)>,
     ) {
@@ -1867,8 +3388,31 @@ impl M3GpuScene {
         }
         self.last_lpgr_tick = sim_tick;
 
+        for ev in pending_visual_lpgrs {
+            let owner_color = ev
+                .unit_tag
+                .and_then(|ut| self.unit_team_colors(&map.archive, ut).0);
+            let chain =
+                std::sync::Arc::clone(self.lpgr_cache.entry(ev.lpgr_tag).or_insert_with(|| {
+                    std::sync::Arc::new(walk_lpgr_chain(&map.archive, ev.lpgr_tag))
+                }));
+            self.dynamic_effects.spawn_detached(
+                &map.archive,
+                &map.mesh.mesh,
+                ev.world_pos,
+                ev.facing,
+                &chain,
+                owner_color,
+                ev.seed,
+                false,
+                None,
+            );
+        }
+
         if let Some(snap) = snapshot {
-            let mut spawned_lpgr_tags_this_step: Vec<FourCC> = Vec::new();
+            let mut spawned_lpgr_tags_this_step =
+                std::mem::take(&mut self.scratch_spawned_lpgr_tags);
+            spawned_lpgr_tags_this_step.clear();
             for ev in &snap.lpgr_spawns {
                 if ev.id <= self.last_lpgr_spawn_id {
                     continue;
@@ -1928,44 +3472,50 @@ impl M3GpuScene {
                 None
             };
             for (proj_idx, p) in snap.projectiles.iter().enumerate() {
+                let contrail_lpgr = self.resolve_proj_contrail_lpgr(&map.archive, p.proj_tag);
+                if next_projectiles.is_none() && contrail_lpgr.is_none() {
+                    continue;
+                }
                 let prev_p = interp_prev.and_then(|ps| {
                     let &pi = self.prev_proj_lookup.get(&p.object_index)?;
                     ps.projectiles.get(pi).filter(|pp| {
                         pp.proj_tag == p.proj_tag && pp.object_generation == p.object_generation
                     })
                 });
-                let (world_pos, _, _) =
-                    interpolate_projectile_transform(&map.mesh.mesh, prev_p, p, alpha);
+                let world_pos = ragdolls
+                    .and_then(|rm| rm.sim_gib_tumbler_pos((p.object_index, p.object_generation)))
+                    .unwrap_or_else(|| {
+                        interpolate_projectile_transform(&map.mesh.mesh, prev_p, p, alpha).pos
+                    });
                 let (pcol, _) = p
                     .unit_tag
                     .map_or((None, None), |ut| self.unit_team_colors(&map.archive, ut));
                 if let Some(next_map) = next_projectiles.as_mut() {
                     next_map.insert(p.object_index, (p.proj_tag, world_pos, pcol));
                 }
-                let dx = world_pos[0] - cam_target[0];
-                let dz = world_pos[2] - cam_target[2];
-                if dx * dx + dz * dz <= cull_radius_sq
-                    && let Some(lpgr_tag) =
-                        self.resolve_proj_contrail_lpgr(&map.archive, p.proj_tag)
-                {
-                    let contrail_owner = if p.skelmodel_id != 0 {
-                        DynamicEffectOwner::SkelModel(p.skelmodel_id)
-                    } else {
-                        DynamicEffectOwner::Projectile(p.object_index)
-                    };
-                    let contrail_seed = if p.skelmodel_id != 0 {
-                        p.skelmodel_id as usize
-                    } else {
-                        proj_idx
-                    };
-                    dynamic_lpgrs.push(DynamicBoneEffect {
-                        owner: contrail_owner,
-                        slot: 0x2000,
-                        pos: world_pos,
-                        tag: BoneEffectTag::Lpgr(lpgr_tag),
-                        phase: (contrail_seed as f32) * 1.37 + 0.19,
-                        owner_color: pcol,
-                    });
+                if let Some(lpgr_tag) = contrail_lpgr {
+                    let dx = world_pos[0] - cam_target[0];
+                    let dz = world_pos[2] - cam_target[2];
+                    if dx * dx + dz * dz <= cull_radius_sq {
+                        let contrail_owner = if p.skelmodel_id != 0 {
+                            DynamicEffectOwner::SkelModel(p.skelmodel_id)
+                        } else {
+                            DynamicEffectOwner::Projectile(p.object_index)
+                        };
+                        let contrail_seed = if p.skelmodel_id != 0 {
+                            p.skelmodel_id as usize
+                        } else {
+                            proj_idx
+                        };
+                        dynamic_lpgrs.push(DynamicBoneEffect {
+                            owner: contrail_owner,
+                            slot: 0x2000,
+                            pos: world_pos,
+                            tag: BoneEffectTag::Lpgr(lpgr_tag),
+                            phase: (contrail_seed as f32) * 1.37 + 0.19,
+                            owner_color: pcol,
+                        });
+                    }
                 }
             }
             if let Some(next_map) = next_projectiles {
@@ -2008,6 +3558,7 @@ impl M3GpuScene {
                 }
                 self.active_projectiles = next_map;
             }
+            self.scratch_spawned_lpgr_tags = spawned_lpgr_tags_this_step;
         }
 
         let mut dynamic_emitters = std::mem::take(&mut self.scratch_dynamic_emitters);
@@ -2126,16 +3677,20 @@ impl M3GpuScene {
         }
         self.scratch_detached_lights = detached_lights;
         if let Some(effects) = self.effects.as_mut() {
-            effects.update(
-                device,
-                queue,
-                &mut self.billboard_renderer,
-                &map.mesh.mesh,
-                sim_tick,
-                alpha,
-                cam_target,
-                cull_radius_sq,
-            );
+            if snapshot.is_some() {
+                effects.instances_buf.clear();
+            } else {
+                effects.update(
+                    device,
+                    queue,
+                    &mut self.billboard_renderer,
+                    &map.mesh.mesh,
+                    sim_tick,
+                    alpha,
+                    cam_target,
+                    cull_radius_sq,
+                );
+            }
         }
         if let Some(grsp) = self.grsp.as_mut() {
             grsp.update(
@@ -2164,16 +3719,22 @@ impl M3GpuScene {
     fn update_lights(
         &self,
         queue: &wgpu::Queue,
+        camera_frustum: &Frustum,
         uniforms: &mut SceneUniforms,
         candidate_lights: &mut Vec<(f32, PointLight)>,
     ) {
+        candidate_lights.retain(|(_, pl)| {
+            pl.pos[3] > 0.001
+                && camera_frustum.intersects_sphere([pl.pos[0], pl.pos[1], pl.pos[2]], pl.pos[3])
+        });
         candidate_lights.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut light_count = 0usize;
+        let mut active_lights: Vec<PointLight> =
+            Vec::with_capacity(mandrake_m3_render::model::M3_MAX_LOCAL_LIGHTS);
         for (_, pl) in candidate_lights.drain(..) {
-            if light_count >= mandrake_render::MAX_LIGHTS {
+            if active_lights.len() >= mandrake_m3_render::model::M3_MAX_LOCAL_LIGHTS {
                 break;
             }
-            let duplicate = uniforms.lights[..light_count].iter().any(|existing| {
+            let duplicate = active_lights.iter().any(|existing| {
                 (existing.pos[0] - pl.pos[0]).abs() < 0.05
                     && (existing.pos[1] - pl.pos[1]).abs() < 0.05
                     && (existing.pos[2] - pl.pos[2]).abs() < 0.05
@@ -2182,18 +3743,65 @@ impl M3GpuScene {
             if duplicate {
                 continue;
             }
-            uniforms.lights[light_count] = pl;
-            light_count += 1;
+            active_lights.push(pl);
         }
-        if light_count > 0 {
+        self.m3_model_renderer
+            .update_local_lights(queue, &active_lights);
+        if let Some(detail) = self.m3_detail.as_ref() {
+            detail.update_local_lights(queue, &active_lights);
+        }
+        let scene_light_count = active_lights.len().min(mandrake_render::MAX_LIGHTS);
+        if scene_light_count > 0 {
+            uniforms.lights[..scene_light_count]
+                .copy_from_slice(&active_lights[..scene_light_count]);
             uniforms.ambient_tint = [1.0, 1.0, 1.0, 1.0];
-            uniforms.light_params[0] = light_count as u32;
+            uniforms.light_params[0] = scene_light_count as u32;
         }
         self.terrain_renderer.update_uniforms(queue, uniforms);
     }
 
     pub(super) fn set_target_object_highlight(&mut self, highlight: Option<M3SelectionUnitDraw>) {
         self.target_object_highlight = highlight;
+    }
+
+    pub(super) fn set_show_all_status_bars(&mut self, show: bool) {
+        self.show_all_status_bars = show;
+    }
+
+    fn selection_bounds_for_unit(
+        &mut self,
+        archive: &TagArchive,
+        skmd_tag: Option<FourCC>,
+        skmd_part: u16,
+        mons_tag: FourCC,
+        fallback_radius: f32,
+    ) -> (f32, f32) {
+        let resolved_skmd = skmd_tag.or_else(|| {
+            *self.mons_selection_skmd.entry(mons_tag).or_insert_with(|| {
+                tag_data(archive, b"mons", mons_tag)
+                    .and_then(|raw| mandrake_tag::m3::M3MonsterVisuals::from_bytes(&raw).ok())
+                    .and_then(|vis| vis.skmd_tag)
+            })
+        });
+        if let Some(skmd_id) = resolved_skmd {
+            let parts = self
+                .skmd_selection_bounds
+                .entry(skmd_id)
+                .or_insert_with(|| {
+                    tag_data(archive, b"skmd", skmd_id)
+                        .map(|raw| parse_skmd_selection_bounds(&raw))
+                        .unwrap_or_default()
+                });
+            if let Some(&(sel_r, sel_h)) =
+                parts.get(usize::from(skmd_part)).or_else(|| parts.first())
+                && sel_r > 0.0
+            {
+                let height = if sel_h > 0.0 { sel_h } else { sel_r * 1.75 };
+                return (sel_r, height);
+            }
+        }
+        let radius = fallback_radius.max(0.45);
+        (radius, radius * 1.75)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2211,20 +3819,44 @@ impl M3GpuScene {
         if let Some(gm) = self.ground_markers.as_mut() {
             gm.update(device, queue, &map.mesh.mesh, ground_markers);
         }
-        if let Some(sr) = self.selection_rings.as_mut() {
-            self.scratch_mana_by_hud_unit.clear();
+        if self.selection_rings.is_some() {
+            self.scratch_unit_selection_extras.clear();
             if let Some(snap) = snapshot {
-                self.scratch_mana_by_hud_unit.extend(
+                self.scratch_unit_selection_extras.extend(
                     snap.monsters
                         .iter()
                         .filter(|m| m.active && !monster_is_hidden_submerged_enemy(m))
-                        .map(|m| m.mana_fraction),
+                        .map(|m| UnitSelectionExtra {
+                            mana_fraction: m.mana_fraction,
+                            floats: m.floats,
+                            alive: m.alive,
+                            skmd_tag: m.skmd_tag,
+                            skmd_part: m.skmd_part,
+                        }),
                 );
             }
-            let mana_aligned = self.scratch_mana_by_hud_unit.len() == hud_state.units.len();
+            let extras_aligned = self.scratch_unit_selection_extras.len() == hud_state.units.len();
             self.scratch_selection_units.clear();
             for (idx, u) in hud_state.units.iter().enumerate() {
-                if u.is_ambient || (u.submerged && u.team != 0) || !(u.selected || u.hovered) {
+                if u.is_ambient || (u.submerged && u.team != 0) {
+                    continue;
+                }
+                let extra = if extras_aligned {
+                    self.scratch_unit_selection_extras[idx]
+                } else {
+                    UnitSelectionExtra {
+                        mana_fraction: None,
+                        floats: false,
+                        alive: true,
+                        skmd_tag: None,
+                        skmd_part: 0,
+                    }
+                };
+                let show_status_bars = self.show_all_status_bars
+                    && u.team == 0
+                    && extra.alive
+                    && u.health_fraction > 0.0;
+                if !(u.selected || u.hovered || show_status_bars) {
                     continue;
                 }
                 let team_kind = match u.team {
@@ -2233,35 +3865,41 @@ impl M3GpuScene {
                     1 => M3SelectionTeamKind::Enemy,
                     _ => M3SelectionTeamKind::UncontrollableAlly,
                 };
-                let radius = u.radius_cells.max(0.45);
-                let mana_fraction = if mana_aligned {
-                    self.scratch_mana_by_hud_unit[idx]
-                } else {
-                    None
-                };
+                let (radius_cells, height_cells) = self.selection_bounds_for_unit(
+                    &map.archive,
+                    extra.skmd_tag,
+                    extra.skmd_part,
+                    u.mons_tag,
+                    u.radius_cells,
+                );
                 self.scratch_selection_units.push(M3SelectionUnitDraw {
                     cell_xy: [u.cell_pos.0, u.cell_pos.1],
-                    radius_cells: radius,
-                    height_cells: radius * 1.75,
+                    radius_cells,
+                    height_cells,
                     team_kind,
                     selected: u.selected,
                     hovered: u.hovered,
-                    submerged: u.submerged,
+                    show_status_bars,
+                    // M3SelectionUnitDraw.submerged controls include_water on vitality columns,
+                    // which the original engine enables for floating units rather than submerged ones.
+                    submerged: extra.floats,
                     health_fraction: Some(u.health_fraction),
-                    mana_fraction,
+                    mana_fraction: extra.mana_fraction,
                 });
             }
             if let Some(hl) = self.target_object_highlight {
                 self.scratch_selection_units.push(hl);
             }
-            sr.update(
-                device,
-                queue,
-                &map.mesh.mesh,
-                &self.scratch_selection_units,
-                camera_yaw,
-                M3SelectionAnimState::at_elapsed_secs(t_sec),
-            );
+            if let Some(sr) = self.selection_rings.as_mut() {
+                sr.update(
+                    device,
+                    queue,
+                    &map.mesh.mesh,
+                    &self.scratch_selection_units,
+                    camera_yaw,
+                    M3SelectionAnimState::at_elapsed_secs(t_sec),
+                );
+            }
         }
     }
 
@@ -2272,20 +3910,42 @@ impl M3GpuScene {
         encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView,
         depth: &wgpu::TextureView,
-        camera: &Camera,
-        map: &M3Map,
-        draw_list: &[(&M3GpuStaticPart, &wgpu::Buffer, &wgpu::BindGroup)],
-        translucent_draw_list: &[(&M3GpuStaticPart, &wgpu::Buffer, &wgpu::BindGroup)],
-        dynamic_start: usize,
+        shadow_uniforms: &M3ShadowMapUniforms,
+        static_batches: &[M3InstancedBatch<'_>],
+        static_occluder_batches: &[M3InstancedBatch<'_>],
+        dynamic_batches: &[M3InstancedBatch<'_>],
+        shadow_dynamic_batches: &[M3InstancedBatch<'_>],
+        translucent_batches: &[M3InstancedBatch<'_>],
     ) {
-        let cam_target = camera.target;
+        let terrain_vb = self
+            .lowered_terrain_vb
+            .as_ref()
+            .unwrap_or(&self.terrain_mesh.vertex_buffer);
         // Static structures have their ground darkening baked into the landscape lightmap;
-        // swaying trees and dynamic actors cast projected shadow-map silhouettes onto terrain.
-        let shadow_extent = (camera.distance * 1.15).clamp(6.0, 32.0);
+        // swaying trees and dynamic actors cast projected shadow-map silhouettes onto terrain
+        // and onto static structures, occluded by terrain and static geometry.
+        self.shadow_map.upload_uniforms(queue, shadow_uniforms);
+        let static_buf = self.static_instance_buffer.buffer();
+        let static_occ_buf = self.static_occluder_instance_buffer.buffer();
+        let dynamic_buf = self.dynamic_instance_buffer.buffer();
+        if !shadow_dynamic_batches.is_empty() {
+            let occluder_key = M3StaticOccluderKey::new(
+                shadow_uniforms.light_view_proj,
+                self.applied_mesh_height_epoch,
+                self.terrain_mesh.num_indices,
+                self.static_occluder_manifest_epoch,
+            );
+            self.shadow_map.render_static_occluders_cached(
+                encoder,
+                occluder_key,
+                &self.terrain_mesh,
+                terrain_vb,
+                static_occ_buf,
+                static_occluder_batches,
+            );
+        }
         self.shadow_map
-            .update(queue, &map.light, cam_target, shadow_extent);
-        self.shadow_map
-            .render_shadow_map(encoder, &draw_list[dynamic_start..]);
+            .render_shadow_map(encoder, dynamic_buf, shadow_dynamic_batches);
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2312,10 +3972,6 @@ impl M3GpuScene {
                 multiview_mask: None,
             });
 
-            let terrain_vb = self
-                .lowered_terrain_vb
-                .as_ref()
-                .unwrap_or(&self.terrain_mesh.vertex_buffer);
             if let Some(detail) = &self.m3_detail {
                 detail.render_terrain(
                     &mut pass,
@@ -2340,15 +3996,22 @@ impl M3GpuScene {
                 terrain_vb,
             );
 
-            self.m3_model_renderer.draw_posed_instances(
+            self.m3_model_renderer.draw_instanced_groups(
                 &mut pass,
                 &self.terrain_renderer.uniform_bind_group,
-                draw_list,
+                &[(static_buf, static_batches), (dynamic_buf, dynamic_batches)],
             );
-            self.m3_model_renderer.draw_posed_instances_translucent(
+            self.shadow_map.draw_on_models(
                 &mut pass,
                 &self.terrain_renderer.uniform_bind_group,
-                translucent_draw_list,
+                static_buf,
+                static_batches,
+            );
+            self.m3_model_renderer.draw_instanced_translucent(
+                &mut pass,
+                &self.terrain_renderer.uniform_bind_group,
+                dynamic_buf,
+                translucent_batches,
             );
         }
     }
@@ -2457,24 +4120,36 @@ impl M3GpuScene {
                 self.dynamic_effects.atlas.as_ref(),
                 self.dynamic_effects.instances_buf.as_slice(),
             ) {
-                self.billboard_renderer.render(
-                    &mut pass,
-                    &self.terrain_renderer.uniform_bind_group,
-                    Some(&atlas.bind_group),
-                    buf,
-                    count,
+                crate::render_passes::SpriteAtlases { atlas, team: None }.for_each_run(
+                    &self.dynamic_effects.scratch_instances,
+                    0..count,
+                    |bg, range| {
+                        self.billboard_renderer.render_range(
+                            &mut pass,
+                            Some(&self.terrain_renderer.uniform_bind_group),
+                            Some(bg),
+                            buf,
+                            range,
+                        );
+                    },
                 );
             }
             if let (Some(atlas), Some((buf, count))) = (
                 self.proj_sprites.atlas.as_ref(),
                 self.proj_sprites.instances_buf.as_slice(),
             ) {
-                self.billboard_renderer.render(
-                    &mut pass,
-                    &self.terrain_renderer.uniform_bind_group,
-                    Some(&atlas.bind_group),
-                    buf,
-                    count,
+                crate::render_passes::SpriteAtlases { atlas, team: None }.for_each_run(
+                    &self.proj_sprites.scratch_instances,
+                    0..count,
+                    |bg, range| {
+                        self.billboard_renderer.render_range(
+                            &mut pass,
+                            Some(&self.terrain_renderer.uniform_bind_group),
+                            Some(bg),
+                            buf,
+                            range,
+                        );
+                    },
                 );
             }
             if let Some(lightning) = &self.lightning
@@ -2499,47 +4174,6 @@ impl M3GpuScene {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn render(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        color: &wgpu::TextureView,
-        interface: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
-        ui: UiScale,
-        ui_filter: Option<UiFilter>,
-        camera: &Camera,
-        map: &M3Map,
-        snapshot: Option<&M3SimSnapshot>,
-        prev_snapshot: Option<&M3SimSnapshot>,
-        alpha: f32,
-        hud_state: &M3HudState,
-        ground_markers: &[M3GroundMarkerDraw],
-        sim_tick: u32,
-    ) -> usize {
-        self.render_scaled(
-            device,
-            queue,
-            encoder,
-            color,
-            interface,
-            depth,
-            None,
-            ui,
-            ui_filter,
-            camera,
-            map,
-            snapshot,
-            prev_snapshot,
-            alpha,
-            hud_state,
-            ground_markers,
-            sim_tick,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_scaled(
         &mut self,
         device: &wgpu::Device,
@@ -2559,6 +4193,7 @@ impl M3GpuScene {
         hud_state: &M3HudState,
         ground_markers: &[M3GroundMarkerDraw],
         sim_tick: u32,
+        mut ragdolls: Option<&mut M3RagdollManager>,
     ) -> usize {
         self.render_frame_id = self.render_frame_id.wrapping_add(1);
         let frame_id = self.render_frame_id;
@@ -2577,10 +4212,10 @@ impl M3GpuScene {
             && snap.mesh_height_epoch != self.applied_mesh_height_epoch
             && !snap.mesh_cell_heights.is_empty()
         {
-            let updates: Vec<(usize, i16, i16)> = snap
+            let updates: Vec<(usize, i32, i16)> = snap
                 .mesh_cell_heights
                 .iter()
-                .map(|c| (c.cell_index, c.physical_height, c.media_height))
+                .map(|c| (c.cell_index, c.render_height, c.media_height))
                 .collect();
             let verts = self.lowered_terrain_verts.get_or_insert_with(|| {
                 M3WaterRenderer::build_lowered_terrain_vertices(&self.terrain_mesh, &map.mesh.mesh)
@@ -2609,6 +4244,12 @@ impl M3GpuScene {
         let mut uniforms = SceneUniforms::from_camera(camera, aspect)
             .with_viewport(scene_w, scene_h)
             .with_fog(&self.fog);
+        let shadow_extent = (camera.distance * 1.15).clamp(6.0, 32.0);
+        let shadow_uniforms =
+            self.shadow_map
+                .compute_uniforms(&map.light, cam_target, shadow_extent);
+        let camera_frustum = Frustum::from_view_proj(uniforms.view_proj);
+        let shadow_frustum = Frustum::from_view_proj(shadow_uniforms.light_view_proj);
         let cam_eye = [
             uniforms.camera_pos[0],
             uniforms.camera_pos[1],
@@ -2618,12 +4259,14 @@ impl M3GpuScene {
         candidate_lights.clear();
         self.collect_base_lights(map, snapshot, cam_target, t_sec, &mut candidate_lights);
 
-        let mut visible_static = std::mem::take(&mut self.scratch_visible_static);
-        visible_static.clear();
         let mut visible_scenery = std::mem::take(&mut self.scratch_visible_scenery);
         visible_scenery.clear();
+        let mut shadow_static = std::mem::take(&mut self.scratch_shadow_static);
+        shadow_static.clear();
         let mut visible_dynamic = std::mem::take(&mut self.scratch_visible_dynamic);
         visible_dynamic.clear();
+        let mut shadow_dynamic = std::mem::take(&mut self.scratch_shadow_dynamic);
+        shadow_dynamic.clear();
         let mut visible_translucent = std::mem::take(&mut self.scratch_visible_translucent);
         visible_translucent.clear();
         let mut dynamic_lpgrs = std::mem::take(&mut self.scratch_dynamic_lpgrs);
@@ -2632,6 +4275,8 @@ impl M3GpuScene {
         let rewound = sim_tick < self.last_lpgr_tick;
         let stepped = sim_tick > self.last_lpgr_tick;
 
+        let mut pending_visual_lpgrs = std::mem::take(&mut self.scratch_pending_visual_lpgrs);
+        pending_visual_lpgrs.clear();
         self.collect_visible_models(
             device,
             queue,
@@ -2642,14 +4287,19 @@ impl M3GpuScene {
             cam_eye,
             cam_target,
             cull_radius_sq,
+            &camera_frustum,
+            &shadow_frustum,
             sim_tick,
             frame_id,
             rewound,
-            &mut visible_static,
+            ragdolls.as_deref_mut(),
             &mut visible_scenery,
+            &mut shadow_static,
             &mut visible_dynamic,
+            &mut shadow_dynamic,
             &mut visible_translucent,
             &mut dynamic_lpgrs,
+            &mut pending_visual_lpgrs,
         );
 
         self.update_effects(
@@ -2670,12 +4320,15 @@ impl M3GpuScene {
             rewound,
             stepped,
             t_sec,
+            ragdolls.as_deref(),
+            &pending_visual_lpgrs,
             &mut dynamic_lpgrs,
             &mut candidate_lights,
         );
+        self.scratch_pending_visual_lpgrs = pending_visual_lpgrs;
         self.scratch_dynamic_lpgrs = dynamic_lpgrs;
 
-        self.update_lights(queue, &mut uniforms, &mut candidate_lights);
+        self.update_lights(queue, &camera_frustum, &mut uniforms, &mut candidate_lights);
         self.scratch_candidate_lights = candidate_lights;
 
         self.update_selection_rings(
@@ -2701,84 +4354,138 @@ impl M3GpuScene {
             }
         }
 
-        let mut draw_list: Vec<(&M3GpuStaticPart, &wgpu::Buffer, &wgpu::BindGroup)> =
-            Vec::with_capacity(
-                visible_static.len() + visible_scenery.len() + visible_dynamic.len(),
-            );
-        for &(placed_idx, pose_key) in &visible_static {
-            let p = &self.placed_models[placed_idx];
-            let cached = &self.skmd_cache[p.skmd_idx];
-            if let (Some(part), Some(vb)) = (
-                cached.parts.get(p.part_idx),
-                cached
-                    .pose_cache
-                    .get(&pose_key)
-                    .and_then(|pose| pose.buffers.get(p.part_idx)),
-            ) {
-                draw_list.push((&part.gpu, vb, &p.instance_bg));
-            }
-        }
-        for &(slot_idx, skmd_idx, part_idx, pose_ref) in &visible_scenery {
-            let cached = &self.skmd_cache[skmd_idx];
-            let vb = match pose_ref {
-                PoseBufferRef::Cached(pose_key) => cached
-                    .pose_cache
-                    .get(&pose_key)
-                    .and_then(|pose| pose.buffers.get(part_idx)),
-                PoseBufferRef::DynamicVb(vb_idx) => {
-                    self.dynamic_vb_slots.get(vb_idx).map(|s| &s.buffer)
-                }
-            };
-            if let (Some(part), Some(vb), Some(slot)) = (
-                cached.parts.get(part_idx),
-                vb,
-                self.dynamic_slots.get(slot_idx),
-            ) {
-                draw_list.push((&part.gpu, vb, &slot.bind_group));
-            }
-        }
-        let dynamic_start = draw_list.len();
-        for &(slot_idx, skmd_idx, part_idx, pose_ref) in &visible_dynamic {
-            let cached = &self.skmd_cache[skmd_idx];
-            let vb = match pose_ref {
-                PoseBufferRef::Cached(pose_key) => cached
-                    .pose_cache
-                    .get(&pose_key)
-                    .and_then(|pose| pose.buffers.get(part_idx)),
-                PoseBufferRef::DynamicVb(vb_idx) => {
-                    self.dynamic_vb_slots.get(vb_idx).map(|s| &s.buffer)
-                }
-            };
-            if let (Some(part), Some(vb), Some(slot)) = (
-                cached.parts.get(part_idx),
-                vb,
-                self.dynamic_slots.get(slot_idx),
-            ) {
-                draw_list.push((&part.gpu, vb, &slot.bind_group));
-            }
+        let mut static_uniforms = std::mem::take(&mut self.scratch_static_uniforms);
+        static_uniforms.clear();
+        let mut static_specs = std::mem::take(&mut self.scratch_static_batch_specs);
+        static_specs.clear();
+        pack_instanced_batches(
+            &mut visible_scenery,
+            true,
+            &mut static_uniforms,
+            &mut static_specs,
+        );
+        if static_uniforms != self.uploaded_static_uniforms {
+            self.static_instance_buffer
+                .upload(device, queue, &static_uniforms);
+            self.uploaded_static_uniforms.clear();
+            self.uploaded_static_uniforms
+                .extend_from_slice(&static_uniforms);
+            self.static_upload_count = self.static_upload_count.wrapping_add(1);
         }
 
-        let mut translucent_draw_list: Vec<(&M3GpuStaticPart, &wgpu::Buffer, &wgpu::BindGroup)> =
-            Vec::with_capacity(visible_translucent.len());
-        for &(slot_idx, skmd_idx, part_idx, pose_ref) in &visible_translucent {
-            let cached = &self.skmd_cache[skmd_idx];
-            let vb = match pose_ref {
-                PoseBufferRef::Cached(pose_key) => cached
-                    .pose_cache
-                    .get(&pose_key)
-                    .and_then(|pose| pose.buffers.get(part_idx)),
-                PoseBufferRef::DynamicVb(vb_idx) => {
-                    self.dynamic_vb_slots.get(vb_idx).map(|s| &s.buffer)
-                }
-            };
-            if let (Some(part), Some(vb), Some(slot)) = (
-                cached.parts.get(part_idx),
-                vb,
-                self.dynamic_slots.get(slot_idx),
-            ) {
-                translucent_draw_list.push((&part.gpu, vb, &slot.bind_group));
-            }
+        let mut static_occluder_uniforms =
+            std::mem::take(&mut self.scratch_static_occluder_uniforms);
+        static_occluder_uniforms.clear();
+        let mut static_occluder_specs =
+            std::mem::take(&mut self.scratch_static_occluder_batch_specs);
+        static_occluder_specs.clear();
+        pack_instanced_batches(
+            &mut shadow_static,
+            true,
+            &mut static_occluder_uniforms,
+            &mut static_occluder_specs,
+        );
+        let static_occ_has_dynamic_arena = static_occluder_specs
+            .iter()
+            .any(|s| matches!(s.pose_ref, PoseBufferRef::DynamicArena(_)));
+        let static_occ_uniforms_changed =
+            static_occluder_uniforms != self.uploaded_static_occluder_uniforms;
+        if static_occ_uniforms_changed {
+            self.static_occluder_instance_buffer
+                .upload(device, queue, &static_occluder_uniforms);
+            self.uploaded_static_occluder_uniforms.clear();
+            self.uploaded_static_occluder_uniforms
+                .extend_from_slice(&static_occluder_uniforms);
         }
+        if static_occ_uniforms_changed
+            || static_occluder_specs != self.uploaded_static_occluder_specs
+            || static_occ_has_dynamic_arena
+        {
+            self.uploaded_static_occluder_specs.clear();
+            self.uploaded_static_occluder_specs
+                .extend_from_slice(&static_occluder_specs);
+            self.static_occluder_manifest_epoch =
+                self.static_occluder_manifest_epoch.wrapping_add(1);
+        }
+
+        let mut dynamic_uniforms = std::mem::take(&mut self.scratch_dynamic_uniforms);
+        dynamic_uniforms.clear();
+        let mut dynamic_specs = std::mem::take(&mut self.scratch_dynamic_batch_specs);
+        dynamic_specs.clear();
+        let mut shadow_dynamic_specs = std::mem::take(&mut self.scratch_shadow_dynamic_batch_specs);
+        shadow_dynamic_specs.clear();
+        let mut translucent_specs = std::mem::take(&mut self.scratch_translucent_batch_specs);
+        translucent_specs.clear();
+        pack_instanced_batches(
+            &mut visible_dynamic,
+            true,
+            &mut dynamic_uniforms,
+            &mut dynamic_specs,
+        );
+        pack_instanced_batches(
+            &mut shadow_dynamic,
+            true,
+            &mut dynamic_uniforms,
+            &mut shadow_dynamic_specs,
+        );
+        pack_instanced_batches(
+            &mut visible_translucent,
+            false,
+            &mut dynamic_uniforms,
+            &mut translucent_specs,
+        );
+        self.dynamic_instance_buffer
+            .upload(device, queue, &dynamic_uniforms);
+
+        if !self.dynamic_vertex_buffer.is_empty()
+            && self.scratch_arena_manifest != self.uploaded_arena_manifest
+        {
+            self.dynamic_vertex_buffer.upload(device, queue);
+            self.uploaded_arena_manifest.clear();
+            self.uploaded_arena_manifest
+                .extend_from_slice(&self.scratch_arena_manifest);
+        }
+
+        let dynamic_vb = self.dynamic_vertex_buffer.buffer();
+        let resolve_batches = |specs: &[InstancedBatchSpec]| -> Vec<M3InstancedBatch<'_>> {
+            let mut out = Vec::with_capacity(specs.len());
+            for spec in specs {
+                let cached = &self.skmd_cache[spec.skmd_idx];
+                let vb_and_offset = match spec.pose_ref {
+                    PoseBufferRef::Cached(pose_key) => cached
+                        .pose_cache
+                        .get(&pose_key)
+                        .map(|pose| (&pose.buffer, 0u64)),
+                    PoseBufferRef::DynamicArena(byte_offset) => Some((dynamic_vb, byte_offset)),
+                };
+                if let (Some(part), Some((vb, vertex_offset))) =
+                    (cached.parts.get(spec.part_idx), vb_and_offset)
+                {
+                    out.push(M3InstancedBatch {
+                        part: &part.gpu,
+                        vertex_buffer: vb,
+                        vertex_offset,
+                        instances: spec.start..spec.end,
+                    });
+                }
+            }
+            out
+        };
+        let occluder_key = M3StaticOccluderKey::new(
+            shadow_uniforms.light_view_proj,
+            self.applied_mesh_height_epoch,
+            self.terrain_mesh.num_indices,
+            self.static_occluder_manifest_epoch,
+        );
+        let static_batches = resolve_batches(&static_specs);
+        let static_occluder_batches = if self.shadow_map.is_static_occluder_cached(occluder_key) {
+            Vec::new()
+        } else {
+            resolve_batches(&static_occluder_specs)
+        };
+        let dynamic_batches = resolve_batches(&dynamic_specs);
+        let shadow_dynamic_batches = resolve_batches(&shadow_dynamic_specs);
+        let translucent_batches = resolve_batches(&translucent_specs);
 
         let (scene_color, scene_interface, scene_depth) = match scene_scale {
             Some(scaled) => (
@@ -2793,29 +4500,518 @@ impl M3GpuScene {
             encoder,
             scene_color,
             scene_depth,
-            camera,
-            map,
-            &draw_list,
-            &translucent_draw_list,
-            dynamic_start,
+            &shadow_uniforms,
+            &static_batches,
+            &static_occluder_batches,
+            &dynamic_batches,
+            &shadow_dynamic_batches,
+            &translucent_batches,
         );
         self.encode_billboard_pass(encoder, scene_interface, scene_depth);
         if let Some(scaled) = scene_scale {
             scaled.blit(encoder, color);
         }
 
-        let draw_count = draw_list.len() + translucent_draw_list.len();
-        drop(draw_list);
-        drop(translucent_draw_list);
-        self.scratch_visible_static = visible_static;
+        let draw_count = static_batches.len() + dynamic_batches.len() + translucent_batches.len();
+        drop(static_batches);
+        drop(static_occluder_batches);
+        drop(dynamic_batches);
+        drop(shadow_dynamic_batches);
+        drop(translucent_batches);
         self.scratch_visible_scenery = visible_scenery;
+        self.scratch_shadow_static = shadow_static;
         self.scratch_visible_dynamic = visible_dynamic;
+        self.scratch_shadow_dynamic = shadow_dynamic;
         self.scratch_visible_translucent = visible_translucent;
+        self.scratch_static_uniforms = static_uniforms;
+        self.scratch_static_occluder_uniforms = static_occluder_uniforms;
+        self.scratch_dynamic_uniforms = dynamic_uniforms;
+        self.scratch_static_batch_specs = static_specs;
+        self.scratch_static_occluder_batch_specs = static_occluder_specs;
+        self.scratch_dynamic_batch_specs = dynamic_specs;
+        self.scratch_shadow_dynamic_batch_specs = shadow_dynamic_specs;
+        self.scratch_translucent_batch_specs = translucent_specs;
 
         self.hud.render(
             device, queue, encoder, interface, ui, ui_filter, camera, hud_state,
         );
 
         draw_count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    use mandrake_m3_sim::M3ProjectileSnapshot;
+
+    use crate::headless_render::headless_device;
+
+    use super::super::scene::*;
+
+    #[test]
+    fn pack_instanced_batches_sorts_opaque_by_alpha_and_merges_identical_meshes() {
+        let m = |tx: f32| {
+            let mut mat = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [tx, 0.0, 0.0, 1.0],
+            ];
+            mat[3][0] = tx;
+            M3ModelUniforms::from_matrix(mat)
+        };
+        let k0 = SkmdPoseKey {
+            part_idx: 0,
+            anim_index: Some(0),
+            q_frame: 0,
+        };
+        let k1 = SkmdPoseKey {
+            part_idx: 0,
+            anim_index: Some(0),
+            q_frame: 4,
+        };
+        let mut entries = vec![
+            VisibleModelEntry {
+                skmd_idx: 2,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::Cached(k0),
+                alpha_tested: true,
+                uniforms: m(1.0),
+            },
+            VisibleModelEntry {
+                skmd_idx: 1,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::Cached(k0),
+                alpha_tested: false,
+                uniforms: m(2.0),
+            },
+            VisibleModelEntry {
+                skmd_idx: 2,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::Cached(k0),
+                alpha_tested: true,
+                uniforms: m(3.0),
+            },
+            VisibleModelEntry {
+                skmd_idx: 1,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::Cached(k0),
+                alpha_tested: false,
+                uniforms: m(4.0),
+            },
+            VisibleModelEntry {
+                skmd_idx: 1,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::Cached(k1),
+                alpha_tested: false,
+                uniforms: m(5.0),
+            },
+        ];
+
+        let mut uniforms = Vec::new();
+        let mut batches = Vec::new();
+        pack_instanced_batches(&mut entries, true, &mut uniforms, &mut batches);
+
+        assert_eq!(uniforms.len(), 5);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(
+            batches[0],
+            InstancedBatchSpec {
+                skmd_idx: 1,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::Cached(k0),
+                start: 0,
+                end: 2,
+            }
+        );
+        assert_eq!(
+            batches[1],
+            InstancedBatchSpec {
+                skmd_idx: 1,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::Cached(k1),
+                start: 2,
+                end: 3,
+            }
+        );
+        assert_eq!(
+            batches[2],
+            InstancedBatchSpec {
+                skmd_idx: 2,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::Cached(k0),
+                start: 3,
+                end: 5,
+            }
+        );
+        let txs: Vec<f32> = uniforms.iter().map(|u| u.model_matrix[3][0]).collect();
+        assert_eq!(txs, vec![2.0, 4.0, 5.0, 1.0, 3.0]);
+    }
+
+    #[test]
+    fn pack_instanced_batches_preserves_translucent_order_and_merges_adjacent() {
+        let m = |alpha: f32| {
+            let mut u = M3ModelUniforms::from_matrix([
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ]);
+            u.tint[3] = alpha;
+            u
+        };
+        let k0 = SkmdPoseKey {
+            part_idx: 0,
+            anim_index: Some(0),
+            q_frame: 0,
+        };
+        let mut uniforms = vec![m(1.0), m(1.0)];
+        let mut entries = vec![
+            VisibleModelEntry {
+                skmd_idx: 5,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::Cached(k0),
+                alpha_tested: false,
+                uniforms: m(0.8),
+            },
+            VisibleModelEntry {
+                skmd_idx: 5,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::Cached(k0),
+                alpha_tested: false,
+                uniforms: m(0.6),
+            },
+            VisibleModelEntry {
+                skmd_idx: 3,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::Cached(k0),
+                alpha_tested: false,
+                uniforms: m(0.4),
+            },
+            VisibleModelEntry {
+                skmd_idx: 5,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::Cached(k0),
+                alpha_tested: false,
+                uniforms: m(0.2),
+            },
+        ];
+        let mut batches = Vec::new();
+        pack_instanced_batches(&mut entries, false, &mut uniforms, &mut batches);
+
+        assert_eq!(uniforms.len(), 6);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(
+            (batches[0].skmd_idx, batches[0].start, batches[0].end),
+            (5, 2, 4)
+        );
+        assert_eq!(
+            (batches[1].skmd_idx, batches[1].start, batches[1].end),
+            (3, 4, 5)
+        );
+        assert_eq!(
+            (batches[2].skmd_idx, batches[2].start, batches[2].end),
+            (5, 5, 6)
+        );
+        let alphas: Vec<f32> = uniforms[2..].iter().map(|u| u.tint[3]).collect();
+        assert_eq!(alphas, vec![0.8, 0.6, 0.4, 0.2]);
+    }
+
+    #[test]
+    fn dynamic_vertex_buffer_packs_slices_grows_and_uploads_once_per_frame() {
+        let Ok((device, queue)) = pollster::block_on(headless_device("M3 Dynamic Arena Unit"))
+        else {
+            return;
+        };
+        let mut arena = M3DynamicVertexBuffer::new(&device, 64, "Test Dynamic Arena");
+        assert!(arena.is_empty());
+        assert!(!arena.upload(&device, &queue));
+        assert_eq!(arena.upload_count(), 0);
+
+        let v =
+            mandrake_view::model::ModelVertex::new([1.0, 2.0, 3.0], [0.0, 1.0, 0.0], [0.5, 0.5]);
+        let slice_a = vec![v; 40];
+        let slice_b = vec![v; 50];
+        let off_a = arena.push_vertices(&slice_a);
+        let off_b = arena.push_vertices(&slice_b);
+        let stride = std::mem::size_of::<mandrake_view::model::ModelVertex>() as u64;
+        assert_eq!(off_a, 0);
+        assert_eq!(off_b, 40 * stride);
+        assert_eq!(arena.len_verts(), 90);
+        assert!(arena.upload(&device, &queue));
+        assert_eq!(arena.upload_count(), 1);
+        assert!(arena.capacity_verts() >= 90);
+        assert!(arena.capacity_verts().is_power_of_two());
+
+        let grown_cap = arena.capacity_verts();
+        arena.clear();
+        assert!(arena.is_empty());
+        assert_eq!(arena.capacity_verts(), grown_cap);
+        assert!(!arena.upload(&device, &queue));
+        assert_eq!(arena.upload_count(), 1);
+    }
+
+    #[test]
+    fn pack_instanced_batches_merges_shared_dynamic_arena_slices() {
+        let m = |tx: f32| {
+            M3ModelUniforms::from_matrix([
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [tx, 0.0, 0.0, 1.0],
+            ])
+        };
+        let mut entries = vec![
+            VisibleModelEntry {
+                skmd_idx: 3,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::DynamicArena(720),
+                alpha_tested: false,
+                uniforms: m(1.0),
+            },
+            VisibleModelEntry {
+                skmd_idx: 3,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::DynamicArena(0),
+                alpha_tested: false,
+                uniforms: m(2.0),
+            },
+            VisibleModelEntry {
+                skmd_idx: 3,
+                part_idx: 0,
+                pose_ref: PoseBufferRef::DynamicArena(720),
+                alpha_tested: false,
+                uniforms: m(3.0),
+            },
+        ];
+        let mut uniforms = Vec::new();
+        let mut batches = Vec::new();
+        pack_instanced_batches(&mut entries, true, &mut uniforms, &mut batches);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].pose_ref, PoseBufferRef::DynamicArena(0));
+        assert_eq!(batches[0].start..batches[0].end, 0..1);
+        assert_eq!(batches[1].pose_ref, PoseBufferRef::DynamicArena(720));
+        assert_eq!(batches[1].start..batches[1].end, 1..3);
+    }
+
+    #[test]
+    fn frustum_extracts_six_planes_for_zo_perspective_and_sphere_margins() {
+        let cam = Camera::new([0.0, 1.0, 10.0], 20.0, 0.0, 0.5);
+        let aspect = 16.0 / 9.0;
+        let vp = cam.view_proj_matrix(aspect);
+        let frustum = Frustum::from_view_proj(vp.to_cols_array_2d());
+        let eye = cam.eye_position();
+        let target = cam.target;
+        let fwd_raw = [target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]];
+        let fwd_len =
+            (fwd_raw[0] * fwd_raw[0] + fwd_raw[1] * fwd_raw[1] + fwd_raw[2] * fwd_raw[2]).sqrt();
+        let fwd = [
+            fwd_raw[0] / fwd_len,
+            fwd_raw[1] / fwd_len,
+            fwd_raw[2] / fwd_len,
+        ];
+        let right = [fwd[2], 0.0, -fwd[0]];
+        let r_len = (right[0] * right[0] + right[2] * right[2]).sqrt();
+        let right = [right[0] / r_len, 0.0, right[2] / r_len];
+        let up = [
+            right[1] * fwd[2] - right[2] * fwd[1],
+            right[2] * fwd[0] - right[0] * fwd[2],
+            right[0] * fwd[1] - right[1] * fwd[0],
+        ];
+
+        assert!(frustum.intersects_sphere(target, 0.0));
+
+        let behind_eye = [
+            eye[0] - fwd[0] * 5.0,
+            eye[1] - fwd[1] * 5.0,
+            eye[2] - fwd[2] * 5.0,
+        ];
+        assert!(!frustum.intersects_sphere(behind_eye, 0.1));
+        assert!(frustum.intersects_sphere(behind_eye, 6.0));
+        let before_near = [
+            eye[0] + fwd[0] * (cam.near * 0.25),
+            eye[1] + fwd[1] * (cam.near * 0.25),
+            eye[2] + fwd[2] * (cam.near * 0.25),
+        ];
+        assert!(!frustum.intersects_sphere(before_near, 0.05));
+        let past_near = [
+            eye[0] + fwd[0] * (cam.near + 0.5),
+            eye[1] + fwd[1] * (cam.near + 0.5),
+            eye[2] + fwd[2] * (cam.near + 0.5),
+        ];
+        assert!(frustum.intersects_sphere(past_near, 0.0));
+
+        let beyond_far = [
+            eye[0] + fwd[0] * (cam.far + 10.0),
+            eye[1] + fwd[1] * (cam.far + 10.0),
+            eye[2] + fwd[2] * (cam.far + 10.0),
+        ];
+        assert!(!frustum.intersects_sphere(beyond_far, 1.0));
+        assert!(frustum.intersects_sphere(beyond_far, 12.0));
+        let inside_far = [
+            eye[0] + fwd[0] * (cam.far - 5.0),
+            eye[1] + fwd[1] * (cam.far - 5.0),
+            eye[2] + fwd[2] * (cam.far - 5.0),
+        ];
+        assert!(frustum.intersects_sphere(inside_far, 0.0));
+
+        let half_h = cam.distance * (cam.fov_y * 0.5).tan();
+        let half_w = half_h * aspect;
+        let offset = |dir: [f32; 3], dist: f32| {
+            [
+                target[0] + dir[0] * dist,
+                target[1] + dir[1] * dist,
+                target[2] + dir[2] * dist,
+            ]
+        };
+        assert!(frustum.intersects_sphere(offset(right, half_w - 0.5), 0.0));
+        assert!(!frustum.intersects_sphere(offset(right, half_w + 2.0), 0.5));
+        assert!(frustum.intersects_sphere(offset(right, half_w + 2.0), 2.5));
+
+        assert!(frustum.intersects_sphere(offset(right, -(half_w - 0.5)), 0.0));
+        assert!(!frustum.intersects_sphere(offset(right, -(half_w + 2.0)), 0.5));
+        assert!(frustum.intersects_sphere(offset(right, -(half_w + 2.0)), 2.5));
+
+        assert!(frustum.intersects_sphere(offset(up, half_h - 0.5), 0.0));
+        assert!(!frustum.intersects_sphere(offset(up, half_h + 2.0), 0.5));
+        assert!(frustum.intersects_sphere(offset(up, half_h + 2.0), 2.5));
+
+        assert!(frustum.intersects_sphere(offset(up, -(half_h - 0.5)), 0.0));
+        assert!(!frustum.intersects_sphere(offset(up, -(half_h + 2.0)), 0.5));
+        assert!(frustum.intersects_sphere(offset(up, -(half_h + 2.0)), 2.5));
+    }
+
+    #[test]
+    fn shadow_frustum_culls_ortho_box_and_keeps_offscreen_casters() {
+        let light = mandrake_view::m3::M3GlobalLight::default();
+        let target = [4.0, 1.0, -6.0];
+        let extent = 20.0;
+        let su = M3ShadowMapUniforms::from_light_and_target(&light, target, extent);
+        let shadow_frustum = Frustum::from_view_proj(su.light_view_proj);
+
+        assert!(shadow_frustum.intersects_sphere(target, 0.0));
+        assert!(shadow_frustum.intersects_sphere([target[0] + 15.0, target[1], target[2]], 1.0));
+        assert!(!shadow_frustum.intersects_sphere([target[0] + 55.0, target[1], target[2]], 1.0));
+        assert!(!shadow_frustum.intersects_sphere([target[0], target[1], target[2] - 55.0], 1.0));
+
+        let close_cam = Camera::new(target, 12.0, 0.0, 0.7);
+        let cam_frustum =
+            Frustum::from_view_proj(close_cam.view_proj_matrix(16.0 / 9.0).to_cols_array_2d());
+        let offscreen_tree = [target[0] + 16.0, target[1] + 4.0, target[2]];
+        assert!(!cam_frustum.intersects_sphere(offscreen_tree, 1.0));
+        assert!(shadow_frustum.intersects_sphere(offscreen_tree, 1.0));
+    }
+
+    #[test]
+    fn projectile_casts_shadow_skips_tiny_resting_debris_and_keeps_flying_or_large() {
+        let mut p = M3ProjectileSnapshot {
+            object_index: 1,
+            object_generation: 0,
+            skelmodel_id: 0,
+            x: 0,
+            y: 0,
+            z: 0,
+            vx: 0,
+            vy: 0,
+            vz: 0,
+            facing: 0,
+            pitch: 0,
+            roll: 0,
+            proj_tag: FourCC(*b"arar"),
+            skmd_tag: Some(FourCC(*b"arar")),
+            skan_tag: None,
+            anim_index: None,
+            frame_index: 0,
+            frame_frac: 0.0,
+            prev_anim: None,
+            prev_frame: 0,
+            blend_weight: 0.0,
+            anim_clamped: false,
+            skmd_part: 0,
+            attached_skmd_parts: Vec::new(),
+            attached_skmds: Vec::new(),
+            team_index: None,
+            unit_tag: None,
+            spri_tag: None,
+            scale: 256,
+            fade_counter: -1,
+        };
+
+        assert!(!projectile_casts_shadow(&p, 0.001, 1.0));
+        assert!(!projectile_casts_shadow(&p, 0.45, 1.0));
+        assert!(projectile_casts_shadow(&p, 1.05, 1.0));
+        assert!(!projectile_casts_shadow(&p, 1.05, 0.5));
+
+        p.vx = 20;
+        assert!(projectile_casts_shadow(&p, 0.45, 1.0));
+        assert!(!projectile_casts_shadow(&p, 0.001, 1.0));
+    }
+
+    #[test]
+    fn attached_child_world_matrices_separates_mesh_rel_scale_from_lpgr_bone_scale() {
+        let root_world = mandrake_view::m3::m3_model_matrix([10.0, 2.0, -5.0], 0, 1.0);
+        let hand_bone_zup = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.2, 0.3, 0.5, 1.0],
+        ];
+        let wacs_bone_zup = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [-0.369_004, 0.0, -0.738_008, 1.0],
+        ];
+
+        let (child_mesh_world, child_lpgr_world) =
+            attached_child_world_matrices(root_world, root_world, hand_bone_zup, 1.3, 0.001);
+        let mesh_col0_len = (child_mesh_world[0][0].powi(2)
+            + child_mesh_world[0][1].powi(2)
+            + child_mesh_world[0][2].powi(2))
+        .sqrt();
+        assert!(
+            (mesh_col0_len - 1300.0).abs() < 1e-2,
+            "mesh transform keeps parent_scale/child_scale = 1300.0, got {mesh_col0_len}"
+        );
+
+        let lpgr_world = m3_mat4_mul(
+            child_lpgr_world,
+            m3_bone_matrix_yup(wacs_bone_zup, 0.001, 1.0),
+        );
+        let hand_world = m3_mat4_mul(root_world, m3_bone_matrix_yup(hand_bone_zup, 1.3, 1.0));
+        let offset = ((lpgr_world[3][0] - hand_world[3][0]).powi(2)
+            + (lpgr_world[3][1] - hand_world[3][1]).powi(2)
+            + (lpgr_world[3][2] - hand_world[3][2]).powi(2))
+        .sqrt();
+        let expected_offset = (0.369_004_f32.powi(2) + 0.738_008_f32.powi(2)).sqrt() * 0.001;
+        assert!(
+            (offset - expected_offset).abs() < 1e-5,
+            "LPGR offset must use child part.scale ({expected_offset:.6}), got {offset:.6}"
+        );
+
+        let (grandchild_mesh_world, grandchild_lpgr_world) = attached_child_world_matrices(
+            child_mesh_world,
+            child_lpgr_world,
+            wacs_bone_zup,
+            0.001,
+            0.5,
+        );
+        let gc_mesh_col0 = (grandchild_mesh_world[0][0].powi(2)
+            + grandchild_mesh_world[0][1].powi(2)
+            + grandchild_mesh_world[0][2].powi(2))
+        .sqrt();
+        assert!(
+            (gc_mesh_col0 - (1.3 / 0.5)).abs() < 1e-4,
+            "2-level attached mesh inherits root part_scale / grandchild_scale (2.6), got {gc_mesh_col0}"
+        );
+        let gc_lpgr_col0 = (grandchild_lpgr_world[0][0].powi(2)
+            + grandchild_lpgr_world[0][1].powi(2)
+            + grandchild_lpgr_world[0][2].powi(2))
+        .sqrt();
+        assert!(
+            (gc_lpgr_col0 - 1.0).abs() < 1e-5,
+            "2-level attached LPGR basis stays unscaled (1.0), got {gc_lpgr_col0}"
+        );
     }
 }

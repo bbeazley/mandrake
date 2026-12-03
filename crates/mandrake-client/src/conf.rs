@@ -489,6 +489,9 @@ pub const PRESET_KEYS: [(&str, &str); 16] = [
 pub const SOUND_PRESET_KEYS: [(&str, &str); 2] =
     [("sound_3d", "--3d-sound"), ("reverb", "--reverb")];
 
+pub const M3_DISPLAY_PRESET_KEYS: [(&str, &str, &str); 1] =
+    [("ragdolls", "m3_ragdolls", "--m3-ragdolls")];
+
 fn flag_word(item: &toml_edit::Item) -> Option<String> {
     let value = item.as_value()?;
     match value {
@@ -533,8 +536,38 @@ pub fn preset_flags(display: &str) -> (Vec<(&'static str, [String; 2])>, Vec<Str
     table_preset_flags(display, &PRESET_KEYS)
 }
 
+fn table_preset_flags_mapped(
+    table: &str,
+    keys: &[(&'static str, &'static str, &'static str)],
+) -> (Vec<(&'static str, [String; 2])>, Vec<String>) {
+    let mut flags = Vec::new();
+    let mut problems = Vec::new();
+    let Ok(doc) = toml_edit::Document::parse(table.to_owned()) else {
+        return (flags, problems);
+    };
+    for &(key, id, flag) in keys {
+        let Some(item) = doc.as_table().get(key) else {
+            continue;
+        };
+        if item.as_array().is_some_and(|a| a.is_empty()) {
+            continue;
+        }
+        match flag_word(item) {
+            Some(word) => flags.push((id, [flag.to_owned(), word])),
+            None => problems.push(format!("`{key}` must be what {flag} takes")),
+        }
+    }
+    (flags, problems)
+}
+
 pub fn sound_preset_flags(sound: &str) -> (Vec<(&'static str, [String; 2])>, Vec<String>) {
     table_preset_flags(sound, &SOUND_PRESET_KEYS)
+}
+
+pub fn m3_display_preset_flags(
+    m3_display: &str,
+) -> (Vec<(&'static str, [String; 2])>, Vec<String>) {
+    table_preset_flags_mapped(m3_display, &M3_DISPLAY_PRESET_KEYS)
 }
 
 pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
@@ -583,6 +616,11 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
     for p in problems {
         eprintln!("display: {}: {p}; left out", path.display());
     }
+    let m3_display = table_text(&text, &["display", "m3"]);
+    let (m3_flags, m3_problems) = m3_display_preset_flags(&m3_display);
+    for p in m3_problems {
+        eprintln!("display.m3: {}: {p}; left out", path.display());
+    }
     let sound = table_text(&text, &["sound"]);
     let (sound_flags, sound_problems) = sound_preset_flags(&sound);
     for p in sound_problems {
@@ -591,7 +629,11 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
     let program = words.first().cloned().unwrap_or_else(|| "mandrake".into());
     let mut taken: Vec<OsString> = Vec::new();
     let mut from_conf = Vec::new();
-    for (section, section_flags) in [("display", flags), ("sound", sound_flags)] {
+    for (section, section_flags) in [
+        ("display", flags),
+        ("display.m3", m3_flags),
+        ("sound", sound_flags),
+    ] {
         for (id, [flag, word]) in section_flags {
             if matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine) {
                 continue;

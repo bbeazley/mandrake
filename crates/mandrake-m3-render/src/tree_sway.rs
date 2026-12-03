@@ -271,6 +271,7 @@ pub struct TreeSwayInstance {
     model_poss: Vec<[f32; 3]>,
     local_winds: Vec<[f32; 3]>,
     last_stepped_tick: Option<u32>,
+    max_bone_delta: f32,
 }
 
 impl TreeSwayInstance {
@@ -292,6 +293,7 @@ impl TreeSwayInstance {
             model_poss: vec![[0.0; 3]; n],
             local_winds: vec![[0.0; 3]; n],
             last_stepped_tick: None,
+            max_bone_delta: 0.0,
         };
         inst.rebuild_bones(mesh);
         inst.prev_bones.copy_from_slice(&inst.curr_bones);
@@ -308,6 +310,14 @@ impl TreeSwayInstance {
 
     pub fn last_stepped_tick(&self) -> Option<u32> {
         self.last_stepped_tick
+    }
+
+    pub fn max_bone_delta(&self) -> f32 {
+        self.max_bone_delta
+    }
+
+    pub fn has_blast(&self) -> bool {
+        self.blast_force != [0.0; 3]
     }
 
     pub fn apply_explosion_impulse(
@@ -433,6 +443,15 @@ impl TreeSwayInstance {
             }
             self.curr_bones[i] = mat4_from_rot3_row_major_pos(m_rot, m_pos);
         }
+        let mut max_delta = 0.0f32;
+        for (a, b) in self.prev_bones.iter().zip(&self.curr_bones) {
+            for col in 0..4 {
+                for row in 0..4 {
+                    max_delta = max_delta.max((a[col][row] - b[col][row]).abs());
+                }
+            }
+        }
+        self.max_bone_delta = max_delta;
     }
 
     pub fn interpolated_bones(&self, alpha: f32, out: &mut Vec<Mat4Cols>) {
@@ -498,6 +517,15 @@ impl TreeSwayInstance {
             self.model_poss[i] = m_pos;
             self.curr_bones[i] = mat4_from_rot3_row_major_pos(m_rot, m_pos);
         }
+        let mut max_delta = 0.0f32;
+        for (a, b) in self.prev_bones.iter().zip(&self.curr_bones) {
+            for col in 0..4 {
+                for row in 0..4 {
+                    max_delta = max_delta.max((a[col][row] - b[col][row]).abs());
+                }
+            }
+        }
+        self.max_bone_delta = max_delta;
     }
 }
 

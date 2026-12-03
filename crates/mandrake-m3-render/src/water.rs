@@ -503,7 +503,7 @@ impl M3WaterRenderer {
         &mut self,
         queue: &wgpu::Queue,
         mesh: &mandrake_tag::MeshTag,
-        cell_updates: &[(usize, i16, i16)],
+        cell_updates: &[(usize, i32, i16)],
     ) {
         let cw = usize::from(mesh.cell_width);
         let ch = usize::from(mesh.cell_height);
@@ -513,43 +513,41 @@ impl M3WaterRenderer {
         let vw = cw + 1;
         let mut min_v = usize::MAX;
         let mut max_v = 0usize;
-        let mut update_corner =
-            |vc: usize, vr: usize, phys_h: i16, media_h: i16, model_index: i16| {
-                let slot = vr * vw + vc;
-                if let Some(&mapped) = self.vert_map.get(slot)
-                    && mapped != u32::MAX
-                {
-                    let vi = mapped as usize;
-                    if let Some(v) = self.water_vertices.get_mut(vi) {
-                        let new_y = f32::from(media_h) / 512.0;
-                        let new_phys =
-                            (i32::from(phys_h) + i32::from(model_index) + 1) as f32 / 512.0;
-                        if (v.position[1] - new_y).abs() > 1e-6
-                            || (v.phys_height - new_phys).abs() > 1e-6
-                        {
-                            v.position[1] = new_y;
-                            v.phys_height = new_phys;
-                            min_v = min_v.min(vi);
-                            max_v = max_v.max(vi);
-                        }
+        let mut update_corner = |vc: usize, vr: usize, render_h: i32, media_h: i16| {
+            let slot = vr * vw + vc;
+            if let Some(&mapped) = self.vert_map.get(slot)
+                && mapped != u32::MAX
+            {
+                let vi = mapped as usize;
+                if let Some(v) = self.water_vertices.get_mut(vi) {
+                    let new_y = f32::from(media_h) / 512.0;
+                    let new_phys = render_h as f32 / 512.0;
+                    if (v.position[1] - new_y).abs() > 1e-6
+                        || (v.phys_height - new_phys).abs() > 1e-6
+                    {
+                        v.position[1] = new_y;
+                        v.phys_height = new_phys;
+                        min_v = min_v.min(vi);
+                        max_v = max_v.max(vi);
                     }
                 }
-            };
-        for &(cell_idx, phys_h, media_h) in cell_updates {
-            let Some(cell) = mesh.cells.get(cell_idx) else {
+            }
+        };
+        for &(cell_idx, render_h, media_h) in cell_updates {
+            if cell_idx >= mesh.cells.len() {
                 continue;
-            };
+            }
             let c = cell_idx % cw;
             let r = cell_idx / cw;
-            update_corner(c, r, phys_h, media_h, cell.model_index);
+            update_corner(c, r, render_h, media_h);
             if c + 1 == cw {
-                update_corner(cw, r, phys_h, media_h, cell.model_index);
+                update_corner(cw, r, render_h, media_h);
             }
             if r + 1 == ch {
-                update_corner(c, ch, phys_h, media_h, cell.model_index);
+                update_corner(c, ch, render_h, media_h);
             }
             if c + 1 == cw && r + 1 == ch {
-                update_corner(cw, ch, phys_h, media_h, cell.model_index);
+                update_corner(cw, ch, render_h, media_h);
             }
         }
         if min_v <= max_v {
@@ -598,7 +596,7 @@ impl M3WaterRenderer {
     pub fn patch_terrain_ripple_heights(
         vertices: &mut [mandrake_render::TerrainVertex],
         mesh: &mandrake_tag::MeshTag,
-        cell_updates: &[(usize, i16, i16)],
+        cell_updates: &[(usize, i32, i16)],
     ) -> Option<(usize, usize)> {
         let cw = usize::from(mesh.cell_width);
         let ch = usize::from(mesh.cell_height);
@@ -616,13 +614,13 @@ impl M3WaterRenderer {
         let mut max_c = 0usize;
         let mut changed = false;
 
-        for &(cell_idx, phys_h, _media_h) in cell_updates {
-            let Some(cell) = mesh.cells.get(cell_idx) else {
+        for &(cell_idx, render_h, _media_h) in cell_updates {
+            if cell_idx >= mesh.cells.len() {
                 continue;
-            };
+            }
             let c = cell_idx % cw;
             let r = cell_idx / cw;
-            let new_y = (i32::from(phys_h) + i32::from(cell.model_index) + 1) as f32 / 512.0;
+            let new_y = render_h as f32 / 512.0;
             let mut set_v = |vc: usize, vr: usize| {
                 let vi = vr * vw + vc;
                 if (vertices[vi].position[1] - new_y).abs() > 1e-6 {
@@ -813,6 +811,40 @@ mod tests {
         assert!((verts[4].position[1] - 2.0).abs() < 1e-5);
         assert!((verts[8].position[1] - 2.0).abs() < 1e-5);
         assert!((verts[0].position[1] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn patch_terrain_ripple_heights_uses_live_render_height_not_stale_model_index() {
+        let mut mesh = minimal_mesh(2, 2, 4);
+        for cell in &mut mesh.cells {
+            cell.physical_height = 512;
+            cell.model_index = -1;
+        }
+        mesh.cells[0].physical_height = 1305;
+        mesh.cells[0].model_index = -2330;
+
+        let mut verts = Vec::new();
+        for r in 0..=2 {
+            for c in 0..=2 {
+                verts.push(mandrake_render::TerrainVertex {
+                    position: [1.0 - c as f32, 0.0, r as f32 - 1.0],
+                    uv: [0.0, 0.0],
+                    cell_flags: 0,
+                });
+            }
+        }
+        apply_m3_render_heights(&mut verts, &mesh);
+        assert!((verts[0].position[1] - (-2.0)).abs() < 1e-5);
+
+        let unchanged =
+            M3WaterRenderer::patch_terrain_ripple_heights(&mut verts, &mesh, &[(0, -1024, -1152)]);
+        assert_eq!(unchanged, None);
+        assert!((verts[0].position[1] - (-2.0)).abs() < 1e-5);
+
+        let rippled =
+            M3WaterRenderer::patch_terrain_ripple_heights(&mut verts, &mesh, &[(0, -1280, -1152)]);
+        assert_eq!(rippled, Some((0, 0)));
+        assert!((verts[0].position[1] - (-2.5)).abs() < 1e-5);
     }
 
     #[test]

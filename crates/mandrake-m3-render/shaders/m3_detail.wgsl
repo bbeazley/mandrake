@@ -4,6 +4,11 @@ struct M3DetailUniforms {
     uv_offset: array<vec4<f32>, 16>,
 };
 
+struct M3LocalLightsUniforms {
+    count: vec4<u32>,
+    lights: array<PointLight, 60>,
+};
+
 @group(2) @binding(2)
 var t_m3_masks: texture_2d_array<f32>;
 
@@ -15,6 +20,9 @@ var<uniform> m3_detail: M3DetailUniforms;
 
 @group(2) @binding(5)
 var t_m3_lightmap: texture_2d<f32>;
+
+@group(2) @binding(6)
+var<uniform> m3_local_lights: M3LocalLightsUniforms;
 
 fn apply_m3_detail_layer(
     albedo: vec3<f32>,
@@ -70,17 +78,34 @@ fn fs_m3_detail(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     var light = textureSample(t_m3_lightmap, s_m3_masks, in.uv).rgb;
-    let light_count = min(scene.light_params.x, 16u);
-    for (var i = 0u; i < light_count; i = i + 1u) {
-        let lp = scene.lights[i].pos;
-        if (lp.w > 0.001) {
-            let delta = lp.xyz - in.world_pos;
-            let dist_sq = dot(delta, delta);
-            if (dist_sq < lp.w * lp.w) {
-                let dist = sqrt(dist_sq);
-                let lc = scene.lights[i].color;
-                let atten = 1.0 - (dist / lp.w);
-                light += lc.rgb * (lc.w * atten);
+    let m3_light_count = min(m3_local_lights.count.x, 60u);
+    if (m3_light_count > 0u) {
+        for (var i = 0u; i < m3_light_count; i = i + 1u) {
+            let lp = m3_local_lights.lights[i].pos;
+            if (lp.w > 0.001) {
+                let delta = lp.xyz - in.world_pos;
+                let dist_sq = dot(delta, delta);
+                if (dist_sq < lp.w * lp.w) {
+                    let dist = sqrt(dist_sq);
+                    let lc = m3_local_lights.lights[i].color;
+                    let atten = 1.0 - (dist / lp.w);
+                    light += lc.rgb * (lc.w * atten);
+                }
+            }
+        }
+    } else {
+        let light_count = min(scene.light_params.x, 16u);
+        for (var i = 0u; i < light_count; i = i + 1u) {
+            let lp = scene.lights[i].pos;
+            if (lp.w > 0.001) {
+                let delta = lp.xyz - in.world_pos;
+                let dist_sq = dot(delta, delta);
+                if (dist_sq < lp.w * lp.w) {
+                    let dist = sqrt(dist_sq);
+                    let lc = scene.lights[i].color;
+                    let atten = 1.0 - (dist / lp.w);
+                    light += lc.rgb * (lc.w * atten);
+                }
             }
         }
     }

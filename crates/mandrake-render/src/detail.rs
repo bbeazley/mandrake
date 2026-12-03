@@ -456,6 +456,11 @@ impl LandscapeDetail {
 
     pub fn mip_chain(&self, i: usize) -> Vec<(u32, u32, Vec<u8>)> {
         let (w, h) = self.array_size();
+        self.mip_chain_at(i, w, h)
+    }
+
+    pub fn mip_chain_at(&self, i: usize, target_w: u32, target_h: u32) -> Vec<(u32, u32, Vec<u8>)> {
+        let (w, h) = (target_w.max(1), target_h.max(1));
         let t = &self.textures[i].1;
         let mut rgba: Vec<u8> = t
             .rgb
@@ -477,6 +482,49 @@ impl LandscapeDetail {
 }
 
 pub const DETAIL_TEXTURE_ANISOTROPY: u16 = 8;
+
+pub const DETAIL_ARRAY_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+const LARGE_TEXTURE_LOG_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+
+pub fn estimated_rgba8_mip_array_bytes(width: u32, height: u32, layers: u32) -> (u32, u64) {
+    let mut w = width.max(1);
+    let mut h = height.max(1);
+    let mut mips = 0u32;
+    let mut per_layer = 0u64;
+    loop {
+        mips += 1;
+        per_layer =
+            per_layer.saturating_add(u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4));
+        if w == 1 && h == 1 {
+            break;
+        }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    (mips, per_layer.saturating_mul(u64::from(layers.max(1))))
+}
+
+pub fn bounded_detail_array_size(
+    raw_width: u32,
+    raw_height: u32,
+    layers: u32,
+    max_dim: u32,
+    max_bytes: u64,
+) -> (u32, u32) {
+    let dim_limit = max_dim.max(1);
+    let mut w = raw_width.max(1);
+    let mut h = raw_height.max(1);
+    while (w > dim_limit
+        || h > dim_limit
+        || estimated_rgba8_mip_array_bytes(w, h, layers).1 > max_bytes)
+        && (w > 1 || h > 1)
+    {
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    (w, h)
+}
 
 pub struct DetailTextures {
     pub texture: wgpu::Texture,
@@ -514,9 +562,42 @@ impl DetailTextures {
         layout: &wgpu::BindGroupLayout,
         detail: &LandscapeDetail,
     ) -> Self {
-        let (w, h) = detail.array_size();
+        let (raw_w, raw_h) = detail.array_size();
         let layers = detail.textures.len().max(1) as u32;
-        let mips = 32 - w.max(h).leading_zeros();
+        let max_dim = device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_MIP_TEXTURE_DIM);
+        let (w, h) =
+            bounded_detail_array_size(raw_w, raw_h, layers, max_dim, DETAIL_ARRAY_MAX_BYTES);
+        let (mips, est_bytes) = estimated_rgba8_mip_array_bytes(w, h, layers);
+        if (w, h) != (raw_w, raw_h) {
+            let (_, raw_bytes) = estimated_rgba8_mip_array_bytes(raw_w, raw_h, layers);
+            tracing::warn!(
+                "Detail Texture Array {}x{}x{} (est={:.1} MiB) exceeds single-array budget; \
+                 capping layer dimensions to {}x{}x{} (mips={}, est={:.1} MiB)",
+                raw_w,
+                raw_h,
+                layers,
+                raw_bytes as f64 / (1024.0 * 1024.0),
+                w,
+                h,
+                layers,
+                mips,
+                est_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+        if est_bytes > LARGE_TEXTURE_LOG_THRESHOLD_BYTES {
+            tracing::info!(
+                "Allocating large GPU texture 'Detail Texture Array': {}x{}x{}, mips={}, \
+                 format=Rgba8Unorm, est={:.1} MiB",
+                w,
+                h,
+                layers,
+                mips,
+                est_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Detail Texture Array"),
             size: wgpu::Extent3d {
@@ -531,8 +612,10 @@ impl DetailTextures {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        let mut pending_upload_bytes = 0u64;
         for i in 0..detail.textures.len() {
-            for (level, (lw, lh, data)) in detail.mip_chain(i).into_iter().enumerate() {
+            for (level, (lw, lh, data)) in detail.mip_chain_at(i, w, h).into_iter().enumerate() {
+                pending_upload_bytes = pending_upload_bytes.saturating_add(data.len() as u64);
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &texture,
@@ -556,6 +639,10 @@ impl DetailTextures {
                         depth_or_array_layers: 1,
                     },
                 );
+            }
+            if pending_upload_bytes >= LARGE_TEXTURE_LOG_THRESHOLD_BYTES {
+                queue.submit(std::iter::empty());
+                pending_upload_bytes = 0;
             }
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -628,5 +715,37 @@ mod tests {
         assert_eq!((chain[1].0, chain[1].1), (2, 2));
         assert_eq!((chain[2].0, chain[2].1), (1, 1));
         assert_eq!(chain[2].2, vec![128, 128, 128, 128]);
+    }
+
+    #[test]
+    fn bounded_detail_array_keeps_stock_and_hd_native_while_capping_outliers() {
+        assert_eq!(
+            bounded_detail_array_size(512, 512, 127, 8192, DETAIL_ARRAY_MAX_BYTES),
+            (512, 512)
+        );
+        assert_eq!(
+            bounded_detail_array_size(1024, 1024, 40, 8192, DETAIL_ARRAY_MAX_BYTES),
+            (1024, 1024)
+        );
+        assert_eq!(
+            bounded_detail_array_size(2048, 2048, 12, 8192, DETAIL_ARRAY_MAX_BYTES),
+            (2048, 2048)
+        );
+
+        let capped = bounded_detail_array_size(4096, 4096, 31, 8192, DETAIL_ARRAY_MAX_BYTES);
+        assert_eq!(capped, (1024, 1024));
+        assert!(
+            estimated_rgba8_mip_array_bytes(capped.0, capped.1, 31).1 <= DETAIL_ARRAY_MAX_BYTES
+        );
+
+        let dim_capped = bounded_detail_array_size(8192, 4096, 1, 4096, DETAIL_ARRAY_MAX_BYTES);
+        assert_eq!(dim_capped, (4096, 2048));
+    }
+
+    #[test]
+    fn estimated_rgba8_mip_array_bytes_sums_full_chain() {
+        let (mips, bytes) = estimated_rgba8_mip_array_bytes(4, 4, 2);
+        assert_eq!(mips, 3);
+        assert_eq!(bytes, ((16 + 4 + 1) * 4) * 2);
     }
 }

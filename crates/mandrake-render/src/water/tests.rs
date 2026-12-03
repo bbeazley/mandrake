@@ -664,6 +664,121 @@ fn update_floor_updates_smooth_floor_texture() {
     assert!((read_smooth_texel_0(&water) - 2.0).abs() < 1e-3);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn enhanced_water_init_fits_in_1mb_stack() {
+    use std::task::{Context, Poll, Waker};
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    assert!(
+        std::mem::size_of::<WaterShading>() <= 2048,
+        "WaterShading grew to {} bytes",
+        std::mem::size_of::<WaterShading>()
+    );
+
+    let handle = std::thread::Builder::new()
+        .name("water-1mb-stack".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let module = naga::front::wgsl::parse_str(WaterShading::SHADER_SRC)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(WaterShading::SHADER_SRC)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::default(),
+            )
+            .validate(&module)
+            .expect("water shader validates");
+
+            let mut synth = synthetic_mesh(96, 96, |c, r| {
+                if (20..76).contains(&c) && (20..76).contains(&r) {
+                    -512
+                } else {
+                    256
+                }
+            });
+            for r in 20..76 {
+                for c in 20..76 {
+                    let cell = &mut synth.cells[r * 96 + c];
+                    cell.flags = 0x0800 | 0x1000;
+                    cell.media_height = 0;
+                }
+            }
+
+            let mut meshes = vec![("synthetic".to_string(), synth)];
+            for (name, id) in [("willow_creek", b"00tm"), ("salvation", b"cr01")] {
+                if let Some((mesh, _, _)) = mandrake_view::water::bed::stock_map(id) {
+                    meshes.push((name.to_string(), mesh));
+                }
+            }
+
+            for (name, mesh) in &meshes {
+                let (w, h, info) = grid_info(mesh, 0);
+                let cov = coverage(&info, (w as usize, h as usize), mesh);
+                assert_eq!(cov.len(), (w * h) as usize, "{name}");
+                let shelter =
+                    ShelterMap::new(&info, (w, h), WaterSettings::default().meters_per_cell);
+                let fetch = shelter.fetch(0.5, 0.8);
+                assert_eq!(fetch.len(), (w * h * 4) as usize, "{name}");
+                let smooth = upsample_smooth_floor(w, h, &info);
+                let (sw, sh) = smooth_floor_dims(w, h);
+                assert_eq!(smooth.len(), (sw * sh) as usize, "{name}");
+            }
+
+            let instance = wgpu::Instance::default();
+            let Ok(adapter) =
+                block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            else {
+                return;
+            };
+            let Ok((device, queue)) =
+                block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            else {
+                return;
+            };
+            let config = crate::pipeline::RenderPipelineConfig {
+                target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                depth_format: Some(wgpu::TextureFormat::Depth32Float),
+                width: 64,
+                height: 64,
+            };
+            let terrain = TerrainRenderer::new(&device, &queue, &config);
+            let billboards = crate::billboard::BillboardRenderer::new(&device, &queue, &config);
+            let surface = MediaSurface {
+                mesh_flags: 0,
+                wobble: MediaWobble::default(),
+            };
+            let settings = WaterSettings::default();
+            for (_name, mesh) in &meshes {
+                let mut water = WaterShading::new(
+                    &device,
+                    &queue,
+                    &terrain,
+                    mesh,
+                    1.0,
+                    surface,
+                    &settings,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    &billboards,
+                );
+                water.set_wind(&queue, 0.0, Some([10 * 65536, 0, 0]));
+                water.flush_waves(&queue);
+            }
+        })
+        .expect("spawn 1 MB stack thread");
+    handle
+        .join()
+        .expect("enhanced water init overflowed 1 MB stack");
+}
+
 #[test]
 #[ignore = "needs the game data; run with --ignored --nocapture"]
 fn stock_maps_report() {

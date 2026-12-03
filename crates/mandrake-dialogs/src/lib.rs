@@ -18,8 +18,8 @@ pub use mandrake_view::interface_picture::{
 use std::cell::OnceCell;
 
 use mandrake_session::{FrameInput, FrameOutput, FrontEnd, Screen, UiEvent};
+use mandrake_tag::TagLookup;
 use mandrake_tag::font::Bitmap32;
-use mandrake_tag::{Rect, TagLookup};
 
 use crate::canvas::CanvasFit;
 use crate::core::DialogStack;
@@ -41,8 +41,7 @@ pub struct EngineDialogs {
     tick: Option<u64>,
     revision: u64,
     static_revision: u64,
-    static_composed: Option<u64>,
-    prologue_scroll: Option<(Rect, f32, i32, bool)>,
+    static_composed: Option<(u64, (u32, u32))>,
     hints_scale: f64,
     menu_filter: InterfaceFilter,
     last_full_art: Option<(Bitmap32, (u32, u32))>,
@@ -70,7 +69,6 @@ impl EngineDialogs {
             revision: 0,
             static_revision: 0,
             static_composed: None,
-            prologue_scroll: None,
             hints_scale: 1.5,
             menu_filter: InterfaceFilter::default(),
             last_full_art: None,
@@ -128,56 +126,71 @@ impl EngineDialogs {
     }
 
     fn full_art_dialog(&self) -> Option<&core::Dialog> {
-        let top = self.stack.top()?;
-        if matches!(
-            top.id,
-            screens::briefing::PRDI | screens::postgame::EPDI | screens::campaign_end::INGE
-        ) && ((top.bounds().width() as u32) < self.canvas_size.0
-            || (top.bounds().height() as u32) < self.canvas_size.1)
-        {
-            Some(top)
-        } else {
-            None
+        if self.kind.is_some_and(ScreenKind::over_the_game) {
+            return None;
         }
+        let bottom = self.stack.bottom()?;
+        if matches!(
+            bottom.id,
+            screens::briefing::PRDI
+                | screens::postgame::EPDI
+                | screens::campaign_end::INGE
+                | screens::lobby::NE1
+                | screens::game_options::NGP
+                | screens::net_postgame::ENDI
+                | screens::net_postgame::END
+        ) {
+            let bounds = bottom.bounds();
+            let dialog_size = (bounds.width().max(1) as u32, bounds.height().max(1) as u32);
+            if dialog_size != self.canvas_size {
+                return Some(bottom);
+            }
+        }
+        None
+    }
+
+    fn active_menu_canvas(&self, window_size: (u32, u32)) -> (u32, u32) {
+        if let Some(d) = self.full_art_dialog() {
+            let bounds = d.bounds();
+            let dialog_size = (bounds.width().max(1) as u32, bounds.height().max(1) as u32);
+            if window_size != self.canvas_size
+                || dialog_size.0 > self.canvas_size.0
+                || dialog_size.1 > self.canvas_size.1
+            {
+                return dialog_size;
+            }
+        }
+        self.canvas_size
+    }
+
+    fn use_last_full_art(&self, window_size: (u32, u32)) -> Option<&(Bitmap32, (u32, u32))> {
+        if self.kind != Some(ScreenKind::Loading) {
+            return None;
+        }
+        let saved @ (_, dialog_size) = self.last_full_art.as_ref()?;
+        (window_size != self.canvas_size
+            || dialog_size.0 > self.canvas_size.0
+            || dialog_size.1 > self.canvas_size.1)
+            .then_some(saved)
     }
 
     pub fn picture(&mut self, size: (u32, u32)) -> InterfacePicture<'_> {
-        self.window = size;
+        if self.window != size {
+            self.window = size;
+            self.canvas.take();
+        }
         if self.kind.is_some_and(|kind| !kind.over_the_game()) {
-            self.compose_static();
-            let prologue = self.stack.iter().find_map(|d| d.gpu_prologue());
-            if let Some(d) = self.full_art_dialog()
-                && size != self.canvas_size
-            {
-                let bounds = d.bounds();
-                let dialog_size = (bounds.width() as u32, bounds.height() as u32);
-                let scroll = self.prologue_scroll.map(|(rect, s, str, in_view)| {
-                    (
-                        Rect::new(
-                            rect.top - bounds.top,
-                            rect.left - bounds.left,
-                            rect.bottom - bounds.top,
-                            rect.right - bounds.left,
-                        ),
-                        s,
-                        str,
-                        in_view,
-                    )
-                });
-                InterfacePicture::Menu(MenuCanvas {
-                    canvas: d.bitmap(),
-                    revision: self.static_revision,
-                    size: dialog_size,
-                    backdrop: None,
-                    prologue: prologue.map(|(_, p)| p),
-                    scroll,
-                    fade_to_black: 0.0,
-                })
-            } else if self.kind == Some(ScreenKind::Loading)
-                && size != self.canvas_size
-                && let Some((bitmap, dialog_size)) = &self.last_full_art
-            {
-                InterfacePicture::Menu(MenuCanvas {
+            let use_saved = self.use_last_full_art(size).is_some();
+            if !use_saved {
+                let canvas_size = self.active_menu_canvas(size);
+                if self.kind != Some(ScreenKind::Loading) {
+                    self.stack
+                        .place((canvas_size.0 as i32, canvas_size.1 as i32));
+                    self.compose_static(canvas_size);
+                }
+            }
+            if let Some((bitmap, dialog_size)) = self.use_last_full_art(size) {
+                return InterfacePicture::Menu(MenuCanvas {
                     canvas: bitmap,
                     revision: self.static_revision,
                     size: *dialog_size,
@@ -185,18 +198,24 @@ impl EngineDialogs {
                     prologue: None,
                     scroll: None,
                     fade_to_black: 0.0,
-                })
-            } else {
-                InterfacePicture::Menu(MenuCanvas {
-                    canvas: &self.static_canvas,
-                    revision: self.static_revision,
-                    size: self.canvas_size,
-                    backdrop: None,
-                    prologue: prologue.map(|(_, p)| p),
-                    scroll: self.prologue_scroll,
-                    fade_to_black: 0.0,
-                })
+                });
             }
+            let canvas_size = self.active_menu_canvas(size);
+            let prologue = self.stack.iter().find_map(|d| d.gpu_prologue());
+            let scroll = if self.kind != Some(ScreenKind::Loading) {
+                prologue.map(|(rect, p)| (rect, p.scroll, p.strength, p.is_in_view(rect.height())))
+            } else {
+                None
+            };
+            InterfacePicture::Menu(MenuCanvas {
+                canvas: &self.static_canvas,
+                revision: self.static_revision,
+                size: canvas_size,
+                backdrop: None,
+                prologue: prologue.map(|(_, p)| p),
+                scroll,
+                fade_to_black: 0.0,
+            })
         } else {
             self.stack.place((size.0 as i32, size.1 as i32));
             InterfacePicture::Layers {
@@ -242,26 +261,15 @@ impl EngineDialogs {
                 })
                 .collect(),
             Some(_) => {
-                if let Some(d) = self.full_art_dialog()
-                    && self.window != self.canvas_size
-                {
-                    let b = d.bounds();
-                    let fit = CanvasFit::new(self.window, (b.width() as u32, b.height() as u32));
-                    vec![Layer {
-                        bitmap: d.bitmap(),
-                        dst: [fit.origin.0, fit.origin.1, fit.size.0, fit.size.1],
-                    }]
-                } else if self.kind == Some(ScreenKind::Loading)
-                    && self.window != self.canvas_size
-                    && let Some((bitmap, size)) = &self.last_full_art
-                {
-                    let fit = CanvasFit::new(self.window, *size);
+                if let Some((bitmap, dialog_size)) = self.use_last_full_art(self.window) {
+                    let fit = CanvasFit::new(self.window, *dialog_size);
                     vec![Layer {
                         bitmap,
                         dst: [fit.origin.0, fit.origin.1, fit.size.0, fit.size.1],
                     }]
                 } else {
-                    let fit = CanvasFit::new(self.window, self.canvas_size);
+                    let size = self.active_menu_canvas(self.window);
+                    let fit = CanvasFit::new(self.window, size);
                     vec![Layer {
                         bitmap: self.canvas(),
                         dst: [fit.origin.0, fit.origin.1, fit.size.0, fit.size.1],
@@ -272,26 +280,30 @@ impl EngineDialogs {
         }
     }
 
-    fn compose_static(&mut self) {
-        if self.static_composed == Some(self.static_revision) {
+    fn compose_static(&mut self, size: (u32, u32)) {
+        if self.static_composed == Some((self.static_revision, size)) {
             return;
         }
-        self.static_canvas.pixels.fill(CANVAS_BLACK);
+        if self.static_canvas.width != size.0 as i32 || self.static_canvas.height != size.1 as i32 {
+            self.static_canvas = Bitmap32::new(size.0 as i32, size.1 as i32, CANVAS_BLACK);
+        } else {
+            self.static_canvas.pixels.fill(CANVAS_BLACK);
+        }
         for d in self.stack.iter() {
             core::blit(&mut self.static_canvas, d.bounds(), d.bitmap());
         }
-        self.static_composed = Some(self.static_revision);
+        self.static_composed = Some((self.static_revision, size));
     }
 
     fn render_canvas(&self) -> Bitmap32 {
-        let mut bitmap = if self.static_composed == Some(self.static_revision) {
+        if let Some((bitmap, _)) = self.use_last_full_art(self.window) {
+            return bitmap.clone();
+        }
+        let size = self.active_menu_canvas(self.window);
+        let mut bitmap = if self.static_composed == Some((self.static_revision, size)) {
             self.static_canvas.clone()
         } else {
-            let mut b = Bitmap32::new(
-                self.canvas_size.0 as i32,
-                self.canvas_size.1 as i32,
-                CANVAS_BLACK,
-            );
+            let mut b = Bitmap32::new(size.0 as i32, size.1 as i32, CANVAS_BLACK);
             for d in self.stack.iter() {
                 core::blit(&mut b, d.bounds(), d.bitmap());
             }
@@ -308,24 +320,29 @@ impl EngineDialogs {
 impl FrontEnd for EngineDialogs {
     fn frame(&mut self, screen: &Screen<'_>, input: &FrameInput<'_>) -> FrameOutput {
         let mut out = FrameOutput::default();
-        self.window = input.size;
+        if self.window != input.size {
+            self.window = input.size;
+            self.canvas.take();
+        }
         let kind = ScreenKind::of(screen);
         let over_the_game = kind.over_the_game();
-        let screen_size = if over_the_game {
-            input.size
-        } else {
-            self.canvas_size
-        };
-        self.stack
-            .place((screen_size.0 as i32, screen_size.1 as i32));
         if self.kind != Some(kind) {
             if kind == ScreenKind::Loading {
                 if let Some(d) = self.full_art_dialog() {
                     let bounds = d.bounds();
-                    let dialog_size = (bounds.width() as u32, bounds.height() as u32);
-                    self.last_full_art = Some((d.bitmap().clone(), dialog_size));
+                    let dialog_size = (bounds.width().max(1) as u32, bounds.height().max(1) as u32);
+                    self.stack
+                        .place((dialog_size.0 as i32, dialog_size.1 as i32));
+                    let mut full_art =
+                        Bitmap32::new(dialog_size.0 as i32, dialog_size.1 as i32, CANVAS_BLACK);
+                    for dialog in self.stack.iter() {
+                        core::blit(&mut full_art, dialog.bounds(), dialog.bitmap());
+                    }
+                    self.last_full_art = Some((full_art, dialog_size));
                 }
-                self.compose_static();
+                self.stack
+                    .place((self.canvas_size.0 as i32, self.canvas_size.1 as i32));
+                self.compose_static(self.canvas_size);
             }
             self.stack.clear();
             self.open = screens::open(screen, &mut self.res, &mut self.stack);
@@ -336,28 +353,21 @@ impl FrontEnd for EngineDialogs {
                 self.last_full_art = None;
                 self.canvas.take();
             }
-            self.stack
-                .place((screen_size.0 as i32, screen_size.1 as i32));
         }
-        let is_full_art = self.full_art_dialog().is_some() && input.size != self.canvas_size;
-        let fit = if is_full_art {
-            let b = self.full_art_dialog().unwrap().bounds();
-            CanvasFit::new(input.size, (b.width() as u32, b.height() as u32))
+        let screen_size = if over_the_game {
+            input.size
         } else {
-            CanvasFit::new(input.size, self.canvas_size)
+            self.active_menu_canvas(input.size)
         };
+        self.stack
+            .place((screen_size.0 as i32, screen_size.1 as i32));
+        let fit = CanvasFit::new(input.size, screen_size);
         let mut hits = Vec::new();
         self.stack.set_shift_held(input.shift_held);
         for event in input.events {
             let event = match *event {
                 UiEvent::PointerMoved { x, y } if !over_the_game => {
-                    let (x, y) = if is_full_art {
-                        let (dx, dy) = fit.to_canvas(x, y);
-                        let b = self.full_art_dialog().unwrap().bounds();
-                        (b.left + dx, b.top + dy)
-                    } else {
-                        fit.to_canvas(x, y)
-                    };
+                    let (x, y) = fit.to_canvas(x, y);
                     UiEvent::PointerMoved { x, y }
                 }
                 UiEvent::PointerMoved { x, y } => {
@@ -407,12 +417,6 @@ impl FrontEnd for EngineDialogs {
         }
         if static_dirty {
             self.static_revision = self.revision;
-        }
-        if kind != ScreenKind::Loading {
-            self.prologue_scroll = self.stack.iter().find_map(|d| {
-                d.gpu_prologue()
-                    .map(|(rect, p)| (rect, p.scroll, p.strength, p.is_in_view(rect.height())))
-            });
         }
         out
     }

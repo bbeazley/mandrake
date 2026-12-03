@@ -140,6 +140,8 @@ pub struct M3SelectedUnitSummary {
     pub description: Option<String>,
     pub portrait_tag: Option<FourCC>,
     pub total_kills: u32,
+    pub experience: u32,
+    pub levels_survived: u8,
     pub is_veteran: bool,
     pub single_selection: bool,
     pub ammo_icon: Option<(FourCC, u16)>,
@@ -148,20 +150,33 @@ pub struct M3SelectedUnitSummary {
 pub const M3_SUBTITLE_HOLD_TICKS: u32 = 90;
 pub const M3_SUBTITLE_FADE_TICKS: u32 = 15;
 pub const M3_SUBTITLE_TOTAL_TICKS: u32 = M3_SUBTITLE_HOLD_TICKS + M3_SUBTITLE_FADE_TICKS;
+pub const M3_DIALOGUE_HISTORY_MAX: usize = 200;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct M3SubtitleTracker {
     text: Option<String>,
     start_tick: u32,
+    history: Vec<String>,
 }
 
 impl M3SubtitleTracker {
     pub fn push(&mut self, tick: u32, text: impl Into<String>) {
         let text = text.into();
-        if !text.is_empty() {
-            self.text = Some(text);
-            self.start_tick = tick;
+        if text.trim().is_empty() {
+            return;
         }
+        if self.history.last().map(String::as_str) != Some(text.as_str()) {
+            if self.history.len() >= M3_DIALOGUE_HISTORY_MAX {
+                self.history.remove(0);
+            }
+            self.history.push(text.clone());
+        }
+        self.text = Some(text);
+        self.start_tick = tick;
+    }
+
+    pub fn history(&self) -> &[String] {
+        &self.history
     }
 
     pub fn current(&self, now_tick: u32) -> Option<(&str, u8)> {
@@ -288,6 +303,9 @@ pub struct M3HudState {
     pub selected_summary: Option<M3SelectedUnitSummary>,
     pub subtitle: Option<String>,
     pub subtitle_alpha: u8,
+    pub dialogue_history: Vec<String>,
+    pub dialogue_history_open: bool,
+    pub dialogue_history_scroll: usize,
     pub event_banner: Option<String>,
     pub console_prompt: Option<(String, String)>,
     pub popup: Option<M3HudPopup>,
@@ -319,6 +337,9 @@ impl Default for M3HudState {
             selected_summary: None,
             subtitle: None,
             subtitle_alpha: 255,
+            dialogue_history: Vec::new(),
+            dialogue_history_open: false,
+            dialogue_history_scroll: 0,
             event_banner: None,
             console_prompt: None,
             popup: None,
@@ -395,6 +416,8 @@ pub enum M3HudAction {
     Consumed,
     TogglePause,
     ToggleHints,
+    ToggleDialogueHistory,
+    ScrollDialogueHistory(i32),
     ToggleOverheadMap,
     ToggleMinimapPen,
     ClearMinimapDrawings,
@@ -410,6 +433,9 @@ pub enum M3HudAction {
 enum HudButton {
     Pause,
     Hints,
+    HistoryToggle,
+    HistoryScrollUp,
+    HistoryScrollDown,
     MapToggle,
     MapPencil,
     MapEraser,
@@ -540,6 +566,7 @@ pub struct M3HudLayout {
     pub top_bar: Rect,
     pub pause_button: Rect,
     pub hints_button: Rect,
+    pub history_toggle_button: Rect,
     pub unit_set_bar: Rect,
     pub unit_set_buttons: Vec<Rect>,
     pub map_bar: Rect,
@@ -579,11 +606,20 @@ impl M3HudLayout {
         let scale = (vw as f32 / 640.0).clamp(0.5, 1.0);
 
         let top_h = scale_px(defs.top_bar_height, scale).max(48);
+        let left_w = scale_px(defs.left_cap_width, scale);
         let right_w = scale_px(defs.right_bar_width, scale).max(48);
         let top_bar = Rect::new(0, 0, top_h, vw);
         let right_x = vw - right_w;
         let pause_button = scale_rect(defs.pause_rect, right_x, 0, scale);
         let hints_button = scale_rect(defs.hints_rect, right_x, 0, scale);
+        let scroll_w = scale_px(SCROLLBAR_WIDTH, scale).max(10);
+        let scroll_left = (right_x - scroll_w).max(left_w);
+        let history_toggle_button = Rect::new(
+            scale_px(25, scale),
+            scroll_left,
+            scale_px(41, scale).max(scale_px(25, scale) + 12),
+            right_x.max(scroll_left + 1),
+        );
 
         let unsb_w = scale_px(defs.unit_set_rect.width(), scale);
         let unsb_h = scale_px(defs.unit_set_rect.height(), scale).max(14);
@@ -660,6 +696,7 @@ impl M3HudLayout {
             top_bar,
             pause_button,
             hints_button,
+            history_toggle_button,
             unit_set_bar,
             unit_set_buttons,
             map_bar,
@@ -713,6 +750,50 @@ impl M3HudLayout {
         ))
     }
 
+    pub fn dialogue_history_panel_rect(
+        &self,
+        status_bar_visible: bool,
+        overhead_map_visible: bool,
+    ) -> Rect {
+        let vw = self.viewport.0.max(1) as i32;
+        let vh = self.viewport.1.max(1) as i32;
+        let s = self.scale;
+        let gap = scale_px(8, s).max(4);
+        let left = if vw >= 800 {
+            scale_px(LEFT_CAP_BASE_WIDTH, s)
+        } else {
+            scale_px(16, s).max(4)
+        };
+        let main_right = self.history_toggle_button.right.min(vw - gap);
+        let right = if overhead_map_visible {
+            (self.minimap.left - gap).min(main_right)
+        } else {
+            main_right
+        }
+        .max((left + 160).min(vw - gap));
+        let mut top = self.unit_set_bar.bottom + gap;
+        if status_bar_visible && left < self.status_bar.right + gap {
+            top = top.max(self.status_bar.bottom + gap);
+        }
+        let max_bottom = (self.subtitle_bar.top - gap).max(top + 60);
+        let available_h = (max_bottom - top).max(60);
+        let target_h = ((vh * 40) / 100).clamp(160, 340).min(available_h);
+        Rect::new(top, left, top + target_h, right)
+    }
+
+    pub fn dialogue_history_scroll_buttons(panel: Rect, scale: f32) -> (Rect, Rect) {
+        let border_r = scale_px(6, scale).max(3);
+        let sb_w = scale_px(SCROLLBAR_WIDTH, scale).max(10);
+        let sb_h = scale_px(16, scale).max(12);
+        let sb_right = (panel.right - border_r).max(panel.left + sb_w);
+        let sb_left = (sb_right - sb_w).max(panel.left);
+        let up_top = panel.top + scale_px(32, scale).max(24);
+        let up = Rect::new(up_top, sb_left, up_top + sb_h, sb_right);
+        let down_bottom = (panel.bottom - scale_px(16, scale).max(10)).max(up.bottom + sb_h);
+        let down = Rect::new(down_bottom - sb_h, sb_left, down_bottom, sb_right);
+        (up, down)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn hit_test_window(
         &self,
@@ -744,11 +825,34 @@ impl M3HudLayout {
         cell_width: u16,
         cell_height: u16,
     ) -> M3HudAction {
+        self.hit_test_with_history(
+            x,
+            y,
+            overhead_map_visible,
+            status_bar_visible,
+            false,
+            cell_width,
+            cell_height,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit_test_with_history(
+        &self,
+        x: f32,
+        y: f32,
+        overhead_map_visible: bool,
+        status_bar_visible: bool,
+        dialogue_history_open: bool,
+        cell_width: u16,
+        cell_height: u16,
+    ) -> M3HudAction {
         self.hit_test_with_minimap(
             x,
             y,
             overhead_map_visible,
             status_bar_visible,
+            dialogue_history_open,
             cell_width,
             cell_height,
             None,
@@ -762,6 +866,7 @@ impl M3HudLayout {
         y: f32,
         overhead_map_visible: bool,
         status_bar_visible: bool,
+        dialogue_history_open: bool,
         cell_width: u16,
         cell_height: u16,
         minimap_view: Option<MinimapView>,
@@ -774,6 +879,9 @@ impl M3HudLayout {
         }
         if self.hints_button.contains(ix, iy) {
             return M3HudAction::ToggleHints;
+        }
+        if self.history_toggle_button.contains(ix, iy) {
+            return M3HudAction::ToggleDialogueHistory;
         }
         if self.top_bar.contains(ix, iy) {
             return M3HudAction::Consumed;
@@ -808,6 +916,19 @@ impl M3HudLayout {
         }
         if self.map_bar.contains(ix, iy) {
             return M3HudAction::Consumed;
+        }
+        if dialogue_history_open {
+            let panel = self.dialogue_history_panel_rect(status_bar_visible, overhead_map_visible);
+            let (up_btn, down_btn) = Self::dialogue_history_scroll_buttons(panel, self.scale);
+            if up_btn.contains(ix, iy) {
+                return M3HudAction::ScrollDialogueHistory(1);
+            }
+            if down_btn.contains(ix, iy) {
+                return M3HudAction::ScrollDialogueHistory(-1);
+            }
+            if panel.contains(ix, iy) {
+                return M3HudAction::Consumed;
+            }
         }
         if status_bar_visible && self.status_bar.contains(ix, iy) {
             return M3HudAction::Consumed;
@@ -1158,6 +1279,8 @@ pub struct M3SelectedUnitInfo<'a> {
     pub vitality: i16,
     pub max_vitality: i16,
     pub kills: u32,
+    pub experience: i16,
+    pub levels_survived: u8,
 }
 
 pub fn format_selected_unit_summary(
@@ -1193,13 +1316,16 @@ pub fn format_selected_unit_summary(
         } else {
             None
         };
+        let experience = u.experience.max(0) as u32;
         return Some(M3SelectedUnitSummary {
             heading,
             details,
             description,
             portrait_tag: u.portrait_tag,
             total_kills: u.kills,
-            is_veteran: u.kills >= 5,
+            experience,
+            levels_survived: u.levels_survived,
+            is_veteran: u.levels_survived > 0,
             single_selection: true,
             ammo_icon,
         });
@@ -1209,6 +1335,8 @@ pub fn format_selected_unit_summary(
     let mut total_cur: i64 = 0;
     let mut total_max: i64 = 0;
     let mut total_kills: u32 = 0;
+    let mut total_experience: u32 = 0;
+    let mut max_levels_survived: u8 = 0;
     let mut any_veteran = false;
     for u in units {
         if let Some(g) = groups.iter_mut().find(|g| g.0 == u.singular_name) {
@@ -1224,7 +1352,9 @@ pub fn format_selected_unit_summary(
             total_cur += i64::from(u.vitality.clamp(0, u.max_vitality));
         }
         total_kills = total_kills.saturating_add(u.kills);
-        if u.kills >= 5 {
+        total_experience = total_experience.saturating_add(u.experience.max(0) as u32);
+        max_levels_survived = max_levels_survived.max(u.levels_survived);
+        if u.levels_survived > 0 {
             any_veteran = true;
         }
     }
@@ -1268,6 +1398,8 @@ pub fn format_selected_unit_summary(
         description,
         portrait_tag,
         total_kills,
+        experience: total_experience,
+        levels_survived: max_levels_survived,
         is_veteran: any_veteran,
         single_selection: false,
         ammo_icon: None,
@@ -1286,6 +1418,26 @@ fn hud_button_frame(enabled: bool, active: bool, hovered: bool, pressed: bool) -
     }
 }
 
+fn top_bar_experience_icon_sequences(experience: u32, levels_survived: u8) -> Vec<i32> {
+    let mut seqs = Vec::with_capacity(MAX_TOP_BAR_ICONS);
+    if levels_survived > 0 && seqs.len() < MAX_TOP_BAR_ICONS {
+        seqs.push(SEQ_ICON_VETERAN);
+    }
+    let mut rem = experience;
+    for (value, seq) in [
+        (100, SEQ_ICON_COMET),
+        (25, SEQ_ICON_CROWN),
+        (5, SEQ_ICON_SHIELD1),
+        (1, SEQ_ICON_SWORD1),
+    ] {
+        while rem >= value && seqs.len() < MAX_TOP_BAR_ICONS {
+            seqs.push(seq);
+            rem -= value;
+        }
+    }
+    seqs
+}
+
 fn draw_top_bar_icons(
     bmp: &mut Bitmap32,
     art: Option<&InterfaceArt>,
@@ -1299,20 +1451,13 @@ fn draw_top_bar_icons(
     }
     let mut icons: Vec<(&InterfaceArt, i32)> = Vec::with_capacity(MAX_TOP_BAR_ICONS);
     if let Some(igam) = art {
-        if summary.is_veteran && icons.len() < MAX_TOP_BAR_ICONS {
-            icons.push((igam, SEQ_ICON_VETERAN));
-        }
-        let mut rem = summary.total_kills;
-        for (value, seq) in [
-            (100, SEQ_ICON_COMET),
-            (25, SEQ_ICON_CROWN),
-            (5, SEQ_ICON_SHIELD1),
-            (1, SEQ_ICON_SWORD1),
-        ] {
-            while rem >= value && icons.len() < MAX_TOP_BAR_ICONS {
-                icons.push((igam, seq));
-                rem -= value;
-            }
+        let levels = if summary.levels_survived > 0 {
+            summary.levels_survived
+        } else {
+            u8::from(summary.is_veteran)
+        };
+        for seq in top_bar_experience_icon_sequences(summary.experience, levels) {
+            icons.push((igam, seq));
         }
     }
     let mut drawn_ammo_count = None;
@@ -1421,7 +1566,7 @@ fn load_ammo_icon_arts(archive: &TagArchive) -> HashMap<FourCC, InterfaceArt> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_top_bar_bitmap(
+fn render_top_bar_bitmap_with_history(
     bar_width: i32,
     defs: &M3HudDialogDefs,
     art: Option<&InterfaceArt>,
@@ -1440,8 +1585,11 @@ fn render_top_bar_bitmap(
     pause_pressed: bool,
     hints_hovered: bool,
     hints_pressed: bool,
+    history_hovered: bool,
+    history_pressed: bool,
     paused: bool,
     hints_open: bool,
+    dialogue_history_open: bool,
     inventory_text: Option<&str>,
 ) -> Bitmap32 {
     let w = bar_width.max(defs.left_cap_width + defs.right_bar_width + 1);
@@ -1556,11 +1704,12 @@ fn render_top_bar_bitmap(
         let scroll_left = (main_right - SCROLLBAR_WIDTH).max(main_left);
         let scroll_right = main_right.max(scroll_left + 1);
         if let Some(up_art) = scroll_up_art {
-            blit_scaled_sequence_frame(
+            blit_scroll_arrow(
                 &mut bmp,
                 up_art,
-                0,
-                0,
+                dialogue_history_open,
+                history_hovered,
+                history_pressed,
                 Rect::new(25, scroll_left, 41, scroll_right),
             );
         }
@@ -1947,6 +2096,310 @@ fn render_bottom_bar_bitmap(
         }
     }
     bmp
+}
+
+fn blit_scroll_arrow(
+    bmp: &mut Bitmap32,
+    art: &InterfaceArt,
+    active: bool,
+    hovered: bool,
+    pressed: bool,
+    dst: Rect,
+) {
+    let highlight = active || hovered || pressed;
+    let (seq, frame) = if highlight && art.bitmap(1, 0, 0).is_some() {
+        (1, 0)
+    } else if pressed && art.bitmap(0, 0, 1).is_some() {
+        (0, 1)
+    } else if highlight && art.bitmap(0, 0, 2).is_some() {
+        (0, 2)
+    } else {
+        (0, 0)
+    };
+    blit_scaled_sequence_frame(bmp, art, seq, frame, dst);
+}
+
+fn wrap_dialogue_history_lines(
+    history: &[String],
+    fam: &FontFamily,
+    locale: &TextLocale,
+    text_width: i32,
+) -> Vec<(Vec<u8>, bool)> {
+    let limit = (text_width - 2 * fam.base.margin()).max(1);
+    let mut wrapped = Vec::new();
+    let last_entry = history.len().saturating_sub(1);
+    for (idx, entry) in history.iter().enumerate() {
+        let is_latest = idx == last_entry;
+        let encoded = encode_mac_roman(entry);
+        let mut rest = encoded.as_slice();
+        while !rest.is_empty() {
+            let line = font::wrap_string(fam, STYLE_PLAIN, rest, limit, font::TEXT_WRAP, locale);
+            let count = line.count.clamp(1, rest.len());
+            let printed = &rest[..count];
+            let end = printed
+                .iter()
+                .rposition(|b| !b.is_ascii_whitespace())
+                .map_or(0, |i| i + 1);
+            if end > 0 {
+                wrapped.push((printed[..end].to_vec(), is_latest));
+            }
+            rest = &rest[count..];
+            while rest.first().is_some_and(u8::is_ascii_whitespace) {
+                rest = &rest[1..];
+            }
+        }
+    }
+    wrapped
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_dialogue_history_bitmap(
+    width: i32,
+    height: i32,
+    scale: f32,
+    viewport_width: i32,
+    art: Option<&InterfaceArt>,
+    scroll_up_art: Option<&InterfaceArt>,
+    scroll_down_art: Option<&InterfaceArt>,
+    font_large: Option<&FontFamily>,
+    font_title: Option<&FontFamily>,
+    font_small: Option<&FontFamily>,
+    locale: &TextLocale,
+    history: &[String],
+    scroll_offset: usize,
+    up_hovered: bool,
+    up_pressed: bool,
+    down_hovered: bool,
+    down_pressed: bool,
+) -> (Bitmap32, usize) {
+    const HEADER_H: i32 = 29;
+    const BODY_SRC_TOP: i32 = 29;
+    const BODY_SRC_H: i32 = 60;
+    const BOTTOM_H: i32 = 13;
+    const RAIL_W: i32 = 4;
+
+    let w = width.max(64);
+    let h = height.max(60);
+    let mut bmp = Bitmap32::new(w, h, 0xff10_0c08);
+
+    let mut header_h = HEADER_H.min(h);
+    let mut bottom_h = BOTTOM_H.min((h - header_h).max(0));
+
+    if let Some(igam) = art
+        && let Some((main_b, _)) = igam.bitmap(SEQ_MAIN_BAR, 0, 0)
+        && main_b.width > 0
+        && main_b.height > 0
+    {
+        let tile_w = main_b.width;
+        let src_h = main_b.height;
+        let mut src_main = Bitmap32::new(tile_w, src_h, 0xff00_0000);
+        interface_bitmap::draw_bitmap_from_sequence(
+            &mut src_main,
+            igam,
+            SEQ_MAIN_BAR,
+            0,
+            0,
+            Rect::new(0, 0, src_h, tile_w),
+            placement::LEFT | placement::TOP,
+            0,
+            0,
+        );
+        header_h = HEADER_H.min(src_h).min(h);
+        bottom_h = BOTTOM_H.min(src_h).min((h - header_h).max(0));
+        let body_src_top = BODY_SRC_TOP.min(src_h.saturating_sub(1));
+        let body_src_h = BODY_SRC_H
+            .min(src_h.saturating_sub(body_src_top + bottom_h))
+            .max(1);
+        let body_end = (h - bottom_h).max(header_h);
+
+        for y in 0..h {
+            let sy = if y < header_h {
+                y
+            } else if y < body_end {
+                body_src_top + ((y - header_h) % body_src_h)
+            } else {
+                (src_h - bottom_h + (y - body_end)).clamp(0, src_h - 1)
+            };
+            let srow = (sy * tile_w) as usize;
+            let drow = (y * w) as usize;
+            for x in 0..w {
+                let sx = (x % tile_w) as usize;
+                bmp.pixels[drow + x as usize] = src_main.pixels[srow + sx];
+            }
+        }
+
+        if let Some((rail_b, _)) = igam.bitmap(SEQ_RIGHT_BG, 0, 0)
+            && rail_b.width >= RAIL_W
+            && rail_b.height > 0
+        {
+            let rw = rail_b.width;
+            let rh = rail_b.height;
+            let mut src_rail = Bitmap32::new(rw, rh, 0x0000_0000);
+            interface_bitmap::draw_bitmap_from_sequence(
+                &mut src_rail,
+                igam,
+                SEQ_RIGHT_BG,
+                0,
+                0,
+                Rect::new(0, 0, rh, rw),
+                placement::LEFT | placement::TOP,
+                0,
+                0,
+            );
+            let rail_body_top = BODY_SRC_TOP.min(rh.saturating_sub(1));
+            let rail_body_h = BODY_SRC_H
+                .min(rh.saturating_sub(rail_body_top + bottom_h))
+                .max(1);
+            for y in 0..h {
+                let sy = if y < header_h {
+                    y.min(rh - 1)
+                } else if y < body_end {
+                    rail_body_top + ((y - header_h) % rail_body_h)
+                } else {
+                    (rh - bottom_h + (y - body_end)).clamp(0, rh - 1)
+                };
+                let srow = (sy * rw) as usize;
+                let drow = (y * w) as usize;
+                for dx in 0..RAIL_W.min(w / 2) {
+                    let px = src_rail.pixels[srow + (RAIL_W - 1 - dx) as usize];
+                    if px != 0 {
+                        bmp.pixels[drow + dx as usize] = px;
+                        bmp.pixels[drow + (w - 1 - dx) as usize] = px;
+                    }
+                }
+            }
+        }
+    }
+
+    let (up_rect, down_rect) =
+        M3HudLayout::dialogue_history_scroll_buttons(Rect::new(0, 0, h, w), scale);
+
+    let body_fam = select_status_body_font(viewport_width, font_small, font_title, font_large);
+    let text_left = 12;
+    let text_right = (up_rect.left - 8).max(text_left + 16);
+    let body_top = header_h + 4;
+    let body_bottom = (h - bottom_h - 3).max(body_top + 14);
+    let body_h = (body_bottom - body_top).max(1);
+
+    let (max_scroll, header_status) = if let Some(fam) = body_fam {
+        let line_pitch = fam.font(STYLE_PLAIN).line_pitch().max(13);
+        let visible_rows = (body_h / line_pitch).max(1) as usize;
+        if history.is_empty() {
+            let empty_bytes = encode_mac_roman("No dialogue yet.");
+            font::draw_string(
+                &mut bmp,
+                Rect::new(
+                    body_top,
+                    text_left,
+                    (body_top + line_pitch).min(body_bottom),
+                    text_right,
+                ),
+                TextClip::SameAsRect,
+                fam,
+                STYLE_PLAIN,
+                &empty_bytes,
+                COLOR_SUBTITLE_TEXT,
+                text_flags::SHADOW,
+                0,
+                locale,
+            );
+            (0usize, String::new())
+        } else {
+            let wrapped = wrap_dialogue_history_lines(history, fam, locale, text_right - text_left);
+            let total_rows = wrapped.len();
+            let max_s = total_rows.saturating_sub(visible_rows);
+            let clamped_scroll = scroll_offset.min(max_s);
+            let end = total_rows.saturating_sub(clamped_scroll);
+            let start = end.saturating_sub(visible_rows);
+            for (row_idx, (bytes, is_latest)) in wrapped[start..end].iter().enumerate() {
+                let y = body_top + (row_idx as i32) * line_pitch;
+                if y >= body_bottom {
+                    break;
+                }
+                let color = if *is_latest {
+                    COLOR_TITLE_TEXT
+                } else {
+                    COLOR_SUBTITLE_TEXT
+                };
+                font::draw_string(
+                    &mut bmp,
+                    Rect::new(y, text_left, (y + line_pitch).min(body_bottom), text_right),
+                    TextClip::SameAsRect,
+                    fam,
+                    STYLE_PLAIN,
+                    bytes,
+                    color,
+                    text_flags::SHADOW,
+                    0,
+                    locale,
+                );
+            }
+            let status = if max_s > 0 {
+                format!("{}-{}/{}", start + 1, end, total_rows)
+            } else if history.len() == 1 {
+                "1 line".to_owned()
+            } else {
+                format!("{} lines", history.len())
+            };
+            (max_s, status)
+        }
+    } else {
+        (0usize, String::new())
+    };
+
+    if let Some(header_fam) = font_small.or(font_title) {
+        let header_top = 4;
+        let header_bottom = (header_h - 4).max(header_top + 12);
+        let title_bytes = encode_mac_roman("Dialogue History");
+        font::draw_string(
+            &mut bmp,
+            Rect::new(
+                header_top,
+                text_left,
+                header_bottom,
+                (w - 96).max(text_left + 1),
+            ),
+            TextClip::SameAsRect,
+            header_fam,
+            STYLE_PLAIN,
+            &title_bytes,
+            COLOR_TITLE_TEXT,
+            text_flags::MIDDLE | text_flags::SHADOW,
+            0,
+            locale,
+        );
+        if !header_status.is_empty() {
+            let status_bytes = encode_mac_roman(&header_status);
+            font::draw_string(
+                &mut bmp,
+                Rect::new(header_top, (w - 130).max(text_left), header_bottom, w - 10),
+                TextClip::SameAsRect,
+                header_fam,
+                STYLE_PLAIN,
+                &status_bytes,
+                COLOR_BUTTON_TEXT,
+                text_flags::RIGHT | text_flags::MIDDLE | text_flags::SHADOW,
+                0,
+                locale,
+            );
+        }
+    }
+
+    if let Some(up_art) = scroll_up_art {
+        blit_scroll_arrow(&mut bmp, up_art, false, up_hovered, up_pressed, up_rect);
+    }
+    if let Some(down_art) = scroll_down_art {
+        blit_scroll_arrow(
+            &mut bmp,
+            down_art,
+            false,
+            down_hovered,
+            down_pressed,
+            down_rect,
+        );
+    }
+
+    (bmp, max_scroll)
 }
 
 fn fill_bitmap_rect(bmp: &mut Bitmap32, rect: Rect, argb: u32) {
@@ -2626,8 +3079,11 @@ struct TopBarKey {
     pause_pressed: bool,
     hints_hovered: bool,
     hints_pressed: bool,
+    history_hovered: bool,
+    history_pressed: bool,
     paused: bool,
     hints_open: bool,
+    dialogue_history_open: bool,
     inventory_open: bool,
     carried_artifact_text: Option<String>,
 }
@@ -2643,8 +3099,11 @@ impl TopBarKey {
         pause_pressed: bool,
         hints_hovered: bool,
         hints_pressed: bool,
+        history_hovered: bool,
+        history_pressed: bool,
         paused: bool,
         hints_open: bool,
+        dialogue_history_open: bool,
         inventory_open: bool,
         carried_artifact_text: Option<&str>,
     ) -> bool {
@@ -2653,12 +3112,54 @@ impl TopBarKey {
             && self.pause_pressed == pause_pressed
             && self.hints_hovered == hints_hovered
             && self.hints_pressed == hints_pressed
+            && self.history_hovered == history_hovered
+            && self.history_pressed == history_pressed
             && self.paused == paused
             && self.hints_open == hints_open
+            && self.dialogue_history_open == dialogue_history_open
             && self.inventory_open == inventory_open
             && self.carried_artifact_text.as_deref() == carried_artifact_text
             && self.title_lines.as_slice() == title_lines
             && self.selected_summary.as_ref() == selected_summary
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct DialogueHistoryKey {
+    width: i32,
+    height: i32,
+    viewport_width: i32,
+    history: Vec<String>,
+    scroll_offset: usize,
+    up_hovered: bool,
+    up_pressed: bool,
+    down_hovered: bool,
+    down_pressed: bool,
+}
+
+impl DialogueHistoryKey {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        width: i32,
+        height: i32,
+        viewport_width: i32,
+        history: &[String],
+        scroll_offset: usize,
+        up_hovered: bool,
+        up_pressed: bool,
+        down_hovered: bool,
+        down_pressed: bool,
+    ) -> bool {
+        self.width == width
+            && self.height == height
+            && self.viewport_width == viewport_width
+            && self.scroll_offset == scroll_offset
+            && self.up_hovered == up_hovered
+            && self.up_pressed == up_pressed
+            && self.down_hovered == down_hovered
+            && self.down_pressed == down_pressed
+            && self.history.as_slice() == history
     }
 }
 
@@ -2814,6 +3315,9 @@ pub struct M3HudGpu {
     bottom_bar_key: Option<BottomBarKey>,
     status_bar_img: Option<OverlayImage>,
     status_bar_key: Option<StatusBarKey>,
+    dialogue_history_img: Option<OverlayImage>,
+    dialogue_history_key: Option<DialogueHistoryKey>,
+    dialogue_history_max_scroll: usize,
     subtitle_img: Option<OverlayImage>,
     subtitle_key: Option<SubtitleKey>,
     event_banner_img: Option<OverlayImage>,
@@ -2971,6 +3475,9 @@ impl M3HudGpu {
             bottom_bar_key: None,
             status_bar_img: None,
             status_bar_key: None,
+            dialogue_history_img: None,
+            dialogue_history_key: None,
+            dialogue_history_max_scroll: 0,
             subtitle_img: None,
             subtitle_key: None,
             event_banner_img: None,
@@ -2994,10 +3501,38 @@ impl M3HudGpu {
         M3HudLayout::compute_for_ui(ui, &self.defs, aspect)
     }
 
+    pub fn dialogue_history_max_scroll(&self) -> usize {
+        self.dialogue_history_max_scroll
+    }
+
+    pub fn is_over_dialogue_history(
+        &self,
+        x: f32,
+        y: f32,
+        ui: UiScale,
+        state: &M3HudState,
+    ) -> bool {
+        if !state.dialogue_history_open {
+            return false;
+        }
+        let layout = self.layout(ui);
+        let (lx, ly) = ui.to_logical(x, y);
+        layout
+            .dialogue_history_panel_rect(state.status_bar_visible, state.overhead_map_visible)
+            .contains(lx, ly)
+    }
+
     fn button_for_action(action: M3HudAction) -> Option<HudButton> {
         match action {
             M3HudAction::TogglePause => Some(HudButton::Pause),
             M3HudAction::ToggleHints => Some(HudButton::Hints),
+            M3HudAction::ToggleDialogueHistory => Some(HudButton::HistoryToggle),
+            M3HudAction::ScrollDialogueHistory(delta) if delta > 0 => {
+                Some(HudButton::HistoryScrollUp)
+            }
+            M3HudAction::ScrollDialogueHistory(delta) if delta < 0 => {
+                Some(HudButton::HistoryScrollDown)
+            }
             M3HudAction::ToggleOverheadMap => Some(HudButton::MapToggle),
             M3HudAction::ToggleMinimapPen => Some(HudButton::MapPencil),
             M3HudAction::ClearMinimapDrawings => Some(HudButton::MapEraser),
@@ -3200,6 +3735,7 @@ impl M3HudGpu {
             ly as f32,
             state.overhead_map_visible,
             state.status_bar_visible,
+            state.dialogue_history_open,
             self.cell_width,
             self.cell_height,
             self.last_minimap_view,
@@ -3263,6 +3799,7 @@ impl M3HudGpu {
             ly_f,
             state.overhead_map_visible,
             state.status_bar_visible,
+            state.dialogue_history_open,
             self.cell_width,
             self.cell_height,
             self.last_minimap_view,
@@ -3283,19 +3820,30 @@ impl M3HudGpu {
             };
         };
         let layout = self.layout(ui);
-        let hit = layout.hit_test_window(
-            x,
-            y,
-            ui,
+        let (lx, ly) = ui.to_logical(x, y);
+        let hit = layout.hit_test_with_minimap(
+            lx as f32,
+            ly as f32,
             state.overhead_map_visible,
             state.status_bar_visible,
+            state.dialogue_history_open,
             self.cell_width,
             self.cell_height,
+            self.last_minimap_view,
         );
         self.hovered = Self::button_for_action(hit);
         match (pressed, hit) {
             (HudButton::Pause, M3HudAction::TogglePause) => M3HudAction::TogglePause,
             (HudButton::Hints, M3HudAction::ToggleHints) => M3HudAction::ToggleHints,
+            (HudButton::HistoryToggle, M3HudAction::ToggleDialogueHistory) => {
+                M3HudAction::ToggleDialogueHistory
+            }
+            (HudButton::HistoryScrollUp, M3HudAction::ScrollDialogueHistory(d)) if d > 0 => {
+                M3HudAction::ScrollDialogueHistory(d)
+            }
+            (HudButton::HistoryScrollDown, M3HudAction::ScrollDialogueHistory(d)) if d < 0 => {
+                M3HudAction::ScrollDialogueHistory(d)
+            }
             (HudButton::MapToggle, M3HudAction::ToggleOverheadMap) => {
                 M3HudAction::ToggleOverheadMap
             }
@@ -3397,6 +3945,8 @@ impl M3HudGpu {
         let pause_pressed = self.pressed == Some(HudButton::Pause);
         let hints_hovered = self.hovered == Some(HudButton::Hints);
         let hints_pressed = self.pressed == Some(HudButton::Hints);
+        let history_hovered = self.hovered == Some(HudButton::HistoryToggle);
+        let history_pressed = self.pressed == Some(HudButton::HistoryToggle);
         if !self.top_bar_key.as_ref().is_some_and(|k| {
             k.matches(
                 top_bar_logical_w,
@@ -3406,8 +3956,11 @@ impl M3HudGpu {
                 pause_pressed,
                 hints_hovered,
                 hints_pressed,
+                history_hovered,
+                history_pressed,
                 state.paused,
                 state.hints_open,
+                state.dialogue_history_open,
                 state.inventory_open,
                 state.carried_artifact_text.as_deref(),
             )
@@ -3432,7 +3985,7 @@ impl M3HudGpu {
             } else {
                 state.carried_artifact_text.as_deref()
             };
-            let bmp = render_top_bar_bitmap(
+            let bmp = render_top_bar_bitmap_with_history(
                 top_bar_logical_w,
                 &self.defs,
                 self.art.as_ref(),
@@ -3451,8 +4004,11 @@ impl M3HudGpu {
                 pause_pressed,
                 hints_hovered,
                 hints_pressed,
+                history_hovered,
+                history_pressed,
                 state.paused,
                 state.hints_open,
+                state.dialogue_history_open,
                 inventory_text,
             );
             Self::upload_or_update(
@@ -3472,8 +4028,11 @@ impl M3HudGpu {
                 pause_pressed,
                 hints_hovered,
                 hints_pressed,
+                history_hovered,
+                history_pressed,
                 paused: state.paused,
                 hints_open: state.hints_open,
+                dialogue_history_open: state.dialogue_history_open,
                 inventory_open: state.inventory_open,
                 carried_artifact_text: state.carried_artifact_text.clone(),
             });
@@ -3607,6 +4166,75 @@ impl M3HudGpu {
                 });
             }
         }
+
+        let dialogue_panel_rect = if state.dialogue_history_open {
+            let panel = layout
+                .dialogue_history_panel_rect(state.status_bar_visible, state.overhead_map_visible);
+            let pw = panel.width();
+            let ph = panel.height();
+            let vw = layout.viewport.0 as i32;
+            let up_hovered = self.hovered == Some(HudButton::HistoryScrollUp);
+            let up_pressed = self.pressed == Some(HudButton::HistoryScrollUp);
+            let down_hovered = self.hovered == Some(HudButton::HistoryScrollDown);
+            let down_pressed = self.pressed == Some(HudButton::HistoryScrollDown);
+            if !self.dialogue_history_key.as_ref().is_some_and(|k| {
+                k.matches(
+                    pw,
+                    ph,
+                    vw,
+                    &state.dialogue_history,
+                    state.dialogue_history_scroll,
+                    up_hovered,
+                    up_pressed,
+                    down_hovered,
+                    down_pressed,
+                )
+            }) {
+                let (bmp, max_scroll) = render_dialogue_history_bitmap(
+                    pw,
+                    ph,
+                    layout.scale,
+                    vw,
+                    self.art.as_ref(),
+                    self.scroll_up_art.as_ref(),
+                    self.scroll_down_art.as_ref(),
+                    self.font_large.as_ref(),
+                    self.font_title.as_ref(),
+                    self.font_small.as_ref(),
+                    &self.locale,
+                    &state.dialogue_history,
+                    state.dialogue_history_scroll,
+                    up_hovered,
+                    up_pressed,
+                    down_hovered,
+                    down_pressed,
+                );
+                Self::upload_or_update(
+                    &self.overlay,
+                    device,
+                    queue,
+                    &mut self.dialogue_history_img,
+                    &bmp,
+                    false,
+                    false,
+                );
+                self.dialogue_history_max_scroll = max_scroll;
+                self.dialogue_history_key = Some(DialogueHistoryKey {
+                    width: pw,
+                    height: ph,
+                    viewport_width: vw,
+                    history: state.dialogue_history.clone(),
+                    scroll_offset: state.dialogue_history_scroll,
+                    up_hovered,
+                    up_pressed,
+                    down_hovered,
+                    down_pressed,
+                });
+            }
+            Some(panel)
+        } else {
+            None
+        };
 
         if let Some(sub) = state.subtitle.as_deref().filter(|s| !s.is_empty()) {
             let sub_w = layout.subtitle_bar.width();
@@ -4081,6 +4709,20 @@ impl M3HudGpu {
                 tint: HUD_CHROME_TINT,
             });
         }
+        if let Some(r) = dialogue_panel_rect
+            && let Some(img) = self.dialogue_history_img.as_ref()
+        {
+            let dst = [r.left, r.top, r.width(), r.height()];
+            hud_content.push(dst);
+            hud_draws.push(OverlayDraw {
+                layer: OverlayLayer::Dialog,
+                image: img,
+                src: [0, 0, img.width as i32, img.height as i32],
+                dst,
+                alpha: 255,
+                tint: HUD_CHROME_TINT,
+            });
+        }
         if let Some(img) = self.bottom_bar_img.as_ref() {
             let r = layout.bottom_bar;
             let dst = [r.left, r.top, r.width(), r.height()];
@@ -4492,6 +5134,8 @@ mod tests {
             vitality: 80,
             max_vitality: 100,
             kills: 6,
+            experience: 6,
+            levels_survived: 0,
         }])
         .expect("single summary");
         assert_eq!(single.heading, "Connacht (Barbarian)");
@@ -4502,7 +5146,9 @@ mod tests {
         );
         assert_eq!(single.portrait_tag, Some(FourCC(*b"PCoG")));
         assert_eq!(single.total_kills, 6);
-        assert!(single.is_veteran);
+        assert_eq!(single.experience, 6);
+        assert_eq!(single.levels_survived, 0);
+        assert!(!single.is_veteran);
 
         let same_type = format_selected_unit_summary(&[
             M3SelectedUnitInfo {
@@ -4517,6 +5163,8 @@ mod tests {
                 vitality: 100,
                 max_vitality: 100,
                 kills: 2,
+                experience: 2,
+                levels_survived: 0,
             },
             M3SelectedUnitInfo {
                 singular_name: "Hearth Guard",
@@ -4530,6 +5178,8 @@ mod tests {
                 vitality: 50,
                 max_vitality: 100,
                 kills: 1,
+                experience: 1,
+                levels_survived: 0,
             },
         ])
         .expect("same-type summary");
@@ -4552,6 +5202,8 @@ mod tests {
                 vitality: 100,
                 max_vitality: 100,
                 kills: 5,
+                experience: 5,
+                levels_survived: 1,
             },
             M3SelectedUnitInfo {
                 singular_name: "Berserk",
@@ -4565,6 +5217,8 @@ mod tests {
                 vitality: 100,
                 max_vitality: 100,
                 kills: 0,
+                experience: 0,
+                levels_survived: 0,
             },
             M3SelectedUnitInfo {
                 singular_name: "Berserk",
@@ -4578,6 +5232,8 @@ mod tests {
                 vitality: 50,
                 max_vitality: 100,
                 kills: 2,
+                experience: 2,
+                levels_survived: 0,
             },
         ])
         .expect("mixed summary");
@@ -4600,6 +5256,8 @@ mod tests {
                 vitality: 100,
                 max_vitality: 100,
                 kills: 0,
+                experience: 0,
+                levels_survived: 0,
             },
             M3SelectedUnitInfo {
                 singular_name: "Thrall",
@@ -4613,6 +5271,8 @@ mod tests {
                 vitality: 100,
                 max_vitality: 100,
                 kills: 0,
+                experience: 0,
+                levels_survived: 0,
             },
         ])
         .expect("unnamed multi summary");
@@ -4937,6 +5597,7 @@ mod tests {
                 (pencil.top + pencil.bottom) as f32 * 0.5,
                 true,
                 true,
+                false,
                 128,
                 128,
                 None,
@@ -4949,6 +5610,7 @@ mod tests {
                 (eraser.top + eraser.bottom) as f32 * 0.5,
                 true,
                 true,
+                false,
                 128,
                 128,
                 None,
@@ -4999,6 +5661,8 @@ mod tests {
             details: "Veteran".to_owned(),
             description: Some("Frontline infantry".to_owned()),
             total_kills: 3,
+            experience: 3,
+            levels_survived: 1,
             is_veteran: true,
             portrait_tag: Some(FourCC(*b"upic")),
             single_selection: true,
@@ -5013,8 +5677,11 @@ mod tests {
             pause_pressed: false,
             hints_hovered: true,
             hints_pressed: false,
+            history_hovered: false,
+            history_pressed: false,
             paused: false,
             hints_open: false,
+            dialogue_history_open: false,
             inventory_open: false,
             carried_artifact_text: None,
         };
@@ -5025,6 +5692,9 @@ mod tests {
             false,
             false,
             true,
+            false,
+            false,
+            false,
             false,
             false,
             false,
@@ -5042,10 +5712,14 @@ mod tests {
             false,
             false,
             false,
+            false,
+            false,
+            false,
             None,
         ));
         assert!(!top.matches(
-            640, &titles, None, false, false, true, false, false, false, false, None,
+            640, &titles, None, false, false, true, false, false, false, false, false, false,
+            false, None,
         ));
         assert!(!top.matches(
             640,
@@ -5058,6 +5732,9 @@ mod tests {
             false,
             false,
             false,
+            false,
+            false,
+            false,
             None,
         ));
         assert!(!top.matches(
@@ -5070,6 +5747,9 @@ mod tests {
             false,
             false,
             false,
+            false,
+            false,
+            false,
             true,
             None,
         ));
@@ -5080,11 +5760,30 @@ mod tests {
             false,
             false,
             true,
+            false,
+            false,
+            false,
             false,
             false,
             false,
             false,
             Some("Artifact: Tain"),
+        ));
+        assert!(!top.matches(
+            640,
+            &titles,
+            Some(&summary),
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            None,
         ));
 
         let status = StatusBarKey {
@@ -5200,5 +5899,248 @@ mod tests {
         assert!(tracker.current(200).is_some());
         tracker.clear();
         assert_eq!(tracker.current(200), None);
+    }
+
+    #[test]
+    fn top_bar_experience_icons_match_thresholds_order_and_veteran_cap() {
+        assert_eq!(top_bar_experience_icon_sequences(0, 0), Vec::<i32>::new());
+        assert_eq!(
+            top_bar_experience_icon_sequences(1, 0),
+            vec![SEQ_ICON_SWORD1]
+        );
+        assert_eq!(
+            top_bar_experience_icon_sequences(4, 0),
+            vec![
+                SEQ_ICON_SWORD1,
+                SEQ_ICON_SWORD1,
+                SEQ_ICON_SWORD1,
+                SEQ_ICON_SWORD1,
+            ]
+        );
+        assert_eq!(
+            top_bar_experience_icon_sequences(5, 0),
+            vec![SEQ_ICON_SHIELD1]
+        );
+        assert_eq!(
+            top_bar_experience_icon_sequences(6, 0),
+            vec![SEQ_ICON_SHIELD1, SEQ_ICON_SWORD1]
+        );
+        assert_eq!(
+            top_bar_experience_icon_sequences(25, 0),
+            vec![SEQ_ICON_CROWN]
+        );
+        assert_eq!(
+            top_bar_experience_icon_sequences(100, 0),
+            vec![SEQ_ICON_COMET]
+        );
+        assert_eq!(
+            top_bar_experience_icon_sequences(0, 1),
+            vec![SEQ_ICON_VETERAN]
+        );
+        assert_eq!(
+            top_bar_experience_icon_sequences(0, 5),
+            vec![SEQ_ICON_VETERAN]
+        );
+        assert_eq!(
+            top_bar_experience_icon_sequences(131, 3),
+            vec![
+                SEQ_ICON_VETERAN,
+                SEQ_ICON_COMET,
+                SEQ_ICON_CROWN,
+                SEQ_ICON_SHIELD1,
+                SEQ_ICON_SWORD1,
+            ]
+        );
+        assert_eq!(
+            top_bar_experience_icon_sequences(127, 7),
+            vec![
+                SEQ_ICON_VETERAN,
+                SEQ_ICON_COMET,
+                SEQ_ICON_CROWN,
+                SEQ_ICON_SWORD1,
+                SEQ_ICON_SWORD1,
+            ]
+        );
+        let capped = top_bar_experience_icon_sequences(99, 2);
+        assert_eq!(capped.len(), MAX_TOP_BAR_ICONS);
+        assert_eq!(
+            capped,
+            vec![
+                SEQ_ICON_VETERAN,
+                SEQ_ICON_CROWN,
+                SEQ_ICON_CROWN,
+                SEQ_ICON_CROWN,
+                SEQ_ICON_SHIELD1,
+                SEQ_ICON_SHIELD1,
+                SEQ_ICON_SHIELD1,
+                SEQ_ICON_SHIELD1,
+                SEQ_ICON_SWORD1,
+                SEQ_ICON_SWORD1,
+                SEQ_ICON_SWORD1,
+                SEQ_ICON_SWORD1,
+            ]
+        );
+    }
+
+    #[test]
+    fn veteran_status_requires_levels_survived_not_kill_count() {
+        let fresh_five = format_selected_unit_summary(&[M3SelectedUnitInfo {
+            singular_name: "Berserk",
+            plural_name: "Berserks",
+            individual_name: Some("Bryn"),
+            flavor: None,
+            portrait_tag: None,
+            ammo_icon_tag: None,
+            ammo_remaining: 0,
+            is_local_team: true,
+            vitality: 100,
+            max_vitality: 100,
+            kills: 5,
+            experience: 5,
+            levels_survived: 0,
+        }])
+        .expect("fresh summary");
+        assert!(!fresh_five.is_veteran);
+        assert_eq!(fresh_five.experience, 5);
+        assert_eq!(fresh_five.levels_survived, 0);
+
+        let vet_zero = format_selected_unit_summary(&[M3SelectedUnitInfo {
+            singular_name: "Heron Guard",
+            plural_name: "Heron Guards",
+            individual_name: Some("Alden"),
+            flavor: None,
+            portrait_tag: None,
+            ammo_icon_tag: None,
+            ammo_remaining: 0,
+            is_local_team: true,
+            vitality: 100,
+            max_vitality: 100,
+            kills: 0,
+            experience: 0,
+            levels_survived: 1,
+        }])
+        .expect("vet summary");
+        assert!(vet_zero.is_veteran);
+        assert_eq!(vet_zero.experience, 0);
+        assert_eq!(vet_zero.levels_survived, 1);
+
+        let carried_vet = format_selected_unit_summary(&[M3SelectedUnitInfo {
+            singular_name: "Dwarf",
+            plural_name: "Dwarves",
+            individual_name: Some("Bram"),
+            flavor: None,
+            portrait_tag: None,
+            ammo_icon_tag: None,
+            ammo_remaining: 0,
+            is_local_team: true,
+            vitality: 100,
+            max_vitality: 100,
+            kills: 0,
+            experience: 15,
+            levels_survived: 2,
+        }])
+        .expect("carried vet summary");
+        assert!(carried_vet.is_veteran);
+        assert_eq!(carried_vet.total_kills, 0);
+        assert_eq!(carried_vet.experience, 15);
+        assert_eq!(carried_vet.levels_survived, 2);
+    }
+
+    #[test]
+    fn subtitle_tracker_accumulates_deduplicated_bounded_dialogue_history() {
+        let mut tracker = M3SubtitleTracker::default();
+        assert!(tracker.history().is_empty());
+
+        tracker.push(10, "The devils! They are coming!");
+        tracker.push(15, "   ");
+        tracker.push(20, "The devils! They are coming!");
+        tracker.push(40, "Anyone who can hold a sword, gather to the Shrine!");
+        tracker.push(
+            80,
+            "The time for running is over. We must make our stand here.",
+        );
+        tracker.push(120, "The devils! They are coming!");
+
+        assert_eq!(
+            tracker.history(),
+            &[
+                "The devils! They are coming!".to_owned(),
+                "Anyone who can hold a sword, gather to the Shrine!".to_owned(),
+                "The time for running is over. We must make our stand here.".to_owned(),
+                "The devils! They are coming!".to_owned(),
+            ]
+        );
+
+        let mut capped = M3SubtitleTracker::default();
+        for i in 0..(M3_DIALOGUE_HISTORY_MAX + 25) {
+            capped.push(i as u32, format!("Line {i}"));
+        }
+        assert_eq!(capped.history().len(), M3_DIALOGUE_HISTORY_MAX);
+        assert_eq!(
+            capped.history().first().map(String::as_str),
+            Some("Line 25")
+        );
+        assert_eq!(
+            capped.history().last().map(String::as_str),
+            Some("Line 224")
+        );
+    }
+
+    #[test]
+    fn dialogue_history_hit_test_toggles_scrolls_and_consumes_panel_clicks() {
+        let defs = M3HudDialogDefs::default();
+        for &(w, h) in &[(640u32, 480u32), (1024, 768), (1280, 720), (1920, 1080)] {
+            let layout = M3HudLayout::compute((w, h), &defs, 1.0);
+            let tx = (layout.history_toggle_button.left + layout.history_toggle_button.right)
+                as f32
+                * 0.5;
+            let ty = (layout.history_toggle_button.top + layout.history_toggle_button.bottom)
+                as f32
+                * 0.5;
+            assert_eq!(
+                layout.hit_test_with_history(tx, ty, true, false, false, 128, 128),
+                M3HudAction::ToggleDialogueHistory,
+                "{w}x{h}: clicking top bar up-arrow must toggle dialogue history"
+            );
+
+            let panel = layout.dialogue_history_panel_rect(false, true);
+            assert!(panel.top >= layout.unit_set_bar.bottom);
+            assert!(panel.bottom <= layout.subtitle_bar.top);
+            assert!(panel.right <= layout.minimap.left);
+
+            let panel_with_sb = layout.dialogue_history_panel_rect(true, true);
+            assert!(
+                panel_with_sb.top >= layout.status_bar.bottom,
+                "{w}x{h}: panel must clear status bar when status bar is visible"
+            );
+
+            let px = (panel.left + panel.right) as f32 * 0.5;
+            let py = (panel.top + panel.bottom) as f32 * 0.5;
+            assert_eq!(
+                layout.hit_test_with_history(px, py, true, false, false, 128, 128),
+                M3HudAction::None,
+                "{w}x{h}: clicks in panel area pass through when collapsed"
+            );
+            assert_eq!(
+                layout.hit_test_with_history(px, py, true, false, true, 128, 128),
+                M3HudAction::Consumed,
+                "{w}x{h}: clicks inside open panel must be consumed"
+            );
+
+            let (up_btn, down_btn) =
+                M3HudLayout::dialogue_history_scroll_buttons(panel, layout.scale);
+            let ux = (up_btn.left + up_btn.right) as f32 * 0.5;
+            let uy = (up_btn.top + up_btn.bottom) as f32 * 0.5;
+            let dx = (down_btn.left + down_btn.right) as f32 * 0.5;
+            let dy = (down_btn.top + down_btn.bottom) as f32 * 0.5;
+            assert_eq!(
+                layout.hit_test_with_history(ux, uy, true, false, true, 128, 128),
+                M3HudAction::ScrollDialogueHistory(1)
+            );
+            assert_eq!(
+                layout.hit_test_with_history(dx, dy, true, false, true, 128, 128),
+                M3HudAction::ScrollDialogueHistory(-1)
+            );
+        }
     }
 }

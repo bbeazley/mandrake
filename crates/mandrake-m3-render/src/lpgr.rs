@@ -1518,21 +1518,25 @@ impl LpgrGroup {
                 continue;
             };
 
-            out.push(BillboardInstance {
-                position,
-                flags: M3_BILLBOARD_FLAG_PREMULT_ADDITIVE,
-                size: [
-                    layer.base_size[0] * total_scale,
-                    layer.base_size[1] * total_scale,
-                ],
-                uv_min: frame.uv_min,
-                uv_max: frame.uv_max,
-                tint,
-                anchor: layer.anchor,
-                media: [rot_rad, 0.0, 0.0, 0.0],
-                shade_kpqr: [1.0, 0.0, 0.0, 0.0],
-                shade_xyz: [0.0; 4],
-            });
+            out.push(
+                BillboardInstance {
+                    position,
+                    flags: M3_BILLBOARD_FLAG_PREMULT_ADDITIVE,
+                    size: [
+                        layer.base_size[0] * total_scale,
+                        layer.base_size[1] * total_scale,
+                    ],
+                    uv_min: frame.uv_min,
+                    uv_max: frame.uv_max,
+                    tint,
+                    anchor: layer.anchor,
+                    media: [rot_rad, 0.0, 0.0, 0.0],
+                    shade_kpqr: [1.0, 0.0, 0.0, 0.0],
+                    shade_xyz: [0.0; 4],
+                }
+                .with_layer(frame.layer)
+                .with_atlas_shard(frame.shard),
+            );
         }
     }
 }
@@ -1718,6 +1722,7 @@ mod tests {
             offset_x: 16,
             offset_y: 16,
             layer: 0,
+            shard: 0,
         };
         let mut out_start = Vec::new();
         let mut out_end = Vec::new();
@@ -1962,6 +1967,7 @@ mod tests {
             offset_x: 16,
             offset_y: 16,
             layer: 0,
+            shard: 0,
         };
         let mut out = Vec::new();
         let to_world = |x: f32, y: f32, z: f32| [-x / 512.0, z / 512.0, y / 512.0];

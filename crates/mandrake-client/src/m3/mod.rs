@@ -5,6 +5,7 @@ mod hud_sync;
 mod input;
 mod map;
 mod picking;
+mod ragdoll;
 mod recording;
 mod scene;
 mod shell;
@@ -69,6 +70,7 @@ mod test_support {
             alive: true,
             active: true,
             submerged: false,
+            floats: false,
             vitality: 100,
             max_vitality: 100,
             mana_fraction: None,
@@ -89,6 +91,8 @@ mod test_support {
             action: 1,
             ammo_remaining: 0,
             kills: 0,
+            experience: 0,
+            levels_survived: 0,
             damage_dealt: 0,
             damage_taken: 0,
         }

@@ -41,12 +41,18 @@ impl ViewBars {
     }
 }
 
-pub(crate) fn open_view_bars(archive_path: &Path) -> (i32, i32) {
+pub(crate) fn open_view_bars(
+    archive_path: &Path,
+    plugins: &[&str],
+    interface: Option<&str>,
+) -> (i32, i32) {
     let vfs = mandrake_common::game_vfs();
     let files = archive_path
         .parent()
         .and_then(Path::parent)
-        .map(|dir| mandrake_tag::engine_tag_files(dir, &[]).paths)
+        .map(|dir| {
+            mandrake_tag::engine_interface_tag_files_with_plugin(dir, plugins, interface).paths
+        })
         .unwrap_or_default();
     let archives: Vec<TagArchive> = files
         .iter()

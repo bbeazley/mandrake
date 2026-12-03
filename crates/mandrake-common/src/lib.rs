@@ -12,6 +12,7 @@ use thiserror::Error;
 
 pub mod data_dirs;
 pub mod game_options;
+pub mod legacy_config;
 pub mod mac_roman;
 pub mod stop;
 

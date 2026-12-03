@@ -539,10 +539,12 @@ impl Myth2Scene {
                     menu.fail_next_load = false;
                     args.play = Some("!!!!".to_owned());
                 }
-                let interface = self.menu.as_ref().map(|menu| menu.config);
+                let interface = self.menu.as_ref().map(|menu| menu.config.clone());
                 let started = Instant::now();
-                let interface =
-                    interface.unwrap_or_else(interface_config::InterfaceConfig::defaults);
+                let interface = interface.unwrap_or_else(|| {
+                    interface_config::InterfaceConfig::defaults()
+                        .with_menu_art(host.args.menu_art.clone())
+                });
                 let wanted = match &args.play {
                     Some(p) => MeshQuery::from_arg(p).id,
                     None => Some(game.mesh),

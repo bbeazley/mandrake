@@ -176,11 +176,11 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         load_minimap(
             &args.archive,
             &film_plugins,
+            interface.menu_art.plugin_name(),
             Some(&mesh_data),
             &mesh_tag,
             &sim,
-            logical_w,
-            logical_h,
+            (logical_w, logical_h),
         )
     } else {
         None

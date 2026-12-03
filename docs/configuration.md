@@ -153,7 +153,7 @@ Module `interface_config.rs`, type `InterfaceConfig`.
 | `cutscene_filter` | `"fsr1"` | How cutscenes are scaled up: `"fsr1"` (FidelityFX Super Resolution 1: an edge-adaptive upscale, then sharpening), `"sharp"`, `"lanczos2"`, `"linear"` or `"nearest"`. `--cutscene-filter` wins. |
 | `cutscene_hd` | `true` | Play a player-supplied HD version of a cutscene when one exists (see [audio.md](audio.md#cutscenes)). `--cutscene-hd` wins. |
 | `fsr_sharpness` | `0.5` | FSR1 sharpening in stops, 0 (sharpest) to 2. Each stop halves it. |
-| `menu_art` | `"800x600"` | Menu art: `"800x600"` (the original game's "Interface (800x600)" plugin) or `"stock"` (the 640x480 art). Only the menus read it. |
+| `menu_art` | `"800x600"` | Myth II interface plugin for menus and in-game HUD art: `"800x600"` (the "Myth II Interface (800x600)" plugin), `"stock"` (the 640x480 stock art), or the file name of any installed type-5 interface plugin in `plugins/` (e.g. `"Expansive Interface 1024x768"`). `--menu-art` wins for a run. Never enters the simulation's tags or network sync. |
 | `status_bar` | `"original"` | The Fallen Lords' status bar: `"original"` (640 pixels, centred) or `"fit_width"` (both ends at the screen edges, the middle tiled between them). |
 
 ---
@@ -320,6 +320,7 @@ preference files, and `settings::save_progress` refuses to write inside the game
 | `detail_shadows` | TFL only: `false` draws TFL 1.5's shadow bitmaps instead of Myth II 1.8.5's detail shadows (default on). Myth II always draws its detail shadows, as 1.8.5 does | `--detail-shadows` |
 | `[display.tfl]` `smoothing` | `false` draws TFL tick by tick, as TFL 1.5 does. The default interpolates as Myth II does | none |
 | `[display.tfl]` `hover_frames` | `false` frames only the selection in TFL. The default also frames the unit under the pointer | none |
+| `[display.m3]` `ragdolls` | Myth III only: `true` (or `"on"`) enables opt-in client-side 6-DOF ragdoll death physics, detached tumbling weapons and shields, and blast physics on corpses (default `false`; off in Original, on in Modern-Retro and Twice Born HD). Does not affect simulation state, RNG, replays, or multiplayer | `--m3-ragdolls` (`on`/`off`, `true`/`false`, or bare `--m3-ragdolls`) |
 | `allow_downloads` | `false` never downloads a game's missing plugins from a dedicated server (default `true`) | none |
 | `plugin_download_max_mb` | Largest plugin download, MB (default 512) | none |
 | `ui_scale`, `ui_filter`, `sprite_filter`, `sampling`, `lighting`, `fog`, `detail_shadows`, `water`, `water_maps` | The command-line settings of a whole setup (`conf::PRESET_KEYS`), each as its flag takes it (`true`/`false` for on/off; a list for `water_maps`) | the flag of that name |

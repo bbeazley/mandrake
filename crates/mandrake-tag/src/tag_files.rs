@@ -148,6 +148,16 @@ pub fn order_engine_tag_files(
     plugins: &[&str],
     metaserver: &str,
 ) -> EngineTagFiles {
+    order_tag_files_inner(tag_file, installed, plugins, metaserver, None)
+}
+
+fn order_tag_files_inner(
+    tag_file: &dyn Fn(&str) -> Option<PathBuf>,
+    installed: &[TagFileHead],
+    plugins: &[&str],
+    metaserver: &str,
+    interface: Option<&str>,
+) -> EngineTagFiles {
     let mut out = EngineTagFiles::default();
     out.paths.extend(
         INTERNATIONAL_FILES
@@ -173,6 +183,15 @@ pub fn order_engine_tag_files(
     }
     if let Some(f) = find("Patch 1.8 Interface", TYPE_PATCH) {
         out.paths.push(f.path.clone());
+    }
+    if let Some(name) = interface {
+        match installed
+            .iter()
+            .find(|f| f.header.r#type == TYPE_INTERFACE && f.name.eq_ignore_ascii_case(name))
+        {
+            Some(f) => out.paths.push(f.path.clone()),
+            None => out.missing_plugins.push(name.to_string()),
+        }
     }
     for name in plugins {
         match installed
@@ -227,8 +246,45 @@ fn installed_files(game_dir: &Path) -> Vec<TagFileHead> {
     installed
 }
 
+pub fn interface_plugins(game_dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = list_dir(&game_dir.join("plugins"))
+        .into_iter()
+        .filter(|p| is_file(p))
+        .filter_map(|path| {
+            let h = header(&path)?;
+            (h.r#type == TYPE_INTERFACE).then(|| plugin_name(&path))?
+        })
+        .collect();
+    names.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    names
+}
+
 pub fn engine_interface_tag_files(game_dir: &Path, plugins: &[&str]) -> EngineTagFiles {
     engine_tag_files(game_dir, plugins).with_international(game_dir)
+}
+
+pub fn engine_interface_tag_files_with_plugin(
+    game_dir: &Path,
+    plugins: &[&str],
+    interface: Option<&str>,
+) -> EngineTagFiles {
+    let tags = game_dir.join("tags");
+    order_tag_files_inner(
+        &|name| {
+            let p = tags.join(name);
+            is_file(&p).then_some(p)
+        },
+        &installed_files(game_dir),
+        plugins,
+        &crate::tagset::chosen_metaserver(game_dir),
+        interface,
+    )
+    .with_international(game_dir)
 }
 
 pub fn dialog_tag_files(game_dir: &Path, interface: Option<&str>) -> EngineTagFiles {
@@ -376,6 +432,85 @@ mod tests {
         write_header(&dir.join("plugins").join(TFL_ONLY_PATCH), TYPE_PLUGIN, 5);
         let f = engine_tag_files(&dir, &[]);
         assert!(f.paths.iter().all(|p| !p.ends_with(TFL_ONLY_PATCH)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn interface_plugins_discovery_and_ordering() {
+        let dir =
+            std::env::temp_dir().join(format!("mandrake-tag-iface-plugins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        std::fs::create_dir_all(dir.join("tags")).unwrap();
+        std::fs::write(dir.join("tags/small install"), b"").unwrap();
+        std::fs::write(dir.join("tags/international small install"), b"").unwrap();
+        for (name, version) in [
+            ("Patch 1.2", 2),
+            ("Patch 1.3", 3),
+            ("Patch 1.4", 4),
+            ("Patch 1.5", 5),
+            ("Patch 1.8 Interface", 8),
+        ] {
+            write_header(&dir.join("plugins").join(name), TYPE_PATCH, version);
+        }
+        write_header(&dir.join("plugins/Game Mod"), TYPE_PLUGIN, 1);
+        write_header(&dir.join("plugins/zeta interface"), TYPE_INTERFACE, 0);
+        write_header(&dir.join("plugins/Alpha Interface"), TYPE_INTERFACE, 0);
+        let mut dng2_hdr = vec![0u8; SBMonoHeader::SIZE];
+        dng2_hdr[0..2].copy_from_slice(&TYPE_INTERFACE.to_be_bytes());
+        dng2_hdr[124..128].copy_from_slice(b"dng2");
+        std::fs::write(dir.join("plugins/Expansive 1024"), dng2_hdr).unwrap();
+        std::fs::write(dir.join("plugins/not-a-tagfile.txt"), b"hello").unwrap();
+
+        assert_eq!(
+            interface_plugins(&dir),
+            vec!["Alpha Interface", "Expansive 1024", "zeta interface"]
+        );
+
+        let names = |f: &EngineTagFiles| -> Vec<String> {
+            f.paths
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+
+        let sim = engine_tag_files(&dir, &["Game Mod"]);
+        assert!(sim.complete());
+        assert!(!names(&sim).contains(&"Expansive 1024".to_string()));
+        assert!(!names(&sim).contains(&"Alpha Interface".to_string()));
+        assert_eq!(names(&sim).last().unwrap(), "Game Mod");
+
+        let dlg = dialog_tag_files(&dir, Some("expansive 1024"));
+        assert!(dlg.complete());
+        assert_eq!(names(&dlg).last().unwrap(), "Expansive 1024");
+
+        let hud =
+            engine_interface_tag_files_with_plugin(&dir, &["Game Mod"], Some("expansive 1024"));
+        assert!(hud.complete());
+        let hud_names = names(&hud);
+        let patch18 = hud_names
+            .iter()
+            .position(|n| n == "Patch 1.8 Interface")
+            .unwrap();
+        let iface = hud_names
+            .iter()
+            .position(|n| n == "Expansive 1024")
+            .unwrap();
+        let game_mod = hud_names.iter().position(|n| n == "Game Mod").unwrap();
+        assert_eq!(iface, patch18 + 1);
+        assert_eq!(game_mod, iface + 1);
+
+        let missing =
+            engine_interface_tag_files_with_plugin(&dir, &["Game Mod"], Some("No Such Interface"));
+        assert_eq!(missing.missing_plugins, ["No Such Interface"]);
+        assert_eq!(names(&missing).last().unwrap(), "Game Mod");
+
+        let none = engine_interface_tag_files_with_plugin(&dir, &["Game Mod"], None);
+        assert_eq!(
+            names(&none),
+            names(&engine_interface_tag_files(&dir, &["Game Mod"]))
+        );
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -103,6 +103,7 @@ impl M3LiveRecorder {
         header.name = "Last Recording".to_owned();
         header.tag_type = M3RecordingHeader::TAG_TYPE;
         header.sub_version = 0;
+        header.thumbnail = None;
         if header.players.is_empty() {
             header.players = Self::default_solo_players();
         }

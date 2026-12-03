@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use mandrake_common::FourCC;
+use mandrake_rec::m3::M3MonsterInitializer;
 use mandrake_tag::TagArchive;
 use mandrake_tag::m3::open_m3_tags;
 
@@ -30,7 +31,8 @@ pub use mandrake_common::Stop;
 pub use map_actions::MapActionRuntime;
 pub use monsters::ModelAnimationState;
 pub use projectiles::{
-    M3BloodMark, M3DormantProjectile, M3GroundStain, M3LpgrTargetBounds, M3Projectile,
+    DEATH_EXPLODE, DEATH_NORMAL, DEATH_VAPORIZE, M3BloodMark, M3DeathVisualEvent,
+    M3DormantProjectile, M3ExplosionVisualEvent, M3GroundStain, M3LpgrTargetBounds, M3Projectile,
     M3ProjectileVisualEvents, M3SpriteContrailEvent,
 };
 pub use rng::{Draw, M3Rng};
@@ -49,6 +51,7 @@ pub use statistics::{
 };
 
 pub const SYNC_SNAPSHOT_MASK: u32 = 0x1ff;
+pub const M3_MAX_VETERANS: usize = 400;
 
 pub struct M3Sim {
     pub data: M3Data,
@@ -118,7 +121,18 @@ impl M3Sim {
         difficulty: u8,
         random_seed: u32,
     ) -> Result<Self, String> {
-        let data = M3Data::load_solo(archive, mesh_id, difficulty, random_seed)?;
+        Self::new_solo_with_veterans(archive, mesh_id, difficulty, random_seed, &[])
+    }
+
+    pub fn new_solo_with_veterans(
+        archive: &TagArchive,
+        mesh_id: FourCC,
+        difficulty: u8,
+        random_seed: u32,
+        veterans: &[M3MonsterInitializer],
+    ) -> Result<Self, String> {
+        let data =
+            M3Data::load_solo_with_veterans(archive, mesh_id, difficulty, random_seed, veterans)?;
         Ok(Self::from_data(data, false))
     }
 
@@ -128,8 +142,80 @@ impl M3Sim {
         difficulty: u8,
         random_seed: u32,
     ) -> Result<Self, String> {
+        Self::new_solo_from_dir_with_veterans(game_dir, mesh_id, difficulty, random_seed, &[])
+    }
+
+    pub fn new_solo_from_dir_with_veterans(
+        game_dir: &Path,
+        mesh_id: FourCC,
+        difficulty: u8,
+        random_seed: u32,
+        veterans: &[M3MonsterInitializer],
+    ) -> Result<Self, String> {
         let archive = open_m3_tags(game_dir).map_err(|e| format!("open archives: {e}"))?;
-        Self::new_solo(&archive, mesh_id, difficulty, random_seed)
+        Self::new_solo_with_veterans(&archive, mesh_id, difficulty, random_seed, veterans)
+    }
+
+    pub fn starting_veterans(&self) -> Vec<M3MonsterInitializer> {
+        self.data.film.header.monster_initializers.clone()
+    }
+
+    pub fn build_veterans(&self) -> Vec<M3MonsterInitializer> {
+        let mut out: Vec<M3MonsterInitializer> = self
+            .initializers
+            .iter()
+            .filter(|slot| !slot.used && (slot.init.experience as i8) > 0)
+            .map(|slot| slot.init.clone())
+            .collect();
+
+        let players = &self.data.film.header.players;
+        for m in &self.monsters {
+            if out.len() >= M3_MAX_VETERANS {
+                break;
+            }
+            if !m.alive || m.identifier == 0 || m.team < 0 {
+                continue;
+            }
+            if matches!(
+                m.action,
+                monsters::ACTION_DYING | monsters::ACTION_DEAD | monsters::ACTION_ACTION_15
+            ) {
+                continue;
+            }
+            let player_id = if players.is_empty() {
+                if m.team != 0 {
+                    continue;
+                }
+                0u32
+            } else {
+                let Some(player) = players.iter().find(|p| p.team == m.team && p.field_02 == 0)
+                else {
+                    continue;
+                };
+                player.slot as u32
+            };
+            out.push(M3MonsterInitializer {
+                player_id,
+                unit_tag: m.unit_tag,
+                monster_tag: m.monster_tag,
+                experience: (m.experience as i8).clamp(0, 0x7f) as u8,
+                field_8f_plus_one: m.levels_survived.saturating_add(1),
+                permutation: m.unit_perm,
+                name_index: m.name_index,
+                name: m.custom_name.clone(),
+            });
+        }
+
+        out.sort_by_key(|a| std::cmp::Reverse(a.experience as i8));
+        out
+    }
+
+    pub fn map_end_veterans(&self, victory: bool) -> Vec<M3MonsterInitializer> {
+        if victory {
+            self.build_veterans()
+        } else {
+            self.starting_veterans()
+        }
     }
 
     fn new_with_recording(game_dir: &Path, film_bytes: &[u8], record: bool) -> Result<Self, Stop> {
@@ -174,6 +260,16 @@ impl M3Sim {
             .as_ref()
             .map_or(0, setup::ParticleClockState::current_density);
 
+        let mut visual_events = M3ProjectileVisualEvents::default();
+        for (x, y, z, facing, lpgr_tag, unit_tag) in map_actions.lpgr_spawns.drain(..) {
+            visual_events.emit_lpgr_spawn(0, [x, y, z], facing, lpgr_tag, unit_tag, None);
+        }
+        if !map_actions.touched_mesh_cells.is_empty() {
+            visual_events
+                .touched_mesh_cells
+                .extend(map_actions.touched_mesh_cells.drain(..));
+            visual_events.mesh_height_epoch = visual_events.mesh_height_epoch.wrapping_add(1);
+        }
         let initial_sounds = map_actions.sound_events.clone();
         let mut scenery_grid = physics::SceneryCollisionGrid::new(&data.mesh.mesh);
         scenery_grid.sync(&setup.objects, &data.skmd_defs);
@@ -206,7 +302,7 @@ impl M3Sim {
             projectiles,
             explosions,
             mesh_effects,
-            visual_events: M3ProjectileVisualEvents::default(),
+            visual_events,
             sound_events: initial_sounds,
             map_actions,
             model_animations,
@@ -246,6 +342,14 @@ impl M3Sim {
 
     pub fn drain_ground_stains(&mut self) -> Vec<M3GroundStain> {
         std::mem::take(&mut self.visual_events.ground_stains)
+    }
+
+    pub fn drain_death_events(&mut self) -> Vec<M3DeathVisualEvent> {
+        self.visual_events.drain_death_events()
+    }
+
+    pub fn drain_explosion_events(&mut self) -> Vec<M3ExplosionVisualEvent> {
+        self.visual_events.drain_explosion_events()
     }
 
     fn make_sound_sink(tick: u32, events: &mut Vec<M3SoundEvent>) -> M3SoundSink<'_> {
@@ -367,6 +471,7 @@ impl M3Sim {
             Some(&mut self.visual_events),
         );
         self.map_actions.lpgr_spawns.clear();
+        self.map_actions.touched_mesh_cells.clear();
         self.map_actions.update(
             self.tick,
             &mut self.data,
@@ -391,6 +496,13 @@ impl M3Sim {
                 unit_tag,
                 None,
             );
+        }
+        if !self.map_actions.touched_mesh_cells.is_empty() {
+            self.visual_events
+                .touched_mesh_cells
+                .extend(self.map_actions.touched_mesh_cells.drain(..));
+            self.visual_events.mesh_height_epoch =
+                self.visual_events.mesh_height_epoch.wrapping_add(1);
         }
         setup::flush_impassable_updates(
             &mut self.data,

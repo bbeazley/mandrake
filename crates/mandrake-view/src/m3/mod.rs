@@ -1,13 +1,17 @@
 mod grsp;
 mod lighting;
 mod math;
+mod ragdoll;
 mod skinning;
 mod terrain;
 mod water;
 
 pub use grsp::*;
 pub use lighting::*;
-pub use math::{m3_bone_matrix_yup, m3_mat4_mul, m3_model_matrix, m3_model_matrix_ypr};
+pub use math::{
+    m3_bone_matrix_yup, m3_mat4_mul, m3_model_matrix, m3_model_matrix_angles, m3_model_matrix_ypr,
+};
+pub use ragdoll::*;
 pub use skinning::*;
 pub use terrain::*;
 pub use water::*;
@@ -184,6 +188,46 @@ mod tests {
         assert!((mp[2][0] - (-s)).abs() < 1e-5);
         assert!((mp[2][1] - s).abs() < 1e-5);
         assert!(mp[2][2].abs() < 1e-5);
+
+        let r_pos = m3_model_matrix_angles([0.0; 3], 0, 0, 16384, 1.0);
+        assert!(r_pos[1][0].abs() < 1e-5);
+        assert!(r_pos[1][1].abs() < 1e-5);
+        assert!((r_pos[1][2] - (-1.0)).abs() < 1e-5);
+
+        let r_neg = m3_model_matrix_angles([0.0; 3], 0, 0, -16384, 1.0);
+        assert!(r_neg[1][0].abs() < 1e-5);
+        assert!(r_neg[1][1].abs() < 1e-5);
+        assert!((r_neg[1][2] - 1.0).abs() < 1e-5);
+
+        let r_opp = m3_model_matrix_angles([0.0; 3], 0x8000, 0, 16384, 1.0);
+        assert!(r_opp[1][0].abs() < 1e-5);
+        assert!(r_opp[1][1].abs() < 1e-5);
+        assert!((r_opp[1][2] - 1.0).abs() < 1e-5);
+
+        let (yaw_u, pitch_i, roll_i) = (0x3456u16, 2731i16, -4100i16);
+        let comb = m3_model_matrix_angles([1.0, 2.0, 3.0], yaw_u, pitch_i, roll_i, 1.0);
+        let det_c = comb[0][0] * (comb[1][1] * comb[2][2] - comb[1][2] * comb[2][1])
+            - comb[1][0] * (comb[0][1] * comb[2][2] - comb[0][2] * comb[2][1])
+            + comb[2][0] * (comb[0][1] * comb[1][2] - comb[0][2] * comb[1][1]);
+        assert!(
+            (det_c - 1.0).abs() < 1e-5,
+            "expected det +1 for combined YPR, got {det_c}"
+        );
+        let to_rad = std::f32::consts::TAU / 65536.0;
+        let (sy, cy) = (f32::from(yaw_u) * to_rad).sin_cos();
+        let (sp, cp) = (f32::from(pitch_i) * to_rad).sin_cos();
+        let (sr, cr) = (f32::from(roll_i) * to_rad).sin_cos();
+        let z0 = [-sr, sp * cr, cp * cr];
+        let wz = [-sy * z0[0] - cy * z0[1], cy * z0[0] - sy * z0[1], z0[2]];
+        let expected_col1 = [-wz[0], wz[2], wz[1]];
+        for row in 0..3 {
+            assert!(
+                (comb[1][row] - expected_col1[row]).abs() < 1e-5,
+                "combined YPR col1[{row}] mismatch: got {}, expected {}",
+                comb[1][row],
+                expected_col1[row]
+            );
+        }
     }
 
     #[test]

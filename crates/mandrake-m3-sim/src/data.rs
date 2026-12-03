@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use mandrake_common::{FourCC, Stop};
-use mandrake_rec::m3::{M3Recording, M3RecordingHeader};
+use mandrake_rec::m3::{M3MonsterInitializer, M3PlayerInfo, M3Recording, M3RecordingHeader};
 use mandrake_tag::m3::{
     M3MeshTag, M3MonsterVisuals, M3ProjectileTag, M3SceneryTag, M3UnitTag, SkanTag, SkmdTag,
     TxstTag, open_m3_tags,
@@ -666,6 +666,38 @@ fn parse_skan_sim_meta(b: &[u8], skan: &SkanTag) -> SkanSimMeta {
     }
 }
 
+pub const M3_SOLO_OPTIONS_BASE: u32 = 0x60bc;
+pub const M3_SOLO_OPTIONS_CARRY_VETERANS: u32 = 0x60fc;
+
+pub fn default_solo_players() -> Vec<M3PlayerInfo> {
+    vec![
+        M3PlayerInfo {
+            slot: 0,
+            team: 0,
+            field_02: 0,
+            name: "Light".to_owned(),
+            primary_color: [0xffff, 0xffff, 0xffff],
+            secondary_color: [0xffff, 0xffff, 0xffff],
+        },
+        M3PlayerInfo {
+            slot: 1,
+            team: 1,
+            field_02: 1,
+            name: "Dark".to_owned(),
+            primary_color: [0x4000, 0x4000, 0x4000],
+            secondary_color: [0x4000, 0x4000, 0x4000],
+        },
+        M3PlayerInfo {
+            slot: 2,
+            team: 2,
+            field_02: 1,
+            name: "Neutral".to_owned(),
+            primary_color: [0x4000, 0x0000, 0x0000],
+            secondary_color: [0x4000, 0x0000, 0x0000],
+        },
+    ]
+}
+
 impl M3Data {
     pub fn load(game_dir: &Path, film_bytes: &[u8]) -> Result<Self, Stop> {
         let film = M3Recording::from_bytes(film_bytes)
@@ -687,6 +719,21 @@ impl M3Data {
         difficulty: u8,
         random_seed: u32,
     ) -> Result<Self, String> {
+        Self::load_solo_with_veterans(archive, mesh_id, difficulty, random_seed, &[])
+    }
+
+    pub fn load_solo_with_veterans(
+        archive: &TagArchive,
+        mesh_id: FourCC,
+        difficulty: u8,
+        random_seed: u32,
+        veterans: &[M3MonsterInitializer],
+    ) -> Result<Self, String> {
+        let game_options_flags = if veterans.is_empty() {
+            M3_SOLO_OPTIONS_BASE
+        } else {
+            M3_SOLO_OPTIONS_CARRY_VETERANS
+        };
         let film = M3Recording {
             header: M3RecordingHeader {
                 name: String::new(),
@@ -696,22 +743,22 @@ impl M3Data {
                 sub_version: 0,
                 commands_offset: M3RecordingHeader::FIXED_HEADER_SIZE as u32,
                 end_tick: u32::MAX,
-                mode: 0,
-                game_type: 0,
-                game_options_flags: 0,
+                mode: 2,
+                game_type: 13,
+                game_options_flags,
                 time_limit: 0,
                 mesh_tag_id: mesh_id,
                 difficulty: i16::from(difficulty),
-                max_players: 1,
-                team_size: 1,
+                max_players: 16,
+                team_size: -1,
                 initial_seed: random_seed,
                 planning_time: 0,
                 local_player: 0,
                 timestamp: String::new(),
                 active_plugins: Vec::new(),
-                players: Vec::new(),
+                players: default_solo_players(),
                 thumbnail: None,
-                monster_initializers: Vec::new(),
+                monster_initializers: veterans.to_vec(),
             },
             tick_commands: Vec::new(),
         };

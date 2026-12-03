@@ -234,7 +234,7 @@ impl Session {
             mesh: level,
             difficulty,
             plugins: Vec::new(),
-            veterans: Vec::new(),
+            veterans: save.veterans.clone(),
             reset_rankings: false,
             film: Some(save.path.clone()),
             restore: true,

@@ -4,8 +4,8 @@ use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use mandrake_common::{FourCC, M2Error};
 
 use crate::binary::{
-    CommandBlockPacker, SliceReader, be_i16, be_u16, be_u32, c_string, c_string_trimmed, put_u16,
-    put_u32,
+    CommandBlockPacker, SliceReader, be_i16, be_i32, be_u16, be_u32, c_string, c_string_trimmed,
+    put_u16, put_u32,
 };
 use crate::command::{
     AttackLocationCommand, CommandPacket, CommandPayload, CommandType, GeneralCommand,
@@ -91,6 +91,7 @@ pub struct M3MonsterInitializer {
 
 impl M3MonsterInitializer {
     pub const SIZE: usize = 0x68;
+    pub const NAME_OFFSET: usize = 0x54;
     pub const MAX_BLOCK_BYTES: u32 = 104 * 1024;
 
     fn parse(r: &[u8; Self::SIZE]) -> Self {
@@ -102,12 +103,14 @@ impl M3MonsterInitializer {
             field_8f_plus_one: r[0x11],
             permutation: r[0x12],
             name_index: r[0x13],
-            name: c_string(&r[0x16..Self::SIZE]),
+            name: c_string(&r[Self::NAME_OFFSET..Self::SIZE]),
         }
     }
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut r = [0u8; Self::SIZE];
+        r[0x00] = 0xff;
+        r[0x01] = 0xff;
         put_u32(&mut r, 0x04, self.player_id);
         r[0x08..0x0c].copy_from_slice(&self.unit_tag.0);
         r[0x0c..0x10].copy_from_slice(&self.monster_tag.0);
@@ -116,10 +119,48 @@ impl M3MonsterInitializer {
         r[0x12] = self.permutation;
         r[0x13] = self.name_index;
         let name = crate::mac_roman::encode(&self.name);
-        let len = name.len().min(Self::SIZE - 0x16 - 1);
-        r[0x16..0x16 + len].copy_from_slice(&name[..len]);
+        let len = name.len().min(Self::SIZE - Self::NAME_OFFSET - 1);
+        r[Self::NAME_OFFSET..Self::NAME_OFFSET + len].copy_from_slice(&name[..len]);
         r
     }
+}
+
+impl From<M3MonsterInitializer> for crate::header::MonsterInitializer {
+    fn from(v: M3MonsterInitializer) -> Self {
+        Self {
+            player_id: v.player_id,
+            unit_tag: v.unit_tag,
+            monster_tag: v.monster_tag,
+            experience: v.experience,
+            field_8f_plus_one: v.field_8f_plus_one,
+            permutation: v.permutation,
+            name_index: v.name_index,
+            name: v.name,
+        }
+    }
+}
+
+impl From<crate::header::MonsterInitializer> for M3MonsterInitializer {
+    fn from(v: crate::header::MonsterInitializer) -> Self {
+        Self {
+            player_id: v.player_id,
+            unit_tag: v.unit_tag,
+            monster_tag: v.monster_tag,
+            experience: v.experience,
+            field_8f_plus_one: v.field_8f_plus_one,
+            permutation: v.permutation,
+            name_index: v.name_index,
+            name: v.name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct M3SavedObserver {
+    pub x: i32,
+    pub y: i32,
+    pub facing: i16,
+    pub zoom: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +168,7 @@ pub struct M3Thumbnail {
     pub width: u16,
     pub height: u16,
     pub argb: Vec<u8>,
+    pub observer: Option<M3SavedObserver>,
 }
 
 impl M3Thumbnail {
@@ -145,6 +187,7 @@ impl M3Thumbnail {
             width: Self::EXPECTED_WIDTH,
             height: Self::EXPECTED_HEIGHT,
             argb,
+            observer: None,
         }
     }
 
@@ -157,7 +200,13 @@ impl M3Thumbnail {
             width,
             height,
             argb,
+            observer: None,
         }
+    }
+
+    pub fn with_observer(mut self, observer: M3SavedObserver) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     pub fn to_rgba(&self) -> Vec<u8> {
@@ -173,6 +222,17 @@ impl M3Thumbnail {
         out.resize(start + Self::HEADER_SIZE, 0);
         put_u16(out, start, self.width);
         put_u16(out, start + 2, self.height);
+        if let Some(obs) = self.observer {
+            put_u32(out, start + 0x04, obs.x as u32);
+            put_u32(out, start + 0x08, obs.y as u32);
+            put_u16(out, start + 0x0c, obs.facing as u16);
+            put_u16(
+                out,
+                start + 0x10,
+                crate::saved_game::SNAPSHOT_FORMAT_32_BIT as u16,
+            );
+            put_u32(out, start + 0x14, obs.zoom as u32);
+        }
         out.extend_from_slice(&self.argb);
     }
 }
@@ -321,7 +381,14 @@ impl M3RecordingHeader {
 
         let timestamp = c_string_trimmed(&hdr[Self::TIMESTAMP_OFFSET..Self::FIXED_HEADER_SIZE]);
 
-        let thumbnail = read_thumbnail(reader, data_offset, thumb_offset, thumb_size, file_len)?;
+        let thumbnail = read_thumbnail(
+            reader,
+            tag_type,
+            data_offset,
+            thumb_offset,
+            thumb_size,
+            file_len,
+        )?;
         let monster_initializers =
             read_m3_initializers(reader, data_offset, init_offset, init_size, file_len)?;
 
@@ -353,6 +420,9 @@ impl M3RecordingHeader {
             },
             commands_start,
         ))
+    }
+    pub fn saved_observer(&self) -> Option<M3SavedObserver> {
+        self.thumbnail.as_ref().and_then(|t| t.observer)
     }
 }
 
@@ -401,6 +471,7 @@ fn parse_plugins(region: &[u8]) -> Vec<PluginInfo> {
 
 fn read_thumbnail<R: Read + Seek>(
     reader: &mut R,
+    tag_type: FourCC,
     data_offset: u64,
     offset: u32,
     size: u32,
@@ -439,6 +510,21 @@ fn read_thumbnail<R: Read + Seek>(
     }
     // The 32-bit ARGB pixels sit flush at the end of the thumbnail block after its metadata header.
     let pixels_start = end - pixel_bytes as u64;
+    let header_bytes = pixels_start - start;
+    let observer =
+        if tag_type == M3RecordingHeader::SAVE_TAG_TYPE && header_bytes >= 0x18 {
+            let mut meta = [0u8; 0x14];
+            reader.read_exact(&mut meta)?;
+            let x = be_i32(&meta, 0x00);
+            let y = be_i32(&meta, 0x04);
+            let facing = be_i16(&meta, 0x08);
+            let format = be_i16(&meta, 0x0c);
+            let zoom = be_i32(&meta, 0x10);
+            (format != 0 || x != 0 || y != 0 || facing != 0 || zoom != 0)
+                .then_some(M3SavedObserver { x, y, facing, zoom })
+        } else {
+            None
+        };
     reader.seek(SeekFrom::Start(pixels_start))?;
     let mut argb = vec![0u8; pixel_bytes];
     reader.read_exact(&mut argb)?;
@@ -446,6 +532,7 @@ fn read_thumbnail<R: Read + Seek>(
         width,
         height,
         argb,
+        observer,
     }))
 }
 
@@ -1115,6 +1202,7 @@ mod tests {
             width: 2048,
             height: 2048,
             argb: Vec::new(),
+            observer: None,
         });
         let rec = M3Recording {
             header,
@@ -1142,5 +1230,68 @@ mod tests {
         put_u16(&mut huge, data_off + thumb_off, 2048);
         put_u16(&mut huge, data_off + thumb_off + 2, 1024);
         assert!(M3Recording::from_bytes(&huge).is_err());
+    }
+
+    #[test]
+    fn save_observer_round_trips_at_engine_header_offsets() {
+        let saved_obs = M3SavedObserver {
+            x: 0x0001_6d4f,
+            y: 0x0000_8ccc,
+            facing: 0xbd6fu16 as i16,
+            zoom: -45_000,
+        };
+        let mut header = sample_header(M3RecordingHeader::SAVE_TAG_TYPE);
+        header.thumbnail = Some(M3Thumbnail::black().with_observer(saved_obs));
+        let rec = M3Recording {
+            header,
+            tick_commands: Vec::new(),
+        };
+        let bytes = rec.to_bytes().expect("serialize M3 save");
+
+        let block_start = M3RecordingHeader::TAG_HEADER_SIZE + M3RecordingHeader::FIXED_HEADER_SIZE;
+        assert_eq!(be_u16(&bytes, block_start), M3Thumbnail::EXPECTED_WIDTH);
+        assert_eq!(
+            be_u16(&bytes, block_start + 0x02),
+            M3Thumbnail::EXPECTED_HEIGHT
+        );
+        assert_eq!(be_i32(&bytes, block_start + 0x04), saved_obs.x);
+        assert_eq!(be_i32(&bytes, block_start + 0x08), saved_obs.y);
+        assert_eq!(be_i16(&bytes, block_start + 0x0c), saved_obs.facing);
+        assert_eq!(
+            be_i16(&bytes, block_start + 0x10),
+            crate::saved_game::SNAPSHOT_FORMAT_32_BIT
+        );
+        assert_eq!(be_i32(&bytes, block_start + 0x14), saved_obs.zoom);
+
+        let parsed = M3Recording::from_bytes(&bytes).expect("parse M3 save");
+        assert_eq!(parsed.header.saved_observer(), Some(saved_obs));
+
+        let mut reco_header = sample_header(M3RecordingHeader::TAG_TYPE);
+        reco_header.thumbnail = Some(M3Thumbnail::black().with_observer(saved_obs));
+        let reco_bytes = M3Recording {
+            header: reco_header,
+            tick_commands: Vec::new(),
+        }
+        .to_bytes()
+        .expect("serialize M3 reco");
+        let parsed_reco = M3Recording::from_bytes(&reco_bytes).expect("parse M3 reco");
+        assert_eq!(parsed_reco.header.saved_observer(), None);
+
+        let zero_obs = M3SavedObserver {
+            x: 0,
+            y: 0,
+            facing: 0,
+            zoom: 0,
+        };
+        let mut zero_header = sample_header(M3RecordingHeader::SAVE_TAG_TYPE);
+        zero_header.thumbnail = Some(M3Thumbnail::black().with_observer(zero_obs));
+        let zero_bytes = M3Recording {
+            header: zero_header,
+            tick_commands: Vec::new(),
+        }
+        .to_bytes()
+        .expect("serialize M3 save with zero observer");
+        let parsed_zero = M3Recording::from_bytes(&zero_bytes).expect("parse zero observer save");
+        assert_eq!(parsed_zero.header.saved_observer(), Some(zero_obs));
     }
 }

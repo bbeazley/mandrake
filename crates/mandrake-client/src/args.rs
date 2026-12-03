@@ -102,6 +102,15 @@ pub enum ReverbMode {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum M3Ragdolls {
+    #[value(alias = "true")]
+    On,
+    #[default]
+    #[value(alias = "false")]
+    Off,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ForceEnd {
     pub(crate) win: bool,
@@ -119,6 +128,11 @@ fn parse_force_end(text: &str) -> Result<ForceEnd, String> {
     };
     let tick = tick.parse().map_err(|e| format!("{tick}: {e}"))?;
     Ok(ForceEnd { win, tick })
+}
+
+fn parse_menu_art(text: &str) -> Result<crate::interface_config::MenuArt, String> {
+    crate::interface_config::MenuArt::parse(text)
+        .ok_or_else(|| "expected \"800x600\", \"stock\", or an interface plugin name".to_owned())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -635,6 +649,16 @@ pub struct Args {
 
     #[arg(
         long,
+        value_name = "VALUE",
+        value_parser = parse_menu_art,
+        help = "Myth II interface plugin: 800x600, stock, or the file name of any installed \
+                type-5 interface plugin (e.g. 'Expansive Interface 1024x768'). Wins over \
+                [interface] menu_art for this run"
+    )]
+    pub(crate) menu_art: Option<crate::interface_config::MenuArt>,
+
+    #[arg(
+        long,
         value_enum,
         help = "Upscale filter of the cutscenes, apart from the menus': fsr1 (AMD FidelityFX \
                 Super Resolution 1, EASU then RCAS), sharp, lanczos2, linear or nearest. Wins \
@@ -848,6 +872,17 @@ pub struct Args {
                 shadows, as 1.8.5 does"
     )]
     pub(crate) detail_shadows: Option<DetailShadows>,
+
+    #[arg(
+        long,
+        value_enum,
+        num_args = 0..=1,
+        default_missing_value = "on",
+        help = "Opt-in client-side ragdoll death physics for Myth III: on (or true, or bare \
+                --m3-ragdolls) or off (or false, the default). Wins over [display.m3] ragdolls \
+                in the settings file"
+    )]
+    pub(crate) m3_ragdolls: Option<M3Ragdolls>,
 
     #[arg(
         long,
@@ -1476,6 +1511,10 @@ impl Args {
     pub(crate) fn reverb_mode(&self) -> ReverbMode {
         self.reverb.unwrap_or_default()
     }
+
+    pub fn m3_ragdolls_enabled(&self) -> bool {
+        self.m3_ragdolls.unwrap_or_default() == M3Ragdolls::On
+    }
 }
 
 pub(crate) fn wants_menu(a: &Args) -> bool {
@@ -1573,6 +1612,27 @@ mod fog_tests {
             Some(SelectionChoice::Tfl)
         );
         assert!(selection(&["--selection", "tfl15"]).is_err());
+
+        use crate::interface_config::MenuArt;
+        let menu_art = |args: &[&str]| {
+            Args::try_parse_from(std::iter::once("mandrake").chain(args.iter().copied()))
+                .map(|a| a.menu_art)
+        };
+        assert_eq!(menu_art(&[]).unwrap(), None);
+        assert_eq!(
+            menu_art(&["--menu-art", "800x600"]).unwrap(),
+            Some(MenuArt::Interface800x600)
+        );
+        assert_eq!(
+            menu_art(&["--menu-art", "stock"]).unwrap(),
+            Some(MenuArt::Stock)
+        );
+        assert_eq!(
+            menu_art(&["--menu-art", "Expansive Interface 1024x768"]).unwrap(),
+            Some(MenuArt::Plugin("Expansive Interface 1024x768".to_owned()))
+        );
+        assert!(menu_art(&["--menu-art", ""]).is_err());
+        assert!(menu_art(&["--menu-art", "   "]).is_err());
         let hdr = |args: &[&str]| {
             Args::try_parse_from(std::iter::once("mandrake").chain(args.iter().copied()))
                 .map(|a| a.hdr)
@@ -2012,5 +2072,37 @@ mod sound_flag_tests {
             assert_eq!(a.reverb_mode(), expected, "{raw}");
         }
         assert!(parse(&["--reverb", "cave"]).is_err());
+    }
+
+    #[test]
+    fn m3_ragdolls_defaults_and_cli_parsing() {
+        let def = parse(&[]).unwrap();
+        assert_eq!(def.m3_ragdolls, None);
+        assert!(!def.m3_ragdolls_enabled());
+
+        let bare = parse(&["--m3-ragdolls"]).unwrap();
+        assert_eq!(bare.m3_ragdolls, Some(M3Ragdolls::On));
+        assert!(bare.m3_ragdolls_enabled());
+
+        let bare_before_flag = parse(&["--m3-ragdolls", "--headless"]).unwrap();
+        assert_eq!(bare_before_flag.m3_ragdolls, Some(M3Ragdolls::On));
+        assert!(bare_before_flag.m3_ragdolls_enabled());
+        assert!(bare_before_flag.headless);
+
+        for (raw, expected) in [
+            ("on", M3Ragdolls::On),
+            ("true", M3Ragdolls::On),
+            ("off", M3Ragdolls::Off),
+            ("false", M3Ragdolls::Off),
+        ] {
+            let a = parse(&["--m3-ragdolls", raw]).unwrap();
+            assert_eq!(a.m3_ragdolls, Some(expected), "{raw}");
+            assert_eq!(a.m3_ragdolls_enabled(), expected == M3Ragdolls::On, "{raw}");
+        }
+        let eq_off = parse(&["--m3-ragdolls=off"]).unwrap();
+        assert_eq!(eq_off.m3_ragdolls, Some(M3Ragdolls::Off));
+        assert!(!eq_off.m3_ragdolls_enabled());
+
+        assert!(parse(&["--m3-ragdolls", "maybe"]).is_err());
     }
 }

@@ -287,7 +287,16 @@ impl M3Sim {
                 }
                 Ok(())
             }
-            M3Command::Rename(_) => Ok(()),
+            M3Command::Rename(r) => {
+                if let Some(m) = self
+                    .monsters
+                    .iter_mut()
+                    .find(|m| m.alive && m.identifier == r.unit_id as i16)
+                {
+                    m.custom_name = r.name;
+                }
+                Ok(())
+            }
             M3Command::Rotation(rot) => {
                 let units = self.take_player_command_subjects(&rot.unit_ids);
                 self.apply_rotation_command(

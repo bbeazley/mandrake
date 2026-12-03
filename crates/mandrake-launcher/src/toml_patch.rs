@@ -517,6 +517,7 @@ pub fn shipped_base_preferences() -> PreferencesState {
         tfl_smoothing: true,
         tfl_sprite_interpolation: true,
         tfl_hover_frames: true,
+        m3_ragdolls: false,
         controls: Default::default(),
     }
 }
@@ -649,6 +650,12 @@ pub fn read_preferences(text: &str) -> Result<PreferencesState, String> {
         }
     }
 
+    if let Some(m3) = table_at(&doc, &["display", "m3"])
+        && let Some(v) = parse_switch(m3.get("ragdolls"))
+    {
+        prefs.m3_ragdolls = v;
+    }
+
     if let Some(sound) = table_at(&doc, &["sound"])
         && let Some(item) = sound.get("volume")
         && let Some(v) = item
@@ -665,12 +672,10 @@ pub fn read_preferences(text: &str) -> Result<PreferencesState, String> {
         if let Some(v) = iface.get("control_bar").and_then(|i| i.as_bool()) {
             prefs.control_bar = v;
         }
-        if let Some(s) = iface.get("menu_art").and_then(|i| i.as_str()) {
-            match s.to_ascii_lowercase().as_str() {
-                "800x600" => prefs.menu_art = MenuArtPref::Art800x600,
-                "stock" => prefs.menu_art = MenuArtPref::Stock,
-                _ => {}
-            }
+        if let Some(s) = iface.get("menu_art").and_then(|i| i.as_str())
+            && let Some(art) = MenuArtPref::from_toml_str(s)
+        {
+            prefs.menu_art = art;
         }
         if let Some(s) = iface.get("cutscene_filter").and_then(|i| i.as_str()) {
             match s.to_ascii_lowercase().as_str() {
@@ -995,6 +1000,8 @@ pub fn write_preferences_with_extras(
         ("sound_rules", Value::from(tfl_sound_str)),
     ];
 
+    let display_m3_values = [("ragdolls", Value::from(prefs.m3_ragdolls))];
+
     let vol = f64::from(prefs.master_volume_pct.min(150)) / 100.0;
     let sound_values = [
         ("volume", Value::Float(vol)),
@@ -1002,10 +1009,7 @@ pub fn write_preferences_with_extras(
         ("reverb", Value::from(audio.reverb.as_toml_str())),
     ];
 
-    let menu_art_str = match prefs.menu_art {
-        MenuArtPref::Art800x600 => "800x600",
-        MenuArtPref::Stock => "stock",
-    };
+    let menu_art_str = prefs.menu_art.toml_value();
     let cutscene_filter_str = match prefs.cutscene_filter {
         CutsceneFilterPref::Fsr1 => "fsr1",
         CutsceneFilterPref::Sharp => "sharp",
@@ -1033,6 +1037,7 @@ pub fn write_preferences_with_extras(
 
     let out = with_values(text, &["display"], &display_values)?;
     let out = with_values(&out, &["display", "tfl"], &display_tfl_values)?;
+    let out = with_values(&out, &["display", "m3"], &display_m3_values)?;
     let out = with_values(&out, &["sound"], &sound_values)?;
     with_values(&out, &["interface"], &interface_values)
 }
@@ -1156,5 +1161,100 @@ reverb = \"auto\" # inline reverb note
             read_sound_audio_prefs("[sound]\nsound_3d = 123\nreverb = \"cave\"\n"),
             SoundAudioPrefs::default()
         );
+    }
+
+    #[test]
+    fn menu_art_custom_plugin_round_trips_without_clobbering() {
+        let initial = "\
+[interface]
+fullscreen = true
+menu_art = \"Expansive Interface 1024x768\" # custom interface
+";
+        let prefs = read_preferences(initial).expect("read custom menu_art");
+        assert_eq!(
+            prefs.menu_art,
+            MenuArtPref::Plugin("Expansive Interface 1024x768".to_owned())
+        );
+
+        let mut modified = prefs.clone();
+        modified.fullscreen = false;
+        let patched = write_preferences(initial, &modified).expect("write prefs");
+        assert!(patched.contains("menu_art = \"Expansive Interface 1024x768\" # custom interface"));
+        assert_eq!(read_preferences(&patched).expect("read back"), modified);
+
+        for art in [
+            MenuArtPref::Art800x600,
+            MenuArtPref::Stock,
+            MenuArtPref::Plugin("Missing Custom Pack".to_owned()),
+        ] {
+            let mut next = modified.clone();
+            next.menu_art = art.clone();
+            let written = write_preferences(&patched, &next).expect("write variant");
+            assert_eq!(
+                read_preferences(&written).expect("read variant").menu_art,
+                art
+            );
+        }
+
+        let blank = "[interface]\nmenu_art = \"   \"\n";
+        assert_eq!(
+            read_preferences(blank).expect("blank menu_art").menu_art,
+            MenuArtPref::Art800x600
+        );
+    }
+
+    #[test]
+    fn m3_ragdolls_parses_switches_and_round_trips_preserving_comments() {
+        assert!(!read_preferences("").expect("empty").m3_ragdolls);
+        assert!(
+            !read_preferences("[display.m3]\n")
+                .expect("empty table")
+                .m3_ragdolls
+        );
+
+        for (raw, expected) in [
+            ("true", true),
+            ("false", false),
+            ("\"on\"", true),
+            ("\"off\"", false),
+            ("\"true\"", true),
+            ("\"false\"", false),
+            ("\"ON\"", true),
+            ("\"OFF\"", false),
+            ("123", false),
+            ("\"maybe\"", false),
+        ] {
+            let text = format!("[display.m3]\nragdolls = {raw}\n");
+            assert_eq!(
+                read_preferences(&text).expect("parse switch").m3_ragdolls,
+                expected,
+                "{raw}"
+            );
+        }
+
+        let initial = "\
+# Player header
+[display]
+sampling = \"software\"
+
+[display.m3]
+# Keep Myth III comment
+ragdolls = false # inline ragdoll note
+";
+        let mut prefs = read_preferences(initial).expect("read initial");
+        assert!(!prefs.m3_ragdolls);
+
+        prefs.m3_ragdolls = true;
+        let enabled = write_preferences(initial, &prefs).expect("write true");
+        assert!(enabled.contains("# Player header"));
+        assert!(enabled.contains("# Keep Myth III comment"));
+        assert!(enabled.contains("ragdolls = true # inline ragdoll note"));
+        assert!(read_preferences(&enabled).expect("read true").m3_ragdolls);
+
+        prefs.m3_ragdolls = false;
+        let disabled = write_preferences(&enabled, &prefs).expect("write false");
+        assert!(disabled.contains("# Keep Myth III comment"));
+        assert!(disabled.contains("ragdolls = false # inline ragdoll note"));
+        assert!(!read_preferences(&disabled).expect("read false").m3_ragdolls);
     }
 }

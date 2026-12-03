@@ -22,7 +22,11 @@ pub(crate) fn load_hud(
     ((width, height), interface): ((u32, u32), InterfaceConfig),
 ) -> Option<hud::Hud> {
     let game_dir = archive_path.parent().and_then(Path::parent)?;
-    let tags = match hud::HudTags::load(game_dir, plugins) {
+    let tags = match hud::HudTags::load_with_interface(
+        game_dir,
+        plugins,
+        interface.menu_art.plugin_name(),
+    ) {
         Ok(t) => t,
         Err(e) => {
             warn!("HUD tags not loaded ({e}); no status or control bar");
@@ -90,20 +94,21 @@ pub(crate) fn load_hud(
 pub(crate) fn load_minimap(
     archive_path: &Path,
     plugins: &[&str],
+    interface: Option<&str>,
     mesh_data: Option<&[u8]>,
     mesh_tag: &MeshTag,
     sim: &Simulation,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
 ) -> Option<minimap::Minimap> {
     let game_dir = archive_path.parent().and_then(Path::parent)?;
     let mesh_flags = mesh_data
         .and_then(|d| d.get(0x4c..0x50))
         .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
     let Some(mut mm) = crate::world_view::myth2::minimap_start(sim).and_then(|start| {
-        minimap::Minimap::load(
+        minimap::Minimap::load_with_interface(
             game_dir,
             plugins,
+            interface,
             mesh_tag,
             mesh_flags,
             &start,
@@ -145,6 +150,8 @@ pub(crate) fn world_frame(width: u32, height: u32) -> ((i32, i32), (i32, i32)) {
 pub(crate) fn load_interface_colors(
     archive_path: &Path,
     archives: &[Option<&TagArchive>],
+    plugins: &[&str],
+    interface: Option<&str>,
 ) -> Option<InterfaceColorTable> {
     let coll_type = FourCC::new(*b".256");
     let id = mandrake_tag::interface::STANDARD_INTERFACE_COLLECTION;
@@ -155,7 +162,20 @@ pub(crate) fn load_interface_colors(
         InterfaceColorTable::from_collection(&coll)
     };
 
-    let mut table = archives.iter().flatten().find_map(|arc| decode(arc));
+    let mut table = archive_path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(|game_dir| {
+            let files =
+                mandrake_tag::engine_interface_tag_files_with_plugin(game_dir, plugins, interface);
+            let tags = mandrake_tag::TagLookup::open(&files);
+            let data = tags.get(coll_type, id)?;
+            let coll = CollectionTag::from_bytes(&data).ok()?;
+            InterfaceColorTable::from_collection(&coll)
+        });
+    if table.is_none() {
+        table = archives.iter().flatten().find_map(|arc| decode(arc));
+    }
     if table.is_none() {
         let vfs = mandrake_common::game_vfs();
         table = ["international small install", "international large install"]

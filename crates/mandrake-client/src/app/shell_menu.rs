@@ -7,7 +7,7 @@ use crate::app::sound::sound_preference_flags;
 use crate::args::{Args, BudgetOverlay, ScriptStep};
 use crate::audio_out::AudioLink;
 use crate::clock::Instant;
-use crate::interface_config::{InterfaceConfig, MenuArt};
+use crate::interface_config::InterfaceConfig;
 use crate::map_load::MeshQuery;
 use crate::settings::{self, SavedProgress};
 use crate::window_surface::{self, SurfaceTimeoutLog};
@@ -20,7 +20,7 @@ use mandrake_session::{
 };
 use mandrake_tag::TagLookup;
 use mandrake_tag::mesh_links::CampaignTags;
-use mandrake_tag::tag_files::{INTERFACE_800X600, dialog_tag_files, engine_tag_files};
+use mandrake_tag::tag_files::{dialog_tag_files, engine_tag_files};
 use mandrake_view::interface_picture::InterfaceFilter;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -50,10 +50,7 @@ fn engine_front_end(
     ui_filter: Option<InterfaceFilter>,
     seed: u32,
 ) -> anyhow::Result<Box<dyn WindowFrontEnd>> {
-    let interface = match config.menu_art {
-        MenuArt::Interface800x600 => Some(INTERFACE_800X600),
-        MenuArt::Stock => None,
-    };
+    let interface = config.menu_art.plugin_name();
     let mut files = dialog_tag_files(game_dir, interface);
     if !files.missing_plugins.is_empty() {
         warn!(
@@ -415,7 +412,8 @@ impl Menu {
         if let Some(error) = crate::args::session_error(args) {
             anyhow::bail!(error);
         }
-        let config = crate::interface_config::load(args.conf.as_deref(), args.headless);
+        let config = crate::interface_config::load(args.conf.as_deref(), args.headless)
+            .with_menu_art(args.menu_art.clone());
         let game_dir = args
             .archive
             .parent()
@@ -426,7 +424,7 @@ impl Menu {
             .duration_since(crate::clock::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
         let ui_filter = args.ui_filter.map(Into::into);
-        let front_end = engine_front_end(&game_dir, config, ui_filter, seed)?;
+        let front_end = engine_front_end(&game_dir, config.clone(), ui_filter, seed)?;
         let start = Instant::now();
         let tags = CampaignTags::open(&game_dir);
         let mut catalog = Catalog::from_tags(&tags);
@@ -1020,7 +1018,8 @@ pub(crate) struct OwnPauseDialog {
 
 impl OwnPauseDialog {
     pub(crate) fn new(args: &Args) -> anyhow::Result<Self> {
-        let config = crate::interface_config::load(args.conf.as_deref(), args.headless);
+        let config = crate::interface_config::load(args.conf.as_deref(), args.headless)
+            .with_menu_art(args.menu_art.clone());
         let game_dir = args
             .archive
             .parent()

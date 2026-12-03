@@ -353,6 +353,13 @@ impl M3WindowApp {
         self.sync_console_prompt();
     }
 
+    pub(super) fn exit_attack_ground_mode(&mut self) {
+        if self.selection_machine.context.selection_mode == SELECTION_MODE_ATTACK_GROUND {
+            self.selection_machine.context.selection_mode = SELECTION_MODE_NORMAL;
+        }
+        self.sync_console_prompt();
+    }
+
     pub(super) fn select_formation(&mut self, formation: i16, in_place: bool) {
         let formation = formation.clamp(0, 9);
         self.exit_special_targeting_mode();
@@ -715,6 +722,67 @@ impl M3WindowApp {
         }
     }
 
+    pub(super) fn is_cursor_over_dialogue_history(&self, x: f32, y: f32) -> bool {
+        if !self.hud_state.dialogue_history_open {
+            return false;
+        }
+        let ui = self.ui_for_size(self.size);
+        if let Some(scene) = self.scene.as_ref() {
+            return scene
+                .hud
+                .is_over_dialogue_history(x, y, ui, &self.hud_state);
+        }
+        let aspect = f32::from(self.map.mesh.mesh.cell_width.max(1))
+            / f32::from(self.map.mesh.mesh.cell_height.max(1));
+        let defs = crate::m3_hud::M3HudDialogDefs::from_archive(&self.map.archive);
+        let layout = crate::m3_hud::M3HudLayout::compute_for_ui(ui, &defs, aspect);
+        let (lx, ly) = ui.to_logical(x, y);
+        layout
+            .dialogue_history_panel_rect(
+                self.hud_state.status_bar_visible,
+                self.hud_state.overhead_map_visible,
+            )
+            .contains(lx, ly)
+    }
+
+    pub(super) fn scroll_dialogue_history(&mut self, delta: i32) {
+        if delta > 0 {
+            let max_s = self.scene.as_ref().map_or_else(
+                || self.hud_state.dialogue_history.len().saturating_mul(4),
+                |s| s.hud.dialogue_history_max_scroll(),
+            );
+            self.hud_state.dialogue_history_scroll = self
+                .hud_state
+                .dialogue_history_scroll
+                .saturating_add(delta as usize)
+                .min(max_s);
+        } else if delta < 0 {
+            self.hud_state.dialogue_history_scroll = self
+                .hud_state
+                .dialogue_history_scroll
+                .saturating_sub((-delta) as usize);
+        }
+    }
+
+    pub(super) fn update_dialogue_history_open(
+        &mut self,
+        pressed: Option<crate::controls::MythKey>,
+    ) {
+        let held = self
+            .controls
+            .is_held(ControlAction::DisplayChat, &self.keys);
+        let shift_up =
+            pressed == Some(crate::controls::MythKey(0x48)) && self.keys.modifiers().shift;
+        let caps = self.caps_lock_key.is_down()
+            && self.controls.options.caps_lock == controls::CapsLock::ChatBacklog;
+        let key_shown = self.display_chat.action(held, shift_up, caps);
+        let next_open = self.dialogue_history_pinned || key_shown;
+        if next_open && !self.hud_state.dialogue_history_open {
+            self.hud_state.dialogue_history_scroll = 0;
+        }
+        self.hud_state.dialogue_history_open = next_open;
+    }
+
     pub(super) fn handle_right_mouse_press(&mut self) {
         if self.hud_state.minimap_pen_active {
             self.hud_state.minimap_pen_active = false;
@@ -726,6 +794,9 @@ impl M3WindowApp {
         let Some((x, y)) = self.mouse else {
             return;
         };
+        if self.is_cursor_over_dialogue_history(x, y) {
+            return;
+        }
         if self.is_replay || self.end_game.is_some() {
             self.right_orbit_drag = Some(M3RightOrbitDrag::Active { last: (x, y) });
             return;
@@ -804,14 +875,18 @@ impl M3WindowApp {
     pub(super) fn apply_hud_action(&mut self, action: M3HudAction) {
         match action {
             M3HudAction::TogglePause => {
-                self.hud_state.paused = !self.hud_state.paused;
-                if self.hud_state.paused {
-                    self.hud_state.hints_open = false;
+                if self.managed_by_menus {
+                    self.pending_menu_overlay = Some(M3OverlayRequest::Pause);
+                } else {
+                    self.hud_state.paused = !self.hud_state.paused;
+                    if self.hud_state.paused {
+                        self.hud_state.hints_open = false;
+                    }
+                    let (title, value) = self
+                        .notification_strings
+                        .pause_notification(self.hud_state.paused);
+                    self.show_popup(title, value, M3_POPUP_ACTION_HOLD_TICKS);
                 }
-                let (title, value) = self
-                    .notification_strings
-                    .pause_notification(self.hud_state.paused);
-                self.show_popup(title, value, M3_POPUP_ACTION_HOLD_TICKS);
             }
             M3HudAction::ToggleHints => {
                 if self.managed_by_menus {
@@ -822,6 +897,20 @@ impl M3WindowApp {
                         self.hud_state.paused = false;
                     }
                 }
+            }
+            M3HudAction::ToggleDialogueHistory => {
+                if self.hud_state.dialogue_history_open {
+                    self.dialogue_history_pinned = false;
+                    self.display_chat = crate::hud::DisplayChat::default();
+                    self.hud_state.dialogue_history_open = false;
+                } else {
+                    self.dialogue_history_pinned = true;
+                    self.hud_state.dialogue_history_scroll = 0;
+                    self.hud_state.dialogue_history_open = true;
+                }
+            }
+            M3HudAction::ScrollDialogueHistory(delta) => {
+                self.scroll_dialogue_history(delta);
             }
             M3HudAction::ToggleOverheadMap => {
                 let allowed =
@@ -922,13 +1011,26 @@ impl M3WindowApp {
     }
 
     pub(super) fn handle_key_input(&mut self, code: KeyCode, state: ElementState, repeat: bool) {
-        if state == ElementState::Pressed && code == KeyCode::Escape {
+        if code == KeyCode::Escape {
+            if state != ElementState::Pressed || repeat {
+                return;
+            }
             if self.selection_machine.context.selection_mode == SELECTION_MODE_SPECIAL {
                 self.exit_special_targeting_mode();
                 return;
             }
+            if self.selection_machine.context.selection_mode == SELECTION_MODE_ATTACK_GROUND {
+                self.exit_attack_ground_mode();
+                return;
+            }
             if self.selection_machine.context.selection_mode == SELECTION_MODE_FORMATION {
                 self.exit_formation_mode();
+                return;
+            }
+            if self.hud_state.dialogue_history_open {
+                self.dialogue_history_pinned = false;
+                self.display_chat = crate::hud::DisplayChat::default();
+                self.hud_state.dialogue_history_open = false;
                 return;
             }
             if self.end_game.is_some() {
@@ -954,6 +1056,12 @@ impl M3WindowApp {
                 ElementState::Released => self.keys.release(key),
             }
         }
+        if state == ElementState::Pressed && !repeat && code == KeyCode::CapsLock {
+            self.caps_lock_key.press();
+        }
+        if !repeat {
+            self.update_dialogue_history_open(myth_key.filter(|_| state == ElementState::Pressed));
+        }
         if state != ElementState::Pressed || repeat {
             return;
         }
@@ -976,6 +1084,7 @@ impl M3WindowApp {
                 ControlAction::ToggleFpsDisplay => {
                     self.toggle_fps_display();
                 }
+                ControlAction::DisplayChat => {}
                 ControlAction::Quicksave if self.managed_by_menus && !self.is_replay => {
                     self.pending_menu_overlay = Some(M3OverlayRequest::Quicksave);
                 }
@@ -1167,7 +1276,17 @@ impl M3WindowApp {
     }
 
     pub(super) fn wheel_notch(&mut self, up: f32) {
-        if up == 0.0 || self.camera_control.user_camera_locked() {
+        if up == 0.0 {
+            return;
+        }
+        if let Some((x, y)) = self.mouse
+            && self.is_cursor_over_dialogue_history(x, y)
+        {
+            let step = if up > 0.0 { 2 } else { -2 };
+            self.scroll_dialogue_history(step);
+            return;
+        }
+        if self.camera_control.user_camera_locked() {
             return;
         }
         self.scripted_camera_pan = None;

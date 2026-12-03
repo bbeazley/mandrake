@@ -235,7 +235,8 @@ pub fn instances(
         let corners = q.corners.map(|c| frame.from_engine(c.map(|v| v as f32)));
         let mut instance =
             BillboardInstance::world_quad(corners, atlas_frame.uv_min, atlas_frame.uv_max)
-                .with_layer(atlas_frame.layer);
+                .with_layer(atlas_frame.layer)
+                .with_atlas_shard(atlas_frame.shard);
         instance.tint[3] *= mandrake_view::media::surface_opacity(q.transparency);
         let tint = core.resolve(global_tint);
         if tint.fraction != 0 {

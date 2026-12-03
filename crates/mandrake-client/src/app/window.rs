@@ -178,6 +178,7 @@ impl ClientApp {
         }
         app.interface_collection = interface_collection;
         let (logical_w, logical_h) = app.ui.logical;
+        let interface_plugin = interface.menu_art.plugin_name().map(str::to_owned);
         app.hud = load_hud(
             &args.archive,
             &film_plugins,
@@ -194,11 +195,11 @@ impl ClientApp {
         app.minimap = load_minimap(
             &args.archive,
             &film_plugins,
+            interface_plugin.as_deref(),
             Some(&mesh_data),
             &app.mesh_tag,
             &app.sim,
-            logical_w,
-            logical_h,
+            (logical_w, logical_h),
         );
         app.frame_budget = args
             .frame_budget

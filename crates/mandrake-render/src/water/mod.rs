@@ -33,15 +33,15 @@ pub struct WaterShading {
     physical: bool,
     uniform_buffer: wgpu::Buffer,
     bind_groups: [wgpu::BindGroup; 2],
-    bindings: WaterBindings,
+    bindings: Box<WaterBindings>,
     layer: Option<wgpu::Texture>,
     category4: Option<WaterCategory4>,
     display_format: wgpu::TextureFormat,
-    ripples: Option<crate::water::ripples::RippleField>,
+    ripples: Option<Box<crate::water::ripples::RippleField>>,
     wind: Option<mandrake_view::water::wind::RippleWind>,
-    fft: Option<crate::water::fft::FftWaves>,
+    fft: Option<Box<crate::water::fft::FftWaves>>,
     gust_drift: (Option<f64>, f64, f64, [f64; 2]),
-    shelter: Option<Shelter>,
+    shelter: Option<Box<Shelter>>,
     min_wavelength: f32,
     floor_texture: wgpu::Texture,
     smooth_floor_texture: wgpu::Texture,
@@ -161,6 +161,7 @@ impl WaterShading {
                 settings.ripple_strength,
                 settings.ripple_damping,
             )
+            .map(Box::new)
         } else {
             None
         };
@@ -204,13 +205,13 @@ impl WaterShading {
             ],
         );
         let (fft, fft_view) = if settings.wind_ripples {
-            let fft = crate::water::fft::FftWaves::new(
+            let fft = Box::new(crate::water::fft::FftWaves::new(
                 device,
                 crate::water::fft::FftSettings {
                     min_wavelength: settings.ripple_min_wavelength,
                     max_wavelength: settings.ripple_max_wavelength,
                 },
-            );
+            ));
             let view = fft.texture().create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
                 ..Default::default()
@@ -289,7 +290,7 @@ impl WaterShading {
         let layer = reflection_layer_texture(device, display_format, (1, 1));
         let submerged = reflection_layer_texture(device, display_format, (1, 1));
         let submerged_height = reflection_layer_texture(device, SUBMERGED_HEIGHT_FORMAT, (1, 1));
-        let bindings = WaterBindings {
+        let bindings = Box::new(WaterBindings {
             layout: layout.clone(),
             uniform: uniform_buffer.clone(),
             floor: floor_view.clone(),
@@ -307,7 +308,7 @@ impl WaterShading {
             submerged_height: submerged_height.create_view(&wgpu::TextureViewDescriptor::default()),
             smooth_floor: smooth_floor_view,
             clamp_linear_sampler,
-        };
+        });
         let bind_groups = bindings.groups(device);
         let pipelines = WaterPipelines::new(device, terrain, &layout, settings, display_format);
         let water = Self {
@@ -323,7 +324,7 @@ impl WaterShading {
             display_format,
             ripples,
             fft,
-            shelter: shelter.map(|map| Shelter::new(fetch, map, coverage)),
+            shelter: shelter.map(|map| Box::new(Shelter::new(fetch, map, coverage))),
             min_wavelength: settings.ripple_min_wavelength,
             gust_drift: (
                 None,

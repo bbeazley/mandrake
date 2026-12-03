@@ -1,4 +1,5 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use mandrake_render::mesh::TerrainMesh;
@@ -9,7 +10,7 @@ use mandrake_view::m3::M3GlobalLight;
 use mandrake_view::model::ModelVertex;
 use wgpu::util::DeviceExt;
 
-use crate::model::{M3GpuStaticPart, M3ModelRenderer};
+use crate::model::{M3InstancedBatch, M3ModelRenderer, M3ModelUniforms};
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
@@ -17,10 +18,14 @@ pub struct M3ShadowMapUniforms {
     pub light_view_proj: [[f32; 4]; 4],
     pub shadow_color: [f32; 4],
     pub shadow_params: [f32; 4],
+    pub sun_dir: [f32; 4],
 }
 
 impl M3ShadowMapUniforms {
     pub const MAP_SIZE: u32 = 4096;
+    pub const OCCLUDER_MAP_SIZE: u32 = 2048;
+    pub const OCCLUDER_DEPTH_BIAS: f32 = 0.004;
+    pub const MAX_SHADOW_SLOPE: f32 = 1.5;
 
     pub fn from_light_and_target(
         light: &M3GlobalLight,
@@ -36,16 +41,29 @@ impl M3ShadowMapUniforms {
         half_extent: f32,
         map_size: u32,
     ) -> Self {
-        let mut sun = light.sun_dir;
-        if sun[1] < 0.2 {
-            sun[1] = 0.2;
-        }
-        let len = (sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]).sqrt();
-        let sun_dir = if len > 1e-5 {
-            [sun[0] / len, sun[1] / len, sun[2] / len]
+        let raw = light.sun_dir;
+        let raw_len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
+        let raw_sun = if raw_len > 1e-5 {
+            [raw[0] / raw_len, raw[1] / raw_len, raw[2] / raw_len]
         } else {
-            [0.4, 0.8, 0.44]
+            let def = [0.4f32, 0.8, 0.44];
+            let dl = (def[0] * def[0] + def[1] * def[1] + def[2] * def[2]).sqrt();
+            [def[0] / dl, def[1] / dl, def[2] / dl]
         };
+        // The original engine clamps each horizontal shadow-projection axis
+        // proportionally to at most 1.5x object height so low-sun maps do not
+        // cast overly elongated shadows while preserving azimuth direction.
+        let dy = raw_sun[1].max(1e-4);
+        let mut sx = raw_sun[0] / dy;
+        let mut sz = raw_sun[2] / dy;
+        let max_horiz = sx.abs().max(sz.abs());
+        if max_horiz > Self::MAX_SHADOW_SLOPE {
+            let scale = Self::MAX_SHADOW_SLOPE / max_horiz;
+            sx *= scale;
+            sz *= scale;
+        }
+        let inv_proj_len = 1.0 / (sx * sx + 1.0 + sz * sz).sqrt();
+        let sun_dir = [sx * inv_proj_len, inv_proj_len, sz * inv_proj_len];
         let forward = [-sun_dir[0], -sun_dir[1], -sun_dir[2]];
         let up_ref = if sun_dir[1].abs() > 0.98 {
             [0.0, 0.0, 1.0]
@@ -103,50 +121,90 @@ impl M3ShadowMapUniforms {
             ],
         };
         let light_view_proj = (ortho * view).to_cols_array_2d();
-        let srgb_to_lin = |c: f32| {
-            let v = c.clamp(0.0, 1.0);
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
+        // Per-channel multiplicative keep factor derived from the original engine's
+        // display-space ambient-to-lit ratio, converted to linear attenuation <= 1.0
+        // so shadows darken and merge with dark ground instead of lifting any channel.
+        let keep_channel = |c: usize| {
+            let amb = light.shadow_color[c] + light.ambient_color[c];
+            let sun_c = light.sun_color[c] * raw_sun[1].max(0.25);
+            let ratio = (amb / (amb + sun_c).max(1e-4)).clamp(0.0, 1.0);
+            let srgb_keep = (0.28 + 0.72 * ratio).clamp(0.52, 1.0);
+            srgb_keep.powf(2.2).clamp(0.24, 1.0)
         };
-        let luma = |c: [f32; 3]| c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114;
-        let amb_luma = luma([
-            light.shadow_color[0] + light.ambient_color[0],
-            light.shadow_color[1] + light.ambient_color[1],
-            light.shadow_color[2] + light.ambient_color[2],
-        ]);
-        let sun_luma = luma(light.sun_color) * sun_dir[1].max(0.25);
-        let amb_ratio = (amb_luma / (amb_luma + sun_luma).max(1e-4)).clamp(0.0, 1.0);
-        // The original engine blends shadow blobs in display space toward (shadow_color + ambient_color);
-        // convert the resulting display-space attenuation to a linear-space blend alpha.
-        let srgb_keep = 0.28 + 0.72 * amb_ratio;
-        let shadow_alpha = (1.0 - srgb_keep.powf(2.2)).clamp(0.58, 0.76);
-        let sc = [
-            srgb_to_lin(light.shadow_color[0] * 0.45),
-            srgb_to_lin(light.shadow_color[1] * 0.45),
-            srgb_to_lin(light.shadow_color[2] * 0.45),
-            shadow_alpha,
-        ];
+        let shadow_color = [keep_channel(0), keep_channel(1), keep_channel(2), 1.0];
         Self {
             light_view_proj,
-            shadow_color: sc,
-            shadow_params: [1.0 / map_size, 0.00025, 0.88, 0.0],
+            shadow_color,
+            shadow_params: [1.0 / map_size, 0.00025, 0.88, Self::OCCLUDER_DEPTH_BIAS],
+            sun_dir: [sun_dir[0], sun_dir[1], sun_dir[2], 0.0],
+        }
+    }
+}
+
+const MULTIPLICATIVE_SHADOW_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::Src,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct M3StaticOccluderKey {
+    pub light_view_proj_bits: [[u32; 4]; 4],
+    pub terrain_height_epoch: u64,
+    pub terrain_index_count: u32,
+    pub static_manifest_epoch: u64,
+}
+
+impl M3StaticOccluderKey {
+    pub fn new(
+        light_view_proj: [[f32; 4]; 4],
+        terrain_height_epoch: u64,
+        terrain_index_count: u32,
+        static_manifest_epoch: u64,
+    ) -> Self {
+        let mut light_view_proj_bits = [[0u32; 4]; 4];
+        for c in 0..4 {
+            for r in 0..4 {
+                let v = light_view_proj[c][r];
+                // Normalize signed zero so bit equality matches floating-point equality.
+                light_view_proj_bits[c][r] = if v == 0.0 { 0 } else { v.to_bits() };
+            }
+        }
+        Self {
+            light_view_proj_bits,
+            terrain_height_epoch,
+            terrain_index_count,
+            static_manifest_epoch,
         }
     }
 }
 
 pub struct M3ShadowMapRenderer {
+    terrain_caster_pipeline: wgpu::RenderPipeline,
     opaque_caster_pipeline: wgpu::RenderPipeline,
     alpha_caster_pipeline: wgpu::RenderPipeline,
     receiver_pipeline: wgpu::RenderPipeline,
+    opaque_model_receiver_pipeline: wgpu::RenderPipeline,
+    alpha_model_receiver_pipeline: wgpu::RenderPipeline,
     shadow_view: wgpu::TextureView,
+    occluder_view: wgpu::TextureView,
     uniform_buffer: wgpu::Buffer,
     caster_bind_group: wgpu::BindGroup,
     receiver_bind_group: wgpu::BindGroup,
     map_size: u32,
     has_casters: AtomicBool,
+    occluder_cleared: AtomicBool,
+    last_uniforms: Mutex<Option<M3ShadowMapUniforms>>,
+    cached_occluder_key: Mutex<Option<M3StaticOccluderKey>>,
+    occluder_render_count: AtomicU64,
+    occluder_skip_count: AtomicU64,
 }
 
 impl M3ShadowMapRenderer {
@@ -183,6 +241,23 @@ impl M3ShadowMapRenderer {
             view_formats: &[],
         });
         let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let occ_size = M3ShadowMapUniforms::OCCLUDER_MAP_SIZE.min(map_size);
+        let occluder_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("M3 Static Shadow Occluder Map"),
+            size: wgpu::Extent3d {
+                width: occ_size,
+                height: occ_size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let occluder_view = occluder_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let cmp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("M3 Shadow Comparison Sampler"),
@@ -257,6 +332,16 @@ impl M3ShadowMapRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let receiver_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -275,6 +360,10 @@ impl M3ShadowMapRenderer {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&cmp_sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&occluder_view),
+                },
             ],
         });
 
@@ -282,13 +371,15 @@ impl M3ShadowMapRenderer {
             label: Some("M3 Shadow Caster Shader"),
             source: wgpu::ShaderSource::Wgsl(Self::CASTER_SHADER_SRC.into()),
         });
+        let terrain_caster_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("M3 Shadow Terrain Caster Pipeline Layout"),
+                bind_group_layouts: &[Some(&caster_bgl)],
+                immediate_size: 0,
+            });
         let opaque_caster_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("M3 Shadow Opaque Caster Pipeline Layout"),
-            bind_group_layouts: &[
-                Some(&caster_bgl),
-                None,
-                Some(&model_renderer.model_bind_group_layout),
-            ],
+            bind_group_layouts: &[Some(&caster_bgl)],
             immediate_size: 0,
         });
         let alpha_caster_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -296,10 +387,13 @@ impl M3ShadowMapRenderer {
             bind_group_layouts: &[
                 Some(&caster_bgl),
                 Some(&model_renderer.texture_bind_group_layout),
-                Some(&model_renderer.model_bind_group_layout),
             ],
             immediate_size: 0,
         });
+        let model_vertex_buffers = [
+            Some(ModelVertex::desc()),
+            Some(M3ModelUniforms::instance_buffer_layout()),
+        ];
         let caster_depth = Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
             depth_write_enabled: Some(true),
@@ -308,6 +402,17 @@ impl M3ShadowMapRenderer {
             bias: wgpu::DepthBiasState {
                 constant: 1,
                 slope_scale: 0.5,
+                clamp: 0.0,
+            },
+        });
+        let terrain_caster_depth = Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: 2,
+                slope_scale: 1.0,
                 clamp: 0.0,
             },
         });
@@ -320,6 +425,23 @@ impl M3ShadowMapRenderer {
             unclipped_depth: false,
             conservative: false,
         };
+        let terrain_caster_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("M3 Shadow Terrain Caster Pipeline"),
+                layout: Some(&terrain_caster_layout),
+                vertex: wgpu::VertexState {
+                    module: &caster_shader,
+                    entry_point: Some("vs_terrain"),
+                    buffers: &[Some(TerrainVertex::desc())],
+                    compilation_options: Default::default(),
+                },
+                fragment: None,
+                primitive: caster_primitive,
+                depth_stencil: terrain_caster_depth,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
         let opaque_caster_pipeline =
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("M3 Shadow Opaque Caster Pipeline"),
@@ -327,7 +449,7 @@ impl M3ShadowMapRenderer {
                 vertex: wgpu::VertexState {
                     module: &caster_shader,
                     entry_point: Some("vs_opaque"),
-                    buffers: &[Some(ModelVertex::desc())],
+                    buffers: &model_vertex_buffers,
                     compilation_options: Default::default(),
                 },
                 fragment: None,
@@ -344,7 +466,7 @@ impl M3ShadowMapRenderer {
                 vertex: wgpu::VertexState {
                     module: &caster_shader,
                     entry_point: Some("vs_main"),
-                    buffers: &[Some(ModelVertex::desc())],
+                    buffers: &model_vertex_buffers,
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -370,7 +492,38 @@ impl M3ShadowMapRenderer {
             bind_group_layouts: &[Some(scene_bind_group_layout), Some(&receiver_bgl)],
             immediate_size: 0,
         });
-        let constants = scene_constants(config.target_format);
+        let opaque_model_receiver_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("M3 Shadow Opaque Model Receiver Pipeline Layout"),
+                bind_group_layouts: &[Some(scene_bind_group_layout), Some(&receiver_bgl)],
+                immediate_size: 0,
+            });
+        let alpha_model_receiver_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("M3 Shadow Alpha Model Receiver Pipeline Layout"),
+                bind_group_layouts: &[
+                    Some(scene_bind_group_layout),
+                    Some(&receiver_bgl),
+                    Some(&model_renderer.texture_bind_group_layout),
+                ],
+                immediate_size: 0,
+            });
+        let receiver_depth = config.depth_format.map(|format| wgpu::DepthStencilState {
+            format,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: -2,
+                slope_scale: -1.0,
+                clamp: 0.0,
+            },
+        });
+        let receiver_target = [Some(wgpu::ColorTargetState {
+            format: config.target_format,
+            blend: Some(MULTIPLICATIVE_SHADOW_BLEND),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
         let receiver_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("M3 Shadow Receiver Pipeline"),
             layout: Some(&receiver_layout),
@@ -383,13 +536,9 @@ impl M3ShadowMapRenderer {
             fragment: Some(wgpu::FragmentState {
                 module: &receiver_shader,
                 entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.target_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &receiver_target,
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants,
+                    constants: scene_constants(config.target_format),
                     ..Default::default()
                 },
             }),
@@ -402,33 +551,128 @@ impl M3ShadowMapRenderer {
                 unclipped_depth: false,
                 conservative: false,
             },
-            depth_stencil: config.depth_format.map(|format| wgpu::DepthStencilState {
-                format,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState {
-                    constant: -2,
-                    slope_scale: -1.0,
-                    clamp: 0.0,
-                },
-            }),
+            depth_stencil: receiver_depth.clone(),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         });
+        let model_receiver_primitive = wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            unclipped_depth: false,
+            conservative: false,
+        };
+        let opaque_model_receiver_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("M3 Shadow Opaque Model Receiver Pipeline"),
+                layout: Some(&opaque_model_receiver_layout),
+                vertex: wgpu::VertexState {
+                    module: &receiver_shader,
+                    entry_point: Some("vs_model"),
+                    buffers: &model_vertex_buffers,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &receiver_shader,
+                    entry_point: Some("fs_model_opaque"),
+                    targets: &receiver_target,
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: scene_constants(config.target_format),
+                        ..Default::default()
+                    },
+                }),
+                primitive: model_receiver_primitive,
+                depth_stencil: receiver_depth.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        let alpha_model_receiver_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("M3 Shadow Alpha Model Receiver Pipeline"),
+                layout: Some(&alpha_model_receiver_layout),
+                vertex: wgpu::VertexState {
+                    module: &receiver_shader,
+                    entry_point: Some("vs_model"),
+                    buffers: &model_vertex_buffers,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &receiver_shader,
+                    entry_point: Some("fs_model_alpha"),
+                    targets: &receiver_target,
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: scene_constants(config.target_format),
+                        ..Default::default()
+                    },
+                }),
+                primitive: model_receiver_primitive,
+                depth_stencil: receiver_depth,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
 
         Self {
+            terrain_caster_pipeline,
             opaque_caster_pipeline,
             alpha_caster_pipeline,
             receiver_pipeline,
+            opaque_model_receiver_pipeline,
+            alpha_model_receiver_pipeline,
             shadow_view,
+            occluder_view,
             uniform_buffer,
             caster_bind_group,
             receiver_bind_group,
             map_size,
             has_casters: AtomicBool::new(false),
+            occluder_cleared: AtomicBool::new(false),
+            last_uniforms: Mutex::new(Some(default_u)),
+            cached_occluder_key: Mutex::new(None),
+            occluder_render_count: AtomicU64::new(0),
+            occluder_skip_count: AtomicU64::new(0),
         }
+    }
+
+    pub fn map_size(&self) -> u32 {
+        self.map_size
+    }
+
+    pub fn compute_uniforms(
+        &self,
+        light: &M3GlobalLight,
+        target: [f32; 3],
+        half_extent: f32,
+    ) -> M3ShadowMapUniforms {
+        M3ShadowMapUniforms::from_light_and_target_with_size(
+            light,
+            target,
+            half_extent,
+            self.map_size,
+        )
+    }
+
+    pub fn upload_uniforms(&self, queue: &wgpu::Queue, uniforms: &M3ShadowMapUniforms) {
+        if let Ok(mut guard) = self.last_uniforms.lock() {
+            if *guard == Some(*uniforms) {
+                return;
+            }
+            *guard = Some(*uniforms);
+        }
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(uniforms));
+    }
+
+    pub fn is_static_occluder_cached(&self, key: M3StaticOccluderKey) -> bool {
+        self.occluder_cleared.load(Ordering::Relaxed)
+            && self
+                .cached_occluder_key
+                .lock()
+                .ok()
+                .is_some_and(|g| *g == Some(key))
     }
 
     pub fn update(
@@ -438,25 +682,177 @@ impl M3ShadowMapRenderer {
         target: [f32; 3],
         half_extent: f32,
     ) {
-        let u = M3ShadowMapUniforms::from_light_and_target_with_size(
-            light,
-            target,
-            half_extent,
-            self.map_size,
+        let u = self.compute_uniforms(light, target, half_extent);
+        self.upload_uniforms(queue, &u);
+    }
+
+    pub fn occluder_render_count(&self) -> u64 {
+        self.occluder_render_count.load(Ordering::Relaxed)
+    }
+
+    pub fn occluder_skip_count(&self) -> u64 {
+        self.occluder_skip_count.load(Ordering::Relaxed)
+    }
+
+    pub fn invalidate_static_occluder_cache(&self) {
+        if let Ok(mut guard) = self.cached_occluder_key.lock() {
+            *guard = None;
+        }
+    }
+
+    fn draw_caster_models<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        instance_buffer: &'a wgpu::Buffer,
+        draws: &'a [M3InstancedBatch<'a>],
+    ) {
+        if draws.is_empty() {
+            return;
+        }
+        pass.set_vertex_buffer(1, instance_buffer.slice(..));
+        let mut current_alpha: Option<bool> = None;
+        let mut last_tex: Option<&wgpu::BindGroup> = None;
+        let mut last_vb: Option<(&wgpu::Buffer, u64)> = None;
+        let mut last_ib: Option<&wgpu::Buffer> = None;
+        for batch in draws {
+            if batch.instances.is_empty() {
+                continue;
+            }
+            if current_alpha != Some(batch.part.alpha_tested) {
+                if batch.part.alpha_tested {
+                    pass.set_pipeline(&self.alpha_caster_pipeline);
+                } else {
+                    pass.set_pipeline(&self.opaque_caster_pipeline);
+                }
+                current_alpha = Some(batch.part.alpha_tested);
+                last_tex = None;
+            }
+            if batch.part.alpha_tested && last_tex != Some(&batch.part.texture_bind_group) {
+                pass.set_bind_group(1, &batch.part.texture_bind_group, &[]);
+                last_tex = Some(&batch.part.texture_bind_group);
+            }
+            if last_vb != Some((batch.vertex_buffer, batch.vertex_offset)) {
+                pass.set_vertex_buffer(0, batch.vertex_buffer.slice(batch.vertex_offset..));
+                last_vb = Some((batch.vertex_buffer, batch.vertex_offset));
+            }
+            if last_ib != Some(&batch.part.index_buffer) {
+                pass.set_index_buffer(batch.part.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                last_ib = Some(&batch.part.index_buffer);
+            }
+            pass.draw_indexed(0..batch.part.index_count, 0, batch.instances.clone());
+        }
+    }
+
+    fn encode_static_occluders<'a>(
+        &'a self,
+        encoder: &mut wgpu::CommandEncoder,
+        terrain_mesh: &'a TerrainMesh,
+        terrain_vb: &'a wgpu::Buffer,
+        instance_buffer: &'a wgpu::Buffer,
+        static_draws: &'a [M3InstancedBatch<'a>],
+    ) {
+        self.occluder_cleared.store(true, Ordering::Relaxed);
+        self.occluder_render_count.fetch_add(1, Ordering::Relaxed);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("M3 Static Shadow Occluder Pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.occluder_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &self.caster_bind_group, &[]);
+        if terrain_mesh.num_indices > 0 {
+            pass.set_pipeline(&self.terrain_caster_pipeline);
+            pass.set_vertex_buffer(0, terrain_vb.slice(..));
+            pass.set_index_buffer(
+                terrain_mesh.index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            pass.draw_indexed(0..terrain_mesh.num_indices, 0, 0..1);
+        }
+        self.draw_caster_models(&mut pass, instance_buffer, static_draws);
+    }
+
+    pub fn render_static_occluders<'a>(
+        &'a self,
+        encoder: &mut wgpu::CommandEncoder,
+        terrain_mesh: &'a TerrainMesh,
+        terrain_vb: &'a wgpu::Buffer,
+        instance_buffer: &'a wgpu::Buffer,
+        static_draws: &'a [M3InstancedBatch<'a>],
+    ) {
+        self.invalidate_static_occluder_cache();
+        self.encode_static_occluders(
+            encoder,
+            terrain_mesh,
+            terrain_vb,
+            instance_buffer,
+            static_draws,
         );
-        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&u));
+    }
+
+    pub fn render_static_occluders_cached<'a>(
+        &'a self,
+        encoder: &mut wgpu::CommandEncoder,
+        key: M3StaticOccluderKey,
+        terrain_mesh: &'a TerrainMesh,
+        terrain_vb: &'a wgpu::Buffer,
+        instance_buffer: &'a wgpu::Buffer,
+        static_draws: &'a [M3InstancedBatch<'a>],
+    ) -> bool {
+        if let Ok(mut guard) = self.cached_occluder_key.lock() {
+            if self.occluder_cleared.load(Ordering::Relaxed) && *guard == Some(key) {
+                self.occluder_skip_count.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            *guard = Some(key);
+        }
+        self.encode_static_occluders(
+            encoder,
+            terrain_mesh,
+            terrain_vb,
+            instance_buffer,
+            static_draws,
+        );
+        true
     }
 
     pub fn render_shadow_map<'a>(
         &'a self,
         encoder: &mut wgpu::CommandEncoder,
-        draws: &'a [(&'a M3GpuStaticPart, &'a wgpu::Buffer, &'a wgpu::BindGroup)],
+        instance_buffer: &'a wgpu::Buffer,
+        draws: &'a [M3InstancedBatch<'a>],
     ) {
-        if draws.is_empty() {
+        if draws.iter().all(|b| b.instances.is_empty()) {
             self.has_casters.store(false, Ordering::Relaxed);
             return;
         }
         self.has_casters.store(true, Ordering::Relaxed);
+        if !self.occluder_cleared.swap(true, Ordering::Relaxed) {
+            let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("M3 Static Shadow Occluder Clear Pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.occluder_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("M3 Shadow Map Pass"),
             color_attachments: &[],
@@ -473,40 +869,7 @@ impl M3ShadowMapRenderer {
             multiview_mask: None,
         });
         pass.set_bind_group(0, &self.caster_bind_group, &[]);
-        let mut current_alpha: Option<bool> = None;
-        let mut last_tex: Option<&wgpu::BindGroup> = None;
-        let mut last_inst: Option<&wgpu::BindGroup> = None;
-        let mut last_vb: Option<&wgpu::Buffer> = None;
-        let mut last_ib: Option<&wgpu::Buffer> = None;
-        for &(part, vertex_buffer, instance_bg) in draws {
-            if current_alpha != Some(part.alpha_tested) {
-                if part.alpha_tested {
-                    pass.set_pipeline(&self.alpha_caster_pipeline);
-                } else {
-                    pass.set_pipeline(&self.opaque_caster_pipeline);
-                }
-                current_alpha = Some(part.alpha_tested);
-                last_tex = None;
-                last_inst = None;
-            }
-            if part.alpha_tested && last_tex != Some(&part.texture_bind_group) {
-                pass.set_bind_group(1, &part.texture_bind_group, &[]);
-                last_tex = Some(&part.texture_bind_group);
-            }
-            if last_inst != Some(instance_bg) {
-                pass.set_bind_group(2, instance_bg, &[]);
-                last_inst = Some(instance_bg);
-            }
-            if last_vb != Some(vertex_buffer) {
-                pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-                last_vb = Some(vertex_buffer);
-            }
-            if last_ib != Some(&part.index_buffer) {
-                pass.set_index_buffer(part.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                last_ib = Some(&part.index_buffer);
-            }
-            pass.draw_indexed(0..part.index_count, 0, 0..1);
-        }
+        self.draw_caster_models(&mut pass, instance_buffer, draws);
     }
 
     pub fn draw_on_terrain<'a>(
@@ -529,35 +892,126 @@ impl M3ShadowMapRenderer {
         );
         pass.draw_indexed(0..terrain_mesh.num_indices, 0, 0..1);
     }
+
+    pub fn draw_on_models<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        scene_bind_group: &'a wgpu::BindGroup,
+        instance_buffer: &'a wgpu::Buffer,
+        draws: &'a [M3InstancedBatch<'a>],
+    ) {
+        if !self.has_casters.load(Ordering::Relaxed) || draws.is_empty() {
+            return;
+        }
+        pass.set_bind_group(0, scene_bind_group, &[]);
+        pass.set_bind_group(1, &self.receiver_bind_group, &[]);
+        pass.set_vertex_buffer(1, instance_buffer.slice(..));
+        let mut current_alpha: Option<bool> = None;
+        let mut last_tex: Option<&wgpu::BindGroup> = None;
+        let mut last_vb: Option<(&wgpu::Buffer, u64)> = None;
+        let mut last_ib: Option<&wgpu::Buffer> = None;
+        for batch in draws {
+            if batch.instances.is_empty() {
+                continue;
+            }
+            if current_alpha != Some(batch.part.alpha_tested) {
+                if batch.part.alpha_tested {
+                    pass.set_pipeline(&self.alpha_model_receiver_pipeline);
+                } else {
+                    pass.set_pipeline(&self.opaque_model_receiver_pipeline);
+                }
+                current_alpha = Some(batch.part.alpha_tested);
+                last_tex = None;
+            }
+            if batch.part.alpha_tested && last_tex != Some(&batch.part.texture_bind_group) {
+                pass.set_bind_group(2, &batch.part.texture_bind_group, &[]);
+                last_tex = Some(&batch.part.texture_bind_group);
+            }
+            if last_vb != Some((batch.vertex_buffer, batch.vertex_offset)) {
+                pass.set_vertex_buffer(0, batch.vertex_buffer.slice(batch.vertex_offset..));
+                last_vb = Some((batch.vertex_buffer, batch.vertex_offset));
+            }
+            if last_ib != Some(&batch.part.index_buffer) {
+                pass.set_index_buffer(batch.part.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                last_ib = Some(&batch.part.index_buffer);
+            }
+            pass.draw_indexed(0..batch.part.index_count, 0, batch.instances.clone());
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn m3_shadow_map_wgsl_parses_cleanly() {
-        let shadow_caster = naga::front::wgsl::parse_str(M3ShadowMapRenderer::CASTER_SHADER_SRC);
-        assert!(
-            shadow_caster.is_ok(),
-            "M3 shadow caster WGSL parse failed: {:?}",
-            shadow_caster.err()
+    fn validate_wgsl(src: &str, label: &str) -> naga::Module {
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{label} WGSL parse failed: {e:?}"));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
         );
-        let shadow_recv_src = M3ShadowMapRenderer::receiver_shader_src();
-        let shadow_recv = naga::front::wgsl::parse_str(&shadow_recv_src);
-        assert!(
-            shadow_recv.is_ok(),
-            "M3 shadow receiver WGSL parse failed: {:?}",
-            shadow_recv.err()
-        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{label} WGSL validation failed: {e:?}"));
+        module
     }
 
     #[test]
-    fn shadow_map_uniforms_preserve_alpha_and_tinted_floor() {
+    fn m3_shadow_map_wgsl_parses_and_validates_all_entry_points() {
+        let caster = validate_wgsl(M3ShadowMapRenderer::CASTER_SHADER_SRC, "M3 shadow caster");
+        let caster_eps: Vec<&str> = caster
+            .entry_points
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        for expected in ["vs_terrain", "vs_opaque", "vs_main", "fs_main"] {
+            assert!(
+                caster_eps.contains(&expected),
+                "missing caster entry point {expected}, found {caster_eps:?}"
+            );
+        }
+
+        let recv_src = M3ShadowMapRenderer::receiver_shader_src();
+        let recv = validate_wgsl(&recv_src, "M3 shadow receiver");
+        let recv_eps: Vec<&str> = recv.entry_points.iter().map(|e| e.name.as_str()).collect();
+        for expected in [
+            "vs_main",
+            "fs_main",
+            "vs_model",
+            "fs_model_opaque",
+            "fs_model_alpha",
+        ] {
+            assert!(
+                recv_eps.contains(&expected),
+                "missing receiver entry point {expected}, found {recv_eps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shadow_map_uniforms_keep_factors_bounded_and_never_brighten_dusk_blue() {
         let light = M3GlobalLight::default();
         let u = M3ShadowMapUniforms::from_light_and_target(&light, [0.0; 3], 24.0);
-        assert!(u.shadow_color[3] >= 0.58 && u.shadow_color[3] <= 0.76);
-        assert!(u.shadow_color[0] >= 0.0 && u.shadow_color[0] < 0.05);
+        for (c, &keep) in u.shadow_color[..3].iter().enumerate() {
+            assert!(
+                (0.24..=1.0).contains(&keep),
+                "default channel {c} out of [0.24, 1.0]: {keep}"
+            );
+        }
+        assert_eq!(u.shadow_color[3], 1.0);
+        assert!((u.shadow_params[3] - M3ShadowMapUniforms::OCCLUDER_DEPTH_BIAS).abs() < 1e-7);
+
+        let sun_len = (u.sun_dir[0] * u.sun_dir[0]
+            + u.sun_dir[1] * u.sun_dir[1]
+            + u.sun_dir[2] * u.sun_dir[2])
+            .sqrt();
+        assert!(
+            (sun_len - 1.0).abs() < 1e-5,
+            "sun_dir should be unit length"
+        );
+        assert!(u.sun_dir[1] >= 0.19, "sun_dir.y should be elevated");
+        assert_eq!(u.sun_dir[3], 0.0);
 
         let overcast = M3GlobalLight {
             ambient_color: [0.55, 0.55, 0.55],
@@ -571,7 +1025,40 @@ mod tests {
         };
         let u_overcast = M3ShadowMapUniforms::from_light_and_target(&overcast, [0.0; 3], 24.0);
         let u_harsh = M3ShadowMapUniforms::from_light_and_target(&harsh_sun, [0.0; 3], 24.0);
-        assert!(u_overcast.shadow_color[3] < u_harsh.shadow_color[3]);
+        for c in 0..3 {
+            assert!(
+                u_overcast.shadow_color[c] > u_harsh.shadow_color[c],
+                "overcast should keep more light than harsh sun on channel {c}"
+            );
+            assert!(u_harsh.shadow_color[c] >= 0.24 && u_harsh.shadow_color[c] <= 1.0);
+        }
+
+        let dusk_cool = M3GlobalLight {
+            shadow_color: [0.10, 0.14, 0.36],
+            ambient_color: [0.06, 0.08, 0.16],
+            sun_color: [0.65, 0.45, 0.10],
+            sun_dir: [0.5, 0.35, 0.79],
+            ..light
+        };
+        let u_dusk = M3ShadowMapUniforms::from_light_and_target(&dusk_cool, [0.0; 3], 24.0);
+        for (c, &keep) in u_dusk.shadow_color[..3].iter().enumerate() {
+            assert!(
+                (0.24..=1.0).contains(&keep),
+                "dusk channel {c} must never brighten (> 1.0) or crush (< 0.24): {keep}"
+            );
+        }
+        assert!(
+            u_dusk.shadow_color[2] > u_dusk.shadow_color[0],
+            "warm sun / cool shadow dusk should keep a higher blue ratio than red while staying <= 1.0"
+        );
+        let dark_brown_ground_lin = [0.004f32, 0.0024, 0.0009];
+        for c in 0..3 {
+            let shadowed = dark_brown_ground_lin[c] * u_dusk.shadow_color[c];
+            assert!(
+                shadowed <= dark_brown_ground_lin[c],
+                "multiplicative shadow must never brighten ground channel {c}"
+            );
+        }
     }
 
     #[test]
@@ -611,5 +1098,129 @@ mod tests {
             u_tight.light_view_proj[0][0].abs() > u_wide.light_view_proj[0][0].abs() * 2.5,
             "tighter frustum should increase light-space scale for finer texel density"
         );
+    }
+
+    #[test]
+    fn static_occluder_key_invalidates_on_camera_extent_height_or_manifest_change() {
+        let light = M3GlobalLight::default();
+        let base_u = M3ShadowMapUniforms::from_light_and_target(&light, [1.0, 0.0, 2.0], 24.0);
+        let base_key = M3StaticOccluderKey::new(base_u.light_view_proj, 0, 1024, 1);
+
+        let same_key = M3StaticOccluderKey::new(base_u.light_view_proj, 0, 1024, 1);
+        assert_eq!(base_key, same_key);
+
+        let moved_u = M3ShadowMapUniforms::from_light_and_target(&light, [2.5, 0.0, 2.0], 24.0);
+        assert_ne!(
+            base_key,
+            M3StaticOccluderKey::new(moved_u.light_view_proj, 0, 1024, 1)
+        );
+
+        let zoomed_u = M3ShadowMapUniforms::from_light_and_target(&light, [1.0, 0.0, 2.0], 16.0);
+        assert_ne!(
+            base_key,
+            M3StaticOccluderKey::new(zoomed_u.light_view_proj, 0, 1024, 1)
+        );
+
+        assert_ne!(
+            base_key,
+            M3StaticOccluderKey::new(base_u.light_view_proj, 1, 1024, 1)
+        );
+        assert_ne!(
+            base_key,
+            M3StaticOccluderKey::new(base_u.light_view_proj, 0, 1024, 2)
+        );
+    }
+
+    #[test]
+    fn shadow_map_uniforms_clamp_low_sun_slope_proportionally_and_preserve_high_sun() {
+        let base = M3GlobalLight::default();
+
+        // High-sun map (slope_x = 0.87, slope_z = -0.43): unchanged.
+        let high_sun = M3GlobalLight {
+            sun_dir: [0.6231, 0.7166, -0.3116],
+            ..base
+        };
+        let u_high = M3ShadowMapUniforms::from_light_and_target(&high_sun, [0.0; 3], 24.0);
+        let h_len = (high_sun.sun_dir[0].powi(2)
+            + high_sun.sun_dir[1].powi(2)
+            + high_sun.sun_dir[2].powi(2))
+        .sqrt();
+        for c in 0..3 {
+            assert!(
+                (u_high.sun_dir[c] - high_sun.sun_dir[c] / h_len).abs() < 1e-5,
+                "high-sun axis {c} should be preserved"
+            );
+        }
+
+        // Moderate dusk map (|sx| = 1.25, |sz| = 1.25 <= 1.5): unchanged.
+        let dusk_sun = M3GlobalLight {
+            sun_dir: [0.6155, 0.4924, -0.6155],
+            ..base
+        };
+        let u_dusk = M3ShadowMapUniforms::from_light_and_target(&dusk_sun, [0.0; 3], 24.0);
+        assert!((u_dusk.sun_dir[0] / u_dusk.sun_dir[1] - 1.25).abs() < 1e-3);
+        assert!((u_dusk.sun_dir[2] / u_dusk.sun_dir[1] + 1.25).abs() < 1e-3);
+
+        // Low-sun map (raw slope_x = 4.0, slope_z = -2.0): clamped proportionally to (1.5, -0.75).
+        let low_sun = M3GlobalLight {
+            sun_dir: [0.8729, 0.2182, -0.4364],
+            ..base
+        };
+        let u_low = M3ShadowMapUniforms::from_light_and_target(&low_sun, [0.0; 3], 24.0);
+        let low_sx = u_low.sun_dir[0] / u_low.sun_dir[1];
+        let low_sz = u_low.sun_dir[2] / u_low.sun_dir[1];
+        assert!((low_sx - 1.5).abs() < 1e-4, "expected sx=1.5, got {low_sx}");
+        assert!(
+            (low_sz + 0.75).abs() < 1e-4,
+            "expected sz=-0.75 preserving 2:1 azimuth, got {low_sz}"
+        );
+
+        // Diagonal low-sun map (raw slope_x = 2.5, slope_z = -2.0): clamped to (1.5, -1.2).
+        let diag_low = M3GlobalLight {
+            sun_dir: [0.7454, 0.2981, -0.5963],
+            ..base
+        };
+        let u_diag = M3ShadowMapUniforms::from_light_and_target(&diag_low, [0.0; 3], 24.0);
+        let diag_sx = u_diag.sun_dir[0] / u_diag.sun_dir[1];
+        let diag_sz = u_diag.sun_dir[2] / u_diag.sun_dir[1];
+        assert!(
+            (diag_sx - 1.5).abs() < 1e-4,
+            "expected sx=1.5, got {diag_sx}"
+        );
+        assert!(
+            (diag_sz + 1.2).abs() < 1e-4,
+            "expected sz=-1.2 preserving 5:4 azimuth, got {diag_sz}"
+        );
+
+        // Horizon sun (y == 0.0): clamped cleanly to (1.5, -1.5) instead of extreme elongation.
+        let horizon = M3GlobalLight {
+            sun_dir: [
+                std::f32::consts::FRAC_1_SQRT_2,
+                0.0,
+                -std::f32::consts::FRAC_1_SQRT_2,
+            ],
+            ..base
+        };
+        let u_hor = M3ShadowMapUniforms::from_light_and_target(&horizon, [0.0; 3], 24.0);
+        let hor_sx = u_hor.sun_dir[0] / u_hor.sun_dir[1];
+        let hor_sz = u_hor.sun_dir[2] / u_hor.sun_dir[1];
+        assert!((hor_sx - 1.5).abs() < 1e-4, "expected sx=1.5, got {hor_sx}");
+        assert!(
+            (hor_sz + 1.5).abs() < 1e-4,
+            "expected sz=-1.5, got {hor_sz}"
+        );
+        assert!(u_hor.sun_dir[1] > 0.42 && u_hor.sun_dir[1] < 0.43);
+
+        // Zero vector fallback remains unit-length and finite.
+        let zero = M3GlobalLight {
+            sun_dir: [0.0, 0.0, 0.0],
+            ..base
+        };
+        let u_zero = M3ShadowMapUniforms::from_light_and_target(&zero, [0.0; 3], 24.0);
+        let z_len =
+            (u_zero.sun_dir[0].powi(2) + u_zero.sun_dir[1].powi(2) + u_zero.sun_dir[2].powi(2))
+                .sqrt();
+        assert!((z_len - 1.0).abs() < 1e-5);
+        assert!(u_zero.sun_dir[1] > 0.7);
     }
 }

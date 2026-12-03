@@ -746,3 +746,128 @@ fn paged_sprite_atlas_grows_across_layers_and_renders_each_layer() {
     assert_pixel_near(left_px, [220, 20, 20, 255], 4, "layer 0 sprite");
     assert_pixel_near(right_px, [20, 40, 230, 255], 4, "layer 1 sprite");
 }
+
+#[test]
+fn sharded_gpu_atlas_grows_without_reallocating_prior_shards_and_renders() {
+    let Some((device, queue)) = support::gpu("sharded atlas GPU test", wgpu::Features::empty())
+    else {
+        return;
+    };
+    let size = (256, 256);
+    let config = RenderPipelineConfig {
+        width: size.0,
+        height: size.1,
+        target_format: wgpu::TextureFormat::Rgba8Unorm,
+        depth_format: None,
+    };
+    let terrain = TerrainRenderer::new(&device, &queue, &config);
+    let mut billboards = BillboardRenderer::new(&device, &queue, &config);
+
+    let max_dim = 256u32;
+    let max_shard_bytes = u64::from(max_dim) * u64::from(max_dim) * 4 * 2;
+    let mut images: Vec<image::RgbaImage> = (0..40)
+        .map(|_| image::RgbaImage::from_pixel(40, 40, image::Rgba([220, 20, 20, 255])))
+        .collect();
+    images.extend(
+        (0..25).map(|_| image::RgbaImage::from_pixel(40, 40, image::Rgba([20, 40, 230, 255]))),
+    );
+    let offsets = vec![(20i16, 20i16); images.len()];
+
+    let initial = mandrake_render::billboard::create_atlas_from_images_with_offsets_with_budget(
+        &device,
+        &queue,
+        &billboards.texture_bind_group_layout,
+        &images[..40],
+        &offsets[..40],
+        max_dim,
+        max_shard_bytes,
+    );
+    assert_eq!(initial.shard_count(), 1);
+    assert_eq!(initial.shards[0].layers, 2);
+
+    let grown = mandrake_render::billboard::grow_atlas_from_images_with_offsets_with_budget(
+        &device,
+        &queue,
+        &billboards.texture_bind_group_layout,
+        &initial,
+        &images,
+        &offsets,
+        max_dim,
+        max_shard_bytes,
+    );
+    let fresh = mandrake_render::billboard::create_atlas_from_images_with_offsets_with_budget(
+        &device,
+        &queue,
+        &billboards.texture_bind_group_layout,
+        &images,
+        &offsets,
+        max_dim,
+        max_shard_bytes,
+    );
+    assert!(grown.shard_count() >= 2);
+    assert_eq!(grown.frames, fresh.frames);
+    assert_eq!(grown.shards[0].texture, initial.shards[0].texture);
+    assert!(
+        grown
+            .shards
+            .iter()
+            .all(|s| s.estimated_bytes() <= max_shard_bytes)
+    );
+
+    let shard0_frame = grown.frames.iter().find(|f| f.shard == 0).unwrap();
+    let shard1_frame = grown.frames.iter().find(|f| f.shard >= 1).unwrap();
+
+    let cam = Camera::new([0.0, 0.0, 0.0], 6.0, 0.0, 0.0);
+    let uniforms = SceneUniforms::from_camera(&cam, 1.0).with_viewport(size.0, size.1);
+    terrain.update_uniforms(&queue, &uniforms);
+
+    let left =
+        BillboardInstance::from_atlas_frame(shard0_frame, [-1.5, 0.0, 0.0], [2.0, 2.0], false);
+    let right =
+        BillboardInstance::from_atlas_frame(shard1_frame, [1.5, 0.0, 0.0], [2.0, 2.0], false);
+    assert_eq!(left.atlas_shard(), shard0_frame.shard);
+    assert_eq!(right.atlas_shard(), shard1_frame.shard);
+    let inst_buf = billboards.upload_instances(&device, &queue, &[left, right]);
+
+    let target = OffscreenTarget::new(&device, config.target_format, size);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Sharded Atlas Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        billboards.render_range(
+            &mut pass,
+            Some(&terrain.uniform_bind_group),
+            Some(grown.shard_bind_group(left.atlas_shard())),
+            &inst_buf,
+            0..1,
+        );
+        billboards.render_range(
+            &mut pass,
+            None,
+            Some(grown.shard_bind_group(right.atlas_shard())),
+            &inst_buf,
+            1..2,
+        );
+    }
+    queue.submit(std::iter::once(encoder.finish()));
+
+    let pixels = target.read(&device, &queue);
+    let left_px = pixel_at(&pixels, size.0, size.0 / 4, size.1 / 2);
+    let right_px = pixel_at(&pixels, size.0, (size.0 * 3) / 4, size.1 / 2);
+    assert_pixel_near(left_px, [220, 20, 20, 255], 4, "shard 0 sprite");
+    assert_pixel_near(right_px, [20, 40, 230, 255], 4, "shard 1 sprite");
+}

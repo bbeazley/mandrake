@@ -16,6 +16,7 @@ impl WaterCategory4 {
         include_str!("../../shaders/water_billboard.wgsl")
     );
 
+    #[inline(never)]
     pub(super) fn new(
         device: &wgpu::Device,
         billboards: &crate::billboard::BillboardRenderer,

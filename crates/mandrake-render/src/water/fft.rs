@@ -474,7 +474,7 @@ pub struct FftWaves {
     worker: Option<Worker>,
     /// A job sent and not yet received.
     busy: bool,
-    inline: Option<Spectrum>,
+    inline: Option<Box<Spectrum>>,
 }
 
 impl FftWaves {
@@ -529,7 +529,7 @@ impl FftWaves {
             #[cfg(not(target_arch = "wasm32"))]
             worker: None,
             busy: false,
-            inline: Some(Spectrum::new(settings)),
+            inline: Some(Box::new(Spectrum::new(settings))),
         }
     }
 
@@ -569,7 +569,7 @@ impl FftWaves {
             self.busy = tx.send((seconds, u, windiness, direction)).is_ok();
             return;
         }
-        if let Some(spectrum) = self.inline.as_mut() {
+        if let Some(spectrum) = self.inline.as_deref_mut() {
             let texels = spectrum.compute(seconds, u, windiness, direction);
             self.upload(queue, &texels);
         }

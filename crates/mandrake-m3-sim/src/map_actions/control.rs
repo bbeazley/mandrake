@@ -158,6 +158,8 @@ impl MapActionRuntime {
                                 let mut fallback_stats = HashMap::new();
                                 let stats =
                                     team_stats.as_deref_mut().unwrap_or(&mut fallback_stats);
+                                let mut entrance_visuals =
+                                    crate::projectiles::M3ProjectileVisualEvents::default();
                                 let mut sctx = crate::ctx::M3SimCtx {
                                     tick,
                                     data,
@@ -167,8 +169,11 @@ impl MapActionRuntime {
                                     projectiles,
                                     explosions: explosions.as_deref_mut(),
                                     team_stats: stats,
-                                    visual_events: None,
-                                    sound: None,
+                                    visual_events: Some(&mut entrance_visuals),
+                                    sound: Some(crate::snapshot::M3SoundSink {
+                                        tick,
+                                        events: &mut self.sound_events,
+                                    }),
                                     mesh_effects: mesh_effects.as_deref_mut(),
                                     datum_ids: Some(&mut self.datum_ids),
                                     fire: fire.as_deref_mut(),
@@ -177,6 +182,16 @@ impl MapActionRuntime {
                                 crate::projectiles::spawn_projectile_group_ctx(
                                     &mut sctx, prgr_tag, oi, params,
                                 );
+                                for ev in entrance_visuals.lpgr_spawns {
+                                    self.lpgr_spawns.push((
+                                        ev.x,
+                                        ev.y,
+                                        ev.z,
+                                        ev.facing,
+                                        ev.lpgr_tag,
+                                        ev.unit_tag,
+                                    ));
+                                }
                             }
                             objects[oi].flags |=
                                 OBJ_FLAG_INACTIVE | crate::physics::OBJ_FLAG_ON_GROUND;

@@ -575,7 +575,8 @@ impl ShellHost {
         make: impl FnOnce(&Args, SceneSetup) -> anyhow::Result<Box<dyn GameScene>>,
         controls: Controls,
     ) -> anyhow::Result<Box<dyn GameScene>> {
-        let interface = crate::interface_config::load(self.args.conf.as_deref(), false);
+        let interface = crate::interface_config::load(self.args.conf.as_deref(), false)
+            .with_menu_art(self.args.menu_art.clone());
         let setup = SceneSetup {
             audio: self.audio.as_ref().map(AudioOutput::link),
             view: self.view.clone(),

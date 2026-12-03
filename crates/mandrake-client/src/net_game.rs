@@ -1374,7 +1374,8 @@ fn hosts_loss_in_barrier(
 }
 
 fn run_headless_game(args: Args, mut net: NetPlay, started: Instant) -> anyhow::Result<()> {
-    let interface = crate::interface_config::load(args.conf.as_deref(), true);
+    let interface = crate::interface_config::load(args.conf.as_deref(), true)
+        .with_menu_art(args.menu_art.clone());
     let start = crate::startup::start_network_level(&args, interface, net.film_header(), net.role)?;
     let names = start.film_names.clone();
     let strings = networking_strings(&args.archive);

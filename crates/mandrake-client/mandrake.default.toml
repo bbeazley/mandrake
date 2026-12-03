@@ -107,6 +107,13 @@
 # and the listener at the camera, as in Myth II.
 # sound_rules = "myth2"
 
+# [display.m3]: Myth III's own behaviour, which Myth II and The Fallen Lords don't have. Read at
+# the start.
+[display.m3]
+# ragdolls = true: opt-in client-side ragdoll death physics for Myth III (--m3-ragdolls); off by
+# default. Does not affect simulation state, RNG, replays or multiplayer.
+# ragdolls = false
+
 # ---------------------------------------------------------------------------------------------
 # [net]: your multiplayer player (what the game's player and TCP/IP dialogs keep), written by the
 # client. The name and the team are the game's bytes, one Latin-1 character each, so that every
@@ -182,8 +189,10 @@ cutscene_hd = true
 # The sharpening of "fsr1", in stops from 0 (the sharpest) to 2: each stop halves it.
 fsr_sharpness = 0.5
 
-# The art of the menus: "800x600", the Myth II Interface (800x600) plugin, or "stock", the 640x480
-# art. Only the menus read it: it never reaches the game's tags.
+# The interface plugin for Myth II's menus and in-game HUD art: "800x600" (the Myth II Interface
+# (800x600) plugin), "stock" (the 640x480 stock art), or the file name of any installed type-5
+# interface plugin in plugins/ (for example, "Expansive Interface 1024x768"). --menu-art wins for
+# a run. Interface plugins never enter the simulation's tags or replay/network sync.
 menu_art = "800x600"
 
 # Myth: The Fallen Lords' status bar across the top: "original", 640 pixels centred as TFL 1.5 draws

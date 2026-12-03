@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-pub const APP_DIR: &str = "mandrake";
+pub use mandrake_common::legacy_config::{APP_DIR, LEGACY_APP_DIR};
 pub const DEFAULT_CONF_NAME: &str = "mandrake.toml";
 pub const LAUNCHER_STATE_NAME: &str = "launcher.toml";
 
@@ -34,6 +34,13 @@ pub fn home_dir() -> Option<PathBuf> {
     home_dir_from(|name| std::env::var_os(name), cfg!(windows))
 }
 
+fn ensure_legacy_config_migrated(base: &Path) {
+    static MIGRATED: std::sync::Once = std::sync::Once::new();
+    MIGRATED.call_once(|| {
+        let _ = mandrake_common::legacy_config::migrate_legacy_config_in(base);
+    });
+}
+
 pub fn os_config_dir() -> Option<PathBuf> {
     if cfg!(test) {
         return Some(
@@ -45,7 +52,9 @@ pub fn os_config_dir() -> Option<PathBuf> {
                 .join(APP_DIR),
         );
     }
-    Some(config_base_from(|name| std::env::var_os(name), cfg!(windows))?.join(APP_DIR))
+    let base = config_base_from(|name| std::env::var_os(name), cfg!(windows))?;
+    ensure_legacy_config_migrated(&base);
+    Some(base.join(APP_DIR))
 }
 
 fn dir_is_writable(dir: &Path) -> bool {
@@ -62,6 +71,7 @@ fn dir_is_writable(dir: &Path) -> bool {
 }
 
 pub fn resolve_config_dir() -> Option<PathBuf> {
+    let os_dir = os_config_dir();
     if !cfg!(test)
         && let Some(dir) = mandrake_common::data_dirs::portable_exe_dir()
     {
@@ -70,7 +80,7 @@ pub fn resolve_config_dir() -> Option<PathBuf> {
             return Some(dir);
         }
     }
-    os_config_dir()
+    os_dir
 }
 
 pub fn expand_game_folder(value: &str, base_dir: Option<&Path>, home: Option<&Path>) -> PathBuf {

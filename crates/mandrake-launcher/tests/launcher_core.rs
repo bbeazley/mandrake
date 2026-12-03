@@ -8,6 +8,7 @@ use mandrake_launcher::controls::{
     binding_from_egui_key, egui_key_to_myth_key, format_binding_list, read_controls_set,
     write_controls_set,
 };
+use mandrake_launcher::folders::GlobalGameFolders;
 use mandrake_launcher::launch::run_mandrake_blocking;
 use mandrake_launcher::launcher_state::LauncherState;
 use mandrake_launcher::per_map::{
@@ -23,6 +24,7 @@ use mandrake_launcher::toml_patch::{
     read_preferences, read_resolution_scale, shipped_water_map_ids, write_preferences,
     write_preferences_with_resolution_scale, write_resolution_scale,
 };
+use mandrake_launcher::user_dirs::{APP_DIR, DEFAULT_CONF_NAME};
 use mandrake_session::{
     CutsceneFilterPref, EnhancedWaterPref, FogPref, FpsCapPref, HdrPref, MenuArtPref,
     PreferencesPreset, PreferencesState, SamplingPref, SpriteFilterPref, TflSelectionPref,
@@ -54,6 +56,7 @@ fn shipped_presets_match_session_preset_definitions() {
     assert_eq!(orig.preferences.preset(), PreferencesPreset::Original);
     assert!(!orig.preferences.tfl_smoothing);
     assert!(!orig.preferences.tfl_hover_frames);
+    assert!(!orig.preferences.m3_ragdolls);
 
     let mr = store
         .load(&PresetId::Shipped(ShippedPreset::ModernRetro))
@@ -61,6 +64,7 @@ fn shipped_presets_match_session_preset_definitions() {
     assert_eq!(mr.preferences.preset(), PreferencesPreset::ModernRetro);
     assert!(!mr.preferences.control_bar);
     assert_eq!(mr.preferences.tfl_status_bar, TflStatusBarPref::FitWidth);
+    assert!(mr.preferences.m3_ragdolls);
 
     let tb = store
         .load(&PresetId::Shipped(ShippedPreset::TwiceBornHd))
@@ -68,6 +72,7 @@ fn shipped_presets_match_session_preset_definitions() {
     assert_eq!(tb.preferences.preset(), PreferencesPreset::TwiceBornHd);
     assert!(tb.preferences.detail_textures);
     assert!(tb.preferences.hd_sprites);
+    assert!(tb.preferences.m3_ragdolls);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -212,6 +217,7 @@ fullscreen = true
         tfl_smoothing: false,
         tfl_sprite_interpolation: false,
         tfl_hover_frames: false,
+        m3_ragdolls: true,
         controls: Default::default(),
     };
 
@@ -1038,4 +1044,43 @@ name = \"Player\"
     let loaded = store.load(&cloned).expect("load cloned");
     assert_eq!(loaded.resolution_scale_pct, 150);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn launcher_upgrade_migrates_legacy_config_presets_and_game_folders() {
+    let base = temp_dir("legacy-upgrade");
+    let legacy = base.join(mandrake_launcher::user_dirs::LEGACY_APP_DIR);
+    let current = base.join(APP_DIR);
+    let m3_dir = base.join("Myth III");
+    std::fs::create_dir_all(m3_dir.join("tags")).unwrap();
+    std::fs::create_dir_all(legacy.join("m3-saves")).unwrap();
+    std::fs::create_dir_all(legacy.join("m3-recordings")).unwrap();
+    std::fs::write(legacy.join("m3-saves").join("Save 1"), b"save").unwrap();
+    std::fs::write(legacy.join("m3-recordings").join("Film 1"), b"film").unwrap();
+    std::fs::write(
+        legacy.join(DEFAULT_CONF_NAME),
+        format!(
+            "[game]\nmyth3_data = \"{}\"\n",
+            m3_dir.to_string_lossy().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        legacy.join("mandrake.my-setup.toml"),
+        "[display]\nui_scale = 150\n",
+    )
+    .unwrap();
+
+    let report = mandrake_common::legacy_config::migrate_legacy_config_in(&base);
+    assert_eq!(report.errors, 0);
+    assert_eq!(report.files_copied, 4);
+
+    let folders = GlobalGameFolders::load(&current);
+    assert_eq!(folders.configured_dir(Game::Myth3), Some(m3_dir.as_path()));
+    let store = PresetStore::discover(current.clone());
+    assert!(store.custom_names().iter().any(|n| n == "my-setup"));
+    assert!(current.join("m3-saves").join("Save 1").is_file());
+    assert!(current.join("m3-recordings").join("Film 1").is_file());
+
+    let _ = std::fs::remove_dir_all(&base);
 }

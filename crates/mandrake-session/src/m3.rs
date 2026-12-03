@@ -835,7 +835,12 @@ pub fn scan_m3_saves(
                 date,
                 game,
                 end_tick: header.end_tick,
-                veterans: Vec::new(),
+                veterans: header
+                    .monster_initializers
+                    .iter()
+                    .cloned()
+                    .map(Into::into)
+                    .collect(),
                 snapshot,
                 subgroup: header.tag_id,
             });
@@ -1217,5 +1222,74 @@ mod tests {
         assert!(!game.is_our_save(&ours_saves.join("..")));
         assert!(!game.is_our_save(&ours_saves.join("nested").join("save1")));
         assert!(!game.is_our_save(Path::new("/tmp/m3_install/saved games/save1")));
+    }
+
+    #[test]
+    fn migrated_legacy_m3_saves_and_films_are_discovered_after_upgrade() {
+        let root =
+            std::env::temp_dir().join(format!("mandrake_m3_legacy_upgrade_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let config_base = root.join("config");
+        let legacy = config_base.join(mandrake_common::legacy_config::LEGACY_APP_DIR);
+        let current = config_base.join(mandrake_common::legacy_config::APP_DIR);
+        let install = root.join("install");
+        std::fs::create_dir_all(legacy.join("m3-recordings")).unwrap();
+        std::fs::create_dir_all(legacy.join("m3-saves")).unwrap();
+        std::fs::create_dir_all(current.join("m3-recordings")).unwrap();
+        std::fs::create_dir_all(&install).unwrap();
+
+        std::fs::write(
+            legacy.join("m3-recordings").join("OldReplay"),
+            minimal_m3_header_bytes(M3RecordingHeader::TAG_TYPE, "Old Replay", FourCC(*b"01yu")),
+        )
+        .unwrap();
+        let mut save_bytes = minimal_m3_header_bytes(
+            M3RecordingHeader::SAVE_TAG_TYPE,
+            "Old Save",
+            FourCC(*b"01yu"),
+        );
+        let save_hdr = &mut save_bytes[M3RecordingHeader::TAG_HEADER_SIZE..];
+        save_hdr[0x04..0x08]
+            .copy_from_slice(&(M3RecordingHeader::FIXED_HEADER_SIZE as u32).to_be_bytes());
+        save_hdr[0x0c..0x14].fill(0);
+        save_bytes
+            .truncate(M3RecordingHeader::TAG_HEADER_SIZE + M3RecordingHeader::FIXED_HEADER_SIZE);
+        std::fs::write(legacy.join("m3-saves").join("OldSave"), save_bytes).unwrap();
+        std::fs::write(
+            current.join("m3-recordings").join("NewReplay"),
+            minimal_m3_header_bytes(M3RecordingHeader::TAG_TYPE, "New Replay", FourCC(*b"02ci")),
+        )
+        .unwrap();
+
+        let report = mandrake_common::legacy_config::migrate_legacy_config_in(&config_base);
+        assert_eq!(report.errors, 0);
+        assert_eq!(report.files_copied, 2);
+
+        let archive = TagArchive::from_tfl_tags("empty", Vec::new());
+        let our_films = current.join("m3-recordings");
+        let our_saves = current.join("m3-saves");
+        let game = M3Game::with(
+            &install,
+            archive,
+            M3Prefs::default(),
+            Some(our_films.clone()),
+            Some(our_saves.clone()),
+        );
+
+        assert!(game.has_films());
+        assert!(game.has_saves());
+        let films = game.film_folder();
+        assert_eq!(
+            films.file_names,
+            vec![b"NewReplay".to_vec(), b"OldReplay".to_vec()]
+        );
+        assert!(game.is_our_film(&our_films.join("OldReplay")));
+
+        let saves = game.save_folder();
+        assert_eq!(saves.saves.len(), 1);
+        assert_eq!(saves.saves[0].name.0, b"Old Save");
+        assert!(game.is_our_save(&our_saves.join("OldSave")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

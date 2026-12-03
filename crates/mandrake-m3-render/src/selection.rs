@@ -93,6 +93,7 @@ pub struct M3SelectionUnitDraw {
     pub team_kind: M3SelectionTeamKind,
     pub selected: bool,
     pub hovered: bool,
+    pub show_status_bars: bool,
     pub submerged: bool,
     pub health_fraction: Option<f32>,
     pub mana_fraction: Option<f32>,
@@ -296,11 +297,12 @@ fn build_selection_ring_vertices_into(
         if !unit.cell_xy[0].is_finite()
             || !unit.cell_xy[1].is_finite()
             || !unit.radius_cells.is_finite()
+            || unit.radius_cells <= 0.0
         {
             continue;
         }
         let alpha_mult: f32 = if unit.selected { 1.0 } else { 0.33 };
-        let radius = unit.radius_cells.clamp(0.25, MAX_SELECTION_RADIUS_CELLS);
+        let radius = unit.radius_cells.min(MAX_SELECTION_RADIUS_CELLS);
 
         let glow_rgb = match unit.team_kind {
             M3SelectionTeamKind::ControllableAlly => [0.0, 1.0, 0.0],
@@ -526,25 +528,29 @@ fn build_vitality_column_vertices_into(
     let (mana_u, mana_v) = mana_socket_offset();
 
     for unit in units {
-        if !unit.selected && !unit.hovered {
+        if !unit.selected && !unit.hovered && !unit.show_status_bars {
             continue;
         }
         if !unit.cell_xy[0].is_finite()
             || !unit.cell_xy[1].is_finite()
             || !unit.radius_cells.is_finite()
             || !unit.height_cells.is_finite()
+            || unit.radius_cells <= 0.0
+            || unit.height_cells <= 0.0
         {
             continue;
         }
         let Some(health_fraction) = unit.health_fraction.filter(|v| v.is_finite()) else {
             continue;
         };
-        let alpha_mult: f32 = if unit.selected { 1.0 } else { 0.33 };
-        let radius = unit.radius_cells.clamp(0.25, MAX_SELECTION_RADIUS_CELLS);
-        let cyl_r = ((radius * 512.0).floor() * 0.002_967_359 * 0.09 * 0.95).max(0.05);
-        let total_h = unit
-            .height_cells
-            .clamp(radius * 1.4, MAX_SELECTION_RADIUS_CELLS * 2.0);
+        let alpha_mult: f32 = if unit.selected || unit.show_status_bars {
+            1.0
+        } else {
+            0.33
+        };
+        let radius = unit.radius_cells.min(MAX_SELECTION_RADIUS_CELLS);
+        let cyl_r = (radius * 512.0).trunc() * 0.002_967_359 * 0.09 * 0.95;
+        let total_h = unit.height_cells.min(MAX_SELECTION_RADIUS_CELLS * 2.0);
 
         let vit_col = unit.cell_xy[0]
             + (SOCKET_OFFSET_RIGHT * cam_u[0] + SOCKET_OFFSET_DOWN * cam_v[0]) * radius;
@@ -885,6 +891,7 @@ mod tests {
             team_kind: M3SelectionTeamKind::ControllableAlly,
             selected: true,
             hovered: false,
+            show_status_bars: false,
             submerged: false,
             health_fraction: Some(0.75),
             mana_fraction: None,
@@ -928,6 +935,7 @@ mod tests {
             team_kind: M3SelectionTeamKind::ControllableAlly,
             selected: true,
             hovered: false,
+            show_status_bars: false,
             submerged: false,
             health_fraction: Some(1.0),
             mana_fraction: None,
@@ -974,6 +982,7 @@ mod tests {
             team_kind: M3SelectionTeamKind::ControllableAlly,
             selected: true,
             hovered: false,
+            show_status_bars: false,
             submerged: false,
             health_fraction: Some(0.5),
             mana_fraction: None,
@@ -1056,6 +1065,7 @@ mod tests {
             team_kind: M3SelectionTeamKind::ControllableAlly,
             selected: true,
             hovered: false,
+            show_status_bars: false,
             submerged: false,
             health_fraction: Some(1.0),
             mana_fraction: None,
@@ -1128,6 +1138,7 @@ mod tests {
             team_kind: M3SelectionTeamKind::ControllableAlly,
             selected: true,
             hovered: false,
+            show_status_bars: false,
             submerged: false,
             health_fraction: Some(1.0),
             mana_fraction: None,
@@ -1139,6 +1150,7 @@ mod tests {
             team_kind: M3SelectionTeamKind::ControllableAlly,
             selected: true,
             hovered: false,
+            show_status_bars: false,
             submerged: false,
             health_fraction: Some(1.0),
             mana_fraction: None,
@@ -1161,6 +1173,7 @@ mod tests {
             team_kind: M3SelectionTeamKind::UncontrollableAlly,
             selected: true,
             hovered: false,
+            show_status_bars: false,
             submerged: false,
             health_fraction: None,
             mana_fraction: None,
@@ -1184,5 +1197,135 @@ mod tests {
         assert!(!dir.is_empty());
         assert_eq!(glow[0].color, [0.0, 0.0, 1.0, 128.0 / 255.0]);
         assert_eq!(dir[0].color, [0.0, 0.0, 1.0, 128.0 / 255.0]);
+    }
+
+    #[test]
+    fn status_bars_only_emits_health_and_mana_columns_without_selection_rings() {
+        let mesh = flat_mesh(16, 16, 512);
+        let unselected_bars = M3SelectionUnitDraw {
+            cell_xy: [8.0, 8.0],
+            radius_cells: 0.65,
+            height_cells: 2.0,
+            team_kind: M3SelectionTeamKind::ControllableAlly,
+            selected: false,
+            hovered: false,
+            show_status_bars: true,
+            submerged: false,
+            health_fraction: Some(0.75),
+            mana_fraction: Some(0.5),
+        };
+        let hidden_unit = M3SelectionUnitDraw {
+            show_status_bars: false,
+            ..unselected_bars
+        };
+        let anim = M3SelectionAnimState::at_tick(4);
+
+        assert!(
+            build_selection_ring_vertices(&mesh, &[unselected_bars], 0.0, anim, 7).is_empty(),
+            "status-bars-only unit must not emit selection rings"
+        );
+        let cols = build_vitality_column_vertices(&mesh, &[unselected_bars], 0.0, anim, 7);
+        assert_eq!(
+            cols.len(),
+            CYLINDER_SEGMENTS * 24,
+            "status-bars-only caster must emit both vitality and mana columns"
+        );
+        let mana_outer = cols
+            .iter()
+            .find(|v| {
+                v.layer == SEST_LAYER_VITALITY_OUTER
+                    && (v.color[0] - MANA_COLUMN_RGB[0]).abs() < 1e-5
+                    && (v.color[2] - MANA_COLUMN_RGB[2]).abs() < 1e-5
+            })
+            .expect("mana outer column vertex");
+        assert_eq!(mana_outer.color[3], 1.0);
+
+        assert!(build_selection_ring_vertices(&mesh, &[hidden_unit], 0.0, anim, 7).is_empty());
+        assert!(build_vitality_column_vertices(&mesh, &[hidden_unit], 0.0, anim, 7).is_empty());
+    }
+
+    #[test]
+    fn vitality_column_uses_exact_unit_radius_and_height_across_unit_sizes() {
+        let mesh = flat_mesh(16, 16, 0);
+        let anim = M3SelectionAnimState::at_tick(0);
+
+        let measure = |radius_cells: f32, height_cells: f32| -> (f32, f32, f32) {
+            let unit = M3SelectionUnitDraw {
+                cell_xy: [8.0, 8.0],
+                radius_cells,
+                height_cells,
+                team_kind: M3SelectionTeamKind::ControllableAlly,
+                selected: true,
+                hovered: false,
+                show_status_bars: false,
+                submerged: false,
+                health_fraction: Some(1.0),
+                mana_fraction: None,
+            };
+            let verts = build_vitality_column_vertices(&mesh, &[unit], 0.0, anim, 7);
+            let outer: Vec<_> = verts
+                .iter()
+                .filter(|v| v.layer == SEST_LAYER_VITALITY_OUTER)
+                .collect();
+            assert_eq!(outer.len(), CYLINDER_SEGMENTS * 6);
+            let min_y = outer
+                .iter()
+                .map(|v| v.position[1])
+                .fold(f32::INFINITY, f32::min);
+            let max_y = outer
+                .iter()
+                .map(|v| v.position[1])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let min_x = outer
+                .iter()
+                .map(|v| v.position[0])
+                .fold(f32::INFINITY, f32::min);
+            let max_x = outer
+                .iter()
+                .map(|v| v.position[0])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let min_z = outer
+                .iter()
+                .map(|v| v.position[2])
+                .fold(f32::INFINITY, f32::min);
+            let max_z = outer
+                .iter()
+                .map(|v| v.position[2])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let center_x = 0.5 * (min_x + max_x);
+            let center_z = 0.5 * (min_z + max_z);
+            let socket_dist = center_x.hypot(center_z);
+            let cyl_radius = 0.5 * (max_x - min_x);
+            (max_y - min_y, cyl_radius, socket_dist)
+        };
+
+        let (trow_h, trow_cyl_r, trow_dist) = measure(563.0 / 512.0, 1528.0 / 512.0);
+        let (warrior_h, warrior_cyl_r, warrior_dist) = measure(215.0 / 512.0, 677.0 / 512.0);
+        let (spider_h, _spider_cyl_r, _spider_dist) = measure(422.0 / 512.0, 418.0 / 512.0);
+        let (dwarf_h, dwarf_cyl_r, _dwarf_dist) = measure(184.0 / 512.0, 413.0 / 512.0);
+
+        assert!((trow_h - 1528.0 / 512.0).abs() < 1e-4);
+        assert!((trow_cyl_r - 563.0 * 0.002_967_359 * 0.09 * 0.95).abs() < 1e-4);
+        let expected_trow_dist = SOCKET_OFFSET_RIGHT.hypot(SOCKET_OFFSET_DOWN) * (563.0 / 512.0);
+        assert!((trow_dist - expected_trow_dist).abs() < 1e-4);
+        assert!(
+            trow_dist - trow_cyl_r > 307.0 / 512.0,
+            "Trow Iron Warrior vitality column must sit outside its collision radius"
+        );
+
+        assert!((warrior_h - 677.0 / 512.0).abs() < 1e-4);
+        assert!(trow_h > warrior_h * 2.0);
+        assert!(trow_cyl_r > warrior_cyl_r * 2.0);
+        assert!(trow_dist > warrior_dist * 2.0);
+
+        assert!(
+            (spider_h - 418.0 / 512.0).abs() < 1e-4,
+            "wide low units must keep their exact height instead of clamping to radius * 1.4"
+        );
+        assert!((dwarf_h - 413.0 / 512.0).abs() < 1e-4);
+        assert!(
+            (dwarf_cyl_r - 184.0 * 0.002_967_359 * 0.09 * 0.95).abs() < 1e-4,
+            "small units must scale cylinder radius proportionally to their ring socket"
+        );
     }
 }

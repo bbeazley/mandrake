@@ -2036,7 +2036,7 @@ pub(crate) fn build_cell_impassability_flags(
     bits
 }
 
-fn move_monster_object(
+pub(crate) fn move_monster_object(
     data: &M3Data,
     objects: &mut [M3Object],
     monsters: &mut [M3Monster],

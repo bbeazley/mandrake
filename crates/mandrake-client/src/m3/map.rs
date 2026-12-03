@@ -2,16 +2,16 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use mandrake_common::FourCC;
-use mandrake_m3_render::{M3ModelRenderer, M3ModelUniforms};
+use mandrake_m3_render::M3ModelRenderer;
 use mandrake_m3_sim::M3Sim;
-use mandrake_rec::m3::M3Recording;
+use mandrake_rec::m3::{M3MonsterInitializer, M3Recording};
 use mandrake_render::PointLight;
 use mandrake_tag::m3::{
     GlliTag, LoliTag, M3MeshTag, M3MonsterVisuals, M3SceneryTag, M3UnitTag, open_m3_tags,
 };
 use mandrake_tag::{ObjectDefinition, TagArchive};
 use mandrake_view::camera::{Camera, ObserverController, ObserverLimits};
-use mandrake_view::m3::{M3GlobalLight, M3LocalLightParams, m3_model_matrix};
+use mandrake_view::m3::{M3GlobalLight, M3LocalLightParams, m3_model_matrix_angles};
 use tracing::{info, warn};
 
 use crate::args::Args;
@@ -212,6 +212,10 @@ pub(super) struct M3LocalLight {
     pub(super) phase: f32,
 }
 
+pub(super) fn loli_flickers(loli: &LoliTag) -> bool {
+    (loli.words[14] > 0 || loli.words[15] > 0) && (loli.words[12] > 0 || loli.words[13] > 0)
+}
+
 pub(super) fn object_scale_for(archive: &TagArchive, object_tag: Option<FourCC>) -> f32 {
     let Some(id) = object_tag else {
         return 1.0;
@@ -255,7 +259,8 @@ pub(super) fn collect_placed_models_and_lights(
     let mut unit_count = 0usize;
     let mut scen_count = 0usize;
 
-    let mut scen_skmd: HashMap<FourCC, Option<(FourCC, f32, i16)>> = HashMap::new();
+    const SCENERY_FLAG_RANDOM_FACING: u32 = 0x2;
+    let mut scen_skmd: HashMap<FourCC, Option<(FourCC, f32, i16, bool)>> = HashMap::new();
     #[allow(clippy::type_complexity)]
     let mut unit_skmd: HashMap<
         FourCC,
@@ -287,47 +292,57 @@ pub(super) fn collect_placed_models_and_lights(
             continue;
         };
 
-        let (skmd_opt, is_unit, seq_idx, primary_color, secondary_color, ambient_lpgr) =
-            match marker.marker_type {
-                MARKER_TYPE_SCENERY => {
-                    let info = *scen_skmd.entry(pal.tag_id).or_insert_with(|| {
-                        let raw = tag_data(&map.archive, b"scen", pal.tag_id)?;
-                        let scen = M3SceneryTag::from_bytes(&raw).ok()?;
-                        let skmd_id = scen.intact_skmd?;
-                        let scale = object_scale_for(&map.archive, scen.object_tag);
-                        Some((skmd_id, scale, scen.sequence_index))
-                    });
-                    match info {
-                        Some((id, scale, seq)) => (Some((id, scale)), false, seq, None, None, None),
-                        None => (None, false, -1, None, None, None),
+        let (
+            skmd_opt,
+            is_unit,
+            seq_idx,
+            random_facing,
+            primary_color,
+            secondary_color,
+            ambient_lpgr,
+        ) = match marker.marker_type {
+            MARKER_TYPE_SCENERY => {
+                let info = *scen_skmd.entry(pal.tag_id).or_insert_with(|| {
+                    let raw = tag_data(&map.archive, b"scen", pal.tag_id)?;
+                    let scen = M3SceneryTag::from_bytes(&raw).ok()?;
+                    let skmd_id = scen.intact_skmd?;
+                    let scale = object_scale_for(&map.archive, scen.object_tag);
+                    let random_facing = (scen.flags & SCENERY_FLAG_RANDOM_FACING) != 0;
+                    Some((skmd_id, scale, scen.sequence_index, random_facing))
+                });
+                match info {
+                    Some((id, scale, seq, rand_f)) => {
+                        (Some((id, scale)), false, seq, rand_f, None, None, None)
                     }
+                    None => (None, false, -1, false, None, None, None),
                 }
-                MARKER_TYPE_UNIT => {
-                    let info = *unit_skmd.entry(pal.tag_id).or_insert_with(|| {
-                        let u_raw = tag_data(&map.archive, b"unit", pal.tag_id)?;
-                        let unit = M3UnitTag::from_bytes(&u_raw).ok()?;
-                        let m_raw = tag_data(&map.archive, b"mons", unit.monster_tag)?;
-                        let mons = M3MonsterVisuals::from_bytes(&m_raw).ok()?;
-                        let skmd_id = mons.skmd_tag?;
-                        let scale = object_scale_for(&map.archive, mons.object_tag);
-                        let ambient = mons_ambient_lpgr_tag(&map.archive, unit.monster_tag);
-                        Some((
-                            skmd_id,
-                            scale,
-                            unit.primary_color,
-                            unit.secondary_color,
-                            ambient,
-                        ))
-                    });
-                    match info {
-                        Some((id, scale, pcol, scol, amb)) => {
-                            (Some((id, scale)), true, -1, pcol, scol, amb)
-                        }
-                        None => (None, true, -1, None, None, None),
+            }
+            MARKER_TYPE_UNIT => {
+                let info = *unit_skmd.entry(pal.tag_id).or_insert_with(|| {
+                    let u_raw = tag_data(&map.archive, b"unit", pal.tag_id)?;
+                    let unit = M3UnitTag::from_bytes(&u_raw).ok()?;
+                    let m_raw = tag_data(&map.archive, b"mons", unit.monster_tag)?;
+                    let mons = M3MonsterVisuals::from_bytes(&m_raw).ok()?;
+                    let skmd_id = mons.skmd_tag?;
+                    let scale = object_scale_for(&map.archive, mons.object_tag);
+                    let ambient = mons_ambient_lpgr_tag(&map.archive, unit.monster_tag);
+                    Some((
+                        skmd_id,
+                        scale,
+                        unit.primary_color,
+                        unit.secondary_color,
+                        ambient,
+                    ))
+                });
+                match info {
+                    Some((id, scale, pcol, scol, amb)) => {
+                        (Some((id, scale)), true, -1, false, pcol, scol, amb)
                     }
+                    None => (None, true, -1, false, None, None, None),
                 }
-                _ => (None, false, -1, None, None, None),
-            };
+            }
+            _ => (None, false, -1, false, None, None, None),
+        };
 
         let Some((skmd_id, obj_scale)) = skmd_opt else {
             continue;
@@ -363,12 +378,30 @@ pub(super) fn collect_placed_models_and_lights(
         let z = row - half_d;
         // Myth III markers store absolute world Z rather than an offset above terrain height.
         let y = marker.z as f32 / 512.0;
-        let matrix = m3_model_matrix([x, y, z], marker.yaw as u16, obj_scale);
-        let uniforms = M3ModelUniforms::from_matrix(matrix);
-        let instance_bg = renderer.create_instance_bind_group(device, &uniforms);
+        let (pitch, roll) = if is_unit {
+            (0, 0)
+        } else {
+            let pitch = if random_facing { 0 } else { marker.pitch };
+            let roll = i16::from_be_bytes([marker.type_data[0x14], marker.type_data[0x15]]);
+            (pitch, roll)
+        };
+        let matrix = m3_model_matrix_angles([x, y, z], marker.yaw as u16, pitch, roll, obj_scale);
 
         let cached = &cache[skmd_idx];
-        let animated = cached.default_frame_count > 1;
+        let placed_anim = if is_unit {
+            Some(cached.default_anim)
+        } else if seq_idx >= 0 {
+            cached
+                .skan
+                .as_ref()
+                .and_then(|sk| sk.states.get(seq_idx as usize))
+                .and_then(|st| st.anims.first())
+                .map(|a| usize::from(a.anim_index))
+                .or(Some(cached.default_anim))
+        } else {
+            None
+        };
+        let animated = placed_anim.is_some() && cached.default_frame_count > 1;
         let frame_offset = if animated {
             (marker_idx.wrapping_mul(17).wrapping_add(3)) % cached.default_frame_count
         } else {
@@ -389,7 +422,7 @@ pub(super) fn collect_placed_models_and_lights(
                                 pos: [att_world[0], att_world[1], att_world[2], lp.radius_cells],
                                 color: [lp.color[0], lp.color[1], lp.color[2], lp.intensity],
                             },
-                            flickers: (loli.flags & 0x0f) != 0,
+                            flickers: loli_flickers(&loli),
                             phase,
                         });
                     }
@@ -422,7 +455,7 @@ pub(super) fn collect_placed_models_and_lights(
                                         lp.intensity * 1.65,
                                     ],
                                 },
-                                flickers: (loli.flags & 0x0f) != 0,
+                                flickers: loli_flickers(&loli),
                                 phase,
                             });
                         }
@@ -447,34 +480,17 @@ pub(super) fn collect_placed_models_and_lights(
                 part_idx,
                 world_pos: [x, y, z],
                 model_matrix: matrix,
-                anim_index: cached.default_anim,
+                anim_index: placed_anim,
                 frame_offset,
                 animated,
                 primary_color,
                 secondary_color,
-                instance_bg,
             });
         }
         if is_unit {
             unit_count += 1;
         } else {
             scen_count += 1;
-        }
-
-        if !is_unit
-            && cached.attachments.is_empty()
-            && let Some(loli_raw) = tag_data(&map.archive, b"loli", pal.tag_id)
-            && let Ok(loli) = LoliTag::from_bytes(&loli_raw)
-        {
-            let lp = M3LocalLightParams::from_loli(&loli);
-            lights.push(M3LocalLight {
-                base: PointLight {
-                    pos: [x, y + 1.0, z, lp.radius_cells],
-                    color: [lp.color[0], lp.color[1], lp.color[2], lp.intensity],
-                },
-                flickers: (loli.flags & 0x0f) != 0,
-                phase: marker_idx as f32,
-            });
         }
     }
 
@@ -515,6 +531,15 @@ pub(super) fn init_m3_sim(
     args: &Args,
     deterministic_solo: bool,
 ) -> (Option<M3Sim>, bool) {
+    init_m3_sim_with_veterans(map, args, deterministic_solo, &[])
+}
+
+pub(super) fn init_m3_sim_with_veterans(
+    map: &M3Map,
+    args: &Args,
+    deterministic_solo: bool,
+    veterans: &[M3MonsterInitializer],
+) -> (Option<M3Sim>, bool) {
     if let Some(film) = map.film.clone() {
         match M3Sim::from_recording(&map.archive, film) {
             Ok(sim) => return (Some(sim), true),
@@ -523,7 +548,13 @@ pub(super) fn init_m3_sim(
     }
     let difficulty = args.difficulty.clamp(0, 4) as u8;
     let seed = resolve_solo_seed(args, deterministic_solo);
-    match M3Sim::new_solo(&map.archive, map.mesh.mesh.mesh_id, difficulty, seed) {
+    match M3Sim::new_solo_with_veterans(
+        &map.archive,
+        map.mesh.mesh.mesh_id,
+        difficulty,
+        seed,
+        veterans,
+    ) {
         Ok(sim) => (Some(sim), false),
         Err(err) => {
             warn!("Myth III solo sim init failed: {err}");
@@ -675,5 +706,22 @@ mod tests {
             (override_row - 49.2).abs() < 0.05,
             "explicit --observer override must not be clamped, got {override_row:.3}"
         );
+    }
+
+    #[test]
+    fn loli_flickers_checks_oscillation_weights_and_frequencies() {
+        let mut steady = LoliTag {
+            flags: 10,
+            words: [0; 22],
+            extension: None,
+        };
+        assert!(!loli_flickers(&steady));
+
+        steady.words[12] = 3641;
+        assert!(!loli_flickers(&steady));
+
+        let mut flickering = steady;
+        flickering.words[15] = 16;
+        assert!(loli_flickers(&flickering));
     }
 }

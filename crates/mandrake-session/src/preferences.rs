@@ -335,25 +335,49 @@ impl TflSoundRulesPref {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum MenuArtPref {
     #[default]
     Art800x600,
     Stock,
+    Plugin(String),
 }
 
 impl MenuArtPref {
-    pub const fn next(self) -> Self {
+    pub fn next(&self) -> Self {
         match self {
             Self::Art800x600 => Self::Stock,
-            Self::Stock => Self::Art800x600,
+            Self::Stock | Self::Plugin(_) => Self::Art800x600,
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(&self) -> &str {
         match self {
             Self::Art800x600 => "800x600",
             Self::Stock => "Stock",
+            Self::Plugin(name) => name.as_str(),
+        }
+    }
+
+    pub fn toml_value(&self) -> &str {
+        match self {
+            Self::Art800x600 => "800x600",
+            Self::Stock => "stock",
+            Self::Plugin(name) => name.as_str(),
+        }
+    }
+
+    pub fn from_toml_str(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.eq_ignore_ascii_case("800x600") {
+            Some(Self::Art800x600)
+        } else if trimmed.eq_ignore_ascii_case("stock") {
+            Some(Self::Stock)
+        } else {
+            Some(Self::Plugin(raw.to_owned()))
         }
     }
 }
@@ -906,6 +930,7 @@ pub struct PreferencesState {
     pub tfl_smoothing: bool,
     pub tfl_sprite_interpolation: bool,
     pub tfl_hover_frames: bool,
+    pub m3_ragdolls: bool,
 
     pub controls: ControlsPreferences,
 }
@@ -947,6 +972,7 @@ impl PreferencesState {
             tfl_smoothing: true,
             tfl_sprite_interpolation: true,
             tfl_hover_frames: true,
+            m3_ragdolls: false,
 
             controls: ControlsPreferences::default(),
         }
@@ -1081,9 +1107,47 @@ impl PreferencesState {
         }
     }
 
-    pub const fn needs_restart(&self, other: &Self) -> bool {
-        self.menu_art as u8 != other.menu_art as u8
+    pub fn needs_restart(&self, other: &Self) -> bool {
+        self.menu_art != other.menu_art
             || self.ten_bit != other.ten_bit
             || self.hdr as u8 != other.hdr as u8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_art_pref_variants_labels_and_restart() {
+        assert_eq!(MenuArtPref::Art800x600.label(), "800x600");
+        assert_eq!(MenuArtPref::Stock.label(), "Stock");
+        let custom = MenuArtPref::Plugin("Expansive Interface 1024x768".to_owned());
+        assert_eq!(custom.label(), "Expansive Interface 1024x768");
+        assert_eq!(custom.toml_value(), "Expansive Interface 1024x768");
+        assert_eq!(
+            MenuArtPref::from_toml_str("800x600"),
+            Some(MenuArtPref::Art800x600)
+        );
+        assert_eq!(
+            MenuArtPref::from_toml_str("stock"),
+            Some(MenuArtPref::Stock)
+        );
+        assert_eq!(
+            MenuArtPref::from_toml_str("Expansive Interface 1024x768"),
+            Some(custom.clone())
+        );
+        assert_eq!(MenuArtPref::from_toml_str(""), None);
+        assert_eq!(MenuArtPref::from_toml_str("   "), None);
+
+        let a = PreferencesState::modern_retro();
+        let mut b = a.clone();
+        assert!(!a.needs_restart(&b));
+        b.menu_art = custom.clone();
+        assert!(a.needs_restart(&b));
+        let mut c = b.clone();
+        assert!(!b.needs_restart(&c));
+        c.menu_art = MenuArtPref::Plugin("Other Interface".to_owned());
+        assert!(b.needs_restart(&c));
     }
 }

@@ -15,8 +15,8 @@ use std::ops::Range;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SpriteAtlases<'a> {
-    pub(crate) atlas: &'a wgpu::BindGroup,
-    pub(crate) team: Option<&'a wgpu::BindGroup>,
+    pub(crate) atlas: &'a mandrake_render::TextureAtlas,
+    pub(crate) team: Option<&'a mandrake_render::TextureAtlas>,
 }
 
 impl<'a> SpriteAtlases<'a> {
@@ -29,41 +29,50 @@ impl<'a> SpriteAtlases<'a> {
         if range.is_empty() {
             return;
         }
-        let Some(team_bg) = self.team else {
-            f(self.atlas, range);
+        if self.team.is_none() && self.atlas.shard_count() <= 1 {
+            f(self.atlas.shard_bind_group(0), range);
             return;
+        }
+        let has_team = self.team.is_some();
+        let key_of = |idx: u32| -> (bool, u32) {
+            instances.get(idx as usize).map_or((false, 0), |b| {
+                (has_team && b.flags & TEAM_CACHE_FLAG != 0, b.atlas_shard())
+            })
+        };
+        let bind_group_of = |(is_team, shard): (bool, u32)| -> &'a wgpu::BindGroup {
+            match (is_team, self.team) {
+                (true, Some(team)) => team.shard_bind_group(shard),
+                _ => self.atlas.shard_bind_group(shard),
+            }
         };
         let mut run_start = range.start;
-        let mut run_team = instances
-            .get(run_start as usize)
-            .is_some_and(|b| b.flags & TEAM_CACHE_FLAG != 0);
+        let mut run_key = key_of(run_start);
         for i in (range.start + 1)..range.end {
-            let team = instances
-                .get(i as usize)
-                .is_some_and(|b| b.flags & TEAM_CACHE_FLAG != 0);
-            if team != run_team {
-                f(if run_team { team_bg } else { self.atlas }, run_start..i);
+            let key = key_of(i);
+            if key != run_key {
+                f(bind_group_of(run_key), run_start..i);
                 run_start = i;
-                run_team = team;
+                run_key = key;
             }
         }
-        f(
-            if run_team { team_bg } else { self.atlas },
-            run_start..range.end,
-        );
+        f(bind_group_of(run_key), run_start..range.end);
     }
 }
 
 #[cfg(test)]
-fn team_cache_runs(instances: &[BillboardInstance], range: Range<u32>) -> Vec<(bool, Range<u32>)> {
-    let mut out: Vec<(bool, Range<u32>)> = Vec::new();
+fn atlas_runs(
+    instances: &[BillboardInstance],
+    range: Range<u32>,
+    has_team: bool,
+) -> Vec<((bool, u32), Range<u32>)> {
+    let mut out: Vec<((bool, u32), Range<u32>)> = Vec::new();
     for i in range {
-        let team = instances
-            .get(i as usize)
-            .is_some_and(|b| b.flags & TEAM_CACHE_FLAG != 0);
+        let key = instances.get(i as usize).map_or((false, 0), |b| {
+            (has_team && b.flags & TEAM_CACHE_FLAG != 0, b.atlas_shard())
+        });
         match out.last_mut() {
-            Some((t, r)) if *t == team && r.end == i => r.end = i + 1,
-            _ => out.push((team, i..i + 1)),
+            Some((k, r)) if *k == key && r.end == i => r.end = i + 1,
+            _ => out.push((key, i..i + 1)),
         }
     }
     out
@@ -847,9 +856,36 @@ mod team_cache_tests {
         instances[3].flags |= TEAM_CACHE_FLAG;
         instances[5].flags |= TEAM_CACHE_FLAG;
         assert_eq!(
-            team_cache_runs(&instances, 1..6),
-            vec![(false, 1..2), (true, 2..4), (false, 4..5), (true, 5..6)]
+            atlas_runs(&instances, 1..6, true),
+            vec![
+                ((false, 0), 1..2),
+                ((true, 0), 2..4),
+                ((false, 0), 4..5),
+                ((true, 0), 5..6),
+            ]
         );
-        assert_eq!(team_cache_runs(&instances, 0..2), vec![(false, 0..2)]);
+        assert_eq!(atlas_runs(&instances, 0..2, true), vec![((false, 0), 0..2)]);
+    }
+
+    #[test]
+    fn a_range_splits_by_atlas_shard_and_team_in_order() {
+        let mut instances = vec![BillboardInstance::default(); 7];
+        instances[1] = instances[1].with_atlas_shard(2);
+        instances[2] = instances[2].with_atlas_shard(2);
+        instances[3] = instances[3].with_atlas_shard(1);
+        instances[4].flags |= TEAM_CACHE_FLAG;
+        instances[5] = instances[5].with_atlas_shard(1);
+        instances[5].flags |= TEAM_CACHE_FLAG;
+        assert_eq!(
+            atlas_runs(&instances, 0..7, true),
+            vec![
+                ((false, 0), 0..1),
+                ((false, 2), 1..3),
+                ((false, 1), 3..4),
+                ((true, 0), 4..5),
+                ((true, 1), 5..6),
+                ((false, 0), 6..7),
+            ]
+        );
     }
 }

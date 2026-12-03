@@ -10,6 +10,12 @@ pub mod tree_sway;
 pub(crate) mod util;
 pub mod water;
 
+pub fn billboard_instances_as_bytes(
+    instances: &[mandrake_view::billboard::BillboardInstance],
+) -> &[u8] {
+    bytemuck::cast_slice(instances)
+}
+
 pub use detail::{M3DetailRenderer, M3DetailTextures, M3DetailUniforms};
 pub use ground_marker::{
     M3_GROUND_MARKER_HALF_EXTENT_FIXED, M3GroundMarkerDraw, M3GroundMarkerRenderer,
@@ -25,7 +31,10 @@ pub use lpgr::{
     LpgrGroupState, LpgrParticle, LpgrTargetBounds, M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, PhysDef,
     SpriAnimDef, SpriDef, SpriLayerDef,
 };
-pub use model::{M3GpuStaticPart, M3LightUniforms, M3ModelRenderer, M3ModelUniforms};
+pub use model::{
+    M3DynamicVertexBuffer, M3GpuStaticPart, M3InstanceBuffer, M3InstancedBatch, M3LightUniforms,
+    M3ModelRenderer, M3ModelUniforms,
+};
 pub use selection::{
     M3SelectionAnimState, M3SelectionRenderer, M3SelectionTeamKind, M3SelectionUnitDraw,
     M3SelectionVertex, SEST_LAYER_CAPTAIN_MANA_RING, SEST_LAYER_CAPTAIN_RING, SEST_LAYER_GLOW_RING,
@@ -33,5 +42,7 @@ pub use selection::{
     SEST_LAYER_VITALITY_OUTER, build_selection_ring_vertices, build_vitality_column_vertices,
 };
 pub use shadow_map::{M3ShadowMapRenderer, M3ShadowMapUniforms};
-pub use terrain_stain::M3TerrainStainSurface;
+pub use terrain_stain::{
+    M3StainDirtyCoalescer, M3TerrainStainSurface, STAIN_DIRTY_TILE_SIZE, coalesce_stain_dirty_rects,
+};
 pub use water::{M3WaterRenderer, M3WaterUniforms, M3WaterVertex};

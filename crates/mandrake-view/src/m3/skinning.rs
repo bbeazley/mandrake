@@ -421,6 +421,22 @@ impl PreparedSkmdPart {
         self.scale
     }
 
+    pub fn bone_names(&self) -> &[String] {
+        &self.bone_names
+    }
+
+    pub fn bone_parents(&self) -> &[i16] {
+        &self.bone_parents
+    }
+
+    pub fn bind_local(&self) -> &[Mat4Cols] {
+        &self.bind_local
+    }
+
+    pub fn bind_world(&self) -> &[Mat4Cols] {
+        &self.bind_world
+    }
+
     pub fn build_skan_bone_map(&self, skan: &SkanTag) -> Vec<Option<usize>> {
         let mut map = Vec::with_capacity(self.bone_names.len());
         let mut any_name_match = false;
@@ -515,23 +531,19 @@ impl PreparedSkmdPart {
         world
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn skin_pose_into(
+    pub fn skin_from_bones_zup_into(
         &self,
-        skan: Option<&SkanTag>,
-        bone_map: Option<&[Option<usize>]>,
-        pose: SkanPoseBlend,
+        bones_zup: &[Mat4Cols],
         out_verts: &mut Vec<ModelVertex>,
-        out_bones: &mut Vec<Mat4Cols>,
-        scratch_skan_world: &mut Vec<Mat4Cols>,
         scratch_qv: &mut Vec<[f32; 4]>,
     ) {
-        self.evaluate_bones_zup_blended_into(skan, bone_map, pose, scratch_skan_world, out_bones);
-
         scratch_qv.clear();
         scratch_qv.resize(self.quadverts.len(), [0.0f32; 4]);
         for bq in &self.bone_qvs {
-            let m = out_bones[bq.bone_index];
+            let m = bones_zup
+                .get(bq.bone_index)
+                .copied()
+                .unwrap_or(self.bind_world[bq.bone_index]);
             for qi in bq.qv_start..bq.qv_start + bq.count {
                 scratch_qv[qi] = mat4_mul_vec4(m, self.quadverts[qi]);
             }
@@ -571,6 +583,21 @@ impl PreparedSkmdPart {
             let normal = [-n_unit[0], -n_unit[2], n_unit[1]];
             out_verts.push(ModelVertex::new(pos, normal, self.uvs[v]));
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn skin_pose_into(
+        &self,
+        skan: Option<&SkanTag>,
+        bone_map: Option<&[Option<usize>]>,
+        pose: SkanPoseBlend,
+        out_verts: &mut Vec<ModelVertex>,
+        out_bones: &mut Vec<Mat4Cols>,
+        scratch_skan_world: &mut Vec<Mat4Cols>,
+        scratch_qv: &mut Vec<[f32; 4]>,
+    ) {
+        self.evaluate_bones_zup_blended_into(skan, bone_map, pose, scratch_skan_world, out_bones);
+        self.skin_from_bones_zup_into(out_bones, out_verts, scratch_qv);
     }
 
     pub fn skin_pose_with_bones(

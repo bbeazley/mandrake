@@ -1216,17 +1216,18 @@ pub struct Minimap {
 }
 
 impl Minimap {
-    pub fn load(
+    pub fn load_with_interface(
         game_dir: &std::path::Path,
         plugins: &[&str],
+        interface: Option<&str>,
         mesh_tag: &mandrake_tag::MeshTag,
         mesh_flags: u32,
         start: &MinimapStart,
         screen: (i32, i32),
     ) -> Option<Self> {
-        let tags = mandrake_tag::TagLookup::open(&mandrake_tag::engine_interface_tag_files(
-            game_dir, plugins,
-        ));
+        let tags = mandrake_tag::TagLookup::open(
+            &mandrake_tag::engine_interface_tag_files_with_plugin(game_dir, plugins, interface),
+        );
         let id = mesh_tag.overhead_tag?;
         let raw = tags.get(mandrake_common::FourCC(*b".256"), id)?;
         let art = InterfaceArt::from_bytes(raw)?;

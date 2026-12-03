@@ -177,7 +177,23 @@ pub fn m3_model_matrix_ypr(
     ]
 }
 
+pub fn m3_model_matrix_angles(
+    world_pos: [f32; 3],
+    facing: u16,
+    pitch: i16,
+    roll: i16,
+    scale: f32,
+) -> [[f32; 4]; 4] {
+    let to_rad = std::f32::consts::TAU / 65536.0;
+    m3_model_matrix_ypr(
+        world_pos,
+        f32::from(facing) * to_rad,
+        f32::from(pitch) * to_rad,
+        f32::from(roll) * to_rad,
+        scale,
+    )
+}
+
 pub fn m3_model_matrix(world_pos: [f32; 3], facing: u16, scale: f32) -> [[f32; 4]; 4] {
-    let yaw = (f32::from(facing) / 65536.0) * std::f32::consts::TAU;
-    m3_model_matrix_ypr(world_pos, yaw, 0.0, 0.0, scale)
+    m3_model_matrix_angles(world_pos, facing, 0, 0, scale)
 }

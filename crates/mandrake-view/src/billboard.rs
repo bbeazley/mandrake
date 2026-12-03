@@ -96,6 +96,10 @@ pub const BILLBOARD_FLAG_WORLD_QUAD: u32 = 1 << 19;
 
 pub const BILLBOARD_FLAG_BUCKET_DEPTH: u32 = 1 << 20;
 
+pub const BILLBOARD_ATLAS_SHARD_SHIFT: u32 = 22;
+
+pub const BILLBOARD_ATLAS_SHARD_MASK: u32 = 0x1ff << BILLBOARD_ATLAS_SHARD_SHIFT;
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
 pub struct BillboardInstance {
@@ -165,6 +169,7 @@ impl BillboardInstance {
     ) -> Self {
         Self::new(position, size, frame.uv_min, frame.uv_max)
             .with_layer(frame.layer)
+            .with_atlas_shard(frame.shard)
             .with_screen_aligned(true)
             .with_anchor_and_flip(
                 frame.offset_x,
@@ -182,6 +187,20 @@ impl BillboardInstance {
 
     pub fn layer(&self) -> u32 {
         self.shade_xyz[3].round() as u32
+    }
+
+    pub fn with_atlas_shard(mut self, shard: u32) -> Self {
+        debug_assert!(
+            shard <= 0x1ff,
+            "atlas shard index {shard} exceeds 9-bit mask"
+        );
+        self.flags = (self.flags & !BILLBOARD_ATLAS_SHARD_MASK)
+            | ((shard << BILLBOARD_ATLAS_SHARD_SHIFT) & BILLBOARD_ATLAS_SHARD_MASK);
+        self
+    }
+
+    pub fn atlas_shard(&self) -> u32 {
+        (self.flags & BILLBOARD_ATLAS_SHARD_MASK) >> BILLBOARD_ATLAS_SHARD_SHIFT
     }
 
     pub fn interface_rect(depth_anchor: [f32; 3], rect: PixelRect, color: [f32; 4]) -> Self {
@@ -600,6 +619,7 @@ pub struct AtlasFrame {
     pub offset_x: i16,
     pub offset_y: i16,
     pub layer: u32,
+    pub shard: u32,
 }
 
 pub fn sprite_mip_sizes(w: u32, h: u32) -> Vec<(u32, u32)> {
@@ -845,7 +865,43 @@ pub fn pack_shelves_ffdh(sizes: &[(u32, u32)], width: u32) -> AtlasLayout {
     }
 }
 
-const ATLAS_PAGE_CAP: u32 = 4096;
+pub const ATLAS_PAGE_CAP: u32 = 4096;
+
+pub const ATLAS_SHARD_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+pub const ATLAS_MAX_ARRAY_LAYERS: u32 = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtlasShardSpec {
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+}
+
+impl AtlasShardSpec {
+    pub fn estimated_bytes(self) -> u64 {
+        u64::from(self.width.max(1))
+            .saturating_mul(u64::from(self.height.max(1)))
+            .saturating_mul(u64::from(self.layers.max(1)))
+            .saturating_mul(4)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShardedAtlasPlacement {
+    pub shard: u32,
+    pub layer: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardedAtlasLayout {
+    pub shards: Vec<AtlasShardSpec>,
+    pub placements: Vec<ShardedAtlasPlacement>,
+}
 
 pub fn atlas_layout(sizes: &[(u32, u32)], max_dim: u32) -> AtlasLayout {
     let widest = sizes.iter().map(|s| s.0).max().unwrap_or(1);
@@ -881,6 +937,208 @@ pub fn atlas_layout(sizes: &[(u32, u32)], max_dim: u32) -> AtlasLayout {
     let page_w = ATLAS_PAGE_CAP.min(max_dim).max(widest);
     let page_h = ATLAS_PAGE_CAP.min(max_dim).max(tallest);
     pack_shelves_paged(sizes, page_w, page_h)
+}
+
+pub fn pack_shelves_sharded(
+    sizes: &[(u32, u32)],
+    page_width: u32,
+    page_height: u32,
+    max_shard_bytes: u64,
+) -> ShardedAtlasLayout {
+    let normal_w = page_width.max(1);
+    let normal_h = page_height.max(1);
+    let layer_bytes = u64::from(normal_w)
+        .saturating_mul(u64::from(normal_h))
+        .saturating_mul(4)
+        .max(1);
+    let max_normal_layers =
+        (max_shard_bytes / layer_bytes).clamp(1, u64::from(ATLAS_MAX_ARRAY_LAYERS)) as u32;
+
+    struct NormalCursor {
+        shard: usize,
+        layer: u32,
+        x: u32,
+        y: u32,
+        row_h: u32,
+    }
+
+    let mut shards: Vec<AtlasShardSpec> = Vec::new();
+    let mut placements = Vec::with_capacity(sizes.len());
+    let mut cursor: Option<NormalCursor> = None;
+
+    for &(w, h) in sizes {
+        if w > normal_w || h > normal_h {
+            let shard = shards.len() as u32;
+            shards.push(AtlasShardSpec {
+                width: w.max(1),
+                height: h.max(1),
+                layers: 1,
+            });
+            placements.push(ShardedAtlasPlacement {
+                shard,
+                layer: 0,
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            });
+            continue;
+        }
+
+        let placed_in_existing = if let Some(c) = cursor.as_mut() {
+            let mut x = c.x;
+            let mut y = c.y;
+            let mut row_h = c.row_h;
+            let mut layer = c.layer;
+            if x > 0 && x + w > normal_w {
+                x = 0;
+                y += row_h;
+                row_h = 0;
+            }
+            if y > 0 && y + h > normal_h {
+                layer += 1;
+                x = 0;
+                y = 0;
+                row_h = 0;
+            }
+            if layer < max_normal_layers {
+                let placement = ShardedAtlasPlacement {
+                    shard: c.shard as u32,
+                    layer,
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                };
+                c.layer = layer;
+                c.x = x + w;
+                c.y = y;
+                c.row_h = row_h.max(h);
+                let spec = &mut shards[c.shard];
+                spec.layers = spec.layers.max(layer + 1);
+                spec.height = spec.height.max(y + c.row_h);
+                placements.push(placement);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !placed_in_existing {
+            let shard_idx = shards.len();
+            shards.push(AtlasShardSpec {
+                width: normal_w,
+                height: h.max(1),
+                layers: 1,
+            });
+            placements.push(ShardedAtlasPlacement {
+                shard: shard_idx as u32,
+                layer: 0,
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            });
+            cursor = Some(NormalCursor {
+                shard: shard_idx,
+                layer: 0,
+                x: w,
+                y: 0,
+                row_h: h,
+            });
+        }
+    }
+
+    if shards.is_empty() {
+        shards.push(AtlasShardSpec {
+            width: 1,
+            height: 1,
+            layers: 1,
+        });
+    }
+
+    ShardedAtlasLayout { shards, placements }
+}
+
+pub fn sharded_atlas_layout(
+    sizes: &[(u32, u32)],
+    max_dim: u32,
+    max_shard_bytes: u64,
+) -> ShardedAtlasLayout {
+    if sizes.is_empty() {
+        return ShardedAtlasLayout {
+            shards: vec![AtlasShardSpec {
+                width: 1,
+                height: 1,
+                layers: 1,
+            }],
+            placements: Vec::new(),
+        };
+    }
+
+    let widest = sizes.iter().map(|s| s.0).max().unwrap_or(1);
+    let start = 1024u32.min(max_dim).max(widest);
+    let widths = || {
+        let mut width = start;
+        std::iter::from_fn(move || {
+            let w = width;
+            if w == 0 {
+                return None;
+            }
+            width = if w >= max_dim {
+                0
+            } else {
+                (w * 2).min(max_dim.max(widest))
+            };
+            Some(w)
+        })
+    };
+    let fits_single_shard = |layout: &AtlasLayout| {
+        let spec = AtlasShardSpec {
+            width: layout.width,
+            height: layout.height,
+            layers: layout.layers,
+        };
+        layout.height <= max_dim && spec.estimated_bytes() <= max_shard_bytes
+    };
+    let into_single_shard = |layout: AtlasLayout| ShardedAtlasLayout {
+        shards: vec![AtlasShardSpec {
+            width: layout.width,
+            height: layout.height,
+            layers: layout.layers,
+        }],
+        placements: layout
+            .placements
+            .into_iter()
+            .map(|p| ShardedAtlasPlacement {
+                shard: 0,
+                layer: p.layer,
+                x: p.x,
+                y: p.y,
+                width: p.width,
+                height: p.height,
+            })
+            .collect(),
+    };
+
+    for width in widths() {
+        let layout = pack_shelves(sizes, width);
+        if fits_single_shard(&layout) {
+            return into_single_shard(layout);
+        }
+    }
+    for width in widths() {
+        let layout = pack_shelves_ffdh(sizes, width);
+        if fits_single_shard(&layout) {
+            return into_single_shard(layout);
+        }
+    }
+
+    let page_w = ATLAS_PAGE_CAP.min(max_dim);
+    let page_h = ATLAS_PAGE_CAP.min(max_dim);
+    pack_shelves_sharded(sizes, page_w, page_h, max_shard_bytes)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

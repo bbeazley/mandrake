@@ -203,7 +203,7 @@ pub fn repaint_water_paint(
     }
 
     let far = invert(&dilate(&m.region, (w, h), 8));
-    let mut land = [0u64; 256];
+    let mut land = vec![0u64; 256];
     for (i, &f) in far.iter().enumerate() {
         if f {
             land[idx[i] as usize] += 1;
@@ -213,7 +213,7 @@ pub fn repaint_water_paint(
         .filter(|&i| land[i] >= 50 && !m.water_idx.contains(&(i as u8)))
         .map(|i| i as u8)
         .collect();
-    let mut win = [0u64; 256];
+    let mut win = vec![0u64; 256];
     for &(y, x) in &org {
         for r in 0..P {
             for c in 0..P {
@@ -278,7 +278,7 @@ struct Masks {
 
 fn masks(idx: &[u8], pal: &[[u8; 3]], cov: &[bool], (w, h): (usize, usize)) -> Masks {
     let near = dilate(cov, (w, h), NEAR_PX);
-    let (mut tot, mut inn) = ([0u64; 256], [0u64; 256]);
+    let (mut tot, mut inn) = (vec![0u64; 256], vec![0u64; 256]);
     for (i, &v) in idx.iter().enumerate() {
         tot[v as usize] += 1;
         if near[i] {
@@ -656,8 +656,11 @@ fn quilt(
         })
         .collect();
     let mut last = std::collections::HashMap::new();
-    let mut fm = [false; P * P];
-    let mut ex = [[0.0f32; 3]; P * P];
+    let mut fm = vec![false; P * P];
+    let mut ex = vec![[0.0f32; 3]; P * P];
+    let mut keep = vec![true; P * P];
+    let mut e = vec![0.0f32; P * P];
+    let mut strip = vec![0.0f32; P * O];
     let mut ov_px: Vec<usize> = Vec::with_capacity(P * P);
     let mut choose_scratch = Vec::with_capacity(n);
     let mut cand = Vec::with_capacity(K.min(n));
@@ -743,14 +746,12 @@ fn quilt(
             ok.extend((0..cand.len()).filter(|&i| err[i] <= best * (1.0 + TOL) + 1e-3));
             let k = cand[ok[rng.below(ok.len())]];
             let pk = &patches[k * P * P..(k + 1) * P * P];
-            let mut keep = [true; P * P];
+            keep.fill(true);
             if any {
-                let mut e = [0.0f32; P * P];
                 for q in 0..P * P {
                     let d = [0, 1, 2].map(|c| f32::from(pk[q][c]) - ex[q][c]);
                     e[q] = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
                 }
-                let mut strip = [0.0f32; P * O];
                 if x > 0 && (0..P).any(|r| (0..O).any(|c| fm[r * P + c])) {
                     for q in 0..P * O {
                         let (r, c) = (q / O, q % O);
@@ -1358,6 +1359,83 @@ mod tests {
                 assert!(new[i] < 16, "pixel {i}: {}", new[i]);
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn repaint_water_paint_fits_in_1mb_stack() {
+        let handle = std::thread::Builder::new()
+            .name("bed-1mb-stack".into())
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let (cw, ch) = (48u16, 40u16);
+                let (w, h) = (usize::from(cw) * 8, usize::from(ch) * 8);
+                let mut palette16 = [[0u16; 3]; 256];
+                for k in 0..16u16 {
+                    palette16[k as usize] = [100 + 3 * k, 104 + 3 * k, 96 + 3 * k].map(|v| v << 8);
+                    palette16[16 + k as usize] = [70 + k, 120 + 2 * k, 30].map(|v| v << 8);
+                    palette16[32 + k as usize] = [30 + k, 50 + k, 140 + 2 * k].map(|v| v << 8);
+                }
+                let mut rng = Rng::new(1);
+                let river = |x: usize, y: usize| {
+                    let cx = w as f32 / 2.0 + 30.0 * (y as f32 / 40.0).sin();
+                    (x as f32 - cx).abs() < 24.0
+                };
+                let color_index: Vec<u8> = (0..w * h)
+                    .map(|i| {
+                        let (x, y) = (i % w, i / w);
+                        let n = rng.below(16) as u8;
+                        if river(x, y) {
+                            32 + n
+                        } else if (x / 48 + y / 48) % 3 == 0 {
+                            16 + n
+                        } else {
+                            n
+                        }
+                    })
+                    .collect();
+                let tex = TerrainTexture {
+                    width: w as u32,
+                    height: h as u32,
+                    color_index,
+                    shadow_map: vec![0; w * h],
+                    palette16,
+                    color_count: 48,
+                    blood_remap: None,
+                };
+                let rows = (0..h)
+                    .map(|y| {
+                        let xs: Vec<usize> = (0..w).filter(|&x| river(x, y)).collect();
+                        vec![xs[0] as i16 - 1, *xs.last().unwrap() as i16, w as i16]
+                    })
+                    .collect();
+                let cov = MediaCoverage {
+                    width: w as i32,
+                    height: h as i32,
+                    rows,
+                };
+                let mut mesh = crate::water::synthetic_mesh(cw, ch, |_, _| 0);
+                for r in 0..usize::from(ch) {
+                    for c in 0..usize::from(cw) {
+                        if river(c * 8, r * 8) {
+                            let cell = &mut mesh.cells[r * usize::from(cw) + c];
+                            cell.flags |= 0x0800;
+                            cell.media_height = 600;
+                        }
+                    }
+                }
+                let (gw, gh, info) = crate::water::grid::grid_info(&mesh, 0);
+                let sd = crate::water::grid::coverage(&info, (gw as usize, gh as usize), &mesh);
+                assert_eq!(sd.len(), (gw * gh) as usize);
+                let (new, report) =
+                    repaint_water_paint(&tex, &mesh, &cov, BED_SEED).expect("repaint");
+                assert!(report.changed_px > 0);
+                assert_eq!(new.len(), w * h);
+            })
+            .expect("spawn 1 MB stack thread");
+        handle
+            .join()
+            .expect("repaint_water_paint overflowed 1 MB stack");
     }
 
     #[test]

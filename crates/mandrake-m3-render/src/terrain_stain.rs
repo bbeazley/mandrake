@@ -4,6 +4,7 @@ use mandrake_tag::mesh::MeshTag;
 use mandrake_view::landscape::PixelRect;
 
 pub const FOOTPRINT_TERRAIN_MASK: u32 = (1 << 7) | (1 << 9) | (1 << 10);
+pub const STAIN_DIRTY_TILE_SIZE: u32 = 64;
 const SNOW_WEATHER_GROUND_MASK: u32 = (1 << 5) | (1 << 6);
 const MAX_FOOTPRINT_DEPTH: u8 = 116;
 const MAX_FOOTPRINT_TEXELS: usize = 16_384;
@@ -472,21 +473,22 @@ impl M3TerrainStainSurface {
         })
     }
 
-    pub fn region_rgba(&self, rect: PixelRect) -> Vec<u8> {
+    pub fn region_rgba_into(&self, rect: PixelRect, out: &mut Vec<u8>) {
+        out.clear();
         if rect.x >= self.width || rect.y >= self.height || rect.width == 0 || rect.height == 0 {
-            return Vec::new();
+            return;
         }
         let max_w = self.width - rect.x;
         let max_h = self.height - rect.y;
         let w = rect.width.min(max_w);
         let h = rect.height.min(max_h);
         let Some(row_bytes) = usize::try_from(w).ok().and_then(|n| n.checked_mul(4)) else {
-            return Vec::new();
+            return;
         };
         let Some(total_bytes) = row_bytes.checked_mul(usize::try_from(h).ok().unwrap_or(0)) else {
-            return Vec::new();
+            return;
         };
-        let mut out = Vec::with_capacity(total_bytes.min(self.rgba.len()));
+        out.reserve(total_bytes.min(self.rgba.len()));
         let surface_w = self.width as usize;
         for row in rect.y..rect.y + h {
             let Some(start) = (row as usize)
@@ -504,8 +506,140 @@ impl M3TerrainStainSurface {
             };
             out.extend_from_slice(slice);
         }
+    }
+
+    pub fn region_rgba(&self, rect: PixelRect) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.region_rgba_into(rect, &mut out);
         out
     }
+}
+
+#[derive(Default)]
+pub struct M3StainDirtyCoalescer {
+    tile_bounds: HashMap<(u32, u32), (u32, u32, u32, u32)>,
+    tile_keys: Vec<(u32, u32)>,
+    coalesced: Vec<PixelRect>,
+    staging_rgba: Vec<u8>,
+}
+
+impl M3StainDirtyCoalescer {
+    pub fn coalesce(
+        &mut self,
+        dirty_rects: &[PixelRect],
+        surface_w: u32,
+        surface_h: u32,
+    ) -> &[PixelRect] {
+        self.coalesced.clear();
+        if dirty_rects.is_empty() || surface_w == 0 || surface_h == 0 {
+            return &self.coalesced;
+        }
+        if dirty_rects.len() == 1 {
+            let r = dirty_rects[0];
+            if r.x < surface_w && r.y < surface_h && r.width > 0 && r.height > 0 {
+                let w = r.width.min(surface_w - r.x);
+                let h = r.height.min(surface_h - r.y);
+                self.coalesced.push(PixelRect {
+                    x: r.x,
+                    y: r.y,
+                    width: w,
+                    height: h,
+                });
+            }
+            return &self.coalesced;
+        }
+
+        self.tile_bounds.clear();
+        self.tile_keys.clear();
+
+        for &rect in dirty_rects {
+            if rect.x >= surface_w || rect.y >= surface_h || rect.width == 0 || rect.height == 0 {
+                continue;
+            }
+            let rx0 = rect.x;
+            let ry0 = rect.y;
+            let rx1 = rect.x.saturating_add(rect.width).min(surface_w);
+            let ry1 = rect.y.saturating_add(rect.height).min(surface_h);
+            if rx0 >= rx1 || ry0 >= ry1 {
+                continue;
+            }
+
+            let tx0 = rx0 / STAIN_DIRTY_TILE_SIZE;
+            let tx1 = (rx1 - 1) / STAIN_DIRTY_TILE_SIZE;
+            let ty0 = ry0 / STAIN_DIRTY_TILE_SIZE;
+            let ty1 = (ry1 - 1) / STAIN_DIRTY_TILE_SIZE;
+
+            for ty in ty0..=ty1 {
+                let tile_y0 = ty * STAIN_DIRTY_TILE_SIZE;
+                let tile_y1 = tile_y0.saturating_add(STAIN_DIRTY_TILE_SIZE).min(surface_h);
+                let sub_y0 = ry0.max(tile_y0);
+                let sub_y1 = ry1.min(tile_y1);
+                for tx in tx0..=tx1 {
+                    let tile_x0 = tx * STAIN_DIRTY_TILE_SIZE;
+                    let tile_x1 = tile_x0.saturating_add(STAIN_DIRTY_TILE_SIZE).min(surface_w);
+                    let sub_x0 = rx0.max(tile_x0);
+                    let sub_x1 = rx1.min(tile_x1);
+                    self.tile_bounds
+                        .entry((ty, tx))
+                        .and_modify(|b| {
+                            b.0 = b.0.min(sub_x0);
+                            b.1 = b.1.min(sub_y0);
+                            b.2 = b.2.max(sub_x1);
+                            b.3 = b.3.max(sub_y1);
+                        })
+                        .or_insert_with(|| {
+                            self.tile_keys.push((ty, tx));
+                            (sub_x0, sub_y0, sub_x1, sub_y1)
+                        });
+                }
+            }
+        }
+
+        self.tile_keys.sort_unstable();
+        for &key in &self.tile_keys {
+            if let Some(&(x0, y0, x1, y1)) = self.tile_bounds.get(&key) {
+                self.coalesced.push(PixelRect {
+                    x: x0,
+                    y: y0,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                });
+            }
+        }
+        &self.coalesced
+    }
+
+    pub fn upload_dirty_rects(
+        &mut self,
+        surface: &M3TerrainStainSurface,
+        dirty_rects: &[PixelRect],
+        mut write_region: impl FnMut(PixelRect, &[u8]),
+    ) {
+        self.coalesce(dirty_rects, surface.width(), surface.height());
+        for i in 0..self.coalesced.len() {
+            let rect = self.coalesced[i];
+            surface.region_rgba_into(rect, &mut self.staging_rgba);
+            if !self.staging_rgba.is_empty() {
+                write_region(rect, &self.staging_rgba);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn staging_capacity(&self) -> usize {
+        self.staging_rgba.capacity()
+    }
+}
+
+pub fn coalesce_stain_dirty_rects(
+    dirty_rects: &[PixelRect],
+    surface_w: u32,
+    surface_h: u32,
+    out: &mut Vec<PixelRect>,
+) {
+    let mut coalescer = M3StainDirtyCoalescer::default();
+    out.clear();
+    out.extend_from_slice(coalescer.coalesce(dirty_rects, surface_w, surface_h));
 }
 
 #[cfg(test)]
@@ -726,5 +860,105 @@ mod tests {
             height: 1,
         });
         assert_eq!(restored[0], 240);
+    }
+
+    #[test]
+    fn tiled_dirty_coalescing_avoids_map_wide_union_and_reuses_staging_buffer() {
+        let mut scattered = Vec::new();
+        for i in 0..40u32 {
+            let x = if i < 20 { 10 + (i % 5) } else { 3400 + (i % 5) };
+            let y = if i < 20 {
+                12 + (i / 5)
+            } else {
+                3800 + ((i - 20) / 5)
+            };
+            scattered.push(PixelRect {
+                x,
+                y,
+                width: 1,
+                height: 1,
+            });
+        }
+        let mut out = Vec::new();
+        coalesce_stain_dirty_rects(&scattered, 3584, 4096, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out[0],
+            PixelRect {
+                x: 10,
+                y: 12,
+                width: 5,
+                height: 4,
+            }
+        );
+        assert_eq!(
+            out[1],
+            PixelRect {
+                x: 3400,
+                y: 3800,
+                width: 5,
+                height: 4,
+            }
+        );
+        let total_pixels: u64 = out
+            .iter()
+            .map(|r| u64::from(r.width) * u64::from(r.height))
+            .sum();
+        assert_eq!(total_pixels, 40);
+
+        let straddling = [
+            PixelRect {
+                x: 62,
+                y: 62,
+                width: 6,
+                height: 6,
+            },
+            PixelRect {
+                x: 63,
+                y: 63,
+                width: 2,
+                height: 2,
+            },
+        ];
+        coalesce_stain_dirty_rects(&straddling, 256, 256, &mut out);
+        assert_eq!(out.len(), 4);
+        let straddle_pixels: u64 = out
+            .iter()
+            .map(|r| u64::from(r.width) * u64::from(r.height))
+            .sum();
+        assert_eq!(straddle_pixels, 36);
+
+        let surface = M3TerrainStainSurface::new(128, 128, 8, 8, vec![200u8; 128 * 128 * 4]);
+        let mut coalescer = M3StainDirtyCoalescer::default();
+        let mut uploaded_bytes = 0usize;
+        coalescer.upload_dirty_rects(
+            &surface,
+            &[PixelRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            }],
+            |r, rgba| {
+                assert_eq!(rgba.len(), (r.width * r.height * 4) as usize);
+                uploaded_bytes += rgba.len();
+            },
+        );
+        assert_eq!(uploaded_bytes, 16 * 16 * 4);
+        let cap_after_first = coalescer.staging_capacity();
+        assert!(cap_after_first >= 16 * 16 * 4);
+        coalescer.upload_dirty_rects(
+            &surface,
+            &[PixelRect {
+                x: 4,
+                y: 4,
+                width: 2,
+                height: 2,
+            }],
+            |r, rgba| {
+                assert_eq!(rgba.len(), (r.width * r.height * 4) as usize);
+            },
+        );
+        assert_eq!(coalescer.staging_capacity(), cap_after_first);
     }
 }

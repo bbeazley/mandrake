@@ -78,7 +78,7 @@ impl MapActionRuntime {
     }
 
     pub(super) fn execute_mece(
-        &self,
+        &mut self,
         idx: usize,
         data: &mut M3Data,
         objects: &mut [M3Object],
@@ -229,6 +229,9 @@ impl MapActionRuntime {
                     _ => i32::from(s.media_height),
                 };
                 cell.media_height = base.wrapping_add(mehe) as i16;
+            }
+            if apply_rend || apply_media {
+                self.touched_mesh_cells.push(dst_idx);
             }
             let min_x = (s.cx - 1).max(0);
             let max_x = (s.cx + 1).min(w - 1);
@@ -505,9 +508,14 @@ impl MapActionRuntime {
             objects[soi].max_z = src.max_z;
             objects[soi].anim_origin = [src.x, src.y, src.z];
 
+            monsters[s].levels_survived = monsters[t].levels_survived;
             monsters[s].experience = monsters[t].experience;
             monsters[s].ammo_remaining = monsters[t].ammo_remaining;
+            monsters[s].name_index = monsters[t].name_index;
+            monsters[s].custom_name = std::mem::take(&mut monsters[t].custom_name);
+            monsters[t].levels_survived = 0;
             monsters[t].experience = 0;
+            monsters[t].name_index = 0;
         }
         2
     }

@@ -18,7 +18,8 @@ use crate::physics::{
     MeshHeightMode, distance_3d, get_mesh_height, isqrt, m3_arctangent as arctangent,
 };
 use crate::projectiles::{
-    DEATH_EXPLODE, DEATH_NORMAL, DEATH_VAPORIZE, DetonationOpts, M3Projectile,
+    DEATH_EXPLODE, DEATH_NORMAL, DEATH_VAPORIZE, DetonationOpts, M3ExplosionVisualEvent,
+    M3Projectile,
 };
 use crate::rng::M3Rng;
 use crate::setup::{M3Monster, M3Object};
@@ -105,6 +106,19 @@ pub struct M3Explosion {
     pub water_lightning: bool,
     pub drained_mana: i16,
     pub victims: Vec<M3ExplosionVictim>,
+}
+
+fn explosion_visual_strength(dmg: &DamageDef, vel_scale: Option<i32>) -> i32 {
+    let base = i32::from(dmg.damage_min)
+        .saturating_add(i32::from(dmg.damage_delta) / 2)
+        .max(0);
+    if (dmg.flags & 0x0001) != 0
+        && let Some(speed) = vel_scale
+    {
+        ((base * speed) >> 8).max(0)
+    } else {
+        base
+    }
 }
 
 fn is_water_lightning(data: &M3Data, dmg: &DamageDef, origin: [i32; 3]) -> bool {
@@ -395,14 +409,16 @@ fn apply_tain_capture(ctx: &mut M3SimCtx<'_>, victim_idx: usize, source: DamageS
     if let Some(att) = source.attacker_idx
         && att < ctx.monsters.len()
     {
-        record_weighted_damage(ctx.team_stats, source.attacker_team, victim_team, weighted);
-        record_team_kill(ctx.team_stats, source.attacker_team, victim_team);
-        if source.attacker_team != victim_team {
+        let att_team = if source.attacker_team >= 0 {
+            source.attacker_team
+        } else {
+            ctx.monsters[att].team
+        };
+        record_weighted_damage(ctx.team_stats, att_team, victim_team, weighted);
+        record_team_kill(ctx.team_stats, att_team, victim_team);
+        if ctx.monsters[att].team != victim_team {
             ctx.monsters[att].kills = ctx.monsters[att].kills.saturating_add(1);
-            ctx.team_stats
-                .entry(source.attacker_team)
-                .or_default()
-                .kills += 1;
+            ctx.team_stats.entry(att_team).or_default().kills += 1;
         }
     }
 }
@@ -450,7 +466,13 @@ pub(super) fn step_monster_being_healed(ctx: &mut M3SimCtx<'_>, mi: usize) {
         if heal_fraction != 0 {
             set_most_appropriate_monster_action(ctx.data, ctx.rng, ctx.objects, ctx.monsters, mi);
         } else {
+            let healer = ctx.monsters[mi].last_attacker;
             let victim_team = ctx.monsters[mi].team;
+            let victim_exp_pts = ctx
+                .data
+                .monster_defs
+                .get(&ctx.monsters[mi].monster_tag)
+                .map_or(0, |d| i32::from(d.i16_at(0x1ba)).abs());
             let o = &ctx.objects[obj_idx];
             let origin = [
                 o.x,
@@ -459,6 +481,20 @@ pub(super) fn step_monster_being_healed(ctx: &mut M3SimCtx<'_>, mi: usize) {
             ];
             crate::projectiles::kill_monster_ctx(ctx, mi, DEATH_NORMAL, None, Some((origin, 0)));
             ctx.team_stats.entry(victim_team).or_default().casualties += 1;
+            if let Some((att, att_id)) = healer
+                && att < ctx.monsters.len()
+                && ctx.monsters[att].alive
+                && ctx.monsters[att].identifier == att_id
+            {
+                let att_team = ctx.monsters[att].team;
+                record_team_kill(ctx.team_stats, att_team, victim_team);
+                if att_team != victim_team {
+                    ctx.monsters[att].kills = ctx.monsters[att].kills.saturating_add(1);
+                    let cur = i32::from(ctx.monsters[att].experience as i8);
+                    ctx.monsters[att].experience = (cur + victim_exp_pts).min(0x7f) as i16;
+                    ctx.team_stats.entry(att_team).or_default().kills += 1;
+                }
+            }
         }
     }
 }
@@ -539,6 +575,10 @@ fn damage_monster_ctx(
     let modifiers = obj_def.map_or([0x100i16; 9], |d| d.effect_modifiers);
     let damage_threshold = obj_def.map_or(0, |d| d.damage_threshold);
     let dodge_fraction = mons_def.map_or(0, |d| d.u16_at(0x6c));
+
+    monsters[victim_idx].last_attacker = attacker_idx
+        .filter(|&att| att < monsters.len())
+        .map(|att| (att, monsters[att].identifier));
 
     if dmg.damage_type == DAMAGE_TYPE_HEALING_M3 {
         if monsters[victim_idx].action == ACTION_ATTACKING {
@@ -741,6 +781,11 @@ fn damage_monster_ctx(
             crate::projectiles::retarget_after_kill(data, rng, objects, monsters, victim_idx, true);
             if team_has_monster_palette(data, attacker_team, monsters[victim_idx].monster_tag) {
                 monsters[victim_idx].team = attacker_team;
+                let is_ambient = mons_def.is_some_and(MonsterDef::is_ambient);
+                monsters[victim_idx].controllable = attacker_team == 0
+                    && (monsters[victim_idx].flags & crate::monsters::MONS_FLAG_UNCONTROLLABLE)
+                        == 0
+                    && !is_ambient;
             }
             monsters[victim_idx].flags2 &= 0xffff_7ddf;
             monsters[victim_idx].flags = (monsters[victim_idx].flags & 0xde7e_ffe0) | 0x8000;
@@ -920,13 +965,18 @@ fn damage_monster_ctx(
         if let Some(att) = attacker_idx
             && att < monsters.len()
         {
-            record_team_kill(team_stats, attacker_team, victim_team);
-            if attacker_team != victim_team {
+            let att_team = if attacker_team >= 0 {
+                attacker_team
+            } else {
+                monsters[att].team
+            };
+            record_team_kill(team_stats, att_team, victim_team);
+            if monsters[att].team != victim_team {
                 monsters[att].kills = monsters[att].kills.saturating_add(1);
                 let pts = mons_def.map_or(0, |d| i32::from(d.i16_at(0x1ba)).abs());
                 let cur = i32::from(monsters[att].experience as i8);
                 monsters[att].experience = (cur + pts).min(0x7f) as i16;
-                team_stats.entry(attacker_team).or_default().kills += 1;
+                team_stats.entry(att_team).or_default().kills += 1;
                 if let Some(sink) = sound.as_mut()
                     && mons_def.is_none_or(|d| (d.flags & 0x80000) == 0)
                     && let Some(att_def) = data.monster_defs.get(&monsters[att].monster_tag)
@@ -1054,7 +1104,14 @@ pub(crate) fn apply_projectile_detonation_damage_ctx(
 ) -> Option<(Option<FourCC>, usize)> {
     let (def_tag, obj_idx, owner_monster, owner_team) = {
         let p = &ctx.projectiles[proj_idx];
-        (p.def_tag, p.object_index, p.owner_monster, p.owner_team)
+        let team = if p.owner_team >= 0 {
+            p.owner_team
+        } else {
+            p.owner_monster
+                .and_then(|mi| ctx.monsters.get(mi))
+                .map_or(-1, |m| m.team)
+        };
+        (p.def_tag, p.object_index, p.owner_monster, team)
     };
     let def = ctx.data.proj_defs.get(&def_tag)?;
     let dmg = def.damage();
@@ -1236,10 +1293,26 @@ pub(crate) fn cause_damage_ctx(
                 victims,
             };
             const MAX_EXPLOSIONS: usize = 256;
+            let mut spawned_explosion = false;
             if let Some(slot) = expl_list.iter_mut().find(|e| !e.alive) {
                 *slot = expl;
+                spawned_explosion = true;
             } else if expl_list.len() < MAX_EXPLOSIONS {
                 expl_list.push(expl);
+                spawned_explosion = true;
+            }
+            if spawned_explosion
+                && clamped_radius > 0
+                && let Some(events) = ctx.visual_events.as_deref_mut()
+            {
+                events.push_explosion_event(M3ExplosionVisualEvent {
+                    tick: ctx.tick,
+                    origin,
+                    max_radius: clamped_radius,
+                    strength: explosion_visual_strength(&dmg, vel_scale),
+                    velocity_scale: dmg.velocity_scale,
+                    damage_type: dmg.damage_type,
+                });
             }
         }
         return None;
@@ -1646,6 +1719,17 @@ pub(crate) fn cause_immediate_area_damage_ctx(
     let max_y = (origin[1].saturating_add(0x1ff).saturating_add(base_radius) >> 9).min(cells_h - 1);
     if min_y > max_y || min_x >= max_x {
         return None;
+    }
+
+    if let Some(events) = ctx.visual_events.as_deref_mut() {
+        events.push_explosion_event(M3ExplosionVisualEvent {
+            tick: ctx.tick,
+            origin,
+            max_radius: clamped_radius,
+            strength: explosion_visual_strength(dmg, vel_scale),
+            velocity_scale: dmg.velocity_scale,
+            damage_type: dmg.damage_type,
+        });
     }
 
     let type_mask: u32 = if dmg.damage_type == 10 { 0x04 } else { 0x5e };

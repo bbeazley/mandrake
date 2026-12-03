@@ -31,6 +31,10 @@ detail_shadows = false
 smoothing = false
 hover_frames = false
 
+[display.m3]
+# Myth III with its original death animations (no client-side ragdoll physics).
+ragdolls = false
+
 [interface]
 # The Fallen Lords selects units by Myth II 1.8.5's rules (the shipped behaviour); "tfl" keeps
 # TFL 1.5's: the band adds to the selection, the double click and the flick as TFL 1.5's.

@@ -437,8 +437,14 @@ pub struct HudTags {
 }
 
 impl HudTags {
-    pub fn load(game_dir: &Path, plugins: &[&str]) -> anyhow::Result<Self> {
-        let tags = TagLookup::open(&mandrake_tag::engine_interface_tag_files(game_dir, plugins));
+    pub fn load_with_interface(
+        game_dir: &Path,
+        plugins: &[&str],
+        interface: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let tags = TagLookup::open(&mandrake_tag::engine_interface_tag_files_with_plugin(
+            game_dir, plugins, interface,
+        ));
         let get = |g: &[u8; 4], id: FourCC| {
             tags.get(FourCC(*g), id)
                 .ok_or_else(|| anyhow::anyhow!("tag {} {id} missing", String::from_utf8_lossy(g)))

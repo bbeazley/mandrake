@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use mandrake_common::FourCC;
 
 use crate::M3Sim;
 use crate::monsters::MONS_FLAG_INACTIVE;
-use crate::physics::{OBJ_FLAG_INACTIVE, OBJ_FLAG_SUBMERGED, distance_3d};
+use crate::physics::{OBJ_FLAG_FLOATS, OBJ_FLAG_INACTIVE, OBJ_FLAG_SUBMERGED, distance_3d};
 use crate::projectiles::{
     M3BloodMark, M3GroundStain, M3LightningState, M3LpgrSpawnEvent, M3SpriteContrailEvent,
 };
@@ -133,6 +133,7 @@ pub struct M3MeshEffectSnapshot {
 pub struct M3MeshCellHeight {
     pub cell_index: usize,
     pub physical_height: i16,
+    pub render_height: i32,
     pub media_height: i16,
 }
 
@@ -152,6 +153,7 @@ pub struct M3MonsterSnapshot {
     pub alive: bool,
     pub active: bool,
     pub submerged: bool,
+    pub floats: bool,
     pub vitality: i16,
     pub max_vitality: i16,
     pub mana_fraction: Option<f32>,
@@ -172,6 +174,8 @@ pub struct M3MonsterSnapshot {
     pub action: u8,
     pub ammo_remaining: i8,
     pub kills: u32,
+    pub experience: i16,
+    pub levels_survived: u8,
     pub damage_dealt: u32,
     pub damage_taken: u32,
 }
@@ -188,6 +192,8 @@ pub struct M3ProjectileSnapshot {
     pub vy: i16,
     pub vz: i16,
     pub facing: u16,
+    pub pitch: i16,
+    pub roll: i16,
     pub proj_tag: FourCC,
     pub skmd_tag: Option<FourCC>,
     pub skan_tag: Option<FourCC>,
@@ -215,6 +221,8 @@ pub struct M3ScenerySnapshot {
     pub y: i32,
     pub z: i32,
     pub facing: u16,
+    pub pitch: i16,
+    pub roll: i16,
     pub scale: i16,
     pub col_radius: i16,
     pub min_z: i16,
@@ -325,6 +333,10 @@ pub struct M3UnitCarnageRow {
     pub monster_id: i16,
     pub team_index: i16,
     pub unit_tag: FourCC,
+    pub monster_tag: FourCC,
+    pub monster_class: u16,
+    pub hidden_in_report: bool,
+    pub player_owned: bool,
     pub alive: bool,
     pub kills: u32,
     pub damage_dealt: u32,
@@ -409,9 +421,25 @@ impl M3Sim {
                     }
                 });
                 let controllable = m.controllable
+                    && m.team == 0
                     && active
                     && !is_ambient
                     && (m.flags & crate::monsters::MONS_FLAG_UNCONTROLLABLE) == 0;
+                let (anim_index, frame_index, frame_frac, prev_anim, prev_frame, blend_weight) =
+                    if let Some(anim) = obj.current_anim {
+                        (
+                            Some(anim),
+                            obj.current_frame,
+                            (obj.anim_accum as f32 / 65536.0).clamp(0.0, 1.0),
+                            obj.prev_anim,
+                            obj.prev_frame,
+                            obj.blend_weight.clamp(0.0, 1.0),
+                        )
+                    } else if let Some(prev) = obj.prev_anim {
+                        (Some(prev), obj.prev_frame, 0.0, None, 0, 0.0)
+                    } else {
+                        (None, 0, 0.0, None, 0, 0.0)
+                    };
                 M3MonsterSnapshot {
                     monster_index: mi,
                     monster_id: m.identifier,
@@ -427,6 +455,7 @@ impl M3Sim {
                     alive: m.alive,
                     active,
                     submerged: (obj.flags & OBJ_FLAG_SUBMERGED) != 0,
+                    floats: (obj.flags & OBJ_FLAG_FLOATS) != 0,
                     vitality: obj.vitality,
                     max_vitality: obj.max_vitality,
                     mana_fraction,
@@ -445,16 +474,18 @@ impl M3Sim {
                         })
                         .collect(),
                     skan_tag,
-                    anim_index: obj.current_anim,
-                    frame_index: obj.current_frame,
-                    frame_frac: (obj.anim_accum as f32 / 65536.0).clamp(0.0, 1.0),
-                    prev_anim: obj.prev_anim,
-                    prev_frame: obj.prev_frame,
-                    blend_weight: obj.blend_weight.clamp(0.0, 1.0),
+                    anim_index,
+                    frame_index,
+                    frame_frac,
+                    prev_anim,
+                    prev_frame,
+                    blend_weight,
                     scale: obj.scale,
                     action: m.action,
                     ammo_remaining: m.ammo_remaining,
                     kills: m.kills,
+                    experience: m.experience,
+                    levels_survived: m.levels_survived,
                     damage_dealt: m.damage_dealt,
                     damage_taken: m.damage_taken,
                 }
@@ -527,6 +558,8 @@ impl M3Sim {
                 vy,
                 vz,
                 facing: obj.facing,
+                pitch: obj.pitch,
+                roll: obj.roll,
                 proj_tag: def_tag,
                 skmd_tag: obj.skmd_tag,
                 skan_tag,
@@ -629,6 +662,8 @@ impl M3Sim {
                     y: o.y,
                     z: o.z,
                     facing: o.facing,
+                    pitch: o.pitch,
+                    roll: o.roll,
                     scale: o.scale,
                     col_radius: o.col_radius,
                     min_z: o.min_z,
@@ -719,6 +754,9 @@ impl M3Sim {
                 Some(M3MeshCellHeight {
                     cell_index,
                     physical_height: cell.physical_height,
+                    render_height: i32::from(cell.physical_height)
+                        + i32::from(cell.model_index)
+                        + 1,
                     media_height: cell.media_height,
                 })
             })
@@ -786,11 +824,77 @@ impl M3Sim {
         }
     }
 
+    fn is_solo_game(&self) -> bool {
+        self.data.film.header.game_type == 13
+            || (self.data.film.header.mode == 0 && self.data.film.header.players.is_empty())
+    }
+
+    fn flag_10_unit_tags(&self) -> HashSet<FourCC> {
+        self.data
+            .mesh
+            .mesh
+            .palettes
+            .iter()
+            .filter(|p| p.marker_type == 3 && (p.flags & 0x10) != 0)
+            .map(|p| p.tag_id)
+            .collect()
+    }
+
+    fn monster_player_owned(
+        &self,
+        m: &crate::setup::M3Monster,
+        is_solo: bool,
+        flag_10_units: &HashSet<FourCC>,
+    ) -> bool {
+        if m.team < 0 {
+            return false;
+        }
+        if (m.flags2 & 0x1000) != 0 {
+            return true;
+        }
+        if is_solo {
+            let palette_uncontrollable = (m.flags2 & 0x2) != 0
+                || self
+                    .data
+                    .mesh
+                    .mesh
+                    .palettes
+                    .iter()
+                    .filter(|p| {
+                        p.marker_type == 3
+                            && (p.flags & 0x10) == 0
+                            && p.team_index() == m.team
+                            && p.tag_id == m.unit_tag
+                    })
+                    .fold((false, true), |(_, all_unco), p| {
+                        (true, all_unco && (p.flags & 0x1) != 0)
+                    })
+                    == (true, true);
+            if palette_uncontrollable && !flag_10_units.contains(&m.unit_tag) {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn carnage_report(&self) -> M3CarnageReport {
         let mut by_team: BTreeMap<i16, M3TeamCarnageRow> = BTreeMap::new();
         let mut units = Vec::with_capacity(self.monsters.len());
+        let is_solo = self.is_solo_game();
+        let flag_10_units = self.flag_10_unit_tags();
 
         for (mi, m) in self.monsters.iter().enumerate() {
+            if m.identifier == 0 {
+                continue;
+            }
+            let mons_def = self.data.monster_defs.get(&m.monster_tag);
+            let monster_class = mons_def.map_or(0, crate::data::MonsterDef::monster_class);
+            let hidden_in_report = mons_def.is_some_and(|d| {
+                (d.flags & crate::data::MONS_DEF_FLAG_CANNOT_BE_AUTOTARGETED) != 0
+            });
+            let player_owned = self.monster_player_owned(m, is_solo, &flag_10_units);
+            let counted_as_survivor_pool = player_owned && !matches!(monster_class, 5 | 6);
+
             let entry = by_team.entry(m.team).or_insert_with(|| M3TeamCarnageRow {
                 team_index: m.team,
                 units_total: 0,
@@ -800,15 +904,21 @@ impl M3Sim {
                 damage_dealt: 0,
                 damage_taken: 0,
             });
-            entry.units_total += 1;
-            if m.alive {
-                entry.units_alive += 1;
+            if counted_as_survivor_pool {
+                entry.units_total += 1;
+                if m.alive {
+                    entry.units_alive += 1;
+                }
             }
             units.push(M3UnitCarnageRow {
                 monster_index: mi,
                 monster_id: m.identifier,
                 team_index: m.team,
                 unit_tag: m.unit_tag,
+                monster_tag: m.monster_tag,
+                monster_class,
+                hidden_in_report,
+                player_owned,
                 alive: m.alive,
                 kills: m.kills,
                 damage_dealt: m.damage_dealt,
@@ -842,16 +952,20 @@ impl M3Sim {
     }
 
     pub fn non_ambient_survivors(&self, team: i16) -> u32 {
+        let is_solo = self.is_solo_game();
+        let flag_10_units = self.flag_10_unit_tags();
         self.monsters
             .iter()
             .filter(|m| {
-                m.alive
+                m.identifier != 0
+                    && m.alive
                     && m.team == team
+                    && self.monster_player_owned(m, is_solo, &flag_10_units)
                     && !self
                         .data
                         .monster_defs
                         .get(&m.monster_tag)
-                        .is_some_and(|d| matches!(d.i16_at(0x1b6), 5 | 6))
+                        .is_some_and(|d| matches!(d.monster_class(), 5 | 6))
             })
             .count() as u32
     }

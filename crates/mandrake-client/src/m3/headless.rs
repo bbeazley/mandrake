@@ -11,6 +11,7 @@ use crate::ui_scale::UiScale;
 
 use super::hud_sync::{M3CasualtyTracker, compute_script_fade, initial_m3_hud_state};
 use super::map::{M3Map, init_m3_sim, start_camera};
+use super::ragdoll::M3RagdollManager;
 use super::scene::M3GpuScene;
 
 pub(super) fn run_m3_headless(args: &Args, map: &M3Map) -> anyhow::Result<()> {
@@ -18,6 +19,7 @@ pub(super) fn run_m3_headless(args: &Args, map: &M3Map) -> anyhow::Result<()> {
         return run_m3_video_capture(args, map, &spec);
     }
     let (mut sim_opt, is_replay) = init_m3_sim(map, args, true);
+    let mut ragdolls = args.m3_ragdolls_enabled().then(M3RagdollManager::new);
     let mut casualty_tracker = M3CasualtyTracker::default();
     if let Some(sim) = sim_opt.as_mut() {
         casualty_tracker.observe_team_units(
@@ -49,6 +51,23 @@ pub(super) fn run_m3_headless(args: &Args, map: &M3Map) -> anyhow::Result<()> {
                 );
                 break;
             }
+            if let Some(rm) = ragdolls.as_mut() {
+                let deaths = sim.drain_death_events();
+                if !deaths.is_empty() {
+                    rm.push_death_events(&deaths);
+                }
+                let explosions = sim.drain_explosion_events();
+                if !explosions.is_empty() {
+                    rm.push_explosion_events(&explosions);
+                }
+                if rm.has_pending_or_active() {
+                    let snap = sim.snapshot();
+                    rm.sync_and_step(&map.archive, &map.mesh, &snap, None, 1.0, 1.0 / 30.0);
+                }
+            } else {
+                let _ = sim.drain_death_events();
+                let _ = sim.drain_explosion_events();
+            }
             casualty_tracker.observe_team_units(
                 sim.tick,
                 sim.monsters
@@ -76,6 +95,9 @@ pub(super) fn run_m3_headless(args: &Args, map: &M3Map) -> anyhow::Result<()> {
     }
 
     let snapshot = sim_opt.as_ref().map(M3Sim::snapshot);
+    if let (Some(rm), Some(snap)) = (ragdolls.as_mut(), snapshot.as_ref()) {
+        rm.sync_and_step(&map.archive, &map.mesh, snap, None, 1.0, 0.0);
+    }
     let sim_tick = snapshot.as_ref().map_or(args.ticks, |s| s.tick);
 
     let mut camera = crate::screenshot::frame_camera(&start_camera(map, args));
@@ -151,6 +173,7 @@ pub(super) fn run_m3_headless(args: &Args, map: &M3Map) -> anyhow::Result<()> {
         &hud_state,
         &[],
         sim_tick,
+        ragdolls.as_mut(),
     );
     let pixels = offscreen.read(&device, &queue, encoder)?;
     let elapsed_ms = render_start.elapsed().as_secs_f64() * 1000.0;
@@ -189,6 +212,7 @@ fn run_m3_video_capture(
     spec: &crate::video_capture::CaptureSpec,
 ) -> anyhow::Result<()> {
     let (mut sim_opt, _is_replay) = init_m3_sim(map, args, true);
+    let mut ragdolls = args.m3_ragdolls_enabled().then(M3RagdollManager::new);
     let mut casualty_tracker = M3CasualtyTracker::default();
     let observe_units = |sim: &M3Sim, tracker: &mut M3CasualtyTracker| {
         tracker.observe_team_units(
@@ -221,10 +245,30 @@ fn run_m3_video_capture(
                 );
                 break;
             }
+            if let Some(rm) = ragdolls.as_mut() {
+                let deaths = sim.drain_death_events();
+                if !deaths.is_empty() {
+                    rm.push_death_events(&deaths);
+                }
+                let explosions = sim.drain_explosion_events();
+                if !explosions.is_empty() {
+                    rm.push_explosion_events(&explosions);
+                }
+                if rm.has_pending_or_active() {
+                    let snap = sim.snapshot();
+                    rm.sync_and_step(&map.archive, &map.mesh, &snap, None, 1.0, 1.0 / 30.0);
+                }
+            } else {
+                let _ = sim.drain_death_events();
+                let _ = sim.drain_explosion_events();
+            }
             observe_units(sim, &mut casualty_tracker);
         }
     }
     let mut latest_snapshot = sim_opt.as_ref().map(M3Sim::snapshot);
+    if let (Some(rm), Some(snap)) = (ragdolls.as_mut(), latest_snapshot.as_ref()) {
+        rm.sync_and_step(&map.archive, &map.mesh, snap, None, 1.0, 0.0);
+    }
 
     let mut camera = crate::screenshot::frame_camera(&start_camera(map, args));
     if let Some(vc) = args.view_camera.as_deref()
@@ -276,6 +320,19 @@ fn run_m3_video_capture(
                     sim.tick, stop.reason
                 );
             } else {
+                if let Some(rm) = ragdolls.as_mut() {
+                    let deaths = sim.drain_death_events();
+                    if !deaths.is_empty() {
+                        rm.push_death_events(&deaths);
+                    }
+                    let explosions = sim.drain_explosion_events();
+                    if !explosions.is_empty() {
+                        rm.push_explosion_events(&explosions);
+                    }
+                } else {
+                    let _ = sim.drain_death_events();
+                    let _ = sim.drain_explosion_events();
+                }
                 observe_units(sim, &mut casualty_tracker);
             }
             latest_snapshot = Some(sim.snapshot());
@@ -295,6 +352,7 @@ fn run_m3_video_capture(
             }
         }
 
+        let frame_dt = 1.0 / (spec.fps.max(1) as f32);
         for sub in spec.frames_for_tick(sim_tick) {
             let alpha = if spec.fps == crate::video_capture::SIM_TICKS_PER_SECOND
                 || prev_snapshot.is_none()
@@ -303,6 +361,16 @@ fn run_m3_video_capture(
             } else {
                 sub.render_fraction
             };
+            if let (Some(rm), Some(snap)) = (ragdolls.as_mut(), latest_snapshot.as_ref()) {
+                rm.sync_and_step(
+                    &map.archive,
+                    &map.mesh,
+                    snap,
+                    prev_snapshot.as_ref(),
+                    alpha,
+                    frame_dt,
+                );
+            }
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Myth III Video Frame Encoder"),
             });
@@ -324,6 +392,7 @@ fn run_m3_video_capture(
                 &hud_state,
                 &[],
                 current_tick,
+                ragdolls.as_mut(),
             );
             offscreen.read_into(&device, &queue, encoder, &staging, &mut frame_buf)?;
             ffmpeg.write_frame(&frame_buf)?;

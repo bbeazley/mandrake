@@ -2200,6 +2200,7 @@ mod tests {
                 offset_x: 0,
                 offset_y: 0,
                 layer: 0,
+                shard: 0,
             },
             AtlasFrame {
                 index: 1,
@@ -2210,6 +2211,7 @@ mod tests {
                 offset_x: 0,
                 offset_y: 0,
                 layer: 0,
+                shard: 0,
             },
         ];
 

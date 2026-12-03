@@ -1,10 +1,12 @@
 use bytemuck::{Pod, Zeroable};
+use mandrake_render::PointLight;
 use mandrake_render::detail::{DETAIL_TEXTURE_ANISOTROPY, build_rgba_mip_chain};
 use mandrake_render::mesh::TerrainMesh;
 use mandrake_render::pipeline::TerrainRenderer;
 use mandrake_render::vertex::TerrainVertex;
 use wgpu::util::DeviceExt;
 
+use crate::model::M3LocalLightsUniforms;
 use crate::util::{checked_rgba_len, validate_rgba_texture};
 
 #[repr(C)]
@@ -20,6 +22,7 @@ pub struct M3DetailTextures {
     pub mask_texture: wgpu::Texture,
     pub lightmap_texture: wgpu::Texture,
     pub uniform_buffer: wgpu::Buffer,
+    pub local_lights_buffer: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
 }
 
@@ -109,6 +112,16 @@ impl M3DetailTextures {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
                     count: None,
                 },
@@ -355,6 +368,12 @@ impl M3DetailTextures {
             contents: bytemuck::bytes_of(&uniforms),
             usage: wgpu::BufferUsages::UNIFORM,
         });
+        let default_local_lights = M3LocalLightsUniforms::default();
+        let local_lights_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("M3 Terrain Local Lights Buffer"),
+            contents: bytemuck::bytes_of(&default_local_lights),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("M3 Detail Bind Group"),
             layout,
@@ -383,6 +402,10 @@ impl M3DetailTextures {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(&lightmap_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: local_lights_buffer.as_entire_binding(),
+                },
             ],
         });
 
@@ -391,6 +414,7 @@ impl M3DetailTextures {
             mask_texture,
             lightmap_texture,
             uniform_buffer,
+            local_lights_buffer,
             bind_group,
         }
     }
@@ -484,6 +508,15 @@ impl M3DetailRenderer {
         let textures =
             M3DetailTextures::new(device, queue, &texture_bind_group_layout, data, lightmap);
         Self { pipeline, textures }
+    }
+
+    pub fn update_local_lights(&self, queue: &wgpu::Queue, lights: &[PointLight]) {
+        let u = M3LocalLightsUniforms::from_slice(lights);
+        queue.write_buffer(
+            &self.textures.local_lights_buffer,
+            0,
+            bytemuck::bytes_of(&u),
+        );
     }
 
     pub fn render_terrain<'a>(
