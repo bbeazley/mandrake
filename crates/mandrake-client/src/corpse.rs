@@ -102,8 +102,8 @@ impl StainSequence {
                             height: c.height,
                             key_x: c.offset_x,
                             key_y: c.offset_y,
-                            color: c.pixels.clone(),
-                            mask: m.pixels.clone(),
+                            color: c.pixels.to_vec(),
+                            mask: m.pixels.to_vec(),
                         }),
                 );
             }

@@ -208,6 +208,22 @@ pub fn resolve_mandrake_binary_from(
         if sibling.is_file() {
             return sibling;
         }
+        if let Some(portable_dir) = crate::data_dirs::portable_dir_from_exe(exe) {
+            let bundled = portable_dir
+                .join("Mandrake.app")
+                .join("Contents")
+                .join("MacOS")
+                .join(name);
+            if bundled.is_file() {
+                return bundled;
+            }
+            if portable_dir != dir {
+                let beside_bundle = portable_dir.join(name);
+                if beside_bundle.is_file() {
+                    return beside_bundle;
+                }
+            }
+        }
     }
     if let Some(paths) = path_env {
         for dir in std::env::split_paths(paths) {
@@ -1015,5 +1031,46 @@ mod tests {
         assert!(script.contains("('can''t open tag' + [char]10 + 'C:\\Myth II\\tags')"));
         assert!(script.contains("'Failed to load level'"));
         assert!(script.contains("[System.Windows.Forms.MessageBoxIcon]::Error"));
+    }
+
+    #[test]
+    fn resolve_mandrake_binary_finds_sibling_app_bundle_and_portable_fallback() {
+        let root = unique_temp_dir("resolve-bundle");
+        let name = binary_name();
+        let ballistic_exe = root
+            .join("Mandrake Ballistic.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("mandrake-ballistic");
+        fs::create_dir_all(ballistic_exe.parent().unwrap()).unwrap();
+        fs::write(&ballistic_exe, b"").unwrap();
+
+        let bare_mandrake = root.join(name);
+        fs::write(&bare_mandrake, b"").unwrap();
+        assert_eq!(
+            resolve_mandrake_binary_from(None, Some(&ballistic_exe), None),
+            bare_mandrake
+        );
+
+        let bundled_mandrake = root
+            .join("Mandrake.app")
+            .join("Contents")
+            .join("MacOS")
+            .join(name);
+        fs::create_dir_all(bundled_mandrake.parent().unwrap()).unwrap();
+        fs::write(&bundled_mandrake, b"").unwrap();
+        assert_eq!(
+            resolve_mandrake_binary_from(None, Some(&ballistic_exe), None),
+            bundled_mandrake
+        );
+
+        let direct_sibling = ballistic_exe.parent().unwrap().join(name);
+        fs::write(&direct_sibling, b"").unwrap();
+        assert_eq!(
+            resolve_mandrake_binary_from(None, Some(&ballistic_exe), None),
+            direct_sibling
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

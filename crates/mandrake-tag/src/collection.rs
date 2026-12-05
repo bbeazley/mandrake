@@ -1,5 +1,7 @@
 use crate::header::decode_c_string;
 use mandrake_common::M2Error;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitmapKeying {
@@ -8,7 +10,8 @@ pub enum BitmapKeying {
 }
 
 pub(crate) const MAX_BITMAP_PIXELS: usize = 4096 * 4096;
-const MAX_COLLECTION_PIXELS: usize = 64 * 1024 * 1024;
+const MAX_COLLECTION_PIXELS: usize = 128 * 1024 * 1024;
+const MAX_COLLECTION_FRAME_CLONES: usize = 16_384;
 const MAX_COLLECTION_SEQUENCE_SLOTS: usize = 1_000_000;
 
 fn uncompressed_has_raw_zero(pixels: &[u8], w: usize, h: usize, stride: usize) -> bool {
@@ -132,6 +135,27 @@ pub(crate) fn decode_bitmap_pixels(
     }
 }
 
+mod arc_slice_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S, T>(v: &Arc<[T]>, s: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: Serialize,
+    {
+        v.as_ref().serialize(s)
+    }
+
+    pub fn deserialize<'de, D, T>(d: D) -> Result<Arc<[T]>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        Vec::<T>::deserialize(d).map(Arc::from)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BitmapFrame {
     pub index: usize,
@@ -143,9 +167,10 @@ pub struct BitmapFrame {
     pub flags: u16,
     pub pixel_data_offset: usize,
     pub pixel_data_size: usize,
-    pub pixels: Vec<u8>,
-    #[serde(default)]
-    pub wide_pixels: Vec<u16>,
+    #[serde(with = "arc_slice_serde")]
+    pub pixels: Arc<[u8]>,
+    #[serde(default, with = "arc_slice_serde")]
+    pub wide_pixels: Arc<[u16]>,
 }
 
 pub const WIDE_PIXEL_OUTSIDE_RUN: u16 = 0xff00;
@@ -175,7 +200,7 @@ impl BitmapFrame {
 
     pub fn to_rgba_wide(&self, palette: &[[u8; 4]]) -> Vec<u8> {
         let mut rgba = Vec::with_capacity(self.wide_pixels.len() * 4);
-        for &px in &self.wide_pixels {
+        for &px in self.wide_pixels.iter() {
             let a = u32::from(!px >> 8 & 0xf) * 0x11;
             let i = usize::from(px & 0xff);
             let c = if i == 0 {
@@ -663,8 +688,8 @@ impl CollectionTag {
                 flags: 0,
                 pixel_data_offset: 0,
                 pixel_data_size: 0,
-                pixels: Vec::new(),
-                wide_pixels: Vec::new(),
+                pixels: Arc::default(),
+                wide_pixels: Arc::default(),
             };
 
             let Some(boff) = nonneg_i32(data, ro + 64) else {
@@ -789,13 +814,14 @@ impl CollectionTag {
                 flags,
                 pixel_data_offset: pixel_start,
                 pixel_data_size: pixel_end.saturating_sub(pixel_start),
-                pixels,
-                wide_pixels,
+                pixels: pixels.into(),
+                wide_pixels: wide_pixels.into(),
             });
         }
 
         let bref_frame_count = frames.len();
         let mut keyed = vec![false; bref_frame_count];
+        let mut clone_lookup: HashMap<(usize, i16, i16), usize> = HashMap::new();
         for inst in instances.iter_mut() {
             let (reg_x, reg_y, bref_idx) = *inst;
             let Some(bi) = bref_idx.filter(|&bi| bi < bref_frame_count) else {
@@ -806,28 +832,23 @@ impl CollectionTag {
                 frames[bi].offset_x = reg_x;
                 frames[bi].offset_y = reg_y;
             } else if (frames[bi].offset_x, frames[bi].offset_y) != (reg_x, reg_y) {
-                let existing = frames[bref_frame_count..].iter().position(|f| {
-                    f.pixel_data_offset == frames[bi].pixel_data_offset
-                        && (f.offset_x, f.offset_y) == (reg_x, reg_y)
-                });
-                let new_idx = match existing {
-                    Some(p) => bref_frame_count + p,
+                let key = (frames[bi].pixel_data_offset, reg_x, reg_y);
+                let new_idx = match clone_lookup.get(&key).copied() {
+                    Some(idx) => idx,
                     None => {
-                        let clone_pixels = frames[bi].pixels.len();
-                        total_decoded_pixels = total_decoded_pixels
-                            .checked_add(clone_pixels)
-                            .filter(|&t| t <= MAX_COLLECTION_PIXELS)
-                            .ok_or_else(|| {
-                                M2Error::TagParse(format!(
-                                    "Collection bitmap instance clone of frame {bi} exceeds maximum pixel budget"
-                                ))
-                            })?;
+                        if frames.len() - bref_frame_count >= MAX_COLLECTION_FRAME_CLONES {
+                            return Err(M2Error::TagParse(format!(
+                                "Collection bitmap instance clone of frame {bi} exceeds maximum frame clone limit"
+                            )));
+                        }
                         let mut copy = frames[bi].clone();
                         copy.index = frames.len();
                         copy.offset_x = reg_x;
                         copy.offset_y = reg_y;
                         frames.push(copy);
-                        frames.len() - 1
+                        let idx = frames.len() - 1;
+                        clone_lookup.insert(key, idx);
+                        idx
                     }
                 };
                 inst.2 = Some(new_idx);
@@ -1698,6 +1719,7 @@ mod tests {
         assert_eq!((coll.frames[0].offset_x, coll.frames[0].offset_y), (1, 2));
         assert_eq!((coll.frames[1].offset_x, coll.frames[1].offset_y), (1, 3));
         assert_eq!(coll.frames[1].pixels, coll.frames[0].pixels);
+        assert!(Arc::ptr_eq(&coll.frames[0].pixels, &coll.frames[1].pixels));
         assert_eq!(coll.sequences[0].bitmap_indices, vec![0, 1]);
     }
 
@@ -1784,16 +1806,13 @@ mod tests {
     }
 
     #[test]
-    fn registration_point_clones_are_charged_against_collection_pixel_budget() {
+    fn registration_point_clones_share_pixels_and_respect_clone_limit() {
         const H: usize = CollectionTag::HEADER_SIZE;
-        let w = 1024i16;
-        let h = 1024i16;
-        let bref = 0usize;
-        let bmp = 128usize;
-        let bmp_size = 48 + (h as usize) * 4 + (w as usize) * (h as usize);
-        let inst = bmp + bmp_size;
-
-        let build = |inst_count: usize| {
+        let build = |w: i16, h: i16, inst_count: usize| {
+            let bref = 0usize;
+            let bmp = 128usize;
+            let bmp_size = 48 + (h as usize) * 4 + (w as usize) * (h as usize);
+            let inst = bmp + bmp_size;
             let mut d = vec![0u8; H + inst + inst_count * 64];
             put32(&mut d, 0x60, 1);
             put32(&mut d, 0x64, bref as i32);
@@ -1813,11 +1832,20 @@ mod tests {
             d
         };
 
-        let ok = CollectionTag::from_bytes(&build(3)).expect("within pixel budget");
-        assert_eq!(ok.frames.len(), 3);
+        let ok = CollectionTag::from_bytes(&build(1024, 1024, 70))
+            .expect("70 shared-pixel clones of 1M-pixel bitmap must succeed");
+        assert_eq!(ok.frames.len(), 70);
+        for (i, frame) in ok.frames.iter().enumerate() {
+            assert_eq!(frame.offset_x, i as i16);
+            assert!(Arc::ptr_eq(&ok.frames[0].pixels, &frame.pixels));
+        }
 
-        let err = CollectionTag::from_bytes(&build(65))
-            .expect_err("65 distinct clones of 1M-pixel bitmap exceed 64M pixel budget");
+        let at_limit = CollectionTag::from_bytes(&build(2, 2, MAX_COLLECTION_FRAME_CLONES + 1))
+            .expect("clones at exact limit must succeed");
+        assert_eq!(at_limit.frames.len(), 1 + MAX_COLLECTION_FRAME_CLONES);
+
+        let err = CollectionTag::from_bytes(&build(2, 2, MAX_COLLECTION_FRAME_CLONES + 2))
+            .expect_err("exceeding MAX_COLLECTION_FRAME_CLONES must error");
         assert!(matches!(err, M2Error::TagParse(_)));
     }
 
@@ -1854,7 +1882,7 @@ mod tests {
         assert_eq!(coll.palette[1], [255, 0, 255, 255]);
         let frame = &coll.frames[0];
         assert_eq!(frame.flags, 0x0040);
-        assert_eq!(frame.pixels, vec![0, 2, 0, 2]);
+        assert_eq!(&*frame.pixels, &[0, 2, 0, 2]);
 
         let rgba = frame.to_rgba(coll.palette());
         assert_eq!(

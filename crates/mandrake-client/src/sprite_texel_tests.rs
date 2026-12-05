@@ -11,8 +11,8 @@ fn bitmap(flags: u16, pixels: Vec<u8>) -> mandrake_tag::BitmapFrame {
         flags,
         pixel_data_offset: 0,
         pixel_data_size: 0,
-        pixels,
-        wide_pixels: Vec::new(),
+        pixels: pixels.into(),
+        wide_pixels: Default::default(),
     }
 }
 
@@ -25,7 +25,8 @@ fn a_16_bit_bitmap_keeps_its_per_pixel_opacity() {
         0xf001,
         0x0800,
         mandrake_tag::collection::WIDE_PIXEL_OUTSIDE_RUN,
-    ];
+    ]
+    .into();
     let t = sprite_texels(&f, &palette, &[]);
     assert_eq!(t[0..4], [100, 50, 200, 255]);
     assert_eq!(t[4..8], [100, 50, 200, 255], "only the low nibble counts");

@@ -231,7 +231,13 @@ impl ClientSpriteManager {
                 coll_tag,
                 true,
             )
-            .and_then(|d| CollectionTag::from_bytes(&d).ok())
+            .and_then(|d| match CollectionTag::from_bytes(&d) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    warn!("Collection '{coll_tag}' failed to parse: {e}");
+                    None
+                }
+            })
             .map(std::sync::Arc::new);
             coll_cache.insert(coll_tag, coll.clone());
             coll
@@ -1435,7 +1441,7 @@ pub(crate) fn sprite_texels(
         }
         let mut rgba = f.to_rgba(palette);
         if f.flags & BITMAP_FLAG_KEYED_OR_RLE == 0 {
-            for (px, &i) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(&f.pixels) {
+            for (px, &i) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(f.pixels.iter()) {
                 if i == 0 {
                     *px = [0; 4];
                 }
@@ -1512,7 +1518,7 @@ pub(crate) fn sequence_frame_visuals(
                     offset_y: d.offset_y,
                     width: f.width,
                     height: f.height,
-                    pixels: f.pixels.clone().into(),
+                    pixels: Arc::clone(&f.pixels),
                 })
             });
         if fv.shadow.as_ref().is_some_and(|s| s.flags & 1 == 0) {

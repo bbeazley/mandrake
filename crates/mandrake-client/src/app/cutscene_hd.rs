@@ -530,16 +530,7 @@ impl Slot {
             (&frame.u, (cw, ch)),
             (&frame.v, (cw, ch)),
         ];
-        let pitch = |w: u32| (2 * w).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let offsets: Vec<u64> = planes
-            .iter()
-            .scan(0u64, |at, (_, (w, h))| {
-                let start = *at;
-                *at += u64::from(pitch(*w)) * u64::from(*h);
-                Some(start)
-            })
-            .collect();
-        let total = offsets[2] + u64::from(pitch(cw)) * u64::from(ch);
+        let (offsets, total) = plane_staging_layout(&[frame.size, (cw, ch), (cw, ch)]);
         let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Cutscene HD Staging"),
             size: total,
@@ -552,7 +543,7 @@ impl Slot {
                 .get_mapped_range_mut()
                 .map_err(|e| format!("staging buffer: {e}"))?;
             for ((samples, (w, _)), offset) in planes.iter().zip(&offsets) {
-                let (row, pitch) = (2 * *w as usize, pitch(*w) as usize);
+                let (row, pitch) = (2 * *w as usize, plane_row_pitch(*w) as usize);
                 let bytes = u16_bytes(samples);
                 let start = *offset as usize;
                 if row == pitch {
@@ -579,7 +570,7 @@ impl Slot {
                     buffer: &staging,
                     layout: wgpu::TexelCopyBufferLayout {
                         offset,
-                        bytes_per_row: Some(pitch(w)),
+                        bytes_per_row: Some(plane_row_pitch(w)),
                         rows_per_image: Some(h),
                     },
                 },
@@ -599,6 +590,23 @@ impl Slot {
         gpu.queue.submit(std::iter::once(encoder.finish()));
         Ok(())
     }
+}
+
+const TEXTURE_COPY_OFFSET_ALIGNMENT: u64 = 512;
+
+fn plane_row_pitch(width: u32) -> u32 {
+    (2 * width).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+fn plane_staging_layout(planes: &[(u32, u32)]) -> (Vec<u64>, u64) {
+    let mut offsets = Vec::with_capacity(planes.len());
+    let mut cursor = 0u64;
+    for &(w, h) in planes {
+        let start = cursor.next_multiple_of(TEXTURE_COPY_OFFSET_ALIGNMENT);
+        offsets.push(start);
+        cursor = start + u64::from(plane_row_pitch(w)) * u64::from(h);
+    }
+    (offsets, cursor)
 }
 
 fn upload_thread(
@@ -1189,5 +1197,31 @@ mod tests {
                 .unwrap();
         assert!(unsafe { copy_plane_u16(misaligned, 10, 3, 2) }.is_err());
         assert!(unsafe { copy_plane_u16(ptr, 4, 3, 2) }.is_err());
+    }
+
+    #[test]
+    fn plane_staging_layout_aligns_offsets_to_512_bytes() {
+        let cases: &[&[(u32, u32)]] = &[
+            &[(128, 3), (64, 1), (64, 1)],
+            &[(1920, 810), (960, 405), (960, 405)],
+            &[(1920, 809), (960, 405), (960, 405)],
+        ];
+
+        for &planes in cases {
+            let (offsets, total) = plane_staging_layout(planes);
+            assert_eq!(offsets.len(), planes.len());
+            let mut prev_end = 0u64;
+            for (&(w, h), &offset) in planes.iter().zip(&offsets) {
+                assert_eq!(offset % TEXTURE_COPY_OFFSET_ALIGNMENT, 0);
+                assert!(offset >= prev_end);
+                let size = u64::from(plane_row_pitch(w)) * u64::from(h);
+                prev_end = offset + size;
+            }
+            assert_eq!(total, prev_end);
+        }
+
+        let (offsets, total) = plane_staging_layout(&[(128, 3), (64, 1), (64, 1)]);
+        assert_eq!(offsets, vec![0, 1024, 1536]);
+        assert_eq!(total, 1792);
     }
 }

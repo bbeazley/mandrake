@@ -1346,9 +1346,11 @@ reverb = \"auto\" # inline reverb note
 
         let mr = read_preferences(&ShippedPreset::ModernRetro.template_toml()).unwrap();
         assert_eq!(mr.preset(), PreferencesPreset::ModernRetro);
+        assert_eq!(mr.fire, FirePref::Enhanced);
 
         let tb = read_preferences(&ShippedPreset::TwiceBornHd.template_toml()).unwrap();
         assert_eq!(tb.preset(), PreferencesPreset::TwiceBornHd);
+        assert_eq!(tb.fire, FirePref::Enhanced);
     }
 
     #[test]

@@ -433,7 +433,7 @@ fn doubled_visuals(
                 height: m.height,
                 offset_x: m.offset_x,
                 offset_y: m.offset_y,
-                pixels: m.pixels.clone(),
+                pixels: m.pixels.clone().into(),
                 ..src.clone()
             };
             let rgba =

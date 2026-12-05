@@ -2937,8 +2937,8 @@ mod tests {
             flags,
             pixel_data_offset: 0,
             pixel_data_size: 4,
-            pixels,
-            wide_pixels: Vec::new(),
+            pixels: pixels.into(),
+            wide_pixels: Default::default(),
         };
 
         for flags in [0x0002u16, 0x0004u16] {

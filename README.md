@@ -25,9 +25,9 @@ Play the full solo campaigns, load your plugins and third-party maps, host or jo
 1. **Download** the archive for your OS from the [Releases page](https://github.com/bbeazley/mandrake/releases/latest).
 2. **Extract** the archive directly into your `Myth II` folder (the folder containing `tags/`, `plugins/`, `recordings/`, etc.).
 3. **Run Mandrake:**
-   - **Windows:** double-click `mandrake-launcher.exe` (to pick games, data folders, presets, and controls) or `mandrake.exe` directly
-   - **macOS:** double-click `Mandrake.app` (opens the launcher)
-   - **Linux / Steam Deck:** run `./mandrake.sh` (opens `mandrake-launcher` with no arguments, or passes CLI flags directly to `./mandrake`)
+   - **Windows:** double-click `mandrake-launcher.exe` (to pick games, data folders, presets, and controls) or `mandrake.exe` directly; double-click `mandrake-ballistic.exe` for the Myth III map and tag editor
+   - **macOS:** double-click `Mandrake.app` (opens the launcher) or `Mandrake Ballistic.app` (Myth III map and tag editor)
+   - **Linux / Steam Deck:** run `./mandrake.sh` (opens `mandrake-launcher` with no arguments, or passes CLI flags directly to `./mandrake`); run `./mandrake-ballistic` for the Myth III map and tag editor
 
 If you extract Mandrake into a separate folder instead, it will open a folder picker on first launch so you can point it at your `Myth II` folder — the path is saved automatically to `mandrake.toml`.
 
@@ -36,9 +36,9 @@ If you extract Mandrake into a separate folder instead, it will open a folder pi
 Prebuilt releases are currently unsigned, so your OS may show a one-time warning on first launch:
 
 - **Windows (SmartScreen):** Click **More info** → **Run anyway**.
-- **macOS (Gatekeeper):** Right-click `Mandrake.app` → **Open** (or open *System Settings → Privacy & Security → Open Anyway*). Alternatively, remove the quarantine attribute in Terminal:
+- **macOS (Gatekeeper):** Right-click `Mandrake.app` (or `Mandrake Ballistic.app`) → **Open** (or open *System Settings → Privacy & Security → Open Anyway*). Alternatively, remove the quarantine attribute in Terminal:
   ```bash
-  xattr -dr com.apple.quarantine Mandrake.app
+  xattr -dr com.apple.quarantine Mandrake.app "Mandrake Ballistic.app"
   ```
 
 ---
@@ -85,7 +85,7 @@ Mandrake plays *Myth III: The Wolf Age* (patched to 1.3.1 / FlyingFlip) from the
 
 If Myth III isn't found automatically (via `MYTH3_DATA_DIR`, `[game] myth3_data`, beside the executable, or in a Steam Proton prefix), Mandrake prompts you to pick your Myth III folder (containing `tags/small.tag` and `plugins/ffPatch.tag`) and saves it to `[game] myth3_data` in `mandrake.toml`. You can also pass `--m3-data DIR` directly.
 
-Myth III supports runtime `.tag` plugins (`--plugin NAME`, repeatable), loose tag overrides from `local/` (`--m3-local`), pure-Rust QuickTime `.mov` cutscene playback, and **Mandrake Ballistic** (`mandrake-ballistic`), a standalone 3D map and tag editor for creating and packaging Myth III plugins.
+Myth III supports runtime `.tag` plugins (`--plugin NAME`, repeatable), loose tag overrides from `local/` (`--m3-local`), pure-Rust QuickTime `.mov` cutscene playback, and **Mandrake Ballistic** — a standalone 3D map and tag editor included in every release archive (`mandrake-ballistic.exe` on Windows, `Mandrake Ballistic.app` on macOS, `./mandrake-ballistic` on Linux) for creating and packaging Myth III plugins.
 
 ### Quality-of-Life Shortcuts
 - **Shift+drag** the overhead minimap to resize it dynamically (as in the original Myth II 1.8.5 engine).

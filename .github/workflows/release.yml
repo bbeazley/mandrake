@@ -94,16 +94,27 @@ jobs:
           -p mandrake-launcher --bin mandrake-launcher
           --target ${{ matrix.target }}
 
-      - name: Build mandrake and mandrake-launcher (Linux glibc 2.31)
+      - name: Build mandrake-ballistic (Windows / macOS)
+        if: matrix.zigbuild != 'true'
+        run: >
+          cargo build --release --locked
+          -p mandrake-ballistic --bin mandrake-ballistic
+          --target ${{ matrix.target }}
+
+      - name: Build mandrake, mandrake-launcher, and mandrake-ballistic (Linux glibc 2.31)
         if: matrix.zigbuild == 'true'
         run: |
           cargo zigbuild --release --locked \
             -p mandrake-client --bin mandrake \
             -p mandrake-launcher --bin mandrake-launcher \
             --target ${{ matrix.target }}.2.31
+          cargo zigbuild --release --locked \
+            -p mandrake-ballistic --bin mandrake-ballistic \
+            --target ${{ matrix.target }}.2.31
           for BIN in \
             "target/${{ matrix.target }}/release/mandrake" \
-            "target/${{ matrix.target }}/release/mandrake-launcher"; do
+            "target/${{ matrix.target }}/release/mandrake-launcher" \
+            "target/${{ matrix.target }}/release/mandrake-ballistic"; do
             MAX="$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -u -t_ -k2,2V | tail -1)"
             echo "$(basename "$BIN") max glibc symbol: $MAX"
             [ "$(printf '%s\n' "$MAX" GLIBC_2.31 | sort -t_ -k2,2V | tail -1)" = GLIBC_2.31 ]
@@ -119,6 +130,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/mandrake.exe" "$stage/mandrake.exe"
           Copy-Item "target/${{ matrix.target }}/release/mandrake-launcher.exe" "$stage/mandrake-launcher.exe"
+          Copy-Item "target/${{ matrix.target }}/release/mandrake-ballistic.exe" "$stage/mandrake-ballistic.exe"
           Copy-Item "crates/mandrake-client/mandrake.original.toml" "$stage/"
           Copy-Item "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md" "$stage/"
           (Get-Content "scripts/dist/README.txt") -replace "@VERSION@", $ver | Set-Content "$stage/README.txt"
@@ -132,10 +144,12 @@ jobs:
           NAME="mandrake-${VER}-${{ matrix.name }}"
           STAGE="dist/${NAME}"
           APP="${STAGE}/Mandrake.app"
+          BALLISTIC_APP="${STAGE}/Mandrake Ballistic.app"
           BIN="target/${{ matrix.target }}/release/mandrake"
           LAUNCHER_BIN="target/${{ matrix.target }}/release/mandrake-launcher"
+          BALLISTIC_BIN="target/${{ matrix.target }}/release/mandrake-ballistic"
           EXPECTED_ARCH="$( [ "${{ matrix.target }}" = "x86_64-apple-darwin" ] && echo x86_64 || echo arm64 )"
-          for B in "${BIN}" "${LAUNCHER_BIN}"; do
+          for B in "${BIN}" "${LAUNCHER_BIN}" "${BALLISTIC_BIN}"; do
             lipo -info "${B}"
             [ "$(lipo -archs "${B}")" = "${EXPECTED_ARCH}" ]
           done
@@ -170,6 +184,36 @@ jobs:
           </dict>
           </plist>
           EOF
+          mkdir -p "${BALLISTIC_APP}/Contents/MacOS" "${BALLISTIC_APP}/Contents/Resources"
+          cp "${BALLISTIC_BIN}" "${BALLISTIC_APP}/Contents/MacOS/mandrake-ballistic"
+          chmod +x "${BALLISTIC_APP}/Contents/MacOS/mandrake-ballistic"
+          cp "crates/mandrake-client/assets/mandrake.icns" "${BALLISTIC_APP}/Contents/Resources/mandrake.icns"
+          cat > "${BALLISTIC_APP}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Mandrake Ballistic</string>
+            <key>CFBundleDisplayName</key>
+            <string>Mandrake Ballistic</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.github.bbeazley.mandrake-ballistic</string>
+            <key>CFBundleVersion</key>
+            <string>${SHORT_VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${SHORT_VER}</string>
+            <key>CFBundleExecutable</key>
+            <string>mandrake-ballistic</string>
+            <key>CFBundleIconFile</key>
+            <string>mandrake.icns</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
           cp crates/mandrake-client/mandrake.original.toml LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "${STAGE}/"
           sed "s/@VERSION@/${VER}/" scripts/dist/README.txt > "${STAGE}/README.txt"
           (cd "${STAGE}" && zip -rq "../${NAME}.zip" .)
@@ -183,7 +227,8 @@ jobs:
           mkdir -p "${STAGE}"
           cp "target/${{ matrix.target }}/release/mandrake" "${STAGE}/mandrake"
           cp "target/${{ matrix.target }}/release/mandrake-launcher" "${STAGE}/mandrake-launcher"
-          strip "${STAGE}/mandrake" "${STAGE}/mandrake-launcher"
+          cp "target/${{ matrix.target }}/release/mandrake-ballistic" "${STAGE}/mandrake-ballistic"
+          strip "${STAGE}/mandrake" "${STAGE}/mandrake-launcher" "${STAGE}/mandrake-ballistic"
           cp crates/mandrake-client/mandrake.original.toml LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "${STAGE}/"
           cp scripts/dist/mandrake.sh "${STAGE}/mandrake.sh"
           chmod 755 "${STAGE}/mandrake.sh"

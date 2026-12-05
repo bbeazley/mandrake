@@ -133,12 +133,15 @@ fn the_shipped_presets_parse() {
             assert!(interface.control_bar);
             assert_eq!(args.m3_ragdolls, Some(crate::args::M3Ragdolls::Off));
             assert!(!args.m3_ragdolls_enabled());
+            assert!(!args.fire_enhanced_enabled());
         } else {
             assert_eq!(args.ui_filter, Some(UiFilter::Lanczos2));
             assert_eq!(args.lighting, Some(crate::args::Lighting::On));
             assert!(!interface.control_bar);
             assert_eq!(args.m3_ragdolls, Some(crate::args::M3Ragdolls::On));
             assert!(args.m3_ragdolls_enabled());
+            assert_eq!(args.fire, Some(crate::args::Fire::Enhanced));
+            assert!(args.fire_enhanced_enabled());
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();

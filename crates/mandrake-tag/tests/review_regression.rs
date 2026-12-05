@@ -288,12 +288,12 @@ fn b4_tfl_menu_collection_keys_raw_zero() {
     ];
     let m2 = CollectionTag::from_bytes(&data).unwrap();
     assert_eq!(m2.frames[0].flags & 0x0002, 0);
-    assert_eq!(m2.frames[0].pixels, vec![0, 5, 6, 7]);
+    assert_eq!(&*m2.frames[0].pixels, &[0, 5, 6, 7]);
     assert_eq!(&m2.frames[0].to_rgba(&palette)[..4], &[0, 0, 0, 255]);
 
     let tfl = tfl_menu_collection(FourCC(*b"test"), TFL_COLLECTION_VERSION, &data).unwrap();
     assert_eq!(tfl.frames[0].flags & 0x0002, 0x0002);
-    assert_eq!(tfl.frames[0].pixels, vec![0, 5, 6, 7]);
+    assert_eq!(&*tfl.frames[0].pixels, &[0, 5, 6, 7]);
     assert_eq!(&tfl.frames[0].to_rgba(&palette)[..4], &[0, 0, 0, 0]);
 }
 

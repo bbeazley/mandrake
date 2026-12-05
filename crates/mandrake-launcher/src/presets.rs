@@ -289,13 +289,13 @@ mod tests {
             .expect("load ModernRetro");
         assert!(mr.preferences.sound_3d);
         assert_eq!(mr.preferences.reverb, ReverbPref::Auto);
-        assert_eq!(mr.preferences.fire, FirePref::Off);
+        assert_eq!(mr.preferences.fire, FirePref::Enhanced);
         assert_eq!(mr.preferences.resolution_scale_pct, 100);
 
         let mut custom_prefs = mr.preferences.clone();
         custom_prefs.sound_3d = false;
         custom_prefs.reverb = ReverbPref::Off;
-        custom_prefs.fire = FirePref::Enhanced;
+        custom_prefs.fire = FirePref::Off;
         custom_prefs.resolution_scale_pct = 150;
 
         let cloned = store
@@ -312,7 +312,7 @@ mod tests {
 
         loaded.preferences.sound_3d = true;
         loaded.preferences.reverb = ReverbPref::On;
-        loaded.preferences.fire = FirePref::Off;
+        loaded.preferences.fire = FirePref::Enhanced;
         loaded.preferences.resolution_scale_pct = 75;
         store
             .save_custom_preferences("dry-2d", &loaded.preferences)

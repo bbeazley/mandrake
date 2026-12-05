@@ -1156,8 +1156,8 @@ mod tests {
             flags: 0,
             pixel_data_offset: 0,
             pixel_data_size: 0,
-            pixels,
-            wide_pixels,
+            pixels: pixels.into(),
+            wide_pixels: wide_pixels.into(),
         };
         let seq = |bitmap_indices: Vec<usize>, frames_per_view: u16| CollectionSequence {
             index: 0,

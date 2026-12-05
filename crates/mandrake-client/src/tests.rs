@@ -105,8 +105,8 @@ fn test_scenery_and_shadow_bitmap_world_size() {
         flags: 0,
         pixel_data_offset: 0,
         pixel_data_size: 0,
-        pixels: Vec::new(),
-        wide_pixels: Vec::new(),
+        pixels: Default::default(),
+        wide_pixels: Default::default(),
     };
     let seq = mandrake_tag::CollectionSequence {
         index: 8,

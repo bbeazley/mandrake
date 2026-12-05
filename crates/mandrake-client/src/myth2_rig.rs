@@ -68,6 +68,11 @@ impl Myth2WorldPipelines {
     }
 }
 
+// D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT is 512 bytes; keeping every copy
+// offset 512-byte aligned avoids DX12's intermediate copy-buffer fallback
+// and its upstream wgpu-hal allocation leak.
+const TEXTURE_COPY_OFFSET_ALIGNMENT: usize = 512;
+
 #[derive(Default)]
 pub(crate) struct LandscapeUpload {
     bytes: Vec<u8>,
@@ -85,9 +90,17 @@ impl LandscapeUpload {
     }
 
     pub(crate) fn add(&mut self, rect: PixelRect, rgba: &[u8]) {
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
         let row = rect.width as usize * 4;
         let padded = Self::padded_row(rect);
-        self.copies.push((rect, self.bytes.len() as u64));
+        let offset = self
+            .bytes
+            .len()
+            .next_multiple_of(TEXTURE_COPY_OFFSET_ALIGNMENT);
+        self.bytes.resize(offset, 0);
+        self.copies.push((rect, offset as u64));
         for line in rgba.chunks_exact(row) {
             self.bytes.extend_from_slice(line);
             self.bytes.resize(self.bytes.len() + padded - row, 0);
@@ -1241,5 +1254,134 @@ fn upload_landscape_changes(
     }
     if shadows_changed {
         *ctx.moving_shadows = moving_shadows;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_rgba(rect: PixelRect, seed: u8) -> Vec<u8> {
+        let len = rect.width as usize * rect.height as usize * 4;
+        (0..len)
+            .map(|i| seed.wrapping_add((i % 251) as u8))
+            .collect()
+    }
+
+    #[test]
+    fn landscape_upload_aligns_offsets_to_512_bytes() {
+        let mut upload = LandscapeUpload::default();
+        let rects = [
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 3,
+            },
+            PixelRect {
+                x: 16,
+                y: 4,
+                width: 64,
+                height: 1,
+            },
+            PixelRect {
+                x: 80,
+                y: 8,
+                width: 100,
+                height: 5,
+            },
+            PixelRect {
+                x: 200,
+                y: 20,
+                width: 1,
+                height: 1,
+            },
+        ];
+        let payloads: Vec<Vec<u8>> = rects
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| make_rgba(r, (i as u8 + 1) * 37))
+            .collect();
+
+        for (&rect, rgba) in rects.iter().zip(&payloads) {
+            upload.add(rect, rgba);
+        }
+
+        assert_eq!(upload.copies.len(), rects.len());
+        let mut expected_offset = 0usize;
+        for (i, (&(rect, offset), rgba)) in upload.copies.iter().zip(&payloads).enumerate() {
+            assert_eq!(rect, rects[i]);
+            assert_eq!(offset % TEXTURE_COPY_OFFSET_ALIGNMENT as u64, 0);
+            assert_eq!(offset as usize, expected_offset);
+
+            let row = rect.width as usize * 4;
+            let padded = LandscapeUpload::padded_row(rect);
+            let base = offset as usize;
+            for y in 0..rect.height as usize {
+                let dst_row = base + y * padded;
+                let src_row = y * row;
+                assert_eq!(
+                    &upload.bytes[dst_row..dst_row + row],
+                    &rgba[src_row..src_row + row]
+                );
+                assert!(
+                    upload.bytes[dst_row + row..dst_row + padded]
+                        .iter()
+                        .all(|&b| b == 0)
+                );
+            }
+
+            let end = base + rect.height as usize * padded;
+            expected_offset = end.next_multiple_of(TEXTURE_COPY_OFFSET_ALIGNMENT);
+            if i + 1 < rects.len() {
+                assert!(upload.bytes[end..expected_offset].iter().all(|&b| b == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn landscape_upload_clear_resets_offsets_and_skips_empty_rects() {
+        let mut upload = LandscapeUpload::default();
+        let rect = PixelRect {
+            x: 2,
+            y: 3,
+            width: 10,
+            height: 1,
+        };
+        let rgba = make_rgba(rect, 11);
+        upload.add(rect, &rgba);
+        upload.add(
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 4,
+            },
+            &[],
+        );
+        upload.add(
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 0,
+            },
+            &[],
+        );
+        upload.add(rect, &rgba);
+
+        assert_eq!(upload.copies.len(), 2);
+        assert_eq!(upload.copies[0].1, 0);
+        assert_eq!(upload.copies[1].1, 512);
+
+        upload.clear();
+        assert!(upload.bytes.is_empty());
+        assert!(upload.copies.is_empty());
+
+        upload.add(rect, &rgba);
+        upload.add(rect, &rgba);
+        assert_eq!(upload.copies.len(), 2);
+        assert_eq!(upload.copies[0].1, 0);
+        assert_eq!(upload.copies[1].1, 512);
     }
 }

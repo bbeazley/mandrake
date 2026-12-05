@@ -390,20 +390,57 @@ impl GeometryTag {
     }
 }
 
+mod material_views_serde {
+    use super::ModelPermutation;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub fn serialize<S>(
+        data: &[u8; ModelPermutation::MAX_MATERIAL_VIEWS],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        data.as_slice().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<[u8; ModelPermutation::MAX_MATERIAL_VIEWS], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let slice = Vec::<u8>::deserialize(deserializer)?;
+        if slice.len() > ModelPermutation::MAX_MATERIAL_VIEWS {
+            return Err(D::Error::custom(format!(
+                "expected at most {} material views, got {}",
+                ModelPermutation::MAX_MATERIAL_VIEWS,
+                slice.len()
+            )));
+        }
+        let mut arr = [0u8; ModelPermutation::MAX_MATERIAL_VIEWS];
+        arr[..slice.len()].copy_from_slice(&slice);
+        Ok(arr)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelPermutation {
     pub color_table: i16,
-    pub material_views: [u8; 32],
+    #[serde(with = "material_views_serde")]
+    pub material_views: [u8; Self::MAX_MATERIAL_VIEWS],
 }
 
 impl ModelPermutation {
     pub const SIZE: usize = 64;
+    pub const MAX_MATERIAL_VIEWS: usize = 58;
     pub const NO_VIEW: u8 = 0xFF;
 
     pub fn material_view(&self, material_index: usize) -> Option<usize> {
         match self.material_views.get(material_index) {
-            Some(&v) if v != Self::NO_VIEW => Some(v as usize),
-            _ => None,
+            Some(&Self::NO_VIEW) => None,
+            Some(&v) => Some(v as usize),
+            None => Some(0),
         }
     }
 }
@@ -463,8 +500,8 @@ impl ModelTag {
                 let Some(rec) = data.get(o..end) else {
                     break;
                 };
-                let mut material_views = [0u8; 32];
-                material_views.copy_from_slice(&rec[2..34]);
+                let mut material_views = [0u8; ModelPermutation::MAX_MATERIAL_VIEWS];
+                material_views.copy_from_slice(&rec[2..2 + ModelPermutation::MAX_MATERIAL_VIEWS]);
                 permutations.push(ModelPermutation {
                     color_table: i16::from_be_bytes([rec[0], rec[1]]),
                     material_views,
@@ -557,7 +594,7 @@ mod tests {
         assert_eq!(perm.color_table, 0);
         assert_eq!(perm.material_view(1), Some(22));
         assert_eq!(perm.material_view(2), None, "0xFF = untextured");
-        assert_eq!(perm.material_view(40), None);
+        assert_eq!(perm.material_view(40), Some(0));
         assert_eq!(model.permutations[1].color_table, 1);
         assert_eq!(model.permutation(3), Some(&model.permutations[1]));
         assert_eq!(model.permutation_index(4), 0);
@@ -567,6 +604,68 @@ mod tests {
                 .permutations
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn test_model_permutation_reads_all_58_material_views() {
+        let mut data = vec![0u8; 64 + ModelPermutation::SIZE];
+        data[4..8].copy_from_slice(b"bigm");
+        data[12..14].copy_from_slice(&1u16.to_be_bytes());
+        data[0x1c..0x20].copy_from_slice(&0u32.to_be_bytes());
+        data[0x34..0x38].copy_from_slice(&64u32.to_be_bytes());
+
+        let rec = &mut data[64..64 + ModelPermutation::SIZE];
+        rec[0..2].copy_from_slice(&3i16.to_be_bytes());
+        rec[2 + 32] = 1;
+        rec[2 + 35] = 2;
+        rec[2 + 37] = 7;
+        rec[2 + 40] = ModelPermutation::NO_VIEW;
+        rec[2 + 57] = 11;
+        rec[60..64].copy_from_slice(&[ModelPermutation::NO_VIEW, 5, 9, ModelPermutation::NO_VIEW]);
+
+        let model = ModelTag::from_bytes(&data).unwrap();
+        assert_eq!(model.permutations.len(), 1);
+        let perm = &model.permutations[0];
+        assert_eq!(perm.color_table, 3);
+        assert_eq!(perm.material_view(32), Some(1));
+        assert_eq!(perm.material_view(35), Some(2));
+        assert_eq!(perm.material_view(37), Some(7));
+        assert_eq!(perm.material_view(40), None);
+        assert_eq!(perm.material_view(57), Some(11));
+        assert_eq!(perm.material_view(58), Some(0));
+        assert_eq!(perm.material_view(59), Some(0));
+        assert_eq!(perm.material_view(60), Some(0));
+        assert_eq!(perm.material_view(61), Some(0));
+        assert_eq!(perm.material_view(65), Some(0));
+    }
+
+    #[test]
+    fn test_model_permutation_material_views_serde() {
+        use serde::de::value::{Error as ValueError, SeqDeserializer};
+
+        fn assert_serde<T: serde::Serialize + for<'de> serde::Deserialize<'de>>() {}
+        assert_serde::<ModelPermutation>();
+
+        let mut expected = [0u8; ModelPermutation::MAX_MATERIAL_VIEWS];
+        expected[0] = 4;
+        expected[32] = 1;
+        expected[35] = 2;
+        expected[40] = ModelPermutation::NO_VIEW;
+        expected[57] = 11;
+
+        let de = SeqDeserializer::<_, ValueError>::new(expected.into_iter());
+        let decoded = material_views_serde::deserialize(de).unwrap();
+        assert_eq!(decoded, expected);
+
+        let short: Vec<u8> = (0u8..32).collect();
+        let de = SeqDeserializer::<_, ValueError>::new(short.iter().copied());
+        let decoded = material_views_serde::deserialize(de).unwrap();
+        assert_eq!(&decoded[..32], short.as_slice());
+        assert!(decoded[32..].iter().all(|&b| b == 0));
+
+        let too_long = vec![0u8; ModelPermutation::MAX_MATERIAL_VIEWS + 1];
+        let de = SeqDeserializer::<_, ValueError>::new(too_long.into_iter());
+        assert!(material_views_serde::deserialize(de).is_err());
     }
 
     #[test]

@@ -431,8 +431,8 @@ mod tests {
             flags: 0,
             pixel_data_offset: 0,
             pixel_data_size: 0,
-            pixels: vec![1; usize::from(w) * usize::from(h)],
-            wide_pixels: Vec::new(),
+            pixels: vec![1; usize::from(w) * usize::from(h)].into(),
+            wide_pixels: Default::default(),
         }
     }
 
@@ -470,7 +470,8 @@ mod tests {
             0x0012,
             0x0f34,
             mandrake_tag::collection::WIDE_PIXEL_OUTSIDE_RUN,
-        ];
+        ]
+        .into();
         assert_eq!(&*coverage(&f), &[0xff, 0, 0]);
     }
 
@@ -528,7 +529,7 @@ mod tests {
     #[test]
     fn an_empty_sprite_keeps_the_descriptors_bitmap() {
         let mut f = frame(16, 32, (8, 30));
-        f.pixels.fill(0);
+        f.pixels = vec![0; f.pixels.len()].into();
         let s = source(&f);
         assert!(s.fetch(&tag(0), 0x100, 0).is_none());
         assert_eq!(s.cache.lock().unwrap().len(), 1);

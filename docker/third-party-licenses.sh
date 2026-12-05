@@ -5,16 +5,19 @@ LIST="${TMPDIR:-/tmp}/crates.$$.txt"
 trap 'rm -f "$LIST"' EXIT
 if [ "${1:-}" = client ]; then
   cat <<'HEAD'
-THIRD-PARTY LICENSES: mandrake, the portable Linux build of the Myth II source port
+THIRD-PARTY LICENSES: mandrake, the portable Linux build (mandrake, mandrake-launcher, mandrake-ballistic)
 
 Its own code (the mandrake-* crates) is MIT OR Apache-2.0: LICENSE-MIT and LICENSE-APACHE beside this
-file. The binary also contains the Rust standard library (MIT OR Apache-2.0, The Rust Project
+file. The binaries also contain the Rust standard library (MIT OR Apache-2.0, The Rust Project
 Developers) and the crates below, each under its own licence, whose texts follow.
 No Bungie data and no plugins are in this archive.
 
 HEAD
-  cargo tree --locked -p mandrake-client -e normal --target x86_64-unknown-linux-gnu --prefix none --format '{p}|{l}' \
-    | grep -v '(/' | sed -e 's/ (\*)$//' -e 's/ (proc-macro)//' | sort -u >"$LIST"
+  {
+    cargo tree --locked -p mandrake-client -e normal --target x86_64-unknown-linux-gnu --prefix none --format '{p}|{l}'
+    cargo tree --locked -p mandrake-launcher -e normal --target x86_64-unknown-linux-gnu --prefix none --format '{p}|{l}'
+    cargo tree --locked -p mandrake-ballistic -e normal --target x86_64-unknown-linux-gnu --prefix none --format '{p}|{l}'
+  } | grep -v '(/' | sed -e 's/ (\*)$//' -e 's/ (proc-macro)//' | sort -u >"$LIST"
 else
 cat <<'HEAD'
 THIRD-PARTY LICENSES: myth2-server image (mandrake-server, mandrake-ws-proxy, the web client's mandrake_web wasm)

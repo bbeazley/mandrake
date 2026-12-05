@@ -1627,8 +1627,9 @@ mod tests {
         let base = std::env::temp_dir().join(format!("m2-proxy-filecap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("game/tags")).unwrap();
-        let payload = vec![0x42u8; 8 * 1024 * 1024];
-        std::fs::write(base.join("game/tags/big"), &payload).unwrap();
+        let file = std::fs::File::create(base.join("game/tags/big")).unwrap();
+        file.set_len(64 * 1024 * 1024).unwrap();
+        drop(file);
 
         let cfg = ProxyConfig::parse(&format!(
             "listen = \"127.0.0.1:0\"\ntarget = \"127.0.0.1:3453\"\ngame_dir = '{}/game'\nmax_file_transfers = 1\n",
@@ -1641,8 +1642,12 @@ mod tests {
         std::thread::spawn(move || run(cfg, l));
 
         let mut slow = TcpStream::connect(addr).unwrap();
+        slow.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         slow.write_all(b"GET /game/tags/big HTTP/1.1\r\nHost: x\r\n\r\n")
             .unwrap();
+        let mut slow_head = [0u8; 17];
+        slow.read_exact(&mut slow_head).unwrap();
+        assert_eq!(&slow_head, b"HTTP/1.1 200 OK\r\n");
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut saw_503 = false;
@@ -1678,8 +1683,9 @@ mod tests {
         assert!(head_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{head_resp}");
 
         drop(slow);
+        let release_deadline = Instant::now() + Duration::from_secs(5);
         let mut got_200 = false;
-        while Instant::now() < deadline {
+        while Instant::now() < release_deadline {
             let mut s = TcpStream::connect(addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             s.write_all(b"GET /game/tags/big HTTP/1.1\r\nHost: x\r\n\r\n")
