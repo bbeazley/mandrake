@@ -2,7 +2,9 @@ use mandrake_view::{camera, landscape, media, model_surfaces};
 
 pub mod billboard;
 pub mod detail;
+pub mod fire;
 pub mod frame_canvas;
+pub mod gpu_buf;
 pub mod interface_frame;
 pub mod interface_present;
 pub mod interface_scale;
@@ -29,6 +31,12 @@ pub use billboard::{
     grow_atlas_from_images_with_offsets,
 };
 pub use frame_canvas::{CANVAS_FORMAT, FrameCanvas};
+#[cfg(not(target_arch = "wasm32"))]
+pub use gpu_buf::OffscreenReadbackError;
+pub use gpu_buf::{
+    GrowableGpuBuffer, OffscreenTarget, checked_rgba_len, clamp_extent_to_limits,
+    clamp_rgba_image_to_limit, fit_dimensions_to_limit, next_grown_capacity, validate_rgba_texture,
+};
 pub use interface_frame::{DrawInterface, InterfaceFrame};
 pub use interface_present::{InterfacePresenter, MenuCanvasGpu};
 pub use interface_scale::{InterfaceScaler, ScrollDraw, set_lanczos_sharpen};

@@ -122,4 +122,15 @@ impl StringListTag {
     pub fn iter(&self) -> impl Iterator<Item = &str> {
         self.strings.iter().map(|s| s.as_str())
     }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, s) in self.strings.iter().enumerate() {
+            if i > 0 {
+                out.push(b'\r');
+            }
+            out.extend_from_slice(&mandrake_common::mac_roman::encode(s));
+        }
+        out
+    }
 }

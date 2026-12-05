@@ -30,6 +30,27 @@ impl GlliTag {
             extension,
         })
     }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let len = if self.extension.is_some() {
+            Self::PATCH_SIZE
+        } else {
+            Self::BASE_SIZE
+        };
+        let mut out = Vec::with_capacity(len);
+        for color in &self.colors {
+            for &ch in color {
+                out.extend_from_slice(&ch.to_be_bytes());
+            }
+        }
+        for &v in &self.vectors {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        if let Some(ext) = self.extension {
+            out.extend_from_slice(&ext.to_be_bytes());
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -59,6 +80,25 @@ impl LoliTag {
             words,
             extension,
         })
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let len = if self.extension.is_some() {
+            Self::PATCH_SIZE
+        } else {
+            Self::BASE_SIZE
+        };
+        let mut out = Vec::with_capacity(len);
+        out.extend_from_slice(&self.flags.to_be_bytes());
+        for &w in &self.words {
+            out.extend_from_slice(&w.to_be_bytes());
+        }
+        if let Some(ext) = self.extension {
+            for word in ext {
+                out.extend_from_slice(&word.to_be_bytes());
+            }
+        }
+        out
     }
 }
 
@@ -90,6 +130,23 @@ impl MeefTag {
             params,
             extension,
         })
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let len = if self.extension.is_some() {
+            Self::PATCH_SIZE
+        } else {
+            Self::BASE_SIZE
+        };
+        let mut out = Vec::with_capacity(len);
+        out.extend_from_slice(&self.flags.to_be_bytes());
+        for &p in &self.params {
+            out.extend_from_slice(&p.to_be_bytes());
+        }
+        if let Some(ext) = self.extension {
+            out.extend_from_slice(&ext.to_be_bytes());
+        }
+        out
     }
 
     pub fn amplitude(&self) -> i16 {

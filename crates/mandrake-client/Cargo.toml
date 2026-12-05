@@ -4,15 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# The game lives in the library so the browser target can run it too; `main.rs` is the native entry point.
+# No doc tests: the docs' code blocks are notes rather than runnable examples.
 [lib]
 doctest = false
 
+[features]
+slow-tests = []
+
+# The binary is named `mandrake`; the package remains `mandrake-client`.
 [[bin]]
 name = "mandrake"
 path = "src/main.rs"
 
 [dependencies]
 mandrake-common.workspace = true
+mandrake-conf.workspace = true
 mandrake-math.workspace = true
 mandrake-tag.workspace = true
 mandrake-rec.workspace = true
@@ -27,6 +34,7 @@ mandrake-view.workspace = true
 mandrake-audio.workspace = true
 mandrake-dialogs.workspace = true
 mandrake-smacker.workspace = true
+mandrake-mov.workspace = true
 winit.workspace = true
 wgpu.workspace = true
 image.workspace = true
@@ -34,9 +42,10 @@ clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
-pollster = "1.0.1"
+pollster.workspace = true
 toml_edit.workspace = true
 
+# Browser platform bindings (clock, DOM/canvas APIs, promises), wasm32 only.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-time = "1.1"
 js-sys = "0.3"
@@ -52,8 +61,13 @@ wasm-bindgen-futures = "0.4"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal = "0.18"
+# AV1 decoder for HD cutscenes (10-bit only); x86_64 Linux enables assembly below where nasm is available.
 rav1d = { version = "1.1", default-features = false, features = ["bitdepth_16"] }
+# Plain HTTP client for plugin downloads from dedicated servers (no TLS or compression features).
 ureq = { version = "3.4", default-features = false }
 
+# rav1d x86 assembly is several times faster than pure Rust and requires nasm at build time (provided
+# by flake.nix). Non-x86_64-Linux targets build pure Rust without needing nasm. With `asm`, rav1d 1.1
+# links the 8-bit assembly regardless of bit depth, so `bitdepth_8` must be enabled alongside `bitdepth_16`.
 [target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
 rav1d = { version = "1.1", default-features = false, features = ["asm", "bitdepth_8", "bitdepth_16"] }

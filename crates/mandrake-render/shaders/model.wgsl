@@ -194,6 +194,30 @@ fn shade_model(in: VertexOutput) -> vec4<f32> {
             }
         }
         s = lit_color;
+    } else if (scene.light_params.y != 0u) {
+        let count = min(scene.light_params.x, 16u);
+        var bounce = vec3<f32>(0.0);
+        let n_len = length(in.normal);
+        let N = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(n_len, 1.0e-5), n_len > 1.0e-5);
+        for (var i = 0u; i < count; i = i + 1u) {
+            let light = scene.lights[i];
+            let radius = light.pos.w;
+            let to_light = light.pos.xyz - in.world_pos;
+            let d2 = dot(to_light, to_light);
+            let r2 = radius * radius;
+            if (d2 < r2 && radius > 0.0) {
+                let d = max(sqrt(d2), 0.0001);
+                let L = to_light / d;
+                let wrap_diff = 0.42 + 0.58 * max(dot(N, L), 0.0);
+                let norm_d = 1.0 - d / radius;
+                let atten = (norm_d * norm_d) / (1.0 + 0.09 * d2);
+                bounce += light.color.rgb * (light.color.w * atten * wrap_diff);
+            }
+        }
+        let luma = dot(s, vec3<f32>(0.299, 0.587, 0.114));
+        let albedo_response = s * 0.85 + vec3<f32>(luma * 0.15);
+        let added = bounce * albedo_response;
+        s = s + added / (vec3<f32>(1.0) + added * 0.65);
     }
     if (scene.fog.a != 0.0 || scene.fog_height.x != 0.0) {
         s = mix(scene.fog.rgb, s, height_fog_factor(in.clip_position, in.world_pos));

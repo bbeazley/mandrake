@@ -293,7 +293,7 @@ impl TflNetPlay {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "slow-tests"))]
 fn by_tick(commands: &[CommandPacket]) -> Vec<TickCommands> {
     TickCommands::group(commands)
 }
@@ -1105,7 +1105,7 @@ impl TflNetPlay {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "slow-tests"))]
 #[path = "tfl_net_tests.rs"]
 mod tests;
 

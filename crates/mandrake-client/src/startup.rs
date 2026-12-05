@@ -167,9 +167,11 @@ fn game_plugin_names(
     plugin_args: &[String],
     enhancement_packs: &[(String, std::path::PathBuf)],
 ) -> Vec<String> {
-    let named = plugin_args
-        .iter()
-        .filter(|n| enhancement_packs.iter().all(|(e, _)| e != *n));
+    let named = plugin_args.iter().filter(|n| {
+        enhancement_packs
+            .iter()
+            .all(|(e, _)| !e.trim().eq_ignore_ascii_case(n.trim()))
+    });
     match film {
         Some(film) => {
             for name in named.filter(|n| !film.contains(n)) {
@@ -179,6 +181,55 @@ fn game_plugin_names(
         }
         None => named.cloned().collect(),
     }
+}
+
+fn explicit_enhancement_pack_names(
+    enhancement_pack_args: &[String],
+    plugin_args: &[String],
+) -> Vec<String> {
+    let mut names = enhancement_pack_args.to_vec();
+    for plugin in plugin_args {
+        let trimmed = plugin.trim();
+        if !names
+            .iter()
+            .any(|existing| existing.trim().eq_ignore_ascii_case(trimmed))
+        {
+            names.push(plugin.clone());
+        }
+    }
+    names
+}
+
+fn resolve_plugins_and_enhancement_packs(
+    archive: &Path,
+    film: Option<Vec<String>>,
+    plugin_args: &[String],
+    enhancement_pack_args: &[String],
+    want_packs: bool,
+) -> (Vec<String>, Vec<(String, std::path::PathBuf)>) {
+    let explicit_names = explicit_enhancement_pack_names(enhancement_pack_args, plugin_args);
+    let explicit_packs = crate::map_load::enhancement_packs(archive, &explicit_names, false);
+    if want_packs {
+        for wanted in enhancement_pack_args {
+            let trimmed = wanted.trim();
+            if !explicit_packs
+                .iter()
+                .any(|(found, _)| found.trim().eq_ignore_ascii_case(trimmed))
+            {
+                warn!("Enhancement pack {wanted:?} was not found in plugins/");
+            }
+        }
+    }
+    let film_plugin_names = game_plugin_names(film, plugin_args, &explicit_packs);
+    let enhancement_packs = if !enhancement_pack_args.is_empty() || !explicit_packs.is_empty() {
+        explicit_packs
+    } else if want_packs {
+        let active: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
+        crate::map_load::enhancement_packs_for_plugins(archive, &[], &active, true)
+    } else {
+        Vec::new()
+    };
+    (film_plugin_names, enhancement_packs)
 }
 
 fn start_level_of(
@@ -226,12 +277,8 @@ fn start_level_of(
         .unwrap_or_default();
     let want_detail = detail_textures_wanted(args);
     let want_hd_sprites = hd_sprites_wanted(args);
-    let enhancement_packs = crate::map_load::enhancement_packs(
+    let (film_plugin_names, enhancement_packs) = resolve_plugins_and_enhancement_packs(
         &args.archive,
-        &args.plugin,
-        want_detail || want_hd_sprites,
-    );
-    let film_plugin_names = game_plugin_names(
         replay_recording.as_ref().map(|r| {
             r.header
                 .active_plugins
@@ -240,7 +287,8 @@ fn start_level_of(
                 .collect()
         }),
         &args.plugin,
-        &enhancement_packs,
+        &args.enhancement_packs,
+        want_detail || want_hd_sprites,
     );
     let film_plugins: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
     let mesh_query = match &replay_recording {
@@ -603,6 +651,75 @@ mod tests {
             reversed,
             vec![("Pack B".to_owned(), pack_b), ("Pack A".to_owned(), pack_a),],
             "explicit --plugin order is preserved"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_plugins_and_enhancement_packs_combines_cli_and_ranks_for_film_plugins() {
+        let root = std::env::temp_dir().join(format!("m2-resolve-packs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tags_dir = root.join("tags");
+        let plugins_dir = root.join("plugins");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        let archive = tags_dir.join("small install");
+        std::fs::write(&archive, []).unwrap();
+
+        let write_mono = |name: &str, header_type: i16| {
+            let mut buf = [0u8; mandrake_tag::header::SBMonoHeader::SIZE];
+            buf[0..2].copy_from_slice(&header_type.to_be_bytes());
+            let path = plugins_dir.join(name);
+            std::fs::write(&path, buf).unwrap();
+            path
+        };
+
+        let _mod_data = write_mono("Might & Magic - DATA", 2);
+        let mod_detail = write_mono("Might & Magic - Detail Textures", 6);
+        let magma_detail = write_mono("Magma - Detail Texture Megapack", 6);
+        let magma_hd = write_mono("Magma - HD Megapack 2of2", 6);
+
+        let (game_plugins, packs) = resolve_plugins_and_enhancement_packs(
+            &archive,
+            Some(vec!["Might & Magic - DATA".to_owned()]),
+            &[],
+            &[],
+            true,
+        );
+        assert_eq!(game_plugins, vec!["Might & Magic - DATA"]);
+        assert_eq!(
+            packs,
+            vec![
+                (
+                    "Might & Magic - Detail Textures".to_owned(),
+                    mod_detail.clone()
+                ),
+                (
+                    "Magma - Detail Texture Megapack".to_owned(),
+                    magma_detail.clone()
+                ),
+                ("Magma - HD Megapack 2of2".to_owned(), magma_hd.clone()),
+            ]
+        );
+
+        let (game_plugins, packs) = resolve_plugins_and_enhancement_packs(
+            &archive,
+            None,
+            &[
+                "Might & Magic - DATA".to_owned(),
+                "Magma - HD Megapack 2of2".to_owned(),
+            ],
+            &["Magma - Detail Texture Megapack".to_owned()],
+            true,
+        );
+        assert_eq!(game_plugins, vec!["Might & Magic - DATA"]);
+        assert_eq!(
+            packs,
+            vec![
+                ("Magma - Detail Texture Megapack".to_owned(), magma_detail),
+                ("Magma - HD Megapack 2of2".to_owned(), magma_hd),
+            ]
         );
 
         let _ = std::fs::remove_dir_all(&root);

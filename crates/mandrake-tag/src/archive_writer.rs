@@ -8,6 +8,33 @@ pub struct MonolithTag {
     pub data: Vec<u8>,
 }
 
+pub(crate) fn checked_monolith_layout(
+    entry_count: usize,
+    tag_count: usize,
+    payload_lens: impl IntoIterator<Item = usize>,
+) -> Result<(usize, u32), M2Error> {
+    let overflow = || M2Error::TagParse("archive size overflow".into());
+    let entries_bytes = entry_count
+        .checked_mul(SBEntryTag::SIZE)
+        .ok_or_else(overflow)?;
+    let directory = SBMonoHeader::SIZE
+        .checked_add(entries_bytes)
+        .ok_or_else(overflow)?;
+    let tags_bytes = tag_count
+        .checked_mul(SBTagHeader::SIZE)
+        .ok_or_else(overflow)?;
+    let data_start = directory.checked_add(tags_bytes).ok_or_else(overflow)?;
+    let total = payload_lens
+        .into_iter()
+        .try_fold(data_start, |acc, len| acc.checked_add(len))
+        .ok_or_else(overflow)?;
+    let total_u32 = u32::try_from(total)
+        .ok()
+        .filter(|&t| t <= i32::MAX as u32)
+        .ok_or_else(|| M2Error::TagParse(format!("archive too large: {total} bytes")))?;
+    Ok((data_start, total_u32))
+}
+
 pub fn write_monolith(
     header: &SBMonoHeader,
     entries: &[SBEntryTag],
@@ -16,18 +43,15 @@ pub fn write_monolith(
     let count = |n: usize, what: &str| {
         u16::try_from(n).map_err(|_| M2Error::TagParse(format!("too many {what}: {n}")))
     };
-    let directory = SBMonoHeader::SIZE + entries.len() * SBEntryTag::SIZE;
-    let data_start = directory + tags.len() * SBTagHeader::SIZE;
-    let total = data_start + tags.iter().map(|t| t.data.len()).sum::<usize>();
-    let total = u32::try_from(total)
-        .ok()
-        .filter(|&t| t <= i32::MAX as u32)
-        .ok_or_else(|| M2Error::TagParse(format!("archive too large: {total} bytes")))?;
+    let entry_tag_count = count(entries.len(), "entry tags")?;
+    let tag_list_count = count(tags.len(), "tags")?;
+    let (data_start, total) =
+        checked_monolith_layout(entries.len(), tags.len(), tags.iter().map(|t| t.data.len()))?;
 
     let mut out = Vec::with_capacity(total as usize);
     SBMonoHeader {
-        entry_tag_count: count(entries.len(), "entry tags")?,
-        tag_list_count: count(tags.len(), "tags")?,
+        entry_tag_count,
+        tag_list_count,
         size: total,
         ..header.clone()
     }
@@ -132,6 +156,43 @@ mod tests {
             assert_eq!(got.header.identifier, want.header.identifier);
             assert_eq!(got.header.signature, SBTagHeader::SIGNATURE);
             assert_eq!(archive.get_tag_data(got).unwrap(), want.data);
+        }
+    }
+
+    #[test]
+    fn checked_monolith_layout_rejects_overflow_and_oversized_archives() {
+        assert!(checked_monolith_layout(usize::MAX, 0, []).is_err());
+        assert!(checked_monolith_layout(0, usize::MAX, []).is_err());
+        assert!(checked_monolith_layout(0, 2, [usize::MAX / 2, usize::MAX / 2, 2]).is_err());
+        assert!(checked_monolith_layout(0, 1, [i32::MAX as usize]).is_err());
+
+        let (data_start, total) = checked_monolith_layout(1, 2, [10, 20]).unwrap();
+        assert_eq!(
+            data_start,
+            SBMonoHeader::SIZE + SBEntryTag::SIZE + 2 * SBTagHeader::SIZE
+        );
+        assert_eq!(total as usize, data_start + 30);
+    }
+
+    #[test]
+    fn from_monolith_tags_builds_archive_without_reserializing() {
+        let tags = vec![
+            tag(b"text", b"t001", "first", b"hello world"),
+            tag(b".256", b"c001", "empty", b""),
+            tag(b"mesh", b"m001", "second", b"0123456789"),
+        ];
+        let archive = TagArchive::from_monolith_tags("local", tags.clone()).unwrap();
+        assert_eq!(archive.tag_count(), 3);
+        assert_eq!(archive.header().name_as_str(), "local");
+        for want in &tags {
+            let entry = archive
+                .find_tag_by_id(want.header.tag_type, want.header.tag_id)
+                .expect("tag present");
+            assert_eq!(archive.get_tag_data(entry).unwrap(), want.data);
+            assert_eq!(
+                archive.read_tag_prefix(entry, 4).unwrap(),
+                &want.data[..want.data.len().min(4)]
+            );
         }
     }
 }

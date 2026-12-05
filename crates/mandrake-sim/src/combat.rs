@@ -1,6 +1,5 @@
-use mandrake_common::FourCC;
+use mandrake_common::{ChannelObject, FourCC, ObjectPlace, WorldPoint};
 use mandrake_math::{BungieRng, Fixed16, Vec3Fixed};
-use mandrake_tag::sound_manager::{ChannelObject, ObjectPlace, WorldPoint};
 use mandrake_tag::{
     DamageDefinition, ObjectDefinition, ProjectileDefinition, ProjectileGroupDefinition,
     TagArchive, UnitTag,

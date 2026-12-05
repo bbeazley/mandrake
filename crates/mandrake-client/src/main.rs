@@ -4,7 +4,8 @@
 
 fn main() -> anyhow::Result<()> {
     raise_nofile_limit();
-    mandrake_client::init_audio_env();
+    // SAFETY: called at process startup before any worker threads are spawned.
+    unsafe { mandrake_client::init_audio_env() };
     // Stderr: a map's end prints the carnage report on stdout, which holds nothing else.
     tracing_subscriber::fmt()
         .with_env_filter(mandrake_client::log_filter())

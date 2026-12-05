@@ -119,7 +119,7 @@ impl ClientApp {
         crate::unit_anim::follow_renamed(&mut orders, &renamed);
         self.walking_orders = orders.into_iter().collect();
         if let Some(gpu) = self.gpu_state.as_ref() {
-            let mut media = gpu.sprite_mgr.unit_media.borrow_mut();
+            let mut media = gpu.rig.sprite_mgr.unit_media.borrow_mut();
             for &(old, new) in &renamed {
                 media.remove(&new);
                 if let Some(m) = media.remove(&old) {
@@ -167,107 +167,33 @@ impl ClientApp {
         self.play_combat_events();
         if let Some(gpu) = self.gpu_state.as_ref() {
             self.unit_animator
-                .tick_units(self.sim.units.values(), &gpu.sprite_mgr.unit_visuals);
+                .tick_units(self.sim.units.values(), &gpu.rig.sprite_mgr.unit_visuals);
         }
         if let Some(gpu) = self.gpu_state.as_mut() {
+            let rig = &mut gpu.rig;
             let update = update_model_animations(
-                &mut gpu.model_instances,
+                &mut rig.model_instances,
                 &mut self.sim,
-                &mut gpu.sprite_mgr.scenery_objects.media,
+                &mut rig.sprite_mgr.scenery_objects.media,
             );
             self.pending_animation_sounds.extend(update.sounds);
-            let cells_released = crate::model_effects::follow_sim_model_effects(
-                &mut gpu.model_instances,
-                &mut gpu.model_meshes,
+            rig.sync_models_and_terrain_after_tick(
+                &self.mesh_tag,
                 &self.sim,
-                &mut crate::model_effects::EffectMeshes {
-                    device: &gpu.device,
-                    queue: &gpu.queue,
-                    renderer: &gpu.model_renderer,
-                    source: crate::model_instances::ModelTagSource {
-                        small: &self.archive,
-                        large: self.large_archive.as_ref(),
-                    },
-                    cache: &mut gpu.model_effect_meshes,
-                },
-                &mut gpu.sprite_mgr.scenery_objects.media,
+                &self.archive,
+                self.large_archive.as_ref(),
+                self.landscape_detail.as_deref(),
+                update.landscape_changed,
+                true,
             );
-            let ripple = gpu.mesh_ripple.follow(&self.mesh_tag, &self.sim.engine);
-            let sine = &mandrake_math::engine::trig_tables().sine;
-            let mut rebuild = update.landscape_changed || cells_released;
-            if !rebuild && (ripple.lod_changed || !ripple.cells.is_empty()) {
-                let start = Instant::now();
-                let heights = gpu
-                    .terrain_mesh
-                    .apply_cell_heights(&gpu.queue, &ripple.cells, sine);
-                let words = if ripple.lod_changed {
-                    let upload = gpu.terrain_mesh.apply_lod_words(
-                        &gpu.device,
-                        &gpu.queue,
-                        gpu.mesh_ripple.lod(),
-                        sine,
-                    );
-                    rebuild = upload.is_none();
-                    upload
-                } else {
-                    None
-                };
-                if let Some(water) = gpu.water.as_mut() {
-                    water.update_terrain(
-                        &gpu.device,
-                        &gpu.queue,
-                        gpu.mesh_ripple.mesh(&self.mesh_tag),
-                        &gpu.terrain_mesh,
-                    );
-                }
-                tracing::debug!(
-                    target: "mesh_ripple",
-                    "tick {}: {} cells moved, {heights:?}, LOD words {}{words:?} in {:?}",
-                    self.sim.current_tick,
-                    ripple.cells.len(),
-                    if ripple.lod_changed { "changed " } else { "kept" },
-                    start.elapsed()
-                );
-            }
-            if rebuild {
-                gpu.terrain_mesh = crate::map_load::build_terrain_mesh(
-                    &gpu.device,
-                    gpu.mesh_ripple.mesh(&self.mesh_tag),
-                    1.0,
-                    gpu.sprite_mgr.scenery_objects.media.as_deref(),
-                    self.landscape_detail.as_deref(),
-                    gpu.mesh_ripple.lod(),
-                );
-                let mut encoder =
-                    gpu.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("Rebuild Media Update Encoder"),
-                        });
-                gpu.terrain_mesh.update_media(
-                    &gpu.device,
-                    &gpu.queue,
-                    &mut encoder,
-                    media::local_time(self.sim.current_tick),
-                    sine,
-                );
-                gpu.queue.submit(std::iter::once(encoder.finish()));
-                if let Some(water) = gpu.water.as_mut() {
-                    water.update_terrain(
-                        &gpu.device,
-                        &gpu.queue,
-                        gpu.mesh_ripple.mesh(&self.mesh_tag),
-                        &gpu.terrain_mesh,
-                    );
-                }
-            }
-            gpu.scenery_animator.tick(&gpu.sprite_mgr.scenery_visuals);
-            if gpu
+            rig.scenery_animator.tick(&rig.sprite_mgr.scenery_visuals);
+            if rig
                 .sprite_mgr
                 .scenery_objects
                 .follow(crate::world_view::myth2::scenery_view(&self.sim.engine))
             {
                 refresh_static_scenery(
-                    gpu,
+                    rig,
                     &self.mesh_tag,
                     &self.connectors,
                     &self.sim,
@@ -725,7 +651,7 @@ impl ClientApp {
                 local,
                 &self.sim,
                 &self.mesh_tag,
-                gpu.sprite_mgr.scenery_objects.media.as_deref(),
+                gpu.rig.sprite_mgr.scenery_objects.media.as_deref(),
                 &self.render_camera,
                 (
                     (gpu.surface_config.width, gpu.surface_config.height),

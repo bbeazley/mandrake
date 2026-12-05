@@ -1,10 +1,20 @@
+//! TFL's loose tags: `tags/Local/<group>/<file>`, each a 64-byte `myth` header
+//! ([`GorTagHeader`]) and then its payload at the header's offset (0x40).
+//!
+//! The 1.5 update puts its overrides here (meshes `63fx`/`64fx`/`65fx`, network and metaserver
+//! interface tags), and the game writes its preferences, the installed-maps list and
+//! `LAST RECORDING` here. `LOCAL.GOR` is the engine's index of this folder (`gor` module).
+
 use std::path::Path;
 
 use mandrake_common::M2Error;
 
 use crate::archive::TagArchive;
+use crate::tag_files::collect_loose_tag_files;
 use crate::tfl::gor::GorTagHeader;
 
+/// One loose tag file: its header and payload. An error unless it is a `myth` tag whose
+/// payload lies inside the file.
 pub fn read_loose_tag(bytes: &[u8]) -> Result<(GorTagHeader, Vec<u8>), M2Error> {
     let header = GorTagHeader::parse(bytes)?;
     let start = header.offset as usize;
@@ -24,46 +34,27 @@ pub fn read_loose_tag(bytes: &[u8]) -> Result<(GorTagHeader, Vec<u8>), M2Error> 
     Ok((header, payload.to_vec()))
 }
 
-fn is_os_metadata_file(path: &str) -> bool {
-    let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    name == ".DS_Store"
-        || name.starts_with("._")
-        || name.eq_ignore_ascii_case("Thumbs.db")
-        || name.eq_ignore_ascii_case("desktop.ini")
-}
-
-fn is_os_metadata_dir(path: &str) -> bool {
-    let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    (name.starts_with('.') && name != ".256") || name == "__MACOSX"
-}
-
+/// Every loose tag under `dir` (`tags/Local`), in one in-memory archive, in sorted path order.
+/// Unreadable or non-`myth` stray files are skipped with a warning; a missing folder gives an empty archive.
 pub fn loose_archive(dir: &Path) -> Result<TagArchive, M2Error> {
+    let files = collect_loose_tag_files(dir);
     let vfs = mandrake_common::game_vfs();
-    let is_dir = |p: &str| vfs.exists(p) && !vfs.is_file(p);
-    let mut files = Vec::new();
-    let dir = dir.to_string_lossy();
-    if is_dir(&dir) {
-        for group in vfs.list_dir(&dir) {
-            if is_dir(&group) && !is_os_metadata_dir(&group) {
-                files.extend(
-                    vfs.list_dir(&group)
-                        .into_iter()
-                        .filter(|f| vfs.is_file(f) && !is_os_metadata_file(f)),
-                );
+    let mut tags = Vec::with_capacity(files.len());
+    for file in &files {
+        let raw = match vfs.read_file(file) {
+            Ok(raw) => raw,
+            Err(e) => {
+                eprintln!("warning: skipping unreadable loose tag '{file}': {e}");
+                continue;
+            }
+        };
+        match read_loose_tag(&raw) {
+            Ok(tag) => tags.push(tag),
+            Err(e) => {
+                eprintln!("warning: skipping non-tag file in tags/Local '{file}': {e}");
             }
         }
     }
-    files.sort();
-    let tags = files
-        .iter()
-        .map(|f| {
-            read_loose_tag(&vfs.read_file(f)?).map_err(|e| M2Error::TagParse(format!("{f}: {e}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     Ok(TagArchive::from_tfl_tags("tags/Local", tags))
 }
 
@@ -148,17 +139,28 @@ mod tests {
     }
 
     #[test]
-    fn loose_archive_errors_on_corrupt_tag_file() {
-        let tmp = TempDir::new("corrupt_tag");
+    fn loose_archive_skips_stray_non_tag_files() {
+        let tmp = TempDir::new("stray_tag");
         let local_dir = tmp.0.join("tags/Local");
         let group_256 = local_dir.join(".256");
         fs::create_dir_all(&group_256).unwrap();
-        fs::write(group_256.join("corrupt_tag"), b"not a myth tag").unwrap();
+        fs::write(group_256.join("notes.txt"), b"not a myth tag").unwrap();
+        fs::write(group_256.join("backup.bak"), b"stray backup").unwrap();
 
-        let err = loose_archive(&local_dir).expect_err("corrupt non-metadata tag must error");
-        assert!(
-            matches!(err, M2Error::TagParse(_)),
-            "expected TagParse error, got {err:?}"
-        );
+        let group = FourCC(*b".256");
+        let id = FourCC(*b"ok01");
+        let payload = b"good payload";
+        fs::write(
+            group_256.join("valid_tag"),
+            make_loose_tag("valid", group, id, payload),
+        )
+        .unwrap();
+
+        let archive = loose_archive(&local_dir).expect("stray files should be skipped cleanly");
+        assert_eq!(archive.tag_count(), 1);
+        let entry = archive
+            .find_tag_by_id(group, id)
+            .expect("valid tag should still load");
+        assert_eq!(archive.get_tag_data(entry).unwrap(), payload);
     }
 }

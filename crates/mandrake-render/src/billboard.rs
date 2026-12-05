@@ -1,5 +1,8 @@
 pub(crate) use mandrake_view::billboard::*;
 
+use std::borrow::Cow;
+
+use crate::gpu_buf::{GrowableGpuBuffer, clamp_extent_to_limits, clamp_rgba_image_to_limit};
 use crate::pipeline::RenderPipelineConfig;
 use crate::vertex::VertexLayout;
 use mandrake_tag::collection::{BitmapFrame, CollectionTag};
@@ -52,6 +55,15 @@ impl AtlasShard {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AtlasAppendCursor {
+    shard: usize,
+    layer: u32,
+    x: u32,
+    y: u32,
+    row_h: u32,
+}
+
 pub struct TextureAtlas {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
@@ -62,6 +74,7 @@ pub struct TextureAtlas {
     pub height: u32,
     pub layers: u32,
     pub frames: Vec<AtlasFrame>,
+    append_cursor: Option<AtlasAppendCursor>,
 }
 
 impl TextureAtlas {
@@ -131,6 +144,11 @@ pub fn frame_to_rgba_image(frame: &BitmapFrame, palette: &[[u8; 4]]) -> image::R
     let width = frame.width.max(1) as u32;
     let height = frame.height.max(1) as u32;
     let mut img = image::RgbaImage::new(width, height);
+    let zero_rgba = if (frame.flags & 0x0006) == 0 {
+        image::Rgba([0, 0, 0, 255])
+    } else {
+        image::Rgba([0, 0, 0, 0])
+    };
 
     let pixels = &frame.pixels;
     for y in 0..height {
@@ -139,7 +157,7 @@ pub fn frame_to_rgba_image(frame: &BitmapFrame, palette: &[[u8; 4]]) -> image::R
             let palette_idx = if idx < pixels.len() { pixels[idx] } else { 0 };
 
             let rgba = if palette_idx == 0 {
-                image::Rgba([0, 0, 0, 0])
+                zero_rgba
             } else if let Some(col) = palette.get(palette_idx as usize) {
                 image::Rgba([col[0], col[1], col[2], 255])
             } else {
@@ -218,8 +236,21 @@ pub fn create_texture_from_rgba(
     img: &image::RgbaImage,
     label: Option<&str>,
 ) -> (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
-    let width = img.width().max(1);
-    let height = img.height().max(1);
+    let max_dim = device.limits().max_texture_dimension_2d.max(1);
+    let fitted = clamp_rgba_image_to_limit(img, max_dim);
+    if fitted.width() != img.width() || fitted.height() != img.height() {
+        tracing::warn!(
+            "Clamping sprite texture '{}' from {}x{} to {}x{} to fit max_texture_dimension_2d={}",
+            label.unwrap_or("Sprite Texture"),
+            img.width(),
+            img.height(),
+            fitted.width(),
+            fitted.height(),
+            max_dim,
+        );
+    }
+    let width = fitted.width().max(1);
+    let height = fitted.height().max(1);
 
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: label.or(Some("Sprite Texture")),
@@ -236,8 +267,14 @@ pub fn create_texture_from_rgba(
         view_formats: &[],
     });
 
-    if img.width() > 0 && img.height() > 0 {
-        write_rgba8_rows(queue, &texture, img.as_raw(), img.width(), img.height());
+    if fitted.width() > 0 && fitted.height() > 0 {
+        write_rgba8_rows(
+            queue,
+            &texture,
+            fitted.as_raw(),
+            fitted.width(),
+            fitted.height(),
+        );
     }
 
     let view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -420,6 +457,74 @@ fn atlas_max_dim(device: &wgpu::Device) -> u32 {
         .min(wgpu::Limits::default().max_texture_dimension_2d)
 }
 
+fn atlas_max_layers(device: &wgpu::Device) -> u32 {
+    device
+        .limits()
+        .max_texture_array_layers
+        .clamp(1, ATLAS_MAX_ARRAY_LAYERS)
+}
+
+fn scale_offset_i16(offset: i16, old_dim: u32, new_dim: u32) -> i16 {
+    if old_dim == 0 || old_dim == new_dim {
+        return offset;
+    }
+    let scaled = (f64::from(offset) * f64::from(new_dim) / f64::from(old_dim)).round();
+    scaled.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+}
+
+struct FittedAtlasInputs<'a> {
+    images: Cow<'a, [image::RgbaImage]>,
+    offsets: Cow<'a, [(i16, i16)]>,
+}
+
+fn fit_atlas_images<'a>(
+    images: &'a [image::RgbaImage],
+    offsets: &'a [(i16, i16)],
+    max_dim: u32,
+) -> FittedAtlasInputs<'a> {
+    let limit = max_dim.max(1);
+    let any_oversized = images.iter().any(|img| {
+        let (cw, ch) = frame_cell_size(img.width().max(1), img.height().max(1));
+        cw > limit || ch > limit
+    });
+    if !any_oversized {
+        return FittedAtlasInputs {
+            images: Cow::Borrowed(images),
+            offsets: Cow::Borrowed(offsets),
+        };
+    }
+    let mut fitted_images = Vec::with_capacity(images.len());
+    let mut fitted_offsets = Vec::with_capacity(offsets.len());
+    for (idx, img) in images.iter().enumerate() {
+        let (w, h) = (img.width().max(1), img.height().max(1));
+        let (dw, dh) = fit_frame_size_to_cell_limit(w, h, limit);
+        if (dw, dh) != (w, h) {
+            tracing::warn!(
+                "Downscaling oversized atlas frame {} from {}x{} to {}x{} to fit max_dim={}",
+                idx,
+                w,
+                h,
+                dw,
+                dh,
+                limit,
+            );
+            fitted_images.push(downsample_mip_level(img, dw, dh));
+            if let Some(&(ox, oy)) = offsets.get(idx) {
+                fitted_offsets.push((scale_offset_i16(ox, w, dw), scale_offset_i16(oy, h, dh)));
+            }
+        } else {
+            fitted_images.push(img.clone());
+            if let Some(&off) = offsets.get(idx) {
+                fitted_offsets.push(off);
+            }
+        }
+    }
+    FittedAtlasInputs {
+        images: Cow::Owned(fitted_images),
+        offsets: Cow::Owned(fitted_offsets),
+    }
+}
+
 pub fn grow_atlas_from_images_with_offsets(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -472,6 +577,12 @@ pub fn grow_atlas_from_images_with_offsets_with_budget(
     max_dim: u32,
     max_shard_bytes: u64,
 ) -> TextureAtlas {
+    let max_dim = max_dim.min(device.limits().max_texture_dimension_2d).max(1);
+    let max_layers = atlas_max_layers(device);
+    let fitted = fit_atlas_images(images, offsets, max_dim);
+    let images = fitted.images.as_ref();
+    let offsets = fitted.offsets.as_ref();
+
     let rebuild = || {
         create_atlas_from_images_with_offsets_with_budget(
             device,
@@ -497,8 +608,14 @@ pub fn grow_atlas_from_images_with_offsets_with_budget(
     }
     let sizes = atlas_cell_sizes(images);
     let old_specs: Vec<AtlasShardSpec> = old.shards.iter().map(AtlasShard::spec).collect();
-    let Some(after) = grown_sharded_layout(&old_specs, &sizes, kept, max_dim, max_shard_bytes)
-    else {
+    let Some(after) = grown_sharded_layout(
+        &old_specs,
+        &sizes,
+        kept,
+        max_dim,
+        max_shard_bytes,
+        max_layers,
+    ) else {
         return rebuild();
     };
 
@@ -599,7 +716,320 @@ pub fn grow_atlas_from_images_with_offsets_with_budget(
     }
 
     let frames = sharded_atlas_frames(images, offsets, &after);
-    atlas_from_shards(sampler, shards, frames)
+    let cursor = trailing_append_cursor(&after.shards, &after.placements);
+    atlas_from_shards(sampler, shards, frames, cursor)
+}
+
+pub fn grow_atlas_append(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    old: Option<&TextureAtlas>,
+    new_images: &[image::RgbaImage],
+    new_offsets: &[(i16, i16)],
+) -> TextureAtlas {
+    grow_atlas_append_with_budget(
+        device,
+        queue,
+        layout,
+        old,
+        new_images,
+        new_offsets,
+        atlas_max_dim(device),
+        ATLAS_SHARD_MAX_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn grow_atlas_append_with_budget(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    old: Option<&TextureAtlas>,
+    new_images: &[image::RgbaImage],
+    new_offsets: &[(i16, i16)],
+    max_dim: u32,
+    max_shard_bytes: u64,
+) -> TextureAtlas {
+    let Some(old) = old.filter(|a| !a.frames.is_empty() && !a.shards.is_empty()) else {
+        return create_atlas_from_images_with_offsets_with_budget(
+            device,
+            queue,
+            layout,
+            new_images,
+            new_offsets,
+            max_dim,
+            max_shard_bytes,
+        );
+    };
+    if new_images.is_empty() {
+        return atlas_from_shards(
+            old.sampler.clone(),
+            old.shards.clone(),
+            old.frames.clone(),
+            old.append_cursor,
+        );
+    }
+
+    let max_dim = max_dim.min(device.limits().max_texture_dimension_2d).max(1);
+    let max_layers = atlas_max_layers(device);
+    let fitted = fit_atlas_images(new_images, new_offsets, max_dim);
+    let images = fitted.images.as_ref();
+    let offsets = fitted.offsets.as_ref();
+    let new_sizes = atlas_cell_sizes(images);
+
+    let mut shard_specs: Vec<AtlasShardSpec> = old.shards.iter().map(AtlasShard::spec).collect();
+    let old_shard_count = old.shards.len();
+    let mut new_placements: Vec<ShardedAtlasPlacement> = Vec::with_capacity(new_sizes.len());
+
+    let page_cap = ATLAS_PAGE_CAP.min(max_dim);
+    let mut cursor = old.append_cursor.filter(|c| {
+        c.shard < old_shard_count
+            && shard_specs[c.shard].width <= page_cap
+            && old.shards[c.shard]
+                .texture
+                .usage()
+                .contains(wgpu::TextureUsages::COPY_SRC)
+    });
+
+    for (idx, &(w, h)) in new_sizes.iter().enumerate() {
+        let placed_in_trailing = if let Some(c) = cursor.as_mut() {
+            let shard_w = shard_specs[c.shard].width;
+            let max_page_h = page_cap.max(shard_specs[c.shard].height);
+            if w <= shard_w && h <= max_page_h {
+                let mut x = c.x;
+                let mut y = c.y;
+                let mut row_h = c.row_h;
+                let mut layer = c.layer;
+                if x > 0 && x.saturating_add(w) > shard_w {
+                    x = 0;
+                    y = y.saturating_add(row_h);
+                    row_h = 0;
+                }
+                if y > 0 && y.saturating_add(h) > max_page_h {
+                    layer = layer.saturating_add(1);
+                    x = 0;
+                    y = 0;
+                    row_h = 0;
+                }
+                let next_row_h = row_h.max(h);
+                let next_h = shard_specs[c.shard]
+                    .height
+                    .max(y.saturating_add(next_row_h));
+                let next_layers = shard_specs[c.shard].layers.max(layer.saturating_add(1));
+                let next_spec = AtlasShardSpec {
+                    width: shard_w,
+                    height: next_h,
+                    layers: next_layers,
+                };
+                if next_layers <= max_layers
+                    && next_h <= max_dim
+                    && next_spec.estimated_bytes() <= max_shard_bytes
+                {
+                    new_placements.push(ShardedAtlasPlacement {
+                        shard: c.shard as u32,
+                        layer,
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                    });
+                    c.layer = layer;
+                    c.x = x.saturating_add(w);
+                    c.y = y;
+                    c.row_h = next_row_h;
+                    shard_specs[c.shard] = next_spec;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !placed_in_trailing {
+            let tail = sharded_atlas_layout_with_limits(
+                &new_sizes[idx..],
+                max_dim,
+                max_shard_bytes,
+                max_layers,
+            );
+            let base_shard = shard_specs.len();
+            shard_specs.extend_from_slice(&tail.shards);
+            for mut p in tail.placements {
+                p.shard = p.shard.saturating_add(base_shard as u32);
+                new_placements.push(p);
+            }
+            cursor = trailing_append_cursor(&shard_specs, &new_placements[idx..]);
+            break;
+        }
+    }
+
+    let mut new_indices_per_shard: Vec<Vec<usize>> = vec![Vec::new(); shard_specs.len()];
+    for (offset, p) in new_placements.iter().enumerate() {
+        new_indices_per_shard[p.shard as usize].push(offset);
+    }
+
+    let sampler = old.sampler.clone();
+    let mut shards = Vec::with_capacity(shard_specs.len());
+    let mut upload_page: Option<image::RgbaImage> = None;
+
+    for (shard_idx, &spec) in shard_specs.iter().enumerate() {
+        let new_indices = &new_indices_per_shard[shard_idx];
+        if shard_idx < old_shard_count {
+            let old_shard = &old.shards[shard_idx];
+            if new_indices.is_empty() && spec == old_shard.spec() {
+                shards.push(old_shard.clone());
+                continue;
+            }
+            let texture =
+                create_atlas_texture(device, shard_idx, spec.width, spec.height, spec.layers);
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Atlas Shard Append Growth"),
+            });
+            encoder.copy_texture_to_texture(
+                old_shard.texture.as_image_copy(),
+                texture.as_image_copy(),
+                wgpu::Extent3d {
+                    width: old_shard.width,
+                    height: old_shard.height,
+                    depth_or_array_layers: old_shard.layers,
+                },
+            );
+            queue.submit(std::iter::once(encoder.finish()));
+            for &img_idx in new_indices {
+                let p = new_placements[img_idx];
+                let cell = atlas_cell_image(&images[img_idx]);
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: p.x,
+                            y: p.y,
+                            z: p.layer,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    cell.as_raw(),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(cell.width() * 4),
+                        rows_per_image: Some(cell.height()),
+                    },
+                    wgpu::Extent3d {
+                        width: cell.width(),
+                        height: cell.height(),
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            if shard_specs.len() > 1 || spec.estimated_bytes() > LARGE_TEXTURE_LOG_THRESHOLD_BYTES {
+                queue.submit(std::iter::empty());
+            }
+            shards.push(atlas_shard_from_texture(
+                device, layout, &sampler, texture, spec,
+            ));
+        } else {
+            let shard = upload_atlas_shard(
+                device,
+                queue,
+                layout,
+                &sampler,
+                shard_idx,
+                spec,
+                images,
+                &new_placements,
+                new_indices,
+                shard_specs.len() > 1,
+                &mut upload_page,
+            );
+            shards.push(shard);
+        }
+    }
+
+    let kept = old.frames.len();
+    let mut frames = Vec::with_capacity(kept + images.len());
+    for mut frame in old.frames.iter().cloned() {
+        let shard_idx = frame.shard as usize;
+        if shard_idx < old_shard_count {
+            let old_h = old.shards[shard_idx].height;
+            let new_h = shard_specs[shard_idx].height;
+            if new_h != old_h {
+                let y = (frame.uv_min[1] * old_h as f32).round() as u32;
+                frame.uv_min[1] = y as f32 / new_h as f32;
+                frame.uv_max[1] = (y + frame.height) as f32 / new_h as f32;
+            }
+        }
+        frames.push(frame);
+    }
+    for (offset, (img, p)) in images.iter().zip(new_placements.iter()).enumerate() {
+        let spec = shard_specs[p.shard as usize];
+        let (atlas_w, atlas_h) = (spec.width, spec.height);
+        let (x, y) = (p.x + 1, p.y + 1);
+        let (w, h) = (img.width().max(1), img.height().max(1));
+        let (off_x, off_y) = offsets.get(offset).copied().unwrap_or((0, 0));
+        frames.push(AtlasFrame {
+            index: kept + offset,
+            uv_min: [x as f32 / atlas_w as f32, y as f32 / atlas_h as f32],
+            uv_max: [
+                (x + w) as f32 / atlas_w as f32,
+                (y + h) as f32 / atlas_h as f32,
+            ],
+            width: w,
+            height: h,
+            offset_x: off_x,
+            offset_y: off_y,
+            layer: p.layer,
+            shard: p.shard,
+        });
+    }
+
+    atlas_from_shards(sampler, shards, frames, cursor)
+}
+
+fn trailing_append_cursor(
+    shards: &[AtlasShardSpec],
+    placements: &[ShardedAtlasPlacement],
+) -> Option<AtlasAppendCursor> {
+    let shard = shards.len().checked_sub(1)?;
+    let spec = shards[shard];
+    let last_layer = spec.layers.checked_sub(1)?;
+    let mut max_y = 0u32;
+    let mut found = false;
+    for p in placements {
+        if p.shard as usize == shard && p.layer == last_layer && (!found || p.y > max_y) {
+            max_y = p.y;
+            found = true;
+        }
+    }
+    if !found {
+        return Some(AtlasAppendCursor {
+            shard,
+            layer: last_layer,
+            x: 0,
+            y: 0,
+            row_h: 0,
+        });
+    }
+    let mut x_end = 0u32;
+    let mut row_h = 0u32;
+    for p in placements {
+        if p.shard as usize == shard && p.layer == last_layer && p.y == max_y {
+            x_end = x_end.max(p.x.saturating_add(p.width));
+            row_h = row_h.max(p.height);
+        }
+    }
+    Some(AtlasAppendCursor {
+        shard,
+        layer: last_layer,
+        x: x_end,
+        y: max_y,
+        row_h,
+    })
 }
 
 #[cfg(test)]
@@ -627,9 +1057,11 @@ fn grown_sharded_layout(
     kept: usize,
     max_dim: u32,
     max_shard_bytes: u64,
+    max_layers: u32,
 ) -> Option<ShardedAtlasLayout> {
-    let before = sharded_atlas_layout(&sizes[..kept], max_dim, max_shard_bytes);
-    let after = sharded_atlas_layout(sizes, max_dim, max_shard_bytes);
+    let before =
+        sharded_atlas_layout_with_limits(&sizes[..kept], max_dim, max_shard_bytes, max_layers);
+    let after = sharded_atlas_layout_with_limits(sizes, max_dim, max_shard_bytes, max_layers);
     let valid_shards = before.shards == old_shards
         && after.shards.len() >= before.shards.len()
         && after.placements[..kept] == before.placements[..kept]
@@ -641,7 +1073,7 @@ fn grown_sharded_layout(
         && after
             .shards
             .iter()
-            .all(|a| a.width <= max_dim && a.height <= max_dim);
+            .all(|a| a.width <= max_dim && a.height <= max_dim && a.layers <= max_layers);
     valid_shards.then_some(after)
 }
 
@@ -652,9 +1084,7 @@ fn create_atlas_texture(
     height: u32,
     layers: u32,
 ) -> wgpu::Texture {
-    let w = width.max(1);
-    let h = height.max(1);
-    let l = layers.max(1);
+    let (w, h, l) = clamp_extent_to_limits(&device.limits(), width, height, layers);
     let est_bytes = u64::from(w)
         .saturating_mul(u64::from(h))
         .saturating_mul(u64::from(l))
@@ -738,6 +1168,7 @@ fn atlas_from_shards(
     sampler: wgpu::Sampler,
     shards: Vec<AtlasShard>,
     frames: Vec<AtlasFrame>,
+    append_cursor: Option<AtlasAppendCursor>,
 ) -> TextureAtlas {
     let first = &shards[0];
     let total_layers: u32 = shards.iter().map(|s| s.layers).sum();
@@ -751,6 +1182,7 @@ fn atlas_from_shards(
         layers: total_layers.max(1),
         shards,
         frames,
+        append_cursor,
     }
 }
 
@@ -873,22 +1305,22 @@ pub fn create_atlas_from_images_with_offsets_with_budget(
             height: 1,
             layers: 1,
             frames: Vec::new(),
+            append_cursor: None,
         };
     }
 
-    let sharded = sharded_atlas_layout(&atlas_cell_sizes(images), max_dim, max_shard_bytes);
-    for (shard_idx, spec) in sharded.shards.iter().enumerate() {
-        if spec.width > max_dim || spec.height > max_dim {
-            tracing::error!(
-                "Sprite atlas shard {} ({}x{}x{} px) exceeds the device's {} px texture limit",
-                shard_idx,
-                spec.width,
-                spec.height,
-                spec.layers,
-                max_dim
-            );
-        }
-    }
+    let max_dim = max_dim.min(device.limits().max_texture_dimension_2d).max(1);
+    let max_layers = atlas_max_layers(device);
+    let fitted = fit_atlas_images(images, offsets, max_dim);
+    let images = fitted.images.as_ref();
+    let offsets = fitted.offsets.as_ref();
+
+    let sharded = sharded_atlas_layout_with_limits(
+        &atlas_cell_sizes(images),
+        max_dim,
+        max_shard_bytes,
+        max_layers,
+    );
 
     let mut per_shard: Vec<Vec<usize>> = vec![Vec::new(); sharded.shards.len()];
     for (idx, p) in sharded.placements.iter().enumerate() {
@@ -916,7 +1348,8 @@ pub fn create_atlas_from_images_with_offsets_with_budget(
     }
 
     let frames = sharded_atlas_frames(images, offsets, &sharded);
-    let atlas = atlas_from_shards(sampler, shards, frames);
+    let cursor = trailing_append_cursor(&sharded.shards, &sharded.placements);
+    let atlas = atlas_from_shards(sampler, shards, frames, cursor);
     if atlas.shards.len() > 1 {
         tracing::info!(
             "Packed sprite atlas across {} shards ({} total layers, {} frames, est={:.1} MiB total)",
@@ -988,7 +1421,8 @@ pub struct BillboardRenderer {
     pub uniform_bind_group_layout: wgpu::BindGroupLayout,
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
     pub default_texture_bind_group: wgpu::BindGroup,
-    instance_buffer: Option<(wgpu::Buffer, usize)>,
+    instance_buffer: GrowableGpuBuffer<BillboardInstance>,
+    uploaded_instances: Vec<u8>,
 }
 
 impl BillboardRenderer {
@@ -1283,7 +1717,12 @@ impl BillboardRenderer {
             uniform_bind_group_layout,
             texture_bind_group_layout,
             default_texture_bind_group,
-            instance_buffer: None,
+            instance_buffer: GrowableGpuBuffer::new(
+                wgpu::BufferUsages::VERTEX,
+                256,
+                "Billboard Instance Buffer",
+            ),
+            uploaded_instances: Vec::new(),
         }
     }
 
@@ -1304,26 +1743,52 @@ impl BillboardRenderer {
         queue: &wgpu::Queue,
         instances: &[BillboardInstance],
     ) -> wgpu::Buffer {
-        let needed = instances.len().max(1);
-        if self
-            .instance_buffer
-            .as_ref()
-            .is_none_or(|(_, cap)| *cap < needed)
-        {
-            let cap = instances.len().max(256).next_power_of_two();
-            let buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Billboard Instance Buffer"),
-                size: (cap * core::mem::size_of::<BillboardInstance>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.instance_buffer = Some((buf, cap));
+        if instances.is_empty() {
+            let had_buffer = self.instance_buffer.buffer().is_some();
+            if let Some(buf) = self.instance_buffer.ensure_capacity(device, 1) {
+                if !had_buffer {
+                    self.uploaded_instances.clear();
+                }
+                return buf.clone();
+            }
+        } else {
+            let reallocating = self.instance_buffer.buffer().is_none()
+                || instances.len() > self.instance_buffer.capacity();
+            if reallocating {
+                self.uploaded_instances.clear();
+            }
+            let bytes = bytemuck::cast_slice::<BillboardInstance, u8>(instances);
+            let stride = core::mem::size_of::<BillboardInstance>();
+            match billboard_diff_range(&self.uploaded_instances, bytes, stride) {
+                None => {
+                    if let Some(buf) = self.instance_buffer.buffer() {
+                        return buf.clone();
+                    }
+                }
+                Some(range) => {
+                    if self
+                        .instance_buffer
+                        .upload_at(device, queue, range.start, &instances[range.clone()])
+                        .is_some()
+                        && let Some(buf) = self.instance_buffer.buffer()
+                    {
+                        let start_byte = range.start * stride;
+                        let end_byte = range.end * stride;
+                        if end_byte > self.uploaded_instances.len() {
+                            self.uploaded_instances.resize(end_byte, 0);
+                        }
+                        self.uploaded_instances[start_byte..end_byte]
+                            .copy_from_slice(&bytes[start_byte..end_byte]);
+                        return buf.clone();
+                    }
+                    self.uploaded_instances.clear();
+                }
+            }
         }
-        let (buf, _) = self.instance_buffer.as_ref().expect("allocated above");
-        if !instances.is_empty() {
-            queue.write_buffer(buf, 0, bytemuck::cast_slice(instances));
-        }
-        buf.clone()
+        self.instance_buffer
+            .ensure_capacity(device, 1)
+            .expect("minimum billboard instance buffer")
+            .clone()
     }
 
     pub fn render<'a>(
@@ -1429,6 +1894,46 @@ impl BillboardRenderer {
         render_pass.set_vertex_buffer(0, instance_buffer.slice(..));
         render_pass.draw(0..6, 0..instance_count);
     }
+}
+
+fn billboard_diff_range(
+    uploaded: &[u8],
+    next: &[u8],
+    stride: usize,
+) -> Option<core::ops::Range<usize>> {
+    if stride == 0 || next.is_empty() {
+        return None;
+    }
+    let next_count = next.len() / stride;
+    if next_count == 0 {
+        return None;
+    }
+    if next.len() <= uploaded.len() && next == &uploaded[..next.len()] {
+        return None;
+    }
+    let uploaded_count = uploaded.len() / stride;
+    let common = next_count.min(uploaded_count);
+    let first = (0..common)
+        .find(|&i| {
+            let s = i * stride;
+            next[s..s + stride] != uploaded[s..s + stride]
+        })
+        .unwrap_or(common);
+    if first >= next_count {
+        return None;
+    }
+    let end = if next_count > uploaded_count {
+        next_count
+    } else {
+        (first..next_count)
+            .rev()
+            .find(|&i| {
+                let s = i * stride;
+                next[s..s + stride] != uploaded[s..s + stride]
+            })
+            .map_or(first, |i| i + 1)
+    };
+    (first < end).then_some(first..end)
 }
 
 #[cfg(test)]
@@ -2421,29 +2926,37 @@ mod tests {
 
     #[test]
     fn test_frame_to_rgba_palette_transparency() {
-        let palette = vec![[0, 0, 0, 255], [255, 0, 0, 255], [0, 255, 0, 255]];
-        let frame = BitmapFrame {
+        let palette = vec![[0, 0, 255, 0], [255, 0, 255, 255], [0, 255, 0, 255]];
+        let make = |flags: u16, pixels: Vec<u8>| BitmapFrame {
             index: 0,
             name: "test".into(),
             width: 2,
             height: 2,
             offset_x: 0,
             offset_y: 0,
-            flags: 0,
+            flags,
             pixel_data_offset: 0,
             pixel_data_size: 4,
-            pixels: vec![0, 1, 2, 0],
+            pixels,
             wide_pixels: Vec::new(),
         };
 
-        let img = frame_to_rgba_image(&frame, &palette);
-        assert_eq!(img.width(), 2);
-        assert_eq!(img.height(), 2);
+        for flags in [0x0002u16, 0x0004u16] {
+            let img = frame_to_rgba_image(&make(flags, vec![0, 1, 2, 0]), &palette);
+            assert_eq!(img.width(), 2);
+            assert_eq!(img.height(), 2);
+            assert_eq!(img.get_pixel(0, 0).0, [0, 0, 0, 0]);
+            assert_eq!(img.get_pixel(1, 0).0, [255, 0, 255, 255]);
+            assert_eq!(img.get_pixel(0, 1).0, [0, 255, 0, 255]);
+            assert_eq!(img.get_pixel(1, 1).0, [0, 0, 0, 0]);
+        }
 
-        assert_eq!(img.get_pixel(0, 0).0, [0, 0, 0, 0]);
-        assert_eq!(img.get_pixel(1, 0).0, [255, 0, 0, 255]);
-        assert_eq!(img.get_pixel(0, 1).0, [0, 255, 0, 255]);
-        assert_eq!(img.get_pixel(1, 1).0, [0, 0, 0, 0]);
+        let opaque = frame_to_rgba_image(&make(0x0040, vec![0, 2, 0, 2]), &palette);
+        assert_eq!(opaque.get_pixel(0, 0).0, [0, 0, 0, 255]);
+        assert_eq!(opaque.get_pixel(1, 0).0, [0, 255, 0, 255]);
+        assert_eq!(opaque.get_pixel(0, 1).0, [0, 0, 0, 255]);
+        assert_eq!(opaque.get_pixel(1, 1).0, [0, 255, 0, 255]);
+        assert!(opaque.pixels().all(|p| p.0 != [255, 0, 255, 255]));
     }
 
     #[test]
@@ -2618,8 +3131,15 @@ mod tests {
         let sizes = vec![(64u32, 64u32); 80];
         let first = super::sharded_atlas_layout(&sizes[..40], 256, max_shard_bytes);
         assert_eq!(first.shards.len(), 2);
-        let grown =
-            super::grown_sharded_layout(&first.shards, &sizes, 40, 256, max_shard_bytes).unwrap();
+        let grown = super::grown_sharded_layout(
+            &first.shards,
+            &sizes,
+            40,
+            256,
+            max_shard_bytes,
+            ATLAS_MAX_ARRAY_LAYERS,
+        )
+        .unwrap();
         assert_eq!(grown.shards.len(), 3);
         assert_eq!(grown.shards[0], first.shards[0]);
         assert_eq!(grown.placements[..40], first.placements[..]);
@@ -2649,5 +3169,323 @@ mod tests {
         let expected_u1 = 301.0 / spec2.width as f32;
         assert!((frames[2].uv_min[0] - expected_u0).abs() < 1e-6);
         assert!((frames[2].uv_max[0] - expected_u1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fit_atlas_images_downscales_oversized_single_frame_within_limit() {
+        let images = vec![
+            image::RgbaImage::from_pixel(64, 32, image::Rgba([10, 20, 30, 255])),
+            image::RgbaImage::from_pixel(400, 200, image::Rgba([200, 100, 50, 255])),
+        ];
+        let offsets = vec![(10i16, 5i16), (200i16, 100i16)];
+        let max_dim = 256;
+        let fitted = super::fit_atlas_images(&images, &offsets, max_dim);
+        let fitted_offsets = fitted.offsets.as_ref();
+        let fitted = fitted.images.as_ref();
+        assert_eq!(fitted.len(), 2);
+        assert_eq!((fitted[0].width(), fitted[0].height()), (64, 32));
+        assert_eq!(fitted_offsets[0], (10, 5));
+
+        let (cw1, ch1) = super::frame_cell_size(fitted[1].width(), fitted[1].height());
+        assert!(cw1 <= max_dim && ch1 <= max_dim);
+        assert!(fitted[1].width() < 400 && fitted[1].height() < 200);
+        assert!(fitted_offsets[1].0 > 0 && fitted_offsets[1].0 < 200);
+
+        let layout = super::sharded_atlas_layout_with_limits(
+            &super::atlas_cell_sizes(fitted),
+            max_dim,
+            ATLAS_SHARD_MAX_BYTES,
+            ATLAS_MAX_ARRAY_LAYERS,
+        );
+        for spec in &layout.shards {
+            assert!(spec.width <= max_dim && spec.height <= max_dim);
+            assert!(spec.layers <= ATLAS_MAX_ARRAY_LAYERS);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn grow_atlas_append_matches_source_pixels_across_growth_and_sharding() {
+        fn block_on<F: std::future::Future>(f: F) -> F::Output {
+            let mut f = std::pin::pin!(f);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            loop {
+                if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })) else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("grow_atlas_append test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+        })) else {
+            return;
+        };
+
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Test Atlas Layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let make_img = |seed: u8, w: u32, h: u32| {
+            image::RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([
+                    seed.wrapping_mul(37).wrapping_add((x * 7) as u8),
+                    seed.wrapping_mul(53).wrapping_add((y * 11) as u8),
+                    seed.wrapping_mul(97).wrapping_add(((x ^ y) * 13) as u8),
+                    255,
+                ])
+            })
+        };
+
+        let batch1 = vec![
+            make_img(1, 24, 24),
+            make_img(2, 32, 16),
+            make_img(3, 28, 28),
+        ];
+        let off1 = vec![(12i16, 12i16), (16, 8), (14, 14)];
+        let batch2 = vec![
+            make_img(4, 40, 48),
+            make_img(5, 36, 36),
+            make_img(6, 48, 32),
+        ];
+        let off2 = vec![(20i16, 24i16), (18, 18), (24, 16)];
+        let batch3: Vec<image::RgbaImage> = (0..8u8).map(|i| make_img(7 + i, 44, 44)).collect();
+        let off3 = vec![(22i16, 22i16); batch3.len()];
+
+        let expected_cells: Vec<image::RgbaImage> = batch1
+            .iter()
+            .chain(&batch2)
+            .chain(&batch3)
+            .map(super::atlas_cell_image)
+            .collect();
+        let expected_offsets: Vec<(i16, i16)> =
+            off1.iter().chain(&off2).chain(&off3).copied().collect();
+
+        let max_dim = 256u32;
+        let max_shard_bytes = 256u64 * 128 * 4;
+
+        let atlas1 = super::grow_atlas_append_with_budget(
+            &device,
+            &queue,
+            &layout,
+            None,
+            &batch1,
+            &off1,
+            max_dim,
+            max_shard_bytes,
+        );
+        assert_eq!(atlas1.shards.len(), 1);
+        let h1 = atlas1.shards[0].height;
+        drop(batch1);
+        let atlas2 = super::grow_atlas_append_with_budget(
+            &device,
+            &queue,
+            &layout,
+            Some(&atlas1),
+            &batch2,
+            &off2,
+            max_dim,
+            max_shard_bytes,
+        );
+        assert_eq!(atlas2.shards.len(), 1);
+        assert!(
+            atlas2.shards[0].height > h1,
+            "second append must grow trailing shard height ({} -> {})",
+            h1,
+            atlas2.shards[0].height
+        );
+        drop(batch2);
+        let atlas3 = super::grow_atlas_append_with_budget(
+            &device,
+            &queue,
+            &layout,
+            Some(&atlas2),
+            &batch3,
+            &off3,
+            max_dim,
+            max_shard_bytes,
+        );
+        drop(batch3);
+
+        assert_eq!(atlas3.frames.len(), expected_cells.len());
+        assert!(
+            atlas3.shards.len() >= 2,
+            "tight shard byte budget should exercise multi-shard append spill, got {} shards",
+            atlas3.shards.len()
+        );
+
+        let read_layer = |shard: &AtlasShard, layer: u32| -> Vec<u8> {
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let unpadded = shard.width * 4;
+            let padded = unpadded.div_ceil(align) * align;
+            let buf_size = u64::from(padded) * u64::from(shard.height);
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Atlas Readback"),
+                size: buf_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Atlas Readback Encoder"),
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &shard.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: Some(shard.height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: shard.width,
+                    height: shard.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(std::iter::once(encoder.finish()));
+            let slice = staging.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let mut rgba = Vec::with_capacity((unpadded * shard.height) as usize);
+            for row in 0..shard.height as usize {
+                let start = row * padded as usize;
+                rgba.extend_from_slice(&mapped[start..start + unpadded as usize]);
+            }
+            drop(mapped);
+            staging.unmap();
+            rgba
+        };
+
+        let mut cached_layers: std::collections::HashMap<(u32, u32), Vec<u8>> =
+            std::collections::HashMap::new();
+        for (idx, (frame, expected_cell)) in atlas3.frames.iter().zip(&expected_cells).enumerate() {
+            assert_eq!(frame.index, idx);
+            assert_eq!((frame.offset_x, frame.offset_y), expected_offsets[idx]);
+            let shard = &atlas3.shards[frame.shard as usize];
+            let layer_rgba = cached_layers
+                .entry((frame.shard, frame.layer))
+                .or_insert_with(|| read_layer(shard, frame.layer));
+            let cell_x = ((frame.uv_min[0] * shard.width as f32).round() as u32)
+                .checked_sub(1)
+                .expect("1px gutter x");
+            let cell_y = ((frame.uv_min[1] * shard.height as f32).round() as u32)
+                .checked_sub(1)
+                .expect("1px gutter y");
+            let cw = expected_cell.width();
+            let ch = expected_cell.height();
+            for y in 0..ch {
+                let dst_start = (((cell_y + y) * shard.width + cell_x) * 4) as usize;
+                let src_start = ((y * cw) * 4) as usize;
+                let row_len = (cw * 4) as usize;
+                assert_eq!(
+                    &layer_rgba[dst_start..dst_start + row_len],
+                    &expected_cell.as_raw()[src_start..src_start + row_len],
+                    "frame {idx} row {y} mismatch on shard {} layer {}",
+                    frame.shard,
+                    frame.layer
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn billboard_diff_range_skips_identical_and_uploads_only_changed_span() {
+        let stride = core::mem::size_of::<BillboardInstance>();
+        let make = |x: f32| BillboardInstance {
+            position: [x, 0.0, 0.0],
+            flags: 0,
+            size: [1.0, 1.0],
+            uv_min: [0.0, 0.0],
+            uv_max: [1.0, 1.0],
+            tint: [1.0; 4],
+            anchor: [0.5, 0.5],
+            media: [0.0; 4],
+            shade_kpqr: [1.0, 0.0, 0.0, 0.0],
+            shade_xyz: [0.0; 4],
+        };
+        let mut uploaded = Vec::new();
+        let sync = |uploaded: &mut Vec<u8>, next: &[BillboardInstance]| {
+            let bytes = bytemuck::cast_slice::<BillboardInstance, u8>(next);
+            let range = super::billboard_diff_range(uploaded, bytes, stride);
+            if let Some(ref r) = range {
+                let s = r.start * stride;
+                let e = r.end * stride;
+                if e > uploaded.len() {
+                    uploaded.resize(e, 0);
+                }
+                uploaded[s..e].copy_from_slice(&bytes[s..e]);
+            }
+            range
+        };
+
+        assert_eq!(sync(&mut uploaded, &[]), None);
+
+        let initial = [make(1.0), make(2.0), make(3.0), make(4.0)];
+        assert_eq!(sync(&mut uploaded, &initial), Some(0..4));
+        assert_eq!(sync(&mut uploaded, &initial), None);
+
+        assert_eq!(sync(&mut uploaded, &initial[..2]), None);
+        assert_eq!(sync(&mut uploaded, &initial), None);
+
+        let mut mid = initial;
+        mid[2] = make(30.0);
+        assert_eq!(sync(&mut uploaded, &mid), Some(2..3));
+        assert_eq!(sync(&mut uploaded, &mid), None);
+
+        let grown = [mid[0], mid[1], mid[2], mid[3], make(5.0), make(6.0)];
+        assert_eq!(sync(&mut uploaded, &grown), Some(4..6));
+        assert_eq!(sync(&mut uploaded, &grown), None);
+
+        uploaded.clear();
+        assert_eq!(sync(&mut uploaded, &grown), Some(0..6));
     }
 }

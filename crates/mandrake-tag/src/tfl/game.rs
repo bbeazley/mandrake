@@ -1,7 +1,20 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::header::SBMonoHeader;
 use crate::tfl::gor::read_gor_directory;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FolderValidation {
+    Valid { label: &'static str },
+    Unconfigured,
+    Invalid { hint: String },
+}
+
+impl FolderValidation {
+    pub fn is_valid(&self) -> bool {
+        matches!(self, Self::Valid { .. })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Game {
@@ -58,6 +71,107 @@ impl Game {
             Self::Myth2 => "myth2",
             Self::Tfl => "tfl",
             Self::Myth3 => "myth3",
+        }
+    }
+
+    pub fn normalize_game_dir(self, picked: &Path) -> PathBuf {
+        match self {
+            Self::Myth2 => {
+                if picked.join("tags").join("small install").is_file()
+                    || Self::detect(picked) == Some(Self::Myth2)
+                {
+                    return picked.to_path_buf();
+                }
+                if let Some(parent) = picked.parent()
+                    && (picked.join("small install").is_file()
+                        || Self::detect(parent) == Some(Self::Myth2))
+                {
+                    return parent.to_path_buf();
+                }
+                picked.to_path_buf()
+            }
+            Self::Tfl => {
+                if Self::detect(picked) == Some(Self::Tfl) {
+                    return picked.to_path_buf();
+                }
+                if let Some(parent) = picked.parent()
+                    && Self::detect(parent) == Some(Self::Tfl)
+                {
+                    return parent.to_path_buf();
+                }
+                picked.to_path_buf()
+            }
+            Self::Myth3 => {
+                if Self::detect(picked) == Some(Self::Myth3)
+                    || picked.join("tags").join("small.tag").is_file()
+                {
+                    return picked.to_path_buf();
+                }
+                if let Some(parent) = picked.parent()
+                    && (Self::detect(parent) == Some(Self::Myth3)
+                        || picked.join("small.tag").is_file())
+                {
+                    return parent.to_path_buf();
+                }
+                picked.to_path_buf()
+            }
+        }
+    }
+
+    pub fn validate_game_dir(self, dir: Option<&Path>) -> FolderValidation {
+        let Some(dir) = dir.filter(|p| !p.as_os_str().is_empty()) else {
+            return FolderValidation::Unconfigured;
+        };
+        if !dir.is_dir() {
+            return FolderValidation::Invalid {
+                hint: "Folder does not exist".to_owned(),
+            };
+        }
+        let tags_dir = dir.join("tags");
+        if !tags_dir.is_dir() {
+            return FolderValidation::Invalid {
+                hint: "Missing tags/ folder".to_owned(),
+            };
+        }
+        match self {
+            Self::Myth2 => {
+                let small_install = tags_dir.join("small install");
+                if small_install.is_file() {
+                    FolderValidation::Valid {
+                        label: "Valid Myth II data",
+                    }
+                } else {
+                    FolderValidation::Invalid {
+                        hint: "Missing tags/small install".to_owned(),
+                    }
+                }
+            }
+            Self::Tfl => {
+                if Self::detect(dir) == Some(Self::Tfl) {
+                    FolderValidation::Valid {
+                        label: "Valid TFL data",
+                    }
+                } else {
+                    FolderValidation::Invalid {
+                        hint: "Missing TFL tag archives (tags/*.gor)".to_owned(),
+                    }
+                }
+            }
+            Self::Myth3 => {
+                if Self::detect(dir) == Some(Self::Myth3) {
+                    FolderValidation::Valid {
+                        label: "Valid Myth III data",
+                    }
+                } else if tags_dir.join("small.tag").is_file() {
+                    FolderValidation::Invalid {
+                        hint: "tags/small.tag is not a valid Myth III tag archive".to_owned(),
+                    }
+                } else {
+                    FolderValidation::Invalid {
+                        hint: "Missing tags/small.tag".to_owned(),
+                    }
+                }
+            }
         }
     }
 }

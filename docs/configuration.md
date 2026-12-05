@@ -1,39 +1,47 @@
 # Configuration
 
 The client has no Preferences screen. Its settings live in one TOML file, `mandrake.toml`,
-with one table per kind of setting. The shipped values
-are `crates/mandrake-client/mandrake.default.toml`, compiled in with `include_str!`; each module takes its
-table of it (`conf::shipped_table`). The player's file is merged over the shipped one, so it only
-needs the keys it changes, and a table left out keeps the shipped values. A bad value or an unknown
-key is logged as a warning and skipped. It is never fatal.
+with one table per kind of setting. Shared parsing, typed presets, controls, and format-preserving
+TOML patching live in the pure-Rust crate `mandrake-conf` (`crates/mandrake-conf`), used by both
+`mandrake-client` and `mandrake-launcher`. The shipped values are
+`crates/mandrake-client/mandrake.default.toml`, compiled in via `mandrake_conf::DEFAULT_CONF_TOML`;
+each module takes its table of it (`conf::shipped_table`). The player's file is merged over the
+shipped one, so it only needs the keys it changes, and a table left out keeps the shipped values. A
+bad value or an unknown key is logged as a warning and skipped. It is never fatal.
 
 | Table | What | Loaded by | Read again |
 |---|---|---|---|
 | `[game]` | default game (`soulblighter`/`tfl`/`myth3`) and data folders (`myth2_data`, `tfl_data`, `myth3_data`) | `conf::parse_game` (`GameTable`) | at the start |
-| `[controls]` (+ `controls.left_handed.toml`) | Myth II's key bindings and mouse options | `controls::load` | at the start |
-| `[interface]` | windows, menus, cutscenes | `interface_config::load` | at the start |
+| `[display]` (+ `[display.tfl]`, `[display.m3]`) | loose settings and the command-line settings of a setup | `settings`, `conf::parse_args` (`mandrake_conf::preset_flags`, `m3_display_preset_flags`) | at the start |
+| `[net]` | the multiplayer player | `settings::load_net_settings` | at the start |
+| `[sound]` | master volume, 3D spatial sound, and EAX reverb mode | `settings`, `conf::parse_args` (`mandrake_conf::sound_preset_flags`) | at the start |
+| `[interface]` | windows, menus, cutscenes, TFL status bar and selection | `interface_config::load` | at the start |
+| `[controls]` (+ `controls.left_handed.toml`) | Myth II's key bindings and mouse options (`mandrake_conf::controls`) | `controls::load` | at the start |
 | `[fog]` | the height fog | `fog_config::load_native` | live |
 | `[lighting]` | real-time lighting per map | `lighting::load_native` | live |
 | `[water]` | the enhanced water | `water_config::load` | at a map's load |
-| `[display]` | loose settings and the command-line settings of a setup | `settings`, `conf::parse_args` | at the start |
-| `[net]` | the multiplayer player | `settings::load_net_settings` | at the start |
-| `[tfl.controls]` | TFL's key bindings (built-in presets in `controls_tfl.rs`) | `controls::tfl::load` | at the start |
+| `[tfl.controls]` | TFL's key bindings (built-in presets in `mandrake_conf::controls_tfl`) | `controls::tfl::load` | at the start |
 
-A table's text is cut out of the file line by line (`conf::table_text`), so a diagnostic names the
-file's own line.
+A table's text is cut out of the file line by line (`conf::table_text`, `mandrake_conf::slice_table`),
+so a diagnostic names the file's own line.
 
 **Which file.** `--conf FILE` picks it: a bare name (`--conf mandrake.modernretro.toml`) is looked
-up in the config folder, a path with a folder is used as it is, and a named file that doesn't exist
-is an error. Without `--conf` it is `mandrake.toml` in the config folder, which may be absent (the
-shipped values). The config folder is `<base>/myth2-sourceport/` (`user_dirs::config_dir`), `<base>`
-the first of these that is set: `$XDG_CONFIG_HOME`, then `$HOME/.config`, then (Windows only)
-`%APPDATA%`. Headless runs read only a file given with `--conf`, so their pictures don't depend on
-the machine. Two setups ship as examples: `mandrake.original.toml` and `mandrake.modernretro.toml`
-(the web page's presets).
+up beside the executable first (when present) and then in the OS config folder, a path with a folder
+is used as it is, and a named file that doesn't exist is an error. Without `--conf` it is
+`mandrake.toml` beside the `mandrake` executable (or beside `Mandrake.app` on macOS) when that
+directory is writable (`conf::default_path`), otherwise `<base>/mandrake/mandrake.toml`
+(`user_dirs::config_dir`, where `<base>` is `$XDG_CONFIG_HOME`, else `$HOME/.config`, else
+`%APPDATA%` on Windows; existing files in the legacy `<base>/myth2-sourceport/` folder are migrated
+once by `mandrake_common::legacy_config`). On first native windowed launch with no `mandrake.toml`,
+the client creates it from the Modern-Retro template (`conf::ensure_default_conf`). Headless runs
+read only a file given with `--conf`, so their pictures don't depend on the machine. Two setups ship
+as templates: `mandrake.original.toml` and `mandrake.modernretro.toml`.
 
 **What the client writes** goes to the file in use (`conf::set_values`), each value replaced where
 it stands, so the player's comments and order survive: `[interface]` `control_bar` at quit,
-`[display]` `ui_zoom` (Ctrl +/-) and the `[net]` table (the network dialogs).
+`[display]` `ui_zoom` (Ctrl +/-, also keeping an existing `[display]` `ui_scale` value in sync so it
+does not override the new zoom on the next launch, without inserting `ui_scale` if absent), and the
+`[net]` table (the network dialogs).
 
 **Writing a starting file.** `--write-default-conf PATH` writes the shipped file, every table with
 its comments, and exits.
@@ -50,8 +58,8 @@ once (`conf::migrate`), says so on stdout, and leaves them in place; they are no
 ## Controls (`[controls]`)
 
 These are the original game's "Configure Controls" dialog with its built-in "Right Handed" set.
-Module: `crates/mandrake-client/src/controls.rs` (`Controls`, `ControlAction`, `Binding`, `MythKey`,
-`ControlOptions`).
+Shared types live in `crates/mandrake-conf/src/controls.rs` (`Controls`, `ControlAction`, `Binding`,
+`MythKey`, `ControlOptions`), re-exported and loaded by `crates/mandrake-client/src/controls.rs`.
 
 ### Top level
 
@@ -110,6 +118,7 @@ key bound twice.
 | `toggle_control_bar` | `Shift+F6` | show or hide the control bar; the 3D view takes its space |
 | `show_scores` | `F7` (held) | the score table while held |
 | `toggle_scores` | `Shift+F7` | keep the score table on or off |
+| `show_key_bindings` | `F8` (held) | every key binding while held (TFL 1.5's F8 list) |
 
 The fixed keys at the end of the table are hard-wired in the original game. Here they can be
 rebound like any other action.
@@ -155,6 +164,7 @@ Module `interface_config.rs`, type `InterfaceConfig`.
 | `fsr_sharpness` | `0.5` | FSR1 sharpening in stops, 0 (sharpest) to 2. Each stop halves it. |
 | `menu_art` | `"800x600"` | Myth II interface plugin for menus and in-game HUD art: `"800x600"` (the "Myth II Interface (800x600)" plugin), `"stock"` (the 640x480 stock art), or the file name of any installed type-5 interface plugin in `plugins/` (e.g. `"Expansive Interface 1024x768"`). `--menu-art` wins for a run. Never enters the simulation's tags or network sync. |
 | `status_bar` | `"original"` | The Fallen Lords' status bar: `"original"` (640 pixels, centred) or `"fit_width"` (both ends at the screen edges, the middle tiled between them). |
+| `selection` | `"myth2"` | How The Fallen Lords selects and orders units: `"myth2"` (Myth II 1.8.5's rules) or `"tfl"` (TFL 1.5's rules). `--selection` wins for a run. |
 
 ---
 
@@ -182,9 +192,11 @@ Keys of `[default]`, `[map.*]` and `[tfl.map.*]`:
 | `patchiness` | `0.7` | 0 is even fog, 1 leaves clear gaps | `--fog-patchiness` |
 | `patch_size` | `6.0` | Patch size in cells (> 0) | `--fog-patch-size` |
 | `speed` | `0.35` | Patch drift, cells per second | `--fog-speed` |
+| `coverage` | `0.5` | Share of the ground under the patches, 0 to 1 | `--fog-coverage` |
+| `softness` | `0.5` | Edge softness of a patch, above 0 up to 1 | `--fog-softness` |
 
-Shipped per-map tables: `cr01`, `84fd`, `12mp`, `13td`, `89sn`. `--fog-time SECONDS` sets the
-patch clock, so a headless frame is reproducible.
+Shipped per-map tables: Myth II `cr01`, `84fd`, `12mp`, `13td`, `89sn`; TFL `balo`. `--fog-time SECONDS`
+sets the patch clock, so a headless frame is reproducible.
 
 ---
 
@@ -201,8 +213,12 @@ textures, so a map without a `[map.<mesh>]` table stays unlit unless `--lighting
 | `ambient_color` | `[r, g, b]` ambient tint, each 0 to 1 | `--lighting-ambient-color R,G,B` |
 | `light_intensity` | Point-light intensity of projectiles and fire (>= 0) | `--lighting-light-intensity` |
 
-Shipped: `[lighting.map.cr01]` (0.95, `[0.25, 0.32, 0.45]`, 0.65) and `[lighting.tfl.map.03di]` (0.85,
-`[0.55, 0.65, 0.85]`).
+Shipped per-map tables: Myth II `cr01` (Salvation), `19it` (The Summoner), `20sc` (A Murder of
+Crows), `11an` (Through the Ermine), `85tl`/`85tn` (Tarn), and `sg10` (Culture Shock); TFL `03di`
+(The Siege of Madrigal), `2mll` (Across the Gjol), and `3mll` (The Road North). On lit maps, point
+lights come from fire projectiles, explosions, static torches/braziers, and dynamic animating
+scenery (`lighting::extract_torch_lights_into`); with `--fire enhanced`, dynamic firelight also
+scales by map darkness (from `[lighting]` and the map's baked landscape shading).
 
 ---
 
@@ -228,6 +244,7 @@ what each stage draws. All lengths are in cells (512 world units) unless they sa
 | `meters_per_cell` | `1.589` | Scale: a human unit is about 1.8 m |
 | `pure_absorption` | `[0.45, 0.07, 0.02]` | Pure water's absorption per metre, RGB |
 | `turbidity` | `1.0` | Particle scattering per metre (0 pure, 0.1 clear sea, 1 coastal, 5 murky) |
+| `dissolved_absorption` | `[0.0, 0.0, 0.0]` | Dissolved organic matter absorption per metre, RGB (e.g. peat/tannin water) |
 | `turbidity_absorption` | `0.05` | Particle absorption per metre per unit of turbidity |
 | `backscatter_ratio` | `0.019` | Share of particle scattering that goes back toward the eye |
 | `scatter_tint` | `true` | Tint the backscatter with the map's water hue |
@@ -299,31 +316,54 @@ what each stage draws. All lengths are in cells (512 world units) unless they sa
 | `light_fallback` | `[26.1, -134.3]` | `[elevation, azimuth]` in degrees, or `"off"` |
 | `light_direction` | unset | An explicit `[x, y, z]` toward the light, in render space (y up). Overrides the fit |
 
+Shipped per-map water tables: `[water.map.85tl]` and `[water.map.85tn]` (peat lake tannins).
 The river-bed repaint is cached at `$XDG_CACHE_HOME/myth2/water-bed/` (else `~/.cache/...`),
 keyed by a hash of its inputs (`water_bed.rs`).
 
 ---
 
+## Sound (`[sound]`)
+
+Read at startup (`settings.rs` and `mandrake_conf::sound_preset_flags`), shared across Myth II, The
+Fallen Lords, and Myth III:
+
+| Key | Default | Meaning | Flag that wins |
+|---|---|---|---|
+| `volume` | `1.0` | Master volume multiplier (0.0 silent, 1.0 original level) | `--master-volume` |
+| `sound_3d` | `true` | 3D spatial panning and Doppler (overrides legacy `preferences/sound`). `false` uses 2D software panning and disables reverb | `--3d-sound` (`on`/`off`, `true`/`false`) |
+| `reverb` | `"auto"` | EAX reverb when `sound_3d` is on: `"auto"` enables EAX reverb only for indoor/enclosed presets (`1..=14`, `21`), skipping unconfigured `0` and outdoor presets (`15..=20`) in both Myth II and Myth III; `"on"` enables full engine EAX reverb; `"off"` disables reverb while keeping 3D panning | `--reverb` (`auto`/`on`/`off`) |
+
+---
+
 ## Client settings (`[display]` and `[net]`)
 
-Module `settings.rs`. The client writes these values itself, and the player may edit them. Values
-are spliced into the existing text, so hand edits survive. The client never writes the original game's
-preference files, and `settings::save_progress` refuses to write inside the game directory.
+Module `settings.rs` (backed by `mandrake_conf::toml_patch`). The client writes these values itself,
+and the player may edit them. Values are spliced into the existing text, so hand edits survive. The
+client never writes the original game's preference files, and `settings::save_progress` refuses to
+write inside the game directory.
 
 | Key | Meaning | Flag that wins |
 |---|---|---|
-| `ui_zoom` | Interface zoom in percent: 100, 125, 150, 175, 200, 250, 300 or 400. Written by Ctrl +/- | `--ui-scale` |
+| `ui_zoom` | Interface zoom in percent: 100, 125, 150, 175, 200, 250, 300 or 400. Written by Ctrl +/- (which also updates an existing `[display] ui_scale` key in place so the new zoom persists on next launch) | `--ui-scale` |
+| `resolution_scale` | 3D scene resolution scale (`25..=200`, `0.25..=2.0`, or `"native"`; default `100`). HUD and menus stay at native resolution | `--resolution-scale` |
+| `fire` | `"enhanced"` or `"off"` (default `"off"`): opt-in HDR fire and explosion shader enhancement (bloom, heat ripple, embers/sparks, darkness-scaled world firelight) for Myth II and Myth III | `--fire` |
 | `detail_textures` | `true` draws a plugin's landscape detail textures (default off) | `--detail-textures` |
+| `hd_sprites` | `true` substitutes a plugin's high-resolution sprite collections (`d256` tags; default off) | `--hd-sprites` |
+| `enhancement_packs` | Explicit list (or single string) of type-6 enhancement packs in precedence order, overriding automatic discovery and ranking (default `[]`: auto-discovers installed packs and auto-resolves conflicting detail texture packs against active plugins) | `--enhancement-packs` |
 | `vsync` | `true` waits for the display refresh (default off) | `--vsync` |
-| `fps_cap` | `"auto"` (default: monitor refresh minus 3 %, or 240 if unknown), a number, or `"off"` | `--fps-cap` |
+| `ten_bit` | `true` requests a 10-bit surface (`Rgb10a2Unorm`) where offered (default on; browser always 8-bit) | `--ten-bit` |
+| `hdr` | `"auto"` (default), `"on"`, or `"off"`: scRGB HDR surface output (`Rgba16Float`) on Windows HDR displays | `--hdr` |
+| `fps_cap` | `"auto"` (default: monitor refresh minus 1, or 240 if unknown), a number, or `"off"` | `--fps-cap` |
 | `fog`, `lighting` | Both games' look switches, as `--fog` (`on`, `off`, `engine`; `true`/`false`) and `--lighting`. Left out, each game keeps its default: Myth II fog by `--sampling` (on, `engine` with `linear`), TFL fog on (`engine` in TFL is TFL 1.5's fog: none), and lighting on in both games (maps without a `[lighting]` table remain unlit) | `--fog`, `--lighting` |
 | `detail_shadows` | TFL only: `false` draws TFL 1.5's shadow bitmaps instead of Myth II 1.8.5's detail shadows (default on). Myth II always draws its detail shadows, as 1.8.5 does | `--detail-shadows` |
 | `[display.tfl]` `smoothing` | `false` draws TFL tick by tick, as TFL 1.5 does. The default interpolates as Myth II does | none |
+| `[display.tfl]` `sprite_interpolation` | `false` steps TFL locomotion frames as TFL 1.5 does. The default draws cached RIFE in-between frames (`F9` toggles in game; `M2_SPRITE_INTERP=0|1` overrides) | none |
 | `[display.tfl]` `hover_frames` | `false` frames only the selection in TFL. The default also frames the unit under the pointer | none |
-| `[display.m3]` `ragdolls` | Myth III only: `true` (or `"on"`) enables opt-in client-side 6-DOF ragdoll death physics, detached tumbling weapons and shields, and blast physics on corpses (default `false`; off in Original, on in Modern-Retro and Twice Born HD). Does not affect simulation state, RNG, replays, or multiplayer | `--m3-ragdolls` (`on`/`off`, `true`/`false`, or bare `--m3-ragdolls`) |
+| `[display.tfl]` `sound_rules` | `"myth2"` (default: 5 one-shot channels, stereo background ambient, listener at camera) or `"tfl"` (TFL 1.5's 4 one-shot channels and 10-cell forward listener) | none |
+| `[display.m3]` `ragdolls` | Myth III only: `true` (or `"on"`) enables opt-in client-side 6-DOF ragdoll death physics, detached tumbling weapons and shields, and blast physics on corpses (default `false`; off in Original, on in Modern-Retro). Does not affect simulation state, RNG, replays, or multiplayer | `--m3-ragdolls` (`on`/`off`, `true`/`false`, or bare `--m3-ragdolls`) |
 | `allow_downloads` | `false` never downloads a game's missing plugins from a dedicated server (default `true`) | none |
 | `plugin_download_max_mb` | Largest plugin download, MB (default 512) | none |
-| `ui_scale`, `ui_filter`, `sprite_filter`, `sampling`, `lighting`, `fog`, `detail_shadows`, `water`, `water_maps` | The command-line settings of a whole setup (`conf::PRESET_KEYS`), each as its flag takes it (`true`/`false` for on/off; a list for `water_maps`) | the flag of that name |
+| `mandrake_conf::PRESET_KEYS` | All 18 `[display]` preset keys mapped to CLI flags (`ui_filter`, `ui_scale`, `resolution_scale`, `sprite_filter`, `sampling`, `lighting`, `fog`, `detail_shadows`, `water`, `water_maps`, `fire`, `detail_textures`, `hd_sprites`, `enhancement_packs`, `vsync`, `ten_bit`, `hdr`, `fps_cap`), plus `SOUND_PRESET_KEYS` and `M3_DISPLAY_PRESET_KEYS` | the flag of that name |
 | `[net]` `name`, `team`, `address`, `port`, `icon`, `colors` | The player's network identity: name and team (Latin-1, up to 31 bytes), last address and port, icon number, eight colour numbers. Written by the network dialogs (`settings::save_net_settings`) | `--net-name` |
 
 In the config folder, `progress.txt` holds the Myth II campaign progress
@@ -331,4 +371,4 @@ In the config folder, `progress.txt` holds the Myth II campaign progress
 holds Myth III campaign progress (imported once from Myth III's `preferences/game`, read-only), and
 TFL progress lives in its own file. On a first Myth II run with no `progress.txt`, progress is
 imported once from the original game's `preferences/game 2`, read-only. Plugin downloads go to
-`<config>/myth2-sourceport/downloads/`.
+`<config>/mandrake/downloads/`.

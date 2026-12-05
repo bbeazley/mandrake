@@ -993,7 +993,10 @@ impl Rife46Gpu {
             ],
         );
 
-        let uniform_stride = device.limits().min_uniform_buffer_offset_alignment.max(256);
+        let uniform_stride = crate::interface_scale::aligned_uniform_stride(
+            256,
+            device.limits().min_uniform_buffer_offset_alignment,
+        );
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rife46_uniforms"),
             size: u64::from(uniform_stride) * MAX_UNIFORM_SLOTS as u64,

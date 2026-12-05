@@ -752,7 +752,13 @@ fn find_nearest_target_mode(
     let start_y = ((origin_obj.y >> 9) - ((fy * box_w) >> 16)).clamp(0, (mh - box_w).max(0));
     let danger_r = i32::from(my_def.i16_at(0x70));
     let my_unit_tag = monsters[mi].unit_tag;
-    let mut candidates: Vec<(i32, i32, u32, usize)> = Vec::new();
+    struct BestTarget {
+        score: i32,
+        dist: i32,
+        order: (i32, i32, std::cmp::Reverse<u32>),
+        idx: usize,
+    }
+    let mut best: Option<BestTarget> = None;
     for (raw_ci, raw_cand) in monsters.iter().enumerate() {
         if !raw_cand.alive {
             continue;
@@ -768,16 +774,6 @@ fn find_nearest_target_mode(
         if ccx < start_x || ccx >= start_x + box_w || ccy < start_y || ccy >= start_y + box_w {
             continue;
         }
-        candidates.push((ccy, ccx, raw_co.cell_order, raw_ci));
-    }
-    candidates.sort_unstable_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| b.2.cmp(&a.2))
-    });
-    let mut best: Option<(i32, i32, usize)> = None;
-    for &(_, _, _, raw_ci) in &candidates {
-        let raw_cand = &monsters[raw_ci];
         let ci = if !are_allies(data, monsters, mi, raw_ci) {
             raw_ci
         } else {
@@ -822,11 +818,20 @@ fn find_nearest_target_mode(
                 score += 1;
             }
         }
-        if best.is_none_or(|(bs, bd, _)| score > bs || (score == bs && dist < bd)) {
-            best = Some((score, dist, ci));
+        let order = (ccy, ccx, std::cmp::Reverse(raw_co.cell_order));
+        if best.as_ref().is_none_or(|b| {
+            score > b.score
+                || (score == b.score && (dist < b.dist || (dist == b.dist && order < b.order)))
+        }) {
+            best = Some(BestTarget {
+                score,
+                dist,
+                order,
+                idx: ci,
+            });
         }
     }
-    best.map(|(_, _, idx)| idx)
+    best.map(|b| b.idx)
 }
 
 pub fn update_auto_targeting(

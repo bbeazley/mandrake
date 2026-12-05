@@ -36,13 +36,14 @@ pub use projectiles::{
     M3ProjectileVisualEvents, M3SpriteContrailEvent,
 };
 pub use rng::{Draw, M3Rng};
-pub use setup::{InitializerSlot, M3Monster, M3Object};
+pub use setup::{AttachedSkmdParts, InitializerSlot, M3Monster, M3Object};
 pub use snapshot::{
-    M3AttachedSkmdSnapshot, M3CameraAction, M3CameraHint, M3CameraMove, M3CameraShake,
-    M3CameraTarget, M3CarnageReport, M3FadeState, M3GameOutcome, M3GameOutcomeKind,
-    M3LightningSnapshot, M3LocalLightSnapshot, M3MeshCellHeight, M3MeshEffectSnapshot,
-    M3MonsterSnapshot, M3NarrationEvent, M3ProjectileSnapshot, M3ScenerySnapshot, M3SimSnapshot,
-    M3SoundEvent, M3SoundSink, M3TeamCarnageRow, M3UnitCarnageRow,
+    M3AttachedSkmdSnapshot, M3AttachedSkmds, M3CameraAction, M3CameraHint, M3CameraMove,
+    M3CameraShake, M3CameraTarget, M3CarnageReport, M3FadeState, M3FireCellSnapshot, M3GameOutcome,
+    M3GameOutcomeKind, M3LightningSnapshot, M3LocalLightSnapshot, M3MeshCellHeight,
+    M3MeshEffectSnapshot, M3MonsterSnapshot, M3NarrationEvent, M3ProjectileSnapshot,
+    M3ScenerySnapshot, M3SimSnapshot, M3SoundEvent, M3SoundSink, M3TeamCarnageRow,
+    M3UnitCarnageRow,
 };
 pub use sniffing::{M3InputAction, M3Sniffed};
 pub use statistics::{
@@ -83,6 +84,8 @@ pub struct M3Sim {
     pub(crate) scenery_grid: physics::SceneryCollisionGrid,
     pub(crate) cached_local_lights: Vec<M3LocalLightSnapshot>,
     pub(crate) path_scratch: pathfinding::PathScratch,
+    pub(crate) scenery_snapshot_epoch: u64,
+    pub(crate) scenery_snapshot_cache: std::sync::Mutex<Option<snapshot::ScenerySnapshotCache>>,
 }
 
 impl M3Sim {
@@ -318,6 +321,8 @@ impl M3Sim {
             scenery_grid,
             cached_local_lights,
             path_scratch: pathfinding::PathScratch::default(),
+            scenery_snapshot_epoch: 0,
+            scenery_snapshot_cache: std::sync::Mutex::new(None),
             data,
             rng,
         }
@@ -403,6 +408,7 @@ impl M3Sim {
         if self.map_actions.datum_ids.scenery_dirty {
             self.scenery_grid.sync(&self.objects, &self.data.skmd_defs);
             self.map_actions.datum_ids.scenery_dirty = false;
+            self.scenery_snapshot_epoch = self.scenery_snapshot_epoch.wrapping_add(1);
         }
         {
             let mut ctx = M3SimCtx {
@@ -538,7 +544,7 @@ impl M3Sim {
                 projectiles: &mut self.projectiles,
                 explosions: Some(&mut self.explosions),
                 team_stats: &mut self.team_stats,
-                visual_events: None,
+                visual_events: Some(&mut self.visual_events),
                 sound: Some(Self::make_sound_sink(self.tick, &mut self.sound_events)),
                 mesh_effects: Some(&mut self.mesh_effects),
                 datum_ids: Some(&mut self.map_actions.datum_ids),

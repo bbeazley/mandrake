@@ -137,7 +137,8 @@ pub fn read_header(file: &[u8]) -> Option<&[u8]> {
     let offset = usize::try_from(i32::from_be_bytes(file[44..48].try_into().ok()?))
         .ok()?
         .max(64);
-    let header = file.get(offset..offset + films::HEADER_SIZE)?;
+    let end = offset.checked_add(films::HEADER_SIZE)?;
+    let header = file.get(offset..end)?;
     (be16(header, 0) <= 3).then_some(header)
 }
 
@@ -158,45 +159,6 @@ fn read_prefix(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usiz
     Ok(total)
 }
 
-fn read_snapshot_from_file(
-    file: &mut std::fs::File,
-    header: &SavedGameHeader,
-    file_len: u64,
-    pixels_at: u64,
-) -> Option<Snapshot> {
-    let (w, h) = (header.snapshot_width, header.snapshot_height);
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    let (w, h) = (w as usize, h as usize);
-    let bpp = header.bytes_per_pixel();
-    let pixel_bytes = w.checked_mul(h)?.checked_mul(bpp)?;
-    let remaining = file_len.checked_sub(pixels_at)?;
-    if (pixel_bytes as u64) > remaining {
-        return None;
-    }
-    let mut pixels = vec![0u8; pixel_bytes];
-    file.read_exact(&mut pixels).ok()?;
-    let mut rgba = Vec::with_capacity(w.checked_mul(h)?.checked_mul(4)?);
-    for p in pixels.chunks_exact(bpp) {
-        if bpp == 4 {
-            rgba.extend_from_slice(&[p[1], p[2], p[3], 0xff]);
-        } else {
-            let v = u16::from_be_bytes([p[0], p[1]]);
-            let c = |s: u16| {
-                let x = (v >> s & 0x1f) as u8;
-                x << 3 | x >> 2
-            };
-            rgba.extend_from_slice(&[c(10), c(5), c(0), 0xff]);
-        }
-    }
-    Some(Snapshot {
-        width: w as u32,
-        height: h as u32,
-        rgba,
-    })
-}
-
 fn read_saved_details(
     file: &mut std::fs::File,
     data_offset: u64,
@@ -215,7 +177,9 @@ fn read_saved_details(
     file.read_exact(&mut block).ok()?;
     let saved_header = SavedGameHeader::parse(&block);
     let pixels_at = block_at.checked_add(SAVED_GAME_HEADER_SIZE as u64)?;
-    let snapshot = read_snapshot_from_file(file, &saved_header, file_len, pixels_at);
+    let snapshot = file_len
+        .checked_sub(pixels_at)
+        .and_then(|remaining| Snapshot::read_from(&saved_header, file, remaining));
     Some((recording.end_tick, recording.monster_initializers, snapshot))
 }
 
@@ -636,5 +600,13 @@ mod tests {
         let mut v2 = v1;
         v2[4] = b'2';
         assert_eq!(LocalZone::from_tzif(&v2), None);
+    }
+
+    #[test]
+    fn read_header_handles_max_offset_without_overflow() {
+        let mut tagged = vec![0u8; 64 + films::HEADER_SIZE];
+        tagged[36..40].copy_from_slice(b"save");
+        tagged[44..48].copy_from_slice(&i32::MAX.to_be_bytes());
+        assert!(read_header(&tagged).is_none());
     }
 }

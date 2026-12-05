@@ -21,13 +21,13 @@ use crate::tfl_objects::{
 use crate::world_assembly::{ObjectRule, WorldFeed, WorldFrame, WorldGpu, WorldLists, WorldModels};
 use crate::world_view::ClientRules;
 use clap::Parser;
+use mandrake_common::LocalRandom;
 use mandrake_render::{
     BillboardRenderer, ModelRenderer, RenderPipelineConfig, TerrainMesh, TerrainRenderer,
     TranslucentBatch, create_atlas_from_images_with_offsets, grow_atlas_from_images_with_offsets,
 };
 use mandrake_tag::InterfaceColorTable;
 use mandrake_tag::collection::CollectionTag;
-use mandrake_tag::sound_manager::LocalRandom;
 use mandrake_view::landscape::{LandscapeTexels, ShadeOverlay};
 use mandrake_view::projectile::EngineViewRows;
 use mandrake_view::selection::{ObjectBounds, PixelRect};
@@ -94,13 +94,45 @@ pub(crate) fn tfl_landscape_texels(
     LandscapeTexels::with_table(tex, &table)
 }
 
+fn resolve_tfl_enhancement_packs(
+    archive: &std::path::Path,
+    plugin_args: &[String],
+    enhancement_pack_args: &[String],
+) -> Vec<(String, std::path::PathBuf)> {
+    let mut explicit_names = enhancement_pack_args.to_vec();
+    for plugin in plugin_args {
+        let trimmed = plugin.trim();
+        if !explicit_names
+            .iter()
+            .any(|existing| existing.trim().eq_ignore_ascii_case(trimmed))
+        {
+            explicit_names.push(plugin.clone());
+        }
+    }
+    let explicit_packs = crate::map_load::enhancement_packs(archive, &explicit_names, false);
+    for wanted in enhancement_pack_args {
+        let trimmed = wanted.trim();
+        if !explicit_packs
+            .iter()
+            .any(|(found, _)| found.trim().eq_ignore_ascii_case(trimmed))
+        {
+            tracing::warn!("Enhancement pack {wanted:?} was not found in plugins/");
+        }
+    }
+    if !enhancement_pack_args.is_empty() || !explicit_packs.is_empty() {
+        explicit_packs
+    } else {
+        crate::map_load::enhancement_packs(archive, &[], true)
+    }
+}
+
 pub(super) fn tfl_landscape_detail(
     args: &Args,
     map: &TflMap,
 ) -> Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>> {
     let vfs = mandrake_common::game_vfs();
     let packs: Vec<mandrake_tag::TagArchive> =
-        crate::map_load::enhancement_packs(&args.archive, &args.plugin, true)
+        resolve_tfl_enhancement_packs(&args.archive, &args.plugin, &args.enhancement_packs)
             .iter()
             .filter_map(|(_, p)| mandrake_tag::TagArchive::open(vfs, &p.to_string_lossy()).ok())
             .collect();
@@ -120,8 +152,17 @@ pub(crate) struct TflLook {
     pub(super) fog_seconds_override: Option<f32>,
 }
 
+fn tfl_fire_enhanced_warning(fire: crate::args::Fire) -> Option<&'static str> {
+    (fire == crate::args::Fire::Enhanced)
+        .then_some("--fire enhanced is not supported in TFL and is ignored")
+}
+
 impl TflLook {
     pub(crate) fn new(args: &Args, map: &TflMap, view: &ViewSettings, headless: bool) -> Self {
+        if let Some(warning) = tfl_fire_enhanced_warning(view.fire) {
+            tracing::warn!("{warning}");
+            eprintln!("tfl: {warning}");
+        }
         let extras = view.extras;
         let fog = extras
             .fog
@@ -220,6 +261,11 @@ impl TflLook {
         }
     }
 
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(crate) fn view(&self) -> &ViewSettings {
+        &self.view
+    }
+
     pub(crate) fn detail_shadows(&self) -> bool {
         self.view.extras.detail_shadows
     }
@@ -241,6 +287,7 @@ impl TflLook {
                 enabled: true,
                 lights,
             }),
+            fire_lights: &[],
         }
     }
 }
@@ -1040,6 +1087,11 @@ impl TflScene {
         });
     }
 
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(crate) fn has_water(&self) -> bool {
+        self.water.is_some()
+    }
+
     pub(super) fn follow_soft_edge(&mut self, device: &wgpu::Device, (w, h): (u32, u32)) {
         if !self.look.view.reflection_soft_edge {
             self.reflection_edge = None;
@@ -1063,6 +1115,11 @@ impl TflScene {
                 ));
             }
         }
+    }
+
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(crate) fn framed_objects(&self) -> Vec<(usize, bool)> {
+        self.framed.iter().map(|f| (f.object, f.frame)).collect()
     }
 
     pub(crate) fn set_markers(
@@ -1392,11 +1449,13 @@ impl TflScene {
                 reflections: &self.model_reflections,
                 soft_edge: self.reflection_edge.as_ref().map(|(_, edge)| edge),
                 translucent: &self.translucent_batch,
+                device: None,
             },
             encoder,
             targets,
             self.ground.as_ref().map(|g| &g.texture.bind_group),
             self.water.as_ref().map(crate::tfl_water::TflWater::shading),
+            None,
             WorldPasses {
                 rule: RULES.pass,
                 clear: wgpu::Color::BLACK,
@@ -1773,4 +1832,50 @@ pub(super) fn headless_tfl_controls(args: &Args) -> crate::controls::Controls {
         crate::controls::Controls::tfl_with_override,
     )
     .0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_enhancement_pack(dir: &std::path::Path, file_name: &str) {
+        let mut header = [0u8; mandrake_tag::header::SBMonoHeader::SIZE];
+        header[0..2].copy_from_slice(&6i16.to_be_bytes());
+        std::fs::write(dir.join(file_name), header).unwrap();
+    }
+
+    #[test]
+    fn tfl_enhancement_packs_respect_explicit_list_and_auto_discover() {
+        let root =
+            std::env::temp_dir().join(format!("mandrake-tfl-enh-packs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tags = root.join("tags");
+        let plugins = root.join("plugins");
+        std::fs::create_dir_all(&tags).unwrap();
+        std::fs::create_dir_all(&plugins).unwrap();
+        let archive = tags.join("international large install");
+        write_enhancement_pack(&plugins, "Alpha Pack");
+        write_enhancement_pack(&plugins, "Beta Pack");
+
+        let auto = resolve_tfl_enhancement_packs(&archive, &[], &[]);
+        let auto_names: Vec<&str> = auto.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(auto_names, vec!["Alpha Pack", "Beta Pack"]);
+
+        let explicit = resolve_tfl_enhancement_packs(&archive, &[], &["Beta Pack".to_owned()]);
+        let explicit_names: Vec<&str> = explicit.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(explicit_names, vec!["Beta Pack"]);
+
+        let missing = resolve_tfl_enhancement_packs(&archive, &[], &["No Such Pack".to_owned()]);
+        assert!(missing.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tfl_fire_enhanced_emits_warning_only_when_enabled() {
+        assert!(tfl_fire_enhanced_warning(crate::args::Fire::Off).is_none());
+        let msg = tfl_fire_enhanced_warning(crate::args::Fire::Enhanced)
+            .expect("expected warning for --fire enhanced in TFL");
+        assert!(msg.contains("--fire enhanced"));
+    }
 }

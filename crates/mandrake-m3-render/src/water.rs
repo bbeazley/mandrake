@@ -14,7 +14,7 @@ pub fn m3_cell_render_height(cell: &mandrake_tag::Myth2Cell) -> i32 {
     i32::from(cell.physical_height) + i32::from(cell.model_index) + 1
 }
 
-pub(crate) fn apply_m3_render_heights(
+pub fn apply_m3_render_heights(
     vertices: &mut [mandrake_render::TerrainVertex],
     mesh: &mandrake_tag::MeshTag,
 ) {
@@ -90,6 +90,16 @@ pub struct M3WaterUniforms {
     pub spec_params: [f32; 4],
     pub layer_scale_scroll: [[f32; 4]; 4],
     pub layer_wobble: [[f32; 4]; 4],
+}
+
+fn apply_light_to_water_uniforms(uniforms: &mut M3WaterUniforms, light: &M3GlobalLight) {
+    let sun_xz = normalize_vec2([light.sun_dir[0], light.sun_dir[2]], [1.0, 0.0]);
+    uniforms.sun_dir_time[0] = sun_xz[0];
+    uniforms.sun_dir_time[1] = light.sun_dir[1];
+    uniforms.sun_dir_time[2] = sun_xz[1];
+    uniforms.sun_color_flags[0] = light.sun_color[0];
+    uniforms.sun_color_flags[1] = light.sun_color[1];
+    uniforms.sun_color_flags[2] = light.sun_color[2];
 }
 
 pub struct M3WaterRenderer {
@@ -499,6 +509,15 @@ impl M3WaterRenderer {
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
     }
 
+    pub fn update_light(&mut self, queue: &wgpu::Queue, light: &M3GlobalLight) {
+        apply_light_to_water_uniforms(&mut self.uniforms, light);
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
+    }
+
+    pub fn uniforms(&self) -> M3WaterUniforms {
+        self.uniforms
+    }
+
     pub fn patch_ripple_heights(
         &mut self,
         queue: &wgpu::Queue,
@@ -876,5 +895,37 @@ mod tests {
 
         mesh.cells[2].model_index = -512;
         assert!(M3WaterRenderer::mesh_has_render_height_offsets(&mesh));
+    }
+
+    #[test]
+    fn apply_light_to_water_uniforms_updates_sun_and_preserves_time_and_flags() {
+        let mut uniforms = M3WaterUniforms {
+            sun_dir_time: [1.0, 0.5, 0.0, 12.25],
+            sun_color_flags: [0.1, 0.2, 0.3, 1.0],
+            depth_params: [0.2, 0.9, 4.0, 1.0],
+            spec_params: [0.1, 0.8, 0.0, 0.0],
+            layer_scale_scroll: [[0.0; 4]; 4],
+            layer_wobble: [[0.0; 4]; 4],
+        };
+        let light = M3GlobalLight {
+            sun_dir: [3.0, 0.75, 4.0],
+            sun_color: [0.9, 0.6, 0.3],
+            ..Default::default()
+        };
+        apply_light_to_water_uniforms(&mut uniforms, &light);
+        assert!((uniforms.sun_dir_time[0] - 0.6).abs() < 1e-5);
+        assert!((uniforms.sun_dir_time[1] - 0.75).abs() < 1e-5);
+        assert!((uniforms.sun_dir_time[2] - 0.8).abs() < 1e-5);
+        assert_eq!(uniforms.sun_dir_time[3], 12.25);
+        assert_eq!(uniforms.sun_color_flags, [0.9, 0.6, 0.3, 1.0]);
+
+        let zenith = M3GlobalLight {
+            sun_dir: [0.0, 1.0, 0.0],
+            sun_color: [0.2, 0.4, 0.8],
+            ..Default::default()
+        };
+        apply_light_to_water_uniforms(&mut uniforms, &zenith);
+        assert_eq!(uniforms.sun_dir_time, [1.0, 1.0, 0.0, 12.25]);
+        assert_eq!(uniforms.sun_color_flags, [0.2, 0.4, 0.8, 1.0]);
     }
 }

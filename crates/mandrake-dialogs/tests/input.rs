@@ -96,6 +96,7 @@ impl Rig {
             events,
             sound_busy: false,
             shift_held: self.shift_held,
+            ctrl_held: false,
         };
         self.front_end.frame(&Screen::MainMenu(&self.menu), &input)
     }
@@ -141,7 +142,10 @@ fn a_press_and_release_inside_is_the_action_after_a_tick() {
     rig.now_ms += 34;
     assert_eq!(
         rig.frame(&[]).actions,
-        [Action::NewGame { all_levels: false }]
+        [Action::NewGame {
+            all_levels: false,
+            include_secret: false
+        }]
     );
     rig.now_ms += 34;
     assert!(rig.frame(&[]).actions.is_empty(), "only once");
@@ -153,7 +157,10 @@ fn shift_at_that_moment_asks_for_all_levels() {
     rig.shift_held = true;
     assert_eq!(
         rig.run(&[to(NEW_GAME), DOWN, UP]),
-        [Action::NewGame { all_levels: true }]
+        [Action::NewGame {
+            all_levels: true,
+            include_secret: false
+        }]
     );
 }
 
@@ -182,7 +189,13 @@ fn it_follows_the_mouse_out_and_back_in() {
     assert!(!pressed(&rig));
     rig.frame(&[to(NEW_GAME)]);
     assert!(pressed(&rig));
-    assert_eq!(rig.run(&[UP]), [Action::NewGame { all_levels: false }]);
+    assert_eq!(
+        rig.run(&[UP]),
+        [Action::NewGame {
+            all_levels: false,
+            include_secret: false
+        }]
+    );
 }
 
 #[test]
@@ -217,7 +230,10 @@ fn enabled_follows_the_session_and_drops_a_press() {
     rig.frame(&[]);
     assert_eq!(
         rig.run(&[DOWN, UP]),
-        [Action::NewGame { all_levels: false }]
+        [Action::NewGame {
+            all_levels: false,
+            include_secret: false
+        }]
     );
 }
 
@@ -255,7 +271,10 @@ fn alt_and_a_letter_press_a_button() {
     let mut rig = Rig::new();
     assert_eq!(
         rig.run(&[key(UiKey::Char('n'), true)]),
-        [Action::NewGame { all_levels: false }]
+        [Action::NewGame {
+            all_levels: false,
+            include_secret: false
+        }]
     );
     assert_eq!(rig.run(&[key(UiKey::Char('t'), true)]), [Action::Tutorial]);
     assert_eq!(rig.run(&[key(UiKey::Char('q'), true)]), [Action::Quit]);
@@ -295,7 +314,10 @@ fn input_waits_while_a_press_runs_out() {
     let mut rig = Rig::new();
     assert_eq!(
         rig.run(&[to(NEW_GAME), DOWN, UP, key(UiKey::Escape, false), DOWN, UP]),
-        [Action::NewGame { all_levels: false }]
+        [Action::NewGame {
+            all_levels: false,
+            include_secret: false
+        }]
     );
 }
 
@@ -316,6 +338,7 @@ fn the_pointer_maps_through_the_fit() {
             events: &events,
             sound_busy: false,
             shift_held: false,
+            ctrl_held: false,
         };
         rig.front_end.frame(&Screen::MainMenu(&rig.menu), &input);
         rig.now_ms = 34;
@@ -325,10 +348,17 @@ fn the_pointer_maps_through_the_fit() {
             events: &[],
             sound_busy: false,
             shift_held: false,
+            ctrl_held: false,
         };
         rig.front_end.frame(&Screen::MainMenu(&rig.menu), &input)
     };
-    assert_eq!(out.actions, [Action::NewGame { all_levels: false }]);
+    assert_eq!(
+        out.actions,
+        [Action::NewGame {
+            all_levels: false,
+            include_secret: false
+        }]
+    );
 }
 
 #[test]
@@ -346,6 +376,7 @@ fn music_begins_when_nothing_is_playing() {
             events: &[],
             sound_busy: busy,
             shift_held: false,
+            ctrl_held: false,
         };
         rig.front_end.frame(&Screen::MainMenu(&rig.menu), &input)
     };
@@ -369,6 +400,7 @@ fn a_change_of_screen_closes_the_dialog() {
         events: &[],
         sound_busy: false,
         shift_held: false,
+        ctrl_held: false,
     };
     rig.front_end.frame(&Screen::Quit, &input);
     assert!(rig.front_end.stack().is_empty());

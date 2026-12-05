@@ -709,6 +709,48 @@ fn shade_sprite(in: VertexOutput) -> vec4<f32> {
             }
         }
         color = vec4<f32>(lit_color, color.a);
+    } else if (scene.light_params.y != 0u && (in.flags & 192u) == 0u) {
+        let count = min(scene.light_params.x, 16u);
+        var bounce = vec3<f32>(0.0);
+        for (var i = 0u; i < count; i = i + 1u) {
+            let light = scene.lights[i];
+            let radius = light.pos.w;
+            let delta = light.pos.xyz - in.world_pos;
+            let d2 = dot(delta, delta);
+            let r2 = radius * radius;
+            if (d2 < r2 && radius > 0.0) {
+                let d = sqrt(d2);
+                let norm_d = 1.0 - d / radius;
+                let atten = (norm_d * norm_d) / (1.0 + 0.09 * d2);
+                bounce += light.color.rgb * (light.color.w * atten);
+            }
+        }
+        let straight = color.rgb / max(color.a, 1.0e-4);
+        if ((in.flags & 2u) != 0u) {
+            let v_bottom = select(
+                clamp(in.uv.y, 0.0, 1.0),
+                1.0 - clamp(in.uv.y, 0.0, 1.0),
+                (in.flags & 65536u) != 0u,
+            );
+            let under_weight = smoothstep(0.15, 0.90, v_bottom);
+            let under_glow = bounce * vec3<f32>(1.0, 0.74, 0.42) * (0.16 + 0.84 * under_weight) * 1.10;
+            let lit_straight = clamp(
+                straight + under_glow / (vec3<f32>(1.0) + under_glow * 0.58),
+                vec3<f32>(0.0),
+                vec3<f32>(1.0),
+            );
+            color = vec4<f32>(lit_straight * color.a, color.a);
+        } else {
+            let luma = dot(straight, vec3<f32>(0.299, 0.587, 0.114));
+            let albedo_response = straight * 0.85 + vec3<f32>(luma * 0.15);
+            let added = bounce * albedo_response * 0.92;
+            let lit_straight = clamp(
+                straight + added / (vec3<f32>(1.0) + added * 0.65),
+                vec3<f32>(0.0),
+                vec3<f32>(1.0),
+            );
+            color = vec4<f32>(lit_straight * color.a, color.a);
+        }
     }
     let height_fog_after = SPRITE_HEIGHT_FOG_AFTER && scene.fog_height.x != 0.0;
     if ((scene.fog.a != 0.0 || scene.fog_height.x != 0.0) && !height_fog_after) {

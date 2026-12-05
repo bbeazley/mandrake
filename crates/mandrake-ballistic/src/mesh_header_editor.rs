@@ -1,0 +1,943 @@
+use std::collections::BTreeMap;
+
+use egui::{Color32, RichText};
+use mandrake_common::FourCC;
+use mandrake_tag::m3::{M3EditableMesh, M3MeshHeader};
+use mandrake_tag::mesh::MeshFog;
+
+use crate::catalog::TagCatalog;
+use crate::defaults::validate_fourcc_input;
+use crate::project::PluginProject;
+
+pub const MESH_FLAG_DEFS: &[(u32, &str)] = &[
+    (1 << 16, "Single Player Entry Point"),
+    (1 << 17, "Supports Unit Trading"),
+    (1 << 18, "Supports Veterans"),
+    (1 << 19, "Limited Terrain Visibility"),
+    (1 << 20, "Complete"),
+    (1 << 21, "Can Be Used By Demo"),
+    (1 << 22, "Leaves Overhead Map Closed"),
+    (1 << 23, "Training Map"),
+    (1 << 24, "Can Catch Fire"),
+    (1 << 25, "Indoor Map"),
+    (1 << 26, "Terrain-Following Camera"),
+    (1 << 27, "Overhead Map Doesn't Scroll"),
+];
+
+pub const GAME_SCORING_FLAG_DEFS: &[(u32, &str)] = &[
+    (1 << 0, "Body Count (Attrition)"),
+    (1 << 1, "Steal the Bacon"),
+    (1 << 2, "Last Man on the Hill"),
+    (1 << 3, "Scavenger Hunt"),
+    (1 << 4, "Flag Rally"),
+    (1 << 5, "Capture the Flag"),
+    (1 << 6, "Balls on Parade"),
+    (1 << 7, "Territories"),
+    (1 << 8, "Captures"),
+    (1 << 9, "King of the Hill"),
+    (1 << 10, "Stampede (Cattle Drive)"),
+    (1 << 11, "Assassin"),
+    (1 << 12, "Hunting"),
+    (1 << 13, "Custom"),
+];
+
+#[derive(Clone, Debug)]
+pub struct TagCandidate {
+    pub id: FourCC,
+    pub name: String,
+    pub from_project: bool,
+}
+
+pub fn collect_tag_candidates(
+    project: &PluginProject,
+    catalog: Option<&TagCatalog>,
+    groups: &[FourCC],
+) -> Vec<TagCandidate> {
+    let mut map: BTreeMap<FourCC, TagCandidate> = BTreeMap::new();
+    if let Some(catalog) = catalog {
+        for &group in groups {
+            for entry in catalog.tags_in_group(group) {
+                map.entry(entry.key.id).or_insert_with(|| TagCandidate {
+                    id: entry.key.id,
+                    name: entry.name.clone(),
+                    from_project: false,
+                });
+            }
+        }
+    }
+    for tag in &project.tags {
+        if groups.contains(&tag.header.tag_type) {
+            map.insert(
+                tag.header.tag_id,
+                TagCandidate {
+                    id: tag.header.tag_id,
+                    name: tag.header.name_as_str().into_owned(),
+                    from_project: true,
+                },
+            );
+        }
+    }
+    let mut list: Vec<TagCandidate> = map.into_values().collect();
+    list.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.id.as_bytes().cmp(b.id.as_bytes()))
+    });
+    list
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_tag_picker(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    value: &mut Option<FourCC>,
+    groups: &[FourCC],
+    project: &PluginProject,
+    catalog: Option<&TagCatalog>,
+    read_only: bool,
+) -> bool {
+    let mut changed = false;
+    let candidates = collect_tag_candidates(project, catalog, groups);
+    let current_label = match *value {
+        Some(id) => {
+            if let Some(found) = candidates.iter().find(|c| c.id == id) {
+                format!("{id} — {}", found.name)
+            } else {
+                format!("{id} (unlisted)")
+            }
+        }
+        None => "(None)".to_owned(),
+    };
+
+    ui.label(label);
+    ui.horizontal(|ui| {
+        let filter_id = ui.make_persistent_id(("tag_picker_filter", id_salt));
+        let manual_id = ui.make_persistent_id(("tag_picker_manual", id_salt));
+        let mut filter_text = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<String>(filter_id).unwrap_or_default());
+        let mut manual_text = ui.ctx().data_mut(|d| {
+            d.get_temp::<String>(manual_id)
+                .unwrap_or_else(|| value.map_or_else(String::new, |id| id.to_string()))
+        });
+
+        ui.add_enabled_ui(!read_only, |ui| {
+            egui::ComboBox::from_id_salt(("tag_picker_combo", id_salt))
+                .width(240.0)
+                .selected_text(&current_label)
+                .show_ui(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut filter_text)
+                            .hint_text("Filter by name or 4CC...")
+                            .desired_width(220.0),
+                    );
+                    let needle = filter_text.trim().to_ascii_lowercase();
+                    ui.separator();
+                    if ui.selectable_label(value.is_none(), "(None)").clicked() {
+                        *value = None;
+                        manual_text.clear();
+                        changed = true;
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for cand in &candidates {
+                                if !needle.is_empty()
+                                    && !cand.name.to_ascii_lowercase().contains(&needle)
+                                    && !cand.id.as_str().to_ascii_lowercase().contains(&needle)
+                                {
+                                    continue;
+                                }
+                                let suffix = if cand.from_project { " [Plugin]" } else { "" };
+                                let text = format!("{} — {}{}", cand.id, cand.name, suffix);
+                                if ui.selectable_label(*value == Some(cand.id), text).clicked() {
+                                    *value = Some(cand.id);
+                                    manual_text = cand.id.to_string();
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut manual_text)
+                    .desired_width(48.0)
+                    .char_limit(4)
+                    .hint_text("4CC"),
+            );
+            if resp.changed() {
+                if manual_text.trim().is_empty() {
+                    if value.is_some() {
+                        *value = None;
+                        changed = true;
+                    }
+                } else if let Ok(fcc) = validate_fourcc_input(&manual_text)
+                    && *value != Some(fcc)
+                {
+                    *value = Some(fcc);
+                    changed = true;
+                }
+            }
+            if ui.small_button("Clear").clicked() && value.is_some() {
+                *value = None;
+                manual_text.clear();
+                changed = true;
+            }
+        });
+
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(filter_id, filter_text);
+            d.insert_temp(manual_id, manual_text);
+        });
+    });
+
+    changed
+}
+
+fn read_optional_raw_fourcc(
+    raw: &[u8; M3MeshHeader::HEADER_SIZE],
+    offset: usize,
+) -> Option<FourCC> {
+    let bytes: [u8; 4] = raw[offset..offset + 4].try_into().ok()?;
+    let v = u32::from_be_bytes(bytes);
+    if v == 0 || v == u32::MAX {
+        None
+    } else {
+        Some(FourCC(bytes))
+    }
+}
+
+fn patch_raw_optional_fourcc(
+    raw: &mut [u8; M3MeshHeader::HEADER_SIZE],
+    offset: usize,
+    value: Option<FourCC>,
+) {
+    match value {
+        Some(fcc) => raw[offset..offset + 4].copy_from_slice(&fcc.0),
+        None => raw[offset..offset + 4].copy_from_slice(&0xffff_ffffu32.to_be_bytes()),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshHeaderDraft {
+    pub header: M3MeshHeader,
+    pub postgame_tag: Option<FourCC>,
+    pub connector_tag: Option<FourCC>,
+    pub environment_texture_tag: Option<FourCC>,
+    pub collapsed_detail_txst: Option<FourCC>,
+    pub ceiling_height_wu: f32,
+    pub fog_color_rgb: [f32; 3],
+    pub fog_density: f32,
+    pub dirty: bool,
+}
+
+impl MeshHeaderDraft {
+    pub fn from_editable(editable: &M3EditableMesh) -> Self {
+        let fog = editable.mesh.landscape_shading.fog;
+        let ceiling_raw =
+            i16::from_be_bytes([editable.raw_header[0x70], editable.raw_header[0x71]]);
+        Self {
+            header: editable.header.clone(),
+            postgame_tag: editable.mesh.postgame_tag,
+            connector_tag: read_optional_raw_fourcc(&editable.raw_header, 0x48),
+            environment_texture_tag: read_optional_raw_fourcc(&editable.raw_header, 0x208),
+            collapsed_detail_txst: read_optional_raw_fourcc(&editable.raw_header, 0x214),
+            ceiling_height_wu: f32::from(ceiling_raw) / 512.0,
+            fog_color_rgb: [
+                f32::from(fog.color[0]) / 65535.0,
+                f32::from(fog.color[1]) / 65535.0,
+                f32::from(fog.color[2]) / 65535.0,
+            ],
+            fog_density: fog.density(),
+            dirty: false,
+        }
+    }
+
+    pub fn apply_to_editable(&self, editable: &mut M3EditableMesh) {
+        editable.header = self.header.clone();
+        editable.mesh.landscape_tag = self.header.terrain_txst.unwrap_or(FourCC([0xff; 4]));
+        editable.mesh.media_tag = self.header.media_tag.unwrap_or(FourCC([0xff; 4]));
+        editable.mesh.string_list_tag = self.header.string_list_tag;
+        editable.mesh.overhead_tag = self.header.overhead_map_tag;
+        editable.mesh.postgame_tag = self.postgame_tag;
+        editable.mesh.next_mesh_id = self.header.next_mesh;
+
+        let fog_r = (self.fog_color_rgb[0].clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let fog_g = (self.fog_color_rgb[1].clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let fog_b = (self.fog_color_rgb[2].clamp(0.0, 1.0) * 65535.0).round() as u16;
+        editable.mesh.landscape_shading.fog = MeshFog {
+            color: [fog_r, fog_g, fog_b],
+            density_bits: self.fog_density.max(0.0).to_bits(),
+        };
+
+        let ceiling_fixed = (self.ceiling_height_wu * 512.0)
+            .round()
+            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        editable.raw_header[0x70..0x72].copy_from_slice(&ceiling_fixed.to_be_bytes());
+        editable.raw_header[0x200..0x202].copy_from_slice(&0xfedcu16.to_be_bytes());
+        patch_raw_optional_fourcc(&mut editable.raw_header, 0x48, self.connector_tag);
+        patch_raw_optional_fourcc(
+            &mut editable.raw_header,
+            0x208,
+            self.environment_texture_tag,
+        );
+        patch_raw_optional_fourcc(&mut editable.raw_header, 0x214, self.collapsed_detail_txst);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshHeaderSection {
+    Environment,
+    StoryAndUi,
+    BoundsAndFog,
+    FlagsAndScoring,
+    Prologue,
+}
+
+#[derive(Clone, Debug)]
+pub struct MeshHeaderModalState {
+    pub mesh_key: crate::catalog::TagKey,
+    pub draft: MeshHeaderDraft,
+    pub section: MeshHeaderSection,
+}
+
+impl MeshHeaderModalState {
+    pub fn new(mesh_key: crate::catalog::TagKey, editable: &M3EditableMesh) -> Self {
+        Self {
+            mesh_key,
+            draft: MeshHeaderDraft::from_editable(editable),
+            section: MeshHeaderSection::Environment,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshHeaderModalAction {
+    None,
+    Apply,
+    ApplyAndClose,
+    Cancel,
+}
+
+pub fn render_mesh_header_window(
+    ctx: &egui::Context,
+    state: &mut MeshHeaderModalState,
+    project: &PluginProject,
+    catalog: Option<&TagCatalog>,
+    read_only: bool,
+) -> MeshHeaderModalAction {
+    let mut action = MeshHeaderModalAction::None;
+    let mut open = true;
+
+    egui::Window::new(format!("Mesh Header / Terrain — {}", state.mesh_key))
+        .open(&mut open)
+        .default_width(720.0)
+        .default_height(560.0)
+        .resizable(true)
+        .show(ctx, |ui| {
+            if read_only {
+                ui.colored_label(
+                    Color32::from_rgb(240, 196, 98),
+                    "Read-only base/patch mesh. Copy the mesh into the active plugin to save changes.",
+                );
+                ui.add_space(4.0);
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(
+                    &mut state.section,
+                    MeshHeaderSection::Environment,
+                    "Terrain & Environment",
+                );
+                ui.selectable_value(
+                    &mut state.section,
+                    MeshHeaderSection::StoryAndUi,
+                    "Text, UI & Audio",
+                );
+                ui.selectable_value(
+                    &mut state.section,
+                    MeshHeaderSection::BoundsAndFog,
+                    "Bounds, Teams & Fog",
+                );
+                ui.selectable_value(
+                    &mut state.section,
+                    MeshHeaderSection::FlagsAndScoring,
+                    "Flags & Game Scoring",
+                );
+                ui.selectable_value(
+                    &mut state.section,
+                    MeshHeaderSection::Prologue,
+                    "Prologue & Cutscenes",
+                );
+            });
+            ui.separator();
+
+            let mut changed = false;
+            let body_h = (ui.available_height() - 42.0).max(160.0);
+            egui::ScrollArea::vertical()
+                .max_height(body_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| match state.section {
+                    MeshHeaderSection::Environment => {
+                        egui::Grid::new("mh_env_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_terrain_txst",
+                                    "Landscape Colormap (txst)",
+                                    &mut state.draft.header.terrain_txst,
+                                    &[FourCC(*b"txst")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_detail_txst",
+                                    "Detail Texture Stack (txst)",
+                                    &mut state.draft.header.detail_txst,
+                                    &[FourCC(*b"txst")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_collapsed_txst",
+                                    "Collapsed Detail Stack (txst)",
+                                    &mut state.draft.collapsed_detail_txst,
+                                    &[FourCC(*b"txst")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_env_txst",
+                                    "Environment Map (txst)",
+                                    &mut state.draft.environment_texture_tag,
+                                    &[FourCC(*b"txst")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_grsp",
+                                    "Ground Sprites (grsp)",
+                                    &mut state.draft.header.ground_sprites_tag,
+                                    &[FourCC(*b"grsp")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_medi",
+                                    "Media / Water (medi)",
+                                    &mut state.draft.header.media_tag,
+                                    &[FourCC(*b"medi")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_glli",
+                                    "Global Lighting (glli)",
+                                    &mut state.draft.header.global_lighting_tag,
+                                    &[FourCC(*b"glli")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_weather",
+                                    "Weather / Particle (part)",
+                                    &mut state.draft.header.weather_tag,
+                                    &[FourCC(*b"part")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_amso",
+                                    "Ambient Sound (amso)",
+                                    &mut state.draft.header.ambient_sound_tag,
+                                    &[FourCC(*b"amso")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_wind",
+                                    "Wind (wind)",
+                                    &mut state.draft.header.wind_tag,
+                                    &[FourCC(*b"wind")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_conn",
+                                    "Connector / Fence (conn)",
+                                    &mut state.draft.connector_tag,
+                                    &[FourCC(*b"conn")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                            });
+                    }
+                    MeshHeaderSection::StoryAndUi => {
+                        egui::Grid::new("mh_ui_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_stli",
+                                    "String List / Map Name (stli)",
+                                    &mut state.draft.header.string_list_tag,
+                                    &[FourCC(*b"stli")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_hints_stli",
+                                    "Hints String List (stli)",
+                                    &mut state.draft.header.hints_stli,
+                                    &[FourCC(*b"stli")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_journal_text",
+                                    "Map Description / Story (text)",
+                                    &mut state.draft.header.journal_text_tag,
+                                    &[FourCC(*b"text")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_overhead",
+                                    "Overhead Map (.256 / txst)",
+                                    &mut state.draft.header.overhead_map_tag,
+                                    &[FourCC(*b".256"), FourCC(*b"txst")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_map_art",
+                                    "Map Art / Pregame (.256 / txst)",
+                                    &mut state.draft.header.map_art_tag,
+                                    &[FourCC(*b".256"), FourCC(*b"txst")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_postgame",
+                                    "Postgame Collection (.256)",
+                                    &mut state.draft.postgame_tag,
+                                    &[FourCC(*b".256")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_level_pic",
+                                    "Level Picture (.256)",
+                                    &mut state.draft.header.level_picture_256,
+                                    &[FourCC(*b".256")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_next_mesh",
+                                    "Next Mesh (mesh)",
+                                    &mut state.draft.header.next_mesh,
+                                    &[FourCC(*b"mesh")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_narration",
+                                    "Narration Audio (soun)",
+                                    &mut state.draft.header.narration_audio,
+                                    &[FourCC(*b"soun")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_vic_jpeg",
+                                    "Victory Image (jpeg)",
+                                    &mut state.draft.header.victory_jpeg,
+                                    &[FourCC(*b"jpeg")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_def_jpeg",
+                                    "Defeat Image (jpeg)",
+                                    &mut state.draft.header.defeat_jpeg,
+                                    &[FourCC(*b"jpeg")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_vic_text",
+                                    "Victory Text (text)",
+                                    &mut state.draft.header.victory_text,
+                                    &[FourCC(*b"text")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_def_text",
+                                    "Defeat Text (text)",
+                                    &mut state.draft.header.defeat_text,
+                                    &[FourCC(*b"text")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_vic_audio",
+                                    "Victory Audio",
+                                    &mut state.draft.header.victory_audio,
+                                    &[FourCC(*b"soun"), FourCC(*b"quik")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                                changed |= render_tag_picker(
+                                    ui,
+                                    "mh_def_audio",
+                                    "Defeat Audio",
+                                    &mut state.draft.header.defeat_audio,
+                                    &[FourCC(*b"soun"), FourCC(*b"quik")],
+                                    project,
+                                    catalog,
+                                    read_only,
+                                );
+                                ui.end_row();
+                            });
+                    }
+                    MeshHeaderSection::BoundsAndFog => {
+                        ui.add_enabled_ui(!read_only, |ui| {
+                            ui.label(RichText::new("Edge Buffer Zones (Cells)").strong());
+                            egui::Grid::new("mh_edge_grid")
+                                .num_columns(4)
+                                .spacing([10.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label("Top");
+                                    changed |= ui
+                                        .add(
+                                            egui::DragValue::new(
+                                                &mut state.draft.header.edge_margins[0],
+                                            )
+                                            .range(0..=256),
+                                        )
+                                        .changed();
+                                    ui.label("Bottom");
+                                    changed |= ui
+                                        .add(
+                                            egui::DragValue::new(
+                                                &mut state.draft.header.edge_margins[2],
+                                            )
+                                            .range(0..=256),
+                                        )
+                                        .changed();
+                                    ui.end_row();
+
+                                    ui.label("Left");
+                                    changed |= ui
+                                        .add(
+                                            egui::DragValue::new(
+                                                &mut state.draft.header.edge_margins[1],
+                                            )
+                                            .range(0..=256),
+                                        )
+                                        .changed();
+                                    ui.label("Right");
+                                    changed |= ui
+                                        .add(
+                                            egui::DragValue::new(
+                                                &mut state.draft.header.edge_margins[3],
+                                            )
+                                            .range(0..=256),
+                                        )
+                                        .changed();
+                                    ui.end_row();
+                                });
+
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Teams & World Limits").strong());
+                            egui::Grid::new("mh_teams_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label("Starting Locations (Teams)");
+                                    changed |= ui
+                                        .add(
+                                            egui::DragValue::new(
+                                                &mut state.draft.header.starting_locations,
+                                            )
+                                            .range(1..=16),
+                                        )
+                                        .changed();
+                                    ui.end_row();
+
+                                    ui.label("Ceiling Height (WU)");
+                                    changed |= ui
+                                        .add(
+                                            egui::DragValue::new(&mut state.draft.ceiling_height_wu)
+                                                .speed(0.25)
+                                                .range(-63.0..=63.0),
+                                        )
+                                        .changed();
+                                    ui.end_row();
+                                });
+
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Distance Fog").strong());
+                            egui::Grid::new("mh_fog_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label("Fog Color");
+                                    changed |= ui
+                                        .color_edit_button_rgb(&mut state.draft.fog_color_rgb)
+                                        .changed();
+                                    ui.end_row();
+
+                                    ui.label("Fog Density (per cell)");
+                                    let mut density_per_cell = state.draft.fog_density * 512.0;
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut density_per_cell, 0.0..=0.1)
+                                                .fixed_decimals(4),
+                                        )
+                                        .changed()
+                                    {
+                                        state.draft.fog_density = density_per_cell / 512.0;
+                                        changed = true;
+                                    }
+                                    ui.end_row();
+                                });
+                        });
+                    }
+                    MeshHeaderSection::FlagsAndScoring => {
+                        ui.add_enabled_ui(!read_only, |ui| {
+                            ui.columns(2, |cols| {
+                                cols[0].label(RichText::new("Mesh Flags").strong());
+                                for &(bit, label) in MESH_FLAG_DEFS {
+                                    let mut on = (state.draft.header.flags & bit) != 0;
+                                    if cols[0].checkbox(&mut on, label).changed() {
+                                        if on {
+                                            state.draft.header.flags |= bit;
+                                        } else {
+                                            state.draft.header.flags &= !bit;
+                                        }
+                                        changed = true;
+                                    }
+                                }
+
+                                cols[1].label(RichText::new("Game Scoring Types").strong());
+                                for &(bit, label) in GAME_SCORING_FLAG_DEFS {
+                                    let mut on = (state.draft.header.flags & bit) != 0;
+                                    if cols[1].checkbox(&mut on, label).changed() {
+                                        if on {
+                                            state.draft.header.flags |= bit;
+                                        } else {
+                                            state.draft.header.flags &= !bit;
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    MeshHeaderSection::Prologue => {
+                        ui.add_enabled_ui(!read_only, |ui| {
+                            ui.label(RichText::new("Briefing / Prologue Controls").strong());
+                            egui::Grid::new("mh_prologue_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label("Briefing Map X");
+                                    changed |= ui
+                                        .add(egui::DragValue::new(
+                                            &mut state.draft.header.briefing_map_x,
+                                        ))
+                                        .changed();
+                                    ui.end_row();
+
+                                    ui.label("Briefing Map Y");
+                                    changed |= ui
+                                        .add(egui::DragValue::new(
+                                            &mut state.draft.header.briefing_map_y,
+                                        ))
+                                        .changed();
+                                    ui.end_row();
+
+                                    ui.label("Zoom Duration (seconds)");
+                                    let mut zoom_sec =
+                                        (state.draft.header.briefing_zoom_duration_fp as f32)
+                                            / 65536.0;
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut zoom_sec)
+                                                .speed(0.05)
+                                                .range(0.0..=120.0),
+                                        )
+                                        .changed()
+                                    {
+                                        state.draft.header.briefing_zoom_duration_fp =
+                                            (zoom_sec * 65536.0).round() as i32;
+                                        changed = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("Campaign Flags");
+                                    changed |= ui
+                                        .add(egui::DragValue::new(
+                                            &mut state.draft.header.campaign_flags,
+                                        ))
+                                        .changed();
+                                    ui.end_row();
+                                });
+
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Cutscenes").strong());
+                            egui::Grid::new("mh_cutscenes_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 6.0])
+                                .show(ui, |ui| {
+                                    changed |= render_tag_picker(
+                                        ui,
+                                        "mh_pre_cut_0",
+                                        "Pre-Briefing Cutscene 1",
+                                        &mut state.draft.header.pre_briefing_cutscenes[0],
+                                        &[FourCC(*b"quik")],
+                                        project,
+                                        catalog,
+                                        read_only,
+                                    );
+                                    ui.end_row();
+                                    changed |= render_tag_picker(
+                                        ui,
+                                        "mh_pre_cut_1",
+                                        "Pre-Briefing Cutscene 2",
+                                        &mut state.draft.header.pre_briefing_cutscenes[1],
+                                        &[FourCC(*b"quik")],
+                                        project,
+                                        catalog,
+                                        read_only,
+                                    );
+                                    ui.end_row();
+                                    changed |= render_tag_picker(
+                                        ui,
+                                        "mh_post_cut",
+                                        "Post-Briefing Cutscene",
+                                        &mut state.draft.header.post_briefing_cutscene,
+                                        &[FourCC(*b"quik")],
+                                        project,
+                                        catalog,
+                                        read_only,
+                                    );
+                                    ui.end_row();
+                                });
+                        });
+                    }
+                });
+
+            if changed {
+                state.draft.dirty = true;
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!read_only, egui::Button::new("Apply"))
+                    .clicked()
+                {
+                    action = MeshHeaderModalAction::Apply;
+                }
+                if ui
+                    .add_enabled(!read_only, egui::Button::new("OK"))
+                    .clicked()
+                {
+                    action = MeshHeaderModalAction::ApplyAndClose;
+                }
+                if ui.button("Cancel").clicked() {
+                    action = MeshHeaderModalAction::Cancel;
+                }
+                if state.draft.dirty {
+                    ui.colored_label(Color32::from_rgb(245, 200, 90), "Unsaved changes");
+                }
+            });
+        });
+
+    if !open && action == MeshHeaderModalAction::None {
+        action = MeshHeaderModalAction::Cancel;
+    }
+    action
+}

@@ -1,0 +1,11 @@
+[package]
+name = "mandrake-mov"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust QuickTime .mov / ISO-BMFF cutscene decoder (mp4v, AAC-LC, PCM)"
+
+[dependencies]
+
+[dev-dependencies]
+mandrake-common.workspace = true

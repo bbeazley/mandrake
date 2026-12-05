@@ -758,10 +758,6 @@ impl TflHud {
         shows
     }
 
-    pub(crate) fn sketch_points(&self) -> &[u16] {
-        self.map.as_ref().map_or(&[], |m| m.sketch())
-    }
-
     pub(crate) fn set_selection(&mut self, selection: Option<TflSelection>) {
         if self.selection == selection {
             return;
@@ -807,11 +803,6 @@ impl TflHud {
             &mut self.selection_texts,
         );
         self.set_selection(selection);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn selection(&self) -> Option<&TflSelection> {
-        self.selection.as_ref()
     }
 
     pub(crate) fn update(&mut self, view: &WorldView) {
@@ -957,12 +948,6 @@ impl TflHud {
         if fade.is_none() {
             self.speed_popup = None;
         }
-    }
-
-    pub(crate) fn speed_popup_text(&self) -> Option<(&[u8], &[u8])> {
-        self.speed_popup_fade?;
-        let p = self.speed_popup.as_ref()?;
-        Some((&p.title, &p.text))
     }
 
     fn speed_popup_layer(&self, size: (i32, i32)) -> Option<(Rect, Bitmap32)> {

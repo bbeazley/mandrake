@@ -27,8 +27,10 @@ use crate::scenery_billboards::ObjectShadow;
 use crate::sprite_manager::ClientSpriteManager;
 use crate::ui_scale::{Sampling, UiFilter};
 use crate::unit_anim::UnitAnimator;
-use crate::unit_billboards::generate_unit_billboards;
+use crate::unit_billboards::generate_unit_billboards_with_fire;
 use crate::world_view::{ClientRules, WorldView};
+use mandrake_common::LocalRandom;
+use mandrake_render::fire::{FireDistortion, FireEmber, FireShading};
 use mandrake_render::water::WaterShading;
 use mandrake_render::{
     BillboardRenderer, ModelMesh, ModelRenderer, ReflectionBatch, ReflectionEdge, TerrainMesh,
@@ -36,7 +38,6 @@ use mandrake_render::{
 };
 use mandrake_sim::Simulation;
 use mandrake_tag::MeshTag;
-use mandrake_tag::sound_manager::LocalRandom;
 use mandrake_view::view_region::{RegionView, ViewRegion};
 use mandrake_view::{
     billboard::{BillboardInstance, SpritePassOrder},
@@ -98,7 +99,7 @@ fn myth2_sprites(
     let (region_view, view_region) = f.region;
     let fraction = f.v.animator.fraction();
     let aspect = f.v.size.0 as f32 / f.v.size.1 as f32;
-    let (units, unit_shadows) = generate_unit_billboards(
+    let (units, unit_shadows) = generate_unit_billboards_with_fire(
         f.v.mesh_tag,
         f.v.world,
         f.v.camera,
@@ -107,6 +108,7 @@ fn myth2_sprites(
         f.v.size,
         f.v.interface,
         view_region,
+        f.v.fire_enhanced,
     );
     objects.extend(units);
     shadows.extend(unit_shadows);
@@ -150,6 +152,7 @@ fn myth2_sprites(
             f.sprite_mgr,
             f.v.camera,
             f.v.mesh_tag,
+            f.v.fire_enhanced,
         ),
         lightning: lightning_billboards(
             f.lightning,
@@ -214,6 +217,10 @@ pub(crate) struct Myth2View<'a> {
     pub(crate) sprite_filter: Option<UiFilter>,
     pub(crate) fog: (&'a MapFog, f32),
     pub(crate) lighting: Option<Myth2Lighting<'a>>,
+    pub(crate) fire_enhanced: bool,
+    pub(crate) fire_time: f32,
+    pub(crate) fire_paused: bool,
+    pub(crate) fire_static_lights: &'a [mandrake_render::PointLight],
 }
 
 pub(crate) struct Myth2Gpu<'g, 'a> {
@@ -230,6 +237,7 @@ pub(crate) struct Myth2Gpu<'g, 'a> {
     pub(crate) reflection_batch: &'g mut ReflectionBatch,
     pub(crate) translucent_batch: &'g mut TranslucentBatch,
     pub(crate) reflection_edge: Option<&'g ReflectionEdge>,
+    pub(crate) fire_state: Option<&'g mut crate::fire_fx::FireFxState>,
 }
 
 pub(crate) struct WorldFeed<'f> {
@@ -260,6 +268,7 @@ pub(crate) struct WorldGpu<'g> {
     pub(crate) reflections: &'g ReflectionBatch,
     pub(crate) soft_edge: Option<&'g ReflectionEdge>,
     pub(crate) translucent: &'g TranslucentBatch,
+    pub(crate) device: Option<&'g wgpu::Device>,
 }
 
 pub(crate) struct WorldFrame<'a> {
@@ -306,6 +315,7 @@ impl<'a> WorldFrame<'a> {
         targets: &WorldTargets<'_>,
         landscape: Option<&wgpu::BindGroup>,
         water: Option<&WaterShading>,
+        fire: Option<&FireShading>,
         passes: WorldPasses,
         timer: Option<&GpuTimer>,
     ) {
@@ -335,6 +345,8 @@ impl<'a> WorldFrame<'a> {
                 reflection_draws,
                 soft_edge: gpu.soft_edge,
                 water,
+                fire,
+                device: gpu.device,
                 opaque_models: &self.models.opaque,
                 translucent: gpu.translucent,
                 translucent_draws: &self.models.translucent,
@@ -345,10 +357,24 @@ impl<'a> WorldFrame<'a> {
     }
 }
 
+fn combined_scenery_lights(
+    static_lights: &[mandrake_render::PointLight],
+    scenery_shadows: &[ObjectShadow],
+    sim: &Simulation,
+    frame: mandrake_view::model_surfaces::WorldFrame,
+) -> Vec<mandrake_render::PointLight> {
+    let mut lights = Vec::with_capacity(static_lights.len());
+    lights.extend_from_slice(static_lights);
+    crate::lighting::extract_torch_lights_into(scenery_shadows, sim, frame, &mut lights);
+    lights
+}
+
 pub(crate) struct Myth2World<'a> {
     pub(crate) region_view: Option<RegionView>,
     pub(crate) view_region: Option<ViewRegion>,
     pub(crate) frame: WorldFrame<'a>,
+    pub(crate) fire_embers: Vec<FireEmber>,
+    pub(crate) fire_distortions: Vec<FireDistortion>,
 }
 
 impl<'a> Myth2World<'a> {
@@ -397,13 +423,69 @@ impl<'a> Myth2World<'a> {
             view_region.as_ref(),
             lightning_random,
         );
+        let scenery_lights = if v.fire_enhanced || v.lighting.is_some_and(|l| l.enabled) {
+            let static_lights = if v.fire_enhanced && !v.fire_static_lights.is_empty() {
+                v.fire_static_lights
+            } else {
+                v.lighting.map_or(v.fire_static_lights, |l| l.static_lights)
+            };
+            combined_scenery_lights(
+                static_lights,
+                &scenery_shadows,
+                v.sim,
+                mandrake_view::model_surfaces::WorldFrame::new(
+                    v.mesh_tag.cell_width,
+                    v.mesh_tag.cell_height,
+                ),
+            )
+        } else {
+            Vec::new()
+        };
+        let mut fallback_fire_state = crate::fire_fx::FireFxState::default();
+        let (fire_lights, fire_embers, fire_distortions) = if v.fire_enhanced {
+            let state = gpu
+                .fire_state
+                .as_deref_mut()
+                .unwrap_or(&mut fallback_fire_state);
+            let light_env = crate::fire_fx::FireLightEnvironment::from_scene(
+                v.lighting.map(|l| (l.ambient_tint, l.enabled, l.intensity)),
+                &v.mesh_tag.landscape_shading,
+            );
+            let fx = crate::fire_fx::collect_fire_effects(
+                state,
+                &local_sprites,
+                &v.world.objects,
+                v.sim,
+                (v.mesh_tag.cell_width, v.mesh_tag.cell_height),
+                &scenery_lights,
+                v.camera.target,
+                v.fire_time,
+                v.animator.fraction(),
+                v.fire_paused,
+                light_env,
+            );
+            (fx.lights, fx.embers, fx.distortions)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
         let lights = match v.lighting {
+            Some(l) if l.enabled && v.fire_enhanced => {
+                let legacy = crate::lighting::collect_scene_lights(
+                    &local_sprites,
+                    sprite_mgr,
+                    v.mesh_tag,
+                    v.camera.target,
+                    &[],
+                    l.intensity,
+                );
+                crate::fire_fx::deduplicate_legacy_scene_lights(legacy, &fire_lights)
+            }
             Some(l) if l.enabled => crate::lighting::collect_scene_lights(
                 &local_sprites,
                 sprite_mgr,
                 v.mesh_tag,
-                v.camera.eye_position(),
-                l.static_lights,
+                v.camera.target,
+                &scenery_lights,
                 l.intensity,
             ),
             _ => Vec::new(),
@@ -419,6 +501,7 @@ impl<'a> Myth2World<'a> {
                 enabled: l.enabled,
                 lights: &lights,
             }),
+            fire_lights: &fire_lights,
         };
         let (lists, shadows) = myth2_sprites(
             &Myth2Frame {
@@ -488,6 +571,8 @@ impl<'a> Myth2World<'a> {
             region_view,
             view_region,
             frame,
+            fire_embers,
+            fire_distortions,
         }
     }
 
@@ -499,6 +584,7 @@ impl<'a> Myth2World<'a> {
         targets: &WorldTargets<'_>,
         landscape: Option<&wgpu::BindGroup>,
         water: Option<&WaterShading>,
+        fire: Option<&FireShading>,
         passes: WorldPasses,
         timer: Option<&GpuTimer>,
     ) {
@@ -517,11 +603,13 @@ impl<'a> Myth2World<'a> {
                 reflections: gpu.reflection_batch,
                 soft_edge: gpu.reflection_edge,
                 translucent: gpu.translucent_batch,
+                device: Some(gpu.device),
             },
             encoder,
             targets,
             landscape,
             water,
+            fire,
             passes,
             timer,
         );
@@ -645,5 +733,71 @@ mod tests {
         };
         assert_eq!(sizes(&ClientRules::MYTH2), [1.0, 2.0, 3.0, 4.0, 5.0]);
         assert_eq!(sizes(&ClientRules::TFL), [1.0, 3.0, 2.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn combined_scenery_lights_merges_static_and_dynamic_lighten_without_duplication() {
+        use crate::unit_anim::ShadowSprite;
+        use mandrake_render::PointLight;
+        use mandrake_view::model_surfaces::WorldFrame;
+        use std::sync::Arc;
+
+        let sim = Simulation::new(0);
+        let frame = WorldFrame::new(64, 64);
+        let lighten = ShadowSprite {
+            flags: 1,
+            offset_x: 24 << 16,
+            offset_y: 24 << 16,
+            width: 48,
+            height: 48,
+            pixels: Arc::from([255u8; 4]),
+        };
+        let darken = ShadowSprite {
+            flags: 0,
+            offset_x: 16 << 16,
+            offset_y: 16 << 16,
+            width: 32,
+            height: 32,
+            pixels: Arc::from([255u8; 4]),
+        };
+        let static_shadow = ObjectShadow::at((4_096, 8_192), 0x8000, &lighten);
+        let dynamic_campfire = ObjectShadow::at((16_384, 12_288), 0x8000, &lighten);
+        let dynamic_darken = ObjectShadow::at((20_480, 12_288), 0x8000, &darken);
+
+        let mut static_lights = Vec::new();
+        crate::lighting::extract_torch_lights_into(
+            std::slice::from_ref(&static_shadow),
+            &sim,
+            frame,
+            &mut static_lights,
+        );
+        let live_combined = combined_scenery_lights(
+            &static_lights,
+            &[dynamic_campfire.clone(), dynamic_darken.clone()],
+            &sim,
+            frame,
+        );
+        let single_frame_combined = combined_scenery_lights(
+            &[],
+            &[static_shadow, dynamic_campfire, dynamic_darken],
+            &sim,
+            frame,
+        );
+
+        assert_eq!(live_combined.len(), 2);
+        assert_eq!(live_combined, single_frame_combined);
+        let expected_dynamic = frame.from_engine([16_384.0, 12_288.0, 512.0]);
+        assert_eq!(
+            live_combined[1],
+            PointLight {
+                pos: [
+                    expected_dynamic[0],
+                    expected_dynamic[1],
+                    expected_dynamic[2],
+                    10.5
+                ],
+                color: [1.0, 0.65, 0.2, 1.35],
+            }
+        );
     }
 }

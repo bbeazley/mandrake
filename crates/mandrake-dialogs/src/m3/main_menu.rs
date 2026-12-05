@@ -135,6 +135,7 @@ impl OpenScreen for MainScreen {
             let action = match hit.item {
                 NEW_GAME => Some(Action::NewGame {
                     all_levels: frame.input.shift_held,
+                    include_secret: frame.input.shift_held && frame.input.ctrl_held,
                 }),
                 LOAD_GAME => Some(Action::OpenSavedGames),
                 FILMS => Some(Action::OpenFilms),

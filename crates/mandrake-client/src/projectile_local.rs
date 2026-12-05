@@ -25,8 +25,8 @@ use mandrake_view::view_region::ViewRegion;
 
 use crate::scenery_billboards::{ObjectShadow, local_projectile_overlay};
 use crate::unit_anim::ShadowSprite;
+use mandrake_common::LocalRandom;
 use mandrake_tag::sequence_header::sequence_headers;
-use mandrake_tag::sound_manager::LocalRandom;
 
 use crate::corpse;
 use crate::media::{self, CoreRef};
@@ -1824,6 +1824,15 @@ pub struct LocalSpriteSource {
 }
 
 impl LocalProjectiles {
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub fn for_catalog(
+        catalog: &ProjectileCatalog,
+        tag: &TagPayload<'_>,
+        seed: u32,
+    ) -> (Self, Vec<LocalSpriteSource>) {
+        Self::for_map(catalog, &[], tag, seed)
+    }
+
     pub fn for_map(
         catalog: &ProjectileCatalog,
         ambient: &[FourCC],
@@ -2486,7 +2495,21 @@ impl LocalSprites {
         frame: WorldFrame,
         axes: ([f32; 3], [f32; 3], [f32; 3]),
         permuted: &dyn Fn(FourCC, usize, i16) -> usize,
+        tints: (media::CoreTint, &dyn Fn(CoreRef) -> [u8; 8]),
+    ) -> Vec<BillboardInstance> {
+        self.instances_with_fire(surfaces, atlas, frame, axes, permuted, tints, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn instances_with_fire(
+        &self,
+        surfaces: &[LocalSurface],
+        atlas: &TextureAtlas,
+        frame: WorldFrame,
+        axes: ([f32; 3], [f32; 3], [f32; 3]),
+        permuted: &dyn Fn(FourCC, usize, i16) -> usize,
         (global_tint, reflection_tint): (media::CoreTint, &dyn Fn(CoreRef) -> [u8; 8]),
+        fire_enhanced: bool,
     ) -> Vec<BillboardInstance> {
         let rows = EngineViewRows::from_camera_axes(axes.0, axes.1, axes.2);
         let mut out = Vec::with_capacity(surfaces.len());
@@ -2560,6 +2583,17 @@ impl LocalSprites {
                         tint,
                     )
                 };
+            }
+            if fire_enhanced && s.reflection.is_none() && !s.media_surface {
+                let is_lighten = usize::try_from(s.frame).ok().is_some_and(|f| {
+                    self.is_lighten_overlay(&(s.collection_reference, s.sequence), f)
+                });
+                let kind = crate::fire_fx::classify_local_surface(
+                    s.collection_reference,
+                    s.sequence,
+                    is_lighten,
+                );
+                instance.flags |= kind.billboard_flag();
             }
             out.push(instance);
         }

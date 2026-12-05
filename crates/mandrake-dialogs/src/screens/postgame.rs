@@ -322,6 +322,7 @@ mod tests {
             events,
             sound_busy: false,
             shift_held: false,
+            ctrl_held: false,
         }
     }
 

@@ -84,7 +84,7 @@ pub(crate) fn unit_original_vitality(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn generate_unit_billboards(
+pub(crate) fn generate_unit_billboards_with_fire(
     mesh_tag: &MeshTag,
     view: &WorldView,
     camera: &Camera,
@@ -93,6 +93,7 @@ pub(crate) fn generate_unit_billboards(
     viewport: (u32, u32),
     iface: &interface_state::InterfaceView,
     region: Option<&ViewRegion>,
+    fire_enhanced: bool,
 ) -> (Vec<BillboardInstance>, Vec<ObjectShadow>) {
     let mut instances = Vec::new();
     let mut shadows = Vec::new();
@@ -171,7 +172,11 @@ pub(crate) fn generate_unit_billboards(
         if seen.is_some_and(|v| !v.drawn) {
             continue;
         }
-        shadows.extend(object_shadow(mesh_tag, object, &projectile_frame));
+        let obj_shadow = object_shadow(mesh_tag, object, &projectile_frame);
+        let is_lighten = obj_shadow
+            .as_ref()
+            .is_some_and(|s| s.overlay().mode == mandrake_view::landscape::OverlayMode::Lighten);
+        shadows.extend(obj_shadow);
         if let Some(region) = region
             && !point_in_region(
                 region,
@@ -189,6 +194,26 @@ pub(crate) fn generate_unit_billboards(
             &view_rows,
             &mut instances,
         );
+        if fire_enhanced {
+            let fire_flag = crate::fire_fx::classify_drawn_object(
+                object.collection,
+                object.sequence,
+                object.scale,
+                object.monster.is_some(),
+                is_lighten,
+            )
+            .billboard_flag();
+            if fire_flag != 0 {
+                let skip_mask = mandrake_view::billboard::BILLBOARD_FLAG_REFLECTION
+                    | mandrake_view::billboard::BILLBOARD_FLAG_SUBMERGED
+                    | mandrake_view::billboard::BILLBOARD_FLAG_INTERFACE_RECT;
+                for instance in &mut instances[start..] {
+                    if instance.flags & skip_mask == 0 {
+                        instance.flags |= fire_flag;
+                    }
+                }
+            }
+        }
         if object.flags & media::OBJECT_FLAG_MEDIA_SURFACE != 0
             && let Some(map) = sprite_mgr.scenery_objects.media.as_deref()
         {

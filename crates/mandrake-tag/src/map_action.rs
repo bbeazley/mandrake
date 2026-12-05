@@ -1,4 +1,4 @@
-use mandrake_common::FourCC;
+use mandrake_common::{FourCC, M2Error};
 
 pub const PARAMETER_TYPE_WIDTHS: [usize; 23] = [
     1, 1, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4, 8, 16, 2, 2, 2, 12, 2, 2, 2, 4,
@@ -156,6 +156,106 @@ impl MeshMapActions {
             actions,
             param_buffer_le,
         })
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, M2Error> {
+        if self.actions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut records = Vec::with_capacity(self.actions.len() * 0x40);
+        let mut param_buf = Vec::new();
+
+        for (i, action) in self.actions.iter().enumerate() {
+            let param_start = param_buf.len();
+            let param_count = i16::try_from(action.parameters.len()).map_err(|_| {
+                M2Error::TagParse(format!(
+                    "map action {i}: parameter count {} exceeds i16",
+                    action.parameters.len()
+                ))
+            })?;
+
+            for (p_idx, param) in action.parameters.iter().enumerate() {
+                let width = usize::try_from(param.kind)
+                    .ok()
+                    .and_then(|k| PARAMETER_TYPE_WIDTHS.get(k).copied())
+                    .ok_or_else(|| {
+                        M2Error::TagParse(format!(
+                            "map action {i} param {p_idx}: invalid parameter type {}",
+                            param.kind
+                        ))
+                    })?;
+                let elem_count = param.count.max(0) as usize;
+                let scalars = MapActionParameter::scalars_per_element(param.kind);
+                let expected_values = elem_count.checked_mul(scalars).ok_or_else(|| {
+                    M2Error::TagParse(format!(
+                        "map action {i} param {p_idx}: value count overflow"
+                    ))
+                })?;
+                if param.values.len() != expected_values {
+                    return Err(M2Error::TagParse(format!(
+                        "map action {i} param {p_idx}: expected {expected_values} values for kind {} count {}, got {}",
+                        param.kind,
+                        param.count,
+                        param.values.len()
+                    )));
+                }
+
+                param_buf.extend_from_slice(&param.kind.to_be_bytes());
+                param_buf.extend_from_slice(&param.count.to_be_bytes());
+                param_buf.extend_from_slice(param.name.as_bytes());
+
+                let payload_start = param_buf.len();
+                match width {
+                    1 => {
+                        for &v in &param.values {
+                            param_buf.push(v as u8);
+                        }
+                    }
+                    2 => {
+                        for &v in &param.values {
+                            param_buf.extend_from_slice(&(v as i16).to_be_bytes());
+                        }
+                    }
+                    _ => {
+                        for &v in &param.values {
+                            param_buf.extend_from_slice(&v.to_be_bytes());
+                        }
+                    }
+                }
+                let written = param_buf.len() - payload_start;
+                let padded = written.div_ceil(4) * 4;
+                param_buf.resize(payload_start + padded, 0);
+            }
+
+            let param_size = param_buf.len() - param_start;
+            let param_size_u16 = u16::try_from(param_size).map_err(|_| {
+                M2Error::TagParse(format!(
+                    "map action {i}: parameter block size {param_size} exceeds u16"
+                ))
+            })?;
+            let param_offset_u32 = u32::try_from(param_start).map_err(|_| {
+                M2Error::TagParse(format!(
+                    "map action {i}: parameter offset {param_start} exceeds u32"
+                ))
+            })?;
+
+            let mut rec = [0u8; 0x40];
+            rec[0x00..0x02].copy_from_slice(&action.identifier.to_be_bytes());
+            rec[0x02..0x04].copy_from_slice(&action.kind.to_be_bytes());
+            rec[0x04..0x08].copy_from_slice(&action.tag.to_be_bytes());
+            rec[0x08..0x0c].copy_from_slice(&action.flags.to_be_bytes());
+            rec[0x0c..0x10].copy_from_slice(&action.delay.to_be_bytes());
+            rec[0x10..0x14].copy_from_slice(&action.delay_range.to_be_bytes());
+            rec[0x14..0x16].copy_from_slice(&param_count.to_be_bytes());
+            rec[0x16..0x18].copy_from_slice(&param_size_u16.to_be_bytes());
+            rec[0x18..0x1c].copy_from_slice(&param_offset_u32.to_be_bytes());
+            rec[0x1c..0x1e].copy_from_slice(&action.field_1c.to_be_bytes());
+            rec[0x3c..0x40].copy_from_slice(&action.time.to_be_bytes());
+            records.extend_from_slice(&rec);
+        }
+
+        records.extend_from_slice(&param_buf);
+        Ok(records)
     }
 }
 

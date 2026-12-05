@@ -36,7 +36,10 @@ fn main() {
         catalog.campaigns.truncate(1);
     }
     let mut session = Session::new(catalog, Progress::default());
-    session.act(Action::NewGame { all_levels: shift });
+    session.act(Action::NewGame {
+        all_levels: shift,
+        include_secret: false,
+    });
     let size = front_end.canvas_size();
     let mut now_ms = 0;
     let mut run = |events: &[UiEvent], session: &mut Session, front_end: &mut EngineDialogs| {
@@ -55,6 +58,7 @@ fn main() {
             events,
             sound_busy: false,
             shift_held: shift,
+            ctrl_held: false,
         };
         for action in front_end.frame(&Screen::NewGame(&data), &input).actions {
             session.act(action);

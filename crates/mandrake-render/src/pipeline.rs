@@ -24,9 +24,20 @@ impl Default for RenderPipelineConfig {
 pub struct LandscapeTexture {
     pub texture: wgpu::Texture,
     pub bind_group: wgpu::BindGroup,
+    staging: crate::gpu_buf::GrowableGpuBuffer<u8>,
 }
 
 impl LandscapeTexture {
+    pub fn staging_buffer_mut(&mut self) -> &mut crate::gpu_buf::GrowableGpuBuffer<u8> {
+        &mut self.staging
+    }
+
+    pub fn texture_and_staging_mut(
+        &mut self,
+    ) -> (&wgpu::Texture, &mut crate::gpu_buf::GrowableGpuBuffer<u8>) {
+        (&self.texture, &mut self.staging)
+    }
+
     pub fn write_region(
         &self,
         queue: &wgpu::Queue,
@@ -34,6 +45,28 @@ impl LandscapeTexture {
         rgba: &[u8],
     ) {
         if rect.width == 0 || rect.height == 0 {
+            return;
+        }
+        let tex_w = self.texture.width();
+        let tex_h = self.texture.height();
+        let in_bounds = rect.x.checked_add(rect.width).is_some_and(|x1| x1 <= tex_w)
+            && rect
+                .y
+                .checked_add(rect.height)
+                .is_some_and(|y1| y1 <= tex_h);
+        if !in_bounds
+            || crate::gpu_buf::checked_rgba_len(rect.width, rect.height) != Some(rgba.len())
+        {
+            tracing::warn!(
+                "Skipping invalid landscape region write ({},{} {}x{}, {} B) for {}x{} texture",
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                rgba.len(),
+                tex_w,
+                tex_h,
+            );
             return;
         }
         queue.write_texture(
@@ -93,6 +126,7 @@ pub struct TerrainRenderer {
     pub config: RenderPipelineConfig,
     detail_pipeline: SharedDetailPipeline,
     pub detail_textures: Option<crate::detail::DetailTextures>,
+    last_uniforms: std::sync::Mutex<[u8; core::mem::size_of::<SceneUniforms>()]>,
 }
 
 impl TerrainRenderer {
@@ -527,6 +561,7 @@ impl TerrainRenderer {
             config: config.clone(),
             detail_pipeline,
             detail_textures: None,
+            last_uniforms: std::sync::Mutex::new(bytemuck::cast(default_uniforms)),
         };
 
         queue.write_buffer(
@@ -558,11 +593,43 @@ impl TerrainRenderer {
         height: u32,
         rgba: &[u8],
     ) -> LandscapeTexture {
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let (upload_w, upload_h, pixels): (u32, u32, std::borrow::Cow<'_, [u8]>) =
+            if crate::gpu_buf::validate_rgba_texture(device, width, height, rgba) {
+                (width, height, std::borrow::Cow::Borrowed(rgba))
+            } else if width > 0
+                && height > 0
+                && (width > max_dim || height > max_dim)
+                && crate::gpu_buf::checked_rgba_len(width, height) == Some(rgba.len())
+                && let Some(src) = image::RgbaImage::from_raw(width, height, rgba.to_vec())
+            {
+                let (dw, dh) = crate::gpu_buf::fit_dimensions_to_limit(width, height, max_dim);
+                tracing::warn!(
+                    "Clamping landscape texture from {}x{} to {}x{} to fit max_texture_dimension_2d={}",
+                    width,
+                    height,
+                    dw,
+                    dh,
+                    max_dim,
+                );
+                let resized =
+                    image::imageops::resize(&src, dw, dh, image::imageops::FilterType::Triangle);
+                (dw, dh, std::borrow::Cow::Owned(resized.into_raw()))
+            } else {
+                tracing::warn!(
+                    "Invalid landscape texture {}x{} ({} B, max_dim={}); falling back to 1x1",
+                    width,
+                    height,
+                    rgba.len(),
+                    max_dim,
+                );
+                (1, 1, std::borrow::Cow::Owned(vec![0, 0, 0, 255]))
+            };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Landscape Texture"),
             size: wgpu::Extent3d {
-                width,
-                height,
+                width: upload_w,
+                height: upload_h,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -601,22 +668,32 @@ impl TerrainRenderer {
                 ],
             }),
             texture,
+            staging: crate::gpu_buf::GrowableGpuBuffer::new(
+                wgpu::BufferUsages::COPY_SRC,
+                4096,
+                "Landscape Rectangles",
+            ),
         };
         landscape.write_region(
             queue,
             crate::landscape::PixelRect {
                 x: 0,
                 y: 0,
-                width,
-                height,
+                width: upload_w,
+                height: upload_h,
             },
-            rgba,
+            &pixels,
         );
         landscape
     }
 
     pub fn update_uniforms(&self, queue: &wgpu::Queue, uniforms: &SceneUniforms) {
-        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(uniforms));
+        let bytes = bytemuck::bytes_of(uniforms);
+        let mut last = self.last_uniforms.lock().unwrap_or_else(|e| e.into_inner());
+        if !uniforms_changed(&mut *last, bytes) {
+            return;
+        }
+        queue.write_buffer(&self.uniform_buffer, 0, bytes);
     }
 
     pub fn render_terrain<'a>(
@@ -775,5 +852,35 @@ impl TerrainRenderer {
         render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
         render_pass.set_vertex_buffer(0, mesh.occluder_buffer.slice(..));
         render_pass.draw(0..mesh.num_occluder_vertices, 0..1);
+    }
+}
+
+fn uniforms_changed(last: &mut [u8], next: &[u8]) -> bool {
+    if last == next {
+        return false;
+    }
+    last.copy_from_slice(next);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniforms_changed_skips_identical_bytes_and_detects_bit_changes() {
+        let a = SceneUniforms::default();
+        let mut last: [u8; core::mem::size_of::<SceneUniforms>()] = bytemuck::cast(a);
+        assert!(!uniforms_changed(&mut last, bytemuck::bytes_of(&a)));
+
+        let mut neg_zero = a;
+        neg_zero.render_params[0] = -0.0;
+        assert!(uniforms_changed(&mut last, bytemuck::bytes_of(&neg_zero)));
+        assert!(!uniforms_changed(&mut last, bytemuck::bytes_of(&neg_zero)));
+
+        let mut moved = neg_zero;
+        moved.camera_pos[0] = 42.0;
+        assert!(uniforms_changed(&mut last, bytemuck::bytes_of(&moved)));
+        assert!(!uniforms_changed(&mut last, bytemuck::bytes_of(&moved)));
     }
 }

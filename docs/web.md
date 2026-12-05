@@ -43,7 +43,7 @@ cp scripts/web/client.html OUT/index.html && cp scripts/web/client.js OUT/
     words as the command line, then calls `crate::run`.
   - `set_audio_rate(rate)` and `mix_audio(out) -> bool` are the audio pump (see below).
   - `net_player_name()`, `net_player_colors()` and `set_net_player(name, colors)` read and write the
-    `[net]` table of `settings.toml`, so the landing page and the game's player dialog share them.
+    `[net]` table of `mandrake.toml`, so the landing page and the game's player dialog share them.
   - `client_version()`.
 - `film_replay.rs` and `film_bench.rs` hold a headless film replay (`film_replay::replay`,
   `film_plugins`, `order_tag_files`) shared by the native example and a wasm `FilmBench`. Use them

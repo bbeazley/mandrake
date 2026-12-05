@@ -15,10 +15,10 @@ build, GPU, present). Give new rendering work its frame time as a share of that,
 
 ### mandrake-view: the GPU-free half
 
-`crates/mandrake-view` depends only on `mandrake-common` and `mandrake-tag`, and has no wgpu. It holds the
-geometry, camera and draw-order rules as plain data, so they can be tested without a GPU.
-`mandrake-render` re-exports each module under the same name, so `mandrake_render::camera::Camera` is
-`mandrake_view::camera::Camera`.
+`crates/mandrake-view` depends only on `mandrake-common`, `mandrake-math`, and `mandrake-tag`, and
+has no wgpu. It holds the geometry, camera and draw-order rules as plain data, so they can be tested
+without a GPU. `mandrake-render` re-exports each module under the same name, so
+`mandrake_render::camera::Camera` is `mandrake_view::camera::Camera`.
 
 | Module | Contents |
 |---|---|
@@ -28,6 +28,8 @@ geometry, camera and draw-order rules as plain data, so they can be tested witho
 | `selection` | Selection frames, health and mana bars, and the band rectangle, in screen pixels (`selection_frame_rect`, `vitality_bar`, `selection::state`, `selection::band`) |
 | `view_region` | Which cells and objects are in view this frame (`ViewRegion`, `build_view_region`, `walk_region`) |
 | `media` | Water ("media") behaviour: surface wobble (`MediaWobble`), clipping sprites at the surface, reflection tints |
+| `mesh_pick` | `pick_ground`: the ground point under the cursor, picked as the original does over its sorted triangles (re-exported by `mandrake-render`) |
+| `water` | GPU-free enhanced water data (`bed`, `grid`, `light`, `settings::WaterSettings`, `wind`) |
 | `model_surfaces` | Rules for 3D-model surfaces: category-2 polygons, reflections (`reflection_triangles`), `WorldFrame` conversion |
 | `model` | `ModelVertex`, `TranslucentDrawList` |
 | `projectile` | Projectile fade and bobbing, and `VelocityQuad` (arrows drawn along their velocity) |
@@ -36,7 +38,7 @@ geometry, camera and draw-order rules as plain data, so they can be tested witho
 | `interface_picture` | `InterfacePicture`, `MenuCanvas`, `InterfaceLayer`, `InterfaceFilter` (`Sharp`, `Nearest`, `Linear`, `Lanczos2`, `Fsr1`) |
 | `canvas_fit` | `CanvasFit`: fits a menu canvas into the window |
 | `rotation` | `port_model_matrix`: converts the original game's 3x3 fixed-point model matrix to a 4x4 |
-| `m3` | Myth III GPU-free skeletal skinning (`skinning`), `glli`/`loli` lighting (`lighting`), terrain/detail/lightmap builders (`terrain`), water parameters (`water`), ground-sprite scatter (`grsp`), and math (`math`); see [myth3.md](myth3.md) |
+| `m3` | Myth III GPU-free skeletal skinning (`skinning`), `glli`/`loli` lighting (`lighting`), terrain/detail/lightmap builders (`terrain`), water parameters (`water`), ground-sprite scatter (`grsp`), client-side 6-DOF ragdoll physics (`ragdoll/{corpse_grid,instance,math,props,rig,solver}`), and math (`math`); see [myth3.md](myth3.md) |
 
 "Category" numbers (2, 4, ...) are the original engine's render categories. Category 2 is
 landscape-coplanar model polygons. Category 4 is reflections of sprites and models in water.
@@ -48,19 +50,22 @@ landscape-coplanar model polygons. Category 4 is reflections of sprites and mode
 | Type | File | Role |
 |---|---|---|
 | `TerrainRenderer` | `pipeline.rs` | Landscape and occluder pipelines, scene uniforms, detail textures. `render_terrain_media`, `render_terrain_dry`, `render_terrain_occluders`, `update_uniforms` |
-| `TerrainMesh` | `mesh.rs` | Landscape mesh from the `mesh` tag (`from_mesh_tag`), LOD blocks, water vertices (`update_media`). `mesh::ripple` rebuilds LOD blocks when cell heights change |
+| `TerrainMesh` | `mesh.rs` | Landscape mesh from the `mesh` tag (`from_mesh_tag`), LOD blocks, water vertices (`update_media`). `mesh_ripple.rs` rebuilds LOD blocks when cell heights change |
 | `ModelRenderer`, `ModelMesh` | `model.rs` | 3D models from `geom`/`mode`: `render`, `render_depth_only`, `render_category2`, `render_reflection_triangles`, `render_sprite_triangles`, plus translucent batches (`TranslucentBatch`) |
 | `BillboardRenderer`, `TextureAtlas` | `billboard.rs` | Instanced sprite quads from one atlas: `upload_instances`, `render_range`, `render_reflections`, `render_interface_range` |
+| `FireShading`, `FireUniforms`, `FireEmber`, `FireDistortion` | `fire.rs` | Opt-in HDR fire and explosion enhancement pipeline (`--fire enhanced`): `Rgba16Float` fire buffer, soft depth feathering, embers, heat-haze shimmer, 4-level Dual-Kawase bloom, and filmic composite |
 | `OverlayRenderer` | `overlay.rs` | HUD and dialog bitmaps (`OverlayImage`, `OverlayLayer`) |
 | `InterfaceScaler` | `interface_scale.rs` | Draws the interface into a logical-size layer and scales it to the window (`composite`, `composite_content`, `composite_into`). Holds the FSR1 and Lanczos-2 passes |
 | `InterfacePresenter`, `MenuCanvasGpu` | `interface_present.rs` | Draws an `InterfacePicture` from the dialogs |
 | `DrawInterface`, `InterfaceFrame` | `interface_frame.rs` | The trait a front end's GPU half implements (see [interface.md](interface.md)) |
+| `SceneScaleTarget` | `scene_scale.rs` | Off-screen 3D scene target for `--resolution-scale` (resamples 3D world while keeping HUD/menus native) |
+| `GrowableGpuBuffer`, `OffscreenTarget` | `gpu_buf.rs` | Limit-checked power-of-two GPU buffer growth (`device.limits()` enforcement, alignment) and unified off-screen colour/interface/depth targets with readback |
 | `ScreenFade` | `screen_fade.rs` | The fade to and from black |
 | `ReflectionEdge` | `reflection_edge.rs` | Mask for `--reflection-soft-edge` |
 | `SceneUniforms` | `uniforms.rs` | The shared uniform block, group 0 binding 0 in every shader |
-| `mesh_pick::pick_ground` | `mesh_pick.rs` | The ground point under the cursor, picked as the original does over its sorted triangles |
 | `detail::LandscapeDetail` | `detail.rs` | A plugin's detail textures (`dmap`/`dtex`) |
 | `water::WaterShading` | `water/` | Enhanced water (below) |
+| `rife46` | `rife46.rs` | GPU compute pipeline for TFL locomotion sprite interpolation (RIFE v4.6) |
 
 `SceneUniforms` holds:
 
@@ -92,8 +97,10 @@ The shaders are WGSL. Most of them are concatenated with `fog.wgsl` through
 | `overlay.wgsl` | | HUD and dialog bitmaps |
 | `interface_scale.wgsl` | | Sharp, nearest, linear and Lanczos-2 scaling of the interface layer |
 | `fsr1.wgsl` | `fs_easu`, `fs_rcas` | AMD FidelityFX Super Resolution 1 (MIT), for cutscenes |
-| `reflection_edge.wgsl` | | Dry-shore mask for soft reflection edges |
+| `reflection_edge.wgsl`, `reflection_edge_fade.wgsl` | | Dry-shore mask and edge fade for soft reflection edges |
+| `fire_sprite.wgsl`, `fire_embers.wgsl`, `fire_distort.wgsl`, `fire_post.wgsl` | | Enhanced fire (`--fire enhanced`): HDR fire billboards, velocity-stretched embers, heat-haze distortion, Dual-Kawase bloom and filmic composite |
 | `water.wgsl`, `water_waves.wgsl`, `water_bed.wgsl`, `water_surface.wgsl`, `water_billboard.wgsl`, `water_ripples.wgsl` | | Enhanced water |
+| `scene_uniforms.wgsl`, `filter_helpers.wgsl`, `rife46.wgsl` | | Shared uniform/filter includes and RIFE v4.6 sprite interpolation compute shader |
 
 The world is drawn into an **sRGB view** of the surface texture. The terrain shaders convert the
 texels with `srgb_to_linear` first, so that the bytes stored match the original's palette values.
@@ -103,26 +110,34 @@ is named "interface", but world sprites draw into it too.
 
 ## The client's frame
 
-`ClientApp` (`crates/mandrake-client/src/app/mod.rs`) is one loaded map. Each frame,
+`ClientApp` (`crates/mandrake-client/src/app/mod.rs`) is one loaded map. World-rendering GPU state,
+landscape stain uploads (`LandscapeUpload`), water/media sync, scenery/model sync, and world pass
+encoding live in **`Myth2RenderRig`** (`crates/mandrake-client/src/myth2_rig.rs`), shared across
+interactive window rendering (`app/render.rs`), headless single-frame screenshots
+(`headless_render.rs`), and headless video capture (`headless_video.rs`). Each frame,
 `ClientApp::render_frame` (`app/render.rs`) runs these steps:
 
 1. **Simulation and input**: `update_physics_and_simulation` (`app/tick.rs`). See
    [client.md](client.md#ticks-and-frames) for the tick loop and the interpolation fraction.
 2. **Acquire** the surface texture.
-3. **View**: `region_view::frame_view_parts` finds the cells in view from the interpolated render
-   camera. Local projectile surfaces, lightning and the scene lights are collected next
-   (`lighting::collect_scene_lights`, only with `--lighting on`).
+3. **View and world assembly** (`Myth2RenderRig::render_world_frame` / `prepare_and_encode_world`):
+   `region_view::frame_view_parts` finds the cells in view from the interpolated render camera.
+   Local projectile surfaces, lightning, dynamic animating scenery torches
+   (`lighting::extract_torch_lights_into`), and fire/explosion lights (`lighting::collect_scene_lights`
+   and `fire_fx::collect_fire_effects`) are collected next.
 4. **Uniforms**: `render_passes::world_uniforms` builds `SceneUniforms` from the camera, sampling,
    fog (`fog::MapFog::apply`) and lighting. Then `TerrainRenderer::update_uniforms` runs.
-5. **Water and landscape changes**: `TerrainMesh::update_media` (the water wobble, once per local
-   tick), then `WaterShading::update` when the enhanced water is on.
-6. **Sprites**: the static scenery billboards (built once at load), the dynamic scenery, units,
-   projectiles and effects. `world_view::myth2::drawn_world` builds a `WorldView` from the sim
-   through the interpolated object history. `world_assembly::myth2_sprites` then turns it into
+5. **Water and landscape changes**: `Myth2RenderRig::sync_media` updates the water wobble once per
+   local tick, and `update_water_frame` updates `WaterShading` when enhanced water is on.
+6. **Sprites**: static scenery billboards (built once at load), dynamic scenery, units, projectiles
+   and effects. `world_view::myth2::drawn_world` builds a `WorldView` from the sim through the
+   interpolated object history. `world_assembly::myth2_sprites` turns it into
    `WorldSprites { billboards, order, shadows }`, in the original's draw order.
-7. **Uploads**: the changed landscape rectangles (stains, footprints) go up through one staging
-   buffer. Then the billboard instances, category-2 and reflection batches, and translucent models.
-8. **World passes**: `render_passes::encode_world` (below).
+7. **Uploads**: changed landscape rectangles (stains, footprints) upload through `LandscapeUpload`
+   into a `GrowableGpuBuffer` staging buffer. Billboard instances, category-2/reflection batches,
+   translucent models, and (with `--fire enhanced`) fire embers/distortions upload next.
+8. **World passes**: `render_passes::encode_world` (below), followed by `FireShading::encode` when
+   `--fire enhanced` is active and `SceneScaleTarget` resample when `--resolution-scale` is not 100%.
 9. **Interface**: the HUD, the overhead map and the overlays, then the open dialogs
    (`DrawInterface::draw`), then `ScreenFade`. After that come the screenshot readback if one was
    asked for, `queue.submit` and `present`.
@@ -145,17 +160,19 @@ is named "interface", but world sprites draw into it too.
 
 `PassRule` selects the Myth II or The Fallen Lords variant of these passes.
 
-### Setup per window and per map (`app/gpu.rs`)
+### Setup per window and per map (`app/gpu.rs`, `myth2_rig.rs`)
 
-`ClientApp::attach_gpu` creates the renderers **once per window**. Each map then shares their
-pipelines through `sharing_pipelines`. At map load the client builds:
+`ClientApp::attach_gpu` creates `Myth2WorldPipelines` **once per window** and builds a
+`Myth2RenderRig` per loaded map, sharing pipelines across map loads. At map load the rig builds:
 
 - the terrain mesh (`map_load::build_terrain_mesh`);
 - the sprite atlas (`sprite_manager::ClientSpriteManager::build`, which decodes every sprite the
-  map needs);
-- the static scenery billboards;
+  map needs, plus optional `d256` high-res sprites when `--hd-sprites on`);
+- optional landscape detail textures (`map_load::load_landscape_detail` with automatic detail-pack
+  conflict resolution via `map_load::enhancement_packs_for_plugins` or `--enhancement-packs`);
+- the static scenery billboards and static torch lights (`lighting::extract_static_torch_lights`);
 - the shaded landscape texels with static shadows;
-- the enhanced water, and its river bed if that is on.
+- the enhanced water (and its river bed if on) and `FireShading` (if `--fire enhanced`).
 
 `window_surface::create_window_surface` tries the backends in order. `handle_surface_error`
 reconfigures the surface when it is lost or outdated.
@@ -172,8 +189,10 @@ reconfigures the surface when it is lost or outdated.
 - `--sprite-filter linear|sharp|nearest|lanczos2` changes only magnified sprites.
 - `--ui-filter` (`UiFilter`) scales the interface. `--cutscene-filter` (`CutsceneFilter`) scales
   cutscenes, and FSR1 is available only there.
-- **The world is always drawn at the window's full resolution.** There is no render scale and no
-  off-screen world target. Only the interface and cutscenes are scaled.
+- **3D resolution scale.** By default (`--resolution-scale 100`) the world draws at the window's
+  full resolution. Setting `--resolution-scale` (`25..=200` or `0.25..=2.0`) renders the 3D scene
+  into an off-screen `SceneScaleTarget` and resamples bilinearly while keeping the 2D HUD and menus
+  at native resolution.
 
 ### Interface scale
 
@@ -181,12 +200,13 @@ reconfigures the surface when it is lost or outdated.
 interface is drawn at the window's resolution, as in the original. A zoom level (1, 1.25, 1.5,
 1.75, 2, 2.5, 3 or 4, or Ctrl +/-) draws the HUD and dialogs into a smaller logical layer that
 `InterfaceScaler` scales up. The zoom is lowered while the window can't hold a 640x480 interface.
-The level is saved as `ui_zoom` in `settings.toml`.
+The level is saved as `ui_zoom` in `mandrake.toml` (and syncs an existing `ui_scale` key in place so
+the change persists across restarts).
 
 ## Fog
 
 `crates/mandrake-client/src/fog.rs` (`MapFog`) and `fog_config.rs` (settings, see
-[configuration.md](configuration.md#height-fog-fogdefaulttoml)).
+[configuration.md](configuration.md#height-fog-fog)).
 
 - `--fog engine` draws the original fog, a veil by depth: `exp(-density * depth)`.
 - `--fog on` (the default with software sampling) draws a height fog. It falls off exponentially
@@ -196,19 +216,47 @@ The level is saved as `ui_zoom` in `settings.toml`.
   given frame is reproducible.
 - `--fog off` draws no fog.
 
-## Lighting (prototype)
+## Lighting
 
-`lighting.rs`, enabled with `--lighting on`. The original maps are lit in their textures, so only
-maps listed in the lighting file get an ambient tint and point lights from projectiles, fires and
-static torches (`extract_static_torch_lights`). At most 8 lights are used per frame
-(`MAX_ACTIVE_LIGHTS`).
+`lighting.rs`, on by default (`--lighting off` disables it). The original maps are lit in their
+textures, so maps listed in `[lighting]` (or forced with `--lighting-darkness` /
+`--lighting-ambient-color`) get an ambient tint and real-time point lights from:
+
+- fire projectiles and explosions (`lighting::collect_scene_lights`, `fire_light`);
+- static torches and braziers (`lighting::extract_static_torch_lights`);
+- dynamic animating scenery objects with lighten overlays (`lighting::extract_torch_lights_into`).
+
+At most 8 active lights are uploaded per frame (`MAX_ACTIVE_LIGHTS`), prioritized around the camera
+focus.
+
+## Enhanced fire (`--fire enhanced`)
+
+Opt-in (`--fire enhanced` or `[display] fire = "enhanced"`, default `off`). Applies to both Myth II
+and Myth III:
+
+- **Myth II (`mandrake_render::fire::FireShading` + `crates/mandrake-client/src/fire_fx.rs`):**
+  Classified fire, torch, and explosion `.256` billboards (`fire_fx::FireKind`) render into an
+  `Rgba16Float` HDR buffer with soft depth feathering against terrain/model occluders, selective
+  hot-core HDR lift, bottom-anchored UV heat ripple on persistent flames, velocity-stretched embers
+  and explosion sparks (`FireEmber`), half-resolution screen-space heat-haze distortion
+  (`FireDistortion`), a 4-level Dual-Kawase bloom chain, and a warm filmic composite onto the scene
+  target.
+- **Darkness-scaled world firelight:** `fire_fx::FireLightEnvironment::from_scene` combines the
+  active `[lighting]` ambient darkness with the map's baked landscape darkness
+  (`fire_fx::baked_map_darkness`) so torches, campfires, flames, and explosions cast subtle warm
+  highlights on daylight maps and strong, wide pools of light on dark/night maps, integrated with
+  `--lighting` and deduplicated against legacy scene lights (`deduplicate_legacy_scene_lights`).
+- **Myth III (`mandrake_m3_render::M3EnhancedFireRenderer` + `crates/mandrake-client/src/m3/enhanced_fire.rs`):**
+  Uses the same `--fire enhanced` flag for Myth III's ground fire cells (`M3FireCellSnapshot`),
+  volumetric flames/fireballs/explosions/smoke/magic blasts, sparks, and 4-level HDR bloom. See
+  [myth3.md](myth3.md).
 
 ## Enhanced water
 
 This is `--water enhanced`, and `--water-maps` limits it to the listed meshes. It is off by default,
 when the water is the original's: a textured, wobbling surface with reflections. The module is
 `mandrake_render::water` (`WaterShading`), and the settings are in
-[configuration.md](configuration.md#enhanced-water-waterdefaulttoml).
+[configuration.md](configuration.md#enhanced-water-water).
 
 - **The bed.** The landscape under the water is drawn at its real height and seen through the
   surface. It is refracted (Snell's law), absorbed and in-scattered by the water's depth, and
@@ -252,18 +300,19 @@ Related options:
 When water is enhanced, some GPU labels hold more than their names say. For example, the
 category-4 span includes `render_under`.
 
-**Frame pacing** (`app/fps_cap.rs`): `--fps-cap auto|N|off`, else `fps_cap` in `settings.toml`, else
-`auto`. Auto is the monitor's refresh rate less 3 %, or 240 when the rate is unknown. The cap paces
-redraws only, and the 30 Hz simulation runs on the clock whatever the frame rate. `--vsync on`
-uses `AutoVsync`. Otherwise the order is Immediate, then Mailbox, then Fifo.
+**Frame pacing** (`app/fps_cap.rs`): `--fps-cap auto|N|off`, else `fps_cap` in `mandrake.toml`, else
+`auto`. Auto is the monitor's refresh rate less 1 (239 at 240 Hz), or 240 when the rate is unknown.
+The cap paces redraws only, and the 30 Hz simulation runs on the clock whatever the frame rate.
+`--vsync on` uses `AutoVsync`. Otherwise the order is Immediate, then Mailbox, then Fifo.
 
 ## Headless rendering and screenshots
 
-- **Headless frame.** `--headless --screenshot out.png [--ticks N] [--frame-fraction F]
+- **Headless frame and video.** `--headless --screenshot out.png [--ticks N] [--frame-fraction F]
   [--view-camera ...]` runs `headless_run::run_headless`. It ticks the sim with scripted input
-  (`--mouse`, `--select-*`, `--hud-click`, ...) and renders one frame with
-  `headless_render::render_headless_frame` into an off-screen `Rgba8UnormSrgb` target. The world
-  passes are the same `encode_world` as the window's. This is the way to check a visual change
+  (`--mouse`, `--select-*`, `--hud-click`, ...) and renders through `Myth2RenderRig` into an
+  `OffscreenTarget` (`headless_render.rs`; or multi-frame MP4 video via `headless_video.rs` with
+  `--capture-video` / `--capture-range`). The world passes are the same `encode_world` (and
+  `FireShading` when `--fire enhanced`) as the window's. This is the way to check a visual change
   without a display.
 - **Screenshot key.** In a window, the screenshot key reads back the swapchain
   (`screenshot::Readback`). It writes a PNG plus a text file with the camera and the command line

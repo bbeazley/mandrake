@@ -50,6 +50,7 @@ pub struct SequenceVisual {
 pub struct UnitSpriteVisual {
     pub slots: [Option<usize>; MONSTER_SEQUENCE_SLOTS],
     pub sequences: BTreeMap<usize, SequenceVisual>,
+    pub instance_flags: BTreeMap<usize, Vec<u32>>,
     pub object: Option<mandrake_tag::ObjectDefinition>,
     pub definition: (u32, i16),
 }

@@ -162,19 +162,17 @@ impl TflSim {
         Ok((ok, time, elevation))
     }
 
-    fn objects_around(&self, cx: i32, cy: i32) -> Vec<usize> {
-        let mut out = Vec::new();
+    fn for_each_object_around(&self, cx: i32, cy: i32, mut f: impl FnMut(usize)) {
         for row in 0..3 {
             for col in 0..3 {
                 let cell = self.cell_at(cx + col, cy + row);
                 let mut k = self.cell_heads[cell];
                 while k >= 0 {
-                    out.push(k as usize);
+                    f(k as usize);
                     k = self.objects[k as usize].next_in_cell;
                 }
             }
         }
-        out
     }
 
     fn line_of_fire(
@@ -192,19 +190,19 @@ impl TflSim {
         let cy = (from.1 >> 10).clamp(1, h - 2);
         let cx = (from.0 >> 10).clamp(1, w - 2);
         let mut best: Option<(usize, i32)> = None;
-        for k in self.objects_around(cx - 1, cy - 1) {
+        self.for_each_object_around(cx - 1, cy - 1, |k| {
             let o = &self.objects[k];
             if o.flags & 0x200 != 0 || o.flags & 0x400 == 0 || k == me {
-                continue;
+                return;
             }
             let (ox, oy) = (o.x - from.0, o.y - from.1);
             let along = (oy * s + ox * c) >> 14;
             if !(0 < along && along < 0x400) {
-                continue;
+                return;
             }
             let reach = i32::from(o.radius) + 0xaa;
             if oy * oy - along * along + ox * ox >= reach * reach {
-                continue;
+                return;
             }
             let z = ((along - i32::from(o.radius)) * es) / ec + from.2;
             if i32::from(o.bottom) - 0xaa + o.z <= z
@@ -213,7 +211,7 @@ impl TflSim {
             {
                 best = Some((k, along));
             }
-        }
+        });
         best.map(|b| b.0)
     }
 
@@ -223,10 +221,10 @@ impl TflSim {
         let cx = ((p.0 >> 10) - 1).clamp(0, w - 3);
         let cy = ((p.1 >> 10) - 1).clamp(0, h - 3);
         let (mut friends, mut others) = (0i32, 0i32);
-        for k in self.objects_around(cx, cy) {
+        self.for_each_object_around(cx, cy, |k| {
             let o = &self.objects[k];
             if o.flags & 0x200 != 0 || o.kind != 2 {
-                continue;
+                return;
             }
             let m = &self.monsters[o.owner as usize];
             if m.team as i8 == team {
@@ -234,7 +232,7 @@ impl TflSim {
             } else {
                 others += i32::from(m.vitality);
             }
-        }
+        });
         others >= friends * 3
     }
 

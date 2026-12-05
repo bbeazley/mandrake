@@ -4,6 +4,9 @@ use mandrake_rec::m3::{
 };
 use mandrake_rec::{CommandPayload, CommandType};
 
+#[path = "../../mandrake-common/tests/support/require_data.rs"]
+mod test_data;
+
 fn synthetic_m3_film(
     init_records: &[[u8; M3MonsterInitializer::SIZE]],
     commands: &[(u32, u8, &[u8])],

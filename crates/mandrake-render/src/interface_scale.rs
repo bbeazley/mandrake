@@ -5,6 +5,11 @@ pub(crate) use mandrake_view::interface_picture::InterfaceFilter;
 
 const UNIFORM_RING_SLOTS: u32 = 32;
 
+pub(crate) fn aligned_uniform_stride(size: u32, min_alignment: u32) -> u32 {
+    let align = min_alignment.max(1);
+    size.max(1).next_multiple_of(align)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ClippedDst {
     origin: (i32, i32),
@@ -392,11 +397,12 @@ impl InterfaceScaler {
             fsr,
             format,
         } = pipelines;
-        let uniform_stride = device
-            .limits()
-            .min_uniform_buffer_offset_alignment
-            .max(std::mem::size_of::<Params>() as u32)
-            .max(std::mem::size_of::<FsrParams>() as u32);
+        let max_size =
+            (std::mem::size_of::<Params>() as u32).max(std::mem::size_of::<FsrParams>() as u32);
+        let uniform_stride = aligned_uniform_stride(
+            max_size,
+            device.limits().min_uniform_buffer_offset_alignment,
+        );
         let ring_buffer = |label| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -1283,5 +1289,112 @@ mod tests {
                 viewport: (0, 0, 640, 480),
             })
         );
+    }
+
+    #[test]
+    fn aligned_uniform_stride_rounds_up_to_alignment() {
+        for align in [32u32, 64, 256] {
+            for size in [16u32, 48, 64, 300] {
+                let stride = aligned_uniform_stride(size, align);
+                assert!(
+                    stride >= size,
+                    "size={size}, align={align}, stride={stride}"
+                );
+                assert_eq!(
+                    stride % align,
+                    0,
+                    "size={size}, align={align}, stride={stride}"
+                );
+                assert!(
+                    stride - size < align,
+                    "size={size}, align={align}, stride={stride}"
+                );
+            }
+        }
+        assert_eq!(aligned_uniform_stride(48, 32), 64);
+        assert_eq!(aligned_uniform_stride(48, 64), 64);
+        assert_eq!(aligned_uniform_stride(48, 256), 256);
+        assert_eq!(aligned_uniform_stride(300, 32), 320);
+        assert_eq!(aligned_uniform_stride(300, 256), 512);
+        assert_eq!(aligned_uniform_stride(0, 32), 32);
+        assert_eq!(aligned_uniform_stride(48, 0), 48);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn composite_succeeds_with_32_byte_uniform_alignment() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        fn block_on<F: Future>(f: F) -> F::Output {
+            let mut f = pin!(f);
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            loop {
+                match f.as_mut().poll(&mut cx) {
+                    Poll::Ready(v) => return v,
+                    Poll::Pending => std::thread::yield_now(),
+                }
+            }
+        }
+
+        let instance = wgpu::Instance::default();
+        let adapter = [false, true]
+            .into_iter()
+            .find_map(|force_fallback_adapter| {
+                let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    force_fallback_adapter,
+                    ..Default::default()
+                }))
+                .ok()?;
+                (adapter.limits().min_uniform_buffer_offset_alignment <= 32).then_some(adapter)
+            });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let limits = wgpu::Limits {
+            min_uniform_buffer_offset_alignment: 32,
+            ..wgpu::Limits::default()
+        };
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: limits,
+            ..Default::default()
+        }))
+        .expect("adapter with <=32 uniform alignment should grant 32-byte alignment");
+        assert_eq!(device.limits().min_uniform_buffer_offset_alignment, 32);
+
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut scaler = InterfaceScaler::new(&device, format);
+        assert_eq!(scaler.uniform_stride, 64);
+        let _ = scaler.layer_view(&device, (64, 64));
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Align32 Test Target"),
+            size: wgpu::Extent3d {
+                width: 128,
+                height: 128,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        for _ in 0..3 {
+            scaler.composite(
+                &queue,
+                &mut encoder,
+                &target_view,
+                (128, 128),
+                InterfaceFilter::Linear,
+            );
+        }
+        queue.submit(Some(encoder.finish()));
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
     }
 }

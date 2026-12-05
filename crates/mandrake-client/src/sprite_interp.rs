@@ -528,4 +528,39 @@ mod tests {
         assert_eq!(out[1], vec![Some((1, 'm')), Some((0, 'd')), None]);
         assert_eq!(out[5], vec![Some((20, 'm')), Some((2, 'd')), None]);
     }
+
+    #[test]
+    fn portable_cache_path_prefers_env_then_exe_dir_then_os_cache() {
+        let mac_exe = std::path::Path::new("/Applications/Mandrake.app/Contents/MacOS/mandrake");
+        assert_eq!(
+            portable_dir_from_exe(mac_exe),
+            Some(PathBuf::from("/Applications"))
+        );
+        let lin_exe = std::path::Path::new("/opt/mandrake/mandrake-client");
+        assert_eq!(
+            portable_dir_from_exe(lin_exe),
+            Some(PathBuf::from("/opt/mandrake"))
+        );
+
+        let os_cache = Some(PathBuf::from("/users/u/.cache"));
+        let portable = Some(PathBuf::from("/opt/mandrake"));
+
+        assert_eq!(
+            cache_base_from(
+                Some(std::ffi::OsString::from("/custom")),
+                portable.clone(),
+                os_cache.clone(),
+                |_| true
+            ),
+            Some(PathBuf::from("/custom"))
+        );
+        assert_eq!(
+            cache_base_from(None, portable.clone(), os_cache.clone(), |_| true),
+            Some(PathBuf::from("/opt/mandrake/cache/sprite-interp"))
+        );
+        assert_eq!(
+            cache_base_from(None, portable, os_cache, |_| false),
+            Some(PathBuf::from("/users/u/.cache/mandrake/sprite-interp"))
+        );
+    }
 }

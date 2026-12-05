@@ -4,10 +4,11 @@ use crate::tfl_live::TflCarry;
 use mandrake_common::FourCC;
 pub(crate) use mandrake_session::tfl::{TFL_PROGRESS_FILE, TflLevelHeader, TflMovie, tfl_tag};
 use mandrake_session::tfl::{TflGame, level_name, style_codes};
-use mandrake_session::{Progress, Request, Session};
+use mandrake_session::{Request, Session};
 use mandrake_tag::TagArchive;
 use mandrake_tag::tfl::menus::TflStringList;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 impl mandrake_session::tfl::LevelCarry for TflCarry {
     fn counts(&self) -> (usize, usize) {
@@ -28,26 +29,31 @@ pub(crate) enum TflLaunch {
     Quit,
 }
 
-pub(crate) fn open_session(
+pub(crate) fn open_session_with_archive(
     game_dir: &Path,
+    archive: Arc<TagArchive>,
     our_films: Option<PathBuf>,
     progress: Option<PathBuf>,
-) -> anyhow::Result<(Session, Option<ProgressFile>)> {
-    let game = TflGame::new(game_dir, our_films).map_err(anyhow::Error::msg)?;
-    Ok(tfl_session(game, progress))
+) -> (Session, Option<ProgressFile>) {
+    let game = TflGame::with_shared_archive(
+        game_dir,
+        archive,
+        mandrake_session::tfl::TflPrefs::read(game_dir),
+        our_films,
+    );
+    tfl_session(game, progress)
 }
 
+pub(crate) use crate::settings::ProgressFile;
+
 fn tfl_session(game: TflGame, progress: Option<PathBuf>) -> (Session, Option<ProgressFile>) {
-    let file = progress.map(|path| ProgressFile {
-        path,
-        game_dir: game.game_dir.clone(),
-    });
+    let file = progress.map(|path| ProgressFile::new(path, game.game_dir.clone(), "TFL"));
     let (progress, file) = match file.as_ref().map(|f| (f.load(), f)) {
         Some((Ok(progress), _)) => (progress, file),
         Some((Err(e), f)) => {
             tracing::warn!(
                 "TFL progress: {}: {e}; TFL's preferences, and nothing saved",
-                f.path.display()
+                f.path().display()
             );
             (None, None)
         }
@@ -55,28 +61,6 @@ fn tfl_session(game: TflGame, progress: Option<PathBuf>) -> (Session, Option<Pro
     };
     let session = Session::new_tfl(game, progress, crate::tfl_live::film::CHECKSUMS);
     (session, file)
-}
-
-pub(crate) struct ProgressFile {
-    path: PathBuf,
-    game_dir: PathBuf,
-}
-
-impl ProgressFile {
-    fn load(&self) -> Result<Option<Progress>, String> {
-        match crate::settings::load_progress(&self.path, &self.game_dir)? {
-            crate::settings::SavedProgress::Own(text) => Progress::from_text(&text).map(Some),
-            _ => Ok(None),
-        }
-    }
-
-    fn save(&self, progress: &Progress) {
-        if let Err(e) =
-            crate::settings::save_progress(&self.path, &self.game_dir, &progress.to_text())
-        {
-            tracing::warn!("TFL progress: not saved to {}: {e}", self.path.display());
-        }
-    }
 }
 
 pub(crate) fn take_launch(

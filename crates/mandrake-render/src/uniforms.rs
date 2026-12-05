@@ -151,6 +151,33 @@ impl SceneUniforms {
         }
         self
     }
+
+    pub fn with_fire_bounce_lights(mut self, lights: &[PointLight]) -> Self {
+        if lights.is_empty() {
+            return self;
+        }
+        if self.ambient_tint[3] > 0.0 {
+            let mut count = (self.light_params[0] as usize).min(MAX_LIGHTS);
+            for src in lights {
+                if count >= MAX_LIGHTS {
+                    break;
+                }
+                self.lights[count] = *src;
+                count += 1;
+            }
+            self.light_params[0] = count as u32;
+            return self;
+        }
+        let count = lights.len().min(MAX_LIGHTS);
+        self.light_params = [count as u32, 1, 0, 0];
+        for (dst, src) in self.lights[..count].iter_mut().zip(lights) {
+            *dst = *src;
+        }
+        for dst in &mut self.lights[count..] {
+            *dst = PointLight::default();
+        }
+        self
+    }
 }
 
 #[cfg(test)]
@@ -220,6 +247,47 @@ mod tests {
         assert_eq!(lit.ambient_tint, [0.1, 0.15, 0.2, 1.0]);
         assert_eq!(lit.light_params[0], 1);
         assert_eq!(lit.lights[0], lights[0]);
+    }
+
+    #[test]
+    fn fire_bounce_lights_leave_ambient_untouched_and_merge_when_lit() {
+        let fire = [PointLight {
+            pos: [4.0, 1.0, 5.0, 6.0],
+            color: [1.0, 0.45, 0.12, 0.8],
+        }];
+        let u = SceneUniforms::default().with_fire_bounce_lights(&fire);
+        assert_eq!(u.ambient_tint[3], 0.0);
+        assert_eq!(u.light_params[0], 1);
+        assert_eq!(u.light_params[1], 1);
+        assert_eq!(u.lights[0], fire[0]);
+
+        let torch = [PointLight {
+            pos: [1.0, 2.0, 3.0, 5.0],
+            color: [1.0, 0.6, 0.2, 1.0],
+        }];
+        let merged = SceneUniforms::default()
+            .with_lighting([0.5, 0.5, 0.6], true, &torch)
+            .with_fire_bounce_lights(&fire);
+        assert_eq!(merged.ambient_tint[3], 1.0);
+        assert_eq!(merged.light_params[0], 2);
+        assert_eq!(merged.light_params[1], 0);
+        assert_eq!(merged.lights[0], torch[0]);
+        assert_eq!(merged.lights[1], fire[0]);
+
+        let many: Vec<PointLight> = (0..MAX_LIGHTS)
+            .map(|i| PointLight {
+                pos: [i as f32, 1.0, 0.0, 5.5],
+                color: [1.0, 0.44, 0.08, 1.3],
+            })
+            .collect();
+        let lit_fire_only = SceneUniforms::default()
+            .with_lighting([0.325, 0.377, 0.481], true, &[])
+            .with_fire_bounce_lights(&many);
+        assert_eq!(lit_fire_only.ambient_tint[3], 1.0);
+        assert_eq!(lit_fire_only.light_params[0], MAX_LIGHTS as u32);
+        assert_eq!(lit_fire_only.light_params[1], 0);
+        assert_eq!(lit_fire_only.lights[0], many[0]);
+        assert_eq!(lit_fire_only.lights[MAX_LIGHTS - 1], many[MAX_LIGHTS - 1]);
     }
 
     #[test]

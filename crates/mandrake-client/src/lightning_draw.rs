@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use mandrake_common::FourCC;
+use mandrake_common::LocalRandom;
 use mandrake_math::engine::{angle_index, arctangent, trig_tables};
 use mandrake_render::billboard::TextureAtlas;
 use mandrake_sim::explosions::distance3d;
 use mandrake_sim::lightning::{LightningRecord, bezier};
 use mandrake_sim::projectile_groups::ProjectileCatalog;
-use mandrake_tag::sound_manager::LocalRandom;
 use mandrake_view::billboard::BillboardInstance;
 use mandrake_view::media::{ShadingSlot, build_tinting_shader};
 use mandrake_view::model_surfaces::WorldFrame;

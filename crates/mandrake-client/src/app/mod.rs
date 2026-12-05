@@ -29,35 +29,26 @@ pub(crate) mod window;
 use crate::app::input::right_click_mode;
 use crate::clock::Instant;
 use crate::controls::{ControlAction, Controls, HeldKeys, NotImplementedLog, WheelState};
-use crate::model_instances::{ModelInstance, ModelMeshKey};
 use crate::overlays::MoveGesture;
-use crate::scenery_billboards::{ObjectShadow, ReflectionRipple};
-use crate::sprite_manager::ClientSpriteManager;
 use crate::unit_anim::UnitAnimator;
 use crate::{
     audio_out, camera_control, carnage_report, corpse, hud, interface_state, map_sound, minimap,
     move_marker, particles, projectile_local, scenery, selection_input, ui_scale, unit_anim,
     window_surface,
 };
-use mandrake_common::FourCC;
+use mandrake_common::{FourCC, WorldPoint};
 use mandrake_rec::Recording;
-use mandrake_render::{
-    BillboardRenderer, LandscapeTexture, ModelMesh, ModelRenderer, OverlayRenderer, TerrainMesh,
-    TerrainRenderer, TranslucentBatch,
-};
+use mandrake_render::OverlayRenderer;
 use mandrake_sim::Simulation;
 use mandrake_tag::collection::{CollectionTag, TerrainTexture};
-use mandrake_tag::sound_manager::LocalRandom;
-use mandrake_tag::{InterfaceColorTable, MeshConnectorList, MeshTag, TagArchive, WorldPoint};
+use mandrake_tag::{InterfaceColorTable, MeshConnectorList, MeshTag, TagArchive};
 use mandrake_view::camera::ObserverController;
 use mandrake_view::camera::myth_observer::ObserverPhysicsConstants;
-use mandrake_view::landscape::LandscapeTexels;
 use mandrake_view::{
-    billboard::BillboardInstance,
     camera::{Camera, CameraState},
     selection,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use winit::window::Window;
@@ -158,7 +149,7 @@ pub(crate) struct ClientApp {
     game_speed: crate::game_speed::GameSpeed,
     particle_field: Option<particles::ParticleField>,
     local_projectiles: Option<projectile_local::LocalProjectiles>,
-    lightning_random: mandrake_tag::sound_manager::LocalRandom,
+    lightning_random: mandrake_common::LocalRandom,
     landscape_edits: Vec<corpse::LandscapeEdit>,
     cursor_in_window: bool,
     selection_machine: selection_input::SelectionMachine,
@@ -189,6 +180,8 @@ pub(crate) struct ClientApp {
     lighting_reload: Option<crate::lighting::LightingReload>,
     reflection_soft_edge: bool,
     water: Option<mandrake_view::water::WaterSettings>,
+    fire_enhanced: bool,
+    fire_state: crate::fire_fx::FireFxState,
     sprite_filter: Option<ui_scale::UiFilter>,
     resolution_scale: f32,
     ui: ui_scale::UiScale,
@@ -213,39 +206,10 @@ pub(crate) struct ClientApp {
 }
 
 pub(crate) struct GpuWindowState {
+    pub(crate) rig: crate::myth2_rig::Myth2RenderRig,
     surface_config: wgpu::SurfaceConfiguration,
     surface_timeouts: window_surface::SurfaceTimeoutLog,
-    terrain_renderer: TerrainRenderer,
-    terrain_mesh: TerrainMesh,
-    mesh_ripple: crate::mesh_ripple::MeshRipple,
-    media_time: Option<i32>,
-    pub(crate) landscape: Option<(LandscapeTexels, LandscapeTexture)>,
-    pub(crate) static_shadows: Vec<ObjectShadow>,
-    pub(crate) static_lights: Vec<mandrake_render::PointLight>,
-    moving_shadows: Vec<ObjectShadow>,
-    landscape_edits_applied: usize,
-    stain_random: LocalRandom,
     depth_texture_view: wgpu::TextureView,
-    scene_scale: Option<mandrake_render::SceneScaleTarget>,
-    reflection_edge: Option<mandrake_render::ReflectionEdge>,
-    water: Option<mandrake_render::water::WaterShading>,
-    ripple_sources: crate::water_ripples_input::RippleSources,
-    ripple_clock: Option<u128>,
-    model_renderer: ModelRenderer,
-    model_meshes: BTreeMap<ModelMeshKey, ModelMesh>,
-    model_instances: Vec<ModelInstance>,
-    model_effect_meshes: crate::model_effects::EffectMeshCache,
-    translucent_batch: TranslucentBatch,
-    category2_batch: TranslucentBatch,
-    reflection_batch: mandrake_render::ReflectionBatch,
-    billboard_renderer: BillboardRenderer,
-    pub(crate) sprite_mgr: ClientSpriteManager,
-    team_cache_tick: Option<u32>,
-    pub(crate) scenery_billboards: Vec<BillboardInstance>,
-    billboard_scratch: Vec<BillboardInstance>,
-    pub(crate) scenery_ripples: Vec<ReflectionRipple>,
-    pub(crate) scenery_animator: scenery::SceneryAnimator,
-    pub(crate) scenery_shadow_rects: Vec<mandrake_view::landscape::PixelRect>,
     overlay: OverlayRenderer,
     hud_images: hud::HudImages,
     detach_menu_images: detach::MenuImages,
@@ -254,8 +218,6 @@ pub(crate) struct GpuWindowState {
     dialog_scaler: mandrake_render::InterfaceScaler,
     gpu_timer: Option<frame_budget::GpuTimer>,
     screen_fade: mandrake_render::ScreenFade,
-    queue: wgpu::Queue,
-    device: wgpu::Device,
 }
 
 impl ClientApp {
@@ -347,7 +309,7 @@ impl ClientApp {
             game_speed: crate::game_speed::GameSpeed::default(),
             particle_field: None,
             local_projectiles: None,
-            lightning_random: mandrake_tag::sound_manager::LocalRandom::new(0),
+            lightning_random: mandrake_common::LocalRandom::new(0),
             landscape_edits: Vec::new(),
             observer,
             cursor_in_window: false,
@@ -383,6 +345,8 @@ impl ClientApp {
             lighting_reload: None,
             reflection_soft_edge: false,
             water: None,
+            fire_enhanced: false,
+            fire_state: crate::fire_fx::FireFxState::default(),
             sprite_filter: None,
             resolution_scale: 1.0,
             ui: ui_scale::UiScale::new(ui_scale::UiScaleMode::Native, width, height),

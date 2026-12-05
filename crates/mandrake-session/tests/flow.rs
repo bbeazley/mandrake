@@ -32,7 +32,10 @@ fn veteran_player() -> Progress {
 
 fn at_new_game(progress: Progress) -> Session {
     let mut s = Session::new(catalog(), progress);
-    s.act(Action::NewGame { all_levels: false });
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
     s.take_requests();
     s
 }
@@ -135,7 +138,10 @@ fn the_menu_comes_first_and_buttons_with_no_feature_are_disabled() {
 #[test]
 fn menu_new_game_opens_new_game_and_asks_nothing() {
     let mut s = session();
-    s.act(Action::NewGame { all_levels: false });
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
     assert!(matches!(s.screen(), Screen::NewGame(_)));
     assert!(s.take_requests().is_empty());
 }
@@ -195,7 +201,10 @@ fn new_game_start_goes_to_the_briefing_clearing_the_veterans() {
     let mut s = playing(veteran_player());
     map_over(&mut s, WIN, vec![veteran(5)]);
     s.act(Action::QuitToMenu);
-    s.act(Action::NewGame { all_levels: false });
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
     s.take_requests();
 
     s.act(Action::StartLevel);
@@ -231,7 +240,10 @@ fn new_game_cancel_goes_to_the_menu_keeping_the_choices_as_the_engine_does() {
     assert_eq!(progress.difficulty, 4);
     assert!(progress.visited.is_empty());
 
-    s.act(Action::NewGame { all_levels: false });
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
     let Screen::NewGame(n) = s.screen() else {
         panic!("not New Game");
     };
@@ -260,7 +272,10 @@ fn a_locked_level_doesnt_select_and_an_open_one_does() {
 #[test]
 fn shift_at_new_game_lists_more_and_opens_everything() {
     let mut s = session();
-    s.act(Action::NewGame { all_levels: true });
+    s.act(Action::NewGame {
+        all_levels: true,
+        include_secret: false,
+    });
     let Screen::NewGame(n) = s.screen() else {
         panic!("not New Game");
     };
@@ -275,12 +290,74 @@ fn shift_at_new_game_lists_more_and_opens_everything() {
 }
 
 #[test]
+fn shift_ctrl_at_new_game_and_campaign_switch_unlocks_secret_levels() {
+    let mut s = session();
+    s.act(Action::NewGame {
+        all_levels: true,
+        include_secret: true,
+    });
+    let Screen::NewGame(n) = s.screen() else {
+        panic!("not New Game");
+    };
+    assert!(n.levels.iter().all(|l| l.selectable));
+    assert!(
+        n.levels.iter().any(|l| l.mesh == DRINKING),
+        "Shift+Ctrl unlocks unvisited alternate secret levels"
+    );
+    s.act(Action::ChooseLevel(DRINKING));
+    assert_eq!(new_game_level(&s), Some(DRINKING));
+
+    s.act(Action::ChooseCampaign {
+        index: 0,
+        all_levels: true,
+        include_secret: false,
+    });
+    let Screen::NewGame(n) = s.screen() else {
+        panic!("not New Game");
+    };
+    assert!(
+        n.levels.iter().any(|l| l.mesh == DRINKING),
+        "already selected alternate stays open as current"
+    );
+    s.act(Action::ChooseLevel(WILLOW));
+    s.act(Action::ChooseCampaign {
+        index: 0,
+        all_levels: true,
+        include_secret: false,
+    });
+    let Screen::NewGame(n) = s.screen() else {
+        panic!("not New Game");
+    };
+    assert!(
+        n.levels.iter().all(|l| l.mesh != DRINKING),
+        "Shift-only campaign switch hides unvisited alternates again"
+    );
+
+    s.act(Action::ChooseCampaign {
+        index: 0,
+        all_levels: true,
+        include_secret: true,
+    });
+    let Screen::NewGame(n) = s.screen() else {
+        panic!("not New Game");
+    };
+    assert!(
+        n.levels.iter().any(|l| l.mesh == DRINKING),
+        "Shift+Ctrl campaign switch reveals unvisited alternates again"
+    );
+}
+
+#[test]
 fn changing_campaign_reads_all_levels_afresh() {
     let mut s = session();
-    s.act(Action::NewGame { all_levels: true });
+    s.act(Action::NewGame {
+        all_levels: true,
+        include_secret: false,
+    });
     s.act(Action::ChooseCampaign {
         index: 1,
         all_levels: false,
+        include_secret: false,
     });
     let Screen::NewGame(n) = s.screen() else {
         panic!("not New Game");
@@ -293,6 +370,7 @@ fn changing_campaign_reads_all_levels_afresh() {
     s.act(Action::ChooseCampaign {
         index: 1,
         all_levels: true,
+        include_secret: false,
     });
     let Screen::NewGame(n) = s.screen() else {
         panic!("not New Game");
@@ -304,6 +382,7 @@ fn changing_campaign_reads_all_levels_afresh() {
     s.act(Action::ChooseCampaign {
         index: 9,
         all_levels: false,
+        include_secret: false,
     });
     assert_eq!(new_game_level(&s), Some(BONUS), "no such campaign");
 }
@@ -314,6 +393,7 @@ fn a_campaign_is_remembered_and_its_plugins_load_and_carry_to_the_next_level() {
     s.act(Action::ChooseCampaign {
         index: 1,
         all_levels: false,
+        include_secret: false,
     });
     s.act(Action::StartLevel);
     let progress = saved(&s.take_requests()).expect("a save");
@@ -353,7 +433,10 @@ fn a_bad_difficulty_is_ignored() {
 #[test]
 fn start_needs_a_level() {
     let mut s = Session::new(Catalog::default(), Progress::default());
-    s.act(Action::NewGame { all_levels: false });
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
     let Screen::NewGame(n) = s.screen() else {
         panic!("not New Game");
     };
@@ -498,7 +581,10 @@ fn a_mesh_with_its_no_hints_flag_opens_none() {
         level.no_hints_dialog = true;
     }
     let mut s = Session::new(catalog, Progress::default());
-    s.act(Action::NewGame { all_levels: false });
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
     s.act(Action::StartLevel);
     s.act(Action::BriefingDone);
     s.take_requests();
@@ -654,10 +740,14 @@ fn at_finale(end_code: i16) -> Session {
             ..Progress::default()
         },
     );
-    s.act(Action::NewGame { all_levels: true });
+    s.act(Action::NewGame {
+        all_levels: true,
+        include_secret: false,
+    });
     s.act(Action::ChooseCampaign {
         index: 1,
         all_levels: true,
+        include_secret: false,
     });
     s.act(Action::ChooseLevel(FINALE));
     s.act(Action::StartLevel);
@@ -749,7 +839,10 @@ fn postgame_skip_goes_to_the_next_link_when_its_offered() {
         .expect("in the catalog");
     level.alternate = None;
     let mut s = Session::new(catalog, veteran_player());
-    s.act(Action::NewGame { all_levels: false });
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
     s.act(Action::StartLevel);
     s.act(Action::BriefingDone);
     s.game_event(GameEvent::Loaded);
@@ -844,7 +937,10 @@ fn next_keeps_the_veterans_restart_restores_new_game_and_tutorial_clear() {
     s.game_event(GameEvent::Loaded);
     map_over(&mut s, WIN, vec![veteran(3)]);
     s.act(Action::QuitToMenu);
-    s.act(Action::NewGame { all_levels: false });
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
     s.act(Action::StartLevel);
     s.act(Action::BriefingDone);
     let start = load_of(&s.take_requests());
@@ -901,7 +997,10 @@ fn quit_stays_quit() {
     let mut s = session();
     s.act(Action::Quit);
     s.take_requests();
-    s.act(Action::NewGame { all_levels: false });
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
     s.game_event(GameEvent::Loaded);
     assert_eq!(s.screen(), Screen::Quit);
     assert!(s.take_requests().is_empty());
@@ -909,12 +1008,16 @@ fn quit_stays_quit() {
 
 fn all_actions() -> Vec<Action> {
     vec![
-        Action::NewGame { all_levels: false },
+        Action::NewGame {
+            all_levels: false,
+            include_secret: false,
+        },
         Action::Tutorial,
         Action::Quit,
         Action::ChooseCampaign {
             index: 0,
             all_levels: false,
+            include_secret: false,
         },
         Action::ChooseLevel(WILLOW),
         Action::ChooseDifficulty(0),
@@ -1112,10 +1215,14 @@ fn plugin_campaign_reusing_base_mesh_id_uses_plugin_level_for_briefing_hints_vis
     };
 
     let mut s = Session::new(catalog, Progress::default());
-    s.act(Action::NewGame { all_levels: false });
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
     s.act(Action::ChooseCampaign {
         index: 1,
         all_levels: false,
+        include_secret: false,
     });
     s.act(Action::StartLevel);
 

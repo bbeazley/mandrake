@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use mandrake_common::FourCC;
@@ -1211,71 +1212,335 @@ impl DialogStack {
     }
 }
 
-pub(crate) fn blit(canvas: &mut Bitmap32, at: Rect, src: &Bitmap32) {
-    if src.width <= 0 || src.height <= 0 || canvas.width <= 0 || canvas.height <= 0 {
-        return;
+pub(crate) const TICKS_PER_SECOND: u64 = 30;
+pub(crate) const CANVAS_BLACK: u32 = 0xff00_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlitBlend {
+    OpaqueDest,
+    StraightAlpha,
+}
+
+pub(crate) struct DialogCanvasHost {
+    canvas_size: (u32, u32),
+    canvas: OnceCell<Bitmap32>,
+    static_canvas: Bitmap32,
+    window: (u32, u32),
+    tick: Option<u64>,
+    revision: u64,
+    static_revision: u64,
+    static_composed: Option<(u64, (u32, u32))>,
+}
+
+impl DialogCanvasHost {
+    pub(crate) fn new(canvas_size: (u32, u32)) -> Self {
+        Self {
+            canvas_size,
+            canvas: OnceCell::new(),
+            static_canvas: Bitmap32::new(canvas_size.0 as i32, canvas_size.1 as i32, CANVAS_BLACK),
+            window: canvas_size,
+            tick: None,
+            revision: 0,
+            static_revision: 0,
+            static_composed: None,
+        }
     }
-    let x0 = at.left.max(0);
-    let x1 = (at.left + src.width).min(canvas.width);
-    if x1 <= x0 {
-        return;
+
+    pub(crate) fn canvas_size(&self) -> (u32, u32) {
+        self.canvas_size
     }
-    let w = (x1 - x0) as usize;
-    let src_x = x0 - at.left;
-    let y0 = (-at.top).max(0);
-    let y1 = src.height.min(canvas.height - at.top);
-    for y in y0..y1 {
-        let cy = y + at.top;
-        let from = (y * src.width + src_x) as usize;
-        let to = (cy * canvas.width + x0) as usize;
-        canvas.pixels[to..to + w].copy_from_slice(&src.pixels[from..from + w]);
+
+    pub(crate) fn window(&self) -> (u32, u32) {
+        self.window
+    }
+
+    pub(crate) fn set_window(&mut self, size: (u32, u32)) {
+        self.window = size;
+    }
+
+    pub(crate) fn set_window_invalidating(&mut self, size: (u32, u32)) {
+        if self.window != size {
+            self.window = size;
+            self.canvas.take();
+        }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn static_revision(&self) -> u64 {
+        self.static_revision
+    }
+
+    pub(crate) fn static_canvas(&self) -> &Bitmap32 {
+        &self.static_canvas
+    }
+
+    pub(crate) fn now_tick(&self) -> u64 {
+        self.tick.unwrap_or(0)
+    }
+
+    pub(crate) fn advance_tick(&mut self, now_ms: u64) -> (u64, i32) {
+        let now_tick = now_ms * TICKS_PER_SECOND / 1000;
+        let ticks = now_tick.saturating_sub(self.tick.unwrap_or(now_tick)) as i32;
+        self.tick = Some(now_tick);
+        (now_tick, ticks)
+    }
+
+    pub(crate) fn mark_dirty(&mut self, any_dirty: bool, static_dirty: bool) {
+        if any_dirty {
+            self.revision += 1;
+            self.canvas.take();
+        }
+        if static_dirty {
+            self.static_revision = self.revision;
+        }
+    }
+
+    pub(crate) fn invalidate_canvas(&mut self) {
+        self.canvas.take();
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.tick = None;
+        self.canvas.take();
+        self.static_composed = None;
+    }
+
+    pub(crate) fn canvas_or_init(&self, render: impl FnOnce() -> Bitmap32) -> &Bitmap32 {
+        self.canvas.get_or_init(render)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_canvas(&self) -> bool {
+        self.canvas.get().is_some()
+    }
+
+    pub(crate) fn compose_static_with(
+        &mut self,
+        size: (u32, u32),
+        clear: u32,
+        draw: impl FnOnce(&mut Bitmap32),
+    ) {
+        if self.static_composed == Some((self.static_revision, size)) {
+            return;
+        }
+        if self.static_canvas.width != size.0 as i32 || self.static_canvas.height != size.1 as i32 {
+            self.static_canvas = Bitmap32::new(size.0 as i32, size.1 as i32, clear);
+        } else {
+            self.static_canvas.pixels.fill(clear);
+        }
+        draw(&mut self.static_canvas);
+        self.static_composed = Some((self.static_revision, size));
+    }
+
+    pub(crate) fn compose_static(&mut self, size: (u32, u32), stack: &DialogStack) {
+        self.compose_static_with(size, CANVAS_BLACK, |canvas| {
+            for d in stack.iter() {
+                blit(canvas, d.bounds(), d.bitmap());
+            }
+        });
+    }
+
+    pub(crate) fn compose_static_blended(
+        &mut self,
+        size: (u32, u32),
+        stack: &DialogStack,
+        clear: u32,
+        blend: BlitBlend,
+    ) {
+        self.compose_static_with(size, clear, |canvas| {
+            for d in stack.iter() {
+                blit_blended(canvas, d.bounds(), d.bitmap(), d.opacity(), blend);
+            }
+        });
+    }
+
+    pub(crate) fn clone_or_compose_static(
+        &self,
+        size: (u32, u32),
+        clear: u32,
+        draw: impl FnOnce(&mut Bitmap32),
+    ) -> Bitmap32 {
+        if self.static_composed == Some((self.static_revision, size)) {
+            self.static_canvas.clone()
+        } else {
+            let mut b = Bitmap32::new(size.0 as i32, size.1 as i32, clear);
+            draw(&mut b);
+            b
+        }
+    }
+
+    pub(crate) fn prologue_scroll(stack: &DialogStack) -> Option<(Rect, f32, i32, bool)> {
+        stack.iter().find_map(|d| {
+            d.gpu_prologue()
+                .map(|(rect, p)| (rect, p.scroll, p.strength, p.is_in_view(rect.height())))
+        })
     }
 }
 
-pub(crate) fn blit_alpha_opacity(canvas: &mut Bitmap32, at: Rect, src: &Bitmap32, opacity: u8) {
-    if opacity == 0 || src.width <= 0 || src.height <= 0 || canvas.width <= 0 || canvas.height <= 0
-    {
-        return;
+struct BlitSpan {
+    src_x: usize,
+    dst_x: usize,
+    width: usize,
+    src_y0: usize,
+    src_y1: usize,
+    dst_y0: usize,
+    src_stride: usize,
+    dst_stride: usize,
+}
+
+fn blit_span(canvas: &Bitmap32, at: Rect, src: &Bitmap32) -> Option<BlitSpan> {
+    if src.width <= 0 || src.height <= 0 || canvas.width <= 0 || canvas.height <= 0 {
+        return None;
     }
-    let x0 = at.left.max(0);
-    let x1 = (at.left + src.width).min(canvas.width);
+    let src_stride = src.width as usize;
+    let dst_stride = canvas.width as usize;
+    let src_len = src_stride.checked_mul(src.height as usize)?;
+    let dst_len = dst_stride.checked_mul(canvas.height as usize)?;
+    if src.pixels.len() < src_len || canvas.pixels.len() < dst_len {
+        return None;
+    }
+    let left = i64::from(at.left);
+    let top = i64::from(at.top);
+    let sw = i64::from(src.width);
+    let sh = i64::from(src.height);
+    let dw = i64::from(canvas.width);
+    let dh = i64::from(canvas.height);
+
+    let x0 = left.max(0);
+    let x1 = (left + sw).min(dw);
     if x1 <= x0 {
+        return None;
+    }
+    let y0 = (-top).max(0);
+    let y1 = sh.min(dh - top);
+    if y1 <= y0 {
+        return None;
+    }
+    Some(BlitSpan {
+        src_x: (x0 - left) as usize,
+        dst_x: x0 as usize,
+        width: (x1 - x0) as usize,
+        src_y0: y0 as usize,
+        src_y1: y1 as usize,
+        dst_y0: (y0 + top) as usize,
+        src_stride,
+        dst_stride,
+    })
+}
+
+pub(crate) fn blit(canvas: &mut Bitmap32, at: Rect, src: &Bitmap32) {
+    let Some(span) = blit_span(canvas, at, src) else {
+        return;
+    };
+    for (row_offset, y) in (span.src_y0..span.src_y1).enumerate() {
+        let cy = span.dst_y0 + row_offset;
+        let from = y * span.src_stride + span.src_x;
+        let to = cy * span.dst_stride + span.dst_x;
+        canvas.pixels[to..to + span.width].copy_from_slice(&src.pixels[from..from + span.width]);
+    }
+}
+
+pub(crate) fn blit_blended(
+    canvas: &mut Bitmap32,
+    at: Rect,
+    src: &Bitmap32,
+    opacity: u8,
+    blend: BlitBlend,
+) {
+    if opacity == 0 {
         return;
     }
-    let w = (x1 - x0) as usize;
-    let src_x = x0 - at.left;
-    let y0 = (-at.top).max(0);
-    let y1 = src.height.min(canvas.height - at.top);
+    let Some(span) = blit_span(canvas, at, src) else {
+        return;
+    };
     let op = u32::from(opacity);
-    for y in y0..y1 {
-        let cy = y + at.top;
-        let from = (y * src.width + src_x) as usize;
-        let to = (cy * canvas.width + x0) as usize;
-        let dst_row = &mut canvas.pixels[to..to + w];
-        let src_row = &src.pixels[from..from + w];
+    for (row_offset, y) in (span.src_y0..span.src_y1).enumerate() {
+        let cy = span.dst_y0 + row_offset;
+        let from = y * span.src_stride + span.src_x;
+        let to = cy * span.dst_stride + span.dst_x;
+        let dst_row = &mut canvas.pixels[to..to + span.width];
+        let src_row = &src.pixels[from..from + span.width];
         for (dst, &px) in dst_row.iter_mut().zip(src_row) {
             let pa = px >> 24;
             if pa == 0 {
                 continue;
             }
-            let a = if op == 255 { pa } else { (pa * op + 127) / 255 };
-            if a == 0xff {
-                *dst = px;
-            } else if a != 0 {
-                let inv = 255 - a;
-                let dr = (*dst >> 16) & 0xff;
-                let dg = (*dst >> 8) & 0xff;
-                let db = *dst & 0xff;
-                let sr = (px >> 16) & 0xff;
-                let sg = (px >> 8) & 0xff;
-                let sb = px & 0xff;
-                let r = (sr * a + dr * inv + 127) / 255;
-                let g = (sg * a + dg * inv + 127) / 255;
-                let b = (sb * a + db * inv + 127) / 255;
-                *dst = 0xff00_0000 | (r << 16) | (g << 8) | b;
+            let sa = if op == 255 { pa } else { (pa * op + 127) / 255 };
+            if sa == 0 {
+                continue;
+            }
+            match blend {
+                BlitBlend::OpaqueDest => {
+                    if sa == 0xff {
+                        *dst = px;
+                    } else {
+                        let inv = 255 - sa;
+                        let dr = (*dst >> 16) & 0xff;
+                        let dg = (*dst >> 8) & 0xff;
+                        let db = *dst & 0xff;
+                        let sr = (px >> 16) & 0xff;
+                        let sg = (px >> 8) & 0xff;
+                        let sb = px & 0xff;
+                        let r = (sr * sa + dr * inv + 127) / 255;
+                        let g = (sg * sa + dg * inv + 127) / 255;
+                        let b = (sb * sa + db * inv + 127) / 255;
+                        *dst = 0xff00_0000 | (r << 16) | (g << 8) | b;
+                    }
+                }
+                BlitBlend::StraightAlpha => {
+                    let da = *dst >> 24;
+                    if sa == 255 || da == 0 {
+                        *dst = (sa << 24) | (px & 0x00ff_ffff);
+                    } else if da == 255 {
+                        let inv = 255 - sa;
+                        let dr = (*dst >> 16) & 0xff;
+                        let dg = (*dst >> 8) & 0xff;
+                        let db = *dst & 0xff;
+                        let sr = (px >> 16) & 0xff;
+                        let sg = (px >> 8) & 0xff;
+                        let sb = px & 0xff;
+                        let r = (sr * sa + dr * inv + 127) / 255;
+                        let g = (sg * sa + dg * inv + 127) / 255;
+                        let b = (sb * sa + db * inv + 127) / 255;
+                        *dst = 0xff00_0000 | (r << 16) | (g << 8) | b;
+                    } else {
+                        let inv = 255 - sa;
+                        let da_inv = da * inv;
+                        let out_a = (sa + (da_inv + 127) / 255).min(255);
+                        let denom = out_a * 255;
+                        let half = denom / 2;
+                        let dr = (*dst >> 16) & 0xff;
+                        let dg = (*dst >> 8) & 0xff;
+                        let db = *dst & 0xff;
+                        let sr = (px >> 16) & 0xff;
+                        let sg = (px >> 8) & 0xff;
+                        let sb = px & 0xff;
+                        let r = ((sr * sa * 255 + dr * da_inv + half) / denom).min(255);
+                        let g = ((sg * sa * 255 + dg * da_inv + half) / denom).min(255);
+                        let b = ((sb * sa * 255 + db * da_inv + half) / denom).min(255);
+                        *dst = (out_a << 24) | (r << 16) | (g << 8) | b;
+                    }
+                }
             }
         }
     }
+}
+
+pub(crate) fn blit_alpha_opacity(canvas: &mut Bitmap32, at: Rect, src: &Bitmap32, opacity: u8) {
+    blit_blended(canvas, at, src, opacity, BlitBlend::OpaqueDest);
+}
+
+#[cfg(test)]
+pub(crate) fn blit_straight_alpha_opacity(
+    canvas: &mut Bitmap32,
+    at: Rect,
+    src: &Bitmap32,
+    opacity: u8,
+) {
+    blit_blended(canvas, at, src, opacity, BlitBlend::StraightAlpha);
 }
 
 pub(crate) fn format_one(format: &[u8], arg: &[u8]) -> Vec<u8> {
@@ -1496,5 +1761,132 @@ mod hit_tests {
                 assert_eq!(dialog.bitmap().get(x, y), 0xff12_3456);
             }
         }
+    }
+
+    #[test]
+    fn blitters_guard_extreme_coords_overflows_and_truncated_buffers() {
+        let mut canvas = Bitmap32::new(4, 4, 0xff10_2030);
+        let src = Bitmap32::new(2, 2, 0x80ff_0000);
+
+        let extreme_rects = [
+            Rect::new(i32::MIN, i32::MIN, i32::MIN, i32::MIN),
+            Rect::new(i32::MAX, i32::MAX, i32::MAX, i32::MAX),
+            Rect::new(i32::MIN, 0, 0, 2),
+            Rect::new(0, i32::MIN, 2, 0),
+            Rect::new(i32::MAX - 1, i32::MAX - 1, i32::MAX, i32::MAX),
+            Rect::new(-100, -100, -98, -98),
+            Rect::new(4, 0, 6, 2),
+            Rect::new(0, 4, 2, 6),
+        ];
+        for rect in extreme_rects {
+            blit(&mut canvas, rect, &src);
+            blit_alpha_opacity(&mut canvas, rect, &src, 200);
+            blit_straight_alpha_opacity(&mut canvas, rect, &src, 200);
+        }
+        assert!(canvas.pixels.iter().all(|&p| p == 0xff10_2030));
+
+        let truncated_src = Bitmap32 {
+            width: 4,
+            height: 4,
+            pixels: vec![0xffff_ffff; 3],
+        };
+        let overflow_src = Bitmap32 {
+            width: i32::MAX,
+            height: i32::MAX,
+            pixels: vec![0xffff_ffff; 1],
+        };
+        let zero_src = Bitmap32 {
+            width: 0,
+            height: 2,
+            pixels: Vec::new(),
+        };
+        let neg_src = Bitmap32 {
+            width: -2,
+            height: 2,
+            pixels: vec![0xffff_ffff; 4],
+        };
+        for bad in [&truncated_src, &overflow_src, &zero_src, &neg_src] {
+            blit(&mut canvas, Rect::new(0, 0, 4, 4), bad);
+            blit_alpha_opacity(&mut canvas, Rect::new(0, 0, 4, 4), bad, 255);
+            blit_straight_alpha_opacity(&mut canvas, Rect::new(0, 0, 4, 4), bad, 255);
+        }
+        assert!(canvas.pixels.iter().all(|&p| p == 0xff10_2030));
+
+        let mut truncated_dst = Bitmap32 {
+            width: 4,
+            height: 4,
+            pixels: vec![0xff00_0000; 2],
+        };
+        blit(&mut truncated_dst, Rect::new(0, 0, 2, 2), &src);
+        blit_alpha_opacity(&mut truncated_dst, Rect::new(0, 0, 2, 2), &src, 255);
+        blit_straight_alpha_opacity(&mut truncated_dst, Rect::new(0, 0, 2, 2), &src, 255);
+        assert_eq!(truncated_dst.pixels, [0xff00_0000; 2]);
+    }
+
+    #[test]
+    fn blit_blended_matches_opaque_and_straight_alpha_math() {
+        let src = Bitmap32::new(2, 2, 0x80c8_6432);
+
+        let mut opaque_dst = Bitmap32::new(2, 2, 0xff00_0000);
+        blit_alpha_opacity(&mut opaque_dst, Rect::new(0, 0, 2, 2), &src, 0);
+        assert!(opaque_dst.pixels.iter().all(|&p| p == 0xff00_0000));
+        blit_alpha_opacity(&mut opaque_dst, Rect::new(0, 0, 2, 2), &src, 255);
+        for &px in &opaque_dst.pixels {
+            assert_eq!(px >> 24, 0xff);
+            assert_eq!((px >> 16) & 0xff, (0xc8 * 0x80 + 127) / 255);
+            assert_eq!((px >> 8) & 0xff, (0x64 * 0x80 + 127) / 255);
+            assert_eq!(px & 0xff, (0x32 * 0x80 + 127) / 255);
+        }
+
+        let mut straight_dst = Bitmap32::new(2, 2, 0x0000_0000);
+        blit_straight_alpha_opacity(&mut straight_dst, Rect::new(0, 0, 2, 2), &src, 255);
+        assert!(straight_dst.pixels.iter().all(|&p| p == 0x80c8_6432));
+
+        let overlay = Bitmap32::new(2, 2, 0x8000_ff00);
+        blit_straight_alpha_opacity(&mut straight_dst, Rect::new(0, 0, 2, 2), &overlay, 255);
+        for &px in &straight_dst.pixels {
+            let out_a = px >> 24;
+            assert!(out_a > 0x80 && out_a < 0xff, "unexpected alpha {out_a:#x}");
+            assert!(((px >> 8) & 0xff) > 0x64);
+        }
+    }
+
+    #[test]
+    fn dialog_canvas_host_tracks_revisions_ticks_and_static_cache() {
+        let mut host = DialogCanvasHost::new((8, 6));
+        assert_eq!(host.canvas_size(), (8, 6));
+        assert_eq!(host.window(), (8, 6));
+        assert_eq!(host.revision(), 0);
+        assert_eq!(host.static_revision(), 0);
+        assert_eq!(host.advance_tick(100), (3, 0));
+        assert_eq!(host.advance_tick(200), (6, 3));
+        assert_eq!(host.now_tick(), 6);
+
+        let _ = host.canvas_or_init(|| Bitmap32::new(8, 6, 0xff11_2233));
+        assert!(host.has_cached_canvas());
+        host.set_window_invalidating((16, 12));
+        assert!(!host.has_cached_canvas());
+        assert_eq!(host.window(), (16, 12));
+
+        let mut draws = 0;
+        host.compose_static_with((8, 6), CANVAS_BLACK, |_| draws += 1);
+        host.compose_static_with((8, 6), CANVAS_BLACK, |_| draws += 1);
+        assert_eq!(draws, 1);
+
+        host.mark_dirty(true, false);
+        assert_eq!(host.revision(), 1);
+        assert_eq!(host.static_revision(), 0);
+        host.compose_static_with((8, 6), CANVAS_BLACK, |_| draws += 1);
+        assert_eq!(draws, 1);
+
+        host.mark_dirty(true, true);
+        assert_eq!(host.revision(), 2);
+        assert_eq!(host.static_revision(), 2);
+        host.compose_static_with((10, 8), CANVAS_BLACK, |_| draws += 1);
+        assert_eq!(draws, 2);
+        assert_eq!(
+            (host.static_canvas().width, host.static_canvas().height),
+            (10, 8)
+        );
     }
 }

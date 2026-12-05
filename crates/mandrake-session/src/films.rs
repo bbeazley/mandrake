@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use mandrake_common::FourCC;
 use mandrake_common::game_options;
@@ -127,7 +127,8 @@ pub fn read_header(file: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let offset = mandrake_rec::header::data_offset(file);
-    let header = file.get(offset..offset + HEADER_SIZE)?;
+    let end = offset.checked_add(HEADER_SIZE)?;
+    let header = file.get(offset..end)?;
     (be16(header, 0) <= NEWEST_VERSION).then_some(header)
 }
 
@@ -716,10 +717,19 @@ fn is_being_written(path: &Path) -> bool {
         .is_some_and(|n| n.starts_with('.') && n.ends_with(WRITING_SUFFIX))
 }
 
+pub(crate) fn is_direct_child(dir: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(dir) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
 pub mod tfl {
+    use std::io::{BufReader, Read};
     use std::path::{Path, PathBuf};
 
-    use mandrake_common::FourCC;
+    use mandrake_common::{FourCC, VirtualFileSystem};
     use mandrake_rec::tfl::TflFilmHeader;
 
     use super::{FilmFile, FilmFolder, FilmGame, csstrcmp};
@@ -761,12 +771,38 @@ pub mod tfl {
         }
     }
 
+    const HEADER_READ_BUF: usize = TflFilmHeader::SIZE;
+
     fn being_written(file_name: &str) -> bool {
         WRITING.iter().any(|s| file_name.ends_with(s))
     }
 
-    pub fn films_in(dir: &Path) -> Vec<TflFilmEntry> {
-        let vfs = mandrake_common::game_vfs();
+    fn read_entry(path: PathBuf, vfs: &dyn VirtualFileSystem) -> Option<TflFilmEntry> {
+        let file_name = path.file_name()?.to_string_lossy().into_owned();
+        if being_written(&file_name) {
+            return None;
+        }
+        let raw = vfs.open_reader(&path.to_string_lossy()).ok()?;
+        let mut reader = BufReader::with_capacity(HEADER_READ_BUF, raw);
+        let mut tag = [0u8; TflFilmHeader::TAG_HEADER_SIZE];
+        reader.read_exact(&mut tag).ok()?;
+        if !TflFilmHeader::is_tfl_film(&tag) {
+            return None;
+        }
+        let (header, _) = TflFilmHeader::read(&mut reader).ok()?;
+        let end = tag[..NAME_FIELD]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(NAME_FIELD);
+        Some(TflFilmEntry {
+            path,
+            file_name: file_name.into_bytes(),
+            name: tag[..end].to_vec(),
+            header,
+        })
+    }
+
+    pub(crate) fn films_in_with(dir: &Path, vfs: &dyn VirtualFileSystem) -> Vec<TflFilmEntry> {
         let mut paths: Vec<PathBuf> = vfs
             .list_dir(&dir.to_string_lossy())
             .into_iter()
@@ -776,26 +812,54 @@ pub mod tfl {
         paths.sort();
         paths
             .into_iter()
-            .filter_map(|path| {
-                let file_name = path.file_name()?.to_string_lossy().into_owned();
-                if being_written(&file_name) {
-                    return None;
-                }
-                let bytes = vfs.read_file(&path.to_string_lossy()).ok()?;
-                let (header, _) =
-                    TflFilmHeader::read(&mut std::io::Cursor::new(&bytes[..])).ok()?;
-                let end = bytes[..NAME_FIELD]
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(NAME_FIELD);
-                Some(TflFilmEntry {
-                    path,
-                    file_name: file_name.into_bytes(),
-                    name: bytes[..end].to_vec(),
-                    header,
-                })
-            })
+            .filter_map(|path| read_entry(path, vfs))
             .collect()
+    }
+
+    pub fn films_in(dir: &Path) -> Vec<TflFilmEntry> {
+        films_in_with(dir, mandrake_common::game_vfs())
+    }
+
+    pub(crate) fn has_films_in_with(dir: &Path, vfs: &dyn VirtualFileSystem) -> bool {
+        vfs.list_dir(&dir.to_string_lossy())
+            .into_iter()
+            .any(|entry| {
+                if !vfs.is_file(&entry) {
+                    return false;
+                }
+                let path = PathBuf::from(&entry);
+                let Some(file_name) = path.file_name() else {
+                    return false;
+                };
+                if being_written(&file_name.to_string_lossy()) {
+                    return false;
+                }
+                let Ok(raw) = vfs.open_reader(&entry) else {
+                    return false;
+                };
+                let mut reader = BufReader::with_capacity(HEADER_READ_BUF, raw);
+                let mut tag = [0u8; TflFilmHeader::TAG_HEADER_SIZE];
+                if reader.read_exact(&mut tag).is_err() || !TflFilmHeader::is_tfl_film(&tag) {
+                    return false;
+                }
+                TflFilmHeader::read(&mut reader).is_ok()
+            })
+    }
+
+    pub fn has_films_in(dir: &Path) -> bool {
+        has_films_in_with(dir, mandrake_common::game_vfs())
+    }
+
+    pub(crate) fn has_films_of_with(
+        ours: Option<&Path>,
+        install: &Path,
+        vfs: &dyn VirtualFileSystem,
+    ) -> bool {
+        ours.is_some_and(|dir| has_films_in_with(dir, vfs)) || has_films_in_with(install, vfs)
+    }
+
+    pub fn has_films_of(ours: Option<&Path>, install: &Path) -> bool {
+        has_films_of_with(ours, install, mandrake_common::game_vfs())
     }
 
     pub fn films_of(ours: Option<&Path>, install: &Path) -> Vec<TflFilmEntry> {
@@ -1111,5 +1175,199 @@ mod tests {
             file_in(root, FOLDER, b"valid_film.m2rec").unwrap(),
             root.join(FOLDER).join("valid_film.m2rec")
         );
+    }
+
+    #[test]
+    fn read_header_handles_max_u32_data_offset_without_overflow() {
+        let mut tagged = vec![0u8; TAG_HEADER_SIZE + HEADER_SIZE];
+        tagged[36..40].copy_from_slice(b"reco");
+        tagged[44..48].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(read_header(&tagged).is_none());
+    }
+
+    fn synthetic_tfl_film(name: &[u8], mesh: FourCC, payload_len: usize) -> Vec<u8> {
+        use mandrake_rec::tfl::TflFilmHeader;
+
+        let header_end = TflFilmHeader::TAG_HEADER_SIZE + TflFilmHeader::SIZE;
+        let mut out = vec![0u8; header_end + payload_len];
+        let copy = name.len().min(31);
+        out[..copy].copy_from_slice(&name[..copy]);
+        out[0x20..0x24].copy_from_slice(&TflFilmHeader::TAG_TYPE.0);
+        out[0x24..0x28].copy_from_slice(b"test");
+        out[0x30..0x34].copy_from_slice(&(TflFilmHeader::TAG_HEADER_SIZE as u32).to_be_bytes());
+        out[0x3c..0x40].copy_from_slice(&TflFilmHeader::SIGNATURE.0);
+
+        let h = &mut out[TflFilmHeader::TAG_HEADER_SIZE..header_end];
+        h[0x00..0x02].copy_from_slice(&3u16.to_be_bytes());
+        h[0x04..0x08].copy_from_slice(&(TflFilmHeader::SIZE as u32).to_be_bytes());
+        h[0x24..0x26].copy_from_slice(&2i16.to_be_bytes());
+        h[0x30..0x34].copy_from_slice(&mesh.0);
+        h[0x34..0x36].copy_from_slice(&2i16.to_be_bytes());
+        out
+    }
+
+    struct SpyVfs {
+        dirs: Vec<(String, Vec<String>)>,
+        files: Vec<(String, Vec<u8>)>,
+        opened: std::sync::Mutex<Vec<String>>,
+        max_end: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct SpyFileReader {
+        cursor: std::io::Cursor<Vec<u8>>,
+        max_end: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl std::io::Read for SpyFileReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.cursor.read(buf)?;
+            let end = self.cursor.position() as usize;
+            self.max_end
+                .fetch_max(end, std::sync::atomic::Ordering::SeqCst);
+            Ok(n)
+        }
+    }
+
+    impl std::io::Seek for SpyFileReader {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.cursor.seek(pos)
+        }
+    }
+
+    impl mandrake_common::VirtualFileSystem for SpyVfs {
+        fn read_file(&self, path: &str) -> Result<Vec<u8>, mandrake_common::M2Error> {
+            panic!("unexpected full read_file on {path}");
+        }
+
+        fn open_reader(
+            &self,
+            path: &str,
+        ) -> Result<Box<dyn mandrake_common::SeekableRead + Send>, mandrake_common::M2Error>
+        {
+            self.opened.lock().unwrap().push(path.to_owned());
+            let data = self
+                .files
+                .iter()
+                .find(|(p, _)| p == path)
+                .map(|(_, b)| b.clone())
+                .ok_or_else(|| {
+                    mandrake_common::M2Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        path,
+                    ))
+                })?;
+            Ok(Box::new(SpyFileReader {
+                cursor: std::io::Cursor::new(data),
+                max_end: std::sync::Arc::clone(&self.max_end),
+            }))
+        }
+
+        fn exists(&self, path: &str) -> bool {
+            self.files.iter().any(|(p, _)| p == path)
+        }
+
+        fn list_dir(&self, dir: &str) -> Vec<String> {
+            self.dirs
+                .iter()
+                .find(|(d, _)| d == dir)
+                .map(|(_, entries)| entries.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn tfl_films_in_reads_headers_only_via_open_reader() {
+        use mandrake_rec::tfl::TflFilmHeader;
+
+        let big_film = synthetic_tfl_film(b"Crow's Bridge", FourCC(*b"ambu"), 256 * 1024);
+        let spy = SpyVfs {
+            dirs: vec![(
+                "/virtual/ours".to_owned(),
+                vec![
+                    "/virtual/ours/LAST RECORDING.tmp".to_owned(),
+                    "/virtual/ours/notes.txt".to_owned(),
+                    "/virtual/ours/big_film".to_owned(),
+                ],
+            )],
+            files: vec![
+                (
+                    "/virtual/ours/LAST RECORDING.tmp".to_owned(),
+                    big_film.clone(),
+                ),
+                ("/virtual/ours/notes.txt".to_owned(), vec![b'x'; 16 * 1024]),
+                ("/virtual/ours/big_film".to_owned(), big_film),
+            ],
+            opened: std::sync::Mutex::new(Vec::new()),
+            max_end: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+
+        let listed = tfl::films_in_with(Path::new("/virtual/ours"), &spy);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].file_name, b"big_film");
+        assert_eq!(listed[0].name, b"Crow's Bridge");
+        assert_eq!(listed[0].header.mesh_tag_id, FourCC(*b"ambu"));
+        let max_end = spy.max_end.load(std::sync::atomic::Ordering::SeqCst);
+        let header_end = TflFilmHeader::TAG_HEADER_SIZE + TflFilmHeader::SIZE;
+        assert!(
+            max_end <= header_end,
+            "expected header-only read <= {header_end}, read up to {max_end}"
+        );
+        let opened = spy.opened.lock().unwrap();
+        assert!(!opened.iter().any(|p| p.ends_with(".tmp")));
+    }
+
+    #[test]
+    fn tfl_has_films_short_circuits_on_first_valid_header() {
+        let valid = synthetic_tfl_film(b"Demo", FourCC(*b"ambu"), 128 * 1024);
+        let spy = SpyVfs {
+            dirs: vec![
+                (
+                    "/virtual/ours".to_owned(),
+                    vec![
+                        "/virtual/ours/temp.tmp".to_owned(),
+                        "/virtual/ours/not_a_film".to_owned(),
+                        "/virtual/ours/first_good".to_owned(),
+                        "/virtual/ours/second_good".to_owned(),
+                    ],
+                ),
+                (
+                    "/virtual/install".to_owned(),
+                    vec!["/virtual/install/install_film".to_owned()],
+                ),
+            ],
+            files: vec![
+                ("/virtual/ours/temp.tmp".to_owned(), valid.clone()),
+                ("/virtual/ours/not_a_film".to_owned(), b"nope".to_vec()),
+                ("/virtual/ours/first_good".to_owned(), valid.clone()),
+                ("/virtual/ours/second_good".to_owned(), valid.clone()),
+                ("/virtual/install/install_film".to_owned(), valid),
+            ],
+            opened: std::sync::Mutex::new(Vec::new()),
+            max_end: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+
+        assert!(tfl::has_films_of_with(
+            Some(Path::new("/virtual/ours")),
+            Path::new("/virtual/install"),
+            &spy
+        ));
+        let opened = spy.opened.lock().unwrap();
+        assert_eq!(
+            opened.as_slice(),
+            ["/virtual/ours/not_a_film", "/virtual/ours/first_good"]
+        );
+    }
+
+    #[test]
+    fn is_direct_child_enforces_single_normal_component() {
+        let dir = Path::new("/virtual/ours");
+        assert!(is_direct_child(dir, &dir.join("demo")));
+        assert!(!is_direct_child(dir, &dir.join("..")));
+        assert!(!is_direct_child(dir, &dir.join(".")));
+        assert!(!is_direct_child(dir, dir));
+        assert!(!is_direct_child(dir, &dir.join("../other")));
+        assert!(!is_direct_child(dir, &dir.join("sub/demo")));
+        assert!(!is_direct_child(dir, &dir.join("a/../b")));
+        assert!(!is_direct_child(dir, Path::new("/virtual/install/demo")));
     }
 }

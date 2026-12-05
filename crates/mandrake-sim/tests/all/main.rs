@@ -16,6 +16,7 @@ mod monster_selection;
 mod observer_movement;
 mod play_stops;
 mod save_restore;
+mod sim_hardening;
 mod spatial_groups;
 mod tuni_devi;
 mod tuni_subjects;

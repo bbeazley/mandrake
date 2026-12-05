@@ -1,4 +1,5 @@
 mod effects;
+mod enhanced_fire;
 mod game_scene;
 mod headless;
 mod hud_sync;
@@ -78,8 +79,8 @@ mod test_support {
             mons_tag: FourCC::new(unit_tag),
             skmd_tag: None,
             skmd_part: 0,
-            attached_skmd_parts: Vec::new(),
-            attached_skmds: Vec::new(),
+            attached_skmd_parts: Default::default(),
+            attached_skmds: Default::default(),
             skan_tag: None,
             anim_index: None,
             frame_index: 0,
@@ -105,7 +106,7 @@ mod test_support {
             monsters,
             minimap_hidden_mons_tags: Vec::new(),
             projectiles: Vec::new(),
-            scenery: Vec::new(),
+            scenery: Default::default(),
             explosions: Vec::new(),
             lightning: Vec::new(),
             mesh_effects: Vec::new(),
@@ -120,6 +121,7 @@ mod test_support {
             ground_stains: Vec::new(),
             sprite_contrails: Vec::new(),
             lpgr_spawns: Vec::new(),
+            fire_cells: Vec::new(),
             subtitle: None,
             fade: None,
             camera_hint: None,

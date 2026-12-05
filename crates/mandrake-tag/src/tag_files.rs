@@ -383,6 +383,43 @@ pub fn tfl_tag_files(game_dir: &Path) -> Vec<PathBuf> {
     gors
 }
 
+fn is_os_metadata_file(path: &str) -> bool {
+    let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name == ".DS_Store"
+        || name.starts_with("._")
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+}
+
+fn is_os_metadata_dir(path: &str) -> bool {
+    let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    (name.starts_with('.') && name != ".256") || name == "__MACOSX"
+}
+
+pub(crate) fn collect_loose_tag_files(dir: &Path) -> Vec<String> {
+    let vfs = mandrake_common::game_vfs();
+    let is_dir = |p: &str| vfs.exists(p) && !vfs.is_file(p);
+    let mut files = Vec::new();
+    let dir_str = dir.to_string_lossy();
+    if is_dir(&dir_str) {
+        for group in vfs.list_dir(&dir_str) {
+            if is_dir(&group) && !is_os_metadata_dir(&group) {
+                files.extend(
+                    vfs.list_dir(&group)
+                        .into_iter()
+                        .filter(|f| vfs.is_file(f) && !is_os_metadata_file(f)),
+                );
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
 pub fn open_tfl_tags(game_dir: &Path) -> Result<crate::TagArchive, mandrake_common::M2Error> {
     let mut files = tfl_tag_files(game_dir).into_iter();
     let first = files.next().ok_or_else(|| {

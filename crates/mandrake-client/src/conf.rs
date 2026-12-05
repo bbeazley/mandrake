@@ -4,15 +4,14 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(unused_imports))]
+pub use mandrake_conf::with_table_of;
+pub use mandrake_conf::{
+    DEFAULT_CONF_TOML, MODERNRETRO_TEMPLATE_TOML as MODERNRETRO_CONF_TOML, Moved, TablePath, Value,
+    m3_display_preset_flags, nested, preset_flags, shipped_table, sound_preset_flags, with_values,
+};
+
 pub const DEFAULT_NAME: &str = "mandrake.toml";
-
-pub const DEFAULT_CONF_TOML: &str = include_str!("../mandrake.default.toml");
-
-pub const MODERNRETRO_CONF_TOML: &str = include_str!("../mandrake.modernretro.toml");
-
-pub fn shipped_table(table: &[&str]) -> String {
-    table_text(DEFAULT_CONF_TOML, table)
-}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn dir_is_writable(dir: &Path) -> bool {
@@ -105,166 +104,19 @@ pub fn in_use() -> Option<PathBuf> {
         .or_else(default_path)
 }
 
-pub type TablePath<'a> = &'a [&'a str];
-
-struct Header {
-    start: usize,
-    end: usize,
-    path: Vec<String>,
-    array: bool,
-}
-
-fn headers(table: &toml_edit::Table, path: &mut Vec<String>, out: &mut Vec<Header>) {
-    for (key, item) in table.iter() {
-        path.push(key.to_owned());
-        match item {
-            toml_edit::Item::Table(t) => {
-                if let Some(span) = t.span().filter(|_| !t.is_implicit() && !t.is_dotted()) {
-                    out.push(Header {
-                        start: span.start,
-                        end: span.end,
-                        path: path.clone(),
-                        array: false,
-                    });
-                }
-                headers(t, path, out);
-            }
-            toml_edit::Item::ArrayOfTables(a) => {
-                for t in a.iter() {
-                    if let Some(span) = t.span() {
-                        out.push(Header {
-                            start: span.start,
-                            end: span.end,
-                            path: path.clone(),
-                            array: true,
-                        });
-                    }
-                    headers(t, path, out);
-                }
-            }
-            _ => {}
-        }
-        path.pop();
-    }
-}
-
-pub(crate) fn toml_string(text: &str) -> String {
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04X}", u32::from(c))),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn key_repr(key: &str) -> String {
-    let bare = !key.is_empty()
-        && key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    if bare {
-        key.to_owned()
-    } else {
-        toml_string(key)
-    }
-}
-
-fn header_line(path: &[String], array: bool) -> String {
-    let keys: Vec<String> = path.iter().map(|k| key_repr(k)).collect();
-    if array {
-        format!("[[{}]]", keys.join("."))
-    } else {
-        format!("[{}]", keys.join("."))
-    }
-}
-
-fn written_inline(doc: &toml_edit::Table, table: TablePath) -> bool {
-    let mut at = doc;
-    for key in table {
-        match at.get(key) {
-            Some(toml_edit::Item::Table(t)) => {
-                if t.is_dotted() {
-                    return true;
-                }
-                at = t;
-            }
-            Some(toml_edit::Item::Value(_)) => return true,
-            _ => return false,
-        }
-    }
-    false
-}
-
-fn lines_by_header<'t>(
-    text: &'t str,
-    found: &'t [Header],
-) -> impl Iterator<Item = (&'t str, Option<&'t Header>, bool)> + 't {
-    let mut next = 0;
-    let mut offset = 0;
-    let mut current: Option<&Header> = None;
-    text.split_inclusive('\n').map(move |line| {
-        let end = offset + line.len();
-        let mut own = false;
-        while next < found.len() && found[next].start < end {
-            current = Some(&found[next]);
-            own = true;
-            next += 1;
-        }
-        offset = end;
-        (line, current, own)
-    })
-}
-
-fn sorted_headers(doc: &toml_edit::Table) -> Vec<Header> {
-    let mut found = Vec::new();
-    headers(doc, &mut Vec::new(), &mut found);
-    found.sort_by_key(|h| h.start);
-    found
-}
-
 pub fn table_text(text: &str, table: TablePath) -> String {
-    let Ok(doc) = toml_edit::Document::parse(text.to_owned()) else {
-        return text.to_owned();
-    };
-    if written_inline(doc.as_table(), table) {
-        eprintln!(
-            "settings: `{}` is written inline or with dotted keys; write it as a [{}] table. \
-             Its shipped values are used",
-            table.join("."),
-            table.join(".")
-        );
-        return String::new();
-    }
-    let found = sorted_headers(doc.as_table());
-    let ours =
-        |path: &[String]| path.len() >= table.len() && path.iter().zip(table).all(|(a, b)| a == b);
-    let mut out = String::with_capacity(text.len());
-    for (line, header, own) in lines_by_header(text, &found) {
-        let newline = if line.ends_with("\r\n") {
-            "\r\n"
-        } else if line.ends_with('\n') {
-            "\n"
-        } else {
-            ""
-        };
-        let keep = header.map_or(table.is_empty(), |h| ours(&h.path));
-        match header {
-            Some(h) if own => {
-                if keep && h.path.len() > table.len() {
-                    out.push_str(&header_line(&h.path[table.len()..], h.array));
-                }
-            }
-            _ if keep => out.push_str(line.trim_end_matches(['\r', '\n'])),
-            _ => {}
+    match mandrake_conf::slice_table(text, table) {
+        mandrake_conf::TableSlice::Text(out) => out,
+        mandrake_conf::TableSlice::InlineTable => {
+            eprintln!(
+                "settings: `{}` is written inline or with dotted keys; write it as a [{}] table. \
+                 Its shipped values are used",
+                table.join("."),
+                table.join(".")
+            );
+            String::new()
         }
-        out.push_str(newline);
     }
-    out
 }
 
 pub fn read_table(path: &Path, table: TablePath) -> std::io::Result<String> {
@@ -297,277 +149,38 @@ pub fn load_table<T>(
     }
 }
 
-fn split_table(text: &str, table: &str) -> Option<(String, String)> {
-    let doc = toml_edit::Document::parse(text.to_owned()).ok()?;
-    let found = sorted_headers(doc.as_table());
-    let (mut ours, mut rest) = (String::new(), String::new());
-    for (line, header, _) in lines_by_header(text, &found) {
-        let ours_line = header.is_some_and(|h| h.path.first().is_some_and(|k| k == table));
-        let to = if ours_line { &mut ours } else { &mut rest };
-        to.push_str(line);
-        if !line.ends_with('\n') {
-            to.push('\n');
-        }
-    }
-    Some((ours, rest))
-}
-
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub fn with_table_of(text: &str, from: &str, table: &str) -> Result<String, String> {
-    let Some((theirs, _)) = split_table(from, table).filter(|(t, _)| !t.is_empty()) else {
-        return Ok(text.to_owned());
-    };
-    let (_, rest) = split_table(text, table).ok_or("the shipped file is not TOML")?;
-    let gap = if rest.is_empty() || rest.ends_with("\n\n") {
-        ""
-    } else {
-        "\n"
-    };
-    let out = format!("{rest}{gap}{theirs}");
-    toml_edit::Document::parse(out.clone()).map_err(|e| e.message().to_owned())?;
-    Ok(out)
-}
-
 const NEW_FILE_HEADER: &str = "# Myth II source port settings, merged over the shipped ones \
 (mandrake --write-default-conf FILE writes them all,\n# with their comments). The client writes \
 the control bar, Ctrl +/- zoom and the multiplayer name here.\n";
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Value {
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    Str(String),
-    Ints(Vec<i64>),
-    Strs(Vec<String>),
-}
-
-impl From<bool> for Value {
-    fn from(v: bool) -> Self {
-        Self::Bool(v)
-    }
-}
-
-impl From<i64> for Value {
-    fn from(v: i64) -> Self {
-        Self::Int(v)
-    }
-}
-
-impl From<&str> for Value {
-    fn from(v: &str) -> Self {
-        Self::Str(v.to_owned())
-    }
-}
-
-impl From<String> for Value {
-    fn from(v: String) -> Self {
-        Self::Str(v)
-    }
-}
-
-impl Value {
-    fn repr(&self) -> String {
-        match self {
-            Self::Bool(b) => b.to_string(),
-            Self::Int(i) => i.to_string(),
-            Self::Float(f) => format!("{f:.2}"),
-            Self::Str(s) => toml_string(s),
-            Self::Ints(v) => {
-                let v: Vec<String> = v.iter().map(i64::to_string).collect();
-                format!("[{}]", v.join(", "))
-            }
-            Self::Strs(v) => {
-                let v: Vec<String> = v.iter().map(|s| toml_string(s)).collect();
-                format!("[{}]", v.join(", "))
-            }
-        }
-    }
-}
-
-pub fn with_values(
-    text: &str,
-    table: TablePath,
-    values: &[(&str, Value)],
-) -> Result<String, String> {
-    let message = |e: toml_edit::TomlError| e.message().to_owned();
-    let doc = toml_edit::Document::parse(text.to_owned()).map_err(message)?;
-    if written_inline(doc.as_table(), table) {
-        return Err(format!(
-            "`{}` is written inline or with dotted keys; left as it is",
-            table.join(".")
-        ));
-    }
-    let mut at = Some(doc.as_table());
-    for key in table {
-        at = at.and_then(|t| t.get(key)).and_then(|i| i.as_table());
-    }
-    let header = at.filter(|t| !t.is_implicit()).and_then(|t| t.span());
-    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-    let mut added = String::new();
-    for (key, value) in values {
-        match at.and_then(|t| t.get(key)) {
-            Some(toml_edit::Item::Value(old)) if header.is_some() => {
-                let span = old.span().ok_or("a value without a place")?;
-                edits.push((span, value.repr()));
-            }
-            Some(toml_edit::Item::Value(_)) | None => {
-                added.push_str(&format!("{} = {}\n", key_repr(key), value.repr()));
-            }
-            Some(_) => return Err(format!("`{key}` is a table")),
-        }
-    }
-    let mut out = text.to_owned();
-    if !added.is_empty() {
-        match &header {
-            Some(span) => {
-                let line_end = text[span.end..]
-                    .find('\n')
-                    .map_or(text.len(), |i| span.end + i + 1);
-                let lead = if line_end == text.len() && !text.ends_with('\n') {
-                    "\n"
-                } else {
-                    ""
-                };
-                edits.push((line_end..line_end, format!("{lead}{added}")));
-            }
-            None => {
-                let gap = match () {
-                    _ if text.is_empty() || text.ends_with("\n\n") => "",
-                    _ if text.ends_with('\n') => "\n",
-                    _ => "\n\n",
-                };
-                let path: Vec<String> = table.iter().map(|k| (*k).to_owned()).collect();
-                let at_end = text.len();
-                edits.push((
-                    at_end..at_end,
-                    format!("{gap}{}\n{added}", header_line(&path, false)),
-                ));
-            }
-        }
-    }
-    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
-    for (range, what) in edits {
-        out.replace_range(range, &what);
-    }
-    toml_edit::Document::parse(out.clone()).map_err(message)?;
-    Ok(out)
-}
-
-pub fn set_values(path: &Path, table: TablePath, values: &[(&str, Value)]) -> Result<(), String> {
+pub fn patch_file(
+    path: &Path,
+    edit: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<(), String> {
     let (text, exists) = match crate::config_store::read_to_string(path) {
         Ok(text) => (text, true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (NEW_FILE_HEADER.to_owned(), false),
         Err(e) => return Err(e.to_string()),
     };
-    let new = with_values(&text, table, values)?;
+    let new = edit(&text)?;
     if exists && new == text {
         return Ok(());
     }
     crate::config_store::write_replacing(path, "toml.new", &new).map_err(|e| e.to_string())
 }
 
-pub const PRESET_KEYS: [(&str, &str); 16] = [
-    ("ui_filter", "--ui-filter"),
-    ("ui_scale", "--ui-scale"),
-    ("resolution_scale", "--resolution-scale"),
-    ("sprite_filter", "--sprite-filter"),
-    ("sampling", "--sampling"),
-    ("lighting", "--lighting"),
-    ("fog", "--fog"),
-    ("detail_shadows", "--detail-shadows"),
-    ("water", "--water"),
-    ("water_maps", "--water-maps"),
-    ("detail_textures", "--detail-textures"),
-    ("hd_sprites", "--hd-sprites"),
-    ("vsync", "--vsync"),
-    ("ten_bit", "--ten-bit"),
-    ("hdr", "--hdr"),
-    ("fps_cap", "--fps-cap"),
-];
-
-pub const SOUND_PRESET_KEYS: [(&str, &str); 2] =
-    [("sound_3d", "--3d-sound"), ("reverb", "--reverb")];
-
-pub const M3_DISPLAY_PRESET_KEYS: [(&str, &str, &str); 1] =
-    [("ragdolls", "m3_ragdolls", "--m3-ragdolls")];
-
-fn flag_word(item: &toml_edit::Item) -> Option<String> {
-    let value = item.as_value()?;
-    match value {
-        toml_edit::Value::String(s) => Some(s.value().clone()),
-        toml_edit::Value::Integer(i) => Some(i.value().to_string()),
-        toml_edit::Value::Float(f) => Some(f.value().to_string()),
-        toml_edit::Value::Boolean(b) => Some(if *b.value() { "on" } else { "off" }.to_owned()),
-        toml_edit::Value::Array(a) => a
-            .iter()
-            .map(|v| v.as_str().map(str::to_owned))
-            .collect::<Option<Vec<_>>>()
-            .map(|v| v.join(",")),
-        _ => None,
-    }
+pub fn set_values(path: &Path, table: TablePath, values: &[(&str, Value)]) -> Result<(), String> {
+    patch_file(path, |text| with_values(text, table, values))
 }
 
-fn table_preset_flags(
-    table: &str,
-    keys: &[(&'static str, &'static str)],
-) -> (Vec<(&'static str, [String; 2])>, Vec<String>) {
-    let mut flags = Vec::new();
-    let mut problems = Vec::new();
-    let Ok(doc) = toml_edit::Document::parse(table.to_owned()) else {
-        return (flags, problems);
-    };
-    for &(key, flag) in keys {
-        let Some(item) = doc.as_table().get(key) else {
-            continue;
-        };
-        if item.as_array().is_some_and(|a| a.is_empty()) {
-            continue;
-        }
-        match flag_word(item) {
-            Some(word) => flags.push((key, [flag.to_owned(), word])),
-            None => problems.push(format!("`{key}` must be what {flag} takes")),
+pub fn with_new_look_keys(text: &str) -> Option<(String, Vec<Moved>)> {
+    match mandrake_conf::with_new_look_keys(text) {
+        Ok(result) => result,
+        Err(e) => {
+            eprintln!("settings: the old keys can't be converted ({e}); they are not read");
+            None
         }
     }
-    (flags, problems)
-}
-
-pub fn preset_flags(display: &str) -> (Vec<(&'static str, [String; 2])>, Vec<String>) {
-    table_preset_flags(display, &PRESET_KEYS)
-}
-
-fn table_preset_flags_mapped(
-    table: &str,
-    keys: &[(&'static str, &'static str, &'static str)],
-) -> (Vec<(&'static str, [String; 2])>, Vec<String>) {
-    let mut flags = Vec::new();
-    let mut problems = Vec::new();
-    let Ok(doc) = toml_edit::Document::parse(table.to_owned()) else {
-        return (flags, problems);
-    };
-    for &(key, id, flag) in keys {
-        let Some(item) = doc.as_table().get(key) else {
-            continue;
-        };
-        if item.as_array().is_some_and(|a| a.is_empty()) {
-            continue;
-        }
-        match flag_word(item) {
-            Some(word) => flags.push((id, [flag.to_owned(), word])),
-            None => problems.push(format!("`{key}` must be what {flag} takes")),
-        }
-    }
-    (flags, problems)
-}
-
-pub fn sound_preset_flags(sound: &str) -> (Vec<(&'static str, [String; 2])>, Vec<String>) {
-    table_preset_flags(sound, &SOUND_PRESET_KEYS)
-}
-
-pub fn m3_display_preset_flags(
-    m3_display: &str,
-) -> (Vec<(&'static str, [String; 2])>, Vec<String>) {
-    table_preset_flags_mapped(m3_display, &M3_DISPLAY_PRESET_KEYS)
 }
 
 pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
@@ -671,126 +284,6 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
     Ok(args)
 }
 
-pub const OLD_LOOK_KEYS: [(&str, &str, bool); 5] = [
-    ("tfl_fog", "fog", false),
-    ("tfl_lighting", "lighting", false),
-    ("tfl_detail_shadows", "detail_shadows", false),
-    ("tfl_smoothing", "smoothing", true),
-    ("tfl_hover_frames", "hover_frames", true),
-];
-
-pub type Moved = (&'static str, Option<String>);
-
-pub fn with_new_look_keys(text: &str) -> Option<(String, Vec<Moved>)> {
-    let doc = toml_edit::Document::parse(text.to_owned()).ok()?;
-    if written_inline(doc.as_table(), &["display"]) {
-        return None;
-    }
-    let display = doc.as_table().get("display")?.as_table()?;
-    display.span()?;
-    let line_of = |span: &std::ops::Range<usize>| {
-        let start = text[..span.start].rfind('\n').map_or(0, |i| i + 1);
-        let end = text[span.end..]
-            .find('\n')
-            .map_or(text.len(), |i| span.end + i + 1);
-        start..end
-    };
-    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-    let mut to_tfl = String::new();
-    let mut moved = Vec::new();
-    for (old, new, tfl_only) in OLD_LOOK_KEYS {
-        let Some(toml_edit::Item::Value(value)) = display.get(old) else {
-            continue;
-        };
-        let span = value.span()?;
-        let line = line_of(&span);
-        let tfl = display.get("tfl").and_then(|t| t.as_table());
-        let taken = if tfl_only {
-            tfl.is_some_and(|t| t.contains_key(new))
-        } else {
-            display.contains_key(new)
-        };
-        if taken {
-            edits.push((line, String::new()));
-            moved.push((old, None));
-            continue;
-        }
-        if tfl_only {
-            let rest = text[span.start..line.end].trim_end_matches(['\r', '\n']);
-            to_tfl.push_str(&format!("{new} = {rest}\n"));
-            edits.push((line, String::new()));
-            moved.push((old, Some(format!("[display.tfl] {new}"))));
-        } else {
-            let head = &text[line.start..span.start];
-            let at = head.find(old)?;
-            let from = line.start + at;
-            let off = value.as_bool() == Some(false) || value.as_str() == Some("off");
-            let linear = display.get("sampling").and_then(|v| v.as_str()) == Some("linear");
-            if old == "tfl_fog" && off && linear {
-                edits.push((from..span.end, format!("{new} = \"engine\"")));
-                moved.push((old, Some(format!("[display] {new} = \"engine\""))));
-            } else {
-                edits.push((from..from + old.len(), new.to_owned()));
-                moved.push((old, Some(format!("[display] {new}"))));
-            }
-        }
-    }
-    if moved.is_empty() {
-        return None;
-    }
-    if !to_tfl.is_empty() {
-        let tfl_header = display
-            .get("tfl")
-            .and_then(|t| t.as_table())
-            .filter(|t| !t.is_implicit())
-            .and_then(|t| t.span());
-        match tfl_header {
-            Some(span) => {
-                let at = line_of(&span).end;
-                let lead = if at == text.len() && !text.ends_with('\n') {
-                    "\n"
-                } else {
-                    ""
-                };
-                edits.push((at..at, format!("{lead}{to_tfl}")));
-            }
-            None => {
-                let found = sorted_headers(doc.as_table());
-                let display_start = display.span()?.start;
-                let at = found
-                    .iter()
-                    .find(|h| {
-                        h.start > display_start && h.path.first().is_none_or(|k| k != "display")
-                    })
-                    .map_or(text.len(), |h| line_of(&(h.start..h.end)).start);
-                let lead = if at == text.len() && !text.ends_with('\n') {
-                    "\n"
-                } else {
-                    ""
-                };
-                let gap = if at == text.len() { "\n" } else { "" };
-                let tail = if at == text.len() { "" } else { "\n" };
-                edits.push((at..at, format!("{lead}{gap}[display.tfl]\n{to_tfl}{tail}")));
-            }
-        }
-    }
-    edits.sort_by_key(|(range, _)| std::cmp::Reverse((range.start, range.end)));
-    let mut out = text.to_owned();
-    for (range, what) in edits {
-        out.replace_range(range, &what);
-    }
-    match toml_edit::Document::parse(out.clone()) {
-        Ok(_) => Some((out, moved)),
-        Err(e) => {
-            eprintln!(
-                "settings: the old keys can't be converted ({}); they are not read",
-                e.message().trim()
-            );
-            None
-        }
-    }
-}
-
 pub fn old_keys_notice(path: &Path, moved: &[Moved], written: bool) -> String {
     let what: Vec<String> = moved
         .iter()
@@ -821,14 +314,7 @@ pub struct GameTable {
 }
 
 pub fn game_folder(value: &str, folder: Option<&Path>, home: Option<&Path>) -> PathBuf {
-    if let (Some(rest), Some(home)) = (value.strip_prefix("~/"), home) {
-        return home.join(rest);
-    }
-    let path = PathBuf::from(value);
-    match folder {
-        Some(folder) if path.is_relative() => folder.join(path),
-        _ => path,
-    }
+    mandrake_common::user_dirs::expand_path_value(value, folder, home)
 }
 
 pub fn parse_game(text: &str, folder: Option<&Path>) -> (GameTable, Vec<String>) {
@@ -874,34 +360,6 @@ const OLD_FILES: [(&str, TablePath); 7] = [
     ("settings.toml", &["display"]),
     ("tfl/controls.toml", &["tfl", "controls"]),
 ];
-
-pub fn nested(text: &str, table: TablePath) -> Option<String> {
-    let doc = toml_edit::Document::parse(text.to_owned()).ok()?;
-    let found = sorted_headers(doc.as_table());
-    let owned: Vec<String> = table.iter().map(|k| (*k).to_owned()).collect();
-    let mut out = format!("{}\n", header_line(&owned, false));
-    let mut offset = 0;
-    for (line, header, own) in lines_by_header(text, &found) {
-        let end = offset + line.len();
-        match header {
-            Some(h) if own => {
-                let path = if table == ["display"] && h.path.first().is_some_and(|k| k == "net") {
-                    h.path.clone()
-                } else {
-                    owned.iter().chain(&h.path).cloned().collect()
-                };
-                let after = text.get(h.end.min(end)..end).unwrap_or("");
-                out.push_str(&header_line(&path, h.array));
-                out.push_str(after.trim_end_matches(['\r', '\n']));
-            }
-            _ => out.push_str(line.trim_end_matches(['\r', '\n'])),
-        }
-        out.push('\n');
-        offset = end;
-    }
-    toml_edit::Document::parse(out.clone()).ok()?;
-    Some(out)
-}
 
 pub fn migrated(folder: &Path) -> Option<(String, Vec<&'static str>)> {
     let mut out = String::from(

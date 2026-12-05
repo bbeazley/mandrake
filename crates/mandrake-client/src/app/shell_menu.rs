@@ -166,7 +166,10 @@ fn walk_to_level(session: &mut Session, mesh: FourCC, difficulty: i16) -> anyhow
         session.act(Action::Tutorial);
         return Ok(());
     }
-    session.act(Action::NewGame { all_levels: true });
+    session.act(Action::NewGame {
+        all_levels: true,
+        include_secret: true,
+    });
     let campaigns = match session.screen() {
         Screen::NewGame(new_game) => new_game.campaigns.len(),
         _ => 0,
@@ -175,6 +178,7 @@ fn walk_to_level(session: &mut Session, mesh: FourCC, difficulty: i16) -> anyhow
         session.act(Action::ChooseCampaign {
             index,
             all_levels: true,
+            include_secret: true,
         });
         let listed = matches!(session.screen(), Screen::NewGame(new_game)
             if new_game.levels.iter().any(|l| l.mesh == mesh && l.selectable));
@@ -399,6 +403,7 @@ pub(crate) struct Menu {
     pub(super) fail_next_load: bool,
     budget_frames: u32,
     shift_held: bool,
+    ctrl_held: bool,
     front_end_dirty: bool,
     tags: Option<CampaignTags>,
     on_menu: bool,
@@ -439,7 +444,12 @@ impl Menu {
             start.elapsed().as_millis()
         );
         let mut menu = Self::with(front_end, catalog, progress);
-        menu.sound = MenuSound::new(audio.clone(), game_dir.clone(), seed);
+        menu.sound = MenuSound::new(
+            audio.clone(),
+            game_dir.clone(),
+            config.menu_art.plugin_name().map(str::to_owned),
+            seed,
+        );
         menu.audio = audio;
         menu.menu_filter = ui_filter.unwrap_or_else(|| config.menu_filter.into());
         menu.config = config
@@ -476,7 +486,7 @@ impl Menu {
             wheel_notches: WheelNotches::default(),
             clock: Instant::now(),
             timeouts: SurfaceTimeoutLog::default(),
-            sound: MenuSound::new(None, PathBuf::new(), 0),
+            sound: MenuSound::new(None, PathBuf::new(), None, 0),
             fade: None,
             config: InterfaceConfig::defaults(),
             game_dir: PathBuf::new(),
@@ -485,6 +495,7 @@ impl Menu {
             fail_next_load: false,
             budget_frames: 0,
             shift_held: false,
+            ctrl_held: false,
             front_end_dirty: false,
             tags: None,
             on_menu: false,
@@ -703,6 +714,7 @@ impl Menu {
             events: &events,
             sound_busy: false,
             shift_held: false,
+            ctrl_held: false,
         };
         let out = self.front_end.frame(&self.session.screen(), &input);
         debug_assert!(out.actions.is_empty(), "the press never completes");
@@ -824,7 +836,7 @@ impl Menu {
         }
     }
 
-    fn run_front_end(&mut self, size: (u32, u32), now_ms: u64, shift_held: bool) {
+    fn run_front_end(&mut self, size: (u32, u32), now_ms: u64, shift_held: bool, ctrl_held: bool) {
         self.event_buf.clear();
         std::mem::swap(&mut self.events, &mut self.event_buf);
         let input = FrameInput {
@@ -833,6 +845,7 @@ impl Menu {
             events: &self.event_buf,
             sound_busy: self.sound.busy(),
             shift_held,
+            ctrl_held,
         };
         if let Screen::Briefing(briefing) = self.session.screen() {
             self.sound.set_plugins(&briefing.art_plugins);
@@ -852,9 +865,11 @@ impl Menu {
         &mut self,
         size: (u32, u32),
         shift_held: bool,
+        ctrl_held: bool,
         tick: Option<u32>,
     ) -> Vec<Request> {
         self.shift_held = shift_held;
+        self.ctrl_held = ctrl_held;
         self.front_end_dirty = false;
         let mut film_requests = self.step_cutscene();
         let now_ms = self.clock.elapsed().as_millis() as u64;
@@ -862,7 +877,7 @@ impl Menu {
         if !matches!(self.session.screen(), Screen::Postgame(_)) {
             self.sound.end_ambient();
         }
-        self.run_front_end(size, now_ms, shift_held);
+        self.run_front_end(size, now_ms, shift_held, ctrl_held);
         self.run_script(tick);
         if let Some(action) = answer_to_unbuilt_screen(&self.session.screen()) {
             info!("menu: {action:?}: this screen has no dialog yet");
@@ -994,7 +1009,7 @@ impl Menu {
         }
         self.front_end_dirty = false;
         let now_ms = self.clock.elapsed().as_millis() as u64;
-        self.run_front_end(size, now_ms, self.shift_held);
+        self.run_front_end(size, now_ms, self.shift_held, self.ctrl_held);
     }
 }
 
@@ -1094,6 +1109,7 @@ impl OwnPauseDialog {
             events: &self.event_buf,
             sound_busy: false,
             shift_held: false,
+            ctrl_held: false,
         };
         let actions = self.front_end.frame(screen, &input).actions;
         self.event_buf.clear();
@@ -1218,18 +1234,19 @@ pub(crate) mod tests {
     fn quit_asks_the_shell_to_leave() {
         let (mut menu, seen) = menu();
         assert!(menu.has_input());
-        assert_eq!(menu.step((800, 600), false, None), []);
+        assert_eq!(menu.step((800, 600), false, false, None), []);
         seen.borrow_mut().answers.push(Action::Quit);
-        assert_eq!(menu.step((800, 600), false, None), [Request::Exit]);
+        assert_eq!(menu.step((800, 600), false, false, None), [Request::Exit]);
     }
 
     #[test]
     fn new_game_opens() {
         let (mut menu, seen) = menu();
-        seen.borrow_mut()
-            .answers
-            .push(Action::NewGame { all_levels: true });
-        assert_eq!(menu.step((800, 600), true, None), []);
+        seen.borrow_mut().answers.push(Action::NewGame {
+            all_levels: true,
+            include_secret: false,
+        });
+        assert_eq!(menu.step((800, 600), true, false, None), []);
         assert!(matches!(menu.session.screen(), Screen::NewGame(_)));
     }
 
@@ -1244,10 +1261,10 @@ pub(crate) mod tests {
         };
         let mut menu = Menu::with(Box::new(Fake(seen.clone())), catalog, Progress::default());
         seen.borrow_mut().answers.push(Action::Tutorial);
-        let _ = menu.step((800, 600), false, None);
+        let _ = menu.step((800, 600), false, false, None);
         assert_eq!(menu.session.screen(), Screen::Loading);
 
-        let _ = menu.step((800, 600), false, None);
+        let _ = menu.step((800, 600), false, false, None);
         assert_eq!(
             seen.borrow().calls.last(),
             Some(&FrontEndCall::Frame("loading".to_string()))
@@ -1308,19 +1325,19 @@ pub(crate) mod tests {
         menu.script = [ScriptStep::PauseQuit(5), ScriptStep::Quit]
             .into_iter()
             .collect();
-        assert_eq!(menu.step((800, 600), false, None), []);
+        assert_eq!(menu.step((800, 600), false, false, None), []);
         seen.borrow_mut().answers.push(Action::Tutorial);
-        menu.step((800, 600), false, None);
+        menu.step((800, 600), false, false, None);
         assert_eq!(
             menu.game_event(GameEvent::Loaded).first(),
             Some(&Request::BeginPlay)
         );
         menu.act(Action::CloseHints);
-        menu.step((800, 600), false, Some(4));
+        menu.step((800, 600), false, false, Some(4));
         assert_eq!(menu.script.len(), 2);
-        let requests = menu.step((800, 600), false, Some(5));
+        let requests = menu.step((800, 600), false, false, Some(5));
         assert_eq!(requests, [Request::SetPaused(true), Request::DropGame]);
-        assert_eq!(menu.step((800, 600), false, None), [Request::Exit]);
+        assert_eq!(menu.step((800, 600), false, false, None), [Request::Exit]);
     }
 
     #[test]
@@ -1344,8 +1361,8 @@ pub(crate) mod tests {
     #[test]
     fn the_live_shift_and_the_size_reach_the_front_end() {
         let (mut menu, seen) = menu();
-        menu.step((1920, 1080), false, None);
-        menu.step((1920, 1080), true, None);
+        menu.step((1920, 1080), false, false, None);
+        menu.step((1920, 1080), true, false, None);
         assert_eq!(seen.borrow().shift, [false, true]);
         assert_eq!(seen.borrow().sizes[1], (1920, 1080));
     }
@@ -1378,7 +1395,7 @@ pub(crate) mod tests {
             menu.window_event(&event, ModifiersState::empty());
         }
         assert!(seen.borrow().events.is_empty());
-        menu.step((3840, 2160), false, None);
+        menu.step((3840, 2160), false, false, None);
         assert_eq!(
             seen.borrow().events,
             [

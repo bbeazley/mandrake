@@ -345,11 +345,27 @@ mod tests {
     #[test]
     fn ground_marker_wgsl_parses_cleanly() {
         let src = M3GroundMarkerRenderer::shader_src();
-        let parsed = naga::front::wgsl::parse_str(&src);
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("M3 ground marker WGSL parse failed: {e:?}"));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("M3 ground marker WGSL validation failed: {e:?}"));
+        let eps: Vec<&str> = module
+            .entry_points
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        for expected in ["vs_main", "fs_main"] {
+            assert!(eps.contains(&expected), "missing entry point {expected}");
+        }
+        let body = include_str!("../shaders/m3_ground_marker.wgsl");
         assert!(
-            parsed.is_ok(),
-            "M3 ground marker WGSL parse failed: {:?}",
-            parsed.err()
+            !body.contains("scene_out("),
+            "m3_ground_marker.wgsl must output display sRGB directly instead of scene_out()"
         );
     }
 

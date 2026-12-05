@@ -14,4 +14,4 @@ image.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-naga = { version = "30.0", features = ["wgsl-in", "glsl-out"] }
+naga.workspace = true

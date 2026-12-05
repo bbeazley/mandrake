@@ -4,6 +4,7 @@ members = [
     "crates/mandrake-common",
     "crates/mandrake-math",
     "crates/mandrake-tag",
+    "crates/mandrake-conf",
     "crates/mandrake-rec",
     "crates/mandrake-sim",
     "crates/mandrake-tfl-sim",
@@ -13,11 +14,13 @@ members = [
     "crates/mandrake-m3-render",
     "crates/mandrake-audio",
     "crates/mandrake-smacker",
+    "crates/mandrake-mov",
     "crates/mandrake-session",
     "crates/mandrake-net",
     "crates/mandrake-dialogs",
     "crates/mandrake-client",
     "crates/mandrake-launcher",
+    "crates/mandrake-ballistic",
     "crates/mandrake-web",
     "crates/mandrake-server",
     "tools/m2-tag-dump",
@@ -40,15 +43,23 @@ serde_json = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 wgpu = "30.0"
 winit = "0.30"
+naga = { version = "30.0", features = ["wgsl-in", "glsl-out"] }
+pollster = "1.0.1"
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "system_fonts", "wayland", "x11"] }
+egui = { version = "0.38", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 zune-jpeg = "0.4"
+jpeg-encoder = "=0.6.0"
 nanomp3 = { version = "0.2", default-features = false, features = ["std"] }
 bytemuck = { version = "1.21", features = ["derive"] }
+# TOML parser with source spans (controls config); already in the lock via proc-macro-crate.
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
+# Internal workspace crate dependencies
 mandrake-common = { path = "crates/mandrake-common" }
 mandrake-math = { path = "crates/mandrake-math" }
 mandrake-tag = { path = "crates/mandrake-tag" }
+mandrake-conf = { path = "crates/mandrake-conf" }
 mandrake-rec = { path = "crates/mandrake-rec" }
 mandrake-sim = { path = "crates/mandrake-sim" }
 mandrake-tfl-sim = { path = "crates/mandrake-tfl-sim" }
@@ -58,14 +69,22 @@ mandrake-render = { path = "crates/mandrake-render" }
 mandrake-m3-render = { path = "crates/mandrake-m3-render" }
 mandrake-audio = { path = "crates/mandrake-audio" }
 mandrake-smacker = { path = "crates/mandrake-smacker" }
+mandrake-mov = { path = "crates/mandrake-mov" }
 mandrake-session = { path = "crates/mandrake-session" }
 mandrake-net = { path = "crates/mandrake-net" }
 mandrake-dialogs = { path = "crates/mandrake-dialogs" }
 
+# One dev profile for every build:
+# - incremental = true cuts edit-rebuild times by 30-60%; release builds stay non-incremental.
+# - debug = "line-tables-only" keeps file:line in backtraces while shrinking executables
+#   substantially. Set `CARGO_PROFILE_DEV_DEBUG=2` with a private CARGO_TARGET_DIR when full
+#   debuginfo is needed for a debugger session.
 [profile.dev]
 incremental = true
 debug = "line-tables-only"
 
+# Keep simulation, tag, math, recording, and MP3 crates optimised in dev so replays stay responsive
+# while debug assertions, overflow checks, and line tables remain enabled.
 [profile.dev.package.mandrake-sim]
 opt-level = 2
 
@@ -87,6 +106,8 @@ opt-level = 2
 [profile.dev.package.nanomp3-core]
 opt-level = 2
 
+# HD cutscenes' AV1 decoder: with debug assertions enabled (per-pixel-buffer borrow checks),
+# decoding 2560x1056 drops to ~1 fps, so compile it with release-like settings.
 [profile.dev.package.rav1d]
 opt-level = 3
 debug-assertions = false

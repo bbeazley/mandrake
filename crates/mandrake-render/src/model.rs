@@ -646,8 +646,7 @@ fn sort_triangles<'a>(
 }
 
 pub struct TranslucentBatch {
-    index_buffer: wgpu::Buffer,
-    capacity: usize,
+    index_buffer: crate::gpu_buf::GrowableGpuBuffer<u32>,
     runs: Vec<TranslucentRun>,
     keys: Vec<f32>,
     bounds: Vec<Option<[f32; 4]>>,
@@ -662,8 +661,13 @@ impl TranslucentBatch {
 
     pub fn new(device: &wgpu::Device) -> Self {
         Self {
-            index_buffer: Self::create_buffer(device, Self::INITIAL_CAPACITY),
-            capacity: Self::INITIAL_CAPACITY,
+            index_buffer: crate::gpu_buf::GrowableGpuBuffer::with_capacity(
+                device,
+                Self::INITIAL_CAPACITY,
+                Self::INITIAL_CAPACITY,
+                wgpu::BufferUsages::INDEX,
+                "Translucent Model Index Buffer",
+            ),
             runs: Vec::new(),
             keys: Vec::new(),
             bounds: Vec::new(),
@@ -674,28 +678,13 @@ impl TranslucentBatch {
         }
     }
 
-    fn create_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Translucent Model Index Buffer"),
-            size: (capacity * core::mem::size_of::<u32>()) as wgpu::BufferAddress,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
-
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         list: TranslucentDrawList,
     ) {
-        if list.indices.len() > self.capacity {
-            self.capacity = list.indices.len().next_power_of_two();
-            self.index_buffer = Self::create_buffer(device, self.capacity);
-        }
-        if !list.indices.is_empty() {
-            queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&list.indices));
-        }
+        self.index_buffer.upload(device, queue, &list.indices);
         self.runs = list.runs;
         self.keys = list.keys;
         self.bounds = list.bounds;
@@ -743,17 +732,8 @@ impl TranslucentBatch {
             &mut self.bounds,
         );
         self.view_proj = view_proj.copied();
-        if self.indices_scratch.len() > self.capacity {
-            self.capacity = self.indices_scratch.len().next_power_of_two();
-            self.index_buffer = Self::create_buffer(device, self.capacity);
-        }
-        if !self.indices_scratch.is_empty() {
-            queue.write_buffer(
-                &self.index_buffer,
-                0,
-                bytemuck::cast_slice(&self.indices_scratch),
-            );
-        }
+        self.index_buffer
+            .upload(device, queue, &self.indices_scratch);
     }
 
     pub fn keys(&self) -> &[f32] {
@@ -799,8 +779,7 @@ pub struct ReflectionRun {
 }
 
 pub struct ReflectionBatch {
-    vertex_buffer: wgpu::Buffer,
-    capacity: usize,
+    vertex_buffer: crate::gpu_buf::GrowableGpuBuffer<ModelVertex>,
     vertices: Vec<ModelVertex>,
     runs: Vec<ReflectionRun>,
     keys: Vec<f32>,
@@ -811,21 +790,17 @@ impl ReflectionBatch {
 
     pub fn new(device: &wgpu::Device) -> Self {
         Self {
-            vertex_buffer: Self::create_buffer(device, Self::INITIAL_CAPACITY),
-            capacity: Self::INITIAL_CAPACITY,
+            vertex_buffer: crate::gpu_buf::GrowableGpuBuffer::with_capacity(
+                device,
+                Self::INITIAL_CAPACITY,
+                Self::INITIAL_CAPACITY,
+                wgpu::BufferUsages::VERTEX,
+                "Model Reflection Vertex Buffer",
+            ),
             vertices: Vec::new(),
             runs: Vec::new(),
             keys: Vec::new(),
         }
-    }
-
-    fn create_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Model Reflection Vertex Buffer"),
-            size: (capacity * core::mem::size_of::<ModelVertex>()) as wgpu::BufferAddress,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
     }
 
     pub fn prepare(
@@ -854,13 +829,7 @@ impl ReflectionBatch {
                 }),
             }
         }
-        if self.vertices.len() > self.capacity {
-            self.capacity = self.vertices.len().next_power_of_two();
-            self.vertex_buffer = Self::create_buffer(device, self.capacity);
-        }
-        if !self.vertices.is_empty() {
-            queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&self.vertices));
-        }
+        self.vertex_buffer.upload(device, queue, &self.vertices);
     }
 
     pub fn keys(&self) -> &[f32] {
@@ -1375,10 +1344,23 @@ impl ModelRenderer {
         img: &image::RgbaImage,
         label: Option<&str>,
     ) -> wgpu::BindGroup {
-        let non_empty = img.width() > 0 && img.height() > 0;
-        let chain = non_empty.then(|| crate::billboard::sprite_mip_chain(img));
-        let width = img.width().max(1);
-        let height = img.height().max(1);
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let fitted = crate::gpu_buf::clamp_rgba_image_to_limit(img, max_dim);
+        if fitted.width() != img.width() || fitted.height() != img.height() {
+            tracing::warn!(
+                "Clamping model surface texture '{}' from {}x{} to {}x{} to fit max_texture_dimension_2d={}",
+                label.unwrap_or("Model Surface Texture"),
+                img.width(),
+                img.height(),
+                fitted.width(),
+                fitted.height(),
+                max_dim,
+            );
+        }
+        let non_empty = fitted.width() > 0 && fitted.height() > 0;
+        let chain = non_empty.then(|| crate::billboard::sprite_mip_chain(&fitted));
+        let width = fitted.width().max(1);
+        let height = fitted.height().max(1);
         let mip_level_count = chain.as_ref().map_or(1, |c| c.len() as u32);
 
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1618,8 +1600,11 @@ impl ModelRenderer {
             }
             None => render_pass.set_pipeline(&self.reflection_pipeline),
         }
+        let Some(vb) = batch.vertex_buffer.buffer() else {
+            return;
+        };
         render_pass.set_bind_group(0, scene_bind_group, &[]);
-        render_pass.set_vertex_buffer(0, batch.vertex_buffer.slice(..));
+        render_pass.set_vertex_buffer(0, vb.slice(..));
         let mut bound_instance = None;
         for run in &batch.runs {
             let vertices = run.vertices.start.max(lo)..run.vertices.end.min(hi);
@@ -1706,7 +1691,10 @@ impl ModelRenderer {
             state.scene_bound = true;
         }
         if !state.index_bound {
-            render_pass.set_index_buffer(batch.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            let Some(ib) = batch.index_buffer.buffer() else {
+                return;
+            };
+            render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
             state.index_bound = true;
         }
         let mut bound_vertices: Option<&wgpu::Buffer> = None;

@@ -4,6 +4,9 @@ use mandrake_session::{FrameInput, FrameOutput, FrontEnd, MainMenu, Screen};
 
 const CANVAS: (u32, u32) = m3::CANVAS;
 
+#[path = "../../mandrake-common/tests/support/require_data.rs"]
+mod test_data;
+
 #[test]
 fn fits_frontend_box_with_empty_resources() {
     let mut fe: Box<dyn FrontEnd> =
@@ -19,6 +22,7 @@ fn fits_frontend_box_with_empty_resources() {
             events: &[],
             sound_busy: false,
             shift_held: false,
+            ctrl_held: false,
         },
     );
     assert_eq!(out, FrameOutput::default());

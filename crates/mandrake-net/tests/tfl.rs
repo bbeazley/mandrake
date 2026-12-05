@@ -456,3 +456,145 @@ fn our_servers_own_player_is_in_no_tfl_game() {
     host.net_id = 0;
     assert_eq!(tfl::player_order(&d, &[host, a]).len(), 2);
 }
+
+#[test]
+fn dedicated_tfl_validates_client_commands_and_relay_allowlist() {
+    use mandrake_net::endpoint::HostEvent;
+    use mandrake_net::ours::Ours;
+    use mandrake_net::wire::{TO_ALL, TO_HOST};
+    let mut host_req = request(b"Server", -1);
+    host_req.player.field_22 = mandrake_net::ours::SERVER_MARK;
+    let mut host = Host::new(
+        HostOptions {
+            player: host_req,
+            password: Vec::new(),
+            description: tfl_description(),
+        },
+        0xa635,
+        0,
+    );
+    host.poll(0);
+    let a = host.accept().unwrap();
+    let b = host.accept().unwrap();
+    let mut ja = Joiner::new_as(GameKind::Tfl, request(b"Alpha", 0), 0x1001, 0);
+    let mut jb = Joiner::new_as(GameKind::Tfl, request(b"Beta", 0), 0x1002, 0);
+    let pump = |host: &mut Host, ja: &mut Joiner, jb: &mut Joiner, now: u64| -> Vec<HostEvent> {
+        host.receive(a, &ja.take_outgoing());
+        host.receive(b, &jb.take_outgoing());
+        host.poll(now);
+        let events = host.take_events();
+        ja.receive(&host.take_outgoing(a));
+        jb.receive(&host.take_outgoing(b));
+        ja.poll(now);
+        jb.poll(now);
+        events
+    };
+    pump(&mut host, &mut ja, &mut jb, 10);
+    pump(&mut host, &mut ja, &mut jb, 20);
+
+    for body in [
+        Body::Ours(Ours::Downloads(b"http://evil.example/".to_vec())),
+        tfl_description().to_body(),
+    ] {
+        let bytes = GameKind::Tfl
+            .encode(&Message::new(TO_ALL, a, body.clone()))
+            .unwrap();
+        host.receive(a, &bytes);
+        let events = pump(&mut host, &mut ja, &mut jb, 30);
+        assert!(events.contains(&HostEvent::NotRelayed {
+            from: a,
+            to: TO_ALL,
+            kind: body.kind(),
+        }));
+    }
+
+    host.start(0x42);
+    host.begin_barrier(BarrierKind::Start);
+    pump(&mut host, &mut ja, &mut jb, 100);
+    ja.loaded();
+    jb.loaded();
+    host.local_mut().loaded();
+    pump(&mut host, &mut ja, &mut jb, 110);
+    pump(&mut host, &mut ja, &mut jb, 120);
+    assert!(host.server().is_running());
+
+    let send_tfl_cmd = |host: &mut Host,
+                        ja: &mut Joiner,
+                        jb: &mut Joiner,
+                        kind: u8,
+                        payload: Vec<u8>,
+                        now: u64| {
+        let bytes = Message::new(
+            TO_HOST,
+            a,
+            Body::Command(Command {
+                kind,
+                player: 0xff,
+                tick: 0,
+                payload,
+            }),
+        )
+        .encode()
+        .unwrap();
+        host.receive(a, &bytes);
+        let mut events = pump(host, ja, jb, now);
+        events.extend(pump(host, ja, jb, now + 1));
+        events
+    };
+
+    let bad_cmds: Vec<(u8, Vec<u8>)> = vec![
+        (0, vec![]),
+        (1, vec![]),
+        (1, vec![0; 12]),
+        (8, vec![0; 4]),
+        (13, vec![0; 6]),
+        (14, vec![0; 8]),
+        (2, vec![0; 4]),
+        (3, vec![0; 4]),
+        (3, vec![0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        (
+            3,
+            vec![0, 8, 0, 10, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+        (4, vec![0; 2]),
+        (5, vec![0; 16]),
+        (6, vec![0; 8]),
+        (7, vec![0; 2]),
+        (9, vec![0]),
+        (10, vec![0, 0, 0, 5, 0, 0]),
+        (11, vec![0; 2]),
+        (12, vec![0; 2]),
+    ];
+    for (i, (k, p)) in bad_cmds.into_iter().enumerate() {
+        let events = send_tfl_cmd(&mut host, &mut ja, &mut jb, k, p, 200 + i as u64 * 10);
+        assert!(
+            events.contains(&HostEvent::CommandRefused { from: a, kind: k }),
+            "TFL bad command {k} should be refused"
+        );
+    }
+
+    let valid_cmds: Vec<(u8, Vec<u8>)> = vec![
+        (2, vec![0, 0, 0, 2, 0, 0]),
+        (
+            3,
+            vec![0, 8, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 4, 0, 0, 0, 4, 0],
+        ),
+        (4, vec![0, 0, 0, 0, 0, 0]),
+        (5, vec![0; 18]),
+        (6, vec![0; 10]),
+        (7, vec![0, 0, 0, 0, b'X', 0]),
+        (9, vec![0, 0, b'h', b'i', 0]),
+        (10, vec![0, 0, 0, 1, 0, 0]),
+        (11, vec![0, 0, 0, 0]),
+        (12, vec![0, 0, 0, 0]),
+    ];
+    for (i, (k, p)) in valid_cmds.into_iter().enumerate() {
+        let events = send_tfl_cmd(&mut host, &mut ja, &mut jb, k, p, 1_000 + i as u64 * 300);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, HostEvent::CommandRefused { .. })),
+            "valid TFL command {k} should pass"
+        );
+    }
+}

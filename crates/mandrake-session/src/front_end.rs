@@ -30,6 +30,7 @@ pub struct FrameInput<'a> {
     pub sound_busy: bool,
     /// The live state, as `key_down` reads it (section 4). The session never reads it.
     pub shift_held: bool,
+    pub ctrl_held: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

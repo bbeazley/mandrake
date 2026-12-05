@@ -8,6 +8,8 @@ use crate::header::RecordingHeader;
 pub const SAVED_GAME_HEADER_SIZE: usize = 0xa30;
 pub const SNAPSHOT_WIDTH: u32 = 160;
 pub const SNAPSHOT_HEIGHT: u32 = 120;
+pub const MAX_SNAPSHOT_DIM: u32 = 1024;
+pub const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 /// Stored decremented by 1 on disk (2 decodes to 32-bit pixel format 3).
 pub const SNAPSHOT_FORMAT_32_BIT: i16 = 2;
 pub const CONSOLE_LINES: usize = 10;
@@ -103,6 +105,63 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn encoded_len(header: &SavedGameHeader) -> Option<(u32, u32, usize, usize)> {
+        let (w, h) = (header.snapshot_width, header.snapshot_height);
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let (w, h) = (w as u32, h as u32);
+        if w > MAX_SNAPSHOT_DIM || h > MAX_SNAPSHOT_DIM {
+            return None;
+        }
+        let (wu, hu) = (w as usize, h as usize);
+        let bpp = header.bytes_per_pixel();
+        let pixel_bytes = wu.checked_mul(hu)?.checked_mul(bpp)?;
+        let rgba_len = wu.checked_mul(hu)?.checked_mul(4)?;
+        if rgba_len > MAX_SNAPSHOT_BYTES {
+            return None;
+        }
+        Some((w, h, bpp, pixel_bytes))
+    }
+
+    pub fn decode(header: &SavedGameHeader, pixels: &[u8]) -> Option<Self> {
+        let (w, h, bpp, pixel_bytes) = Self::encoded_len(header)?;
+        let pixels = pixels.get(..pixel_bytes)?;
+        let rgba_len = (w as usize) * (h as usize) * 4;
+        let mut rgba = Vec::with_capacity(rgba_len);
+        for p in pixels.chunks_exact(bpp) {
+            if bpp == 4 {
+                rgba.extend_from_slice(&[p[1], p[2], p[3], 0xff]);
+            } else {
+                let v = u16::from_be_bytes([p[0], p[1]]);
+                let c = |s: u16| {
+                    let x = (v >> s & 0x1f) as u8;
+                    x << 3 | x >> 2
+                };
+                rgba.extend_from_slice(&[c(10), c(5), c(0), 0xff]);
+            }
+        }
+        Some(Self {
+            width: w,
+            height: h,
+            rgba,
+        })
+    }
+
+    pub fn read_from<R: std::io::Read>(
+        header: &SavedGameHeader,
+        reader: &mut R,
+        remaining: u64,
+    ) -> Option<Self> {
+        let (_, _, _, pixel_bytes) = Self::encoded_len(header)?;
+        if (pixel_bytes as u64) > remaining {
+            return None;
+        }
+        let mut pixels = vec![0u8; pixel_bytes];
+        reader.read_exact(&mut pixels).ok()?;
+        Self::decode(header, &pixels)
+    }
+
     /// Big-endian opaque `0xAARRGGBB` words, matching the saved-game pixel format.
     pub fn to_bytes(&self) -> Vec<u8> {
         self.rgba
@@ -151,43 +210,13 @@ impl SavedGame {
             .and_then(|b| b.try_into().ok())
             .ok_or_else(|| M2Error::ReplayParse("couldn't read save game header".into()))?;
         let header = SavedGameHeader::parse(block);
-        let snapshot = read_snapshot(&header, file.get(end..));
+        let snapshot = file.get(end..).and_then(|px| Snapshot::decode(&header, px));
         Ok(Self {
             recording,
             header,
             snapshot,
         })
     }
-}
-
-fn read_snapshot(header: &SavedGameHeader, pixels: Option<&[u8]>) -> Option<Snapshot> {
-    let (w, h) = (header.snapshot_width, header.snapshot_height);
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    let (w, h) = (w as usize, h as usize);
-    let bpp = header.bytes_per_pixel();
-    let pixel_bytes = w.checked_mul(h)?.checked_mul(bpp)?;
-    let rgba_len = w.checked_mul(h)?.checked_mul(4)?;
-    let pixels = pixels?.get(..pixel_bytes)?;
-    let mut rgba = Vec::with_capacity(rgba_len);
-    for p in pixels.chunks_exact(bpp) {
-        if bpp == 4 {
-            rgba.extend_from_slice(&[p[1], p[2], p[3], 0xff]);
-        } else {
-            let v = u16::from_be_bytes([p[0], p[1]]);
-            let c = |s: u16| {
-                let x = (v >> s & 0x1f) as u8;
-                x << 3 | x >> 2
-            };
-            rgba.extend_from_slice(&[c(10), c(5), c(0), 0xff]);
-        }
-    }
-    Some(Snapshot {
-        width: w as u32,
-        height: h as u32,
-        rgba,
-    })
 }
 
 #[cfg(test)]
@@ -237,6 +266,59 @@ mod tests {
         huge.snapshot_width = i16::MAX;
         huge.snapshot_height = i16::MAX;
         huge.snapshot_format = SNAPSHOT_FORMAT_32_BIT;
-        assert!(read_snapshot(&huge, Some(&[0u8; 64])).is_none());
+        assert!(Snapshot::decode(&huge, &[0u8; 64]).is_none());
+    }
+
+    #[test]
+    fn snapshot_decode_and_read_from_enforce_caps_and_decode_formats() {
+        let mut h = SavedGameHeader::parse(&[0u8; SAVED_GAME_HEADER_SIZE]);
+
+        h.snapshot_width = MAX_SNAPSHOT_DIM as i16;
+        h.snapshot_height = MAX_SNAPSHOT_DIM as i16;
+        h.snapshot_format = SNAPSHOT_FORMAT_32_BIT;
+        assert_eq!(
+            Snapshot::encoded_len(&h),
+            Some((MAX_SNAPSHOT_DIM, MAX_SNAPSHOT_DIM, 4, MAX_SNAPSHOT_BYTES))
+        );
+
+        h.snapshot_width = (MAX_SNAPSHOT_DIM + 1) as i16;
+        h.snapshot_height = 1;
+        assert!(Snapshot::encoded_len(&h).is_none());
+        assert!(Snapshot::decode(&h, &[0u8; 8192]).is_none());
+
+        h.snapshot_width = 1;
+        h.snapshot_height = (MAX_SNAPSHOT_DIM + 1) as i16;
+        assert!(Snapshot::encoded_len(&h).is_none());
+
+        h.snapshot_width = 2;
+        h.snapshot_height = 1;
+        h.snapshot_format = SNAPSHOT_FORMAT_32_BIT;
+        let raw32 = [0x00, 0x11, 0x22, 0x33, 0xff, 0xaa, 0xbb, 0xcc];
+        let snap32 = Snapshot::decode(&h, &raw32).expect("32-bit decode");
+        assert_eq!(snap32.width, 2);
+        assert_eq!(snap32.height, 1);
+        assert_eq!(
+            snap32.rgba,
+            [0x11, 0x22, 0x33, 0xff, 0xaa, 0xbb, 0xcc, 0xff]
+        );
+        assert!(Snapshot::decode(&h, &raw32[..7]).is_none());
+
+        let mut cursor = std::io::Cursor::new(&raw32);
+        assert_eq!(
+            Snapshot::read_from(&h, &mut cursor, raw32.len() as u64),
+            Some(snap32)
+        );
+        let mut short_cursor = std::io::Cursor::new(&raw32);
+        assert!(Snapshot::read_from(&h, &mut short_cursor, 7).is_none());
+
+        h.snapshot_width = 1;
+        h.snapshot_height = 1;
+        h.snapshot_format = 1;
+        let rgb555 = ((31u16 << 10) | (16u16 << 5) | 7u16).to_be_bytes();
+        let snap16 = Snapshot::decode(&h, &rgb555).expect("16-bit decode");
+        assert_eq!(
+            snap16.rgba,
+            [0xff, (16 << 3) | (16 >> 2), (7 << 3) | (7 >> 2), 0xff]
+        );
     }
 }

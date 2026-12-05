@@ -29,11 +29,15 @@ pub struct ProxyConfig {
     pub target: String,
     pub targets: BTreeMap<String, String>,
     pub max_sessions: usize,
+    pub max_connections: usize,
     pub site: SiteConfig,
     pub max_downloads: usize,
+    pub max_file_transfers: usize,
 }
 
 pub const DEFAULT_MAX_DOWNLOADS: usize = 4;
+pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+pub const DEFAULT_MAX_FILE_TRANSFERS: usize = 16;
 
 impl ProxyConfig {
     pub fn load(path: &Path) -> anyhow::Result<ProxyConfig> {
@@ -69,11 +73,25 @@ impl ProxyConfig {
                     .ok_or_else(|| anyhow!("max_sessions: not an integer"))?,
             )?,
         };
+        let max_connections = match root.get("max_connections") {
+            None => max_sessions.saturating_mul(4).max(DEFAULT_MAX_CONNECTIONS),
+            Some(i) => usize::try_from(
+                i.as_integer()
+                    .ok_or_else(|| anyhow!("max_connections: not an integer"))?,
+            )?,
+        };
         let max_downloads = match root.get("max_downloads") {
             None => DEFAULT_MAX_DOWNLOADS,
             Some(i) => usize::try_from(
                 i.as_integer()
                     .ok_or_else(|| anyhow!("max_downloads: not an integer"))?,
+            )?,
+        };
+        let max_file_transfers = match root.get("max_file_transfers") {
+            None => DEFAULT_MAX_FILE_TRANSFERS,
+            Some(i) => usize::try_from(
+                i.as_integer()
+                    .ok_or_else(|| anyhow!("max_file_transfers: not an integer"))?,
             )?,
         };
         let offered_plugins = match root.get("offered_plugins") {
@@ -107,8 +125,10 @@ impl ProxyConfig {
             target,
             targets,
             max_sessions,
+            max_connections,
             site,
             max_downloads,
+            max_file_transfers,
         })
     }
 
@@ -723,10 +743,15 @@ pub fn run_session(ws: TcpStream, tcp: TcpStream, side: Side, early: Vec<u8>) ->
     });
     std::thread::scope(|s| {
         let a = &session;
-        s.spawn(move || a.read_ws(early));
-        s.spawn(move || a.read_tcp());
-        s.spawn(move || a.write(&a.to_ws, &a.ws));
-        s.spawn(move || a.write(&a.to_tcp, &a.tcp));
+        let spawns = [
+            std::thread::Builder::new().spawn_scoped(s, move || a.read_ws(early)),
+            std::thread::Builder::new().spawn_scoped(s, move || a.read_tcp()),
+            std::thread::Builder::new().spawn_scoped(s, move || a.write(&a.to_ws, &a.ws)),
+            std::thread::Builder::new().spawn_scoped(s, move || a.write(&a.to_tcp, &a.tcp)),
+        ];
+        if let Some(Err(e)) = spawns.into_iter().find(Result::is_err) {
+            a.abort(format!("session thread spawn failed: {e}"));
+        }
     });
     stats
 }
@@ -738,7 +763,13 @@ fn resolve(target: &str) -> io::Result<SocketAddr> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{target}: no address")))
 }
 
-static DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
+#[derive(Default)]
+struct Limits {
+    connections: Arc<AtomicUsize>,
+    sessions: AtomicUsize,
+    downloads: AtomicUsize,
+    file_transfers: AtomicUsize,
+}
 
 struct Slot<'a>(&'a AtomicUsize);
 
@@ -759,7 +790,26 @@ impl Drop for Slot<'_> {
     }
 }
 
-fn serve(config: &ProxyConfig, mut s: TcpStream, open: &AtomicUsize, id: u64) {
+struct OwnedSlot(Arc<AtomicUsize>);
+
+impl OwnedSlot {
+    fn take(counter: &Arc<AtomicUsize>, max: usize) -> Option<OwnedSlot> {
+        counter
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| OwnedSlot(counter.clone()))
+    }
+}
+
+impl Drop for OwnedSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn serve(config: &ProxyConfig, mut s: TcpStream, limits: &Limits, id: u64) {
     let peer = s.peer_addr().ok();
     let _ = s.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let (head, early) = match read_head(&mut s) {
@@ -774,7 +824,7 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, open: &AtomicUsize, id: u64) {
         }
     };
     let forwarded = req.header("x-forwarded-for").unwrap_or("-").to_string();
-    let (target, response) = match answer(config, &req, open.load(Ordering::SeqCst)) {
+    let (target, response) = match answer(config, &req, limits.sessions.load(Ordering::SeqCst)) {
         Answer::Plain(r) => {
             let _ = s.write_all(&r);
             let status = String::from_utf8_lossy(&r[9..r.len().min(12)]).into_owned();
@@ -789,7 +839,7 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, open: &AtomicUsize, id: u64) {
         Answer::Site { reply, head_only } => {
             let _slot = match &reply {
                 Reply::Part { .. } if !head_only => {
-                    match Slot::take(&DOWNLOADS, config.max_downloads) {
+                    match Slot::take(&limits.downloads, config.max_downloads) {
                         Some(slot) => Some(slot),
                         None => {
                             let _ = s.write_all(&plain_bytes(
@@ -802,6 +852,24 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, open: &AtomicUsize, id: u64) {
                             return info!(
                                 "site #{id} {peer:?} ({forwarded}): {} -> 503, {} downloads at once",
                                 req.path, config.max_downloads
+                            );
+                        }
+                    }
+                }
+                Reply::File { .. } if !head_only => {
+                    match Slot::take(&limits.file_transfers, config.max_file_transfers) {
+                        Some(slot) => Some(slot),
+                        None => {
+                            let _ = s.write_all(&plain_bytes(
+                                "503 Service Unavailable",
+                                "Retry-After: 5\r\n",
+                                "",
+                                "text/plain",
+                                false,
+                            ));
+                            return info!(
+                                "site #{id} {peer:?} ({forwarded}): {} -> 503, {} file transfers at once",
+                                req.path, config.max_file_transfers
                             );
                         }
                     }
@@ -851,7 +919,7 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, open: &AtomicUsize, id: u64) {
         }
         Answer::Upgrade { target, response } => (target, response),
     };
-    let Some(_session) = Slot::take(open, config.max_sessions) else {
+    let Some(_session) = Slot::take(&limits.sessions, config.max_sessions) else {
         let _ = s.write_all(&plain_bytes(
             "503 Service Unavailable",
             "",
@@ -905,19 +973,43 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, open: &AtomicUsize, id: u64) {
 
 pub fn run(config: ProxyConfig, listener: TcpListener) -> anyhow::Result<()> {
     let config = Arc::new(config);
-    let open = Arc::new(AtomicUsize::new(0));
+    let limits = Arc::new(Limits::default());
     let mut id = 0u64;
     for s in listener.incoming() {
-        let s = match s {
+        let mut s = match s {
             Ok(s) => s,
             Err(e) => {
                 warn!("proxy: accept: {e}");
                 continue;
             }
         };
+        let Some(conn_slot) = OwnedSlot::take(&limits.connections, config.max_connections) else {
+            let _ = s.set_nonblocking(true);
+            let _ = s.write(&plain_bytes(
+                "503 Service Unavailable",
+                "Retry-After: 5\r\n",
+                "busy\n",
+                "text/plain",
+                false,
+            ));
+            warn!(
+                "proxy: connection limit ({}) reached, refusing {:?}",
+                config.max_connections,
+                s.peer_addr().ok()
+            );
+            continue;
+        };
         id += 1;
-        let (config, open) = (config.clone(), open.clone());
-        std::thread::spawn(move || serve(&config, s, &open, id));
+        let (config, limits) = (config.clone(), limits.clone());
+        if let Err(e) = std::thread::Builder::new()
+            .name(format!("proxy-{id}"))
+            .spawn(move || {
+                let _conn = conn_slot;
+                serve(&config, s, &limits, id);
+            })
+        {
+            warn!("proxy #{id}: failed to spawn connection thread: {e}");
+        }
     }
     Ok(())
 }
@@ -934,22 +1026,33 @@ pub fn tunnel(listener: TcpListener, url: &str, once: bool) -> anyhow::Result<()
     for (n, s) in listener.incoming().enumerate() {
         let local = s?;
         let (authority, path) = (authority.clone(), path.clone());
-        let t = std::thread::spawn(move || match connect_ws(&authority, &path) {
-            Ok((ws, early)) => {
-                info!("tunnel #{n}: through ws://{authority}{path}");
-                let stats = run_session(ws, local, Side::Client, early);
-                info!(
-                    "tunnel #{n}: closed, {} bytes up, {} down: {}",
-                    stats.tcp_to_ws.load(Ordering::Relaxed),
-                    stats.ws_to_tcp.load(Ordering::Relaxed),
-                    stats.why.lock().unwrap().as_deref().unwrap_or("?")
-                );
+        let spawned = std::thread::Builder::new()
+            .name(format!("tunnel-{n}"))
+            .spawn(move || match connect_ws(&authority, &path) {
+                Ok((ws, early)) => {
+                    info!("tunnel #{n}: through ws://{authority}{path}");
+                    let stats = run_session(ws, local, Side::Client, early);
+                    info!(
+                        "tunnel #{n}: closed, {} bytes up, {} down: {}",
+                        stats.tcp_to_ws.load(Ordering::Relaxed),
+                        stats.ws_to_tcp.load(Ordering::Relaxed),
+                        stats.why.lock().unwrap().as_deref().unwrap_or("?")
+                    );
+                }
+                Err(e) => warn!("tunnel #{n}: ws://{authority}{path}: {e:#}"),
+            });
+        match spawned {
+            Ok(t) if once => {
+                let _ = t.join();
+                break;
             }
-            Err(e) => warn!("tunnel #{n}: ws://{authority}{path}: {e:#}"),
-        });
-        if once {
-            let _ = t.join();
-            break;
+            Ok(_) => {}
+            Err(e) => {
+                warn!("tunnel #{n}: failed to spawn thread: {e}");
+                if once {
+                    break;
+                }
+            }
         }
     }
     Ok(())
@@ -1466,5 +1569,130 @@ mod tests {
         let mut got = vec![0u8; pong(resumed_tick).len()];
         host.read_exact(&mut got).unwrap();
         assert_eq!(got, pong(resumed_tick));
+    }
+
+    #[test]
+    fn connection_cap_rejects_excess_without_spawning_and_releases_on_close() {
+        let cfg = ProxyConfig::parse(
+            "listen = \"127.0.0.1:0\"\ntarget = \"127.0.0.1:3453\"\nmax_connections = 2\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.max_connections, 2);
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || run(cfg, l));
+
+        let c1 = TcpStream::connect(addr).unwrap();
+        let c2 = TcpStream::connect(addr).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_503 = false;
+        while Instant::now() < deadline {
+            let mut c3 = TcpStream::connect(addr).unwrap();
+            c3.set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let mut resp = String::new();
+            let _ = c3.read_to_string(&mut resp);
+            if resp.starts_with("HTTP/1.1 503 ") {
+                saw_503 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_503,
+            "3rd connection must get 503 when max_connections=2"
+        );
+
+        drop(c1);
+        let mut recovered = false;
+        while Instant::now() < deadline {
+            let mut c4 = TcpStream::connect(addr).unwrap();
+            c4.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let _ = c4.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n");
+            let mut resp = String::new();
+            let _ = c4.read_to_string(&mut resp);
+            if resp.starts_with("HTTP/1.1 200 ") {
+                recovered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(recovered, "slot must be released when idle peer closes");
+        drop(c2);
+    }
+
+    #[test]
+    fn file_transfer_cap_limits_concurrent_reply_file_and_allows_head() {
+        let base = std::env::temp_dir().join(format!("m2-proxy-filecap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("game/tags")).unwrap();
+        let payload = vec![0x42u8; 8 * 1024 * 1024];
+        std::fs::write(base.join("game/tags/big"), &payload).unwrap();
+
+        let cfg = ProxyConfig::parse(&format!(
+            "listen = \"127.0.0.1:0\"\ntarget = \"127.0.0.1:3453\"\ngame_dir = '{}/game'\nmax_file_transfers = 1\n",
+            base.display()
+        ))
+        .unwrap();
+        assert_eq!(cfg.max_file_transfers, 1);
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || run(cfg, l));
+
+        let mut slow = TcpStream::connect(addr).unwrap();
+        slow.write_all(b"GET /game/tags/big HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_503 = false;
+        while Instant::now() < deadline {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(b"GET /game/tags/big HTTP/1.1\r\nHost: x\r\n\r\n")
+                .unwrap();
+            let mut head = [0u8; 256];
+            let n = s.read(&mut head).unwrap_or(0);
+            let text = String::from_utf8_lossy(&head[..n]);
+            if text.starts_with("HTTP/1.1 503 ") {
+                assert!(text.contains("Retry-After: 5"), "{text}");
+                saw_503 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_503,
+            "concurrent Reply::File beyond max_file_transfers=1 must return 503"
+        );
+
+        let mut head_req = TcpStream::connect(addr).unwrap();
+        head_req
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        head_req
+            .write_all(b"HEAD /game/tags/big HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        let mut head_resp = String::new();
+        head_req.read_to_string(&mut head_resp).unwrap();
+        assert!(head_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{head_resp}");
+
+        drop(slow);
+        let mut got_200 = false;
+        while Instant::now() < deadline {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(b"GET /game/tags/big HTTP/1.1\r\nHost: x\r\n\r\n")
+                .unwrap();
+            let mut head = [0u8; 64];
+            let n = s.read(&mut head).unwrap_or(0);
+            if head[..n].starts_with(b"HTTP/1.1 200 OK\r\n") {
+                got_200 = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(got_200, "Reply::File slot must release once transfer ends");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

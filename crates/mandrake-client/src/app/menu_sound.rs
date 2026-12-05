@@ -1,10 +1,10 @@
 use crate::audio_out::AudioLink;
 use mandrake_audio::SoundBuffer;
-use mandrake_common::FourCC;
+use mandrake_audio::sound_manager::{FULL_VOLUME, device_gain};
+use mandrake_common::{FourCC, LocalRandom};
 use mandrake_session::SoundCue;
 use mandrake_tag::sound::PermutationHistory;
-use mandrake_tag::sound_manager::{FULL_VOLUME, LocalRandom, device_gain};
-use mandrake_tag::tag_files::engine_tag_files;
+use mandrake_tag::tag_files::engine_interface_tag_files_with_plugin;
 use mandrake_tag::{AmbientSoundTag, SoundTag, TagArchive, TagLookup};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -20,21 +20,47 @@ trait SoundSource {
     fn ambient(&mut self, plugins: &[String], id: FourCC) -> Option<FourCC>;
 }
 
-enum Reading {
+pub(crate) enum Reading {
     Sound(Loaded),
     NotThisTime,
     Failed,
 }
 
-struct Loaded {
-    buffer: Arc<SoundBuffer>,
-    gain: f32,
+pub(crate) struct Loaded {
+    pub(crate) buffer: Arc<SoundBuffer>,
+    pub(crate) gain: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Fade {
+pub(crate) struct Fade {
     from_ms: u64,
     length_ms: u64,
+}
+
+impl Fade {
+    pub(crate) fn merge(current: Option<Self>, ticks: u16, now_ms: u64) -> Self {
+        let candidate = Self {
+            from_ms: now_ms,
+            length_ms: u64::from(ticks) * MS_PER_TICK,
+        };
+        match current {
+            Some(existing)
+                if existing.from_ms.saturating_add(existing.length_ms)
+                    <= candidate.from_ms.saturating_add(candidate.length_ms) =>
+            {
+                existing
+            }
+            _ => candidate,
+        }
+    }
+
+    pub(crate) fn gain_at(self, base_gain: f32, now_ms: u64) -> Option<f32> {
+        let elapsed = now_ms.saturating_sub(self.from_ms);
+        if elapsed >= self.length_ms {
+            return None;
+        }
+        Some(base_gain * (1.0 - elapsed as f32 / self.length_ms as f32))
+    }
 }
 
 pub(crate) struct MenuSound {
@@ -49,18 +75,24 @@ pub(crate) struct MenuSound {
 }
 
 impl MenuSound {
-    pub(super) fn new(link: Option<AudioLink>, game_dir: PathBuf, seed: u32) -> Self {
+    pub(super) fn new(
+        link: Option<AudioLink>,
+        game_dir: PathBuf,
+        interface_plugin: Option<String>,
+        seed: u32,
+    ) -> Self {
         Self::with_source(
             link,
             Box::new(GameSounds {
                 game_dir,
+                interface_plugin,
                 lookup: None,
                 draw: Draw::new(seed),
             }),
         )
     }
 
-    pub(crate) fn tfl(link: Option<AudioLink>, archive: TagArchive, seed: u32) -> Self {
+    pub(crate) fn tfl(link: Option<AudioLink>, archive: Arc<TagArchive>, seed: u32) -> Self {
         Self::with_source(
             link,
             Box::new(TflSounds {
@@ -111,12 +143,10 @@ impl MenuSound {
     pub(crate) fn update(&mut self, now_ms: u64) {
         let Some(link) = &self.link else { return };
         if let Some(fade) = self.fade {
-            let elapsed = now_ms.saturating_sub(fade.from_ms);
-            if elapsed >= fade.length_ms {
+            let Some(gain) = fade.gain_at(self.gain, now_ms) else {
                 self.stop();
                 return;
-            }
-            let gain = self.gain * (1.0 - elapsed as f32 / fade.length_ms as f32);
+            };
             link.audio.channel_set_gains(STEREO_CHANNEL, gain, gain);
         }
         if self.playing.is_none() {
@@ -138,16 +168,7 @@ impl MenuSound {
         if self.playing.is_none() {
             return;
         }
-        let length_ms = u64::from(ticks) * MS_PER_TICK;
-        let sooner = self
-            .fade
-            .is_none_or(|fade| fade.from_ms + fade.length_ms > now_ms + length_ms);
-        if sooner {
-            self.fade = Some(Fade {
-                from_ms: now_ms,
-                length_ms,
-            });
-        }
+        self.fade = Some(Fade::merge(self.fade, ticks, now_ms));
     }
 
     pub(crate) fn stop(&mut self) {
@@ -225,24 +246,25 @@ impl MenuSound {
 
 struct GameSounds {
     game_dir: PathBuf,
+    interface_plugin: Option<String>,
     lookup: Option<(Vec<String>, TagLookup)>,
     draw: Draw,
 }
 
-struct Draw {
+pub(crate) struct Draw {
     random: LocalRandom,
     histories: HashMap<FourCC, PermutationHistory>,
 }
 
 impl Draw {
-    fn new(seed: u32) -> Self {
+    pub(crate) fn new(seed: u32) -> Self {
         Self {
             random: LocalRandom::new(seed),
             histories: HashMap::new(),
         }
     }
 
-    fn play(&mut self, id: FourCC, tag: Option<SoundTag>, rate: u32) -> Reading {
+    pub(crate) fn play(&mut self, id: FourCC, tag: Option<SoundTag>, rate: u32) -> Reading {
         let Some(tag) = tag else {
             return Reading::Failed;
         };
@@ -285,7 +307,11 @@ impl GameSounds {
             let names: Vec<&str> = plugins.iter().map(String::as_str).collect();
             self.lookup = Some((
                 plugins.to_vec(),
-                TagLookup::open(&engine_tag_files(&self.game_dir, &names)),
+                TagLookup::open(&engine_interface_tag_files_with_plugin(
+                    &self.game_dir,
+                    &names,
+                    self.interface_plugin.as_deref(),
+                )),
             ));
         }
         self.lookup.as_ref()?.1.get(group, id)
@@ -308,7 +334,7 @@ impl SoundSource for GameSounds {
 }
 
 struct TflSounds {
-    archive: TagArchive,
+    archive: Arc<TagArchive>,
     draw: Draw,
 }
 
@@ -446,7 +472,7 @@ mod tests {
 
     #[test]
     fn no_device_is_never_busy() {
-        let mut sound = MenuSound::new(None, PathBuf::new(), 0);
+        let mut sound = MenuSound::new(None, PathBuf::new(), None, 0);
         sound.cue(SoundCue::Music(TRACK), 0);
         sound.update(1);
         assert!(!sound.busy());
@@ -476,5 +502,185 @@ mod tests {
         }
         sound.cue(SoundCue::Stop, 20);
         assert!(!sound.busy());
+    }
+
+    struct TempGameDir(PathBuf);
+
+    impl TempGameDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "mandrake-menu-sound-{label}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("tags")).unwrap();
+            std::fs::create_dir_all(dir.join("plugins")).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempGameDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn synthetic_soun(volume: i16) -> Vec<u8> {
+        let perm_off = 0x40usize;
+        let data_off = perm_off + 32;
+        let data_size = 32 + 34;
+        let mut d = vec![0u8; data_off + data_size];
+        d[0..4].copy_from_slice(&1u32.to_be_bytes());
+        d[4..6].copy_from_slice(&2i16.to_be_bytes());
+        d[6..8].copy_from_slice(&0xffffu16.to_be_bytes());
+        d[8..10].copy_from_slice(&FULL_VOLUME.to_be_bytes());
+        d[10..12].copy_from_slice(&FULL_VOLUME.to_be_bytes());
+        d[14..16].copy_from_slice(&volume.to_be_bytes());
+        d[18..20].copy_from_slice(&(-2i16).to_be_bytes());
+        d[20..24].copy_from_slice(&(data_off as u32).to_be_bytes());
+        d[24..28].copy_from_slice(&(data_size as u32).to_be_bytes());
+        d[28..32].copy_from_slice(&[0xff; 4]);
+        d[36..40].copy_from_slice(&1u32.to_be_bytes());
+        d[40..44].copy_from_slice(&(perm_off as u32).to_be_bytes());
+        d[44..48].copy_from_slice(&32u32.to_be_bytes());
+        d[perm_off + 6..perm_off + 10].copy_from_slice(b"tone");
+        d[data_off..data_off + 4].copy_from_slice(&1u32.to_be_bytes());
+        d[data_off + 4..data_off + 6].copy_from_slice(&16u16.to_be_bytes());
+        d[data_off + 6..data_off + 8].copy_from_slice(&1u16.to_be_bytes());
+        d[data_off + 8..data_off + 10].copy_from_slice(&1u16.to_be_bytes());
+        d[data_off + 12..data_off + 16].copy_from_slice(&0x5622_0000u32.to_be_bytes());
+        d[data_off + 16..data_off + 20].copy_from_slice(&1u32.to_be_bytes());
+        d[data_off + 32..data_off + 34].copy_from_slice(&0x2000u16.to_be_bytes());
+        d
+    }
+
+    fn write_soun_archive(path: &std::path::Path, file_type: i16, id: FourCC, payload: Vec<u8>) {
+        let header = mandrake_tag::SBMonoHeader {
+            r#type: file_type,
+            version: 1,
+            name: mandrake_tag::encode_c_string("synthetic"),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 1,
+            checksum: [0; 4],
+            flags: 0,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: mandrake_tag::SBMonoHeader::SIG_MTH2,
+        };
+        let tag = mandrake_tag::MonolithTag {
+            header: mandrake_tag::SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: mandrake_tag::encode_c_string("menu music"),
+                tag_type: FourCC(*b"soun"),
+                tag_id: id,
+                tag_data_offset: 0,
+                tag_data_size: 0,
+                user_data: 0,
+                version: 1,
+                destination: -1,
+                owner_index: -1,
+                signature: mandrake_tag::SBTagHeader::SIGNATURE,
+            },
+            data: payload,
+        };
+        let bytes = mandrake_tag::write_monolith(&header, &[], &[tag]).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn game_rig(
+        game_dir: &std::path::Path,
+        interface_plugin: Option<&str>,
+    ) -> (MenuSound, SharedAudio) {
+        let audio = SharedAudio::new(RATE, 1.0);
+        let link = AudioLink {
+            audio: audio.clone(),
+            stats: Arc::new(CallbackStats::default()),
+        };
+        (
+            MenuSound::new(
+                Some(link),
+                game_dir.to_path_buf(),
+                interface_plugin.map(str::to_owned),
+                1,
+            ),
+            audio,
+        )
+    }
+
+    #[test]
+    fn interface_plugin_overrides_stock_menu_sound() {
+        let dir = TempGameDir::new("iface-override");
+        let stock_vol: i16 = 0x0040;
+        let iface_vol: i16 = 0x00c0;
+        write_soun_archive(
+            &dir.0.join("tags/small install"),
+            0,
+            TRACK,
+            synthetic_soun(stock_vol),
+        );
+        write_soun_archive(
+            &dir.0.join("plugins/Custom Interface"),
+            mandrake_tag::tag_files::TYPE_INTERFACE,
+            TRACK,
+            synthetic_soun(iface_vol),
+        );
+
+        let (mut stock, stock_audio) = game_rig(&dir.0, None);
+        stock.cue(SoundCue::Music(TRACK), 0);
+        assert!(stock.busy());
+        assert_eq!(stock.gain, device_gain(stock_vol));
+        assert!(mix(&stock_audio, 64) > 0.0);
+
+        let (mut custom, custom_audio) = game_rig(&dir.0, Some("Custom Interface"));
+        custom.cue(SoundCue::Music(TRACK), 0);
+        assert!(custom.busy());
+        assert_eq!(custom.gain, device_gain(iface_vol));
+        assert!(mix(&custom_audio, 64) > 0.0);
+    }
+
+    #[test]
+    fn campaign_plugin_overrides_interface_plugin_when_active() {
+        let dir = TempGameDir::new("campaign-override");
+        let stock_vol: i16 = 0x0040;
+        let iface_vol: i16 = 0x00a0;
+        let campaign_vol: i16 = 0x0100;
+        write_soun_archive(
+            &dir.0.join("tags/small install"),
+            0,
+            TRACK,
+            synthetic_soun(stock_vol),
+        );
+        write_soun_archive(
+            &dir.0.join("plugins/Custom Interface"),
+            mandrake_tag::tag_files::TYPE_INTERFACE,
+            TRACK,
+            synthetic_soun(iface_vol),
+        );
+        write_soun_archive(
+            &dir.0.join("plugins/Campaign Mod"),
+            mandrake_tag::tag_files::TYPE_PLUGIN,
+            TRACK,
+            synthetic_soun(campaign_vol),
+        );
+
+        let (mut sound, audio) = game_rig(&dir.0, Some("Custom Interface"));
+        sound.cue(SoundCue::Music(TRACK), 0);
+        assert_eq!(sound.gain, device_gain(iface_vol));
+        assert!(mix(&audio, 64) > 0.0);
+
+        sound.set_plugins(&["Campaign Mod".to_owned()]);
+        sound.stop();
+        sound.cue(SoundCue::Music(TRACK), 1);
+        assert_eq!(sound.gain, device_gain(campaign_vol));
+        assert!(mix(&audio, 64) > 0.0);
+
+        sound.set_plugins(&[]);
+        sound.stop();
+        sound.cue(SoundCue::Music(TRACK), 2);
+        assert_eq!(sound.gain, device_gain(iface_vol));
     }
 }

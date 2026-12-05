@@ -182,6 +182,16 @@ fn level_args(base: &Args, game: &GameStart) -> Args {
             args.film_report = None;
             args.difficulty = game.difficulty;
             args.plugin = game.plugins.clone();
+            for (name, _) in crate::map_load::enhancement_packs(&base.archive, &base.plugin, false)
+            {
+                if !args
+                    .enhancement_packs
+                    .iter()
+                    .any(|existing| existing.trim().eq_ignore_ascii_case(name.trim()))
+                {
+                    args.enhancement_packs.push(name);
+                }
+            }
             args.game_options = Some(mandrake_sim::players::solo_game_options(
                 match game.start {
                     LevelStart::NewGame => SoloStart::NewGame,
@@ -224,11 +234,12 @@ impl Myth2Scene {
         let logical = self.app.as_ref().map(|app| app.dialog_ui().logical);
         let tick = self.app.as_ref().map(|app| app.sim.current_tick);
         let shift = host.modifiers.shift_key();
+        let ctrl = host.modifiers.control_key();
         let Some(menu) = self.menu.as_mut() else {
             return;
         };
         let size = logical.filter(|_| menu.over_the_game()).unwrap_or(window);
-        let requests = menu.step(size, shift, tick);
+        let requests = menu.step(size, shift, ctrl, tick);
         self.perform(host, requests, event_loop);
         self.net_step(host, event_loop);
         if host.window().is_none() {

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use mandrake_common::FourCC;
 
@@ -9,6 +10,7 @@ use crate::physics::{OBJ_FLAG_FLOATS, OBJ_FLAG_INACTIVE, OBJ_FLAG_SUBMERGED, dis
 use crate::projectiles::{
     M3BloodMark, M3GroundStain, M3LightningState, M3LpgrSpawnEvent, M3SpriteContrailEvent,
 };
+use crate::setup::{AttachedSkmd, AttachedSkmdParts, M3Object};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum M3GameOutcomeKind {
@@ -114,6 +116,184 @@ pub struct M3AttachedSkmdSnapshot {
     pub skmd_part: u16,
 }
 
+const EMPTY_ATTACHED_SKMD: M3AttachedSkmdSnapshot = M3AttachedSkmdSnapshot {
+    bone_slot: 0,
+    skmd_tag: FourCC([0; 4]),
+    skmd_part: 0,
+};
+
+const INLINE_ATTACHED_SKMDS: usize = 4;
+
+#[derive(Debug, Clone)]
+pub enum M3AttachedSkmds {
+    Inline {
+        len: u8,
+        items: [M3AttachedSkmdSnapshot; INLINE_ATTACHED_SKMDS],
+    },
+    Heap(Box<[M3AttachedSkmdSnapshot]>),
+}
+
+impl Default for M3AttachedSkmds {
+    fn default() -> Self {
+        Self::Inline {
+            len: 0,
+            items: [EMPTY_ATTACHED_SKMD; INLINE_ATTACHED_SKMDS],
+        }
+    }
+}
+
+impl M3AttachedSkmds {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn as_slice(&self) -> &[M3AttachedSkmdSnapshot] {
+        match self {
+            Self::Inline { len, items } => &items[..usize::from(*len)],
+            Self::Heap(boxed) => boxed,
+        }
+    }
+
+    pub fn push(&mut self, item: M3AttachedSkmdSnapshot) {
+        match self {
+            Self::Inline { len, items } => {
+                let n = usize::from(*len);
+                if n < INLINE_ATTACHED_SKMDS {
+                    items[n] = item;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(INLINE_ATTACHED_SKMDS + 1);
+                    v.extend_from_slice(items);
+                    v.push(item);
+                    *self = Self::Heap(v.into_boxed_slice());
+                }
+            }
+            Self::Heap(boxed) => {
+                let mut v = Vec::with_capacity(boxed.len() + 1);
+                v.extend_from_slice(boxed);
+                v.push(item);
+                *boxed = v.into_boxed_slice();
+            }
+        }
+    }
+
+    fn from_object_attachments(src: &[AttachedSkmd]) -> Self {
+        if src.len() <= INLINE_ATTACHED_SKMDS {
+            let mut items = [EMPTY_ATTACHED_SKMD; INLINE_ATTACHED_SKMDS];
+            for (dst, a) in items.iter_mut().zip(src.iter()) {
+                *dst = M3AttachedSkmdSnapshot {
+                    bone_slot: a.bone_slot,
+                    skmd_tag: a.skmd_tag,
+                    skmd_part: a.skmd_part,
+                };
+            }
+            Self::Inline {
+                len: src.len() as u8,
+                items,
+            }
+        } else {
+            let mut v = Vec::with_capacity(src.len());
+            for a in src {
+                v.push(M3AttachedSkmdSnapshot {
+                    bone_slot: a.bone_slot,
+                    skmd_tag: a.skmd_tag,
+                    skmd_part: a.skmd_part,
+                });
+            }
+            Self::Heap(v.into_boxed_slice())
+        }
+    }
+}
+
+impl std::ops::Deref for M3AttachedSkmds {
+    type Target = [M3AttachedSkmdSnapshot];
+
+    fn deref(&self) -> &[M3AttachedSkmdSnapshot] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[M3AttachedSkmdSnapshot]> for M3AttachedSkmds {
+    fn as_ref(&self) -> &[M3AttachedSkmdSnapshot] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for M3AttachedSkmds {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for M3AttachedSkmds {}
+
+impl PartialEq<[M3AttachedSkmdSnapshot]> for M3AttachedSkmds {
+    fn eq(&self, other: &[M3AttachedSkmdSnapshot]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<Vec<M3AttachedSkmdSnapshot>> for M3AttachedSkmds {
+    fn eq(&self, other: &Vec<M3AttachedSkmdSnapshot>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl From<Vec<M3AttachedSkmdSnapshot>> for M3AttachedSkmds {
+    fn from(v: Vec<M3AttachedSkmdSnapshot>) -> Self {
+        if v.len() <= INLINE_ATTACHED_SKMDS {
+            let mut items = [EMPTY_ATTACHED_SKMD; INLINE_ATTACHED_SKMDS];
+            items[..v.len()].copy_from_slice(&v);
+            Self::Inline {
+                len: v.len() as u8,
+                items,
+            }
+        } else {
+            Self::Heap(v.into_boxed_slice())
+        }
+    }
+}
+
+impl From<&[M3AttachedSkmdSnapshot]> for M3AttachedSkmds {
+    fn from(s: &[M3AttachedSkmdSnapshot]) -> Self {
+        if s.len() <= INLINE_ATTACHED_SKMDS {
+            let mut items = [EMPTY_ATTACHED_SKMD; INLINE_ATTACHED_SKMDS];
+            items[..s.len()].copy_from_slice(s);
+            Self::Inline {
+                len: s.len() as u8,
+                items,
+            }
+        } else {
+            Self::Heap(s.into())
+        }
+    }
+}
+
+impl FromIterator<M3AttachedSkmdSnapshot> for M3AttachedSkmds {
+    fn from_iter<T: IntoIterator<Item = M3AttachedSkmdSnapshot>>(iter: T) -> Self {
+        let mut out = Self::new();
+        for item in iter {
+            out.push(item);
+        }
+        out
+    }
+}
+
+impl<'a> IntoIterator for &'a M3AttachedSkmds {
+    type Item = &'a M3AttachedSkmdSnapshot;
+    type IntoIter = std::slice::Iter<'a, M3AttachedSkmdSnapshot>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+pub(crate) struct ScenerySnapshotCache {
+    epoch: u64,
+    objects_len: usize,
+    scenery: Arc<[M3ScenerySnapshot]>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct M3MeshEffectSnapshot {
     pub def_tag: FourCC,
@@ -161,8 +341,8 @@ pub struct M3MonsterSnapshot {
     pub mons_tag: FourCC,
     pub skmd_tag: Option<FourCC>,
     pub skmd_part: u16,
-    pub attached_skmd_parts: Vec<u16>,
-    pub attached_skmds: Vec<M3AttachedSkmdSnapshot>,
+    pub attached_skmd_parts: AttachedSkmdParts,
+    pub attached_skmds: M3AttachedSkmds,
     pub skan_tag: Option<FourCC>,
     pub anim_index: Option<u16>,
     pub frame_index: i16,
@@ -205,8 +385,8 @@ pub struct M3ProjectileSnapshot {
     pub blend_weight: f32,
     pub anim_clamped: bool,
     pub skmd_part: u16,
-    pub attached_skmd_parts: Vec<u16>,
-    pub attached_skmds: Vec<M3AttachedSkmdSnapshot>,
+    pub attached_skmd_parts: AttachedSkmdParts,
+    pub attached_skmds: M3AttachedSkmds,
     pub team_index: Option<i16>,
     pub unit_tag: Option<FourCC>,
     pub spri_tag: Option<FourCC>,
@@ -231,8 +411,8 @@ pub struct M3ScenerySnapshot {
     pub animating: bool,
     pub skmd_tag: Option<FourCC>,
     pub skmd_part: u16,
-    pub attached_skmd_parts: Vec<u16>,
-    pub attached_skmds: Vec<M3AttachedSkmdSnapshot>,
+    pub attached_skmd_parts: AttachedSkmdParts,
+    pub attached_skmds: M3AttachedSkmds,
     pub anim_index: Option<u16>,
     pub frame_index: i16,
     pub frame_frac: f32,
@@ -297,6 +477,13 @@ impl M3LightningSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct M3FireCellSnapshot {
+    pub cx: i16,
+    pub cy: i16,
+    pub timer: i16,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct M3SimSnapshot {
     pub tick: u32,
@@ -304,7 +491,7 @@ pub struct M3SimSnapshot {
     pub monsters: Vec<M3MonsterSnapshot>,
     pub minimap_hidden_mons_tags: Vec<FourCC>,
     pub projectiles: Vec<M3ProjectileSnapshot>,
-    pub scenery: Vec<M3ScenerySnapshot>,
+    pub scenery: Arc<[M3ScenerySnapshot]>,
     pub explosions: Vec<M3ExplosionSnapshot>,
     pub lightning: Vec<M3LightningSnapshot>,
     pub mesh_effects: Vec<M3MeshEffectSnapshot>,
@@ -319,6 +506,7 @@ pub struct M3SimSnapshot {
     pub ground_stains: Vec<M3GroundStain>,
     pub sprite_contrails: Vec<M3SpriteContrailEvent>,
     pub lpgr_spawns: Vec<M3LpgrSpawnEvent>,
+    pub fire_cells: Vec<M3FireCellSnapshot>,
     pub subtitle: Option<String>,
     pub fade: Option<M3FadeState>,
     pub camera_hint: Option<M3CameraHint>,
@@ -397,7 +585,163 @@ impl fmt::Display for M3CarnageReport {
     }
 }
 
+#[inline]
+fn is_snapshot_scenery(o: &M3Object) -> bool {
+    o.scenery_tag.is_some() && (o.owner_type == 1 || o.owner_type == 0)
+}
+
+#[inline]
+fn object_scenery_anim_pose(o: &M3Object) -> (Option<u16>, i16, f32, Option<u16>, i16, f32, bool) {
+    if let Some(anim) = o.current_anim {
+        (
+            Some(anim),
+            o.current_frame,
+            (o.anim_accum as f32 / 65536.0).clamp(0.0, 1.0),
+            o.prev_anim,
+            o.prev_frame,
+            o.blend_weight.clamp(0.0, 1.0),
+            o.current_state < 0,
+        )
+    } else if let Some(prev) = o.prev_anim {
+        (Some(prev), o.prev_frame, 0.0, None, 0, 0.0, true)
+    } else {
+        (None, 0, 0.0, None, 0, 0.0, false)
+    }
+}
+
+fn build_scenery_snapshot(oi: usize, o: &M3Object) -> M3ScenerySnapshot {
+    let (anim_index, frame_index, frame_frac, prev_anim, prev_frame, blend_weight, anim_clamped) =
+        object_scenery_anim_pose(o);
+    M3ScenerySnapshot {
+        object_index: oi,
+        x: o.x,
+        y: o.y,
+        z: o.z,
+        facing: o.facing,
+        pitch: o.pitch,
+        roll: o.roll,
+        scale: o.scale,
+        col_radius: o.col_radius,
+        min_z: o.min_z,
+        max_z: o.max_z,
+        sway: o.sway,
+        animating: o.animating_scenery,
+        skmd_tag: o.skmd_tag,
+        skmd_part: o.skmd_part,
+        attached_skmd_parts: o.attached_skmd_parts.clone(),
+        attached_skmds: M3AttachedSkmds::from_object_attachments(&o.attached_skmds),
+        anim_index,
+        frame_index,
+        frame_frac,
+        prev_anim,
+        prev_frame,
+        blend_weight,
+        anim_clamped,
+        alive: (o.flags & OBJ_FLAG_INACTIVE) == 0,
+    }
+}
+
+fn scenery_snapshot_matches_object(s: &M3ScenerySnapshot, o: &M3Object) -> bool {
+    let (anim_index, frame_index, frame_frac, prev_anim, prev_frame, blend_weight, anim_clamped) =
+        object_scenery_anim_pose(o);
+    s.x == o.x
+        && s.y == o.y
+        && s.z == o.z
+        && s.facing == o.facing
+        && s.pitch == o.pitch
+        && s.roll == o.roll
+        && s.scale == o.scale
+        && s.col_radius == o.col_radius
+        && s.min_z == o.min_z
+        && s.max_z == o.max_z
+        && s.sway == o.sway
+        && s.animating == o.animating_scenery
+        && s.skmd_tag == o.skmd_tag
+        && s.skmd_part == o.skmd_part
+        && s.anim_index == anim_index
+        && s.frame_index == frame_index
+        && s.frame_frac.to_bits() == frame_frac.to_bits()
+        && s.prev_anim == prev_anim
+        && s.prev_frame == prev_frame
+        && s.blend_weight.to_bits() == blend_weight.to_bits()
+        && s.anim_clamped == anim_clamped
+        && s.alive == ((o.flags & OBJ_FLAG_INACTIVE) == 0)
+        && s.attached_skmd_parts.as_slice() == o.attached_skmd_parts.as_slice()
+        && s.attached_skmds.len() == o.attached_skmds.len()
+        && s.attached_skmds
+            .iter()
+            .zip(o.attached_skmds.iter())
+            .all(|(a, b)| {
+                a.bone_slot == b.bone_slot && a.skmd_tag == b.skmd_tag && a.skmd_part == b.skmd_part
+            })
+}
+
 impl M3Sim {
+    fn scenery_snapshot(&self) -> Arc<[M3ScenerySnapshot]> {
+        let mut guard = self
+            .scenery_snapshot_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dirty = self.map_actions.datum_ids.scenery_dirty;
+        let epoch = self.scenery_snapshot_epoch;
+        if !dirty
+            && let Some(cache) = guard.as_ref()
+            && cache.epoch == epoch
+            && cache.objects_len == self.objects.len()
+        {
+            let mut any_changed = false;
+            let mut set_changed = false;
+            for s in cache.scenery.iter() {
+                match self.objects.get(s.object_index) {
+                    Some(o) if is_snapshot_scenery(o) => {
+                        if !scenery_snapshot_matches_object(s, o) {
+                            any_changed = true;
+                        }
+                    }
+                    _ => {
+                        set_changed = true;
+                        break;
+                    }
+                }
+            }
+            if !set_changed {
+                if !any_changed {
+                    return Arc::clone(&cache.scenery);
+                }
+                let updated: Arc<[M3ScenerySnapshot]> = cache
+                    .scenery
+                    .iter()
+                    .map(|s| build_scenery_snapshot(s.object_index, &self.objects[s.object_index]))
+                    .collect::<Vec<_>>()
+                    .into();
+                *guard = Some(ScenerySnapshotCache {
+                    epoch,
+                    objects_len: self.objects.len(),
+                    scenery: Arc::clone(&updated),
+                });
+                return updated;
+            }
+        }
+        let built: Arc<[M3ScenerySnapshot]> = self
+            .objects
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| is_snapshot_scenery(o))
+            .map(|(oi, o)| build_scenery_snapshot(oi, o))
+            .collect::<Vec<_>>()
+            .into();
+        if !dirty {
+            *guard = Some(ScenerySnapshotCache {
+                epoch,
+                objects_len: self.objects.len(),
+                scenery: Arc::clone(&built),
+            });
+        } else {
+            *guard = None;
+        }
+        built
+    }
+
     pub fn snapshot(&self) -> M3SimSnapshot {
         let monsters = self
             .monsters
@@ -463,16 +807,8 @@ impl M3Sim {
                     mons_tag: m.monster_tag,
                     skmd_tag,
                     skmd_part: obj.skmd_part,
-                    attached_skmd_parts: obj.attached_skmd_parts.to_vec_fast(),
-                    attached_skmds: obj
-                        .attached_skmds
-                        .iter()
-                        .map(|a| M3AttachedSkmdSnapshot {
-                            bone_slot: a.bone_slot,
-                            skmd_tag: a.skmd_tag,
-                            skmd_part: a.skmd_part,
-                        })
-                        .collect(),
+                    attached_skmd_parts: obj.attached_skmd_parts.clone(),
+                    attached_skmds: M3AttachedSkmds::from_object_attachments(&obj.attached_skmds),
                     skan_tag,
                     anim_index,
                     frame_index,
@@ -571,16 +907,8 @@ impl M3Sim {
                 blend_weight,
                 anim_clamped,
                 skmd_part: obj.skmd_part,
-                attached_skmd_parts: obj.attached_skmd_parts.to_vec_fast(),
-                attached_skmds: obj
-                    .attached_skmds
-                    .iter()
-                    .map(|a| M3AttachedSkmdSnapshot {
-                        bone_slot: a.bone_slot,
-                        skmd_tag: a.skmd_tag,
-                        skmd_part: a.skmd_part,
-                    })
-                    .collect(),
+                attached_skmd_parts: obj.attached_skmd_parts.clone(),
+                attached_skmds: M3AttachedSkmds::from_object_attachments(&obj.attached_skmds),
                 team_index,
                 unit_tag,
                 spri_tag,
@@ -627,72 +955,7 @@ impl M3Sim {
                 }),
         );
 
-        let scenery = self
-            .objects
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| o.scenery_tag.is_some() && (o.owner_type == 1 || o.owner_type == 0))
-            .map(|(oi, o)| {
-                let (
-                    anim_index,
-                    frame_index,
-                    frame_frac,
-                    prev_anim,
-                    prev_frame,
-                    blend_weight,
-                    anim_clamped,
-                ) = if let Some(anim) = o.current_anim {
-                    (
-                        Some(anim),
-                        o.current_frame,
-                        (o.anim_accum as f32 / 65536.0).clamp(0.0, 1.0),
-                        o.prev_anim,
-                        o.prev_frame,
-                        o.blend_weight.clamp(0.0, 1.0),
-                        o.current_state < 0,
-                    )
-                } else if let Some(prev) = o.prev_anim {
-                    (Some(prev), o.prev_frame, 0.0, None, 0, 0.0, true)
-                } else {
-                    (None, 0, 0.0, None, 0, 0.0, false)
-                };
-                M3ScenerySnapshot {
-                    object_index: oi,
-                    x: o.x,
-                    y: o.y,
-                    z: o.z,
-                    facing: o.facing,
-                    pitch: o.pitch,
-                    roll: o.roll,
-                    scale: o.scale,
-                    col_radius: o.col_radius,
-                    min_z: o.min_z,
-                    max_z: o.max_z,
-                    sway: o.sway,
-                    animating: o.animating_scenery,
-                    skmd_tag: o.skmd_tag,
-                    skmd_part: o.skmd_part,
-                    attached_skmd_parts: o.attached_skmd_parts.to_vec_fast(),
-                    attached_skmds: o
-                        .attached_skmds
-                        .iter()
-                        .map(|a| M3AttachedSkmdSnapshot {
-                            bone_slot: a.bone_slot,
-                            skmd_tag: a.skmd_tag,
-                            skmd_part: a.skmd_part,
-                        })
-                        .collect(),
-                    anim_index,
-                    frame_index,
-                    frame_frac,
-                    prev_anim,
-                    prev_frame,
-                    blend_weight,
-                    anim_clamped,
-                    alive: (o.flags & OBJ_FLAG_INACTIVE) == 0,
-                }
-            })
-            .collect();
+        let scenery = self.scenery_snapshot();
 
         let explosions = self
             .explosions
@@ -815,6 +1078,17 @@ impl M3Sim {
             ground_stains: self.visual_events.ground_stains.clone(),
             sprite_contrails: self.visual_events.sprite_contrails.clone(),
             lpgr_spawns: self.visual_events.lpgr_spawns.clone(),
+            fire_cells: self
+                .fire
+                .cells
+                .iter()
+                .flatten()
+                .map(|c| M3FireCellSnapshot {
+                    cx: c.cx,
+                    cy: c.cy,
+                    timer: c.timer,
+                })
+                .collect(),
             subtitle: self.map_actions.active_subtitle.clone(),
             fade: self.map_actions.active_fade,
             camera_hint: self.map_actions.last_camera_hint,
@@ -968,5 +1242,51 @@ impl M3Sim {
                         .is_some_and(|d| matches!(d.monster_class(), 5 | 6))
             })
             .count() as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attached_skmds_inline_and_heap_spill() {
+        let make = |slot: u16| M3AttachedSkmdSnapshot {
+            bone_slot: slot,
+            skmd_tag: FourCC(*b"besw"),
+            skmd_part: slot % 3,
+        };
+        let mut list = M3AttachedSkmds::new();
+        assert!(list.is_empty());
+        assert!(matches!(list, M3AttachedSkmds::Inline { len: 0, .. }));
+
+        for slot in 0..4u16 {
+            list.push(make(slot));
+        }
+        assert_eq!(list.len(), 4);
+        assert!(matches!(list, M3AttachedSkmds::Inline { len: 4, .. }));
+
+        let from_vec_inline = M3AttachedSkmds::from((0..4u16).map(make).collect::<Vec<_>>());
+        assert!(matches!(
+            from_vec_inline,
+            M3AttachedSkmds::Inline { len: 4, .. }
+        ));
+        assert_eq!(list, from_vec_inline);
+
+        list.push(make(4));
+        assert_eq!(list.len(), 5);
+        assert!(matches!(list, M3AttachedSkmds::Heap(_)));
+        list.push(make(5));
+        assert_eq!(list.len(), 6);
+
+        let expected: Vec<_> = (0..6u16).map(make).collect();
+        assert_eq!(list, expected);
+        let collected: M3AttachedSkmds = expected.iter().copied().collect();
+        assert_eq!(collected, list);
+        assert_eq!(collected.clone(), list);
+
+        let manual_heap = M3AttachedSkmds::Heap(vec![make(0), make(1)].into_boxed_slice());
+        let manual_inline = M3AttachedSkmds::from(vec![make(0), make(1)]);
+        assert_eq!(manual_heap, manual_inline);
     }
 }

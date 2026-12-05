@@ -1214,34 +1214,19 @@ pub(crate) fn cause_damage_ctx(
             };
             let clamped_radius = eff_radius.clamp(0, 0x1000);
 
-            let mut cell_candidates: Vec<(i32, i32, u32, usize)> = Vec::new();
-            for (oi, o) in ctx.objects.iter().enumerate() {
-                if (o.flags & 0x8200) != 0 {
-                    continue;
-                }
-                if !matches!(o.owner_type, 1 | 2 | 3 | 4 | 6) {
-                    continue;
-                }
-                let cx = o.x >> 9;
-                let cy = o.y >> 9;
-                if cy < min_y || cy > max_y || cx < min_x || cx >= max_x {
-                    continue;
-                }
-                cell_candidates.push((cy, cx, o.cell_order, oi));
-            }
-            cell_candidates.sort_unstable_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| b.2.cmp(&a.2))
-            });
-
             let mut victims: Vec<M3ExplosionVictim> = Vec::new();
             let mut replace_cursor = 0usize;
-            for &(_, _, _, oi) in &cell_candidates {
+            let mut consider_victim = |oi: usize| {
                 let o = &ctx.objects[oi];
+                if (o.flags & 0x8200) != 0 {
+                    return;
+                }
+                if !matches!(o.owner_type, 1 | 2 | 3 | 4 | 6) {
+                    return;
+                }
                 if (dmg.flags & 0x2000) != 0 && o.owner_type == 2 && o.owner_index == owner_monster
                 {
-                    continue;
+                    return;
                 }
                 let d2 =
                     (distance_2d(origin[0], origin[1], o.x, o.y) - i32::from(o.col_radius)).max(0);
@@ -1257,7 +1242,7 @@ pub(crate) fn cause_damage_ctx(
                     d2
                 };
                 if dist >= clamped_radius {
-                    continue;
+                    return;
                 }
                 let rec = M3ExplosionVictim {
                     obj_idx: oi,
@@ -1276,6 +1261,42 @@ pub(crate) fn cause_damage_ctx(
                         }
                         replace_cursor += 1;
                     }
+                }
+            };
+
+            if let Some(d) = ctx.datum_ids.as_deref()
+                && d.object_grid.is_initialized()
+            {
+                for cy in min_y..=max_y {
+                    for cx in min_x..max_x {
+                        for oi in d.object_grid.iter_cell(cx, cy) {
+                            consider_victim(oi);
+                        }
+                    }
+                }
+            } else {
+                let mut cell_candidates: Vec<(i32, i32, u32, usize)> = Vec::new();
+                for (oi, o) in ctx.objects.iter().enumerate() {
+                    if (o.flags & 0x8200) != 0 {
+                        continue;
+                    }
+                    if !matches!(o.owner_type, 1 | 2 | 3 | 4 | 6) {
+                        continue;
+                    }
+                    let cx = o.x >> 9;
+                    let cy = o.y >> 9;
+                    if cy < min_y || cy > max_y || cx < min_x || cx >= max_x {
+                        continue;
+                    }
+                    cell_candidates.push((cy, cx, o.cell_order, oi));
+                }
+                cell_candidates.sort_unstable_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| b.2.cmp(&a.2))
+                });
+                for &(_, _, _, oi) in &cell_candidates {
+                    consider_victim(oi);
                 }
             }
 

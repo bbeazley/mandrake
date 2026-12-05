@@ -1,8 +1,8 @@
 use mandrake_common::FourCC;
+use mandrake_common::LocalRandom;
 use mandrake_render::billboard::TextureAtlas;
 use mandrake_sim::particles::ParticleSystem;
 use mandrake_tag::collection::INSTANCE_FLAG_VELOCITY_ALIGNED;
-use mandrake_tag::sound_manager::LocalRandom;
 use mandrake_view::billboard::{
     BILLBOARD_FLAG_MIRROR_Y, BILLBOARD_FLAG_PRERENDER_LAYER, BillboardInstance,
 };

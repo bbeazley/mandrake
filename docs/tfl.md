@@ -461,7 +461,7 @@ the tick and the reason (`TflReplay::status`).
 - **Cosmetic randomness is not this RNG.** The original TFL 1.5 has a second, local generator
   for presentation: local projectiles, stains, blood and footprints, sound permutations and
   pitch. The client owns that generator and shares one instance among those painters
-  (`mandrake_tag::sound_manager::LocalRandom`). It must never be drawn from inside `mandrake-tfl-sim`. If
+  (`mandrake_common::LocalRandom`). It must never be drawn from inside `mandrake-tfl-sim`. If
   the sim draws presentation randomness, every film desyncs.
 
 ### Trigonometry (`mandrake_tfl_sim::trig`)
@@ -652,7 +652,7 @@ from TFL's own interface tags with the shared dialog engine.
 ## The client's game switch
 
 `crates/mandrake-client/src/lib.rs` `run` decides the game before anything else. If the result is
-TFL, it returns into `tfl_view::run_tfl` and never touches Myth II's startup.
+TFL, it returns into `tfl::shell::run_tfl` and never touches Myth II's startup.
 
 How the game is chosen (`chosen_game` in `tfl_game.rs`):
 
@@ -668,13 +668,13 @@ What a TFL run reuses and what is its own:
 
 | area | shared with Myth II | TFL's own |
 |---|---|---|
-| shell and window | the shared shell (`app/shell.rs`). TFL's game is a `GameScene` (`tfl_window.rs`'s `TflApp`), as Myth II's is (`app/myth2_scene.rs`) | the scene's contents |
-| menus | the dialog engine, `mandrake_session::Screen::Tfl`, the cutscene player, the post-game page | `mandrake_session::tfl`, `mandrake_dialogs::tfl`, `tfl_menu.rs`, `tfl_menu_music.rs` |
+| shell and window | the shared shell (`app/shell.rs`). TFL's game is a `GameScene` (`tfl/shell.rs` + `tfl/game_scene.rs`, `TflApp`), as Myth II's is (`app/myth2_scene.rs`) | the scene's contents |
+| menus | the dialog engine, `mandrake_session::Screen::Tfl`, the cutscene player, the post-game page, shared `app/menu_sound.rs` | `mandrake_session::tfl`, `mandrake_dialogs::tfl`, `tfl_menu.rs` |
 | sim state to drawing | `world_view::WorldView`, read by every drawing module; the interpolation between ticks | the adapter `world_view/tfl.rs` and `TflReplay` (`tfl_game.rs`), which work out each object's colours when it appears |
-| rendering | the frame's passes, the model renderer, the sprite path, lightning drawing (`lightning_draw.rs` with `LightningRules::TFL`), local projectiles (`projectile_local.rs` with `Rules::Tfl`), the fog and lighting config (keys `tfl.map` / `tfl.<mesh>`) | the landscape (`tfl_landscape.rs`: two triangles a cell, water cells drawn flat at 0), models' placement (`tfl_models.rs`), TFL's single sorted list of sprites and model surfaces with no depth buffer (`tfl_view.rs`) |
+| rendering | the frame's passes, the model renderer, the sprite path, lightning drawing (`lightning_draw.rs` with `LightningRules::TFL`), local projectiles (`projectile_local.rs` with `Rules::Tfl`), the fog and lighting config (keys `tfl.map` / `tfl.<mesh>`) | the landscape (`tfl_landscape.rs`: two triangles a cell, water cells drawn flat at 0), models' placement (`tfl_models.rs`), TFL's single sorted list of sprites and model surfaces with no depth buffer (`tfl/scene.rs`) |
 | interface | score line layout (`scores.rs`) | status bar and HUD (`tfl_hud.rs`), score table (`tfl_hud_scores.rs`), the 8-bit overhead map (`tfl_minimap.rs`) |
-| input | the controls file, camera keys and observer, selection rules with TFL's parameters (`SelectionRules::TFL`, `ClientRules::TFL`) | TFL's mouse and selection (`tfl_input.rs`); TFL's default key sets as presets (`controls_tfl.rs`) |
-| sound | the mixer, the sound manager with `SoundRules::TFL` (4 one-shot channels) | the sim's sound events played by `tfl_sound.rs` |
+| input | the controls file, camera keys and observer, selection rules with TFL's parameters (`SelectionRules::TFL`, `ClientRules::TFL`) | TFL's mouse and selection (`tfl_input.rs`, `tfl/input.rs`); TFL's default key sets as presets (`mandrake_conf::controls_tfl`, `controls_tfl.rs`) |
+| sound | the mixer and `mandrake_audio::SoundManager` (`SoundRules::TFL` or Myth II's rules via `[display.tfl] sound_rules`) | the sim's sound events played by `tfl_sound.rs` |
 | live game and films | the film command stream | `tfl_live.rs` (the solo game, 30 ticks a second, recording `LAST RECORDING`), `tfl_live_film.rs` (the solo film header) |
 
 New TFL client work should extend a shared module with TFL's differences passed in as data,

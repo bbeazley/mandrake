@@ -1,25 +1,17 @@
 use crate::app::frame_budget::{FrameScene, Lap, Mark, lap};
 use crate::app::shell::{acquire_surface, clear_target};
-use crate::app::{ClientApp, GpuWindowState, detach};
+use crate::app::{ClientApp, detach};
 use crate::game_speed::{self, GameMode, GameSpeed};
 use crate::interface_setup::world_frame;
-use crate::landscape_edit::apply_landscape_edit;
-use crate::model_instances::{animating_shadow_overlays, changed_animating_shadow_rects};
+use crate::myth2_rig::{Myth2RenderRig, RigFrame, RigLandscapeMode, RigTargets};
 use crate::region_view::{minimap_outline, view_bars};
-use crate::render_passes::{
-    BarTargets, PassRule, WorldPasses, WorldTargets, encode_bars, scale_bars, scale_pixel_rect,
-};
-use crate::scenery_billboards::{
-    ObjectShadow, SceneryPart, SceneryView, apply_reflection_ripples, generate_scenery_billboards,
-};
+use crate::render_passes::{BarTargets, WorldTargets, encode_bars, scale_bars, scale_pixel_rect};
 use crate::screenshot::{self, Readback};
 use crate::ui_scale;
-use crate::world_assembly::{LocalOverlays, Myth2Gpu, Myth2Lighting, Myth2View, Myth2World};
+use crate::world_assembly::LocalOverlays;
 use crate::{interface_state, media, minimap, window_surface};
 use clap::ValueEnum;
 use mandrake_render::{DrawInterface, InterfaceFrame};
-use mandrake_view::billboard::BillboardInstance;
-use mandrake_view::landscape::{PixelRect, ShadeOverlay, changed_overlay_rects};
 use tracing::{info, warn};
 
 const HOLD_FRAMES: u32 = 60;
@@ -40,76 +32,6 @@ fn budget_scene(sim: &mandrake_sim::Simulation, billboards: usize, models: usize
         models,
         living: xs.len(),
         living_middle: [middle(&xs), middle(&ys)],
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct LandscapeUpload {
-    bytes: Vec<u8>,
-    copies: Vec<(PixelRect, u64)>,
-}
-
-impl LandscapeUpload {
-    fn padded_row(rect: PixelRect) -> usize {
-        (rect.width as usize * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize)
-    }
-
-    pub(crate) fn add(&mut self, rect: PixelRect, rgba: &[u8]) {
-        let row = rect.width as usize * 4;
-        let padded = Self::padded_row(rect);
-        self.copies.push((rect, self.bytes.len() as u64));
-        for line in rgba.chunks_exact(row) {
-            self.bytes.extend_from_slice(line);
-            self.bytes.resize(self.bytes.len() + padded - row, 0);
-        }
-    }
-
-    pub(crate) fn encode(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        texture: &wgpu::Texture,
-    ) {
-        if self.copies.is_empty() {
-            return;
-        }
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Landscape Rectangles"),
-            size: self.bytes.len() as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&buffer, 0, &self.bytes);
-        for &(rect, offset) in &self.copies {
-            let to = wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: rect.x,
-                    y: rect.y,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            };
-            let size = wgpu::Extent3d {
-                width: rect.width,
-                height: rect.height,
-                depth_or_array_layers: 1,
-            };
-            encoder.copy_buffer_to_texture(
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &buffer,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset,
-                        bytes_per_row: Some(Self::padded_row(rect) as u32),
-                        rows_per_image: None,
-                    },
-                },
-                to,
-                size,
-            );
-        }
     }
 }
 
@@ -147,7 +69,8 @@ impl ClientApp {
             return;
         };
 
-        let Some(frame) = acquire_surface(surface, &gpu.device, config, &mut gpu.surface_timeouts)
+        let Some(frame) =
+            acquire_surface(surface, &gpu.rig.device, config, &mut gpu.surface_timeouts)
         else {
             return;
         };
@@ -170,51 +93,29 @@ impl ClientApp {
         self.fog_seconds = self.fog.seconds_now();
         let local_time = media::local_time(self.sim.current_tick);
         let window = (gpu.surface_config.width, gpu.surface_config.height);
-        let scene_size = mandrake_render::SceneScaleTarget::ensure(
-            &mut gpu.scene_scale,
-            &gpu.device,
+        let scene_size = gpu.rig.ensure_scene_scale(
             window,
             self.resolution_scale,
             formats.scene,
             formats.interface,
-        )
-        .map_or(window, mandrake_render::SceneScaleTarget::size);
+        );
         let mut encoder = gpu
+            .rig
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Frame Encoder"),
             });
-        if gpu.media_time != Some(local_time) {
-            gpu.media_time = Some(local_time);
-            gpu.terrain_mesh.update_media(
-                &gpu.device,
-                &gpu.queue,
-                &mut encoder,
-                local_time,
-                &mandrake_math::engine::trig_tables().sine,
-            );
-        }
+        gpu.rig.sync_media(&mut encoder, local_time);
 
-        if let Some(water) = gpu.water.as_mut() {
-            water.update(&gpu.queue, local_time);
-            water.ensure_reflection_layer(&gpu.device, scene_size);
-            water.set_wind(
-                &gpu.queue,
-                self.machine_clock.elapsed().as_secs_f64(),
-                (self.sim.engine.wind.as_ref()).map(|w| w.velocity),
-            );
-        }
-        if gpu.team_cache_tick != Some(self.sim.current_tick) {
-            gpu.team_cache_tick = Some(self.sim.current_tick);
-            gpu.sprite_mgr.update_team_cache(
-                &gpu.device,
-                &gpu.queue,
-                &gpu.billboard_renderer.texture_bind_group_layout,
-                &self.sim,
-            );
-        }
-        let (active_billboards, moving_shadows) = scenery_billboards_for_frame(
-            gpu,
+        gpu.rig.update_water_frame(
+            local_time,
+            scene_size,
+            self.machine_clock.elapsed().as_secs_f64(),
+            self.sim.engine.wind.as_ref().map(|w| w.velocity),
+            false,
+        );
+        gpu.rig.update_team_cache(&self.sim);
+        let scenery = gpu.rig.scenery_billboards_for_frame(
             &self.mesh_tag,
             local_time,
             self.render_camera.eye_position(),
@@ -228,47 +129,35 @@ impl ClientApp {
             .caps_lock_key
             .is_down()
             .then(|| interface_state::caps_lock_mode(self.controls.options.caps_lock));
-        let world =
-            crate::world_view::myth2::drawn_world(&self.sim, &self.unit_animator, &gpu.sprite_mgr);
-        if let Some(water) = gpu.water.as_mut().filter(|w| w.has_ripples()) {
+        let world = crate::world_view::myth2::drawn_world(
+            &self.sim,
+            &self.unit_animator,
+            &gpu.rig.sprite_mgr,
+        );
+        if gpu.rig.water.as_ref().is_some_and(|w| w.has_ripples()) {
             let now = self.machine_clock.elapsed().as_millis();
             let dt = gpu
+                .rig
                 .ripple_clock
                 .map_or(0.0, |last| now.saturating_sub(last) as f32 / 1000.0);
-            gpu.ripple_clock = Some(now);
-            let effects = gpu
-                .sprite_mgr
-                .scenery_objects
-                .media
-                .as_deref()
-                .map_or(&[][..], |m| &m.effect_sprites[..]);
-            let disturbances = gpu.ripple_sources.gather(&world, effects);
-            water.step_ripples(&gpu.queue, &mut encoder, dt, &disturbances);
+            gpu.rig.ripple_clock = Some(now);
+            gpu.rig.step_water_ripples(&mut encoder, &world, dt);
         }
 
-        let mut myth2 = Myth2Gpu {
-            device: &gpu.device,
-            queue: &gpu.queue,
-            terrain_renderer: &gpu.terrain_renderer,
-            terrain_mesh: &gpu.terrain_mesh,
-            model_renderer: &gpu.model_renderer,
-            billboard_renderer: &mut gpu.billboard_renderer,
-            sprite_mgr: &gpu.sprite_mgr,
-            model_instances: &gpu.model_instances,
-            model_meshes: &gpu.model_meshes,
-            category2_batch: &mut gpu.category2_batch,
-            reflection_batch: &mut gpu.reflection_batch,
-            translucent_batch: &mut gpu.translucent_batch,
-            reflection_edge: gpu.reflection_edge.as_ref(),
-        };
-        let lighting = &self.lighting;
-        let scene = Myth2World::prepare(
-            &Myth2View {
+        let fire_time = self.machine_clock.elapsed().as_secs_f32();
+        let skips = self.skip_passes;
+        let interface_view = target.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(gpu.rig.billboard_renderer.interface_format),
+            ..Default::default()
+        });
+        let world_output = gpu.rig.render_world_frame(
+            &mut encoder,
+            RigFrame {
                 mesh_tag: &self.mesh_tag,
                 sim: &self.sim,
                 world: &world,
                 camera: &self.render_camera,
-                size: scene_size,
+                scene_size,
                 bars: scale_bars(view_bars(&self.ui), window, scene_size),
                 animator: &self.unit_animator,
                 interface: &self.interface,
@@ -285,86 +174,45 @@ impl ClientApp {
                 sampling: self.sampling,
                 sprite_filter: self.sprite_filter,
                 fog: (&self.fog, self.fog_seconds),
-                lighting: Some(Myth2Lighting {
-                    ambient_tint: lighting.ambient_tint,
-                    enabled: lighting.enabled,
-                    intensity: lighting.light_intensity,
-                    static_lights: &gpu.static_lights,
-                }),
+                lighting: self.lighting,
+                fire_time,
+                fire_paused: self.sim_paused,
+                fire_state: Some(&mut self.fire_state),
+                scenery,
+                lightning_random: &mut self.lightning_random,
+                landscape: RigLandscapeMode::Incremental {
+                    edits: &self.landscape_edits,
+                },
             },
-            &mut myth2,
-            (active_billboards, moving_shadows),
-            &mut self.lightning_random,
-            &mut clock,
-            |moving_shadows| {
-                upload_landscape_changes(
-                    LandscapeChangeContext {
-                        device: &gpu.device,
-                        queue: &gpu.queue,
-                        sprite_mgr: &gpu.sprite_mgr,
-                        model_instances: &gpu.model_instances,
-                        static_shadows: &gpu.static_shadows,
-                        landscape: &mut gpu.landscape,
-                        scenery_shadow_rects: &mut gpu.scenery_shadow_rects,
-                        landscape_edits_applied: &mut gpu.landscape_edits_applied,
-                        stain_random: &mut gpu.stain_random,
-                        moving_shadows: &mut gpu.moving_shadows,
-                    },
-                    &self.landscape_edits,
-                    moving_shadows,
-                    &mut encoder,
-                );
+            RigTargets {
+                fallback: WorldTargets {
+                    color: &view,
+                    interface: &interface_view,
+                    depth: &gpu.depth_texture_view,
+                    color_texture: Some(target),
+                },
+                dst_color: &view,
             },
-        );
-        let (region_view, view_region) = (scene.region_view.as_ref(), scene.view_region.as_ref());
-
-        let skips = self.skip_passes;
-
-        let timer = gpu.gpu_timer.as_ref();
-        if let Some(timer) = timer {
-            timer.mark(&mut encoder, Mark::Start);
-        }
-        let interface_view = target.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(myth2.billboard_renderer.interface_format),
-            ..Default::default()
-        });
-        let world_targets = match gpu.scene_scale.as_ref() {
-            Some(scaled) => WorldTargets {
-                color: scaled.color_view(),
-                interface: scaled.interface_view(),
-                depth: scaled.depth_view(),
-            },
-            None => WorldTargets {
-                color: &view,
-                interface: &interface_view,
-                depth: &gpu.depth_texture_view,
-            },
-        };
-        scene.encode(
-            &myth2,
-            &mut encoder,
-            &world_targets,
-            gpu.landscape.as_ref().map(|(_, t)| &t.bind_group),
-            gpu.water.as_ref(),
-            WorldPasses {
-                rule: PassRule::Myth2,
-                clear: wgpu::Color {
+            Myth2RenderRig::default_world_passes(
+                wgpu::Color {
                     r: 0.12,
                     g: 0.16,
                     b: 0.24,
                     a: 1.0,
                 },
-                skip: skips.world,
-            },
-            timer,
+                skips.world,
+            ),
+            gpu.gpu_timer.as_ref(),
+            &mut clock,
         );
-        if let Some(scaled) = gpu.scene_scale.as_ref() {
-            scaled.blit(&mut encoder, &view);
-        }
+        let (region_view, view_region) = (
+            world_output.region_view.as_ref(),
+            world_output.view_region.as_ref(),
+        );
         let world_readback = self
             .snapshot_wanted
             .is_some()
-            .then(|| Readback::encode(&gpu.device, &mut encoder, target));
+            .then(|| Readback::encode(&gpu.rig.device, &mut encoder, target));
 
         if let (Some(hud), world) = (self.hud.as_mut(), &self.sim.engine) {
             let ids = &self.selected_unit_ids;
@@ -407,7 +255,7 @@ impl ClientApp {
             );
             hud.set_key_bindings(keys.then_some(&self.controls));
             gpu.hud_images
-                .update(&gpu.overlay, &gpu.device, &gpu.queue, hud);
+                .update(&gpu.overlay, &gpu.rig.device, &gpu.rig.queue, hud);
             let now_ms = self.machine_clock.elapsed().as_millis() as i32;
             self.detach_menu
                 .follow_mode(hud.console.selection_mode, now_ms);
@@ -449,8 +297,8 @@ impl ClientApp {
                 if let Some(rows) = rows {
                     gpu.detach_menu_images.update(
                         &gpu.overlay,
-                        &gpu.device,
-                        &gpu.queue,
+                        &gpu.rig.device,
+                        &gpu.rig.queue,
                         tags,
                         rows,
                         hud.view_frame(),
@@ -464,11 +312,11 @@ impl ClientApp {
                 let outline = minimap_outline(
                     &self.render_camera,
                     &self.mesh_tag,
-                    gpu.sprite_mgr.scenery_objects.media.as_deref(),
+                    gpu.rig.sprite_mgr.scenery_objects.media.as_deref(),
                     region_view.zip(view_region),
                 );
                 gpu.minimap_images
-                    .update(&gpu.overlay, &gpu.device, &gpu.queue, &mm.map);
+                    .update(&gpu.overlay, &gpu.rig.device, &gpu.rig.queue, &mm.map);
                 mm.map.draws(&outline, origin)
             });
             let mut draws = Vec::with_capacity(64);
@@ -485,8 +333,8 @@ impl ClientApp {
             draws.extend(gpu.hud_images.draws(hud, self.translucent_bars));
             encode_bars(
                 BarTargets {
-                    device: &gpu.device,
-                    queue: &gpu.queue,
+                    device: &gpu.rig.device,
+                    queue: &gpu.rig.queue,
                     overlay: &mut gpu.overlay,
                     scaler: &mut gpu.interface_scaler,
                     view: &interface_view,
@@ -502,12 +350,12 @@ impl ClientApp {
         if let Some(front_end) = front_end {
             draw_dialogs(
                 DialogTargets {
-                    device: &gpu.device,
-                    queue: &gpu.queue,
+                    device: &gpu.rig.device,
+                    queue: &gpu.rig.queue,
                     scaler: &mut gpu.dialog_scaler,
                     view: &interface_view,
                     window,
-                    format: gpu.billboard_renderer.interface_format,
+                    format: gpu.rig.billboard_renderer.interface_format,
                 },
                 &mut encoder,
                 (self.ui, self.ui_mode.filter(self.ui_filter).into()),
@@ -524,7 +372,7 @@ impl ClientApp {
         window_surface::present_canvas(canvas, &mut encoder, &frame);
         if let Some(timer) = gpu.gpu_timer.as_mut() {
             timer.mark(&mut encoder, Mark::Interface);
-            timer.encode_resolve(&gpu.device, &mut encoder);
+            timer.encode_resolve(&gpu.rig.device, &mut encoder);
         }
 
         if let Some((tick, frames)) = &mut self.hold_at_tick
@@ -539,47 +387,45 @@ impl ClientApp {
         }
         let shot_source = window_surface::screenshot_texture(canvas, &frame, config.color_space);
         let readback = std::mem::take(&mut self.screenshot_requested)
-            .then(|| Readback::encode(&gpu.device, &mut encoder, shot_source));
+            .then(|| Readback::encode(&gpu.rig.device, &mut encoder, shot_source));
         let command_buffer = encoder.finish();
         lap(&mut clock, Lap::Encode);
-        let submission = gpu.queue.submit(std::iter::once(command_buffer));
+        let submission = gpu.rig.queue.submit(std::iter::once(command_buffer));
         lap(&mut clock, Lap::Submit);
         if self.frame_budget.as_ref().is_some_and(|b| b.wait_for_gpu()) {
-            let _ = gpu.device.poll(wgpu::PollType::Wait {
+            let _ = gpu.rig.device.poll(wgpu::PollType::Wait {
                 submission_index: Some(submission.clone()),
                 timeout: None,
             });
             lap(&mut clock, Lap::GpuWait);
         }
-        gpu.queue.present(frame);
+        gpu.rig.queue.present(frame);
         lap(&mut clock, Lap::Present);
         if let Some(end) = self.map_end.as_mut() {
             end.frame_presented(end_fade);
         }
-        let billboard_count = scene.frame.billboards.len();
-        let mut billboards = scene.frame.billboards;
-        billboards.clear();
-        gpu.billboard_scratch = billboards;
+        let billboard_count = world_output.billboard_count;
         if let (Some(budget), Some(clock)) = (self.frame_budget.as_mut(), clock.take()) {
             let scene = budget_scene(
                 &self.sim,
                 billboard_count,
-                gpu.model_instances
+                gpu.rig
+                    .model_instances
                     .iter()
                     .filter(|i| i.in_region.get())
                     .count(),
             );
-            budget.end_frame(clock, scene, gpu.gpu_timer.as_mut(), &gpu.device);
+            budget.end_frame(clock, scene, gpu.gpu_timer.as_mut(), &gpu.rig.device);
         }
         if let Some(hud) = self.hud.as_mut() {
             hud.fps
                 .frame_presented(self.machine_clock.elapsed().as_millis() as u32);
         }
         let world_pixels =
-            world_readback.map(|copy| copy.and_then(|copy| copy.read(&gpu.device).ok()));
+            world_readback.map(|copy| copy.and_then(|copy| copy.read(&gpu.rig.device).ok()));
         let pixels = readback.map(|copy| {
             copy.ok_or_else(|| anyhow::anyhow!("this window's surface can't be read"))
-                .and_then(|copy| copy.read(&gpu.device))
+                .and_then(|copy| copy.read(&gpu.rig.device))
         });
         match pixels {
             Some(Ok((size, pixels))) => self.save_screenshot(size, &pixels),
@@ -728,120 +574,4 @@ pub(crate) fn draw_dialogs(
         size: dialogs.logical,
     });
     scaler.composite(queue, encoder, view, window, filter);
-}
-
-fn scenery_billboards_for_frame(
-    gpu: &mut GpuWindowState,
-    mesh_tag: &mandrake_tag::MeshTag,
-    local_time: i32,
-    eye: [f32; 3],
-    fraction: i32,
-) -> (Vec<BillboardInstance>, Vec<ObjectShadow>) {
-    let mut active_billboards = std::mem::take(&mut gpu.billboard_scratch);
-    active_billboards.clear();
-    active_billboards.extend_from_slice(&gpu.scenery_billboards);
-    if let Some(map_media) = gpu.sprite_mgr.scenery_objects.media.as_deref() {
-        apply_reflection_ripples(
-            &mut active_billboards,
-            &gpu.scenery_ripples,
-            map_media,
-            local_time,
-        );
-    }
-    let (mut dynamic_scenery, dynamic_ripples, moving_shadows) = generate_scenery_billboards(
-        mesh_tag,
-        &gpu.sprite_mgr,
-        local_time,
-        SceneryView::new(mesh_tag, eye, &gpu.scenery_animator, fraction),
-        SceneryPart::Dynamic,
-    );
-    if let Some(map_media) = gpu.sprite_mgr.scenery_objects.media.as_deref() {
-        apply_reflection_ripples(
-            &mut dynamic_scenery,
-            &dynamic_ripples,
-            map_media,
-            local_time,
-        );
-    }
-    active_billboards.extend(dynamic_scenery);
-    (active_billboards, moving_shadows)
-}
-
-struct LandscapeChangeContext<'a> {
-    device: &'a wgpu::Device,
-    queue: &'a wgpu::Queue,
-    sprite_mgr: &'a crate::sprite_manager::ClientSpriteManager,
-    model_instances: &'a [crate::model_instances::ModelInstance],
-    static_shadows: &'a [ObjectShadow],
-    landscape: &'a mut Option<(
-        mandrake_view::landscape::LandscapeTexels,
-        mandrake_render::LandscapeTexture,
-    )>,
-    scenery_shadow_rects: &'a mut Vec<PixelRect>,
-    landscape_edits_applied: &'a mut usize,
-    stain_random: &'a mut mandrake_tag::sound_manager::LocalRandom,
-    moving_shadows: &'a mut Vec<ObjectShadow>,
-}
-
-fn upload_landscape_changes(
-    ctx: LandscapeChangeContext<'_>,
-    landscape_edits: &[crate::corpse::LandscapeEdit],
-    moving_shadows: Vec<ObjectShadow>,
-    encoder: &mut wgpu::CommandEncoder,
-) {
-    let shadows_changed = *ctx.moving_shadows != moving_shadows;
-    if let Some((texels, texture)) = ctx.landscape {
-        let mut dirty = std::mem::take(ctx.scenery_shadow_rects);
-        for edit in &landscape_edits[*ctx.landscape_edits_applied..] {
-            dirty.extend(apply_landscape_edit(
-                ctx.sprite_mgr,
-                texels,
-                edit,
-                ctx.stain_random,
-            ));
-        }
-        *ctx.landscape_edits_applied = landscape_edits.len();
-        let moving = if shadows_changed {
-            let shown: Vec<ShadeOverlay<'_>> = ctx
-                .moving_shadows
-                .iter()
-                .map(ObjectShadow::overlay)
-                .collect();
-            let moving: Vec<ShadeOverlay<'_>> =
-                moving_shadows.iter().map(ObjectShadow::overlay).collect();
-            dirty.extend(changed_overlay_rects(
-                &shown,
-                &moving,
-                texels.width,
-                texels.height,
-            ));
-            Some(moving)
-        } else {
-            None
-        };
-        dirty.extend(changed_animating_shadow_rects(
-            ctx.model_instances,
-            texels.width,
-            texels.height,
-        ));
-        if !dirty.is_empty() {
-            let moving = moving
-                .unwrap_or_else(|| moving_shadows.iter().map(ObjectShadow::overlay).collect());
-            let overlays: Vec<ShadeOverlay<'_>> = ctx
-                .static_shadows
-                .iter()
-                .map(ObjectShadow::overlay)
-                .chain(moving.iter().copied())
-                .chain(animating_shadow_overlays(ctx.model_instances))
-                .collect();
-            let mut upload = LandscapeUpload::default();
-            texels.rebuild_regions(&mut dirty, &overlays, |rect, rgba| upload.add(rect, rgba));
-            upload.encode(ctx.device, ctx.queue, encoder, &texture.texture);
-        }
-        dirty.clear();
-        *ctx.scenery_shadow_rects = dirty;
-    }
-    if shadows_changed {
-        *ctx.moving_shadows = moving_shadows;
-    }
 }

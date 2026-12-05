@@ -4,12 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# The engine-style front end: reads mandrake-session's data and draws Bungie's tags.
+# `scripts/check-deps.toml` enforces the crates this crate must never reach.
 [dependencies]
 mandrake-common.workspace = true
 mandrake-math.workspace = true
 mandrake-tag.workspace = true
 mandrake-view.workspace = true
 mandrake-session.workspace = true
+# The LAN list's browser (`mandrake_net::lan`): the Inet dialog polls it, as `create_or_join_game` does.
 mandrake-net.workspace = true
 tracing.workspace = true
 

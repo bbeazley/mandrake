@@ -1,177 +1,27 @@
 use std::path::{Path, PathBuf};
 
-use mandrake_session::PreferencesState;
+pub use mandrake_conf::{
+    MODERNRETRO_TEMPLATE_TOML, ORIGINAL_TEMPLATE_TOML, PreferencesState, PresetId, ShippedPreset,
+    custom_preset_filename, parse_custom_preset_filename, validate_custom_name,
+};
 
 use crate::controls::{
     ControlsConfig, ControlsSet, read_controls_set, write_controls_profile, write_controls_set,
 };
 use crate::per_map::{PerMapError, extract_per_map_toml, merge_per_map_toml};
 use crate::toml_patch::{
-    SoundAudioPrefs, Value, read_preferences, read_resolution_scale, read_sound_audio_prefs,
-    sync_configured_water_maps_after_per_map, with_values, write_preferences_with_extras,
-    write_replacing, write_resolution_scale, write_sound_audio_prefs,
+    read_preferences, sync_configured_water_maps_after_per_map, write_preferences, write_replacing,
 };
-
-pub const ORIGINAL_TEMPLATE_TOML: &str =
-    include_str!("../../mandrake-client/mandrake.original.toml");
-pub const MODERNRETRO_TEMPLATE_TOML: &str =
-    include_str!("../../mandrake-client/mandrake.modernretro.toml");
 
 const CUSTOM_PREFIX: &str = "mandrake.";
 const CUSTOM_SUFFIX: &str = ".toml";
 const SHIPPED_SUBDIR: &str = "shipped";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ShippedPreset {
-    Original,
-    ModernRetro,
-    TwiceBornHd,
-}
-
-impl ShippedPreset {
-    pub const ALL: [Self; 3] = [Self::Original, Self::ModernRetro, Self::TwiceBornHd];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Original => "Original",
-            Self::ModernRetro => "Modern-Retro",
-            Self::TwiceBornHd => "Twice Born HD",
-        }
-    }
-
-    pub const fn slug(self) -> &'static str {
-        match self {
-            Self::Original => "original",
-            Self::ModernRetro => "modernretro",
-            Self::TwiceBornHd => "twicebornhd",
-        }
-    }
-
-    pub fn from_slug(slug: &str) -> Option<Self> {
-        match slug.trim().to_ascii_lowercase().as_str() {
-            "original" => Some(Self::Original),
-            "modernretro" | "modern-retro" => Some(Self::ModernRetro),
-            "twicebornhd" | "twice-born-hd" | "twice born hd" => Some(Self::TwiceBornHd),
-            _ => None,
-        }
-    }
-
-    pub fn template_toml(self) -> String {
-        match self {
-            Self::Original => ORIGINAL_TEMPLATE_TOML.to_owned(),
-            Self::ModernRetro => MODERNRETRO_TEMPLATE_TOML.to_owned(),
-            Self::TwiceBornHd => {
-                let header = "# Mandrake: Twice Born HD preset (Modern-Retro with plugin detail textures and HD sprites).\n";
-                let base = format!("{header}{MODERNRETRO_TEMPLATE_TOML}");
-                with_values(
-                    &base,
-                    &["display"],
-                    &[
-                        ("detail_textures", Value::Bool(true)),
-                        ("hd_sprites", Value::Bool(true)),
-                    ],
-                )
-                .unwrap_or(base)
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum PresetId {
-    Shipped(ShippedPreset),
-    Custom(String),
-}
-
-impl Default for PresetId {
-    fn default() -> Self {
-        Self::Shipped(ShippedPreset::ModernRetro)
-    }
-}
-
-impl PresetId {
-    pub fn display_name(&self) -> String {
-        match self {
-            Self::Shipped(s) => s.label().to_owned(),
-            Self::Custom(name) => name.clone(),
-        }
-    }
-
-    pub fn is_shipped(&self) -> bool {
-        matches!(self, Self::Shipped(_))
-    }
-
-    pub fn custom_name(&self) -> Option<&str> {
-        match self {
-            Self::Custom(name) => Some(name.as_str()),
-            Self::Shipped(_) => None,
-        }
-    }
-
-    pub fn serialize_key(&self) -> String {
-        match self {
-            Self::Shipped(s) => format!("shipped:{}", s.slug()),
-            Self::Custom(name) => format!("custom:{name}"),
-        }
-    }
-
-    pub fn parse_key(key: &str) -> Option<Self> {
-        if let Some(slug) = key.strip_prefix("shipped:") {
-            ShippedPreset::from_slug(slug).map(Self::Shipped)
-        } else if let Some(name) = key.strip_prefix("custom:") {
-            validate_custom_name(name).ok().map(Self::Custom)
-        } else if let Some(shipped) = ShippedPreset::from_slug(key) {
-            Some(Self::Shipped(shipped))
-        } else {
-            validate_custom_name(key).ok().map(Self::Custom)
-        }
-    }
-}
-
-pub fn validate_custom_name(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Preset name cannot be empty".to_owned());
-    }
-    if trimmed.len() > 64 {
-        return Err("Preset name must be 64 characters or fewer".to_owned());
-    }
-    if !trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' '))
-    {
-        return Err(
-            "Preset name may only contain letters, numbers, spaces, hyphens, and underscores"
-                .to_owned(),
-        );
-    }
-    if !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
-        return Err("Preset name must include at least one letter or number".to_owned());
-    }
-    Ok(trimmed.to_owned())
-}
-
-pub fn custom_preset_filename(name: &str) -> String {
-    format!("{CUSTOM_PREFIX}{name}{CUSTOM_SUFFIX}")
-}
-
-pub fn parse_custom_preset_filename(file_name: &str) -> Option<String> {
-    let inner = file_name
-        .strip_prefix(CUSTOM_PREFIX)?
-        .strip_suffix(CUSTOM_SUFFIX)?;
-    if inner.is_empty() || inner.contains('.') {
-        return None;
-    }
-    validate_custom_name(inner).ok()
-}
 
 #[derive(Clone, Debug)]
 pub struct LoadedPreset {
     pub id: PresetId,
     pub raw_toml: String,
     pub preferences: PreferencesState,
-    pub resolution_scale_pct: u16,
-    pub audio: SoundAudioPrefs,
     pub controls: ControlsSet,
     pub per_map_toml: String,
 }
@@ -256,16 +106,12 @@ impl PresetStore {
     pub fn load(&self, id: &PresetId) -> Result<LoadedPreset, String> {
         let raw_toml = self.read_raw_toml(id)?;
         let preferences = read_preferences(&raw_toml)?;
-        let resolution_scale_pct = read_resolution_scale(&raw_toml);
-        let audio = read_sound_audio_prefs(&raw_toml);
         let controls = read_controls_set(&raw_toml)?;
         let per_map_toml = extract_per_map_toml(&raw_toml);
         Ok(LoadedPreset {
             id: id.clone(),
             raw_toml,
             preferences,
-            resolution_scale_pct,
-            audio,
             controls,
             per_map_toml,
         })
@@ -275,26 +121,11 @@ impl PresetStore {
         &self,
         name: &str,
         prefs: &PreferencesState,
-        resolution_scale_pct: u16,
     ) -> Result<String, String> {
         let path = self.custom_path(name);
         let existing =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let audio = read_sound_audio_prefs(&existing);
-        self.save_custom_preferences_with_audio(name, prefs, resolution_scale_pct, audio)
-    }
-
-    pub fn save_custom_preferences_with_audio(
-        &self,
-        name: &str,
-        prefs: &PreferencesState,
-        resolution_scale_pct: u16,
-        audio: SoundAudioPrefs,
-    ) -> Result<String, String> {
-        let path = self.custom_path(name);
-        let existing =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let patched = write_preferences_with_extras(&existing, prefs, resolution_scale_pct, audio)?;
+        let patched = write_preferences(&existing, prefs)?;
         if patched != existing {
             write_replacing(&path, &patched)?;
         }
@@ -347,47 +178,6 @@ impl PresetStore {
         override_controls: Option<&ControlsSet>,
         override_per_map: Option<&str>,
     ) -> Result<PresetId, String> {
-        self.clone_preset_with_scale(
-            source,
-            raw_new_name,
-            override_prefs,
-            None,
-            override_controls,
-            override_per_map,
-        )
-    }
-
-    pub fn clone_preset_with_scale(
-        &mut self,
-        source: &PresetId,
-        raw_new_name: &str,
-        override_prefs: Option<&PreferencesState>,
-        override_resolution_scale: Option<u16>,
-        override_controls: Option<&ControlsSet>,
-        override_per_map: Option<&str>,
-    ) -> Result<PresetId, String> {
-        self.clone_preset_with_extras(
-            source,
-            raw_new_name,
-            override_prefs,
-            override_resolution_scale,
-            None,
-            override_controls,
-            override_per_map,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn clone_preset_with_extras(
-        &mut self,
-        source: &PresetId,
-        raw_new_name: &str,
-        override_prefs: Option<&PreferencesState>,
-        override_resolution_scale: Option<u16>,
-        override_audio: Option<SoundAudioPrefs>,
-        override_controls: Option<&ControlsSet>,
-        override_per_map: Option<&str>,
-    ) -> Result<PresetId, String> {
         let name = validate_custom_name(raw_new_name)?;
         let target = self.custom_path(&name);
         if target.exists() {
@@ -400,17 +190,7 @@ impl PresetStore {
             content = sync_configured_water_maps_after_per_map(&previous, &merged)?;
         }
         if let Some(prefs) = override_prefs {
-            let scale =
-                override_resolution_scale.unwrap_or_else(|| read_resolution_scale(&content));
-            let audio = override_audio.unwrap_or_else(|| read_sound_audio_prefs(&content));
-            content = write_preferences_with_extras(&content, prefs, scale, audio)?;
-        } else {
-            if let Some(scale) = override_resolution_scale {
-                content = write_resolution_scale(&content, scale)?;
-            }
-            if let Some(audio) = override_audio {
-                content = write_sound_audio_prefs(&content, audio)?;
-            }
+            content = write_preferences(&content, prefs)?;
         }
         if let Some(controls) = override_controls {
             content = write_controls_set(&content, controls)?;
@@ -492,10 +272,10 @@ impl PresetStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::toml_patch::ReverbPref;
+    use crate::toml_patch::{FirePref, ReverbPref};
 
     #[test]
-    fn preset_store_round_trips_sound_3d_and_reverb() {
+    fn preset_store_round_trips_unified_audio_fire_and_scale_prefs() {
         let dir = std::env::temp_dir().join(format!(
             "mandrake-launcher-preset-audio-{}",
             std::process::id()
@@ -507,40 +287,38 @@ mod tests {
         let mr = store
             .load(&PresetId::Shipped(ShippedPreset::ModernRetro))
             .expect("load ModernRetro");
-        assert_eq!(mr.audio, SoundAudioPrefs::default());
+        assert!(mr.preferences.sound_3d);
+        assert_eq!(mr.preferences.reverb, ReverbPref::Auto);
+        assert_eq!(mr.preferences.fire, FirePref::Off);
+        assert_eq!(mr.preferences.resolution_scale_pct, 100);
 
-        let custom_audio = SoundAudioPrefs {
-            sound_3d: false,
-            reverb: ReverbPref::Off,
-        };
+        let mut custom_prefs = mr.preferences.clone();
+        custom_prefs.sound_3d = false;
+        custom_prefs.reverb = ReverbPref::Off;
+        custom_prefs.fire = FirePref::Enhanced;
+        custom_prefs.resolution_scale_pct = 150;
+
         let cloned = store
-            .clone_preset_with_extras(
+            .clone_preset(
                 &PresetId::Shipped(ShippedPreset::ModernRetro),
                 "dry-2d",
-                Some(&mr.preferences),
-                Some(mr.resolution_scale_pct),
-                Some(custom_audio),
+                Some(&custom_prefs),
                 None,
                 None,
             )
-            .expect("clone with audio overrides");
-        let loaded = store.load(&cloned).expect("reload cloned preset");
-        assert_eq!(loaded.audio, custom_audio);
+            .expect("clone with unified overrides");
+        let mut loaded = store.load(&cloned).expect("reload cloned preset");
+        assert_eq!(loaded.preferences, custom_prefs);
 
-        let full_eax = SoundAudioPrefs {
-            sound_3d: true,
-            reverb: ReverbPref::On,
-        };
+        loaded.preferences.sound_3d = true;
+        loaded.preferences.reverb = ReverbPref::On;
+        loaded.preferences.fire = FirePref::Off;
+        loaded.preferences.resolution_scale_pct = 75;
         store
-            .save_custom_preferences_with_audio(
-                "dry-2d",
-                &loaded.preferences,
-                loaded.resolution_scale_pct,
-                full_eax,
-            )
-            .expect("save updated audio");
+            .save_custom_preferences("dry-2d", &loaded.preferences)
+            .expect("save updated preferences");
         let reloaded = store.load(&cloned).expect("reload saved preset");
-        assert_eq!(reloaded.audio, full_eax);
+        assert_eq!(reloaded.preferences, loaded.preferences);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -192,6 +192,7 @@ fn full_art_fitting_for_1024x768_and_stacked_modals_and_loading() {
                 events,
                 sound_busy: false,
                 shift_held: false,
+                ctrl_held: false,
             },
         )
     };
@@ -312,6 +313,7 @@ fn full_art_larger_than_canvas_expands_and_parity_800x600_stays_unchanged() {
             events: &[],
             sound_busy: false,
             shift_held: false,
+            ctrl_held: false,
         },
     );
     assert_eq!(menu_size(fe_small.picture((640, 480))), (800, 600));
@@ -337,6 +339,7 @@ fn full_art_larger_than_canvas_expands_and_parity_800x600_stays_unchanged() {
             events: &[],
             sound_busy: false,
             shift_held: false,
+            ctrl_held: false,
         },
     );
     assert_eq!(menu_size(fe_800.picture((800, 600))), (800, 600));

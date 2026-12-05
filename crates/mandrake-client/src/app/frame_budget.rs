@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub(crate) const BUDGET_MS: f32 = 4.0;
-const WARM_UP: Duration = Duration::from_secs(2);
+pub(crate) const WARM_UP: Duration = Duration::from_secs(2);
 const READBACK_SLOTS: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -609,7 +609,7 @@ impl FrameBudget {
         row("whole frame (interval)", self.frame_ms.clone());
         println!(
             "frames over {BUDGET_MS} ms: {} of {}",
-            self.frame_ms.iter().filter(|&&ms| ms > BUDGET_MS).count(),
+            count_over_budget(&self.frame_ms),
             self.frame_ms.len(),
         );
         for (i, name) in LAP_NAMES.iter().enumerate() {
@@ -697,25 +697,94 @@ fn build_ms(laps: &[f32; LAPS]) -> f32 {
         + laps[Lap::Encode as usize]
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SampleStats {
+    pub median: f32,
+    pub avg: f32,
+    pub p99: f32,
+    pub max: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WarmupStep {
+    WarmingUp,
+    Measuring,
+    Done,
+}
+
+pub(crate) struct WarmupWindow {
+    duration_secs: f32,
+    started: Option<Instant>,
+    measure_started: Option<Instant>,
+}
+
+impl WarmupWindow {
+    pub(crate) fn new(duration_secs: f32) -> Self {
+        Self {
+            duration_secs: duration_secs.max(0.1),
+            started: None,
+            measure_started: None,
+        }
+    }
+
+    pub(crate) fn step(&mut self, now: Instant) -> WarmupStep {
+        let start = *self.started.get_or_insert(now);
+        if now.saturating_duration_since(start) < WARM_UP {
+            return WarmupStep::WarmingUp;
+        }
+        let mstart = *self.measure_started.get_or_insert(now);
+        if now.saturating_duration_since(mstart).as_secs_f32() >= self.duration_secs {
+            WarmupStep::Done
+        } else {
+            WarmupStep::Measuring
+        }
+    }
+
+    pub(crate) fn is_measuring(&self) -> bool {
+        self.measure_started.is_some()
+    }
+}
+
+pub(crate) fn count_over_budget(samples: &[f32]) -> usize {
+    samples.iter().filter(|&&ms| ms > BUDGET_MS).count()
+}
+
+pub(crate) fn percentile(sorted: &[f32], quantile: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = (sorted.len() as f32 * quantile).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1]
+}
+
+pub(crate) fn summarize(samples: &[f32]) -> SampleStats {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    SampleStats {
+        median: percentile(&sorted, 0.5),
+        avg: average(&sorted),
+        p99: percentile(&sorted, 0.99),
+        max: sorted.last().copied().unwrap_or(0.0),
+    }
+}
+
+pub(crate) fn format_row_with_median(name: &str, samples: &[f32]) -> String {
+    let stats = summarize(samples);
+    format!(
+        "{name:<34} {:>8.3} {:>8.3} {:>8.3} {:>8.3}",
+        stats.median, stats.avg, stats.p99, stats.max
+    )
+}
+
 fn average(samples: &[f32]) -> f32 {
     samples.iter().sum::<f32>() / samples.len().max(1) as f32
 }
 
-fn percentile_99(sorted: &[f32]) -> f32 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let rank = (sorted.len() as f32 * 0.99).ceil() as usize;
-    sorted[rank.clamp(1, sorted.len()) - 1]
-}
-
-fn report_row(name: &str, mut samples: Vec<f32>) -> String {
-    samples.sort_by(f32::total_cmp);
+fn report_row(name: &str, samples: Vec<f32>) -> String {
+    let stats = summarize(&samples);
     format!(
         "{name:<34} {:>8.3} {:>8.3} {:>8.3}",
-        average(&samples),
-        percentile_99(&samples),
-        samples.last().copied().unwrap_or(0.0),
+        stats.avg, stats.p99, stats.max,
     )
 }
 
@@ -726,9 +795,10 @@ mod tests {
     #[test]
     fn percentile_is_the_nearest_rank() {
         let hundred: Vec<f32> = (1..=100).map(|i| i as f32).collect();
-        assert_eq!(percentile_99(&hundred), 99.0);
-        assert_eq!(percentile_99(&[5.0]), 5.0);
-        assert_eq!(percentile_99(&[]), 0.0);
+        assert_eq!(percentile(&hundred, 0.99), 99.0);
+        assert_eq!(percentile(&hundred, 0.5), 50.0);
+        assert_eq!(percentile(&[5.0], 0.99), 5.0);
+        assert_eq!(percentile(&[], 0.99), 0.0);
     }
 
     #[test]

@@ -154,6 +154,11 @@ pub(crate) fn start_observer_state(
     })
 }
 
+#[cfg(all(test, feature = "slow-tests"))]
+pub(crate) fn initial_camera(mesh_tag: &MeshTag, args: &Args) -> Camera {
+    initial_camera_for(mesh_tag, args, &StartTeams::solo())
+}
+
 pub(crate) fn initial_camera_for(mesh_tag: &MeshTag, args: &Args, teams: &StartTeams) -> Camera {
     initial_camera_with(mesh_tag, args, teams, 1.0)
 }

@@ -1120,11 +1120,27 @@ mod tests {
     #[test]
     fn m3_selection_wgsl_parses_cleanly() {
         let src = M3SelectionRenderer::shader_src();
-        let module = naga::front::wgsl::parse_str(&src);
+        let module = naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("M3 selection WGSL parse failed: {e:?}"));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("M3 selection WGSL validation failed: {e:?}"));
+        let eps: Vec<&str> = module
+            .entry_points
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        for expected in ["vs_main", "fs_ring", "fs_column"] {
+            assert!(eps.contains(&expected), "missing entry point {expected}");
+        }
+        let body = include_str!("../shaders/m3_selection.wgsl");
         assert!(
-            module.is_ok(),
-            "M3 selection WGSL parse failed: {:?}",
-            module.err()
+            !body.contains("scene_out("),
+            "m3_selection.wgsl must output display sRGB directly instead of scene_out()"
         );
     }
 

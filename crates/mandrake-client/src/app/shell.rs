@@ -42,7 +42,7 @@ pub(crate) struct ShellGpu {
     pub(super) instance: wgpu::Instance,
     pub(super) budget_surface: String,
     pub(super) renderers: std::cell::OnceCell<crate::app::gpu::MapRenderers>,
-    _bar_reservation: Option<BarReservation>,
+    bar_reservation: Option<std::cell::RefCell<BarReservation>>,
 }
 
 impl ShellGpu {
@@ -122,11 +122,19 @@ impl ShellGpu {
             }
             let bar_reservation = BarReservation::take(&device);
             if let Some(bar) = &bar_reservation {
-                info!(
-                    "staging kept off the PCIe BAR: {} of its {} MB held",
-                    bar.size >> 20,
-                    bar.heap_size >> 20,
-                );
+                if bar.size > 0 {
+                    info!(
+                        "staging kept off the PCIe BAR: {} of its {} MiB held ({} chunks)",
+                        bar.size >> 20,
+                        bar.heap_size >> 20,
+                        bar.chunks,
+                    );
+                } else {
+                    warn!(
+                        "small PCIe BAR ({} MiB) could not reserve any space at startup (0 MiB held); will top up on map load",
+                        bar.heap_size >> 20,
+                    );
+                }
             }
 
             let formats = window_surface::SurfaceFormats::choose(
@@ -214,12 +222,34 @@ impl ShellGpu {
             instance,
             budget_surface,
             renderers: std::cell::OnceCell::new(),
-            _bar_reservation: bar_reservation,
+            bar_reservation: bar_reservation.map(std::cell::RefCell::new),
         })
     }
 }
 
 impl ShellGpu {
+    pub(crate) fn top_up_bar(&self) {
+        let Some(bar) = &self.bar_reservation else {
+            return;
+        };
+        let mut bar = bar.borrow_mut();
+        let added = bar.top_up(&self.device);
+        if added > 0 {
+            info!(
+                "staging PCIe BAR top-up: +{} MiB ({} of {} MiB held, {} chunks)",
+                added >> 20,
+                bar.size >> 20,
+                bar.heap_size >> 20,
+                bar.chunks,
+            );
+        } else if bar.size == 0 {
+            warn!(
+                "small PCIe BAR ({} MiB) still has 0 MiB reserved after top-up",
+                bar.heap_size >> 20,
+            );
+        }
+    }
+
     pub(crate) fn frame_surface(&self) -> window_surface::FrameSurface<'_> {
         window_surface::FrameSurface {
             surface: &self.surface,
@@ -227,14 +257,6 @@ impl ShellGpu {
             config: &self.surface_config,
         }
     }
-}
-
-pub(crate) const fn cursor_grab(wants: bool, fullscreen: bool, focused: bool) -> bool {
-    wants && fullscreen && focused
-}
-
-fn cursor_grab_on(wants: bool, fullscreen: bool, focused: bool, os: &str, web: bool) -> bool {
-    !web && os != "macos" && cursor_grab(wants, fullscreen, focused)
 }
 
 pub(crate) fn is_window_fullscreen(window: &Window) -> bool {
@@ -378,7 +400,6 @@ pub(crate) struct ShellHost {
     monitor_checked: Option<Instant>,
     cap_line: String,
     scene_title: String,
-    cursor_grabbed: bool,
     scene_shot: bool,
     scene_min_window: Option<(u32, u32)>,
     scene_ended: bool,
@@ -559,7 +580,6 @@ impl ShellHost {
             monitor_checked: None,
             cap_line: String::new(),
             scene_title: String::new(),
-            cursor_grabbed: false,
             scene_shot: false,
             scene_min_window: None,
             scene_ended: false,
@@ -596,6 +616,21 @@ impl ShellHost {
         }
         self.controls = controls;
         Ok(scene)
+    }
+
+    pub(crate) fn run_scene(
+        mut self,
+        controls: Controls,
+        make: impl FnOnce(&Args, SceneSetup) -> anyhow::Result<Box<dyn GameScene>>,
+    ) -> anyhow::Result<()> {
+        let event_loop = winit::event_loop::EventLoop::new()?;
+        event_loop.set_control_flow(ControlFlow::Poll);
+        let scene = self.make_scene(make, controls)?;
+        let shell = run_event_loop(event_loop, Shell::new(self, scene))?;
+        match shell.and_then(|mut s| s.take_failure()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn scene_frame<S: FrameScene + ?Sized>(&mut self, scene: &mut S) {
@@ -691,56 +726,6 @@ impl ShellHost {
         event: WindowEvent,
     ) {
         self.scene_event_inner(scene, event_loop, event);
-        self.sync_cursor_grab(scene.wants_cursor_grab());
-    }
-
-    fn sync_cursor_grab(&mut self, wants: bool) {
-        let Some(window) = &self.window else {
-            return;
-        };
-        let want = cursor_grab_on(
-            wants,
-            is_window_fullscreen(window),
-            self.window_facts.focused,
-            std::env::consts::OS,
-            cfg!(target_arch = "wasm32"),
-        );
-        if want == self.cursor_grabbed {
-            return;
-        }
-        self.cursor_grabbed = want;
-        use winit::window::CursorGrabMode;
-        let result = if want {
-            window
-                .set_cursor_grab(CursorGrabMode::Confined)
-                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Locked))
-        } else {
-            window.set_cursor_grab(CursorGrabMode::None)
-        };
-        match result {
-            Ok(()) => info!(
-                "Cursor grab: {}",
-                if want {
-                    "held in the window"
-                } else {
-                    "released"
-                }
-            ),
-            Err(e) => warn!("Cursor grab ({want}): {e}"),
-        }
-    }
-
-    fn release_cursor_grab(&mut self) {
-        if !self.cursor_grabbed {
-            return;
-        }
-        self.cursor_grabbed = false;
-        if let Some(window) = &self.window {
-            match window.set_cursor_grab(winit::window::CursorGrabMode::None) {
-                Ok(()) => info!("Cursor grab: released"),
-                Err(e) => warn!("Cursor grab (false): {e}"),
-            }
-        }
     }
 
     fn scene_event_inner<S: FrameScene + ?Sized>(
@@ -1195,9 +1180,6 @@ impl ShellHost {
         let next = !is_window_fullscreen(window);
         info!("Fullscreen: {}", if next { "on" } else { "off" });
         set_window_fullscreen(window, next);
-        if !next {
-            self.release_cursor_grab();
-        }
     }
 
     fn fullscreen_key(&mut self, event: &WindowEvent) -> bool {
@@ -1320,7 +1302,6 @@ impl ApplicationHandler for Shell {
             host.window_facts.observe(&event);
             if matches!(event, WindowEvent::Focused(false)) {
                 host.modifiers = ModifiersState::empty();
-                host.release_cursor_grab();
             }
             if !host.fullscreen_key(&event) {
                 if matches!(
@@ -1420,14 +1401,6 @@ mod tests {
         let f11 = myth_key(winit::keyboard::KeyCode::F11).unwrap();
         assert!(controls.toggles_fullscreen(f11, alt));
         assert!(!controls.toggles_fullscreen(f11, binding_modifiers(ModifiersState::empty())));
-    }
-
-    #[test]
-    fn the_cursor_grab_needs_fullscreen_and_the_focus() {
-        assert!(cursor_grab(true, true, true));
-        assert!(!cursor_grab(false, true, true));
-        assert!(!cursor_grab(true, false, true));
-        assert!(!cursor_grab(true, true, false));
     }
 
     #[test]
@@ -1531,25 +1504,5 @@ mod tests {
             assert!(!is_fullscreen_shortcut(&controls, KeyCode::Enter, alt, os));
             assert!(is_fullscreen_shortcut(&controls, KeyCode::F11, alt, os));
         }
-    }
-
-    #[test]
-    fn cursor_grab_is_disabled_on_macos_and_web() {
-        assert!(cursor_grab_on(true, true, true, "linux", false));
-        assert!(cursor_grab_on(true, true, true, "windows", false));
-        assert!(!cursor_grab_on(true, true, true, "macos", false));
-        assert!(!cursor_grab_on(true, true, true, "linux", true));
-        assert!(!cursor_grab_on(true, true, false, "linux", false));
-        assert!(!cursor_grab_on(true, false, true, "linux", false));
-    }
-
-    #[test]
-    fn release_cursor_grab_clears_grabbed_state() {
-        use clap::Parser;
-        let args = Args::parse_from(["mandrake", "--mute"]);
-        let mut host = ShellHost::new(args);
-        host.cursor_grabbed = true;
-        host.release_cursor_grab();
-        assert!(!host.cursor_grabbed);
     }
 }

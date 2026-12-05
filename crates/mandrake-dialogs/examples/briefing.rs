@@ -37,7 +37,10 @@ impl Run {
         let files = dialog_tag_files(game, Some(INTERFACE_800X600));
         let catalog = Catalog::from_tags(&CampaignTags::open(game));
         let mut session = Session::new(catalog, Progress::default());
-        session.act(Action::NewGame { all_levels: true });
+        session.act(Action::NewGame {
+            all_levels: true,
+            include_secret: false,
+        });
         session.act(Action::ChooseLevel(mesh));
         session.act(Action::StartLevel);
         assert!(
@@ -61,6 +64,7 @@ impl Run {
             events: &[],
             sound_busy: self.sound_busy,
             shift_held: false,
+            ctrl_held: false,
         };
         let out = self.front_end.frame(&self.session.screen(), &input);
         out.actions.contains(&Action::BriefingDone)

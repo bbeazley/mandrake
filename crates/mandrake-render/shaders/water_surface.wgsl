@@ -12,13 +12,11 @@ fn smooth_floor(cr_in: vec2<f32>) -> f32 {
     return textureSampleLevel(t_smooth_floor, s_clamp_linear, uv, 0.0).x;
 }
 
-fn swash(world: vec3<f32>, footprint: f32) -> f32 {
+fn swash_with_waves(cr: vec2<f32>, turns: f32, waves: f32) -> f32 {
     let amount = water.reflection_extra.z;
     if (amount <= 0.0) {
         return 0.0;
     }
-    let cr = water_grid(world);
-    let turns = (water.phase.x + cr.x * water.phase.y + cr.y * water.phase.z) / 65536.0;
     var h = water.wobble.x * sin(WATER_TAU * fract(turns)) * water.falloff.z;
     if (water.ripple.x > 0.5) {
         let dims = vec2<f32>(textureDimensions(t_ripple));
@@ -26,8 +24,20 @@ fn swash(world: vec3<f32>, footprint: f32) -> f32 {
         h += textureSampleLevel(t_ripple, s_diffuse, uv, 0.0).r;
     }
     if (water.fft.x > 0.5) {
-        let k_p = fetch_peak(cr);
-        var waves = 0.0;
+        h += waves / max(water.fetch.z, 1.0e-6);
+    }
+    return h * amount;
+}
+
+fn swash_with_fetch(world: vec3<f32>, cr: vec2<f32>, footprint: f32, fetch_r: f32) -> f32 {
+    let amount = water.reflection_extra.z;
+    if (amount <= 0.0) {
+        return 0.0;
+    }
+    let turns = (water.phase.x + cr.x * water.phase.y + cr.y * water.phase.z) / 65536.0;
+    var waves = 0.0;
+    if (water.fft.x > 0.5) {
+        let k_p = fetch_peak_from_r(fetch_r);
         for (var c = 0; c < 3; c++) {
             let cascade = water.cascades[c];
             let keep = peak_weight(cascade.z, k_p);
@@ -44,9 +54,28 @@ fn swash(world: vec3<f32>, footprint: f32) -> f32 {
                 waves += t.w * keep;
             }
         }
-        h += waves / max(water.fetch.z, 1.0e-6);
     }
-    return h * amount;
+    return swash_with_waves(cr, turns, waves);
+}
+
+fn swash(world: vec3<f32>, footprint: f32) -> f32 {
+    let amount = water.reflection_extra.z;
+    if (amount <= 0.0) {
+        return 0.0;
+    }
+    let cr = water_grid(world);
+    var fetch_r = 1.0;
+    if (water.fft.x > 0.5 && water.fetch.x >= 0.5) {
+        fetch_r = fetch_sample(cr).x;
+    }
+    return swash_with_fetch(world, cr, footprint, fetch_r);
+}
+
+fn shore_depth_with_waves(cr: vec2<f32>, still: f32, turns: f32, waves: f32) -> f32 {
+    if (abs(still) > SHORE_BAND) {
+        return still;
+    }
+    return still + swash_with_waves(cr, turns, waves);
 }
 
 fn shore_depth_from_still(world: vec3<f32>, still: f32, footprint: f32) -> f32 {
@@ -82,9 +111,10 @@ fn fs_reflection_keep(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     if (surface_missing(in)) {
         discard;
     }
-    let n = water_normal(in.world_pos, footprint).xyz;
+    let cr = water_grid(in.world_pos);
+    let sample = water_sample(in.world_pos, cr, footprint);
     let v = normalize(scene.camera_pos.xyz - in.world_pos);
-    return vec4<f32>(reflection_keep(in, n, v) * coverage_at(water_grid(in.world_pos)));
+    return vec4<f32>(reflection_keep(in, sample.normal.xyz, v) * sample.cover);
 }
 
 @fragment
@@ -94,12 +124,12 @@ fn fs_surface_under(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     if (surface_missing(in)) {
         discard;
     }
-    let normal = water_normal(in.world_pos, footprint);
+    let cr = water_grid(in.world_pos);
+    let sample = water_sample(in.world_pos, cr, footprint);
     let v = normalize(scene.camera_pos.xyz - in.world_pos);
     let shore = smoothstep(0.0, max(water.wobble.w, 1.0e-4), surface_depth(in));
-    let cover = coverage_at(water_grid(in.world_pos));
-    let alpha = select(water.surface.x, 0.0, water.extinction.w > 0.5) * shore * cover;
-    let sheen = surface_sheen(in, normal, v, shore, footprint) * cover;
+    let alpha = select(water.surface.x, 0.0, water.extinction.w > 0.5) * shore * sample.cover;
+    let sheen = surface_sheen(in, sample.normal, v, shore, footprint) * sample.cover;
     return vec4<f32>(water_out(body) * alpha + water_out(sheen), alpha);
 }
 
@@ -190,18 +220,20 @@ fn fs_surface(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     if (surface_missing(in)) {
         discard;
     }
-    let normal = water_normal(in.world_pos, footprint);
+    let cr = water_grid(in.world_pos);
+    let sample = water_sample(in.world_pos, cr, footprint);
+    let normal = sample.normal;
     let v = normalize(scene.camera_pos.xyz - in.world_pos);
     let cos_v = clamp(dot(normal.xyz, v), 0.0, 1.0);
     let fresnel = 0.02 + 0.98 * pow(1.0 - cos_v, 5.0);
     let keep = clamp(fresnel * water.reflection.y, 0.0, 1.0);
     let layer = reflected(in, normal);
-    let cr = water_grid(in.world_pos);
     let still = in.level.x - min_depth() - smooth_floor(cr);
     let shore = smoothstep(0.0, max(water.wobble.w, 1.0e-4), max(still, 0.0));
     let sheen = water_out(surface_sheen(in, normal, v, shore, footprint));
-    let wetted = smoothstep(0.0, 0.01, shore_depth_from_still(in.world_pos, still, footprint));
-    let cover = coverage_at(cr) * wetted;
+    let depth = shore_depth_with_waves(cr, still, sample.turns, sample.wave_height);
+    let wetted = smoothstep(0.0, 0.01, depth);
+    let cover = sample.cover * wetted;
     return vec4<f32>(layer.rgb * keep + sheen, layer.a * keep) * cover;
 }
 
@@ -212,7 +244,18 @@ fn fs_wet(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     if (under_water(in) || in.level.y <= 0.0) {
         discard;
     }
-    let depth = shore_depth(in.world_pos, in.level.x, footprint);
+    let cr = water_grid(in.world_pos);
+    let still = in.level.x - min_depth() - smooth_floor(cr);
+    var fetch_tex = vec2<f32>(1.0, 0.0);
+    var has_fetch = false;
+    var depth = still;
+    if (abs(still) <= SHORE_BAND) {
+        if (water.reflection_extra.z > 0.0 && water.fft.x > 0.5 && water.fetch.x >= 0.5) {
+            fetch_tex = fetch_sample(cr);
+            has_fetch = true;
+        }
+        depth = still + swash_with_fetch(in.world_pos, cr, footprint, fetch_tex.x);
+    }
     let terms = wet_sand_terms(in, n, shore_wetness(in, depth));
     var add = terms.rgb;
     var keep = terms.a;
@@ -221,7 +264,10 @@ fn fs_wet(in: WaterVertexOutput) -> @location(0) vec4<f32> {
         fog = height_fog_factor(in.clip_position, in.world_pos);
     }
     if (water.extinction.w > 0.5 && depth > 0.0) {
-        let cover = coverage_at(water_grid(in.world_pos));
+        if (!has_fetch) {
+            fetch_tex = fetch_sample(cr);
+        }
+        let cover = coverage_from_g(fetch_tex.y);
         let ray = normalize(in.world_pos - scene.camera_pos.xyz);
         let mu = max(-ray.y, 0.05);
         let path = depth * cover / mu;

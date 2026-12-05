@@ -9,6 +9,7 @@ pub enum BitmapKeying {
 
 pub(crate) const MAX_BITMAP_PIXELS: usize = 4096 * 4096;
 const MAX_COLLECTION_PIXELS: usize = 64 * 1024 * 1024;
+const MAX_COLLECTION_SEQUENCE_SLOTS: usize = 1_000_000;
 
 fn uncompressed_has_raw_zero(pixels: &[u8], w: usize, h: usize, stride: usize) -> bool {
     (0..h).any(|y| {
@@ -153,13 +154,16 @@ impl BitmapFrame {
     pub fn to_rgba(&self, palette: &[[u8; 4]]) -> Vec<u8> {
         let total = (self.width as usize) * (self.height as usize);
         let mut rgba = vec![0u8; total * 4];
+        let zero_alpha = if (self.flags & 0x0006) == 0 { 255 } else { 0 };
         for (i, &px) in self.pixels.iter().take(total).enumerate() {
-            if px != 0 {
+            let dst = i * 4;
+            if px == 0 {
+                rgba[dst + 3] = zero_alpha;
+            } else {
                 let c = palette
                     .get(px as usize)
                     .copied()
                     .unwrap_or([px, px, px, 255]);
-                let dst = i * 4;
                 rgba[dst] = c[0];
                 rgba[dst + 1] = c[1];
                 rgba[dst + 2] = c[2];
@@ -769,11 +773,7 @@ impl CollectionTag {
                                 idx
                             };
                         } else {
-                            pixels[out_idx] = if !is_rle && idx == 0 && opaque_zero {
-                                1
-                            } else {
-                                idx
-                            };
+                            pixels[out_idx] = idx;
                         }
                     },
                 );
@@ -813,6 +813,15 @@ impl CollectionTag {
                 let new_idx = match existing {
                     Some(p) => bref_frame_count + p,
                     None => {
+                        let clone_pixels = frames[bi].pixels.len();
+                        total_decoded_pixels = total_decoded_pixels
+                            .checked_add(clone_pixels)
+                            .filter(|&t| t <= MAX_COLLECTION_PIXELS)
+                            .ok_or_else(|| {
+                                M2Error::TagParse(format!(
+                                    "Collection bitmap instance clone of frame {bi} exceeds maximum pixel budget"
+                                ))
+                            })?;
                         let mut copy = frames[bi].clone();
                         copy.index = frames.len();
                         copy.offset_x = reg_x;
@@ -828,6 +837,7 @@ impl CollectionTag {
         let mut sequences = Vec::new();
         let mut sequence_instance_flags = Vec::new();
         let mut sequence_missing_bitmaps = Vec::new();
+        let mut total_sequence_slots = 0usize;
         if seq_count > 0
             && let Some(seq_range) =
                 checked_table_range(Self::HEADER_SIZE, seq_offset, seq_count, 128, data.len())
@@ -874,7 +884,20 @@ impl CollectionTag {
                         "Collection sequence {si} frame table exceeds tag size"
                     )));
                 }
-                let total_slots = (num_views as usize) * (frames_per_view as usize);
+                let total_slots = (num_views as usize)
+                    .checked_mul(frames_per_view as usize)
+                    .ok_or_else(|| {
+                        M2Error::TagParse(format!("Collection sequence {si} slot count overflow"))
+                    })?;
+                let slot_budget = total_slots.max(frames_per_view as usize);
+                total_sequence_slots = total_sequence_slots
+                    .checked_add(slot_budget)
+                    .filter(|&t| t <= MAX_COLLECTION_SEQUENCE_SLOTS)
+                    .ok_or_else(|| {
+                        M2Error::TagParse(format!(
+                            "Collection sequence {si} exceeds maximum total sequence slots"
+                        ))
+                    })?;
                 let mut bitmap_indices = Vec::with_capacity(total_slots);
                 let mut shadow_indices = Vec::with_capacity(frames_per_view as usize);
                 let mut instance_flags = Vec::with_capacity(total_slots);
@@ -1698,6 +1721,157 @@ mod tests {
         assert_eq!(desc.anchor_pixels(), [1.75, 2.0]);
         assert_eq!(desc.shadow_bitmap_index, 1);
         assert_eq!((bitmap.width, bitmap.height), (2, 2));
+    }
+
+    #[test]
+    fn aliased_sequences_exceeding_slot_budget_are_rejected() {
+        const H: usize = CollectionTag::HEADER_SIZE;
+        let seq_count = 200usize;
+        let num_views = 16i16;
+        let frames_per_view = 400i16;
+        let stride = 46usize + 2 * (num_views as usize);
+        let bref = 0usize;
+        let bmp = 128usize;
+        let bmp_size = 48usize + 4 * 2 + 4;
+        let sref = bmp + bmp_size;
+        let sdata = sref + seq_count * 128;
+        let sdata_size = 64 + (frames_per_view as usize) * stride;
+        let mut d = vec![0u8; H + sdata + sdata_size];
+
+        put32(&mut d, 0x60, 1);
+        put32(&mut d, 0x64, bref as i32);
+        put32(&mut d, 0x80, seq_count as i32);
+        put32(&mut d, 0x84, sref as i32);
+
+        put32(&mut d, H + bref + 64, bmp as i32);
+        put32(&mut d, H + bref + 68, bmp_size as i32);
+        put16(&mut d, H + bmp, 2);
+        put16(&mut d, H + bmp + 2, 2);
+        put16(&mut d, H + bmp + 4, 2);
+
+        for si in 0..seq_count {
+            put32(&mut d, H + sref + si * 128 + 64, sdata as i32);
+        }
+        put16(&mut d, H + sdata + 8, num_views);
+        put16(&mut d, H + sdata + 10, frames_per_view);
+
+        let err = CollectionTag::from_bytes(&d)
+            .expect_err("aliased sequences exceeding slot cap must error");
+        assert!(matches!(err, M2Error::TagParse(_)));
+
+        let zero_view_seq_count = 101usize;
+        let zero_view_frames = 10_000i16;
+        let zero_view_sdata = sref + zero_view_seq_count * 128;
+        let mut dz = vec![0u8; H + zero_view_sdata + 64 + (zero_view_frames as usize) * 46];
+        put32(&mut dz, 0x60, 1);
+        put32(&mut dz, 0x64, bref as i32);
+        put32(&mut dz, 0x80, zero_view_seq_count as i32);
+        put32(&mut dz, 0x84, sref as i32);
+        put32(&mut dz, H + bref + 64, bmp as i32);
+        put32(&mut dz, H + bref + 68, bmp_size as i32);
+        put16(&mut dz, H + bmp, 2);
+        put16(&mut dz, H + bmp + 2, 2);
+        put16(&mut dz, H + bmp + 4, 2);
+        for si in 0..zero_view_seq_count {
+            put32(&mut dz, H + sref + si * 128 + 64, zero_view_sdata as i32);
+        }
+        put16(&mut dz, H + zero_view_sdata + 8, 0);
+        put16(&mut dz, H + zero_view_sdata + 10, zero_view_frames);
+
+        let err = CollectionTag::from_bytes(&dz)
+            .expect_err("zero-view aliased sequences exceeding slot cap must error");
+        assert!(matches!(err, M2Error::TagParse(_)));
+    }
+
+    #[test]
+    fn registration_point_clones_are_charged_against_collection_pixel_budget() {
+        const H: usize = CollectionTag::HEADER_SIZE;
+        let w = 1024i16;
+        let h = 1024i16;
+        let bref = 0usize;
+        let bmp = 128usize;
+        let bmp_size = 48 + (h as usize) * 4 + (w as usize) * (h as usize);
+        let inst = bmp + bmp_size;
+
+        let build = |inst_count: usize| {
+            let mut d = vec![0u8; H + inst + inst_count * 64];
+            put32(&mut d, 0x60, 1);
+            put32(&mut d, 0x64, bref as i32);
+            put32(&mut d, 0x70, inst_count as i32);
+            put32(&mut d, 0x74, inst as i32);
+            put32(&mut d, H + bref + 64, bmp as i32);
+            put32(&mut d, H + bref + 68, bmp_size as i32);
+            put16(&mut d, H + bmp, w);
+            put16(&mut d, H + bmp + 2, h);
+            put16(&mut d, H + bmp + 4, w);
+            for i in 0..inst_count {
+                let io = H + inst + i * 64;
+                put16(&mut d, io + 0x0c, i as i16);
+                put16(&mut d, io + 0x0e, 0);
+                put16(&mut d, io + 0x1c, 0);
+            }
+            d
+        };
+
+        let ok = CollectionTag::from_bytes(&build(3)).expect("within pixel budget");
+        assert_eq!(ok.frames.len(), 3);
+
+        let err = CollectionTag::from_bytes(&build(65))
+            .expect_err("65 distinct clones of 1M-pixel bitmap exceed 64M pixel budget");
+        assert!(matches!(err, M2Error::TagParse(_)));
+    }
+
+    #[test]
+    fn opaque_raw_zero_emits_opaque_black_not_palette_1() {
+        const H: usize = CollectionTag::HEADER_SIZE;
+        let bref = 0usize;
+        let bmp = 128usize;
+        let bmp_hdr = 48 + 2 * 4;
+        let bmp_size = bmp_hdr + 4;
+        let clut_off = bmp + bmp_size;
+        let clut_size = 32 + 256 * 8;
+        let mut d = vec![0u8; H + clut_off + clut_size];
+
+        put32(&mut d, 0x40, 1);
+        put32(&mut d, 0x44, clut_off as i32);
+        put32(&mut d, 0x60, 1);
+        put32(&mut d, 0x64, bref as i32);
+
+        let pal = H + clut_off + 32;
+        d[pal..pal + 6].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0xff, 0x00]);
+        d[pal + 8..pal + 14].copy_from_slice(&[0xff, 0x00, 0x00, 0x00, 0xff, 0x00]);
+        d[pal + 16..pal + 22].copy_from_slice(&[0x20, 0x00, 0x40, 0x00, 0x60, 0x00]);
+
+        put32(&mut d, H + bref + 64, bmp as i32);
+        put32(&mut d, H + bref + 68, bmp_size as i32);
+        put16(&mut d, H + bmp, 2);
+        put16(&mut d, H + bmp + 2, 2);
+        put16(&mut d, H + bmp + 4, 2);
+        d[H + bmp + 6..H + bmp + 8].copy_from_slice(&0x0040u16.to_be_bytes());
+        d[H + bmp + bmp_hdr..H + bmp + bmp_hdr + 4].copy_from_slice(&[0, 2, 0, 2]);
+
+        let coll = CollectionTag::from_bytes(&d).expect("opaque collection");
+        assert_eq!(coll.palette[1], [255, 0, 255, 255]);
+        let frame = &coll.frames[0];
+        assert_eq!(frame.flags, 0x0040);
+        assert_eq!(frame.pixels, vec![0, 2, 0, 2]);
+
+        let rgba = frame.to_rgba(coll.palette());
+        assert_eq!(
+            rgba,
+            vec![
+                0, 0, 0, 255, 0x20, 0x40, 0x60, 255, 0, 0, 0, 255, 0x20, 0x40, 0x60, 255,
+            ]
+        );
+        assert!(!rgba.as_chunks::<4>().0.contains(&[255, 0, 255, 255]));
+
+        let mut keyed = frame.clone();
+        keyed.flags = 0x0002;
+        assert_eq!(&keyed.to_rgba(coll.palette())[0..4], &[0, 0, 0, 0]);
+
+        let mut rle = frame.clone();
+        rle.flags = 0x0004;
+        assert_eq!(&rle.to_rgba(coll.palette())[0..4], &[0, 0, 0, 0]);
     }
 }
 

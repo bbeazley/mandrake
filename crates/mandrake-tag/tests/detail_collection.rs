@@ -325,3 +325,57 @@ fn detail_bitmap_ref_scale_and_registration_point() {
     assert_eq!(zbref.world_size_ratio(32, 16, 64, 32), [1.0, 1.0]);
     assert_eq!(zbref.hd_registration_point(10, 5, 32, 16, 64, 32), (20, 10));
 }
+
+#[test]
+fn detail_collection_rejects_empty_truncated_and_oversized_payloads() {
+    for enc in [1u16, 2, 3] {
+        let empty = synthetic_d256(4096, 4096, enc, &[]);
+        assert!(
+            DetailCollection::from_bytes(&empty).is_err(),
+            "0-byte payload for encoding {enc} must be rejected"
+        );
+    }
+
+    let trunc_bgra = synthetic_d256(4, 4, 2, &[0u8; 4 * 4 * 4 - 1]);
+    assert!(DetailCollection::from_bytes(&trunc_bgra).is_err());
+
+    let trunc_rgb = synthetic_d256(4, 4, 3, &[0u8; 4 * 4 * 3 - 1]);
+    assert!(DetailCollection::from_bytes(&trunc_rgb).is_err());
+
+    let short_comp = synthetic_d256(4096, 4096, 1, &[255]);
+    assert!(DetailCollection::from_bytes(&short_comp).is_err());
+
+    let mut comp_payload = vec![0u8; 131_072];
+    for pair in comp_payload.as_chunks_mut::<2>().0 {
+        pair[0] = 255;
+        pair[1] = 0;
+    }
+    let single_max = synthetic_d256(4096, 4096, 1, &comp_payload);
+    assert!(DetailCollection::from_bytes(&single_max).is_ok());
+
+    let bcount = 9usize;
+    let mut aliased = vec![0u8; 0x40];
+    aliased[0x08..0x0c].copy_from_slice(&(bcount as i32).to_be_bytes());
+    aliased[0x0c..0x10].copy_from_slice(&0i32.to_be_bytes());
+    aliased[0x10..0x14].copy_from_slice(&((bcount * 0x80) as i32).to_be_bytes());
+    let shared_off = (bcount * 0x80) as u32;
+    let shared_size = (0x34 + comp_payload.len()) as u32;
+    for _ in 0..bcount {
+        let mut bref = vec![0u8; 0x80];
+        bref[0x40..0x44].copy_from_slice(&shared_off.to_be_bytes());
+        bref[0x44..0x48].copy_from_slice(&shared_size.to_be_bytes());
+        aliased.extend_from_slice(&bref);
+    }
+    let mut bm = vec![0u8; 0x34];
+    bm[0x00..0x02].copy_from_slice(&4096i16.to_be_bytes());
+    bm[0x02..0x04].copy_from_slice(&4096i16.to_be_bytes());
+    bm[0x06..0x08].copy_from_slice(&0x4020u16.to_be_bytes());
+    bm[0x10..0x12].copy_from_slice(&1u16.to_be_bytes());
+    aliased.extend_from_slice(&bm);
+    aliased.extend_from_slice(&comp_payload);
+
+    assert!(
+        DetailCollection::from_bytes(&aliased).is_err(),
+        "aliased bitmaps exceeding total pixel budget must be rejected"
+    );
+}

@@ -56,7 +56,7 @@ pub(crate) const TFL_MOVE: crate::camera_control::MoveRules = crate::camera_cont
 pub(super) struct ObmoCamera {
     pub(super) movement: Option<crate::camera_control::MoveBlock>,
     pub(super) tracking: mandrake_tfl_sim::tracking::Tracking,
-    pub(super) random: mandrake_tag::sound_manager::LocalRandom,
+    pub(super) random: mandrake_common::LocalRandom,
     pub(super) tracked_tick: Option<u32>,
 }
 
@@ -65,13 +65,18 @@ impl Default for ObmoCamera {
         Self {
             movement: None,
             tracking: Default::default(),
-            random: mandrake_tag::sound_manager::LocalRandom::new(0),
+            random: mandrake_common::LocalRandom::new(0),
             tracked_tick: None,
         }
     }
 }
 
 impl ObmoCamera {
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(super) fn moving(&self) -> bool {
+        self.movement.is_some_and(|b| !b.done())
+    }
+
     pub(super) fn consume(
         &mut self,
         sim: &mut mandrake_tfl_sim::TflSim,

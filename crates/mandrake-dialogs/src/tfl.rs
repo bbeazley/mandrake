@@ -1,7 +1,7 @@
-use std::cell::OnceCell;
+use std::sync::Arc;
 
 use crate::controls::list::list_flags;
-use crate::core::{Dialog, DialogStack, Hit};
+use crate::core::{CANVAS_BLACK, Dialog, DialogCanvasHost, DialogStack, Hit, TICKS_PER_SECOND};
 use crate::resources::Resources;
 use crate::screens::briefing::{self, BriefingStyle};
 use crate::screens::main_menu::{self, Background, Layout};
@@ -25,8 +25,7 @@ pub mod notice;
 pub mod options;
 
 pub const CANVAS: (u32, u32) = (640, 480);
-const TICKS_PER_SECOND: u64 = 30;
-const BLACK: u32 = 0xff00_0000;
+const BLACK: u32 = CANVAS_BLACK;
 
 pub(crate) fn tag_data(archive: &TagArchive, group: &[u8; 4], id: FourCC) -> Option<Vec<u8>> {
     if group == b"stli"
@@ -190,6 +189,7 @@ pub struct MenuInput<'a> {
     pub events: &'a [UiEvent],
     pub now_ms: u64,
     pub shift: bool,
+    pub ctrl: bool,
     pub g_held: bool,
     pub music_busy: bool,
 }
@@ -204,13 +204,8 @@ pub struct TflDialogs {
     res: Resources,
     stack: DialogStack,
     shown: Option<Shown>,
-    canvas: OnceCell<Bitmap32>,
-    static_canvas: Bitmap32,
-    revision: u64,
-    static_revision: u64,
-    static_composed: Option<u64>,
+    host: DialogCanvasHost,
     prologue_scroll: Option<(Rect, f32, i32, bool)>,
-    tick: Option<u64>,
     main: Option<Box<dyn OpenScreen>>,
     levels: Vec<FourCC>,
     narration: Option<(Box<dyn OpenScreen>, Briefing)>,
@@ -220,19 +215,18 @@ pub struct TflDialogs {
 
 impl TflDialogs {
     pub fn new(archive: TagArchive) -> Self {
+        Self::with_shared_archive(Arc::new(archive))
+    }
+
+    pub fn with_shared_archive(archive: Arc<TagArchive>) -> Self {
         let mut res = Resources::from_source(move |group, id| tag_data(&archive, &group.0, id));
         res.set_edit_ring(EDIT_RING);
         Self {
             res,
             stack: DialogStack::tfl(),
             shown: None,
-            canvas: OnceCell::new(),
-            static_canvas: Bitmap32::new(CANVAS.0 as i32, CANVAS.1 as i32, BLACK),
-            revision: 0,
-            static_revision: 0,
-            static_composed: None,
+            host: DialogCanvasHost::new(CANVAS),
             prologue_scroll: None,
-            tick: None,
             main: None,
             levels: Vec::new(),
             narration: None,
@@ -246,19 +240,19 @@ impl TflDialogs {
     }
 
     pub fn canvas(&self) -> &Bitmap32 {
-        self.canvas.get_or_init(|| self.render_canvas())
+        self.host.canvas_or_init(|| self.render_canvas())
     }
 
     pub fn menu_canvas(&mut self) -> MenuCanvas<'_> {
-        self.compose_static();
+        self.host.compose_static(CANVAS, &self.stack);
         let prologue: Option<PrologueGpuLayer<'_>> = self
             .stack
             .iter()
             .find_map(|d| d.gpu_prologue())
             .map(|(_, p)| p);
         MenuCanvas {
-            canvas: &self.static_canvas,
-            revision: self.static_revision,
+            canvas: self.host.static_canvas(),
+            revision: self.host.static_revision(),
             size: CANVAS,
             backdrop: None,
             prologue,
@@ -274,13 +268,11 @@ impl TflDialogs {
     pub fn reset(&mut self) {
         self.stack.clear();
         self.shown = None;
-        self.tick = None;
         self.main = None;
         self.narration = None;
         self.epilogue = None;
         self.shared = None;
-        self.canvas.take();
-        self.static_composed = None;
+        self.host.reset();
     }
 
     pub fn frame(&mut self, session: &Session, input: &MenuInput<'_>) -> MenuOutput {
@@ -309,9 +301,7 @@ impl TflDialogs {
         if self.shown != Some(want) {
             self.open(tfl, &screen, &mut out);
             self.shown = Some(want);
-            self.revision += 1;
-            self.static_revision = self.revision;
-            self.canvas.take();
+            self.host.mark_dirty(true, true);
             self.stack.place((CANVAS.0 as i32, CANVAS.1 as i32));
         }
         let mut hits = Vec::new();
@@ -319,21 +309,19 @@ impl TflDialogs {
         for event in input.events {
             self.stack.event(event, &mut hits);
         }
-        let now_tick = input.now_ms * TICKS_PER_SECOND / 1000;
-        let ticks = now_tick.saturating_sub(self.tick.unwrap_or(now_tick)) as u32;
-        self.tick = Some(now_tick);
-        self.stack.tick(ticks as i32, now_tick, &mut hits);
+        let (now_tick, ticks) = self.host.advance_tick(input.now_ms);
+        self.stack.tick(ticks, now_tick, &mut hits);
         match want {
             Shown::Main => {
-                self.main_frame(&screen, input, now_tick, ticks as i32, &hits, &mut out);
+                self.main_frame(&screen, input, now_tick, ticks, &hits, &mut out);
             }
             Shown::NewGame => self.new_game_frame(&hits, &mut out),
             Shown::Prologue => {
-                self.narration_frame(input, now_tick, ticks as i32, &hits, &mut out);
+                self.narration_frame(input, now_tick, ticks, &hits, &mut out);
             }
             Shown::Epilogue => {
                 if let Screen::Postgame(page) = screen {
-                    self.epilogue_frame(page, input, now_tick, ticks as i32, &hits, &mut out);
+                    self.epilogue_frame(page, input, now_tick, ticks, &hits, &mut out);
                 }
             }
             Shown::Films
@@ -345,21 +333,12 @@ impl TflDialogs {
             | Shown::NetBarrier
             | Shown::NetEnd
             | Shown::NetNotice(_) => {
-                self.shared_frame(&screen, input, now_tick, ticks as i32, &hits, &mut out);
+                self.shared_frame(&screen, input, now_tick, ticks, &hits, &mut out);
             }
         }
         let (any_dirty, static_dirty) = self.stack.redraw_with_static(&self.res, now_tick);
-        if any_dirty {
-            self.revision += 1;
-            self.canvas.take();
-        }
-        if static_dirty {
-            self.static_revision = self.revision;
-        }
-        self.prologue_scroll = self.stack.iter().find_map(|d| {
-            d.gpu_prologue()
-                .map(|(rect, p)| (rect, p.scroll, p.strength, p.is_in_view(rect.height())))
-        });
+        self.host.mark_dirty(any_dirty, static_dirty);
+        self.prologue_scroll = DialogCanvasHost::prologue_scroll(&self.stack);
         out
     }
 
@@ -483,6 +462,7 @@ impl TflDialogs {
             events: input.events,
             sound_busy: input.music_busy,
             shift_held: input.shift || input.g_held,
+            ctrl_held: input.ctrl,
         };
         let mut done = FrameOutput::default();
         open.frame(
@@ -519,6 +499,7 @@ impl TflDialogs {
             events: input.events,
             sound_busy: input.music_busy,
             shift_held: input.shift,
+            ctrl_held: input.ctrl,
         };
         let mut done = FrameOutput::default();
         open.frame(
@@ -627,6 +608,7 @@ impl TflDialogs {
             events: input.events,
             sound_busy: input.music_busy,
             shift_held: input.shift,
+            ctrl_held: input.ctrl,
         };
         let mut done = FrameOutput::default();
         open.frame(
@@ -670,6 +652,7 @@ impl TflDialogs {
             events: input.events,
             sound_busy: input.music_busy,
             shift_held: input.shift,
+            ctrl_held: input.ctrl,
         };
         let mut done = FrameOutput::default();
         open.frame(
@@ -708,28 +691,13 @@ impl TflDialogs {
         }
     }
 
-    fn compose_static(&mut self) {
-        if self.static_composed == Some(self.static_revision) {
-            return;
-        }
-        self.static_canvas.pixels.fill(BLACK);
-        for d in self.stack.iter() {
-            crate::core::blit(&mut self.static_canvas, d.bounds(), d.bitmap());
-        }
-        self.static_composed = Some(self.static_revision);
-    }
-
     fn render_canvas(&self) -> Bitmap32 {
-        let mut bitmap = if self.static_composed == Some(self.static_revision) {
-            self.static_canvas.clone()
-        } else {
-            let mut b = Bitmap32::new(CANVAS.0 as i32, CANVAS.1 as i32, BLACK);
+        let mut bitmap = self.host.clone_or_compose_static(CANVAS, BLACK, |b| {
             for d in self.stack.iter() {
-                crate::core::blit(&mut b, d.bounds(), d.bitmap());
+                crate::core::blit(b, d.bounds(), d.bitmap());
             }
-            b
-        };
-        let now_tick = self.tick.unwrap_or(0);
+        });
+        let now_tick = self.host.now_tick();
         for d in self.stack.iter() {
             d.draw_prologues(&self.res, now_tick, &mut bitmap);
         }
@@ -1012,6 +980,10 @@ pub struct TflQuitDialog {
 
 impl TflQuitDialog {
     pub fn open(archive: TagArchive) -> Option<Self> {
+        Self::open_shared(Arc::new(archive))
+    }
+
+    pub fn open_shared(archive: Arc<TagArchive>) -> Option<Self> {
         let mut res = Resources::from_source(move |group, id| tag_data(&archive, &group.0, id));
         res.set_edit_ring(EDIT_RING);
         res.dialog(QUDI)?;
@@ -1106,6 +1078,7 @@ impl TflQuitDialog {
             events,
             sound_busy: false,
             shift_held,
+            ctrl_held: false,
         };
         let mut out = FrameOutput::default();
         open.frame(

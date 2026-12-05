@@ -1,3 +1,39 @@
+#[cfg(feature = "slow-tests")]
+use crate::app::view_settings::ViewSettings;
+#[cfg(feature = "slow-tests")]
+use crate::args::Args;
+#[cfg(feature = "slow-tests")]
+use crate::headless_render::{Offscreen, headless_device};
+#[cfg(feature = "slow-tests")]
+use crate::object_history::FRACTION_ONE;
+#[cfg(feature = "slow-tests")]
+use crate::object_sprites::DrawnObject;
+#[cfg(feature = "slow-tests")]
+use crate::render_passes::WorldFiltering;
+#[cfg(feature = "slow-tests")]
+use crate::tfl_game::{FrameTime, TflReplay};
+#[cfg(feature = "slow-tests")]
+use crate::tfl_hud::{TflHud, TflHudSetup};
+#[cfg(feature = "slow-tests")]
+use crate::tfl_map::{TflMap, load_tfl_map};
+#[cfg(feature = "slow-tests")]
+use crate::tfl_objects::TflSprites;
+#[cfg(feature = "slow-tests")]
+use crate::world_assembly::ObjectRule;
+#[cfg(feature = "slow-tests")]
+use crate::world_view::ClientRules;
+#[cfg(feature = "slow-tests")]
+use mandrake_common::LocalRandom;
+#[cfg(feature = "slow-tests")]
+use mandrake_render::{BillboardRenderer, RenderPipelineConfig};
+#[cfg(feature = "slow-tests")]
+use mandrake_view::projectile::EngineViewRows;
+#[cfg(feature = "slow-tests")]
+use mandrake_view::{billboard::BillboardInstance, camera::Camera};
+
+#[cfg(feature = "slow-tests")]
+use crate::tfl_local_projectiles::TflLocal;
+
 use super::scene::*;
 
 #[cfg(test)]

@@ -1,12 +1,61 @@
-use crate::controls::{ControlAction, Controls, HeldKeys};
+#[cfg(feature = "slow-tests")]
+use crate::{tfl_input, tfl_live, tfl_menu, tfl_sound};
+
+#[cfg(feature = "slow-tests")]
+use crate::app::game_scene::{FrameScene, SceneSetup};
+#[cfg(feature = "slow-tests")]
+use crate::app::shell_game::LoadFlow;
+#[cfg(feature = "slow-tests")]
+use crate::app::view_settings::ViewSettings;
+#[cfg(feature = "slow-tests")]
+use crate::args::Args;
+#[cfg(feature = "slow-tests")]
+use crate::camera_control::MotionClock;
+#[cfg(feature = "slow-tests")]
+use crate::carnage_report::EndStage;
+#[cfg(feature = "slow-tests")]
+use crate::controls::Controls;
+use crate::controls::{ControlAction, HeldKeys};
+#[cfg(feature = "slow-tests")]
+use crate::move_marker::{LocalSprites, TFL_MAX_LOCAL_SPRITES};
+#[cfg(feature = "slow-tests")]
+use crate::object_history::{self, FRACTION_ONE};
+#[cfg(feature = "slow-tests")]
+use crate::tfl::scene::{TflMarkers, TflScene, start_camera};
+#[cfg(feature = "slow-tests")]
+use crate::tfl_game::TflReplay;
+#[cfg(feature = "slow-tests")]
+use crate::tfl_hud::{TflHud, TflHudSetup, TflHudView};
+#[cfg(feature = "slow-tests")]
+use crate::tfl_map::{TflMap, load_tfl_map};
+#[cfg(feature = "slow-tests")]
+use crate::tfl_objects::TFL_CELL_SIZE;
+#[cfg(feature = "slow-tests")]
+use crate::ui_scale::UiScale;
+#[cfg(feature = "slow-tests")]
+use mandrake_common::FourCC;
+#[cfg(feature = "slow-tests")]
+use mandrake_render::RenderPipelineConfig;
+#[cfg(feature = "slow-tests")]
+use mandrake_session::UiEvent;
 use mandrake_sim::game_speed::GameMode;
+#[cfg(feature = "slow-tests")]
+use mandrake_view::camera::{Camera, ObserverController};
+#[cfg(feature = "slow-tests")]
+use mandrake_view::interface_picture::InterfaceFilter;
 use std::time::Duration;
+
+#[cfg(feature = "slow-tests")]
+use winit::event::{ElementState, MouseButton, WindowEvent};
+#[cfg(feature = "slow-tests")]
+use winit::keyboard::{KeyCode, ModifiersState};
 
 use super::game_scene::*;
 use super::input::*;
 use super::shell::*;
 
 #[cfg(test)]
+#[cfg(feature = "slow-tests")]
 #[path = "../tfl_net_escape_tests.rs"]
 mod net_escape_tests;
 

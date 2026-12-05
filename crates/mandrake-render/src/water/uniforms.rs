@@ -19,7 +19,7 @@ pub(super) struct WaterUniforms {
     pub(super) refraction: [f32; 4],
     pub(super) ripple: [f32; 4],
     pub(super) wet: [f32; 4],
-    /// 1 with `wind_ripples`, unused x3.
+    /// `[wind_ripples_on, developed_sub_band_variance, 0, 0]`.
     pub(super) fft: [f32; 4],
     /// Per cascade: tile scale (uv per render unit), the band's middle wavenumber (per render
     /// unit), unused x2.

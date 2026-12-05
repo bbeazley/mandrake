@@ -65,10 +65,6 @@ pub(crate) trait FrameScene: GameScene {
 
     fn submitted(&mut self, _submit_ms: f32, _present_ms: f32) {}
 
-    fn wants_cursor_grab(&self) -> bool {
-        false
-    }
-
     fn shot_info(&self, size: (u32, u32)) -> crate::screenshot::ShotInfo;
 
     fn print_line(&mut self, _line: &str) {}

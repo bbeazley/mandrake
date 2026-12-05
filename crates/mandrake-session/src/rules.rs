@@ -37,6 +37,7 @@ pub fn level_list(
     visited: &[VisitedLevel],
     current: Option<FourCC>,
     all_levels: bool,
+    include_secret: bool,
 ) -> LevelList {
     let is_open = |e: &ListEntry| {
         Some(e.mesh) == current
@@ -48,7 +49,7 @@ pub fn level_list(
     let mut listed: Vec<&ListEntry> = entries
         .iter()
         .rev()
-        .filter(|e| is_listed(e, is_open(e), all_levels))
+        .filter(|e| is_listed(e, is_open(e), all_levels, include_secret))
         .collect();
     listed.sort_by_key(|e| e.order);
 
@@ -85,7 +86,7 @@ pub fn level_list(
     LevelList { levels, selected }
 }
 
-fn is_listed(e: &ListEntry, is_open: bool, all_levels: bool) -> bool {
+fn is_listed(e: &ListEntry, is_open: bool, all_levels: bool, include_secret: bool) -> bool {
     if e.flags & ENTRY_SOLO == 0 {
         return false;
     }
@@ -94,7 +95,7 @@ fn is_listed(e: &ListEntry, is_open: bool, all_levels: bool) -> bool {
     }
     let alternate =
         e.extra_flags & ENTRY_EXTRA_ALTERNATE != 0 || ALTERNATE_MESHES.contains(&e.mesh);
-    !alternate || is_open
+    !alternate || is_open || (all_levels && include_secret)
 }
 
 pub fn has_briefing(level: &Level) -> bool {

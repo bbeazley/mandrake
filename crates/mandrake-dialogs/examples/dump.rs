@@ -59,6 +59,7 @@ fn main() {
         events,
         sound_busy: false,
         shift_held: false,
+        ctrl_held: false,
     };
     let started = Instant::now();
     front_end.frame(&screen, &input(0, &[]));
@@ -94,6 +95,7 @@ fn timing(front_end: &mut EngineDialogs, screen: &Screen<'_>, size: (u32, u32), 
         events,
         sound_busy: false,
         shift_held: false,
+        ctrl_held: false,
     };
     let press = [UiEvent::Button {
         left: true,

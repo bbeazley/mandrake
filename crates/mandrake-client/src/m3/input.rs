@@ -1010,8 +1010,19 @@ impl M3WindowApp {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn handle_key_input(&mut self, code: KeyCode, state: ElementState, repeat: bool) {
-        if code == KeyCode::Escape {
+        self.handle_key_input_with(Some(code), crate::app::input::myth_key(code), state, repeat);
+    }
+
+    pub(super) fn handle_key_input_with(
+        &mut self,
+        code: Option<KeyCode>,
+        myth_key: Option<crate::controls::MythKey>,
+        state: ElementState,
+        repeat: bool,
+    ) {
+        if code == Some(KeyCode::Escape) {
             if state != ElementState::Pressed || repeat {
                 return;
             }
@@ -1045,18 +1056,22 @@ impl M3WindowApp {
             }
             return;
         }
-        if state == ElementState::Pressed && code == KeyCode::F7 && self.managed_by_menus {
+        if state == ElementState::Pressed && code == Some(KeyCode::F7) && self.managed_by_menus {
             self.pending_menu_overlay = Some(M3OverlayRequest::Hints);
             return;
         }
-        let myth_key = crate::app::input::myth_key(code);
         if let Some(key) = myth_key {
             match state {
                 ElementState::Pressed => self.keys.press(key),
                 ElementState::Released => self.keys.release(key),
             }
         }
-        if state == ElementState::Pressed && !repeat && code == KeyCode::CapsLock {
+        if state == ElementState::Pressed
+            && !repeat
+            && (code == Some(KeyCode::CapsLock)
+                || myth_key
+                    .is_some_and(|k| k.0 == mandrake_view::selection::state::CAPS_LOCK_KEY as u8))
+        {
             self.caps_lock_key.press();
         }
         if !repeat {
@@ -1196,7 +1211,7 @@ impl M3WindowApp {
                         }
                     }
                 }
-                ControlAction::Screenshot => self.notify_screenshot_saved(),
+                ControlAction::Screenshot => {}
                 ControlAction::ToggleFullscreen => {}
                 ControlAction::Quit => {
                     self.exit = true;
@@ -1239,7 +1254,7 @@ impl M3WindowApp {
                 _ => handled = false,
             }
         }
-        if !handled {
+        if !handled && let Some(code) = code {
             match code {
                 KeyCode::KeyH => self.apply_hud_action(M3HudAction::ToggleHints),
                 KeyCode::F8 => self.apply_hud_action(M3HudAction::ToggleStatusBar),
@@ -1286,31 +1301,45 @@ impl M3WindowApp {
             self.scroll_dialogue_history(step);
             return;
         }
-        if self.camera_control.user_camera_locked() {
-            return;
-        }
-        self.scripted_camera_pan = None;
         let shift = self.keys.modifiers().shift;
-        if let WheelEffect::ZoomPreset(zoom_in) =
-            self.wheel
-                .notch(up > 0.0, shift, self.controls.options.mouse_wheel)
+        match self
+            .wheel
+            .notch(up > 0.0, shift, self.controls.options.mouse_wheel)
         {
-            let flag = if zoom_in {
-                ACTION_ZOOM_IN
-            } else {
-                ACTION_ZOOM_OUT
-            };
-            let allowed = if !self.is_replay && !self.hud_state.paused && self.end_game.is_none() {
-                self.sim.as_mut().is_none_or(|sim| {
-                    sim.handle_action_sniffing(&M3InputAction::with_actions(&[flag]))
-                        .survives()
-                })
-            } else {
-                true
-            };
-            if allowed {
-                self.observer.cycle_zoom_preset(zoom_in);
+            WheelEffect::ZoomPreset(zoom_in) => {
+                if self.camera_control.user_camera_locked() {
+                    return;
+                }
+                self.scripted_camera_pan = None;
+                let flag = if zoom_in {
+                    ACTION_ZOOM_IN
+                } else {
+                    ACTION_ZOOM_OUT
+                };
+                let allowed =
+                    if !self.is_replay && !self.hud_state.paused && self.end_game.is_none() {
+                        self.sim.as_mut().is_none_or(|sim| {
+                            sim.handle_action_sniffing(&M3InputAction::with_actions(&[flag]))
+                                .survives()
+                        })
+                    } else {
+                        true
+                    };
+                if allowed {
+                    self.observer.cycle_zoom_preset(zoom_in);
+                }
             }
+            WheelEffect::CyclePresets { up } => {
+                self.rotate_preset(!up);
+            }
+            WheelEffect::Hold => {
+                if self.camera_control.user_camera_locked() {
+                    self.wheel.clear();
+                } else {
+                    self.scripted_camera_pan = None;
+                }
+            }
+            WheelEffect::None | WheelEffect::NotImplemented(_) => {}
         }
     }
 

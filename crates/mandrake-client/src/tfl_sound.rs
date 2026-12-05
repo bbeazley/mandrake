@@ -3,13 +3,13 @@ use crate::audio_out::AudioLink;
 use crate::console::SoundSubtitles;
 use crate::map_sound::{GameSounds, MapSound};
 use crate::tfl_map::TflMap;
-use mandrake_common::FourCC;
-use mandrake_sim::combat::SequenceSound;
-use mandrake_tag::TagArchive;
-use mandrake_tag::sound_manager::{
+use mandrake_audio::sound_manager::{
     AmbientSoundSource, ChannelObject, ObjectPlace, SoundListener, SoundManager, SoundRules,
     SoundVolumes, WorldPoint,
 };
+use mandrake_common::FourCC;
+use mandrake_sim::combat::SequenceSound;
+use mandrake_tag::TagArchive;
 use mandrake_tfl_sim::{SoundEvent, SoundKind, SoundSource, TflSim};
 use tracing::{info, warn};
 
@@ -194,6 +194,31 @@ pub(crate) fn level_ambient(map: &TflMap) -> Option<(FourCC, mandrake_tag::Ambie
 }
 
 impl TflLevelSound {
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(crate) fn open(
+        map: &TflMap,
+        sources: &[SoundSource],
+        link: Option<AudioLink>,
+        flags: u16,
+        rules: TflSoundRules,
+    ) -> Self {
+        let s = Self::open_with_preferences(map, sources, link, flags, rules);
+        info!(
+            "TFL level sound: {rules:?}'s rules, sound preference flags {flags}, 3D sound {}, ambient sound {}",
+            if s.sound.manager.sound_3d {
+                "on"
+            } else {
+                "off"
+            },
+            if s.sound.manager.ambient_sound {
+                "on"
+            } else {
+                "off"
+            }
+        );
+        s
+    }
+
     pub(crate) fn open_with_config(
         map: &TflMap,
         sources: &[SoundSource],
@@ -261,7 +286,7 @@ impl TflLevelSound {
         s.sound.apply_sound_preferences(flags);
         s.sound.use_tfl_device();
         let archives = [&map.archive];
-        let mut resolver = mandrake_tag::sound_manager::archive_resolver(&archives);
+        let mut resolver = mandrake_audio::sound_manager::archive_resolver(&archives);
         match level_ambient(map) {
             Some((id, _)) => {
                 s.ambient = Some(id);
@@ -318,7 +343,7 @@ impl TflLevelSound {
             self.sound
                 .load_sound_with(
                     id,
-                    &mut mandrake_tag::sound_manager::archive_resolver(&archives),
+                    &mut mandrake_audio::sound_manager::archive_resolver(&archives),
                 )
                 .is_some()
         });
@@ -495,7 +520,7 @@ impl TflLevelSound {
                 .and_then(|d| d.tag(PART_AMBIENT));
             if let Some(id) = amso {
                 let archives = [archive];
-                let mut resolver = mandrake_tag::sound_manager::archive_resolver(&archives);
+                let mut resolver = mandrake_audio::sound_manager::archive_resolver(&archives);
                 self.sound.manager.particle_definition =
                     self.sound.load_ambient_with(id, &mut resolver);
                 info!(
@@ -579,7 +604,7 @@ impl TflLevelSound {
                 let archives = [archive];
                 self.sound.load_sound_with(
                     id,
-                    &mut mandrake_tag::sound_manager::archive_resolver(&archives),
+                    &mut mandrake_audio::sound_manager::archive_resolver(&archives),
                 )
             }
         };
@@ -670,8 +695,11 @@ fn nearest_seen(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mandrake_tag::sound_manager::DEFAULT_SOUND_PREFERENCE_FLAGS;
-
+    use mandrake_audio::sound_manager::DEFAULT_SOUND_PREFERENCE_FLAGS;
+    #[cfg(feature = "slow-tests")]
+    use mandrake_audio::sound_manager::DISTANCE_FALLOFF;
+    #[cfg(feature = "slow-tests")]
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     fn link() -> AudioLink {

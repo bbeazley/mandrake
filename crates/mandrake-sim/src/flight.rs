@@ -882,6 +882,27 @@ impl Simulation {
                     flag_2000: o.flags & 0x2000 != 0,
                 });
             }
+            for pr in w.projectiles.iter().filter(|pr| solid(&pr.object)) {
+                let o = &pr.object;
+                let Some((radius, bottom, top)) =
+                    w.collections.get(&o.collection).and_then(|h| o.bounds(h))
+                else {
+                    continue;
+                };
+                list.tables.set_link(o.index, pr.cell_link);
+                out.push(CollisionObject {
+                    object: o.index,
+                    unit: None,
+                    kind: o.kind,
+                    x: pr.position.0,
+                    y: pr.position.1,
+                    z: o.z,
+                    radius,
+                    bottom,
+                    top,
+                    flag_2000: o.flags & 0x2000 != 0,
+                });
+            }
             let tables = &list.tables;
             keys.extend(out.iter().map(|o| tables.link(o.object)));
         }
@@ -989,15 +1010,27 @@ impl Simulation {
             if let Some(r) = fade {
                 last = r;
                 if self.engine_stop.is_none() {
-                    let solid = self.engine.solid_copies().count();
+                    let solid_copies = self.engine.solid_copies().count();
+                    let next_id_before = self.combat.next_projectile_id;
                     if std::mem::take(&mut list.pending) {
                         self.refresh_collision_objects(&mut list);
                     }
                     match self.update_fade_turn(r, tick) {
                         Ok(changed) => {
+                            if !any_solid
+                                && self.combat.next_projectile_id != next_id_before
+                                && self.combat.flight.flights.iter().any(|q| {
+                                    q.id > next_id_before && q.shape.as_ref().is_some_and(solid)
+                                })
+                            {
+                                any_solid = true;
+                            }
                             let solid_now = Some(self.engine.solid_copies().count());
-                            if changed || solid_now != Some(solid) {
+                            if changed || solid_now != Some(solid_copies) {
                                 list.pending = true;
+                                if any_solid {
+                                    self.sync_solid_objects();
+                                }
                             }
                         }
                         Err(e) => {
@@ -1011,8 +1044,12 @@ impl Simulation {
                 break;
             };
             let records_before = self.combat.flight.flights.len();
+            let dormant_before = self.combat.flight.dormant.len();
+            let next_id_before = self.combat.next_projectile_id;
             let mut p = self.combat.flight.flights.remove(at);
             last = p.index;
+            let was_solid = p.shape.as_ref().is_some_and(solid);
+            any_solid |= was_solid;
             if any_solid {
                 list.pending = true;
             }
@@ -1080,7 +1117,8 @@ impl Simulation {
                 step,
                 Ok(FlightStep::Detonated { .. } | FlightStep::Replaced { .. })
             );
-            any_solid |= p.shape.as_ref().is_some_and(solid);
+            let became_solid = !was_solid && p.shape.as_ref().is_some_and(solid);
+            any_solid |= became_solid;
             if let Some(o) = p.shape.as_mut()
                 && let Some(sounds) = o.anim_sounds.take()
             {
@@ -1163,7 +1201,20 @@ impl Simulation {
                     self.combat.flight.reports.push((tick, e));
                 }
             }
-            if refresh {
+            let spawned_solid =
+                !any_solid
+                    && ((self.combat.next_projectile_id != next_id_before
+                        && self.combat.flight.flights.iter().any(|q| {
+                            q.id > next_id_before && q.shape.as_ref().is_some_and(solid)
+                        }))
+                        || self
+                            .combat
+                            .flight
+                            .dormant
+                            .get(dormant_before..)
+                            .is_some_and(|slice| slice.iter().any(|d| solid(&d.object))));
+            any_solid |= spawned_solid;
+            if refresh || became_solid || spawned_solid {
                 list.pending = true;
             }
             if any_solid {
@@ -1447,6 +1498,11 @@ impl Simulation {
                     (flight.dormant.iter())
                         .any(|d| d.object.index == index)
                         .then_some(crate::explosions::VictimObject::Dormant(index))
+                        .or_else(|| {
+                            (self.engine.projectiles.iter())
+                                .any(|pr| pr.object.index == index)
+                                .then_some(crate::explosions::VictimObject::Marker(index))
+                        })
                 };
                 let Some(victim) = victim else {
                     return Err(Unmodelled::new(

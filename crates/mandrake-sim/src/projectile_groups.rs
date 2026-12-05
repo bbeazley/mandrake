@@ -401,6 +401,7 @@ pub trait ProjectileWorld {
     fn projectile_count(&self) -> usize;
     fn add_projectile(&mut self, p: FlightProjectile) -> i32;
     fn projectile_mut(&mut self, index: i32) -> Option<&mut FlightProjectile>;
+    fn sync_solid_objects(&mut self) {}
     fn engine_model(&self) -> bool;
     fn group_launched(&mut self, desc: &GroupDescriptor, media_height: i16);
     fn object_request_flags(&self, index: i32) -> u16;
@@ -733,11 +734,16 @@ fn group_part(
         && desc.flags & 0x80 != 0
     {
         let c = ((i32::from(w.rng().draw(sites.countdown)) * 0x1e) >> 16) as i16;
+        let mut hid_solid = false;
         if let Some(p) = w.projectile_mut(i) {
             p.countdown = c;
             if let Some(s) = p.shape.as_mut() {
+                hid_solid = !s.no_shape && s.flags & 0x600 == 0x400;
                 s.no_shape = true;
             }
+        }
+        if hid_solid {
+            w.sync_solid_objects();
         }
     }
     Ok(())
@@ -932,12 +938,6 @@ pub fn new_projectile(
     let mut obj = w.new_object(&obje, collection, scale, position);
     obj.kind = 3;
     obj.core = w.collection_table0_core(collection);
-    if obj.flags & 0x400 != 0 {
-        return Err(Unmodelled::new(
-            draw_site::NEW_PROJECTILE_SOLID,
-            format!("proj {tag}: solid kind 3 object, obje flag 0x10"),
-        ));
-    }
     let mut lifetime = i32::from(proj.lifetime as u16);
     if proj.lifetime_delta > 0 {
         lifetime += ((u32::from(w.rng().draw(draw_site::NEW_PROJECTILE_LIFETIME))
@@ -1960,7 +1960,14 @@ impl ProjectileWorld for SimSpawn<'_> {
         } {
             p.owner = u32::from(m.identifier as u16);
         }
+        let is_solid = p
+            .shape
+            .as_ref()
+            .is_some_and(|o| !o.no_shape && o.flags & 0x600 == 0x400);
         self.sim.combat.flight.flights.push(Box::new(p));
+        if is_solid {
+            self.sim.sync_solid_objects();
+        }
         index
     }
     fn projectile_mut(&mut self, index: i32) -> Option<&mut FlightProjectile> {
@@ -1972,6 +1979,9 @@ impl ProjectileWorld for SimSpawn<'_> {
             .find(|p| p.index == index)
             .map(|p| &mut **p)
     }
+    fn sync_solid_objects(&mut self) {
+        self.sim.sync_solid_objects();
+    }
     fn engine_model(&self) -> bool {
         self.engine
     }
@@ -1981,12 +1991,26 @@ impl ProjectileWorld for SimSpawn<'_> {
             return Ok(());
         };
         let mut p = flights.remove(at);
+        let was_solid = p
+            .shape
+            .as_ref()
+            .is_some_and(|o| !o.no_shape && o.flags & 0x600 == 0x400);
+        if was_solid {
+            self.sim.sync_solid_objects();
+        }
         let target = p.target;
         if self
             .sim
             .detonate_record(&mut p, false, target.is_some(), target, self.tick)?
         {
+            let keep_solid = p
+                .shape
+                .as_ref()
+                .is_some_and(|o| !o.no_shape && o.flags & 0x600 == 0x400);
             self.sim.combat.flight.flights.push(p);
+            if keep_solid {
+                self.sim.sync_solid_objects();
+            }
         }
         Ok(())
     }
@@ -1994,8 +2018,15 @@ impl ProjectileWorld for SimSpawn<'_> {
         let flights = &mut self.sim.combat.flight.flights;
         if let Some(at) = flights.iter().position(|p| p.index == index) {
             let p = flights.remove(at);
+            let was_solid = p
+                .shape
+                .as_ref()
+                .is_some_and(|o| !o.no_shape && o.flags & 0x600 == 0x400);
             if let Some(s) = p.shape {
                 self.sim.engine.free_objects.insert(s.index);
+            }
+            if was_solid {
+                self.sim.sync_solid_objects();
             }
         }
     }

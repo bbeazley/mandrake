@@ -15,6 +15,28 @@ fn words(list: &[&str]) -> Vec<OsString> {
 }
 
 #[test]
+fn a_bare_conf_name_is_in_the_config_folder() {
+    let folder = Path::new("/test-home/.config/mandrake");
+    let at = |conf: &str| resolve_in(Path::new(conf), Some(folder));
+    assert_eq!(
+        at("mandrake.modernretro.toml"),
+        folder.join("mandrake.modernretro.toml")
+    );
+    assert_eq!(at("./mandrake.x.toml"), PathBuf::from("./mandrake.x.toml"));
+    assert_eq!(at("setups/x.toml"), PathBuf::from("setups/x.toml"));
+    assert_eq!(at("/tmp/x.toml"), PathBuf::from("/tmp/x.toml"));
+    assert_eq!(
+        resolve_in(Path::new("x.toml"), None),
+        PathBuf::from("x.toml")
+    );
+    assert_eq!(to_read(None, true), None);
+    assert_eq!(
+        to_read(Some(Path::new("/tmp/x.toml")), true).as_deref(),
+        Some(Path::new("/tmp/x.toml"))
+    );
+}
+
+#[test]
 fn a_missing_conf_file_is_an_error() {
     let dir = scratch("missing");
     let path = dir.join("nothing.toml");
@@ -604,6 +626,143 @@ fn m3_ragdolls_toml_key_parses_and_cli_wins() {
     let mr = read(MODERNRETRO_CONF_TOML, &[]);
     assert_eq!(mr.m3_ragdolls, Some(M3Ragdolls::On));
     assert!(mr.m3_ragdolls_enabled());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn enhancement_packs_toml_preset_key_parses_and_cli_wins() {
+    let dir = scratch("enhancement-packs-conf");
+    let path = dir.join("mandrake.toml");
+    let conf = path.to_str().unwrap();
+    let read = |text: &str, extra: &[&str]| {
+        std::fs::write(&path, text).unwrap();
+        let mut all = vec!["--conf", conf, "--headless"];
+        all.extend_from_slice(extra);
+        parse_args(words(&all)).unwrap()
+    };
+
+    assert!(read("[display]\n", &[]).enhancement_packs.is_empty());
+    assert!(
+        read("[display]\nenhancement_packs = []\n", &[])
+            .enhancement_packs
+            .is_empty()
+    );
+
+    let list = read(
+        "[display]\nenhancement_packs = [\"Might & Magic - Detail Textures\", \"Magma - HD Megapack 2of2\"]\n",
+        &[],
+    );
+    assert_eq!(
+        list.enhancement_packs,
+        vec![
+            "Might & Magic - Detail Textures",
+            "Magma - HD Megapack 2of2",
+        ]
+    );
+
+    let single = read(
+        "[display]\nenhancement_packs = \"Magma - Detail Texture Megapack\"\n",
+        &[],
+    );
+    assert_eq!(
+        single.enhancement_packs,
+        vec!["Magma - Detail Texture Megapack"]
+    );
+
+    let cli = read(
+        "[display]\nenhancement_packs = [\"Pack A\"]\n",
+        &["--enhancement-packs", "Pack B,Pack C"],
+    );
+    assert_eq!(cli.enhancement_packs, vec!["Pack B", "Pack C"]);
+
+    let bad = read("[display]\nenhancement_packs = [123]\nfog = \"off\"\n", &[]);
+    assert!(bad.enhancement_packs.is_empty());
+    assert_eq!(bad.fog, Some(crate::args::Fog::Off));
+
+    assert!(DEFAULT_CONF_TOML.contains("# enhancement_packs = []"));
+    assert!(read(DEFAULT_CONF_TOML, &[]).enhancement_packs.is_empty());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn fire_toml_preset_key_parses_and_cli_wins() {
+    let dir = scratch("fire-conf");
+    let path = dir.join("mandrake.toml");
+    let conf = path.to_str().unwrap();
+    let read = |text: &str, extra: &[&str]| {
+        std::fs::write(&path, text).unwrap();
+        let mut all = vec!["--conf", conf, "--headless"];
+        all.extend_from_slice(extra);
+        parse_args(words(&all)).unwrap()
+    };
+
+    assert_eq!(read("[display]\n", &[]).fire, None);
+    assert_eq!(
+        read("[display]\nfire = \"enhanced\"\n", &[]).fire,
+        Some(crate::args::Fire::Enhanced)
+    );
+    assert_eq!(
+        read("[display]\nfire = \"off\"\n", &[]).fire,
+        Some(crate::args::Fire::Off)
+    );
+    assert_eq!(
+        read("[display]\nfire = \"enhanced\"\n", &["--fire", "off"]).fire,
+        Some(crate::args::Fire::Off)
+    );
+    assert_eq!(
+        read("[display]\nfire = \"off\"\n", &["--fire", "enhanced"]).fire,
+        Some(crate::args::Fire::Enhanced)
+    );
+    assert!(DEFAULT_CONF_TOML.contains("# fire = \"off\""));
+    assert_eq!(read(DEFAULT_CONF_TOML, &[]).fire, None);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn save_ui_zoom_persists_across_restarts_with_ui_scale_and_cli_still_wins() {
+    use crate::ui_scale::UiScaleMode;
+    let dir = scratch("ui-zoom-persist");
+    let path = dir.join("mandrake.toml");
+    let conf = path.to_str().unwrap();
+
+    for initial in [
+        MODERNRETRO_CONF_TOML.to_owned(),
+        "# user note\n[display]\nui_scale = \"native\" # keep\nvsync = true\n".to_owned(),
+        "# user note\n[display]\nui_scale = \"768p\" # keep\nvsync = true\n".to_owned(),
+    ] {
+        std::fs::write(&path, &initial).unwrap();
+        crate::settings::save_ui_zoom(&path, 150).unwrap();
+        let reparsed = parse_args(words(&["--conf", conf, "--headless"])).unwrap();
+        assert_eq!(reparsed.ui_scale, Some(UiScaleMode::Zoom(150)));
+        assert_eq!(crate::settings::load_ui_zoom(&path), Ok(Some(150)));
+
+        let cli = parse_args(words(&["--conf", conf, "--headless", "--ui-scale", "300"])).unwrap();
+        assert_eq!(cli.ui_scale, Some(UiScaleMode::Zoom(300)));
+
+        let cli_native = parse_args(words(&[
+            "--conf",
+            conf,
+            "--headless",
+            "--ui-scale",
+            "native",
+        ]))
+        .unwrap();
+        assert_eq!(cli_native.ui_scale, Some(UiScaleMode::Native));
+
+        crate::settings::save_ui_zoom(&path, 100).unwrap();
+        let reparsed_100 = parse_args(words(&["--conf", conf, "--headless"])).unwrap();
+        assert_eq!(reparsed_100.ui_scale, Some(UiScaleMode::Native));
+        assert_eq!(crate::settings::load_ui_zoom(&path), Ok(Some(100)));
+    }
+
+    std::fs::write(&path, "[display]\nvsync = true\n").unwrap();
+    crate::settings::save_ui_zoom(&path, 175).unwrap();
+    let without_scale = parse_args(words(&["--conf", conf, "--headless"])).unwrap();
+    assert_eq!(without_scale.ui_scale, None);
+    assert_eq!(crate::settings::load_ui_zoom(&path), Ok(Some(175)));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

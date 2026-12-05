@@ -10,5 +10,4 @@ mandrake-common.workspace = true
 mandrake-math.workspace = true
 mandrake-tag.workspace = true
 mandrake-rec.workspace = true
-thiserror.workspace = true
 tracing.workspace = true

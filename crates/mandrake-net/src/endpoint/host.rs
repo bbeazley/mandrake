@@ -40,6 +40,7 @@ pub enum HostEvent {
     Chat { from: u8, chat: Chat },
     RecordRefused { from: u8, id: u16 },
     NotRelayed { from: u8, to: u8, kind: u16 },
+    CommandRefused { from: u8, kind: u8 },
     Undecoded { id: u8, error: WireError },
     StreamError { id: u8, error: WireError },
 }
@@ -53,6 +54,56 @@ pub struct HostOptions {
 
 const MAX_UNDECODED_PER_PEER: usize = 32;
 
+const MAX_PEER_OUT_BYTES: usize = 256 * 1024;
+const DEDICATED_CMD_BYTES_BURST: u64 = 8 * 1024;
+const DEDICATED_CMD_BYTES_PER_SEC: u64 = 4 * 1024;
+const DEDICATED_CMD_COUNT_BURST: u64 = 32;
+const DEDICATED_CMD_COUNT_PER_SEC: u64 = 20;
+const DEDICATED_CHAT_BYTES_BURST: u64 = 4 * 1024;
+const DEDICATED_CHAT_BYTES_PER_SEC: u64 = 2 * 1024;
+const DEDICATED_CHAT_COUNT_BURST: u64 = 10;
+const DEDICATED_CHAT_COUNT_PER_SEC: u64 = 4;
+
+#[derive(Debug, Clone, Copy)]
+struct RateBucket {
+    milli_tokens: u64,
+    milli_capacity: u64,
+    per_sec: u64,
+    last_ms: Option<u64>,
+}
+
+impl RateBucket {
+    const fn new(capacity: u64, per_sec: u64) -> Self {
+        let milli_capacity = capacity * 1000;
+        Self {
+            milli_tokens: milli_capacity,
+            milli_capacity,
+            per_sec,
+            last_ms: None,
+        }
+    }
+
+    fn refill(&mut self, now_ms: u64) {
+        if let Some(prev) = self.last_ms {
+            let elapsed = now_ms.saturating_sub(prev);
+            let gain = elapsed.saturating_mul(self.per_sec);
+            self.milli_tokens = self
+                .milli_tokens
+                .saturating_add(gain)
+                .min(self.milli_capacity);
+        }
+        self.last_ms = Some(now_ms);
+    }
+
+    fn can_take(&self, cost: u64) -> bool {
+        cost.saturating_mul(1000) <= self.milli_tokens
+    }
+
+    fn debit(&mut self, cost: u64) {
+        self.milli_tokens = self.milli_tokens.saturating_sub(cost.saturating_mul(1000));
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Peer {
     splitter: Splitter,
@@ -62,6 +113,11 @@ struct Peer {
     accepted_ms: Option<u64>,
     undecoded: usize,
     closing: bool,
+    overflowed: bool,
+    cmd_bytes: RateBucket,
+    cmd_count: RateBucket,
+    chat_bytes: RateBucket,
+    chat_count: RateBucket,
 }
 
 impl Peer {
@@ -76,7 +132,36 @@ impl Peer {
             accepted_ms: None,
             undecoded: 0,
             closing: false,
+            overflowed: false,
+            cmd_bytes: RateBucket::new(DEDICATED_CMD_BYTES_BURST, DEDICATED_CMD_BYTES_PER_SEC),
+            cmd_count: RateBucket::new(DEDICATED_CMD_COUNT_BURST, DEDICATED_CMD_COUNT_PER_SEC),
+            chat_bytes: RateBucket::new(DEDICATED_CHAT_BYTES_BURST, DEDICATED_CHAT_BYTES_PER_SEC),
+            chat_count: RateBucket::new(DEDICATED_CHAT_COUNT_BURST, DEDICATED_CHAT_COUNT_PER_SEC),
         }
+    }
+
+    fn allow_command(&mut self, wire_bytes: usize, now_ms: u64) -> bool {
+        self.cmd_bytes.refill(now_ms);
+        self.cmd_count.refill(now_ms);
+        let bytes = wire_bytes as u64;
+        if !self.cmd_bytes.can_take(bytes) || !self.cmd_count.can_take(1) {
+            return false;
+        }
+        self.cmd_bytes.debit(bytes);
+        self.cmd_count.debit(1);
+        true
+    }
+
+    fn allow_chat(&mut self, wire_bytes: usize, now_ms: u64) -> bool {
+        self.chat_bytes.refill(now_ms);
+        self.chat_count.refill(now_ms);
+        let bytes = wire_bytes as u64;
+        if !self.chat_bytes.can_take(bytes) || !self.chat_count.can_take(1) {
+            return false;
+        }
+        self.chat_bytes.debit(bytes);
+        self.chat_count.debit(1);
+        true
     }
 }
 
@@ -98,6 +183,8 @@ pub struct Host {
     saved: Option<SavedGame>,
     progress: Progress,
     server_hidden_from: BTreeSet<u8>,
+    game_observers: BTreeSet<u8>,
+    tfl_sim_players: usize,
 }
 
 fn about_server(m: &Message) -> bool {
@@ -111,13 +198,132 @@ fn about_server(m: &Message) -> bool {
 
 const DESTINATION_AT: usize = 4;
 
-fn dedicated_refuses(m: &Message) -> bool {
-    let to_server_player = m.to == HOST_NET_ID;
+fn dedicated_allows(m: &Message) -> bool {
+    let to_host_player = m.to == HOST_NET_ID;
     match &m.body {
-        Body::Command(_) | Body::BeginSyncData => true,
-        Body::PlayerSyncData { .. } => !to_server_player,
-        Body::Configuration { flags, .. } => !to_server_player || flags & 1 == 0,
+        Body::Chat(_) => true,
+        Body::PlayerSyncData { .. } | Body::RequestMoreCommands => to_host_player,
+        Body::Configuration { flags, .. } => to_host_player && flags & 1 != 0,
         _ => false,
+    }
+}
+
+fn i16_at(p: &[u8], at: usize) -> Option<i16> {
+    Some(i16::from_be_bytes(p.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn u16_at(p: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(p.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn skip_counted_array(p: &[u8], at: usize, elem_size: usize) -> Option<usize> {
+    let count = usize::try_from(i16_at(p, at)?).ok()?;
+    let bytes = count.checked_mul(elem_size)?;
+    let end = at.checked_add(2)?.checked_add(bytes)?;
+    (end <= p.len()).then_some(end)
+}
+
+fn valid_sync_formation(p: &[u8]) -> bool {
+    if p.len() < 40 {
+        return false;
+    }
+    let positive_fields = [0, 4, 8, 12, 22]
+        .into_iter()
+        .all(|off| i16_at(p, off).is_some_and(|v| v > 0));
+    let nonzero_arcs = [26, 28]
+        .into_iter()
+        .all(|off| i16_at(p, off).is_some_and(|v| v != 0));
+    positive_fields && nonzero_arcs
+}
+
+fn valid_detach_target(p: &[u8], sim_players: usize) -> bool {
+    let Some(target) = i16_at(p, 2) else {
+        return false;
+    };
+    if target != -1 && (target < 0 || (target as usize) >= sim_players) {
+        return false;
+    }
+    skip_counted_array(p, 4, 2).is_some()
+}
+
+fn valid_dedicated_command(
+    game: GameKind,
+    c: &Command,
+    sender_is_observer: bool,
+    unit_trading: bool,
+    sim_players: usize,
+) -> bool {
+    let p = &c.payload;
+    match game {
+        GameKind::Myth2 => match c.kind {
+            2 => skip_counted_array(p, 4, 2).is_some(),
+            3 => {
+                let (Some(flags), Some(formation)) = (u16_at(p, 0), i16_at(p, 2)) else {
+                    return false;
+                };
+                if flags & 8 != 0 && !matches!(formation, 0..=11 | 13) {
+                    return false;
+                }
+                let Some(at) = skip_counted_array(p, 8, 2) else {
+                    return false;
+                };
+                let Some(end) = skip_counted_array(p, at, 8) else {
+                    return false;
+                };
+                if flags & 0x80 != 0 {
+                    end.checked_add(8).is_some_and(|need| need <= p.len())
+                } else {
+                    true
+                }
+            }
+            4 => skip_counted_array(p, 2, 2)
+                .and_then(|at| skip_counted_array(p, at, 2))
+                .is_some(),
+            5 => skip_counted_array(p, 16, 2).is_some(),
+            6 => skip_counted_array(p, 8, 2).is_some(),
+            7 => skip_counted_array(p, 2, 2).is_some(),
+            8 => skip_counted_array(p, 12, 2).is_some(),
+            10 => p.len() >= 2,
+            11 => valid_detach_target(p, sim_players),
+            12 => !sender_is_observer && unit_trading && skip_counted_array(p, 2, 2).is_some(),
+            13 => skip_counted_array(p, 2, 2).is_some(),
+            14 => p.len() >= 8,
+            15 => skip_counted_array(p, 2, 2).is_some(),
+            16 => valid_sync_formation(p),
+            _ => false,
+        },
+        GameKind::Tfl => match c.kind {
+            2 => skip_counted_array(p, 4, 2).is_some(),
+            3 => {
+                let (Some(flags), Some(formation)) = (u16_at(p, 0), u16_at(p, 2)) else {
+                    return false;
+                };
+                let Some(at) = skip_counted_array(p, 8, 2) else {
+                    return false;
+                };
+                let Some(wp_count) = i16_at(p, at) else {
+                    return false;
+                };
+                if skip_counted_array(p, at, 8).is_none() {
+                    return false;
+                }
+                if flags & 8 != 0 && (wp_count <= 0 || formation > 9) {
+                    return false;
+                }
+                true
+            }
+            4 => skip_counted_array(p, 2, 2)
+                .and_then(|at| skip_counted_array(p, at, 2))
+                .is_some(),
+            5 => skip_counted_array(p, 16, 2).is_some(),
+            6 => skip_counted_array(p, 8, 2).is_some(),
+            7 => skip_counted_array(p, 2, 2).is_some(),
+            9 => p.len() >= 2,
+            10 => valid_detach_target(p, sim_players),
+            11 => skip_counted_array(p, 2, 2).is_some(),
+            12 => skip_counted_array(p, 2, 2).is_some(),
+            _ => false,
+        },
     }
 }
 
@@ -159,6 +365,8 @@ impl Host {
             saved: None,
             progress: Progress::default(),
             server_hidden_from: BTreeSet::new(),
+            game_observers: BTreeSet::new(),
+            tfl_sim_players: 0,
         }
     }
 
@@ -235,8 +443,32 @@ impl Host {
         }
     }
 
+    pub fn peek_outgoing(&self, id: u8) -> &[u8] {
+        match self.peers.get(&id) {
+            Some(p) if id != HOST_NET_ID => &p.out,
+            _ => &[],
+        }
+    }
+
+    pub fn consume_outgoing(&mut self, id: u8, n: usize) {
+        if id != HOST_NET_ID
+            && let Some(p) = self.peers.get_mut(&id)
+        {
+            let n = n.min(p.out.len());
+            if n == p.out.len() {
+                p.out.clear();
+            } else if n > 0 {
+                p.out.drain(..n);
+            }
+        }
+    }
+
     pub fn has_connection(&self, id: u8) -> bool {
-        id != HOST_NET_ID && self.peers.get(&id).is_some_and(|p| !p.closing)
+        id != HOST_NET_ID
+            && self
+                .peers
+                .get(&id)
+                .is_some_and(|p| !p.closing && !p.overflowed)
     }
 
     pub fn connection_lost(&mut self, id: u8) {
@@ -283,6 +515,14 @@ impl Host {
         }
         self.ping(now_ms);
         self.stream_history(now_ms);
+        let overflowed: Vec<u8> = self
+            .peers
+            .iter()
+            .filter_map(|(&id, p)| (id != HOST_NET_ID && p.overflowed).then_some(id))
+            .collect();
+        for id in overflowed {
+            self.remove(id);
+        }
         let down = self
             .peers
             .get_mut(&HOST_NET_ID)
@@ -359,7 +599,7 @@ impl Host {
     }
 
     fn route(&mut self, from: u8, m: Message, now_ms: u64) {
-        if self.dedicated && from != HOST_NET_ID && m.to != TO_HOST && dedicated_refuses(&m) {
+        if self.dedicated && from != HOST_NET_ID && m.to != TO_HOST && !dedicated_allows(&m) {
             if self.topology.player(from).is_some() {
                 self.events.push(HostEvent::NotRelayed {
                     from,
@@ -371,6 +611,21 @@ impl Host {
         }
         if m.to != TO_HOST && self.topology.player(from).is_none() {
             return;
+        }
+        if self.dedicated
+            && from != HOST_NET_ID
+            && m.to != TO_HOST
+            && let Body::Chat(chat) = &m.body
+        {
+            let wire_len =
+                crate::wire::HEADER_SIZE + crate::wire::CHAT_FIXED_SIZE + chat.text.len() + 1;
+            if !self
+                .peers
+                .get_mut(&from)
+                .is_some_and(|p| p.allow_chat(wire_len, now_ms))
+            {
+                return;
+            }
         }
         match m.to {
             TO_HOST => self.for_host(from, m, now_ms),
@@ -422,8 +677,43 @@ impl Host {
                 }
             }
             Body::Command(c) if joined => {
+                if self.dedicated && from != HOST_NET_ID {
+                    let wire_len = crate::wire::HEADER_SIZE
+                        + crate::wire::COMMAND_HEADER_SIZE
+                        + c.payload.len();
+                    let arrived = self.lobby.arrived().contains(&from);
+                    let unit_trading = self.lobby.description().parameters.options
+                        & game_options::UNIT_TRADING
+                        != 0;
+                    let sender_is_observer = self.game_observers.contains(&from);
+                    if !self.server.is_running()
+                        || !arrived
+                        || !valid_dedicated_command(
+                            self.kind(),
+                            &c,
+                            sender_is_observer,
+                            unit_trading,
+                            self.sim_players(),
+                        )
+                    {
+                        self.events
+                            .push(HostEvent::CommandRefused { from, kind: c.kind });
+                        return;
+                    }
+                    if !self
+                        .peers
+                        .get_mut(&from)
+                        .is_some_and(|p| p.allow_command(wire_len, now_ms))
+                    {
+                        return;
+                    }
+                }
+                let was_unused = self.server.history_unused();
                 let c = self.server.stamp(from, c, now_ms);
                 self.send_command(c);
+                if !was_unused && self.server.history_unused() {
+                    self.on_history_overflow();
+                }
             }
             Body::ServerCommand(0) if from == HOST_NET_ID => {
                 self.server.start(now_ms);
@@ -542,6 +832,10 @@ impl Host {
 
     fn queue_encoded(&mut self, to: u8, bytes: &[u8]) {
         if let Some(p) = self.peers.get_mut(&to) {
+            if to != HOST_NET_ID && p.out.len().saturating_add(bytes.len()) > MAX_PEER_OUT_BYTES {
+                p.overflowed = true;
+                return;
+            }
             let start = p.out.len();
             p.out.extend_from_slice(bytes);
             p.out[start + DESTINATION_AT] = to;
@@ -577,6 +871,7 @@ impl Host {
             return;
         }
         self.server_hidden_from.remove(&id);
+        self.game_observers.remove(&id);
         let arrived = self.lobby.arrived().contains(&id);
         self.lobby.remove(id);
         self.midgame.joining.remove(&id);
@@ -595,6 +890,10 @@ impl Host {
         }
         let bytes = self.kind().encode(m);
         if let (Some(p), Ok(bytes)) = (self.peers.get_mut(&to), bytes) {
+            if to != HOST_NET_ID && p.out.len().saturating_add(bytes.len()) > MAX_PEER_OUT_BYTES {
+                p.overflowed = true;
+                return;
+            }
             p.out.extend_from_slice(&bytes);
         }
     }
@@ -615,6 +914,11 @@ impl Host {
                 continue;
             }
             if let Some(p) = self.peers.get_mut(&to) {
+                if to != HOST_NET_ID && p.out.len().saturating_add(bytes.len()) > MAX_PEER_OUT_BYTES
+                {
+                    p.overflowed = true;
+                    continue;
+                }
                 p.out.extend_from_slice(&bytes);
             }
         }
@@ -642,6 +946,35 @@ impl Host {
 
     pub fn server(&self) -> &Server {
         &self.server
+    }
+
+    pub fn server_mut(&mut self) -> &mut Server {
+        &mut self.server
+    }
+
+    fn sim_players(&self) -> usize {
+        match self.kind() {
+            GameKind::Myth2 => {
+                let n = self.midgame.sim_players();
+                if n > 0 {
+                    n
+                } else {
+                    self.topology.joined_ids().len()
+                }
+            }
+            GameKind::Tfl => self.tfl_sim_players,
+        }
+    }
+
+    fn on_history_overflow(&mut self) {
+        if self.in_play() {
+            self.topology.set_accepting(false);
+            self.advertising = false;
+            let joining: Vec<u8> = self.midgame.joining.keys().copied().collect();
+            for id in joining {
+                self.remove(id);
+            }
+        }
     }
 
     pub fn kind(&self) -> GameKind {
@@ -794,6 +1127,27 @@ impl Host {
             self.server.set_tick_override(Some(0));
         }
         self.midgame = self.start_midgame();
+        self.game_observers.clear();
+        if self.kind() == GameKind::Myth2 {
+            let first_observer = self
+                .topology
+                .joined()
+                .find(|p| p.data.flags & FLAG_NO_TEAM_CHANGE != 0)
+                .map(|p| i32::from(p.id));
+            for p in self.topology.joined() {
+                if (p.data.flags & FLAG_NO_TEAM_CHANGE != 0
+                    || first_observer.is_some_and(|obs| p.data.team == obs))
+                    && let Ok(id) = u8::try_from(p.id)
+                {
+                    self.game_observers.insert(id);
+                }
+            }
+        }
+        self.tfl_sim_players = self
+            .topology
+            .joined()
+            .filter(|p| !self.dedicated || p.id != u16::from(HOST_NET_ID))
+            .count();
         let keep_history = self.midgame.start.is_some()
             && !self.closed
             && midgame::reopens(&self.lobby.description().parameters, self.midgame.gameplay);
@@ -998,6 +1352,9 @@ impl Host {
                 continue;
             };
             let options = self.lobby.description().parameters.options;
+            if options & game_options::COOPERATIVE == 0 {
+                self.game_observers.insert(id);
+            }
             let c = self
                 .server
                 .send_own(midgame::add_player_command(id, &record, options), now_ms);

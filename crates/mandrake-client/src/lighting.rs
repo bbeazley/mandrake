@@ -18,7 +18,7 @@ pub static DEFAULT_LIGHTING_TOML: std::sync::LazyLock<String> =
 
 pub const DEFAULT_LIGHT_INTENSITY: f32 = 1.125;
 
-pub const MAX_ACTIVE_LIGHTS: usize = 8;
+pub const MAX_ACTIVE_LIGHTS: usize = mandrake_render::MAX_LIGHTS;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LightingLayer {
@@ -71,11 +71,6 @@ impl LightingConfig {
 
     pub fn has_map(&self, mesh_tag: &str) -> bool {
         self.has_map_in(Game::Myth2, mesh_tag)
-    }
-
-    #[allow(dead_code)]
-    pub fn resolve_layer(&self, mesh_tag: &str, flags: &LightingLayer) -> LightingLayer {
-        self.resolve_layer_in(Game::Myth2, mesh_tag, flags)
     }
 }
 
@@ -351,6 +346,30 @@ mod native {
 
 pub use native::load_native;
 
+pub(crate) fn extract_torch_lights_into(
+    shadows: &[ObjectShadow],
+    sim: &Simulation,
+    frame: WorldFrame,
+    out: &mut Vec<PointLight>,
+) {
+    extract_torch_lights_with(shadows, frame, |x, y| sim.mesh_height_at(x, y), out);
+}
+
+fn extract_torch_lights_with(
+    shadows: &[ObjectShadow],
+    frame: WorldFrame,
+    height_at: impl Fn(i32, i32) -> i32,
+    out: &mut Vec<PointLight>,
+) {
+    for shadow in shadows {
+        if shadow.overlay().mode == OverlayMode::Lighten {
+            let (ox, oy) = shadow.origin();
+            let world_z = height_at(ox, oy) + 512;
+            out.push(torch_light(frame, [ox, oy, world_z]));
+        }
+    }
+}
+
 pub(crate) fn extract_static_torch_lights(
     static_shadows: &[ObjectShadow],
     sim: &Simulation,
@@ -358,15 +377,7 @@ pub(crate) fn extract_static_torch_lights(
 ) -> Vec<PointLight> {
     let mut lights = Vec::new();
     let frame = WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height);
-
-    for shadow in static_shadows {
-        let overlay = shadow.overlay();
-        if overlay.mode == OverlayMode::Lighten {
-            let world_z = sim.mesh_height_at(overlay.x, overlay.y) + 512;
-            lights.push(torch_light(frame, [overlay.x, overlay.y, world_z]));
-        }
-    }
-
+    extract_torch_lights_into(static_shadows, sim, frame, &mut lights);
     lights
 }
 
@@ -381,8 +392,8 @@ pub(crate) fn fire_light(frame: WorldFrame, engine: [i32; 3], light_intensity: f
 fn torch_light(frame: WorldFrame, engine: [i32; 3]) -> PointLight {
     let world_pos = frame.from_engine(engine.map(|c| c as f32));
     PointLight {
-        pos: [world_pos[0], world_pos[1], world_pos[2], 6.0],
-        color: [1.0, 0.65, 0.2, 1.2],
+        pos: [world_pos[0], world_pos[1], world_pos[2], 10.5],
+        color: [1.0, 0.65, 0.2, 1.35],
     }
 }
 
@@ -390,7 +401,7 @@ pub(crate) fn collect_scene_lights(
     projectile_surfaces: &[crate::projectile_local::LocalSurface],
     sprite_mgr: &ClientSpriteManager,
     mesh_tag: &MeshTag,
-    camera_eye: [f32; 3],
+    focus: [f32; 3],
     static_lights: &[PointLight],
     light_intensity: f32,
 ) -> Vec<PointLight> {
@@ -398,7 +409,7 @@ pub(crate) fn collect_scene_lights(
         projectile_surfaces,
         &sprite_mgr.local_projectile_sprites,
         WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height),
-        camera_eye,
+        focus,
         static_lights,
         light_intensity,
     )
@@ -408,7 +419,7 @@ pub(crate) fn scene_lights(
     projectile_surfaces: &[crate::projectile_local::LocalSurface],
     sprites: &crate::projectile_local::LocalSprites,
     frame: WorldFrame,
-    camera_eye: [f32; 3],
+    focus: [f32; 3],
     static_lights: &[PointLight],
     light_intensity: f32,
 ) -> Vec<PointLight> {
@@ -433,12 +444,12 @@ pub(crate) fn scene_lights(
     lights.extend_from_slice(static_lights);
 
     lights.sort_by(|a, b| {
-        let da = (a.pos[0] - camera_eye[0]).powi(2)
-            + (a.pos[1] - camera_eye[1]).powi(2)
-            + (a.pos[2] - camera_eye[2]).powi(2);
-        let db = (b.pos[0] - camera_eye[0]).powi(2)
-            + (b.pos[1] - camera_eye[1]).powi(2)
-            + (b.pos[2] - camera_eye[2]).powi(2);
+        let da = (a.pos[0] - focus[0]).powi(2)
+            + (a.pos[1] - focus[1]).powi(2)
+            + (a.pos[2] - focus[2]).powi(2);
+        let db = (b.pos[0] - focus[0]).powi(2)
+            + (b.pos[1] - focus[1]).powi(2)
+            + (b.pos[2] - focus[2]).powi(2);
         da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
     });
 
@@ -538,7 +549,85 @@ light_intensity = 2.0
 
     #[test]
     fn max_active_lights_cap() {
-        assert_eq!(MAX_ACTIVE_LIGHTS, 8);
+        assert_eq!(MAX_ACTIVE_LIGHTS, mandrake_render::MAX_LIGHTS);
+        assert_eq!(MAX_ACTIVE_LIGHTS, 16);
+    }
+
+    #[test]
+    fn extract_torch_lights_uses_origin_and_filters_lighten() {
+        use crate::unit_anim::ShadowSprite;
+        use std::sync::Arc;
+
+        let frame = WorldFrame::new(64, 64);
+        let lighten_sprite = ShadowSprite {
+            flags: 1,
+            offset_x: 40 << 16,
+            offset_y: 28 << 16,
+            width: 80,
+            height: 56,
+            pixels: Arc::from([255u8; 4]),
+        };
+        let darken_sprite = ShadowSprite {
+            flags: 0,
+            offset_x: 16 << 16,
+            offset_y: 16 << 16,
+            width: 32,
+            height: 32,
+            pixels: Arc::from([255u8; 4]),
+        };
+        let shadows = vec![
+            ObjectShadow::at((10_240, 15_360), 0x8000, &lighten_sprite),
+            ObjectShadow::at((20_480, 25_600), 0x8000, &darken_sprite),
+        ];
+
+        let mut lights = Vec::new();
+        extract_torch_lights_with(
+            &shadows,
+            frame,
+            |x, y| {
+                assert_eq!((x, y), (10_240, 15_360));
+                1024
+            },
+            &mut lights,
+        );
+
+        assert_eq!(lights.len(), 1);
+        let expected = frame.from_engine([10_240.0, 15_360.0, 1536.0]);
+        assert_eq!(
+            [lights[0].pos[0], lights[0].pos[1], lights[0].pos[2]],
+            expected
+        );
+        assert_eq!(lights[0].pos[3], 10.5);
+        assert_eq!(lights[0].color[3], 1.35);
+    }
+
+    #[test]
+    fn scene_lights_sorts_by_focus_and_caps_at_max_active_lights() {
+        let focus = [10.0, 0.0, 10.0];
+        let candidates: Vec<PointLight> = (0..24)
+            .map(|i| {
+                let d = (24 - i) as f32;
+                PointLight {
+                    pos: [focus[0] + d, 0.0, focus[2], 6.0],
+                    color: [1.0, 0.65, 0.2, 1.2],
+                }
+            })
+            .collect();
+
+        let kept = scene_lights(
+            &[],
+            &crate::projectile_local::LocalSprites::default(),
+            WorldFrame::new(64, 64),
+            focus,
+            &candidates,
+            DEFAULT_LIGHT_INTENSITY,
+        );
+
+        assert_eq!(kept.len(), MAX_ACTIVE_LIGHTS);
+        for (idx, light) in kept.iter().enumerate() {
+            let expected_x = focus[0] + (idx + 1) as f32;
+            assert!((light.pos[0] - expected_x).abs() < 1e-6);
+        }
     }
 
     #[test]

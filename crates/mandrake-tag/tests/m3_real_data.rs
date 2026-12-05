@@ -4,6 +4,9 @@ use mandrake_tag::m3::{
     M3SceneryTag, M3UnitTag, MeefTag, SkanTag, SkmdTag, SpriTag, TxstTag,
 };
 
+#[path = "../../mandrake-common/tests/support/require_data.rs"]
+mod test_data;
+
 fn fc(s: &[u8; 4]) -> FourCC {
     FourCC(*s)
 }

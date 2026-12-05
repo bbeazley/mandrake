@@ -1,89 +1,52 @@
 pub mod defs;
+pub mod env;
 pub mod grsp;
 pub mod jpeg;
 pub mod lighting;
+pub mod mesh;
+pub mod plugins;
 pub mod skan;
 pub mod skmd;
 pub mod spri;
 pub mod txst;
+pub mod writer;
 
 pub use defs::{
     M3_MARKER_TYPE_LOCAL_PROJ_GROUP, M3_MARKER_TYPE_PROJECTILE, M3LpgrTag, M3MeshHeader, M3MeshTag,
     M3MonsterVisuals, M3ProjectileTag, M3SceneryTag, M3UnitTag,
 };
+pub use env::{M3AmsoTag, M3MediTag, M3MediTexLayer, M3TempTag, M3TextTag, M3WindTag};
 pub use grsp::{GrspSlot, GrspTag};
 pub use jpeg::{
-    DecodedJpeg, M3JpegTag, MAX_JPEG_DIMENSION, decode_jfif_luma, decode_jfif_rgb, decode_jfif_rgba,
+    DecodedJpeg, M3JpegTag, MAX_JPEG_DIMENSION, decode_jfif_luma, decode_jfif_rgb,
+    decode_jfif_rgba, encode_jfif_luma, encode_jfif_rgb,
 };
 pub use lighting::{GlliTag, LoliTag, MeefTag};
+pub use mesh::{M3_MAX_SUBMESH_DIM, M3EditableMesh, M3MarkerExtra};
+pub use plugins::{
+    M3_BALLISTIC_PLUGIN, M3_BASE_ARCHIVES, M3_PATCH_ARCHIVE, M3PluginInfo, M3TagFiles,
+    m3_ballistic_plugin, m3_entry_tag_display_name, m3_entry_tags, m3_installed_plugins,
+    m3_local_archive, m3_read_entry_tags, m3_tag_files, m3_tag_files_with_plugins,
+    open_m3_tag_files, open_m3_tags, open_m3_tags_with_plugins, read_loose_m3_tag,
+};
 pub use skan::{
     SkanAnimation, SkanBone, SkanBonePose, SkanFrame, SkanState, SkanStateAnim, SkanTag,
 };
 pub use skmd::{SkmdBone, SkmdGroupDesc, SkmdPart, SkmdTag};
 pub use spri::{SpriAnimation, SpriLayer, SpriTag};
-pub use txst::{TxstFormat, TxstStack, TxstTag, TxstTexture};
+pub use txst::{
+    M3_TERRAIN_TILE_INNER, M3_TERRAIN_TILE_SIZE, TxstFormat, TxstStack, TxstTag, TxstTexture,
+    collapse_terrain_detail, slice_colormap_to_txst,
+};
+pub use writer::{
+    build_m3_entry_tags_from_tags, build_m3_plugin, collect_m3_dependencies, m3_crc32,
+    m3_crc32_update, make_m3_entry_tag, save_loose_m3_tag, write_loose_m3_tag,
+};
 
-use std::path::{Path, PathBuf};
-
-use mandrake_common::M2Error;
-
-use crate::TagArchive;
-use crate::header::SBMonoHeader;
-
-pub const M3_BASE_ARCHIVES: [&str; 4] = [
-    "small_localized.tag",
-    "large_localized.tag",
-    "large.tag",
-    "small.tag",
-];
-
-pub const M3_PATCH_ARCHIVE: &str = "ffPatch.tag";
-
-fn is_dng2_archive(path: &Path) -> bool {
-    let vfs = mandrake_common::game_vfs();
-    let s = path.to_string_lossy();
-    if !vfs.is_file(&s) {
-        return false;
-    }
-    vfs.open_reader(&s)
-        .ok()
-        .and_then(|mut f| SBMonoHeader::read(&mut f).ok())
-        .is_some_and(|h| {
-            h.signature == SBMonoHeader::SIG_DNG2 || h.signature == SBMonoHeader::SIG_MTH2
-        })
-}
+use std::path::Path;
 
 pub fn is_m3_data_dir(game_dir: &Path) -> bool {
-    is_dng2_archive(&game_dir.join("tags").join("small.tag"))
-}
-
-pub fn m3_tag_files(game_dir: &Path) -> Vec<PathBuf> {
-    let tags = game_dir.join("tags");
-    let mut paths: Vec<PathBuf> = M3_BASE_ARCHIVES
-        .iter()
-        .map(|name| tags.join(name))
-        .filter(|p| is_dng2_archive(p))
-        .collect();
-
-    let patch = game_dir.join("plugins").join(M3_PATCH_ARCHIVE);
-    if is_dng2_archive(&patch) {
-        paths.push(patch);
-    }
-    paths
-}
-
-pub fn open_m3_tags(game_dir: &Path) -> Result<TagArchive, M2Error> {
-    let mut files = m3_tag_files(game_dir).into_iter();
-    let first = files.next().ok_or_else(|| {
-        M2Error::TagParse(format!(
-            "no Myth III .tag archives found in {}",
-            game_dir.display()
-        ))
-    })?;
-    let vfs = mandrake_common::game_vfs();
-    let open = |p: &Path| TagArchive::open(vfs, &p.to_string_lossy());
-    let overrides = files.map(|p| open(&p)).collect::<Result<Vec<_>, _>>()?;
-    Ok(open(&first)?.with_overrides(overrides))
+    plugins::is_dng2_archive(&game_dir.join("tags").join("small.tag"))
 }
 
 pub(crate) fn be_f32(data: &[u8], offset: usize) -> Option<f32> {

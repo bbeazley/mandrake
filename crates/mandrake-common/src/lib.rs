@@ -11,12 +11,17 @@ use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
 pub mod data_dirs;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod desktop;
 pub mod game_options;
 pub mod legacy_config;
 pub mod mac_roman;
 pub mod stop;
+pub mod user_dirs;
+pub mod world;
 
 pub use stop::Stop;
+pub use world::{ChannelObject, LocalRandom, ObjectPlace, WorldPoint};
 
 /// Common error types for the Myth II engine.
 #[derive(Debug, Error)]

@@ -19,6 +19,12 @@ pub(crate) const EXTENSIONS: [&str; 3] = ["mov", "smk", "mpg"];
 const CHANNEL: usize = 7;
 const LEAD_FRAMES: usize = 8;
 
+fn lead_frames(frame_micros: u32) -> usize {
+    const TARGET_LEAD_MICROS: u32 = 500_000;
+    const MAX_LEAD_FRAMES: usize = 16;
+    (TARGET_LEAD_MICROS.div_ceil(frame_micros.max(1)) as usize).clamp(LEAD_FRAMES, MAX_LEAD_FRAMES)
+}
+
 pub(crate) fn candidates(game_dir: &Path, name: &str) -> Vec<PathBuf> {
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     EXTENSIONS
@@ -115,11 +121,69 @@ struct Decoded {
     sound: Vec<Arc<SoundBuffer>>,
 }
 
-fn sound_of(chunk: &mandrake_smacker::AudioChunk, device_rate: u32) -> Option<Arc<SoundBuffer>> {
-    let samples = chunk.samples.to_i16();
-    let buffer =
-        SoundBuffer::from_pcm16_interleaved(u16::from(chunk.channels), chunk.sample_rate, samples)?;
-    let buffer = if chunk.sample_rate == device_rate || device_rate == 0 {
+#[derive(Clone, Copy)]
+enum CutsceneFormat {
+    Smacker,
+    Mov,
+}
+
+struct FilmInfo {
+    format: CutsceneFormat,
+    schedule: Schedule,
+    size: (u32, u32),
+    stored: (u32, u32),
+    fps: f64,
+    rows_doubled: bool,
+}
+
+fn open_film(data: &[u8]) -> Result<FilmInfo, String> {
+    match mandrake_smacker::Smacker::open(data) {
+        Ok(smk) => {
+            let header = smk.header();
+            Ok(FilmInfo {
+                format: CutsceneFormat::Smacker,
+                schedule: Schedule {
+                    frame_micros: header.frame_micros,
+                    frame_count: header.frame_count,
+                },
+                size: display_size(header),
+                stored: (header.width, header.height),
+                fps: header.fps(),
+                rows_doubled: header.y_doubled || header.y_interlaced,
+            })
+        }
+        Err(smk_err) => match mandrake_mov::Mov::open(data) {
+            Ok(mov) => {
+                mov.validate_codecs().map_err(|e| e.to_string())?;
+                let header = mov.header();
+                Ok(FilmInfo {
+                    format: CutsceneFormat::Mov,
+                    schedule: Schedule {
+                        frame_micros: header.frame_micros,
+                        frame_count: header.frame_count,
+                    },
+                    size: (header.width, header.height),
+                    stored: (header.width, header.height),
+                    fps: header.fps(),
+                    rows_doubled: false,
+                })
+            }
+            Err(mandrake_mov::MovError::BadFormat(reason)) => {
+                Err(format!("{smk_err}; invalid MOV container: {reason}"))
+            }
+            Err(mov_err) => Err(mov_err.to_string()),
+        },
+    }
+}
+
+fn pcm16_sound(
+    channels: u8,
+    sample_rate: u32,
+    samples: Vec<i16>,
+    device_rate: u32,
+) -> Option<Arc<SoundBuffer>> {
+    let buffer = SoundBuffer::from_pcm16_interleaved(u16::from(channels), sample_rate, samples)?;
+    let buffer = if sample_rate == device_rate || device_rate == 0 {
         buffer
     } else {
         mandrake_audio::resample_buffer(&buffer, device_rate)
@@ -127,8 +191,26 @@ fn sound_of(chunk: &mandrake_smacker::AudioChunk, device_rate: u32) -> Option<Ar
     Some(Arc::new(buffer))
 }
 
-fn decode(data: Vec<u8>, device_rate: Option<u32>, out: SyncSender<Decoded>) {
-    let Ok(smk) = mandrake_smacker::Smacker::open(&data) else {
+fn decode(
+    format: CutsceneFormat,
+    data: Vec<u8>,
+    device_rate: Option<u32>,
+    out: SyncSender<Decoded>,
+    recycle: Receiver<Vec<u8>>,
+) {
+    match format {
+        CutsceneFormat::Smacker => decode_smacker(&data, device_rate, out, recycle),
+        CutsceneFormat::Mov => decode_mov(&data, device_rate, out, recycle),
+    }
+}
+
+fn decode_smacker(
+    data: &[u8],
+    device_rate: Option<u32>,
+    out: SyncSender<Decoded>,
+    recycle: Receiver<Vec<u8>>,
+) {
+    let Ok(smk) = mandrake_smacker::Smacker::open(data) else {
         return;
     };
     let mut decoder = smk.decoder();
@@ -146,18 +228,99 @@ fn decode(data: Vec<u8>, device_rate: Option<u32>, out: SyncSender<Decoded>) {
                 .audio
                 .iter()
                 .take(1)
-                .filter_map(|chunk| sound_of(chunk, rate))
+                .filter_map(|chunk| {
+                    pcm16_sound(
+                        chunk.channels,
+                        chunk.sample_rate,
+                        chunk.samples.to_i16(),
+                        rate,
+                    )
+                })
                 .collect()
         });
+        let mut rgba = recycle.try_recv().unwrap_or_default();
+        decoder.rgba_into(&mut rgba);
         let decoded = Decoded {
             index: frame.index,
-            rgba: decoder.rgba(),
+            rgba,
             sound,
         };
         if out.send(decoded).is_err() {
             return;
         }
     }
+}
+
+fn decode_mov(
+    data: &[u8],
+    device_rate: Option<u32>,
+    out: SyncSender<Decoded>,
+    recycle: Receiver<Vec<u8>>,
+) {
+    let Ok(mov) = mandrake_mov::Mov::open(data) else {
+        return;
+    };
+    let Ok(mut decoder) = mov.decoder() else {
+        return;
+    };
+    loop {
+        let mut rgba = recycle.try_recv().unwrap_or_default();
+        let frame = match decoder.next_frame_into(&mut rgba) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return,
+            Err(e) => {
+                warn!("cutscene: frame {}: {e}", decoder.position());
+                return;
+            }
+        };
+        let sound = device_rate.map_or_else(Vec::new, |rate| {
+            frame
+                .audio
+                .into_iter()
+                .filter_map(|chunk| {
+                    pcm16_sound(chunk.channels, chunk.sample_rate, chunk.samples, rate)
+                })
+                .collect()
+        });
+        let decoded = Decoded {
+            index: frame.index,
+            rgba,
+            sound,
+        };
+        if out.send(decoded).is_err() {
+            return;
+        }
+    }
+}
+
+fn validate_frame_upload(
+    stored: (u32, u32),
+    display: (u32, u32),
+    rgba_len: usize,
+    max_texture_dim: u32,
+) -> Result<(), String> {
+    let (w, h) = stored;
+    if w == 0 || h == 0 || display.0 == 0 || display.1 == 0 {
+        return Err(format!(
+            "zero dimensions stored={w}x{h} display={}x{}",
+            display.0, display.1
+        ));
+    }
+    if w.max(h) > max_texture_dim || display.0.max(display.1) > max_texture_dim {
+        return Err(format!(
+            "dimensions stored={w}x{h} display={}x{} exceed max texture dimension {max_texture_dim}",
+            display.0, display.1
+        ));
+    }
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4));
+    if expected != Some(rgba_len) {
+        return Err(format!(
+            "RGBA byte count {rgba_len} does not match stored {w}x{h}"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -198,7 +361,9 @@ pub(crate) struct Cutscene {
     size: (u32, u32),
     stored: (u32, u32),
     frames: Receiver<Decoded>,
+    recycle: SyncSender<Vec<u8>>,
     ahead: VecDeque<Decoded>,
+    lead_frames: usize,
     showing: Option<(u32, Vec<u8>)>,
     started: Option<Instant>,
     decoder_done: bool,
@@ -225,7 +390,7 @@ impl Cutscene {
                     if !warned {
                         let file = path.file_name().map(|f| f.to_string_lossy().into_owned());
                         warn!(
-                            "Warning: Failed to play cutscene '{}' using mandrake-smacker ({e}).",
+                            "Warning: Failed to play cutscene '{}' ({e}).",
                             file.unwrap_or_default()
                         );
                         warned = true;
@@ -245,7 +410,7 @@ impl Cutscene {
         match Self::start_data(Path::new(name), data, link, hd) {
             Ok(cutscene) => Some(cutscene),
             Err(e) => {
-                warn!("Warning: Failed to play cutscene '{name}' using mandrake-smacker ({e}).");
+                warn!("Warning: Failed to play cutscene '{name}' ({e}).");
                 None
             }
         }
@@ -267,15 +432,19 @@ impl Cutscene {
         link: Option<AudioLink>,
         hd: HdLookup,
     ) -> Result<Self, String> {
-        let header = mandrake_smacker::Smacker::open(&data)
-            .map_err(|e| e.to_string())?
-            .header()
-            .clone();
+        let info = open_film(&data)?;
+        let hd = match info.format {
+            CutsceneFormat::Smacker => hd,
+            CutsceneFormat::Mov => HdLookup::Off,
+        };
+        let lead = lead_frames(info.schedule.frame_micros);
         let device_rate = link.as_ref().map(|link| link.audio.device_rate());
-        let (send, frames) = sync_channel(LEAD_FRAMES);
+        let (send, frames) = sync_channel(lead);
+        let (recycle, recycle_rx) = sync_channel(lead + 2);
+        let format = info.format;
         std::thread::Builder::new()
             .name("cutscene".to_owned())
-            .spawn(move || decode(data, device_rate, send))
+            .spawn(move || decode(format, data, device_rate, send, recycle_rx))
             .map_err(|e| e.to_string())?;
         if let Some(link) = &link {
             link.audio.channel_stop(CHANNEL);
@@ -284,11 +453,11 @@ impl Cutscene {
         info!(
             "cutscene: {} ({}x{}, {} frames at {:.2} fps{})",
             path.display(),
-            header.width,
-            header.height,
-            header.frame_count,
-            header.fps(),
-            if header.y_doubled || header.y_interlaced {
+            info.stored.0,
+            info.stored.1,
+            info.schedule.frame_count,
+            info.fps,
+            if info.rows_doubled {
                 ", rows doubled"
             } else {
                 ""
@@ -300,17 +469,16 @@ impl Cutscene {
             #[cfg(not(target_arch = "wasm32"))]
             hd: match hd {
                 HdLookup::Off => None,
-                HdLookup::File(hd_path) => Self::start_hd(hd_path, header.frame_count),
+                HdLookup::File(hd_path) => Self::start_hd(hd_path, info.schedule.frame_count),
             },
             path: path.to_path_buf(),
-            schedule: Schedule {
-                frame_micros: header.frame_micros,
-                frame_count: header.frame_count,
-            },
-            size: display_size(&header),
-            stored: (header.width, header.height),
+            schedule: info.schedule,
+            size: info.size,
+            stored: info.stored,
             frames,
+            recycle,
             ahead: VecDeque::new(),
+            lead_frames: lead,
             showing: None,
             started: None,
             decoder_done: false,
@@ -463,7 +631,7 @@ impl Cutscene {
     }
 
     fn fill(&mut self) {
-        while !self.decoder_done && self.ahead.len() < LEAD_FRAMES {
+        while !self.decoder_done && self.ahead.len() < self.lead_frames {
             match self.frames.try_recv() {
                 Ok(frame) => {
                     if let Some(link) = &self.link {
@@ -508,7 +676,9 @@ impl Cutscene {
                 break;
             }
             let frame = self.ahead.pop_front().expect("front was there");
-            self.showing = Some((frame.index, frame.rgba));
+            if let Some((_, old_rgba)) = self.showing.replace((frame.index, frame.rgba)) {
+                let _ = self.recycle.try_send(old_rgba);
+            }
         }
         if self.decoder_done
             && self.ahead.is_empty()
@@ -554,12 +724,18 @@ impl Cutscene {
         if let Some(hd) = &mut self.hd {
             hd.stream.attach(device, queue);
         }
-        let Some((index, rgba)) = &self.showing else {
+        let Some((_, rgba)) = &self.showing else {
             return;
         };
+        let max_dim = device.limits().max_texture_dimension_2d;
+        if let Err(reason) = validate_frame_upload(self.stored, self.size, rgba.len(), max_dim) {
+            warn!("cutscene: {} invalid frame ({reason})", self.path.display());
+            self.finish();
+            return;
+        }
         let started = Instant::now();
         let (w, h) = self.stored;
-        let gpu = self.gpu.get_or_insert_with(|| {
+        self.gpu.get_or_insert_with(|| {
             let overlay = OverlayRenderer::new(device, format);
             let image = overlay.create_image(device, queue, w, h, rgba);
             FilmGpu {
@@ -574,28 +750,45 @@ impl Cutscene {
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut hd_shows = false;
         #[cfg(not(target_arch = "wasm32"))]
+        let mut hd_bad_dim = None;
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(hd) = &mut self.hd
             && let Some(frame) = &hd.frame
         {
-            size = hd_display_size(frame.size, self.stored, self.size);
-            hd_shows = true;
-            if hd.fresh
-                && let Some(layout) = hd.stream.layout()
-            {
-                let t = Instant::now();
-                let hd_gpu = hd
-                    .gpu
-                    .get_or_insert_with(|| HdGpu::new(device, gpu.scaler.format, layout));
-                let layer = gpu.scaler.layer_view(device, frame.size);
-                hd_gpu.draw(encoder, layer, frame);
-                hd.fresh = false;
-                gpu.drawn = None;
-                let spent = t.elapsed();
-                hd.uploads += 1;
-                hd.upload_total += spent;
-                hd.upload_max = hd.upload_max.max(spent);
+            if frame.size.0 == 0 || frame.size.1 == 0 || frame.size.0.max(frame.size.1) > max_dim {
+                hd_bad_dim = Some(frame.size);
+            } else {
+                let gpu = self.gpu.as_mut().expect("initialized above");
+                size = hd_display_size(frame.size, self.stored, self.size);
+                hd_shows = true;
+                if hd.fresh
+                    && let Some(layout) = hd.stream.layout()
+                {
+                    let t = Instant::now();
+                    let hd_gpu = hd
+                        .gpu
+                        .get_or_insert_with(|| HdGpu::new(device, gpu.scaler.format, layout));
+                    let layer = gpu.scaler.layer_view(device, frame.size);
+                    hd_gpu.draw(encoder, layer, frame);
+                    hd.fresh = false;
+                    gpu.drawn = None;
+                    let spent = t.elapsed();
+                    hd.uploads += 1;
+                    hd.upload_total += spent;
+                    hd.upload_max = hd.upload_max.max(spent);
+                }
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((hd_w, hd_h)) = hd_bad_dim {
+            self.drop_hd(&format!(
+                "HD frame {hd_w}x{hd_h} exceeds max texture dimension {max_dim}"
+            ));
+        }
+        let Some((index, rgba)) = &self.showing else {
+            return;
+        };
+        let gpu = self.gpu.as_mut().expect("initialized above");
         if !hd_shows && gpu.drawn != Some(*index) {
             OverlayRenderer::update_image(queue, &gpu.image, rgba);
             let mut draw = OverlayDraw::at(OverlayLayer::Dialog, &gpu.image, 0, 0, 0xff);
@@ -732,7 +925,9 @@ mod tests {
             size: (1, 1),
             stored: (1, 1),
             frames,
+            recycle: sync_channel(4).0,
             ahead: VecDeque::new(),
+            lead_frames: LEAD_FRAMES,
             showing: None,
             started: None,
             decoder_done: false,
@@ -754,5 +949,202 @@ mod tests {
 
         film.update(t0 + Duration::from_millis(140));
         assert!(film.is_over());
+    }
+
+    #[test]
+    fn lead_frames_scales_with_frame_rate() {
+        assert_eq!(lead_frames(66_660), 8);
+        assert_eq!(lead_frames(33_367), 15);
+        assert_eq!(lead_frames(16_667), 16);
+        assert_eq!(lead_frames(100_000), 8);
+    }
+
+    fn synthetic_mov_with_video_codec(codec: &[u8; 4]) -> Vec<u8> {
+        let atom = |fourcc: &[u8; 4], body: &[u8]| {
+            let mut out = Vec::with_capacity(8 + body.len());
+            out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(body);
+            out
+        };
+        let full_atom = |fourcc: &[u8; 4], body: &[u8]| {
+            let mut full = Vec::with_capacity(4 + body.len());
+            full.extend_from_slice(&[0u8; 4]);
+            full.extend_from_slice(body);
+            atom(fourcc, &full)
+        };
+
+        let mdat = atom(b"mdat", &[0xAA; 4]);
+
+        let mut mvhd_body = vec![0u8; 96];
+        mvhd_body[8..12].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd_body[12..16].copy_from_slice(&33u32.to_be_bytes());
+        let mvhd = full_atom(b"mvhd", &mvhd_body);
+
+        let mut tkhd_body = vec![0u8; 80];
+        tkhd_body[8..12].copy_from_slice(&1u32.to_be_bytes());
+        tkhd_body[72..76].copy_from_slice(&(16u32 << 16).to_be_bytes());
+        tkhd_body[76..80].copy_from_slice(&(16u32 << 16).to_be_bytes());
+        let tkhd = full_atom(b"tkhd", &tkhd_body);
+
+        let mut mdhd_body = vec![0u8; 20];
+        mdhd_body[8..12].copy_from_slice(&30u32.to_be_bytes());
+        mdhd_body[12..16].copy_from_slice(&1u32.to_be_bytes());
+        let mdhd = full_atom(b"mdhd", &mdhd_body);
+
+        let mut hdlr_body = vec![0u8; 20];
+        hdlr_body[0..4].copy_from_slice(b"mhlr");
+        hdlr_body[4..8].copy_from_slice(b"vide");
+        let hdlr = full_atom(b"hdlr", &hdlr_body);
+
+        let mut entry = vec![0u8; 86];
+        entry[0..4].copy_from_slice(&86u32.to_be_bytes());
+        entry[4..8].copy_from_slice(codec);
+        entry[32..34].copy_from_slice(&16u16.to_be_bytes());
+        entry[34..36].copy_from_slice(&16u16.to_be_bytes());
+        let mut stsd_body = Vec::with_capacity(4 + entry.len());
+        stsd_body.extend_from_slice(&1u32.to_be_bytes());
+        stsd_body.extend_from_slice(&entry);
+        let stsd = full_atom(b"stsd", &stsd_body);
+
+        let mut stts_body = Vec::new();
+        stts_body.extend_from_slice(&1u32.to_be_bytes());
+        stts_body.extend_from_slice(&1u32.to_be_bytes());
+        stts_body.extend_from_slice(&1u32.to_be_bytes());
+        let stts = full_atom(b"stts", &stts_body);
+
+        let mut stsc_body = Vec::new();
+        stsc_body.extend_from_slice(&1u32.to_be_bytes());
+        stsc_body.extend_from_slice(&1u32.to_be_bytes());
+        stsc_body.extend_from_slice(&1u32.to_be_bytes());
+        stsc_body.extend_from_slice(&1u32.to_be_bytes());
+        let stsc = full_atom(b"stsc", &stsc_body);
+
+        let mut stsz_body = Vec::new();
+        stsz_body.extend_from_slice(&4u32.to_be_bytes());
+        stsz_body.extend_from_slice(&1u32.to_be_bytes());
+        let stsz = full_atom(b"stsz", &stsz_body);
+
+        let mut stco_body = Vec::new();
+        stco_body.extend_from_slice(&1u32.to_be_bytes());
+        stco_body.extend_from_slice(&8u32.to_be_bytes());
+        let stco = full_atom(b"stco", &stco_body);
+
+        let mut stbl_body = Vec::new();
+        for table in [stsd, stts, stsc, stsz, stco] {
+            stbl_body.extend_from_slice(&table);
+        }
+        let minf = atom(b"minf", &atom(b"stbl", &stbl_body));
+
+        let mut mdia_body = Vec::new();
+        mdia_body.extend_from_slice(&mdhd);
+        mdia_body.extend_from_slice(&hdlr);
+        mdia_body.extend_from_slice(&minf);
+        let mdia = atom(b"mdia", &mdia_body);
+
+        let mut trak_body = Vec::new();
+        trak_body.extend_from_slice(&tkhd);
+        trak_body.extend_from_slice(&mdia);
+        let trak = atom(b"trak", &trak_body);
+
+        let mut moov_body = Vec::new();
+        moov_body.extend_from_slice(&mvhd);
+        moov_body.extend_from_slice(&trak);
+        let moov = atom(b"moov", &moov_body);
+
+        let mut file = mdat;
+        file.extend_from_slice(&moov);
+        file
+    }
+
+    #[test]
+    fn corrupt_and_unsupported_mov_skip_cleanly() {
+        let corrupt = b"\x00\x00\x00\x18ftypqt  \x00\x00\x00\x00truncated".to_vec();
+        assert!(Cutscene::from_data("corrupt.mov", corrupt, None, HdLookup::Off).is_none());
+
+        let unsupported = synthetic_mov_with_video_codec(b"SVQ3");
+        let parsed = mandrake_mov::Mov::open(&unsupported).unwrap();
+        assert!(matches!(
+            parsed.validate_codecs(),
+            Err(mandrake_mov::MovError::Unsupported(_))
+        ));
+        assert!(matches!(
+            parsed.decoder(),
+            Err(mandrake_mov::MovError::Unsupported(_))
+        ));
+        assert!(
+            Cutscene::from_data("unsupported.mov", unsupported.clone(), None, HdLookup::Off)
+                .is_none()
+        );
+
+        let dir = std::env::temp_dir().join(format!("m2-cutscene-mov-skip-{}", std::process::id()));
+        let folder = dir.join(FOLDER);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("intro.mov"), &unsupported).unwrap();
+        std::fs::write(folder.join("intro.smk"), b"not-smacker").unwrap();
+        assert!(Cutscene::open(&dir, "intro", None, false).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn frame_upload_guard_rejects_mismatched_rgba_and_oversized_dims() {
+        assert!(validate_frame_upload((16, 16), (16, 16), 16 * 16 * 4, 2048).is_ok());
+        assert!(validate_frame_upload((16, 16), (16, 16), 16 * 16 * 4 - 4, 2048).is_err());
+        assert!(validate_frame_upload((16, 16), (16, 16), 16 * 16 * 4 + 4, 2048).is_err());
+        assert!(validate_frame_upload((0, 16), (16, 16), 0, 2048).is_err());
+        assert!(validate_frame_upload((16, 16), (16, 0), 16 * 16 * 4, 2048).is_err());
+        assert!(validate_frame_upload((4096, 16), (4096, 16), 4096 * 16 * 4, 2048).is_err());
+        assert!(validate_frame_upload((16, 16), (16, 4096), 16 * 16 * 4, 2048).is_err());
+    }
+
+    #[test]
+    fn replaced_showing_buffer_is_returned_on_recycle_channel() {
+        let (send, frames) = sync_channel(4);
+        let (recycle_tx, recycle_rx) = sync_channel(4);
+        let buf0 = vec![1u8; 16];
+        let buf0_ptr = buf0.as_ptr();
+        send.send(Decoded {
+            index: 0,
+            rgba: buf0,
+            sound: Vec::new(),
+        })
+        .unwrap();
+        send.send(Decoded {
+            index: 1,
+            rgba: vec![2u8; 16],
+            sound: Vec::new(),
+        })
+        .unwrap();
+        drop(send);
+
+        let mut film = Cutscene {
+            path: PathBuf::from("recycle.mov"),
+            schedule: Schedule {
+                frame_count: 2,
+                ..FILM_FPS15
+            },
+            size: (2, 2),
+            stored: (2, 2),
+            frames,
+            recycle: recycle_tx,
+            ahead: VecDeque::new(),
+            lead_frames: LEAD_FRAMES,
+            showing: None,
+            started: None,
+            decoder_done: false,
+            over: false,
+            link: None,
+            gpu: None,
+            cost: Cost::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            hd: None,
+        };
+        let t0 = Instant::now();
+        film.update(t0);
+        assert!(recycle_rx.try_recv().is_err());
+
+        film.update(t0 + Duration::from_millis(70));
+        let recycled = recycle_rx.try_recv().expect("frame 0 buffer recycled");
+        assert_eq!(recycled.as_ptr(), buf0_ptr);
     }
 }

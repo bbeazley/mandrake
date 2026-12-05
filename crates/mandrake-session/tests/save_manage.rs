@@ -244,7 +244,10 @@ fn paused(s: &Session) -> mandrake_session::Paused {
 
 fn saved_then_quit(game: &Path, name: &str) -> Session {
     let mut s = at_menu(game);
-    s.act(Action::NewGame { all_levels: false });
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
     s.act(Action::StartLevel);
     s.act(Action::BriefingDone);
     s.game_event(GameEvent::Loaded);

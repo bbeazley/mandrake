@@ -3,6 +3,8 @@ use bytemuck::{Pod, Zeroable};
 
 pub const BILLBOARD_FLAG_FLIP_X: u32 = 1 << 0;
 
+pub const BILLBOARD_FLAG_FIRE_SMOKE: u32 = 1 << 1;
+
 pub const BILLBOARD_FLAG_INTERFACE_RECT: u32 = 1 << 2;
 
 pub const BILLBOARD_FLAG_CYLINDRICAL: u32 = 1 << 3;
@@ -10,6 +12,12 @@ pub const BILLBOARD_FLAG_CYLINDRICAL: u32 = 1 << 3;
 pub const BILLBOARD_FLAG_CENTERED: u32 = 1 << 4;
 
 pub const BILLBOARD_FLAG_FACING_ARROW: u32 = 1 << 5;
+
+pub const BILLBOARD_FLAG_FIRE_FLAME: u32 = 1 << 6;
+
+pub const BILLBOARD_FLAG_FIRE_EXPLOSION: u32 = 1 << 7;
+
+pub const BILLBOARD_FLAG_FIRE_ANY: u32 = BILLBOARD_FLAG_FIRE_FLAME | BILLBOARD_FLAG_FIRE_EXPLOSION;
 
 pub const BILLBOARD_FLAG_CONNECTOR: u32 = 256;
 
@@ -659,6 +667,51 @@ pub fn frame_cell_size(w: u32, h: u32) -> (u32, u32) {
     (cw, ch)
 }
 
+pub fn fit_frame_size_to_cell_limit(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    let w = w.max(1);
+    let h = h.max(1);
+    let limit = max_dim.max(1);
+    let (cw, ch) = frame_cell_size(w, h);
+    if cw <= limit && ch <= limit {
+        return (w, h);
+    }
+    let (min_cw, min_ch) = frame_cell_size(1, 1);
+    if min_cw > limit || min_ch > limit {
+        return (1, 1);
+    }
+    let max_side = u64::from(w.max(h));
+    let mut lo = 1u64;
+    let mut hi = max_side;
+    let mut best = (1u32, 1u32);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let fw = ((u64::from(w) * mid) / max_side).max(1) as u32;
+        let fh = ((u64::from(h) * mid) / max_side).max(1) as u32;
+        let (mcw, mch) = frame_cell_size(fw, fh);
+        if mcw <= limit && mch <= limit {
+            best = (fw, fh);
+            lo = mid + 1;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    best
+}
+
+fn fit_cell_to_limit(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    let w = w.max(1);
+    let h = h.max(1);
+    let limit = max_dim.max(1);
+    if w <= limit && h <= limit {
+        return (w, h);
+    }
+    let max_side = u64::from(w.max(h));
+    let lim = u64::from(limit);
+    let nw = ((u64::from(w) * lim) / max_side).clamp(1, lim) as u32;
+    let nh = ((u64::from(h) * lim) / max_side).clamp(1, lim) as u32;
+    (nw, nh)
+}
+
 pub fn sprite_quad_growth(extent: i32, texels: i32) -> i32 {
     (extent / texels.max(1)) / 2
 }
@@ -945,14 +998,33 @@ pub fn pack_shelves_sharded(
     page_height: u32,
     max_shard_bytes: u64,
 ) -> ShardedAtlasLayout {
-    let normal_w = page_width.max(1);
-    let normal_h = page_height.max(1);
+    pack_shelves_sharded_with_limits(
+        sizes,
+        page_width,
+        page_height,
+        u32::MAX,
+        max_shard_bytes,
+        ATLAS_MAX_ARRAY_LAYERS,
+    )
+}
+
+pub fn pack_shelves_sharded_with_limits(
+    sizes: &[(u32, u32)],
+    page_width: u32,
+    page_height: u32,
+    max_dim: u32,
+    max_shard_bytes: u64,
+    max_layers: u32,
+) -> ShardedAtlasLayout {
+    let max_dim = max_dim.max(1);
+    let max_layers = max_layers.max(1);
+    let normal_w = page_width.clamp(1, max_dim);
+    let normal_h = page_height.clamp(1, max_dim);
     let layer_bytes = u64::from(normal_w)
         .saturating_mul(u64::from(normal_h))
         .saturating_mul(4)
         .max(1);
-    let max_normal_layers =
-        (max_shard_bytes / layer_bytes).clamp(1, u64::from(ATLAS_MAX_ARRAY_LAYERS)) as u32;
+    let max_normal_layers = (max_shard_bytes / layer_bytes).clamp(1, u64::from(max_layers)) as u32;
 
     struct NormalCursor {
         shard: usize,
@@ -966,7 +1038,8 @@ pub fn pack_shelves_sharded(
     let mut placements = Vec::with_capacity(sizes.len());
     let mut cursor: Option<NormalCursor> = None;
 
-    for &(w, h) in sizes {
+    for &(raw_w, raw_h) in sizes {
+        let (w, h) = fit_cell_to_limit(raw_w, raw_h, max_dim);
         if w > normal_w || h > normal_h {
             let shard = shards.len() as u32;
             shards.push(AtlasShardSpec {
@@ -1067,6 +1140,15 @@ pub fn sharded_atlas_layout(
     max_dim: u32,
     max_shard_bytes: u64,
 ) -> ShardedAtlasLayout {
+    sharded_atlas_layout_with_limits(sizes, max_dim, max_shard_bytes, ATLAS_MAX_ARRAY_LAYERS)
+}
+
+pub fn sharded_atlas_layout_with_limits(
+    sizes: &[(u32, u32)],
+    max_dim: u32,
+    max_shard_bytes: u64,
+    max_layers: u32,
+) -> ShardedAtlasLayout {
     if sizes.is_empty() {
         return ShardedAtlasLayout {
             shards: vec![AtlasShardSpec {
@@ -1078,7 +1160,24 @@ pub fn sharded_atlas_layout(
         };
     }
 
-    let widest = sizes.iter().map(|s| s.0).max().unwrap_or(1);
+    let max_dim = max_dim.max(1);
+    let max_layers = max_layers.max(1);
+    let normalized: std::borrow::Cow<'_, [(u32, u32)]> = if sizes
+        .iter()
+        .any(|&(w, h)| w == 0 || h == 0 || w > max_dim || h > max_dim)
+    {
+        std::borrow::Cow::Owned(
+            sizes
+                .iter()
+                .map(|&(w, h)| fit_cell_to_limit(w, h, max_dim))
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(sizes)
+    };
+    let sizes = normalized.as_ref();
+
+    let widest = sizes.iter().map(|s| s.0).max().unwrap_or(1).min(max_dim);
     let start = 1024u32.min(max_dim).max(widest);
     let widths = || {
         let mut width = start;
@@ -1090,7 +1189,7 @@ pub fn sharded_atlas_layout(
             width = if w >= max_dim {
                 0
             } else {
-                (w * 2).min(max_dim.max(widest))
+                w.saturating_mul(2).min(max_dim)
             };
             Some(w)
         })
@@ -1101,7 +1200,10 @@ pub fn sharded_atlas_layout(
             height: layout.height,
             layers: layout.layers,
         };
-        layout.height <= max_dim && spec.estimated_bytes() <= max_shard_bytes
+        layout.width <= max_dim
+            && layout.height <= max_dim
+            && layout.layers <= max_layers
+            && spec.estimated_bytes() <= max_shard_bytes
     };
     let into_single_shard = |layout: AtlasLayout| ShardedAtlasLayout {
         shards: vec![AtlasShardSpec {
@@ -1138,7 +1240,7 @@ pub fn sharded_atlas_layout(
 
     let page_w = ATLAS_PAGE_CAP.min(max_dim);
     let page_h = ATLAS_PAGE_CAP.min(max_dim);
-    pack_shelves_sharded(sizes, page_w, page_h, max_shard_bytes)
+    pack_shelves_sharded_with_limits(sizes, page_w, page_h, max_dim, max_shard_bytes, max_layers)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1151,13 +1253,30 @@ pub struct SpritePassOrder {
     pub reflection_keys: Vec<f32>,
 }
 
-pub fn order_for_sprite_pass(
+#[derive(Clone, Debug, Default)]
+pub struct SpritePassScratch {
+    sorted_idx: Vec<(f32, u32)>,
+    overlay_idx: Vec<u32>,
+    refl_idx: Vec<(f32, u32)>,
+    reordered: Vec<BillboardInstance>,
+    pub category4_steps: Vec<Category4Step>,
+}
+
+pub fn order_for_sprite_pass_into(
     instances: &mut Vec<BillboardInstance>,
     eye: [f32; 3],
     forward: [f32; 3],
-) -> SpritePassOrder {
+    scratch: &mut SpritePassScratch,
+    order: &mut SpritePassOrder,
+) {
+    order.sorted = 0..0;
+    order.keys.clear();
+    order.interface.clear();
+    order.overlay = 0..0;
+    order.reflections = 0..0;
+    order.reflection_keys.clear();
     if instances.is_empty() {
-        return SpritePassOrder::default();
+        return;
     }
     let key = |i: &BillboardInstance| {
         if i.flags & BILLBOARD_FLAG_PRERENDER_LAYER != 0 {
@@ -1175,53 +1294,65 @@ pub fn order_for_sprite_pass(
         (p[0] - eye[0]) * forward[0] + (p[1] - eye[1]) * forward[1] + (p[2] - eye[2]) * forward[2]
     };
     let len = instances.len();
-    let mut sorted_idx: Vec<(f32, u32)> = Vec::with_capacity(len);
-    let mut overlay_idx: Vec<u32> = Vec::new();
-    let mut refl_idx: Vec<(f32, u32)> = Vec::new();
+    scratch.sorted_idx.clear();
+    scratch.overlay_idx.clear();
+    scratch.refl_idx.clear();
+    scratch.reordered.clear();
+    if scratch.sorted_idx.capacity() < len {
+        scratch.sorted_idx.reserve(len - scratch.sorted_idx.len());
+    }
     for (idx, inst) in instances.iter().enumerate() {
         let i = idx as u32;
         if inst.flags
             & (BILLBOARD_FLAG_REFLECTION | BILLBOARD_FLAG_SUBMERGED | BILLBOARD_FLAG_MEDIA_EFFECT)
             != 0
         {
-            refl_idx.push((key(inst), i));
+            scratch.refl_idx.push((key(inst), i));
         } else if inst.flags & (BILLBOARD_FLAG_FACING_ARROW | BILLBOARD_FLAG_SCREEN_OVERLAY) != 0 {
-            overlay_idx.push(i);
+            scratch.overlay_idx.push(i);
         } else {
-            sorted_idx.push((key(inst), i));
+            scratch.sorted_idx.push((key(inst), i));
         }
     }
     let cmp = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1));
-    sorted_idx.sort_unstable_by(cmp);
-    refl_idx.sort_unstable_by(cmp);
-    let n1 = sorted_idx.len() as u32;
-    let n2 = overlay_idx.len() as u32;
-    let mut keys = Vec::with_capacity(sorted_idx.len());
-    let mut interface = Vec::with_capacity(sorted_idx.len());
-    let mut reflection_keys = Vec::with_capacity(refl_idx.len());
-    let mut reordered = Vec::with_capacity(len);
-    for &(k, idx) in &sorted_idx {
+    scratch.sorted_idx.sort_unstable_by(cmp);
+    scratch.refl_idx.sort_unstable_by(cmp);
+    let n1 = scratch.sorted_idx.len() as u32;
+    let n2 = scratch.overlay_idx.len() as u32;
+    order.keys.reserve(scratch.sorted_idx.len());
+    order.interface.reserve(scratch.sorted_idx.len());
+    order.reflection_keys.reserve(scratch.refl_idx.len());
+    if scratch.reordered.capacity() < len {
+        scratch.reordered.reserve(len - scratch.reordered.len());
+    }
+    for &(k, idx) in &scratch.sorted_idx {
         let inst = instances[idx as usize];
-        keys.push(k);
-        interface.push(inst.is_interface_rect());
-        reordered.push(inst);
+        order.keys.push(k);
+        order.interface.push(inst.is_interface_rect());
+        scratch.reordered.push(inst);
     }
-    for &idx in &overlay_idx {
-        reordered.push(instances[idx as usize]);
+    for &idx in &scratch.overlay_idx {
+        scratch.reordered.push(instances[idx as usize]);
     }
-    for &(k, idx) in &refl_idx {
-        reflection_keys.push(k);
-        reordered.push(instances[idx as usize]);
+    for &(k, idx) in &scratch.refl_idx {
+        order.reflection_keys.push(k);
+        scratch.reordered.push(instances[idx as usize]);
     }
-    *instances = reordered;
-    SpritePassOrder {
-        sorted: 0..n1,
-        keys,
-        interface,
-        overlay: n1..n1 + n2,
-        reflections: n1 + n2..len as u32,
-        reflection_keys,
-    }
+    std::mem::swap(instances, &mut scratch.reordered);
+    order.sorted = 0..n1;
+    order.overlay = n1..n1 + n2;
+    order.reflections = n1 + n2..len as u32;
+}
+
+pub fn order_for_sprite_pass(
+    instances: &mut Vec<BillboardInstance>,
+    eye: [f32; 3],
+    forward: [f32; 3],
+) -> SpritePassOrder {
+    let mut scratch = SpritePassScratch::default();
+    let mut order = SpritePassOrder::default();
+    order_for_sprite_pass_into(instances, eye, forward, &mut scratch, &mut order);
+    order
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1230,11 +1361,15 @@ pub enum Category4Step {
     Triangles(core::ops::Range<u32>),
 }
 
-pub fn category4_steps(order: &SpritePassOrder, triangle_keys: &[f32]) -> Vec<Category4Step> {
+pub fn category4_steps_into(
+    order: &SpritePassOrder,
+    triangle_keys: &[f32],
+    steps: &mut Vec<Category4Step>,
+) {
+    steps.clear();
     let base = order.reflections.start;
     let n = order.reflection_keys.len();
     let (mut b, mut t) = (0usize, 0usize);
-    let mut steps: Vec<Category4Step> = Vec::new();
     while b < n || t < triangle_keys.len() {
         let take_billboard =
             t >= triangle_keys.len() || (b < n && order.reflection_keys[b] >= triangle_keys[t]);
@@ -1254,6 +1389,11 @@ pub fn category4_steps(order: &SpritePassOrder, triangle_keys: &[f32]) -> Vec<Ca
             t += 1;
         }
     }
+}
+
+pub fn category4_steps(order: &SpritePassOrder, triangle_keys: &[f32]) -> Vec<Category4Step> {
+    let mut steps = Vec::new();
+    category4_steps_into(order, triangle_keys, &mut steps);
     steps
 }
 
@@ -1575,5 +1715,96 @@ mod tests {
         assert_eq!(order.reflection_keys, vec![8.0, 3.0]);
         let ids: Vec<f32> = list.iter().map(|i| i.tint[0]).collect();
         assert_eq!(ids, vec![3.0, 1.0, 2.0, 4.0, 5.0, 7.0, 6.0]);
+    }
+
+    #[test]
+    fn sprite_pass_scratch_matches_order_for_sprite_pass_and_reuses_capacity() {
+        let mut a = BillboardInstance::new([0.0, 0.0, -5.0], [1.0; 2], [0.0; 2], [1.0; 2]);
+        a.tint[0] = 1.0;
+        let mut b = BillboardInstance::new([0.0, 0.0, -5.0], [1.0; 2], [0.0; 2], [1.0; 2]);
+        b.flags = BILLBOARD_FLAG_INTERFACE_RECT;
+        b.tint[0] = 2.0;
+        let mut far = BillboardInstance::new([0.0, 0.0, -12.0], [1.0; 2], [0.0; 2], [1.0; 2]);
+        far.tint[0] = 3.0;
+        let mut ov = BillboardInstance::new([0.0, 0.0, -1.0], [1.0; 2], [0.0; 2], [1.0; 2]);
+        ov.flags = BILLBOARD_FLAG_SCREEN_OVERLAY;
+        ov.tint[0] = 4.0;
+        let mut r1 = BillboardInstance::new([0.0, 0.0, -3.0], [1.0; 2], [0.0; 2], [1.0; 2]);
+        r1.flags = BILLBOARD_FLAG_REFLECTION;
+        r1.tint[0] = 5.0;
+        let mut r2 = BillboardInstance::new([0.0, 0.0, -9.0], [1.0; 2], [0.0; 2], [1.0; 2]);
+        r2.flags = BILLBOARD_FLAG_SUBMERGED;
+        r2.tint[0] = 6.0;
+
+        let base = vec![ov, a, b, r1, far, r2];
+        let mut ref_list = base.clone();
+        let ref_order = order_for_sprite_pass(&mut ref_list, [0.0; 3], [0.0, 0.0, -1.0]);
+        let tri_keys = [11.0, 6.0, 2.0];
+        let ref_cat4 = category4_steps(&ref_order, &tri_keys);
+
+        let mut scratch = SpritePassScratch::default();
+        let mut order = SpritePassOrder::default();
+        let mut work = Vec::with_capacity(64);
+        for _ in 0..3 {
+            work.clear();
+            work.extend_from_slice(&base);
+            order_for_sprite_pass_into(
+                &mut work,
+                [0.0; 3],
+                [0.0, 0.0, -1.0],
+                &mut scratch,
+                &mut order,
+            );
+            assert_eq!(work, ref_list);
+            assert_eq!(order, ref_order);
+
+            category4_steps_into(&order, &tri_keys, &mut scratch.category4_steps);
+            assert_eq!(scratch.category4_steps, ref_cat4);
+        }
+        assert!(work.capacity() >= base.len());
+        assert!(scratch.reordered.capacity() >= base.len());
+        assert!(order.keys.capacity() >= ref_order.keys.len());
+    }
+
+    #[test]
+    fn sharded_atlas_layout_downscales_oversized_single_frame() {
+        let sizes = vec![(5000u32, 3000u32), (128, 128)];
+        let layout = sharded_atlas_layout_with_limits(&sizes, 2048, 256 * 1024 * 1024, 256);
+        assert_eq!(layout.placements.len(), 2);
+        for spec in &layout.shards {
+            assert!(spec.width <= 2048 && spec.height <= 2048);
+            assert!(spec.layers <= 256);
+        }
+        for p in &layout.placements {
+            let spec = layout.shards[p.shard as usize];
+            assert!(p.width <= 2048 && p.height <= 2048);
+            assert!(p.x + p.width <= spec.width && p.y + p.height <= spec.height);
+        }
+
+        let (fw, fh) = fit_frame_size_to_cell_limit(4096, 2048, 2048);
+        let (cw, ch) = frame_cell_size(fw, fh);
+        assert!(cw <= 2048 && ch <= 2048);
+        assert!(fw > fh);
+    }
+
+    #[test]
+    fn sharded_atlas_layout_splits_shards_past_max_layers() {
+        let sizes = vec![(256u32, 256u32); 300];
+        let layout = sharded_atlas_layout_with_limits(&sizes, 256, u64::MAX, 256);
+        assert_eq!(layout.shards.len(), 2);
+        assert_eq!(layout.shards[0].layers, 256);
+        assert_eq!(layout.shards[1].layers, 44);
+        for spec in &layout.shards {
+            assert!(spec.width <= 256 && spec.height <= 256);
+            assert!(spec.layers <= 256);
+        }
+        for p in &layout.placements {
+            let spec = layout.shards[p.shard as usize];
+            assert!(p.layer < spec.layers);
+        }
+
+        let low_limit = sharded_atlas_layout_with_limits(&sizes, 256, u64::MAX, 64);
+        assert_eq!(low_limit.shards.len(), 5);
+        assert!(low_limit.shards.iter().all(|s| s.layers <= 64));
     }
 }

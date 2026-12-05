@@ -20,8 +20,8 @@ use mandrake_session::report::{
 };
 use mandrake_session::saves::{LocalZone, SaveFile, autosave_name, date_string, quicksave_name};
 use mandrake_session::{
-    Action, FrameInput, FrontEnd, GameEvent, GameStart, Overlay, Progress, Request, Screen,
-    Session, SoundCue, Text, UiEvent,
+    Action, FrameInput, FrontEnd, GameEvent, GameStart, Overlay, Request, Screen, Session,
+    SoundCue, Text, UiEvent,
 };
 use mandrake_tag::TagArchive;
 use mandrake_view::canvas_fit::CanvasFit;
@@ -104,31 +104,6 @@ impl M3MenuStep {
     }
 }
 
-pub(crate) struct M3ProgressFile {
-    path: PathBuf,
-    game_dir: PathBuf,
-}
-
-impl M3ProgressFile {
-    fn load(&self) -> Result<Option<Progress>, String> {
-        match crate::settings::load_progress(&self.path, &self.game_dir)? {
-            crate::settings::SavedProgress::Own(text) => Progress::from_text(&text).map(Some),
-            _ => Ok(None),
-        }
-    }
-
-    fn save(&self, progress: &Progress) {
-        if let Err(e) =
-            crate::settings::save_progress(&self.path, &self.game_dir, &progress.to_text())
-        {
-            tracing::warn!(
-                "Myth III progress: not saved to {}: {e}",
-                self.path.display()
-            );
-        }
-    }
-}
-
 pub(crate) fn our_m3_films_dir() -> Option<PathBuf> {
     crate::user_dirs::config_file("m3-recordings")
 }
@@ -143,7 +118,7 @@ fn open_session_with_archive(
     our_films: Option<PathBuf>,
     our_saves: Option<PathBuf>,
     progress_path: Option<PathBuf>,
-) -> (Session, Option<M3ProgressFile>) {
+) -> (Session, Option<crate::settings::ProgressFile>) {
     let game = M3Game::with_shared_archive(
         game_dir,
         archive,
@@ -151,16 +126,14 @@ fn open_session_with_archive(
         our_films,
         our_saves,
     );
-    let file = progress_path.map(|path| M3ProgressFile {
-        path,
-        game_dir: game.game_dir.clone(),
-    });
+    let file = progress_path
+        .map(|path| crate::settings::ProgressFile::new(path, game.game_dir.clone(), "Myth III"));
     let (progress, file) = match file.as_ref().map(|f| (f.load(), f)) {
         Some((Ok(progress), _)) => (progress, file),
         Some((Err(e), f)) => {
             tracing::warn!(
                 "Myth III progress: {}: {e}; using game preferences without saving",
-                f.path.display()
+                f.path().display()
             );
             (None, None)
         }
@@ -214,7 +187,7 @@ impl MenuScreenTag {
 
 pub(crate) struct M3Menus {
     session: Session,
-    progress: Option<M3ProgressFile>,
+    progress: Option<crate::settings::ProgressFile>,
     dialogs: M3Dialogs,
     presenter: Option<InterfacePresenter>,
     sound: M3MenuSound,
@@ -265,8 +238,16 @@ impl M3Menus {
         our_saves: Option<PathBuf>,
         progress_path: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
+        let plugin_refs: Vec<&str> = args.plugin.iter().map(String::as_str).collect();
+        let tag_files = mandrake_tag::m3::m3_tag_files_with_plugins(game_dir, &plugin_refs);
+        if !tag_files.missing_plugins.is_empty() {
+            tracing::warn!(
+                "Myth III plugins not installed: {}",
+                tag_files.missing_plugins.join(", ")
+            );
+        }
         let archive = Arc::new(
-            mandrake_tag::m3::open_m3_tags(game_dir)
+            mandrake_tag::m3::open_m3_tag_files(game_dir, &tag_files, args.m3_local)
                 .map_err(|e| anyhow::anyhow!("Myth III tags in {}: {e}", game_dir.display()))?,
         );
         let (session, progress) = open_session_with_archive(
@@ -277,7 +258,7 @@ impl M3Menus {
             progress_path,
         );
         let audio = audio.filter(|_| !args.mute);
-        let flags = crate::app::sound::sound_preference_flags(&args.archive);
+        let flags = crate::m3_audio::m3_sound_preference_flags(game_dir);
         let music_enabled = !args.mute && (flags & NO_MENU_MUSIC == 0);
         let seed = crate::clock::SystemTime::now()
             .duration_since(crate::clock::UNIX_EPOCH)
@@ -317,6 +298,11 @@ impl M3Menus {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn session(&self) -> &Session {
+        &self.session
+    }
+
     pub(crate) fn has_overlay(&self) -> bool {
         matches!(
             self.session.screen(),
@@ -346,6 +332,11 @@ impl M3Menus {
         self.cursor_in_window = false;
     }
 
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(crate) fn dialogs(&self) -> &M3Dialogs {
+        &self.dialogs
+    }
+
     pub(crate) fn our_films_dir(&self) -> Option<&Path> {
         self.session.m3()?.our_films.as_deref()
     }
@@ -368,6 +359,11 @@ impl M3Menus {
             .duration_since(crate::clock::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
         autosave_name(now, &LocalZone::system())
+    }
+
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(crate) fn is_playing(&self) -> bool {
+        matches!(self.session.screen(), Screen::Playing { .. })
     }
 
     pub(crate) fn clear_input(&mut self) {
@@ -648,6 +644,7 @@ impl M3Menus {
             now_ms,
             size,
             shift_held: self.modifiers.shift_key(),
+            ctrl_held: self.modifiers.control_key(),
             sound_busy: self.sound.busy(),
         };
         let out = self.dialogs.frame(&self.session.screen(), &input);
@@ -791,6 +788,12 @@ impl M3Menus {
 
     pub(crate) fn notify_game_saved(&mut self, saved: Option<SaveFile>) -> M3MenuStep {
         self.session.game_event(GameEvent::GameSaved(saved));
+        self.pump_requests()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn act(&mut self, action: Action) -> M3MenuStep {
+        self.session.act(action);
         self.pump_requests()
     }
 }
@@ -1565,6 +1568,9 @@ pub(crate) fn film_pages_from_sim(sim: &mandrake_m3_sim::M3Sim) -> FilmPages {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+    #[cfg(feature = "slow-tests")]
+    use mandrake_tag::m3::is_m3_data_dir;
 
     #[test]
     fn scan_taken_subgroups_reads_header_prefix_and_bounded_read_caps_size() {
@@ -1599,5 +1605,253 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn menus_surface_plugin_solo_maps_and_local_overrides() {
+        use mandrake_session::m3::{LEVEL_LISTED, LEVEL_SOLO};
+        use mandrake_tag::archive_writer::{MonolithTag, write_monolith};
+        use mandrake_tag::header::{SBEntryTag, SBMonoHeader, SBTagHeader, encode_c_string};
+        use mandrake_tag::m3::M3MeshTag;
+        use mandrake_tag::tag_files::TYPE_PLUGIN;
+
+        let dir =
+            std::env::temp_dir().join(format!("mandrake_m3_menu_plugin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tags")).unwrap();
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        std::fs::create_dir_all(dir.join("local/stli")).unwrap();
+
+        let make_solo_mesh = |stli_id: [u8; 4]| -> Vec<u8> {
+            let mut raw = vec![0u8; M3MeshTag::HEADER_SIZE + 32 * 32 * 32];
+            raw[0x08..0x0a].copy_from_slice(&1u16.to_be_bytes());
+            raw[0x0a..0x0c].copy_from_slice(&1u16.to_be_bytes());
+            raw[0x18..0x1c].copy_from_slice(&(M3MeshTag::HEADER_SIZE as u32).to_be_bytes());
+            raw[0x1c..0x20].copy_from_slice(&((32 * 32 * 32) as u32).to_be_bytes());
+            raw[0x4c..0x50].copy_from_slice(&(LEVEL_SOLO | LEVEL_LISTED).to_be_bytes());
+            raw[0x8c..0x90].copy_from_slice(&stli_id);
+            raw
+        };
+
+        let make_tag = |group: &[u8; 4], id: &[u8; 4], name: &str, data: Vec<u8>| MonolithTag {
+            header: SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: encode_c_string(name),
+                tag_type: FourCC::new(*group),
+                tag_id: FourCC::new(*id),
+                tag_data_offset: 0,
+                tag_data_size: 0,
+                user_data: 0,
+                version: 1,
+                destination: 0,
+                owner_index: 0,
+                signature: SBTagHeader::SIGNATURE,
+            },
+            data,
+        };
+
+        let write_mono =
+            |path: &Path, ty: i16, name: &str, entries: &[SBEntryTag], tags: &[MonolithTag]| {
+                let header = SBMonoHeader {
+                    r#type: ty,
+                    version: 0,
+                    name: encode_c_string(name),
+                    description: [0; 64],
+                    entry_tag_count: 0,
+                    tag_list_count: 0,
+                    checksum: [0; 4],
+                    flags: 0,
+                    size: 0,
+                    header_checksum: [0; 4],
+                    padding: [0; 4],
+                    signature: SBMonoHeader::SIG_DNG2,
+                };
+                let bytes = write_monolith(&header, entries, tags).expect("write monolith");
+                std::fs::write(path, bytes).expect("write archive");
+            };
+
+        write_mono(
+            &dir.join("tags/small.tag"),
+            3,
+            "small",
+            &[],
+            &[
+                make_tag(b"mesh", b"01yu", "01 stock", make_solo_mesh(*b"s01y")),
+                make_tag(b"stli", b"s01y", "stock name", b"Stock Level\r\n".to_vec()),
+            ],
+        );
+
+        let entry_tag = SBEntryTag {
+            tag_id: FourCC::new(*b"50cm"),
+            reserved1: [0; 12],
+            internal_name: encode_c_string("50 custom"),
+            display_name: encode_c_string("Custom Plugin Level"),
+            description: [0; 32],
+        };
+        write_mono(
+            &dir.join("plugins/CustomSolo.tag"),
+            TYPE_PLUGIN,
+            "CustomSolo",
+            std::slice::from_ref(&entry_tag),
+            &[
+                make_tag(b"mesh", b"50cm", "50 custom", make_solo_mesh(*b"s50c")),
+                make_tag(
+                    b"stli",
+                    b"s50c",
+                    "plugin stli",
+                    b"Plugin Level Name\r\n".to_vec(),
+                ),
+            ],
+        );
+
+        let local_stli = b"Local Renamed Level\r\n";
+        let mut loose = Vec::new();
+        SBTagHeader {
+            identifier: 0,
+            flags: 0,
+            tag_type_idx: 0,
+            name: encode_c_string("local stli"),
+            tag_type: FourCC::new(*b"stli"),
+            tag_id: FourCC::new(*b"s50c"),
+            tag_data_offset: SBTagHeader::SIZE as i32,
+            tag_data_size: local_stli.len() as i32,
+            user_data: 0,
+            version: 1,
+            destination: 0,
+            owner_index: 0,
+            signature: SBTagHeader::SIGNATURE,
+        }
+        .write(&mut loose)
+        .unwrap();
+        loose.extend_from_slice(local_stli);
+        std::fs::write(dir.join("local/stli/s50c"), loose).unwrap();
+
+        let args = Args::parse_from([
+            "mandrake",
+            "--game",
+            "myth3",
+            "--mute",
+            "--plugin",
+            "CustomSolo",
+            "--m3-local",
+        ]);
+        let mut menus = M3Menus::new_with_dirs(
+            &dir,
+            &args,
+            None,
+            InterfaceFilter::default(),
+            None,
+            None,
+            None,
+        )
+        .expect("create M3Menus with plugin and local");
+        menus.act(Action::NewGame {
+            all_levels: true,
+            include_secret: false,
+        });
+        match menus.session().screen() {
+            Screen::NewGame(ng) => {
+                let custom = ng
+                    .levels
+                    .iter()
+                    .find(|l| l.mesh == FourCC(*b"50cm"))
+                    .expect("plugin solo level listed in New Game");
+                assert_eq!(custom.name.to_plain_utf8(), "Local Renamed Level");
+            }
+            other => panic!("expected Screen::NewGame, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "slow-tests")]
+    #[test]
+    fn m3_menus_read_m3_sound_preferences_instead_of_myth2() {
+        let base = std::env::temp_dir().join(format!(
+            "mandrake_m3_sound_prefs_menu_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let m2_dir = base.join("myth2");
+        let m3_dir = base.join("myth3");
+        std::fs::create_dir_all(m2_dir.join("preferences")).unwrap();
+        std::fs::create_dir_all(m3_dir.join("preferences")).unwrap();
+        std::fs::create_dir_all(m3_dir.join("tags")).unwrap();
+
+        let mono = mandrake_tag::write_monolith(
+            &mandrake_tag::SBMonoHeader {
+                r#type: 3,
+                version: 0,
+                name: mandrake_tag::encode_c_string("small"),
+                description: [0; 64],
+                entry_tag_count: 0,
+                tag_list_count: 0,
+                checksum: [0; 4],
+                flags: 0,
+                size: 0,
+                header_checksum: [0; 4],
+                padding: [0; 4],
+                signature: mandrake_tag::SBMonoHeader::SIG_DNG2,
+            },
+            &[],
+            &[],
+        )
+        .unwrap();
+        std::fs::write(m3_dir.join("tags/small.tag"), mono).unwrap();
+
+        let write_sound_prefs = |dir: &Path, flags: u16| {
+            let mut file = vec![0u8; 0x48];
+            file[0x24..0x2c].copy_from_slice(b"prefsoun");
+            file[0x38..0x3a].copy_from_slice(&[0, 1]);
+            file[0x40..0x42].copy_from_slice(&flags.to_be_bytes());
+            std::fs::write(dir.join("preferences/sound"), &file).unwrap();
+        };
+
+        let mut args = <Args as clap::Parser>::parse_from([
+            "mandrake",
+            "--game",
+            "myth3",
+            "--archive",
+            m2_dir.to_str().unwrap(),
+        ]);
+        args.m3_local = false;
+
+        write_sound_prefs(&m2_dir, NO_MENU_MUSIC);
+        write_sound_prefs(&m3_dir, 0);
+        let enabled = M3Menus::new_with_dirs(
+            &m3_dir,
+            &args,
+            None,
+            InterfaceFilter::Nearest,
+            None,
+            None,
+            None,
+        )
+        .expect("open synthetic m3 menus");
+        assert!(
+            enabled.music_enabled,
+            "Myth II NO_MENU_MUSIC must not mute Myth III menu music"
+        );
+
+        write_sound_prefs(&m2_dir, 0);
+        write_sound_prefs(&m3_dir, NO_MENU_MUSIC);
+        let disabled = M3Menus::new_with_dirs(
+            &m3_dir,
+            &args,
+            None,
+            InterfaceFilter::Nearest,
+            None,
+            None,
+            None,
+        )
+        .expect("open synthetic m3 menus");
+        assert!(
+            !disabled.music_enabled,
+            "Myth III NO_MENU_MUSIC must disable Myth III menu music"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -24,6 +24,11 @@ pub struct M3DetailTextures {
     pub uniform_buffer: wgpu::Buffer,
     pub local_lights_buffer: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
+    bind_group_layout: wgpu::BindGroupLayout,
+    detail_view: wgpu::TextureView,
+    detail_sampler: wgpu::Sampler,
+    mask_view: wgpu::TextureView,
+    mask_sampler: wgpu::Sampler,
 }
 
 fn pack_detail_mask_slices(
@@ -416,6 +421,99 @@ impl M3DetailTextures {
             uniform_buffer,
             local_lights_buffer,
             bind_group,
+            bind_group_layout: layout.clone(),
+            detail_view,
+            detail_sampler,
+            mask_view,
+            mask_sampler,
+        }
+    }
+
+    pub fn update_lightmap(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        let fallback_lightmap = [255u8, 255, 255, 255];
+        let (lm_w, lm_h, lm_rgba) = if validate_rgba_texture(device, width, height, rgba) {
+            (width, height, rgba)
+        } else {
+            (1u32, 1u32, &fallback_lightmap[..])
+        };
+        let target_size = wgpu::Extent3d {
+            width: lm_w,
+            height: lm_h,
+            depth_or_array_layers: 1,
+        };
+        let resized = self.lightmap_texture.size() != target_size;
+        if resized {
+            self.lightmap_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("M3 Terrain Global Lightmap"),
+                size: target_size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.lightmap_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            lm_rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * lm_w),
+                rows_per_image: Some(lm_h),
+            },
+            target_size,
+        );
+        if resized {
+            let lightmap_view = self
+                .lightmap_texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            self.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("M3 Detail Bind Group"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&self.detail_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.detail_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.mask_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.mask_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(&lightmap_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: self.local_lights_buffer.as_entire_binding(),
+                    },
+                ],
+            });
         }
     }
 }
@@ -508,6 +606,18 @@ impl M3DetailRenderer {
         let textures =
             M3DetailTextures::new(device, queue, &texture_bind_group_layout, data, lightmap);
         Self { pipeline, textures }
+    }
+
+    pub fn update_lightmap(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        self.textures
+            .update_lightmap(device, queue, width, height, rgba);
     }
 
     pub fn update_local_lights(&self, queue: &wgpu::Queue, lights: &[PointLight]) {

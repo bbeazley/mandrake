@@ -1,9 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use mandrake_common::FourCC;
 use tracing::info;
 
-use super::tfl_flow::films_own;
+use super::solo_flow::SoloFlow;
 use super::{AfterFilm, AfterMap, OpenOverlay, Session, State};
 use crate::action::{Action, GameEvent, GameStart, LevelStart, Request};
 use crate::catalog::Catalog;
@@ -15,11 +15,93 @@ use crate::m3::{
 use crate::progress::Progress;
 use crate::report::{EpiloguePage, PostgameReport};
 use crate::rules::{self, PostgameChoice, PostgameRule};
-use crate::screen::{
-    Cutscene, Films, Hints, LevelEntry, NewGame, Paused, Postgame, Restoring, SavedGames,
-};
+use crate::saves::SaveFile;
+use crate::screen::{Cutscene, Hints, LevelEntry, NewGame, Postgame, Restoring, SavedGames};
 use crate::text::Text;
 use crate::tfl::LevelCarry;
+
+struct M3Flow;
+
+impl SoloFlow for M3Flow {
+    const LOG_NAME: &'static str = "Myth III menus";
+    const EMITS_PAUSE_REQUESTS: bool = true;
+    const DROP_GAME_ON_QUIT: bool = true;
+    const USES_LOADING_STATE: bool = false;
+
+    fn main_menu(s: &mut Session) {
+        s.m3_main_menu();
+    }
+
+    fn new_game(
+        s: &mut Session,
+        all_levels: bool,
+        include_secret: bool,
+        last: Option<FourCC>,
+    ) -> NewGame {
+        m3_new_game(s.m3_mut(), all_levels, include_secret, last)
+    }
+
+    fn start_chosen_level(s: &mut Session, level: FourCC, difficulty: i16) {
+        s.m3_start_chosen_level(level, difficulty);
+    }
+
+    fn start_level(s: &mut Session, level: FourCC, difficulty: i16) {
+        s.m3_start_level(level, difficulty);
+    }
+
+    fn restart_level(s: &mut Session, level: FourCC, difficulty: i16) {
+        s.m3_load_level(level, difficulty, LevelStart::Restart);
+    }
+
+    fn load_film(s: &mut Session, path: PathBuf) {
+        s.m3_load_film(path);
+    }
+
+    fn continue_saved_game(s: &mut Session, save: &SaveFile) {
+        s.m3_continue_saved_game(save);
+    }
+
+    fn open_saved_games_list(s: &mut Session) {
+        s.m3_list_saves();
+    }
+
+    fn list_films(s: &mut Session) {
+        s.m3_list_films();
+    }
+
+    fn current_level(s: &Session) -> Option<(FourCC, i16)> {
+        s.m3_level()
+    }
+
+    fn can_save(s: &Session) -> bool {
+        s.m3_can_save()
+    }
+
+    fn is_our_film(s: &Session, path: &Path) -> bool {
+        s.m3().is_some_and(|m3| m3.is_our_film(path))
+    }
+
+    fn apply_save_rules(s: &mut Session) {
+        s.m3_save_rules();
+    }
+
+    fn take_epilogue(s: &mut Session) -> Option<(FourCC, i16, PostgameChoice)> {
+        let m3 = s.m3_mut();
+        let (level, difficulty) = m3.level?;
+        let choice = m3.epilogue.take()?;
+        Some((level, difficulty, choice))
+    }
+
+    fn on_postgame_exit(
+        s: &mut Session,
+        level: FourCC,
+        difficulty: i16,
+        choice: PostgameChoice,
+        action: Action,
+    ) {
+        s.solo_leave_epilogue::<M3Flow>(level, difficulty, &choice, action);
+    }
+}
 
 impl Session {
     pub fn new_m3(mut game: M3Game, progress: Option<Progress>) -> Self {
@@ -75,24 +157,15 @@ impl Session {
     }
 
     pub fn m3_back_to_menu(&mut self) {
-        self.game.film = None;
-        self.game.restore = false;
-        self.m3_main_menu();
+        self.solo_back_to_menu::<M3Flow>();
     }
 
     pub fn m3_back_to_films(&mut self) {
-        self.game.film = None;
-        self.m3_films();
+        self.solo_back_to_films::<M3Flow>();
     }
 
     pub fn m3_film_over(&mut self, report: Option<PostgameReport>) {
-        match report {
-            Some(report) => {
-                self.game.film = None;
-                self.state = State::FilmReport(report);
-            }
-            None => self.m3_back_to_films(),
-        }
+        self.solo_film_over::<M3Flow>(report);
     }
 
     pub fn m3_list_films(&mut self) {
@@ -154,7 +227,7 @@ impl Session {
                 } else {
                     Action::LastSavedGame
                 };
-                self.m3_leave_epilogue(level, difficulty, &choice, default);
+                self.solo_leave_epilogue::<M3Flow>(level, difficulty, &choice, default);
             }
             PostgameRule::Dialog(choice) => {
                 if let Some(next) = choice.mark_visited {
@@ -201,12 +274,6 @@ impl Session {
     pub(super) fn m3_act(&mut self, action: Action) {
         info!("Myth III menus: {action:?}");
         match (&mut self.state, action) {
-            (State::MainMenu, Action::NewGame { all_levels }) => {
-                self.set_last_saved(None);
-                let last = self.progress.last_level;
-                let m3 = self.m3_mut();
-                self.state = State::NewGame(m3_new_game(m3, all_levels, last));
-            }
             (State::MainMenu, Action::Tutorial) => {
                 self.set_last_saved(None);
                 self.veterans.clear();
@@ -217,14 +284,7 @@ impl Session {
                 self.m3_start_level(M3_TRAINING_LEVEL, difficulty);
             }
             (State::MainMenu, Action::OpenFilms) if self.main_menu.films => {
-                self.m3_films();
-            }
-            (State::MainMenu, Action::OpenSavedGames) if self.main_menu.saved_games => {
-                self.m3_saved_games();
-            }
-            (State::MainMenu, Action::Quit) => {
-                self.state = State::Quit;
-                self.requests.push(Request::Exit);
+                self.solo_open_films::<M3Flow>();
             }
             (
                 State::NewGame(_) | State::Playing(Some(OpenOverlay::NewGame(_))),
@@ -247,62 +307,6 @@ impl Session {
                     new_game.preview = preview;
                     new_game.description = description;
                 }
-            }
-            (
-                State::NewGame(new_game) | State::Playing(Some(OpenOverlay::NewGame(new_game))),
-                Action::ChooseDifficulty(difficulty),
-            ) => {
-                if usize::try_from(difficulty).is_ok_and(|d| d < new_game.difficulties.len()) {
-                    new_game.difficulty = difficulty;
-                }
-            }
-            (State::NewGame(new_game), Action::StartLevel) => {
-                let (level, difficulty) = (new_game.level, new_game.difficulty);
-                self.set_last_saved(None);
-                let Some(level) = level else {
-                    self.m3_main_menu();
-                    return;
-                };
-                self.m3_start_chosen_level(level, difficulty);
-            }
-            (State::Playing(Some(OpenOverlay::NewGame(new_game))), Action::StartLevel) => {
-                let (level, difficulty) = (new_game.level, new_game.difficulty);
-                if let Some(level) = level {
-                    self.requests.push(Request::DropGame);
-                    self.set_last_saved(None);
-                    self.m3_start_chosen_level(level, difficulty);
-                }
-            }
-            (State::NewGame(_), Action::Cancel) => {
-                self.set_last_saved(None);
-                self.m3_main_menu();
-            }
-            (State::Playing(overlay @ Some(OpenOverlay::NewGame(_))), Action::Cancel) => {
-                *overlay = None;
-                self.set_last_saved(None);
-                self.requests.push(Request::SetPaused(false));
-            }
-            (State::Films(films), action) if films_own(films, &action) => match action {
-                Action::ViewFilm if films.can_view && !films.find_plugins => {
-                    let row = films.selected;
-                    if let Some(film) = row.and_then(|row| self.films.films.get(row)) {
-                        let path = film.path.clone();
-                        self.film_row = row;
-                        self.m3_load_film(path);
-                    }
-                }
-                Action::ReplayLastFilm if films.last_film => {
-                    if let Some(film) = &self.films.last {
-                        let path = film.path.clone();
-                        self.m3_load_film(path);
-                    }
-                }
-                Action::Cancel => self.m3_main_menu(),
-                action => tracing::debug!(?action, "Myth III menus: not on Saved Films"),
-            },
-            (State::Films(_), action) => {
-                self.myth2_act(action);
-                self.m3_film_rules();
             }
             (
                 State::Cutscene(_, AfterFilm::M3(_)),
@@ -349,54 +353,8 @@ impl Session {
             (State::CampaignEnd(..), Action::QuitToMenu | Action::Cancel) => {
                 self.m3_main_menu();
             }
-            (State::Postgame(after), action)
-                if after.screen.save_film.is_some()
-                    || matches!(action, Action::SaveFilm | Action::SaveFilmAs(_)) =>
-            {
-                self.myth2_act(action);
-            }
-            (State::FilmReport(_), Action::CloseReport) => self.m3_main_menu(),
-            (
-                State::Postgame(after),
-                action @ (Action::NextLevel
-                | Action::SkipLevel
-                | Action::RestartLevel
-                | Action::LastSavedGame
-                | Action::QuitToMenu),
-            ) => {
-                let exits = &after.screen.exits;
-                let shown = match action {
-                    Action::NextLevel => exits.next,
-                    Action::SkipLevel => exits.skip,
-                    Action::RestartLevel => exits.restart,
-                    Action::LastSavedGame => exits.last_saved,
-                    _ => exits.quit,
-                };
-                if !shown {
-                    tracing::debug!(?action, "Myth III menus: not on the epilogue");
-                    return;
-                }
-                let m3 = self.m3_mut();
-                if let (Some((level, difficulty)), Some(choice)) = (m3.level, m3.epilogue.take()) {
-                    self.m3_leave_epilogue(level, difficulty, &choice, action);
-                }
-            }
-            (State::Playing(None), Action::OpenPause) => {
-                let film = self.game.film.is_some();
-                let paused = Paused {
-                    can_save: self.m3_can_save(),
-                    can_open: self.saves.any && !film,
-                    can_revert: self.last_saved.is_some() && !film,
-                    can_restart: !film,
-                    replay: film,
-                    network: None,
-                };
-                self.requests.push(Request::SetPaused(true));
-                self.state = State::Playing(Some(OpenOverlay::Paused(paused)));
-            }
             (State::Playing(None), Action::OpenHints) if self.game.film.is_none() => {
-                let hints = self.m3_hints_for_current_level();
-                if let Some(hints) = hints {
+                if let Some(hints) = self.m3_hints_for_current_level() {
                     self.requests.push(Request::SetPaused(true));
                     self.state = State::Playing(Some(OpenOverlay::Hints(hints)));
                 }
@@ -405,80 +363,12 @@ impl Session {
                 *overlay = None;
                 self.requests.push(Request::SetPaused(false));
             }
-            (State::Playing(Some(OpenOverlay::Paused(paused))), Action::OpenSavedGames)
-                if paused.can_open =>
-            {
-                self.state = State::Playing(Some(OpenOverlay::SavedGames(SavedGames::default())));
-                self.m3_list_saves();
-            }
-            (State::SavedGames(_) | State::Playing(Some(OpenOverlay::SavedGames(_))), action) => {
-                self.saved_games_act(action);
-                self.m3_save_rules();
-            }
-            (State::Playing(overlay @ Some(OpenOverlay::Paused(_))), Action::Resume) => {
-                *overlay = None;
-                self.requests.push(Request::SetPaused(false));
-            }
-            (State::Playing(Some(OpenOverlay::Paused(paused))), Action::RestartLevel)
-                if paused.can_restart =>
-            {
-                if let Some((level, difficulty)) = self.m3_mut().level {
-                    self.requests.push(Request::DropGame);
-                    self.m3_load_level(level, difficulty, LevelStart::Restart);
-                }
-            }
-            (State::Playing(Some(OpenOverlay::Paused(paused))), Action::SaveGame)
-                if paused.can_save =>
-            {
-                self.open_save_game();
-            }
-            (State::Playing(Some(OpenOverlay::Paused(paused))), Action::LastSavedGame)
-                if paused.can_revert && self.last_saved_gone =>
-            {
-                let last = self.progress.last_level;
-                let m3 = self.m3_mut();
-                self.state =
-                    State::Playing(Some(OpenOverlay::NewGame(m3_new_game(m3, false, last))));
-            }
-            (State::Playing(Some(OpenOverlay::Paused(paused))), Action::LastSavedGame)
-                if paused.can_revert =>
-            {
-                if let Some(save) = self.last_saved.clone() {
-                    self.requests.push(Request::DropGame);
-                    self.m3_continue_saved_game(&save);
-                }
-            }
-            (State::Playing(None | Some(OpenOverlay::Paused(_))), Action::Quicksave) => {
-                if self.m3_can_save() {
-                    self.requests.push(Request::Quicksave);
-                }
-            }
-            (State::Playing(Some(OpenOverlay::SaveGame(_))), action) => {
-                self.save_game_overlay_act(action);
-            }
-            (State::Restoring(_) | State::Playing(_), Action::QuitToMenu) => {
-                self.requests.push(Request::DropGame);
-                self.m3_back_to_menu();
-            }
-            (state, action) => {
-                tracing::debug!(?action, screen = state.name(), "Myth III menus: ignored");
-            }
+            (_, action) => self.solo_act_common::<M3Flow>(action),
         }
     }
 
     pub(super) fn m3_event(&mut self, event: GameEvent) {
         match (&self.state, event) {
-            (State::Playing(_) | State::Restoring(_), GameEvent::Loaded) => {
-                self.requests.push(Request::BeginPlay);
-                let autosave = std::mem::take(&mut self.autosave_next) && !self.game.restore;
-                if std::mem::take(&mut self.game.restore) {
-                    self.game.film = None;
-                }
-                self.state = State::Playing(None);
-                if autosave && self.m3_can_save() {
-                    self.requests.push(Request::Autosave);
-                }
-            }
             (State::Playing(_), GameEvent::MapOver { report, veterans }) => {
                 self.requests.push(Request::DropGame);
                 if self.game.film.take().is_some() {
@@ -496,40 +386,10 @@ impl Session {
                     self.m3_main_menu();
                 }
             }
-            (_, GameEvent::FilmsListed(folder)) => {
-                self.films_listed(folder);
-                self.m3_film_rules();
-            }
-            (_, GameEvent::FilmSaved(saved)) => {
-                self.film_saved(saved);
-                self.m3_film_rules();
-            }
-            (State::Films(_), GameEvent::FilmRenamed(file_name)) => {
-                self.renamed(Some(file_name));
-                self.m3_film_rules();
-            }
-            (_, GameEvent::SavesListed(folder)) => {
-                self.saves_listed(folder);
-                self.m3_save_rules();
-            }
-            (_, GameEvent::GameSaved(saved)) => self.game_saved(saved),
-            (State::Restoring(_), GameEvent::Restoring { ticks }) if self.game.restore => {
-                self.restoring(ticks);
-            }
-            (State::Playing(Some(OpenOverlay::SaveGame(_))), GameEvent::Snapshot(snapshot)) => {
-                self.snapshot_taken(snapshot);
-            }
             (State::Cutscene(_, AfterFilm::M3(_)), GameEvent::CutsceneOver) => {
                 self.m3_cutscene_done();
             }
-            (State::Restoring(_) | State::Playing(_), GameEvent::LoadFailed(error)) => {
-                tracing::error!(%error, "Myth III menus: level failed to load");
-                self.autosave_next = false;
-                self.m3_back_to_menu();
-            }
-            (state, event) => {
-                tracing::debug!(?event, screen = state.name(), "Myth III menus: ignored");
-            }
+            (_, event) => self.solo_event_common::<M3Flow>(event),
         }
     }
 
@@ -554,23 +414,6 @@ impl Session {
             music: self.catalog.menu_music.clone(),
         };
         self.state = State::MainMenu;
-    }
-
-    fn m3_films(&mut self) {
-        self.state = State::Films(Films::default());
-        self.m3_list_films();
-    }
-
-    fn m3_saved_games(&mut self) {
-        self.state = State::SavedGames(SavedGames::default());
-        self.m3_list_saves();
-    }
-
-    fn m3_film_rules(&mut self) {
-        if let Some(m3) = self.m3.as_ref() {
-            let ours = self.selected_film_path().is_some_and(|p| m3.is_our_film(p));
-            self.disable_film_edits_unless(ours);
-        }
     }
 
     fn m3_save_rules(&mut self) {
@@ -801,7 +644,7 @@ impl Session {
         self.state = State::Playing(None);
     }
 
-    pub(super) fn m3_continue_saved_game(&mut self, save: &crate::saves::SaveFile) {
+    pub(super) fn m3_continue_saved_game(&mut self, save: &SaveFile) {
         self.veterans.clone_from(&save.veterans);
         self.veterans_backup.clone_from(&save.veterans);
         let next_state = State::Restoring(Restoring {
@@ -831,49 +674,15 @@ impl Session {
             ..Hints::default()
         })
     }
-
-    fn m3_leave_epilogue(
-        &mut self,
-        level: FourCC,
-        difficulty: i16,
-        choice: &PostgameChoice,
-        action: Action,
-    ) {
-        let to = match action {
-            Action::NextLevel => {
-                self.autosave_next = choice.next_mesh.is_some();
-                choice.next_mesh
-            }
-            Action::SkipLevel => choice.skip_mesh,
-            Action::LastSavedGame if self.last_saved_gone => {
-                let last = self.progress.last_level;
-                let m3 = self.m3_mut();
-                let mut new_game = m3_new_game(m3, false, last);
-                new_game.no_menu = true;
-                self.state = State::NewGame(new_game);
-                return;
-            }
-            Action::LastSavedGame if self.last_saved.is_some() => {
-                if let Some(save) = self.last_saved.clone() {
-                    self.m3_continue_saved_game(&save);
-                }
-                return;
-            }
-            Action::RestartLevel | Action::LastSavedGame => {
-                self.m3_load_level(level, difficulty, LevelStart::Restart);
-                return;
-            }
-            _ => None,
-        };
-        match to {
-            Some(next) => self.m3_start_level(next, difficulty),
-            None => self.m3_main_menu(),
-        }
-    }
 }
 
-fn m3_new_game(m3: &M3Game, all_levels: bool, last: Option<FourCC>) -> NewGame {
-    let raw = solo_levels(&m3.archive, &m3.prefs, all_levels);
+fn m3_new_game(
+    m3: &M3Game,
+    all_levels: bool,
+    include_secret: bool,
+    last: Option<FourCC>,
+) -> NewGame {
+    let raw = solo_levels(&m3.archive, &m3.prefs, all_levels, include_secret);
     let levels: Vec<LevelEntry> = raw
         .iter()
         .map(|l| LevelEntry {

@@ -1,13 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use mandrake_common::FourCC;
+use mandrake_common::{FourCC, LocalRandom};
 use mandrake_session::MenuTrack;
 use mandrake_tag::font::{self, FontFamily, RgbColor, TextLocale};
 use mandrake_tag::interface::{
     INTERFACE_FONT_COUNT, InterfaceDefinition, STANDARD_INTERFACE_DEFINITION,
 };
-use mandrake_tag::sound_manager::LocalRandom;
 use mandrake_tag::{DialogDefinition, TagLookup};
 use mandrake_view::interface_bitmap::InterfaceArt;
 

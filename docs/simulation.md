@@ -69,7 +69,7 @@ magnitude `1 << 14`, built by `mandrake_sim::engine_move::trig_tables` (see "Flo
 |---|---|
 | `lib.rs` (crate root) | `Simulation`, the tick body, the command stage and every command handler, the local player's command queue, SYNC queueing |
 | `setup` | `Simulation::set_up_map` and its two halves, `SetupRole`, `MapSource`, `MapSetup`; the start constructors `Simulation::replay_film`, `Simulation::start_network_game` |
-| `engine_rng` | `EngineRng` (counted draws), `EngineWorld` (the ported engine's world state), `EngineMonster`, `EngineObject`, the map load (`map_load_with_options`), `GameParameters`, `ReplayGame`, `Unmodelled`, `update_monsters` and most per-monster logic |
+| `engine_rng/` | Split across `mod.rs`, `commands.rs`, `markers.rs`, `objects.rs`, `spatial.rs`, `tick.rs`: `EngineRng` (counted draws), `EngineWorld` (the ported engine's world state), `EngineMonster`, `EngineObject`, the map load (`map_load_with_options`), `GameParameters`, `ReplayGame`, `Unmodelled`, `update_monsters` and most per-monster logic |
 | `game_state` | `GameState`: game state word, timer, flags, `end_game`, winner, `GameEnd` |
 | `players` | `GameSetup`, players and teams at map load, `SoloGame`, `set_random_seed`, game option constants |
 | `gameplay` | The gameplay version (`GAMEPLAY_1_8_3`, `GAMEPLAY_1_8_5`), `compute_gameplay_version`, `replay_clamp` |
@@ -99,7 +99,7 @@ magnitude `1 << 14`, built by `mandrake_sim::engine_move::trig_tables` (see "Flo
 | `artifact_order` | The order of artifact definitions as the map load reaches them |
 | `flags` | Flags of the multiplayer game types (capture the flag and similar) |
 | `ally` | The 16x16 alliance matrix and its changes |
-| `map_actions` | The map-action script interpreter (`MapActions`, `MapAction`) and most action procs |
+| `map_actions/` | Split across `map_actions.rs` and `map_actions/{ambient,effects,orders,platoon,unit_control,visibility}.rs`: the map-action script interpreter (`MapActions`, `MapAction`) and most action procs |
 | `map_attacks` | The map actions' attack AI and the TARGET commands it issues |
 | `*_action` modules | One map-action proc each: `assassin_action` (`assa`), `delay_action` (`dela`), `follow_action` (`foll`), `harass_action` (`girl`), `legion_action` (`legi`), `lightning_action` (`ligh`), `look_action` (`look`), `move_marker_action` (`moma`), `munger_action` (`mung`), `netgame_time_action` (`plan`), `object_control_action` (`obco`), `player_count_action` (`plyc`), `rout_action` (`rout`), `shaman_action` (`sham`), `suicide_action` (`suic`), `surround_action` (`surr`) |
 | `camera_actions` | The `obmo` map action's camera writes, recorded for the client |
@@ -540,7 +540,7 @@ The original engine has two generators with the same LCG formula and separate st
   or game's seed starts it (`players::set_random_seed`, 0 becomes `0xfded`).
 - **The local generator**: not part of the simulation. Sounds, particles, blood and terrain
   stains, local projectile groups and other presentation draw from it in the client
-  (`mandrake_tag::sound_manager::LocalRandom` is the same formula). The simulation never draws for these;
+  (`mandrake_common::LocalRandom` is the same formula). The simulation never draws for these;
   where the original engine draws locally the port's comments say so and make no draw.
 
 There is no reseeding and no second synchronised stream: the seeds in a film's successive SYNCs

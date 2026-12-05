@@ -451,6 +451,9 @@ impl ClientSpriteManager {
                     &mut offsets,
                     &mut atlas_of,
                 );
+                visual
+                    .instance_flags
+                    .insert(seq_idx, sequence_instance_flags(&coll, seq_idx, &seq));
                 visual.sequences.insert(
                     seq_idx,
                     SequenceVisual {
@@ -612,10 +615,7 @@ impl ClientSpriteManager {
                     &mut offsets,
                     &mut atlas_of,
                 );
-                let flags: Vec<u32> = (0..usize::from(seq.num_views))
-                    .flat_map(|v| (0..usize::from(seq.frames_per_view)).map(move |f| (v, f)))
-                    .map(|(v, f)| coll.instance_flags(index, v, f))
-                    .collect();
+                let flags = sequence_instance_flags(&coll, index, &seq);
                 let bounds = seq.bounds.world();
                 Some((
                     SequenceVisual {
@@ -689,10 +689,7 @@ impl ClientSpriteManager {
                     &mut offsets,
                     &mut atlas_of,
                 );
-                let flags: Vec<u32> = (0..usize::from(seq.num_views))
-                    .flat_map(|v| (0..usize::from(seq.frames_per_view)).map(move |f| (v, f)))
-                    .map(|(v, f)| coll.instance_flags(index, v, f))
-                    .collect();
+                let flags = sequence_instance_flags(&coll, index, &seq);
                 let bounds = seq.bounds.world();
                 local_visuals.push((
                     source,
@@ -917,6 +914,55 @@ impl ClientSpriteManager {
             },
         )
     }
+    #[cfg(test)]
+    pub(crate) fn for_unit_test(
+        atlas: TextureAtlas,
+        unit_visuals: BTreeMap<FourCC, UnitSpriteVisual>,
+    ) -> Self {
+        Self {
+            atlas,
+            scenery_visuals: BTreeMap::new(),
+            scenery_objects: scenery::SceneryObjects::default(),
+            dynamic_scenery: std::cell::RefCell::new(None),
+            unit_visuals,
+            connector_visual: None,
+            interface_colors: None,
+            scenery_cores: BTreeMap::new(),
+            unit_cores: BTreeMap::new(),
+            unit_media: Default::default(),
+            placed_monster_flags: BTreeMap::new(),
+            permuted_atlas: BTreeMap::new(),
+            team_atlas: BTreeMap::new(),
+            team_rows: std::collections::BTreeSet::new(),
+            flag_atlas: BTreeMap::new(),
+            flag_core: None,
+            flag_scenery: std::collections::BTreeSet::new(),
+            team_cache: TeamSpriteCache::default(),
+            scenery_core_ids: BTreeMap::new(),
+            unit_core_ids: BTreeMap::new(),
+            collection_cores: BTreeMap::new(),
+            collection_core_tints: BTreeMap::new(),
+            core_tints: BTreeMap::new(),
+            corpse_sprites: corpse::CorpseSprites::default(),
+            particle_sprites: None,
+            local_projectile_sprites: projectile_local::LocalSprites::default(),
+            lightning: lightning_draw::LightningDraw::default(),
+            mesh_effect_sprites: crate::mesh_effect_sprites::MeshEffectSprites::default(),
+            projfx_log: None,
+            marker_sprites: BTreeMap::new(),
+        }
+    }
+}
+
+pub(crate) fn sequence_instance_flags(
+    coll: &CollectionTag,
+    sequence_index: usize,
+    seq: &mandrake_tag::CollectionSequence,
+) -> Vec<u32> {
+    (0..usize::from(seq.num_views))
+        .flat_map(|v| (0..usize::from(seq.frames_per_view)).map(move |f| (v, f)))
+        .map(|(v, f)| coll.instance_flags(sequence_index, v, f))
+        .collect()
 }
 
 pub(crate) fn atlas_anchor(atlas: &mandrake_render::TextureAtlas, index: usize) -> [f32; 2] {
@@ -1370,8 +1416,7 @@ fn mons_flags_and_class(mons: &[u8]) -> (u32, i16) {
 }
 
 const BITMAP_FLAG_RLE: u16 = 0x04;
-
-pub(crate) const MAGENTA_ENTRY_16: [u16; 4] = [0xff00, 0, 0xff00, 0];
+const BITMAP_FLAG_KEYED_OR_RLE: u16 = 0x06;
 
 pub(crate) fn keeps_color_alpha(f: &mandrake_tag::BitmapFrame) -> bool {
     let tiled =
@@ -1389,11 +1434,9 @@ pub(crate) fn sprite_texels(
             return f.to_rgba_wide(palette);
         }
         let mut rgba = f.to_rgba(palette);
-        if f.flags & BITMAP_FLAG_RLE == 0
-            && color_table.get(1).is_some_and(|c| *c == MAGENTA_ENTRY_16)
-        {
+        if f.flags & BITMAP_FLAG_KEYED_OR_RLE == 0 {
             for (px, &i) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(&f.pixels) {
-                if i == 1 {
+                if i == 0 {
                     *px = [0; 4];
                 }
             }

@@ -1,5 +1,5 @@
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
@@ -23,6 +23,7 @@ use crate::tfl::LevelCarry;
 
 pub const M3_TRAINING_LEVEL: FourCC = FourCC(*b"00tr");
 pub const M3_FIRST_LEVEL: FourCC = FourCC(*b"01yu");
+pub const M3_SECRET_LEVEL: FourCC = FourCC(*b"01ys");
 pub const M3_CUTSCENE_LEVEL: FourCC = FourCC(*b"07cm");
 pub const M3_LAST_LEVEL: FourCC = FourCC(*b"25tr");
 pub const M3_CAMPAIGN_END_ART: FourCC = FourCC(*b"epil");
@@ -32,6 +33,7 @@ pub const M3_PROGRESS_FILE: &str = "m3-progress.txt";
 pub const M3_MAX_VISITED: usize = 300;
 pub const M3_LAST_RECORDING_FILE: &[u8] = b"Last Recording";
 
+pub const LEVEL_NET_TYPES: u32 = 0xffff;
 pub const LEVEL_SOLO: u32 = 0x1_0000;
 pub const LEVEL_LISTED: u32 = 0x10_0000;
 pub const LEVEL_HIDDEN: u32 = 0x80_0000;
@@ -255,7 +257,10 @@ pub fn m3_text(archive: &TagArchive, id: FourCC) -> Option<Vec<u8>> {
 }
 
 pub fn level_header(archive: &TagArchive, id: FourCC) -> Option<M3LevelHeader> {
-    let data = m3_tag(archive, b"mesh", id)?;
+    let entry = archive.find_tag_by_id(FourCC(*b"mesh"), id)?;
+    let data = archive
+        .read_tag_prefix(entry, M3MeshHeader::HEADER_SIZE)
+        .ok()?;
     M3LevelHeader::from_mesh(&data)
 }
 
@@ -417,7 +422,12 @@ fn level_sort_key(id: FourCC, tag_name: &str) -> (u8, String, [u8; 4]) {
     (prefix, tag_name.to_ascii_lowercase(), id.0)
 }
 
-pub fn solo_levels(archive: &TagArchive, prefs: &M3Prefs, all_levels: bool) -> Vec<M3Level> {
+pub fn solo_levels(
+    archive: &TagArchive,
+    prefs: &M3Prefs,
+    all_levels: bool,
+    include_secret: bool,
+) -> Vec<M3Level> {
     let mesh_group = FourCC(*b"mesh");
     let mut meshes: Vec<_> = archive
         .list_tags()
@@ -433,17 +443,25 @@ pub fn solo_levels(archive: &TagArchive, prefs: &M3Prefs, all_levels: bool) -> V
             continue;
         }
         seen.push(entry.tag_id);
+        if entry.tag_id == M3_CUTSCENE_LEVEL {
+            continue;
+        }
         let Some(header) = archive
-            .get_tag_data(entry)
+            .read_tag_prefix(entry, M3MeshHeader::HEADER_SIZE)
             .ok()
             .and_then(|d| M3LevelHeader::from_mesh(&d))
         else {
             continue;
         };
-        if header.flags & LEVEL_SOLO == 0 {
+        // Secret campaign meshes omit the solo flag so the original Shift/Space unlock leaves them hidden.
+        let secret_campaign = all_levels
+            && include_secret
+            && header.campaign_flags != 0
+            && header.flags & LEVEL_NET_TYPES == 0;
+        if header.flags & LEVEL_SOLO == 0 && !secret_campaign {
             continue;
         }
-        let hidden = header.flags & LEVEL_HIDDEN != 0 || entry.tag_id == M3_CUTSCENE_LEVEL;
+        let hidden = header.flags & LEVEL_HIDDEN != 0;
         let listed = header.flags & LEVEL_LISTED != 0;
         let visited = prefs.visited(entry.tag_id);
         let always_open = entry.tag_id == M3_FIRST_LEVEL || entry.tag_id == M3_TRAINING_LEVEL;
@@ -692,14 +710,6 @@ fn has_m3_recording_of_type(ours: Option<&Path>, install: &Path, expected_type: 
     ours.is_some_and(has_in) || has_in(install)
 }
 
-fn is_direct_child(dir: &Path, path: &Path) -> bool {
-    let Ok(rel) = path.strip_prefix(dir) else {
-        return false;
-    };
-    let mut comps = rel.components();
-    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
-}
-
 pub fn scan_m3_films(
     our_films: Option<&Path>,
     install_films: &Path,
@@ -709,6 +719,7 @@ pub fn scan_m3_films(
     let mut films: Vec<FilmFile> = Vec::new();
     let mut last: Option<FilmFile> = None;
     let mut last_exists = false;
+    let mut local_zone: Option<crate::saves::LocalZone> = None;
 
     let mut add_dir = |dir: &Path| {
         for (path, file_name) in iter_dir_files(dir) {
@@ -734,8 +745,8 @@ pub fn scan_m3_films(
             if game.date.0.is_empty() {
                 let modified = file_mtime_secs(&path);
                 if modified > 0 {
-                    let zone = crate::saves::LocalZone::system();
-                    game.date = Text(crate::saves::date_string(modified, &zone).into_bytes());
+                    let zone = local_zone.get_or_insert_with(crate::saves::LocalZone::system);
+                    game.date = Text(crate::saves::date_string(modified, zone).into_bytes());
                 }
             }
             let film = FilmFile {
@@ -1022,13 +1033,13 @@ impl M3Game {
     pub fn is_our_film(&self, path: &Path) -> bool {
         self.our_films
             .as_deref()
-            .is_some_and(|ours| is_direct_child(ours, path))
+            .is_some_and(|ours| crate::films::is_direct_child(ours, path))
     }
 
     pub fn is_our_save(&self, path: &Path) -> bool {
         self.our_saves
             .as_deref()
-            .is_some_and(|ours| is_direct_child(ours, path))
+            .is_some_and(|ours| crate::films::is_direct_child(ours, path))
     }
 }
 
@@ -1291,5 +1302,219 @@ mod tests {
         assert!(game.is_our_save(&our_saves.join("OldSave")));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn solo_levels_shift_and_secret_unlock() {
+        use mandrake_tag::header::encode_c_string;
+        use mandrake_tag::tfl::gor::GorTagHeader;
+
+        let mesh_tag = |name: &str, id: [u8; 4], flags: u32, campaign_flags: u32| {
+            let mut data = vec![0u8; 0x400];
+            data[0x4c..0x50].copy_from_slice(&flags.to_be_bytes());
+            data[0x224..0x228].copy_from_slice(&campaign_flags.to_be_bytes());
+            let hdr = GorTagHeader {
+                name: name.to_owned(),
+                name_bytes: encode_c_string(name),
+                group: FourCC(*b"mesh"),
+                id: FourCC(id),
+                reserved: 0,
+                version: 11,
+                unknown_2c: 0,
+                flags: 0,
+                offset: 0,
+                size: data.len() as u32,
+                user_data: 0,
+            };
+            (hdr, data)
+        };
+        let archive = TagArchive::from_tfl_tags(
+            "synthetic",
+            vec![
+                mesh_tag("00 training", *b"00tr", LEVEL_SOLO | LEVEL_LISTED, 0),
+                mesh_tag("01 Yursgard", *b"01yu", LEVEL_SOLO | LEVEL_LISTED, 3),
+                mesh_tag("01 Yursgrad sekret!", *b"01ys", LEVEL_LISTED | 0x4_0000, 3),
+                mesh_tag("02 Cave", *b"02ci", LEVEL_SOLO | LEVEL_LISTED, 3),
+                mesh_tag("07 cutscene map", *b"07cm", LEVEL_LISTED | 0x4_0000, 3),
+                mesh_tag("100 Pepper Heights", *b"10ph", LEVEL_LISTED | 0x0ef7, 0),
+            ],
+        );
+        let prefs = M3Prefs::default();
+        let rows = |all, secret| -> Vec<(FourCC, bool)> {
+            solo_levels(&archive, &prefs, all, secret)
+                .into_iter()
+                .map(|l| (l.id, l.selectable))
+                .collect()
+        };
+        assert_eq!(
+            rows(false, false),
+            [
+                (M3_TRAINING_LEVEL, true),
+                (M3_FIRST_LEVEL, true),
+                (FourCC(*b"02ci"), false),
+            ]
+        );
+        assert_eq!(rows(false, true), rows(false, false));
+        assert_eq!(
+            rows(true, false),
+            [
+                (M3_TRAINING_LEVEL, true),
+                (M3_FIRST_LEVEL, true),
+                (FourCC(*b"02ci"), true),
+            ]
+        );
+        assert_eq!(
+            rows(true, true),
+            [
+                (M3_TRAINING_LEVEL, true),
+                (M3_FIRST_LEVEL, true),
+                (M3_SECRET_LEVEL, true),
+                (FourCC(*b"02ci"), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn m3_is_our_film_and_save_reject_parent_and_nested_paths() {
+        let ours_films = PathBuf::from("/virtual/m3-films");
+        let ours_saves = PathBuf::from("/virtual/m3-saves");
+        let archive = TagArchive::from_tfl_tags("empty", Vec::new());
+        let game = M3Game::with(
+            Path::new("/virtual/m3"),
+            archive,
+            M3Prefs::default(),
+            Some(ours_films.clone()),
+            Some(ours_saves.clone()),
+        );
+        assert!(game.is_our_film(&ours_films.join("demo")));
+        assert!(!game.is_our_film(&ours_films.join("..")));
+        assert!(!game.is_our_film(&ours_films.join("sub/demo")));
+        assert!(game.is_our_save(&ours_saves.join("slot1")));
+        assert!(!game.is_our_save(&ours_saves.join("..")));
+        assert!(!game.is_our_save(&ours_saves.join("../other/slot1")));
+    }
+
+    struct RangeTrackingReader {
+        cursor: std::io::Cursor<Vec<u8>>,
+        ranges: std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+    }
+
+    impl std::io::Read for RangeTrackingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let start = self.cursor.position();
+            let n = self.cursor.read(buf)?;
+            if n > 0 {
+                self.ranges.lock().unwrap().push((start, start + n as u64));
+            }
+            Ok(n)
+        }
+    }
+
+    impl std::io::Seek for RangeTrackingReader {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.cursor.seek(pos)
+        }
+    }
+
+    #[test]
+    fn m3_mesh_queries_use_read_tag_prefix() {
+        use mandrake_tag::archive_writer::{MonolithTag, write_monolith};
+        use mandrake_tag::header::{SBMonoHeader, SBTagHeader, encode_c_string};
+
+        let mono_header = SBMonoHeader {
+            r#type: 1,
+            version: 2,
+            name: encode_c_string("synthetic"),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 0,
+            checksum: [0; 4],
+            flags: 0,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_DNG2,
+        };
+        let make_mesh = |name: &str, id: [u8; 4], flags: u32, preview: [u8; 4]| {
+            let mut data = vec![0xcd; 64 * 1024];
+            data[0x00..0x400].fill(0xff);
+            data[0x4c..0x50].copy_from_slice(&flags.to_be_bytes());
+            data[0x54..0x58].copy_from_slice(&2i32.to_be_bytes());
+            data[0x74..0x7c].fill(0);
+            data[0x210..0x214].copy_from_slice(&preview);
+            data[0x218..0x228].fill(0);
+            data[0x240..0x244].copy_from_slice(&[0, 5, 0, 6]);
+            MonolithTag {
+                header: SBTagHeader {
+                    identifier: 0,
+                    flags: 0,
+                    tag_type_idx: 0,
+                    name: encode_c_string(name),
+                    tag_type: FourCC(*b"mesh"),
+                    tag_id: FourCC(id),
+                    tag_data_offset: 0,
+                    tag_data_size: 0,
+                    user_data: 0,
+                    version: 1,
+                    destination: 0,
+                    owner_index: 0,
+                    signature: SBTagHeader::SIGNATURE,
+                },
+                data,
+            }
+        };
+
+        let bytes = write_monolith(
+            &mono_header,
+            &[],
+            &[
+                make_mesh(
+                    "01 first",
+                    M3_FIRST_LEVEL.0,
+                    LEVEL_SOLO | LEVEL_LISTED,
+                    *b"LP01",
+                ),
+                make_mesh("02 second", *b"02ci", LEVEL_SOLO | LEVEL_LISTED, *b"LP02"),
+            ],
+        )
+        .unwrap();
+
+        let ranges = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let archive = TagArchive::from_reader(Box::new(RangeTrackingReader {
+            cursor: std::io::Cursor::new(bytes),
+            ranges: std::sync::Arc::clone(&ranges),
+        }))
+        .unwrap();
+        let mesh_spans: Vec<(u64, u64)> = archive
+            .list_tags()
+            .iter()
+            .filter(|e| e.tag_type == FourCC(*b"mesh"))
+            .map(|e| (u64::from(e.offset), u64::from(e.offset) + u64::from(e.size)))
+            .collect();
+        ranges.lock().unwrap().clear();
+
+        let levels = solo_levels(&archive, &M3Prefs::default(), true, false);
+        assert_eq!(levels.len(), 2);
+        assert_eq!(levels[0].id, M3_FIRST_LEVEL);
+        assert_eq!(levels[0].preview, Some(FourCC(*b"LP01")));
+
+        let hdr = level_header(&archive, FourCC(*b"02ci")).expect("header");
+        assert_eq!(hdr.level_picture_256, Some(FourCC(*b"LP02")));
+        assert_eq!(hdr.victory_scroll_step_ticks, 5);
+        assert_eq!(hdr.defeat_scroll_step_ticks, 6);
+
+        let recorded = ranges.lock().unwrap();
+        assert!(!recorded.is_empty());
+        for &(start, end) in recorded.iter() {
+            for &(mesh_start, mesh_end) in &mesh_spans {
+                if start < mesh_end && end > mesh_start {
+                    assert!(
+                        end <= mesh_start + M3MeshHeader::HEADER_SIZE as u64,
+                        "read [{start}..{end}) crossed M3 mesh header boundary {}",
+                        mesh_start + M3MeshHeader::HEADER_SIZE as u64
+                    );
+                }
+            }
+        }
     }
 }

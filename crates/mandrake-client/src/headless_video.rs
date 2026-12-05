@@ -1,4 +1,3 @@
-use crate::app::render::LandscapeUpload;
 use crate::args::{self, Args};
 use crate::effects::{
     build_ambient_local_projectiles, load_local_projectiles, load_particle_field,
@@ -8,37 +7,24 @@ use crate::game_speed::NORMAL_SPEED;
 use crate::headless::{HeadlessInterface, UnitTickRecord, record_unit_tick};
 use crate::headless_render::{Offscreen, headless_device};
 use crate::interface_setup::{load_hud, load_minimap, world_frame};
-use crate::landscape_edit::apply_landscape_edit;
-use crate::map_load::build_terrain_mesh;
-use crate::model_instances::{
-    animating_shadow_overlays, attach_model_media, changed_animating_shadow_rects,
-    follow_sim_model_animations, load_model_instances, tick_model_animations,
+use crate::model_instances::{follow_sim_model_animations, tick_model_animations};
+use crate::myth2_rig::{
+    Myth2RenderRig, RigBuildMode, RigBuildSpec, RigFrame, RigLandscapeMode, RigTargets,
 };
 use crate::region_view::{minimap_outline, view_bars};
-use crate::render_passes::{
-    BarTargets, PassRule, PassSkips, WorldPasses, WorldTargets, encode_bars, scale_bars,
-};
-use crate::scenery_billboards::{
-    ObjectShadow, SceneryPart, SceneryView, apply_reflection_ripples,
-    generate_connector_billboards, generate_scenery_billboards,
-};
-use crate::sprite_manager::ClientSpriteManager;
+use crate::render_passes::{BarTargets, PassSkips, encode_bars, scale_bars};
+use crate::scenery_billboards::refresh_static_scenery;
 use crate::startup::Startup;
 use crate::unit_anim::{self, UnitAnimator};
 use crate::video_capture::{CaptureSpec, FfmpegPipe};
-use crate::world_assembly::{LocalOverlays, Myth2Gpu, Myth2Lighting, Myth2View, Myth2World};
+use crate::world_assembly::LocalOverlays;
 use crate::{
     camera_control, console, controls, corpse, film_report, hud, interface_state, map_sound, media,
-    minimap, move_marker, object_bounds, object_history, scenery, ui_scale,
+    minimap, move_marker, object_history, ui_scale,
 };
-use mandrake_render::{
-    BillboardRenderer, ModelRenderer, OverlayRenderer, RenderPipelineConfig, TerrainRenderer,
-    TranslucentBatch,
-};
-use mandrake_tag::sound_manager::LocalRandom;
-use mandrake_view::billboard::BillboardInstance;
+use mandrake_common::LocalRandom;
+use mandrake_render::{BillboardRenderer, OverlayRenderer};
 use mandrake_view::camera::ObserverController;
-use mandrake_view::landscape::{LandscapeTexels, PixelRect, ShadeOverlay, changed_overlay_rects};
 use std::time::Instant;
 use tracing::info;
 
@@ -75,6 +61,8 @@ pub(crate) fn run_myth2_video_capture(
     let map_fog = crate::fog::MapFog::at_map_load_headless(&args, &mesh_tag);
     let lighting = crate::lighting::MapLighting::at_map_load_headless(&args, &mesh_tag, &mesh_name);
     let view = crate::app::view_settings::ViewSettings::of(&args);
+    let fire_enhanced = view.fire == args::Fire::Enhanced;
+    let mut fire_state = crate::fire_fx::FireFxState::default();
     let water_settings = (args.water == Some(args::Water::Enhanced))
         .then(|| crate::water_config::load(args.conf.as_deref(), true, mesh_tag.mesh_id.as_str()));
 
@@ -193,211 +181,53 @@ pub(crate) fn run_myth2_video_capture(
 
     pollster::block_on(async {
         let (device, queue) = headless_device("Headless Video Device").await?;
-        let config = RenderPipelineConfig {
-            width,
-            height,
-            target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            depth_format: Some(wgpu::TextureFormat::Depth32Float),
-        };
-        let mut terrain_renderer = TerrainRenderer::new(&device, &queue, &config);
-        terrain_renderer.set_detail(&device, &queue, landscape_detail.as_deref());
-        let cell_size = 1.0f32;
-
-        let model_renderer = ModelRenderer::new(&device, &queue, &config);
-        let (mut model_meshes, mut model_instances) = load_model_instances(
-            &device,
-            &queue,
-            &model_renderer,
-            &archive,
-            large_archive.as_ref(),
-            &mesh_tag,
+        let scene_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let interface_format = BillboardRenderer::interface_view_format(scene_format);
+        let mut rig = Myth2RenderRig::new(
+            device,
+            queue,
+            RigBuildSpec {
+                output_size: (width, height),
+                scene_format,
+                interface_format,
+                resolution_scale: view.resolution_scale,
+                reflection_soft_edge: view.reflection_soft_edge,
+                fire_enhanced,
+                water: water_settings.as_ref(),
+                terrain_texture: terrain_texture.as_ref(),
+                landscape_detail: landscape_detail.as_deref(),
+                hd_sprites: view.hd_sprites,
+                hd_sprite_packs: &hd_sprite_packs,
+                archive: &archive,
+                large_archive: large_archive.as_ref(),
+                mesh_tag: &mesh_tag,
+                connectors: &connectors,
+                interface_collection: interface_collection.as_ref(),
+                interface_colors,
+                scenery_objects,
+                sim: &sim,
+                camera_eye: initial_camera.eye_position(),
+                mode: RigBuildMode::Incremental,
+            },
+            None,
         );
-        let mut model_effect_cache = crate::model_effects::EffectMeshCache::default();
 
-        let mut billboard_renderer = BillboardRenderer::new(&device, &queue, &config);
-        let mut sprite_mgr = ClientSpriteManager::build_with_hd_sprites(
-            &device,
-            &queue,
-            &billboard_renderer.texture_bind_group_layout,
-            &archive,
-            large_archive.as_ref(),
-            &mesh_tag,
-            &connectors,
-            interface_collection.as_ref(),
-            Some(&corpse::EngineDeathGroups::of(&sim.engine)),
-            object_bounds::mons_postprocess_of(&sim),
-            &scenery_objects.team_colours,
-            view.hd_sprites,
-            &hd_sprite_packs,
-        );
-        sprite_mgr.interface_colors = interface_colors;
-        sprite_mgr.scenery_objects = scenery_objects;
-        {
-            let archives: Vec<&mandrake_tag::TagArchive> = large_archive
-                .as_ref()
-                .into_iter()
-                .chain(std::iter::once(&archive))
-                .collect();
-            attach_model_media(
-                &device,
-                &model_renderer,
-                &mut model_instances,
-                &model_meshes,
-                &archives,
-                &mut sprite_mgr.scenery_objects.media,
-            );
-        }
-
-        let mut mesh_ripple = crate::mesh_ripple::MeshRipple::new(
-            sprite_mgr
-                .scenery_objects
-                .media
-                .as_deref()
-                .and_then(|m| m.lod.as_ref()),
-        );
-        let mut terrain_mesh = build_terrain_mesh(
-            &device,
-            mesh_ripple.mesh(&mesh_tag),
-            cell_size,
-            sprite_mgr.scenery_objects.media.as_deref(),
-            landscape_detail.as_deref(),
-            mesh_ripple.lod(),
-        );
-        let mut media_time: Option<i32> = None;
-
-        let mut water = match (
-            water_settings.as_ref(),
-            sprite_mgr.scenery_objects.media.as_deref(),
-        ) {
-            (Some(settings), Some(map)) => {
-                let mut w = mandrake_render::water::WaterShading::new(
-                    &device,
-                    &queue,
-                    &terrain_renderer,
-                    mesh_ripple.mesh(&mesh_tag),
-                    cell_size,
-                    map.surface,
-                    settings,
-                    billboard_renderer.interface_format,
-                    &billboard_renderer,
-                );
-                w.update_terrain(&device, &queue, mesh_ripple.mesh(&mesh_tag), &terrain_mesh);
-                Some(w)
-            }
-            _ => None,
-        };
-        let mut ripple_sources = crate::water_ripples_input::RippleSources::default();
-
-        let mut scenery_animator = scenery::SceneryAnimator::new(
-            &mesh_tag,
-            &sprite_mgr.scenery_objects,
-            &sprite_mgr.scenery_visuals,
-        );
-        let (mut static_billboards, scenery_ripples, static_shadows) = generate_scenery_billboards(
-            &mesh_tag,
-            &sprite_mgr,
-            media::local_time(0),
-            SceneryView::new(
-                &mesh_tag,
-                initial_camera.eye_position(),
-                &scenery_animator,
-                0,
-            ),
-            SceneryPart::Static,
-        );
-        static_billboards.extend(generate_connector_billboards(
-            &mesh_tag,
-            &connectors,
-            &sprite_mgr,
-        ));
-        let static_lights =
-            crate::lighting::extract_static_torch_lights(&static_shadows, &sim, &mesh_tag);
-
-        let bed = match (
-            terrain_texture.as_ref(),
-            water.as_ref(),
-            water_settings.as_ref(),
-            sprite_mgr.scenery_objects.media.as_deref(),
-        ) {
-            (Some(tex), Some(_), Some(settings), Some(map)) if settings.river_bed => {
-                crate::water_bed::repainted_texture(tex, &mesh_tag, &map.coverage)
-            }
-            _ => None,
-        };
-        let mut landscape = terrain_texture.as_ref().map(|original| {
-            let tex = bed.as_ref().unwrap_or(original);
-            let texels = LandscapeTexels::new(tex, &mesh_tag.landscape_shading);
-            let overlays: Vec<ShadeOverlay<'_>> = static_shadows
-                .iter()
-                .map(ObjectShadow::overlay)
-                .chain(animating_shadow_overlays(&model_instances))
-                .collect();
-            let rgba = texels.rgba(&overlays);
-            if let Some(water) = water.as_mut() {
-                let painted = bed
-                    .as_ref()
-                    .map(|_| crate::water_bed::painted_rgba(&rgba, &texels, &original.color_index));
-                water.set_landscape(
-                    &queue,
-                    &mesh_tag,
-                    &texels,
-                    painted.as_deref().unwrap_or(&rgba),
-                );
-            }
-            let texture = terrain_renderer.create_landscape_texture(
-                &device,
-                &queue,
-                texels.width,
-                texels.height,
-                &rgba,
-            );
-            (texels, texture)
-        });
-
+        let scene_size = rig.scene_size((width, height));
         let mut landscape_edits: Vec<corpse::LandscapeEdit> = Vec::new();
-        let mut landscape_edits_applied = 0usize;
-        let mut stain_random = LocalRandom::new(0);
-        let mut moving_shadows: Vec<ObjectShadow> = Vec::new();
-        let mut scenery_shadow_rects: Vec<PixelRect> = Vec::new();
         let mut lightning_random = LocalRandom::new(0);
 
-        let mut category2_batch = TranslucentBatch::new(&device);
-        let mut reflection_batch = mandrake_render::ReflectionBatch::new(&device);
-        let mut translucent_batch = TranslucentBatch::new(&device);
-        let mut scene_scale = None;
-        let scaled = mandrake_render::SceneScaleTarget::ensure(
-            &mut scene_scale,
-            &device,
-            (width, height),
-            view.resolution_scale,
-            config.target_format,
-            billboard_renderer.interface_format,
-        );
-        let scene_size = scaled.map_or((width, height), mandrake_render::SceneScaleTarget::size);
-        let reflection_edge = view.reflection_soft_edge.then(|| {
-            mandrake_render::ReflectionEdge::new(
-                &device,
-                &RenderPipelineConfig {
-                    width: scene_size.0,
-                    height: scene_size.1,
-                    target_format: wgpu::TextureFormat::R8Unorm,
-                    depth_format: Some(wgpu::TextureFormat::Depth32Float),
-                },
-            )
-        });
-
         let target = Offscreen::new(
-            &device,
+            &rig.device,
             (width, height),
-            billboard_renderer.interface_format,
+            rig.billboard_renderer.interface_format,
         );
-        let staging = target.create_staging_buffer(&device);
+        let staging = target.create_staging_buffer(&rig.device);
         let mut frame_buf: Vec<u8> = Vec::new();
-        let mut billboard_scratch: Vec<BillboardInstance> = Vec::new();
 
         let mut hud_gpu = if args.hud {
-            let overlay = OverlayRenderer::new(&device, billboard_renderer.interface_format);
-            let scaler = mandrake_render::InterfaceScaler::new(&device, overlay.format);
+            let overlay =
+                OverlayRenderer::new(&rig.device, rig.billboard_renderer.interface_format);
+            let scaler = mandrake_render::InterfaceScaler::new(&rig.device, overlay.format);
             Some((
                 overlay,
                 hud::HudImages::default(),
@@ -423,7 +253,7 @@ pub(crate) fn run_myth2_video_capture(
                 local,
                 &sim,
                 &mesh_tag,
-                sprite_mgr.scenery_objects.media.as_deref(),
+                rig.sprite_mgr.scenery_objects.media.as_deref(),
                 &ambient_camera(&headless_observer, camera_runs > 0),
                 ((width, height), view_bars(&ui)),
                 0,
@@ -431,7 +261,6 @@ pub(crate) fn run_myth2_video_capture(
         }
 
         let mut unit_scratch: Vec<UnitTickRecord> = Vec::with_capacity(1);
-        let mut team_cache_tick: Option<u32> = None;
 
         macro_rules! step_tick {
             ($tick:expr) => {{
@@ -446,11 +275,19 @@ pub(crate) fn run_myth2_video_capture(
                     local.record_history();
                 }
                 film_report::step(&mut sim);
-                for event in sim.drain_combat_events() {
-                    landscape_edits.extend(crate::world_view::myth2::landscape_edit(&event, &sim));
+                let combat_events = sim.drain_combat_events();
+                for event in &combat_events {
+                    landscape_edits.extend(crate::world_view::myth2::landscape_edit(event, &sim));
                     if let Some(local) = local_projectiles.as_mut() {
-                        local.start_for_event(&event);
+                        local.start_for_event(event);
                     }
+                }
+                if fire_enhanced {
+                    fire_state.observe_tick(
+                        &sim,
+                        &combat_events,
+                        (mesh_tag.cell_width, mesh_tag.cell_height),
+                    );
                 }
                 if let Some(local) = local_projectiles.as_mut() {
                     let visible = engine_state.as_ref().map(|e| move |x, y| e.cell_bits(x, y));
@@ -470,73 +307,40 @@ pub(crate) fn run_myth2_video_capture(
                             .map(corpse::LandscapeEdit::Stain),
                     );
                 }
-                let scenery_update = sprite_mgr
+                let scenery_update = rig
+                    .sprite_mgr
                     .scenery_objects
                     .follow(crate::world_view::myth2::scenery_view(&sim.engine));
-                let cells_released = crate::model_effects::follow_sim_model_effects(
-                    &mut model_instances,
-                    &mut model_meshes,
-                    &sim,
-                    &mut crate::model_effects::EffectMeshes {
-                        device: &device,
-                        queue: &queue,
-                        renderer: &model_renderer,
-                        source: crate::model_instances::ModelTagSource {
-                            small: &archive,
-                            large: large_archive.as_ref(),
-                        },
-                        cache: &mut model_effect_cache,
-                    },
-                    &mut sprite_mgr.scenery_objects.media,
-                );
                 if sim.engine_stop.is_some() {
-                    tick_model_animations(&mut model_instances);
+                    tick_model_animations(&mut rig.model_instances);
                 } else {
                     follow_sim_model_animations(
-                        &mut model_instances,
+                        &mut rig.model_instances,
                         &sim,
-                        &mut sprite_mgr.scenery_objects.media,
+                        &mut rig.sprite_mgr.scenery_objects.media,
                     );
                 }
-                let ripple = mesh_ripple.follow(&mesh_tag, &sim.engine);
-                let sine = &mandrake_math::engine::trig_tables().sine;
-                let mut rebuild = scenery_update || cells_released;
-                if !rebuild && (ripple.lod_changed || !ripple.cells.is_empty()) {
-                    let _ = terrain_mesh.apply_cell_heights(&queue, &ripple.cells, sine);
-                    if ripple.lod_changed {
-                        let upload =
-                            terrain_mesh.apply_lod_words(&device, &queue, mesh_ripple.lod(), sine);
-                        rebuild = upload.is_none();
-                    }
-                    if let Some(water) = water.as_mut() {
-                        water.update_terrain(
-                            &device,
-                            &queue,
-                            mesh_ripple.mesh(&mesh_tag),
-                            &terrain_mesh,
-                        );
-                    }
-                }
-                if rebuild {
-                    terrain_mesh = build_terrain_mesh(
-                        &device,
-                        mesh_ripple.mesh(&mesh_tag),
-                        cell_size,
-                        sprite_mgr.scenery_objects.media.as_deref(),
-                        landscape_detail.as_deref(),
-                        mesh_ripple.lod(),
+                rig.sync_models_and_terrain_after_tick(
+                    &mesh_tag,
+                    &sim,
+                    &archive,
+                    large_archive.as_ref(),
+                    landscape_detail.as_deref(),
+                    scenery_update,
+                    false,
+                );
+                rig.scenery_animator.tick(&rig.sprite_mgr.scenery_visuals);
+                if scenery_update {
+                    let eye = ambient_camera(&headless_observer, camera_runs > 0).eye_position();
+                    refresh_static_scenery(
+                        &mut rig,
+                        &mesh_tag,
+                        &connectors,
+                        &sim,
+                        media::local_time(sim.current_tick),
+                        eye,
                     );
-                    media_time = None;
-                    if let Some(water) = water.as_mut() {
-                        water.update_terrain(
-                            &device,
-                            &queue,
-                            mesh_ripple.mesh(&mesh_tag),
-                            &terrain_mesh,
-                        );
-                    }
                 }
-                scenery_animator.tick(&sprite_mgr.scenery_visuals);
 
                 let runs = camera_control.after_tick(
                     &mut sim,
@@ -558,7 +362,7 @@ pub(crate) fn run_myth2_video_capture(
                         local,
                         &sim,
                         &mesh_tag,
-                        sprite_mgr.scenery_objects.media.as_deref(),
+                        rig.sprite_mgr.scenery_objects.media.as_deref(),
                         &ambient_camera(&headless_observer, camera_runs > 0),
                         ((width, height), view_bars(&ui)),
                         1,
@@ -590,7 +394,7 @@ pub(crate) fn run_myth2_video_capture(
                 record_unit_tick(&sim, &mut engine_state, &mut unit_scratch);
                 if let Some(rec) = unit_scratch.pop() {
                     unit_animator.replay_tick(rec.engine, rec.motions);
-                    unit_animator.tick(rec.states.iter().copied(), &sprite_mgr.unit_visuals);
+                    unit_animator.tick(rec.states.iter().copied(), &rig.sprite_mgr.unit_visuals);
                 }
             }};
         }
@@ -630,15 +434,7 @@ pub(crate) fn run_myth2_video_capture(
             if sim_tick > spec.range.start {
                 step_tick!(sim_tick);
             }
-            if team_cache_tick != Some(sim.current_tick) {
-                team_cache_tick = Some(sim.current_tick);
-                sprite_mgr.update_team_cache(
-                    &device,
-                    &queue,
-                    &billboard_renderer.texture_bind_group_layout,
-                    &sim,
-                );
-            }
+            rig.update_team_cache(&sim);
             if let Some(hud) = headless_hud.as_mut() {
                 hud.update_console(media::local_time(sim.current_tick));
                 hud.stop_line = console::stop_text(&sim);
@@ -691,108 +487,48 @@ pub(crate) fn run_myth2_video_capture(
                 );
                 let frame_camera = crate::screenshot::frame_camera(&view_camera);
 
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Headless Video Frame Encoder"),
-                });
-                if media_time != Some(local_time) {
-                    media_time = Some(local_time);
-                    terrain_mesh.update_media(
-                        &device,
-                        &queue,
-                        &mut encoder,
-                        local_time,
-                        &mandrake_math::engine::trig_tables().sine,
-                    );
-                }
+                let mut encoder =
+                    rig.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("Headless Video Frame Encoder"),
+                        });
+                rig.sync_media(&mut encoder, local_time);
+                rig.update_water_frame(
+                    local_time,
+                    scene_size,
+                    sub.wall_seconds,
+                    sim.engine.wind.as_ref().map(|w| w.velocity),
+                    sub.frame_index == 0,
+                );
 
-                if let Some(water) = water.as_mut() {
-                    water.update(&queue, local_time);
-                    water.ensure_reflection_layer(&device, scene_size);
-                    let wind = sim.engine.wind.as_ref().map(|w| w.velocity);
-                    water.set_wind(&queue, sub.wall_seconds, wind);
-                    if sub.frame_index == 0 {
-                        water.flush_waves(&queue);
-                        water.set_wind(&queue, sub.wall_seconds, wind);
-                    }
-                }
-
-                billboard_scratch.clear();
-                billboard_scratch.extend_from_slice(&static_billboards);
-                if let Some(map_media) = sprite_mgr.scenery_objects.media.as_deref() {
-                    apply_reflection_ripples(
-                        &mut billboard_scratch,
-                        &scenery_ripples,
-                        map_media,
-                        local_time,
-                    );
-                }
-                let (mut dynamic_scenery, dynamic_ripples, frame_moving_shadows) =
-                    generate_scenery_billboards(
-                        &mesh_tag,
-                        &sprite_mgr,
-                        local_time,
-                        SceneryView::new(
-                            &mesh_tag,
-                            frame_camera.eye_position(),
-                            &scenery_animator,
-                            fraction,
-                        ),
-                        SceneryPart::Dynamic,
-                    );
-                if let Some(map_media) = sprite_mgr.scenery_objects.media.as_deref() {
-                    apply_reflection_ripples(
-                        &mut dynamic_scenery,
-                        &dynamic_ripples,
-                        map_media,
-                        local_time,
-                    );
-                }
-                billboard_scratch.extend(dynamic_scenery);
-                let active_billboards = std::mem::take(&mut billboard_scratch);
+                let scenery = rig.scenery_billboards_for_frame(
+                    &mesh_tag,
+                    local_time,
+                    frame_camera.eye_position(),
+                    fraction,
+                );
 
                 let iface = headless_interface.view(
                     &sim,
                     &frame_camera,
                     (width, height),
-                    &sprite_mgr,
+                    &rig.sprite_mgr,
                     &unit_animator,
                 );
                 let world =
-                    crate::world_view::myth2::drawn_world(&sim, &unit_animator, &sprite_mgr);
+                    crate::world_view::myth2::drawn_world(&sim, &unit_animator, &rig.sprite_mgr);
+                rig.step_water_ripples(&mut encoder, &world, sub.dt_seconds);
 
-                if let Some(water) = water.as_mut().filter(|w| w.has_ripples()) {
-                    let effects = sprite_mgr
-                        .scenery_objects
-                        .media
-                        .as_deref()
-                        .map_or(&[][..], |m| &m.effect_sprites[..]);
-                    let disturbances = ripple_sources.gather(&world, effects);
-                    water.step_ripples(&queue, &mut encoder, sub.dt_seconds, &disturbances);
-                }
-
-                let mut gpu = Myth2Gpu {
-                    device: &device,
-                    queue: &queue,
-                    terrain_renderer: &terrain_renderer,
-                    terrain_mesh: &terrain_mesh,
-                    model_renderer: &model_renderer,
-                    billboard_renderer: &mut billboard_renderer,
-                    sprite_mgr: &sprite_mgr,
-                    model_instances: &model_instances,
-                    model_meshes: &model_meshes,
-                    category2_batch: &mut category2_batch,
-                    reflection_batch: &mut reflection_batch,
-                    translucent_batch: &mut translucent_batch,
-                    reflection_edge: reflection_edge.as_ref(),
-                };
                 let fog_seconds = sub.fog_seconds(args.fog_time, spec.fps);
-                let scene = Myth2World::prepare(
-                    &Myth2View {
+                let fire_time = sub.wall_seconds as f32;
+                let world_output = rig.render_world_frame(
+                    &mut encoder,
+                    RigFrame {
                         mesh_tag: &mesh_tag,
                         sim: &sim,
                         world: &world,
                         camera: &frame_camera,
-                        size: scene_size,
+                        scene_size,
                         bars: scale_bars(view_bars(&ui), (width, height), scene_size),
                         animator: &unit_animator,
                         interface: &iface,
@@ -806,123 +542,49 @@ pub(crate) fn run_myth2_video_capture(
                         sampling: view.sampling,
                         sprite_filter: view.sprite_filter,
                         fog: (&map_fog, fog_seconds),
-                        lighting: Some(Myth2Lighting {
-                            ambient_tint: lighting.ambient_tint,
-                            enabled: lighting.enabled,
-                            intensity: lighting.light_intensity,
-                            static_lights: &static_lights,
-                        }),
+                        lighting,
+                        fire_time,
+                        fire_paused: false,
+                        fire_state: Some(&mut fire_state),
+                        scenery,
+                        lightning_random: &mut lightning_random,
+                        landscape: RigLandscapeMode::Incremental {
+                            edits: &landscape_edits,
+                        },
                     },
-                    &mut gpu,
-                    (active_billboards, frame_moving_shadows),
-                    &mut lightning_random,
-                    &mut None,
-                    |new_moving_shadows| {
-                        let shadows_changed = moving_shadows != new_moving_shadows;
-                        if let Some((texels, texture)) = landscape.as_mut() {
-                            let mut dirty = std::mem::take(&mut scenery_shadow_rects);
-                            for edit in &landscape_edits[landscape_edits_applied..] {
-                                dirty.extend(apply_landscape_edit(
-                                    &sprite_mgr,
-                                    texels,
-                                    edit,
-                                    &mut stain_random,
-                                ));
-                            }
-                            landscape_edits_applied = landscape_edits.len();
-                            let moving = if shadows_changed {
-                                let shown: Vec<ShadeOverlay<'_>> =
-                                    moving_shadows.iter().map(ObjectShadow::overlay).collect();
-                                let moving: Vec<ShadeOverlay<'_>> = new_moving_shadows
-                                    .iter()
-                                    .map(ObjectShadow::overlay)
-                                    .collect();
-                                dirty.extend(changed_overlay_rects(
-                                    &shown,
-                                    &moving,
-                                    texels.width,
-                                    texels.height,
-                                ));
-                                Some(moving)
-                            } else {
-                                None
-                            };
-                            dirty.extend(changed_animating_shadow_rects(
-                                &model_instances,
-                                texels.width,
-                                texels.height,
-                            ));
-                            if !dirty.is_empty() {
-                                let moving = moving.unwrap_or_else(|| {
-                                    new_moving_shadows
-                                        .iter()
-                                        .map(ObjectShadow::overlay)
-                                        .collect()
-                                });
-                                let overlays: Vec<ShadeOverlay<'_>> = static_shadows
-                                    .iter()
-                                    .map(ObjectShadow::overlay)
-                                    .chain(moving.iter().copied())
-                                    .chain(animating_shadow_overlays(&model_instances))
-                                    .collect();
-                                let mut upload = LandscapeUpload::default();
-                                texels.rebuild_regions(&mut dirty, &overlays, |rect, rgba| {
-                                    upload.add(rect, rgba)
-                                });
-                                upload.encode(&device, &queue, &mut encoder, &texture.texture);
-                            }
-                            dirty.clear();
-                            scenery_shadow_rects = dirty;
-                        }
-                        if shadows_changed {
-                            moving_shadows = new_moving_shadows;
-                        }
+                    RigTargets {
+                        fallback: target.views(),
+                        dst_color: &target.color,
                     },
-                );
-                let (region_view, view_region) =
-                    (scene.region_view.as_ref(), scene.view_region.as_ref());
-                let world_targets = match scaled {
-                    Some(s) => WorldTargets {
-                        color: s.color_view(),
-                        interface: s.interface_view(),
-                        depth: s.depth_view(),
-                    },
-                    None => target.views(),
-                };
-                scene.encode(
-                    &gpu,
-                    &mut encoder,
-                    &world_targets,
-                    landscape.as_ref().map(|(_, t)| &t.bind_group),
-                    water.as_ref(),
-                    WorldPasses {
-                        rule: PassRule::Myth2,
-                        clear: wgpu::Color {
+                    Myth2RenderRig::default_world_passes(
+                        wgpu::Color {
                             r: 0.1,
                             g: 0.15,
                             b: 0.22,
                             a: 1.0,
                         },
-                        skip: PassSkips::default(),
-                    },
+                        PassSkips::default(),
+                    ),
                     None,
+                    &mut None,
                 );
-                if let Some(s) = scaled {
-                    s.blit(&mut encoder, &target.color);
-                }
+                let (region_view, view_region) = (
+                    world_output.region_view.as_ref(),
+                    world_output.view_region.as_ref(),
+                );
 
                 if let (Some(hud), Some((overlay, images, map_images, scaler))) =
                     (headless_hud.as_ref(), hud_gpu.as_mut())
                 {
-                    images.update(overlay, &device, &queue, hud);
+                    images.update(overlay, &rig.device, &rig.queue, hud);
                     let map_frame = headless_minimap.as_ref().and_then(|mm| {
                         let outline = minimap_outline(
                             &frame_camera,
                             &mesh_tag,
-                            sprite_mgr.scenery_objects.media.as_deref(),
+                            rig.sprite_mgr.scenery_objects.media.as_deref(),
                             region_view.zip(view_region),
                         );
-                        map_images.update(overlay, &device, &queue, &mm.map);
+                        map_images.update(overlay, &rig.device, &rig.queue, &mm.map);
                         mm.map
                             .draws(&outline, world_frame(ui.logical.0, ui.logical.1).1)
                     });
@@ -936,8 +598,8 @@ pub(crate) fn run_myth2_video_capture(
                     draws.extend(images.draws(hud, view.translucent_bars));
                     encode_bars(
                         BarTargets {
-                            device: &device,
-                            queue: &queue,
+                            device: &rig.device,
+                            queue: &rig.queue,
                             overlay,
                             scaler,
                             view: &target.interface,
@@ -950,7 +612,7 @@ pub(crate) fn run_myth2_video_capture(
                     );
                 }
 
-                target.read_into(&device, &queue, encoder, &staging, &mut frame_buf)?;
+                target.read_into(&rig.device, &rig.queue, encoder, &staging, &mut frame_buf)?;
                 ffmpeg.write_frame(&frame_buf)?;
             }
         }

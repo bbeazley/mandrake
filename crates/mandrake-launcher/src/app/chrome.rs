@@ -1,0 +1,363 @@
+use super::*;
+
+impl LauncherApp {
+    pub(super) fn render_header(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Mandrake Launcher")
+                    .size(19.0)
+                    .strong()
+                    .color(Color32::from_rgb(235, 240, 248)),
+            );
+            ui.add_space(16.0);
+            ui.label(
+                RichText::new("Game:")
+                    .strong()
+                    .color(Color32::from_gray(180)),
+            );
+            for game in ALL_GAMES {
+                let selected = self.state.game == game;
+                let valid = self.folders.validation(game).is_valid();
+                let label = if valid {
+                    game_short_label(game).to_owned()
+                } else {
+                    format!("{} !", game_short_label(game))
+                };
+                let resp = ui.selectable_label(selected, label);
+                if !valid {
+                    resp.clone()
+                        .on_hover_text("Data folder not configured or invalid");
+                }
+                if resp.clicked() && !selected {
+                    self.select_game(game);
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Preset:")
+                    .strong()
+                    .color(Color32::from_gray(180)),
+            );
+            let current_label = if self.shipped_modified {
+                format!("{} (Modified)", self.state.preset.display_name())
+            } else if self.state.preset.is_shipped() {
+                format!("{} (Shipped)", self.state.preset.display_name())
+            } else {
+                self.state.preset.display_name()
+            };
+
+            let mut chosen: Option<PresetId> = None;
+            egui::ComboBox::from_id_salt("preset_selector")
+                .width(240.0)
+                .selected_text(current_label)
+                .show_ui(ui, |ui| {
+                    ui.label(
+                        RichText::new("Shipped Presets (Read-Only)")
+                            .small()
+                            .color(Color32::from_gray(150)),
+                    );
+                    for shipped in ShippedPreset::ALL {
+                        let id = PresetId::Shipped(shipped);
+                        if ui
+                            .selectable_label(self.state.preset == id, shipped.label())
+                            .clicked()
+                        {
+                            chosen = Some(id);
+                        }
+                    }
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Custom Presets")
+                            .small()
+                            .color(Color32::from_gray(150)),
+                    );
+                    if self.store.custom_names().is_empty() {
+                        ui.label(
+                            RichText::new("  (None yet — click Clone to create one)")
+                                .italics()
+                                .color(Color32::from_gray(130)),
+                        );
+                    } else {
+                        for name in self.store.custom_names() {
+                            let id = PresetId::Custom(name.clone());
+                            if ui.selectable_label(self.state.preset == id, name).clicked() {
+                                chosen = Some(id);
+                            }
+                        }
+                    }
+                });
+            if let Some(id) = chosen
+                && id != self.state.preset
+            {
+                self.select_preset(id);
+            }
+
+            if ui.button("Clone...").clicked() {
+                self.modal = Some(ModalDialog::ClonePreset {
+                    name_input: self.store.suggest_clone_name(&self.state.preset),
+                    save_pending_edits: self.shipped_modified,
+                });
+            }
+
+            let is_custom = self.state.preset.custom_name().is_some();
+            if ui
+                .add_enabled(is_custom, egui::Button::new("Rename..."))
+                .clicked()
+                && let Some(old_name) = self.state.preset.custom_name().map(str::to_owned)
+            {
+                self.modal = Some(ModalDialog::RenamePreset {
+                    new_name: old_name.clone(),
+                    old_name,
+                });
+            }
+            if ui
+                .add_enabled(is_custom, egui::Button::new("Delete"))
+                .clicked()
+                && let Some(name) = self.state.preset.custom_name().map(str::to_owned)
+            {
+                self.modal = Some(ModalDialog::ConfirmDelete { name });
+            }
+
+            let active_default = self.resolved_default_preset(self.state.game);
+            if self.state.preset != active_default {
+                let tip = format!(
+                    "Use `{}` as the default preset for {}",
+                    self.state.preset.display_name(),
+                    game_short_label(self.state.game)
+                );
+                if ui.button("Set as Default").on_hover_text(tip).clicked() {
+                    let preset = self.state.preset.clone();
+                    self.set_game_default_preset(self.state.game, preset);
+                }
+            }
+
+            if self.shipped_modified {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("(Modified — Save As...)")
+                        .strong()
+                        .color(Color32::from_rgb(245, 195, 85)),
+                );
+                if ui.button("Save as Custom Preset...").clicked() {
+                    self.modal = Some(ModalDialog::ClonePreset {
+                        name_input: self.store.suggest_clone_name(&self.state.preset),
+                        save_pending_edits: true,
+                    });
+                }
+                if ui.button("Discard").clicked() {
+                    let id = self.state.preset.clone();
+                    self.select_preset(id);
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.separator();
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 5.0);
+            ui.horizontal(|ui| {
+                for tab in LauncherTab::ALL {
+                    let selected = self.active_tab == tab;
+                    let mut label = tab.label().to_owned();
+                    if tab == LauncherTab::PerMapOptions && self.per_map_is_dirty() {
+                        label.push_str(" *");
+                    }
+                    if ui
+                        .selectable_label(selected, RichText::new(label).size(13.5))
+                        .clicked()
+                    {
+                        if self.active_tab != tab {
+                            self.key_capture = None;
+                        }
+                        self.active_tab = tab;
+                    }
+                }
+            });
+        });
+        ui.add_space(2.0);
+    }
+
+    pub(super) fn render_banners(&mut self, ui: &mut egui::Ui) {
+        if let Some(banner) = self.launch_error.clone() {
+            let mut dismiss = false;
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(66, 26, 28))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(185, 72, 76)))
+                .inner_margin(Margin::same(10))
+                .corner_radius(CornerRadius::same(6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&banner.summary)
+                                .strong()
+                                .color(Color32::from_rgb(255, 195, 195)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                    if !banner.stderr_tail.is_empty() {
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("launch_error_stderr")
+                            .max_height(110.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&banner.stderr_tail)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(245, 220, 220)),
+                                    )
+                                    .selectable(true),
+                                );
+                            });
+                    }
+                });
+            if dismiss {
+                self.launch_error = None;
+            }
+            ui.add_space(6.0);
+        }
+
+        if let Some(err) = self.error_notice.clone() {
+            let mut dismiss = false;
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(60, 32, 24))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(190, 100, 60)))
+                .inner_margin(Margin::same(8))
+                .corner_radius(CornerRadius::same(6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(err).color(Color32::from_rgb(255, 210, 185)));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                });
+            if dismiss {
+                self.error_notice = None;
+            }
+            ui.add_space(6.0);
+        }
+
+        if !self.folders.validation(self.state.game).is_valid()
+            && self.active_tab != LauncherTab::GamesAndFolders
+        {
+            let hint = match self.folders.validation(self.state.game) {
+                FolderValidation::Unconfigured => "not configured yet".to_owned(),
+                FolderValidation::Invalid { hint } => hint.clone(),
+                FolderValidation::Valid { .. } => String::new(),
+            };
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgb(56, 46, 22))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(190, 155, 65)))
+                .inner_margin(Margin::same(8))
+                .corner_radius(CornerRadius::same(6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} data folder is {hint}.",
+                                game_label(self.state.game)
+                            ))
+                            .color(Color32::from_rgb(250, 225, 145)),
+                        );
+                        if ui.button("Locate Folder...").clicked() {
+                            self.active_tab = LauncherTab::GamesAndFolders;
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+    }
+
+    pub(super) fn render_footer(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let left_width = (ui.available_width() - 185.0).max(160.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_width, 38.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{}  |  Preset: {}",
+                                game_label(self.state.game),
+                                self.state.preset.display_name()
+                            ))
+                            .strong()
+                            .color(Color32::from_gray(215)),
+                        )
+                        .truncate(),
+                    );
+                    if let Some(status) = &self.status_notice {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(status)
+                                    .small()
+                                    .color(Color32::from_rgb(145, 210, 165)),
+                            )
+                            .truncate(),
+                        );
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Config folder: {}",
+                                    self.config_dir.display()
+                                ))
+                                .small()
+                                .color(Color32::from_gray(140)),
+                            )
+                            .truncate(),
+                        );
+                    }
+                },
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let play_check = self.can_play();
+                let enabled = play_check.is_ok();
+                let btn_label = if self.running_rx.is_some() {
+                    "Running...".to_owned()
+                } else {
+                    format!("Play {}", game_short_label(self.state.game))
+                };
+                let fill = if enabled {
+                    Color32::from_rgb(44, 128, 74)
+                } else {
+                    Color32::from_rgb(55, 60, 68)
+                };
+                let btn = egui::Button::new(
+                    RichText::new(btn_label)
+                        .size(15.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(fill)
+                .min_size(Vec2::new(165.0, 36.0));
+
+                let response = ui.add_enabled(enabled, btn);
+                if let Err(reason) = &play_check {
+                    response.clone().on_disabled_hover_text(reason);
+                }
+                if response.clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.trigger_play(&ctx);
+                }
+            });
+        });
+        ui.add_space(2.0);
+    }
+}

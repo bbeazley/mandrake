@@ -127,6 +127,7 @@ pub(super) fn run_m3_headless(args: &Args, map: &M3Map) -> anyhow::Result<()> {
         (width, height),
         snapshot.is_some(),
     );
+    scene.set_enhanced_fire(&device, &queue, &map.archive, args.fire_enhanced_enabled());
     let mut hud_state = initial_m3_hud_state(map, snapshot.as_ref());
     hud_state.event_banner = casualty_tracker.current(sim_tick);
     if let Some(snap) = snapshot.as_ref() {
@@ -291,6 +292,7 @@ fn run_m3_video_capture(
         (width, height),
         latest_snapshot.is_some(),
     );
+    scene.set_enhanced_fire(&device, &queue, &map.archive, args.fire_enhanced_enabled());
     let offscreen = Offscreen::new(&device, (width, height), wgpu::TextureFormat::Rgba8Unorm);
     let mut scene_scale = None;
     let scaled = mandrake_render::SceneScaleTarget::ensure(

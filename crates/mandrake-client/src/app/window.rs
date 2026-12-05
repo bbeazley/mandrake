@@ -150,6 +150,7 @@ impl ClientApp {
             &app.sim,
             &app.mesh_tag,
         );
+        app.fire_state = crate::fire_fx::FireFxState::default();
         app.interface.tfl_selection_boxes = args.tfl_selection_boxes;
         let view = &shell.view;
         app.translucent_bars = view.translucent_bars;
@@ -167,6 +168,7 @@ impl ClientApp {
         app.water = view.water_on(app.mesh_tag.mesh_id.as_str()).then(|| {
             crate::water_config::load(args.conf.as_deref(), false, app.mesh_tag.mesh_id.as_str())
         });
+        app.fire_enhanced = view.fire == crate::args::Fire::Enhanced;
         app.sprite_filter = view.sprite_filter;
         app.resolution_scale = view.resolution_scale;
         app.ui = ui_scale::UiScale::new(app.ui_mode, width, height);
@@ -433,20 +435,20 @@ impl ClientApp {
             gpu.surface_config.height = height;
             let formats = crate::window_surface::SurfaceFormats::of(&gpu.surface_config);
             if let Some(scaled) = mandrake_render::SceneScaleTarget::ensure(
-                &mut gpu.scene_scale,
-                &gpu.device,
+                &mut gpu.rig.scene_scale,
+                &gpu.rig.device,
                 (width, height),
                 self.resolution_scale,
                 formats.scene,
                 formats.interface,
             ) {
                 let scene_size = scaled.size();
-                if let Some(edge) = gpu.reflection_edge.as_mut() {
-                    edge.resize(&gpu.device, scene_size.0, scene_size.1);
+                if let Some(edge) = gpu.rig.reflection_edge.as_mut() {
+                    edge.resize(&gpu.rig.device, scene_size.0, scene_size.1);
                 }
             } else {
                 gpu.depth_texture_view =
-                    size_targets(&gpu.device, size, gpu.reflection_edge.as_mut());
+                    size_targets(&gpu.rig.device, size, gpu.rig.reflection_edge.as_mut());
             }
         }
     }

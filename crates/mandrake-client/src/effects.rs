@@ -209,6 +209,7 @@ pub(crate) fn local_projectile_billboards_from_surfaces(
     sprite_mgr: &ClientSpriteManager,
     camera: &Camera,
     mesh_tag: &MeshTag,
+    fire_enhanced: bool,
 ) -> Vec<BillboardInstance> {
     if surfaces.is_empty() {
         return Vec::new();
@@ -216,7 +217,7 @@ pub(crate) fn local_projectile_billboards_from_surfaces(
     let frame =
         mandrake_view::model_surfaces::WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height);
     let map = sprite_mgr.scenery_objects.media.as_deref();
-    sprite_mgr.local_projectile_sprites.instances(
+    sprite_mgr.local_projectile_sprites.instances_with_fire(
         surfaces,
         &sprite_mgr.atlas,
         frame,
@@ -226,6 +227,7 @@ pub(crate) fn local_projectile_billboards_from_surfaces(
             map.map_or_else(Default::default, |m| m.global_tint),
             &|core| map.map_or([0; 8], |m| m.reflection_tint(core)),
         ),
+        fire_enhanced,
     )
 }
 
@@ -372,7 +374,7 @@ pub(crate) fn lightning_surfaces(
     sim: &Simulation,
     mesh_tag: &MeshTag,
     region: Option<&mandrake_view::view_region::ViewRegion>,
-    random: &mut mandrake_tag::sound_manager::LocalRandom,
+    random: &mut mandrake_common::LocalRandom,
 ) -> crate::lightning_draw::LightningSurfaces {
     let world = &sim.engine;
     if world.lightning.records.is_empty() {

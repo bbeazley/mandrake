@@ -8,10 +8,16 @@ use mandrake_render::{
     TerrainRenderer, TranslucentBatch, TrianglePassState,
 };
 use mandrake_view::billboard::{
-    BillboardInstance, Category4Step, SpritePassOrder, SpriteStep, category4_steps,
-    merge_sprite_steps, order_for_sprite_pass, place_sprites_in_engine_view, sprite_category_steps,
+    BILLBOARD_FLAG_FIRE_ANY, BillboardInstance, Category4Step, SpritePassOrder, SpritePassScratch,
+    SpriteStep, category4_steps_into, merge_sprite_steps, order_for_sprite_pass_into,
+    place_sprites_in_engine_view, sprite_category_steps,
 };
+use std::cell::RefCell;
 use std::ops::Range;
+
+thread_local! {
+    static SPRITE_PASS_SCRATCH: RefCell<SpritePassScratch> = RefCell::new(SpritePassScratch::default());
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct SpriteAtlases<'a> {
@@ -57,6 +63,39 @@ impl<'a> SpriteAtlases<'a> {
         }
         f(bind_group_of(run_key), run_start..range.end);
     }
+
+    pub(crate) fn for_each_run_excluding(
+        self,
+        instances: &[BillboardInstance],
+        range: Range<u32>,
+        exclude_flags: u32,
+        mut f: impl FnMut(&'a wgpu::BindGroup, Range<u32>),
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        let mut cursor = range.start;
+        while cursor < range.end {
+            while cursor < range.end
+                && instances
+                    .get(cursor as usize)
+                    .is_some_and(|b| b.flags & exclude_flags != 0)
+            {
+                cursor += 1;
+            }
+            let seg_start = cursor;
+            while cursor < range.end
+                && instances
+                    .get(cursor as usize)
+                    .is_none_or(|b| b.flags & exclude_flags == 0)
+            {
+                cursor += 1;
+            }
+            if seg_start < cursor {
+                self.for_each_run(instances, seg_start..cursor, &mut f);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -82,6 +121,7 @@ pub(crate) struct WorldTargets<'v> {
     pub(crate) color: &'v wgpu::TextureView,
     pub(crate) interface: &'v wgpu::TextureView,
     pub(crate) depth: &'v wgpu::TextureView,
+    pub(crate) color_texture: Option<&'v wgpu::Texture>,
 }
 
 pub(crate) type ModelDraw<'r> = (&'r wgpu::BindGroup, &'r ModelMesh);
@@ -116,6 +156,8 @@ pub(crate) struct WorldDraws<'r> {
     pub(crate) reflection_draws: &'r [ModelDraw<'r>],
     pub(crate) soft_edge: Option<&'r ReflectionEdge>,
     pub(crate) water: Option<&'r mandrake_render::water::WaterShading>,
+    pub(crate) fire: Option<&'r mandrake_render::fire::FireShading>,
+    pub(crate) device: Option<&'r wgpu::Device>,
     pub(crate) opaque_models: &'r [ModelDraw<'r>],
     pub(crate) translucent: &'r TranslucentBatch,
     pub(crate) translucent_draws: &'r [ModelDraw<'r>],
@@ -134,12 +176,35 @@ impl WorldPasses {
     }
 }
 
+pub(crate) fn finish_sprites_into(
+    billboards: &mut Vec<BillboardInstance>,
+    camera: &mandrake_view::camera::Camera,
+    scratch: &mut SpritePassScratch,
+    order: &mut SpritePassOrder,
+) {
+    order_for_sprite_pass_into(
+        billboards,
+        camera.eye_position(),
+        camera.view_axes().2,
+        scratch,
+        order,
+    );
+    place_sprites_in_engine_view(billboards, camera);
+}
+
 pub(crate) fn finish_sprites(
     billboards: &mut Vec<BillboardInstance>,
     camera: &mandrake_view::camera::Camera,
 ) -> SpritePassOrder {
-    let order = order_for_sprite_pass(billboards, camera.eye_position(), camera.view_axes().2);
-    place_sprites_in_engine_view(billboards, camera);
+    let mut order = SpritePassOrder::default();
+    SPRITE_PASS_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            finish_sprites_into(billboards, camera, &mut scratch, &mut order);
+        } else {
+            let mut scratch = SpritePassScratch::default();
+            finish_sprites_into(billboards, camera, &mut scratch, &mut order);
+        }
+    });
     order
 }
 
@@ -282,6 +347,22 @@ pub(crate) fn encode_world(
         encode_sprite_category(encoder, targets, draws, |pass| {
             mark_pass(pass, Mark::SpriteOccluders);
         });
+        if let (Some(fire), Some(device)) = (draws.fire, draws.device) {
+            fire.encode(
+                device,
+                encoder,
+                targets.color,
+                targets.color_texture,
+                targets.depth,
+                scene,
+                draws.billboard_buf,
+                draws.billboards,
+                draws.sprite_order,
+                |range, f| {
+                    draws.atlases.for_each_run(draws.billboards, range, f);
+                },
+            );
+        }
     }
     mark(encoder, Mark::Sprites);
 }
@@ -422,17 +503,27 @@ fn encode_sprite_category(
                 &mut triangle_state,
             ),
             SpriteStep::Billboards(range) if !range.is_empty() => {
-                draws
-                    .atlases
-                    .for_each_run(instances, range.clone(), |atlas, run| {
-                        draws.billboard_renderer.render_range(
-                            &mut pass,
-                            triangle_state.scene_to_bind(scene_bind_group),
-                            Some(atlas),
-                            draws.billboard_buf,
-                            run,
-                        );
-                    });
+                let mut draw_run = |atlas, run| {
+                    draws.billboard_renderer.render_range(
+                        &mut pass,
+                        triangle_state.scene_to_bind(scene_bind_group),
+                        Some(atlas),
+                        draws.billboard_buf,
+                        run,
+                    );
+                };
+                if draws.fire.is_some() {
+                    draws.atlases.for_each_run_excluding(
+                        instances,
+                        range.clone(),
+                        BILLBOARD_FLAG_FIRE_ANY,
+                        &mut draw_run,
+                    );
+                } else {
+                    draws
+                        .atlases
+                        .for_each_run(instances, range.clone(), &mut draw_run);
+                }
             }
             SpriteStep::Interface(range) if !range.is_empty() => {
                 draws.billboard_renderer.render_interface_range(
@@ -455,7 +546,12 @@ fn encode_category4(
     after_mask: impl FnOnce(&mut wgpu::CommandEncoder),
 ) {
     let uniform_bind_group = &draws.terrain_renderer.uniform_bind_group;
-    let steps = category4_steps(draws.sprite_order, draws.reflections.keys());
+    let mut steps = SPRITE_PASS_SCRATCH.with(|cell| {
+        cell.try_borrow_mut()
+            .map(|mut s| std::mem::take(&mut s.category4_steps))
+            .unwrap_or_default()
+    });
+    category4_steps_into(draws.sprite_order, draws.reflections.keys(), &mut steps);
     if !steps.is_empty()
         && let Some(edge) = draws.soft_edge
     {
@@ -473,79 +569,88 @@ fn encode_category4(
     }
     after_mask(encoder);
     let layer = draws.water.and_then(|w| w.reflection_layer());
-    if steps.is_empty() && layer.is_none() {
-        return;
-    }
-    let edge = draws.soft_edge.map(ReflectionEdge::bind_group);
-    let mut pass = match layer {
-        Some(view) => begin_cleared_layer(encoder, view, targets.depth),
-        None => begin_opaque_continue(encoder, targets.interface, targets.depth),
-    };
-    for step in steps.iter().cloned() {
-        match step {
-            Category4Step::Billboards(range) => {
-                draws
-                    .atlases
-                    .for_each_run(draws.billboards, range, |atlas, run| {
-                        let split = draws.water.is_some_and(|w| {
-                            w.render_category4_billboards(
+    if !steps.is_empty() || layer.is_some() {
+        let edge = draws.soft_edge.map(ReflectionEdge::bind_group);
+        let mut pass = match layer {
+            Some(view) => begin_cleared_layer(encoder, view, targets.depth),
+            None => begin_opaque_continue(encoder, targets.interface, targets.depth),
+        };
+        for step in steps.iter().cloned() {
+            match step {
+                Category4Step::Billboards(range) => {
+                    draws
+                        .atlases
+                        .for_each_run(draws.billboards, range, |atlas, run| {
+                            let split = draws.water.is_some_and(|w| {
+                                w.render_category4_billboards(
+                                    &mut pass,
+                                    draws.billboard_renderer,
+                                    uniform_bind_group,
+                                    Some(atlas),
+                                    draws.billboard_buf,
+                                    run.clone(),
+                                    edge,
+                                    false,
+                                )
+                            });
+                            if !split {
+                                draws.billboard_renderer.render_reflections(
+                                    &mut pass,
+                                    uniform_bind_group,
+                                    Some(atlas),
+                                    draws.billboard_buf,
+                                    run,
+                                    edge,
+                                );
+                            }
+                        });
+                }
+                Category4Step::Triangles(range) => {
+                    draws.model_renderer.render_reflection_triangles(
+                        &mut pass,
+                        uniform_bind_group,
+                        draws.reflections,
+                        draws.reflection_draws,
+                        range,
+                        edge,
+                    )
+                }
+            }
+        }
+        drop(pass);
+        if let Some((water, (color, height))) = draws
+            .water
+            .and_then(|w| w.submerged_layer().map(|views| (w, views)))
+        {
+            let mut pass = begin_submerged_layer(encoder, color, height, targets.depth);
+            for step in steps.iter().cloned() {
+                if let Category4Step::Billboards(range) = step {
+                    draws
+                        .atlases
+                        .for_each_run(draws.billboards, range, |atlas, run| {
+                            water.render_category4_billboards(
                                 &mut pass,
                                 draws.billboard_renderer,
                                 uniform_bind_group,
                                 Some(atlas),
                                 draws.billboard_buf,
-                                run.clone(),
-                                edge,
-                                false,
-                            )
-                        });
-                        if !split {
-                            draws.billboard_renderer.render_reflections(
-                                &mut pass,
-                                uniform_bind_group,
-                                Some(atlas),
-                                draws.billboard_buf,
                                 run,
-                                edge,
+                                None,
+                                true,
                             );
-                        }
-                    });
-            }
-            Category4Step::Triangles(range) => draws.model_renderer.render_reflection_triangles(
-                &mut pass,
-                uniform_bind_group,
-                draws.reflections,
-                draws.reflection_draws,
-                range,
-                edge,
-            ),
-        }
-    }
-    drop(pass);
-    if let Some((water, (color, height))) = draws
-        .water
-        .and_then(|w| w.submerged_layer().map(|views| (w, views)))
-    {
-        let mut pass = begin_submerged_layer(encoder, color, height, targets.depth);
-        for step in steps {
-            if let Category4Step::Billboards(range) = step {
-                draws
-                    .atlases
-                    .for_each_run(draws.billboards, range, |atlas, run| {
-                        water.render_category4_billboards(
-                            &mut pass,
-                            draws.billboard_renderer,
-                            uniform_bind_group,
-                            Some(atlas),
-                            draws.billboard_buf,
-                            run,
-                            None,
-                            true,
-                        );
-                    });
+                        });
+                }
             }
         }
     }
+    steps.clear();
+    SPRITE_PASS_SCRATCH.with(|cell| {
+        if let Ok(mut s) = cell.try_borrow_mut()
+            && steps.capacity() > s.category4_steps.capacity()
+        {
+            s.category4_steps = steps;
+        }
+    });
 }
 
 fn begin_submerged_layer<'a>(
@@ -770,6 +875,7 @@ pub(crate) struct WorldLook<'a> {
     pub(crate) filtering: WorldFiltering,
     pub(crate) fog: Option<(&'a MapFog, f32)>,
     pub(crate) lighting: Option<SceneLighting<'a>>,
+    pub(crate) fire_lights: &'a [mandrake_render::PointLight],
 }
 
 pub(crate) fn world_uniforms(
@@ -788,10 +894,11 @@ pub(crate) fn world_uniforms(
         Some((fog, seconds)) => fog.apply(uniforms, seconds),
         None => uniforms,
     };
-    match look.lighting {
+    let uniforms = match look.lighting {
         Some(l) => uniforms.with_lighting(l.ambient_tint, l.enabled, l.lights),
         None => uniforms,
-    }
+    };
+    uniforms.with_fire_bounce_lights(look.fire_lights)
 }
 
 pub(crate) fn scale_bars(bars: (i32, i32), native: (u32, u32), scaled: (u32, u32)) -> (i32, i32) {
@@ -839,7 +946,7 @@ pub(crate) fn create_depth_view(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     depth_texture.create_view(&wgpu::TextureViewDescriptor::default())

@@ -115,8 +115,7 @@ pub struct OverlayRenderer {
     screen_bind_group: wgpu::BindGroup,
     screen_stride: u32,
     screen_slot: u32,
-    instances: wgpu::Buffer,
-    capacity: usize,
+    instances: crate::gpu_buf::GrowableGpuBuffer<Instance>,
     instance_cursor: usize,
     order_scratch: Vec<usize>,
     instances_scratch: Vec<Instance>,
@@ -257,10 +256,10 @@ impl OverlayRenderer {
             format,
         } = pipelines;
         let screen_size = std::mem::size_of::<Screen>() as u32;
-        let screen_stride = device
-            .limits()
-            .min_uniform_buffer_offset_alignment
-            .max(screen_size);
+        let screen_stride = crate::interface_scale::aligned_uniform_stride(
+            screen_size,
+            device.limits().min_uniform_buffer_offset_alignment,
+        );
         let screen_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Overlay Screen"),
             size: u64::from(SCREEN_RING_SLOTS) * u64::from(screen_stride),
@@ -290,22 +289,18 @@ impl OverlayRenderer {
             screen_bind_group,
             screen_stride,
             screen_slot: 0,
-            instances: Self::instance_buffer(device, capacity),
-            capacity,
+            instances: crate::gpu_buf::GrowableGpuBuffer::with_capacity(
+                device,
+                capacity,
+                capacity,
+                wgpu::BufferUsages::VERTEX,
+                "Overlay Instances",
+            ),
             instance_cursor: 0,
             order_scratch: Vec::new(),
             instances_scratch: Vec::new(),
             format,
         }
-    }
-
-    fn instance_buffer(device: &wgpu::Device, n: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Overlay Instances"),
-            size: (n * std::mem::size_of::<Instance>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
     }
 
     pub fn create_image(
@@ -328,11 +323,43 @@ impl OverlayRenderer {
         rgba: &[u8],
         linear: bool,
     ) -> OverlayImage {
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let (img_w, img_h, upload_pixels): (u32, u32, std::borrow::Cow<'_, [u8]>) =
+            if width == 0 || height == 0 {
+                (width, height, std::borrow::Cow::Borrowed(rgba))
+            } else if (width > max_dim || height > max_dim)
+                && crate::gpu_buf::checked_rgba_len(width, height) == Some(rgba.len())
+                && let Some(src) = image::RgbaImage::from_raw(width, height, rgba.to_vec())
+            {
+                let (dw, dh) = crate::gpu_buf::fit_dimensions_to_limit(width, height, max_dim);
+                tracing::warn!(
+                    "Clamping overlay image from {}x{} to {}x{} to fit max_texture_dimension_2d={}",
+                    width,
+                    height,
+                    dw,
+                    dh,
+                    max_dim,
+                );
+                let resized =
+                    image::imageops::resize(&src, dw, dh, image::imageops::FilterType::Triangle);
+                (dw, dh, std::borrow::Cow::Owned(resized.into_raw()))
+            } else if width > max_dim || height > max_dim {
+                tracing::warn!(
+                    "Invalid oversized overlay image {}x{} ({} B, max_dim={}); clamping to 0x0",
+                    width,
+                    height,
+                    rgba.len(),
+                    max_dim,
+                );
+                (0, 0, std::borrow::Cow::Borrowed(&[]))
+            } else {
+                (width, height, std::borrow::Cow::Borrowed(rgba))
+            };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Overlay Image"),
             size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
+                width: img_w.max(1),
+                height: img_h.max(1),
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -364,15 +391,29 @@ impl OverlayRenderer {
         let image = OverlayImage {
             texture,
             bind_group,
-            width,
-            height,
+            width: img_w,
+            height: img_h,
         };
-        Self::update_image(queue, &image, rgba);
+        Self::update_image(queue, &image, &upload_pixels);
         image
     }
 
     pub fn update_image(queue: &wgpu::Queue, image: &OverlayImage, rgba: &[u8]) {
         if image.width == 0 || image.height == 0 {
+            return;
+        }
+        if image.width > image.texture.width()
+            || image.height > image.texture.height()
+            || crate::gpu_buf::checked_rgba_len(image.width, image.height) != Some(rgba.len())
+        {
+            tracing::warn!(
+                "Skipping invalid overlay update {}x{} ({} B) for {}x{} texture",
+                image.width,
+                image.height,
+                rgba.len(),
+                image.texture.width(),
+                image.texture.height(),
+            );
             return;
         }
         queue.write_texture(
@@ -476,24 +517,28 @@ impl OverlayRenderer {
         }
         let count = self.instances_scratch.len();
         let instance_slice = if count > 0 {
-            if count * 4 > self.capacity {
-                self.capacity = (count * 4)
-                    .max(INITIAL_INSTANCE_CAPACITY)
-                    .next_power_of_two();
-                self.instances = Self::instance_buffer(device, self.capacity);
-                self.instance_cursor = 0;
-            } else if self.instance_cursor + count > self.capacity {
+            let ring_target = count.saturating_mul(4);
+            if ring_target > self.instances.capacity() {
+                if self
+                    .instances
+                    .ensure_capacity(device, ring_target)
+                    .is_some()
+                {
+                    self.instance_cursor = 0;
+                }
+            } else if self.instance_cursor.saturating_add(count) > self.instances.capacity() {
                 self.instance_cursor = 0;
             }
-            let start_bytes = (self.instance_cursor * std::mem::size_of::<Instance>()) as u64;
-            let len_bytes = (count * std::mem::size_of::<Instance>()) as u64;
-            queue.write_buffer(
-                &self.instances,
-                start_bytes,
-                bytemuck::cast_slice(&self.instances_scratch),
+            let slice = self.instances.upload_at(
+                device,
+                queue,
+                self.instance_cursor,
+                &self.instances_scratch,
             );
-            self.instance_cursor += count;
-            Some(start_bytes..start_bytes + len_bytes)
+            if slice.is_some() {
+                self.instance_cursor += count;
+            }
+            slice
         } else {
             None
         };
@@ -523,12 +568,12 @@ impl OverlayRenderer {
             timestamp_writes: None,
             multiview_mask: None,
         });
-        let Some(slice) = instance_slice else {
+        let (Some(slice), Some(instances_buf)) = (instance_slice, self.instances.buffer()) else {
             return;
         };
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.screen_bind_group, &[screen_offset]);
-        pass.set_vertex_buffer(0, self.instances.slice(slice));
+        pass.set_vertex_buffer(0, instances_buf.slice(slice));
         let mut start = 0usize;
         while start < self.order_scratch.len() {
             let image = draws[self.order_scratch[start]].image;

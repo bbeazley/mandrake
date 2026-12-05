@@ -7,7 +7,9 @@ use mandrake_m3_sim::M3Sim;
 use mandrake_rec::m3::{M3MonsterInitializer, M3Recording};
 use mandrake_render::PointLight;
 use mandrake_tag::m3::{
-    GlliTag, LoliTag, M3MeshTag, M3MonsterVisuals, M3SceneryTag, M3UnitTag, open_m3_tags,
+    GlliTag, LoliTag, M3MeshTag, M3MonsterVisuals, M3SceneryTag, M3TagFiles, M3UnitTag,
+    m3_entry_tag_display_name, m3_entry_tags, m3_tag_files, m3_tag_files_with_plugins,
+    open_m3_tag_files,
 };
 use mandrake_tag::{ObjectDefinition, TagArchive};
 use mandrake_view::camera::{Camera, ObserverController, ObserverLimits};
@@ -44,12 +46,85 @@ pub(super) fn resolve_m3_film(path: &Path, game_dir: &Path) -> PathBuf {
     game_dir.join("recordings").join(path)
 }
 
-pub(super) fn load_m3_map_by_id(game_dir: &Path, mesh_id: FourCC) -> anyhow::Result<M3Map> {
-    let archive = open_m3_tags(game_dir)
+fn open_m3_tags_for_client(
+    game_dir: &Path,
+    plugins: &[&str],
+    include_local: bool,
+) -> anyhow::Result<(TagArchive, M3TagFiles)> {
+    let files = m3_tag_files_with_plugins(game_dir, plugins);
+    if !files.missing_plugins.is_empty() {
+        warn!(
+            "Myth III plugins not installed: {}",
+            files.missing_plugins.join(", ")
+        );
+    }
+    let archive = open_m3_tag_files(game_dir, &files, include_local)
         .map_err(|e| anyhow::anyhow!("Myth III tags in {}: {e}", game_dir.display()))?;
+    Ok((archive, files))
+}
+
+fn missing_plugins_suffix(missing: &[String]) -> String {
+    if missing.is_empty() {
+        String::new()
+    } else {
+        format!(" (plugins not installed: {})", missing.join(", "))
+    }
+}
+
+fn find_mesh_entry_by_entry_tag<'a>(
+    archive: &'a TagArchive,
+    paths: &[PathBuf],
+    query: &str,
+) -> Option<&'a mandrake_tag::TagEntry> {
+    let needle = query.to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let mesh = FourCC::new(*b"mesh");
+    for entry_tag in m3_entry_tags(paths) {
+        let display = m3_entry_tag_display_name(&entry_tag).to_lowercase();
+        let internal = entry_tag.internal_name_as_str().to_lowercase();
+        if (display.contains(&needle) || internal.contains(&needle))
+            && let Some(tag) = archive.find_tag_by_id(mesh, entry_tag.tag_id)
+        {
+            return Some(tag);
+        }
+    }
+    None
+}
+
+fn first_plugin_entry_mesh<'a>(
+    archive: &'a TagArchive,
+    game_dir: &Path,
+    files: &M3TagFiles,
+) -> Option<&'a mandrake_tag::TagEntry> {
+    let base_count = m3_tag_files(game_dir).len();
+    let plugin_paths = files.paths.get(base_count..)?;
+    let mesh = FourCC::new(*b"mesh");
+    for entry_tag in m3_entry_tags(plugin_paths) {
+        if let Some(tag) = archive.find_tag_by_id(mesh, entry_tag.tag_id) {
+            return Some(tag);
+        }
+    }
+    None
+}
+
+pub(super) fn load_m3_map_by_id_with_options(
+    game_dir: &Path,
+    mesh_id: FourCC,
+    plugins: &[String],
+    include_local: bool,
+) -> anyhow::Result<M3Map> {
+    let plugin_refs: Vec<&str> = plugins.iter().map(String::as_str).collect();
+    let (archive, files) = open_m3_tags_for_client(game_dir, &plugin_refs, include_local)?;
     let entry = archive
         .find_tag_by_id(FourCC::new(*b"mesh"), mesh_id)
-        .ok_or_else(|| anyhow::anyhow!("Myth III: mesh {mesh_id} not found"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Myth III: mesh {mesh_id} not found{}",
+                missing_plugins_suffix(&files.missing_plugins)
+            )
+        })?;
     let mesh_name = entry.name.clone();
     let raw = archive
         .get_tag_data(entry)
@@ -72,19 +147,22 @@ pub(super) fn load_m3_map_by_id(game_dir: &Path, mesh_id: FourCC) -> anyhow::Res
     })
 }
 
+#[cfg(all(test, feature = "slow-tests"))]
 pub(super) fn load_m3_map(
     game_dir: &Path,
     film: Option<&Path>,
     mesh_arg: Option<&str>,
 ) -> anyhow::Result<M3Map> {
-    let archive = open_m3_tags(game_dir)
-        .map_err(|e| anyhow::anyhow!("Myth III tags in {}: {e}", game_dir.display()))?;
-    info!(
-        "Myth III: {} tags from {}",
-        archive.tag_count(),
-        game_dir.display()
-    );
+    load_m3_map_with_options(game_dir, film, mesh_arg, &[], false)
+}
 
+pub(super) fn load_m3_map_with_options(
+    game_dir: &Path,
+    film: Option<&Path>,
+    mesh_arg: Option<&str>,
+    plugins: &[String],
+    include_local: bool,
+) -> anyhow::Result<M3Map> {
     let loaded_film = if let Some(f) = film {
         let path = resolve_m3_film(f, game_dir);
         let bytes = mandrake_common::game_vfs()
@@ -97,7 +175,7 @@ pub(super) fn load_m3_map(
             rec.header.name, rec.header.mesh_tag_id, rec.header.end_tick
         );
         Some(rec)
-    } else if mesh_arg.is_none() {
+    } else if mesh_arg.is_none() && plugins.is_empty() && !include_local {
         let default_rec = game_dir.join("recordings").join("Last Recording");
         mandrake_common::game_vfs()
             .read_file(&default_rec.to_string_lossy())
@@ -106,20 +184,53 @@ pub(super) fn load_m3_map(
     } else {
         None
     };
+
+    // Replays use only the film's recorded plugin list and never local/ overrides so simulation stays deterministic.
+    let (effective_plugins, effective_local): (Vec<&str>, bool) =
+        if let Some(rec) = loaded_film.as_ref() {
+            (
+                rec.header
+                    .active_plugins
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect(),
+                false,
+            )
+        } else {
+            (plugins.iter().map(String::as_str).collect(), include_local)
+        };
+
+    let (archive, files) = open_m3_tags_for_client(game_dir, &effective_plugins, effective_local)?;
+    info!(
+        "Myth III: {} tags from {}",
+        archive.tag_count(),
+        game_dir.display()
+    );
     let film_mesh_id = loaded_film.as_ref().map(|r| r.header.mesh_tag_id);
 
     let entry = match (film_mesh_id, mesh_arg) {
         (Some(id), _) => archive
             .find_tag_by_id(FourCC::new(*b"mesh"), id)
-            .ok_or_else(|| anyhow::anyhow!("Myth III: mesh {id} not found"))?,
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Myth III: mesh {id} not found{}",
+                    missing_plugins_suffix(&files.missing_plugins)
+                )
+            })?,
         (None, Some(q)) => {
             let query = crate::map_load::MeshQuery::from_arg(q);
             crate::map_load::find_mesh_entry(&[&archive], &query)
                 .map(|(_, e)| e)
-                .ok_or_else(|| anyhow::anyhow!("Myth III: no mesh matches '{q}'"))?
+                .or_else(|| find_mesh_entry_by_entry_tag(&archive, &files.paths, q))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Myth III: no mesh matches '{q}'{}",
+                        missing_plugins_suffix(&files.missing_plugins)
+                    )
+                })?
         }
-        (None, None) => archive
-            .find_tag_by_id(FourCC::new(*b"mesh"), FourCC::new(*b"02ci"))
+        (None, None) => first_plugin_entry_mesh(&archive, game_dir, &files)
+            .or_else(|| archive.find_tag_by_id(FourCC::new(*b"mesh"), FourCC::new(*b"02ci")))
             .or_else(|| {
                 archive
                     .find_tags_by_type(FourCC::new(*b"mesh"))
@@ -723,5 +834,221 @@ mod tests {
         let mut flickering = steady;
         flickering.words[15] = 16;
         assert!(loli_flickers(&flickering));
+    }
+
+    #[test]
+    fn synthetic_plugin_and_local_loading_via_cli_options() {
+        use mandrake_tag::archive_writer::{MonolithTag, write_monolith};
+        use mandrake_tag::header::{SBEntryTag, SBMonoHeader, SBTagHeader, encode_c_string};
+        use mandrake_tag::m3::open_m3_tags_with_plugins;
+        use mandrake_tag::tag_files::TYPE_PLUGIN;
+
+        let dir =
+            std::env::temp_dir().join(format!("mandrake_m3_client_plugin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tags")).unwrap();
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        std::fs::create_dir_all(dir.join("local/text")).unwrap();
+
+        let make_minimal_mesh = |glli_id: Option<[u8; 4]>| -> Vec<u8> {
+            let mut raw = vec![0u8; M3MeshTag::HEADER_SIZE + 32 * 32 * 32];
+            raw[0x08..0x0a].copy_from_slice(&1u16.to_be_bytes());
+            raw[0x0a..0x0c].copy_from_slice(&1u16.to_be_bytes());
+            raw[0x18..0x1c].copy_from_slice(&(M3MeshTag::HEADER_SIZE as u32).to_be_bytes());
+            raw[0x1c..0x20].copy_from_slice(&((32 * 32 * 32) as u32).to_be_bytes());
+            if let Some(id) = glli_id {
+                raw[0x44..0x48].copy_from_slice(&id);
+            }
+            raw
+        };
+
+        let make_tag = |group: &[u8; 4], id: &[u8; 4], name: &str, data: Vec<u8>| MonolithTag {
+            header: SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: encode_c_string(name),
+                tag_type: FourCC::new(*group),
+                tag_id: FourCC::new(*id),
+                tag_data_offset: 0,
+                tag_data_size: 0,
+                user_data: 0,
+                version: 1,
+                destination: 0,
+                owner_index: 0,
+                signature: SBTagHeader::SIGNATURE,
+            },
+            data,
+        };
+
+        let write_mono =
+            |path: &Path, ty: i16, name: &str, entries: &[SBEntryTag], tags: &[MonolithTag]| {
+                let header = SBMonoHeader {
+                    r#type: ty,
+                    version: 0,
+                    name: encode_c_string(name),
+                    description: [0; 64],
+                    entry_tag_count: 0,
+                    tag_list_count: 0,
+                    checksum: [0; 4],
+                    flags: 0,
+                    size: 0,
+                    header_checksum: [0; 4],
+                    padding: [0; 4],
+                    signature: SBMonoHeader::SIG_DNG2,
+                };
+                let bytes = write_monolith(&header, entries, tags).expect("write monolith");
+                std::fs::write(path, bytes).expect("write archive");
+            };
+
+        write_mono(
+            &dir.join("tags/small.tag"),
+            3,
+            "small",
+            &[],
+            &[
+                make_tag(b"mesh", b"02ci", "02 stock", make_minimal_mesh(None)),
+                make_tag(b"text", b"note", "base note", b"base".to_vec()),
+            ],
+        );
+
+        let entry_tag = SBEntryTag {
+            tag_id: FourCC::new(*b"cstm"),
+            reserved1: [0; 12],
+            internal_name: encode_c_string("90 custom"),
+            display_name: encode_c_string("Custom Arena"),
+            description: [0; 32],
+        };
+        write_mono(
+            &dir.join("plugins/CustomArena.tag"),
+            TYPE_PLUGIN,
+            "CustomArena",
+            std::slice::from_ref(&entry_tag),
+            &[
+                make_tag(b"mesh", b"cstm", "90 custom", make_minimal_mesh(None)),
+                make_tag(b"text", b"note", "plugin note", b"plugin".to_vec()),
+            ],
+        );
+
+        let mut loose = Vec::new();
+        let loose_payload = b"local override";
+        SBTagHeader {
+            identifier: 0,
+            flags: 0,
+            tag_type_idx: 0,
+            name: encode_c_string("local note"),
+            tag_type: FourCC::new(*b"text"),
+            tag_id: FourCC::new(*b"note"),
+            tag_data_offset: SBTagHeader::SIZE as i32,
+            tag_data_size: loose_payload.len() as i32,
+            user_data: 0,
+            version: 1,
+            destination: 0,
+            owner_index: 0,
+            signature: SBTagHeader::SIGNATURE,
+        }
+        .write(&mut loose)
+        .unwrap();
+        loose.extend_from_slice(loose_payload);
+        std::fs::write(dir.join("local/text/note"), loose).unwrap();
+
+        let archive = open_m3_tags_with_plugins(&dir, &["customarena"], false).unwrap();
+        assert_eq!(
+            tag_data(&archive, b"text", FourCC::new(*b"note")).as_deref(),
+            Some(b"plugin".as_slice())
+        );
+
+        let cli = Args::parse_from([
+            "mandrake",
+            "--game",
+            "myth3",
+            "--plugin",
+            "customarena",
+            "--mesh",
+            "cstm",
+        ]);
+        let map_by_id = load_m3_map_with_options(
+            &dir,
+            cli.replay.as_deref(),
+            cli.mesh.as_deref(),
+            &cli.plugin,
+            cli.m3_local,
+        )
+        .expect("load synthetic plugin mesh by id");
+        assert_eq!(map_by_id.mesh.mesh.mesh_id, FourCC::new(*b"cstm"));
+        assert_eq!(map_by_id.mesh_name, "90 custom");
+        assert_eq!(
+            tag_data(&map_by_id.archive, b"text", FourCC::new(*b"note")).as_deref(),
+            Some(b"plugin".as_slice())
+        );
+
+        let map_by_display =
+            load_m3_map_with_options(&dir, None, Some("Custom Arena"), &cli.plugin, true)
+                .expect("load synthetic plugin mesh by SBEntryTag display name");
+        assert_eq!(map_by_display.mesh.mesh.mesh_id, FourCC::new(*b"cstm"));
+        assert_eq!(
+            tag_data(&map_by_display.archive, b"text", FourCC::new(*b"note")).as_deref(),
+            Some(b"local override".as_slice())
+        );
+
+        let map_default_plugin = load_m3_map_with_options(&dir, None, None, &cli.plugin, false)
+            .expect("default to plugin entry tag when no mesh arg");
+        assert_eq!(map_default_plugin.mesh.mesh.mesh_id, FourCC::new(*b"cstm"));
+
+        let map_by_id_direct =
+            load_m3_map_by_id_with_options(&dir, FourCC::new(*b"cstm"), &cli.plugin, true)
+                .expect("load_m3_map_by_id_with_options");
+        assert_eq!(map_by_id_direct.mesh.mesh.mesh_id, FourCC::new(*b"cstm"));
+        assert_eq!(
+            tag_data(&map_by_id_direct.archive, b"text", FourCC::new(*b"note")).as_deref(),
+            Some(b"local override".as_slice())
+        );
+
+        let rec = M3Recording {
+            header: mandrake_rec::m3::M3RecordingHeader {
+                name: "custom replay".to_owned(),
+                tag_type: mandrake_rec::m3::M3RecordingHeader::TAG_TYPE,
+                tag_id: FourCC::new(*b"cstm"),
+                version: 3,
+                sub_version: 0,
+                commands_offset: mandrake_rec::m3::M3RecordingHeader::FIXED_HEADER_SIZE as u32,
+                end_tick: 10,
+                mode: 2,
+                game_type: 13,
+                game_options_flags: 0,
+                time_limit: 0,
+                mesh_tag_id: FourCC::new(*b"cstm"),
+                difficulty: 2,
+                max_players: 16,
+                team_size: -1,
+                initial_seed: 1,
+                planning_time: 0,
+                local_player: 0,
+                timestamp: String::new(),
+                active_plugins: vec![mandrake_rec::header::PluginInfo {
+                    name: "CustomArena".to_owned(),
+                    url: String::new(),
+                    checksum: 0,
+                }],
+                players: Vec::new(),
+                thumbnail: None,
+                monster_initializers: Vec::new(),
+            },
+            tick_commands: Vec::new(),
+        };
+        std::fs::create_dir_all(dir.join("recordings")).unwrap();
+        let film_path = dir.join("recordings/custom_replay");
+        std::fs::write(&film_path, rec.to_bytes().unwrap()).unwrap();
+
+        let replay_map = load_m3_map_with_options(&dir, Some(&film_path), None, &[], true)
+            .expect("film replay loads active_plugins and ignores local/");
+        assert_eq!(replay_map.mesh.mesh.mesh_id, FourCC::new(*b"cstm"));
+        assert_eq!(
+            tag_data(&replay_map.archive, b"text", FourCC::new(*b"note")).as_deref(),
+            Some(b"plugin".as_slice()),
+            "film replay must ignore local/ overrides"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

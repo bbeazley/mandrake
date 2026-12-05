@@ -156,6 +156,10 @@ impl MarkerEntry {
     pub fn model_permutation(&self) -> usize {
         i16::from_be_bytes([self.type_data[4], self.type_data[5]]).max(0) as usize
     }
+
+    pub fn world_point(&self) -> mandrake_common::WorldPoint {
+        mandrake_common::WorldPoint::new(self.x, self.y, self.z)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

@@ -18,6 +18,10 @@ pub fn tfl_dir() -> PathBuf {
     mandrake_common::data_dirs::tfl_dir()
 }
 
+pub fn myth3_dir() -> PathBuf {
+    mandrake_common::data_dirs::myth3_dir()
+}
+
 pub fn skip_allowed() -> bool {
     std::env::var_os("M2_GATE_NO_FILMS").is_some_and(|v| v == "1")
 }
@@ -33,10 +37,12 @@ pub fn require(found: bool, what: &str) -> bool {
         false
     } else {
         panic!(
-            "test data missing: {what} (MYTH2_DATA_DIR={}, TFL_DATA_DIR={}). Install it, fix the \
-             variable, or set M2_GATE_NO_FILMS=1 to skip the tests that need it.",
+            "test data missing: {what} (MYTH2_DATA_DIR={}, TFL_DATA_DIR={}, MYTH3_DATA_DIR={}). \
+             Install it, fix the variable, or set M2_GATE_NO_FILMS=1 to skip the tests that need \
+             it.",
             game_dir().display(),
-            tfl_dir().display()
+            tfl_dir().display(),
+            myth3_dir().display()
         )
     }
 }
@@ -63,4 +69,11 @@ pub fn require_game_path(rel: &str) -> Option<PathBuf> {
 pub fn require_tfl() -> Option<PathBuf> {
     let dir = tfl_dir();
     require_data(dir.join("tags")).then_some(dir)
+}
+
+#[track_caller]
+pub fn require_myth3() -> Option<PathBuf> {
+    let dir = myth3_dir();
+    let sentinel = dir.join("tags").join("small.tag");
+    require(sentinel.is_file(), &sentinel.display().to_string()).then_some(dir)
 }

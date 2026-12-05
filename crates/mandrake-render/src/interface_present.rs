@@ -137,10 +137,10 @@ impl BackdropGpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let param_stride = device
-            .limits()
-            .min_uniform_buffer_offset_alignment
-            .max(std::mem::size_of::<[f32; 4]>() as u32);
+        let param_stride = crate::interface_scale::aligned_uniform_stride(
+            std::mem::size_of::<[f32; 4]>() as u32,
+            device.limits().min_uniform_buffer_offset_alignment,
+        );
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Menu Backdrop Params"),
             size: u64::from(BACKDROP_UNIFORM_SLOTS) * u64::from(param_stride),

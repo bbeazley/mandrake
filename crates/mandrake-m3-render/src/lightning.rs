@@ -619,6 +619,19 @@ mod tests {
         validator
             .validate(&module)
             .expect("validate m3_lightning.wgsl");
+        let eps: Vec<&str> = module
+            .entry_points
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        for expected in ["vs_main", "fs_main"] {
+            assert!(eps.contains(&expected), "missing entry point {expected}");
+        }
+        let body = include_str!("../shaders/m3_lightning.wgsl");
+        assert!(
+            !body.contains("scene_out("),
+            "m3_lightning.wgsl must output display sRGB directly instead of scene_out()"
+        );
     }
 
     #[test]

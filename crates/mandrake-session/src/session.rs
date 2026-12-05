@@ -19,6 +19,8 @@ use crate::screen::{
 mod m3_flow;
 #[path = "net_flow.rs"]
 mod net_flow;
+#[path = "solo_flow.rs"]
+mod solo_flow;
 #[path = "tfl_flow.rs"]
 mod tfl_flow;
 
@@ -310,7 +312,10 @@ impl Session {
 
     fn main_menu_act(&mut self, action: Action) {
         match action {
-            Action::NewGame { all_levels } => self.open_new_game(all_levels),
+            Action::NewGame {
+                all_levels,
+                include_secret,
+            } => self.open_new_game(all_levels, include_secret),
             Action::Tutorial => self.start_tutorial(),
             Action::OpenFilms if self.main_menu.films => {
                 self.state = State::Films(Films::default());
@@ -335,8 +340,12 @@ impl Session {
         match (&mut self.state, action) {
             (
                 State::NewGame(_) | State::Playing(Some(OpenOverlay::NewGame(_))),
-                Action::ChooseCampaign { index, all_levels },
-            ) => self.choose_campaign(index, all_levels),
+                Action::ChooseCampaign {
+                    index,
+                    all_levels,
+                    include_secret,
+                },
+            ) => self.choose_campaign(index, all_levels, include_secret),
             (
                 State::NewGame(_) | State::Playing(Some(OpenOverlay::NewGame(_))),
                 Action::ChooseLevel(mesh),
@@ -344,13 +353,7 @@ impl Session {
             (
                 State::NewGame(new_game) | State::Playing(Some(OpenOverlay::NewGame(new_game))),
                 Action::ChooseDifficulty(difficulty),
-            ) => {
-                if usize::try_from(difficulty).is_ok_and(|d| d < new_game.difficulties.len()) {
-                    new_game.difficulty = difficulty;
-                } else {
-                    tracing::debug!(difficulty, "session: no such difficulty");
-                }
-            }
+            ) => solo_flow::choose_difficulty(new_game, difficulty, "session"),
             (State::NewGame(_), Action::StartLevel) => self.start_new_game(),
             (State::Playing(Some(OpenOverlay::NewGame(new_game))), Action::StartLevel)
                 if new_game.level.is_some() =>
@@ -1100,7 +1103,7 @@ impl Session {
     }
 
     fn revert_to_missing_save_in_game(&mut self) {
-        let new_game = self.new_game_dialog(false);
+        let new_game = self.new_game_dialog(false, false);
         self.state = State::Playing(Some(OpenOverlay::NewGame(new_game)));
     }
 
@@ -1135,7 +1138,7 @@ impl Session {
 
     fn revert_to_last_saved_game(&mut self) {
         if self.last_saved_gone {
-            let mut new_game = self.new_game_dialog(false);
+            let mut new_game = self.new_game_dialog(false, false);
             new_game.no_menu = true;
             self.state = State::NewGame(new_game);
             return;
@@ -1234,12 +1237,12 @@ impl Session {
             || self.net.as_ref().is_some_and(|n| n.restoring().is_some())
     }
 
-    fn open_new_game(&mut self, all_levels: bool) {
-        let new_game = self.new_game_dialog(all_levels);
+    fn open_new_game(&mut self, all_levels: bool, include_secret: bool) {
+        let new_game = self.new_game_dialog(all_levels, include_secret);
         self.state = State::NewGame(new_game);
     }
 
-    fn new_game_dialog(&self, all_levels: bool) -> NewGame {
+    fn new_game_dialog(&self, all_levels: bool, include_secret: bool) -> NewGame {
         let campaign = self
             .progress
             .last_campaign
@@ -1262,7 +1265,12 @@ impl Session {
             difficulty: self.progress.difficulty,
             ..NewGame::default()
         };
-        self.fill_level_list(&mut new_game, self.progress.last_level, all_levels);
+        self.fill_level_list(
+            &mut new_game,
+            self.progress.last_level,
+            all_levels,
+            include_secret,
+        );
         new_game
     }
 
@@ -1284,7 +1292,13 @@ impl Session {
         }
     }
 
-    fn fill_level_list(&self, new_game: &mut NewGame, current: Option<FourCC>, all_levels: bool) {
+    fn fill_level_list(
+        &self,
+        new_game: &mut NewGame,
+        current: Option<FourCC>,
+        all_levels: bool,
+        include_secret: bool,
+    ) {
         let list = self
             .catalog
             .campaigns
@@ -1295,6 +1309,7 @@ impl Session {
                     &self.progress.visited,
                     current,
                     all_levels,
+                    include_secret,
                 )
             })
             .unwrap_or_default();
@@ -1330,7 +1345,7 @@ impl Session {
             .map(|c| c.name.clone());
     }
 
-    fn choose_campaign(&mut self, index: usize, all_levels: bool) {
+    fn choose_campaign(&mut self, index: usize, all_levels: bool, include_secret: bool) {
         if index >= self.catalog.campaigns.len() {
             tracing::debug!(index, "session: no such campaign");
             return;
@@ -1340,7 +1355,7 @@ impl Session {
         };
         new_game.campaign = index;
         let current = new_game.level.or(self.progress.last_level);
-        self.fill_level_list(&mut new_game, current, all_levels);
+        self.fill_level_list(&mut new_game, current, all_levels, include_secret);
         if let Some(shown) = self.new_game_mut() {
             *shown = new_game;
         }

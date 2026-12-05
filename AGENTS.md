@@ -2,8 +2,8 @@
 
 Start with [docs/SPEC.md](docs/SPEC.md). It has the crate map, the dependency graph, the tick and
 frame model, a glossary, and links to one document per area. Read the document for the area you
-are changing before you change it. The code has no comments, so these documents are where the
-reasons are written down.
+are changing before you change it. Code comments are intentionally minimal (non-obvious "why"
+notes only), so these documents are where the architecture and design reasons are written down.
 
 ## Build and test
 
@@ -111,9 +111,16 @@ of that budget and measure it with `mandrake --replay FILM --frame-budget 10` (s
   sockets.
 - **`mandrake-view` and `mandrake-dialogs` have no wgpu.** GPU passes live in `mandrake-render` and
   `mandrake-m3-render`.
+- **`mandrake-audio` has no audio device.** It owns the software mixer and `SoundManager`; `mandrake-client`
+  opens the OS audio output.
+- **Keep pure decoders and config crates focused.** `mandrake-smacker` and `mandrake-mov` have zero
+  workspace dependencies. `mandrake-conf` owns shared TOML settings/controls/preferences parsing and
+  format-preserving patching for both `mandrake-client` and `mandrake-launcher`. Shared native desktop
+  helpers (file dialogs, process launching, atomic file writes) live in `mandrake-common::desktop`.
 - **Shared code comes before copies.** The Fallen Lords and Myth III reuse Myth II's shell, dialogs,
-  input, settings, audio mixer, and shared renderers where possible. Extend the shared code rather
-  than copying it into game-specific files.
+  input, settings, audio mixer, and shared renderers where possible, and `mandrake-ballistic` reuses
+  `mandrake-m3-render` for its 3D editor viewport. Extend the shared code rather than copying it into
+  game-specific files.
 - **Settings live in TOML files.** There is no Preferences screen. A new option gets a command-line
   flag and, where it should persist, a key in the matching `*.default.toml`. Document the key in
   `docs/configuration.md`.

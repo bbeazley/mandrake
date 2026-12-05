@@ -11,6 +11,19 @@ pub(crate) enum Water {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Fire {
+    Enhanced,
+    #[default]
+    Off,
+}
+
+impl Fire {
+    pub(crate) fn is_enhanced(self) -> bool {
+        self == Self::Enhanced
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Fog {
     On,
@@ -247,11 +260,19 @@ pub struct Args {
         long,
         value_name = "NAME",
         help = "Load this installed plugin over the tags, as a film's plugin list does, to reach \
-                a map of its with --mesh (e.g. --plugin 'Patch 1.8.5 Maps' --mesh 84fd). The name \
-                is the plugin's file name, as the engine's. May be given more than once. A film names its \
-                own plugins, so with --replay only an enhancement pack is taken"
+                a map of its with --mesh (e.g. --plugin 'Patch 1.8.5 Maps' --mesh 84fd, or a \
+                Myth III .tag plugin by filename or stem). May be given more than once. A film \
+                names its own plugins, so with --replay only an enhancement pack is taken"
     )]
     pub(crate) plugin: Vec<String>,
+
+    #[arg(
+        long,
+        help = "With --game myth3: load loose tag overrides from the Myth III local/ folder \
+                on top of base archives, ffPatch.tag, and --plugin archives. Ignored when \
+                replaying a film"
+    )]
+    pub(crate) m3_local: bool,
 
     #[arg(
         long,
@@ -836,6 +857,15 @@ pub struct Args {
 
     #[arg(
         long,
+        value_enum,
+        help = "Not parity: fire & explosion shader enhancement (Myth II and Myth III). \
+                enhanced: HDR core glow, bloom, heat ripple, embers, and world firelight; \
+                off (the default): the engine's look"
+    )]
+    pub(crate) fire: Option<Fire>,
+
+    #[arg(
+        long,
         value_delimiter = ',',
         value_name = "MESH,...",
         help = "With --water enhanced: only the maps of these mesh ids (e.g. 85tl) draw it, the \
@@ -863,6 +893,15 @@ pub struct Args {
                 in the settings file, else off"
     )]
     pub(crate) hd_sprites: Option<HdSprites>,
+
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "PACK,...",
+        help = "Type-6 enhancement packs to load in precedence order (e.g. 'Might & Magic - \
+                Detail Textures'), overriding automatic pack discovery and ranking"
+    )]
+    pub(crate) enhancement_packs: Vec<String>,
 
     #[arg(
         long,
@@ -1211,10 +1250,11 @@ pub struct Args {
     #[arg(
         long,
         value_enum,
-        help = "EAX reverb when 3D sound is on: auto (default: only maps with an explicit \
-                preset 1..=21), on (full engine EAX reverb: Myth II falls back to PLAIN for \
-                unconfigured 0 maps, Myth III uses explicit 1..=21), or off (dry with 3D \
-                panning). Wins over [sound] reverb in the settings file"
+        help = "EAX reverb when 3D sound is on: auto (default: indoor/enclosed presets \
+                1..=14, 21 only, keeping open/outdoor maps dry), on (full engine EAX reverb: \
+                Myth II falls back to PLAIN for unconfigured 0 maps, Myth III uses explicit \
+                1..=21 including outdoor presets 15..=20), or off (dry with 3D panning). Wins \
+                over [sound] reverb in the settings file"
     )]
     pub(crate) reverb: Option<ReverbMode>,
 
@@ -1514,6 +1554,10 @@ impl Args {
 
     pub fn m3_ragdolls_enabled(&self) -> bool {
         self.m3_ragdolls.unwrap_or_default() == M3Ragdolls::On
+    }
+
+    pub(crate) fn fire_enhanced_enabled(&self) -> bool {
+        self.fire.unwrap_or_default().is_enhanced()
     }
 }
 
@@ -1985,6 +2029,19 @@ mod water_maps_tests {
         );
         assert!(!on(&["--water", "off", "--water-maps", "85tl"], "85tl"));
     }
+
+    #[test]
+    fn fire_flag_defaults_to_off_and_accepts_enhanced() {
+        let def = Args::try_parse_from(["mandrake"]).unwrap();
+        assert_eq!(def.fire, None);
+        assert_eq!(def.fire.unwrap_or_default(), Fire::Off);
+
+        let enh = Args::try_parse_from(["mandrake", "--fire", "enhanced"]).unwrap();
+        assert_eq!(enh.fire, Some(Fire::Enhanced));
+
+        let off = Args::try_parse_from(["mandrake", "--fire", "off"]).unwrap();
+        assert_eq!(off.fire, Some(Fire::Off));
+    }
 }
 
 #[cfg(test)]
@@ -2104,5 +2161,45 @@ mod sound_flag_tests {
         assert!(!eq_off.m3_ragdolls_enabled());
 
         assert!(parse(&["--m3-ragdolls", "maybe"]).is_err());
+    }
+
+    #[test]
+    fn fire_mode_defaults_off_and_parses_enhanced() {
+        let def = parse(&[]).unwrap();
+        assert_eq!(def.fire, None);
+        assert!(!def.fire_enhanced_enabled());
+
+        let off = parse(&["--fire", "off"]).unwrap();
+        assert_eq!(off.fire, Some(Fire::Off));
+        assert!(!off.fire_enhanced_enabled());
+
+        let enh = parse(&["--fire", "enhanced"]).unwrap();
+        assert_eq!(enh.fire, Some(Fire::Enhanced));
+        assert!(enh.fire_enhanced_enabled());
+
+        assert!(parse(&["--fire", "wild"]).is_err());
+    }
+
+    #[test]
+    fn m3_local_flag_defaults_false_and_parses_with_plugins() {
+        let def = parse(&["--game", "myth3"]).unwrap();
+        assert!(!def.m3_local);
+        assert!(def.plugin.is_empty());
+
+        let with = parse(&[
+            "--game",
+            "myth3",
+            "--plugin",
+            "my_mod",
+            "--plugin",
+            "extra.tag",
+            "--m3-local",
+            "--mesh",
+            "cstm",
+        ])
+        .unwrap();
+        assert!(with.m3_local);
+        assert_eq!(with.plugin, ["my_mod", "extra.tag"]);
+        assert_eq!(with.mesh.as_deref(), Some("cstm"));
     }
 }

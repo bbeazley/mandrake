@@ -1,9 +1,9 @@
 use core::f32::consts::{FRAC_PI_2, PI, TAU};
 
+use mandrake_common::LocalRandom;
 use mandrake_math::engine::{arctangent, distance2d};
 use mandrake_sim::camera_actions::{CameraAction, CameraMove, CameraTarget, SUBJECT_CAMERA_RADIUS};
 use mandrake_sim::engine_rng::angular_difference;
-use mandrake_tag::sound_manager::LocalRandom;
 use mandrake_view::camera::ObserverController;
 use mandrake_view::model_surfaces::WorldFrame;
 

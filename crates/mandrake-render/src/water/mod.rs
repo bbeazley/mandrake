@@ -42,6 +42,8 @@ pub struct WaterShading {
     fft: Option<Box<crate::water::fft::FftWaves>>,
     gust_drift: (Option<f64>, f64, f64, [f64; 2]),
     shelter: Option<Box<Shelter>>,
+    sub_band_lut: wgpu::Texture,
+    sub_band_key: Option<[u32; 3]>,
     min_wavelength: f32,
     floor_texture: wgpu::Texture,
     smooth_floor_texture: wgpu::Texture,
@@ -285,6 +287,48 @@ impl WaterShading {
                 depth_or_array_layers: 1,
             },
         );
+        let sub_band_usage = if cfg!(test) {
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+        } else {
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+        };
+        let sub_band_lut = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Water Sub-Band Variance LUT"),
+            size: wgpu::Extent3d {
+                width: SUB_BAND_LUT_LEN as u32,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R16Float,
+            usage: sub_band_usage,
+            view_formats: &[],
+        });
+        let zero_lut = [0u16; SUB_BAND_LUT_LEN];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &sub_band_lut,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&zero_lut),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some((SUB_BAND_LUT_LEN * 2) as u32),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: SUB_BAND_LUT_LEN as u32,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let sub_band_lut_view = sub_band_lut.create_view(&wgpu::TextureViewDescriptor::default());
         let map_colors_view = map_colors.create_view(&wgpu::TextureViewDescriptor::default());
         let cell_light_view = cell_light.create_view(&wgpu::TextureViewDescriptor::default());
         let layer = reflection_layer_texture(device, display_format, (1, 1));
@@ -308,6 +352,7 @@ impl WaterShading {
             submerged_height: submerged_height.create_view(&wgpu::TextureViewDescriptor::default()),
             smooth_floor: smooth_floor_view,
             clamp_linear_sampler,
+            sub_band_lut: sub_band_lut_view,
         });
         let bind_groups = bindings.groups(device);
         let pipelines = WaterPipelines::new(device, terrain, &layout, settings, display_format);
@@ -325,6 +370,8 @@ impl WaterShading {
             ripples,
             fft,
             shelter: shelter.map(|map| Box::new(Shelter::new(fetch, map, coverage))),
+            sub_band_lut,
+            sub_band_key: None,
             min_wavelength: settings.ripple_min_wavelength,
             gust_drift: (
                 None,
@@ -745,13 +792,40 @@ impl WaterShading {
             }
             let k_lo = f64::from(self.uniforms.fetch[3]);
             let k_hi = std::f64::consts::TAU / f64::from(self.min_wavelength.max(1e-3));
-            self.uniforms.spectrum = [
-                crate::water::fft::developed_peak(u) as f32,
-                crate::water::fft::saturation(u, k_lo, k_hi) as f32,
-                crate::water::fft::band(crate::water::fft::CASCADES - 1).1 as f32,
-                k_hi as f32,
-            ];
-            self.uniforms.fetch[1] = u as f32;
+            let developed = crate::water::fft::developed_peak(u) as f32;
+            let saturation = crate::water::fft::saturation(u, k_lo, k_hi) as f32;
+            let lowest = crate::water::fft::band(crate::water::fft::CASCADES - 1).1 as f32;
+            let k_hi_f32 = k_hi as f32;
+            let u_f32 = u as f32;
+            self.uniforms.spectrum = [developed, saturation, lowest, k_hi_f32];
+            self.uniforms.fetch[1] = u_f32;
+            let lut_key = [u_f32.to_bits(), developed.to_bits(), saturation.to_bits()];
+            if self.sub_band_key != Some(lut_key) {
+                self.sub_band_key = Some(lut_key);
+                self.uniforms.fft[1] = sub_band_variance(developed, lowest, k_hi_f32, saturation);
+                if self.shelter.is_some() {
+                    let lut = build_sub_band_lut(u_f32, developed, saturation, lowest, k_hi_f32);
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.sub_band_lut,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        bytemuck::cast_slice(&lut),
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some((SUB_BAND_LUT_LEN * 2) as u32),
+                            rows_per_image: Some(1),
+                        },
+                        wgpu::Extent3d {
+                            width: SUB_BAND_LUT_LEN as u32,
+                            height: 1,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            }
             self.uniforms.glint[3] = (seconds % 3600.0) as f32;
             if let Some(shelter) = self.shelter.as_mut() {
                 shelter.update(queue, direction, windiness);
@@ -885,6 +959,46 @@ struct WaterIndices {
     indices: wgpu::Buffer,
     media: u32,
     near: u32,
+}
+
+pub(super) const SUB_BAND_LUT_LEN: usize = 256;
+
+pub(super) fn sub_band_variance(k_p: f32, lowest: f32, k_hi: f32, saturation: f32) -> f32 {
+    let to = 4.0 * k_hi;
+    if to <= lowest || lowest <= 0.0 {
+        return 0.0;
+    }
+    let d = (to / lowest).ln() / 6.0;
+    let mut sum = 0.0f32;
+    for i in 0..6 {
+        let k = lowest * ((i as f32 + 0.5) * d).exp();
+        let x = k_p / k;
+        let y = k / k_hi;
+        sum += (-x * x - y * y).exp();
+    }
+    saturation * sum * d
+}
+
+pub(super) fn fetch_peak_for_r(r: f32, wind_u: f32, developed: f32) -> f32 {
+    const WATER_G: f32 = 9.81;
+    let fetch = ((r * (1.0 + FETCH_MAX).log2()).exp2() - 1.0).max(0.05);
+    let w_p = 22.0 * (WATER_G * WATER_G / (wind_u.max(0.1) * fetch)).cbrt();
+    (w_p * w_p / WATER_G).max(developed)
+}
+
+pub(super) fn build_sub_band_lut(
+    wind_u: f32,
+    developed: f32,
+    saturation: f32,
+    lowest: f32,
+    k_hi: f32,
+) -> [u16; SUB_BAND_LUT_LEN] {
+    std::array::from_fn(|i| {
+        let r = i as f32 / (SUB_BAND_LUT_LEN - 1) as f32;
+        let k_p = fetch_peak_for_r(r, wind_u, developed);
+        let v = sub_band_variance(k_p, lowest, k_hi, saturation);
+        crate::rife46::f32_to_f16(v)
+    })
 }
 
 pub(super) const SMOOTH_FLOOR_SCALE: u32 = 4;

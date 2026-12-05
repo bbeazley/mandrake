@@ -204,9 +204,10 @@ impl Endpoint {
             Role::Join {
                 connection, joiner, ..
             } => {
-                let out = joiner.take_outgoing();
-                if !out.is_empty() {
-                    connection.queue(&out);
+                let pending = joiner.peek_outgoing();
+                if !pending.is_empty() {
+                    let sent = connection.queue_up_to(pending);
+                    joiner.consume_outgoing(sent);
                 }
                 connection.flush();
             }
@@ -214,9 +215,10 @@ impl Endpoint {
                 host, connections, ..
             } => {
                 for (id, c) in connections.iter_mut() {
-                    let out = host.take_outgoing(*id);
-                    if !out.is_empty() {
-                        c.queue(&out);
+                    let pending = host.peek_outgoing(*id);
+                    if !pending.is_empty() {
+                        let sent = c.queue_up_to(pending);
+                        host.consume_outgoing(*id, sent);
                     }
                     c.flush();
                     if c.is_lost() {

@@ -55,6 +55,7 @@
 # sampling = "software"     # --sampling: software, linear, bicubic or sharp
 # water = "off"             # --water: enhanced or off
 # water_maps = ["85tl"]     # --water-maps: only these maps' water enhanced (default all)
+# fire = "off"              # --fire: enhanced or off
 
 # The look switches, for whichever game is run (Myth II or The Fallen Lords); each game has its
 # own default when a key is left out. The [fog] and [lighting] tables below give the values, by
@@ -72,6 +73,9 @@
 # detail_textures = false
 # Plugin high-res sprites (d256 tags, --hd-sprites); off by default.
 # hd_sprites = false
+# Explicit type-6 enhancement packs in precedence order (--enhancement-packs), overriding
+# automatic discovery and ranking; empty (default) auto-discovers installed packs.
+# enhancement_packs = []
 # Wait for the display's refresh (--vsync); off by default.
 # vsync = false
 # A 10-bit surface where the GPU and the display server offer one (--ten-bit); on by default.
@@ -142,12 +146,12 @@
 # (overrides legacy preferences/sound). false uses 2D software panning and disables reverb.
 # --3d-sound on|off (or true|false) wins for a run.
 # sound_3d = true
-# reverb: EAX reverb when sound_3d is on. "auto" (default) enables EAX reverb only for maps
-# with an explicit non-zero preset (1..=21), keeping unconfigured (0) outdoor maps clean and
-# dry in both Myth II and Myth III; "on" enables full engine EAX reverb (Myth II falls back to
-# PLAIN for unconfigured 0 maps; Myth III uses explicit 1..=21; TFL has no mesh reverb field);
-# "off" disables EAX reverb while keeping 3D panning active. --reverb auto|on|off wins for a
-# run.
+# reverb: EAX reverb when sound_3d is on. "auto" (default) enables EAX reverb only for
+# indoor/enclosed presets (1..=14, 21), keeping open/outdoor maps (unconfigured 0 and outdoor
+# presets 15..=20) clean and dry in both Myth II and Myth III; "on" enables full engine EAX
+# reverb (Myth II falls back to PLAIN for unconfigured 0 maps; Myth III uses explicit 1..=21
+# including outdoor presets 15..=20; TFL has no mesh reverb field); "off" disables EAX reverb
+# while keeping 3D panning active. --reverb auto|on|off wins for a run.
 # reverb = "auto"
 
 # ---------------------------------------------------------------------------------------------
@@ -495,6 +499,12 @@ light_intensity = 0.4
 darkness = 0.85
 ambient_color = [1.0, 0.78, 0.62]
 light_intensity = 0.4
+
+# The Seventh God, Culture Shock: same night moonlight as A Murder of Crows.
+[lighting.map.sg10]
+darkness = 0.95
+ambient_color = [0.36, 0.42, 0.55]
+light_intensity = 0.65
 
 # TFL, The Siege of Madrigal (03di): moonlight, a cool blue ambient, lighter than Salvation's.
 [lighting.tfl.map.03di]

@@ -807,12 +807,21 @@ impl SelectionWorld for M3SelectionWorld<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "slow-tests")]
+    use clap::Parser;
+
+    #[cfg(feature = "slow-tests")]
+    use crate::args::Args;
 
     use super::super::hud_sync::*;
-
+    #[cfg(feature = "slow-tests")]
+    use super::super::map::*;
     use super::super::picking::*;
 
     use super::super::test_support::*;
+
+    #[cfg(feature = "slow-tests")]
+    use super::super::game_scene::*;
 
     #[test]
     fn picking_box_select_and_same_type_selection() {

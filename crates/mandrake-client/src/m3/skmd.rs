@@ -1,18 +1,22 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use mandrake_common::FourCC;
+#[cfg(all(test, feature = "slow-tests"))]
+pub(super) use mandrake_m3_render::decode_txst_material_mask;
 use mandrake_m3_render::tree_sway::SkmdSwayMesh;
 use mandrake_m3_render::{M3GpuStaticPart, M3ModelRenderer};
+pub(super) use mandrake_m3_render::{TxstBindGroupCache, upload_skmd_part_pose};
 use mandrake_m3_sim::{M3MonsterSnapshot, M3ProjectileSnapshot};
 use mandrake_tag::TagArchive;
-use mandrake_tag::m3::{SkanTag, SkmdTag, TxstTag};
+use mandrake_tag::m3::{SkanTag, SkmdTag};
 use mandrake_view::m3::{
-    PreparedSkmdPart, SkanPoseBlend, resolve_skan_state_anim, skan_animation_frame_count,
+    PreparedSkmdPart, RagdollRig, SkanPoseBlend, resolve_skan_state_anim,
+    skan_animation_frame_count,
 };
 use mandrake_view::model::ModelVertex;
 
 use super::map::tag_data;
-use super::textures::decode_txst_part_rgba;
 
 pub(super) const MAX_CACHED_POSES_PER_SKMD: usize = 1024;
 pub(super) const POSE_SUBFRAME_STEPS: u32 = 4;
@@ -49,9 +53,10 @@ pub(super) enum BoneEffectTag {
 }
 
 pub(super) struct CachedSkmdPart {
-    pub(super) prepared: PreparedSkmdPart,
+    pub(super) prepared: Arc<PreparedSkmdPart>,
     pub(super) sway_mesh: Option<SkmdSwayMesh>,
-    pub(super) skan_bone_map: Vec<Option<usize>>,
+    pub(super) skan_bone_map: Arc<[Option<usize>]>,
+    pub(super) ragdoll_rig: Option<Arc<RagdollRig>>,
     pub(super) gpu: M3GpuStaticPart,
     pub(super) weight: u32,
     pub(super) skmd_attachments: Vec<(usize, FourCC)>,
@@ -72,7 +77,8 @@ pub(super) struct BoneAttachment {
 }
 
 pub(super) struct CachedSkmd {
-    pub(super) skan: Option<SkanTag>,
+    pub(super) skmd_id: FourCC,
+    pub(super) skan: Option<Arc<SkanTag>>,
     pub(super) parts: Vec<CachedSkmdPart>,
     pub(super) attachments: Vec<BoneAttachment>,
     pub(super) default_anim: usize,
@@ -165,11 +171,11 @@ impl CachedSkmd {
         }
         let (skan, pose) = match key.anim_index {
             Some(anim_index) => (
-                self.skan.as_ref(),
+                self.skan.as_deref(),
                 SkanPoseBlend {
                     anim_index,
                     frame: key.q_frame as f32 / POSE_SUBFRAME_STEPS as f32,
-                    clamp: false,
+                    clamp,
                     prev_anim: None,
                     blend_weight: 0.0,
                 },
@@ -178,7 +184,7 @@ impl CachedSkmd {
         };
         part.prepared.skin_pose_into(
             skan,
-            skan.map(|_| part.skan_bone_map.as_slice()),
+            skan.map(|_| part.skan_bone_map.as_ref()),
             pose,
             scratch_verts,
             scratch_bones,
@@ -223,212 +229,6 @@ pub(super) struct PlacedModel {
     pub(super) secondary_color: Option<[u8; 3]>,
 }
 
-pub(super) const TXST_LAYER_TYPE_MASK: u16 = 0xff00;
-pub(super) const TXST_LAYER_SELF_ILLUM: u16 = 0x0500;
-pub(super) const TXST_LAYER_ENVMAP_GLOSS: u16 = 0x0600;
-
-pub(super) fn decode_txst_material_mask(
-    archive: &TagArchive,
-    id: FourCC,
-) -> Option<(u32, u32, Vec<u8>)> {
-    let data = tag_data(archive, b"txst", id)?;
-    let txst = TxstTag::from_bytes(&data).ok()?;
-    let stack = txst.stacks.first()?;
-    let glow_tex = stack
-        .textures
-        .iter()
-        .find(|t| (t.flags & TXST_LAYER_TYPE_MASK) == TXST_LAYER_SELF_ILLUM);
-    let gloss_tex = stack
-        .textures
-        .iter()
-        .find(|t| (t.flags & TXST_LAYER_TYPE_MASK) == TXST_LAYER_ENVMAP_GLOSS);
-    if glow_tex.is_none() && gloss_tex.is_none() {
-        return None;
-    }
-
-    let glow = glow_tex.and_then(|t| {
-        t.decode_luma()
-            .ok()
-            .map(|l| (u32::from(t.width), u32::from(t.height), l))
-    });
-    let gloss = gloss_tex.and_then(|t| {
-        t.decode_luma()
-            .ok()
-            .map(|l| (u32::from(t.width), u32::from(t.height), l))
-    });
-
-    let (w, h) = match (&glow, &gloss) {
-        (Some((gw, gh, _)), Some((sw, sh, _))) => ((*gw).max(*sw), (*gh).max(*sh)),
-        (Some((gw, gh, _)), None) => (*gw, *gh),
-        (None, Some((sw, sh, _))) => (*sw, *sh),
-        (None, None) => return None,
-    };
-    if w == 0 || h == 0 {
-        return None;
-    }
-
-    let sample = |layer: &Option<(u32, u32, Vec<u8>)>, x: u32, y: u32| -> u8 {
-        let Some((lw, lh, data)) = layer else {
-            return 0;
-        };
-        if *lw == 0 || *lh == 0 {
-            return 0;
-        }
-        let sx = if *lw == w { x } else { (x * *lw) / w };
-        let sy = if *lh == h { y } else { (y * *lh) / h };
-        data.get((sy * *lw + sx) as usize).copied().unwrap_or(0)
-    };
-
-    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let idx = ((y * w + x) as usize) * 4;
-            rgba[idx] = sample(&glow, x, y);
-            rgba[idx + 1] = sample(&gloss, x, y);
-            rgba[idx + 2] = 0;
-            rgba[idx + 3] = 255;
-        }
-    }
-    Some((w, h, rgba))
-}
-
-pub(super) type TxstBindGroupKey = (FourCC, Option<[u8; 3]>, Option<[u8; 3]>);
-
-#[derive(Default)]
-pub(super) struct TxstBindGroupCache {
-    txst_color_flags: HashMap<FourCC, (bool, bool)>,
-    skmd_color_flags: HashMap<FourCC, (bool, bool)>,
-    entries: HashMap<TxstBindGroupKey, Option<(wgpu::BindGroup, bool)>>,
-    fallback: Option<(wgpu::BindGroup, bool)>,
-}
-
-impl TxstBindGroupCache {
-    pub(super) fn txst_color_mask_flags(
-        &mut self,
-        archive: &TagArchive,
-        id: FourCC,
-    ) -> (bool, bool) {
-        *self.txst_color_flags.entry(id).or_insert_with(|| {
-            let Some(data) = tag_data(archive, b"txst", id) else {
-                return (false, false);
-            };
-            let Ok(txst) = TxstTag::from_bytes(&data) else {
-                return (false, false);
-            };
-            let Some(stack) = txst.stacks.first() else {
-                return (false, false);
-            };
-            let has_primary = stack.textures.iter().any(|t| t.flags == 0x0300);
-            let has_secondary = stack.textures.iter().any(|t| t.flags == 0x0301);
-            (has_primary, has_secondary)
-        })
-    }
-
-    pub(super) fn skmd_color_mask_flags(
-        &mut self,
-        archive: &TagArchive,
-        skmd_id: FourCC,
-    ) -> (bool, bool) {
-        if let Some(&flags) = self.skmd_color_flags.get(&skmd_id) {
-            return flags;
-        }
-        let mut has_primary = false;
-        let mut has_secondary = false;
-        if let Some(raw) = tag_data(archive, b"skmd", skmd_id)
-            && let Ok(skmd) = SkmdTag::from_bytes(&raw)
-        {
-            for part in &skmd.parts {
-                if let Some(txst_id) = part.texture_stack {
-                    let (p, s) = self.txst_color_mask_flags(archive, txst_id);
-                    has_primary |= p;
-                    has_secondary |= s;
-                    if has_primary && has_secondary {
-                        break;
-                    }
-                }
-            }
-        }
-        self.skmd_color_flags
-            .insert(skmd_id, (has_primary, has_secondary));
-        (has_primary, has_secondary)
-    }
-
-    pub(super) fn canonical_colors(
-        &mut self,
-        archive: &TagArchive,
-        skmd_id: FourCC,
-        primary_color: Option<[u8; 3]>,
-        secondary_color: Option<[u8; 3]>,
-    ) -> (Option<[u8; 3]>, Option<[u8; 3]>) {
-        if primary_color.is_none() && secondary_color.is_none() {
-            return (None, None);
-        }
-        let (has_p, has_s) = self.skmd_color_mask_flags(archive, skmd_id);
-        (
-            if has_p { primary_color } else { None },
-            if has_s { secondary_color } else { None },
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn get_or_load(
-        &mut self,
-        archive: &TagArchive,
-        txst_id: Option<FourCC>,
-        primary_color: Option<[u8; 3]>,
-        secondary_color: Option<[u8; 3]>,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        renderer: &M3ModelRenderer,
-    ) -> (wgpu::BindGroup, bool) {
-        if let Some(id) = txst_id {
-            let (has_p, has_s) = if primary_color.is_some() || secondary_color.is_some() {
-                self.txst_color_mask_flags(archive, id)
-            } else {
-                (false, false)
-            };
-            let key = (
-                id,
-                if has_p { primary_color } else { None },
-                if has_s { secondary_color } else { None },
-            );
-            if let Some(cached) = self.entries.get(&key) {
-                if let Some((bg, alpha)) = cached {
-                    return (bg.clone(), *alpha);
-                }
-            } else {
-                let loaded =
-                    decode_txst_part_rgba(archive, id, key.1, key.2).map(|(w, h, rgba)| {
-                        let mask = decode_txst_material_mask(archive, id);
-                        let mask_ref = mask
-                            .as_ref()
-                            .map(|(mw, mh, mrgba)| (*mw, *mh, mrgba.as_slice()));
-                        renderer.create_texture_bind_group_with_mask_and_alpha(
-                            device, queue, w, h, &rgba, mask_ref,
-                        )
-                    });
-                let result = loaded.as_ref().map(|(bg, alpha)| (bg.clone(), *alpha));
-                self.entries.insert(key, loaded);
-                if let Some(pair) = result {
-                    return pair;
-                }
-            }
-        }
-        self.fallback
-            .get_or_insert_with(|| {
-                renderer.create_texture_bind_group_with_mask_and_alpha(
-                    device,
-                    queue,
-                    1,
-                    1,
-                    &[200, 200, 200, 255],
-                    None,
-                )
-            })
-            .clone()
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_skmd_gpu(
     archive: &TagArchive,
@@ -471,14 +271,15 @@ pub(super) fn load_skmd_gpu_cached(
     let skan = skmd
         .skan_tag
         .and_then(|id| tag_data(archive, b"skan", id))
-        .and_then(|d| SkanTag::from_bytes(&d).ok());
+        .and_then(|d| SkanTag::from_bytes(&d).ok())
+        .map(Arc::new);
 
     let default_anim = skan
-        .as_ref()
+        .as_deref()
         .and_then(|s| resolve_skan_state_anim(s, preferred_state))
         .unwrap_or(0);
     let default_frame_count = skan
-        .as_ref()
+        .as_deref()
         .map_or(1, |s| skan_animation_frame_count(s, default_anim).max(1));
 
     let mut parts = Vec::new();
@@ -514,51 +315,49 @@ pub(super) fn load_skmd_gpu_cached(
                 skmd_attachments.push((bi, child_skmd));
             }
         }
-        let Some(prepared) = PreparedSkmdPart::from_part(part) else {
-            continue;
-        };
-        let (verts, bones) = prepared.skin_frame_with_bones(skan.as_ref(), default_anim, 0);
-        let attach_mats = skmd_attachments
-            .iter()
-            .filter_map(|&(bi, _)| bones.get(bi).copied())
-            .collect();
-        let lpgr_mats = lpgr_attachments
-            .iter()
-            .filter_map(|&(bi, _)| bones.get(bi).copied())
-            .collect();
-        let (tex_bg, alpha_tested) = txst_cache.get_or_load(
+        let Some(uploaded) = upload_skmd_part_pose(
             archive,
-            part.texture_stack,
+            part,
+            skan.as_deref(),
+            default_anim,
+            0,
             primary_color,
             secondary_color,
             device,
             queue,
             renderer,
-        );
-        let gpu = renderer.upload_static_part_with_alpha(
-            device,
-            prepared.indices(),
-            tex_bg,
-            alpha_tested,
-        );
-        let vb = renderer.upload_vertices(device, &verts);
-        let skan_bone_map = skan
-            .as_ref()
-            .map(|s| prepared.build_skan_bone_map(s))
-            .unwrap_or_default();
+            txst_cache,
+        ) else {
+            continue;
+        };
+        let attach_mats = skmd_attachments
+            .iter()
+            .filter_map(|&(bi, _)| uploaded.bones.get(bi).copied())
+            .collect();
+        let lpgr_mats = lpgr_attachments
+            .iter()
+            .filter_map(|&(bi, _)| uploaded.bones.get(bi).copied())
+            .collect();
+        let skan_bone_map: Arc<[Option<usize>]> = skan
+            .as_deref()
+            .map(|s| uploaded.prepared.build_skan_bone_map(s))
+            .unwrap_or_default()
+            .into();
+        let ragdoll_rig = RagdollRig::from_part(part).map(Arc::new);
         let sway_mesh = SkmdSwayMesh::from_part(part);
         let part_idx = parts.len();
         parts.push(CachedSkmdPart {
-            prepared,
+            prepared: Arc::new(uploaded.prepared),
             sway_mesh,
             skan_bone_map,
-            gpu,
+            ragdoll_rig,
+            gpu: uploaded.gpu,
             weight: part.permutation_weight(),
             skmd_attachments,
             lpgr_attachments,
         });
         let init_anim = skan
-            .as_ref()
+            .as_deref()
             .filter(|s| skan_animation_frame_count(s, default_anim) > 0)
             .map(|_| default_anim);
         pose_cache.insert(
@@ -568,8 +367,8 @@ pub(super) fn load_skmd_gpu_cached(
                 q_frame: 0,
             },
             CachedSkmdPose {
-                buffer: vb,
-                all_bones: bones,
+                buffer: uploaded.vertex_buffer,
+                all_bones: uploaded.bones,
                 attach_bones: attach_mats,
                 lpgr_bones: lpgr_mats,
                 last_used_frame: 0,
@@ -581,6 +380,7 @@ pub(super) fn load_skmd_gpu_cached(
     }
 
     Some(CachedSkmd {
+        skmd_id,
         skan,
         parts,
         attachments,
@@ -688,18 +488,27 @@ pub(super) struct ProjectileTransform {
     pub(super) roll: f32,
 }
 
+pub(super) fn skan_anim_clamps(skan: Option<&SkanTag>, anim_index: u16) -> bool {
+    skan.and_then(|s| s.animations.get(usize::from(anim_index)))
+        .is_none_or(|a| (a.flags & 0x1) == 0)
+}
+
 pub(super) fn interpolate_projectile_transform(
     mesh: &mandrake_tag::mesh::MeshTag,
     prev: Option<&M3ProjectileSnapshot>,
     cur: &M3ProjectileSnapshot,
     alpha: f32,
 ) -> ProjectileTransform {
-    let (pos, smooth) = interpolate_fixed_pos(
-        mesh,
-        prev.map(|p| (p.x, p.y, p.z)),
-        (cur.x, cur.y, cur.z),
-        alpha,
-    );
+    let prev_pos = prev.map(|p| (p.x, p.y, p.z)).or_else(|| {
+        (cur.vx != 0 || cur.vy != 0 || cur.vz != 0).then(|| {
+            (
+                cur.x.saturating_sub(i32::from(cur.vx)),
+                cur.y.saturating_sub(i32::from(cur.vy)),
+                cur.z.saturating_sub(i32::from(cur.vz)),
+            )
+        })
+    });
+    let (pos, smooth) = interpolate_fixed_pos(mesh, prev_pos, (cur.x, cur.y, cur.z), alpha);
     let a = alpha.clamp(0.0, 1.0);
     if smooth && let Some(p) = prev {
         ProjectileTransform {
@@ -738,10 +547,15 @@ pub(super) fn interpolate_skan_pose(
     let a = alpha.clamp(0.0, 1.0);
     let cur_f = cur_frame.max(0) as f32 + cur_frac.clamp(0.0, 1.0);
     let cur_prev = cur_prev_anim.map(|pa| (usize::from(pa), cur_prev_frame.max(0) as usize));
+    let max_frame = frame_count.saturating_sub(1) as f32;
     if a >= 0.9999 {
         return SkanPoseBlend {
             anim_index: usize::from(cur_anim),
-            frame: cur_f,
+            frame: if clamp {
+                cur_f.clamp(0.0, max_frame)
+            } else {
+                cur_f
+            },
             clamp,
             prev_anim: cur_prev,
             blend_weight: cur_blend.clamp(0.0, 1.0),
@@ -775,7 +589,11 @@ pub(super) fn interpolate_skan_pose(
 
     SkanPoseBlend {
         anim_index: usize::from(cur_anim),
-        frame,
+        frame: if clamp {
+            frame.clamp(0.0, max_frame)
+        } else {
+            frame
+        },
         clamp,
         prev_anim: cur_prev,
         blend_weight,
@@ -784,6 +602,14 @@ pub(super) fn interpolate_skan_pose(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "slow-tests")]
+    use mandrake_render::{RenderPipelineConfig, TerrainRenderer};
+
+    #[cfg(feature = "slow-tests")]
+    use crate::headless_render::headless_device;
+
+    #[cfg(feature = "slow-tests")]
+    use super::super::map::*;
 
     use super::super::skmd::*;
     use super::super::test_support::*;
@@ -964,8 +790,8 @@ mod tests {
             blend_weight: 0.0,
             anim_clamped: false,
             skmd_part: 0,
-            attached_skmd_parts: Vec::new(),
-            attached_skmds: Vec::new(),
+            attached_skmd_parts: Default::default(),
+            attached_skmds: Default::default(),
             team_index: None,
             unit_tag: None,
             spri_tag: None,
@@ -999,5 +825,128 @@ mod tests {
             "expected mid roll ~0, got {}",
             mid.roll
         );
+    }
+
+    #[test]
+    fn non_looping_skan_clamps_at_final_frame_without_wrapping_to_zero() {
+        let mut skan = SkanTag {
+            bones: Vec::new(),
+            animations: vec![
+                mandrake_tag::m3::SkanAnimation {
+                    name: "idle".to_string(),
+                    frame_count: 20,
+                    flags: 0x1,
+                    pos_shift: 0,
+                    scale: [1.0; 3],
+                    frames: Vec::new(),
+                },
+                mandrake_tag::m3::SkanAnimation {
+                    name: "fireball".to_string(),
+                    frame_count: 31,
+                    flags: 0x0,
+                    pos_shift: 0,
+                    scale: [1.0; 3],
+                    frames: Vec::new(),
+                },
+            ],
+            states: Vec::new(),
+        };
+        assert!(!skan_anim_clamps(Some(&skan), 0));
+        assert!(skan_anim_clamps(Some(&skan), 1));
+        assert!(skan_anim_clamps(Some(&skan), 99));
+        assert!(skan_anim_clamps(None, 0));
+
+        let clamp = skan_anim_clamps(Some(&skan), 1);
+        let fc = 31usize;
+        for &alpha in &[0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let pose = interpolate_skan_pose(
+                Some(1),
+                29,
+                1.0,
+                None,
+                0.0,
+                1,
+                30,
+                0.666,
+                None,
+                0,
+                0.0,
+                clamp,
+                fc,
+                alpha,
+            );
+            assert!(pose.clamp);
+            assert!(
+                (pose.frame - 30.0).abs() < 1e-5,
+                "non-looping anim must clamp at fc-1=30.0 at alpha={alpha}, got {}",
+                pose.frame
+            );
+            assert_eq!(
+                quantize_pose_frame(pose.frame, fc, pose.clamp),
+                30 * POSE_SUBFRAME_STEPS,
+                "quantized non-looping final frame must never wrap toward 0"
+            );
+        }
+
+        skan.animations[1].flags = 0x1;
+        assert!(!skan_anim_clamps(Some(&skan), 1));
+    }
+
+    #[test]
+    fn projectile_transform_backprojects_first_tick_velocity_when_prev_missing() {
+        let map = test_map();
+        let proj = M3ProjectileSnapshot {
+            object_index: 42,
+            object_generation: 1,
+            skelmodel_id: 0,
+            x: 71_617,
+            y: 55_786,
+            z: 622,
+            vx: 28,
+            vy: -8,
+            vz: -4,
+            facing: 0x2000,
+            pitch: 0,
+            roll: 0,
+            proj_tag: FourCC(*b"wafm"),
+            skmd_tag: Some(FourCC(*b"fids")),
+            skan_tag: None,
+            anim_index: None,
+            frame_index: 0,
+            frame_frac: 0.0,
+            prev_anim: None,
+            prev_frame: 0,
+            blend_weight: 0.0,
+            anim_clamped: false,
+            skmd_part: 0,
+            attached_skmd_parts: Default::default(),
+            attached_skmds: Default::default(),
+            team_index: None,
+            unit_tag: None,
+            spri_tag: None,
+            scale: 256,
+            fade_counter: -1,
+        };
+        let p0 = interpolate_projectile_transform(&map.mesh.mesh, None, &proj, 0.0).pos;
+        let pm = interpolate_projectile_transform(&map.mesh.mesh, None, &proj, 0.5).pos;
+        let p1 = interpolate_projectile_transform(&map.mesh.mesh, None, &proj, 1.0).pos;
+
+        let expected_p0 = m3_fixed_to_world(&map.mesh.mesh, 71_617 - 28, 55_786 + 8, 622 + 4);
+        let expected_p1 = m3_fixed_to_world(&map.mesh.mesh, 71_617, 55_786, 622);
+        for axis in 0..3 {
+            assert!((p0[axis] - expected_p0[axis]).abs() < 1e-5);
+            assert!((p1[axis] - expected_p1[axis]).abs() < 1e-5);
+            assert!((pm[axis] - (expected_p0[axis] + expected_p1[axis]) * 0.5).abs() < 1e-5);
+        }
+
+        let mut stationary = proj.clone();
+        stationary.vx = 0;
+        stationary.vy = 0;
+        stationary.vz = 0;
+        let s0 = interpolate_projectile_transform(&map.mesh.mesh, None, &stationary, 0.0).pos;
+        let s1 = interpolate_projectile_transform(&map.mesh.mesh, None, &stationary, 1.0).pos;
+        for axis in 0..3 {
+            assert!((s0[axis] - s1[axis]).abs() < 1e-5);
+        }
     }
 }

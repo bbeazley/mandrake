@@ -34,7 +34,7 @@ use crate::clock::Instant;
 use tfl_frame_parts::Part;
 use tfl_menu::dialogs::{CANVAS, TflDialogs, TflQuitDialog};
 use tracing::{debug, info};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
 use super::input::*;
@@ -493,6 +493,16 @@ impl GameView {
 
     pub(super) fn modeless_rect(&self) -> Option<[i32; 4]> {
         self.quit.as_ref().and_then(TflQuitDialog::modeless_rect)
+    }
+
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(super) fn new(
+        args: &Args,
+        view: &ViewSettings,
+        map: TflMap,
+        replay: Option<TflReplay>,
+    ) -> Self {
+        Self::new_with_tags(args, view, map, replay, None)
     }
 
     pub(super) fn new_with_tags(
@@ -1194,11 +1204,13 @@ impl TflApp {
                         color: scaled.color_view(),
                         interface: scaled.interface_view(),
                         depth: scaled.depth_view(),
+                        color_texture: Some(scaled.color_texture()),
                     },
                     None => WorldTargets {
                         color: frame.color,
                         interface,
                         depth,
+                        color_texture: None,
                     },
                 };
                 scene.encode(
@@ -1554,6 +1566,7 @@ impl FrameScene for TflApp {
             WindowEvent::Focused(false) => {
                 self.keys = HeldKeys::default();
                 self.wheel.clear();
+                self.wheel_notches.clear();
                 if let Some(game) = self.game.as_mut() {
                     game.observer.stop();
                 }
@@ -1584,11 +1597,13 @@ impl FrameScene for TflApp {
                 self.live_mouse(event);
             }
             WindowEvent::MouseWheel { delta, .. } if self.game.is_some() => {
-                let up = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => *y,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
-                };
-                self.wheel_notch(up);
+                let notches = self.wheel_notches.push(*delta);
+                if notches != 0 {
+                    let up = if notches > 0 { 1.0 } else { -1.0 };
+                    for _ in 0..notches.unsigned_abs() {
+                        self.wheel_notch(up);
+                    }
+                }
             }
             _ => {}
         }
@@ -1636,11 +1651,7 @@ impl FrameScene for TflApp {
             }
         });
         let hud = game.and_then(|g| g.hud.as_ref());
-        let ui_scale = self.ui.and_then(|ui| match ui.zoom {
-            Some(percent) => Some(percent.to_string()),
-            None if ui.logical != ui.window => Some("768p".to_owned()),
-            None => None,
-        });
+        let ui_scale = self.ui.and_then(crate::screenshot::ShotInfo::ui_scale_name);
         crate::screenshot::ShotInfo {
             film: self.args.replay.clone(),
             mesh: game.map_or_else(|| "tfl-menus".to_owned(), |g| g.map.mesh_name.clone()),
@@ -1671,8 +1682,7 @@ impl FrameScene for TflApp {
                     l.selection.selected.iter().map(|&s| s as u32).collect()
                 }),
             fraction: game.map_or(0, |g| g.fraction),
-            sampling: clap::ValueEnum::to_possible_value(&self.view.sampling)
-                .map_or_else(String::new, |v| v.get_name().to_owned()),
+            sampling: crate::screenshot::ShotInfo::sampling_name(self.view.sampling),
             fog: if self.view.extras.fog {
                 crate::args::Fog::On
             } else {

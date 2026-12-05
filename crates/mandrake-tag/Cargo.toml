@@ -10,3 +10,4 @@ byteorder.workspace = true
 mandrake-math.workspace = true
 serde.workspace = true
 zune-jpeg.workspace = true
+jpeg-encoder.workspace = true

@@ -209,6 +209,42 @@ mod ffi_types {
     const _: () = assert!(size_of::<DisplayConfigSdrWhiteLevel>() == 24);
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const DISPLAY_CONFIG_RETRIES: usize = 4;
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+enum DisplayConfigQuery {
+    Ok(usize),
+    InsufficientBuffer,
+    Failed,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn query_display_config_paths<T: Default, M: Default>(
+    mut get_sizes: impl FnMut() -> Option<(usize, usize)>,
+    mut query: impl FnMut(&mut [T], &mut [M]) -> DisplayConfigQuery,
+) -> Option<Vec<T>> {
+    let mut paths = Vec::new();
+    let mut modes = Vec::new();
+    for _ in 0..DISPLAY_CONFIG_RETRIES {
+        let (path_count, mode_count) = get_sizes()?;
+        if path_count == 0 {
+            return None;
+        }
+        paths.resize_with(path_count, T::default);
+        modes.resize_with(mode_count, M::default);
+        match query(&mut paths, &mut modes) {
+            DisplayConfigQuery::Ok(count) => {
+                paths.truncate(count);
+                return Some(paths);
+            }
+            DisplayConfigQuery::InsufficientBuffer => continue,
+            DisplayConfigQuery::Failed => return None,
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "windows")]
 pub fn query_monitor_hdr(window: &winit::window::Window) -> Option<MonitorHdrInfo> {
     use core::ffi::c_void;
@@ -251,6 +287,7 @@ pub fn query_monitor_hdr(window: &winit::window::Window) -> Option<MonitorHdrInf
     };
     let hwnd = win32.hwnd.get() as *mut c_void;
 
+    // SAFETY: `hwnd` is a live Win32 window handle obtained from `window`.
     let hmonitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     if hmonitor.is_null() {
         return None;
@@ -258,41 +295,44 @@ pub fn query_monitor_hdr(window: &winit::window::Window) -> Option<MonitorHdrInf
 
     let mut mon_info = MonitorInfoExW::default();
     mon_info.monitor_info.cb_size = size_of::<MonitorInfoExW>() as u32;
+    // SAFETY: `hmonitor` is non-null and `mon_info.monitor_info.cb_size` matches `MonitorInfoExW`.
     if unsafe { GetMonitorInfoW(hmonitor, &mut mon_info) } == 0 {
         return None;
     }
 
-    let mut paths: Vec<DisplayConfigPathInfo> = Vec::new();
-    let mut modes: Vec<DisplayConfigModeInfo> = Vec::new();
-    for _ in 0..4 {
-        let mut path_count = 0u32;
-        let mut mode_count = 0u32;
-        let status = unsafe {
-            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
-        };
-        if status != ERROR_SUCCESS || path_count == 0 {
-            return None;
-        }
-        paths.resize(path_count as usize, DisplayConfigPathInfo::default());
-        modes.resize(mode_count as usize, DisplayConfigModeInfo::default());
-        let status = unsafe {
-            QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut path_count,
-                paths.as_mut_ptr(),
-                &mut mode_count,
-                modes.as_mut_ptr(),
-                core::ptr::null_mut(),
-            )
-        };
-        if status == ERROR_SUCCESS {
-            paths.truncate(path_count as usize);
-            break;
-        }
-        if status != ERROR_INSUFFICIENT_BUFFER {
-            return None;
-        }
-    }
+    let paths: Vec<DisplayConfigPathInfo> = query_display_config_paths(
+        || {
+            let mut path_count = 0u32;
+            let mut mode_count = 0u32;
+            // SAFETY: both count out-pointers refer to valid local `u32` variables.
+            let status = unsafe {
+                GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+            };
+            (status == ERROR_SUCCESS).then_some((path_count as usize, mode_count as usize))
+        },
+        |paths: &mut [DisplayConfigPathInfo], modes: &mut [DisplayConfigModeInfo]| {
+            let mut path_count = paths.len() as u32;
+            let mut mode_count = modes.len() as u32;
+            // SAFETY: `paths` and `modes` buffers are valid for `path_count` and `mode_count`
+            // elements respectively, and `current_topology_id` is null as allowed without
+            // `QDC_DATABASE_CURRENT`.
+            let status = unsafe {
+                QueryDisplayConfig(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &mut path_count,
+                    paths.as_mut_ptr(),
+                    &mut mode_count,
+                    modes.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                )
+            };
+            match status {
+                ERROR_SUCCESS => DisplayConfigQuery::Ok(path_count as usize),
+                ERROR_INSUFFICIENT_BUFFER => DisplayConfigQuery::InsufficientBuffer,
+                _ => DisplayConfigQuery::Failed,
+            }
+        },
+    )?;
 
     let target = paths.iter().find(|path| {
         let mut src = DisplayConfigSourceDeviceName::default();
@@ -300,6 +340,8 @@ pub fn query_monitor_hdr(window: &winit::window::Window) -> Option<MonitorHdrInf
         src.header.size = size_of::<DisplayConfigSourceDeviceName>() as u32;
         src.header.adapter_id = path.source_info.adapter_id;
         src.header.id = path.source_info.id;
+        // SAFETY: `src` starts with `header` whose `info_type` and `size` match
+        // `DisplayConfigSourceDeviceName`.
         let ok = unsafe { DisplayConfigGetDeviceInfo(&mut src.header) } == 0;
         ok && wide_str_eq(&src.view_gdi_device_name, &mon_info.sz_device)
     })?;
@@ -310,6 +352,8 @@ pub fn query_monitor_hdr(window: &winit::window::Window) -> Option<MonitorHdrInf
     color2.header.adapter_id = target.target_info.adapter_id;
     color2.header.id = target.target_info.id;
 
+    // SAFETY: `color2` starts with `header` whose `info_type` and `size` match
+    // `DisplayConfigGetAdvancedColorInfo2`.
     let hdr_active = if unsafe { DisplayConfigGetDeviceInfo(&mut color2.header) } == 0 {
         hdr_active_from_color_mode_v2(color2.active_color_mode)
     } else {
@@ -318,6 +362,8 @@ pub fn query_monitor_hdr(window: &winit::window::Window) -> Option<MonitorHdrInf
         color1.header.size = size_of::<DisplayConfigGetAdvancedColorInfo>() as u32;
         color1.header.adapter_id = target.target_info.adapter_id;
         color1.header.id = target.target_info.id;
+        // SAFETY: `color1` starts with `header` whose `info_type` and `size` match
+        // `DisplayConfigGetAdvancedColorInfo`.
         if unsafe { DisplayConfigGetDeviceInfo(&mut color1.header) } != 0 {
             return None;
         }
@@ -329,6 +375,8 @@ pub fn query_monitor_hdr(window: &winit::window::Window) -> Option<MonitorHdrInf
     white.header.size = size_of::<DisplayConfigSdrWhiteLevel>() as u32;
     white.header.adapter_id = target.target_info.adapter_id;
     white.header.id = target.target_info.id;
+    // SAFETY: `white` starts with `header` whose `info_type` and `size` match
+    // `DisplayConfigSdrWhiteLevel`.
     let sdr_white_scale = if unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } == 0 {
         sdr_white_scale_from_raw(white.sdr_white_level)
     } else {
@@ -385,5 +433,59 @@ mod tests {
         let c = [b'\\' as u16, b'\\' as u16, b'1' as u16, 0];
         assert!(wide_str_eq(&a, &b));
         assert!(!wide_str_eq(&a, &c));
+    }
+
+    #[test]
+    fn display_config_query_returns_none_when_retries_exhaust() {
+        let mut attempts = 0usize;
+        let result: Option<Vec<u32>> = query_display_config_paths(
+            || Some((2, 2)),
+            |paths: &mut [u32], _modes: &mut [u32]| {
+                attempts += 1;
+                paths.fill(0xDEAD);
+                DisplayConfigQuery::InsufficientBuffer
+            },
+        );
+        assert_eq!(attempts, DISPLAY_CONFIG_RETRIES);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn display_config_query_retries_until_success_and_truncates() {
+        let mut attempts = 0usize;
+        let result: Option<Vec<u32>> = query_display_config_paths(
+            || Some((3, 1)),
+            |paths: &mut [u32], _modes: &mut [u32]| {
+                attempts += 1;
+                if attempts < 3 {
+                    return DisplayConfigQuery::InsufficientBuffer;
+                }
+                paths[0] = 10;
+                paths[1] = 20;
+                DisplayConfigQuery::Ok(2)
+            },
+        );
+        assert_eq!(attempts, 3);
+        assert_eq!(result, Some(vec![10, 20]));
+    }
+
+    #[test]
+    fn display_config_query_stops_immediately_on_error_or_empty() {
+        let mut attempts = 0usize;
+        let failed: Option<Vec<u32>> = query_display_config_paths(
+            || Some((2, 1)),
+            |_paths: &mut [u32], _modes: &mut [u32]| {
+                attempts += 1;
+                DisplayConfigQuery::Failed
+            },
+        );
+        assert_eq!(attempts, 1);
+        assert!(failed.is_none());
+
+        let empty: Option<Vec<u32>> = query_display_config_paths(
+            || Some((0, 0)),
+            |_paths: &mut [u32], _modes: &mut [u32]| unreachable!(),
+        );
+        assert!(empty.is_none());
     }
 }

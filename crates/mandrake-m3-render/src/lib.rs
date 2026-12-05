@@ -1,11 +1,14 @@
 pub mod detail;
+pub mod enhanced_fire;
 pub mod ground_marker;
 pub mod lightning;
 pub mod lpgr;
 pub mod model;
 pub mod selection;
 pub mod shadow_map;
+pub mod skmd_assets;
 pub mod terrain_stain;
+pub mod textures;
 pub mod tree_sway;
 pub(crate) mod util;
 pub mod water;
@@ -17,6 +20,12 @@ pub fn billboard_instances_as_bytes(
 }
 
 pub use detail::{M3DetailRenderer, M3DetailTextures, M3DetailUniforms};
+pub use enhanced_fire::{
+    EnhancedFireKind, FireFrameParams, FireSparkInstance, FireVolumeInstance,
+    GroundFireCardInstance, M3EnhancedFireRenderer, VOLUME_KIND_EXPLOSION, VOLUME_KIND_FIREBALL,
+    VOLUME_KIND_FLAME, VOLUME_KIND_FLAME_CROWN, VOLUME_KIND_MAGIC_BLAST, VOLUME_KIND_RIBBON,
+    VOLUME_KIND_SMOKE, classify_fire_sprite,
+};
 pub use ground_marker::{
     M3_GROUND_MARKER_HALF_EXTENT_FIXED, M3GroundMarkerDraw, M3GroundMarkerRenderer,
     M3GroundMarkerVertex, build_ground_marker_vertices,
@@ -42,7 +51,19 @@ pub use selection::{
     SEST_LAYER_VITALITY_OUTER, build_selection_ring_vertices, build_vitality_column_vertices,
 };
 pub use shadow_map::{M3ShadowMapRenderer, M3ShadowMapUniforms};
+pub use skmd_assets::{
+    M3BoneAttachment, M3BoneEffectTag, M3LocalBounds, M3StaticSkmd, M3StaticSkmdPart,
+    UploadedSkmdPart, load_static_skmd_cached, upload_skmd_part_pose,
+};
 pub use terrain_stain::{
     M3StainDirtyCoalescer, M3TerrainStainSurface, STAIN_DIRTY_TILE_SIZE, coalesce_stain_dirty_rects,
 };
-pub use water::{M3WaterRenderer, M3WaterUniforms, M3WaterVertex};
+pub use textures::{
+    TXST_LAYER_ENVMAP_GLOSS, TXST_LAYER_SELF_ILLUM, TXST_LAYER_TYPE_MASK, TxstBindGroupCache,
+    TxstBindGroupKey, apply_m3_team_colors_modulate, decode_txst_m3_spri_rgba_at,
+    decode_txst_material_mask, decode_txst_part_rgba, decode_txst_sprite_rgba_at,
+    load_m3_mesh_envmap_rgba, tag_data,
+};
+pub use water::{
+    M3WaterRenderer, M3WaterUniforms, M3WaterVertex, apply_m3_render_heights, m3_cell_render_height,
+};

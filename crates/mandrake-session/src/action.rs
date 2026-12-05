@@ -15,6 +15,7 @@ use crate::report::PostgameReport;
 pub enum Action {
     NewGame {
         all_levels: bool,
+        include_secret: bool,
     },
     Tutorial,
     ReplayIntro,
@@ -22,6 +23,7 @@ pub enum Action {
     ChooseCampaign {
         index: usize,
         all_levels: bool,
+        include_secret: bool,
     },
     ChooseLevel(FourCC),
     ChooseDifficulty(i16),

@@ -71,14 +71,22 @@ fn configure_windows_stack() {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    // The branch's file moves with each commit, and HEAD with each switch.
-    let branch = git(&["symbolic-ref", "-q", "HEAD"]);
-    for name in std::iter::once("HEAD").chain(branch.as_deref()) {
-        if let Some(path) = git(&["rev-parse", "--git-path", name]) {
-            println!("cargo:rerun-if-changed={path}");
+    println!("cargo:rerun-if-env-changed=M2_EMBED_COMMIT");
+
+    let embed_commit = env::var("PROFILE").as_deref() == Ok("release")
+        || env::var("M2_EMBED_COMMIT").as_deref() == Ok("1");
+
+    let commit = if embed_commit {
+        let branch = git(&["symbolic-ref", "-q", "HEAD"]);
+        for name in std::iter::once("HEAD").chain(branch.as_deref()) {
+            if let Some(path) = git(&["rev-parse", "--git-path", name]) {
+                println!("cargo:rerun-if-changed={path}");
+            }
         }
-    }
-    let commit = git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_owned());
+        git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_owned())
+    } else {
+        "dev".to_owned()
+    };
     println!("cargo:rustc-env=M2_CLIENT_COMMIT={commit}");
 
     embed_windows_icon();

@@ -97,8 +97,16 @@ pub fn new_path(
         }));
     }
     PATH_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        let found = search_scratch(cells, fire, request, start_cell, goal_cell, &mut scratch)?;
+        let mut fallback;
+        let mut borrowed = cell.try_borrow_mut().ok();
+        let scratch: &mut PathScratch = match borrowed.as_mut() {
+            Some(s) => s,
+            None => {
+                fallback = PathScratch::new();
+                &mut fallback
+            }
+        };
+        let found = search_scratch(cells, fire, request, start_cell, goal_cell, scratch)?;
         let Some(end) = found else {
             request.goal = request.start;
             return Ok(NewPath::Retry);
@@ -107,10 +115,11 @@ pub fn new_path(
             nodes,
             dirs,
             corners,
+            out,
             ..
-        } = &mut *scratch;
+        } = scratch;
         first_point_scratch(
-            cells, fire, request, start_cell, nodes, end, radius, dirs, corners,
+            cells, fire, request, start_cell, nodes, end, radius, dirs, corners, out,
         )
         .map(NewPath::Path)
     })
@@ -135,6 +144,7 @@ struct PathScratch {
     heap: std::collections::BinaryHeap<(std::cmp::Reverse<i16>, u16)>,
     dirs: Vec<i8>,
     corners: Vec<(i32, i32)>,
+    out: Vec<(i32, i32)>,
 }
 
 impl PathScratch {
@@ -145,6 +155,7 @@ impl PathScratch {
             heap: std::collections::BinaryHeap::with_capacity(NODE_LIMIT as usize + 1),
             dirs: Vec::with_capacity(64),
             corners: Vec::with_capacity(CORNER_LIMIT as usize + 1),
+            out: Vec::with_capacity(CORNER_LIMIT as usize + 2),
         }
     }
 }
@@ -357,6 +368,7 @@ fn first_point_scratch(
     radius: Option<i16>,
     dirs: &mut Vec<i8>,
     corners: &mut Vec<(i32, i32)>,
+    out: &mut Vec<(i32, i32)>,
 ) -> Result<Path, Unmodelled> {
     let flags = request.flags;
     dirs.clear();
@@ -389,7 +401,7 @@ fn first_point_scratch(
             count += 1;
         }
     }
-    first_point_from_corners(cells, fire, request, corners, count, flags, radius)
+    first_point_from_corners(cells, fire, request, corners, count, flags, radius, out)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -800,7 +812,10 @@ pub fn first_point(
             count += 1;
         }
     }
-    first_point_from_corners(cells, fire, request, &corners, count, flags, radius)
+    let mut out = Vec::new();
+    first_point_from_corners(
+        cells, fire, request, &corners, count, flags, radius, &mut out,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -812,8 +827,9 @@ fn first_point_from_corners(
     total: i16,
     flags: u16,
     radius: Option<i16>,
+    out: &mut Vec<(i32, i32)>,
 ) -> Result<Path, Unmodelled> {
-    let mut out: Vec<(i32, i32)> = Vec::new();
+    out.clear();
     if total <= 0 {
         if flags & 1 != 0 {
             return Err(Unmodelled::new(
@@ -870,12 +886,10 @@ fn first_point_from_corners(
                 "object radius (+0x20) unknown next to an obstructing model cell",
             )
         })?;
-        let boxes: Vec<[i32; 4]> = around
-            .iter()
-            .filter_map(|&(x, y)| cells.obstruction_box(x, y, i32::from(r)))
-            .collect();
-        for [x0, y0, x1, y1] in boxes {
-            if let Some((p, _)) = clip_line_to_box(x0, x1, y0, y1, request.start, out[0]) {
+        for &(x, y) in &around {
+            if let Some([x0, y0, x1, y1]) = cells.obstruction_box(x, y, i32::from(r))
+                && let Some((p, _)) = clip_line_to_box(x0, x1, y0, y1, request.start, out[0])
+            {
                 out[0] = p;
             }
         }
@@ -955,6 +969,9 @@ impl FireCells for WorldFireCells<'_> {
     }
 }
 
+pub type WindowObjectsVisitor<'a> =
+    dyn FnMut(&[Vec<ObjectView>; 256]) -> Result<(), Unmodelled> + 'a;
+
 pub trait ObstacleWorld {
     fn cells(&self) -> &MeshCells;
     fn fire_of(&self, _monster: i16) -> WorldFireCells<'_> {
@@ -965,6 +982,14 @@ pub trait ObstacleWorld {
         [0xffff; 16]
     }
     fn window_objects(&self, _x: i32, _y: i32) -> Option<Vec<Vec<ObjectView>>> {
+        None
+    }
+    fn with_window_objects(
+        &self,
+        _x: i32,
+        _y: i32,
+        _f: &mut WindowObjectsVisitor<'_>,
+    ) -> Option<Result<(), Unmodelled>> {
         None
     }
     fn object(&self, index: i16) -> Result<ObjectView, Unmodelled>;
@@ -1166,11 +1191,135 @@ pub fn scan_obstacles(
     let options = world.game_options();
     let alliances = world.alliances();
     let (wx, wy) = scan_window(cells, me.position, facing);
+    let mut list: Vec<Obstacle> = Vec::new();
+    let mut visit_cell = |objects: &[ObjectView]| -> Result<(), Unmodelled> {
+        for &o in objects {
+            if o.flags & 0x600 != 0x400 || o.index == m.object {
+                continue;
+            }
+            let mut radius = o.radius;
+            let mut kind: i16 = 0;
+            if o.kind == 2 {
+                let other = world.monster(o.owner)?;
+                let odef = world.definition(other.definition)?;
+                let (mut r9, r10) = if (m.team != 0 && options & game_options::COOPERATIVE != 0)
+                    || m.flags & 0x1000_0000 != 0
+                {
+                    (true, false)
+                } else {
+                    let d = dist(me.position, o.position);
+                    if d - (i32::from(odef.radius) + i32::from(def.radius)) <= 0x600 {
+                        (true, true)
+                    } else {
+                        (def.field_1b5 >> 3 & 1 != 0, true)
+                    }
+                };
+                let (k8, k11);
+                let neither = (def.field_82 > 0 && odef.field_82 == 0)
+                    || (def.field_82 == 0 && odef.field_82 > 0);
+                if neither {
+                    k8 = 2;
+                    k11 = 0;
+                    r9 = false;
+                } else if use_monster_pathfinding_radius(options, &alliances, m, def, &other, &odef)
+                {
+                    radius = odef.radius;
+                    k8 = 3;
+                    k11 = 1;
+                } else {
+                    k8 = 2;
+                    k11 = 0;
+                }
+                if (def.flags ^ odef.flags) & 8 != 0 {
+                    r9 = false;
+                }
+                let solid_pose = o.flags & 0x80_0000 != 0;
+                let wide = |a: u16, b: u16| angular_difference(a, b) > 0x3fff;
+                if other.mode == 4
+                    && monsters_are_allied(&alliances, m, def, &other, &odef)
+                    && !solid_pose
+                    && !wide(me.facing, o.facing)
+                    && (m.speed <= other.speed || dist(me.position, o.position) > 0x400)
+                {
+                    continue;
+                }
+                let check_facing = if r10 {
+                    other.mode == 4
+                } else {
+                    def.field_1b5 & 8 != 0
+                        && other.mode == 4
+                        && monsters_are_allied(&alliances, m, def, &other, &odef)
+                };
+                if check_facing && (solid_pose || !wide(me.facing, o.facing)) {
+                    continue;
+                }
+                if solid_pose || other.flags_8 & 4 != 0 {
+                    continue;
+                }
+                if other.mode == 1 && other.flags & 0x20 != 0 {
+                    continue;
+                }
+                if other.definition == target_definition
+                    && !monsters_are_allied(&alliances, m, def, &other, &odef)
+                {
+                    continue;
+                }
+                if !r9 {
+                    continue;
+                }
+                kind = if matches!(other.mode, 4 | 5) || other.flags & 0x20 != 0 {
+                    k8
+                } else {
+                    k11
+                };
+            } else {
+                if m.flags & 0x4000 != 0
+                    && m.pick_up == o.index
+                    && o.identifier == m.pick_up_identifier
+                {
+                    continue;
+                }
+                if options & game_options::TFL != 0
+                    && o.flags & 0x10_0000 != 0
+                    && me.flags & 0x1000 != 0
+                {
+                    continue;
+                }
+                if def.flags & 8 != 0
+                    && matches!(o.kind, 1 | 3 | 4)
+                    && i32::from(m.flying_height)
+                        > i32::from(o.bounds_high) - i32::from(o.bounds_low)
+                {
+                    continue;
+                }
+            }
+            if list.len() > 0x3f {
+                break;
+            }
+            list.push(Obstacle {
+                kind,
+                position: o.position,
+                radius,
+                object: o.index,
+            });
+        }
+        Ok(())
+    };
+    if let Some(res) = world.with_window_objects(wx, wy, &mut |window| {
+        for cell in window.iter() {
+            if !cell.is_empty() {
+                visit_cell(cell)?;
+            }
+        }
+        Ok(())
+    }) {
+        res?;
+        return Ok(list);
+    }
     let occupied = world.window_cells(wx, wy);
     let mut window = world.window_objects(wx, wy);
-    let mut list: Vec<Obstacle> = Vec::new();
     for j in 0..16 {
-        'cell: for i in 0..16 {
+        for i in 0..16 {
             if occupied[j as usize] >> i & 1 == 0 {
                 #[cfg(feature = "identity-checks")]
                 assert!(
@@ -1183,120 +1332,12 @@ pub fn scan_obstacles(
                 );
                 continue;
             }
-            let objects = match window.as_mut() {
-                Some(w) => std::mem::take(&mut w[(16 * j + i) as usize]),
-                None => world.cell_objects(wx + i, wy + j)?,
-            };
-            for o in objects {
-                if o.flags & 0x600 != 0x400 || o.index == m.object {
-                    continue;
+            match window.as_mut() {
+                Some(w) => visit_cell(&w[(16 * j + i) as usize])?,
+                None => {
+                    let objects = world.cell_objects(wx + i, wy + j)?;
+                    visit_cell(&objects)?;
                 }
-                let mut radius = o.radius;
-                let mut kind: i16 = 0;
-                if o.kind == 2 {
-                    let other = world.monster(o.owner)?;
-                    let odef = world.definition(other.definition)?;
-                    let (mut r9, r10) = if (m.team != 0 && options & game_options::COOPERATIVE != 0)
-                        || m.flags & 0x1000_0000 != 0
-                    {
-                        (true, false)
-                    } else {
-                        let d = dist(me.position, o.position);
-                        if d - (i32::from(odef.radius) + i32::from(def.radius)) <= 0x600 {
-                            (true, true)
-                        } else {
-                            (def.field_1b5 >> 3 & 1 != 0, true)
-                        }
-                    };
-                    let (k8, k11);
-                    let neither = (def.field_82 > 0 && odef.field_82 == 0)
-                        || (def.field_82 == 0 && odef.field_82 > 0);
-                    if neither {
-                        k8 = 2;
-                        k11 = 0;
-                        r9 = false;
-                    } else if use_monster_pathfinding_radius(
-                        options, &alliances, m, def, &other, &odef,
-                    ) {
-                        radius = odef.radius;
-                        k8 = 3;
-                        k11 = 1;
-                    } else {
-                        k8 = 2;
-                        k11 = 0;
-                    }
-                    if (def.flags ^ odef.flags) & 8 != 0 {
-                        r9 = false;
-                    }
-                    let solid_pose = o.flags & 0x80_0000 != 0;
-                    let wide = |a: u16, b: u16| angular_difference(a, b) > 0x3fff;
-                    if other.mode == 4
-                        && monsters_are_allied(&alliances, m, def, &other, &odef)
-                        && !solid_pose
-                        && !wide(me.facing, o.facing)
-                        && (m.speed <= other.speed || dist(me.position, o.position) > 0x400)
-                    {
-                        continue;
-                    }
-                    let check_facing = if r10 {
-                        other.mode == 4
-                    } else {
-                        def.field_1b5 & 8 != 0
-                            && other.mode == 4
-                            && monsters_are_allied(&alliances, m, def, &other, &odef)
-                    };
-                    if check_facing && (solid_pose || !wide(me.facing, o.facing)) {
-                        continue;
-                    }
-                    if solid_pose || other.flags_8 & 4 != 0 {
-                        continue;
-                    }
-                    if other.mode == 1 && other.flags & 0x20 != 0 {
-                        continue;
-                    }
-                    if other.definition == target_definition
-                        && !monsters_are_allied(&alliances, m, def, &other, &odef)
-                    {
-                        continue;
-                    }
-                    if !r9 {
-                        continue;
-                    }
-                    kind = if matches!(other.mode, 4 | 5) || other.flags & 0x20 != 0 {
-                        k8
-                    } else {
-                        k11
-                    };
-                } else {
-                    if m.flags & 0x4000 != 0
-                        && m.pick_up == o.index
-                        && o.identifier == m.pick_up_identifier
-                    {
-                        continue;
-                    }
-                    if options & game_options::TFL != 0
-                        && o.flags & 0x10_0000 != 0
-                        && me.flags & 0x1000 != 0
-                    {
-                        continue;
-                    }
-                    if def.flags & 8 != 0
-                        && matches!(o.kind, 1 | 3 | 4)
-                        && i32::from(m.flying_height)
-                            > i32::from(o.bounds_high) - i32::from(o.bounds_low)
-                    {
-                        continue;
-                    }
-                }
-                if list.len() > 0x3f {
-                    continue 'cell;
-                }
-                list.push(Obstacle {
-                    kind,
-                    position: o.position,
-                    radius,
-                    object: o.index,
-                });
             }
         }
     }

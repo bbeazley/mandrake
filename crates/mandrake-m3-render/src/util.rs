@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use bytemuck::{Pod, Zeroable};
+use mandrake_render::GrowableGpuBuffer;
 
 pub(crate) fn normalize_vec3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     let len_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
@@ -23,18 +24,11 @@ pub(crate) fn normalize_vec2(v: [f32; 2], fallback: [f32; 2]) -> [f32; 2] {
 }
 
 pub(crate) fn checked_rgba_len(w: u32, h: u32) -> Option<usize> {
-    usize::try_from(w)
-        .ok()?
-        .checked_mul(usize::try_from(h).ok()?)?
-        .checked_mul(4)
+    mandrake_render::checked_rgba_len(w, h)
 }
 
 pub(crate) fn validate_rgba_texture(device: &wgpu::Device, w: u32, h: u32, rgba: &[u8]) -> bool {
-    let max_dim = device.limits().max_texture_dimension_2d;
-    if w == 0 || h == 0 || w > max_dim || h > max_dim {
-        return false;
-    }
-    checked_rgba_len(w, h).is_some_and(|expected| rgba.len() == expected)
+    mandrake_render::validate_rgba_texture(device, w, h, rgba)
 }
 
 pub(crate) fn upload_rgba_texture_array(
@@ -147,8 +141,8 @@ pub(crate) fn push_terrain_decal_quads<V: Copy>(
 
 pub(crate) struct DynamicVertexBuffer<V: Pod + Zeroable> {
     pub(crate) scratch: Vec<V>,
+    gpu: GrowableGpuBuffer<V>,
     pub(crate) buffer: Option<wgpu::Buffer>,
-    capacity: usize,
     pub(crate) count: u32,
 }
 
@@ -156,8 +150,8 @@ impl<V: Pod + Zeroable> DynamicVertexBuffer<V> {
     pub(crate) fn new() -> Self {
         Self {
             scratch: Vec::new(),
+            gpu: GrowableGpuBuffer::new(wgpu::BufferUsages::VERTEX, 1, "Dynamic Vertex Buffer"),
             buffer: None,
-            capacity: 0,
             count: 0,
         }
     }
@@ -169,30 +163,18 @@ impl<V: Pod + Zeroable> DynamicVertexBuffer<V> {
         label: &str,
         min_capacity: usize,
     ) {
-        self.count = u32::try_from(self.scratch.len()).unwrap_or(u32::MAX);
-        if self.scratch.is_empty() {
-            return;
-        }
-        let vertex_size = std::mem::size_of::<V>();
-        if self.scratch.len() > self.capacity {
-            let cap = self.scratch.len().next_power_of_two().max(min_capacity);
-            let Some(byte_size) = cap.checked_mul(vertex_size) else {
-                self.count = 0;
-                return;
-            };
-            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: byte_size as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-            self.capacity = cap;
-        }
-        if let Some(buf) = &self.buffer {
-            let bytes = bytemuck::cast_slice(&self.scratch);
-            if bytes.len() as u64 <= buf.size() {
-                queue.write_buffer(buf, 0, bytes);
+        let prev_cap = self.gpu.capacity();
+        let had_buf = self.buffer.is_some();
+        if self
+            .gpu
+            .upload_with_config(device, queue, &self.scratch, label, min_capacity)
+        {
+            self.count = self.gpu.len();
+            if !had_buf || self.gpu.capacity() != prev_cap {
+                self.buffer = self.gpu.buffer().cloned();
             }
+        } else {
+            self.count = 0;
         }
     }
 }

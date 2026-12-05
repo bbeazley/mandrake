@@ -1,6 +1,6 @@
-use crate::app::GpuWindowState;
 use crate::clock::Instant;
 use crate::media;
+use crate::myth2_rig::Myth2RenderRig;
 use crate::object_history;
 use crate::scenery;
 use crate::sprite_manager::ClientSpriteManager;
@@ -124,6 +124,13 @@ pub(crate) struct ObjectShadow {
 }
 
 impl ObjectShadow {
+    pub(crate) fn origin(&self) -> (i32, i32) {
+        (
+            self.x + (self.shadow.offset_x >> 10),
+            self.y + (self.shadow.offset_y >> 10),
+        )
+    }
+
     pub(crate) fn overlay(&self) -> ShadeOverlay<'_> {
         ShadeOverlay {
             x: self.x,
@@ -222,12 +229,13 @@ pub(crate) fn apply_reflection_ripples(
     }
 }
 
-pub(crate) fn generate_scenery_billboards(
+pub(crate) fn generate_scenery_billboards_with_fire(
     mesh_tag: &MeshTag,
     sprite_mgr: &ClientSpriteManager,
     local_time: i32,
     view: SceneryView<'_>,
     part: SceneryPart,
+    fire_enhanced: bool,
 ) -> (
     Vec<BillboardInstance>,
     Vec<ReflectionRipple>,
@@ -253,6 +261,9 @@ pub(crate) fn generate_scenery_billboards(
         };
         let (wx, wy, wz) = mesh_tag.marker_world_position(marker, 1.0);
         let top = media::object_top(visual.object_bounds, object.scale);
+        let is_lighten = shadow
+            .as_ref()
+            .is_some_and(|s| OverlayMode::from_descriptor_flags(s.flags) == OverlayMode::Lighten);
         if let Some(s) = shadow.and_then(|s| {
             object_shadow(mesh_tag, map_media, &s, (marker.x, marker.y, marker.z), top)
         }) {
@@ -260,27 +271,29 @@ pub(crate) fn generate_scenery_billboards(
         }
 
         if let Some(sprite) = sprite
-            && let Some(inst) = sprite_mgr.atlas.create_instance_with_world_size(
+            && let Some(mut inst) = sprite_mgr.atlas.create_instance_with_world_size(
                 sprite.atlas_index,
                 [wx, wy, wz],
                 sprite.world_size,
                 sprite.flip_x,
             )
         {
+            let tag = mesh_tag.palette_tag_for_marker(marker);
+            let fire_flag = if fire_enhanced {
+                crate::fire_fx::classify_scenery(tag, is_lighten).billboard_flag()
+            } else {
+                0
+            };
             debug_assert!(inst.flags & BILLBOARD_FLAG_SCREEN_ALIGNED != 0);
             trace!(
                 "Scenery marker {} ({:?}): scale {:#x} frame {} view {} at ({wx:.2}, {wy:.2}, {wz:.2})",
-                marker.marker_id,
-                mesh_tag.palette_tag_for_marker(marker),
-                object.scale,
-                object.frame,
-                object.view
+                marker.marker_id, tag, object.scale, object.frame, object.view
             );
             let Some(map_media) = map_media else {
+                inst.flags |= fire_flag;
                 instances.push(inst);
                 return;
             };
-            let tag = mesh_tag.palette_tag_for_marker(marker);
             let (x, y, z) = (
                 marker.x,
                 marker.y,
@@ -306,7 +319,7 @@ pub(crate) fn generate_scenery_billboards(
                 .unwrap_or_default();
             let media::MediaInstances {
                 copy,
-                own,
+                mut own,
                 reflection,
             } = map_media.instances(
                 scenery::with_slot0_tint(inst, core, map_media.global_tint),
@@ -314,6 +327,11 @@ pub(crate) fn generate_scenery_billboards(
                 object.scale,
                 map_media.reflection_tint(core),
             );
+            if fire_flag != 0
+                && let Some(o) = own.as_mut()
+            {
+                o.flags |= fire_flag;
+            }
             instances.extend(copy);
             instances.extend(own);
             if let Some(r) = reflection {
@@ -371,7 +389,7 @@ pub(crate) fn generate_scenery_billboards(
 }
 
 pub(crate) fn refresh_static_scenery(
-    gpu: &mut GpuWindowState,
+    rig: &mut Myth2RenderRig,
     mesh_tag: &MeshTag,
     connectors: &MeshConnectorList,
     sim: &mandrake_sim::Simulation,
@@ -379,33 +397,34 @@ pub(crate) fn refresh_static_scenery(
     camera_eye: [f32; 3],
 ) {
     let start = Instant::now();
-    let (mut billboards, ripples, shadows) = generate_scenery_billboards(
+    let (mut billboards, ripples, shadows) = generate_scenery_billboards_with_fire(
         mesh_tag,
-        &gpu.sprite_mgr,
+        &rig.sprite_mgr,
         local_time,
-        SceneryView::new(mesh_tag, camera_eye, &gpu.scenery_animator, 0),
+        SceneryView::new(mesh_tag, camera_eye, &rig.scenery_animator, 0),
         SceneryPart::Static,
+        rig.fire.is_some(),
     );
     billboards.extend(generate_connector_billboards(
         mesh_tag,
         connectors,
-        &gpu.sprite_mgr,
+        &rig.sprite_mgr,
     ));
-    if let Some((texels, _)) = &gpu.landscape {
-        gpu.scenery_shadow_rects.extend(changed_shadow_rects(
-            &gpu.static_shadows,
+    if let Some((texels, _)) = &rig.landscape {
+        rig.scenery_shadow_rects.extend(changed_shadow_rects(
+            &rig.static_shadows,
             &shadows,
             (texels.width, texels.height),
         ));
     }
-    gpu.scenery_billboards = billboards;
-    gpu.scenery_ripples = ripples;
-    gpu.static_shadows = shadows;
-    gpu.static_lights =
-        crate::lighting::extract_static_torch_lights(&gpu.static_shadows, sim, mesh_tag);
+    rig.scenery_billboards = billboards;
+    rig.scenery_ripples = ripples;
+    rig.static_shadows = shadows;
+    rig.static_lights =
+        crate::lighting::extract_static_torch_lights(&rig.static_shadows, sim, mesh_tag);
     info!(
         "Scenery changed: {} static billboards rebuilt in {:?}",
-        gpu.scenery_billboards.len(),
+        rig.scenery_billboards.len(),
         start.elapsed()
     );
 }
@@ -488,4 +507,25 @@ pub(crate) fn generate_connector_billboards(
         connectors.connectors.len()
     );
     instances
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn object_shadow_origin_recovers_world_position() {
+        let shadow = ShadowSprite {
+            flags: 1,
+            offset_x: 32 << 16,
+            offset_y: -18 << 16,
+            width: 64,
+            height: 64,
+            pixels: Arc::from([0u8; 4]),
+        };
+        let placed = ObjectShadow::at((12_345, 67_890), 0x8000, &shadow);
+        assert_ne!((placed.x, placed.y), (12_345, 67_890));
+        assert_eq!(placed.origin(), (12_345, 67_890));
+    }
 }

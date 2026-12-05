@@ -729,6 +729,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
+ "pollster",
  "profiling",
  "raw-window-handle",
  "send_wrapper",
@@ -736,6 +737,7 @@ dependencies = [
  "wasm-bindgen",
  "web-sys",
  "web-time",
+ "wgpu",
  "windows-sys 0.61.2",
  "winit",
 ]
@@ -1410,6 +1412,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-encoder"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2fefe5a4fb12fa836172dc53cc36c37af693f6197ae702f931faad8774caf926"
+
+[[package]]
 name = "js-sys"
 version = "0.3.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1565,8 +1573,31 @@ name = "mandrake-audio"
 version = "0.1.0"
 dependencies = [
  "mandrake-common",
+ "mandrake-math",
  "mandrake-tag",
  "nanomp3",
+]
+
+[[package]]
+name = "mandrake-ballistic"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "eframe",
+ "egui",
+ "egui-wgpu",
+ "image",
+ "mandrake-common",
+ "mandrake-m3-render",
+ "mandrake-render",
+ "mandrake-tag",
+ "mandrake-view",
+ "pollster",
+ "toml_edit",
+ "tracing",
+ "tracing-subscriber",
+ "wgpu",
 ]
 
 [[package]]
@@ -1580,10 +1611,12 @@ dependencies = [
  "js-sys",
  "mandrake-audio",
  "mandrake-common",
+ "mandrake-conf",
  "mandrake-dialogs",
  "mandrake-m3-render",
  "mandrake-m3-sim",
  "mandrake-math",
+ "mandrake-mov",
  "mandrake-net",
  "mandrake-rec",
  "mandrake-render",
@@ -1615,6 +1648,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mandrake-conf"
+version = "0.1.0"
+dependencies = [
+ "mandrake-common",
+ "mandrake-tag",
+ "toml_edit",
+]
+
+[[package]]
 name = "mandrake-dialogs"
 version = "0.1.0"
 dependencies = [
@@ -1635,6 +1677,7 @@ dependencies = [
  "eframe",
  "egui",
  "mandrake-common",
+ "mandrake-conf",
  "mandrake-session",
  "mandrake-tag",
  "toml_edit",
@@ -1646,6 +1689,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "image",
+ "mandrake-common",
  "mandrake-render",
  "mandrake-tag",
  "mandrake-view",
@@ -1668,6 +1712,13 @@ name = "mandrake-math"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "mandrake-mov"
+version = "0.1.0"
+dependencies = [
+ "mandrake-common",
 ]
 
 [[package]]
@@ -1753,6 +1804,7 @@ name = "mandrake-tag"
 version = "0.1.0"
 dependencies = [
  "byteorder",
+ "jpeg-encoder",
  "mandrake-common",
  "mandrake-math",
  "serde",
@@ -1767,7 +1819,6 @@ dependencies = [
  "mandrake-math",
  "mandrake-rec",
  "mandrake-tag",
- "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -3834,6 +3885,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
+ "wgpu-core-deps-wasm",
  "wgpu-core-deps-windows-linux-android",
  "wgpu-hal",
  "wgpu-naga-bridge",
@@ -3854,6 +3906,15 @@ name = "wgpu-core-deps-emscripten"
 version = "30.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d98b86cf4abf524a902dd35f18ca6a3f08fc2ae9847c8f10b48e30491b1f0b86"
+dependencies = [
+ "wgpu-hal",
+]
+
+[[package]]
+name = "wgpu-core-deps-wasm"
+version = "30.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b20f43aeb9962d05e61e3ccb717e2e27ba1b04e979d4ca7e361384f8ee03db56"
 dependencies = [
  "wgpu-hal",
 ]

@@ -401,11 +401,21 @@ impl TflReplay {
         }
     }
 
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(crate) fn stains(&self) -> &[mandrake_tfl_sim::stains::Stain] {
+        &self.stains
+    }
+
     pub(crate) fn stains_from(&self, index: usize) -> &[mandrake_tfl_sim::stains::Stain] {
         let off = index
             .saturating_sub(self.stains_base)
             .min(self.stains.len());
         &self.stains[off..]
+    }
+
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(crate) fn marks(&self) -> &[mandrake_tfl_sim::stains::Mark] {
+        &self.marks
     }
 
     pub(crate) fn marks_from(&self, index: usize) -> &[mandrake_tfl_sim::stains::Mark] {
@@ -421,6 +431,11 @@ impl TflReplay {
             .saturating_sub(self.local_orders_base)
             .min(self.local_orders.len());
         &self.local_orders[off..]
+    }
+
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(crate) fn local_group_starts(&self) -> &[mandrake_tfl_sim::local_groups::LocalGroupStart] {
+        &self.local_group_starts
     }
 
     pub(crate) fn has_local_group_starts(&self) -> bool {
@@ -527,6 +542,23 @@ impl TflReplay {
                     placed: *p,
                 }),
         );
+    }
+
+    #[cfg(all(test, feature = "slow-tests"))]
+    fn sources(&self) -> Vec<Source> {
+        let Some(sim) = self.sim.as_ref() else {
+            return Vec::new();
+        };
+        sim.objects
+            .iter()
+            .zip(&self.placed)
+            .filter(|(o, p)| o.identifier != 0 && p.identifier == o.identifier)
+            .map(|(o, p)| Source {
+                collection: o.collection,
+                world: (o.x, o.y),
+                placed: *p,
+            })
+            .collect()
     }
 
     fn update_looks(&mut self) {

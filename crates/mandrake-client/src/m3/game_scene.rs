@@ -13,7 +13,7 @@ use mandrake_rec::saved_game::Snapshot;
 use mandrake_view::camera::{Camera, CameraState, ObserverController, myth_observer};
 use mandrake_view::model_surfaces::WorldFrame;
 use tracing::warn;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::PhysicalKey;
 
@@ -90,15 +90,15 @@ pub(super) enum M3OverlayRequest {
     Quicksave,
 }
 
-const M3_BUDGET_WARMUP_SECS: f32 = 2.0;
-
 pub(super) struct M3FrameBudget {
-    duration_secs: f32,
-    started: Option<Instant>,
-    measure_started: Option<Instant>,
-    frame_ms: Vec<f64>,
-    ragdoll_active_ms: Vec<f64>,
-    ragdoll_asleep_ms: Vec<f64>,
+    window: crate::app::frame_budget::WarmupWindow,
+    last_frame: Option<Instant>,
+    intervals_ms: Vec<f32>,
+    frame_ms: Vec<f32>,
+    submit_ms: Vec<f32>,
+    present_ms: Vec<f32>,
+    ragdoll_active_ms: Vec<f32>,
+    ragdoll_asleep_ms: Vec<f32>,
     max_active: usize,
     max_sleeping: usize,
     reported: bool,
@@ -107,10 +107,12 @@ pub(super) struct M3FrameBudget {
 impl M3FrameBudget {
     fn new(duration_secs: f32) -> Self {
         Self {
-            duration_secs: duration_secs.max(0.1),
-            started: None,
-            measure_started: None,
+            window: crate::app::frame_budget::WarmupWindow::new(duration_secs),
+            last_frame: None,
+            intervals_ms: Vec::new(),
             frame_ms: Vec::new(),
+            submit_ms: Vec::new(),
+            present_ms: Vec::new(),
             ragdoll_active_ms: Vec::new(),
             ragdoll_asleep_ms: Vec::new(),
             max_active: 0,
@@ -122,25 +124,31 @@ impl M3FrameBudget {
     fn record(
         &mut self,
         now: Instant,
-        frame_ms: f64,
+        frame_ms: f32,
         ragdoll_stats: Option<RagdollStepStats>,
     ) -> bool {
-        let start = *self.started.get_or_insert(now);
-        if now.saturating_duration_since(start).as_secs_f32() < M3_BUDGET_WARMUP_SECS {
+        let interval_ms = self
+            .last_frame
+            .map(|last| now.saturating_duration_since(last).as_secs_f32() * 1e3);
+        self.last_frame = Some(now);
+        let step = self.window.step(now);
+        if matches!(step, crate::app::frame_budget::WarmupStep::WarmingUp) {
             return false;
         }
-        let mstart = *self.measure_started.get_or_insert(now);
+        if let Some(interval) = interval_ms {
+            self.intervals_ms.push(interval);
+        }
         self.frame_ms.push(frame_ms);
         if let Some(stats) = ragdoll_stats {
             self.max_active = self.max_active.max(stats.active_count);
             self.max_sleeping = self.max_sleeping.max(stats.sleeping_count);
             if stats.active_count > 0 {
-                self.ragdoll_active_ms.push(stats.step_ms);
+                self.ragdoll_active_ms.push(stats.step_ms as f32);
             } else if stats.sleeping_count > 0 {
-                self.ragdoll_asleep_ms.push(stats.step_ms);
+                self.ragdoll_asleep_ms.push(stats.step_ms as f32);
             }
         }
-        if now.saturating_duration_since(mstart).as_secs_f32() >= self.duration_secs {
+        if matches!(step, crate::app::frame_budget::WarmupStep::Done) {
             if !self.reported {
                 self.reported = true;
                 self.print_report();
@@ -150,43 +158,63 @@ impl M3FrameBudget {
         false
     }
 
-    fn summarize(samples: &[f64]) -> (f64, f64, f64) {
-        if samples.is_empty() {
-            return (0.0, 0.0, 0.0);
+    fn record_submit(&mut self, submit_ms: f32, present_ms: f32) {
+        if self.window.is_measuring() && !self.reported {
+            self.submit_ms.push(submit_ms);
+            self.present_ms.push(present_ms);
         }
-        let mut sorted = samples.to_vec();
-        sorted.sort_by(f64::total_cmp);
-        let sum: f64 = sorted.iter().sum();
-        let avg = sum / sorted.len() as f64;
-        let p99_idx = ((sorted.len() - 1) * 99) / 100;
-        let p99 = sorted[p99_idx];
-        let max = *sorted.last().unwrap_or(&0.0);
-        (avg, p99, max)
     }
 
     fn print_report(&self) {
-        let (f_avg, f_p99, f_max) = Self::summarize(&self.frame_ms);
+        use crate::app::frame_budget::{
+            BUDGET_MS, count_over_budget, format_row_with_median, summarize,
+        };
+        let n = self.intervals_ms.len();
+        let secs: f32 = self.intervals_ms.iter().sum::<f32>() / 1e3;
         println!(
-            "m3 frame budget ({} frames): frame cpu avg {:.3} ms, p99 {:.3} ms, max {:.3} ms",
+            "frame-budget (M3): {} frames in {secs:.1} s, {:.1} fps",
             self.frame_ms.len(),
-            f_avg,
-            f_p99,
-            f_max,
+            self.frame_ms.len() as f32 / secs.max(0.001),
         );
-        if !self.ragdoll_active_ms.is_empty() || !self.ragdoll_asleep_ms.is_empty() {
-            let (a_avg, a_p99, a_max) = Self::summarize(&self.ragdoll_active_ms);
-            let (s_avg, _s_p99, s_max) = Self::summarize(&self.ragdoll_asleep_ms);
+        println!(
+            "{:<34} {:>8} {:>8} {:>8} {:>8}",
+            "part, ms", "median", "avg", "p99", "max"
+        );
+        println!(
+            "{}",
+            format_row_with_median("whole frame (interval)", &self.intervals_ms)
+        );
+        println!(
+            "frames over {BUDGET_MS} ms: {} of {n}",
+            count_over_budget(&self.intervals_ms),
+        );
+        println!("{}", format_row_with_median("cpu frame", &self.frame_ms));
+        if !self.submit_ms.is_empty() {
             println!(
-                "m3 ragdolls (max active {}, max asleep {}): active ({} samples) avg {:.4} ms, p99 {:.4} ms, max {:.4} ms; asleep ({} samples) avg {:.4} ms, max {:.4} ms",
+                "{}",
+                format_row_with_median("cpu submit (shell)", &self.submit_ms)
+            );
+            println!(
+                "{}",
+                format_row_with_median("cpu present (shell)", &self.present_ms)
+            );
+        }
+        if !self.ragdoll_active_ms.is_empty() || !self.ragdoll_asleep_ms.is_empty() {
+            let a = summarize(&self.ragdoll_active_ms);
+            let s = summarize(&self.ragdoll_asleep_ms);
+            println!(
+                "m3 ragdolls (max active {}, max asleep {}): active ({} samples) median {:.4} ms, avg {:.4} ms, p99 {:.4} ms, max {:.4} ms; asleep ({} samples) median {:.4} ms, avg {:.4} ms, max {:.4} ms",
                 self.max_active,
                 self.max_sleeping,
                 self.ragdoll_active_ms.len(),
-                a_avg,
-                a_p99,
-                a_max,
+                a.median,
+                a.avg,
+                a.p99,
+                a.max,
                 self.ragdoll_asleep_ms.len(),
-                s_avg,
-                s_max,
+                s.median,
+                s.avg,
+                s.max,
             );
         }
     }
@@ -210,6 +238,7 @@ pub(super) struct M3WindowApp {
     pub(super) keys: HeldKeys,
     pub(super) caps_lock_key: crate::interface_state::CapsLockKey,
     pub(super) wheel: WheelState,
+    pub(super) wheel_notches: crate::app::input::WheelNotches,
     pub(super) mouse: Option<(f32, f32)>,
     pub(super) mouse_input: M3MouseState,
     pub(super) middle_drag_last: Option<(f32, f32)>,
@@ -340,8 +369,7 @@ impl M3WindowApp {
                         rm.push_explosion_events(&explosions);
                     }
                     if rm.has_pending_or_active() {
-                        let snap = s.snapshot();
-                        rm.sync_and_step(&map.archive, &map.mesh, &snap, None, 1.0, 1.0 / 30.0);
+                        rm.sync_and_step_from_sim(&map.archive, &map.mesh, s, 1.0 / 30.0);
                     }
                 } else {
                     let _ = s.drain_death_events();
@@ -349,8 +377,7 @@ impl M3WindowApp {
                 }
             }
             if let Some(rm) = ragdolls.as_mut() {
-                let snap = s.snapshot();
-                rm.sync_and_step(&map.archive, &map.mesh, &snap, None, 1.0, 0.0);
+                rm.sync_and_step_from_sim(&map.archive, &map.mesh, s, 0.0);
             }
         }
         let recording = if !is_replay {
@@ -408,6 +435,7 @@ impl M3WindowApp {
             keys: HeldKeys::default(),
             caps_lock_key,
             wheel: WheelState::default(),
+            wheel_notches: crate::app::input::WheelNotches::default(),
             mouse: None,
             mouse_input: M3MouseState::default(),
             middle_drag_last: None,
@@ -821,7 +849,7 @@ impl M3WindowApp {
         self.ground_markers.set_preview(preview);
     }
 
-    pub(super) fn sound_listener(&self) -> mandrake_tag::sound_manager::SoundListener {
+    pub(super) fn sound_listener(&self) -> mandrake_audio::sound_manager::SoundListener {
         m3_listener(&self.map.mesh.mesh, &self.camera)
     }
 
@@ -870,7 +898,7 @@ impl M3WindowApp {
     pub(super) fn emit_narrator_sound(
         &mut self,
         sound_index: usize,
-        listener: &mandrake_tag::sound_manager::SoundListener,
+        listener: &mandrake_audio::sound_manager::SoundListener,
     ) {
         if let Some(tag_id) = self
             .audio
@@ -972,7 +1000,7 @@ impl M3WindowApp {
         self.entry_fade = Some(M3EntryFade::new());
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "slow-tests"))]
     pub(super) fn effective_fade(&self, now: Instant) -> Option<M3ScreenFade> {
         let entry_alpha = self.entry_fade.map_or(0.0, |f| f.alpha(now));
         compose_entry_fade(self.hud_state.fade, entry_alpha)
@@ -1510,6 +1538,7 @@ impl FrameScene for M3WindowApp {
                 self.keys = HeldKeys::default();
                 self.update_dialogue_history_open(None);
                 self.wheel.clear();
+                self.wheel_notches.clear();
                 self.observer.stop();
                 self.mouse_input.clear_buttons();
                 self.hud_left_down = false;
@@ -1522,17 +1551,24 @@ impl FrameScene for M3WindowApp {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                let PhysicalKey::Code(code) = event.physical_key else {
-                    return;
+                let code = match event.physical_key {
+                    PhysicalKey::Code(code) => Some(code),
+                    PhysicalKey::Unidentified(_) => None,
                 };
-                self.handle_key_input(code, event.state, event.repeat);
+                let mapped = crate::app::input::myth_key_for_event(
+                    event,
+                    self.controls.options.system_keyboard_layout,
+                );
+                self.handle_key_input_with(code, mapped, event.state, event.repeat);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let up = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => *y,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
-                };
-                self.wheel_notch(up);
+                let notches = self.wheel_notches.push(*delta);
+                if notches != 0 {
+                    let up = if notches > 0 { 1.0 } else { -1.0 };
+                    for _ in 0..notches.unsigned_abs() {
+                        self.wheel_notch(up);
+                    }
+                }
             }
             _ => {}
         }
@@ -1615,8 +1651,17 @@ impl FrameScene for M3WindowApp {
                 frame.size,
                 live_sim,
             );
+            built.set_enhanced_fire(
+                frame.device,
+                frame.queue,
+                &map.archive,
+                self.args.fire_enhanced_enabled(),
+            );
             if let Some(sim) = self.sim.as_ref() {
                 built.prewarm_sim_assets(map, sim, frame.device, frame.queue);
+            }
+            if let Some(rm) = self.ragdolls.as_mut() {
+                built.sync_shared_skmds_to_ragdolls(rm);
             }
             let active_units = self
                 .latest_snapshot
@@ -1689,7 +1734,7 @@ impl FrameScene for M3WindowApp {
             entry_fade.mark_first_frame_drawn(Instant::now());
         }
         if let Some(budget) = self.frame_budget.as_mut() {
-            let elapsed_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+            let elapsed_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
             let ragdoll_stats = self.ragdolls.as_ref().map(M3RagdollManager::last_stats);
             if budget.record(Instant::now(), elapsed_ms, ragdoll_stats) {
                 self.exit = true;
@@ -1699,6 +1744,12 @@ impl FrameScene for M3WindowApp {
 
     fn wants_exit(&self) -> bool {
         self.exit
+    }
+
+    fn submitted(&mut self, submit_ms: f32, present_ms: f32) {
+        if let Some(budget) = self.frame_budget.as_mut() {
+            budget.record_submit(submit_ms, present_ms);
+        }
     }
 
     fn shot_info(&self, size: (u32, u32)) -> crate::screenshot::ShotInfo {
@@ -1739,20 +1790,30 @@ impl FrameScene for M3WindowApp {
                 .map(|&id| id.max(0) as u32)
                 .collect(),
             fraction: 0,
-            sampling: format!("{:?}", self.args.sampling),
+            sampling: crate::screenshot::ShotInfo::sampling_name(self.args.sampling),
             fog: self.args.fog.unwrap_or(crate::args::Fog::Engine),
             fog_seconds: 0.0,
             reflection_soft_edge: false,
             hover: self.mouse,
             caps_lock: self.caps_lock_key.is_down(),
             overhead_map: self.hud_state.overhead_map_visible,
-            ui_scale: match self.ui.zoom {
-                Some(percent) => Some(percent.to_string()),
-                None if self.ui.is_scaled() => Some("768p".to_owned()),
-                None => None,
-            },
+            ui_scale: crate::screenshot::ShotInfo::ui_scale_name(self.ui),
             argv: std::env::args().collect(),
             cwd: std::env::current_dir().ok(),
+        }
+    }
+
+    fn print_line(&mut self, line: &str) {
+        if crate::screenshot::is_saved_line(line) {
+            self.notify_screenshot_saved();
+        } else if let Some(reason) = crate::screenshot::failed_reason(line) {
+            self.show_popup(
+                "Screenshot Failed".to_owned(),
+                Some(reason.to_owned()),
+                M3_POPUP_ACTION_HOLD_TICKS,
+            );
+        } else if !line.is_empty() {
+            self.show_popup(line.to_owned(), None, M3_POPUP_ACTION_HOLD_TICKS);
         }
     }
 }
@@ -1891,7 +1952,7 @@ impl M3WindowApp {
         );
         let live_sim = self.sim.is_some();
         let scene = self.scene.get_or_insert_with(|| {
-            M3GpuScene::new(
+            let mut built = M3GpuScene::new(
                 device,
                 queue,
                 &self.map,
@@ -1899,7 +1960,14 @@ impl M3WindowApp {
                 formats.interface,
                 size,
                 live_sim,
-            )
+            );
+            built.set_enhanced_fire(
+                device,
+                queue,
+                &self.map.archive,
+                self.args.fire_enhanced_enabled(),
+            );
+            built
         });
         let view_formats: &[wgpu::TextureFormat] = if formats.interface != formats.scene {
             &[formats.interface]
@@ -1979,5 +2047,163 @@ impl M3WindowApp {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use mandrake_tag::TagArchive;
+    use mandrake_tag::m3::M3MeshTag;
+    use mandrake_view::m3::M3GlobalLight;
+
+    fn synthetic_m3_map(submesh_w: u16, submesh_h: u16) -> M3Map {
+        let cell_count = usize::from(submesh_w) * 32 * usize::from(submesh_h) * 32;
+        let cell_bytes = cell_count * 32;
+        let mut raw = vec![0u8; M3MeshTag::HEADER_SIZE + cell_bytes];
+        raw[0x08..0x0a].copy_from_slice(&submesh_w.to_be_bytes());
+        raw[0x0a..0x0c].copy_from_slice(&submesh_h.to_be_bytes());
+        raw[0x18..0x1c].copy_from_slice(&(M3MeshTag::HEADER_SIZE as u32).to_be_bytes());
+        raw[0x1c..0x20].copy_from_slice(&(cell_bytes as u32).to_be_bytes());
+        for i in 0..cell_count {
+            let off = M3MeshTag::HEADER_SIZE + i * 32;
+            raw[off..off + 2].copy_from_slice(&512i16.to_be_bytes());
+        }
+        let mut mesh = M3MeshTag::from_bytes(&raw).expect("valid synthetic M3 mesh");
+        mesh.mesh.mesh_id = FourCC::new(*b"01yu");
+        mesh.header.edge_margins = [4, 6, 4, 6];
+        M3Map {
+            archive: TagArchive::from_tfl_tags("test", Vec::new()),
+            mesh,
+            mesh_name: "Synthetic M3".to_owned(),
+            light: M3GlobalLight::default(),
+            film: None,
+            game_dir: PathBuf::new(),
+        }
+    }
+
+    #[test]
+    fn wheel_notches_accumulates_pixel_delta_and_cycles_presets() {
+        use winit::dpi::PhysicalPosition;
+        use winit::event::{DeviceId, MouseScrollDelta, TouchPhase};
+
+        let args = Args::parse_from(["mandrake", "--game", "myth3"]);
+        let mut controls = Controls::default();
+        controls.options.mouse_wheel = crate::controls::MouseWheel::CyclePresets;
+        let mut app = M3WindowApp::new(args, synthetic_m3_map(2, 1), controls, None, None);
+        app.control_groups[0] = vec![10];
+        app.control_groups[2] = vec![20];
+        app.control_groups[4] = vec![30];
+
+        let send_pixels = |app: &mut M3WindowApp, y: f64| {
+            app.window_event(
+                &WindowEvent::MouseWheel {
+                    device_id: DeviceId::dummy(),
+                    delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, y)),
+                    phase: TouchPhase::Moved,
+                },
+                (1280, 960),
+            );
+        };
+
+        send_pixels(&mut app, 20.0);
+        assert_eq!(app.hud_state.active_unit_set, None);
+
+        send_pixels(&mut app, 20.0);
+        assert_eq!(app.hud_state.active_unit_set, Some(1));
+
+        send_pixels(&mut app, 40.0);
+        assert_eq!(app.hud_state.active_unit_set, Some(3));
+
+        send_pixels(&mut app, -40.0);
+        assert_eq!(app.hud_state.active_unit_set, Some(1));
+
+        send_pixels(&mut app, 25.0);
+        app.window_event(&WindowEvent::Focused(false), (1280, 960));
+        send_pixels(&mut app, 25.0);
+        assert_eq!(app.hud_state.active_unit_set, Some(1));
+    }
+
+    #[test]
+    fn screenshot_notice_comes_from_print_line_not_keypress() {
+        let args = Args::parse_from(["mandrake", "--game", "myth3"]);
+        let mut app = M3WindowApp::new(
+            args,
+            synthetic_m3_map(2, 1),
+            Controls::default(),
+            None,
+            None,
+        );
+
+        app.handle_key_input(winit::keyboard::KeyCode::F13, ElementState::Pressed, false);
+        assert!(app.hud_state.popup.is_none());
+
+        app.print_line("Screenshot saved: test.png");
+        let saved = app.hud_state.popup.as_ref().expect("saved popup");
+        assert_eq!(saved.title, "Screenshot Saved");
+
+        app.print_line("Screenshot failed: disk full");
+        let failed = app.hud_state.popup.as_ref().expect("failed popup");
+        assert_eq!(failed.title, "Screenshot Failed");
+        assert_eq!(failed.value.as_deref(), Some("disk full"));
+    }
+
+    #[test]
+    fn shot_info_uses_cli_sampling_name_and_ui_scale() {
+        let args = Args::parse_from(["mandrake", "--game", "myth3", "--sampling", "sharp"]);
+        let mut app = M3WindowApp::new(
+            args,
+            synthetic_m3_map(2, 1),
+            Controls::default(),
+            None,
+            None,
+        );
+        app.ui = UiScale::new(UiScaleMode::Zoom(150), 1920, 1080);
+
+        let info = app.shot_info((1920, 1080));
+        assert_eq!(info.sampling, "sharp");
+        assert_eq!(info.ui_scale.as_deref(), Some("150"));
+    }
+
+    #[test]
+    fn m3_frame_budget_tracks_warmup_intervals_and_submit() {
+        let mut budget = M3FrameBudget::new(1.0);
+        let t0 = Instant::now();
+        assert!(!budget.record(t0, 1.0, None));
+        budget.record_submit(0.2, 0.3);
+        assert!(budget.submit_ms.is_empty());
+
+        let t_warm = t0 + crate::app::frame_budget::WARM_UP;
+        assert!(!budget.record(t_warm, 1.5, None));
+        budget.record_submit(0.25, 0.35);
+        assert_eq!(budget.frame_ms.len(), 1);
+        assert_eq!(budget.submit_ms, vec![0.25]);
+        assert_eq!(budget.present_ms, vec![0.35]);
+
+        let t_done = t_warm + Duration::from_secs(2);
+        assert!(budget.record(t_done, 2.0, None));
+        assert!(budget.reported);
+    }
+
+    #[test]
+    fn key_input_uses_mapped_myth_key_over_physical_code() {
+        let args = Args::parse_from(["mandrake", "--game", "myth3"]);
+        let mut app = M3WindowApp::new(
+            args,
+            synthetic_m3_map(2, 1),
+            Controls::default(),
+            None,
+            None,
+        );
+        let mapped_i = crate::app::input::myth_key(winit::keyboard::KeyCode::KeyI);
+        assert!(!app.hud_state.inventory_open);
+        app.handle_key_input_with(
+            Some(winit::keyboard::KeyCode::KeyQ),
+            mapped_i,
+            ElementState::Pressed,
+            false,
+        );
+        assert!(app.hud_state.inventory_open);
     }
 }

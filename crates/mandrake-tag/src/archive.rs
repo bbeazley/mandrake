@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 use mandrake_common::{FourCC, M2Error, SeekableRead, VirtualFileSystem};
 
+use crate::archive_writer::MonolithTag;
 use crate::header::{SBEntryTag, SBMonoHeader, SBTagHeader, encode_c_string};
 use crate::tfl::gor::{GorHeader, GorTagHeader, read_gor_directory};
 
@@ -148,6 +149,67 @@ impl TagArchive {
             source_len,
             overrides: Vec::new(),
             format,
+        })
+    }
+
+    pub fn from_monolith_tags(name: &str, tags: Vec<MonolithTag>) -> Result<Self, M2Error> {
+        let tag_list_count = u16::try_from(tags.len())
+            .map_err(|_| M2Error::TagParse(format!("too many tags: {}", tags.len())))?;
+        let total_payload = tags
+            .iter()
+            .try_fold(0usize, |acc, t| acc.checked_add(t.data.len()))
+            .ok_or_else(|| M2Error::TagParse("monolith tag payload size overflow".into()))?;
+        let total_u32 = u32::try_from(total_payload)
+            .ok()
+            .filter(|&t| t <= i32::MAX as u32)
+            .ok_or_else(|| {
+                M2Error::TagParse(format!("monolith archive too large: {total_payload} bytes"))
+            })?;
+
+        let mut data = Vec::with_capacity(total_payload);
+        let mut entries = Vec::with_capacity(tags.len());
+        for (i, mut tag) in tags.into_iter().enumerate() {
+            let offset = data.len() as u32;
+            let size = tag.data.len() as u32;
+            data.extend_from_slice(&tag.data);
+            tag.header.tag_data_offset = offset as i32;
+            tag.header.tag_data_size = size as i32;
+            tag.header.signature = SBTagHeader::SIGNATURE;
+            entries.push(TagEntry {
+                index: i,
+                name: tag.header.name_as_str().into_owned(),
+                tag_type: tag.header.tag_type,
+                tag_id: tag.header.tag_id,
+                offset,
+                size,
+                header: tag.header,
+                layer: 0,
+            });
+        }
+        let source_len = data.len() as u64;
+        let index_by_id = Self::build_index(&entries);
+        Ok(Self {
+            header: SBMonoHeader {
+                r#type: 0,
+                version: 0,
+                name: encode_c_string(name),
+                description: [0; 64],
+                entry_tag_count: 0,
+                tag_list_count,
+                checksum: [0; 4],
+                flags: 0,
+                size: total_u32,
+                header_checksum: [0; 4],
+                padding: [0; 4],
+                signature: SBMonoHeader::SIG_DNG2,
+            },
+            entry_tags: Vec::new(),
+            tags: entries,
+            index_by_id,
+            source: ArchiveSource::Memory(data),
+            source_len,
+            overrides: Vec::new(),
+            format: ArchiveFormat::Myth2Monolith,
         })
     }
 

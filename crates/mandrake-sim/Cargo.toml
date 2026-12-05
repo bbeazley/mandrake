@@ -13,9 +13,12 @@ mandrake-rec.workspace = true
 tracing.workspace = true
 serde.workspace = true
 
+# Single integration test binary so film replays across files share CPU cores.
 [[test]]
 name = "all"
 path = "tests/all/main.rs"
 
 [features]
+# Identity rescans compare each scoped/indexed query against the full walk via `assert!` in any
+# profile. Off by default; release verification enables it.
 identity-checks = []

@@ -11,6 +11,8 @@ pub const PONG_SILENCE_MS: u32 = 4000;
 
 pub const COMMAND_DROP_PLAYER: u8 = 9;
 pub const TFL_HEARTBEAT_TICKS: i32 = 3;
+pub const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
+
 pub const NO_LATENCY: u16 = 0xffff;
 
 fn ms32(now_ms: u64) -> u32 {
@@ -25,18 +27,39 @@ struct Latency {
     last_pong: Option<u32>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Server {
     running: bool,
     start: u32,
     last_sent: u32,
     tick_override: Option<u32>,
     history: Vec<Command>,
+    history_bytes: usize,
+    max_history_bytes: usize,
     history_unused: bool,
     last_ping: u32,
     latency: BTreeMap<u8, Latency>,
     kind: GameKind,
     last_tick: i32,
+}
+
+impl Default for Server {
+    fn default() -> Server {
+        Server {
+            running: false,
+            start: 0,
+            last_sent: 0,
+            tick_override: None,
+            history: Vec::new(),
+            history_bytes: 0,
+            max_history_bytes: MAX_HISTORY_BYTES,
+            history_unused: false,
+            last_ping: 0,
+            latency: BTreeMap::new(),
+            kind: GameKind::default(),
+            last_tick: 0,
+        }
+    }
 }
 
 impl Server {
@@ -59,12 +82,32 @@ impl Server {
 
     pub fn new_game(&mut self) {
         self.history = Vec::new();
+        self.history_bytes = 0;
     }
 
     pub fn set_keep_history(&mut self, keep: bool) {
         self.history_unused = !keep;
         if !keep {
             self.history = Vec::new();
+            self.history_bytes = 0;
+        }
+    }
+
+    pub fn history_unused(&self) -> bool {
+        self.history_unused
+    }
+
+    pub fn history_bytes(&self) -> usize {
+        self.history_bytes
+    }
+
+    pub fn set_max_history_bytes(&mut self, max: usize) {
+        self.max_history_bytes = max;
+        if self.history_bytes > max {
+            self.history_unused = true;
+            self.history.clear();
+            self.history.shrink_to_fit();
+            self.history_bytes = 0;
         }
     }
 
@@ -118,8 +161,17 @@ impl Server {
         command.tick = self.tick(now_ms);
         self.last_sent = ms32(now_ms);
         self.last_tick = command.tick;
-        if command.kind != COMMAND_NULL && !self.history_unused {
-            self.history.push(command.clone());
+        if command.kind != COMMAND_NULL && self.running && !self.history_unused {
+            let entry_bytes = crate::wire::COMMAND_HEADER_SIZE + command.payload.len();
+            if self.history_bytes.saturating_add(entry_bytes) > self.max_history_bytes {
+                self.history_unused = true;
+                self.history.clear();
+                self.history.shrink_to_fit();
+                self.history_bytes = 0;
+            } else {
+                self.history_bytes += entry_bytes;
+                self.history.push(command.clone());
+            }
         }
         command
     }
@@ -301,5 +353,35 @@ mod tests {
         assert_eq!(l, [0, 35], "3984 ms since the pong");
         let (_, l) = s.ping(7_007, &[0, 1], 0).unwrap();
         assert_eq!(l, [0, -1]);
+    }
+
+    #[test]
+    fn history_ignores_commands_before_start_and_caps_total_bytes() {
+        let mut s = Server::default();
+        s.stamp(1, cmd(2), 10);
+        assert!(s.history().is_empty());
+        assert_eq!(s.history_bytes(), 0);
+        assert!(!s.history_unused());
+
+        s.start(100);
+        s.set_max_history_bytes(64);
+        let big = Command {
+            kind: 2,
+            player: UNSTAMPED_PLAYER,
+            tick: 0,
+            payload: vec![0; 24],
+        };
+        s.stamp(1, big.clone(), 120);
+        assert_eq!(s.history().len(), 1);
+        assert_eq!(s.history_bytes(), 32);
+        s.stamp(1, big.clone(), 140);
+        assert_eq!(s.history().len(), 2);
+        assert_eq!(s.history_bytes(), 64);
+        s.stamp(1, big.clone(), 160);
+        assert!(s.history_unused());
+        assert!(s.history().is_empty());
+        assert_eq!(s.history_bytes(), 0);
+        s.stamp(1, big, 180);
+        assert!(s.history().is_empty());
     }
 }

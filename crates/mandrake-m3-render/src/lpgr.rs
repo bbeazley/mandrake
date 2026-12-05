@@ -502,11 +502,14 @@ pub struct LpgrParticle {
     pub prev_world_fixed: [i32; 3],
     pub scale_q8: i16,
     pub age_ticks: i32,
+    pub elapsed_ticks: i32,
     pub lifespan_ticks: i32,
     pub anim_idx: usize,
     pub kf_idx: usize,
     pub kf_ticks_left: i32,
     pub anim_loops_left: i32,
+    pub birth_index: u32,
+    pub seed: u32,
     phys_state: ParticlePhysState,
 }
 
@@ -545,10 +548,14 @@ pub struct LpgrGroup {
     pub fade_out_ticks: i32,
     pub duration_ticks: i32,
     pub target_count: i32,
+    pub initial_target_count: i32,
+    pub total_ticks: i32,
     pub group_fade: f32,
     pub scale_override: Option<i16>,
     pub particles: Vec<LpgrParticle>,
     pub extinguished: bool,
+    base_seed: u32,
+    next_particle_id: u32,
     rng: LocalRng,
 }
 
@@ -655,10 +662,14 @@ impl LpgrGroup {
             fade_out_ticks,
             duration_ticks,
             target_count,
+            initial_target_count: target_count,
+            total_ticks: 0,
             group_fade: 1.0,
             scale_override: None,
             particles: Vec::with_capacity(target_count.min(64) as usize),
             extinguished: false,
+            base_seed: seed,
+            next_particle_id: 0,
             rng,
         };
 
@@ -727,6 +738,32 @@ impl LpgrGroup {
         self.origin_fixed = new_origin;
     }
 
+    pub fn backproject_initial_prev_origin(&mut self, prev_base_origin_fixed: [i32; 3]) {
+        if (self.def.flags & LPGR_FLAG_MOVES_WITH_OWNER) == 0 {
+            return;
+        }
+        let prev_origin = [
+            prev_base_origin_fixed[0],
+            prev_base_origin_fixed[1],
+            prev_base_origin_fixed[2] + self.z_offset_accum,
+        ];
+        let dx = self.origin_fixed[0].wrapping_sub(prev_origin[0]);
+        let dy = self.origin_fixed[1].wrapping_sub(prev_origin[1]);
+        let dz = self.origin_fixed[2].wrapping_sub(prev_origin[2]);
+        if (dx == 0 && dy == 0 && dz == 0)
+            || dx.abs() > TELEPORT_THRESHOLD_FIXED
+            || dy.abs() > TELEPORT_THRESHOLD_FIXED
+            || dz.abs() > TELEPORT_THRESHOLD_FIXED
+        {
+            return;
+        }
+        for p in &mut self.particles {
+            p.prev_world_fixed[0] = p.prev_world_fixed[0].wrapping_sub(dx);
+            p.prev_world_fixed[1] = p.prev_world_fixed[1].wrapping_sub(dy);
+            p.prev_world_fixed[2] = p.prev_world_fixed[2].wrapping_sub(dz);
+        }
+    }
+
     pub fn begin_fade_out(&mut self) {
         if self.state != LpgrGroupState::Dead && self.state != LpgrGroupState::FadeOut {
             self.state = LpgrGroupState::FadeOut;
@@ -734,17 +771,60 @@ impl LpgrGroup {
         }
     }
 
-    pub fn step_tick<F>(&mut self, spri: Option<&SpriDef>, mut surface_z_at: F)
+    pub fn advance_tick_with_origin<F>(
+        &mut self,
+        base_origin_fixed: [i32; 3],
+        facing: u16,
+        spri: Option<&SpriDef>,
+        surface_z_at: F,
+    ) where
+        F: FnMut(i32, i32) -> i32,
+    {
+        if self.state == LpgrGroupState::Dead {
+            return;
+        }
+        let old_origin = self.origin_fixed;
+        for p in &mut self.particles {
+            p.prev_world_fixed = p.world_fixed();
+        }
+        self.move_origin(base_origin_fixed, facing);
+        let spawn_prev_shift = if (self.def.flags & LPGR_FLAG_MOVES_WITH_OWNER) != 0 {
+            let dx = self.origin_fixed[0].wrapping_sub(old_origin[0]);
+            let dy = self.origin_fixed[1].wrapping_sub(old_origin[1]);
+            let dz = self.origin_fixed[2].wrapping_sub(old_origin[2]);
+            let moved = dx != 0 || dy != 0 || dz != 0;
+            let teleported = dx.abs() > TELEPORT_THRESHOLD_FIXED
+                || dy.abs() > TELEPORT_THRESHOLD_FIXED
+                || dz.abs() > TELEPORT_THRESHOLD_FIXED;
+            (moved && !teleported).then_some([dx, dy, dz])
+        } else {
+            None
+        };
+        self.step_tick_inner(spri, surface_z_at, spawn_prev_shift);
+    }
+
+    pub fn step_tick<F>(&mut self, spri: Option<&SpriDef>, surface_z_at: F)
     where
         F: FnMut(i32, i32) -> i32,
     {
         if self.state == LpgrGroupState::Dead {
             return;
         }
-
         for p in &mut self.particles {
             p.prev_world_fixed = p.world_fixed();
         }
+        self.step_tick_inner(spri, surface_z_at, None);
+    }
+
+    fn step_tick_inner<F>(
+        &mut self,
+        spri: Option<&SpriDef>,
+        mut surface_z_at: F,
+        spawn_prev_shift: Option<[i32; 3]>,
+    ) where
+        F: FnMut(i32, i32) -> i32,
+    {
+        self.total_ticks = self.total_ticks.saturating_add(1);
 
         let z_accel = i32::from(self.def.z_accel);
         if self.z_vel_accum != 0 || z_accel != 0 {
@@ -837,7 +917,15 @@ impl LpgrGroup {
 
         self.group_fade = (1.0 - fade_atten).clamp(0.0, 1.0);
 
+        let pre_spawn_len = self.particles.len();
         self.maintain_target_count(spri, eff_target);
+        if let Some([dx, dy, dz]) = spawn_prev_shift {
+            for p in &mut self.particles[pre_spawn_len..] {
+                p.prev_world_fixed[0] = p.prev_world_fixed[0].wrapping_sub(dx);
+                p.prev_world_fixed[1] = p.prev_world_fixed[1].wrapping_sub(dy);
+                p.prev_world_fixed[2] = p.prev_world_fixed[2].wrapping_sub(dz);
+            }
+        }
 
         let flags = self.def.flags;
         let phys = self.phys;
@@ -1159,17 +1247,26 @@ impl LpgrGroup {
             self.origin_fixed[2].wrapping_add(offset_fixed[2]),
         ];
 
+        let birth_index = self.next_particle_id;
+        let particle_seed = self.base_seed.wrapping_mul(0x9e37_79b9)
+            ^ birth_index.wrapping_mul(0x85eb_ca6b)
+            ^ 0x27d4_eb2d;
+        self.next_particle_id = self.next_particle_id.wrapping_add(1);
+
         LpgrParticle {
             origin_fixed: self.origin_fixed,
             offset_fixed,
             prev_world_fixed: world_fixed,
             scale_q8,
             age_ticks: 0,
+            elapsed_ticks: 0,
             lifespan_ticks,
             anim_idx,
             kf_idx: 0,
             kf_ticks_left,
             anim_loops_left,
+            birth_index,
+            seed: particle_seed,
             phys_state,
         }
     }
@@ -1351,6 +1448,8 @@ impl LpgrGroup {
             }
         }
 
+        p.elapsed_ticks = p.elapsed_ticks.saturating_add(1);
+
         if (lpgr_flags & (LPGR_FLAG_HAS_LIFESPAN | LPGR_FLAG_TRACKS_AGE)) != 0 {
             p.age_ticks = p.age_ticks.saturating_add(1);
             if (lpgr_flags & LPGR_FLAG_HAS_LIFESPAN) != 0 && p.age_ticks > p.lifespan_ticks {
@@ -1400,6 +1499,203 @@ impl LpgrGroup {
         }
 
         true
+    }
+
+    pub fn group_remaining_ticks(&self) -> Option<i32> {
+        let flags = self.def.flags;
+        let fade_out_len = if (flags & LPGR_FLAG_HAS_FADE_OUT) != 0 {
+            self.fade_out_ticks.max(0)
+        } else {
+            1
+        };
+        match self.state {
+            LpgrGroupState::Dead => Some(0),
+            LpgrGroupState::FadeOut => {
+                if (flags & LPGR_FLAG_HAS_FADE_OUT) == 0 {
+                    Some(1)
+                } else if self.fade_out_ticks > 0 {
+                    Some((self.fade_out_ticks - self.state_ticks).max(1))
+                } else {
+                    None
+                }
+            }
+            LpgrGroupState::Active => {
+                if (flags & LPGR_FLAG_HAS_DURATION) != 0 {
+                    Some(
+                        self.duration_ticks
+                            .max(0)
+                            .saturating_add(1)
+                            .saturating_add(fade_out_len),
+                    )
+                } else {
+                    None
+                }
+            }
+            LpgrGroupState::FadeIn => {
+                if (flags & LPGR_FLAG_HAS_DURATION) != 0 {
+                    let fade_in_left = (self
+                        .delay_ticks
+                        .saturating_add(self.fade_in_ticks)
+                        .saturating_sub(self.state_ticks))
+                    .max(1);
+                    Some(
+                        fade_in_left
+                            .saturating_add(self.duration_ticks.max(0))
+                            .saturating_add(1)
+                            .saturating_add(fade_out_len),
+                    )
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn particle_remaining_ticks(
+        &self,
+        p: &LpgrParticle,
+        spri: Option<&SpriDef>,
+    ) -> Option<i32> {
+        let flags = self.def.flags;
+        let mut best: Option<i32> = None;
+        let mut tighten = |rem: i32| {
+            let r = rem.max(1);
+            best = Some(best.map_or(r, |cur| cur.min(r)));
+        };
+
+        if (flags & LPGR_FLAG_HAS_LIFESPAN) != 0 {
+            tighten(
+                p.lifespan_ticks
+                    .saturating_sub(p.age_ticks)
+                    .saturating_add(1),
+            );
+        }
+
+        if (flags & LPGR_FLAG_STATIC_ANIM) == 0
+            && let Some(s) = spri
+            && let Some(anim) = s.anims.get(p.anim_idx)
+            && !anim.durations.is_empty()
+        {
+            if (anim.flags & 4) != 0 {
+                tighten(p.anim_loops_left);
+            } else if (anim.flags & 2) != 0 {
+                let cur_rem = p.kf_ticks_left.max(1);
+                let tail_rem: i32 = anim
+                    .durations
+                    .iter()
+                    .skip(p.kf_idx.saturating_add(1))
+                    .map(|&d| d.max(1))
+                    .fold(0i32, i32::saturating_add);
+                let loop_dur: i32 = anim
+                    .durations
+                    .iter()
+                    .map(|&d| d.max(1))
+                    .fold(0i32, i32::saturating_add);
+                let extra_loops = p
+                    .anim_loops_left
+                    .saturating_sub(1)
+                    .max(0)
+                    .saturating_mul(loop_dur);
+                tighten(cur_rem.saturating_add(tail_rem).saturating_add(extra_loops));
+            }
+        }
+
+        if let Some(g_rem) = self.group_remaining_ticks() {
+            tighten(g_rem);
+        }
+
+        best
+    }
+
+    pub fn particle_life_progress(
+        &self,
+        p: &LpgrParticle,
+        spri: Option<&SpriDef>,
+        alpha: f32,
+    ) -> f32 {
+        let a = alpha.clamp(0.0, 1.0);
+        if let Some(rem) = self.particle_remaining_ticks(p, spri) {
+            let total = p.elapsed_ticks.saturating_add(rem).max(1) as f32;
+            ((p.elapsed_ticks as f32 + a) / total).clamp(0.0, 1.0)
+        } else {
+            let fallback_life = if p.lifespan_ticks > 0 {
+                p.lifespan_ticks as f32
+            } else {
+                self.def.lifespan_base.max(20) as f32
+            };
+            ((p.elapsed_ticks as f32 + a) / fallback_life.max(1.0)).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn group_life_progress(&self, spri: Option<&SpriDef>, alpha: f32) -> f32 {
+        let a = alpha.clamp(0.0, 1.0);
+        let mut max_rem: Option<i32> = None;
+        for p in &self.particles {
+            if let Some(r) = self.particle_remaining_ticks(p, spri) {
+                max_rem = Some(max_rem.map_or(r, |cur| cur.max(r)));
+            }
+        }
+
+        if self.state == LpgrGroupState::FadeIn && (self.def.flags & LPGR_FLAG_FADE_IN_COUNT) != 0 {
+            let fade_in_left = self
+                .delay_ticks
+                .saturating_add(self.fade_in_ticks)
+                .saturating_sub(self.state_ticks)
+                .max(0);
+            let mut est_p_life: Option<i32> = None;
+            if (self.def.flags & LPGR_FLAG_HAS_LIFESPAN) != 0 {
+                est_p_life = Some(
+                    self.def
+                        .lifespan_base
+                        .saturating_add(self.def.lifespan_delta.max(0))
+                        .saturating_add(1)
+                        .max(1),
+                );
+            }
+            if (self.def.flags & LPGR_FLAG_STATIC_ANIM) == 0
+                && let Some(s) = spri
+            {
+                let mut max_anim: Option<i32> = None;
+                for anim in &s.anims {
+                    if anim.durations.is_empty() {
+                        continue;
+                    }
+                    let d = if (anim.flags & 4) != 0 {
+                        Some(anim.loop_count.max(1))
+                    } else if (anim.flags & 2) != 0 {
+                        let loop_dur: i32 = anim
+                            .durations
+                            .iter()
+                            .map(|&d| d.max(1))
+                            .fold(0i32, i32::saturating_add);
+                        Some(loop_dur.saturating_mul(anim.loop_count.max(1)))
+                    } else {
+                        None
+                    };
+                    if let Some(dv) = d {
+                        max_anim = Some(max_anim.map_or(dv, |cur| cur.max(dv)));
+                    }
+                }
+                if let Some(am) = max_anim {
+                    est_p_life = Some(est_p_life.map_or(am, |cur| cur.min(am)));
+                }
+            }
+            if let Some(el) = est_p_life {
+                let mut est_rem = fade_in_left.saturating_add(el);
+                if let Some(g_rem) = self.group_remaining_ticks() {
+                    est_rem = est_rem.min(g_rem);
+                }
+                max_rem = Some(max_rem.map_or(est_rem, |cur| cur.max(est_rem)));
+            }
+        }
+
+        if let Some(rem) = max_rem {
+            let total = self.total_ticks.saturating_add(rem).max(1) as f32;
+            ((self.total_ticks as f32 + a) / total).clamp(0.0, 1.0)
+        } else {
+            let fallback = self.def.lifespan_base.max(20) as f32;
+            ((self.total_ticks as f32 + a) / fallback).clamp(0.0, 1.0)
+        }
     }
 
     pub fn emit_billboards<'a, F, G>(
@@ -1991,6 +2287,95 @@ mod tests {
             (out[0].media[0] - expected_rot).abs() < 1e-3,
             "expected radial rotation {expected_rot}, got {}",
             out[0].media[0]
+        );
+    }
+
+    #[test]
+    fn moving_owner_lpgr_interpolates_smoothly_across_tick_advance_and_spawn() {
+        let spri = test_spri(&[10], &[1.0], &[[1.0, 0.5, 0.1, 0.0]], 0);
+        let def = LpgrDef {
+            flags: LPGR_FLAG_IS_SPRITE | LPGR_FLAG_MOVES_WITH_OWNER,
+            sprite_tag: Some(*b"waf2"),
+            physics_tag: None,
+            scale_base: 256,
+            scale_delta: 0,
+            target_count_base: 1,
+            target_count_delta: 0,
+            initial_radius_base: 0,
+            initial_radius_delta: 0,
+            lifespan_base: 0,
+            lifespan_delta: 0,
+            z_offset: 0,
+            fade_in_base: 0,
+            fade_in_delta: 0,
+            fade_out_base: 0,
+            fade_out_delta: 0,
+            duration_base: 0,
+            duration_delta: 0,
+            z_vel: 0,
+            z_accel: 0,
+            delay_base: 0,
+            delay_delta: 0,
+            next_lpgr_tag: None,
+            local_light_tag: None,
+        };
+        let mut group = LpgrGroup::new(def, None, Some(&spri), [10_000, 5_000, 1_000], 0, None, 9);
+        group.backproject_initial_prev_origin([9_744, 5_000, 1_000]);
+
+        let dummy_frame = AtlasFrame {
+            index: 0,
+            uv_min: [0.0, 0.0],
+            uv_max: [1.0, 1.0],
+            width: 32,
+            height: 32,
+            offset_x: 16,
+            offset_y: 16,
+            layer: 0,
+            shard: 0,
+        };
+        let to_world = |x: f32, y: f32, z: f32| [x / 512.0, z / 512.0, y / 512.0];
+        let emit_x = |g: &LpgrGroup, alpha: f32| {
+            let mut out = Vec::new();
+            g.emit_billboards(&spri, |_| Some(&dummy_frame), to_world, alpha, &mut out);
+            assert_eq!(out.len(), 1);
+            out[0].position[0]
+        };
+
+        let spawn_x0 = emit_x(&group, 0.0);
+        let spawn_xm = emit_x(&group, 0.5);
+        let spawn_x1 = emit_x(&group, 1.0);
+        assert!((spawn_x0 - 9_744.0 / 512.0).abs() < 1e-4);
+        assert!((spawn_xm - 9_872.0 / 512.0).abs() < 1e-4);
+        assert!((spawn_x1 - 10_000.0 / 512.0).abs() < 1e-4);
+
+        group.advance_tick_with_origin([10_256, 5_000, 1_000], 0, Some(&spri), |_, _| 0);
+        let tick1_x0 = emit_x(&group, 0.0);
+        let tick1_xm = emit_x(&group, 0.5);
+        let tick1_x1 = emit_x(&group, 1.0);
+        assert!(
+            (tick1_x0 - 10_000.0 / 512.0).abs() < 1e-4,
+            "alpha=0.0 must start at previous tick origin, got {tick1_x0}"
+        );
+        assert!(
+            (tick1_xm - 10_128.0 / 512.0).abs() < 1e-4,
+            "alpha=0.5 must interpolate halfway across moving owner tick, got {tick1_xm}"
+        );
+        assert!(
+            (tick1_x1 - 10_256.0 / 512.0).abs() < 1e-4,
+            "alpha=1.0 must reach new tick origin, got {tick1_x1}"
+        );
+
+        group.advance_tick_with_origin(
+            [10_256 + TELEPORT_THRESHOLD_FIXED + 512, 5_000, 1_000],
+            0,
+            Some(&spri),
+            |_, _| 0,
+        );
+        let tele_x0 = emit_x(&group, 0.0);
+        let tele_x1 = emit_x(&group, 1.0);
+        assert!(
+            (tele_x0 - tele_x1).abs() < 1e-4,
+            "teleport must suppress sub-frame interpolation across jump"
         );
     }
 }

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# TCP/IP multiplayer protocol and transport (std only).
+# `scripts/check-deps.toml` enforces the crates this crate must never reach (mandrake-sim among them).
 [dependencies]
+# The new-game data's type, the film header's (NewGameData).
 mandrake-rec.workspace = true
+# The game options word's bits and the gameplay versions (game_options).
 mandrake-common.workspace = true

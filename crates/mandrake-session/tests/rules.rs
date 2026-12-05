@@ -39,9 +39,12 @@ fn alternate(mesh: FourCC, order: i16) -> ListEntry {
 #[test]
 fn entry_with_neither_flag_is_listed_only_with_shift() {
     let entries = [entry(B, 201, LISTED), entry(A, 200, ENTRY_SOLO)];
-    assert_eq!(rows(&level_list(&entries, &[], None, false)), [(B, true)]);
     assert_eq!(
-        rows(&level_list(&entries, &[], None, true)),
+        rows(&level_list(&entries, &[], None, false, false)),
+        [(B, true)]
+    );
+    assert_eq!(
+        rows(&level_list(&entries, &[], None, true, false)),
         [(A, true), (B, true)]
     );
 }
@@ -53,9 +56,12 @@ fn entry_with_the_hidden_flag_is_listed_only_with_shift_even_with_the_listed_fla
         entry(A, 300, ENTRY_SOLO | ENTRY_OPEN_HIDDEN),
         entry(C, 301, LISTED | ENTRY_OPEN_HIDDEN),
     ];
-    assert_eq!(rows(&level_list(&entries, &[], None, false)), [(B, true)]);
     assert_eq!(
-        rows(&level_list(&entries, &[], None, true)),
+        rows(&level_list(&entries, &[], None, false, false)),
+        [(B, true)]
+    );
+    assert_eq!(
+        rows(&level_list(&entries, &[], None, true, false)),
         [(B, true), (A, true), (C, true)]
     );
 }
@@ -63,15 +69,29 @@ fn entry_with_the_hidden_flag_is_listed_only_with_shift_even_with_the_listed_fla
 #[test]
 fn entry_with_the_listed_flag_is_listed_either_way() {
     let entries = [entry(A, 200, LISTED)];
-    assert_eq!(rows(&level_list(&entries, &[], None, false)), [(A, true)]);
-    assert_eq!(rows(&level_list(&entries, &[], None, true)), [(A, true)]);
+    assert_eq!(
+        rows(&level_list(&entries, &[], None, false, false)),
+        [(A, true)]
+    );
+    assert_eq!(
+        rows(&level_list(&entries, &[], None, true, false)),
+        [(A, true)]
+    );
 }
 
 #[test]
 fn entry_outside_solos_mask_is_never_listed() {
     let entries = [entry(A, 200, ENTRY_LISTED)];
-    assert!(level_list(&entries, &[], None, false).levels.is_empty());
-    assert!(level_list(&entries, &[], None, true).levels.is_empty());
+    assert!(
+        level_list(&entries, &[], None, false, false)
+            .levels
+            .is_empty()
+    );
+    assert!(
+        level_list(&entries, &[], None, true, false)
+            .levels
+            .is_empty()
+    );
 }
 
 #[test]
@@ -83,7 +103,7 @@ fn a_listed_levels_state_without_shift() {
         entry(FourCC(*b"o101"), 301, LISTED),
         entry(FourCC(*b"curr"), 205, LISTED),
     ];
-    let list = level_list(&entries, &seen(&[B]), Some(FourCC(*b"curr")), false);
+    let list = level_list(&entries, &seen(&[B]), Some(FourCC(*b"curr")), false, false);
     assert_eq!(
         rows(&list),
         [
@@ -99,7 +119,7 @@ fn a_listed_levels_state_without_shift() {
 #[test]
 fn a_tie_for_the_lowest_order_opens_both() {
     let entries = [entry(A, 200, LISTED), entry(B, 200, LISTED)];
-    let list = level_list(&entries, &[], None, false);
+    let list = level_list(&entries, &[], None, false, false);
     assert!(list.levels.iter().all(|l| l.selectable));
 }
 
@@ -110,7 +130,7 @@ fn a_hidden_entry_doesnt_count_for_the_lowest_order() {
         entry(B, 202, LISTED),
         entry(C, 203, LISTED),
     ];
-    let list = level_list(&entries, &[], None, false);
+    let list = level_list(&entries, &[], None, false, false);
     assert_eq!(rows(&list), [(B, true), (C, false)]);
 }
 
@@ -121,7 +141,7 @@ fn shift_opens_every_listed_level() {
         entry(B, 202, LISTED),
         entry(C, 203, ENTRY_SOLO),
     ];
-    let list = level_list(&entries, &[], None, true);
+    let list = level_list(&entries, &[], None, true, false);
     assert_eq!(rows(&list), [(A, true), (B, true), (C, true)]);
 }
 
@@ -136,21 +156,37 @@ fn alternates_need_a_visit_or_the_current_choice_and_shift_doesnt_reveal_them() 
         let entries = [entry(A, 200, LISTED), alt];
         for all_levels in [false, true] {
             assert_eq!(
-                rows(&level_list(&entries, &[], None, all_levels)),
+                rows(&level_list(&entries, &[], None, all_levels, false)),
                 [(A, true)],
                 "{mesh:?} unvisited, shift {all_levels}"
             );
             assert_eq!(
-                rows(&level_list(&entries, &seen(&[mesh]), None, all_levels)),
+                rows(&level_list(
+                    &entries,
+                    &seen(&[mesh]),
+                    None,
+                    all_levels,
+                    false
+                )),
                 [(A, true), (mesh, true)],
                 "{mesh:?} visited, shift {all_levels}"
             );
             assert_eq!(
-                rows(&level_list(&entries, &[], Some(mesh), all_levels)),
+                rows(&level_list(&entries, &[], Some(mesh), all_levels, false)),
                 [(A, true), (mesh, true)],
                 "{mesh:?} current, shift {all_levels}"
             );
         }
+        assert_eq!(
+            rows(&level_list(&entries, &[], None, false, true)),
+            [(A, true)],
+            "{mesh:?} unvisited, ctrl without shift stays hidden"
+        );
+        assert_eq!(
+            rows(&level_list(&entries, &[], None, true, true)),
+            [(A, true), (mesh, true)],
+            "{mesh:?} unvisited, shift+ctrl reveals and opens it"
+        );
     }
 }
 
@@ -165,7 +201,7 @@ fn a_visit_counts_only_with_the_entrys_own_plugin() {
     ];
     let other_plugin = seen(&[B]);
     assert_eq!(
-        rows(&level_list(&entries, &other_plugin, None, false)),
+        rows(&level_list(&entries, &other_plugin, None, false, false)),
         [(A, true), (B, false)]
     );
     let same_plugin = [VisitedLevel {
@@ -173,7 +209,7 @@ fn a_visit_counts_only_with_the_entrys_own_plugin() {
         plugin_checksum: 77,
     }];
     assert_eq!(
-        rows(&level_list(&entries, &same_plugin, None, false)),
+        rows(&level_list(&entries, &same_plugin, None, false, false)),
         [(A, true), (B, true)]
     );
 }
@@ -185,7 +221,7 @@ fn the_list_is_in_order_whatever_the_catalogs() {
         entry(A, 200, LISTED),
         entry(B, 202, LISTED),
     ];
-    let meshes: Vec<_> = level_list(&entries, &[], None, false)
+    let meshes: Vec<_> = level_list(&entries, &[], None, false, false)
         .levels
         .iter()
         .map(|l| l.mesh)
@@ -196,10 +232,16 @@ fn the_list_is_in_order_whatever_the_catalogs() {
 #[test]
 fn the_selection_is_the_current_choice_or_else_the_lowest_order_or_else_the_first_row() {
     let entries = [entry(A, 200, LISTED), entry(B, 202, LISTED)];
-    assert_eq!(level_list(&entries, &[], Some(B), false).selected, Some(B));
-    assert_eq!(level_list(&entries, &[], None, false).selected, Some(A));
     assert_eq!(
-        level_list(&entries, &[], Some(FourCC(*b"gone")), false).selected,
+        level_list(&entries, &[], Some(B), false, false).selected,
+        Some(B)
+    );
+    assert_eq!(
+        level_list(&entries, &[], None, false, false).selected,
+        Some(A)
+    );
+    assert_eq!(
+        level_list(&entries, &[], Some(FourCC(*b"gone")), false, false).selected,
         Some(A)
     );
 
@@ -207,8 +249,14 @@ fn the_selection_is_the_current_choice_or_else_the_lowest_order_or_else_the_firs
         entry(B, 301, ENTRY_SOLO | ENTRY_OPEN_HIDDEN),
         entry(A, 300, ENTRY_SOLO | ENTRY_OPEN_HIDDEN),
     ];
-    assert_eq!(level_list(&all_hidden, &[], None, true).selected, Some(A));
-    assert_eq!(level_list(&all_hidden, &[], None, false).selected, None);
+    assert_eq!(
+        level_list(&all_hidden, &[], None, true, false).selected,
+        Some(A)
+    );
+    assert_eq!(
+        level_list(&all_hidden, &[], None, false, false).selected,
+        None
+    );
 }
 
 const POST_ART: FourCC = FourCC(*b"post");

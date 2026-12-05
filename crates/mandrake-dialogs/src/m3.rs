@@ -1,4 +1,3 @@
-use std::cell::OnceCell;
 use std::sync::Arc;
 
 use mandrake_common::FourCC;
@@ -9,7 +8,7 @@ use mandrake_tag::{Rect, TagArchive};
 use mandrake_view::interface_bitmap::{InterfaceArt, StoredBitmap};
 
 use crate::canvas::CanvasFit;
-use crate::core::{Dialog, DialogStack, dialog_flags};
+use crate::core::{BlitBlend, CANVAS_BLACK, Dialog, DialogCanvasHost, DialogStack, dialog_flags};
 use crate::resources::{self, Resources};
 use crate::screens::{OpenScreen, ScreenFrame, ScreenKind};
 use crate::{InterfaceFilter, InterfacePicture, Layer, MenuCanvas};
@@ -35,8 +34,6 @@ pub const VERSION_TEXT: &[u8] = b"|i1.3.1-mandrake|p";
 
 pub const DIBA: FourCC = FourCC(*b"diba");
 
-const TICKS_PER_SECOND: u64 = 30;
-const CANVAS_BLACK: u32 = 0xff00_0000;
 const CANVAS_TRANSPARENT: u32 = 0x0000_0000;
 
 pub struct M3Dialogs {
@@ -48,14 +45,7 @@ pub struct M3Dialogs {
     fade_to_black: Option<briefing::FadeHandle>,
     last_fade_bits: u32,
     last_opacity_sig: u64,
-    canvas_size: (u32, u32),
-    canvas: OnceCell<Bitmap32>,
-    static_canvas: Bitmap32,
-    window: (u32, u32),
-    tick: Option<u64>,
-    revision: u64,
-    static_revision: u64,
-    static_composed: Option<u64>,
+    host: DialogCanvasHost,
     prologue_scroll: Option<(Rect, f32, i32, bool)>,
     menu_filter: InterfaceFilter,
 }
@@ -80,14 +70,7 @@ impl M3Dialogs {
             fade_to_black: None,
             last_fade_bits: 0,
             last_opacity_sig: 0,
-            canvas_size: CANVAS,
-            canvas: OnceCell::new(),
-            static_canvas: Bitmap32::new(CANVAS.0 as i32, CANVAS.1 as i32, CANVAS_BLACK),
-            window: CANVAS,
-            tick: None,
-            revision: 0,
-            static_revision: 0,
-            static_composed: None,
+            host: DialogCanvasHost::new(CANVAS),
             prologue_scroll: None,
             menu_filter: InterfaceFilter::default(),
         }
@@ -110,15 +93,15 @@ impl M3Dialogs {
     }
 
     pub fn canvas(&self) -> &Bitmap32 {
-        self.canvas.get_or_init(|| self.render_canvas())
+        self.host.canvas_or_init(|| self.render_canvas())
     }
 
     pub fn canvas_size(&self) -> (u32, u32) {
-        self.canvas_size
+        self.host.canvas_size()
     }
 
     pub fn revision(&self) -> u64 {
-        self.revision
+        self.host.revision()
     }
 
     pub fn menu_filter(&self) -> InterfaceFilter {
@@ -133,10 +116,8 @@ impl M3Dialogs {
         self.fade_to_black = None;
         self.last_fade_bits = 0;
         self.last_opacity_sig = 0;
-        self.tick = None;
         self.prologue_scroll = None;
-        self.canvas.take();
-        self.static_composed = None;
+        self.host.reset();
     }
 
     pub fn fade_to_black(&self) -> f32 {
@@ -153,14 +134,29 @@ impl M3Dialogs {
     }
 
     pub fn picture(&mut self, size: (u32, u32)) -> InterfacePicture<'_> {
-        self.window = size;
+        self.host.set_window(size);
         if self.kind.is_some_and(|k| !Self::is_compact_overlay(k)) {
-            self.compose_static();
+            let canvas_size = self.host.canvas_size();
+            if self.backdrop.is_some() {
+                self.host.compose_static_blended(
+                    canvas_size,
+                    &self.stack,
+                    CANVAS_TRANSPARENT,
+                    BlitBlend::StraightAlpha,
+                );
+            } else {
+                self.host.compose_static_blended(
+                    canvas_size,
+                    &self.stack,
+                    CANVAS_BLACK,
+                    BlitBlend::OpaqueDest,
+                );
+            }
             let prologue = self.stack.iter().find_map(|d| d.gpu_prologue());
             InterfacePicture::Menu(MenuCanvas {
-                canvas: &self.static_canvas,
-                revision: self.static_revision,
-                size: self.canvas_size,
+                canvas: self.host.static_canvas(),
+                revision: self.host.static_revision(),
+                size: canvas_size,
                 backdrop: self
                     .backdrop
                     .as_ref()
@@ -173,7 +169,7 @@ impl M3Dialogs {
             self.stack.place((size.0 as i32, size.1 as i32));
             InterfacePicture::Layers {
                 layers: self.layers(),
-                revision: self.revision,
+                revision: self.host.revision(),
             }
         }
     }
@@ -192,7 +188,7 @@ impl M3Dialogs {
                 })
                 .collect(),
             Some(_) => {
-                let fit = CanvasFit::new(self.window, self.canvas_size);
+                let fit = CanvasFit::new(self.host.window(), self.host.canvas_size());
                 vec![Layer {
                     bitmap: self.canvas(),
                     dst: [fit.origin.0, fit.origin.1, fit.size.0, fit.size.1],
@@ -202,55 +198,23 @@ impl M3Dialogs {
         }
     }
 
-    fn compose_static(&mut self) {
-        if self.static_composed == Some(self.static_revision) {
-            return;
-        }
-        if self.backdrop.is_some() {
-            self.static_canvas.pixels.fill(CANVAS_TRANSPARENT);
-            for d in self.stack.iter() {
-                blit_straight_alpha_opacity(
-                    &mut self.static_canvas,
-                    d.bounds(),
-                    d.bitmap(),
-                    d.opacity(),
-                );
-            }
-        } else {
-            self.static_canvas.pixels.fill(CANVAS_BLACK);
-            for d in self.stack.iter() {
-                crate::core::blit_alpha_opacity(
-                    &mut self.static_canvas,
-                    d.bounds(),
-                    d.bitmap(),
-                    d.opacity(),
-                );
-            }
-        }
-        self.static_composed = Some(self.static_revision);
-    }
-
     fn render_canvas(&self) -> Bitmap32 {
+        let canvas_size = self.host.canvas_size();
         let mut bitmap = if let Some(backdrop) = &self.backdrop {
-            let mut b = backdrop.render_bitmap(self.canvas_size);
+            let mut b = backdrop.render_bitmap(canvas_size);
             for d in self.stack.iter() {
                 crate::core::blit_alpha_opacity(&mut b, d.bounds(), d.bitmap(), d.opacity());
             }
             b
-        } else if self.static_composed == Some(self.static_revision) {
-            self.static_canvas.clone()
         } else {
-            let mut b = Bitmap32::new(
-                self.canvas_size.0 as i32,
-                self.canvas_size.1 as i32,
-                CANVAS_BLACK,
-            );
-            for d in self.stack.iter() {
-                crate::core::blit_alpha_opacity(&mut b, d.bounds(), d.bitmap(), d.opacity());
-            }
-            b
+            self.host
+                .clone_or_compose_static(canvas_size, CANVAS_BLACK, |b| {
+                    for d in self.stack.iter() {
+                        crate::core::blit_alpha_opacity(b, d.bounds(), d.bitmap(), d.opacity());
+                    }
+                })
         };
-        let now_tick = self.tick.unwrap_or(0);
+        let now_tick = self.host.now_tick();
         for d in self.stack.iter() {
             d.draw_prologues(&self.res, now_tick, &mut bitmap);
         }
@@ -271,96 +235,17 @@ impl M3Dialogs {
 
 pub(crate) const MAX_IMAGE_DIM: usize = 4096;
 
-fn blit_straight_alpha_opacity(canvas: &mut Bitmap32, at: Rect, src: &Bitmap32, opacity: u8) {
-    if opacity == 0 || src.width <= 0 || src.height <= 0 || canvas.width <= 0 || canvas.height <= 0
-    {
-        return;
-    }
-    let Some(src_len) = (src.width as usize).checked_mul(src.height as usize) else {
-        return;
-    };
-    let Some(dst_len) = (canvas.width as usize).checked_mul(canvas.height as usize) else {
-        return;
-    };
-    if src.pixels.len() < src_len || canvas.pixels.len() < dst_len {
-        return;
-    }
-    let x0 = at.left.max(0);
-    let x1 = at.left.saturating_add(src.width).min(canvas.width);
-    if x1 <= x0 {
-        return;
-    }
-    let w = x1.saturating_sub(x0) as usize;
-    let src_x = x0.saturating_sub(at.left);
-    let y0 = 0i32.saturating_sub(at.top).max(0);
-    let y1 = src.height.min(canvas.height.saturating_sub(at.top));
-    if y1 <= y0 {
-        return;
-    }
-    let op = u32::from(opacity);
-    let src_w = src.width as usize;
-    let dst_w = canvas.width as usize;
-    for y in y0..y1 {
-        let cy = y.saturating_add(at.top);
-        let from = (y as usize) * src_w + (src_x as usize);
-        let to = (cy as usize) * dst_w + (x0 as usize);
-        let dst_row = &mut canvas.pixels[to..to + w];
-        let src_row = &src.pixels[from..from + w];
-        for (dst, &px) in dst_row.iter_mut().zip(src_row) {
-            let pa = px >> 24;
-            if pa == 0 {
-                continue;
-            }
-            let sa = if op == 255 { pa } else { (pa * op + 127) / 255 };
-            if sa == 0 {
-                continue;
-            }
-            let da = *dst >> 24;
-            if sa == 255 || da == 0 {
-                *dst = (sa << 24) | (px & 0x00ff_ffff);
-            } else if da == 255 {
-                let inv = 255 - sa;
-                let dr = (*dst >> 16) & 0xff;
-                let dg = (*dst >> 8) & 0xff;
-                let db = *dst & 0xff;
-                let sr = (px >> 16) & 0xff;
-                let sg = (px >> 8) & 0xff;
-                let sb = px & 0xff;
-                let r = (sr * sa + dr * inv + 127) / 255;
-                let g = (sg * sa + dg * inv + 127) / 255;
-                let b = (sb * sa + db * inv + 127) / 255;
-                *dst = 0xff00_0000 | (r << 16) | (g << 8) | b;
-            } else {
-                let inv = 255 - sa;
-                let da_inv = da * inv;
-                let out_a = (sa + (da_inv + 127) / 255).min(255);
-                let denom = out_a * 255;
-                let half = denom / 2;
-                let dr = (*dst >> 16) & 0xff;
-                let dg = (*dst >> 8) & 0xff;
-                let db = *dst & 0xff;
-                let sr = (px >> 16) & 0xff;
-                let sg = (px >> 8) & 0xff;
-                let sb = px & 0xff;
-                let r = ((sr * sa * 255 + dr * da_inv + half) / denom).min(255);
-                let g = ((sg * sa * 255 + dg * da_inv + half) / denom).min(255);
-                let b = ((sb * sa * 255 + db * da_inv + half) / denom).min(255);
-                *dst = (out_a << 24) | (r << 16) | (g << 8) | b;
-            }
-        }
-    }
-}
-
 impl FrontEnd for M3Dialogs {
     fn frame(&mut self, screen: &Screen<'_>, input: &FrameInput<'_>) -> FrameOutput {
         let mut out = FrameOutput::default();
-        self.window = input.size;
+        self.host.set_window(input.size);
         let kind = ScreenKind::of(screen);
         let compact_overlay = Self::is_compact_overlay(kind);
+        let canvas_size = self.host.canvas_size();
         let screen_size = if compact_overlay {
             input.size
         } else {
-            self.canvas_size
+            canvas_size
         };
         self.stack
             .place((screen_size.0 as i32, screen_size.1 as i32));
@@ -372,13 +257,11 @@ impl FrontEnd for M3Dialogs {
             self.fade_to_black = fade;
             self.last_fade_bits = self.fade_to_black().to_bits();
             self.kind = Some(kind);
-            self.revision += 1;
-            self.static_revision = self.revision;
-            self.canvas.take();
+            self.host.mark_dirty(true, true);
             self.stack
                 .place((screen_size.0 as i32, screen_size.1 as i32));
         }
-        let fit = CanvasFit::new(input.size, self.canvas_size);
+        let fit = CanvasFit::new(input.size, canvas_size);
         let mut hits = Vec::new();
         self.stack.set_shift_held(input.shift_held);
         for event in input.events {
@@ -391,9 +274,7 @@ impl FrontEnd for M3Dialogs {
             };
             self.stack.event(&event, &mut hits);
         }
-        let now_tick = input.now_ms * TICKS_PER_SECOND / 1000;
-        let ticks = now_tick.saturating_sub(self.tick.unwrap_or(now_tick)) as i32;
-        self.tick = Some(now_tick);
+        let (now_tick, ticks) = self.host.advance_tick(input.now_ms);
         self.stack.tick(ticks, now_tick, &mut hits);
         if let Some(open) = &mut self.open {
             open.frame(
@@ -411,12 +292,12 @@ impl FrontEnd for M3Dialogs {
         }
         if let Some(backdrop) = &mut self.backdrop {
             backdrop.advance(input.now_ms);
-            self.canvas.take();
+            self.host.invalidate_canvas();
         }
         let fade_bits = self.fade_to_black().to_bits();
         if fade_bits != self.last_fade_bits {
             self.last_fade_bits = fade_bits;
-            self.canvas.take();
+            self.host.invalidate_canvas();
         }
         let (any_dirty, static_dirty) = self.stack.redraw_with_static(&self.res, now_tick);
         let opacity_sig = self
@@ -427,17 +308,11 @@ impl FrontEnd for M3Dialogs {
         if opacity_changed {
             self.last_opacity_sig = opacity_sig;
         }
-        if any_dirty || opacity_changed {
-            self.revision += 1;
-            self.canvas.take();
-        }
-        if static_dirty || opacity_changed {
-            self.static_revision = self.revision;
-        }
-        self.prologue_scroll = self.stack.iter().find_map(|d| {
-            d.gpu_prologue()
-                .map(|(rect, p)| (rect, p.scroll, p.strength, p.is_in_view(rect.height())))
-        });
+        self.host.mark_dirty(
+            any_dirty || opacity_changed,
+            static_dirty || opacity_changed,
+        );
+        self.prologue_scroll = DialogCanvasHost::prologue_scroll(&self.stack);
         out
     }
 }
@@ -818,7 +693,7 @@ mod tests {
             Rect::new(0, i32::MIN, 2, 0),
             Rect::new(i32::MAX - 1, i32::MAX - 1, i32::MAX, i32::MAX),
         ] {
-            blit_straight_alpha_opacity(&mut canvas, rect, &src, 255);
+            crate::core::blit_straight_alpha_opacity(&mut canvas, rect, &src, 255);
         }
         assert!(canvas.pixels.iter().all(|&p| p == 0xff00_0000));
 
@@ -827,7 +702,12 @@ mod tests {
             height: 4,
             pixels: vec![0xffff_ffff; 2],
         };
-        blit_straight_alpha_opacity(&mut canvas, Rect::new(0, 0, 4, 4), &truncated, 255);
+        crate::core::blit_straight_alpha_opacity(
+            &mut canvas,
+            Rect::new(0, 0, 4, 4),
+            &truncated,
+            255,
+        );
         assert!(canvas.pixels.iter().all(|&p| p == 0xff00_0000));
     }
 

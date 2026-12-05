@@ -60,7 +60,10 @@ fn at_postgame() -> Session {
         ..Progress::default()
     };
     let mut s = Session::new(catalog(), progress);
-    s.act(Action::NewGame { all_levels: false });
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
     s.act(Action::StartLevel);
     s.act(Action::BriefingDone);
     s.game_event(GameEvent::Loaded);

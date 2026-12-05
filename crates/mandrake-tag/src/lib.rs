@@ -4,6 +4,7 @@ pub mod archive;
 pub mod archive_writer;
 pub mod collection;
 pub mod connector;
+pub mod crc;
 pub mod detail_collection;
 pub mod detail_map;
 pub mod dialog;
@@ -27,7 +28,6 @@ pub mod scenery;
 pub mod sequence_anim;
 pub mod sequence_header;
 pub mod sound;
-pub mod sound_manager;
 pub mod stli;
 pub mod tag_files;
 pub mod tagset;
@@ -45,6 +45,7 @@ pub use collection::{
     TerrainTexture, displayed_views, hsv_to_rgb, mirror_view, rgb_to_hsv, view_for_relative_angle,
 };
 pub use connector::{ConnectorTag, MeshConnector, MeshConnectorList};
+pub use crc::{myth_crc32, myth_crc32_update};
 pub use detail_collection::{
     BoundDetailCollection, DetailBitmap, DetailBitmapRef, DetailCollection, DetailHueChange,
 };
@@ -78,10 +79,6 @@ pub use sequence_header::{CollectionReference, SequenceHeader, get_sequence, seq
 pub use sound::{
     AmbientSoundTag, DecodedSound, PermutationHistory, SampledSoundHeader, SoundPermutation,
     SoundTag,
-};
-pub use sound_manager::{
-    AmbientDefinition, AmbientSoundSource, ChannelStatus, SoundChannelBackend, SoundDefinition,
-    SoundListener, SoundManager, SoundVolumes, WorldPoint,
 };
 pub use stli::StringListTag;
 pub use tag_files::{

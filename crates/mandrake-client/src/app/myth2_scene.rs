@@ -104,6 +104,7 @@ impl Myth2Scene {
         };
         app.attach_window(window.clone(), host.window_facts);
         set_window_title(window, &app.title());
+        gpu.top_up_bar();
         app.attach_gpu(gpu);
     }
 
@@ -212,6 +213,7 @@ impl GameScene for Myth2Scene {
 
     fn on_gpu(&mut self, host: &ShellHost, late: bool) {
         if let (Some(app), Some(gpu)) = (self.app.as_mut(), host.gpu()) {
+            gpu.top_up_bar();
             app.attach_gpu(gpu);
             if late {
                 app.hold_clock();

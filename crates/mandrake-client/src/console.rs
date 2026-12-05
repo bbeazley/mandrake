@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
 use mandrake_common::FourCC;
+use mandrake_common::LocalRandom;
 use mandrake_sim::map_actions::{SoundActionPlay, SoundPlace};
 use mandrake_tag::font::{self, TextClip, text_flags};
-use mandrake_tag::sound_manager::LocalRandom;
 use mandrake_tag::{PermutationHistory, Rect, SoundTag, TagLookup};
 
 use crate::command_bar::{self, PromptTags};

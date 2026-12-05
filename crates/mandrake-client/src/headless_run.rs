@@ -30,6 +30,7 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
     let Startup {
         interface,
         mesh_tag,
+        mesh_name,
         mesh_data,
         terrain_texture,
         landscape_detail,
@@ -51,6 +52,7 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
     } = start;
     let film_plugins: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
     let map_fog = crate::fog::MapFog::at_map_load_headless(&args, &mesh_tag);
+    let lighting = crate::lighting::MapLighting::at_map_load_headless(&args, &mesh_tag, &mesh_name);
     let output_path = args
         .screenshot
         .clone()
@@ -267,6 +269,9 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         );
     }
     let mut landscape_edits = Vec::new();
+    let view = crate::app::view_settings::ViewSettings::of(&args);
+    let fire_enhanced = view.fire == args::Fire::Enhanced;
+    let mut fire_state = crate::fire_fx::FireFxState::default();
     let mut mesh_ripple = crate::mesh_ripple::MeshRipple::new(
         scenery_objects
             .media
@@ -293,11 +298,19 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
             if sim.engine_stop.is_some() && ticks_without_engine == 0 {
                 ticks_without_engine = args.ticks - tick + 1;
             }
-            for event in sim.drain_combat_events() {
-                landscape_edits.extend(crate::world_view::myth2::landscape_edit(&event, &sim));
+            let combat_events = sim.drain_combat_events();
+            for event in &combat_events {
+                landscape_edits.extend(crate::world_view::myth2::landscape_edit(event, &sim));
                 if let Some(local) = local_projectiles.as_mut() {
-                    local.start_for_event(&event);
+                    local.start_for_event(event);
                 }
+            }
+            if fire_enhanced {
+                fire_state.observe_tick(
+                    &sim,
+                    &combat_events,
+                    (mesh_tag.cell_width, mesh_tag.cell_height),
+                );
             }
             if let Some(local) = local_projectiles.as_mut() {
                 let visible = engine_state.as_ref().map(|e| move |x, y| e.cell_bits(x, y));
@@ -628,7 +641,6 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         );
     }
     film_report::finish(&sim);
-    let view = crate::app::view_settings::ViewSettings::of(&args);
     let water_settings = (args.water == Some(args::Water::Enhanced))
         .then(|| crate::water_config::load(args.conf.as_deref(), true, mesh_tag.mesh_id.as_str()));
     render_headless_frame(
@@ -666,13 +678,16 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
             view.sampling,
             view.sprite_filter,
             &map_fog,
+            lighting,
             view.reflection_soft_edge,
             water_settings.as_ref(),
+            fire_enhanced,
+            &mut fire_state,
         ),
         particle_field.as_ref(),
         local_projectiles.as_ref(),
         &landscape_edits,
-        &mesh_ripple,
+        mesh_ripple,
         (
             args.ten_bit == Some(args::TenBit::On),
             view.resolution_scale,

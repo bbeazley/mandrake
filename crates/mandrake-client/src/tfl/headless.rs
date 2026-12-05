@@ -133,6 +133,7 @@ pub(crate) fn render_tfl_frame(
                 color: s.color_view(),
                 interface: s.interface_view(),
                 depth: s.depth_view(),
+                color_texture: Some(s.color_texture()),
             },
             None => target.views(),
         };
@@ -328,6 +329,7 @@ pub(super) fn capture_tfl_video(
                         color: s.color_view(),
                         interface: s.interface_view(),
                         depth: s.depth_view(),
+                        color_texture: Some(s.color_texture()),
                     },
                     None => target.views(),
                 };

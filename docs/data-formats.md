@@ -220,14 +220,15 @@ Groups read outside `mandrake-tag`, by the simulation or client, straight from t
 `inmg`, `inmn`. See [simulation.md](simulation.md) and [interface.md](interface.md).
 
 Modules in `mandrake-tag` that are not a tag group:
-`sequence_anim` (per-object sprite frame playback, the per-tick rule the simulation and client
-share), `model_hit` (integer model transforms and the segment-vs-model test used by both the
-line of fire and the renderer), `sound_manager` (the original sound manager: channel allocation,
-ambient sources, 3D gain, behind a `SoundChannelBackend` trait; see [audio.md](audio.md)), `hud`
-(layout rules of the status bar, control bar and minimap), `tag_files` and `tagset` (section 4),
-`mesh_links` (what the menus need from tag files), `pix0r1` (an image codec), `tfl` (TFL `.gor`
-archives and tags; see [tfl.md](tfl.md)), and `m3` (Myth III `dng2` archives and `skmd`/`skan`/
-`txst`/`spri`/`grsp`/`jpeg`/`glli`/`loli`/`meef` tags; see [myth3.md](myth3.md)).
+`archive_writer` (writing monolithic `mth2`/`dng2` tag archives), `sequence_anim` (per-object
+sprite frame playback, the per-tick rule the simulation and client share), `model_hit` (integer
+model transforms and the segment-vs-model test used by both the line of fire and the renderer),
+`hud` (layout rules of the status bar, control bar and minimap), `tag_files` and `tagset` (section
+4), `mesh_links` (what the menus need from tag files), `pix0r1` (an image codec), `tfl` (TFL `.gor`
+archives and tags; see [tfl.md](tfl.md)), and `m3` (Myth III `dng2` archives, runtime `plugins`,
+loose `local/` tags, tag/plugin `writer`, and `skmd`/`skan`/`txst`/`spri`/`grsp`/`jpeg`/`glli`/
+`loli`/`meef` tags; see [myth3.md](myth3.md)). (The original sound manager lives in
+`mandrake_audio::sound_manager`; see [audio.md](audio.md).)
 
 Unless stated, offsets below are from the start of the payload.
 
@@ -546,8 +547,12 @@ can differ). Files in `plugins/` without an `mth2`/`dng2` signature are ignored.
 Other lists:
 
 - `tag_files::dialog_tag_files(game_dir, interface)`: the menus' list, `engine_tag_files` with no
-  plugins, then the interface plugin (type 5, e.g. `tag_files::INTERFACE_800X600`). The interface
-  plugin must never join the list the simulation reads.
+  plugins, then the interface plugin (type 5, e.g. `tag_files::INTERFACE_800X600` or any installed
+  type-5 plugin chosen via `[interface] menu_art` / `--menu-art`). The interface plugin must never
+  join the list the simulation reads. Type-6 enhancement packs (detail textures `dmap`/`dtex` and
+  high-resolution `d256` sprites) are also resolved client-side only (`map_load::enhancement_packs_for_plugins`
+  auto-ranks packs against active plugins to resolve conflicting detail packs, or honours explicit
+  `--enhancement-packs` / `[display] enhancement_packs`).
 - `mandrake_tag::engine_interface_tag_files`: `engine_tag_files` with the international files in front
   if missing.
 - `tag_files::order_engine_tag_files`: the same ordering over names and 128-byte headers instead

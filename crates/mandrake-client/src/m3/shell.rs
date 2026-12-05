@@ -3,13 +3,15 @@ use std::time::Duration;
 
 use mandrake_common::FourCC;
 use mandrake_rec::m3::M3MonsterInitializer;
+#[cfg(all(test, feature = "slow-tests"))]
+use mandrake_rec::m3::M3Thumbnail;
 use mandrake_rec::saved_game::Snapshot;
 use tracing::{info, warn};
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::ActiveEventLoop;
 
 use crate::app::game_scene::{FrameScene, GameScene, SceneFrame};
-use crate::app::shell::{Shell, ShellHost, run_event_loop};
+use crate::app::shell::ShellHost;
 use crate::args::Args;
 use crate::audio_out::AudioLink;
 use crate::clock::Instant;
@@ -17,7 +19,7 @@ use crate::controls::{self, Controls};
 use crate::game_speed::GAME_SPEEDS;
 use crate::ui_scale::UiFilter;
 
-use super::map::{M3Map, load_m3_map, load_m3_map_by_id};
+use super::map::{M3Map, load_m3_map_by_id_with_options, load_m3_map_with_options};
 use super::recording::M3LiveRecorder;
 
 use super::game_scene::{DEFAULT_SPEED_INDEX, M3OverlayRequest, M3WindowApp};
@@ -43,6 +45,7 @@ pub(super) struct M3ShellApp {
     pub(super) menus: crate::m3_menu::M3Menus,
     pub(super) mode: M3Mode,
     pub(super) size: (u32, u32),
+    pub(super) ui: Option<crate::ui_scale::UiScale>,
     pub(super) pending_snapshot: bool,
     pub(super) pending_saves: Vec<crate::m3_menu::M3SaveRequest>,
     pub(super) window: Option<std::sync::Arc<winit::window::Window>>,
@@ -83,6 +86,7 @@ impl M3ShellApp {
             menus,
             mode: M3Mode::Menu,
             size,
+            ui: None,
             pending_snapshot: false,
             pending_saves: Vec::new(),
             window: None,
@@ -214,7 +218,12 @@ impl M3ShellApp {
         self.menus.stop_sound();
         self.menus.clear_input();
         self.drop_active_game();
-        match load_m3_map_by_id(&self.game_dir, level) {
+        match load_m3_map_by_id_with_options(
+            &self.game_dir,
+            level,
+            &self.args.plugin,
+            self.args.m3_local,
+        ) {
             Ok(map) => {
                 let mut args = self.args.clone();
                 args.difficulty = difficulty;
@@ -249,7 +258,7 @@ impl M3ShellApp {
         self.menus.stop_sound();
         self.menus.clear_input();
         self.drop_active_game();
-        match load_m3_map(&self.game_dir, Some(path), None) {
+        match load_m3_map_with_options(&self.game_dir, Some(path), None, &[], false) {
             Ok(map) => {
                 let mut args = self.args.clone();
                 args.replay = Some(path.to_path_buf());
@@ -312,13 +321,10 @@ impl M3ShellApp {
                                 rm.push_explosion_events(&explosions);
                             }
                             if rm.has_pending_or_active() {
-                                let snap = sim.snapshot();
-                                rm.sync_and_step(
+                                rm.sync_and_step_from_sim(
                                     &app.map.archive,
                                     &app.map.mesh,
-                                    &snap,
-                                    None,
-                                    1.0,
+                                    sim,
                                     1.0 / 30.0,
                                 );
                             }
@@ -531,6 +537,7 @@ impl FrameScene for M3ShellApp {
 
     fn frame(&mut self, frame: SceneFrame<'_>) {
         self.size = frame.size;
+        self.ui = Some(frame.ui);
         if matches!(self.mode, M3Mode::Restoring { .. }) {
             let still_restoring = self.step_restore(M3_RESTORE_FRAME_BUDGET);
             if still_restoring || matches!(self.mode, M3Mode::Menu) {
@@ -657,6 +664,12 @@ impl FrameScene for M3ShellApp {
         self.exit
     }
 
+    fn submitted(&mut self, submit_ms: f32, present_ms: f32) {
+        if let M3Mode::Game(app) = &mut self.mode {
+            app.submitted(submit_ms, present_ms);
+        }
+    }
+
     fn shot_info(&self, size: (u32, u32)) -> crate::screenshot::ShotInfo {
         match &self.mode {
             M3Mode::Game(app) | M3Mode::Restoring { app, .. } => app.shot_info(size),
@@ -674,17 +687,23 @@ impl FrameScene for M3ShellApp {
                 paused: false,
                 selection: Vec::new(),
                 fraction: 0,
-                sampling: format!("{:?}", self.args.sampling),
+                sampling: crate::screenshot::ShotInfo::sampling_name(self.args.sampling),
                 fog: self.args.fog.unwrap_or(crate::args::Fog::Engine),
                 fog_seconds: 0.0,
                 reflection_soft_edge: false,
                 hover: None,
                 caps_lock: false,
                 overhead_map: false,
-                ui_scale: None,
+                ui_scale: self.ui.and_then(crate::screenshot::ShotInfo::ui_scale_name),
                 argv: std::env::args().collect(),
                 cwd: std::env::current_dir().ok(),
             },
+        }
+    }
+
+    fn print_line(&mut self, line: &str) {
+        if let M3Mode::Game(app) | M3Mode::Restoring { app, .. } = &mut self.mode {
+            app.print_line(line);
         }
     }
 }
@@ -694,64 +713,46 @@ pub(crate) fn opens_m3_menus(args: &Args) -> bool {
 }
 
 pub(super) fn run_m3_menu_window(args: &Args, game_dir: &Path) -> anyhow::Result<()> {
-    let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
     let (controls, _) = controls::load(args.conf.as_deref(), false);
-    let mut host = ShellHost::new(args.clone());
     let dir = game_dir.to_path_buf();
-    let scene = host.make_scene(
-        |args, setup| {
-            Ok(Box::new(M3ShellApp::new(
-                args.clone(),
-                dir,
-                controls.clone(),
-                setup.audio,
-                setup.view.ui_filter,
-                setup.menu_filter,
-            )?))
-        },
-        controls.clone(),
-    )?;
-    let shell = Shell::new(host, scene);
-    let shell = run_event_loop(event_loop, shell)?;
-    match shell.and_then(|mut s| s.take_failure()) {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+    ShellHost::new(args.clone()).run_scene(controls.clone(), |args, setup| {
+        Ok(Box::new(M3ShellApp::new(
+            args.clone(),
+            dir,
+            controls,
+            setup.audio,
+            setup.view.ui_filter,
+            setup.menu_filter,
+        )?))
+    })
 }
 
 pub(super) fn run_m3_window(args: &Args, map: M3Map) -> anyhow::Result<()> {
-    let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
     let (controls, _) = controls::load(args.conf.as_deref(), false);
-    let mut host = ShellHost::new(args.clone());
-    let scene = host.make_scene(
-        |args, setup| {
-            let mut app = M3WindowApp::new(
-                args.clone(),
-                map,
-                controls.clone(),
-                setup.audio,
-                setup.view.ui_filter,
-            );
-            app.set_last_recording_dir(crate::m3_menu::our_m3_films_dir());
-            Ok(Box::new(app))
-        },
-        controls.clone(),
-    )?;
-    let shell = Shell::new(host, scene);
-    let shell = run_event_loop(event_loop, shell)?;
-    match shell.and_then(|mut s| s.take_failure()) {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+    ShellHost::new(args.clone()).run_scene(controls.clone(), |args, setup| {
+        let mut app = M3WindowApp::new(
+            args.clone(),
+            map,
+            controls,
+            setup.audio,
+            setup.view.ui_filter,
+        );
+        app.set_last_recording_dir(crate::m3_menu::our_m3_films_dir());
+        Ok(Box::new(app))
+    })
 }
 
 pub(crate) fn run_m3(args: &Args, game_dir: &Path) -> anyhow::Result<()> {
     if opens_m3_menus(args) {
         return run_m3_menu_window(args, game_dir);
     }
-    let map = load_m3_map(game_dir, args.replay.as_deref(), args.mesh.as_deref())?;
+    let map = load_m3_map_with_options(
+        game_dir,
+        args.replay.as_deref(),
+        args.mesh.as_deref().or(args.play.as_deref()),
+        &args.plugin,
+        args.m3_local,
+    )?;
     if args.is_headless() {
         run_m3_headless(args, &map)
     } else {

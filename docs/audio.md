@@ -1,9 +1,10 @@
-# Audio and cutscenes (mandrake-audio, mandrake-smacker)
+# Audio and cutscenes (mandrake-audio, mandrake-smacker, mandrake-mov)
 
-## mandrake-audio: the mixer
+## mandrake-audio: the mixer and sound manager
 
-`crates/mandrake-audio` is a pure software mixer. It has no device backend and depends only on
-`nanomp3` (for MP3 decoding). Its entry point is `SharedAudio` (`output.rs`), which wraps an
+`crates/mandrake-audio` is a pure software mixer plus the original engine's sound manager. It has no
+device backend and depends on `mandrake-common`, `mandrake-math`, `mandrake-tag`, and `nanomp3` (for
+MP3 decoding). Its mixer entry point is `SharedAudio` (`output.rs`), which wraps an
 `Arc<Mutex<AudioEngine>>` together with the device sample rate. The audio callback calls
 `SharedAudio::fill_stereo(out)` to fetch interleaved stereo `f32` samples.
 
@@ -21,13 +22,14 @@ narration.
    - `channel_stop` stops the channel, and `channel_status` returns an `EngineChannelStatus`:
      `Idle`, `Playing` or `Queued`.
 
-   The channel layout belongs to the sound manager in `mandrake_tag::sound_manager`:
+   The channel layout belongs to the sound manager in `mandrake_audio::sound_manager`:
    - channels 0 to 4 play one-shots (`ONE_SHOT_CHANNEL_COUNT`);
    - `AMBIENT_CHANNELS` are 5 and 6;
    - `STEREO_CHANNEL` is 7 (music, narration, cutscene sound);
    - each channel holds `CHANNEL_QUEUE_DEPTH` buffers.
 
-   The sound manager decides what plays where and at what volume. The mixer only carries that out.
+   `SoundManager` (`SoundChannelBackend`, `SoundRules`) decides what plays where and at what volume.
+   The mixer carries that out.
 2. **The legacy spatial model**: `SoundChannel`, `SoundSource`, `Listener`,
    `calculate_spatial_gains` with a linear falloff and constant-power pan, and `trigger_one_shot`.
    Only `--debug-sound`, `SharedAudio::play_one_shot*` and the demo `WebClient` in `mandrake-web` use it.
@@ -76,16 +78,22 @@ Stereo buffers play unpanned, and `Place3d::Flat` plays at `FLAT_MONO_GAIN`.
 
 ## How the client feeds sounds
 
-`crates/mandrake-client/src/map_sound.rs` defines `MapSound`, which bridges `mandrake_tag::SoundManager` and
-the mixer:
+`crates/mandrake-client/src/map_sound.rs` defines `MapSound`, which bridges
+`mandrake_audio::SoundManager` and the mixer:
 
 - `MapSound::load(...)` decodes every sound permutation at load time and keeps device-rate copies.
-- `NativeBackend` implements `mandrake_tag::SoundChannelBackend`, which carries the sound manager's
+- `NativeBackend` implements `mandrake_audio::SoundChannelBackend`, which carries the sound manager's
   channel calls to `SharedAudio`.
 - Without 3D sound, a channel gets left and right gains. With 3D sound, it gets a `ChannelSpace`
-  and the mesh's reverb preset.
-- The 3D and ambient switches come from the original game's `preferences/sound` file, which is only
-  read (`app/sound.rs`, `sound_preference_flags`).
+  and, according to the reverb mode, the mesh's reverb preset.
+- Sound settings come from `[sound]` in `mandrake.toml` (`volume`, `sound_3d`, `reverb`) and CLI
+  flags (`--master-volume`, `--3d-sound`, `--reverb`), overriding the original game's read-only
+  `preferences/sound` flags (`app/sound.rs`, `sound_preference_flags`).
+- **Auto reverb (`map_sound::resolve_reverb_preset`):** When 3D sound is on, `ReverbMode::Auto`
+  (default) enables EAX reverb only for indoor/enclosed presets (`1..=14` and `21`), keeping
+  unconfigured `0` and outdoor presets (`15..=20`) dry in both Myth II and Myth III. `ReverbMode::On`
+  enables full engine EAX reverb (including Myth II's fallback to `PLAIN` for `0` and Myth III's
+  outdoor presets `15..=20`); `ReverbMode::Off` disables reverb while keeping 3D panning.
 
 What `MapSound` plays:
 - the mesh's stereo background;
@@ -111,20 +119,21 @@ it through `set_listener`.
 `mandrake_session::SoundCue`s on channel 7: `Music`, `Narration`, `Ambient`, `FadeOut { ticks }` and
 `Stop`. `MenuSound::update(now_ms)` runs fades and re-queues loops.
 
-**The Fallen Lords.** `tfl_menu_music.rs` defines `TflMusic`, and `tfl_sound.rs` defines
-`TflLevelSound`. TFL levels reuse `MapSound` with TFL's sound rules (`SoundRules::TFL`, which has
-fewer one-shot channels).
+**The Fallen Lords.** TFL menu music shares `app/menu_sound.rs` (`MenuSound`), and `tfl_sound.rs`
+defines `TflLevelSound`. TFL levels reuse `MapSound` with `[display.tfl] sound_rules` (`SoundRules::TFL`
+for TFL 1.5's 4 one-shot channels and forward listener, or Myth II's 5-channel rules by default).
 
-**Myth III.** `m3_audio.rs` handles both level audio (reusing `SoundManager` and `SharedAudio` for
-3D one-shots and ambient sound markers) and `M3MenuSound` (menu music, briefing narration, and
-epilogue tracks decoded from `movies/*.mp3` via `decode_m3_mp3` / `mandrake_audio::decode_mp3_file`,
-plus UI sound effects). See [myth3.md](myth3.md).
+**Myth III.** `m3_audio.rs` handles both level audio (reusing `SoundManager`, `resolve_reverb_preset`,
+and `SharedAudio` for 3D one-shots and ambient sound markers) and `M3MenuSound` (menu music, briefing
+narration, and epilogue tracks decoded from `movies/*.mp3` via `decode_m3_mp3` /
+`mandrake_audio::decode_mp3_file`, plus UI sound effects). See [myth3.md](myth3.md).
 
 ## Cutscenes
 
 ### mandrake-smacker
 
-`crates/mandrake-smacker` is a decoder for Smacker video (SMK2 and SMK4) with no dependencies:
+`crates/mandrake-smacker` is a pure-Rust decoder for Smacker video (SMK2 and SMK4) with zero
+workspace dependencies:
 
 - `Smacker::open(&[u8])` opens a file, and `.header()` returns the `Header` (size, `frame_count`,
   `fps()`, `audio_tracks`).
@@ -136,23 +145,39 @@ plus UI sound effects). See [myth3.md](myth3.md).
   block decode).
 - Benchmark: `cargo run --release -p mandrake-smacker --example smk-bench -- FILE.smk`.
 
+### mandrake-mov
+
+`crates/mandrake-mov` is a pure-Rust QuickTime `.mov` / ISO-BMFF cutscene decoder with zero
+workspace dependencies, used for Myth III and Myth II `.mov` cutscenes:
+
+- `Mov::open(&[u8])` parses the container (`container::MovContainer`), exposing `MovHeader` (size,
+  `frame_count`, `frame_micros`, `fps()`, `sample_rate`, `channels`) and `validate_codecs()`.
+- `.decoder()` returns a `MovDecoder` whose `next_frame()` / `next_frame_into(&mut rgba)` yields
+  `VideoFrame { index, audio: Vec<AudioChunk> }` with synchronized PCM audio chunks.
+- Modules: `bits` (MSB-first bit reader), `container` (ISO-BMFF atom/sample-table demuxer), `mp4v`
+  (MPEG-4 Part 2 Simple Profile video decoder: `headers`, `tables`, `idct`, `mc`, `yuv`), and `aac`
+  (AAC-LC and raw PCM audio decoder: `syntax`, `huffman`, `tables`, `filterbank`).
+
 ### Playback (`crates/mandrake-client/src/app/cutscene.rs`)
 
 - `Cutscene::open(game_dir, name, ...)` looks for `<game>/cutscenes/<name>` with the extensions in
-  `EXTENSIONS`. Only Smacker files play.
-- A decoder thread sends RGBA frames and sound ahead of time (`LEAD_FRAMES`).
+  `EXTENSIONS` (`["mov", "smk", "mpg"]`), playing Smacker (`.smk`) via `mandrake-smacker` and
+  QuickTime (`.mov`) via `mandrake-mov`. Myth III cutscenes from `movies/` use the same `.mov`
+  decoder.
+- A decoder thread sends RGBA frames and sound ahead of time (`LEAD_FRAMES`, scaled dynamically by
+  frame duration).
 - The first audio track is resampled to the device rate and queued on channel 7.
-- The `.smk`'s frame rate times the picture.
+- The cutscene's frame rate times the picture.
 - Any key or click skips the cutscene.
 - The picture is scaled to the window through `InterfaceScaler`, with `cutscene_filter` (FSR1 by
-  default; see [configuration.md](configuration.md#interface-interfacedefaulttoml)).
+  default; see [configuration.md](configuration.md#interface-interface)).
 - On the web there are no threads, so cutscenes are skipped.
 
 ### HD cutscenes (`app/cutscene_hd.rs`, native only)
 
 A player can provide an upscaled AV1 version of a cutscene at
-`$XDG_DATA_HOME/myth2-sourceport/cutscenes-hd/<name>.ivf`. On Windows it goes under
-`%LOCALAPPDATA%`.
+`$XDG_DATA_HOME/mandrake/cutscenes-hd/<name>.ivf` (and `cutscenes-hd/tfl/<id>.ivf` for TFL). On
+Windows it goes under `%LOCALAPPDATA%`.
 
 - **Selection.** `cutscene_hd::choose` uses the file only if it parses as IVF with codec `AV01` and
   has exactly the `.smk`'s frame count. Otherwise the `.smk` plays.

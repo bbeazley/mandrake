@@ -73,6 +73,14 @@ pub(crate) fn failed_line(error: &anyhow::Error) -> String {
     format!("{FAILED_PREFIX}{error}")
 }
 
+pub(crate) fn is_saved_line(line: &str) -> bool {
+    line.starts_with(SAVED_PREFIX)
+}
+
+pub(crate) fn failed_reason(line: &str) -> Option<&str> {
+    line.strip_prefix(FAILED_PREFIX)
+}
+
 pub(crate) fn subtitle_slug(text: &[u8]) -> String {
     let cleaned: String = text
         .iter()
@@ -253,6 +261,19 @@ fn difficulty_name(difficulty: i16) -> &'static str {
 }
 
 impl ShotInfo {
+    pub(crate) fn sampling_name(sampling: crate::ui_scale::Sampling) -> String {
+        clap::ValueEnum::to_possible_value(&sampling)
+            .map_or_else(String::new, |v| v.get_name().to_owned())
+    }
+
+    pub(crate) fn ui_scale_name(ui: crate::ui_scale::UiScale) -> Option<String> {
+        match ui.zoom {
+            Some(percent) => Some(percent.to_string()),
+            None if ui.is_scaled() => Some("768p".to_owned()),
+            None => None,
+        }
+    }
+
     pub(crate) fn name(&self) -> String {
         self.film
             .as_deref()
@@ -765,6 +786,29 @@ mod tests {
     }
 
     #[test]
+    fn the_folder_is_the_users_pictures() {
+        let dir = |e, f, h| screenshot_dir(e, f, h);
+        let home = Some("/users/u");
+        let file = "# comment\nXDG_PICTURES_DIR=\"$HOME/Bilder\"\n";
+        assert_eq!(
+            dir(None, None, home),
+            Path::new("/users/u/Pictures/Screenshots")
+        );
+        assert_eq!(
+            dir(None, Some(file), home),
+            Path::new("/users/u/Bilder/Screenshots")
+        );
+        assert_eq!(
+            dir(Some("/x"), Some(file), home),
+            Path::new("/x/Screenshots")
+        );
+        assert_eq!(
+            dir(None, Some("XDG_PICTURES_DIR=\"$HOME/\""), home),
+            Path::new("/users/u/Pictures/Screenshots")
+        );
+    }
+
+    #[test]
     fn the_sidecar_says_what_reproduces_the_view() {
         let text = shot().sidecar(Path::new("/p/a.png"));
         for line in [
@@ -892,6 +936,28 @@ mod tests {
     }
 
     #[test]
+    fn the_console_says_where_a_shot_went_and_never_names_one_after_it() {
+        let path = Path::new("/users/u/Pictures/Screenshots/le3e_t00100_120000.png");
+        assert_eq!(saved_line(path), "Screenshot saved: le3e_t00100_120000.png");
+        let error = anyhow::anyhow!("disk full").context("writing /x.png");
+        assert_eq!(failed_line(&error), "Screenshot failed: writing /x.png");
+        let line = |stamp, text: &str| ConsoleLine {
+            player: -1,
+            stamp,
+            text: text.as_bytes().to_vec(),
+        };
+        let lines = [
+            line(90, &saved_line(path)),
+            line(80, "Autosave created."),
+            line(70, "Sir, they are holding the villagers."),
+        ];
+        assert_eq!(
+            newest_subtitle(&lines).as_deref(),
+            Some(b"Sir, they are holding the villagers.".as_slice())
+        );
+    }
+
+    #[test]
     fn every_speed_of_the_table_parses_back() {
         for (index, &speed) in crate::game_speed::GAME_SPEEDS.iter().enumerate() {
             assert_eq!(
@@ -970,5 +1036,32 @@ mod tests {
             [65535, 32800, 64, 65535, 0, 0, 65535, 65535]
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shot_info_formats_sampling_and_ui_scale() {
+        use crate::ui_scale::{Sampling, UiScale, UiScaleMode};
+
+        assert_eq!(ShotInfo::sampling_name(Sampling::Software), "software");
+        assert_eq!(ShotInfo::sampling_name(Sampling::Linear), "linear");
+        assert_eq!(ShotInfo::sampling_name(Sampling::Bicubic), "bicubic");
+        assert_eq!(ShotInfo::sampling_name(Sampling::Sharp), "sharp");
+
+        let native = UiScale::new(UiScaleMode::Native, 1920, 1080);
+        assert_eq!(ShotInfo::ui_scale_name(native), None);
+
+        let scaled_768 = UiScale::new(UiScaleMode::Lines768, 1920, 1080);
+        assert_eq!(ShotInfo::ui_scale_name(scaled_768).as_deref(), Some("768p"));
+
+        let zoomed = UiScale::new(UiScaleMode::Zoom(150), 1920, 1080);
+        assert_eq!(ShotInfo::ui_scale_name(zoomed).as_deref(), Some("150"));
+
+        assert!(is_saved_line(&saved_line(Path::new("/tmp/shot.png"))));
+        assert!(!is_saved_line("Screenshot failed: disk full"));
+        assert_eq!(
+            failed_reason(&failed_line(&anyhow::anyhow!("disk full"))),
+            Some("disk full")
+        );
+        assert_eq!(failed_reason("Screenshot saved: x.png"), None);
     }
 }

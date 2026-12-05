@@ -664,6 +664,262 @@ fn update_floor_updates_smooth_floor_texture() {
     assert!((read_smooth_texel_0(&water) - 2.0).abs() < 1e-3);
 }
 
+fn sample_sub_band_lut_linear(lut: &[u16; SUB_BAND_LUT_LEN], r: f32) -> f32 {
+    let x = r.clamp(0.0, 1.0) * (SUB_BAND_LUT_LEN - 1) as f32;
+    let i0 = (x.floor() as usize).min(SUB_BAND_LUT_LEN - 1);
+    let i1 = (i0 + 1).min(SUB_BAND_LUT_LEN - 1);
+    let f = x - i0 as f32;
+    let v0 = f16_to_f32(lut[i0]);
+    let v1 = f16_to_f32(lut[i1]);
+    v0 + (v1 - v0) * f
+}
+
+#[test]
+fn sub_band_variance_lut_matches_analytical_formula() {
+    let lowest = crate::water::fft::band(crate::water::fft::CASCADES - 1).1 as f32;
+    let configs = [(0.03f32, 6.0f32), (0.015, 10.0), (0.05, 4.0), (0.5, 6.0)];
+    let winds = [0.0f64, 0.1, 0.5, 1.0, 1.5, 3.0, 6.0, 12.0, 25.0];
+    let mut max_texel_abs_err = 0.0f32;
+    let mut max_texel_rel_err = 0.0f32;
+    let mut max_interp_abs_err = 0.0f32;
+    let mut max_roughness_err = 0.0f32;
+
+    for &(min_wl, max_wl) in &configs {
+        let k_lo = std::f64::consts::TAU / f64::from(max_wl);
+        let k_hi = std::f64::consts::TAU / f64::from(min_wl);
+        let k_hi_f32 = k_hi as f32;
+        for &u in &winds {
+            let developed = crate::water::fft::developed_peak(u) as f32;
+            let saturation = crate::water::fft::saturation(u, k_lo, k_hi) as f32;
+            let u_f32 = u as f32;
+            let lut = build_sub_band_lut(u_f32, developed, saturation, lowest, k_hi_f32);
+
+            if 4.0 * k_hi_f32 <= lowest {
+                assert!(
+                    lut.iter().all(|&bits| bits == 0),
+                    "expected zero LUT when 4*k_hi <= lowest (min_wl={min_wl}, u={u})"
+                );
+                assert_eq!(
+                    sub_band_variance(developed, lowest, k_hi_f32, saturation),
+                    0.0
+                );
+                continue;
+            }
+
+            for (i, &bits) in lut.iter().enumerate() {
+                let r = i as f32 / (SUB_BAND_LUT_LEN - 1) as f32;
+                let k_p = fetch_peak_for_r(r, u_f32, developed);
+                let exact = sub_band_variance(k_p, lowest, k_hi_f32, saturation);
+                let got = f16_to_f32(bits);
+                let err = (got - exact).abs();
+                max_texel_abs_err = max_texel_abs_err.max(err);
+                if exact > 1e-4 {
+                    max_texel_rel_err = max_texel_rel_err.max(err / exact);
+                }
+            }
+
+            let mut prev = 0.0f32;
+            for step in 0..=1024 {
+                let r = step as f32 / 1024.0;
+                let k_p = fetch_peak_for_r(r, u_f32, developed);
+                let exact = sub_band_variance(k_p, lowest, k_hi_f32, saturation);
+                let got = sample_sub_band_lut_linear(&lut, r);
+                let abs_err = (got - exact).abs();
+                max_interp_abs_err = max_interp_abs_err.max(abs_err);
+                let toksvig_err = (1.0 / (1.0 + 64.0 * got) - 1.0 / (1.0 + 64.0 * exact)).abs();
+                max_roughness_err = max_roughness_err.max(toksvig_err);
+                assert!(
+                    got + 1e-5 >= prev,
+                    "LUT should be monotone non-decreasing with fetch (min_wl={min_wl}, u={u}, r={r}: {got} < {prev})"
+                );
+                prev = got;
+            }
+            let open_val = f16_to_f32(lut[SUB_BAND_LUT_LEN - 1]);
+            let dev_val = sub_band_variance(developed, lowest, k_hi_f32, saturation);
+            assert!(
+                open_val <= dev_val + 1e-4,
+                "fetch-limited variance must not exceed developed variance: {open_val} > {dev_val}"
+            );
+        }
+    }
+
+    assert!(
+        max_texel_abs_err < 5e-5,
+        "LUT texel max abs error too large: {max_texel_abs_err}"
+    );
+    assert!(
+        max_texel_rel_err < 1e-3,
+        "LUT texel max rel error too large: {max_texel_rel_err}"
+    );
+    assert!(
+        max_interp_abs_err < 2e-4,
+        "LUT interpolated max abs error too large: {max_interp_abs_err}"
+    );
+    assert!(
+        max_roughness_err < 1e-2,
+        "Toksvig roughness factor error too large: {max_roughness_err}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn set_wind_updates_sub_band_lut_for_shelter_on_and_off() {
+    use std::task::{Context, Poll, Waker};
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return v,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let read_lut = |water: &WaterShading| -> [u16; SUB_BAND_LUT_LEN] {
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Sub-Band LUT Readback"),
+            size: (SUB_BAND_LUT_LEN * 2) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &water.sub_band_lut,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((SUB_BAND_LUT_LEN * 2) as u32),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: SUB_BAND_LUT_LEN as u32,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let out = std::array::from_fn(|i| u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]));
+        drop(data);
+        staging.unmap();
+        out
+    };
+
+    let mut mesh = synthetic_mesh(8, 8, |_, _| -512);
+    mesh.cells[8 + 2].flags = 0x0800;
+    mesh.cells[8 + 2].media_height = 0;
+    let config = crate::pipeline::RenderPipelineConfig {
+        target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        width: 64,
+        height: 64,
+    };
+    let terrain = TerrainRenderer::new(&device, &queue, &config);
+    let billboards = crate::billboard::BillboardRenderer::new(&device, &queue, &config);
+    let surface = MediaSurface {
+        mesh_flags: 0,
+        wobble: MediaWobble::default(),
+    };
+
+    let shelter_on = WaterSettings {
+        wind_ripples: true,
+        shelter: true,
+        ripples: false,
+        ..Default::default()
+    };
+    let mut water_on = WaterShading::new(
+        &device,
+        &queue,
+        &terrain,
+        &mesh,
+        1.0,
+        surface,
+        &shelter_on,
+        wgpu::TextureFormat::Rgba8Unorm,
+        &billboards,
+    );
+    assert!(read_lut(&water_on).iter().all(|&b| b == 0));
+
+    water_on.set_wind(&queue, 0.0, Some([4 * 65536, 0, 0]));
+    let expected_1 = build_sub_band_lut(
+        water_on.uniforms.fetch[1],
+        water_on.uniforms.spectrum[0],
+        water_on.uniforms.spectrum[1],
+        water_on.uniforms.spectrum[2],
+        water_on.uniforms.spectrum[3],
+    );
+    assert_eq!(read_lut(&water_on), expected_1);
+    let key_1 = water_on.sub_band_key;
+    assert!(water_on.uniforms.fft[1] > 0.0);
+
+    water_on.set_wind(&queue, 0.1, Some([0, 4 * 65536, 0]));
+    assert_eq!(water_on.sub_band_key, key_1);
+
+    water_on.set_wind(&queue, 0.2, Some([24 * 65536, 0, 0]));
+    assert_ne!(water_on.sub_band_key, key_1);
+    let expected_2 = build_sub_band_lut(
+        water_on.uniforms.fetch[1],
+        water_on.uniforms.spectrum[0],
+        water_on.uniforms.spectrum[1],
+        water_on.uniforms.spectrum[2],
+        water_on.uniforms.spectrum[3],
+    );
+    assert_ne!(expected_1, expected_2);
+    assert_eq!(read_lut(&water_on), expected_2);
+
+    let shelter_off = WaterSettings {
+        wind_ripples: true,
+        shelter: false,
+        ripples: false,
+        ..Default::default()
+    };
+    let mut water_off = WaterShading::new(
+        &device,
+        &queue,
+        &terrain,
+        &mesh,
+        1.0,
+        surface,
+        &shelter_off,
+        wgpu::TextureFormat::Rgba8Unorm,
+        &billboards,
+    );
+    water_off.set_wind(&queue, 0.0, Some([10 * 65536, 0, 0]));
+    let expected_scalar = sub_band_variance(
+        water_off.uniforms.spectrum[0],
+        water_off.uniforms.spectrum[2],
+        water_off.uniforms.spectrum[3],
+        water_off.uniforms.spectrum[1],
+    );
+    assert_eq!(water_off.uniforms.fft[1], expected_scalar);
+    assert!(expected_scalar > 0.0);
+    assert!(read_lut(&water_off).iter().all(|&b| b == 0));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn enhanced_water_init_fits_in_1mb_stack() {

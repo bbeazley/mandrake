@@ -4,6 +4,7 @@ use std::sync::Arc;
 use mandrake_common::M2Error;
 
 use crate::collection::{CollectionTag, HueChange, rgb_to_hsv};
+pub use crate::crc::myth_crc32;
 use crate::header::decode_c_string;
 
 const DETAIL_COLLECTION_HEADER_SIZE: usize = 0x40;
@@ -13,6 +14,8 @@ const DETAIL_BITMAP_HEADER_SIZE: usize = 0x34;
 const MAX_BITMAPS_PER_COLLECTION: usize = 0x4000;
 const MAX_DETAIL_CANDIDATES: usize = 32;
 const MAX_BITMAP_DIM: i16 = 4096;
+const MAX_DETAIL_BITMAP_PIXELS: usize = (MAX_BITMAP_DIM as usize) * (MAX_BITMAP_DIM as usize);
+const MAX_DETAIL_COLLECTION_PIXELS: usize = 128 * 1024 * 1024;
 const COLLECTION_HEADER_SIZE: usize = 0x140;
 
 const FLAG_PROMOTE_HUE_CHANGES: u32 = 0x02;
@@ -25,16 +28,134 @@ const ENCODING_RGBA_32: i32 = 11;
 const ENCODING_RGB_24: i32 = 12;
 const ENCODING_COMPRESSED_RGBA: i32 = 14;
 
-pub fn myth_crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+struct ParsedDetailBitmap<'a> {
+    width: u16,
+    height: u16,
+    bpr: i16,
+    encoding: i32,
+    pixel_count: usize,
+    payload: &'a [u8],
+}
+
+fn max_compressed_rgba_pixels(payload_len: usize) -> usize {
+    (payload_len / 2)
+        .saturating_mul(256)
+        .saturating_add((payload_len % 2) * 255)
+}
+
+fn validate_raw_payload(
+    payload_len: usize,
+    width: usize,
+    height: usize,
+    bpr: i16,
+    bytes_per_pixel: usize,
+    index: usize,
+) -> Result<(), M2Error> {
+    let row_bytes = width
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| M2Error::TagParse(format!("d256: bitmap {index} row size overflow")))?;
+    let stride = if bpr > 0 { bpr as usize } else { row_bytes };
+    let min_bytes = (height - 1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(row_bytes))
+        .ok_or_else(|| M2Error::TagParse(format!("d256: bitmap {index} payload size overflow")))?;
+    if payload_len < min_bytes {
+        return Err(M2Error::TagParse(format!(
+            "d256: bitmap {index} truncated payload ({payload_len} < {min_bytes} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_detail_bitmap_header<'a>(
+    data: &'a [u8],
+    bref: &DetailBitmapRef,
+    index: usize,
+) -> Result<ParsedDetailBitmap<'a>, M2Error> {
+    let start = DETAIL_COLLECTION_HEADER_SIZE
+        .checked_add(bref.data_offset as usize)
+        .ok_or_else(|| M2Error::TagParse("d256: bitmap offset overflow".into()))?;
+    let end = start
+        .checked_add(bref.data_size as usize)
+        .ok_or_else(|| M2Error::TagParse("d256: bitmap end overflow".into()))?;
+    let raw = data
+        .get(start..end)
+        .ok_or_else(|| M2Error::TagParse(format!("d256: bitmap {index} data out of bounds")))?;
+    if raw.len() < DETAIL_BITMAP_HEADER_SIZE {
+        return Err(M2Error::TagParse(format!(
+            "d256: bitmap {index} shorter than header"
+        )));
+    }
+    let width_i16 = i16::from_be_bytes([raw[0x00], raw[0x01]]);
+    let height_i16 = i16::from_be_bytes([raw[0x02], raw[0x03]]);
+    let bpr = i16::from_be_bytes([raw[0x04], raw[0x05]]);
+    let flags = u16::from_be_bytes([raw[0x06], raw[0x07]]);
+    let raw_enc = u16::from_be_bytes([raw[0x10], raw[0x11]]);
+    if width_i16 <= 0
+        || width_i16 > MAX_BITMAP_DIM
+        || height_i16 <= 0
+        || height_i16 > MAX_BITMAP_DIM
+    {
+        return Err(M2Error::TagParse(format!(
+            "d256: bitmap {index} invalid dimensions {width_i16}x{height_i16}"
+        )));
+    }
+    let width = width_i16 as u16;
+    let height = height_i16 as u16;
+    let wu = usize::from(width);
+    let hu = usize::from(height);
+    let pixel_count = wu
+        .checked_mul(hu)
+        .filter(|&p| p <= MAX_DETAIL_BITMAP_PIXELS && p.checked_mul(4).is_some())
+        .ok_or_else(|| {
+            M2Error::TagParse(format!(
+                "d256: bitmap {index} dimensions {width}x{height} exceed maximum"
+            ))
+        })?;
+    let hdr_size = if flags & BITMAP_FLAG_NO_ROW_TABLE != 0 {
+        DETAIL_BITMAP_HEADER_SIZE
+    } else {
+        0x30 + hu * 4
+    };
+    let payload = raw
+        .get(hdr_size..)
+        .ok_or_else(|| M2Error::TagParse(format!("d256: bitmap {index} missing payload")))?;
+    let encoding = if flags & BITMAP_FLAG_EXTENDED_ENCODING != 0 {
+        *EXT_ENCODING_TABLE
+            .get(usize::from(raw_enc))
+            .ok_or_else(|| {
+                M2Error::TagParse(format!("d256: unsupported extended encoding {raw_enc}"))
+            })?
+    } else {
+        i32::from(raw_enc)
+    };
+
+    match encoding {
+        ENCODING_COMPRESSED_RGBA => {
+            if payload.is_empty() || max_compressed_rgba_pixels(payload.len()) < pixel_count {
+                return Err(M2Error::TagParse(format!(
+                    "d256: bitmap {index} compressed payload ({} bytes) too short for {width}x{height}",
+                    payload.len()
+                )));
+            }
+        }
+        ENCODING_RGBA_32 => validate_raw_payload(payload.len(), wu, hu, bpr, 4, index)?,
+        ENCODING_RGB_24 => validate_raw_payload(payload.len(), wu, hu, bpr, 3, index)?,
+        other => {
+            return Err(M2Error::TagParse(format!(
+                "d256: unsupported bitmap encoding {other}"
+            )));
         }
     }
-    crc
+
+    Ok(ParsedDetailBitmap {
+        width,
+        height,
+        bpr,
+        encoding,
+        pixel_count,
+        payload,
+    })
 }
 
 pub fn collection_bitmap_identities(coll_bytes: &[u8]) -> Vec<(u32, u32)> {
@@ -291,6 +412,18 @@ impl DetailCollection {
                     flags: u16::from_be_bytes([data[ro + 0x68], data[ro + 0x69]]),
                 });
             }
+            let mut total_pixels = 0usize;
+            for (i, bref) in bitmaps.iter().enumerate() {
+                let parsed = parse_detail_bitmap_header(data, bref, i)?;
+                total_pixels = total_pixels
+                    .checked_add(parsed.pixel_count)
+                    .filter(|&t| t <= MAX_DETAIL_COLLECTION_PIXELS)
+                    .ok_or_else(|| {
+                        M2Error::TagParse(format!(
+                            "d256: bitmap {i} exceeds maximum collection pixel budget"
+                        ))
+                    })?;
+            }
         }
 
         let mut hue_changes = Vec::new();
@@ -378,64 +511,32 @@ impl DetailCollection {
             .bitmaps
             .get(index)
             .ok_or_else(|| M2Error::TagParse(format!("d256: bitmap index {index} out of range")))?;
-        let start = DETAIL_COLLECTION_HEADER_SIZE
-            .checked_add(bref.data_offset as usize)
-            .ok_or_else(|| M2Error::TagParse("d256: bitmap offset overflow".into()))?;
-        let end = start
-            .checked_add(bref.data_size as usize)
-            .ok_or_else(|| M2Error::TagParse("d256: bitmap end overflow".into()))?;
-        let raw = self
-            .data
-            .get(start..end)
-            .ok_or_else(|| M2Error::TagParse(format!("d256: bitmap {index} data out of bounds")))?;
-        if raw.len() < DETAIL_BITMAP_HEADER_SIZE {
-            return Err(M2Error::TagParse(format!(
-                "d256: bitmap {index} shorter than header"
-            )));
-        }
-        let width_i16 = i16::from_be_bytes([raw[0x00], raw[0x01]]);
-        let height_i16 = i16::from_be_bytes([raw[0x02], raw[0x03]]);
-        let bpr = i16::from_be_bytes([raw[0x04], raw[0x05]]);
-        let flags = u16::from_be_bytes([raw[0x06], raw[0x07]]);
-        let raw_enc = u16::from_be_bytes([raw[0x10], raw[0x11]]);
-        if width_i16 <= 0
-            || width_i16 > MAX_BITMAP_DIM
-            || height_i16 <= 0
-            || height_i16 > MAX_BITMAP_DIM
-        {
-            return Err(M2Error::TagParse(format!(
-                "d256: bitmap {index} invalid dimensions {width_i16}x{height_i16}"
-            )));
-        }
-        let width = width_i16 as u16;
-        let height = height_i16 as u16;
-        let hdr_size = if flags & BITMAP_FLAG_NO_ROW_TABLE != 0 {
-            DETAIL_BITMAP_HEADER_SIZE
-        } else {
-            0x30 + usize::from(height) * 4
-        };
-        let payload = raw
-            .get(hdr_size..)
-            .ok_or_else(|| M2Error::TagParse(format!("d256: bitmap {index} missing payload")))?;
-        let encoding = if flags & BITMAP_FLAG_EXTENDED_ENCODING != 0 {
-            *EXT_ENCODING_TABLE
-                .get(usize::from(raw_enc))
-                .ok_or_else(|| {
-                    M2Error::TagParse(format!("d256: unsupported extended encoding {raw_enc}"))
-                })?
-        } else {
-            i32::from(raw_enc)
-        };
+        let parsed = parse_detail_bitmap_header(&self.data, bref, index)?;
+        let width = parsed.width;
+        let height = parsed.height;
 
-        let rgba = match encoding {
+        let rgba = match parsed.encoding {
             ENCODING_COMPRESSED_RGBA => {
                 let slots = build_hue_slots(self.hue_mask, coll_hue_changes, target_colors);
-                decode_compressed_rgba(payload, usize::from(width), usize::from(height), &slots)
+                decode_compressed_rgba(
+                    parsed.payload,
+                    usize::from(width),
+                    usize::from(height),
+                    &slots,
+                )
             }
-            ENCODING_RGBA_32 => {
-                decode_bgra32(payload, usize::from(width), usize::from(height), bpr)
-            }
-            ENCODING_RGB_24 => decode_rgb24(payload, usize::from(width), usize::from(height), bpr),
+            ENCODING_RGBA_32 => decode_bgra32(
+                parsed.payload,
+                usize::from(width),
+                usize::from(height),
+                parsed.bpr,
+            ),
+            ENCODING_RGB_24 => decode_rgb24(
+                parsed.payload,
+                usize::from(width),
+                usize::from(height),
+                parsed.bpr,
+            ),
             other => {
                 return Err(M2Error::TagParse(format!(
                     "d256: unsupported bitmap encoding {other}"

@@ -73,6 +73,15 @@ impl Topology {
         self.state
     }
 
+    pub fn set_join_answer_timeout(&mut self, deadline_ms: u64) {
+        if let JoinState::Waiting {
+            deadline_ms: current,
+        } = &mut self.state
+        {
+            *current = deadline_ms;
+        }
+    }
+
     pub fn set_internal_messages(&mut self, messages: Vec<Vec<u8>>) {
         self.messages = messages;
     }
@@ -514,5 +523,19 @@ mod tests {
         let mut m = Joiner::new(request(), 1, 1000);
         assert!(m.poll(5999).is_empty());
         assert_eq!(m.poll(6000), [Event::JoinTimedOut]);
+    }
+
+    #[test]
+    fn join_answer_timeout_can_be_overridden_while_waiting() {
+        let request = JoinRequest {
+            name: b"Guest".to_vec(),
+            password: Vec::new(),
+            player: PlayerData::new(b"Guest", b"Team", [0; 8]),
+        };
+        let mut j = Joiner::new_as(GameKind::Tfl, request, 1, 0);
+        j.set_join_answer_timeout_ms(200);
+        assert!(j.poll(199).is_empty());
+        assert_eq!(j.poll(200), [Event::JoinTimedOut]);
+        assert_eq!(j.join_state(), JoinState::Failed);
     }
 }

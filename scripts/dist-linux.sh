@@ -79,7 +79,8 @@ build() {
     export ZIG_GLOBAL_CACHE_DIR="$target_dir/zig-cache"
     export ZIG_LOCAL_CACHE_DIR="$target_dir/zig-cache"
     unset RUSTC_WRAPPER
-    unset NIX_LDFLAGS NIX_CFLAGS_COMPILE
+    unset NIX_LDFLAGS NIX_CFLAGS_COMPILE CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS
+    export M2_EMBED_COMMIT=1
     CARGO_TARGET_DIR="$target_dir" cargo-zigbuild rustc --locked --release -p mandrake-client \
         --bin mandrake --target "$triple.$glibc" -- -C link-arg=-Wl,--allow-shlib-undefined
     CARGO_TARGET_DIR="$target_dir" cargo-zigbuild rustc --locked --release -p mandrake-launcher \

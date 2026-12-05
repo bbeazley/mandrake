@@ -166,6 +166,13 @@ fn shade_model(in: VertexOutput, tex: vec4<f32>, apply_envmap: bool) -> vec3<f32
 }
 
 @fragment
+fn fs_main_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
+    let tex = textureSample(t_diffuse, s_diffuse, in.uv);
+    let color_srgb = shade_model(in, tex, true);
+    return scene_out(vec4<f32>(srgb_to_linear(color_srgb), 1.0));
+}
+
+@fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let tex = textureSample(t_diffuse, s_diffuse, in.uv);
     let alpha = tex.a * in.alpha * in.tint.a;

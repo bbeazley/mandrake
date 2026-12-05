@@ -251,7 +251,7 @@ impl TflLocal {
         &mut self,
         replay: &TflReplay,
         before: Option<u32>,
-        random: &mut mandrake_tag::sound_manager::LocalRandom,
+        random: &mut mandrake_common::LocalRandom,
     ) {
         if replay.tick() > self.tick + 1 {
             return;
@@ -285,7 +285,7 @@ impl TflLocal {
         eye: (i32, i32),
         in_front: &dyn Fn([i32; 3]) -> bool,
         wind: Option<[i32; 3]>,
-        between: &mut dyn FnMut(&mut mandrake_tag::sound_manager::LocalRandom),
+        between: &mut dyn FnMut(&mut mandrake_common::LocalRandom),
     ) {
         self.follow_ticks(replay, region, cells, cols, eye, in_front, wind, between);
         let sounds = self.take_sounds();
@@ -317,7 +317,7 @@ impl TflLocal {
         eye: (i32, i32),
         in_front: &dyn Fn([i32; 3]) -> bool,
         wind: Option<[i32; 3]>,
-        between: &mut dyn FnMut(&mut mandrake_tag::sound_manager::LocalRandom),
+        between: &mut dyn FnMut(&mut mandrake_common::LocalRandom),
     ) {
         let now = replay.tick();
         let Some(sim) = replay.sim() else {
@@ -387,7 +387,7 @@ impl TflLocal {
         in_front: &dyn Fn([i32; 3]) -> bool,
         wind: Option<[i32; 3]>,
         (now, ticks): (u32, i32),
-        between: &mut dyn FnMut(&mut mandrake_tag::sound_manager::LocalRandom),
+        between: &mut dyn FnMut(&mut mandrake_common::LocalRandom),
     ) {
         let cell = |col: i32, row: i32| {
             (col >= 0 && row >= 0 && col < cols)

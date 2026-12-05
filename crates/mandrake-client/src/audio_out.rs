@@ -20,7 +20,7 @@ pub struct CallbackStats {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn point_alsa_at_host_plugins() {
+pub(crate) unsafe fn point_alsa_at_host_plugins() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         if std::env::var_os("ALSA_PLUGIN_DIR").is_some() {
@@ -40,7 +40,7 @@ pub(crate) fn point_alsa_at_host_plugins() {
     });
 }
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn point_alsa_at_host_plugins() {}
+pub(crate) unsafe fn point_alsa_at_host_plugins() {}
 
 #[cfg(target_os = "linux")]
 unsafe extern "C" fn silent_alsa_error_handler(

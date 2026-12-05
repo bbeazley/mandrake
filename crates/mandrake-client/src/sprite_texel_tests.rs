@@ -1,4 +1,4 @@
-use crate::sprite_manager::{MAGENTA_ENTRY_16, keeps_color_alpha, sprite_texels};
+use crate::sprite_manager::{keeps_color_alpha, sprite_texels};
 
 fn bitmap(flags: u16, pixels: Vec<u8>) -> mandrake_tag::BitmapFrame {
     mandrake_tag::BitmapFrame {
@@ -34,16 +34,17 @@ fn a_16_bit_bitmap_keeps_its_per_pixel_opacity() {
 }
 
 #[test]
-fn index_1_of_a_raw_bitmap_is_the_key_colour() {
-    let palette = [[0, 0, 0, 0], [255, 0, 255, 255], [9, 8, 7, 255]];
-    let table = [[0, 0, 0, 0], MAGENTA_ENTRY_16, [0x900, 0x800, 0x700, 0]];
-    let raw = sprite_texels(&bitmap(1, vec![1, 2]), &palette, &table);
-    assert_eq!(raw, vec![0, 0, 0, 0, 9, 8, 7, 255]);
-    let rle = sprite_texels(&bitmap(0x44, vec![1, 2]), &palette, &table);
-    assert_eq!(&rle[..4], &[255, 0, 255, 255]);
-    let other = [[0, 0, 0, 0], [1, 2, 3, 0], [0x900, 0x800, 0x700, 0]];
-    let kept = sprite_texels(&bitmap(1, vec![1, 2]), &palette, &other);
-    assert_eq!(&kept[..4], &[255, 0, 255, 255]);
+fn raw_zero_of_uncompressed_sprite_is_transparent_and_index_1_stays_opaque() {
+    let palette = [[0, 0, 255, 0], [255, 0, 255, 255], [9, 8, 7, 255]];
+    let table = [
+        [0, 0, 0xff00, 0],
+        [0xff00, 0, 0xff00, 0],
+        [0x900, 0x800, 0x700, 0],
+    ];
+    let raw = sprite_texels(&bitmap(1, vec![0, 1, 2]), &palette, &table);
+    assert_eq!(raw, vec![0, 0, 0, 0, 255, 0, 255, 255, 9, 8, 7, 255]);
+    let rle = sprite_texels(&bitmap(0x44, vec![0, 1, 2]), &palette, &table);
+    assert_eq!(rle, vec![0, 0, 0, 0, 255, 0, 255, 255, 9, 8, 7, 255]);
 }
 
 #[test]

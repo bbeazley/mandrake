@@ -66,11 +66,15 @@ fn cutscene_name(s: &Session) -> String {
 
 fn start(catalog: Catalog, mesh: FourCC) -> Session {
     let mut s = session(catalog);
-    s.act(Action::NewGame { all_levels: true });
+    s.act(Action::NewGame {
+        all_levels: true,
+        include_secret: false,
+    });
     if mesh == FINALE {
         s.act(Action::ChooseCampaign {
             index: 1,
             all_levels: true,
+            include_secret: false,
         });
     }
     s.act(Action::ChooseLevel(mesh));

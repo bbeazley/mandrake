@@ -1,6 +1,12 @@
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use mandrake_conf::{
+    CutsceneFilterPref, EnhancedWaterPref, FirePref, FogPref, FpsCapPref, HdrPref, MenuArtPref,
+    PreferencesPreset, PreferencesState, ReverbPref, SamplingPref, SpriteFilterPref,
+    TflSelectionPref, TflSoundRulesPref, TflStatusBarPref, UiFilterPref, UiScalePref,
+};
 use mandrake_launcher::app::LauncherTab;
 use mandrake_launcher::controls::{
     CapsLockOption, ControlAction, ControlsProfile, ControlsSet, HorizMouseMovementOption,
@@ -8,8 +14,8 @@ use mandrake_launcher::controls::{
     binding_from_egui_key, egui_key_to_myth_key, format_binding_list, read_controls_set,
     write_controls_set,
 };
-use mandrake_launcher::folders::GlobalGameFolders;
-use mandrake_launcher::launch::run_mandrake_blocking;
+use mandrake_launcher::folders::{FolderValidation, GlobalGameFolders};
+use mandrake_launcher::launch::{resolve_mandrake_binary_from, run_mandrake_blocking};
 use mandrake_launcher::launcher_state::LauncherState;
 use mandrake_launcher::per_map::{
     AppendBlockResult, MapEntry, PerMapBlockKind, PerMapGame, SHIPPED_DEFAULT_CONF_TOML,
@@ -22,13 +28,10 @@ use mandrake_launcher::presets::{
 use mandrake_launcher::toml_patch::{
     compute_configured_water_maps, extract_display_water_maps, parse_resolution_scale_str,
     read_preferences, read_resolution_scale, shipped_water_map_ids, write_preferences,
-    write_preferences_with_resolution_scale, write_resolution_scale,
+    write_resolution_scale,
 };
-use mandrake_launcher::user_dirs::{APP_DIR, DEFAULT_CONF_NAME};
-use mandrake_session::{
-    CutsceneFilterPref, EnhancedWaterPref, FogPref, FpsCapPref, HdrPref, MenuArtPref,
-    PreferencesPreset, PreferencesState, SamplingPref, SpriteFilterPref, TflSelectionPref,
-    TflSoundRulesPref, TflStatusBarPref, UiFilterPref, UiScalePref,
+use mandrake_launcher::user_dirs::{
+    APP_DIR, DEFAULT_CONF_NAME, config_base_from, expand_game_folder, os_config_dir,
 };
 use mandrake_tag::tfl::Game;
 
@@ -43,6 +46,31 @@ fn temp_dir(label: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp test dir");
     dir
+}
+
+fn minimal_dng2_header() -> Vec<u8> {
+    let mut bytes = vec![0u8; 128];
+    bytes[0..2].copy_from_slice(&2u16.to_be_bytes());
+    bytes[124..128].copy_from_slice(b"dng2");
+    bytes
+}
+
+fn minimal_gor_archive() -> Vec<u8> {
+    let mut out = vec![0u8; 0x80];
+    out[0x00..0x02].copy_from_slice(&1u16.to_be_bytes());
+    out[0x02..0x04].copy_from_slice(&1u16.to_be_bytes());
+    out[0x28..0x2c].copy_from_slice(&0x80u32.to_be_bytes());
+    out[0x2c..0x2e].copy_from_slice(&1u16.to_be_bytes());
+    out[0x2e..0x30].copy_from_slice(&64u16.to_be_bytes());
+
+    let mut tag_hdr = vec![0u8; 64];
+    tag_hdr[0x20..0x24].copy_from_slice(b"mesh");
+    tag_hdr[0x24..0x28].copy_from_slice(b"00tm");
+    tag_hdr[0x30..0x34].copy_from_slice(&0x80u32.to_be_bytes());
+    tag_hdr[0x34..0x38].copy_from_slice(&0u32.to_be_bytes());
+    tag_hdr[0x3c..0x40].copy_from_slice(b"myth");
+    out.extend_from_slice(&tag_hdr);
+    out
 }
 
 #[test]
@@ -193,12 +221,14 @@ fullscreen = true
     let prefs = PreferencesState {
         fullscreen: false,
         ui_scale: UiScalePref::Pct150,
+        resolution_scale_pct: 125,
         ui_filter: UiFilterPref::Sharp,
         sprite_filter: SpriteFilterPref::Lanczos2,
         sampling: SamplingPref::Bicubic,
         lighting: false,
         fog: FogPref::Engine,
         enhanced_water: EnhancedWaterPref::AllMaps,
+        fire: FirePref::Enhanced,
         detail_textures: true,
         hd_sprites: true,
         detail_shadows: false,
@@ -207,6 +237,8 @@ fullscreen = true
         hdr: HdrPref::On,
         ten_bit: false,
         master_volume_pct: 125,
+        sound_3d: false,
+        reverb: ReverbPref::On,
         tfl_sound_rules: TflSoundRulesPref::Tfl,
         control_bar: true,
         menu_art: MenuArtPref::Stock,
@@ -218,7 +250,6 @@ fullscreen = true
         tfl_sprite_interpolation: false,
         tfl_hover_frames: false,
         m3_ragdolls: true,
-        controls: Default::default(),
     };
 
     let patched = write_preferences(original, &prefs).expect("write preferences");
@@ -303,6 +334,7 @@ darkness = 0.7
     let shipped = shipped_per_map_defaults();
     assert!(shipped.contains("[fog.default]"));
     assert!(shipped.contains("[lighting.map.cr01]"));
+    assert!(shipped.contains("[lighting.map.sg10]"));
     assert!(shipped.contains("[water.map.85tl]"));
     assert!(validate_per_map_toml(&shipped).is_ok());
 }
@@ -375,6 +407,92 @@ darkness = 0.7
 
     let re_extracted = extract_per_map_toml(&merged);
     assert!(validate_per_map_toml(&re_extracted).is_ok());
+}
+
+#[test]
+fn launcher_state_and_binary_resolution_and_user_dirs() {
+    let dir = temp_dir("state-and-bin");
+
+    let state = LauncherState {
+        game: Game::Tfl,
+        preset: PresetId::Custom("my-tfl".to_owned()),
+        myth2_preset: None,
+        tfl_preset: None,
+        myth3_preset: None,
+        extra_args: "--mesh 03di".to_owned(),
+    };
+    state.save(&dir).expect("save launcher.toml");
+    let loaded = LauncherState::load(&dir);
+    assert_eq!(loaded, state);
+
+    let sibling_dir = dir.join("bin");
+    std::fs::create_dir_all(&sibling_dir).unwrap();
+    let bin_name = if cfg!(windows) {
+        "mandrake.exe"
+    } else {
+        "mandrake"
+    };
+    let sibling_mandrake = sibling_dir.join(bin_name);
+    std::fs::write(&sibling_mandrake, b"").unwrap();
+    let fake_launcher = sibling_dir.join("mandrake-launcher");
+
+    assert_eq!(
+        resolve_mandrake_binary_from(
+            Some(std::ffi::OsStr::new("/override/mandrake")),
+            Some(&fake_launcher),
+            None
+        ),
+        PathBuf::from("/override/mandrake")
+    );
+    assert_eq!(
+        resolve_mandrake_binary_from(None, Some(&fake_launcher), None),
+        sibling_mandrake
+    );
+
+    let env = |vars: &[(&str, &str)]| {
+        let owned: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |name: &str| {
+            owned
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| OsString::from(v))
+        }
+    };
+    assert_eq!(APP_DIR, "mandrake");
+    assert_eq!(
+        os_config_dir().and_then(|p| p.file_name().map(|n| n.to_os_string())),
+        Some(OsString::from("mandrake"))
+    );
+    assert_eq!(
+        config_base_from(
+            env(&[("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/users/u")]),
+            false
+        )
+        .map(|p| p.join(APP_DIR)),
+        Some(PathBuf::from("/xdg/mandrake"))
+    );
+    assert_eq!(
+        config_base_from(env(&[("HOME", "/users/u")]), false).map(|p| p.join(APP_DIR)),
+        Some(PathBuf::from("/users/u/.config/mandrake"))
+    );
+    assert_eq!(
+        config_base_from(env(&[("APPDATA", "C:\\Users\\u\\AppData\\Roaming")]), true)
+            .map(|p| p.join(APP_DIR)),
+        Some(PathBuf::from("C:\\Users\\u\\AppData\\Roaming").join("mandrake"))
+    );
+    assert_eq!(
+        expand_game_folder(
+            "~/Myth 2",
+            Some(Path::new("/cfg")),
+            Some(Path::new("/users/u"))
+        ),
+        PathBuf::from("/users/u/Myth 2")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -914,7 +1032,7 @@ fn configured_water_maps_derived_from_shipped_preset_and_per_map_edits() {
     );
 
     let saved_prefs = store
-        .save_custom_preferences("water-test", &loaded.preferences, 100)
+        .save_custom_preferences("water-test", &loaded.preferences)
         .expect("save prefs");
     assert_eq!(
         extract_display_water_maps(&saved_prefs),
@@ -952,7 +1070,7 @@ turbidity = 1.2
     let mut all_maps = loaded.preferences.clone();
     all_maps.enhanced_water = EnhancedWaterPref::AllMaps;
     let saved_all = store
-        .save_custom_preferences("water-test", &all_maps, 100)
+        .save_custom_preferences("water-test", &all_maps)
         .expect("save all maps");
     assert!(extract_display_water_maps(&saved_all).is_empty());
 
@@ -1022,27 +1140,28 @@ name = \"Player\"
     let clamped_lo = write_resolution_scale(&updated, 5).expect("clamp low");
     assert_eq!(read_resolution_scale(&clamped_lo), 25);
 
-    let prefs = read_preferences(original).expect("read prefs");
-    let round_trip =
-        write_preferences_with_resolution_scale(original, &prefs, 200).expect("write with scale");
+    let mut prefs = read_preferences(original).expect("read prefs");
+    assert_eq!(prefs.resolution_scale_pct, 75);
+    prefs.resolution_scale_pct = 200;
+    let round_trip = write_preferences(original, &prefs).expect("write with scale");
     assert!(round_trip.contains("resolution_scale = 200"));
     assert_eq!(read_resolution_scale(&round_trip), 200);
     assert_eq!(read_preferences(&round_trip).expect("reload"), prefs);
 
     let dir = temp_dir("res-scale-clone");
     let mut store = PresetStore::discover(dir.clone());
+    prefs.resolution_scale_pct = 150;
     let cloned = store
-        .clone_preset_with_scale(
+        .clone_preset(
             &PresetId::Shipped(ShippedPreset::ModernRetro),
             "ssaa-preset",
             Some(&prefs),
-            Some(150),
             None,
             None,
         )
         .expect("clone with scale");
     let loaded = store.load(&cloned).expect("load cloned");
-    assert_eq!(loaded.resolution_scale_pct, 150);
+    assert_eq!(loaded.preferences.resolution_scale_pct, 150);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1081,6 +1200,84 @@ fn launcher_upgrade_migrates_legacy_config_presets_and_game_folders() {
     assert!(store.custom_names().iter().any(|n| n == "my-setup"));
     assert!(current.join("m3-saves").join("Save 1").is_file());
     assert!(current.join("m3-recordings").join("Film 1").is_file());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn global_game_folders_caches_validation_with_zero_per_frame_rescans() {
+    let base = temp_dir("cached-validation");
+    let cfg_dir = base.join("config");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+
+    let m2_dir = base.join("Myth II");
+    std::fs::create_dir_all(m2_dir.join("tags")).unwrap();
+    let m2_small = m2_dir.join("tags").join("small install");
+    std::fs::write(&m2_small, minimal_dng2_header()).unwrap();
+
+    let tfl_dir = base.join("Myth_TFL");
+    std::fs::create_dir_all(tfl_dir.join("tags")).unwrap();
+    let tfl_gor = tfl_dir.join("tags").join("TAGS.GOR");
+    std::fs::write(&tfl_gor, minimal_gor_archive()).unwrap();
+
+    let m3_dir = base.join("Myth III");
+    std::fs::create_dir_all(m3_dir.join("tags")).unwrap();
+    let m3_small = m3_dir.join("tags").join("small.tag");
+    std::fs::write(&m3_small, minimal_dng2_header()).unwrap();
+
+    let mut folders = GlobalGameFolders::load(&cfg_dir);
+    folders.set_dir(&cfg_dir, Game::Myth2, &m2_dir).unwrap();
+    folders.set_dir(&cfg_dir, Game::Tfl, &tfl_dir).unwrap();
+    folders.set_dir(&cfg_dir, Game::Myth3, &m3_dir).unwrap();
+
+    assert!(folders.validation(Game::Myth2).is_valid());
+    assert!(folders.validation(Game::Tfl).is_valid());
+    assert!(folders.validation(Game::Myth3).is_valid());
+
+    std::fs::remove_file(&m2_small).unwrap();
+    std::fs::remove_file(&tfl_gor).unwrap();
+    std::fs::remove_file(&m3_small).unwrap();
+
+    for _ in 0..10 {
+        assert!(folders.validation(Game::Myth2).is_valid());
+        assert!(folders.validation(Game::Tfl).is_valid());
+        assert!(folders.validation(Game::Myth3).is_valid());
+    }
+
+    folders.refresh_validation(Game::Tfl);
+    assert!(matches!(
+        folders.validation(Game::Tfl),
+        FolderValidation::Invalid { .. }
+    ));
+    assert!(folders.validation(Game::Myth2).is_valid());
+    assert!(folders.validation(Game::Myth3).is_valid());
+
+    folders.refresh_auto_detect();
+    assert!(matches!(
+        folders.validation(Game::Myth2),
+        FolderValidation::Invalid { .. }
+    ));
+    assert!(matches!(
+        folders.validation(Game::Tfl),
+        FolderValidation::Invalid { .. }
+    ));
+    assert!(matches!(
+        folders.validation(Game::Myth3),
+        FolderValidation::Invalid { .. }
+    ));
+
+    std::fs::write(&m3_small, minimal_dng2_header()).unwrap();
+    folders.set_dir(&cfg_dir, Game::Myth3, &m3_dir).unwrap();
+    assert!(folders.validation(Game::Myth3).is_valid());
+
+    let cfg_entries: Vec<String> = std::fs::read_dir(&cfg_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        cfg_entries.iter().all(|name| !name.ends_with(".tmp")),
+        "unexpected temp file in config dir: {cfg_entries:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }

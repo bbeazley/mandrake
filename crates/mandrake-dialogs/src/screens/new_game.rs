@@ -403,6 +403,7 @@ impl OpenScreen for Open {
                         frame.out.actions.push(Action::ChooseCampaign {
                             index: index as usize,
                             all_levels: frame.input.shift_held,
+                            include_secret: frame.input.shift_held && frame.input.ctrl_held,
                         });
                     }
                 }

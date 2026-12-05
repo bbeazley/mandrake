@@ -31,7 +31,6 @@ use tfl_menu::{ProgressFile, TflLaunch, TflMovie};
 use tracing::info;
 #[cfg(not(target_arch = "wasm32"))]
 use winit::event::{ElementState, WindowEvent};
-use winit::event_loop::{ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
 
 use super::game_scene::*;
@@ -46,16 +45,15 @@ pub(crate) fn opens_menus(args: &Args) -> bool {
 pub(super) const NETWORK_GAME_MODE: i16 = 1;
 
 pub(crate) fn run_tfl(args: &Args, game_dir: &std::path::Path) -> anyhow::Result<()> {
+    if args.capture_spec().is_none() && args.screenshot.is_none() && opens_menus(args) {
+        return run_window(args, None, None, None);
+    }
     let map = load_tfl_map(game_dir, args.replay.as_deref(), args.mesh.as_deref())?;
     if let Some(spec) = args.capture_spec() {
         return super::headless::capture_tfl_video(&map, game_dir, args, &spec);
     }
     let Some(out) = args.screenshot.as_deref() else {
-        let replay = if opens_menus(args) {
-            None
-        } else {
-            TflReplay::new(game_dir, &map)
-        };
+        let replay = TflReplay::new(game_dir, &map);
         return run_tfl_window(args, map, replay);
     };
     super::headless::run_tfl_headless(args, game_dir, &map, out)
@@ -66,7 +64,7 @@ pub(crate) fn run_tfl_window(
     map: TflMap,
     replay: Option<TflReplay>,
 ) -> anyhow::Result<()> {
-    run_window(args, map, replay, None)
+    run_window(args, Some(map), replay, None)
 }
 
 pub(crate) fn run_tfl_net_window(
@@ -76,19 +74,17 @@ pub(crate) fn run_tfl_net_window(
 ) -> anyhow::Result<()> {
     let mut net = net;
     let (map, replay) = net.load(game_dir)?;
-    run_window(args, map, replay, Some(Box::new(net)))
+    run_window(args, Some(map), replay, Some(Box::new(net)))
 }
 
 pub(super) fn run_window(
     args: &Args,
-    map: TflMap,
+    map: Option<TflMap>,
     replay: Option<TflReplay>,
     net: Option<Box<crate::tfl_net::TflNetWindow>>,
 ) -> anyhow::Result<()> {
-    let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
     let (controls, _) = crate::controls::tfl::load(args.conf.as_deref());
-    let mut host = crate::app::shell::ShellHost::new(args.clone());
+    let host = crate::app::shell::ShellHost::new(args.clone());
     let interp = host.view().sprite_interpolation;
     crate::sprite_interp::install(interp);
     println!(
@@ -96,22 +92,13 @@ pub(super) fn run_window(
         if interp { "on" } else { "off" },
         crate::sprite_interp::cache_dir("tfl").map_or("none".into(), |d| d.display().to_string())
     );
-    let scene = host.make_scene(
-        |args, setup| {
-            let mut app = TflApp::new(args, setup, map, replay, controls.clone())?;
-            if let Some(net) = net {
-                app.start_network_game(net);
-            }
-            Ok(Box::new(app))
-        },
-        controls.clone(),
-    )?;
-    let shell = crate::app::shell::Shell::new(host, scene);
-    let shell = crate::app::shell::run_event_loop(event_loop, shell)?;
-    match shell.and_then(|mut s| s.take_failure()) {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+    host.run_scene(controls.clone(), |args, setup| {
+        let mut app = TflApp::new(args, setup, map, replay, controls)?;
+        if let Some(net) = net {
+            app.start_network_game(net);
+        }
+        Ok(Box::new(app))
+    })
 }
 
 pub(super) fn tfl_cursor_from_archive(archive: &mandrake_tag::TagArchive) -> Option<CursorBitmap> {
@@ -161,13 +148,19 @@ impl Menus {
         audio: Option<AudioLink>,
         tfl_tags: Option<std::sync::Arc<mandrake_tag::TagArchive>>,
     ) -> anyhow::Result<Self> {
-        let (mut session, progress) = tfl_menu::open_session(
+        let archive = match tfl_tags {
+            Some(tags) => tags,
+            None => std::sync::Arc::new(
+                mandrake_tag::tag_files::open_tfl_tags(game_dir)
+                    .map_err(|e| anyhow::anyhow!("TFL tags in {}: {e}", game_dir.display()))?,
+            ),
+        };
+        let (mut session, progress) = tfl_menu::open_session_with_archive(
             game_dir,
+            std::sync::Arc::clone(&archive),
             tfl_live::our_films_dir(),
             crate::user_dirs::config_file(tfl_menu::TFL_PROGRESS_FILE),
-        )?;
-        let archive = mandrake_tag::tag_files::open_tfl_tags(game_dir)
-            .map_err(|e| anyhow::anyhow!("TFL tags in {}: {e}", game_dir.display()))?;
+        );
         println!(
             "TFL menus: the main menu (the splash and the intro aren't shown: TFL 1.5 goes \
              straight to the main menu on this install)"
@@ -198,16 +191,9 @@ impl Menus {
         }
         tfl_menu::list_saves(&mut session, tfl_live::save::saves_dir().as_deref());
         let pending = tfl_menu::take_launch(&mut session, progress.as_ref());
-        let dialogs = TflDialogs::new(archive);
-        let net_tags = match tfl_tags {
-            Some(tags) => tags,
-            None => std::sync::Arc::new(
-                mandrake_tag::tag_files::open_tfl_tags(game_dir)
-                    .map_err(|e| anyhow::anyhow!("TFL tags in {}: {e}", game_dir.display()))?,
-            ),
-        };
+        let dialogs = TflDialogs::with_shared_archive(std::sync::Arc::clone(&archive));
         let net = crate::tfl_net::menu::TflMenuNet::new(
-            net_tags,
+            std::sync::Arc::clone(&archive),
             true,
             crate::settings::user_settings_path(),
         );
@@ -217,8 +203,7 @@ impl Menus {
             dialogs,
             sound: MenuSound::tfl(
                 audio,
-                mandrake_tag::tag_files::open_tfl_tags(game_dir)
-                    .map_err(|e| anyhow::anyhow!("TFL tags in {}: {e}", game_dir.display()))?,
+                archive,
                 crate::clock::SystemTime::now()
                     .duration_since(crate::clock::UNIX_EPOCH)
                     .map_or(0, |d| d.subsec_nanos()),
@@ -335,6 +320,7 @@ impl Menus {
             events: &self.events,
             now_ms,
             shift: self.modifiers.shift_key(),
+            ctrl: self.modifiers.control_key(),
             g_held: self.g_held,
             music_busy: self.sound.busy(),
         };
@@ -389,6 +375,17 @@ pub(super) struct SpriteCacheOverlay {
     pub(super) is_integrated_or_cpu: bool,
 }
 
+pub(super) struct QuitDialogCache {
+    dialog: Option<TflQuitDialog>,
+    tags: Option<std::sync::Arc<mandrake_tag::TagArchive>>,
+}
+
+impl QuitDialogCache {
+    fn new(tags: Option<std::sync::Arc<mandrake_tag::TagArchive>>) -> Self {
+        Self { dialog: None, tags }
+    }
+}
+
 pub(crate) struct TflApp {
     pub(super) args: Args,
     pub(super) view: ViewSettings,
@@ -413,11 +410,12 @@ pub(crate) struct TflApp {
     pub(super) cutscene_filter: InterfaceFilter,
     pub(super) ui_filter: Option<UiFilter>,
     pub(super) wheel: crate::controls::WheelState,
+    pub(super) wheel_notches: crate::app::input::WheelNotches,
     pub(super) last_tick: Instant,
     pub(super) started: Instant,
     pub(super) parts: Option<tfl_frame_parts::FrameParts>,
     pub(super) tfl_tags: Option<std::sync::Arc<mandrake_tag::TagArchive>>,
-    pub(super) quit_cache: Option<TflQuitDialog>,
+    pub(super) quit_cache: QuitDialogCache,
     pub(super) held_actions: Vec<u16>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) sprite_gen: Option<SpriteCacheOverlay>,
@@ -425,23 +423,27 @@ pub(crate) struct TflApp {
 
 impl TflApp {
     pub(super) fn open_quit_dialog(
-        cache: &mut Option<TflQuitDialog>,
+        cache: &mut QuitDialogCache,
         dir: Option<std::path::PathBuf>,
     ) -> Option<TflQuitDialog> {
-        if let Some(quit) = cache.take() {
+        if let Some(quit) = cache.dialog.take() {
             return Some(quit);
         }
-        dir.and_then(|d| mandrake_tag::tag_files::open_tfl_tags(&d).ok())
-            .and_then(TflQuitDialog::open)
+        if let Some(tags) = cache.tags.as_ref() {
+            return TflQuitDialog::open_shared(std::sync::Arc::clone(tags));
+        }
+        let tags = dir
+            .and_then(|d| mandrake_tag::tag_files::open_tfl_tags(&d).ok())
+            .map(std::sync::Arc::new)?;
+        let quit = TflQuitDialog::open_shared(std::sync::Arc::clone(&tags));
+        cache.tags = Some(tags);
+        quit
     }
 
-    pub(super) fn close_quit_dialog(
-        cache: &mut Option<TflQuitDialog>,
-        quit: &mut Option<TflQuitDialog>,
-    ) {
+    pub(super) fn close_quit_dialog(cache: &mut QuitDialogCache, quit: &mut Option<TflQuitDialog>) {
         if let Some(mut dialog) = quit.take() {
             dialog.frame_screen(&mandrake_session::Screen::Playing { overlay: None }, &[], 0);
-            *cache = Some(dialog);
+            cache.dialog = Some(dialog);
         }
     }
 
@@ -454,10 +456,11 @@ impl TflApp {
     pub(super) fn new(
         args: &Args,
         setup: SceneSetup,
-        map: TflMap,
+        map: impl Into<Option<TflMap>>,
         replay: Option<TflReplay>,
         controls: Controls,
     ) -> anyhow::Result<Self> {
+        let map: Option<TflMap> = map.into();
         let game_dir = crate::tfl_game::chosen_game(args).1;
         let tfl_tags = game_dir
             .as_deref()
@@ -496,8 +499,10 @@ impl TflApp {
                 None,
             )
         } else if defer_game {
+            let map = map.ok_or_else(|| anyhow::anyhow!("TFL: no map loaded"))?;
             (None, None, Some((map, replay)))
         } else {
+            let map = map.ok_or_else(|| anyhow::anyhow!("TFL: no map loaded"))?;
             (
                 None,
                 Some(GameView::new_with_tags(
@@ -554,13 +559,14 @@ impl TflApp {
             ui_filter: setup.view.ui_filter,
             view: setup.view,
             wheel: Default::default(),
+            wheel_notches: Default::default(),
             last_tick: Instant::now(),
             started: Instant::now(),
             parts: args
                 .frame_budget
                 .map(|s| tfl_frame_parts::FrameParts::new(s, args.frame_budget_wait)),
+            quit_cache: QuitDialogCache::new(tfl_tags.clone()),
             tfl_tags,
-            quit_cache: None,
             held_actions: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             sprite_gen,
@@ -739,6 +745,7 @@ impl TflApp {
                     events: &[],
                     now_ms,
                     shift: false,
+                    ctrl: false,
                     g_held: false,
                     music_busy: false,
                 };
@@ -1354,7 +1361,7 @@ impl TflApp {
     pub(super) fn net_trade_frame(
         game: &mut GameView,
         args: &Args,
-        quit_cache: &mut Option<TflQuitDialog>,
+        quit_cache: &mut QuitDialogCache,
         now: u64,
     ) -> bool {
         use mandrake_session::net::NetEvent;
@@ -1784,4 +1791,34 @@ pub(super) fn draw_quit(
         (target, size),
         (gpu.menu_filter, gpu.ui),
     );
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn tfl_non_menu_startup_requires_map() {
+        let args = Args::parse_from([
+            "mandrake",
+            "--game",
+            "tfl",
+            "--mesh",
+            "01",
+            "--tfl-data",
+            "/nonexistent",
+        ]);
+        assert!(!opens_menus(&args));
+        let setup = SceneSetup {
+            audio: None,
+            view: ViewSettings::of(&args),
+            menu_filter: InterfaceFilter::Nearest,
+            cutscene_filter: InterfaceFilter::Nearest,
+        };
+        let err = TflApp::new(&args, setup, None, None, Controls::default())
+            .err()
+            .expect("non-menu startup without map must error");
+        assert!(err.to_string().contains("no map loaded"), "{err}");
+    }
 }

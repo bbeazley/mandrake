@@ -139,6 +139,15 @@ impl WorldView {
         self.units.get(i)
     }
 
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub fn monster(&self, id: u32) -> Option<&DrawnObject> {
+        let i = self
+            .monsters
+            .binary_search_by_key(&id, |o| o.monster.map_or(u32::MAX, |m| m.id))
+            .ok()?;
+        self.monsters.get(i)
+    }
+
     pub fn ground_point(&self, xz: [f32; 2]) -> (i32, i32) {
         let one = mandrake_tag::MarkerEntry::WORLD_ONE;
         (

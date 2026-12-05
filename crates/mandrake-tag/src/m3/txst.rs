@@ -1,6 +1,9 @@
 use mandrake_common::M2Error;
 
-use crate::m3::jpeg::{decode_jfif_luma, decode_jfif_rgb, decode_jfif_rgba};
+use crate::m3::jpeg::{
+    decode_jfif_luma, decode_jfif_rgb, decode_jfif_rgba, encode_jfif_luma, encode_jfif_rgb,
+};
+use crate::m3::mesh::M3_MAX_SUBMESH_DIM;
 use crate::parse::{be_u16, be_u32};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -299,6 +302,89 @@ impl TxstTexture {
             ))),
         }
     }
+
+    pub fn encode_jpeg_rgb(
+        width: u16,
+        height: u16,
+        rgb: &[u8],
+        quality: u8,
+    ) -> Result<Self, M2Error> {
+        let data = encode_jfif_rgb(width, height, rgb, quality)?;
+        Ok(Self {
+            format: TxstFormat::JpegRgb,
+            flags: 0,
+            width,
+            height,
+            metadata: [0; 3],
+            data,
+        })
+    }
+
+    pub fn encode_jpeg_rgba(
+        width: u16,
+        height: u16,
+        rgba: &[u8],
+        quality: u8,
+    ) -> Result<Self, M2Error> {
+        let pixel_count = usize::from(width)
+            .checked_mul(usize::from(height))
+            .ok_or_else(|| M2Error::TagParse("txst encode pixel count overflow".to_string()))?;
+        let expected = pixel_count
+            .checked_mul(4)
+            .ok_or_else(|| M2Error::TagParse("txst encode rgba size overflow".to_string()))?;
+        if rgba.len() != expected {
+            return Err(M2Error::TagParse(format!(
+                "txst encode_jpeg_rgba length {} != expected {expected}",
+                rgba.len()
+            )));
+        }
+        let mut rgb = Vec::with_capacity(pixel_count * 3);
+        let mut alpha = Vec::with_capacity(pixel_count);
+        for px in rgba.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&px[0..3]);
+            alpha.push(px[3]);
+        }
+        let rgb_jfif = encode_jfif_rgb(width, height, &rgb, quality)?;
+        let alpha_jfif = encode_jfif_luma(width, height, &alpha, quality)?;
+        if rgb_jfif.len() > 0x00ff_ffff {
+            return Err(M2Error::TagParse(format!(
+                "txst JpegRgba RGB payload {} exceeds 24-bit length limit",
+                rgb_jfif.len()
+            )));
+        }
+        let rgb_len = rgb_jfif.len() as u32;
+        let mut data = Vec::with_capacity(3 + rgb_jfif.len() + alpha_jfif.len());
+        data.push(((rgb_len >> 16) & 0xff) as u8);
+        data.push(((rgb_len >> 8) & 0xff) as u8);
+        data.push((rgb_len & 0xff) as u8);
+        data.extend_from_slice(&rgb_jfif);
+        data.extend_from_slice(&alpha_jfif);
+        Ok(Self {
+            format: TxstFormat::JpegRgba,
+            flags: 0,
+            width,
+            height,
+            metadata: [0; 3],
+            data,
+        })
+    }
+
+    pub fn encode_jpeg_luma(
+        width: u16,
+        height: u16,
+        luma: &[u8],
+        quality: u8,
+    ) -> Result<Self, M2Error> {
+        let data = encode_jfif_luma(width, height, luma, quality)?;
+        Ok(Self {
+            format: TxstFormat::Jpeg8,
+            flags: 0,
+            width,
+            height,
+            metadata: [0; 3],
+            data,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,7 +426,7 @@ impl TxstTag {
             let ref_off = 4 + i * Self::STACK_REF_SIZE;
             let offset = be_u32(data, ref_off).unwrap() as usize;
             let size = be_u32(data, ref_off + 4).unwrap() as usize;
-            let flags = be_u16(data, ref_off + 10).unwrap();
+            let flags = be_u16(data, ref_off + 8).unwrap();
             let end = offset
                 .checked_add(size)
                 .ok_or_else(|| M2Error::TagParse(format!("txst stack {i} range overflow")))?;
@@ -416,6 +502,372 @@ impl TxstTag {
 
         Ok(Self { stacks })
     }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, M2Error> {
+        let stack_count = u16::try_from(self.stacks.len()).map_err(|_| {
+            M2Error::TagParse(format!(
+                "txst stack count {} exceeds u16",
+                self.stacks.len()
+            ))
+        })?;
+
+        let header_and_refs = 4usize
+            .checked_add(self.stacks.len() * Self::STACK_REF_SIZE)
+            .ok_or_else(|| M2Error::TagParse("txst header size overflow".to_string()))?;
+
+        let mut stack_blobs = Vec::with_capacity(self.stacks.len());
+        let mut total_size = header_and_refs;
+
+        for (i, stack) in self.stacks.iter().enumerate() {
+            let tex_count = u16::try_from(stack.textures.len()).map_err(|_| {
+                M2Error::TagParse(format!(
+                    "txst stack {i} texture count {} exceeds u16",
+                    stack.textures.len()
+                ))
+            })?;
+            let tex_headers_end = 4usize
+                .checked_add(stack.textures.len() * TxstTexture::HEADER_SIZE)
+                .ok_or_else(|| M2Error::TagParse(format!("txst stack {i} header size overflow")))?;
+            let payload_total: usize = stack.textures.iter().map(|t| t.data.len()).sum();
+            let stack_len = tex_headers_end
+                .checked_add(payload_total)
+                .ok_or_else(|| M2Error::TagParse(format!("txst stack {i} size overflow")))?;
+            u32::try_from(stack_len)
+                .map_err(|_| M2Error::TagParse(format!("txst stack {i} exceeds u32")))?;
+
+            let mut blob = Vec::with_capacity(stack_len);
+            blob.extend_from_slice(&tex_count.to_be_bytes());
+            blob.extend_from_slice(&0u16.to_be_bytes());
+
+            let mut tex_offset = tex_headers_end;
+            for (j, tex) in stack.textures.iter().enumerate() {
+                let off_u32 = u32::try_from(tex_offset).map_err(|_| {
+                    M2Error::TagParse(format!("txst stack {i} tex {j} offset exceeds u32"))
+                })?;
+                let len_u32 = u32::try_from(tex.data.len()).map_err(|_| {
+                    M2Error::TagParse(format!("txst stack {i} tex {j} length exceeds u32"))
+                })?;
+                blob.extend_from_slice(&off_u32.to_be_bytes());
+                blob.extend_from_slice(&len_u32.to_be_bytes());
+                blob.extend_from_slice(&tex.format.to_raw().to_be_bytes());
+                blob.extend_from_slice(&tex.flags.to_be_bytes());
+                blob.extend_from_slice(&tex.width.to_be_bytes());
+                blob.extend_from_slice(&tex.height.to_be_bytes());
+                for word in tex.metadata {
+                    blob.extend_from_slice(&word.to_be_bytes());
+                }
+                tex_offset += tex.data.len();
+            }
+            for tex in &stack.textures {
+                blob.extend_from_slice(&tex.data);
+            }
+            debug_assert_eq!(blob.len(), stack_len);
+
+            total_size = total_size
+                .checked_add(stack_len)
+                .ok_or_else(|| M2Error::TagParse("txst total size overflow".to_string()))?;
+            stack_blobs.push(blob);
+        }
+
+        let mut out = Vec::with_capacity(total_size);
+        out.extend_from_slice(&stack_count.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut stack_offset = header_and_refs;
+        for (i, (stack, blob)) in self.stacks.iter().zip(&stack_blobs).enumerate() {
+            let off_u32 = u32::try_from(stack_offset)
+                .map_err(|_| M2Error::TagParse(format!("txst stack {i} offset exceeds u32")))?;
+            let size_u32 = blob.len() as u32;
+            out.extend_from_slice(&off_u32.to_be_bytes());
+            out.extend_from_slice(&size_u32.to_be_bytes());
+            out.extend_from_slice(&stack.flags.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            stack_offset += blob.len();
+        }
+        for blob in &stack_blobs {
+            out.extend_from_slice(blob);
+        }
+        debug_assert_eq!(out.len(), total_size);
+        Ok(out)
+    }
+}
+
+pub const M3_TERRAIN_TILE_SIZE: usize = 128;
+pub const M3_TERRAIN_TILE_INNER: usize = 126;
+
+fn sample_rgba_bilinear(rgba: &[u8], width: usize, height: usize, x: f32, y: f32) -> [u8; 3] {
+    let cx = x.clamp(0.0, (width - 1) as f32);
+    let cy = y.clamp(0.0, (height - 1) as f32);
+    let x0 = cx.floor() as usize;
+    let y0 = cy.floor() as usize;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let fx = cx - x0 as f32;
+    let fy = cy - y0 as f32;
+    let idx00 = (y0 * width + x0) * 4;
+    let idx10 = (y0 * width + x1) * 4;
+    let idx01 = (y1 * width + x0) * 4;
+    let idx11 = (y1 * width + x1) * 4;
+    std::array::from_fn(|c| {
+        let top = f32::from(rgba[idx00 + c]) * (1.0 - fx) + f32::from(rgba[idx10 + c]) * fx;
+        let bot = f32::from(rgba[idx01 + c]) * (1.0 - fx) + f32::from(rgba[idx11 + c]) * fx;
+        (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8
+    })
+}
+
+pub fn slice_colormap_to_txst(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    submesh_w: u16,
+    submesh_h: u16,
+    quality: u8,
+) -> Result<TxstTag, M2Error> {
+    if !(1..=M3_MAX_SUBMESH_DIM).contains(&submesh_w)
+        || !(1..=M3_MAX_SUBMESH_DIM).contains(&submesh_h)
+    {
+        return Err(M2Error::TagParse(format!(
+            "colormap submesh dimensions {}x{} out of range 1..={}",
+            submesh_w, submesh_h, M3_MAX_SUBMESH_DIM
+        )));
+    }
+    if width == 0 || height == 0 {
+        return Err(M2Error::TagParse(
+            "colormap dimensions must be non-zero".to_string(),
+        ));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| M2Error::TagParse("colormap size overflow".to_string()))?;
+    if rgba.len() != expected {
+        return Err(M2Error::TagParse(format!(
+            "colormap rgba length {} != expected {expected} ({width}x{height}x4)",
+            rgba.len()
+        )));
+    }
+
+    let tiles_x = usize::from(submesh_w) * 2;
+    let tiles_y = usize::from(submesh_h) * 2;
+    let tile_count = tiles_x * tiles_y;
+    let inner_w = tiles_x * M3_TERRAIN_TILE_INNER;
+    let inner_h = tiles_y * M3_TERRAIN_TILE_INNER;
+    let full_w = tiles_x * M3_TERRAIN_TILE_SIZE;
+    let full_h = tiles_y * M3_TERRAIN_TILE_SIZE;
+
+    let mut stacks: Vec<Option<TxstStack>> = vec![None; tile_count];
+    let mut tile_rgb = vec![0u8; M3_TERRAIN_TILE_SIZE * M3_TERRAIN_TILE_SIZE * 3];
+
+    for ty in 0..tiles_y {
+        for tx in 0..tiles_x {
+            for yy in 0..M3_TERRAIN_TILE_SIZE {
+                for xx in 0..M3_TERRAIN_TILE_SIZE {
+                    // Terrain stacks are stored right-to-left per row and horizontally flipped per tile.
+                    let ux = M3_TERRAIN_TILE_SIZE - 1 - xx;
+                    let rgb = if w == inner_w && h == inner_h {
+                        let sx = (tx as isize * M3_TERRAIN_TILE_INNER as isize + ux as isize - 1)
+                            .clamp(0, w as isize - 1) as usize;
+                        let sy = (ty as isize * M3_TERRAIN_TILE_INNER as isize + yy as isize - 1)
+                            .clamp(0, h as isize - 1) as usize;
+                        let src = (sy * w + sx) * 4;
+                        [rgba[src], rgba[src + 1], rgba[src + 2]]
+                    } else if w == full_w && h == full_h {
+                        let sx = tx * M3_TERRAIN_TILE_SIZE + ux;
+                        let sy = ty * M3_TERRAIN_TILE_SIZE + yy;
+                        let src = (sy * w + sx) * 4;
+                        [rgba[src], rgba[src + 1], rgba[src + 2]]
+                    } else {
+                        let gx = tx as f32 * M3_TERRAIN_TILE_INNER as f32 + ux as f32 - 1.0;
+                        let gy = ty as f32 * M3_TERRAIN_TILE_INNER as f32 + yy as f32 - 1.0;
+                        let sx = (gx + 0.5) * (w as f32 / inner_w as f32) - 0.5;
+                        let sy = (gy + 0.5) * (h as f32 / inner_h as f32) - 0.5;
+                        sample_rgba_bilinear(rgba, w, h, sx, sy)
+                    };
+                    let dst = (yy * M3_TERRAIN_TILE_SIZE + xx) * 3;
+                    tile_rgb[dst..dst + 3].copy_from_slice(&rgb);
+                }
+            }
+            let tex = TxstTexture::encode_jpeg_rgb(
+                M3_TERRAIN_TILE_SIZE as u16,
+                M3_TERRAIN_TILE_SIZE as u16,
+                &tile_rgb,
+                quality,
+            )?;
+            let stack_idx = ty * tiles_x + (tiles_x - 1 - tx);
+            stacks[stack_idx] = Some(TxstStack {
+                flags: 0,
+                textures: vec![tex],
+            });
+        }
+    }
+
+    Ok(TxstTag {
+        stacks: stacks.into_iter().map(Option::unwrap).collect(),
+    })
+}
+
+fn sample_detail_layer_rgb(
+    tex: &TxstTexture,
+    work_w: usize,
+    work_h: usize,
+) -> Result<Vec<u8>, M2Error> {
+    let w = usize::from(tex.width);
+    let h = usize::from(tex.height);
+    if w == 0 || h == 0 {
+        return Err(M2Error::TagParse(
+            "detail texture has zero dimensions".to_string(),
+        ));
+    }
+    let rgba = tex.decode_rgba()?;
+
+    let mut o_x = 0.0f32;
+    let mut o_y = 0.0f32;
+    let mut d_ux = -64.0f32;
+    let mut d_uy = 0.0f32;
+    let mut d_vx = 0.0f32;
+    let mut d_vy = 64.0f32;
+
+    let corner_x = (tex.metadata[0] >> 16) as i16;
+    let corner_y = (tex.metadata[0] & 0xffff) as i16;
+    let ux_i16 = (tex.metadata[1] >> 16) as i16;
+    let uy_i16 = (tex.metadata[1] & 0xffff) as i16;
+    let vx_i16 = (tex.metadata[2] >> 16) as i16;
+    let vy_i16 = (tex.metadata[2] & 0xffff) as i16;
+
+    if (ux_i16 | uy_i16) != 0 {
+        o_x = f32::from(corner_x);
+        d_ux = f32::from(ux_i16);
+        d_uy = f32::from(uy_i16);
+    }
+    if (vx_i16 | vy_i16) != 0 {
+        o_y = f32::from(corner_y);
+        d_vx = f32::from(vx_i16);
+        d_vy = f32::from(vy_i16);
+    }
+
+    let su = (w as f32) / (d_ux * d_ux + d_uy * d_uy);
+    d_ux *= su;
+    d_uy *= su;
+    let sv = (h as f32) / (d_vx * d_vx + d_vy * d_vy);
+    d_vx *= sv;
+    d_vy *= sv;
+
+    const SUBSAMPLE: usize = 8;
+    let big_w = work_w * SUBSAMPLE;
+    let big_h = work_h * SUBSAMPLE;
+    let step_x = (w as f32) / (big_w as f32);
+    let step_y = (h as f32) / (big_h as f32);
+    let inv_samples = 1.0 / ((SUBSAMPLE * SUBSAMPLE) as f32);
+
+    let mut out = vec![0u8; work_w * work_h * 3];
+    for wy in 0..work_h {
+        for wx in 0..work_w {
+            let mut sum_r = 0.0f32;
+            let mut sum_g = 0.0f32;
+            let mut sum_b = 0.0f32;
+            for sy in 0..SUBSAMPLE {
+                let y = ((wy * SUBSAMPLE + sy) as f32) * step_y;
+                let dy = y - o_y;
+                for sx in 0..SUBSAMPLE {
+                    let x = ((wx * SUBSAMPLE + sx) as f32) * step_x;
+                    let dx = x - o_x;
+                    let u = ((dy * d_uy + dx * d_ux) as isize).rem_euclid(w as isize) as usize;
+                    let v = ((dy * d_vy + dx * d_vx) as isize).rem_euclid(h as isize) as usize;
+                    let off = (v * w + u) * 4;
+                    sum_r += f32::from(rgba[off]);
+                    sum_g += f32::from(rgba[off + 1]);
+                    sum_b += f32::from(rgba[off + 2]);
+                }
+            }
+            let dst = (wy * work_w + wx) * 3;
+            out[dst] = (sum_r * inv_samples).clamp(0.0, 255.0) as u8;
+            out[dst + 1] = (sum_g * inv_samples).clamp(0.0, 255.0) as u8;
+            out[dst + 2] = (sum_b * inv_samples).clamp(0.0, 255.0) as u8;
+        }
+    }
+    Ok(out)
+}
+
+pub fn collapse_terrain_detail(
+    terrain_txst: &TxstTag,
+    detail_txst: &TxstTag,
+    quality: u8,
+) -> Result<TxstTag, M2Error> {
+    if terrain_txst.stacks.is_empty() {
+        return Ok(TxstTag { stacks: Vec::new() });
+    }
+    let first_base = terrain_txst
+        .stacks
+        .first()
+        .and_then(|s| s.textures.first())
+        .ok_or_else(|| M2Error::TagParse("terrain txst stack 0 has no base texture".to_string()))?;
+    let work_w = usize::from(first_base.width);
+    let work_h = usize::from(first_base.height);
+    if work_w == 0 || work_h == 0 {
+        return Err(M2Error::TagParse(
+            "terrain txst base texture has zero dimensions".to_string(),
+        ));
+    }
+
+    let mut sampled_details = Vec::new();
+    for stack in &detail_txst.stacks {
+        if let Some(tex) = stack.textures.first() {
+            sampled_details.push(sample_detail_layer_rgb(tex, work_w, work_h)?);
+        }
+    }
+
+    let mut out_stacks = Vec::with_capacity(terrain_txst.stacks.len());
+    for (stack_idx, stack) in terrain_txst.stacks.iter().enumerate() {
+        let base = stack.textures.first().ok_or_else(|| {
+            M2Error::TagParse(format!(
+                "terrain txst stack {stack_idx} has no base texture"
+            ))
+        })?;
+        let base_w = usize::from(base.width);
+        let base_h = usize::from(base.height);
+        let base_rgba = base.decode_rgba()?;
+        let mut work_rgb = Vec::with_capacity(base_w * base_h * 3);
+        for px in base_rgba.as_chunks::<4>().0 {
+            work_rgb.extend_from_slice(&px[0..3]);
+        }
+
+        for tex in stack.textures.iter().skip(1) {
+            if (tex.flags >> 8) != 1 {
+                continue;
+            }
+            let layer = usize::from(tex.flags & 0xff);
+            let Some(detail_rgb) = sampled_details.get(layer) else {
+                continue;
+            };
+            if usize::from(tex.width) != base_w
+                || usize::from(tex.height) != base_h
+                || base_w != work_w
+                || base_h != work_h
+            {
+                continue;
+            }
+            let mask = tex.decode_luma()?;
+            for (i, &m) in mask.iter().enumerate() {
+                let alpha = f32::from(m) * (1.0 / 255.0);
+                let off = i * 3;
+                for c in 0..3 {
+                    let s = (1.0 - f32::from(detail_rgb[off + c]) * (1.0 / 255.0)) * alpha;
+                    let d = (f32::from(work_rgb[off + c]) * (1.0 / 255.0)) * (1.0 - s);
+                    work_rgb[off + c] = (d * 255.0).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+
+        let encoded = TxstTexture::encode_jpeg_rgb(base.width, base.height, &work_rgb, quality)?;
+        out_stacks.push(TxstStack {
+            flags: stack.flags,
+            textures: vec![encoded],
+        });
+    }
+
+    Ok(TxstTag { stacks: out_stacks })
 }
 
 #[cfg(test)]

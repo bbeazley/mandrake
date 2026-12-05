@@ -33,6 +33,13 @@ fn vs_main(in: SelectionVertexInput) -> SelectionVertexOutput {
     return out;
 }
 
+fn display_srgb_out(rgb_srgb: vec3<f32>, alpha: f32) -> vec4<f32> {
+    if (SCENE_ENCODE_SRGB) {
+        return vec4<f32>(rgb_srgb, alpha);
+    }
+    return vec4<f32>(srgb_to_linear(rgb_srgb), alpha);
+}
+
 @fragment
 fn fs_ring(in: SelectionVertexOutput) -> @location(0) vec4<f32> {
     if (in.uv.x <= 0.0 || in.uv.x >= 1.0 || in.uv.y <= 0.0 || in.uv.y >= 1.0) {
@@ -44,7 +51,7 @@ fn fs_ring(in: SelectionVertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
     let f = height_fog_factor(in.clip_position, in.world_pos);
-    return scene_out(vec4<f32>(tex.rgb * in.color.rgb, a * f));
+    return display_srgb_out(tex.rgb * in.color.rgb, a * f);
 }
 
 @fragment
@@ -55,5 +62,5 @@ fn fs_column(in: SelectionVertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
     let f = height_fog_factor(in.clip_position, in.world_pos);
-    return scene_out(vec4<f32>(tex.rgb * in.color.rgb, a * f));
+    return display_srgb_out(tex.rgb * in.color.rgb, a * f);
 }

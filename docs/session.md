@@ -38,7 +38,8 @@ never depend on `mandrake-sim`, `wgpu` or a windowing crate; keep it that way.
 | `mandrake_session::net` | multiplayer screen data and rules, `NetRequest`, `NetEvent`, `NetGameStart` |
 | `session::net_flow` (private, `src/net_flow.rs`) | the multiplayer state transitions, part of `Session` |
 | `mandrake_session::net_game` | `NetLoop`: one network game's loop on an endpoint, shared by client and server |
-| `mandrake_session::tfl` | TFL's menus (`TflSession`), see [tfl.md](tfl.md) |
+| `mandrake_session::solo_flow` | Shared solo campaign, film, and saved-game flow helpers used across Myth II, TFL, and Myth III |
+| `mandrake_session::tfl` + `tfl_flow.rs` | TFL's menus (`TflSession`), see [tfl.md](tfl.md) |
 | `mandrake_session::m3` + `m3_flow.rs` | Myth III's campaign, prefs (`M3Prefs`), films, saves, and `Session::new_m3` flow; see [myth3.md](myth3.md) |
 
 ## The boundary

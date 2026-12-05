@@ -1,7 +1,7 @@
 use crate::corpse;
 use crate::sprite_manager::ClientSpriteManager;
 use mandrake_common::FourCC;
-use mandrake_tag::sound_manager::LocalRandom;
+use mandrake_common::LocalRandom;
 use mandrake_view::landscape::LandscapeTexels;
 
 pub(crate) fn stain_mirror(random: &mut LocalRandom) -> (bool, bool) {

@@ -253,6 +253,7 @@ mod tests {
             events: &[],
             sound_busy: false,
             shift_held: false,
+            ctrl_held: false,
         };
         let mut out = FrameOutput::default();
         let hits = [crate::core::Hit {

@@ -33,6 +33,7 @@ impl FrontEnd for PathPlayer {
                 Some(if self.menu_visits == 1 {
                     Action::NewGame {
                         all_levels: input.shift_held,
+                        include_secret: false,
                     }
                 } else {
                     Action::Quit
@@ -221,6 +222,7 @@ fn the_whole_first_path_through_the_trait() {
             events: &[],
             sound_busy: false,
             shift_held: false,
+            ctrl_held: false,
         };
         let out = FrontEnd::frame(&mut front_end, &session.screen(), &input);
         for action in out.actions {

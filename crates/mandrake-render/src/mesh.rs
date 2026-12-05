@@ -255,6 +255,10 @@ pub struct TerrainMesh {
     media_occluder_triangles: Vec<u32>,
     media_vertex_runs: Vec<Range<u32>>,
     media_occluder_runs: Vec<Range<u32>>,
+    media_moved_vertices: Vec<u32>,
+    media_moved_occluders: Vec<u32>,
+    media_dirty_vertex_runs: Vec<Range<u32>>,
+    media_dirty_occluder_runs: Vec<Range<u32>>,
     media_staging: Option<wgpu::Buffer>,
     media_staging_bytes: Vec<u8>,
     cell_size: f32,
@@ -373,6 +377,10 @@ impl TerrainMesh {
             media_occluder_triangles: Vec::new(),
             media_vertex_runs: Vec::new(),
             media_occluder_runs: Vec::new(),
+            media_moved_vertices: Vec::new(),
+            media_moved_occluders: Vec::new(),
+            media_dirty_vertex_runs: Vec::new(),
+            media_dirty_occluder_runs: Vec::new(),
             media_staging: None,
             media_staging_bytes: Vec::new(),
             cell_size: 1.0,
@@ -561,15 +569,26 @@ impl TerrainMesh {
             return;
         }
 
+        collect_dirty_media_runs(
+            &mut self.media_moved_vertices,
+            MEDIA_WRITE_GAP,
+            &mut self.media_dirty_vertex_runs,
+        );
+        collect_dirty_media_runs(
+            &mut self.media_moved_occluders,
+            MEDIA_WRITE_GAP / 3,
+            &mut self.media_dirty_occluder_runs,
+        );
+
         let vert_stride = core::mem::size_of::<TerrainVertex>() as u64;
         let occ_tri_stride = 3 * core::mem::size_of::<OccluderVertex>() as u64;
 
         self.media_staging_bytes.clear();
-        for run in &self.media_vertex_runs {
+        for run in &self.media_dirty_vertex_runs {
             let bytes = bytemuck::cast_slice(&self.vertices[run.start as usize..run.end as usize]);
             self.media_staging_bytes.extend_from_slice(bytes);
         }
-        for run in &self.media_occluder_runs {
+        for run in &self.media_dirty_occluder_runs {
             let bytes =
                 bytemuck::cast_slice(&self.occluders[run.start as usize * 3..run.end as usize * 3]);
             self.media_staging_bytes.extend_from_slice(bytes);
@@ -595,7 +614,7 @@ impl TerrainMesh {
         queue.write_buffer(staging, 0, &self.media_staging_bytes);
 
         let mut src_off = 0u64;
-        for run in &self.media_vertex_runs {
+        for run in &self.media_dirty_vertex_runs {
             let len = u64::from(run.end - run.start) * vert_stride;
             if len == 0 {
                 continue;
@@ -604,7 +623,7 @@ impl TerrainMesh {
             encoder.copy_buffer_to_buffer(staging, src_off, &self.vertex_buffer, dst_off, len);
             src_off += len;
         }
-        for run in &self.media_occluder_runs {
+        for run in &self.media_dirty_occluder_runs {
             let len = u64::from(run.end - run.start) * occ_tri_stride;
             if len == 0 {
                 continue;
@@ -622,26 +641,33 @@ impl TerrainMesh {
         let position = |v: &MediaVertex| {
             media_vertex_render_position(v, media, cell_size, half_w, half_d, local_time, sine)
         };
-        let moved = move_media_mids(&mut self.vertices, &self.media_mids, position);
-        let moved_vertices = move_media_vertices(
+        self.media_moved_vertices.clear();
+        self.media_moved_occluders.clear();
+        let moved = move_media_mids_tracked(
             &mut self.vertices,
-            &mut self.occluders,
-            &self.occluder_indices,
-            &self.occluder_depth,
-            &self.media_vertices,
-            &self.media_occluder_triangles,
+            &self.media_mids,
             position,
+            &mut self.media_moved_vertices,
         );
-        if moved && !moved_vertices {
-            move_occluder_triangles(
+        let moved_vertices = move_media_vertices_tracked(
+            &mut self.vertices,
+            &self.media_vertices,
+            position,
+            &mut self.media_moved_vertices,
+        );
+        if moved || moved_vertices {
+            move_occluder_triangles_tracked(
                 &self.vertices,
                 &self.occluder_indices,
                 &self.occluder_depth,
                 &self.media_occluder_triangles,
                 &mut self.occluders,
+                &mut self.media_moved_occluders,
             );
+            true
+        } else {
+            false
         }
-        moved || moved_vertices
     }
 
     pub fn generate_grid<F>(
@@ -985,12 +1011,13 @@ fn media_vertex_render_position(
     ]
 }
 
-fn move_media_mids(
+fn move_media_mids_tracked(
     vertices: &mut [TerrainVertex],
     mids: &[MediaMid],
     position_of: impl Fn(&MediaVertex) -> [f32; 3],
+    moved_indices: &mut Vec<u32>,
 ) -> bool {
-    let mut moved = false;
+    let before = moved_indices.len();
     for mid in mids.iter().filter(|m| m.index != u32::MAX) {
         let [a, b] = mid
             .corners
@@ -999,39 +1026,37 @@ fn move_media_mids(
         let at = &mut vertices[mid.index as usize].position;
         if *at != p {
             *at = p;
-            moved = true;
+            moved_indices.push(mid.index);
         }
     }
-    moved
+    moved_indices.len() != before
 }
 
-fn move_media_vertices(
+#[cfg(test)]
+fn move_media_mids(
     vertices: &mut [TerrainVertex],
-    occluders: &mut [OccluderVertex],
-    occluder_indices: &[u32],
-    occluder_depth: &[OccluderDepth],
-    media_vertices: &[MediaVertex],
-    media_occluder_triangles: &[u32],
-    mut position_of: impl FnMut(&MediaVertex) -> [f32; 3],
+    mids: &[MediaMid],
+    position_of: impl Fn(&MediaVertex) -> [f32; 3],
 ) -> bool {
-    let mut moved = false;
+    let mut moved = Vec::new();
+    move_media_mids_tracked(vertices, mids, position_of, &mut moved)
+}
+
+fn move_media_vertices_tracked(
+    vertices: &mut [TerrainVertex],
+    media_vertices: &[MediaVertex],
+    mut position_of: impl FnMut(&MediaVertex) -> [f32; 3],
+    moved_indices: &mut Vec<u32>,
+) -> bool {
+    let before = moved_indices.len();
     for v in media_vertices.iter().filter(|v| v.index != u32::MAX) {
         let pos = position_of(v);
         if vertices[v.index as usize].position != pos {
             vertices[v.index as usize].position = pos;
-            moved = true;
+            moved_indices.push(v.index);
         }
     }
-    if moved {
-        move_occluder_triangles(
-            vertices,
-            occluder_indices,
-            occluder_depth,
-            media_occluder_triangles,
-            occluders,
-        );
-    }
-    moved
+    moved_indices.len() != before
 }
 
 struct MediaWritePlan {
@@ -1110,25 +1135,78 @@ fn move_occluder_triangles(
     triangles: &[u32],
     occluders: &mut [OccluderVertex],
 ) {
+    move_occluder_triangles_inner(vertices, indices, depth, triangles, occluders, None);
+}
+
+fn move_occluder_triangles_tracked(
+    vertices: &[TerrainVertex],
+    indices: &[u32],
+    depth: &[OccluderDepth],
+    triangles: &[u32],
+    occluders: &mut [OccluderVertex],
+    changed: &mut Vec<u32>,
+) {
+    move_occluder_triangles_inner(
+        vertices,
+        indices,
+        depth,
+        triangles,
+        occluders,
+        Some(changed),
+    );
+}
+
+fn move_occluder_triangles_inner(
+    vertices: &[TerrainVertex],
+    indices: &[u32],
+    depth: &[OccluderDepth],
+    triangles: &[u32],
+    occluders: &mut [OccluderVertex],
+    mut changed: Option<&mut Vec<u32>>,
+) {
     let position = |i: u32| vertices.get(i as usize).map_or([0.0; 3], |v| v.position);
     let mut points = Vec::with_capacity(crate::vertex::OCCLUDER_DEPTH_POINTS);
+    let zeroed: [OccluderVertex; 3] = [bytemuck::Zeroable::zeroed(); 3];
     for &t in triangles {
-        let t = t as usize;
-        if depth[t].0.is_empty() {
-            occluders[t * 3..t * 3 + 3].fill(bytemuck::Zeroable::zeroed());
-            continue;
+        let t_usize = t as usize;
+        let corners = if depth[t_usize].0.is_empty() {
+            zeroed
+        } else {
+            let tri = &indices[t_usize * 3..t_usize * 3 + 3];
+            points.clear();
+            points.extend(depth[t_usize].0.iter().map(|p| match *p {
+                DepthPoint::Vertex(i) => position(i),
+                DepthPoint::Fixed(p) => p,
+            }));
+            OccluderVertex::with_depth(
+                [position(tri[0]), position(tri[1]), position(tri[2])],
+                &points,
+            )
+        };
+        let slot = &mut occluders[t_usize * 3..t_usize * 3 + 3];
+        if bytemuck::cast_slice::<_, u8>(slot) != bytemuck::cast_slice::<_, u8>(&corners) {
+            slot.copy_from_slice(&corners);
+            if let Some(out) = changed.as_deref_mut() {
+                out.push(t);
+            }
         }
-        let tri = &indices[t * 3..t * 3 + 3];
-        points.clear();
-        points.extend(depth[t].0.iter().map(|p| match *p {
-            DepthPoint::Vertex(i) => position(i),
-            DepthPoint::Fixed(p) => p,
-        }));
-        let corners = OccluderVertex::with_depth(
-            [position(tri[0]), position(tri[1]), position(tri[2])],
-            &points,
-        );
-        occluders[t * 3..t * 3 + 3].copy_from_slice(&corners);
+    }
+}
+
+fn collect_dirty_media_runs(moved: &mut Vec<u32>, gap: u32, out: &mut Vec<Range<u32>>) {
+    out.clear();
+    if moved.is_empty() {
+        return;
+    }
+    if !moved.is_sorted() {
+        moved.sort_unstable();
+    }
+    moved.dedup();
+    for &i in moved.iter() {
+        match out.last_mut() {
+            Some(run) if i - run.end <= gap => run.end = i + 1,
+            _ => out.push(i..i + 1),
+        }
     }
 }
 
@@ -1563,5 +1641,96 @@ mod tests {
         assert!(!t.iter().any(|t| t.corners == [(1, 1), (2, 2), (2, 1)]));
         assert!(!t.iter().any(|t| t.corners == [(1, 1), (1, 2), (2, 2)]));
         assert_eq!(lod_block_triangles(0x00ff, 0, 0).len(), 8);
+    }
+
+    #[test]
+    fn dirty_media_runs_skip_unchanged_vertices_and_occluders() {
+        let mut vertices: Vec<TerrainVertex> = (0..30)
+            .map(|i| TerrainVertex::new([i as f32, 0.0, 0.0], [0.0; 2], 0))
+            .collect();
+        let media = vec![
+            MediaVertex {
+                index: 1,
+                col: 0,
+                row: 0,
+                media_height: 0,
+            },
+            MediaVertex {
+                index: 20,
+                col: 1,
+                row: 0,
+                media_height: 0,
+            },
+            MediaVertex {
+                index: u32::MAX,
+                col: 2,
+                row: 0,
+                media_height: 0,
+            },
+        ];
+        let mut moved = Vec::new();
+        assert!(move_media_vertices_tracked(
+            &mut vertices,
+            &media,
+            |v| {
+                if v.index == 20 {
+                    [20.0, 1.0, 0.0]
+                } else {
+                    [v.index as f32, 0.0, 0.0]
+                }
+            },
+            &mut moved,
+        ));
+        assert_eq!(moved, vec![20]);
+        let mut runs = Vec::new();
+        collect_dirty_media_runs(&mut moved, MEDIA_WRITE_GAP, &mut runs);
+        assert_eq!(runs, vec![20..21]);
+
+        moved.clear();
+        assert!(!move_media_vertices_tracked(
+            &mut vertices,
+            &media,
+            |v| {
+                if v.index == 20 {
+                    [20.0, 1.0, 0.0]
+                } else {
+                    [v.index as f32, 0.0, 0.0]
+                }
+            },
+            &mut moved,
+        ));
+        collect_dirty_media_runs(&mut moved, MEDIA_WRITE_GAP, &mut runs);
+        assert!(runs.is_empty());
+
+        let indices = [0, 1, 2, 19, 20, 21];
+        let positions: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
+        let mut occluders = OccluderVertex::from_triangles(&positions, &indices);
+        let depth: Vec<OccluderDepth> = indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| OccluderDepth::corners(*t))
+            .collect();
+        let mut changed_occ = Vec::new();
+        move_occluder_triangles_tracked(
+            &vertices,
+            &indices,
+            &depth,
+            &[0, 1],
+            &mut occluders,
+            &mut changed_occ,
+        );
+        assert!(changed_occ.is_empty());
+
+        vertices[20].position = [20.0, 2.5, 0.0];
+        move_occluder_triangles_tracked(
+            &vertices,
+            &indices,
+            &depth,
+            &[0, 1],
+            &mut occluders,
+            &mut changed_occ,
+        );
+        assert_eq!(changed_occ, vec![1]);
     }
 }

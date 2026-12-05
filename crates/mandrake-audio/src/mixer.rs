@@ -1,5 +1,5 @@
 //! Myth II's audio mixer: the engine's eight hardware channels, each a gapless queue of buffers
-//! played with the gains the game's sound manager gives it (`mandrake_tag::sound_manager`), or panned,
+//! played with the gains the game's sound manager gives it (`crate::sound_manager`), or panned,
 //! pitched and sent to the reverb on the 3D device (`crate::device3d`).
 
 use std::collections::VecDeque;
@@ -13,7 +13,7 @@ use crate::reverb::Reverb;
 pub const ENGINE_CHANNEL_COUNT: usize = 8;
 
 /// One engine hardware channel: a queue of buffers played back to back with explicit per-side
-/// gains, which the game-side sound manager computes (`mandrake_tag::sound_manager`), or a source on the
+/// gains, which the game-side sound manager computes (`crate::sound_manager`), or a source on the
 /// 3D device.
 #[derive(Debug, Clone)]
 struct QueuedBuffer {

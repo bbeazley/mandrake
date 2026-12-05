@@ -83,7 +83,10 @@ fn progress() -> Progress {
 fn playing() -> Session {
     let mut s = Session::new(catalog(), progress());
     s.game_event(GameEvent::SavesListed(folder()));
-    s.act(Action::NewGame { all_levels: false });
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
     s.act(Action::StartLevel);
     s.act(Action::BriefingDone);
     s.game_event(GameEvent::Loaded);
@@ -272,9 +275,15 @@ fn last_saved_game_after_a_loss() {
     s.game_event(GameEvent::GameSaved(Some(save("Before the bridge", 300))));
     s.act(Action::OpenPause);
     s.act(Action::QuitToMenu);
-    s.act(Action::NewGame { all_levels: false });
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
     s.act(Action::Cancel);
-    s.act(Action::NewGame { all_levels: false });
+    s.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
     s.act(Action::StartLevel);
     s.act(Action::BriefingDone);
     s.game_event(GameEvent::Loaded);

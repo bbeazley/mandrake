@@ -16,8 +16,8 @@ settings file's `[display]` keys for the flags it doesn't give (`conf::parse_arg
    `Tfl`, or `Myth3`, from `--game`, from `--m3-data` or `--archive .../tags/small.tag` holding
    Myth III data, from a `--replay` that is a TFL film, or from a `--tfl-data` folder that holds
    TFL data; with nothing deciding it, Soulblighter (nothing asks). A TFL run continues in
-   `tfl_view::run_tfl` and its window, `tfl_window::TflApp`. A Myth III run continues in
-   `m3_view::run_m3` (`m3/window.rs`) and its window, `M3WindowApp` (see [myth3.md](myth3.md)).
+   `tfl::shell::run_tfl` and its window, `tfl::shell::TflApp`. A Myth III run continues in
+   `m3::shell::run_m3` and its window, `m3::game_scene::M3WindowApp` (see [myth3.md](myth3.md)).
    Both share the shell, controls, settings, and audio mixer with Myth II.
 2. **Tool exits.** `--write-default-conf` writes the shipped settings file and exits. (Before
    it, `conf::migrate` builds `mandrake.toml` from the old per-kind files once, and
@@ -48,8 +48,12 @@ the client finds:
 - `cutscenes/`;
 - `preferences/`.
 
-`--plugin NAME` loads an installed plugin. A film names its own plugins. All game-file reads go
-through `game_files.rs` to the global `mandrake_common::game_vfs()`, which is the disk natively and an
+`--plugin NAME` loads an installed Myth II or Myth III plugin (repeatable); `--m3-local` overlays
+loose Myth III tags from `local/`. Type-6 enhancement packs (detail textures, HD sprites) are
+auto-discovered and ranked against active plugins (`map_load::enhancement_packs_for_plugins`) so
+conflicting detail texture packs resolve cleanly, or pinned explicitly with `--enhancement-packs` /
+`[display] enhancement_packs`. A film names its own plugins. All game-file reads go through
+`game_files.rs` to the global `mandrake_common::game_vfs()`, which is the disk natively and an
 in-memory file system in the browser.
 
 The client writes into the game folder in only two places, as the original game does: films go
@@ -73,11 +77,11 @@ files. Its own settings live in the user's config folder.
   doesn't handle itself, and calls it once per frame. There are three implementations:
   - `app::myth2_scene::Myth2Scene`: Myth II's menus (`app::shell_menu::Menu`) and its current map
     (`app::ClientApp`). Loading between them is run by `app::shell_game::LoadFlow`.
-  - `tfl_window::TflApp`: The Fallen Lords.
-  - `m3::window::M3WindowApp`: Myth III: The Wolf Age (see [myth3.md](myth3.md)).
+  - `tfl::shell::TflApp`: The Fallen Lords.
+  - `m3::game_scene::M3WindowApp`: Myth III: The Wolf Age (see [myth3.md](myth3.md)).
 - `ClientApp` (`app/mod.rs`) is **one loaded map**: the sim, the film being replayed or recorded,
-  the camera, the selection, the HUD, the sound and the GPU state. Its behaviour is split into one
-  file per job, each with its own `impl ClientApp`:
+  the camera, the selection, the HUD, the sound and the GPU state (`myth2_rig::Myth2RenderRig`). Its
+  behaviour is split into one file per job, each with its own `impl ClientApp`:
 
   | File | Job |
   |---|---|
@@ -140,12 +144,13 @@ Then `render_frame` draws the world (see [rendering.md](rendering.md#the-clients
 
 ## Input and controls
 
-- **Keys.** `controls.rs` maps keys to `controls::ControlAction` through `Controls`. The defaults are the
-  original game's "Right Handed" set, and the user's `controls.toml` is merged over them (see
-  [configuration.md](configuration.md#controls-controlsdefaulttoml)). `HeldKeys` tracks the keys
-  that are down. `Controls::keyboard_axes`, `edge_scroll_axes` and `WheelState` turn keys, screen
-  edges and the wheel into `ObserverAxes` for the camera. Most actions carry the original game's
-  action id (`ControlAction::engine_id`), which is what the sim's input sees.
+- **Keys.** `controls.rs` wraps `mandrake_conf::controls` to map keys to `controls::ControlAction`
+  through `Controls`. The defaults are the original game's "Right Handed" set, and the user's
+  `[controls]` table in `mandrake.toml` is merged over them (see
+  [configuration.md](configuration.md#controls-controls)). `HeldKeys` tracks the keys that are down.
+  `Controls::keyboard_axes`, `edge_scroll_axes` and `WheelState` turn keys, screen edges and the
+  wheel into `ObserverAxes` for the camera. Most actions carry the original game's action id
+  (`ControlAction::engine_id`), which is what the sim's input sees.
 - **Mouse.** `selection_input.rs` is the original selection state machine:
   - a click selects, and a double-click selects all of a type;
   - Shift adds;
@@ -154,13 +159,17 @@ Then `render_frame` draws the world (see [rendering.md](rendering.md#the-clients
 
   `picking.rs` and `mandrake_render::mesh_pick::pick_ground` find the unit or ground under the cursor.
   `attack_click.rs`, `move_marker.rs` and `selection_rules.rs` handle attack clicks, the move
-  markers and who may be selected.
+  markers and who may be selected. **Shift+drag** on the overhead minimap dynamically resizes it
+  (`minimap.rs`: `begin_resize`, `resize_drag`), matching the original 1.8.5 engine.
 - **Window input** (`app/input.rs`): turns winit events into key presses, held keys, mouse moves and
   wheel notches. It routes the pointer to the HUD, dialogs or map. Keys that open dialogs become
-  `DialogAsk` values for the session.
+  `DialogAsk` values for the session. At the main menu, Shift+click New Game unlocks all campaign
+  missions and **Shift+Ctrl+click New Game** unlocks all missions including secret missions across
+  Myth II, TFL, and Myth III.
 - **Not in the sim.** Some things are local only: chat (`console.rs`), the score table, the frame
-  rate display, screenshots, fullscreen, the interface zoom (Ctrl +/-), and quitting (`quit`,
-  default `Ctrl+Q`; Escape pauses, as in the original game).
+  rate display, screenshots, fullscreen, the interface zoom (Ctrl +/-, persisted to `mandrake.toml`
+  and synced with any existing `ui_scale`), and quitting (`quit`, default `Ctrl+Q`; Escape pauses, as
+  in the original game).
 
 ## Camera (`camera_control.rs`, `mandrake_view::camera`)
 
@@ -194,18 +203,19 @@ The film format and replay rules are in [films.md](films.md) and [session.md](se
   `--net-players`, `--net-coop` and `--net-password` hosts a game. `--net-join HOST:PORT` joins
   one.
 - **Player identity.** The player's name, team and colours come from the `[net]` table of
-  `settings.toml`, or `--net-name`.
+  `mandrake.toml`, or `--net-name`.
 - **Missing plugins.** These can be downloaded from a dedicated server (`net_game_download.rs`,
-  native only), within `settings.toml`'s limits.
+  native only), within `mandrake.toml`'s `[display]` limits.
 - **During play.** A network game pauses only by a stamped command. A dialog doesn't pause it.
 
 The wire protocol is in [networking.md](networking.md).
 
 ## Headless runs
 
-`--headless` runs without a window (`headless_run.rs`, `headless.rs`, `headless_render.rs`). It
-ticks the sim `--ticks` times with scripted input, then renders one frame to `--screenshot`, if one
-is given. The scripted input comes from these options:
+`--headless` runs without a window (`headless_run.rs`, `headless.rs`, `headless_render.rs`,
+`headless_video.rs`). It ticks the sim `--ticks` times with scripted input, then renders one frame
+to `--screenshot` (or a multi-frame MP4 video to `--capture-video` over `--capture-range`) through
+the shared `Myth2RenderRig`, if requested. The scripted input comes from these options:
 
 - `--select-team` and `--select-unit`, which select units;
 - `--band-drag`, a band selection;
@@ -225,30 +235,31 @@ kills and losses) on **stdout**. Everything else goes to stderr.
 
 | Where | What |
 |---|---|
-| `<config>/myth2-sourceport/` (`user_dirs::config_file`) | `controls.toml`, `interface.toml`, `fog.toml`, `lighting.toml`, `settings.toml`, `progress.txt`, `tfl/`, `downloads/` |
-| `$XDG_DATA_HOME/myth2-sourceport/cutscenes-hd/` | optional HD cutscenes |
+| beside `mandrake` executable (or `<config>/mandrake/` via `user_dirs::config_file`) | `mandrake.toml` (all tables), `progress.txt`, `m3-progress.txt`, `tfl/`, `downloads/` |
+| `$XDG_DATA_HOME/mandrake/cutscenes-hd/` | optional HD cutscenes |
 | `$XDG_CACHE_HOME/myth2/water-bed/` | enhanced-water river-bed cache |
 | the pictures folder's `Screenshots` | screenshots |
 
-`<config>` is `$XDG_CONFIG_HOME`, else `~/.config`, else `%APPDATA%` on Windows. Every key is in
+`<config>` is `$XDG_CONFIG_HOME`, else `~/.config`, else `%APPDATA%` on Windows (existing files in
+`<config>/myth2-sourceport/` migrate once via `mandrake_common::legacy_config`). Every key is in
 [configuration.md](configuration.md).
 
 ## Module map (main files)
 
 | Area | Files |
 |---|---|
-| Start | `lib.rs`, `main.rs`, `args.rs`, `startup.rs`, `map_load.rs`, `game_files.rs`, `tfl_game.rs` |
-| Window, scenes, menus | `app/shell.rs`, `app/game_scene.rs`, `app/myth2_scene.rs`, `app/shell_menu.rs`, `app/shell_game.rs`, `app/shell_net.rs`, `app/window.rs` |
-| One map | `app/mod.rs` (`ClientApp`), `app/tick.rs`, `app/input.rs`, `app/orders.rs`, `app/camera.rs`, `app/render.rs`, `app/gpu.rs`, `app/recording.rs`, `app/save_game.rs` |
-| Input | `controls.rs`, `controls_tfl.rs`, `local_input.rs`, `selection_input.rs`, `selection_rules.rs`, `picking.rs`, `attack_click.rs`, `game_speed.rs` |
+| Start | `lib.rs`, `main.rs`, `args.rs`, `startup.rs`, `map_load.rs`, `game_files.rs`, `tfl_game.rs`, `folder_picker.rs` |
+| Window, scenes, menus | `app/shell.rs`, `app/game_scene.rs`, `app/myth2_scene.rs`, `app/shell_menu.rs`, `app/shell_game.rs`, `app/shell_net.rs`, `app/window.rs`, `app/view_settings.rs` |
+| One map | `app/mod.rs` (`ClientApp`), `app/tick.rs`, `app/input.rs`, `app/orders.rs`, `app/camera.rs`, `app/render.rs`, `app/gpu.rs`, `app/recording.rs`, `app/save_game.rs`, `app/detach.rs`, `myth2_rig.rs` (`Myth2RenderRig`) |
+| Input | `controls.rs`, `controls_tfl.rs`, `local_input.rs`, `selection_input.rs`, `selection_rules.rs`, `picking.rs`, `attack_click.rs`, `game_speed.rs`, `key_bindings.rs` |
 | Camera | `camera_control.rs`, `start_camera.rs` |
-| What is drawn | `world_view.rs` (+ `world_view/myth2.rs`, `world_view/tfl.rs`), `world_assembly.rs`, `object_history.rs`, `unit_anim.rs`, `unit_billboards.rs`, `scenery.rs`, `scenery_billboards.rs`, `object_sprites.rs`, `projectile_local.rs`, `particles.rs`, `corpse.rs`, `effects.rs`, `model_instances.rs`, `model_effects.rs`, `shadowgen.rs`, `sprite_manager.rs`, `team_colours.rs`, `media.rs` (water drawing, not audio or video) |
-| Passes and looks | `render_passes.rs`, `region_view.rs`, `fog.rs`, `lighting.rs`, `water_bed.rs`, `water_ripples_input.rs`, `ui_scale.rs`, `window_surface.rs` |
+| What is drawn | `world_view.rs` (+ `world_view/myth2.rs`, `world_view/tfl.rs`, `world_view/pick.rs`), `world_assembly.rs`, `object_history.rs`, `unit_anim.rs`, `unit_billboards.rs`, `scenery.rs`, `scenery_billboards.rs`, `object_sprites.rs`, `projectile_local.rs`, `particles.rs`, `corpse.rs`, `effects.rs`, `fire_fx.rs`, `model_instances.rs`, `model_effects.rs`, `shadowgen.rs`, `sprite_manager.rs`, `sprite_interp.rs`, `team_colours.rs`, `media.rs` (water drawing, not audio or video) |
+| Passes and looks | `render_passes.rs`, `region_view.rs`, `fog.rs`, `lighting.rs` (+ `lighting/tfl.rs`), `water_bed.rs`, `water_ripples_input.rs`, `ui_scale.rs`, `window_surface.rs`, `win_hdr.rs` |
 | Interface | `hud.rs`, `command_bar.rs`, `console.rs`, `minimap.rs`, `interface_setup.rs`, `interface_state.rs`, `carnage_report.rs`, `scores.rs`, `unit_info.rs` |
 | Sound and cutscenes | `audio_out.rs`, `map_sound.rs`, `app/sound.rs`, `app/menu_sound.rs`, `app/cutscene.rs`, `app/cutscene_hd.rs` |
-| Settings | `settings.rs`, `interface_config.rs`, `fog_config.rs`, `water_config.rs`, `config_store.rs`, `user_dirs.rs` |
-| Network | `net_game.rs`, `net_game_orders.rs`, `net_game_download.rs` |
-| Tools | `headless_run.rs`, `headless.rs`, `headless_render.rs`, `screenshot.rs`, `film_report.rs`, `app/frame_budget.rs` |
-| The Fallen Lords | `tfl_view.rs`, `tfl_window.rs`, `tfl_live.rs`, `tfl_input.rs`, `tfl_hud.rs`, `tfl_menu.rs`, `tfl_sound.rs`, `tfl_models.rs`, `tfl_objects.rs`, and the other `tfl_*.rs` files (see [tfl.md](tfl.md)) |
-| Myth III | `m3/` (`window.rs`, `scene.rs`, `map.rs`, `skmd.rs`, `textures.rs`, `effects.rs`, `picking.rs`, `hud_sync.rs`, `recording.rs`), `m3_view.rs`, `m3_hud.rs`, `m3_menu.rs`, `m3_audio.rs` (see [myth3.md](myth3.md)) |
+| Settings | `conf.rs` (+ `conf/layered.rs`), `settings.rs`, `interface_config.rs`, `fog_config.rs`, `water_config.rs`, `config_store.rs`, `config_watch.rs`, `user_dirs.rs` |
+| Network | `net_game.rs`, `net_game_orders.rs`, `net_game_download.rs`, `net_game_save.rs` |
+| Tools | `headless_run.rs`, `headless.rs`, `headless_render.rs`, `headless_video.rs`, `video_capture.rs`, `screenshot.rs`, `film_report.rs`, `app/frame_budget.rs` |
+| The Fallen Lords | `tfl/` (`mod.rs`, `shell.rs`, `game_scene.rs`, `scene.rs`, `input.rs`, `headless.rs`), `tfl_live.rs`, `tfl_input.rs`, `tfl_hud.rs`, `tfl_menu.rs`, `tfl_sound.rs`, `tfl_models.rs`, `tfl_objects.rs`, `tfl_net.rs`, and the other `tfl_*.rs` files (see [tfl.md](tfl.md)) |
+| Myth III | `m3/` (`mod.rs`, `shell.rs`, `game_scene.rs`, `input.rs`, `headless.rs`, `scene.rs`, `scene/*`, `map.rs`, `skmd.rs`, `textures.rs`, `effects.rs`, `effects/*`, `enhanced_fire.rs`, `ragdoll.rs`, `ragdoll/*`, `picking.rs`, `hud_sync.rs`, `recording.rs`), `m3_hud/` (`mod.rs`, `bitmaps.rs`, `gpu.rs`, `minimap.rs`, `strings.rs`), `m3_menu.rs`, `m3_audio.rs` (see [myth3.md](myth3.md)) |
 | Browser | `web.rs`, `clock.rs` |

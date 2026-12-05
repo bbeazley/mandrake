@@ -42,6 +42,114 @@ fn walk_names(a: &mut [MapAction], i: usize) -> Vec<(u32, Vec<i16>)> {
     out
 }
 
+const MAX_ACTION_DEPTH: usize = 64;
+
+fn reschedule_action(
+    actions: &mut [MapAction],
+    tick: i32,
+    rng: &mut crate::rng::TflRng,
+    i: usize,
+    activation: bool,
+) {
+    let a = &actions[i];
+    let no = if activation {
+        FLAG_NO_ACTIVATION_DELAY
+    } else {
+        FLAG_NO_RESCHEDULE_DELAY
+    };
+    let (flags, delay, range) = (a.flags, a.delay, a.delay_range);
+    let mut time = tick;
+    if flags & no == 0 {
+        time += delay;
+        if range > 0 {
+            let site = if activation {
+                draw_site::ACTION_ACTIVATION_DELAY
+            } else {
+                draw_site::ACTION_RESCHEDULE_DELAY
+            };
+            time += rng.draw_scaled(site, range);
+        }
+    }
+    actions[i].time = time;
+}
+
+type ActionDepthFn =
+    fn(&mut [MapAction], i32, &mut crate::rng::TflRng, usize, usize) -> Result<(), Stop>;
+
+fn each_action_depth(
+    actions: &mut [MapAction],
+    tick: i32,
+    rng: &mut crate::rng::TflRng,
+    ids: &[i16],
+    depth: usize,
+    f: ActionDepthFn,
+) -> Result<(), Stop> {
+    for &id in ids.iter().take(30) {
+        if let Some(j) = index_of(actions, id) {
+            f(actions, tick, rng, j, depth)?;
+        }
+    }
+    Ok(())
+}
+
+fn activate_action(
+    actions: &mut [MapAction],
+    tick: i32,
+    rng: &mut crate::rng::TflRng,
+    i: usize,
+    depth: usize,
+) -> Result<(), Stop> {
+    if depth >= MAX_ACTION_DEPTH {
+        return Ok(());
+    }
+    let f = actions[i].flags;
+    if f & FLAG_ACTIVE != 0 || (f & 2 != 0 && f & 0x40 != 0) {
+        return Ok(());
+    }
+    for (name, ids) in walk_names(actions, i) {
+        match name {
+            n if n == tag(b"acoa") => {
+                each_action_depth(actions, tick, rng, &ids, depth + 1, activate_action)?;
+            }
+            n if n == tag(b"deoa") => {
+                each_action_depth(actions, tick, rng, &ids, depth + 1, deactivate_action)?;
+            }
+            _ => {}
+        }
+    }
+    actions[i].flags |= 0xd0;
+    reschedule_action(actions, tick, rng, i, true);
+    Ok(())
+}
+
+fn deactivate_action(
+    actions: &mut [MapAction],
+    tick: i32,
+    rng: &mut crate::rng::TflRng,
+    i: usize,
+    depth: usize,
+) -> Result<(), Stop> {
+    if depth >= MAX_ACTION_DEPTH {
+        return Ok(());
+    }
+    if actions[i].flags & FLAG_ACTIVE == 0 {
+        return Ok(());
+    }
+    for (name, ids) in walk_names(actions, i) {
+        match name {
+            n if n == tag(b"acod") => {
+                each_action_depth(actions, tick, rng, &ids, depth + 1, activate_action)?;
+            }
+            n if n == tag(b"deod") => {
+                each_action_depth(actions, tick, rng, &ids, depth + 1, deactivate_action)?;
+            }
+            _ => {}
+        }
+    }
+    actions[i].flags &= !FLAG_ACTIVE;
+    Ok(())
+}
+
 impl TflSim {
     fn act(&self) -> &[MapAction] {
         &self.map_actions.actions
@@ -135,59 +243,33 @@ impl TflSim {
     }
 
     fn reschedule(&mut self, i: usize, activation: bool) {
-        let t = self.tick as i32;
-        let a = &self.map_actions.actions[i];
-        let no = if activation {
-            FLAG_NO_ACTIVATION_DELAY
-        } else {
-            FLAG_NO_RESCHEDULE_DELAY
-        };
-        let (flags, delay, range) = (a.flags, a.delay, a.delay_range);
-        let mut time = t;
-        if flags & no == 0 {
-            time += delay;
-            if range > 0 {
-                let site = if activation {
-                    draw_site::ACTION_ACTIVATION_DELAY
-                } else {
-                    draw_site::ACTION_RESCHEDULE_DELAY
-                };
-                time += self.rng.draw_scaled(site, range);
-            }
-        }
-        self.map_actions.actions[i].time = time;
+        reschedule_action(
+            &mut self.map_actions.actions,
+            self.tick as i32,
+            &mut self.rng,
+            i,
+            activation,
+        );
     }
 
     pub(crate) fn activate(&mut self, i: usize) -> Result<(), Stop> {
-        let f = self.act()[i].flags;
-        if f & FLAG_ACTIVE != 0 || (f & 2 != 0 && f & 0x40 != 0) {
-            return Ok(());
-        }
-        for (name, ids) in walk_names(&mut self.map_actions.actions, i) {
-            match name {
-                n if n == tag(b"acoa") => self.each(&ids, Self::activate)?,
-                n if n == tag(b"deoa") => self.each(&ids, Self::deactivate)?,
-                _ => {}
-            }
-        }
-        self.map_actions.actions[i].flags |= 0xd0;
-        self.reschedule(i, true);
-        Ok(())
+        activate_action(
+            &mut self.map_actions.actions,
+            self.tick as i32,
+            &mut self.rng,
+            i,
+            0,
+        )
     }
 
     pub(crate) fn deactivate(&mut self, i: usize) -> Result<(), Stop> {
-        if self.act()[i].flags & FLAG_ACTIVE == 0 {
-            return Ok(());
-        }
-        for (name, ids) in walk_names(&mut self.map_actions.actions, i) {
-            match name {
-                n if n == tag(b"acod") => self.each(&ids, Self::activate)?,
-                n if n == tag(b"deod") => self.each(&ids, Self::deactivate)?,
-                _ => {}
-            }
-        }
-        self.map_actions.actions[i].flags &= !FLAG_ACTIVE;
-        Ok(())
+        deactivate_action(
+            &mut self.map_actions.actions,
+            self.tick as i32,
+            &mut self.rng,
+            i,
+            0,
+        )
     }
 
     fn each(
@@ -1569,5 +1651,65 @@ impl TflSim {
             }
         }
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod cyclic_action_tests {
+    use super::*;
+    use crate::rng::TflRng;
+    use mandrake_common::FourCC;
+
+    fn action_param(name: &[u8; 4], ids: &[i16]) -> Parameter {
+        let mut data = Vec::with_capacity(ids.len() * 2);
+        for &id in ids {
+            data.extend_from_slice(&id.to_be_bytes());
+        }
+        Parameter {
+            kind: TYPE_ACTIONS,
+            count: ids.len() as i16,
+            name: FourCC(*name),
+            data,
+        }
+    }
+
+    fn make_action(id: i16, flags: u32, parameters: Vec<Parameter>) -> MapAction {
+        MapAction {
+            identifier: id,
+            kind: 1,
+            tag: u32::MAX,
+            flags,
+            delay: 0,
+            delay_range: 0,
+            time: 0,
+            parameters,
+        }
+    }
+
+    #[test]
+    fn cyclic_acoa_and_deoa_do_not_overflow_stack() {
+        let mut actions = vec![
+            make_action(1, 0, vec![action_param(b"acoa", &[1])]),
+            make_action(2, 0, vec![action_param(b"acoa", &[3])]),
+            make_action(3, 0, vec![action_param(b"acoa", &[2])]),
+            make_action(4, 0, vec![action_param(b"deoa", &[5])]),
+            make_action(5, FLAG_ACTIVE, vec![action_param(b"acod", &[4])]),
+            make_action(6, FLAG_ACTIVE, vec![action_param(b"deod", &[6])]),
+        ];
+        let mut rng = TflRng::new(1);
+
+        activate_action(&mut actions, 0, &mut rng, 0, 0).unwrap();
+        assert_ne!(actions[0].flags & FLAG_ACTIVE, 0);
+
+        activate_action(&mut actions, 0, &mut rng, 1, 0).unwrap();
+        assert_ne!(actions[1].flags & FLAG_ACTIVE, 0);
+        assert_ne!(actions[2].flags & FLAG_ACTIVE, 0);
+
+        activate_action(&mut actions, 0, &mut rng, 3, 0).unwrap();
+        assert_ne!(actions[3].flags & FLAG_ACTIVE, 0);
+        assert_eq!(actions[4].flags & FLAG_ACTIVE, 0);
+
+        deactivate_action(&mut actions, 0, &mut rng, 5, 0).unwrap();
+        assert_eq!(actions[5].flags & FLAG_ACTIVE, 0);
     }
 }

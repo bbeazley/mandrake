@@ -5,6 +5,7 @@ use mandrake_common::FourCC;
 use mandrake_tag::TagArchive;
 use mandrake_tag::tfl::menus::{TFL_FIRST_LEVEL, TflStringList};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tracing::info;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +111,8 @@ pub const LEVEL_HIDDEN: u32 = 0x80_0000;
 const UNLISTED_MESHES: [FourCC; 3] = [FourCC(*b"20m2"), FourCC(*b"62ri"), FourCC(*b"2 ml")];
 
 impl TflLevelHeader {
+    pub const HEADER_SIZE: usize = 0x10c;
+
     pub fn from_mesh(d: &[u8]) -> Option<Self> {
         let tag = |o: usize| {
             let b: [u8; 4] = d.get(o..o + 4)?.try_into().ok()?;
@@ -147,6 +150,11 @@ pub fn tfl_tag(archive: &TagArchive, group: &[u8; 4], id: FourCC) -> Option<(u16
     Some((e.header.version as u16, archive.get_tag_data(e).ok()?))
 }
 
+fn tfl_mesh_prefix(archive: &TagArchive, id: FourCC) -> Option<Vec<u8>> {
+    let e = archive.find_tag_by_id(FourCC(*b"mesh"), id)?;
+    archive.read_tag_prefix(e, TflLevelHeader::HEADER_SIZE).ok()
+}
+
 pub fn tfl_string(archive: &TagArchive, id: FourCC, index: usize) -> Option<Vec<u8>> {
     let (version, d) = tfl_tag(archive, b"stli", id)?;
     let list = TflStringList::from_tag(id, version, &d).ok()?;
@@ -171,7 +179,12 @@ pub fn level_name(archive: &TagArchive, id: FourCC, header: &TflLevelHeader) -> 
         })
 }
 
-pub fn solo_levels(archive: &TagArchive, prefs: &TflPrefs, all_levels: bool) -> Vec<TflLevel> {
+pub fn solo_levels(
+    archive: &TagArchive,
+    prefs: &TflPrefs,
+    all_levels: bool,
+    include_secret: bool,
+) -> Vec<TflLevel> {
     let mesh = FourCC(*b"mesh");
     let mut seen = Vec::new();
     let mut out = Vec::new();
@@ -187,14 +200,20 @@ pub fn solo_levels(archive: &TagArchive, prefs: &TflPrefs, all_levels: bool) -> 
         }
         seen.push(e.tag_id);
         let Some(header) = archive
-            .get_tag_data(e)
+            .read_tag_prefix(e, TflLevelHeader::HEADER_SIZE)
             .ok()
             .and_then(|d| TflLevelHeader::from_mesh(&d))
         else {
             continue;
         };
         let open = all_levels || e.tag_id == TFL_FIRST_LEVEL || prefs.visited(e.tag_id);
-        if header.flags & LEVEL_SOLO != 0 && header.flags & LEVEL_HIDDEN == 0 && open {
+        let secret_solo = all_levels
+            && include_secret
+            && header.flags != 0
+            && header.flags & LEVEL_NET_TYPES == 0;
+        let solo_ok = header.flags & LEVEL_SOLO != 0 || secret_solo;
+        let hidden_ok = (all_levels && include_secret) || header.flags & LEVEL_HIDDEN == 0;
+        if solo_ok && hidden_ok && open {
             out.push(TflLevel {
                 id: e.tag_id,
                 name: level_name(archive, e.tag_id, &header),
@@ -223,7 +242,7 @@ pub fn net_mapset_with_teams(
         if entries.iter().any(|l| l.mesh == e.tag_id) || UNLISTED_MESHES.contains(&e.tag_id) {
             continue;
         }
-        let Ok(data) = archive.get_tag_data(e) else {
+        let Ok(data) = archive.read_tag_prefix(e, TflLevelHeader::HEADER_SIZE) else {
             continue;
         };
         let Some(header) = TflLevelHeader::from_mesh(&data) else {
@@ -276,7 +295,7 @@ pub fn coop_mapset(archive: &TagArchive, prefs: &TflPrefs) -> crate::net::NetMap
         name: crate::Text(b"Myth: The Fallen Lords".to_vec()),
         plugin_names: Vec::new(),
         plugins: Vec::new(),
-        maps: solo_levels(archive, prefs, false)
+        maps: solo_levels(archive, prefs, false, false)
             .into_iter()
             .enumerate()
             .map(|(i, level)| crate::net::NetMap {
@@ -293,7 +312,7 @@ pub fn coop_mapset(archive: &TagArchive, prefs: &TflPrefs) -> crate::net::NetMap
 pub fn describe_net_game(archive: &TagArchive, game: &mut crate::films::FilmGame) {
     game.plugins_missing = false;
     game.plugins_present = true;
-    let Some((_, mesh)) = tfl_tag(archive, b"mesh", game.mesh) else {
+    let Some(mesh) = tfl_mesh_prefix(archive, game.mesh) else {
         game.map_name = None;
         return;
     };
@@ -316,7 +335,7 @@ pub fn look_up_film(archive: &TagArchive, game: &mut crate::films::FilmGame) {
     game.plugins_present = true;
     game.map_name = None;
     game.version_of_id = i16::MAX;
-    let Some((_, mesh)) = tfl_tag(archive, b"mesh", game.mesh) else {
+    let Some(mesh) = tfl_mesh_prefix(archive, game.mesh) else {
         return;
     };
     let Some(header) = TflLevelHeader::from_mesh(&mesh) else {
@@ -340,7 +359,7 @@ pub struct TflPrologue {
 
 impl TflPrologue {
     pub fn of_level(archive: &TagArchive, level: FourCC) -> Option<Self> {
-        let (_, mesh) = tfl_tag(archive, b"mesh", level)?;
+        let mesh = tfl_mesh_prefix(archive, level)?;
         let h = TflLevelHeader::from_mesh(&mesh)?;
         let pictures = h.pictures?;
         let narration = h.narration?;
@@ -383,7 +402,7 @@ pub trait LevelCarry: std::any::Any + std::fmt::Debug + Send {
 pub const TFL_PROGRESS_FILE: &str = "tfl-progress.txt";
 
 pub fn epilogue_level(archive: &TagArchive, level: FourCC) -> Option<Level> {
-    let (_, mesh) = tfl_tag(archive, b"mesh", level)?;
+    let mesh = tfl_mesh_prefix(archive, level)?;
     let h = TflLevelHeader::from_mesh(&mesh)?;
     Some(Level {
         post_art: h.post_art,
@@ -397,7 +416,7 @@ pub fn epilogue_level(archive: &TagArchive, level: FourCC) -> Option<Level> {
 
 pub struct TflGame {
     pub game_dir: PathBuf,
-    pub archive: TagArchive,
+    pub archive: Arc<TagArchive>,
     pub prefs: TflPrefs,
     pub our_films: Option<PathBuf>,
     pub(crate) carry: Option<Box<dyn LevelCarry>>,
@@ -422,9 +441,9 @@ impl TflGame {
     pub fn new(game_dir: &Path, our_films: Option<PathBuf>) -> Result<Self, String> {
         let archive = mandrake_tag::tag_files::open_tfl_tags(game_dir)
             .map_err(|e| format!("TFL tags in {}: {e}", game_dir.display()))?;
-        Ok(Self::with(
+        Ok(Self::with_shared_archive(
             game_dir,
-            archive,
+            Arc::new(archive),
             TflPrefs::read(game_dir),
             our_films,
         ))
@@ -433,6 +452,15 @@ impl TflGame {
     pub fn with(
         game_dir: &Path,
         archive: TagArchive,
+        prefs: TflPrefs,
+        our_films: Option<PathBuf>,
+    ) -> Self {
+        Self::with_shared_archive(game_dir, Arc::new(archive), prefs, our_films)
+    }
+
+    pub fn with_shared_archive(
+        game_dir: &Path,
+        archive: Arc<TagArchive>,
         prefs: TflPrefs,
         our_films: Option<PathBuf>,
     ) -> Self {
@@ -466,7 +494,7 @@ impl TflGame {
     }
 
     pub fn level_movie(&self, level: FourCC, index: usize) -> Option<TflMovie> {
-        let (_, mesh) = tfl_tag(&self.archive, b"mesh", level)?;
+        let mesh = tfl_mesh_prefix(&self.archive, level)?;
         let movie = TflLevelHeader::from_mesh(&mesh)?.movie(index)?;
         self.has_movie(movie.id).then_some(movie)
     }
@@ -480,8 +508,7 @@ impl TflGame {
     }
 
     pub fn has_films(&self) -> bool {
-        !crate::films::tfl::films_of(self.our_films.as_deref(), &films_dir(&self.game_dir))
-            .is_empty()
+        crate::films::tfl::has_films_of(self.our_films.as_deref(), &films_dir(&self.game_dir))
     }
 
     pub fn has_intro(&self) -> bool {
@@ -510,7 +537,7 @@ impl TflGame {
     pub fn is_our_film(&self, path: &Path) -> bool {
         self.our_films
             .as_deref()
-            .is_some_and(|ours| path.parent() == Some(ours))
+            .is_some_and(|ours| crate::films::is_direct_child(ours, path))
     }
 
     fn ours(&self) -> std::io::Result<&Path> {
@@ -619,5 +646,232 @@ mod tests {
         assert_eq!(h.caption, None);
         assert_eq!(h.music, Some(FourCC(*b"01mu")));
         assert!(TflLevelHeader::from_mesh(&d[..0x40]).is_none());
+    }
+
+    #[test]
+    fn solo_levels_shift_and_secret_unlock() {
+        use mandrake_tag::header::encode_c_string;
+        use mandrake_tag::tfl::gor::GorTagHeader;
+
+        let mesh_tag = |name: &str, id: [u8; 4], flags: u32| {
+            let mut data = vec![0u8; 0x110];
+            data[0x4c..0x50].copy_from_slice(&flags.to_be_bytes());
+            let hdr = GorTagHeader {
+                name: name.to_owned(),
+                name_bytes: encode_c_string(name),
+                group: FourCC(*b"mesh"),
+                id: FourCC(id),
+                reserved: 0,
+                version: 7,
+                unknown_2c: 0,
+                flags: 0,
+                offset: 0,
+                size: data.len() as u32,
+                user_data: 0,
+            };
+            (hdr, data)
+        };
+        let archive = TagArchive::from_tfl_tags(
+            "synthetic",
+            vec![
+                mesh_tag("00 training map", *b"00tm", LEVEL_SOLO | LEVEL_HIDDEN),
+                mesh_tag("01 crows bridge", *b"ambu", LEVEL_SOLO),
+                mesh_tag("02 traitor", *b"rend", LEVEL_SOLO),
+                mesh_tag("18 a long awaited party", *b"18al", 0x001c_0000),
+                mesh_tag("51 desert", *b"de#1", 0x01a1),
+                mesh_tag("63 unlisted", *b"2 ml", LEVEL_SOLO | LEVEL_HIDDEN),
+            ],
+        );
+        let prefs = TflPrefs::default();
+        let ids = |all, secret| -> Vec<FourCC> {
+            solo_levels(&archive, &prefs, all, secret)
+                .into_iter()
+                .map(|l| l.id)
+                .collect()
+        };
+        assert_eq!(ids(false, false), [FourCC(*b"ambu")]);
+        assert_eq!(ids(false, true), [FourCC(*b"ambu")]);
+        assert_eq!(ids(true, false), [FourCC(*b"ambu"), FourCC(*b"rend")]);
+        assert_eq!(
+            ids(true, true),
+            [
+                FourCC(*b"00tm"),
+                FourCC(*b"ambu"),
+                FourCC(*b"rend"),
+                FourCC(*b"18al"),
+            ]
+        );
+    }
+
+    #[test]
+    fn tfl_is_our_film_rejects_parent_and_traversal_paths() {
+        let ours = PathBuf::from("/virtual/tfl-films");
+        let archive = TagArchive::from_tfl_tags("empty", Vec::new());
+        let game = TflGame::with(
+            Path::new("/virtual/tfl"),
+            archive,
+            TflPrefs::default(),
+            Some(ours.clone()),
+        );
+        assert!(game.is_our_film(&ours.join("demo")));
+        assert!(!game.is_our_film(&ours.join("..")));
+        assert!(!game.is_our_film(&ours.join(".")));
+        assert!(!game.is_our_film(&ours));
+        assert!(!game.is_our_film(&ours.join("sub/demo")));
+        assert!(!game.is_our_film(&ours.join("../install/demo")));
+    }
+
+    struct RangeTrackingReader {
+        cursor: std::io::Cursor<Vec<u8>>,
+        ranges: std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+    }
+
+    impl std::io::Read for RangeTrackingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let start = self.cursor.position();
+            let n = self.cursor.read(buf)?;
+            if n > 0 {
+                self.ranges.lock().unwrap().push((start, start + n as u64));
+            }
+            Ok(n)
+        }
+    }
+
+    impl std::io::Seek for RangeTrackingReader {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.cursor.seek(pos)
+        }
+    }
+
+    #[test]
+    fn tfl_mesh_queries_use_read_tag_prefix() {
+        use mandrake_tag::archive_writer::{MonolithTag, write_monolith};
+        use mandrake_tag::header::{SBMonoHeader, SBTagHeader, encode_c_string};
+
+        let mono_header = SBMonoHeader {
+            r#type: 1,
+            version: 2,
+            name: encode_c_string("synthetic"),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 0,
+            checksum: [0; 4],
+            flags: 0,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_DNG2,
+        };
+        let tag_header = |name: &str, group: [u8; 4], id: [u8; 4], version: i16| SBTagHeader {
+            identifier: 0,
+            flags: 0,
+            tag_type_idx: 0,
+            name: encode_c_string(name),
+            tag_type: FourCC(group),
+            tag_id: FourCC(id),
+            tag_data_offset: 0,
+            tag_data_size: 0,
+            user_data: 0,
+            version,
+            destination: 0,
+            owner_index: 0,
+            signature: SBTagHeader::SIGNATURE,
+        };
+
+        let make_mesh = |name: &str, id: [u8; 4], flags: u32, start_locs: i32| {
+            let mut data = vec![0xabu8; 64 * 1024];
+            data[0x4c..0x50].copy_from_slice(&flags.to_be_bytes());
+            data[0x54..0x58].copy_from_slice(&start_locs.to_be_bytes());
+            data[0x8c..0x90].fill(0xff);
+            data[0x90..0x94].copy_from_slice(b"01ep");
+            data[0x94..0x98].copy_from_slice(b"01pr");
+            data[0x9c..0xa0].copy_from_slice(b"rend");
+            data[0xa0..0xa4].fill(0xff);
+            data[0xa4..0xa8].copy_from_slice(b"01cr");
+            data[0xa8..0xb0].fill(0xff);
+            data[0xb0..0xb4].fill(0xff);
+            data[0xfc..0x104].fill(0xff);
+            data[0x108..0x10c].copy_from_slice(b"01es");
+            MonolithTag {
+                header: tag_header(name, *b"mesh", id, 7),
+                data,
+            }
+        };
+
+        let bytes = write_monolith(
+            &mono_header,
+            &[],
+            &[
+                make_mesh("01 crows bridge", *b"ambu", LEVEL_SOLO, 2),
+                make_mesh("51 desert", *b"de#1", 0x01a1, 4),
+                MonolithTag {
+                    header: tag_header("01 movie", *b"moov", *b"01cr", 1),
+                    data: vec![1, 2, 3, 4],
+                },
+            ],
+        )
+        .unwrap();
+
+        let ranges = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let archive = TagArchive::from_reader(Box::new(RangeTrackingReader {
+            cursor: std::io::Cursor::new(bytes),
+            ranges: std::sync::Arc::clone(&ranges),
+        }))
+        .unwrap();
+        let mesh_spans: Vec<(u64, u64)> = archive
+            .list_tags()
+            .iter()
+            .filter(|e| e.tag_type == FourCC(*b"mesh"))
+            .map(|e| (u64::from(e.offset), u64::from(e.offset) + u64::from(e.size)))
+            .collect();
+        ranges.lock().unwrap().clear();
+
+        let solo = solo_levels(&archive, &TflPrefs::default(), true, false);
+        assert_eq!(solo.len(), 1);
+        assert_eq!(solo[0].id, FourCC(*b"ambu"));
+
+        let (net, max_teams) = net_mapset_with_teams(&archive, b"TFL");
+        assert_eq!(net.entries.len(), 1);
+        assert_eq!(max_teams, [((NO_PLUGIN, FourCC(*b"de#1")), 4)]);
+
+        let mut film = crate::films::FilmGame {
+            mesh: FourCC(*b"ambu"),
+            ..crate::films::FilmGame::default()
+        };
+        describe_net_game(&archive, &mut film);
+        assert_eq!(film.starting_locations, 2);
+        assert_eq!(film.art, Some(FourCC(*b"01pr")));
+
+        look_up_film(&archive, &mut film);
+        assert_eq!(film.starting_locations, 2);
+        assert!(epilogue_level(&archive, FourCC(*b"ambu")).is_some());
+
+        let game = TflGame::with(
+            Path::new("/virtual/tfl"),
+            archive,
+            TflPrefs::default(),
+            None,
+        );
+        assert_eq!(
+            game.level_movie(FourCC(*b"ambu"), rules::PREGAME_FILM),
+            Some(TflMovie {
+                id: FourCC(*b"01cr"),
+                skippable: true,
+            })
+        );
+
+        let recorded = ranges.lock().unwrap();
+        assert!(!recorded.is_empty());
+        for &(start, end) in recorded.iter() {
+            for &(mesh_start, mesh_end) in &mesh_spans {
+                if start < mesh_end && end > mesh_start {
+                    assert!(
+                        end <= mesh_start + TflLevelHeader::HEADER_SIZE as u64,
+                        "read [{start}..{end}) crossed TFL mesh header boundary {}",
+                        mesh_start + TflLevelHeader::HEADER_SIZE as u64
+                    );
+                }
+            }
+        }
     }
 }

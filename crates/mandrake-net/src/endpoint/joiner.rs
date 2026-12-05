@@ -127,6 +127,10 @@ impl Joiner {
         self.kind
     }
 
+    pub fn set_join_answer_timeout_ms(&mut self, deadline_ms: u64) {
+        self.topology.set_join_answer_timeout(deadline_ms);
+    }
+
     pub fn description_check(&self) -> Option<Result<(), InvalidGame>> {
         self.lobby.description().map(|d| check_as(self.kind, d))
     }
@@ -151,6 +155,19 @@ impl Joiner {
 
     pub fn take_outgoing(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.out)
+    }
+
+    pub fn peek_outgoing(&self) -> &[u8] {
+        &self.out
+    }
+
+    pub fn consume_outgoing(&mut self, n: usize) {
+        let n = n.min(self.out.len());
+        if n == self.out.len() {
+            self.out.clear();
+        } else if n > 0 {
+            self.out.drain(..n);
+        }
     }
 
     pub fn connection_lost(&mut self) -> Event {

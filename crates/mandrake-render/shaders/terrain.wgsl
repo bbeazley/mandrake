@@ -177,6 +177,26 @@ fn lit_and_fogged_at(
             }
         }
         color = lit_color;
+    } else if (scene.light_params.y != 0u) {
+        let count = min(scene.light_params.x, 16u);
+        var bounce = vec3<f32>(0.0);
+        for (var i = 0u; i < count; i = i + 1u) {
+            let light = scene.lights[i];
+            let radius = light.pos.w;
+            let delta = light.pos.xyz - world_pos;
+            let d2 = dot(delta, delta);
+            let r2 = radius * radius;
+            if (d2 < r2 && radius > 0.0) {
+                let d = sqrt(d2);
+                let norm_d = 1.0 - d / radius;
+                let atten = (norm_d * norm_d) / (1.0 + 0.09 * d2);
+                bounce += light.color.rgb * (light.color.w * atten);
+            }
+        }
+        let luma = dot(color, vec3<f32>(0.299, 0.587, 0.114));
+        let albedo_response = color * 0.85 + vec3<f32>(luma * 0.15);
+        let added = bounce * albedo_response;
+        color = clamp(color + added / (vec3<f32>(1.0) + added * 0.65), vec3<f32>(0.0), vec3<f32>(1.0));
     }
     if (scene.fog.a != 0.0 || scene.fog_height.x != 0.0) {
         color = mix(scene.fog.rgb, color, height_fog_factor(clip_position, fog_pos));

@@ -644,8 +644,14 @@ pub struct OverheadMap {
     pub blips: Vec<(i32, i16, (i32, i32))>,
     blip_tick: i32,
     press: u8,
+    resizing: bool,
+    resize_anchor_y: i16,
+    resize_start_top: i16,
+    last_frame: Option<(i32, i32)>,
     overlay_rev: u64,
 }
+
+const MIN_ZOOM: f32 = 0.5;
 
 pub fn map_window(screen_w: i32, screen_h: i32) -> (i32, i32) {
     let w = match screen_w {
@@ -745,6 +751,10 @@ impl OverheadMap {
             blips: Vec::new(),
             blip_tick: -1,
             press: 0,
+            resizing: false,
+            resize_anchor_y: 0,
+            resize_start_top: 0,
+            last_frame: None,
             overlay_rev: 0,
         };
         m.set_zoom(m.base_scale() * m.relative_zoom);
@@ -775,7 +785,80 @@ impl OverheadMap {
 
     pub fn rezoom(&mut self, screen: (i32, i32)) {
         self.screen = screen;
+        self.last_frame = None;
         self.set_zoom(self.base_scale() * self.relative_zoom);
+    }
+
+    fn active(&self) -> bool {
+        matches!(self.state, MapState::FadingIn | MapState::Shown)
+    }
+
+    fn clamp_zoom(&self, zoom: f32, (frame_w, frame_h): (i32, i32)) -> f32 {
+        let fit = ((frame_w - 10) as f32 / self.overlay_w as f32)
+            .min((frame_h - 10) as f32 / self.overlay_h as f32);
+        let max_zoom = fit.max(MIN_ZOOM);
+        if !zoom.is_finite() || zoom < MIN_ZOOM {
+            MIN_ZOOM
+        } else {
+            zoom.min(max_zoom)
+        }
+    }
+
+    fn update_rect(&mut self, frame_w: i32) {
+        let pos = (
+            (self.offset.0 as f32 * self.zoom) as i32 as i16 as i32,
+            (self.offset.1 as f32 * self.zoom) as i32 as i16 as i32,
+        );
+        let (dw, dh) = if self.explored_only {
+            (
+                (self.window.0 as f32 * self.zoom) as i32,
+                (self.window.1 as f32 * self.zoom) as i32,
+            )
+        } else {
+            self.scaled
+        };
+        let left = pos.0 + frame_w - 5 - dw;
+        let top = pos.1 + 5 + self.view_drop;
+        self.rect = [top, left, top + dh, left + dw];
+    }
+
+    fn apply_clamped_zoom(&mut self, zoom: f32) {
+        let clamped = match self.last_frame {
+            Some(frame) => self.clamp_zoom(zoom, frame),
+            None => {
+                if self.screen.0 > 10 && self.screen.1 > 10 {
+                    self.clamp_zoom(zoom, self.screen)
+                } else if !zoom.is_finite() || zoom < MIN_ZOOM {
+                    MIN_ZOOM
+                } else {
+                    zoom
+                }
+            }
+        };
+        self.set_zoom(clamped);
+        if let Some((frame_w, _)) = self.last_frame {
+            self.update_rect(frame_w);
+        }
+    }
+
+    fn hit_pixel(&self, px: i32, py: i32) -> Option<(i32, i32)> {
+        if !self.active() || !self.zoom.is_finite() || self.zoom <= 0.0 {
+            return None;
+        }
+        let [top, left, bottom, right] = self.rect;
+        if px < left || px >= right || py < top || py >= bottom {
+            return None;
+        }
+        let (mx, my) = self.overlay_pixel(px, py);
+        if self.explored_only {
+            if mx < 0 || my < 0 || mx >= self.overlay_w || my >= self.overlay_h {
+                return None;
+            }
+            if self.overlay[(my * self.overlay_w + mx) as usize] == 0 {
+                return None;
+            }
+        }
+        Some((mx, my))
     }
 
     pub fn set_visible(&mut self, show: bool) {
@@ -801,6 +884,10 @@ impl OverheadMap {
         }
         self.transparency = fade_transparency(self.state, self.count);
         self.rect = [0; 4];
+        if !show {
+            self.press = 0;
+            self.resizing = false;
+        }
     }
 
     pub fn step_fade(&mut self, elapsed: i32) {
@@ -950,10 +1037,8 @@ impl OverheadMap {
         if !self.drawn() {
             return false;
         }
-        let fit = ((frame_w - 10) as f32 / self.overlay_w as f32)
-            .min((frame_h - 10) as f32 / self.overlay_h as f32);
-        let z = if 0.5 > self.zoom { 0.5 } else { self.zoom };
-        self.set_zoom(fit.min(z));
+        self.last_frame = Some((frame_w, frame_h));
+        self.set_zoom(self.clamp_zoom(self.zoom, (frame_w, frame_h)));
         if tick > self.blip_tick {
             blips(self);
             self.blips.sort_by_key(|b| b.1);
@@ -1151,8 +1236,45 @@ impl OverheadMap {
         )
     }
 
+    pub fn is_resizing(&self) -> bool {
+        self.resizing
+    }
+
+    pub fn begin_resize(&mut self, px: i32, py: i32) -> bool {
+        let Some((_, my)) = self.hit_pixel(px, py) else {
+            return false;
+        };
+        self.resize_anchor_y = my as i16;
+        self.resize_start_top = self.rect[0] as i16;
+        self.resizing = true;
+        self.resize_drag(py);
+        true
+    }
+
+    pub fn resize_drag(&mut self, py: i32) {
+        if !self.resizing {
+            return;
+        }
+        let anchor_y = i32::from(self.resize_anchor_y);
+        let dy = py - i32::from(self.resize_start_top);
+        if anchor_y < 0 || dy < 0 {
+            return;
+        }
+        let new_zoom = (dy as f32 + 0.5) / (anchor_y as f32 + 0.5);
+        self.apply_clamped_zoom(new_zoom);
+    }
+
+    pub fn reset_zoom_at(&mut self, px: i32, py: i32) -> bool {
+        if self.hit_pixel(px, py).is_none() {
+            return false;
+        }
+        self.apply_clamped_zoom(self.base_scale());
+        true
+    }
+
     pub fn release(&mut self) {
         self.press = 0;
+        self.resizing = false;
     }
 
     pub fn takes(&self, px: i32, py: i32) -> bool {
@@ -1216,6 +1338,18 @@ pub struct Minimap {
 }
 
 impl Minimap {
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub fn load(
+        game_dir: &std::path::Path,
+        plugins: &[&str],
+        mesh_tag: &mandrake_tag::MeshTag,
+        mesh_flags: u32,
+        start: &MinimapStart,
+        screen: (i32, i32),
+    ) -> Option<Self> {
+        Self::load_with_interface(game_dir, plugins, None, mesh_tag, mesh_flags, start, screen)
+    }
+
     pub fn load_with_interface(
         game_dir: &std::path::Path,
         plugins: &[&str],
@@ -1266,6 +1400,9 @@ impl Minimap {
 
     pub fn set_visible(&mut self, shown: bool, local: i32) {
         self.step(local);
+        if !shown {
+            self.dragging = false;
+        }
         self.map.set_visible(shown);
     }
 
@@ -1426,6 +1563,10 @@ impl MinimapImages {
 pub(crate) mod tests {
     use super::*;
     use crate::world_view::myth2::game_blip_rules;
+    #[cfg(feature = "slow-tests")]
+    use crate::world_view::myth2::{blip_monsters, visibility_monsters};
+    #[cfg(feature = "slow-tests")]
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn pre_myth_951_isqrt(v: i32) -> i32 {
         if v <= 0 {
@@ -1717,6 +1858,10 @@ pub(crate) mod tests {
             blips: Vec::new(),
             blip_tick: -1,
             press: 0,
+            resizing: false,
+            resize_anchor_y: 0,
+            resize_start_top: 0,
+            last_frame: None,
             overlay_rev: 0,
         };
         m.set_zoom(1.026_667);

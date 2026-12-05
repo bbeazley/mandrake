@@ -86,10 +86,11 @@ fn set_enabled(dialog: &mut Dialog, data: &MainMenu) {
     }
 }
 
-const fn action(item: i16, shift_held: bool) -> Option<Action> {
+const fn action(item: i16, shift_held: bool, ctrl_held: bool) -> Option<Action> {
     match item {
         NEW_GAME => Some(Action::NewGame {
             all_levels: shift_held,
+            include_secret: shift_held && ctrl_held,
         }),
         TUTORIAL => Some(Action::Tutorial),
         FILMS => Some(Action::OpenFilms),
@@ -197,7 +198,7 @@ impl OpenScreen for Menu {
             if !BUTTONS.iter().any(|(item, _, _)| *item == hit.item) {
                 continue;
             }
-            match action(hit.item, frame.input.shift_held) {
+            match action(hit.item, frame.input.shift_held, frame.input.ctrl_held) {
                 Some(action) => frame.out.actions.push(action),
                 None => tracing::info!(item = hit.item, "main menu: not built yet"),
             }

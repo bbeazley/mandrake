@@ -74,6 +74,8 @@ pub(crate) struct TflMenuNet {
     internal: Vec<Vec<u8>>,
     settings_path: Option<PathBuf>,
     archive: std::sync::Arc<mandrake_tag::TagArchive>,
+    #[cfg(all(test, feature = "slow-tests"))]
+    join_answer_timeout_ms: Option<u64>,
 }
 
 impl TflMenuNet {
@@ -100,6 +102,8 @@ impl TflMenuNet {
             internal,
             settings_path,
             archive,
+            #[cfg(all(test, feature = "slow-tests"))]
+            join_answer_timeout_ms: None,
         }
     }
 
@@ -164,6 +168,10 @@ impl TflMenuNet {
                         self.clock.elapsed().as_millis()
                     );
                     endpoint.set_internal_messages(self.internal.clone());
+                    #[cfg(all(test, feature = "slow-tests"))]
+                    if let Some(ms) = self.join_answer_timeout_ms {
+                        endpoint.joiner_mut().set_join_answer_timeout_ms(ms);
+                    }
                     self.held = Held::Lobby(Box::new(self.new_loop(endpoint)));
                 }
                 Err(e) => {
@@ -411,6 +419,14 @@ impl TflMenuNet {
         self.sync_counter = window.play.net.sync_counter();
         self.survivors = window.play.survivors().to_vec();
         self.held = Held::Game(window);
+    }
+
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(crate) fn set_join_answer_timeout_ms(&mut self, ms: u64) {
+        self.join_answer_timeout_ms = Some(ms);
+        if let Some(core) = self.core() {
+            core.endpoint.joiner_mut().set_join_answer_timeout_ms(ms);
+        }
     }
 
     pub(crate) fn leave(&mut self) {

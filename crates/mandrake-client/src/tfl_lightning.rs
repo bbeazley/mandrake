@@ -6,7 +6,7 @@ use crate::projectile_local::LocalSprites;
 use crate::tfl_map::TflMap;
 use crate::tfl_objects::TflSprites;
 use mandrake_common::FourCC;
-use mandrake_tag::sound_manager::LocalRandom;
+use mandrake_common::LocalRandom;
 use mandrake_view::billboard::BillboardInstance;
 use mandrake_view::camera::Camera;
 use mandrake_view::model_surfaces::WorldFrame;

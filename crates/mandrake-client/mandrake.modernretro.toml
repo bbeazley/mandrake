@@ -57,6 +57,6 @@ selection = "myth2"
 # 3D spatial panning and Doppler across Myth II, The Fallen Lords, and Myth III (default true).
 # false uses 2D software panning and disables reverb.
 sound_3d = true
-# EAX reverb when sound_3d is on: "auto" (default: explicit map presets 1..=21 only, outdoor 0
-# maps dry), "on" (full engine EAX reverb), or "off" (dry with 3D panning).
+# EAX reverb when sound_3d is on: "auto" (default: indoor/enclosed presets 1..=14, 21 only,
+# keeping open/outdoor maps dry), "on" (full engine EAX reverb), or "off" (dry with 3D panning).
 reverb = "auto"

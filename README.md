@@ -9,10 +9,10 @@ A modern, cross-platform open-source game engine (written in Rust) for playing B
 Play the full solo campaigns, load your plugins and third-party maps, host or join TCP/IP and LAN multiplayer games (including cross-play with original 1.8.5 clients), and record or watch films — all powered by a modern `wgpu` renderer (Vulkan, DirectX 12, Metal) with optional Modern-Retro visual enhancements.
 
 ### Highlights
-- **Full Myth II (1.8.5), TFL (1.5) & Myth III (1.3.1) playability:** Solo campaigns with veterans, saved games, cutscenes, plugins/third-party maps, and complete original UI/menus across all three games.
+- **Full Myth II (1.8.5), TFL (1.5) & Myth III (1.3.1) playability:** Solo campaigns with veterans, saved games, pure-Rust `.smk` and QuickTime `.mov` cutscenes, plugins/third-party maps (including Myth III runtime plugins and `local/` tag overrides), and complete original UI/menus across all three games.
 - **Multiplayer & 1.8.5 compatibility:** TCP/IP and LAN multiplayer that interoperates with original 1.8.5 peers, plus deterministic film recording and tick-for-tick replay of original films.
-- **Modern graphics & retro authenticity:** Hardware-accelerated rendering via `wgpu` (Vulkan, DirectX 12, Metal) with Modern-Retro defaults (sharp sprites, Lanczos-2 UI scaling, height fog, dynamic lighting, enhanced water, automatic TFL locomotion sprite interpolation, and skeletal 3D models with shadow mapping for Myth III) — or switch to the authentic original 1.8.5 / TFL 1.5 look with one flag.
-- **Portable & cross-platform:** Native builds for Windows (x86_64 & ARM64), macOS (Apple Silicon & Intel), and Linux (x86_64, ARM64, and Steam Deck), plus a self-hosted dedicated server and WebGPU browser client.
+- **Modern graphics & retro authenticity:** Hardware-accelerated rendering via `wgpu` (Vulkan, DirectX 12, Metal) with Modern-Retro defaults (sharp sprites, Lanczos-2 UI scaling, height fog, dynamic lighting with animating scenery and darkness-scaled firelight, enhanced water, opt-in `--fire enhanced` HDR fire and explosions for Myth II and Myth III, automatic TFL locomotion sprite interpolation, automatic conflict resolution for detail texture enhancement packs, and skeletal 3D models with shadow mapping and opt-in ragdolls for Myth III) — or switch to the authentic original 1.8.5 / TFL 1.5 / 1.3.1 look with one flag.
+- **Tools & portability:** Native builds for Windows (x86_64 & ARM64), macOS (Apple Silicon & Intel), and Linux (x86_64, ARM64, and Steam Deck), a pre-game launcher (`mandrake-launcher`), **Mandrake Ballistic** (`mandrake-ballistic`, a standalone Myth III map and tag editor), plus a self-hosted dedicated server and WebGPU browser client.
 
 **[Download the latest release](https://github.com/bbeazley/mandrake/releases/latest)** — prebuilt portable archives for **Windows (x86_64 & ARM64)**, **macOS (Apple Silicon & Intel)**, and **Linux (x86_64 & ARM64 / Steam Deck)**.
 
@@ -85,6 +85,13 @@ Mandrake plays *Myth III: The Wolf Age* (patched to 1.3.1 / FlyingFlip) from the
 
 If Myth III isn't found automatically (via `MYTH3_DATA_DIR`, `[game] myth3_data`, beside the executable, or in a Steam Proton prefix), Mandrake prompts you to pick your Myth III folder (containing `tags/small.tag` and `plugins/ffPatch.tag`) and saves it to `[game] myth3_data` in `mandrake.toml`. You can also pass `--m3-data DIR` directly.
 
+Myth III supports runtime `.tag` plugins (`--plugin NAME`, repeatable), loose tag overrides from `local/` (`--m3-local`), pure-Rust QuickTime `.mov` cutscene playback, and **Mandrake Ballistic** (`mandrake-ballistic`), a standalone 3D map and tag editor for creating and packaging Myth III plugins.
+
+### Quality-of-Life Shortcuts
+- **Shift+drag** the overhead minimap to resize it dynamically (as in the original Myth II 1.8.5 engine).
+- **Ctrl + / Ctrl -** adjusts the interface zoom level and persists it to `mandrake.toml`.
+- **Shift+click New Game** unlocks all campaign missions; **Shift+Ctrl+click New Game** unlocks all missions including secret missions across Myth II, TFL, and Myth III.
+
 ---
 
 ## Steam Deck (Gaming Mode)
@@ -124,6 +131,9 @@ Mandrake is written in **Rust (stable, edition 2024)**.
 # Native client and pre-game launcher (outputs target/release/mandrake and mandrake-launcher)
 cargo build --release --locked -p mandrake-client --bin mandrake -p mandrake-launcher --bin mandrake-launcher
 
+# Mandrake Ballistic (Myth III map & tag editor)
+cargo build --release --locked -p mandrake-ballistic --bin mandrake-ballistic
+
 # Dedicated server & WebSocket proxy (self-hosted multiplayer)
 cargo build --release --locked -p mandrake-server --bin mandrake-server --bin mandrake-ws-proxy
 
@@ -144,8 +154,13 @@ Run `mandrake --help` for the full list. Common flags:
 | `--game tfl` / `--game myth3` | Launch *Myth: The Fallen Lords* or *Myth III: The Wolf Age* |
 | `--tfl-data DIR` | Path to your `Myth_TFL` folder |
 | `--m3-data DIR` | Path to your Myth III folder (containing `tags/small.tag`) |
+| `--plugin NAME` | Load an installed Myth II or Myth III `.tag` plugin (repeatable) |
+| `--m3-local` | With `--game myth3`, overlay loose tag files from `local/` |
 | `--conf FILE` | Use an alternate config file (e.g. `mandrake.original.toml`) |
 | `--write-default-conf FILE` | Write all shipped settings with comments, then exit |
+| `--fire enhanced\|off` | Enable HDR fire, explosions, embers, bloom, and firelight (Myth II & Myth III) |
+| `--enhancement-packs PACK,...` | Override type-6 enhancement pack precedence (e.g. detail texture packs) |
+| `--3d-sound on\|off` / `--reverb auto\|on\|off` | Control 3D spatial audio and EAX reverb (`auto` skips outdoor presets) |
 | `--play MESH --difficulty 0..4` | Jump straight into a solo level (e.g. `cr01`) |
 | `--replay NAME` | Replay a film from `recordings/` |
 | `--net-host PORT` / `--net-join HOST:PORT` | Host or join a TCP/IP game (default port `3453`) |

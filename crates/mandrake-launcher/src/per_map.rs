@@ -163,6 +163,7 @@ pub fn fallback_maps(game: PerMapGame) -> Vec<MapEntry> {
             ("85tn", "Tarn"),
             ("89sn", "Dead of Winter"),
             ("cr01", "Salvation"),
+            ("sg10", "Culture Shock"),
         ],
         PerMapGame::Tfl => &[
             ("03di", "The Siege of Madrigal"),

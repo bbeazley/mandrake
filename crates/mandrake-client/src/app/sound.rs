@@ -1,8 +1,8 @@
 use crate::app::ClientApp;
 use crate::args::Args;
 use crate::{audio_out, console, map_sound, media};
+use mandrake_audio::sound_manager::{ChannelObject, DEFAULT_SOUND_PREFERENCE_FLAGS};
 use mandrake_common::FourCC;
-use mandrake_tag::sound_manager::{ChannelObject, DEFAULT_SOUND_PREFERENCE_FLAGS};
 use mandrake_tag::{ModelAnimationTag, TagArchive};
 use std::path::Path;
 use tracing::{debug, info};
@@ -73,7 +73,7 @@ pub(crate) fn sound_preference_flags(archive_path: &Path) -> u16 {
         .parent()
         .and_then(Path::parent)
         .and_then(|game| crate::game_files::read(&game.join("preferences/sound")).ok())
-        .and_then(|file| mandrake_tag::sound_manager::sound_preference_flags(&file))
+        .and_then(|file| mandrake_audio::sound_manager::sound_preference_flags(&file))
         .unwrap_or(DEFAULT_SOUND_PREFERENCE_FLAGS)
 }
 
@@ -222,6 +222,7 @@ impl ClientApp {
         );
         let running = self.sim.engine_stop.is_none();
         for anim in gpu
+            .rig
             .model_instances
             .iter()
             .filter_map(|i| i.animation.as_ref())
@@ -407,6 +408,13 @@ impl ClientApp {
                 local.start_for_event(event);
             }
         }
+        if self.fire_enhanced {
+            self.fire_state.observe_tick(
+                &self.sim,
+                &events,
+                (self.mesh_tag.cell_width, self.mesh_tag.cell_height),
+            );
+        }
         let (Some(out), Some(map_sound)) = (&self.audio, self.map_sound.as_mut()) else {
             return;
         };
@@ -511,6 +519,9 @@ mod tests {
         let missing = Path::new("/nonexistent_mandrake_dir/tags/small install");
         let flags = sound_preference_flags(missing);
         assert_eq!(flags, DEFAULT_SOUND_PREFERENCE_FLAGS);
-        assert_eq!(flags & mandrake_tag::sound_manager::SOUND_PREFERENCE_3D, 0);
+        assert_eq!(
+            flags & mandrake_audio::sound_manager::SOUND_PREFERENCE_3D,
+            0
+        );
     }
 }

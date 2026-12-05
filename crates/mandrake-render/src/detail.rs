@@ -563,13 +563,22 @@ impl DetailTextures {
         detail: &LandscapeDetail,
     ) -> Self {
         let (raw_w, raw_h) = detail.array_size();
-        let layers = detail.textures.len().max(1) as u32;
-        let max_dim = device
-            .limits()
-            .max_texture_dimension_2d
-            .min(MAX_MIP_TEXTURE_DIM);
+        let raw_layers = detail.textures.len().max(1) as u32;
+        let limits = device.limits();
+        let max_dim = limits.max_texture_dimension_2d.min(MAX_MIP_TEXTURE_DIM);
+        let max_layers = limits.max_texture_array_layers.max(1);
+        let layers = raw_layers.min(max_layers);
+        if raw_layers > layers {
+            tracing::warn!(
+                "Detail Texture Array layer count {} exceeds max_texture_array_layers={}; clamping to {}",
+                raw_layers,
+                max_layers,
+                layers,
+            );
+        }
         let (w, h) =
             bounded_detail_array_size(raw_w, raw_h, layers, max_dim, DETAIL_ARRAY_MAX_BYTES);
+        let (w, h, layers) = crate::gpu_buf::clamp_extent_to_limits(&limits, w, h, layers);
         let (mips, est_bytes) = estimated_rgba8_mip_array_bytes(w, h, layers);
         if (w, h) != (raw_w, raw_h) {
             let (_, raw_bytes) = estimated_rgba8_mip_array_bytes(raw_w, raw_h, layers);
@@ -613,7 +622,7 @@ impl DetailTextures {
             view_formats: &[],
         });
         let mut pending_upload_bytes = 0u64;
-        for i in 0..detail.textures.len() {
+        for i in 0..detail.textures.len().min(layers as usize) {
             for (level, (lw, lh, data)) in detail.mip_chain_at(i, w, h).into_iter().enumerate() {
                 pending_upload_bytes = pending_upload_bytes.saturating_add(data.len() as u64);
                 queue.write_texture(

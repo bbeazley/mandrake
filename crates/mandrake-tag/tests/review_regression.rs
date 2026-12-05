@@ -17,7 +17,6 @@ use mandrake_tag::model::{GeometryTag, ModelTag};
 use mandrake_tag::model_anim::ModelAnimationShadowMaps;
 use mandrake_tag::sequence_header::{sequence_headers, sequence_key_points};
 use mandrake_tag::sound::SoundTag;
-use mandrake_tag::sound_manager::SoundManager;
 use mandrake_tag::tag_files::{TYPE_PATCH, TYPE_PLUGIN, TagFileHead, order_engine_tag_files};
 use mandrake_tag::tagset::plugin_entries;
 use mandrake_tag::tfl::loose::read_loose_tag;
@@ -277,13 +276,25 @@ fn b3_font_draw_line_sets_opaque_alpha_and_clamps_transparency() {
 #[test]
 fn b4_tfl_menu_collection_keys_raw_zero() {
     let data = minimal_collection_with_one_bitmap(2, 2, 0, &[0, 5, 6, 7]);
+    let palette = [
+        [0, 0, 255, 0],
+        [255, 0, 255, 255],
+        [10, 20, 30, 255],
+        [30, 40, 50, 255],
+        [50, 60, 70, 255],
+        [70, 80, 90, 255],
+        [90, 100, 110, 255],
+        [110, 120, 130, 255],
+    ];
     let m2 = CollectionTag::from_bytes(&data).unwrap();
     assert_eq!(m2.frames[0].flags & 0x0002, 0);
-    assert_eq!(m2.frames[0].pixels, vec![1, 5, 6, 7]);
+    assert_eq!(m2.frames[0].pixels, vec![0, 5, 6, 7]);
+    assert_eq!(&m2.frames[0].to_rgba(&palette)[..4], &[0, 0, 0, 255]);
 
     let tfl = tfl_menu_collection(FourCC(*b"test"), TFL_COLLECTION_VERSION, &data).unwrap();
     assert_eq!(tfl.frames[0].flags & 0x0002, 0x0002);
     assert_eq!(tfl.frames[0].pixels, vec![0, 5, 6, 7]);
+    assert_eq!(&tfl.frames[0].to_rgba(&palette)[..4], &[0, 0, 0, 0]);
 }
 
 #[test]
@@ -592,22 +603,6 @@ fn b10_decode_c_string_uses_mac_roman() {
         "aé…“”‘’"
     );
     assert_eq!(decode_c_string(&[0xc3, 0xa9]), "√©");
-}
-
-#[test]
-fn p1_engine_ambient_index_deduplicates_across_stack_and_spill() {
-    let mut mgr = SoundManager::new(0);
-    mgr.stereo_background = Some(100);
-    mgr.particle_definition = Some(101);
-    mgr.palette_definitions = (0..40).flat_map(|i| [i, i]).collect();
-    mgr.fire_definition = Some(102);
-
-    assert_eq!(mgr.engine_ambient_index(100), Some(0));
-    assert_eq!(mgr.engine_ambient_index(101), Some(1));
-    assert_eq!(mgr.engine_ambient_index(0), Some(2));
-    assert_eq!(mgr.engine_ambient_index(39), Some(41));
-    assert_eq!(mgr.engine_ambient_index(102), Some(42));
-    assert_eq!(mgr.engine_ambient_index(999), None);
 }
 
 #[test]

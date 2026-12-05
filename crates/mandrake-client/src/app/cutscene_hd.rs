@@ -186,6 +186,32 @@ pub(crate) enum HdMessage {
     Failed(String),
 }
 
+struct OwnedPicture {
+    raw: Dav1dPicture,
+    #[cfg(test)]
+    unref_count: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl OwnedPicture {
+    fn new(raw: Dav1dPicture) -> Self {
+        Self {
+            raw,
+            #[cfg(test)]
+            unref_count: None,
+        }
+    }
+}
+
+impl Drop for OwnedPicture {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(counter) = &self.unref_count {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        unsafe { dav1d::dav1d_picture_unref(Some(NonNull::from(&mut self.raw))) };
+    }
+}
+
 struct Decoder {
     context: Option<Dav1dContext>,
 }
@@ -214,7 +240,7 @@ impl Decoder {
         Ok(Self { context })
     }
 
-    fn decode(&mut self, bytes: &[u8], out: &mut Vec<Dav1dPicture>) -> Result<(), String> {
+    fn decode(&mut self, bytes: &[u8], out: &mut Vec<OwnedPicture>) -> Result<(), String> {
         let mut data = Dav1dData::default();
         unsafe {
             let ptr = dav1d::dav1d_data_create(Some(NonNull::from(&mut data)), bytes.len());
@@ -242,21 +268,21 @@ impl Decoder {
         result
     }
 
-    fn pictures(&mut self, out: &mut Vec<Dav1dPicture>) -> Result<(), String> {
+    fn pictures(&mut self, out: &mut Vec<OwnedPicture>) -> Result<(), String> {
         loop {
             let mut picture = Dav1dPicture::default();
             let got = unsafe {
                 dav1d::dav1d_get_picture(self.context, Some(NonNull::from(&mut picture)))
             };
             match got.0 {
-                0 => out.push(picture),
+                0 => out.push(OwnedPicture::new(picture)),
                 EAGAIN => return Ok(()),
                 e => return Err(format!("dav1d_get_picture: {e}")),
             }
         }
     }
 
-    fn drain(&mut self, out: &mut Vec<Dav1dPicture>) -> Result<(), String> {
+    fn drain(&mut self, out: &mut Vec<OwnedPicture>) -> Result<(), String> {
         for _ in 0..64 {
             let before = out.len();
             self.pictures(out)?;
@@ -274,42 +300,92 @@ impl Drop for Decoder {
     }
 }
 
-fn take_picture(mut picture: Dav1dPicture, index: u32) -> Result<HdFrame, String> {
-    let (w, h) = (picture.p.w, picture.p.h);
-    let check = if picture.p.bpc != 10 {
-        Err(format!("{}-bit, not 10-bit", picture.p.bpc))
-    } else if picture.p.layout != DAV1D_PIXEL_LAYOUT_I420 {
-        Err("not 4:2:0".to_owned())
-    } else if w <= 0 || h <= 0 || picture.data.iter().any(Option::is_none) {
-        Err("no picture".to_owned())
-    } else {
-        Ok(())
-    };
-    let frame = check.map(|()| {
-        let (w, h) = (w as usize, h as usize);
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        let plane = |data: NonNull<std::ffi::c_void>, stride: isize, pw: usize, ph: usize| {
-            let mut plane = Vec::with_capacity(pw * ph);
-            for row in 0..ph {
-                let samples = unsafe {
-                    let start = data.as_ptr().cast::<u8>().offset(row as isize * stride);
-                    std::slice::from_raw_parts(start.cast::<u16>(), pw)
-                };
-                plane.extend_from_slice(samples);
-            }
-            plane
+fn validate_plane_layout(
+    ptr_addr: usize,
+    stride: isize,
+    pw: usize,
+    ph: usize,
+) -> Result<(), String> {
+    if pw == 0 || ph == 0 {
+        return Err("empty plane".to_owned());
+    }
+    let align = std::mem::align_of::<u16>();
+    if !ptr_addr.is_multiple_of(align) {
+        return Err(format!(
+            "plane pointer {ptr_addr:#x} not {align}-byte aligned"
+        ));
+    }
+    let abs_stride = stride.unsigned_abs();
+    if !abs_stride.is_multiple_of(align) {
+        return Err(format!("plane stride {stride} not {align}-byte aligned"));
+    }
+    let row_bytes = pw
+        .checked_mul(std::mem::size_of::<u16>())
+        .ok_or_else(|| "plane row byte count overflow".to_owned())?;
+    if row_bytes > isize::MAX as usize {
+        return Err("plane row exceeds isize::MAX".to_owned());
+    }
+    if abs_stride < row_bytes {
+        return Err(format!(
+            "plane stride {stride} smaller than row width {row_bytes}"
+        ));
+    }
+    let last_row = isize::try_from(ph - 1).map_err(|_| "plane height overflow".to_owned())?;
+    last_row
+        .checked_mul(stride)
+        .ok_or_else(|| "plane row offset overflow".to_owned())?;
+    pw.checked_mul(ph)
+        .ok_or_else(|| "plane sample count overflow".to_owned())?;
+    Ok(())
+}
+
+unsafe fn copy_plane_u16(
+    data: NonNull<std::ffi::c_void>,
+    stride: isize,
+    pw: usize,
+    ph: usize,
+) -> Result<Vec<u16>, String> {
+    validate_plane_layout(data.as_ptr() as usize, stride, pw, ph)?;
+    let mut plane = Vec::with_capacity(pw * ph);
+    for row in 0..ph {
+        let samples = unsafe {
+            let start = data.as_ptr().cast::<u8>().offset(row as isize * stride);
+            std::slice::from_raw_parts(start.cast::<u16>(), pw)
         };
-        let [y, u, v] = picture.data.map(|p| p.expect("checked"));
-        HdFrame {
-            index,
-            size: (w as u32, h as u32),
-            y: plane(y, picture.stride[0], w, h),
-            u: plane(u, picture.stride[1], cw, ch),
-            v: plane(v, picture.stride[1], cw, ch),
-        }
-    });
-    unsafe { dav1d::dav1d_picture_unref(Some(NonNull::from(&mut picture))) };
-    frame
+        plane.extend_from_slice(samples);
+    }
+    Ok(plane)
+}
+
+fn take_picture(picture: OwnedPicture, index: u32) -> Result<HdFrame, String> {
+    let pic = &picture.raw;
+    let (w, h) = (pic.p.w, pic.p.h);
+    if pic.p.bpc != 10 {
+        return Err(format!("{}-bit, not 10-bit", pic.p.bpc));
+    }
+    if pic.p.layout != DAV1D_PIXEL_LAYOUT_I420 {
+        return Err("not 4:2:0".to_owned());
+    }
+    if w <= 0 || h <= 0 || pic.data.iter().any(Option::is_none) {
+        return Err("no picture".to_owned());
+    }
+    let (w, h) = (w as usize, h as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let [y, u, v] = pic.data.map(|p| p.expect("checked"));
+    let (y, u, v) = unsafe {
+        (
+            copy_plane_u16(y, pic.stride[0], w, h)?,
+            copy_plane_u16(u, pic.stride[1], cw, ch)?,
+            copy_plane_u16(v, pic.stride[1], cw, ch)?,
+        )
+    };
+    Ok(HdFrame {
+        index,
+        size: (w as u32, h as u32),
+        y,
+        u,
+        v,
+    })
 }
 
 fn decode_thread(data: Vec<u8>, ivf: Ivf, out: SyncSender<HdMessage>) {
@@ -325,7 +401,7 @@ fn decode_thread(data: Vec<u8>, ivf: Ivf, out: SyncSender<HdMessage>) {
     let mut pictures = Vec::new();
     let mut index = 0u32;
     let total = ivf.frames.len();
-    let send = |pictures: &mut Vec<Dav1dPicture>, index: &mut u32| -> bool {
+    let send = |pictures: &mut Vec<OwnedPicture>, index: &mut u32| -> bool {
         for picture in pictures.drain(..) {
             match take_picture(picture, *index) {
                 Ok(frame) => {
@@ -534,6 +610,7 @@ fn upload_thread(
     let Ok(gpu) = attach.recv() else {
         return;
     };
+    let max_dim = gpu.device.limits().max_texture_dimension_2d;
     let mut slots: Vec<Slot> = Vec::with_capacity(SLOTS);
     let (mut count, mut busy, mut max) = (0u32, Duration::ZERO, Duration::ZERO);
     for message in frames {
@@ -544,6 +621,13 @@ fn upload_thread(
                 return;
             }
         };
+        if frame.size.0 == 0 || frame.size.1 == 0 || frame.size.0.max(frame.size.1) > max_dim {
+            let _ = out.send(Uploaded::Failed(format!(
+                "frame {} dimensions {}x{} exceed max texture dimension {max_dim}",
+                frame.index, frame.size.0, frame.size.1
+            )));
+            return;
+        }
         let slot = match free.try_recv() {
             Ok(slot) => slot,
             Err(_) if slots.len() < SLOTS => {
@@ -1047,5 +1131,63 @@ mod tests {
             first.unwrap().as_secs_f64() * 1e3
         );
         assert!(fps > f64::from(rate) * 1.5, "{fps:.1} fps");
+    }
+
+    #[test]
+    fn owned_picture_unrefs_on_drop_mid_batch_and_error() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let unrefs = Arc::new(AtomicUsize::new(0));
+        let make = |bpc: i32| {
+            let mut raw = Dav1dPicture::default();
+            raw.p.bpc = bpc;
+            OwnedPicture {
+                raw,
+                unref_count: Some(Arc::clone(&unrefs)),
+            }
+        };
+
+        {
+            let mut batch = vec![make(8), make(10), make(10)];
+            let mut saw_err = false;
+            for pic in batch.drain(..) {
+                if take_picture(pic, 0).is_err() {
+                    saw_err = true;
+                    break;
+                }
+            }
+            assert!(saw_err);
+        }
+        assert_eq!(unrefs.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn plane_layout_validation_and_copy_enforce_alignment_and_stride() {
+        assert!(validate_plane_layout(2, 8, 4, 2).is_ok());
+        assert!(validate_plane_layout(2, -8, 4, 2).is_ok());
+        assert!(validate_plane_layout(1, 8, 4, 2).is_err());
+        assert!(validate_plane_layout(2, 9, 4, 2).is_err());
+        assert!(validate_plane_layout(2, 6, 4, 2).is_err());
+        assert!(validate_plane_layout(2, -6, 4, 2).is_err());
+        assert!(validate_plane_layout(2, 8, 0, 2).is_err());
+        assert!(validate_plane_layout(2, 8, 4, 0).is_err());
+        assert!(validate_plane_layout(2, isize::MAX - 1, 4, 3).is_err());
+
+        let buf: [u16; 10] = [10, 20, 30, 999, 999, 40, 50, 60, 999, 999];
+        let ptr = NonNull::new(buf.as_ptr() as *mut std::ffi::c_void).unwrap();
+        let fwd = unsafe { copy_plane_u16(ptr, 10, 3, 2) }.unwrap();
+        assert_eq!(fwd, vec![10, 20, 30, 40, 50, 60]);
+
+        let row1_ptr =
+            NonNull::new(unsafe { buf.as_ptr().add(5) } as *mut std::ffi::c_void).unwrap();
+        let rev = unsafe { copy_plane_u16(row1_ptr, -10, 3, 2) }.unwrap();
+        assert_eq!(rev, vec![40, 50, 60, 10, 20, 30]);
+
+        let misaligned =
+            NonNull::new(unsafe { buf.as_ptr().cast::<u8>().add(1) } as *mut std::ffi::c_void)
+                .unwrap();
+        assert!(unsafe { copy_plane_u16(misaligned, 10, 3, 2) }.is_err());
+        assert!(unsafe { copy_plane_u16(ptr, 4, 3, 2) }.is_err());
     }
 }

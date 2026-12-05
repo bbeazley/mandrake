@@ -4,20 +4,20 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Mutex, mpsc};
 
+use mandrake_audio::sound_manager::{
+    AmbientSoundSource, DEFAULT_SOUND_PREFERENCE_FLAGS, FULL_VOLUME, SoundListener, SoundManager,
+    WorldPoint, archive_resolver, sound_preference_flags,
+};
 use mandrake_audio::{EngineChannelStatus, REVERB_PRESETS, ReverbPreset, SharedAudio, SoundBuffer};
 use mandrake_common::FourCC;
 use mandrake_m3_sim::M3SoundEvent;
 use mandrake_session::SoundCue;
 use mandrake_tag::m3::M3MeshTag;
 use mandrake_tag::mesh::MeshTag;
-use mandrake_tag::sound::PermutationHistory;
-use mandrake_tag::sound_manager::{
-    AmbientSoundSource, DEFAULT_SOUND_PREFERENCE_FLAGS, FULL_VOLUME, LocalRandom, SoundListener,
-    SoundManager, WorldPoint, archive_resolver, device_gain, sound_preference_flags,
-};
 use mandrake_tag::{AmbientSoundTag, SoundTag, TagArchive};
 use mandrake_view::camera::Camera;
 
+use crate::app::menu_sound::{Draw, Fade, Reading};
 use crate::args::ReverbMode;
 use crate::audio_out::AudioLink;
 use crate::map_sound::MapSound;
@@ -38,38 +38,40 @@ pub(crate) const M3_MENU_MUSIC_TRACKS: [FourCC; 3] =
     [FourCC(*b"tit1"), FourCC(*b"tit2"), FourCC(*b"tit3")];
 pub(crate) const M3_EPILOGUE_MUSIC: FourCC = FourCC(*b"epil");
 
-pub(crate) fn resolve_m3_movie_mp3(game_dir: &Path, id: FourCC) -> Option<PathBuf> {
-    let movies_dir = game_dir.join("movies");
-    let target_lower = if id == M3_EPILOGUE_MUSIC {
-        "epilogue.mp3".to_owned()
+fn mp3_filename_lower(id: FourCC) -> Option<String> {
+    if id == M3_EPILOGUE_MUSIC {
+        Some("epilogue.mp3".to_owned())
     } else if id.0.iter().all(u8::is_ascii_alphanumeric) {
-        format!("{}.mp3", id.as_str().to_ascii_lowercase())
+        Some(format!("{}.mp3", id.as_str().to_ascii_lowercase()))
     } else {
-        return None;
-    };
-
-    let direct = if id == M3_EPILOGUE_MUSIC {
-        movies_dir.join("Epilogue.mp3")
-    } else {
-        movies_dir.join(format!("{}.mp3", id.as_str()))
-    };
-    if direct.is_file() {
-        return Some(direct);
+        None
     }
+}
 
-    let entries = std::fs::read_dir(&movies_dir).ok()?;
+fn scan_m3_movies_dir(game_dir: &Path) -> HashMap<String, PathBuf> {
+    let mut map = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(game_dir.join("movies")) else {
+        return map;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
             continue;
         }
-        if let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && name.to_ascii_lowercase() == target_lower
-        {
-            return Some(path);
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".mp3") {
+            continue;
+        }
+        if name == "Epilogue.mp3" || name == lower {
+            map.insert(lower, path);
+        } else {
+            map.entry(lower).or_insert(path);
         }
     }
-    None
+    map
 }
 
 pub(crate) fn decode_m3_mp3(path: &Path, target_rate: u32) -> Option<SoundBuffer> {
@@ -80,13 +82,6 @@ pub(crate) fn decode_m3_mp3(path: &Path, target_rate: u32) -> Option<SoundBuffer
 
 const STEREO_CHANNEL: usize = 7;
 const UI_SFX_CHANNEL: usize = 6;
-const MS_PER_TICK: u64 = 1000 / 30;
-
-#[derive(Clone, Copy, Debug)]
-struct Fade {
-    from_ms: u64,
-    length_ms: u64,
-}
 
 #[cfg(not(target_arch = "wasm32"))]
 struct Mp3DecodeJob {
@@ -114,9 +109,8 @@ enum Mp3DecodeResult {
 pub(crate) struct M3MenuSound {
     link: Option<AudioLink>,
     archive: Arc<TagArchive>,
-    game_dir: PathBuf,
-    random: LocalRandom,
-    histories: HashMap<FourCC, PermutationHistory>,
+    movie_mp3s: HashMap<String, PathBuf>,
+    draw: Draw,
     failed: HashSet<FourCC>,
     playing: Option<FourCC>,
     gain: f32,
@@ -144,9 +138,8 @@ impl M3MenuSound {
         Self {
             link,
             archive,
-            game_dir,
-            random: LocalRandom::new(seed),
-            histories: HashMap::new(),
+            movie_mp3s: scan_m3_movies_dir(&game_dir),
+            draw: Draw::new(seed),
             failed: HashSet::new(),
             playing: None,
             gain: 0.0,
@@ -163,6 +156,11 @@ impl M3MenuSound {
             #[cfg(not(target_arch = "wasm32"))]
             result_rx: None,
         }
+    }
+
+    fn resolve_movie_mp3(&self, id: FourCC) -> Option<&PathBuf> {
+        let key = mp3_filename_lower(id)?;
+        self.movie_mp3s.get(&key)
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -193,12 +191,10 @@ impl M3MenuSound {
 
         let Some(link) = &self.link else { return };
         if let Some(fade) = self.fade {
-            let elapsed = now_ms.saturating_sub(fade.from_ms);
-            if elapsed >= fade.length_ms {
+            let Some(gain) = fade.gain_at(self.gain, now_ms) else {
                 self.stop();
                 return;
-            }
-            let gain = self.gain * (1.0 - elapsed as f32 / fade.length_ms as f32);
+            };
             link.audio.channel_set_gains(STEREO_CHANNEL, gain, gain);
         }
         if self.playing.is_none() {
@@ -258,20 +254,11 @@ impl M3MenuSound {
         if self.playing.is_none() {
             return;
         }
-        let length_ms = u64::from(ticks) * MS_PER_TICK;
-        let sooner = self
-            .fade
-            .is_none_or(|fade| fade.from_ms + fade.length_ms > now_ms + length_ms);
-        if sooner {
-            self.fade = Some(Fade {
-                from_ms: now_ms,
-                length_ms,
-            });
-        }
+        self.fade = Some(Fade::merge(self.fade, ticks, now_ms));
     }
 
     fn play_ambient(&mut self, tag: FourCC) {
-        if resolve_m3_movie_mp3(&self.game_dir, tag).is_some() {
+        if self.resolve_movie_mp3(tag).is_some() {
             self.play(tag, true);
             return;
         }
@@ -297,7 +284,7 @@ impl M3MenuSound {
         let Some(rate) = self.link.as_ref().map(|l| l.audio.device_rate()) else {
             return;
         };
-        if let Some(mp3_path) = resolve_m3_movie_mp3(&self.game_dir, tag) {
+        if let Some(mp3_path) = self.resolve_movie_mp3(tag).cloned() {
             self.play_mp3(tag, mp3_path, rate, looping);
             return;
         }
@@ -460,40 +447,19 @@ impl M3MenuSound {
     }
 
     fn load_soun_tag(&mut self, id: FourCC, rate: u32) -> Option<(Arc<SoundBuffer>, f32)> {
-        let Some(tag) = self
+        let tag = self
             .archive
             .find_tag_by_id(FourCC(*b"soun"), id)
             .and_then(|entry| self.archive.get_tag_data(entry).ok())
-            .and_then(|data| SoundTag::from_bytes(&data).ok())
-        else {
-            self.failed.insert(id);
-            return None;
-        };
-        let random = &mut self.random;
-        let mut draw = |low: i16, delta: i16| {
-            if delta > 0 {
-                low as i32 + ((random.next_u16() as i32 * delta as i32) >> 16)
-            } else {
-                low as i32
+            .and_then(|data| SoundTag::from_bytes(&data).ok());
+        match self.draw.play(id, tag, rate) {
+            Reading::Sound(loaded) => Some((loaded.buffer, loaded.gain)),
+            Reading::NotThisTime => None,
+            Reading::Failed => {
+                self.failed.insert(id);
+                None
             }
-        };
-        let pitch = draw(tag.pitch_lower_bound, tag.pitch_delta);
-        let volume = draw(tag.volume_lower_bound, tag.volume_delta);
-        let history = self.histories.entry(id).or_default();
-        let permutation = tag.choose_permutation(history, || random.next_u16())?;
-        let Some(buffer) = tag.decode_permutation(permutation).and_then(|pcm| {
-            SoundBuffer::from_pcm16_interleaved(pcm.channels, pcm.sample_rate, pcm.samples)
-        }) else {
-            self.failed.insert(id);
-            return None;
-        };
-        let pitch = pitch.max(1) as f32 / f32::from(FULL_VOLUME);
-        Some((
-            Arc::new(mandrake_audio::resample_buffer_with_pitch(
-                &buffer, rate, pitch,
-            )),
-            device_gain(volume as i16),
-        ))
+        }
     }
 }
 
@@ -616,7 +582,7 @@ impl M3AudioPlayer {
         Self { audio, sound }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "slow-tests"))]
     pub(crate) fn apply_sound_preferences(&mut self, flags: u16) {
         self.sound.apply_sound_preferences(flags);
         if let Some(audio) = self.audio.as_ref() {
@@ -624,7 +590,7 @@ impl M3AudioPlayer {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "slow-tests"))]
     pub(crate) fn apply_sound_config(&mut self, sound_3d: bool, reverb_mode: ReverbMode) {
         self.sound.apply_sound_config(sound_3d, reverb_mode);
         if let Some(audio) = self.audio.as_ref() {
@@ -707,6 +673,8 @@ impl M3AudioPlayer {
 mod tests {
     use super::*;
     use mandrake_audio::{EngineChannelStatus, SharedAudio};
+    #[cfg(feature = "slow-tests")]
+    use mandrake_tag::m3::{is_m3_data_dir, open_m3_tags};
 
     fn dummy_m3_mesh() -> M3MeshTag {
         let mut raw = vec![0u8; M3MeshTag::HEADER_SIZE + 1024 * 32];
@@ -808,7 +776,7 @@ mod tests {
             DEFAULT_SOUND_PREFERENCE_FLAGS
         );
         assert_eq!(
-            m3_sound_preference_flags(&dir) & mandrake_tag::sound_manager::SOUND_PREFERENCE_3D,
+            m3_sound_preference_flags(&dir) & mandrake_audio::sound_manager::SOUND_PREFERENCE_3D,
             0
         );
 
@@ -824,6 +792,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "slow-tests")]
     fn synthetic_soun_bytes() -> Vec<u8> {
         let mut raw = vec![0u8; 64 + 32 + 32 + 34];
         raw[0x06..0x08].copy_from_slice(&0xffffu16.to_be_bytes());
@@ -845,9 +814,10 @@ mod tests {
         raw
     }
 
+    #[cfg(feature = "slow-tests")]
     #[test]
     fn m3_audio_respects_3d_preference_disables_zero_and_clears_on_stop_and_drop() {
-        use mandrake_tag::sound_manager::{SOUND_PREFERENCE_3D, SOUND_PREFERENCE_AMBIENT};
+        use mandrake_audio::sound_manager::{SOUND_PREFERENCE_3D, SOUND_PREFERENCE_AMBIENT};
 
         let archive = TagArchive::from_tfl_tags("empty", Vec::new());
         let dir = Path::new("/nonexistent_m3_dir");
@@ -896,6 +866,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "slow-tests")]
     fn synthetic_soun_archive(id: FourCC) -> TagArchive {
         let header = mandrake_tag::tfl::GorTagHeader {
             name: "test".to_owned(),
@@ -913,6 +884,7 @@ mod tests {
         TagArchive::from_tfl_tags("synth", vec![(header, synthetic_soun_bytes())])
     }
 
+    #[cfg(feature = "slow-tests")]
     #[test]
     fn m3_audio_matrix_of_sound_3d_and_reverb_modes() {
         let archive = synthetic_soun_archive(FourCC(*b"test"));
@@ -925,15 +897,29 @@ mod tests {
 
         let cases = [
             (true, ReverbMode::Auto, Some(0), None),
+            (true, ReverbMode::Auto, Some(6), Some(REVERB_PRESETS[6])),
             (true, ReverbMode::Auto, Some(8), Some(REVERB_PRESETS[8])),
+            (true, ReverbMode::Auto, Some(21), Some(REVERB_PRESETS[21])),
+            (true, ReverbMode::Auto, Some(15), None),
+            (true, ReverbMode::Auto, Some(18), None),
+            (true, ReverbMode::Auto, Some(19), None),
             (true, ReverbMode::On, Some(0), None),
+            (true, ReverbMode::On, Some(6), Some(REVERB_PRESETS[6])),
             (true, ReverbMode::On, Some(8), Some(REVERB_PRESETS[8])),
+            (true, ReverbMode::On, Some(15), Some(REVERB_PRESETS[15])),
+            (true, ReverbMode::On, Some(18), Some(REVERB_PRESETS[18])),
+            (true, ReverbMode::On, Some(19), Some(REVERB_PRESETS[19])),
+            (true, ReverbMode::On, Some(21), Some(REVERB_PRESETS[21])),
             (true, ReverbMode::Off, Some(0), None),
             (true, ReverbMode::Off, Some(8), None),
+            (true, ReverbMode::Off, Some(15), None),
+            (true, ReverbMode::Off, Some(21), None),
             (false, ReverbMode::Auto, Some(0), None),
             (false, ReverbMode::Auto, Some(8), None),
+            (false, ReverbMode::Auto, Some(15), None),
             (false, ReverbMode::On, Some(0), None),
             (false, ReverbMode::On, Some(8), None),
+            (false, ReverbMode::On, Some(15), None),
             (false, ReverbMode::Off, Some(0), None),
             (false, ReverbMode::Off, Some(8), None),
         ];
@@ -983,5 +969,97 @@ mod tests {
             assert_eq!(player.sound.manager.sound_3d, !sound_3d);
             assert_eq!(shared.reverb_preset(), None);
         }
+    }
+
+    #[cfg(feature = "slow-tests")]
+    #[test]
+    fn m3_audio_auto_reverb_skips_outdoor_and_keeps_indoor_presets() {
+        let archive = TagArchive::from_tfl_tags("empty", Vec::new());
+        let dir = Path::new("/nonexistent_m3_dir");
+
+        for id in (1..=14).chain(std::iter::once(21)) {
+            let mut mesh = dummy_m3_mesh();
+            mesh.mesh.reverb = Some(id);
+            let shared = SharedAudio::new(44_100, 1.0);
+            let mut player = M3AudioPlayer::new_with_config(
+                Some(shared.clone()),
+                &archive,
+                &mesh,
+                dir,
+                true,
+                ReverbMode::Auto,
+            );
+            assert_eq!(
+                shared.reverb_preset(),
+                Some(REVERB_PRESETS[id as usize]),
+                "indoor preset {id} should be active under Auto"
+            );
+            player.apply_sound_config(true, ReverbMode::On);
+            assert_eq!(
+                shared.reverb_preset(),
+                Some(REVERB_PRESETS[id as usize]),
+                "indoor preset {id} should be active under On"
+            );
+            player.apply_sound_config(true, ReverbMode::Off);
+            assert_eq!(shared.reverb_preset(), None);
+        }
+
+        for id in 15..=20 {
+            let mut mesh = dummy_m3_mesh();
+            mesh.mesh.reverb = Some(id);
+            let shared = SharedAudio::new(44_100, 1.0);
+            let mut player = M3AudioPlayer::new_with_config(
+                Some(shared.clone()),
+                &archive,
+                &mesh,
+                dir,
+                true,
+                ReverbMode::Auto,
+            );
+            assert_eq!(
+                shared.reverb_preset(),
+                None,
+                "outdoor preset {id} should be dry under Auto"
+            );
+            player.apply_sound_config(true, ReverbMode::On);
+            assert_eq!(
+                shared.reverb_preset(),
+                Some(REVERB_PRESETS[id as usize]),
+                "outdoor preset {id} should be active under On"
+            );
+            player.apply_sound_config(true, ReverbMode::Off);
+            assert_eq!(shared.reverb_preset(), None);
+        }
+    }
+
+    #[test]
+    fn m3_menu_sound_caches_movies_listing_and_shares_fade_helper() {
+        let dir =
+            std::env::temp_dir().join(format!("mandrake_m3_cached_movies_{}", std::process::id()));
+        let movies = dir.join("movies");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&movies).unwrap();
+        let tit1_path = movies.join("TIT1.MP3");
+        let epil_path = movies.join("Epilogue.mp3");
+        std::fs::write(&tit1_path, b"stub").unwrap();
+        std::fs::write(&epil_path, b"stub").unwrap();
+        std::fs::write(movies.join("notes.txt"), b"ignored").unwrap();
+
+        let archive = Arc::new(TagArchive::from_tfl_tags("empty", Vec::new()));
+        let sound = M3MenuSound::new(None, archive, dir.clone(), 7);
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(sound.resolve_movie_mp3(FourCC(*b"tit1")), Some(&tit1_path));
+        assert_eq!(sound.resolve_movie_mp3(M3_EPILOGUE_MUSIC), Some(&epil_path));
+        assert_eq!(sound.resolve_movie_mp3(FourCC(*b"note")), None);
+        assert_eq!(sound.resolve_movie_mp3(FourCC(*b"a/b1")), None);
+
+        let short = Fade::merge(None, 15, 100);
+        let merged = Fade::merge(Some(short), 60, 110);
+        assert_eq!(merged.gain_at(1.0, 100), Some(1.0));
+        assert!(merged.gain_at(1.0, 350).is_some_and(|g| g > 0.4 && g < 0.6));
+        assert_eq!(merged.gain_at(1.0, 100 + 15 * (1000 / 30)), None);
+        assert_eq!(Fade::merge(None, 0, 50).gain_at(1.0, 50), None);
     }
 }

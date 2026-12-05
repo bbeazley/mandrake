@@ -1,6 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 const UI_ZOOM_KEY: &str = "ui_zoom";
+const UI_SCALE_KEY: &str = "ui_scale";
 const TFL_SMOOTHING_KEY: &str = "smoothing";
 const TFL_HOVER_FRAMES_KEY: &str = "hover_frames";
 const TFL_SPRITE_INTERPOLATION_KEY: &str = "sprite_interpolation";
@@ -51,13 +52,18 @@ pub fn parse_ui_zoom(text: &str) -> Result<Option<u16>, String> {
     }
 }
 
-#[cfg(test)]
 fn with_ui_zoom(text: &str, percent: u16) -> Result<String, String> {
-    crate::conf::with_values(
-        text,
-        &[DISPLAY_TABLE],
-        &[(UI_ZOOM_KEY, i64::from(percent).into())],
-    )
+    let doc = parsed(text)?;
+    let val = crate::conf::Value::from(i64::from(percent));
+    if display_value(&doc, UI_SCALE_KEY).is_some_and(toml_edit::Item::is_value) {
+        crate::conf::with_values(
+            text,
+            &[DISPLAY_TABLE],
+            &[(UI_ZOOM_KEY, val.clone()), (UI_SCALE_KEY, val)],
+        )
+    } else {
+        crate::conf::with_values(text, &[DISPLAY_TABLE], &[(UI_ZOOM_KEY, val)])
+    }
 }
 
 fn load_with<T>(
@@ -236,11 +242,7 @@ pub fn downloads_dir() -> Option<PathBuf> {
 }
 
 pub fn save_ui_zoom(path: &Path, percent: u16) -> Result<(), String> {
-    crate::conf::set_values(
-        path,
-        &[DISPLAY_TABLE],
-        &[(UI_ZOOM_KEY, i64::from(percent).into())],
-    )
+    crate::conf::patch_file(path, |text| with_ui_zoom(text, percent))
 }
 
 const NET_TABLE: &str = "net";
@@ -451,6 +453,43 @@ pub fn save_progress(path: &Path, game_dir: &Path, text: &str) -> Result<(), Str
         ));
     }
     crate::config_store::write_replacing(path, "txt.tmp", text).map_err(|e| e.to_string())
+}
+
+pub(crate) struct ProgressFile {
+    path: PathBuf,
+    game_dir: PathBuf,
+    label: &'static str,
+}
+
+impl ProgressFile {
+    pub(crate) fn new(path: PathBuf, game_dir: PathBuf, label: &'static str) -> Self {
+        Self {
+            path,
+            game_dir,
+            label,
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn load(&self) -> Result<Option<mandrake_session::Progress>, String> {
+        match load_progress(&self.path, &self.game_dir)? {
+            SavedProgress::Own(text) => mandrake_session::Progress::from_text(&text).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn save(&self, progress: &mandrake_session::Progress) {
+        if let Err(e) = save_progress(&self.path, &self.game_dir, &progress.to_text()) {
+            tracing::warn!(
+                "{} progress: not saved to {}: {e}",
+                self.label,
+                self.path.display()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -680,6 +719,73 @@ mod tests {
         std::fs::write(&path, "= broken").unwrap();
         assert!(save_ui_zoom(&path, 200).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "= broken");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn with_ui_zoom_syncs_existing_ui_scale_without_inserting_it() {
+        let without_scale =
+            "# header\n[display]\n# ui_scale = 200\nvsync = true\n\n[other]\nui_scale = 200\n";
+        let updated = with_ui_zoom(without_scale, 150).unwrap();
+        assert_eq!(parse_ui_zoom(&updated), Ok(Some(150)));
+        let doc = parsed(&updated).unwrap();
+        assert!(display_value(&doc, UI_SCALE_KEY).is_none());
+        assert!(updated.contains("# ui_scale = 200\n"), "{updated}");
+        assert!(updated.contains("[other]\nui_scale = 200\n"), "{updated}");
+
+        for initial_scale in ["200", "\"native\"", "\"768p\""] {
+            let with_scale = format!(
+                "# header\n[display]\n# scale comment\nui_scale = {initial_scale} # keep\nvsync = true\n"
+            );
+            let patched = with_ui_zoom(&with_scale, 150).unwrap();
+            assert_eq!(
+                patched,
+                "# header\n[display]\nui_zoom = 150\n# scale comment\nui_scale = 150 # keep\nvsync = true\n",
+                "{initial_scale}"
+            );
+            let patched_again = with_ui_zoom(&patched, 125).unwrap();
+            assert_eq!(
+                patched_again,
+                "# header\n[display]\nui_zoom = 125\n# scale comment\nui_scale = 125 # keep\nvsync = true\n",
+                "{initial_scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn save_ui_zoom_only_updates_ui_scale_when_already_present() {
+        let dir =
+            std::env::temp_dir().join(format!("m2-settings-ui-scale-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let no_scale_path = dir.join("no_scale.toml");
+        std::fs::write(&no_scale_path, "# keep\n[display]\nvsync = true\n").unwrap();
+        save_ui_zoom(&no_scale_path, 150).unwrap();
+        let no_scale_text = std::fs::read_to_string(&no_scale_path).unwrap();
+        assert_eq!(load_ui_zoom(&no_scale_path), Ok(Some(150)));
+        assert!(!no_scale_text.contains("ui_scale"), "{no_scale_text}");
+        assert!(no_scale_text.contains("# keep\n"), "{no_scale_text}");
+
+        let with_scale_path = dir.join("with_scale.toml");
+        std::fs::write(
+            &with_scale_path,
+            "# keep\n[display]\nui_scale = 200 # preset\nvsync = true\n",
+        )
+        .unwrap();
+        save_ui_zoom(&with_scale_path, 150).unwrap();
+        let with_scale_text = std::fs::read_to_string(&with_scale_path).unwrap();
+        assert_eq!(load_ui_zoom(&with_scale_path), Ok(Some(150)));
+        assert!(
+            with_scale_text.contains("ui_scale = 150 # preset\n"),
+            "{with_scale_text}"
+        );
+        assert!(
+            with_scale_text.contains("ui_zoom = 150\n"),
+            "{with_scale_text}"
+        );
+        assert!(with_scale_text.contains("# keep\n"), "{with_scale_text}");
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -436,6 +436,27 @@ impl Connection {
         }
     }
 
+    pub fn queue_up_to(&mut self, bytes: &[u8]) -> usize {
+        if self.lost || bytes.is_empty() {
+            return 0;
+        }
+        match &self.stream {
+            Stream::Other(_) => {
+                let room = MAX_QUEUE_SIZE.saturating_sub(self.send.len());
+                let n = bytes.len().min(room);
+                self.send.extend_from_slice(&bytes[..n]);
+                n
+            }
+            Stream::Tcp(_, shared) => {
+                let mut io = lock(&shared.io);
+                let room = MAX_QUEUE_SIZE.saturating_sub(io.out.len() + io.writing);
+                let n = bytes.len().min(room);
+                io.out.extend_from_slice(&bytes[..n]);
+                n
+            }
+        }
+    }
+
     pub fn flush(&mut self) {
         match &mut self.stream {
             Stream::Tcp(_, shared) => shared.out_ready.notify_all(),
@@ -966,5 +987,28 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(listener.answer_queries(Some(&answer)), DATAGRAMS_PER_POLL);
         assert_eq!(listener.answer_queries(Some(&answer)), 5);
+    }
+
+    #[test]
+    fn queue_up_to_caps_at_max_queue_size_without_losing_connection() {
+        #[derive(Debug)]
+        struct Sink;
+        impl ByteStream for Sink {
+            fn read(&mut self, _out: &mut Vec<u8>) -> io::Result<()> {
+                Ok(())
+            }
+            fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+            fn close(&mut self) {}
+        }
+        let mut c = Connection::over(Box::new(Sink));
+        let burst = vec![0x5a; MAX_QUEUE_SIZE + 4096];
+        let first = c.queue_up_to(&burst);
+        assert_eq!(first, MAX_QUEUE_SIZE);
+        assert!(!c.is_lost());
+        assert_eq!(c.pending(), MAX_QUEUE_SIZE);
+        assert_eq!(c.queue_up_to(&burst[first..]), 0);
+        assert!(!c.is_lost());
     }
 }

@@ -128,6 +128,9 @@ fn staggered(
     let mut row = 0i32;
     let mut left = count;
     while left > 0 {
+        if width <= 0 {
+            break;
+        }
         let capacity = if row & 1 != 0 { width + 1 } else { width };
         let n = capacity.min(left);
         let mut lat = (-half).wrapping_mul(n - 1);
@@ -177,8 +180,8 @@ fn scattered(
                 break p;
             }
             let (x, y) = if size != 0 {
-                let x = (step(&mut seed) % size as u32) as i32 + x0;
-                let y = (step(&mut seed) % size as u32) as i32 + y0;
+                let x = ((step(&mut seed) % size as u32) as i32).wrapping_add(x0);
+                let y = ((step(&mut seed) % size as u32) as i32).wrapping_add(y0);
                 (x, y)
             } else {
                 let x = (step(&mut seed) as i32).wrapping_add(p.0);
@@ -391,5 +394,45 @@ mod tests {
         let mut v = [5, 3, 9, 1, 1, 7, 2];
         heap_sort(&mut v, |a, b| a - b);
         assert_eq!(v, [1, 1, 2, 3, 5, 7, 9]);
+    }
+
+    #[test]
+    fn malformed_formation_width_does_not_hang_or_overflow() {
+        let zero = FormationDefinition { fields: [0; 20] };
+        assert!(
+            build_formation(&zero, G, 0, (1000, 1000), 0, 8)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            build_formation(&zero, G, 1, (1000, 1000), 0, 8)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            build_formation(&zero, G, 2, (1000, 1000), 0, 8)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            build_formation(&zero, G, 3, (1000, 1000), 0, 8)
+                .unwrap()
+                .is_empty()
+        );
+
+        let neg = FormationDefinition { fields: [-4; 20] };
+        assert!(
+            build_formation(&neg, G, 0, (1000, 1000), 0, 8)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            build_formation(&neg, G, 3, (1000, 1000), 0, 8)
+                .unwrap()
+                .is_empty()
+        );
+        let scattered_slots =
+            build_formation(&neg, G, 5, (i32::MAX - 10, i32::MIN + 10), 0, 4).unwrap();
+        assert_eq!(scattered_slots.len(), 4);
     }
 }

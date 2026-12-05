@@ -1,6 +1,6 @@
 use crate::map_load::MODEL_ARCHIVES;
 use crate::media;
-use mandrake_common::FourCC;
+use mandrake_common::{FourCC, WorldPoint};
 use mandrake_render::{
     ModelMesh, ModelRenderer, TranslucentBatch, TranslucentTriangle,
     sort_translucent_triangles_on_screen,
@@ -10,7 +10,7 @@ use mandrake_tag::collection::CollectionTag;
 use mandrake_tag::model_anim::ModelAnimationShadowMaps;
 use mandrake_tag::{
     GeometryTag, MarkerEntry, MeshTag, ModelAnimationPlayback, ModelAnimationTag, ModelTag,
-    TagArchive, WorldPoint,
+    TagArchive,
 };
 use mandrake_view::landscape::{OverlayMode, PixelRect, ShadeOverlay};
 use mandrake_view::{
@@ -1036,7 +1036,7 @@ pub(crate) fn load_model_instances(
                     .position(|m| std::ptr::eq(m, marker))
                     .unwrap_or(usize::MAX),
                 definition,
-                location: WorldPoint::from_marker(marker),
+                location: marker.world_point(),
                 frame_meshes,
                 frame_cells: Vec::new(),
                 claimed_frame: None,

@@ -343,7 +343,7 @@ impl ClientApp {
         let media = self
             .gpu_state
             .as_ref()
-            .and_then(|gpu| gpu.sprite_mgr.scenery_objects.media.as_deref());
+            .and_then(|gpu| gpu.rig.sprite_mgr.scenery_objects.media.as_deref());
         if media.is_some() {
             use selection_input::SelectionWorld;
             let (x, y) = PickWorld::myth2(
@@ -403,7 +403,7 @@ impl ClientApp {
         let sprites = self
             .gpu_state
             .as_ref()
-            .map(|gpu| (&gpu.sprite_mgr, &self.unit_animator));
+            .map(|gpu| (&gpu.rig.sprite_mgr, &self.unit_animator));
         let (sim, camera, viewport) = (&self.sim, &self.render_camera, (self.width, self.height));
         let cursor = self.current_cursor_pos;
         self.hover.update(now_ms, pointer_active, || {
@@ -426,11 +426,11 @@ impl ClientApp {
             (self.width, self.height),
             self.gpu_state
                 .as_ref()
-                .map(|gpu| (&gpu.sprite_mgr, &self.unit_animator)),
+                .map(|gpu| (&gpu.rig.sprite_mgr, &self.unit_animator)),
             selection.clone(),
             self.gpu_state
                 .as_ref()
-                .and_then(|gpu| gpu.sprite_mgr.scenery_objects.media.as_deref()),
+                .and_then(|gpu| gpu.rig.sprite_mgr.scenery_objects.media.as_deref()),
             (
                 view_bars(&self.ui),
                 media::local_time(self.sim.current_tick),
@@ -1047,6 +1047,13 @@ impl ClientApp {
         self.hud.as_ref().is_some_and(|h| h.bar_at(x, y).is_some()) || self.minimap_contains(x, y)
     }
 
+    fn minimap_reset_zoom(&mut self, x: i32, y: i32) -> bool {
+        let origin = world_frame(self.ui.logical.0, self.ui.logical.1).1;
+        self.minimap
+            .as_mut()
+            .is_some_and(|mm| mm.map.reset_zoom_at(x - origin.0, y - origin.1))
+    }
+
     fn minimap_press(&mut self, x: i32, y: i32, pressed: bool) -> bool {
         let origin = world_frame(self.ui.logical.0, self.ui.logical.1).1;
         let (fx, fy) = (x - origin.0, y - origin.1);
@@ -1062,6 +1069,21 @@ impl ClientApp {
         if self.mouse_left_down || !mm.map.takes(fx, fy) {
             return false;
         }
+        let shift = self.held_keys.is_down(MythKey::SHIFT);
+        let option = self.held_keys.is_down(MythKey::OPTION);
+        if option {
+            return false;
+        }
+        if shift {
+            if self.held_keys.is_down(MythKey::CONTROL) || self.mouse_right_down {
+                return mm.map.reset_zoom_at(fx, fy);
+            }
+            if mm.map.begin_resize(fx, fy) {
+                mm.dragging = true;
+                return true;
+            }
+            return false;
+        }
         let target = mm.map.click(fx, fy, true);
         mm.dragging = true;
         if let Some(p) = target {
@@ -1072,11 +1094,15 @@ impl ClientApp {
 
     fn minimap_drag(&mut self, x: i32, y: i32) {
         let origin = world_frame(self.ui.logical.0, self.ui.logical.1).1;
-        let target = self
-            .minimap
-            .as_mut()
-            .and_then(|mm| mm.map.click(x - origin.0, y - origin.1, false));
-        if let Some(p) = target {
+        let (fx, fy) = (x - origin.0, y - origin.1);
+        let Some(mm) = self.minimap.as_mut() else {
+            return;
+        };
+        if mm.map.is_resizing() {
+            mm.map.resize_drag(fy);
+            return;
+        }
+        if let Some(p) = mm.map.click(fx, fy, false) {
             self.set_observer_location(p);
         }
     }
@@ -1297,10 +1323,10 @@ impl ClientApp {
                 &crate::world_view::myth2::drawn_units(
                     &self.sim,
                     &self.unit_animator,
-                    &gpu.sprite_mgr,
+                    &gpu.rig.sprite_mgr,
                 ),
                 &self.render_camera,
-                &gpu.sprite_mgr,
+                &gpu.rig.sprite_mgr,
                 (self.width, self.height),
                 selection::PixelRect::new(-0x8000, -0x8000, 0x7fff, 0x7fff),
                 |_| true,
@@ -1590,13 +1616,21 @@ impl ClientApp {
                         }
                     }
                     MouseButton::Right => {
-                        if pressed && !self.controls.options.right_click_through_ui {
-                            let (cx, cy) = self
-                                .ui
-                                .to_logical(self.current_cursor_pos.0, self.current_cursor_pos.1);
-                            if self.ui_blocks_right_click(cx, cy) {
-                                return;
-                            }
+                        let (cx, cy) = self
+                            .ui
+                            .to_logical(self.current_cursor_pos.0, self.current_cursor_pos.1);
+                        if pressed
+                            && self.held_keys.is_down(MythKey::SHIFT)
+                            && !self.held_keys.is_down(MythKey::OPTION)
+                            && self.minimap_reset_zoom(cx, cy)
+                        {
+                            return;
+                        }
+                        if pressed
+                            && !self.controls.options.right_click_through_ui
+                            && self.ui_blocks_right_click(cx, cy)
+                        {
+                            return;
                         }
                         self.mouse_right_down = pressed;
                         if pressed {
@@ -1678,6 +1712,7 @@ impl ClientApp {
         }
         if let Some(minimap) = self.minimap.as_mut() {
             minimap.dragging = false;
+            minimap.map.release();
         }
     }
 

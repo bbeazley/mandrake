@@ -477,6 +477,7 @@ impl TflOverheadMap {
         self.map.redraw();
     }
 
+    #[cfg(test)]
     pub(crate) fn sketch(&self) -> &[u16] {
         &self.sketch
     }

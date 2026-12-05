@@ -21,8 +21,11 @@ pub trait FrontEnd {
 }
 ```
 
-- `FrameInput` carries `now_ms`, `size`, `events: &[UiEvent]`, `sound_busy` and `shift_held`. The
-  session has no clock, so a front end counts its own 30 Hz ticks from `now_ms`.
+- `FrameInput` carries `now_ms`, `size`, `events: &[UiEvent]`, `sound_busy`, `shift_held`, and
+  `ctrl_held`. The session has no clock, so a front end counts its own 30 Hz ticks from `now_ms`.
+  Holding Shift while clicking New Game unlocks all campaign levels (`Action::NewGame { all_levels:
+  true, include_secret: false }`); holding Shift+Ctrl also unlocks secret missions
+  (`include_secret: true`) across Myth II, TFL, and Myth III.
 - `UiEvent` is one of `PointerMoved { x, y }`, `Button { left, pressed }`,
   `Key { key: UiKey, pressed, repeat, shift, alt }`, `Text(char)` or `Wheel(i32)`.
 - `Screen` (`mandrake_session::Screen`) is plain data borrowed from the session. Its variants are
@@ -97,7 +100,7 @@ A replacement does **not** cover these, which stay in the client:
   `mandrake_session::tfl::TflSession`, plus `mandrake_dialogs::tfl::TflDialogs`, whose
   `frame(&TflSession, &MenuInput) -> MenuOutput` returns `TflAction`s rather than going through
   `FrontEnd`. Replacing them means changing `crates/mandrake-dialogs/src/tfl.rs` and
-  `crates/mandrake-client/src/tfl_window.rs` too.
+  `crates/mandrake-client/src/tfl/shell.rs` too.
 
 ## mandrake-dialogs internals
 
@@ -191,8 +194,8 @@ The window side has three layers:
 - **The shell** (`app/shell.rs`): `Shell` and `ShellHost` own the window, the GPU, the audio
   device, fullscreen, the frame cap and screenshots.
 - **The scene** (`app/game_scene.rs`): the game inside the window is a `GameScene`. That is
-  `Myth2Scene` (`app/myth2_scene.rs`), `TflApp` (`tfl_window.rs`), or `M3WindowApp`
-  (`m3/window.rs`).
+  `Myth2Scene` (`app/myth2_scene.rs`), `TflApp` (`tfl/shell.rs`), or `M3WindowApp`
+  (`m3/game_scene.rs`).
 - **Each frame**, `Myth2Scene::session_frame` (`app/shell_game.rs`) runs:
   1. `Menu::step` (`app/shell_menu.rs`) builds the `FrameInput` from the queued `UiEvent`s. It
      calls `front_end.frame(&session.screen(), &input)`, applies the actions with `Session::act`,
@@ -226,7 +229,7 @@ session. They use `OwnPauseDialog` (`app/shell_menu.rs`), which feeds a `Screen:
 pause overlay itself.
 
 **`Action` and `ControlAction`.** `mandrake_session::Action` is a front-end choice.
-`crate::controls::ControlAction` is a key-binding action ([configuration.md](configuration.md#controls-controlsdefaulttoml)).
+`crate::controls::ControlAction` is a key-binding action ([configuration.md](configuration.md#controls-controls)).
 
 ## In-game bars, overhead map and console (outside the boundary)
 
@@ -241,7 +244,7 @@ These are drawn by the client into overlay layers, using the original game's int
   line. It also handles narration subtitles. There is no command interpreter in a game. The dot
   commands (`.version`, `.count`, `.plugins`, `.ping`, ...) exist only in the lobby and network
   postgame chat (`mandrake_session::chat_commands::DotCommand`).
-- **`minimap.rs`**: the overhead map.
+- **`minimap.rs`**: the overhead map, including Shift+drag resizing (`begin_resize`, `resize_drag`).
 - **`interface_setup.rs`**: loads the bars and the overhead map and lays them out (`load_hud`,
   `load_minimap`, `layout_interface`). `interface_state.rs` holds the selection-box and health-bar
   inputs.
@@ -249,4 +252,5 @@ These are drawn by the client into overlay layers, using the original game's int
 The Fallen Lords' status bar (`tfl_hud.rs`) reuses `mandrake_dialogs::core::Dialog`, `Resources` and
 `ThreeSlice`. Myth III's menus use `mandrake_dialogs::m3::M3Dialogs` (which implements `FrontEnd`
 on a `1600x1200` canvas, bridged by `m3_menu.rs`), and its in-game bars, overhead map, and unit
-sets live in `m3_hud.rs` (see [myth3.md](myth3.md)).
+sets live in `m3_hud/` (`mod.rs`, `bitmaps.rs`, `gpu.rs`, `minimap.rs`, `strings.rs`; see
+[myth3.md](myth3.md)).

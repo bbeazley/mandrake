@@ -1,5 +1,10 @@
 use mandrake_common::FourCC;
-use mandrake_m3_render::{M3GroundMarkerRenderer, M3SelectionRenderer};
+#[cfg(test)]
+pub(super) use mandrake_m3_render::apply_m3_team_colors_modulate;
+#[cfg(all(test, feature = "slow-tests"))]
+pub(super) use mandrake_m3_render::decode_txst_part_rgba;
+use mandrake_m3_render::{M3GroundMarkerRenderer, M3SelectionRenderer, SpriDef};
+pub(super) use mandrake_m3_render::{decode_txst_m3_spri_rgba_at, decode_txst_sprite_rgba_at};
 use mandrake_render::RenderPipelineConfig;
 use mandrake_tag::TagArchive;
 use mandrake_tag::m3::TxstTag;
@@ -7,148 +12,6 @@ use mandrake_tag::m3::TxstTag;
 use super::map::tag_data;
 
 pub(super) const INGI_TXST_ID: FourCC = FourCC(*b"ingi");
-pub(super) fn apply_m3_team_colors_modulate(
-    txst: &TxstTag,
-    primary: Option<[u8; 3]>,
-    secondary: Option<[u8; 3]>,
-    rgba: &mut [u8],
-    width: u32,
-    height: u32,
-) {
-    let Some(stack) = txst.stacks.first() else {
-        return;
-    };
-    let Some(byte_len) = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-    else {
-        return;
-    };
-    if rgba.len() < byte_len {
-        return;
-    }
-    for (flag, color_opt) in [(0x0300u16, primary), (0x0301u16, secondary)] {
-        let Some(team_rgb) = color_opt else {
-            continue;
-        };
-        let Some(mask_tex) = stack.textures.iter().find(|t| t.flags == flag) else {
-            continue;
-        };
-        if u32::from(mask_tex.width) != width || u32::from(mask_tex.height) != height {
-            continue;
-        }
-        let Ok(mask_rgba) = mask_tex.decode_rgba() else {
-            continue;
-        };
-        if mask_rgba.len() < byte_len {
-            continue;
-        }
-        let tr = f32::from(team_rgb[0]);
-        let tg = f32::from(team_rgb[1]);
-        let tb = f32::from(team_rgb[2]);
-        for (px, mpx) in rgba[..byte_len]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(mask_rgba[..byte_len].as_chunks::<4>().0)
-        {
-            let m = f32::from(mpx[0]) / 255.0;
-            if m <= 0.01 {
-                continue;
-            }
-            let shade = f32::from(px[1]) / 255.0;
-            let nr = (tr * shade).min(255.0);
-            let ng = (tg * shade).min(255.0);
-            let nb = (tb * shade).min(255.0);
-            px[0] = (f32::from(px[0]) * (1.0 - m) + nr * m).round() as u8;
-            px[1] = (f32::from(px[1]) * (1.0 - m) + ng * m).round() as u8;
-            px[2] = (f32::from(px[2]) * (1.0 - m) + nb * m).round() as u8;
-        }
-    }
-}
-
-pub(super) fn decode_txst_part_rgba(
-    archive: &TagArchive,
-    id: FourCC,
-    primary_color: Option<[u8; 3]>,
-    secondary_color: Option<[u8; 3]>,
-) -> Option<(u32, u32, Vec<u8>)> {
-    let data = tag_data(archive, b"txst", id)?;
-    let txst = TxstTag::from_bytes(&data).ok()?;
-    let tex = txst.stacks.first()?.textures.first()?;
-    // The original engine runs the opaque skmd pass with alpha-test (> 0.5) enabled for all parts;
-    // RGB/luma formats decode with alpha 255 while RGBA formats keep their real cutout channel.
-    let mut rgba = tex.decode_rgba().ok()?;
-    let w = u32::from(tex.width);
-    let h = u32::from(tex.height);
-    if primary_color.is_some() || secondary_color.is_some() {
-        apply_m3_team_colors_modulate(&txst, primary_color, secondary_color, &mut rgba, w, h);
-    }
-    Some((w, h, rgba))
-}
-
-pub(super) fn decode_txst_sprite_rgba_at(
-    archive: &TagArchive,
-    id: FourCC,
-    stack_index: usize,
-    texture_index: usize,
-) -> Option<(u32, u32, Vec<u8>)> {
-    let data = tag_data(archive, b"txst", id)?;
-    let txst = TxstTag::from_bytes(&data).ok()?;
-    let stack = txst
-        .stacks
-        .get(stack_index)
-        .or_else(|| txst.stacks.first())?;
-    let tex = stack
-        .textures
-        .get(texture_index)
-        .or_else(|| stack.textures.first())?;
-    let mut rgba = tex.decode_rgba().ok()?;
-    // Ground sprites stored as RGB-only JPEG (0x0301) use black as transparent background.
-    if matches!(
-        tex.format,
-        mandrake_tag::m3::TxstFormat::JpegRgb | mandrake_tag::m3::TxstFormat::RawRgb24
-    ) {
-        for px in rgba.as_chunks_mut::<4>().0 {
-            let max_c = px[0].max(px[1]).max(px[2]);
-            px[3] = if max_c < 16 {
-                0
-            } else {
-                max_c.saturating_mul(2)
-            };
-        }
-    }
-    Some((u32::from(tex.width), u32::from(tex.height), rgba))
-}
-
-pub(super) fn decode_txst_m3_spri_rgba_at(
-    archive: &TagArchive,
-    id: FourCC,
-    stack_index: usize,
-    texture_index: usize,
-) -> Option<(u32, u32, Vec<u8>)> {
-    let data = tag_data(archive, b"txst", id)?;
-    let txst = TxstTag::from_bytes(&data).ok()?;
-    let stack = txst
-        .stacks
-        .get(stack_index)
-        .or_else(|| txst.stacks.first())?;
-    let tex = stack
-        .textures
-        .get(texture_index)
-        .or_else(|| stack.textures.first())?;
-    let mut rgba = tex.decode_rgba().ok()?;
-    // 3-channel sprite textures upload with alpha = 0 so premultiplied blending renders them additively.
-    if matches!(
-        tex.format,
-        mandrake_tag::m3::TxstFormat::JpegRgb | mandrake_tag::m3::TxstFormat::RawRgb24
-    ) {
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px[3] = 0;
-        }
-    }
-    Some((u32::from(tex.width), u32::from(tex.height), rgba))
-}
 
 pub(super) fn load_m3_ground_marker_renderer(
     archive: &TagArchive,
@@ -187,6 +50,70 @@ pub(super) fn decode_sest_luma_alpha(
     Some((w, h, rgba))
 }
 
+fn normalize_ground_fire_layer(w: u32, h: u32, mut rgba: Vec<u8>) -> (u32, u32, Vec<u8>) {
+    const FLOOR: u8 = 3;
+    let mut peak = 0u8;
+    for px in rgba.as_chunks_mut::<4>().0 {
+        for ch in px.iter_mut().take(3) {
+            *ch = ch.saturating_sub(FLOOR);
+            peak = peak.max(*ch);
+        }
+    }
+    if peak > 0 {
+        let scale = 255.0 / f32::from(peak);
+        for px in rgba.as_chunks_mut::<4>().0 {
+            let r = (f32::from(px[0]) * scale).round().clamp(0.0, 255.0) as u8;
+            let g = (f32::from(px[1]) * scale).round().clamp(0.0, 255.0) as u8;
+            let b = (f32::from(px[2]) * scale).round().clamp(0.0, 255.0) as u8;
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
+            px[3] = r.max(g).max(b);
+        }
+    } else {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 0;
+        }
+    }
+    (w, h, rgba)
+}
+
+pub(super) fn load_m3_ground_fire_textures(archive: &TagArchive) -> Vec<(u32, u32, Vec<u8>)> {
+    let mut layers: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+    if let Some(spri_raw) = tag_data(archive, b"spri", FourCC::new(*b"grfi"))
+        && let Some(def) = SpriDef::from_bytes(&spri_raw)
+    {
+        for layer in &def.layers {
+            if let Some(txst_bytes) = layer.texture_stack
+                && let Some((w, h, rgba)) = decode_txst_m3_spri_rgba_at(
+                    archive,
+                    FourCC::new(txst_bytes),
+                    layer.stack_index as usize,
+                    layer.texture_index as usize,
+                )
+            {
+                layers.push(normalize_ground_fire_layer(w, h, rgba));
+            }
+        }
+    }
+    if layers.is_empty() {
+        for tag in [*b"grf1", *b"grf2", *b"grf3", *b"grf4"] {
+            if let Some(raw) = tag_data(archive, b"txst", FourCC::new(tag))
+                && let Ok(txst) = TxstTag::from_bytes(&raw)
+            {
+                for stack_idx in 0..txst.stacks.len() {
+                    if let Some((w, h, rgba)) =
+                        decode_txst_m3_spri_rgba_at(archive, FourCC::new(tag), stack_idx, 0)
+                    {
+                        layers.push(normalize_ground_fire_layer(w, h, rgba));
+                    }
+                }
+            }
+        }
+    }
+    layers
+}
+
 pub(super) fn load_m3_selection_renderer(
     archive: &TagArchive,
     device: &wgpu::Device,
@@ -207,6 +134,11 @@ pub(super) fn load_m3_selection_renderer(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "slow-tests")]
+    use mandrake_tag::m3::open_m3_tags;
+
+    #[cfg(feature = "slow-tests")]
+    use super::super::map::*;
 
     use super::super::textures::*;
 

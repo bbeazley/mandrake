@@ -5,7 +5,10 @@ use mandrake_render::detail::build_rgba_mip_chain;
 use mandrake_render::model::MODEL_TEXTURE_ANISOTROPY;
 use mandrake_render::pipeline::RenderPipelineConfig;
 use mandrake_render::vertex::VertexLayout;
-use mandrake_render::{FOG_WGSL, PointLight, SCENE_UNIFORMS_WGSL, scene_constants};
+use mandrake_render::{
+    FOG_WGSL, GrowableGpuBuffer, PointLight, SCENE_UNIFORMS_WGSL, next_grown_capacity,
+    scene_constants,
+};
 use mandrake_view::m3::M3GlobalLight;
 use mandrake_view::model::ModelVertex;
 use wgpu::util::DeviceExt;
@@ -136,26 +139,19 @@ impl M3ModelUniforms {
 }
 
 pub struct M3InstanceBuffer {
-    buffer: wgpu::Buffer,
-    capacity: usize,
-    len: u32,
-    label: &'static str,
+    gpu: GrowableGpuBuffer<M3ModelUniforms>,
 }
 
 impl M3InstanceBuffer {
     pub fn new(device: &wgpu::Device, initial_capacity: usize, label: &'static str) -> Self {
-        let capacity = initial_capacity.max(1);
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: (capacity * std::mem::size_of::<M3ModelUniforms>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         Self {
-            buffer,
-            capacity,
-            len: 0,
-            label,
+            gpu: GrowableGpuBuffer::with_capacity(
+                device,
+                initial_capacity.max(1),
+                64,
+                wgpu::BufferUsages::VERTEX,
+                label,
+            ),
         }
     }
 
@@ -165,58 +161,40 @@ impl M3InstanceBuffer {
         queue: &wgpu::Queue,
         instances: &[M3ModelUniforms],
     ) {
-        self.len = instances.len() as u32;
-        if instances.is_empty() {
-            return;
-        }
-        if instances.len() > self.capacity {
-            self.capacity = instances.len().next_power_of_two().max(64);
-            self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(self.label),
-                size: (self.capacity * std::mem::size_of::<M3ModelUniforms>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(instances));
+        self.gpu.upload(device, queue, instances);
     }
 
     pub fn buffer(&self) -> &wgpu::Buffer {
-        &self.buffer
+        self.gpu.buffer().expect("initial M3 instance buffer")
     }
 
     pub fn len(&self) -> u32 {
-        self.len
+        self.gpu.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.gpu.is_empty()
     }
 }
 
 pub struct M3DynamicVertexBuffer {
-    buffer: wgpu::Buffer,
-    capacity_verts: usize,
+    gpu: GrowableGpuBuffer<ModelVertex>,
     staging: Vec<ModelVertex>,
     upload_count: u64,
-    label: &'static str,
 }
 
 impl M3DynamicVertexBuffer {
     pub fn new(device: &wgpu::Device, initial_capacity_verts: usize, label: &'static str) -> Self {
-        let capacity_verts = initial_capacity_verts.max(64);
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: (capacity_verts * std::mem::size_of::<ModelVertex>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         Self {
-            buffer,
-            capacity_verts,
+            gpu: GrowableGpuBuffer::with_capacity(
+                device,
+                initial_capacity_verts.max(64),
+                256,
+                wgpu::BufferUsages::VERTEX,
+                label,
+            ),
             staging: Vec::new(),
             upload_count: 0,
-            label,
         }
     }
 
@@ -225,11 +203,18 @@ impl M3DynamicVertexBuffer {
     }
 
     pub fn byte_offset_for_verts(vert_count: usize) -> u64 {
-        (vert_count * std::mem::size_of::<ModelVertex>()) as u64
+        GrowableGpuBuffer::<ModelVertex>::byte_offset_for(vert_count).unwrap_or(u64::MAX)
     }
 
     pub fn grown_capacity(required_verts: usize) -> usize {
-        required_verts.next_power_of_two().max(256)
+        next_grown_capacity(
+            0,
+            required_verts,
+            256,
+            std::mem::size_of::<ModelVertex>(),
+            u64::MAX,
+        )
+        .map_or(required_verts, |(cap, _)| cap)
     }
 
     pub fn push_vertices(&mut self, vertices: &[ModelVertex]) -> u64 {
@@ -242,22 +227,15 @@ impl M3DynamicVertexBuffer {
         if self.staging.is_empty() {
             return false;
         }
-        if self.staging.len() > self.capacity_verts {
-            self.capacity_verts = Self::grown_capacity(self.staging.len());
-            self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(self.label),
-                size: Self::byte_offset_for_verts(self.capacity_verts),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+        if !self.gpu.upload(device, queue, &self.staging) {
+            return false;
         }
-        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.staging));
         self.upload_count = self.upload_count.wrapping_add(1);
         true
     }
 
     pub fn buffer(&self) -> &wgpu::Buffer {
-        &self.buffer
+        self.gpu.buffer().expect("initial M3 dynamic vertex buffer")
     }
 
     pub fn len_verts(&self) -> usize {
@@ -269,7 +247,7 @@ impl M3DynamicVertexBuffer {
     }
 
     pub fn capacity_verts(&self) -> usize {
-        self.capacity_verts
+        self.gpu.capacity()
     }
 
     pub fn upload_count(&self) -> u64 {
@@ -300,7 +278,25 @@ pub struct M3GpuStaticPart {
     pub alpha_tested: bool,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum M3DrawPipelineKind {
+    Opaque,
+    AlphaTested,
+    Translucent,
+}
+
+fn select_draw_pipeline(alpha_tested: bool, translucent: bool) -> M3DrawPipelineKind {
+    if translucent {
+        M3DrawPipelineKind::Translucent
+    } else if alpha_tested {
+        M3DrawPipelineKind::AlphaTested
+    } else {
+        M3DrawPipelineKind::Opaque
+    }
+}
+
 pub struct M3ModelRenderer {
+    pub opaque_pipeline: wgpu::RenderPipeline,
     pub pipeline: wgpu::RenderPipeline,
     pub alpha_pipeline: wgpu::RenderPipeline,
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
@@ -489,48 +485,53 @@ impl M3ModelRenderer {
         ];
 
         let constants = scene_constants(config.target_format);
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("M3 Model Pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &vertex_buffers,
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.target_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants,
-                    ..Default::default()
+        let make_opaque_or_cutout_pipeline = |label: &str, fs_entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &vertex_buffers,
+                    compilation_options: Default::default(),
                 },
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: config.depth_format.map(|format| wgpu::DepthStencilState {
-                format,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs_entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: config.target_format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants,
+                        ..Default::default()
+                    },
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: config.depth_format.map(|format| wgpu::DepthStencilState {
+                    format,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let opaque_pipeline =
+            make_opaque_or_cutout_pipeline("M3 Model Opaque Pipeline", "fs_main_opaque");
+        let pipeline = make_opaque_or_cutout_pipeline("M3 Model Pipeline", "fs_main");
 
         let alpha_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("M3 Model Translucent Pipeline"),
@@ -576,6 +577,7 @@ impl M3ModelRenderer {
         });
 
         Self {
+            opaque_pipeline,
             pipeline,
             alpha_pipeline,
             texture_bind_group_layout,
@@ -894,7 +896,7 @@ impl M3ModelRenderer {
         scene_bind_group: &'a wgpu::BindGroup,
         groups: &[(&'a wgpu::Buffer, &'a [M3InstancedBatch<'a>])],
     ) {
-        self.draw_instanced_groups_with_pipeline(&self.pipeline, pass, scene_bind_group, groups);
+        self.draw_instanced_groups_internal(false, pass, scene_bind_group, groups);
     }
 
     pub fn draw_instanced_translucent<'a>(
@@ -904,27 +906,38 @@ impl M3ModelRenderer {
         instance_buffer: &'a wgpu::Buffer,
         batches: &'a [M3InstancedBatch<'a>],
     ) {
-        self.draw_instanced_groups_with_pipeline(
-            &self.alpha_pipeline,
+        self.draw_instanced_groups_internal(
+            true,
             pass,
             scene_bind_group,
             &[(instance_buffer, batches)],
         );
     }
 
-    fn draw_instanced_groups_with_pipeline<'a>(
+    fn pipeline_for(&self, kind: M3DrawPipelineKind) -> &wgpu::RenderPipeline {
+        match kind {
+            M3DrawPipelineKind::Opaque => &self.opaque_pipeline,
+            M3DrawPipelineKind::AlphaTested => &self.pipeline,
+            M3DrawPipelineKind::Translucent => &self.alpha_pipeline,
+        }
+    }
+
+    fn draw_instanced_groups_internal<'a>(
         &'a self,
-        pipeline: &'a wgpu::RenderPipeline,
+        translucent: bool,
         pass: &mut wgpu::RenderPass<'a>,
         scene_bind_group: &'a wgpu::BindGroup,
         groups: &[(&'a wgpu::Buffer, &'a [M3InstancedBatch<'a>])],
     ) {
-        if groups.iter().all(|(_, batches)| batches.is_empty()) {
+        if groups
+            .iter()
+            .all(|(_, batches)| batches.iter().all(|b| b.instances.is_empty()))
+        {
             return;
         }
-        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, scene_bind_group, &[]);
         pass.set_bind_group(2, &self.light_bind_group, &[]);
+        let mut active_pipeline: Option<M3DrawPipelineKind> = None;
         let mut last_tex: Option<&wgpu::BindGroup> = None;
         let mut last_vb: Option<(&wgpu::Buffer, u64)> = None;
         let mut last_ib: Option<&wgpu::Buffer> = None;
@@ -940,6 +953,11 @@ impl M3ModelRenderer {
             for batch in batches {
                 if batch.instances.is_empty() {
                     continue;
+                }
+                let kind = select_draw_pipeline(batch.part.alpha_tested, translucent);
+                if active_pipeline != Some(kind) {
+                    pass.set_pipeline(self.pipeline_for(kind));
+                    active_pipeline = Some(kind);
                 }
                 if last_tex != Some(&batch.part.texture_bind_group) {
                     pass.set_bind_group(1, &batch.part.texture_bind_group, &[]);
@@ -966,6 +984,23 @@ impl M3ModelRenderer {
 mod tests {
     use super::*;
 
+    fn block_contains_kill(block: &naga::Block) -> bool {
+        block.iter().any(|stmt| match stmt {
+            naga::Statement::Kill => true,
+            naga::Statement::Block(b) => block_contains_kill(b),
+            naga::Statement::If { accept, reject, .. } => {
+                block_contains_kill(accept) || block_contains_kill(reject)
+            }
+            naga::Statement::Switch { cases, .. } => {
+                cases.iter().any(|c| block_contains_kill(&c.body))
+            }
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => block_contains_kill(body) || block_contains_kill(continuing),
+            _ => false,
+        })
+    }
+
     #[test]
     fn m3_model_wgsl_parses_and_validates_all_entry_points() {
         let src = M3ModelRenderer::shader_src();
@@ -983,12 +1018,70 @@ mod tests {
             .iter()
             .map(|e| e.name.as_str())
             .collect();
-        for expected in ["vs_main", "fs_main", "fs_main_translucent"] {
+        for expected in [
+            "vs_main",
+            "fs_main_opaque",
+            "fs_main",
+            "fs_main_translucent",
+        ] {
             assert!(
                 eps.contains(&expected),
                 "missing entry point {expected}, found {eps:?}"
             );
         }
+        let opaque_ep = module
+            .entry_points
+            .iter()
+            .find(|e| e.name == "fs_main_opaque")
+            .expect("fs_main_opaque");
+        assert!(
+            !block_contains_kill(&opaque_ep.function.body),
+            "fs_main_opaque must not contain discard so Early-Z remains enabled"
+        );
+        let cutout_ep = module
+            .entry_points
+            .iter()
+            .find(|e| e.name == "fs_main")
+            .expect("fs_main");
+        assert!(
+            block_contains_kill(&cutout_ep.function.body),
+            "fs_main must retain discard for alpha-tested cutouts"
+        );
+    }
+
+    #[test]
+    fn draw_pipeline_selection_keys_opaque_vs_cutout_and_translucent() {
+        assert_eq!(
+            select_draw_pipeline(false, false),
+            M3DrawPipelineKind::Opaque
+        );
+        assert_eq!(
+            select_draw_pipeline(true, false),
+            M3DrawPipelineKind::AlphaTested
+        );
+        assert_eq!(
+            select_draw_pipeline(false, true),
+            M3DrawPipelineKind::Translucent
+        );
+        assert_eq!(
+            select_draw_pipeline(true, true),
+            M3DrawPipelineKind::Translucent
+        );
+
+        let sorted_flags = [false, false, false, true, true];
+        let mut active: Option<M3DrawPipelineKind> = None;
+        let mut binds = 0usize;
+        for alpha_tested in sorted_flags {
+            let kind = select_draw_pipeline(alpha_tested, false);
+            if active != Some(kind) {
+                active = Some(kind);
+                binds += 1;
+            }
+        }
+        assert_eq!(
+            binds, 2,
+            "sorted opaque then cutout batches bind at most twice"
+        );
     }
 
     #[test]

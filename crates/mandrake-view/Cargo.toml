@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# The CPU half of the renderer: camera, view region, landscape, selection, model surfaces, interface
+# bitmaps, media, projectiles, billboard instance data/layout/draw order, ground pick, and the CPU
+# half of `--water enhanced`. Keeps no GPU types or GPU crate dependencies so view logic, dialogs,
+# headless tools, and tests can depend on it directly.
 [dependencies]
 mandrake-common.workspace = true
 mandrake-math.workspace = true

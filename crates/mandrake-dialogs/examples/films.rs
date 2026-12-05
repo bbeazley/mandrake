@@ -56,6 +56,7 @@ fn main() {
         events,
         sound_busy: false,
         shift_held: false,
+        ctrl_held: false,
     };
     let screen = session.screen();
     let started = Instant::now();

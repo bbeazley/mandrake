@@ -182,24 +182,13 @@ impl EngineWorld {
         let mut hits = ObjectHits::default();
         let mut push_height = None;
         let near = |o: (i32, i32)| distance2d(p.0 - o.0, p.1 - o.1);
-        let has_resting = self
-            .projectiles
-            .iter()
-            .any(|pr| !pr.object.no_shape && pr.object.flags & 0x400 != 0);
         let (bx, by) = (cx.min(cx + dx), cy.min(cy + dy));
         self.with_objects_in_2x2(bx, by, |lists| {
             for k in 0..4 {
                 let x = cx + if k & 1 != 0 { dx } else { 0 };
                 let y = cy + if k & 2 != 0 { dy } else { 0 };
                 let in_box = ((y - by) * 2 + (x - bx)) as usize;
-                let resting_list;
-                let list: &[ObjectView] = if has_resting {
-                    resting_list = self.with_resting_projectiles(lists[in_box].clone(), (x, y));
-                    &resting_list
-                } else {
-                    &lists[in_box]
-                };
-                for &o in list {
+                for &o in &lists[in_box] {
                     if o.flags & 0x600 != 0x400 || o.index == me.index {
                         continue;
                     }
