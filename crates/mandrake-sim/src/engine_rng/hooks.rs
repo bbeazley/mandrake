@@ -483,6 +483,13 @@ impl ModeHooks for WorldHooks<'_, '_> {
         if r & 0x20 != 0 {
             self.off_map_edge()?;
         }
+        let def_flags = self.world.monster_definitions[self.world.monsters[i].definition].flags;
+        if def_flags & 0x8000 != 0 && self.world.monsters[i].object.anim_flags & 1 != 0 {
+            self.world.move_monster(i, (mover.x, mover.y));
+            self.world.monsters[i].facing = mover.facing;
+            self.world.monsters[i].object.velocity = mover.velocity;
+            self.world.spawn_afterimage(i)?;
+        }
         Ok(())
     }
 
@@ -664,7 +671,7 @@ impl WorldHooks<'_, '_> {
             if !(11..=14).contains(&mode) || gameplay <= game_options::GAMEPLAY_1_5 {
                 self.finish_action(mv)?;
             }
-            self.world.turn_off_monster_local_group(i);
+            self.world.turn_off_monster_confusion_local_group(i);
             return Ok(());
         }
         if mode != 1 {

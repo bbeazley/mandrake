@@ -2,7 +2,7 @@ use crate::map_load::MODEL_ARCHIVES;
 use crate::media;
 use mandrake_common::{FourCC, WorldPoint};
 use mandrake_render::{
-    ModelMesh, ModelRenderer, TranslucentBatch, TranslucentTriangle,
+    ModelMesh, ModelRenderer, ModelSubmeshes, TranslucentBatch, TranslucentTriangle,
     sort_translucent_triangles_on_screen,
 };
 use mandrake_sim::Simulation;
@@ -17,7 +17,7 @@ use mandrake_view::{
     camera::{Camera, Mat4},
     model::ModelVertex,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use tracing::{debug, info, trace, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -127,9 +127,21 @@ impl ModelBuild {
         renderer: &ModelRenderer,
         collection: Option<&CollectionTag>,
     ) -> ModelMesh {
+        let mut uploaded = HashMap::new();
+        self.mesh_cached(device, queue, renderer, collection, &mut uploaded)
+    }
+
+    pub(crate) fn mesh_cached(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &ModelRenderer,
+        collection: Option<&CollectionTag>,
+        uploaded: &mut HashMap<usize, wgpu::BindGroup>,
+    ) -> ModelMesh {
         let label = format!("{}#{}", self.key.geometry, self.key.permutation);
         match collection {
-            Some(c) => ModelMesh::from_geometry_with_collection(
+            Some(c) => ModelMesh::from_geometry_with_collection_cached(
                 device,
                 queue,
                 renderer,
@@ -137,23 +149,37 @@ impl ModelBuild {
                 &self.geom,
                 c,
                 self.permutation(),
+                uploaded,
             ),
             None => ModelMesh::from_geometry(device, &label, &self.geom, None),
         }
     }
 
     pub(crate) fn triangles(&self, collection: Option<&CollectionTag>) -> Vec<TranslucentTriangle> {
-        let (vertices, indices, mut submeshes, _) = ModelMesh::build_geometry_buffers_engine(
+        let grouping = match collection {
+            Some(c) if self.geom.has_animated_materials(c, self.permutation()) => {
+                ModelSubmeshes::ByMaterial
+            }
+            _ => ModelSubmeshes::ByBitmap,
+        };
+        let (vertices, indices, mut submeshes, _) = ModelMesh::build_geometry_buffers_grouped(
             &self.geom,
             collection,
             collection.and(self.permutation()),
             None,
+            grouping,
         );
         for s in &mut submeshes {
             s.translucent = true;
         }
         TranslucentTriangle::collect(&vertices, &indices, &submeshes)
     }
+}
+
+struct AnimatedInstanceMesh {
+    key: ModelMeshKey,
+    source_id: u64,
+    mesh: ModelMesh,
 }
 
 pub(crate) struct ModelInstance {
@@ -179,6 +205,7 @@ pub(crate) struct ModelInstance {
     pub(crate) effect: Option<crate::model_effects::EffectDraw>,
     pub(crate) record_draws: Option<crate::model_effects::RecordDraws>,
     pub(crate) cells_released: bool,
+    animated_meshes: Vec<AnimatedInstanceMesh>,
 }
 
 impl ModelInstance {
@@ -210,6 +237,7 @@ impl ModelInstance {
             effect: None,
             record_draws: None,
             cells_released: false,
+            animated_meshes: Vec::new(),
         }
     }
 
@@ -238,6 +266,92 @@ impl ModelInstance {
             _ => Some(self.mesh_key),
         }
     }
+
+    fn model_index(&self, fallback_index: usize) -> usize {
+        self.animation
+            .as_ref()
+            .and_then(|a| usize::try_from(a.sim_model).ok())
+            .or(self.record)
+            .unwrap_or(fallback_index)
+    }
+
+    pub(crate) fn mesh_for<'a>(
+        &'a self,
+        key: ModelMeshKey,
+        meshes: &'a BTreeMap<ModelMeshKey, ModelMesh>,
+    ) -> Option<&'a ModelMesh> {
+        if let Some(entry) = self.animated_meshes.iter().find(|e| e.key == key) {
+            return Some(&entry.mesh);
+        }
+        meshes.get(&key)
+    }
+}
+
+pub(crate) fn update_animated_model_materials(
+    instances: &mut [ModelInstance],
+    meshes: &BTreeMap<ModelMeshKey, ModelMesh>,
+    local_time: i32,
+) {
+    if !meshes.values().any(ModelMesh::has_animated_materials) {
+        return;
+    }
+    for (fallback_index, inst) in instances.iter_mut().enumerate() {
+        let model_index = inst.model_index(fallback_index);
+        let mut active_keys = [None; 4];
+        let mut count = 0usize;
+        let mut push_key = |k: ModelMeshKey| {
+            if !active_keys[..count].contains(&Some(k)) && count < active_keys.len() {
+                active_keys[count] = Some(k);
+                count += 1;
+            }
+        };
+        push_key(inst.mesh_key);
+        if let Some(d) = inst.record_draws {
+            push_key(d.first.0);
+            if let Some((k, _)) = d.second {
+                push_key(k);
+            }
+        }
+        if let Some(e) = &inst.effect {
+            if let Some(l) = &e.first {
+                push_key(l.key);
+            }
+            if let Some(l) = &e.second {
+                push_key(l.key);
+            }
+        }
+        for key in active_keys[..count].iter().flatten().copied() {
+            let Some(base) = meshes.get(&key) else {
+                continue;
+            };
+            if !base.has_animated_materials() {
+                continue;
+            }
+            let entry = if let Some(pos) = inst.animated_meshes.iter().position(|e| e.key == key) {
+                let e = &mut inst.animated_meshes[pos];
+                if e.source_id != base.id {
+                    e.source_id = base.id;
+                    e.mesh = base.clone_for_instance();
+                }
+                e
+            } else {
+                inst.animated_meshes.push(AnimatedInstanceMesh {
+                    key,
+                    source_id: base.id,
+                    mesh: base.clone_for_instance(),
+                });
+                inst.animated_meshes.last_mut().expect("pushed")
+            };
+            entry
+                .mesh
+                .update_animated_materials(local_time, model_index);
+        }
+        inst.animated_meshes.retain(|e| {
+            meshes
+                .get(&e.key)
+                .is_some_and(ModelMesh::has_animated_materials)
+        });
+    }
 }
 
 pub(crate) fn opaque_model_draws<'a>(
@@ -247,7 +361,7 @@ pub(crate) fn opaque_model_draws<'a>(
     instances
         .iter()
         .filter(|i| i.in_region.get())
-        .filter_map(|i| Some((&i.bind_group, meshes.get(&i.opaque_mesh_key()?)?)))
+        .filter_map(|i| Some((&i.bind_group, i.mesh_for(i.opaque_mesh_key()?, meshes)?)))
         .collect()
 }
 
@@ -399,7 +513,7 @@ pub(crate) fn log_region_culled_surfaces(
         .iter()
         .filter(|i| i.in_region.get())
         .filter_map(|i| {
-            let m = meshes.get(&i.mesh_key)?;
+            let m = i.mesh_for(i.mesh_key, meshes)?;
             Some(SurfaceInstance {
                 model_matrix: i.model_matrix,
                 geometry: m.engine.as_ref()?,
@@ -453,7 +567,7 @@ pub(crate) fn prepare_model_media<'a>(
         .filter(|i| i.in_region.get())
         .flat_map(|i| {
             i.draws()
-                .filter_map(move |(key, t)| meshes.get(&key).map(|m| (i, m, t)))
+                .filter_map(move |(key, t)| i.mesh_for(key, meshes).map(|m| (i, m, t)))
         })
         .collect();
     let c2: Vec<(&ModelInstance, &ModelMesh)> = with_mesh
@@ -567,7 +681,7 @@ pub(crate) fn translucent_model_instances<'a>(
     let mut out = Vec::new();
     for inst in instances.iter().filter(|inst| inst.in_region.get()) {
         let layer = |l: &'a crate::model_effects::EffectLayer| {
-            meshes.get(&l.key).map(|mesh| TranslucentModel {
+            inst.mesh_for(l.key, meshes).map(|mesh| TranslucentModel {
                 matrix: inst.model_matrix,
                 triangles: l.triangles.as_slice(),
                 bind_group: &l.bind_group,
@@ -578,8 +692,7 @@ pub(crate) fn translucent_model_instances<'a>(
         match effect.and_then(|e| e.first.as_ref()) {
             Some(first) => out.extend(layer(first)),
             None => out.extend(
-                meshes
-                    .get(&inst.mesh_key)
+                inst.mesh_for(inst.mesh_key, meshes)
                     .filter(|m| !m.translucent_triangles.is_empty())
                     .map(|mesh| TranslucentModel {
                         matrix: inst.model_matrix,
@@ -918,6 +1031,7 @@ pub(crate) fn load_model_instances(
         large: large_archive,
     };
     let mut coll_cache: BTreeMap<FourCC, Option<CollectionTag>> = BTreeMap::new();
+    let mut tex_cache: BTreeMap<FourCC, HashMap<usize, wgpu::BindGroup>> = BTreeMap::new();
     let find_tag = |group: &[u8; 4], id: FourCC| source.find(group, id);
     let mut cores: BTreeMap<ModelMeshKey, FourCC> = BTreeMap::new();
 
@@ -935,7 +1049,8 @@ pub(crate) fn load_model_instances(
             .entry(built.tex_tag)
             .or_insert_with(|| source.collection(built.tex_tag))
             .clone();
-        let mesh = built.mesh(device, queue, renderer, coll.as_ref());
+        let uploaded = tex_cache.entry(built.tex_tag).or_default();
+        let mesh = built.mesh_cached(device, queue, renderer, coll.as_ref(), uploaded);
         info!(
             "Loaded textured 3D polygonal model '{}' (mode '{}', permutation {}, tex: '{}', {} vertices, {} surfaces, {} submeshes)",
             key.geometry,
@@ -1113,5 +1228,134 @@ mod animating_shadow_tests {
     #[test]
     fn a_bitmap_wider_than_its_rows_has_no_overlay() {
         assert_eq!(animation(maps(5, 4)).shadow_overlay([0; 3], 0), None);
+    }
+
+    #[cfg(feature = "slow-tests")]
+    #[test]
+    fn animated_model_materials_advance_per_instance_and_tick() {
+        let Some((device, queue)) = crate::tests::test_gpu() else {
+            return;
+        };
+        let renderer = ModelRenderer::new(
+            &device,
+            &queue,
+            &mandrake_render::RenderPipelineConfig::default(),
+        );
+        let dummy_vert = [
+            ModelVertex::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0]),
+            ModelVertex::new([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0]),
+            ModelVertex::new([0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0]),
+        ];
+        let dummy_idx = [0u32, 1, 2];
+
+        let animated_key = ModelMeshKey {
+            geometry: FourCC::new(*b"10wm"),
+            permutation: 0,
+        };
+        let static_key = ModelMeshKey {
+            geometry: FourCC::new(*b"stat"),
+            permutation: 0,
+        };
+
+        let mut anim_mesh = ModelMesh::from_submeshes(
+            &device,
+            "anim",
+            &dummy_vert,
+            &dummy_idx,
+            vec![mandrake_render::ModelSubMesh {
+                index_offset: 0,
+                index_count: 3,
+                bitmap_index: Some(10),
+                texture_bind_group: None,
+                two_sided: false,
+                translucent: false,
+                category2: false,
+                material: Some(0),
+            }],
+        );
+        anim_mesh.texture_words = vec![0];
+        anim_mesh.animated_submeshes = Some(std::sync::Arc::new(vec![
+            mandrake_render::model::AnimatedSubmeshFrames {
+                submesh_index: 0,
+                material_index: 0,
+                ticks_per_frame: 2,
+                frames: vec![(10, None), (11, None), (12, None), (13, None)],
+            },
+        ]));
+
+        let static_mesh = ModelMesh::from_raw(&device, "static", &dummy_vert, &dummy_idx);
+        let mut meshes = BTreeMap::new();
+        meshes.insert(animated_key, anim_mesh);
+        meshes.insert(static_key, static_mesh);
+
+        let identity = Mat4::IDENTITY.cols;
+        let mk = |key: ModelMeshKey, record: usize| {
+            let (_buf, bg) = renderer.create_model_bind_group(&device, &identity, &[1.0; 4]);
+            let mut inst = ModelInstance::new(key, identity, bg);
+            inst.record = Some(record);
+            inst
+        };
+        let mut instances = vec![mk(animated_key, 0), mk(animated_key, 2), mk(static_key, 5)];
+
+        update_animated_model_materials(&mut instances, &meshes, 0);
+        assert!(instances[2].animated_meshes.is_empty());
+        assert_eq!(
+            instances[0]
+                .mesh_for(animated_key, &meshes)
+                .unwrap()
+                .submeshes[0]
+                .bitmap_index,
+            Some(10)
+        );
+        assert_eq!(
+            instances[1]
+                .mesh_for(animated_key, &meshes)
+                .unwrap()
+                .submeshes[0]
+                .bitmap_index,
+            Some(11)
+        );
+
+        update_animated_model_materials(&mut instances, &meshes, 2);
+        assert_eq!(
+            instances[0]
+                .mesh_for(animated_key, &meshes)
+                .unwrap()
+                .submeshes[0]
+                .bitmap_index,
+            Some(11)
+        );
+        assert_eq!(
+            instances[1]
+                .mesh_for(animated_key, &meshes)
+                .unwrap()
+                .submeshes[0]
+                .bitmap_index,
+            Some(12)
+        );
+
+        update_animated_model_materials(&mut instances, &meshes, 8);
+        assert_eq!(
+            instances[0]
+                .mesh_for(animated_key, &meshes)
+                .unwrap()
+                .submeshes[0]
+                .bitmap_index,
+            Some(10)
+        );
+        assert_eq!(
+            instances[1]
+                .mesh_for(animated_key, &meshes)
+                .unwrap()
+                .submeshes[0]
+                .bitmap_index,
+            Some(11)
+        );
+
+        let draws = opaque_model_draws(&instances, &meshes);
+        assert_eq!(draws.len(), 3);
+        assert_eq!(draws[0].1.submeshes[0].bitmap_index, Some(10));
+        assert_eq!(draws[1].1.submeshes[0].bitmap_index, Some(11));
+        assert_ne!(draws[0].1.id, draws[1].1.id);
     }
 }

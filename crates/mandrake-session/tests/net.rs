@@ -1506,7 +1506,7 @@ fn play_waits_for_the_barrier_after_the_load() {
     pipe.peers[joiner].hold_load = true;
     pipe.act(host, Action::StartNetGame);
     for peer in [host, joiner] {
-        assert_eq!(pipe.screen(peer), Screen::Loading);
+        assert!(matches!(pipe.screen(peer), Screen::Loading(_)));
         assert!(!pipe.peers[peer].playing);
     }
     assert!(pipe.net_requests(host).contains(&NetRequest::Loaded));
@@ -1644,13 +1644,13 @@ fn a_host_lost_in_the_load_opens_endi_disconnected() {
         pipe.act(joiner, Action::SetReady(true));
         pipe.peers[joiner].hold_load = true;
         pipe.act(host, Action::StartNetGame);
-        assert!(matches!(pipe.screen(joiner), Screen::Loading));
+        assert!(matches!(pipe.screen(joiner), Screen::Loading(_)));
         pipe.peers[joiner]
             .local
             .push_back(NetEvent::Latencies(vec![(0, 0xffff), (1, 22)]));
         pipe.peers[joiner].local.push_back(NetEvent::HostLost);
         pipe.pump();
-        assert_eq!(pipe.screen(joiner), Screen::Loading);
+        assert!(matches!(pipe.screen(joiner), Screen::Loading(_)));
         assert!(!pipe.peers[joiner].requests.contains(&Request::DropGame));
         pipe.peers[joiner].hold_load = false;
         pipe.pump();
@@ -1732,7 +1732,7 @@ fn a_failed_load_leaves_the_game() {
     s.game_event(GameEvent::Net(NetEvent::Listening));
     s.act(Action::StartNetGame);
     s.game_event(GameEvent::Net(NetEvent::Configuration(CODE_START)));
-    assert_eq!(s.screen(), Screen::Loading);
+    assert!(matches!(s.screen(), Screen::Loading(_)));
     s.take_requests();
     s.game_event(GameEvent::LoadFailed("no map".to_owned()));
     assert_eq!(
@@ -2061,7 +2061,7 @@ fn a_restarts_code_100_before_our_maps_end_reaches_black_starts_the_next_game() 
     assert_eq!(pipe.peers[joiner].loads.len(), 2);
     assert!(matches!(
         pipe.screen(joiner),
-        Screen::Loading { .. } | Screen::Playing { .. }
+        Screen::Loading(_) | Screen::Playing { .. }
     ));
 }
 
@@ -2319,7 +2319,7 @@ fn an_old_gameplays_epilogue_takes_its_default_item_with_no_dialog() {
     let (mut pipe, host, joiner) = coop_game_at(COOP | NARRATION, 0x888);
     ends(&mut pipe, common::WIN);
     for peer in [host, joiner] {
-        assert!(matches!(pipe.screen(peer), Screen::Loading), "no dialog");
+        assert!(matches!(pipe.screen(peer), Screen::Loading(_)), "no dialog");
         assert_eq!(pipe.net_requests(peer), [NetRequest::ForceEnd(2)]);
     }
     pipe.clear_requests();

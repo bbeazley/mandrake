@@ -1953,9 +1953,13 @@ impl MarkerContext<'_> {
             flying_height,
         };
         world.morphed_units.remove(&index);
+        world.ambient_local_groups.remove(&index);
         match world.monsters.get_mut(index) {
             Some(slot) => *slot = monster,
             None => world.monsters.push(monster),
+        }
+        if marker_flags & (4 | 8) == 0 {
+            world.start_monster_ambient_local_group(index);
         }
         let unit = match statistics {
             StatisticsRow::Fixed(row) => row,

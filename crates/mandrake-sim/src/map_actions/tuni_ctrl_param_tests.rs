@@ -543,3 +543,151 @@ fn cyclic_acoa_and_deoa_do_not_overflow_stack() {
     actions.deactivate(Some(5), &mut ctx).unwrap();
     assert_eq!(actions.actions[5].flags & FLAG_ACTIVE, 0);
 }
+
+#[test]
+fn ctrl_mana_scales_fixed_point_clamps_in_place_and_skips_zero_max() {
+    let mut m0 = monster(0, 10, (0, 0));
+    m0.definition = 0;
+    let mut m1 = monster(1, 11, (0, 0));
+    m1.definition = 1;
+    let mut m2 = monster(2, 12, (0, 0));
+    m2.definition = 2;
+
+    let mut w = world(vec![m0, m1, m2]);
+    w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+    let mut def_none = w.monster_definitions[0].clone();
+    def_none.ai.raw[0x214..0x216].copy_from_slice(&0i16.to_be_bytes());
+    let mut def_small = w.monster_definitions[0].clone();
+    def_small.ai.raw[0x214..0x216].copy_from_slice(&0x0200i16.to_be_bytes());
+    let mut def_large = w.monster_definitions[0].clone();
+    def_large.ai.raw[0x214..0x216].copy_from_slice(&0x0500i16.to_be_bytes());
+    w.monster_definitions = vec![def_none, def_small, def_large];
+    w.combat_mut(0).mana = 42;
+
+    let (r, unchanged) = run_action(
+        action(
+            1,
+            b"ctrl",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11, 12]),
+                parameter(b"mana", TYPE_FIXED, &[0x0003_0000]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert!(unchanged);
+    assert_eq!(w.combat(0).mana, 42);
+    assert_eq!(w.combat(1).mana, 0x0200);
+    assert_eq!(w.combat(2).mana, 0x0200);
+
+    let (r, _) = run_action(
+        action(
+            2,
+            b"ctrl",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[12]),
+                parameter(b"mana", TYPE_FIXED, &[0x0004_0000]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert_eq!(w.combat(2).mana, 0x0400);
+
+    let (r, _) = run_action(
+        action(
+            3,
+            b"ctrl",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[12]),
+                parameter(b"mana", TYPE_FIXED, &[-0x0001_0000]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert_eq!(w.combat(2).mana, 0);
+
+    w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_3;
+    let (r, _) = run_action(
+        action(
+            4,
+            b"ctrl",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[12]),
+                parameter(b"mana", TYPE_FIXED, &[0x0004_0000]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert_eq!(w.combat(2).mana, 0);
+}
+
+#[test]
+fn tuni_same_compares_subject_and_enemy_monster_sets() {
+    let mut w = world(vec![
+        monster(0, 10, (0, 0)),
+        monster(1, 11, (100, 0)),
+        monster(2, 12, (200, 0)),
+    ]);
+    w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+
+    let (r, unchanged) = run_action(
+        action(
+            1,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+                parameter(b"enem", TYPE_MONSTERS, &[11, 10]),
+                parameter(b"same", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert!(unchanged);
+
+    let (r, _) = run_action(
+        action(
+            2,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+                parameter(b"enem", TYPE_MONSTERS, &[10, 12]),
+                parameter(b"same", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    let (r, _) = run_action(
+        action(
+            3,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+                parameter(b"enem", TYPE_MONSTERS, &[10]),
+                parameter(b"same", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 1);
+
+    let (r, _) = run_action(
+        action(
+            4,
+            b"tuni",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[99]),
+                parameter(b"enem", TYPE_MONSTERS, &[98]),
+                parameter(b"same", TYPE_FLAG, &[]),
+            ],
+        ),
+        &mut w,
+    );
+    assert_eq!(r.unwrap(), 3);
+}

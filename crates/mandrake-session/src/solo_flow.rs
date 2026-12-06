@@ -312,7 +312,7 @@ impl Session {
             (State::Playing(Some(OpenOverlay::SaveGame(_))), action) => {
                 self.save_game_overlay_act(action);
             }
-            (State::Loading, Action::QuitToMenu) if F::USES_LOADING_STATE => {
+            (State::Loading(_), Action::QuitToMenu) if F::USES_LOADING_STATE => {
                 if F::DROP_GAME_ON_QUIT {
                     self.requests.push(Request::DropGame);
                 }
@@ -345,7 +345,23 @@ impl Session {
     pub(super) fn solo_event_common<F: SoloFlow>(&mut self, event: GameEvent) {
         match (&self.state, event) {
             (State::Restoring(_), GameEvent::Loaded) => self.solo_finish_loaded::<F>(),
-            (State::Loading, GameEvent::Loaded) if F::USES_LOADING_STATE => {
+            (
+                State::Loading(_),
+                GameEvent::LoadingProgress {
+                    name,
+                    fraction,
+                    visible,
+                },
+            ) if F::USES_LOADING_STATE => {
+                if let State::Loading(loading) = &mut self.state {
+                    if let Some(name) = name {
+                        loading.name = name;
+                    }
+                    loading.fraction = fraction.clamp(0, 256);
+                    loading.visible = visible;
+                }
+            }
+            (State::Loading(_), GameEvent::Loaded) if F::USES_LOADING_STATE => {
                 self.solo_finish_loaded::<F>();
             }
             (State::Playing(_), GameEvent::Loaded) if !F::USES_LOADING_STATE => {
@@ -371,7 +387,7 @@ impl Session {
             (State::Restoring(_), GameEvent::Restoring { ticks }) if self.game.restore => {
                 self.restoring(ticks);
             }
-            (State::Loading, GameEvent::Restoring { ticks })
+            (State::Loading(_), GameEvent::Restoring { ticks })
                 if F::USES_LOADING_STATE && self.game.restore =>
             {
                 self.restoring(ticks);
@@ -379,7 +395,7 @@ impl Session {
             (State::Playing(Some(OpenOverlay::SaveGame(_))), GameEvent::Snapshot(snapshot)) => {
                 self.snapshot_taken(snapshot);
             }
-            (State::Loading, GameEvent::LoadFailed(error)) if F::USES_LOADING_STATE => {
+            (State::Loading(_), GameEvent::LoadFailed(error)) if F::USES_LOADING_STATE => {
                 tracing::error!(%error, "{}: level failed to load", F::LOG_NAME);
                 self.autosave_next = false;
                 self.solo_back_to_menu::<F>();
@@ -646,7 +662,7 @@ mod tests {
         assert_eq!(ng.difficulty, 4);
 
         s.act(Action::StartLevel);
-        assert!(matches!(s.screen(), Screen::Loading));
+        assert!(matches!(s.screen(), Screen::Loading(_)));
         let _ = s.take_requests();
         s.game_event(GameEvent::Loaded);
         assert_eq!(s.take_requests(), [Request::BeginPlay]);
@@ -673,7 +689,7 @@ mod tests {
         s.tfl_level_over(FourCC(*b"ambu"), 4, 1, None);
         assert!(matches!(s.screen(), Screen::Postgame(_)));
         s.act(Action::NextLevel);
-        assert!(matches!(s.screen(), Screen::Loading));
+        assert!(matches!(s.screen(), Screen::Loading(_)));
         let _ = s.take_requests();
         s.game_event(GameEvent::Loaded);
         assert_eq!(s.take_requests(), [Request::BeginPlay, Request::Autosave]);

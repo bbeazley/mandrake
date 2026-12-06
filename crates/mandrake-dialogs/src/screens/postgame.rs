@@ -356,7 +356,10 @@ mod tests {
         for (won, wanted) in [(true, Action::NextLevel), (false, Action::RestartLevel)] {
             let data = postgame(won, false);
             let screen = Screen::Postgame(&data);
-            front_end.frame(&Screen::Loading, &input(0, &[]));
+            front_end.frame(
+                &Screen::Loading(&mandrake_session::Loading::default()),
+                &input(0, &[]),
+            );
             assert_eq!(front_end.frame(&screen, &input(0, &[])).actions, [wanted]);
             assert_eq!(front_end.frame(&screen, &input(ms(1), &[])).actions, []);
         }

@@ -62,6 +62,7 @@ const FLAG_FIRST_FRAME: u32 = 0x800000;
 const FLAG_REFLECTED: u32 = 0x100_0000;
 const FLAG_MEDIA_SURFACE: u32 = 0x200_0000;
 const FLAG_TICK_BY_TICK: u32 = 0x400_0000;
+const FLAG_INHERIT_COLOR_TABLE: u32 = 0x0800_0000;
 
 pub const FIRE_GROUPS: [FourCC; 2] = [FourCC(*b"smff"), FourCC(*b"fire")];
 
@@ -299,6 +300,7 @@ struct Group {
     stains: bool,
     identifier: Option<i16>,
     bounds: [i32; 4],
+    inherited_permutation: Option<i16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -444,6 +446,7 @@ pub struct LocalProjectiles {
     tick: u32,
     sounds: Vec<SequenceSound>,
     monster_groups: BTreeMap<u32, usize>,
+    monster_ambient_groups: BTreeMap<u32, usize>,
     rules: Rules,
     serial: u32,
     view_cells: Option<[i32; 4]>,
@@ -817,6 +820,7 @@ impl LocalProjectiles {
             tick: 0,
             sounds: Vec::new(),
             monster_groups: BTreeMap::new(),
+            monster_ambient_groups: BTreeMap::new(),
             rules: Rules::Myth2,
             serial: 0,
             view_cells: None,
@@ -870,8 +874,28 @@ impl LocalProjectiles {
     }
 
     pub fn new_group(&mut self, new: &NewGroup) -> Option<usize> {
+        self.new_group_with_appearance(new, None)
+    }
+
+    fn new_group_with_appearance(
+        &mut self,
+        new: &NewGroup,
+        object_appearance: Option<(FourCC, i16)>,
+    ) -> Option<usize> {
         self.generation = self.generation.wrapping_add(1);
         let &(definition, sequence) = self.definitions.get(&new.definition)?;
+        let inherited_permutation = if definition.flags & FLAG_INHERIT_COLOR_TABLE != 0 {
+            let lpgr_collection = self
+                .collections
+                .get(&definition.collection_reference)
+                .copied()
+                .unwrap_or(definition.collection_reference);
+            object_appearance.and_then(|(obj_collection, obj_perm)| {
+                (obj_collection == lpgr_collection).then_some(obj_perm)
+            })
+        } else {
+            None
+        };
         let index = match self.groups.iter().position(Option::is_none) {
             Some(i) => i,
             None if self.groups.len() < MAX_GROUPS => {
@@ -919,6 +943,7 @@ impl LocalProjectiles {
             stains: false,
             identifier: None,
             bounds: [center[0], center[1], center[0], center[1]],
+            inherited_permutation,
         });
         if definition.flags & FLAG_START_PERIOD == 0 && self.rules == Rules::Myth2 {
             self.spawn(index, wanted);
@@ -1017,9 +1042,12 @@ impl LocalProjectiles {
             }
         }
         let scale = range16(r, d.scale);
-        let permutation = match self.rules {
-            Rules::Myth2 => (i32::from(r.next_u16()) % i32::from(s.permutations.max(1))) as i16,
-            Rules::Tfl => 0,
+        let permutation = match g.inherited_permutation {
+            Some(p) => p,
+            None => match self.rules {
+                Rules::Myth2 => (i32::from(r.next_u16()) % i32::from(s.permutations.max(1))) as i16,
+                Rules::Tfl => 0,
+            },
         };
         let (mut age, mut lifetime) = (0, 0);
         if d.flags & FLAG_LIFETIME != 0 {
@@ -1140,6 +1168,7 @@ impl LocalProjectiles {
             m.group = None;
         }
         self.monster_groups.retain(|_, g| *g != index);
+        self.monster_ambient_groups.retain(|_, g| *g != index);
         if self.media_effect.is_some_and(|(a, _)| a.group == index) {
             self.media_effect = None;
         }
@@ -1967,6 +1996,7 @@ impl LocalProjectiles {
             .values()
             .copied()
             .chain(catalog.groups.values().filter_map(|g| g.local_group))
+            .chain(catalog.monster_local_groups.iter().copied())
             .chain(std::iter::once(mandrake_sim::combat::CONFUSION_LOCAL_GROUP))
             .chain(ambient.iter().copied())
             .collect();
@@ -2086,6 +2116,33 @@ impl LocalProjectiles {
                     self.turn_off_group(index);
                 }
             }
+            CombatEvent::MonsterAmbientLocalGroup {
+                monster,
+                local_group,
+                object,
+                identifier,
+                point,
+                facing,
+                collection,
+                permutation,
+                ..
+            } => {
+                self.start_monster_ambient_group(
+                    *monster,
+                    *local_group,
+                    *object,
+                    *identifier,
+                    *point,
+                    *facing,
+                    *collection,
+                    *permutation,
+                );
+            }
+            CombatEvent::MonsterAmbientLocalGroupOff { monster, .. } => {
+                if let Some(index) = self.monster_ambient_groups.remove(monster) {
+                    self.turn_off_group(index);
+                }
+            }
             CombatEvent::ProjectileGroupLocal {
                 local_group,
                 point,
@@ -2109,6 +2166,70 @@ impl LocalProjectiles {
                 });
             }
             _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_monster_ambient_group(
+        &mut self,
+        monster: u32,
+        local_group: FourCC,
+        object: i32,
+        identifier: i16,
+        point: [i32; 3],
+        facing: u16,
+        collection: FourCC,
+        permutation: i16,
+    ) {
+        let central = ObjectRef {
+            index: object,
+            identifier,
+        };
+        if let Some(&existing) = self.monster_ambient_groups.get(&monster)
+            && let Some(g) = self.groups.get(existing).and_then(|g| g.as_ref())
+            && g.definition.tag == local_group
+            && g.central == Some(central)
+            && g.state != GroupState::Ending
+        {
+            return;
+        }
+        if let Some(old) = self.monster_ambient_groups.remove(&monster) {
+            self.turn_off_group(old);
+        }
+        let group = self.new_group_with_appearance(
+            &NewGroup {
+                definition: local_group,
+                point,
+                central: Some(central),
+                target: None,
+                opacity: 0xffff,
+                facing,
+            },
+            Some((collection, permutation)),
+        );
+        if let Some(g) = group {
+            self.monster_ambient_groups.insert(monster, g);
+        }
+    }
+
+    pub fn start_monster_ambient_groups(&mut self, world: &mandrake_sim::engine_rng::EngineWorld) {
+        for (&m, &local_group) in &world.ambient_local_groups {
+            let Some(mon) = world.monsters.get(m) else {
+                continue;
+            };
+            if mon.identifier == 0 || mon.flags & 0x4000_0000 != 0 {
+                continue;
+            }
+            self.start_monster_ambient_group(
+                m as u32,
+                local_group,
+                mon.object.index,
+                mon.object.identifier,
+                [mon.position.0, mon.position.1, mon.object.z],
+                mon.facing,
+                mon.object.collection,
+                mon.object.permutation,
+            );
         }
     }
 
@@ -4210,5 +4331,241 @@ mod tests {
             on_ground: false,
         };
         move_pull(&mut p, &pull, 1, [0; 3], &|_, _| 0);
+    }
+
+    #[test]
+    fn monster_ambient_lpgr_orbits_and_stays_separate_from_confusion() {
+        let mut l = LocalProjectiles::new(9);
+        let orb_tag = FourCC::new(*b"m&ff");
+        let mut orb = coef();
+        orb.tag = orb_tag;
+        orb.flags = FLAG_START_COUNT;
+        orb.count = (3, 0);
+        orb.outward = (0x200, 0);
+        orb.end_period = (0, 0);
+        orb.physics = Some(LocalPhysics::Orbit(OrbitPhysics {
+            spin_acceleration: 0,
+            spin: 0x400,
+            spin_range: 0,
+            bob_height: 0x40,
+            bob_rate: 0x1000,
+            radial_speed: 0,
+            rise: 0,
+        }));
+        l.add_definition(orb, sequence());
+        l.add_definition(coef(), sequence());
+
+        let obj_ref = ObjectRef {
+            index: 7,
+            identifier: 77,
+        };
+        l.start_for_event(&CombatEvent::MonsterAmbientLocalGroup {
+            tick: 0,
+            monster: 5,
+            local_group: orb_tag,
+            object: obj_ref.index,
+            identifier: obj_ref.identifier,
+            point: [0x1000, 0x1000, 0],
+            facing: 0,
+            collection: FourCC::new(*b"m&fe"),
+            permutation: 0,
+        });
+        l.start_for_event(&CombatEvent::MonsterLocalGroup {
+            tick: 0,
+            monster: 5,
+            local_group: FourCC::new(*b"coef"),
+            object: obj_ref.index,
+            identifier: obj_ref.identifier,
+        });
+
+        let amb_slot = *l.monster_ambient_groups.get(&5).unwrap();
+        let conf_slot = *l.monster_groups.get(&5).unwrap();
+        assert_ne!(amb_slot, conf_slot);
+
+        let pos = std::cell::Cell::new([0x1000, 0x1000, 0]);
+        let object = |o: ObjectRef| (o == obj_ref).then(|| pos.get());
+        let ground = |_: i32, _: i32| 0;
+        let w = world(&object, &ground);
+        l.update(1, &w);
+        assert_eq!(l.groups[amb_slot].unwrap().count, 3);
+
+        pos.set([0x3000, 0x2000, 0x100]);
+        l.update(1, &w);
+        assert_eq!(l.groups[amb_slot].unwrap().center[0], 0x3000);
+        assert_eq!(l.groups[amb_slot].unwrap().center[1], 0x2000);
+
+        l.start_for_event(&CombatEvent::MonsterLocalGroupOff {
+            tick: 2,
+            monster: 5,
+        });
+        assert!(!l.monster_groups.contains_key(&5));
+        assert_eq!(l.monster_ambient_groups.get(&5), Some(&amb_slot));
+        assert_ne!(l.groups[amb_slot].unwrap().state, GroupState::Ending);
+
+        l.start_for_event(&CombatEvent::MonsterAmbientLocalGroupOff {
+            tick: 3,
+            monster: 5,
+        });
+        assert!(!l.monster_ambient_groups.contains_key(&5));
+        for _ in 0..4 {
+            l.update(1, &w);
+        }
+        assert!(l.groups[amb_slot].is_none());
+    }
+
+    #[test]
+    fn monster_ambient_lpgr_inherits_color_table_when_collection_matches() {
+        let mut l = LocalProjectiles::new(3);
+        let tag_id = FourCC::new(*b"m&ff");
+        let core_id = FourCC::new(*b"m&fe");
+        let coll_id = FourCC::new(*b"fire");
+        l.collections.insert(core_id, coll_id);
+
+        let mut def = coef();
+        def.tag = tag_id;
+        def.collection_reference = core_id;
+        def.flags = FLAG_START_COUNT | FLAG_INHERIT_COLOR_TABLE;
+        def.count = (6, 0);
+        def.physics = None;
+        let mut seq = sequence();
+        seq.permutations = 8;
+        l.add_definition(def, seq);
+
+        l.start_for_event(&CombatEvent::MonsterAmbientLocalGroup {
+            tick: 0,
+            monster: 1,
+            local_group: tag_id,
+            object: 10,
+            identifier: 101,
+            point: [0x1000, 0x1000, 0],
+            facing: 0,
+            collection: coll_id,
+            permutation: 5,
+        });
+        let matched_slot = *l.monster_ambient_groups.get(&1).unwrap();
+        let matched_perms: Vec<i16> = l
+            .projectiles
+            .iter()
+            .flatten()
+            .filter(|p| p.group == matched_slot)
+            .map(|p| p.permutation)
+            .collect();
+        assert_eq!(matched_perms, vec![5; 6]);
+
+        l.start_for_event(&CombatEvent::MonsterAmbientLocalGroup {
+            tick: 0,
+            monster: 2,
+            local_group: tag_id,
+            object: 11,
+            identifier: 102,
+            point: [0x2000, 0x2000, 0],
+            facing: 0,
+            collection: FourCC::new(*b"othr"),
+            permutation: 5,
+        });
+        let other_slot = *l.monster_ambient_groups.get(&2).unwrap();
+        let other_perms: Vec<i16> = l
+            .projectiles
+            .iter()
+            .flatten()
+            .filter(|p| p.group == other_slot)
+            .map(|p| p.permutation)
+            .collect();
+        assert_eq!(other_perms.len(), 6);
+        assert!(other_perms.iter().any(|&p| p != 5));
+    }
+
+    #[test]
+    fn for_map_preloads_monster_local_groups_and_startup_is_idempotent() {
+        let lpgr_id = FourCC::new(*b"m&ff");
+        let core_id = FourCC::new(*b"m&fe");
+        let coll_id = FourCC::new(*b"fire");
+
+        let mut catalog = ProjectileCatalog::default();
+        catalog.monster_local_groups.push(lpgr_id);
+
+        let mut lpgr_raw = vec![0u8; 0x80];
+        lpgr_raw[0..4].copy_from_slice(&FLAG_START_COUNT.to_be_bytes());
+        lpgr_raw[4..8].copy_from_slice(&core_id.0);
+        lpgr_raw[8..12].copy_from_slice(&[0xff; 4]);
+        lpgr_raw[0x18..0x1a].copy_from_slice(&2i16.to_be_bytes());
+
+        let mut core_raw = vec![0u8; 16];
+        core_raw[0..4].copy_from_slice(&coll_id.0);
+        core_raw[4..6].copy_from_slice(&1i16.to_be_bytes());
+
+        let mut coll_raw = vec![0u8; 512];
+        coll_raw[0x80..0x84].copy_from_slice(&1i32.to_be_bytes());
+        coll_raw[0x84..0x88].copy_from_slice(&0i32.to_be_bytes());
+        coll_raw[320 + 64..320 + 68].copy_from_slice(&128i32.to_be_bytes());
+        let seq_at = 320 + 128;
+        coll_raw[seq_at + 0x08..seq_at + 0x0a].copy_from_slice(&1i16.to_be_bytes());
+        coll_raw[seq_at + 0x0a..seq_at + 0x0c].copy_from_slice(&1i16.to_be_bytes());
+        coll_raw[seq_at + 0x0c..seq_at + 0x0e].copy_from_slice(&1i16.to_be_bytes());
+
+        let tag = |group: &[u8; 4], id: FourCC| -> Option<Vec<u8>> {
+            match (group, id) {
+                (b"lpgr", x) if x == lpgr_id => Some(lpgr_raw.clone()),
+                (b"core", x) if x == core_id => Some(core_raw.clone()),
+                (b".256", x) if x == coll_id => Some(coll_raw.clone()),
+                _ => None,
+            }
+        };
+
+        let (mut local, sources) = LocalProjectiles::for_map(&catalog, &[], &tag, 0);
+        assert!(local.has_definition(lpgr_id));
+        assert!(
+            sources
+                .iter()
+                .any(|s| s.reference == core_id && s.collection == coll_id)
+        );
+
+        let mut world_sim = mandrake_sim::engine_rng::EngineWorld::default();
+        let mut obj = mandrake_sim::engine_rng::EngineObject::new(3, coll_id);
+        obj.identifier = 55;
+        world_sim
+            .monsters
+            .push(mandrake_sim::engine_rng::EngineMonster {
+                index: 0,
+                identifier: 1000,
+                first_draw: 0,
+                definition: 0,
+                object: obj,
+                mode: 1,
+                anim_state: 0x1a,
+                speed: 0,
+                position: (0x1000, 0x2000),
+                flags: 0x8000,
+                flags_8: 0,
+                neighbours: 0,
+                impassable: 0,
+                ambient: None,
+                unmodelled: None,
+                mirrored: false,
+                team: 0,
+                owner: 0,
+                facing: 0,
+                formation: Default::default(),
+                cell_link: 0,
+                flying_height: 0,
+            });
+        world_sim.ambient_local_groups.insert(0, lpgr_id);
+
+        local.start_monster_ambient_groups(&world_sim);
+        let first_counts = local.counts();
+        assert_eq!(first_counts, (2, 1));
+
+        local.start_for_event(&CombatEvent::MonsterAmbientLocalGroup {
+            tick: 0,
+            monster: 0,
+            local_group: lpgr_id,
+            object: 3,
+            identifier: 55,
+            point: [0x1000, 0x2000, 0],
+            facing: 0,
+            collection: coll_id,
+            permutation: 0,
+        });
+        assert_eq!(local.counts(), first_counts);
     }
 }

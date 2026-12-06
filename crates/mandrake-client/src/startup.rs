@@ -18,7 +18,56 @@ use mandrake_tag::collection::{CollectionTag, TerrainTexture};
 use mandrake_tag::{InterfaceColorTable, MeshConnectorList, MeshTag, TagArchive};
 use mandrake_view::camera::Camera;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU16, Ordering};
 use tracing::{info, warn};
+
+#[derive(Debug, Default)]
+pub(crate) struct LoadProgress {
+    fraction: AtomicU16,
+    name: Mutex<Option<Vec<u8>>>,
+}
+
+impl LoadProgress {
+    pub(crate) fn set_fraction(&self, fraction: u16) {
+        self.fraction.store(fraction.min(256), Ordering::Relaxed);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn fraction(&self) -> i16 {
+        self.fraction.load(Ordering::Relaxed).min(256) as i16
+    }
+
+    pub(crate) fn set_name(&self, name: Vec<u8>) {
+        if let Ok(mut guard) = self.name.lock() {
+            *guard = Some(name);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_name(&self) -> Option<Vec<u8>> {
+        self.name.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
+
+fn level_display_name(
+    archive: &TagArchive,
+    large_archive: Option<&TagArchive>,
+    mesh_tag: &MeshTag,
+    fallback: &str,
+) -> Vec<u8> {
+    if let Some(stli_id) = mesh_tag.string_list_tag
+        && let Some(data) =
+            crate::map_load::find_tag_data(archive, large_archive, *b"stli", stli_id, false)
+        && let Some(first) = mandrake_tag::dialog::parse_stli_lines_raw(&data)
+            .into_iter()
+            .next()
+        && !first.is_empty()
+    {
+        return first;
+    }
+    fallback.as_bytes().to_vec()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SavedGameStart {
@@ -141,6 +190,15 @@ pub(crate) fn start_level(
     interface: InterfaceConfig,
     veterans: &[MonsterInitializer],
 ) -> anyhow::Result<Startup> {
+    start_level_with_progress(args, interface, veterans, None)
+}
+
+pub(crate) fn start_level_with_progress(
+    args: &Args,
+    interface: InterfaceConfig,
+    veterans: &[MonsterInitializer],
+    progress: Option<&LoadProgress>,
+) -> anyhow::Result<Startup> {
     let film_bytes = match &args.replay {
         Some(replay_path) => {
             let replay_path = resolve_film_path(replay_path, &args.archive);
@@ -150,7 +208,7 @@ pub(crate) fn start_level(
         }
         None => None,
     };
-    start_level_of(args, interface, veterans, film_bytes, None)
+    start_level_of(args, interface, veterans, film_bytes, None, progress)
 }
 
 pub(crate) fn start_network_level(
@@ -159,7 +217,17 @@ pub(crate) fn start_network_level(
     film: Vec<u8>,
     role: mandrake_sim::net_game::NetRole,
 ) -> anyhow::Result<Startup> {
-    start_level_of(args, interface, &[], Some(film), Some(role))
+    start_network_level_with_progress(args, interface, film, role, None)
+}
+
+pub(crate) fn start_network_level_with_progress(
+    args: &Args,
+    interface: InterfaceConfig,
+    film: Vec<u8>,
+    role: mandrake_sim::net_game::NetRole,
+    progress: Option<&LoadProgress>,
+) -> anyhow::Result<Startup> {
+    start_level_of(args, interface, &[], Some(film), Some(role), progress)
 }
 
 fn game_plugin_names(
@@ -307,6 +375,7 @@ fn start_level_of(
     veterans: &[MonsterInitializer],
     film_bytes: Option<Vec<u8>>,
     network: Option<mandrake_sim::net_game::NetRole>,
+    progress: Option<&LoadProgress>,
 ) -> anyhow::Result<Startup> {
     let replay_recording = if let Some(data) = &film_bytes {
         let rec = Recording::from_bytes(data)
@@ -391,6 +460,15 @@ fn start_level_of(
         &mesh_query,
         &film_plugins,
     )?;
+    if let Some(progress) = progress {
+        progress.set_name(level_display_name(
+            &archive,
+            large_archive.as_ref(),
+            &mesh_tag,
+            &mesh_name,
+        ));
+        progress.set_fraction(8);
+    }
     VIEW_BARS.init(
         || {
             open_view_bars(
@@ -587,6 +665,9 @@ fn start_level_of(
         )));
     }
 
+    if let Some(progress) = progress {
+        progress.set_fraction(20);
+    }
     let replay_recording = replay_recording.filter(|_| restore.is_none() && network.is_none());
     Ok(Startup {
         interface,

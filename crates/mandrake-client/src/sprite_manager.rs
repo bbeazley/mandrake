@@ -221,6 +221,41 @@ impl ClientSpriteManager {
         hd_sprites: bool,
         hd_sprite_packs: &[Arc<TagArchive>],
     ) -> Self {
+        Self::build_with_hd_sprites_and_progress(
+            device,
+            queue,
+            layout,
+            small_archive,
+            large_archive,
+            mesh_tag,
+            connectors,
+            interface_collection,
+            engine_groups,
+            mons_postprocess,
+            team_colours,
+            hd_sprites,
+            hd_sprite_packs,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_with_hd_sprites_and_progress(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        small_archive: &TagArchive,
+        large_archive: Option<&TagArchive>,
+        mesh_tag: &MeshTag,
+        connectors: &MeshConnectorList,
+        interface_collection: Option<&CollectionTag>,
+        engine_groups: Option<&corpse::EngineDeathGroups<'_>>,
+        mons_postprocess: mandrake_sim::mons_postprocess::MonsPostprocess,
+        team_colours: &team_colours::TeamColours,
+        hd_sprites: bool,
+        hd_sprite_packs: &[Arc<TagArchive>],
+        progress: Option<&crate::startup::LoadProgress>,
+    ) -> Self {
         let bounds_tags = |group: [u8; 4], id: FourCC| {
             let from = |a: &TagArchive| {
                 a.find_tag_by_id(FourCC::new(group), id)
@@ -407,7 +442,7 @@ impl ClientSpriteManager {
             );
         }
 
-        let (unit_archetypes, morph_mons_targets) =
+        let (unit_archetypes, morph_mons_targets, artifact_attack_sequences) =
             collect_unit_archetypes_and_morphs(mesh_tag, engine_groups);
 
         for arch in unit_archetypes {
@@ -449,25 +484,32 @@ impl ClientSpriteManager {
                 .map_or(selection::OBJECT_SCALE_ONE as u16, |d| d.scale);
             let mut morph_sequences: Vec<usize> = Vec::new();
             let own_mons_coll = mons.as_deref().and_then(|d| raw_tag_ref(d, 4));
+            let mons_collection = |mons_id: FourCC| {
+                small_archive
+                    .find_tag_by_id(FourCC::new(*b"mons"), mons_id)
+                    .and_then(|e| small_archive.get_tag_data(e).ok())
+                    .and_then(|d| raw_tag_ref(&d, 4))
+            };
+            let mut matching_mons: Vec<(FourCC, Option<FourCC>)> =
+                vec![(unit.monster_tag_id, own_mons_coll)];
             for m in &morph_mons_targets {
-                let applies = match m.carrier {
-                    None => true,
-                    Some(c) if c == unit.monster_tag_id => true,
-                    Some(c) if m.same_collection => small_archive
-                        .find_tag_by_id(FourCC::new(*b"mons"), c)
-                        .and_then(|e| small_archive.get_tag_data(e).ok())
-                        .and_then(|d| raw_tag_ref(&d, 4))
-                        .is_some_and(|mc| Some(mc) == own_mons_coll),
-                    Some(_) => false,
-                };
-                if !applies {
+                if !artifact_carrier_matches(
+                    m.carrier,
+                    m.same_collection,
+                    unit.monster_tag_id,
+                    own_mons_coll,
+                    &mons_collection,
+                ) {
                     continue;
                 }
-                let Some(morphed) = small_archive
+                let Some(morphed_bytes) = small_archive
                     .find_tag_by_id(FourCC::new(*b"mons"), m.target)
                     .and_then(|e| small_archive.get_tag_data(e).ok())
-                    .and_then(|d| mandrake_tag::UnitTag::from_mons_bytes(&d).ok())
                 else {
+                    continue;
+                };
+                matching_mons.push((m.target, raw_tag_ref(&morphed_bytes, 4)));
+                let Ok(morphed) = mandrake_tag::UnitTag::from_mons_bytes(&morphed_bytes) else {
                     continue;
                 };
                 for slot in (0..mandrake_tag::MONSTER_SEQUENCE_SLOTS).map(MonsterSequenceSlot) {
@@ -476,11 +518,17 @@ impl ClientSpriteManager {
                 morph_sequences.extend(morphed.attack_sequences());
                 death_group_roots.extend(morphed.death_groups.iter().flatten().copied());
             }
+            let artifact_sequences = matching_artifact_attack_sequences(
+                &artifact_attack_sequences,
+                &matching_mons,
+                &mons_collection,
+            );
             let slot_sequences = (0..mandrake_tag::MONSTER_SEQUENCE_SLOTS)
                 .map(MonsterSequenceSlot)
                 .map(|slot| (Some(slot), unit.sequence_for(slot)))
                 .chain(unit.attack_sequences().into_iter().map(|i| (None, Some(i))))
-                .chain(morph_sequences.into_iter().map(|i| (None, Some(i))));
+                .chain(morph_sequences.into_iter().map(|i| (None, Some(i))))
+                .chain(artifact_sequences.into_iter().map(|i| (None, Some(i))));
             for (slot, seq_idx) in slot_sequences {
                 let Some(seq_idx) = seq_idx.filter(|&i| coll.sequence(i).is_some()) else {
                     continue;
@@ -892,8 +940,21 @@ impl ClientSpriteManager {
             team_colours.rows.len()
         );
 
+        if let Some(progress) = progress {
+            progress.set_fraction(76);
+        }
         let unique_image_count = atlas_builder.images.len();
-        let atlas = atlas_builder.build_atlas(device, queue, layout);
+        let atlas =
+            atlas_builder.build_atlas_with_progress(device, queue, layout, &mut |done, total| {
+                if let Some(progress) = progress {
+                    let frac = if total == 0 {
+                        244
+                    } else {
+                        76 + ((done as u64 * (244 - 76)) / total as u64) as u16
+                    };
+                    progress.set_fraction(frac);
+                }
+            });
         let mut local_projectile_sprites = projectile_local::LocalSprites::default();
         for (source, visual, flags) in &local_visuals {
             let frames = visual.frames.len().max(1);
@@ -1526,6 +1587,23 @@ impl SpriteAtlasBuilder {
     ) -> TextureAtlas {
         create_atlas_from_shared_images(device, queue, layout, &self.images, &self.frame_refs)
     }
+
+    pub(crate) fn build_atlas_with_progress(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        on_progress: &mut dyn FnMut(usize, usize),
+    ) -> TextureAtlas {
+        mandrake_render::billboard::create_atlas_from_shared_images_with_progress(
+            device,
+            queue,
+            layout,
+            &self.images,
+            &self.frame_refs,
+            on_progress,
+        )
+    }
 }
 
 fn substitute_hd_sprites(
@@ -2012,10 +2090,82 @@ struct MorphMonsTarget {
     target: FourCC,
 }
 
+struct ArtifactAttackSequences {
+    carrier: Option<FourCC>,
+    same_collection: bool,
+    sequences: Vec<usize>,
+}
+
+fn artifact_carrier_matches(
+    carrier: Option<FourCC>,
+    same_collection: bool,
+    mons_id: FourCC,
+    mons_coll: Option<FourCC>,
+    mons_collection: &impl Fn(FourCC) -> Option<FourCC>,
+) -> bool {
+    match carrier {
+        None => true,
+        Some(c) if c == mons_id => true,
+        Some(c) if same_collection => mons_collection(c).is_some_and(|mc| Some(mc) == mons_coll),
+        Some(_) => false,
+    }
+}
+
+fn matching_artifact_attack_sequences(
+    artifacts: &[ArtifactAttackSequences],
+    matching_mons: &[(FourCC, Option<FourCC>)],
+    mons_collection: &impl Fn(FourCC) -> Option<FourCC>,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    for arti in artifacts {
+        if matching_mons.iter().any(|&(mons_id, mons_coll)| {
+            artifact_carrier_matches(
+                arti.carrier,
+                arti.same_collection,
+                mons_id,
+                mons_coll,
+                mons_collection,
+            )
+        }) {
+            out.extend_from_slice(&arti.sequences);
+        }
+    }
+    out
+}
+
+fn extract_artifact_attack_sequences(arti: &[u8]) -> Option<ArtifactAttackSequences> {
+    if arti.len() < 0x94 {
+        return None;
+    }
+    let flags = u32::from_be_bytes([arti[0], arti[1], arti[2], arti[3]]);
+    if flags & 1 == 0 {
+        return None;
+    }
+    let mut sequences = Vec::new();
+    for j in 0..4 {
+        let off = 0x54 + 0x0e + 8 * j;
+        let s = i16::from_be_bytes([arti[off], arti[off + 1]]);
+        if let Ok(idx) = usize::try_from(s)
+            && !sequences.contains(&idx)
+        {
+            sequences.push(idx);
+        }
+    }
+    (!sequences.is_empty()).then(|| ArtifactAttackSequences {
+        carrier: raw_tag_ref(arti, 0x04),
+        same_collection: flags & 0x100 != 0,
+        sequences,
+    })
+}
+
 fn collect_unit_archetypes_and_morphs(
     mesh_tag: &MeshTag,
     engine_groups: Option<&corpse::EngineDeathGroups<'_>>,
-) -> (Vec<FourCC>, Vec<MorphMonsTarget>) {
+) -> (
+    Vec<FourCC>,
+    Vec<MorphMonsTarget>,
+    Vec<ArtifactAttackSequences>,
+) {
     let mut unit_archetypes: Vec<FourCC> = Vec::new();
     let mut push_unit_arch = |arch: FourCC| {
         if !unit_archetypes.contains(&arch) {
@@ -2029,6 +2179,7 @@ fn collect_unit_archetypes_and_morphs(
         push_unit_arch(palette.tag_id);
     }
     let mut morph_mons_targets: Vec<MorphMonsTarget> = Vec::new();
+    let mut artifact_attack_sequences: Vec<ArtifactAttackSequences> = Vec::new();
     if let Some(eg) = engine_groups {
         let catalog = eg.catalog();
         for proj in catalog.projectiles.values() {
@@ -2037,6 +2188,9 @@ fn collect_unit_archetypes_and_morphs(
             }
         }
         for (_, arti) in &catalog.artifacts {
+            if let Some(attack) = extract_artifact_attack_sequences(arti) {
+                artifact_attack_sequences.push(attack);
+            }
             if arti.len() < 0x9c {
                 continue;
             }
@@ -2058,12 +2212,102 @@ fn collect_unit_archetypes_and_morphs(
             }
         }
     }
-    (unit_archetypes, morph_mons_targets)
+    (
+        unit_archetypes,
+        morph_mons_targets,
+        artifact_attack_sequences,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_special_ability_attack_sequences_extract_and_match_carriers() {
+        let make_arti = |flags: u32, carrier: Option<FourCC>, seqs: [i16; 4]| {
+            let mut raw = vec![0u8; 0x9c];
+            raw[0..4].copy_from_slice(&flags.to_be_bytes());
+            match carrier {
+                Some(c) => raw[4..8].copy_from_slice(&c.0),
+                None => raw[4..8].copy_from_slice(&u32::MAX.to_be_bytes()),
+            }
+            for (j, s) in seqs.iter().enumerate() {
+                let off = 0x54 + 0x0e + 8 * j;
+                raw[off..off + 2].copy_from_slice(&s.to_be_bytes());
+            }
+            raw
+        };
+
+        let zealot = FourCC(*b"zeal");
+        let zealot_variant = FourCC(*b"zea2");
+        let morph_target = FourCC(*b"mrph");
+        let other = FourCC(*b"othr");
+        let coll_a = FourCC(*b"colA");
+        let coll_b = FourCC(*b"colB");
+        let mons_collection = |m: FourCC| match m {
+            m if m == zealot || m == zealot_variant => Some(coll_a),
+            m if m == morph_target || m == other => Some(coll_b),
+            _ => None,
+        };
+
+        assert!(extract_artifact_attack_sequences(&[0u8; 0x93]).is_none());
+        assert!(
+            extract_artifact_attack_sequences(&make_arti(0x4, Some(zealot), [14, -1, -1, -1]))
+                .is_none()
+        );
+
+        let exact = extract_artifact_attack_sequences(&make_arti(
+            0x0020_000b,
+            Some(zealot),
+            [14, -1, 14, 15],
+        ))
+        .expect("special-ability artifact with flags & 1 != 0 and flags & 4 == 0");
+        assert_eq!(exact.carrier, Some(zealot));
+        assert!(!exact.same_collection);
+        assert_eq!(exact.sequences, vec![14, 15]);
+
+        let same_coll =
+            extract_artifact_attack_sequences(&make_arti(0x0101, Some(zealot), [21, -1, -1, -1]))
+                .expect("same-collection special-ability artifact");
+        assert!(same_coll.same_collection);
+
+        let any_monster =
+            extract_artifact_attack_sequences(&make_arti(0x0001, None, [30, -1, -1, -1]))
+                .expect("any-monster special-ability artifact");
+        assert_eq!(any_monster.carrier, None);
+
+        let morph_only = extract_artifact_attack_sequences(&make_arti(
+            0x0001,
+            Some(morph_target),
+            [42, -1, -1, -1],
+        ))
+        .expect("morph-target special-ability artifact");
+
+        let all = vec![exact, same_coll, any_monster, morph_only];
+
+        let zealot_seqs =
+            matching_artifact_attack_sequences(&all, &[(zealot, Some(coll_a))], &mons_collection);
+        assert_eq!(zealot_seqs, vec![14, 15, 21, 30]);
+
+        let variant_seqs = matching_artifact_attack_sequences(
+            &all,
+            &[(zealot_variant, Some(coll_a))],
+            &mons_collection,
+        );
+        assert_eq!(variant_seqs, vec![21, 30]);
+
+        let other_seqs =
+            matching_artifact_attack_sequences(&all, &[(other, Some(coll_b))], &mons_collection);
+        assert_eq!(other_seqs, vec![30]);
+
+        let morphed_seqs = matching_artifact_attack_sequences(
+            &all,
+            &[(zealot_variant, Some(coll_a)), (morph_target, Some(coll_b))],
+            &mons_collection,
+        );
+        assert_eq!(morphed_seqs, vec![21, 30, 42]);
+    }
 
     #[test]
     fn registration_point_clones_share_base_and_permuted_rgba_with_distinct_offsets() {

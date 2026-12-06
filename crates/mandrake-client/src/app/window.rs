@@ -47,7 +47,7 @@ pub(crate) fn run_network_window(
     game.pending_net = Some(net);
     game.start_map(&mut host, start, MapRun::Direct);
     if let Some(app) = game.app.as_mut() {
-        app.own_pause = own_pause;
+        app.own_pause.set(own_pause);
     }
     let mut shell = Shell::new(host, Box::new(game));
     crate::app::guard::install();
@@ -55,9 +55,40 @@ pub(crate) fn run_network_window(
     Ok(())
 }
 
+pub(crate) struct MapBuildContext {
+    pub(crate) map_size: (u32, u32),
+    pub(crate) controls: crate::controls::Controls,
+    pub(crate) view: crate::app::view_settings::ViewSettings,
+    pub(crate) settings_path: Option<std::path::PathBuf>,
+    pub(crate) ui_mode: ui_scale::UiScaleMode,
+    pub(crate) audio: Option<crate::audio_out::AudioLink>,
+}
+
+impl MapBuildContext {
+    pub(crate) fn from_shell(shell: &ShellHost) -> Self {
+        Self {
+            map_size: shell.map_size(),
+            controls: shell.controls.clone(),
+            view: shell.view.clone(),
+            settings_path: shell.settings_path.clone(),
+            ui_mode: shell.ui_mode,
+            audio: shell.audio.as_ref().map(AudioOutput::link),
+        }
+    }
+}
+
 impl ClientApp {
     pub(crate) fn for_map(shell: &ShellHost, args: &Args, start: Startup, run: MapRun) -> Self {
-        let (width, height) = shell.map_size();
+        Self::for_map_with_context(MapBuildContext::from_shell(shell), args, start, run)
+    }
+
+    pub(crate) fn for_map_with_context(
+        ctx: MapBuildContext,
+        args: &Args,
+        start: Startup,
+        run: MapRun,
+    ) -> Self {
+        let (width, height) = ctx.map_size;
         let Startup {
             interface,
             mesh_tag,
@@ -108,7 +139,7 @@ impl ClientApp {
             initial_camera,
             interface_colors,
             scenery_objects,
-            shell.controls.clone(),
+            ctx.controls,
             observer_constants,
             engine_idle,
         );
@@ -117,7 +148,7 @@ impl ClientApp {
         }
         app.film_names = film_names;
         app.landscape_detail = landscape_detail;
-        app.hd_sprites = shell.view().hd_sprites;
+        app.hd_sprites = ctx.view.hd_sprites;
         app.hd_sprite_packs = hd_sprite_packs;
         app.observer.min_zoom = crate::start_camera::start_min_zoom(
             &mesh_data,
@@ -155,10 +186,10 @@ impl ClientApp {
         );
         app.fire_state = crate::fire_fx::FireFxState::default();
         app.interface.tfl_selection_boxes = args.tfl_selection_boxes;
-        let view = &shell.view;
+        let view = &ctx.view;
         app.translucent_bars = view.translucent_bars;
-        app.settings_path = shell.settings_path.clone();
-        app.ui_mode = shell.ui_mode;
+        app.settings_path = ctx.settings_path;
+        app.ui_mode = ctx.ui_mode;
         app.ui_filter = view.ui_filter;
         app.sampling = view.sampling;
         app.fog = crate::fog::MapFog::at_map_load(args, &app.mesh_tag);
@@ -239,7 +270,7 @@ impl ClientApp {
             }
             app.map_end = Some(map_end);
         }
-        app.audio = shell.audio.as_ref().map(AudioOutput::link);
+        app.audio = ctx.audio;
         let sound_start = Instant::now();
         load_map_sound(&mut app, args, ambient_tag);
         app.sound_load = sound_start.elapsed();
@@ -393,7 +424,7 @@ impl ClientApp {
 
     pub(crate) fn release_window(&mut self) {
         self.gpu_state = None;
-        self.own_pause = None;
+        self.own_pause.clear();
         self.window = None;
     }
 

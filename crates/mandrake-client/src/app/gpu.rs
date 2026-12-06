@@ -32,6 +32,49 @@ impl MapRenderers {
     }
 }
 
+pub(crate) struct GpuAttachContext {
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
+    pub(crate) surface_config: wgpu::SurfaceConfiguration,
+    pub(crate) budget_surface: String,
+    pub(crate) renderers: Arc<MapRenderers>,
+}
+
+impl GpuAttachContext {
+    pub(crate) fn from_shell(shell: &ShellGpu) -> Self {
+        let device = shell.device.clone();
+        let queue = shell.queue.clone();
+        let surface_config = shell.surface_config.clone();
+        let (width, height) = (surface_config.width, surface_config.height);
+        let formats = crate::window_surface::SurfaceFormats::of(&surface_config);
+        let render_config = RenderPipelineConfig {
+            width,
+            height,
+            target_format: formats.scene,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+        #[allow(clippy::arc_with_non_send_sync)]
+        let renderers = shell
+            .renderers
+            .get_or_init(|| {
+                Arc::new(MapRenderers::new(
+                    &device,
+                    &queue,
+                    &render_config,
+                    formats.interface,
+                ))
+            })
+            .clone();
+        Self {
+            device,
+            queue,
+            surface_config,
+            budget_surface: shell.budget_surface.clone(),
+            renderers,
+        }
+    }
+}
+
 impl ClientApp {
     pub(crate) fn attach_window(&mut self, window: Arc<Window>, facts: WindowFacts) {
         let size = window.inner_size();
@@ -53,9 +96,18 @@ impl ClientApp {
     }
 
     pub(crate) fn attach_gpu(&mut self, shell: &ShellGpu) {
-        let device = shell.device.clone();
-        let queue = shell.queue.clone();
-        let surface_config = shell.surface_config.clone();
+        let ctx = GpuAttachContext::from_shell(shell);
+        self.attach_gpu_with_context(&ctx, None);
+    }
+
+    pub(crate) fn attach_gpu_with_context(
+        &mut self,
+        ctx: &GpuAttachContext,
+        progress: Option<&crate::startup::LoadProgress>,
+    ) {
+        let device = ctx.device.clone();
+        let queue = ctx.queue.clone();
+        let surface_config = ctx.surface_config.clone();
         let (width, height) = (surface_config.width, surface_config.height);
 
         let gpu_timer = (self.frame_budget.is_some()
@@ -64,23 +116,14 @@ impl ClientApp {
         if let Some(budget) = &mut self.frame_budget {
             budget.surface = format!(
                 "{}, soft edge {}, sampling {:?}",
-                shell.budget_surface, self.reflection_soft_edge, self.sampling,
+                ctx.budget_surface, self.reflection_soft_edge, self.sampling,
             );
             budget.gpu_resized(width, height);
         }
 
         let formats = crate::window_surface::SurfaceFormats::of(&surface_config);
-        let render_config = RenderPipelineConfig {
-            width,
-            height,
-            target_format: formats.scene,
-            depth_format: Some(wgpu::TextureFormat::Depth32Float),
-        };
-
         let interface_format = formats.interface;
-        let shared = shell
-            .renderers
-            .get_or_init(|| MapRenderers::new(&device, &queue, &render_config, interface_format));
+        let shared = ctx.renderers.as_ref();
 
         let terrain_texture = self.terrain_texture.take();
         let interface_collection = self.interface_collection.take();
@@ -113,6 +156,7 @@ impl ClientApp {
                 sim: &self.sim,
                 camera_eye: self.render_camera.eye_position(),
                 mode: RigBuildMode::Incremental,
+                progress,
             },
             Some(&shared.world),
         );
@@ -145,5 +189,8 @@ impl ClientApp {
             screen_fade,
         });
         self.load_model_animation_sounds();
+        if let Some(progress) = progress {
+            progress.set_fraction(256);
+        }
     }
 }

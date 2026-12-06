@@ -207,6 +207,21 @@ pub enum CombatEvent {
         tick: u32,
         monster: u32,
     },
+    MonsterAmbientLocalGroup {
+        tick: u32,
+        monster: u32,
+        local_group: FourCC,
+        object: i32,
+        identifier: i16,
+        point: [i32; 3],
+        facing: u16,
+        collection: FourCC,
+        permutation: i16,
+    },
+    MonsterAmbientLocalGroupOff {
+        tick: u32,
+        monster: u32,
+    },
     UnitKilled {
         tick: u32,
         unit_id: u32,
@@ -285,6 +300,8 @@ impl CombatEvent {
             | Self::MonsterVoice { tick, .. }
             | Self::MonsterLocalGroup { tick, .. }
             | Self::MonsterLocalGroupOff { tick, .. }
+            | Self::MonsterAmbientLocalGroup { tick, .. }
+            | Self::MonsterAmbientLocalGroupOff { tick, .. }
             | Self::UnitKilled { tick, .. } => *tick,
         }
     }
@@ -584,6 +601,8 @@ impl Simulation {
                 | CombatEvent::MonsterVoice { tick: t, .. }
                 | CombatEvent::MonsterLocalGroup { tick: t, .. }
                 | CombatEvent::MonsterLocalGroupOff { tick: t, .. }
+                | CombatEvent::MonsterAmbientLocalGroup { tick: t, .. }
+                | CombatEvent::MonsterAmbientLocalGroupOff { tick: t, .. }
                 | CombatEvent::Footstep { tick: t, .. } = &mut e
                 {
                     *t = tick;

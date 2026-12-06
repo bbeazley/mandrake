@@ -133,7 +133,7 @@ impl ModelUniforms {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ModelSubMesh {
     pub index_offset: u32,
     pub index_count: u32,
@@ -152,6 +152,14 @@ pub enum ModelSubmeshes {
     ByMaterial,
 }
 
+#[derive(Debug, Clone)]
+pub struct AnimatedSubmeshFrames {
+    pub submesh_index: usize,
+    pub material_index: usize,
+    pub ticks_per_frame: u32,
+    pub frames: Vec<(usize, Option<wgpu::BindGroup>)>,
+}
+
 pub struct ModelMesh {
     pub id: u64,
     pub vertex_buffer: wgpu::Buffer,
@@ -164,6 +172,7 @@ pub struct ModelMesh {
     pub cpu_vertices: Vec<ModelVertex>,
     pub texture_words: Vec<u32>,
     pub depth_keys: Option<wgpu::Buffer>,
+    pub animated_submeshes: Option<std::sync::Arc<Vec<AnimatedSubmeshFrames>>>,
 }
 
 const DEPTH_KEY_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
@@ -227,6 +236,7 @@ impl ModelMesh {
             cpu_vertices: vertices.to_vec(),
             texture_words: Vec::new(),
             depth_keys: None,
+            animated_submeshes: None,
         }
     }
 
@@ -483,37 +493,146 @@ impl ModelMesh {
         collection: &CollectionTag,
         permutation: Option<&ModelPermutation>,
     ) -> Self {
-        let (vertices, indices, mut submeshes, engine) =
-            Self::build_geometry_buffers_engine(geom, Some(collection), permutation, None);
+        let mut uploaded = std::collections::HashMap::new();
+        Self::from_geometry_with_collection_cached(
+            device,
+            queue,
+            renderer,
+            label,
+            geom,
+            collection,
+            permutation,
+            &mut uploaded,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_geometry_with_collection_cached(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &ModelRenderer,
+        label: &str,
+        geom: &GeometryTag,
+        collection: &CollectionTag,
+        permutation: Option<&ModelPermutation>,
+        uploaded: &mut std::collections::HashMap<usize, wgpu::BindGroup>,
+    ) -> Self {
+        let animated = geom.has_animated_materials(collection, permutation);
+        let grouping = if animated {
+            ModelSubmeshes::ByMaterial
+        } else {
+            ModelSubmeshes::ByBitmap
+        };
+        let (vertices, indices, mut submeshes, engine) = Self::build_geometry_buffers_grouped(
+            geom,
+            Some(collection),
+            permutation,
+            None,
+            grouping,
+        );
         let color_table = permutation.map_or(0, |p| p.color_table);
         let texture_words = submeshes
             .iter()
             .map(|s| crate::model_surfaces::category2_texture_word(0, s.bitmap_index, color_table))
             .collect();
 
-        let mut uploaded: std::collections::HashMap<usize, wgpu::BindGroup> =
-            std::collections::HashMap::new();
-        for sub in &mut submeshes {
+        let mut upload_bitmap = |b_idx: usize| -> Option<wgpu::BindGroup> {
+            if let Some(bg) = uploaded.get(&b_idx) {
+                return Some(bg.clone());
+            }
+            let frame = collection.frame(b_idx)?;
+            let rgba_img = frame_to_rgba_image(frame, collection.palette());
+            let bg_label = format!("{} Material Bitmap #{}", label, b_idx);
+            let bg = renderer.create_texture_bind_group(device, queue, &rgba_img, Some(&bg_label));
+            uploaded.insert(b_idx, bg.clone());
+            Some(bg)
+        };
+
+        let mut animated_submeshes = Vec::new();
+        for (submesh_index, sub) in submeshes.iter_mut().enumerate() {
             if let Some(b_idx) = sub.bitmap_index {
-                if let Some(bg) = uploaded.get(&b_idx) {
-                    sub.texture_bind_group = Some(bg.clone());
-                } else if let Some(frame) = collection.frame(b_idx) {
-                    let rgba_img = frame_to_rgba_image(frame, collection.palette());
-                    let bg_label = format!("{} Material Bitmap #{}", label, b_idx);
-                    let bg = renderer.create_texture_bind_group(
-                        device,
-                        queue,
-                        &rgba_img,
-                        Some(&bg_label),
-                    );
-                    uploaded.insert(b_idx, bg.clone());
-                    sub.texture_bind_group = Some(bg);
-                }
+                sub.texture_bind_group = upload_bitmap(b_idx);
+            }
+            if animated
+                && let Some(material_index) = sub.material
+                && let Some(mat_anim) =
+                    geom.material_animation(material_index, collection, permutation)
+            {
+                let frames: Vec<(usize, Option<wgpu::BindGroup>)> = mat_anim
+                    .frames
+                    .iter()
+                    .map(|&b_idx| (b_idx, upload_bitmap(b_idx)))
+                    .collect();
+                animated_submeshes.push(AnimatedSubmeshFrames {
+                    submesh_index,
+                    material_index,
+                    ticks_per_frame: mat_anim.ticks_per_frame,
+                    frames,
+                });
             }
         }
 
-        Self::from_submeshes(device, label, &vertices, &indices, submeshes)
-            .with_engine_geometry(engine, texture_words)
+        let mut mesh = Self::from_submeshes(device, label, &vertices, &indices, submeshes)
+            .with_engine_geometry(engine, texture_words);
+        if !animated_submeshes.is_empty() {
+            mesh.animated_submeshes = Some(std::sync::Arc::new(animated_submeshes));
+        }
+        mesh
+    }
+
+    pub fn has_animated_materials(&self) -> bool {
+        self.animated_submeshes
+            .as_ref()
+            .is_some_and(|a| !a.is_empty())
+    }
+
+    pub fn clone_for_instance(&self) -> Self {
+        Self {
+            id: next_model_mesh_id(),
+            vertex_buffer: self.vertex_buffer.clone(),
+            index_buffer: self.index_buffer.clone(),
+            num_indices: self.num_indices,
+            submeshes: self.submeshes.clone(),
+            texture_bind_group: self.texture_bind_group.clone(),
+            translucent_triangles: self.translucent_triangles.clone(),
+            engine: self.engine.clone(),
+            cpu_vertices: self.cpu_vertices.clone(),
+            texture_words: self.texture_words.clone(),
+            depth_keys: self.depth_keys.clone(),
+            animated_submeshes: self.animated_submeshes.clone(),
+        }
+    }
+
+    pub fn update_animated_materials(&mut self, local_time: i32, model_index: usize) -> bool {
+        let Some(animated) = self.animated_submeshes.as_ref() else {
+            return false;
+        };
+        let mut changed = false;
+        for anim in animated.iter() {
+            if anim.frames.is_empty() {
+                continue;
+            }
+            let frame_idx = mandrake_tag::model::material_animation_frame(
+                local_time,
+                model_index,
+                anim.material_index,
+                anim.ticks_per_frame,
+                anim.frames.len(),
+            );
+            let (bitmap_index, ref bg) = anim.frames[frame_idx];
+            if let Some(sub) = self.submeshes.get_mut(anim.submesh_index)
+                && (sub.bitmap_index != Some(bitmap_index)
+                    || (sub.texture_bind_group.is_none() && bg.is_some()))
+            {
+                sub.bitmap_index = Some(bitmap_index);
+                sub.texture_bind_group = bg.clone();
+                if let Some(word) = self.texture_words.get_mut(anim.submesh_index) {
+                    *word = (*word & !(0x3fff << 8)) | (((bitmap_index as u32) & 0x3fff) << 8);
+                }
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn has_translucent(&self) -> bool {

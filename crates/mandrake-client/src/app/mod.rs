@@ -88,6 +88,77 @@ impl ResolvedPassSkips {
     }
 }
 
+pub(crate) struct MainThreadSlot<T> {
+    value: Option<T>,
+    #[cfg(not(target_arch = "wasm32"))]
+    owner: Option<std::thread::ThreadId>,
+}
+
+impl<T> MainThreadSlot<T> {
+    pub(crate) const fn none() -> Self {
+        Self {
+            value: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            owner: None,
+        }
+    }
+
+    fn assert_owner(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(owner) = self.owner {
+            assert_eq!(
+                owner,
+                std::thread::current().id(),
+                "MainThreadSlot accessed from non-owning thread"
+            );
+        }
+    }
+
+    pub(crate) fn set(&mut self, value: Option<T>) {
+        self.assert_owner();
+        self.value = value;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.owner = self.value.as_ref().map(|_| std::thread::current().id());
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.set(None);
+    }
+
+    pub(crate) fn is_some(&self) -> bool {
+        self.value.is_some()
+    }
+
+    pub(crate) fn as_ref(&self) -> Option<&T> {
+        self.assert_owner();
+        self.value.as_ref()
+    }
+
+    pub(crate) fn as_mut(&mut self) -> Option<&mut T> {
+        self.assert_owner();
+        self.value.as_mut()
+    }
+
+    pub(crate) fn take(&mut self) -> Option<T> {
+        self.assert_owner();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.owner = None;
+        }
+        self.value.take()
+    }
+}
+
+impl<T> Drop for MainThreadSlot<T> {
+    fn drop(&mut self) {
+        self.assert_owner();
+    }
+}
+
+unsafe impl<T> Send for MainThreadSlot<T> {}
+
 pub(crate) struct ClientApp {
     mesh_tag: MeshTag,
     connectors: MeshConnectorList,
@@ -200,7 +271,7 @@ pub(crate) struct ClientApp {
     held_for_begin_play: bool,
     session_map: bool,
     dialog_ask: Option<input::DialogAsk>,
-    own_pause: Option<shell_menu::OwnPauseDialog>,
+    own_pause: MainThreadSlot<shell_menu::OwnPauseDialog>,
     hints_open: Option<bool>,
     shell_fade: f32,
     force_end: Option<crate::args::ForceEnd>,
@@ -367,7 +438,7 @@ impl ClientApp {
             held_for_begin_play: false,
             session_map: false,
             dialog_ask: None,
-            own_pause: None,
+            own_pause: MainThreadSlot::none(),
             hints_open: None,
             shell_fade: 0.0,
             force_end: None,

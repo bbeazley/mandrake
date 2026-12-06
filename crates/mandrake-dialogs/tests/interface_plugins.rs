@@ -274,7 +274,8 @@ fn full_art_fitting_for_1024x768_and_stacked_modals_and_loading() {
     );
 
     step(&mut fe, 300, win, &lscreen, &[]);
-    step(&mut fe, 334, win, &Screen::Loading, &[]);
+    let loading = mandrake_session::Loading::default();
+    step(&mut fe, 334, win, &Screen::Loading(&loading), &[]);
     assert_eq!(menu_size(fe.picture(win)), (800, 600));
     assert_eq!(fe.layers()[0].dst, [240, 0, 1440, 1080]);
 
@@ -291,7 +292,7 @@ fn full_art_fitting_for_1024x768_and_stacked_modals_and_loading() {
     assert_eq!(menu_size(fe.picture(win)), (640, 480));
     assert_eq!(fe.layers()[0].dst, [240, 0, 1440, 1080]);
 
-    step(&mut fe, 434, win, &Screen::Loading, &[]);
+    step(&mut fe, 434, win, &Screen::Loading(&loading), &[]);
     assert_eq!(menu_size(fe.picture(win)), (640, 480));
     assert_eq!(fe.layers()[0].dst, [240, 0, 1440, 1080]);
 

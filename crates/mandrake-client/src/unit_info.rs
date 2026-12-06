@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use mandrake_common::FourCC;
 use mandrake_math::BungieRng;
@@ -188,19 +188,19 @@ pub struct UnitInfo {
 
 #[derive(Default)]
 pub struct UnitTags {
-    texts: BTreeMap<FourCC, Option<Rc<MonsterTexts>>>,
+    texts: BTreeMap<FourCC, Option<Arc<MonsterTexts>>>,
     units: BTreeMap<FourCC, Option<FourCC>>,
-    cores: BTreeMap<FourCC, Option<Rc<CorePermutations>>>,
-    arts: BTreeMap<FourCC, Option<Rc<InterfaceArt>>>,
+    cores: BTreeMap<FourCC, Option<Arc<CorePermutations>>>,
+    arts: BTreeMap<FourCC, Option<Arc<InterfaceArt>>>,
 }
 
 impl UnitTags {
-    fn texts(&mut self, tags: &TagLookup, mons: FourCC) -> Option<Rc<MonsterTexts>> {
+    fn texts(&mut self, tags: &TagLookup, mons: FourCC) -> Option<Arc<MonsterTexts>> {
         self.texts
             .entry(mons)
             .or_insert_with(|| {
                 tags.get(FourCC(*b"mons"), mons)
-                    .map(|d| Rc::new(MonsterTexts::from_tags(&d, tags)))
+                    .map(|d| Arc::new(MonsterTexts::from_tags(&d, tags)))
             })
             .clone()
     }
@@ -212,24 +212,24 @@ impl UnitTags {
         })
     }
 
-    fn core(&mut self, tags: &TagLookup, core: FourCC) -> Option<Rc<CorePermutations>> {
+    fn core(&mut self, tags: &TagLookup, core: FourCC) -> Option<Arc<CorePermutations>> {
         self.cores
             .entry(core)
             .or_insert_with(|| {
                 tags.get(FourCC(*b"core"), core)
                     .and_then(|d| CorePermutations::from_bytes(&d).ok())
-                    .map(Rc::new)
+                    .map(Arc::new)
             })
             .clone()
     }
 
-    pub fn load_art(&mut self, tags: &TagLookup, id: FourCC) -> Option<Rc<InterfaceArt>> {
+    pub fn load_art(&mut self, tags: &TagLookup, id: FourCC) -> Option<Arc<InterfaceArt>> {
         self.arts
             .entry(id)
             .or_insert_with(|| {
                 tags.get(FourCC(*b".256"), id)
                     .and_then(InterfaceArt::from_bytes)
-                    .map(Rc::new)
+                    .map(Arc::new)
             })
             .clone()
     }
@@ -261,7 +261,7 @@ impl UnitInfo {
         let n = selection.len();
         let name_index = |i: usize| i32::from(names.get(i).copied().unwrap_or(0));
         let def_tag = |i: usize| world.monster_definitions[world.monsters[i].definition].tag;
-        let texts: Vec<Option<Rc<MonsterTexts>>> = selection
+        let texts: Vec<Option<Arc<MonsterTexts>>> = selection
             .iter()
             .map(|&i| cache.texts(tags, def_tag(i)))
             .collect();
@@ -409,7 +409,7 @@ impl UnitInfo {
     fn type_string(
         world: &EngineWorld,
         selection: &[usize],
-        texts: &[Option<Rc<MonsterTexts>>],
+        texts: &[Option<Arc<MonsterTexts>>],
         ctx: SelectionContext,
     ) -> Vec<u8> {
         const LIMIT: usize = 0x100;
@@ -539,7 +539,7 @@ impl UnitInfo {
                 pct.wrapping_neg() as i16
             }
         } else if flags & ARTIFACT_TIMED != 0 {
-            0
+            (c.artifact_timer as i16) / 30
         } else {
             charges
         };
@@ -1068,12 +1068,20 @@ mod tests {
         assert_eq!(info.record.item.count, 0);
 
         let arti_timed = make_artifact_tag(0x81, 5, 0, Some(coll), 9);
-        let world = world_with_carried_artifact(arti_timed, 5, 0, 0, 2);
+        let mut world = world_with_carried_artifact(arti_timed, 5, 0, 0, 2);
         let ctx = ctx_for(&world);
         let info = UnitInfo::from_selection(&world, &[0], &[0], ctx, &tags, &mut cache);
         assert_eq!(info.record.item.count, 0);
         assert_eq!(info.record.item.collection, Some(coll));
         assert_eq!(info.record.item.sequence, 9);
+
+        world.combat_mut(0).artifact_timer = 95;
+        let info = UnitInfo::from_selection(&world, &[0], &[0], ctx, &tags, &mut cache);
+        assert_eq!(info.record.item.count, 3);
+
+        world.combat_mut(0).artifact_timer = 29;
+        let info = UnitInfo::from_selection(&world, &[0], &[0], ctx, &tags, &mut cache);
+        assert_eq!(info.record.item.count, 0);
 
         let arti_no_coll = make_artifact_tag(0x1, 3, 0, None, 17);
         let world = world_with_carried_artifact(arti_no_coll, 3, 0, 0, 2);

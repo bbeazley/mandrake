@@ -186,7 +186,7 @@ fn open_over_the_game_loads_the_save() {
         start.film,
         Some(PathBuf::from("saved games").join("Quicksave 2"))
     );
-    assert_eq!(s.screen(), Screen::Loading);
+    assert!(matches!(s.screen(), Screen::Loading(_)));
     s.game_event(GameEvent::Restoring { ticks: 1533 });
     s.game_event(GameEvent::Loaded);
     s.take_requests();
@@ -311,7 +311,7 @@ fn the_epilogues_last_saved_game_with_the_save_gone() {
     lost(&mut s, &mut saves);
     s.act(Action::StartLevel);
     assert!(
-        matches!(s.screen(), Screen::Briefing(_) | Screen::Loading),
+        matches!(s.screen(), Screen::Briefing(_) | Screen::Loading(_)),
         "{:?}",
         s.screen()
     );

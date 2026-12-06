@@ -1493,6 +1493,7 @@ fn empty_texture_atlas(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_and_upload_sharded_images(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1501,6 +1502,7 @@ fn pack_and_upload_sharded_images(
     max_dim: u32,
     max_shard_bytes: u64,
     max_layers: u32,
+    on_progress: &mut dyn FnMut(usize, usize),
 ) -> (wgpu::Sampler, Vec<AtlasShard>, ShardedAtlasLayout) {
     let sharded = sharded_atlas_layout_with_limits(
         &atlas_cell_sizes(images),
@@ -1515,9 +1517,11 @@ fn pack_and_upload_sharded_images(
     }
 
     let sampler = create_atlas_sampler(device);
-    let mut shards = Vec::with_capacity(sharded.shards.len());
+    let total_shards = sharded.shards.len();
+    on_progress(0, total_shards);
+    let mut shards = Vec::with_capacity(total_shards);
     let mut scratch_page: Option<image::RgbaImage> = None;
-    let multi_shard = sharded.shards.len() > 1;
+    let multi_shard = total_shards > 1;
     for (shard_idx, &spec) in sharded.shards.iter().enumerate() {
         shards.push(upload_atlas_shard(
             device,
@@ -1532,6 +1536,7 @@ fn pack_and_upload_sharded_images(
             multi_shard,
             &mut scratch_page,
         ));
+        on_progress(shard_idx + 1, total_shards);
     }
     (sampler, shards, sharded)
 }
@@ -1563,6 +1568,7 @@ pub fn create_atlas_from_images_with_offsets_with_budget(
         max_dim,
         max_shard_bytes,
         max_layers,
+        &mut |_, _| {},
     );
 
     let frames = sharded_atlas_frames(images, offsets, &sharded);
@@ -1587,7 +1593,25 @@ pub fn create_atlas_from_shared_images(
     images: &[image::RgbaImage],
     frame_refs: &[AtlasFrameRef],
 ) -> TextureAtlas {
-    create_atlas_from_shared_images_with_budget(
+    create_atlas_from_shared_images_with_progress(
+        device,
+        queue,
+        layout,
+        images,
+        frame_refs,
+        &mut |_, _| {},
+    )
+}
+
+pub fn create_atlas_from_shared_images_with_progress(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    images: &[image::RgbaImage],
+    frame_refs: &[AtlasFrameRef],
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> TextureAtlas {
+    create_atlas_from_shared_images_with_budget_and_progress(
         device,
         queue,
         layout,
@@ -1595,6 +1619,7 @@ pub fn create_atlas_from_shared_images(
         frame_refs,
         atlas_max_dim(device),
         ATLAS_SHARD_MAX_BYTES,
+        on_progress,
     )
 }
 
@@ -1606,6 +1631,29 @@ pub fn create_atlas_from_shared_images_with_budget(
     frame_refs: &[AtlasFrameRef],
     max_dim: u32,
     max_shard_bytes: u64,
+) -> TextureAtlas {
+    create_atlas_from_shared_images_with_budget_and_progress(
+        device,
+        queue,
+        layout,
+        images,
+        frame_refs,
+        max_dim,
+        max_shard_bytes,
+        &mut |_, _| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_atlas_from_shared_images_with_budget_and_progress(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    images: &[image::RgbaImage],
+    frame_refs: &[AtlasFrameRef],
+    max_dim: u32,
+    max_shard_bytes: u64,
+    on_progress: &mut dyn FnMut(usize, usize),
 ) -> TextureAtlas {
     if images.is_empty() || frame_refs.is_empty() {
         return empty_texture_atlas(device, queue, layout);
@@ -1625,6 +1673,7 @@ pub fn create_atlas_from_shared_images_with_budget(
         max_dim,
         max_shard_bytes,
         max_layers,
+        on_progress,
     );
 
     let frames = sharded_shared_atlas_frames(images, frame_refs, &sharded);

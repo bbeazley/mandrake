@@ -12,8 +12,8 @@ use crate::rules::{self, PostgameChoice, PostgameRule};
 use crate::saves::{self, SaveFile, SaveFolder};
 use crate::screen::{
     Briefing, Cutscene, DeleteFilm, DeleteSave, FilmDetails, Films, ForcedGameplay, Hints,
-    INTRO_CUTSCENE, MainMenu, Narration, NewGame, Overlay, Paused, Postgame, RenameFilm, Restoring,
-    SaveDetails, SaveFilm, SaveGame, SavedGames, Screen,
+    INTRO_CUTSCENE, Loading, MainMenu, Narration, NewGame, Overlay, Paused, Postgame, RenameFilm,
+    Restoring, SaveDetails, SaveFilm, SaveGame, SavedGames, Screen,
 };
 #[path = "m3_flow.rs"]
 mod m3_flow;
@@ -104,12 +104,18 @@ impl GameSetup {
     }
 }
 
+static HIDDEN_LOADING: Loading = Loading {
+    name: crate::Text(Vec::new()),
+    fraction: 0,
+    visible: false,
+};
+
 #[derive(Debug)]
 enum State {
     MainMenu,
     NewGame(NewGame),
     Briefing(Briefing),
-    Loading,
+    Loading(Loading),
     Playing(Option<OpenOverlay>),
     CampaignEnd(Narration, AfterMap),
     Postgame(AfterMap),
@@ -220,7 +226,7 @@ impl Session {
             State::MainMenu => Screen::MainMenu(&self.main_menu),
             State::NewGame(new_game) => Screen::NewGame(new_game),
             State::Briefing(briefing) => Screen::Briefing(briefing),
-            State::Loading => Screen::Loading,
+            State::Loading(loading) => Screen::Loading(loading),
             State::Playing(overlay) => Screen::Playing {
                 overlay: overlay.as_ref().map(|overlay| match overlay {
                     OpenOverlay::Hints(hints) => Overlay::Hints(hints),
@@ -232,7 +238,9 @@ impl Session {
                 }),
             },
             State::CampaignEnd(narration, _) => Screen::CampaignEnd(narration),
-            State::Postgame(after) if after.network.is_some_and(|e| e.hidden()) => Screen::Loading,
+            State::Postgame(after) if after.network.is_some_and(|e| e.hidden()) => {
+                Screen::Loading(&HIDDEN_LOADING)
+            }
             State::Postgame(after) => Screen::Postgame(&after.screen),
             State::Films(films) => Screen::Films(films),
             State::FilmReport(report) => Screen::FilmReport(report),
@@ -717,13 +725,29 @@ impl Session {
             (State::Playing(Some(OpenOverlay::SaveGame(_))), GameEvent::Snapshot(snapshot)) => {
                 self.snapshot_taken(snapshot);
             }
-            (State::Loading | State::Restoring(_), GameEvent::Loaded) => self.begin_play(),
-            (State::Loading | State::Restoring(_), GameEvent::Restoring { ticks })
+            (
+                State::Loading(_),
+                GameEvent::LoadingProgress {
+                    name,
+                    fraction,
+                    visible,
+                },
+            ) => {
+                if let State::Loading(loading) = &mut self.state {
+                    if let Some(name) = name {
+                        loading.name = name;
+                    }
+                    loading.fraction = fraction.clamp(0, 256);
+                    loading.visible = visible;
+                }
+            }
+            (State::Loading(_) | State::Restoring(_), GameEvent::Loaded) => self.begin_play(),
+            (State::Loading(_) | State::Restoring(_), GameEvent::Restoring { ticks })
                 if self.game.restore =>
             {
                 self.restoring(ticks);
             }
-            (State::Loading | State::Restoring(_), GameEvent::LoadFailed(error)) => {
+            (State::Loading(_) | State::Restoring(_), GameEvent::LoadFailed(error)) => {
                 tracing::error!(%error, "session: the level didn't load");
                 self.autosave_next = false;
                 self.game.film = None;
@@ -1536,7 +1560,7 @@ impl Session {
     fn load_level(&mut self) {
         if let Some(start) = self.net_load.take() {
             self.requests.push(Request::LoadGame(start));
-            self.state = State::Loading;
+            self.state = State::Loading(Loading::default());
             return;
         }
         let Some(mesh) = self.game.mesh else {
@@ -1555,7 +1579,7 @@ impl Session {
             restore: self.game.restore,
             net: self.game.net.clone(),
         }));
-        self.state = State::Loading;
+        self.state = State::Loading(Loading::default());
     }
 
     fn begin_play(&mut self) {
@@ -1721,7 +1745,7 @@ impl State {
             State::MainMenu => "main menu",
             State::NewGame(_) => "new game",
             State::Briefing(_) => "briefing",
-            State::Loading => "loading",
+            State::Loading(_) => "loading",
             State::Playing(_) => "playing",
             State::CampaignEnd(..) => "campaign end",
             State::Postgame(_) => "postgame",

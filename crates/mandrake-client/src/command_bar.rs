@@ -362,7 +362,7 @@ impl SelectionInventory {
         if include_check {
             out.push(0xc3);
         } else if pad_check {
-            out.extend_from_slice(b"|x\xc3");
+            out.extend_from_slice(b"|x\xc3|p");
         }
         if slot == INVENTORY_SLOT_NONE {
             out.extend_from_slice(&self.none_label);
@@ -682,7 +682,7 @@ pub fn special_ability_of_selection(
 ) -> Result<(i16, Option<FourCC>), Unmodelled> {
     let (mut kind, mut uniform, mut list) = (SPECIAL_NONE, true, None);
     for &i in selection {
-        let Some(a) = special_attack(w, i)? else {
+        let Some((attack_index, a)) = special_attack(w, i)? else {
             continue;
         };
         let k = i16::from(a.flags & 0x40 == 0);
@@ -692,13 +692,23 @@ pub fn special_ability_of_selection(
             uniform = false;
             kind = SPECIAL_NONE;
         }
-        let d = &w.monster_definitions[w.monsters[i].definition].ai;
-        list = definition_special_strings(&d.raw);
+        list = if attack_index == -0x45 {
+            usize::try_from(w.combat(i).special)
+                .ok()
+                .and_then(|idx| w.catalog.artifacts.get(idx))
+                .and_then(|(_, arti)| raw_tag_ref(arti, 0x94))
+        } else {
+            let d = &w.monster_definitions[w.monsters[i].definition].ai;
+            definition_special_strings(&d.raw)
+        };
     }
     Ok((kind, list))
 }
 
-fn special_attack(w: &EngineWorld, i: usize) -> Result<Option<AttackDefinition>, Unmodelled> {
+fn special_attack(
+    w: &EngineWorld,
+    i: usize,
+) -> Result<Option<(i16, AttackDefinition)>, Unmodelled> {
     let m = &w.monsters[i];
     let own = Own {
         position: m.position,
@@ -711,7 +721,7 @@ fn special_attack(w: &EngineWorld, i: usize) -> Result<Option<AttackDefinition>,
     if a == -1 {
         return Ok(None);
     }
-    w.attack_definition(i, a)
+    Ok(w.attack_definition(i, a)?.map(|def| (a, def)))
 }
 
 fn definition_special_strings(mons: &[u8]) -> Option<FourCC> {
@@ -728,7 +738,7 @@ pub fn special_against_friendlies(w: &EngineWorld, i: usize) -> Result<bool, Unm
             .iter()
             .any(|a| a.flags & 0x80 != 0 && a.flags_3c & 1 != 0));
     }
-    Ok(special_attack(w, i)?.is_some_and(|a| a.flags & 0x80 != 0 && a.flags_3c & 1 != 0))
+    Ok(special_attack(w, i)?.is_some_and(|(_, a)| a.flags & 0x80 != 0 && a.flags_3c & 1 != 0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1293,7 +1303,7 @@ mod tests {
         );
         assert_eq!(
             single.format_slot(INVENTORY_SLOT_NONE, true, false, true, true),
-            b"0.|x\xc3None"
+            b"0.|x\xc3|pNone"
         );
     }
 
@@ -1441,5 +1451,30 @@ mod tests {
         let tags = TagLookup::open(&mandrake_tag::EngineTagFiles::default());
         assert!(SelectionInventory::from_selection(&unswitchable, &[0], &tags, false).is_none());
         assert!(SelectionInventory::from_selection(&unswitchable, &[0], &tags, true).is_some());
+    }
+
+    #[test]
+    fn special_ability_string_list_uses_artifact_or_monster_stli() {
+        let mut w = artifact_world(1, 0x0020_000b, 0x0080, 0x0001, 6);
+        let arti_stli = FourCC(*b"arst");
+        let mons_stli = FourCC(*b"mnst");
+        w.catalog.artifacts[0].1[0x94..0x98].copy_from_slice(&arti_stli.0);
+        w.monster_definitions[0].ai.raw[0x20c..0x210].copy_from_slice(&mons_stli.0);
+
+        assert_eq!(
+            special_ability_of_selection(&w, &[0]).unwrap(),
+            (1, Some(arti_stli))
+        );
+
+        w.catalog.artifacts[0].1[0x94..0x98].copy_from_slice(&[0xff; 4]);
+        assert_eq!(special_ability_of_selection(&w, &[0]).unwrap(), (1, None));
+
+        w.combat[0].special = -1;
+        w.combat[0].carried = -1;
+        w.monster_definitions[0].ai.attacks[0].flags = 0x0080;
+        assert_eq!(
+            special_ability_of_selection(&w, &[0]).unwrap(),
+            (1, Some(mons_stli))
+        );
     }
 }

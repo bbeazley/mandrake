@@ -946,6 +946,11 @@ pub(super) fn load_projectile_catalog(
             }
         }
     }
+    roots
+        .monster_local_groups
+        .sort_unstable_by_key(|i| i.as_u32());
+    roots.monster_local_groups.dedup();
+    catalog.monster_local_groups = roots.monster_local_groups;
     world.catalog = catalog;
 }
 
@@ -961,6 +966,7 @@ pub(super) struct CatalogRoots {
     groups: Vec<FourCC>,
     projectiles: Vec<FourCC>,
     monsters: std::collections::HashSet<FourCC>,
+    monster_local_groups: Vec<FourCC>,
     artifacts: Vec<(FourCC, Vec<u8>)>,
 }
 
@@ -981,6 +987,7 @@ pub(super) fn catalog_monster(roots: &mut CatalogRoots, id: FourCC, tags: &dyn T
             .extend(tag_ref(&mons, 0x8c + 0x40 * k + 4));
     }
     roots.projectiles.extend(tag_ref(&mons, 0x1ec));
+    roots.monster_local_groups.extend(tag_ref(&mons, 0x208));
 }
 
 pub(super) fn catalog_artifact(

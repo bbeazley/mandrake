@@ -154,7 +154,7 @@ fn menu_tutorial_loads_00tm_with_no_briefing_and_no_veterans() {
     s.take_requests();
 
     s.act(Action::Tutorial);
-    assert_eq!(s.screen(), Screen::Loading);
+    assert!(matches!(s.screen(), Screen::Loading(_)));
     let start = load_of(&s.take_requests());
     assert_eq!(start.mesh, TUTORIAL);
     assert!(start.veterans.is_empty());
@@ -462,7 +462,7 @@ fn briefing_shows_the_levels_tag_data_with_nothing_loaded_yet() {
 fn briefing_done_goes_to_loading_with_load_game() {
     let mut s = at_briefing(Progress::default());
     s.act(Action::BriefingDone);
-    assert_eq!(s.screen(), Screen::Loading);
+    assert!(matches!(s.screen(), Screen::Loading(_)));
     assert_eq!(load_of(&s.take_requests()).mesh, WILLOW);
     assert!(s.front_end_has_input());
 }
@@ -659,7 +659,7 @@ fn map_over_on_the_tutorial_goes_to_the_menu_with_no_dialog() {
 fn map_over_on_a_mesh_the_catalog_hasnt_got_goes_to_the_menu() {
     let mut s = Session::new(Catalog::default(), Progress::default());
     s.act(Action::Tutorial);
-    assert_eq!(s.screen(), Screen::Loading);
+    assert!(matches!(s.screen(), Screen::Loading(_)));
     s.game_event(GameEvent::Loaded);
     assert!(is_playing(&s), "no hints to show");
     map_over(&mut s, WIN, Vec::new());
@@ -716,7 +716,7 @@ fn paused_resume_goes_back_to_play() {
 fn paused_restart_goes_to_loading_with_no_briefing() {
     let mut s = paused(veteran_player());
     s.act(Action::RestartLevel);
-    assert_eq!(s.screen(), Screen::Loading);
+    assert!(matches!(s.screen(), Screen::Loading(_)));
     let requests = s.take_requests();
     assert_eq!(requests[0], Request::DropGame);
     assert_eq!(load_of(&requests).mesh, BROKEN_PATH);
@@ -806,7 +806,7 @@ fn postgame_next_goes_to_the_next_levels_briefing_and_marks_it() {
 fn postgame_next_with_the_alternate_result_goes_to_the_alternate_with_no_briefing() {
     let mut s = at_postgame(ALTERNATE);
     s.act(Action::NextLevel);
-    assert_eq!(s.screen(), Screen::Loading);
+    assert!(matches!(s.screen(), Screen::Loading(_)));
     let requests = s.take_requests();
     assert_eq!(load_of(&requests).mesh, DRINKING);
     assert!(saved(&requests).expect("a save").is_visited(DRINKING, -1));
@@ -867,7 +867,7 @@ fn postgame_skip_goes_to_the_next_link_when_its_offered() {
 fn postgame_restart_goes_to_loading_with_no_briefing() {
     let mut s = at_postgame(LOSS);
     s.act(Action::RestartLevel);
-    assert_eq!(s.screen(), Screen::Loading);
+    assert!(matches!(s.screen(), Screen::Loading(_)));
     let requests = s.take_requests();
     assert_eq!(load_of(&requests).mesh, BROKEN_PATH);
     assert!(
@@ -1115,7 +1115,7 @@ fn game_events_that_dont_apply_are_ignored() {
 
     let mut s = at_loading(Progress::default());
     map_over(&mut s, WIN, Vec::new());
-    assert_eq!(s.screen(), Screen::Loading);
+    assert!(matches!(s.screen(), Screen::Loading(_)));
 }
 
 #[test]
@@ -1291,4 +1291,54 @@ fn plugin_campaign_reusing_base_mesh_id_uses_plugin_level_for_briefing_hints_vis
         panic!("expected plugin level 2 briefing, got {:?}", s.screen());
     };
     assert_eq!(next_briefing.title, text("Plugin Level 2"));
+}
+
+#[test]
+fn loading_progress_updates_and_resets() {
+    let mut s = Session::new(catalog(), Progress::default());
+    s.act(Action::Tutorial);
+    s.take_requests();
+
+    let Screen::Loading(loading) = s.screen() else {
+        panic!("expected Loading, got {:?}", s.screen());
+    };
+    assert!(!loading.visible);
+    assert_eq!(loading.fraction, 0);
+    assert!(loading.name.0.is_empty());
+
+    s.game_event(GameEvent::LoadingProgress {
+        name: Some(text("Mazzarin's Demise VI")),
+        fraction: 128,
+        visible: true,
+    });
+    let Screen::Loading(loading) = s.screen() else {
+        panic!("expected Loading");
+    };
+    assert!(loading.visible);
+    assert_eq!(loading.fraction, 128);
+    assert_eq!(loading.name, text("Mazzarin's Demise VI"));
+
+    s.game_event(GameEvent::LoadingProgress {
+        name: None,
+        fraction: 999,
+        visible: true,
+    });
+    let Screen::Loading(loading) = s.screen() else {
+        panic!("expected Loading");
+    };
+    assert_eq!(loading.fraction, 256);
+    assert_eq!(loading.name, text("Mazzarin's Demise VI"));
+
+    s.game_event(GameEvent::LoadingProgress {
+        name: None,
+        fraction: 256,
+        visible: false,
+    });
+    let Screen::Loading(loading) = s.screen() else {
+        panic!("expected Loading");
+    };
+    assert!(!loading.visible);
+
+    s.game_event(GameEvent::Loaded);
+    assert!(matches!(s.screen(), Screen::Playing { .. }));
 }

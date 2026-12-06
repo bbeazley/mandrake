@@ -80,7 +80,7 @@ impl FrontEnd for PathPlayer {
                     Some(Action::QuitToMenu)
                 }
             }
-            Screen::Playing { overlay: None } | Screen::Loading | Screen::Quit => None,
+            Screen::Playing { overlay: None } | Screen::Loading(_) | Screen::Quit => None,
         };
         self.played_sounds.extend(sounds.iter().copied());
         FrameOutput {
@@ -163,7 +163,7 @@ fn label(screen: &Screen<'_>) -> &'static str {
         Screen::MainMenu(_) => "menu",
         Screen::Cutscene(_) => "cutscene",
         Screen::NewGame(_) => "new game",
-        Screen::Loading => "loading",
+        Screen::Loading(_) => "loading",
         Screen::Briefing(_) => "briefing",
         Screen::Playing { overlay: None } => "play",
         Screen::Playing {

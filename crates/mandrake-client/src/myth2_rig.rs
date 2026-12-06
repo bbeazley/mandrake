@@ -51,7 +51,7 @@ pub(crate) struct Myth2WorldPipelines {
     terrain: TerrainRenderer,
     models: ModelRenderer,
     billboards: BillboardRenderer,
-    reflection_edge: std::cell::OnceCell<mandrake_render::ReflectionEdge>,
+    reflection_edge: std::sync::OnceLock<mandrake_render::ReflectionEdge>,
 }
 
 impl Myth2WorldPipelines {
@@ -70,7 +70,7 @@ impl Myth2WorldPipelines {
                 config,
                 interface_format,
             ),
-            reflection_edge: std::cell::OnceCell::new(),
+            reflection_edge: std::sync::OnceLock::new(),
         }
     }
 }
@@ -238,6 +238,7 @@ pub(crate) struct RigBuildSpec<'a> {
     pub(crate) sim: &'a Simulation,
     pub(crate) camera_eye: [f32; 3],
     pub(crate) mode: RigBuildMode,
+    pub(crate) progress: Option<&'a crate::startup::LoadProgress>,
 }
 
 pub(crate) enum RigLandscapeMode<'a> {
@@ -858,8 +859,11 @@ impl Myth2RenderRig {
             spec.large_archive,
             spec.mesh_tag,
         );
+        if let Some(progress) = spec.progress {
+            progress.set_fraction(36);
+        }
 
-        let mut sprite_mgr = ClientSpriteManager::build_with_hd_sprites(
+        let mut sprite_mgr = ClientSpriteManager::build_with_hd_sprites_and_progress(
             &device,
             &queue,
             &billboard_renderer.texture_bind_group_layout,
@@ -873,6 +877,7 @@ impl Myth2RenderRig {
             &spec.scenery_objects.team_colours,
             spec.hd_sprites,
             spec.hd_sprite_packs,
+            spec.progress,
         );
         sprite_mgr.interface_colors = spec.interface_colors;
         sprite_mgr.scenery_objects = spec.scenery_objects;
@@ -977,6 +982,9 @@ impl Myth2RenderRig {
         let fire = spec.fire_enhanced.then(|| {
             mandrake_render::fire::FireShading::new(&device, &render_config, &billboard_renderer)
         });
+        if let Some(progress) = spec.progress {
+            progress.set_fraction(250);
+        }
 
         let mut scenery_animator = scenery::SceneryAnimator::new(
             spec.mesh_tag,
@@ -1464,6 +1472,11 @@ impl Myth2RenderRig {
             Option<&mandrake_render::SceneScaleTarget>,
         ),
     ) -> RigFrameOutput {
+        crate::model_instances::update_animated_model_materials(
+            &mut self.model_instances,
+            &self.model_meshes,
+            frame.local_time,
+        );
         let device = &self.device;
         let queue = &self.queue;
         let terrain_renderer = &self.terrain_renderer;

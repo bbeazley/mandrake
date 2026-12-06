@@ -701,7 +701,7 @@ impl TflApp {
                 }
             }
             LoadWork::Restore => self.restore_step(),
-            LoadWork::None | LoadWork::ForMap => {}
+            LoadWork::None | LoadWork::ForMap | LoadWork::PollLoad { .. } => {}
         }
     }
 
@@ -1293,7 +1293,7 @@ impl TflApp {
         let playing = matches!(screen, mandrake_session::Screen::Playing { .. });
         let loading = matches!(
             screen,
-            mandrake_session::Screen::Loading | mandrake_session::Screen::Restoring(_)
+            mandrake_session::Screen::Loading(_) | mandrake_session::Screen::Restoring(_)
         );
         let open = matches!(
             screen,

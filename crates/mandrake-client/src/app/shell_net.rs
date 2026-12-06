@@ -49,7 +49,8 @@ impl Myth2Scene {
     }
 
     pub(super) fn net_wake(&mut self, shell: &ShellHost) {
-        let map_drives = self.app.is_some() && self.load != LoadFlow::AttachGpu;
+        let map_drives = self.app.is_some()
+            && !matches!(self.load, LoadFlow::AttachGpu | LoadFlow::Loading { .. });
         if let Some(app) = self.app.as_mut().filter(|_| map_drives)
             && app.net.as_ref().is_some_and(NetPlay::is_loaded)
         {

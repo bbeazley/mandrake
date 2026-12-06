@@ -207,6 +207,16 @@ impl MapActions {
         {
             ok = false;
         }
+        if self.flag(i, b"same") {
+            let enemies: Vec<usize> = self
+                .combined(i, b"enem", TYPE_MONSTERS, 0x190)
+                .into_iter()
+                .filter_map(|id| w.monster_index_by_identifier(id as u16))
+                .collect();
+            if subjects.len() != enemies.len() || !subjects.iter().all(|s| enemies.contains(s)) {
+                ok = false;
+            }
+        }
         if gameplay > game_options::GAMEPLAY_1_5_1
             && gameplay <= game_options::GAMEPLAY_1_7_1
             && !self.test_units_terrain(i, &subjects, w)

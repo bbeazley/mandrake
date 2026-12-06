@@ -207,13 +207,6 @@ impl ClientApp {
             hud.console_lines.set_cached(lines);
         }
     }
-
-    pub(crate) fn console_cache(&self) -> Vec<crate::console::ConsoleLine> {
-        self.hud
-            .as_ref()
-            .map(|hud| hud.console_lines.cached().to_vec())
-            .unwrap_or_default()
-    }
 }
 
 #[cfg(test)]

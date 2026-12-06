@@ -149,7 +149,8 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
     }
 
     let mut unit_states: Vec<UnitTickRecord> = Vec::new();
-    let mut engine_state = engine_idle.clone();
+    let initial_engine_idle = engine_idle.clone();
+    let mut engine_state = engine_idle;
     let start_motions = unit_anim::unit_motions(&sim, engine_state.as_ref());
     let mut picks = mouse.as_ref().and_then(|_| {
         HeadlessPicks::new(
@@ -160,7 +161,7 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
             &sim,
             (
                 scenery_objects.media.clone(),
-                engine_idle.clone(),
+                initial_engine_idle.clone(),
                 start_motions.clone(),
             ),
         )
@@ -664,7 +665,7 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         interface_colors.as_ref(),
         &scenery_objects,
         band_drag,
-        engine_idle,
+        initial_engine_idle,
         headless_interface,
         headless_hud.as_ref(),
         headless_minimap.as_ref(),

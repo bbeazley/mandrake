@@ -290,6 +290,19 @@ impl MapActions {
             }
         }
         if gameplay > game_options::GAMEPLAY_1_3 {
+            if let Some(amount) = self.long(i, b"mana", TYPE_FIXED) {
+                let mut mana = if amount <= 0 { 0 } else { amount >> 8 };
+                for &m in &monsters {
+                    let max_mana = ctx.world.monster_definitions[ctx.world.monsters[m].definition]
+                        .ai
+                        .word(0x214);
+                    if max_mana == 0 {
+                        continue;
+                    }
+                    mana = mana.clamp(0, i32::from(max_mana));
+                    ctx.world.combat_mut(m).mana = mana as i16;
+                }
+            }
             if let Some(amount) = self.long(i, b"lhfr", TYPE_FIXED) {
                 let delta = amount >> 8;
                 for &m in &monsters {

@@ -90,7 +90,7 @@ fn play(s: &mut Session) {
     if matches!(s.screen(), Screen::Cutscene(_)) {
         s.game_event(GameEvent::CutsceneOver);
     }
-    assert_eq!(s.screen(), Screen::Loading);
+    assert!(matches!(s.screen(), Screen::Loading(_)));
     s.game_event(GameEvent::Loaded);
     take(s);
 }
@@ -115,7 +115,7 @@ fn briefing_then_the_film_then_the_objectives() {
     assert!(s.front_end_has_input(), "the skip key is the front end's");
 
     s.game_event(GameEvent::CutsceneOver);
-    assert_eq!(s.screen(), Screen::Loading);
+    assert!(matches!(s.screen(), Screen::Loading(_)));
     let requests = take(&mut s);
     assert!(has_load(&requests) && !has_film(&requests));
 
@@ -143,7 +143,7 @@ fn a_skipped_film_goes_on_as_an_ended_one_and_other_actions_are_ignored() {
     s.game_event(GameEvent::CutsceneOver);
     assert!(has_load(&take(&mut s)));
     s.game_event(GameEvent::CutsceneOver);
-    assert_eq!(s.screen(), Screen::Loading);
+    assert!(matches!(s.screen(), Screen::Loading(_)));
 }
 
 #[test]
@@ -203,7 +203,7 @@ fn restart_level_plays_no_film() {
     s.act(Action::RestartLevel);
     let requests = take(&mut s);
     assert!(has_load(&requests) && !has_film(&requests));
-    assert_eq!(s.screen(), Screen::Loading);
+    assert!(matches!(s.screen(), Screen::Loading(_)));
 
     s.game_event(GameEvent::Loaded);
     take(&mut s);

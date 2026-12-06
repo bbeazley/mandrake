@@ -232,7 +232,7 @@ fn walk_to_film(menu: &mut Menu, film: &Path) -> anyhow::Result<()> {
     };
     menu.session.act(Action::ChooseFilm(row));
     menu.session.act(Action::ViewFilm);
-    if !matches!(menu.session.screen(), Screen::Loading) {
+    if !matches!(menu.session.screen(), Screen::Loading(_)) {
         anyhow::bail!("--session: film {film:?} can't be played");
     }
     Ok(())
@@ -263,7 +263,7 @@ fn walk_to_save(menu: &mut Menu, save: &Path) -> anyhow::Result<()> {
     };
     menu.session.act(Action::ChooseSave(row));
     menu.session.act(Action::OpenSave);
-    if !matches!(menu.session.screen(), Screen::Loading) {
+    if !matches!(menu.session.screen(), Screen::Loading(_)) {
         anyhow::bail!("--session: save {save:?} can't be loaded");
     }
     Ok(())
@@ -1160,7 +1160,7 @@ pub(crate) mod tests {
     impl FrontEnd for Fake {
         fn frame(&mut self, screen: &Screen<'_>, input: &FrameInput<'_>) -> FrameOutput {
             let screen_name = match screen {
-                Screen::Loading => "loading",
+                Screen::Loading(_) => "loading",
                 Screen::Playing {
                     overlay: Some(Overlay::Hints(_)),
                 } => "hints",
@@ -1275,7 +1275,7 @@ pub(crate) mod tests {
         let mut menu = Menu::with(Box::new(Fake(seen.clone())), catalog, Progress::default());
         seen.borrow_mut().answers.push(Action::Tutorial);
         let _ = menu.step((800, 600), false, false, None);
-        assert_eq!(menu.session.screen(), Screen::Loading);
+        assert!(matches!(menu.session.screen(), Screen::Loading(_)));
 
         let _ = menu.step((800, 600), false, false, None);
         assert_eq!(

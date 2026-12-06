@@ -1743,4 +1743,33 @@ mod tests {
         anim.set_glide(true);
         assert_ne!(anim.generation(), g1);
     }
+
+    #[test]
+    fn moved_engine_idle_updates_visibility_while_clone_stays_snapshot() {
+        let mut sim = idle_sim(1, false);
+        sim.engine.mesh_cells = (64, 64);
+        sim.engine.game_options = mandrake_common::game_options::LIMITED_VISIBILITY;
+        let start = (4 << 9, 4 << 9);
+        let dest = (40 << 9, 40 << 9);
+        sim.engine.monsters[0].position = start;
+
+        let engine_idle = EngineIdleModel::new(&sim).expect("engine model");
+        let mut cloned_state = engine_idle.clone();
+        let mut moved_state = engine_idle;
+
+        assert_ne!(moved_state.cell_bits(start.0, start.1), 0);
+        assert_eq!(moved_state.cell_bits(dest.0, dest.1), 0);
+        assert_eq!(cloned_state.cell_bits(dest.0, dest.1), 0);
+
+        sim.engine.monsters[0].position = dest;
+        for tick in 1..=129 {
+            sim.current_tick = tick;
+            moved_state.observe(&sim);
+            cloned_state.observe(&sim);
+        }
+
+        assert_ne!(moved_state.cell_bits(dest.0, dest.1), 0);
+        assert_ne!(moved_state.clone().cell_bits(dest.0, dest.1), 0);
+        assert_eq!(cloned_state.cell_bits(dest.0, dest.1), 0);
+    }
 }

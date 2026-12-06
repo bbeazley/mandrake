@@ -353,7 +353,7 @@ fn open_screen(
         } => (overlays::open_hints(data, res, stack), None, None),
         Screen::Restoring(data) => (overlays::open_restoring(data, res, stack), None, None),
         Screen::Playing { overlay: None }
-        | Screen::Loading
+        | Screen::Loading(_)
         | Screen::Net(_)
         | Screen::Quit
         | Screen::Playing {

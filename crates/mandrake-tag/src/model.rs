@@ -532,12 +532,57 @@ impl ModelTag {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterialAnimation {
+    pub frames: Vec<usize>,
+    pub ticks_per_frame: u32,
+}
+
+pub fn material_animation_frame(
+    local_time: i32,
+    model_index: usize,
+    material_index: usize,
+    ticks_per_frame: u32,
+    frame_count: usize,
+) -> usize {
+    if frame_count <= 1 {
+        return 0;
+    }
+    let tpf = i64::from(ticks_per_frame.max(1));
+    let raw = i64::from(local_time) + model_index as i64 + material_index as i64;
+    let frame = (raw / tpf).max(0) as usize;
+    frame % frame_count
+}
+
+impl MaterialAnimation {
+    pub fn bitmap_at(&self, local_time: i32, model_index: usize, material_index: usize) -> usize {
+        let idx = material_animation_frame(
+            local_time,
+            model_index,
+            material_index,
+            self.ticks_per_frame,
+            self.frames.len(),
+        );
+        self.frames[idx]
+    }
+}
+
 impl GeometryTag {
     pub fn material_bitmap_index(
         &self,
         material_index: usize,
         collection: &crate::CollectionTag,
         permutation: Option<&ModelPermutation>,
+    ) -> Option<usize> {
+        self.material_bitmap_index_at(material_index, collection, permutation, 0)
+    }
+
+    pub fn material_bitmap_index_at(
+        &self,
+        material_index: usize,
+        collection: &crate::CollectionTag,
+        permutation: Option<&ModelPermutation>,
+        frame: usize,
     ) -> Option<usize> {
         let mat = self.materials.get(material_index)?;
         if mat.texture_index < 0 {
@@ -548,9 +593,53 @@ impl GeometryTag {
             None => 0,
         };
         match collection.sequence(mat.texture_index as usize) {
-            Some(seq) => seq.bitmap_index(view, 0),
+            Some(seq) => seq.bitmap_index(view, frame),
             None => Some(mat.texture_index as usize),
         }
+    }
+
+    pub fn material_animation(
+        &self,
+        material_index: usize,
+        collection: &crate::CollectionTag,
+        permutation: Option<&ModelPermutation>,
+    ) -> Option<MaterialAnimation> {
+        let mat = self.materials.get(material_index)?;
+        if mat.texture_index < 0 {
+            return None;
+        }
+        let view = match permutation {
+            Some(p) => p.material_view(material_index)?,
+            None => 0,
+        };
+        let seq = collection.sequence(mat.texture_index as usize)?;
+        let fpv = usize::from(seq.frames_per_view);
+        if fpv <= 1 {
+            return None;
+        }
+        let frames: Vec<usize> = (0..fpv).filter_map(|f| seq.bitmap_index(view, f)).collect();
+        if frames.len() <= 1 || !frames.iter().any(|&b| b != frames[0]) {
+            return None;
+        }
+        let ticks_per_frame = u32::try_from(seq.ticks_per_frame)
+            .ok()
+            .filter(|&t| t > 0)
+            .unwrap_or(1);
+        Some(MaterialAnimation {
+            frames,
+            ticks_per_frame,
+        })
+    }
+
+    pub fn has_animated_materials(
+        &self,
+        collection: &crate::CollectionTag,
+        permutation: Option<&ModelPermutation>,
+    ) -> bool {
+        (0..self.materials.len()).any(|m| {
+            self.material_animation(m, collection, permutation)
+                .is_some()
+        })
     }
 }
 
@@ -742,5 +831,105 @@ mod tests {
         let origin = (256, 512, 128);
         let (rx, ry, rz) = v.to_renderer_space(origin);
         assert_eq!((rx, ry, rz), (1.0, 0.25, 0.5));
+    }
+
+    #[test]
+    fn material_animation_frame_formula_and_wrapping() {
+        assert_eq!(material_animation_frame(0, 0, 0, 2, 10), 0);
+        assert_eq!(material_animation_frame(1, 0, 0, 2, 10), 0);
+        assert_eq!(material_animation_frame(2, 0, 0, 2, 10), 1);
+        assert_eq!(material_animation_frame(20, 0, 0, 2, 10), 0);
+        assert_eq!(material_animation_frame(0, 5, 0, 2, 10), 2);
+        assert_eq!(material_animation_frame(0, 6, 0, 2, 10), 3);
+        assert_eq!(material_animation_frame(0, 5, 1, 2, 10), 3);
+        assert_eq!(material_animation_frame(3, 0, 0, 0, 7), 3);
+        assert_eq!(material_animation_frame(-10, 0, 0, 2, 10), 0);
+        assert_eq!(material_animation_frame(5, 2, 1, 1, 1), 0);
+    }
+
+    #[test]
+    fn material_animation_detection_and_frame_resolution() {
+        use crate::collection::{CollectionSequence, CollectionTag, SequenceBounds};
+
+        let make_seq = |index: usize, fpv: u16, tpf: i16, bitmaps: Vec<usize>| CollectionSequence {
+            index,
+            name: format!("seq{index}"),
+            flags: 0,
+            pixels_to_world: 0,
+            num_views: 1,
+            frames_per_view: fpv,
+            ticks_per_frame: tpf,
+            key_frame: -1,
+            loop_frame: 0,
+            bitmap_indices: bitmaps,
+            shadow_indices: Vec::new(),
+            bounds: SequenceBounds::default(),
+        };
+
+        let coll = CollectionTag {
+            bitmap_count: 0,
+            pixels_to_world: 0,
+            palette: Vec::new(),
+            frames: Vec::new(),
+            sequences: vec![
+                make_seq(0, 4, 2, vec![10, 11, 12, 13]),
+                make_seq(1, 1, 1, vec![20]),
+                make_seq(2, 3, 0, vec![30, 30, 30]),
+            ],
+            shadow_descriptors: Vec::new(),
+            color_table: Vec::new(),
+            hue_changes: Vec::new(),
+            sequence_instance_flags: Vec::new(),
+            sequence_missing_bitmaps: Vec::new(),
+        };
+
+        let mat = |texture_index: i16| GeometryMaterial {
+            name: String::new(),
+            flags: 0,
+            texture_index,
+        };
+
+        let geom = GeometryTag {
+            flags: 0,
+            texture_tag: FourCC::new(*b"test"),
+            origin: (0, 0, 0),
+            material_count: 4,
+            vertex_count: 0,
+            surface_count: 0,
+            materials: vec![mat(0), mat(1), mat(2), mat(-1)],
+            vertices: Vec::new(),
+            surfaces: Vec::new(),
+            draw_after_lists: Vec::new(),
+            bounds: [[0; 3]; 2],
+        };
+
+        assert!(geom.has_animated_materials(&coll, None));
+
+        let anim0 = geom.material_animation(0, &coll, None).expect("animated");
+        assert_eq!(anim0.frames, vec![10, 11, 12, 13]);
+        assert_eq!(anim0.ticks_per_frame, 2);
+        assert_eq!(anim0.bitmap_at(0, 0, 0), 10);
+        assert_eq!(anim0.bitmap_at(2, 0, 0), 11);
+        assert_eq!(anim0.bitmap_at(4, 0, 0), 12);
+        assert_eq!(anim0.bitmap_at(6, 0, 0), 13);
+        assert_eq!(anim0.bitmap_at(8, 0, 0), 10);
+        assert_eq!(anim0.bitmap_at(0, 4, 0), 12);
+
+        assert_eq!(geom.material_bitmap_index_at(0, &coll, None, 2), Some(12));
+        assert_eq!(geom.material_animation(1, &coll, None), None);
+        assert_eq!(geom.material_animation(2, &coll, None), None);
+        assert_eq!(geom.material_animation(3, &coll, None), None);
+
+        let mut views = [0u8; 58];
+        views[0] = 0xFF;
+        let untextured_perm = ModelPermutation {
+            color_table: 0,
+            material_views: views,
+        };
+        assert!(!geom.has_animated_materials(&coll, Some(&untextured_perm)));
+        assert_eq!(
+            geom.material_animation(0, &coll, Some(&untextured_perm)),
+            None
+        );
     }
 }

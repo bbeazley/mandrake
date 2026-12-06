@@ -130,7 +130,7 @@ fn menu_saved_games_load_restore_play() {
             .iter()
             .any(|r| matches!(r, Request::SaveProgress(p) if p.difficulty == 4))
     );
-    assert!(matches!(s.screen(), Screen::Loading));
+    assert!(matches!(s.screen(), Screen::Loading(_)));
 
     let fractions: Vec<i16> = [1, 1800, 1801, 14147]
         .into_iter()

@@ -33,6 +33,7 @@ pub struct EngineDialogs {
     hints_scale: f64,
     menu_filter: InterfaceFilter,
     last_full_art: Option<(Bitmap32, (u32, u32))>,
+    loading_dialog_shown: bool,
 }
 
 impl EngineDialogs {
@@ -53,6 +54,7 @@ impl EngineDialogs {
             hints_scale: 1.5,
             menu_filter: InterfaceFilter::default(),
             last_full_art: None,
+            loading_dialog_shown: false,
         }
     }
 
@@ -142,8 +144,14 @@ impl EngineDialogs {
         base
     }
 
+    fn is_frozen_loading(&self) -> bool {
+        self.kind == Some(ScreenKind::Loading)
+            && !self.loading_dialog_shown
+            && self.stack.is_empty()
+    }
+
     fn use_last_full_art(&self, window_size: (u32, u32)) -> Option<&(Bitmap32, (u32, u32))> {
-        if self.kind != Some(ScreenKind::Loading) {
+        if !self.is_frozen_loading() {
             return None;
         }
         let base = self.host.canvas_size();
@@ -157,7 +165,7 @@ impl EngineDialogs {
             let use_saved = self.use_last_full_art(size).is_some();
             if !use_saved {
                 let canvas_size = self.active_menu_canvas(size);
-                if self.kind != Some(ScreenKind::Loading) {
+                if !self.is_frozen_loading() {
                     self.stack
                         .place((canvas_size.0 as i32, canvas_size.1 as i32));
                     self.host.compose_static(canvas_size, &self.stack);
@@ -176,7 +184,7 @@ impl EngineDialogs {
             }
             let canvas_size = self.active_menu_canvas(size);
             let prologue = self.stack.iter().find_map(|d| d.gpu_prologue());
-            let scroll = if self.kind != Some(ScreenKind::Loading) {
+            let scroll = if !self.is_frozen_loading() {
                 prologue.map(|(rect, p)| (rect, p.scroll, p.strength, p.is_in_view(rect.height())))
             } else {
                 None
@@ -300,9 +308,14 @@ impl FrontEnd for EngineDialogs {
                 self.host.compose_static(base, &self.stack);
             }
             self.stack.clear();
+            self.loading_dialog_shown = false;
             self.open = screens::open(screen, &mut self.res, &mut self.stack);
             self.kind = Some(kind);
-            if kind != ScreenKind::Loading {
+            if kind == ScreenKind::Loading && !self.stack.is_empty() {
+                self.loading_dialog_shown = true;
+                self.last_full_art = None;
+                self.host.mark_dirty(true, true);
+            } else if kind != ScreenKind::Loading {
                 self.host.mark_dirty(true, true);
                 self.last_full_art = None;
             }
@@ -347,6 +360,7 @@ impl FrontEnd for EngineDialogs {
         }
         let (now_tick, ticks) = self.host.advance_tick(input.now_ms);
         self.stack.tick(ticks, now_tick, &mut hits);
+        let had_dialog = !self.stack.is_empty();
         if let Some(open) = &mut self.open {
             open.frame(
                 screen,
@@ -360,6 +374,18 @@ impl FrontEnd for EngineDialogs {
                     out: &mut out,
                 },
             );
+        }
+        let has_dialog = !self.stack.is_empty();
+        if self.kind == Some(ScreenKind::Loading) && has_dialog {
+            self.loading_dialog_shown = true;
+            self.last_full_art = None;
+        }
+        if had_dialog != has_dialog {
+            if has_dialog {
+                self.stack
+                    .place((screen_size.0 as i32, screen_size.1 as i32));
+            }
+            self.host.mark_dirty(true, true);
         }
         let (any_dirty, static_dirty) = self.stack.redraw_with_static(&self.res, now_tick);
         self.host.mark_dirty(any_dirty, static_dirty);

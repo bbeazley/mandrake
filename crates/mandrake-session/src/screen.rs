@@ -9,7 +9,7 @@ use mandrake_rec::saved_game::Snapshot;
 pub enum Screen<'a> {
     MainMenu(&'a MainMenu),
     NewGame(&'a NewGame),
-    Loading,
+    Loading(&'a Loading),
     Briefing(&'a Briefing),
     Playing { overlay: Option<Overlay<'a>> },
     CampaignEnd(&'a Narration),
@@ -260,6 +260,13 @@ pub struct SavedGames {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeleteSave {
     pub name: Text,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Loading {
+    pub name: Text,
+    pub fraction: i16,
+    pub visible: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

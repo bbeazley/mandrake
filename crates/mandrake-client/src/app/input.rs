@@ -1472,10 +1472,10 @@ impl ClientApp {
                 } else {
                     self.render_frame(surface, None);
                 }
-                self.own_pause = Some(own);
+                self.own_pause.set(Some(own));
             }
             own => {
-                self.own_pause = own;
+                self.own_pause.set(own);
                 self.render_frame(surface, front_end);
             }
         }

@@ -1,3 +1,4 @@
+mod monster_ambient_lpgr;
 mod support;
 
 mod bp_thrown;

@@ -31,6 +31,8 @@ pub(crate) struct Myth2Scene {
     pub(crate) app: Option<ClientApp>,
     pub(super) menu: Option<Menu>,
     pub(super) load: LoadFlow,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) bg_load: Option<crate::app::shell_game::BackgroundLoad>,
     pub(super) pending_map: Option<Startup>,
     pub(super) pending_args: Option<crate::args::Args>,
     pub(super) load_times: LoadTimes,
@@ -40,7 +42,6 @@ pub(crate) struct Myth2Scene {
     pub(super) dialog_ui: Option<(u32, u32)>,
     pub(super) modeless_press: bool,
     pub(super) budget_dialog: Option<Menu>,
-    pub(super) console_cache: Vec<crate::console::ConsoleLine>,
 }
 
 impl Myth2Scene {
@@ -55,6 +56,8 @@ impl Myth2Scene {
             app: None,
             menu: None,
             load: LoadFlow::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            bg_load: None,
             pending_map: None,
             pending_args: None,
             load_times: LoadTimes::default(),
@@ -64,7 +67,6 @@ impl Myth2Scene {
             dialog_ui: None,
             modeless_press: false,
             budget_dialog: None,
-            console_cache: Vec::new(),
         }
     }
 
@@ -252,7 +254,8 @@ impl GameScene for Myth2Scene {
         if host.fps_report_done(self, event_loop) {
             return;
         }
-        let map_drives = self.app.is_some() && self.load != LoadFlow::AttachGpu;
+        let map_drives = self.app.is_some()
+            && !matches!(self.load, LoadFlow::AttachGpu | LoadFlow::Loading { .. });
         let map_frame = self
             .app
             .as_mut()
@@ -293,6 +296,10 @@ impl GameScene for Myth2Scene {
     }
 
     fn release_gpu(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.bg_load = None;
+        }
         if let Some(app) = self.app.as_mut() {
             app.release_window();
         }

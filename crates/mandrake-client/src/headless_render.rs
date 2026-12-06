@@ -132,6 +132,7 @@ pub(crate) fn render_headless_frame(
                     mesh_ripple,
                     projfx_log,
                 })),
+                progress: None,
             },
             None,
         );

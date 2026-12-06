@@ -23,6 +23,7 @@ pub(crate) const FADE_OUT_SECONDS: f64 =
     mandrake_dialogs::fade::MYTH_II.load_fade_out_ms as f64 / 1000.0;
 pub(crate) const FADE_IN_SECONDS: f64 =
     mandrake_dialogs::fade::MYTH_II.load_fade_in_ms as f64 / 1000.0;
+pub(crate) const PROGRESS_DELAY_SECONDS: f64 = 1.0;
 const REBUILD_TICKS: u32 = 300;
 const REBUILD_LIMIT: Duration = Duration::from_secs(30);
 const RESTORE_FRAME_BUDGET: Duration = Duration::from_millis(100);
@@ -40,6 +41,7 @@ pub(crate) enum LoadWork<G = GameStart> {
     Start(G),
     ForMap,
     AttachGpu,
+    PollLoad { show_bar: bool },
     Restore,
     Loaded,
 }
@@ -55,6 +57,9 @@ pub(crate) enum LoadFlow<G = GameStart> {
     Start(G),
     ForMap,
     AttachGpu,
+    Loading {
+        since: f64,
+    },
     Restoring,
     FadingIn {
         since: Option<f64>,
@@ -96,6 +101,11 @@ impl<G> LoadFlow<G> {
                 *self = Self::FadingIn { since: None };
                 LoadWork::AttachGpu
             }
+            Self::Loading { since } => {
+                let show_bar = now - since >= PROGRESS_DELAY_SECONDS;
+                *self = Self::Loading { since };
+                LoadWork::PollLoad { show_bar }
+            }
             Self::Restoring => {
                 *self = Self::Restoring;
                 LoadWork::Restore
@@ -107,6 +117,18 @@ impl<G> LoadFlow<G> {
                     LoadWork::None
                 }
             },
+        }
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    pub(crate) fn begin_background(&mut self, now: f64) {
+        *self = Self::Loading { since: now };
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    pub(crate) fn finish_background(&mut self) {
+        if matches!(self, Self::Loading { .. }) {
+            *self = Self::FadingIn { since: None };
         }
     }
 
@@ -134,6 +156,8 @@ impl<G> LoadFlow<G> {
     pub(crate) fn alpha(&self, now: f64) -> f32 {
         match self {
             Self::Idle | Self::Restoring => 0.0,
+            Self::Loading { since } if now - since >= PROGRESS_DELAY_SECONDS => 0.0,
+            Self::Loading { .. } => 1.0,
             Self::FadingOut { since, .. } => (((now - since) / FADE_OUT_SECONDS) as f32).min(1.0),
             Self::Start(_) | Self::ForMap | Self::AttachGpu | Self::FadingIn { since: None } => 1.0,
             Self::FadingIn { since: Some(from) } => {
@@ -141,6 +165,24 @@ impl<G> LoadFlow<G> {
             }
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct BackgroundLoad {
+    progress: std::sync::Arc<crate::startup::LoadProgress>,
+    rx: std::sync::mpsc::Receiver<Result<BackgroundLoadedMap, String>>,
+    last_sent: Option<(i16, bool)>,
+    shown_bar: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct BackgroundLoadedMap {
+    app: ClientApp,
+    args: Args,
+    start_game: Duration,
+    for_map: Duration,
+    sound: Duration,
+    attach_gpu: Duration,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -303,7 +345,7 @@ impl Myth2Scene {
         let alpha = self.load.alpha(self.load_clock());
         let map_shows = !matches!(
             self.load,
-            LoadFlow::ForMap | LoadFlow::AttachGpu | LoadFlow::Restoring
+            LoadFlow::ForMap | LoadFlow::AttachGpu | LoadFlow::Loading { .. } | LoadFlow::Restoring
         );
         let Self { app, menu, .. } = self;
         let (Some(menu), Some(gpu)) = (menu.as_mut(), host.gpu()) else {
@@ -445,6 +487,10 @@ impl Myth2Scene {
                 }
                 Request::DropGame => {
                     if self.load.drop_game(reloads) {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            self.bg_load = None;
+                        }
                         self.pending_map = None;
                         self.drop_map(host);
                     }
@@ -565,39 +611,131 @@ impl Myth2Scene {
                 {
                     error!("--film-report {}: {e}", path.display());
                 }
-                let level = match &game.net {
-                    Some(net) => {
-                        let role = if net.host {
-                            mandrake_sim::net_game::NetRole::Host
-                        } else {
-                            mandrake_sim::net_game::NetRole::Joiner
-                        };
-                        let film = match self.pending_net.as_mut() {
-                            Some(play) => {
-                                if net.tfl.is_none()
-                                    && let Some(theirs) = play.endpoint_game()
-                                    && theirs.0 != net.new_game_data.0
-                                {
-                                    let at = theirs
-                                        .0
-                                        .iter()
-                                        .zip(&net.new_game_data.0)
-                                        .position(|(a, b)| a != b);
-                                    warn!(
-                                        "net: the session's new-game data isn't the endpoint's \
-                                         (first difference at byte {at:?}): out of sync ahead"
-                                    );
-                                }
-                                play.begin_map(Some(net.new_game_data.clone()));
-                                play.film_header()
+                let net_load = game.net.as_ref().map(|net| {
+                    let role = if net.host {
+                        mandrake_sim::net_game::NetRole::Host
+                    } else {
+                        mandrake_sim::net_game::NetRole::Joiner
+                    };
+                    let film = match self.pending_net.as_mut() {
+                        Some(play) => {
+                            if net.tfl.is_none()
+                                && let Some(theirs) = play.endpoint_game()
+                                && theirs.0 != net.new_game_data.0
+                            {
+                                let at = theirs
+                                    .0
+                                    .iter()
+                                    .zip(&net.new_game_data.0)
+                                    .position(|(a, b)| a != b);
+                                warn!(
+                                    "net: the session's new-game data isn't the endpoint's \
+                                     (first difference at byte {at:?}): out of sync ahead"
+                                );
                             }
-                            None => mandrake_net::client::film(
-                                net.new_game_data.clone(),
-                                &[],
-                                0,
-                                b"Network Game",
-                            ),
-                        };
+                            play.begin_map(Some(net.new_game_data.clone()));
+                            play.film_header()
+                        }
+                        None => mandrake_net::client::film(
+                            net.new_game_data.clone(),
+                            &[],
+                            0,
+                            b"Network Game",
+                        ),
+                    };
+                    (film, role)
+                });
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(gpu) = host.gpu() {
+                    gpu.top_up_bar();
+                    let map_ctx = crate::app::window::MapBuildContext::from_shell(host);
+                    let gpu_ctx = crate::app::gpu::GpuAttachContext::from_shell(gpu);
+                    let progress = std::sync::Arc::new(crate::startup::LoadProgress::default());
+                    let worker_progress = progress.clone();
+                    let veterans = game.veterans.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let spawn = std::thread::Builder::new()
+                        .name("map-load".to_owned())
+                        .spawn(move || {
+                            let start_t = Instant::now();
+                            let level = match net_load {
+                                Some((film, role)) => {
+                                    crate::startup::start_network_level_with_progress(
+                                        &args,
+                                        interface,
+                                        film,
+                                        role,
+                                        Some(&worker_progress),
+                                    )
+                                }
+                                None => crate::startup::start_level_with_progress(
+                                    &args,
+                                    interface,
+                                    &veterans,
+                                    Some(&worker_progress),
+                                ),
+                            };
+                            let start_game = start_t.elapsed();
+                            let startup = match level {
+                                Ok(startup) if Some(startup.mesh_tag.mesh_id) == wanted => startup,
+                                Ok(startup) => {
+                                    let _ = tx.send(Err(format!(
+                                        "mesh {:?} isn't installed: the load found {}",
+                                        args.play, startup.mesh_name
+                                    )));
+                                    return;
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(Err(format!("{e:#}")));
+                                    return;
+                                }
+                            };
+                            let for_map_t = Instant::now();
+                            let mut app = ClientApp::for_map_with_context(
+                                map_ctx,
+                                &args,
+                                startup,
+                                MapRun::Session,
+                            );
+                            app.session_map = true;
+                            let sound = app.sound_load;
+                            let for_map = for_map_t.elapsed();
+                            worker_progress.set_fraction(28);
+                            let attach_t = Instant::now();
+                            app.attach_gpu_with_context(&gpu_ctx, Some(&worker_progress));
+                            let attach_gpu = attach_t.elapsed();
+                            let _ = tx.send(Ok(BackgroundLoadedMap {
+                                app,
+                                args,
+                                start_game,
+                                for_map,
+                                sound,
+                                attach_gpu,
+                            }));
+                        });
+                    match spawn {
+                        Ok(_) => {
+                            self.bg_load = Some(BackgroundLoad {
+                                progress,
+                                rx,
+                                last_sent: None,
+                                shown_bar: false,
+                            });
+                            self.load.begin_background(self.load_clock());
+                            return;
+                        }
+                        Err(e) => {
+                            self.load_failed(
+                                host,
+                                format!("failed to spawn map load thread: {e}"),
+                                event_loop,
+                            );
+                            return;
+                        }
+                    }
+                }
+                let level = match net_load {
+                    Some((film, role)) => {
                         crate::startup::start_network_level(&args, interface, film, role)
                     }
                     None => start_level(&args, interface, &game.veterans),
@@ -638,6 +776,12 @@ impl Myth2Scene {
                     self.load.restore();
                 }
             }
+            LoadWork::PollLoad { show_bar } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.poll_background_load(host, event_loop, show_bar);
+                #[cfg(target_arch = "wasm32")]
+                let _ = show_bar;
+            }
             LoadWork::Restore => self.restore_step(host, event_loop),
             LoadWork::Loaded => {
                 if let Some(app) = self.app.as_mut() {
@@ -645,6 +789,113 @@ impl Myth2Scene {
                 }
                 if let Some(menu) = self.menu.as_mut() {
                     let requests = menu.game_event(GameEvent::Loaded);
+                    self.perform(host, requests, event_loop);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_background_load(
+        &mut self,
+        host: &mut ShellHost,
+        event_loop: &ActiveEventLoop,
+        show_bar: bool,
+    ) {
+        let result = match self.bg_load.as_ref() {
+            Some(bg) => bg.rx.try_recv(),
+            None => return,
+        };
+        match result {
+            Ok(Ok(loaded)) => {
+                let shown_bar = self.bg_load.take().is_some_and(|bg| bg.shown_bar);
+                let BackgroundLoadedMap {
+                    mut app,
+                    args,
+                    start_game,
+                    for_map,
+                    sound,
+                    attach_gpu,
+                } = loaded;
+                if app.sim.is_network_game()
+                    && let Some(net) = self.pending_net.take()
+                {
+                    app.net_strings = crate::net_game::networking_strings(&host.args.archive);
+                    app.net = Some(net);
+                }
+                if let Some(menu) = &self.menu {
+                    let file = FilmFile::new(menu.game_dir(), menu.last_recording_name());
+                    app.start_recording(&args, menu.game_dir(), Some(file));
+                }
+                if let Some(window) = host.window() {
+                    app.attach_window(window.clone(), host.window_facts);
+                    crate::app::shell::set_window_title(window, &app.title());
+                    let size = window.inner_size();
+                    app.gpu_resized(size);
+                }
+                self.load_times.start_game = start_game;
+                self.load_times.for_map = for_map;
+                self.load_times.sound = sound;
+                self.load_times.attach_gpu = attach_gpu;
+                let whole = self
+                    .load_times
+                    .begun
+                    .map_or(Duration::ZERO, |b| b.elapsed());
+                let (width, height) = host.map_size();
+                info!(
+                    "The level is loaded at {width}x{height} in {} ms: {}",
+                    whole.as_millis(),
+                    self.load_times.line()
+                );
+                let restoring = app.restoring();
+                self.app = Some(app);
+                if shown_bar && let Some(menu) = self.menu.as_mut() {
+                    let requests = menu.game_event(GameEvent::LoadingProgress {
+                        name: None,
+                        fraction: 256,
+                        visible: false,
+                    });
+                    self.perform(host, requests, event_loop);
+                }
+                self.load.finish_background();
+                if restoring {
+                    self.load.restore();
+                }
+            }
+            Ok(Err(error)) => {
+                self.bg_load = None;
+                self.load_failed(host, error, event_loop);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.bg_load = None;
+                self.load_failed(
+                    host,
+                    "map load worker terminated unexpectedly".to_owned(),
+                    event_loop,
+                );
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                let update = self.bg_load.as_mut().and_then(|bg| {
+                    let name = bg.progress.take_name().map(mandrake_session::Text);
+                    let fraction = bg.progress.fraction();
+                    if show_bar {
+                        bg.shown_bar = true;
+                    }
+                    if name.is_some() || bg.last_sent != Some((fraction, show_bar)) {
+                        bg.last_sent = Some((fraction, show_bar));
+                        Some((name, fraction, show_bar))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((name, fraction, visible)) = update
+                    && let Some(menu) = self.menu.as_mut()
+                {
+                    let requests = menu.game_event(GameEvent::LoadingProgress {
+                        name,
+                        fraction,
+                        visible,
+                    });
                     self.perform(host, requests, event_loop);
                 }
             }
@@ -687,7 +938,6 @@ impl Myth2Scene {
             app.net_strings = crate::net_game::networking_strings(&host.args.archive);
             app.net = Some(net);
         }
-        app.set_console_cache(self.console_cache.clone());
         if let (MapRun::Session, Some(args), Some(menu)) = (run, &level_args, &self.menu) {
             let file = FilmFile::new(menu.game_dir(), menu.last_recording_name());
             app.start_recording(args, menu.game_dir(), Some(file));
@@ -700,6 +950,10 @@ impl Myth2Scene {
     fn load_failed(&mut self, host: &mut ShellHost, error: String, event_loop: &ActiveEventLoop) {
         error!("the level didn't load: {error}");
         self.load = LoadFlow::Idle;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.bg_load = None;
+        }
         self.pending_map = None;
         self.pending_args = None;
         self.drop_map(host);
@@ -748,7 +1002,6 @@ impl Myth2Scene {
             let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
         }
         host.ui_mode = app.ui_mode;
-        self.console_cache = app.console_cache();
         app.finish_recording();
         if let Some(mut net) = app.net.take() {
             if app.sim.is_network_game() {

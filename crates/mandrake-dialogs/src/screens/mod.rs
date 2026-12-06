@@ -82,7 +82,7 @@ impl ScreenKind {
         match screen {
             Screen::MainMenu(_) => Self::MainMenu,
             Screen::NewGame(_) => Self::NewGame,
-            Screen::Loading => Self::Loading,
+            Screen::Loading(_) => Self::Loading,
             Screen::Briefing(_) => Self::Briefing,
             Screen::Playing { overlay: None } => Self::Playing,
             Screen::Playing {
@@ -148,7 +148,7 @@ pub fn open(
     match screen {
         Screen::MainMenu(data) => main_menu::open(data, res, stack),
         Screen::NewGame(data) => new_game::open(data, res, stack),
-        Screen::Loading => loading::open(res, stack),
+        Screen::Loading(data) => loading::open(data, res, stack),
         Screen::Briefing(data) => briefing::open(data, res, stack),
         Screen::Playing {
             overlay: Some(Overlay::Hints(data)),

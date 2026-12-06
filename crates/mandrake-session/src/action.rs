@@ -158,6 +158,11 @@ pub struct GameStart {
 pub enum GameEvent {
     Loaded,
     LoadFailed(String),
+    LoadingProgress {
+        name: Option<crate::Text>,
+        fraction: i16,
+        visible: bool,
+    },
     MissionAdvanced(u32),
     MapOver {
         report: PostgameReport,

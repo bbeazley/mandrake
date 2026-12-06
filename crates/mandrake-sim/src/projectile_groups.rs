@@ -121,6 +121,7 @@ pub struct ProjectileCatalog {
     pub artifacts: Vec<(FourCC, Vec<u8>)>,
     pub media_groups: Option<[Option<FourCC>; mandrake_tag::media::MEDIA_PROJECTILE_GROUP_COUNT]>,
     pub collection_table0: crate::entities::TagIdMap<CollectionTable0>,
+    pub monster_local_groups: Vec<FourCC>,
 }
 
 impl ProjectileCatalog {

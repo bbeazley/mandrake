@@ -382,11 +382,8 @@ impl EngineWorld {
                 format!("monster {} ({}): {r}", m.identifier, m.index),
             ));
         }
-        let (def_flags, idle) = {
-            let def = &self.monster_definitions[m.definition];
-            (def.flags, IdleSequences::of(def))
-        };
-        let collection = m.object.collection;
+        let mut idle = IdleSequences::of(&self.monster_definitions[m.definition]);
+        let mut collection = m.object.collection;
         let Some(mv) = mover else {
             if self.pending_orders.iter().any(|o| o.monster == i) {
                 return Err(Unmodelled::new(
@@ -424,6 +421,13 @@ impl EngineWorld {
                     ),
                 ));
             }
+            let prev_def = self.monsters[i].definition;
+            self.tick_artifact_timer(i, true, rng)?;
+            if self.monsters[i].definition != prev_def {
+                let m = &self.monsters[i];
+                collection = m.object.collection;
+                idle = IdleSequences::of(&self.monster_definitions[m.definition]);
+            }
             let Self {
                 monsters,
                 collections,
@@ -447,15 +451,6 @@ impl EngineWorld {
                 format!("monster {} in mode {}", m.identifier, m.mode),
             ));
         };
-        if m.mode != 1 && def_flags & 0x8000 != 0 {
-            return Err(Unmodelled::new(
-                draw_site::MONSTER_DUPLICATE_OBJECT,
-                format!(
-                    "monster {}: mons flag 0x8000 (duplicate_object)",
-                    m.identifier
-                ),
-            ));
-        }
         if let Some(b) = &mv.block
             && (mv.is_moving(m.flags) || m.mode != 1)
         {
@@ -507,8 +502,17 @@ impl EngineWorld {
             }
         }
         let mode = hooks.world.monsters[i].mode;
-        if mode <= 16 && (1u32 << mode) & 0x1fa7e != 0 && mv.pose_timer >= 0 {
+        let count_down = mode <= 16 && (1u32 << mode) & 0x1fa7e != 0;
+        if count_down && mv.pose_timer >= 0 {
             mv.pose_timer -= 1;
+        }
+        let prev_def = hooks.world.monsters[i].definition;
+        hooks.world.tick_artifact_timer(i, count_down, hooks.rng)?;
+        if hooks.world.monsters[i].definition != prev_def {
+            hooks.world.changed_movement(i, mv)?;
+            let m = &hooks.world.monsters[i];
+            collection = m.object.collection;
+            idle = IdleSequences::of(&hooks.world.monster_definitions[m.definition]);
         }
         if hooks.world.monsters[i].flags_8 & 0x100 != 0 {
             hooks.update_confusion(mv)?;

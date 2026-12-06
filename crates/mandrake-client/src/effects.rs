@@ -57,6 +57,7 @@ pub(crate) fn load_local_projectiles(
         ],
     );
     local.start_markers(&mesh_tag.palettes, &mesh_tag.markers);
+    local.start_monster_ambient_groups(&sim.engine);
     Some(local)
 }
 

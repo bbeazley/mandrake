@@ -3,6 +3,7 @@ use mandrake_common::game_options;
 use mandrake_net::game_description::new_game_data;
 
 use super::{GameSetup, Session, State};
+use crate::Loading;
 use crate::action::{Action, GameEvent, GameStart, LevelStart, Request};
 use crate::catalog::ENTRY_NET_MASK;
 use crate::net::{
@@ -1025,7 +1026,7 @@ impl Session {
             return;
         }
         self.requests.push(Request::LoadGame(load));
-        self.state = State::Loading;
+        self.state = State::Loading(Loading::default());
     }
 
     pub(super) fn net_game_event(&mut self, event: GameEvent) -> Option<GameEvent> {
@@ -1040,15 +1041,15 @@ impl Session {
             return Some(event);
         };
         match (&self.state, event) {
-            (State::Loading, GameEvent::Loaded) if net.host_lost => {
+            (State::Loading(_), GameEvent::Loaded) if net.host_lost => {
                 net.loaded = true;
                 self.endi_disconnected();
             }
-            (State::Loading, GameEvent::Loaded) => {
+            (State::Loading(_), GameEvent::Loaded) => {
                 net.loaded = true;
                 self.net_push(NetRequest::Loaded);
             }
-            (State::Loading, GameEvent::LoadFailed(error)) => {
+            (State::Loading(_), GameEvent::LoadFailed(error)) => {
                 tracing::error!(%error, "session: the network game's map didn't load");
                 self.net_push(NetRequest::Leave);
                 self.leave_net_game();
@@ -1509,7 +1510,7 @@ impl Session {
                 self.leave_net_game();
                 self.state = State::MainMenu;
             }
-            State::Loading => {
+            State::Loading(_) => {
                 let loaded = self.net.as_mut().is_some_and(|net| {
                     net.host_lost = true;
                     net.loaded
@@ -1639,7 +1640,7 @@ impl Session {
                 _ => tracing::debug!("session: chat out of the lobby"),
             },
 
-            (State::Loading, NetEvent::AllSynced)
+            (State::Loading(_), NetEvent::AllSynced)
                 if self.net.as_ref().is_some_and(|n| n.loaded) =>
             {
                 self.mission_advances = 0;

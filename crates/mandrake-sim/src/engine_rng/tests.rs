@@ -181,6 +181,7 @@ fn idle_handler_draws_only_on_a_frame_advance() {
         object: FourCC::new(*b"test"),
         map_action: None,
         inventory: None,
+        local_projectile_group: None,
         ai: Default::default(),
         name_counter: -1,
         name_count: 0,
@@ -287,6 +288,7 @@ fn walker_world() -> EngineWorld {
         object: c,
         map_action: None,
         inventory: None,
+        local_projectile_group: None,
         ai: Default::default(),
         name_counter: -1,
         name_count: 0,
@@ -663,4 +665,73 @@ fn mode_changes_draw_the_start_frame_and_tick_of_a_new_sequence() {
     assert_eq!(h.walking_becomes(), Some(MoveMode::Idle));
     h.world.monsters[0].flags |= 8;
     assert_eq!(h.walking_becomes(), Some(MoveMode::Holding));
+}
+
+#[test]
+fn mons_flag_8000_spawns_fade_afterimage_on_frame_advance() {
+    let mut w = walker_world();
+    w.formation_globals.gameplay_version = mandrake_common::game_options::GAMEPLAY_1_8_5;
+    w.monster_definitions[0].flags |= 0x8000;
+    let mut mover = EngineMover::new(
+        crate::engine_move::MovementDefinition {
+            tag: FourCC::new(*b"test"),
+            per_tick: false,
+            speed: 0x0100,
+            turn_rate: 0x0500,
+            terrain_speed: [255; 16],
+            impassable: 0,
+            flags: 0x8000,
+            slide_without_nudge: false,
+            walk_half_width: 0,
+            walking_sequence: 1,
+            turning_sequence: 2,
+            walk_ticks_per_frame: 2,
+            turn_ticks_per_frame: 2,
+            field_198_clear: true,
+            run_sequence: -1,
+            run_bonus: 0,
+            field_198_bit4: false,
+            field_198_bit8: false,
+            pathfinding_radius: 0,
+            field_82: 0,
+            field_1b5: 0,
+            class: 0,
+        },
+        0,
+        0,
+        0,
+    );
+    mover.x = 512;
+    mover.y = 768;
+    mover.facing = 0x2000;
+    let (mut rng, mut sites) = (BungieRng::new(9), SiteCounts::default());
+    let mut r = engine_rng(&mut rng, &mut sites);
+    let mut actions = None;
+    let mut h = WorldHooks {
+        world: &mut w,
+        actions: &mut actions,
+        rng: &mut r,
+        monster: 0,
+        time: 0,
+        host: &mut crate::engine_attack::NoHost,
+    };
+
+    h.world.monsters[0].object.anim_flags = 0;
+    h.react(&mut mover, 0).unwrap();
+    assert!(h.world.fade_records.is_empty());
+    assert_eq!(h.rng.sites.total(), 0);
+
+    h.world.monsters[0].object.anim_flags = 1;
+    h.react(&mut mover, 0).unwrap();
+    assert_eq!(h.world.fade_records.len(), 1);
+    assert_eq!(h.rng.sites.total(), 0);
+    let fade = &h.world.fade_records[0];
+    assert_eq!(fade.host, FadeRecord::NO_HOST);
+    assert_eq!(fade.position, (512, 768));
+    assert_eq!(fade.facing, 0x2000);
+    assert_eq!((fade.object.sub_kind, fade.object.sub_limit), (1, 60));
+
+    h.world.monsters[0].object.no_shape = true;
+    h.react(&mut mover, 0).unwrap();
+    assert_eq!(h.world.fade_records.len(), 1);
 }

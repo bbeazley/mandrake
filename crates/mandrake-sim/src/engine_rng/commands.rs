@@ -1116,7 +1116,36 @@ impl EngineWorld {
         hooks.call_monster_died_procs(0)
     }
 
-    pub(crate) fn turn_off_monster_local_group(&mut self, m: usize) {
+    pub(crate) fn start_monster_ambient_local_group(&mut self, m: usize) {
+        let Some(mon) = self.monsters.get(m) else {
+            return;
+        };
+        if mon.identifier == 0 || mon.flags & 0x4000_0000 != 0 {
+            return;
+        }
+        let Some(local_group) = self
+            .monster_definitions
+            .get(mon.definition)
+            .and_then(|d| d.local_projectile_group)
+        else {
+            return;
+        };
+        self.ambient_local_groups.insert(m, local_group);
+        self.group_events
+            .push(crate::CombatEvent::MonsterAmbientLocalGroup {
+                tick: 0,
+                monster: m as u32,
+                local_group,
+                object: mon.object.index,
+                identifier: mon.object.identifier,
+                point: [mon.position.0, mon.position.1, mon.object.z],
+                facing: mon.facing,
+                collection: mon.object.collection,
+                permutation: mon.object.permutation,
+            });
+    }
+
+    pub(crate) fn turn_off_monster_confusion_local_group(&mut self, m: usize) {
         if self.combat_mut(m).local_group.take().is_some() {
             self.group_events
                 .push(crate::CombatEvent::MonsterLocalGroupOff {
@@ -1124,6 +1153,21 @@ impl EngineWorld {
                     monster: m as u32,
                 });
         }
+    }
+
+    pub(crate) fn turn_off_monster_ambient_local_group(&mut self, m: usize) {
+        if self.ambient_local_groups.remove(&m).is_some() {
+            self.group_events
+                .push(crate::CombatEvent::MonsterAmbientLocalGroupOff {
+                    tick: 0,
+                    monster: m as u32,
+                });
+        }
+    }
+
+    pub(crate) fn turn_off_monster_local_group(&mut self, m: usize) {
+        self.turn_off_monster_confusion_local_group(m);
+        self.turn_off_monster_ambient_local_group(m);
     }
 
     pub fn set_monster_uncontrollable(&mut self, m: usize, on: bool) -> Result<(), Unmodelled> {

@@ -399,6 +399,7 @@ impl EngineWorld {
             if held.charge_time < 1 {
                 held.charge_time = time;
             }
+            let mut timer = None;
             if let Some(becomes) = becomes {
                 let Some(d) =
                     becomes.and_then(|t| self.monster_definitions.iter().position(|d| d.tag == t))
@@ -409,12 +410,12 @@ impl EngineWorld {
                     ));
                 };
                 target = d;
-                if flags & 0x80 != 0 && time > 0 {
-                    return Err(Unmodelled::new(
-                        draw_site::SWITCH_ARTIFACT_SETS_AC,
-                        format!("monster {id}: an artifact of flags 0x84 sets +0xac"),
-                    ));
+                if flags & 0x80 != 0 {
+                    timer = Some(i32::from(held.charge_time) * 30);
                 }
+            }
+            if let Some(ticks) = timer {
+                self.combat_mut(m).artifact_timer = ticks;
             }
         }
         self.combat_mut(m).special = special;
@@ -595,6 +596,7 @@ impl EngineWorld {
             o.flags |= 0x1000;
         }
         self.turn_off_monster_local_group(m);
+        self.start_monster_ambient_local_group(m);
         crate::engine_move::set_movement(&mut mv, movement);
         let own_mover = if lent {
             self.movers[m] = Some(mv);
@@ -1653,6 +1655,120 @@ impl EngineWorld {
         Ok(())
     }
 
+    pub(crate) fn tick_artifact_timer(
+        &mut self,
+        m: usize,
+        count_down: bool,
+        rng: &mut EngineRng,
+    ) -> Result<(), Unmodelled> {
+        let gameplay = self.formation_globals.gameplay_version;
+        if gameplay <= game_options::GAMEPLAY_1_3 {
+            return Ok(());
+        }
+        if count_down {
+            let c = self.combat_mut(m);
+            if c.artifact_timer != 0 {
+                c.artifact_timer -= 1;
+            }
+        }
+        let c = self.combat(m);
+        if c.special == -1 || c.carried == -1 {
+            return Ok(());
+        }
+        let timer = c.artifact_timer;
+        if timer == 0 {
+            let timed = usize::try_from(c.special)
+                .ok()
+                .and_then(|idx| self.catalog.artifacts.get(idx))
+                .is_some_and(|(_, raw)| Artifact(raw).flags() & 0x80 != 0);
+            if timed {
+                self.delete_monster_carried_object_monsters(m, rng)?;
+            }
+        } else {
+            let secs = (timer as u32 / 30) as i16;
+            let carried = i32::from(c.carried);
+            if let Some(held) = self
+                .projectiles
+                .iter_mut()
+                .find(|p| p.object.index == carried)
+            {
+                let changed = held.charge_time != secs;
+                held.charge_time = if secs == 0 {
+                    i16::from(gameplay > game_options::GAMEPLAY_1_5_1)
+                } else {
+                    secs
+                };
+                if changed {
+                    self.combat_mut(m).byte_8d |= 8;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn delete_monster_carried_object_monsters(
+        &mut self,
+        m: usize,
+        rng: &mut EngineRng,
+    ) -> Result<(), Unmodelled> {
+        let gameplay = self.formation_globals.gameplay_version;
+        let old_carried = self.combat(m).carried;
+        if old_carried != -1 {
+            let next_carried = {
+                let c = self.combat_mut(m);
+                let len = (c.inventory.len.max(0) as usize).min(9);
+                if let Some(k) = c.inventory.slots[..len]
+                    .iter()
+                    .position(|&o| o == old_carried)
+                {
+                    if len - 1 > k {
+                        c.inventory.slots.copy_within(k + 1..len, k);
+                    } else {
+                        c.inventory.slots[k] = -1;
+                    }
+                    c.inventory.len -= 1;
+                    let left = c.inventory.len;
+                    if left > 0 {
+                        let next_slot = k.min((left - 1) as usize);
+                        c.inventory.slots[next_slot]
+                    } else if gameplay <= 0x63f {
+                        -1
+                    } else {
+                        old_carried
+                    }
+                } else {
+                    -1
+                }
+            };
+            if next_carried != old_carried {
+                let old = i32::from(old_carried);
+                if let Some(at) = self.projectiles.iter().position(|p| p.object.index == old) {
+                    let deleted = self.projectiles.remove(at);
+                    self.free_objects.insert(deleted.object.index);
+                }
+                let c = self.combat_mut(m);
+                c.carried = next_carried;
+                c.special = -1;
+            }
+            if gameplay > game_options::GAMEPLAY_1_3 {
+                let carried = self.combat(m).carried;
+                let p = if carried == -1 {
+                    None
+                } else {
+                    self.projectiles
+                        .iter()
+                        .position(|p| p.object.index == i32::from(carried))
+                };
+                self.switch_monster_artifact(m, p, rng)?;
+            }
+        }
+        self.combat_mut(m).byte_8d |= 8;
+        if self.monsters[m].anim_state == 0xbb {
+            self.monsters[m].anim_state = 0xff;
+        }
+        Ok(())
+    }
+
     fn projectile_definition_table(&self) -> Vec<FourCC> {
         let mut tags: Vec<FourCC> = self
             .catalog
@@ -2166,5 +2282,62 @@ mod tests {
 
         w.command_flags(&[0], false, false, false).unwrap();
         assert_eq!(w.monsters[0].mode, 6);
+    }
+
+    #[test]
+    fn timed_definition_artifact_counts_down_and_expires_to_own_definition() {
+        let mut w = setup_inventory_world();
+        w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+        let own_def = w.monster_definitions[0].clone();
+        let mut alt_def = own_def.clone();
+        alt_def.tag = FourCC(*b"altm");
+        w.monster_definitions.push(alt_def);
+
+        let p_morph = FourCC(*b"mrph");
+        let a_morph = FourCC(*b"amrp");
+        let mut raw = make_arti(0x0084, 1, [None; 4], 0);
+        raw[0x32..0x34].copy_from_slice(&2i16.to_be_bytes());
+        raw[0x98..0x9c].copy_from_slice(b"altm");
+        w.catalog.artifacts.push((a_morph, raw));
+        register_projectile(&mut w, p_morph, Some(a_morph));
+        add_held_object(&mut w, 100, p_morph, 1);
+
+        let c = w.combat_mut(0);
+        c.inventory.push(100);
+        c.carried = 100;
+        let (mut rng, mut sites) = (BungieRng::new(7), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+
+        w.switch_monster_artifact(0, Some(0), &mut r).unwrap();
+        assert_eq!(w.monsters[0].definition, 1);
+        assert_eq!(w.combat(0).artifact_timer, 60);
+        assert_eq!(w.projectiles[0].charge_time, 2);
+
+        w.combat_mut(0).byte_8d = 0;
+        w.tick_artifact_timer(0, true, &mut r).unwrap();
+        assert_eq!(w.combat(0).artifact_timer, 59);
+        assert_eq!(w.projectiles[0].charge_time, 1);
+        assert_ne!(w.combat(0).byte_8d & 8, 0);
+
+        w.combat_mut(0).artifact_timer = 15;
+        w.tick_artifact_timer(0, false, &mut r).unwrap();
+        assert_eq!(w.combat(0).artifact_timer, 15);
+        assert_eq!(w.projectiles[0].charge_time, 1);
+
+        w.combat_mut(0).artifact_timer = 1;
+        w.tick_artifact_timer(0, true, &mut r).unwrap();
+        assert_eq!(w.combat(0).inventory.len, 0);
+        assert_eq!(w.combat(0).carried, 100);
+        assert_eq!(w.combat(0).artifact_timer, 30);
+
+        w.combat_mut(0).artifact_timer = 1;
+        w.tick_artifact_timer(0, true, &mut r).unwrap();
+        assert_eq!(w.combat(0).carried, -1);
+        assert_eq!(w.combat(0).special, -1);
+        assert_eq!(w.monsters[0].definition, 0);
+        assert!(w.projectiles.is_empty());
     }
 }

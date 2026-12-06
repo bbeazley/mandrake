@@ -1,13 +1,13 @@
 use super::*;
 
-pub(super) struct FadeCopy {
-    sub_kind: u8,
-    ticks: u8,
-    countdown: u16,
-    group: Option<FourCC>,
-    monster: Option<usize>,
-    hide_on_countdown: bool,
-    zero_tpf: bool,
+pub(crate) struct FadeCopy {
+    pub(crate) sub_kind: u8,
+    pub(crate) ticks: u8,
+    pub(crate) countdown: u16,
+    pub(crate) group: Option<FourCC>,
+    pub(crate) monster: Option<usize>,
+    pub(crate) hide_on_countdown: bool,
+    pub(crate) zero_tpf: bool,
 }
 
 impl EngineWorld {
@@ -43,6 +43,9 @@ impl EngineWorld {
                 let mon = &mut self.monsters[i];
                 mon.flags &= !0x4000_0000;
                 mon.object.no_shape = false;
+                if !self.ambient_local_groups.contains_key(&i) {
+                    self.start_monster_ambient_local_group(i);
+                }
             }
             if mode != -1 && marker.flags & 8 == 0 {
                 match mode {
@@ -184,7 +187,7 @@ impl EngineWorld {
         }
     }
 
-    pub(super) fn push_fade_copy(&mut self, m: usize, index: i32, identifier: i16, copy: FadeCopy) {
+    pub(crate) fn push_fade_copy(&mut self, m: usize, index: i32, identifier: i16, copy: FadeCopy) {
         let record = self.new_fade_record_index();
         let mut object = self.monsters[m].object.clone();
         object.index = index;
@@ -213,6 +216,38 @@ impl EngineWorld {
             group: copy.group,
             monster: copy.monster,
         });
+    }
+
+    pub(crate) fn spawn_afterimage(&mut self, m: usize) -> Result<(), Unmodelled> {
+        let gameplay = self.formation_globals.gameplay_version;
+        if gameplay <= 0x6b5 {
+            return Err(Unmodelled::new(
+                crate::draw_site::FADE_PARASITE_OLD_GAMEPLAY,
+                format!("fade_object of gameplay {gameplay:#x}"),
+            ));
+        }
+        let (index, identifier) = self.new_object_datum();
+        if self.monsters[m].object.no_shape {
+            if gameplay > game_options::GAMEPLAY_1_3 {
+                self.free_objects.insert(index);
+            }
+        } else {
+            self.push_fade_copy(
+                m,
+                index,
+                identifier,
+                FadeCopy {
+                    sub_kind: 1,
+                    ticks: 60,
+                    countdown: 0,
+                    group: None,
+                    monster: None,
+                    hide_on_countdown: false,
+                    zero_tpf: false,
+                },
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn visible_fade(

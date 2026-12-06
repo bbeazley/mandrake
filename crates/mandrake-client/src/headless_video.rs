@@ -170,9 +170,9 @@ pub(crate) fn run_myth2_video_capture(
     let mut local_projectiles =
         load_local_projectiles(&archive, large_archive.as_ref(), &sim, &mesh_tag);
     let local_sprites = move_marker::LocalSprites::new();
-    let mut engine_state = engine_idle.clone();
+    let mut unit_animator = UnitAnimator::with_engine_idle(engine_idle.clone());
+    let mut engine_state = engine_idle;
     let start_motions = unit_anim::unit_motions(&sim, engine_state.as_ref());
-    let mut unit_animator = UnitAnimator::with_engine_idle(engine_idle);
     unit_animator.seed_motions(start_motions);
     unit_animator.set_glide(spec.fps > crate::video_capture::SIM_TICKS_PER_SECOND);
 
@@ -208,6 +208,7 @@ pub(crate) fn run_myth2_video_capture(
                 sim: &sim,
                 camera_eye: initial_camera.eye_position(),
                 mode: RigBuildMode::Incremental,
+                progress: None,
             },
             None,
         );

@@ -12,7 +12,9 @@ use crate::progress::Progress;
 use crate::report::{EpiloguePage, PostgameReport};
 use crate::rules::{self, PostgameChoice, PostgameRule};
 use crate::saves::SaveFile;
-use crate::screen::{Briefing, Cutscene, Difficulty, LevelEntry, MenuTrack, NewGame, Postgame};
+use crate::screen::{
+    Briefing, Cutscene, Difficulty, LevelEntry, Loading, MenuTrack, NewGame, Postgame,
+};
 use crate::text::Text;
 use crate::tfl::{
     AfterMovie, LevelCarry, NO_PLUGIN, TFL_MAX_VISITED, TflGame, TflMovie, TflPrologue,
@@ -420,7 +422,7 @@ impl Session {
             restore: false,
             net: None,
         }));
-        self.state = State::Loading;
+        self.state = State::Loading(Loading::default());
     }
 
     fn tfl_start_chosen_level(&mut self, level: FourCC, difficulty: i16) {
@@ -444,8 +446,12 @@ impl Session {
     }
 
     pub(super) fn tfl_continue_saved_game(&mut self, save: &SaveFile) {
-        let level_diff =
-            self.begin_restore_saved_game(save, LevelStart::default(), State::Loading, "TFL");
+        let level_diff = self.begin_restore_saved_game(
+            save,
+            LevelStart::default(),
+            State::Loading(Loading::default()),
+            "TFL",
+        );
         self.tfl_mut().level = Some(level_diff);
     }
 
@@ -462,7 +468,7 @@ impl Session {
             restore: false,
             net: None,
         }));
-        self.state = State::Loading;
+        self.state = State::Loading(Loading::default());
     }
 
     fn tfl_after_epilogue(
