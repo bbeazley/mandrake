@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+#[cfg(unix)]
 use mandrake_launcher::launch::{LaunchCommand, run_mandrake_from_launcher};
 use mandrake_launcher::parse_cli;
 use mandrake_launcher::theme::LauncherTheme;
