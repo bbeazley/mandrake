@@ -633,6 +633,7 @@ pub(crate) fn spawn_skan_event_projectiles_with_id(
                 let Some((tmi, toi)) = crate::projectiles::find_auto_target_monster(
                     data,
                     objects,
+                    datum_ids.as_deref().map(|d| &d.object_grid),
                     spawn_pos,
                     pdef.i16_at(0x8c),
                 ) else {

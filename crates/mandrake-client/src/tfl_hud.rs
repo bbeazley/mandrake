@@ -1,6 +1,6 @@
 use crate::interface_config::StatusBar;
 use crate::tfl_hud_scores::{self as table, TflClock, TflScorePlayer, TflTeamScore};
-use crate::tfl_minimap::{TflBlipRules, TflOverheadMap, blip_colors};
+use crate::tfl_minimap::{TflBlipRules, TflMinimapFrameKey, TflOverheadMap, blip_colors};
 use crate::world_view::WorldView;
 use mandrake_common::FourCC;
 use mandrake_dialogs::core::Dialog;
@@ -352,6 +352,7 @@ pub(crate) struct TflHud {
     key_bindings_revision: u64,
     chat_captains_revision: u64,
     layer_keys: LayerKeys,
+    cached_map_frame: Option<(TflMinimapFrameKey, Option<crate::minimap::MinimapFrame>)>,
     tracking: Option<BarButton>,
     pointer: (i32, i32),
     show_all_experience: bool,
@@ -440,6 +441,7 @@ impl TflHud {
             key_bindings_revision: 0,
             chat_captains_revision: 0,
             layer_keys: LayerKeys::default(),
+            cached_map_frame: None,
             tracking: None,
             pointer: (0, 0),
             show_all_experience: false,
@@ -659,19 +661,56 @@ impl TflHud {
         }
     }
 
-    pub(crate) fn map_frame(
+    pub(crate) fn map_frame_cached<'a>(
         &mut self,
-        size: (i32, i32),
-        outline: Option<&crate::minimap::OutlineView>,
+        logical: (i32, i32),
+        viewport: (u32, u32),
+        camera: &mandrake_view::camera::Camera,
+        cell_ground_version: u64,
+        outline: impl FnOnce() -> &'a crate::minimap::OutlineView,
     ) -> Option<(
-        crate::minimap::MinimapFrame,
+        &crate::minimap::MinimapFrame,
         &crate::minimap::OverheadMap,
         u64,
     )> {
-        self.map_layout(size);
-        let color = self.interface_color(crate::tfl_minimap::OUTLINE_COLOR);
+        self.fit_bar(logical.0);
+        let bar_rect = self.layout_rect(logical);
+        let map_revision = self.map.as_ref()?.state_revision();
+        let key = TflMinimapFrameKey::new(
+            map_revision,
+            viewport,
+            logical,
+            bar_rect,
+            camera,
+            cell_ground_version,
+        );
+        if !self
+            .cached_map_frame
+            .as_ref()
+            .is_some_and(|(cached_key, _)| *cached_key == key)
+        {
+            self.map_layout(logical);
+            let color = self.interface_color(crate::tfl_minimap::OUTLINE_COLOR);
+            let frame = self
+                .map
+                .as_ref()
+                .filter(|m| m.drawn())
+                .and_then(|m| m.draws(Some(outline()), color));
+            let post_rev = self
+                .map
+                .as_ref()
+                .map_or(map_revision, TflOverheadMap::state_revision);
+            let post_key = TflMinimapFrameKey {
+                map_revision: post_rev,
+                ..key
+            };
+            self.cached_map_frame = Some((post_key, frame));
+        }
         let m = self.map.as_ref()?;
-        let frame = m.draws(outline, color)?;
+        let frame = self
+            .cached_map_frame
+            .as_ref()
+            .and_then(|(_, f)| f.as_ref())?;
         Some((frame, m.overhead_map(), m.revision()))
     }
 
@@ -909,6 +948,30 @@ impl TflHud {
             .and_then(|d| TflStringList::from_tag(FourCC(*b"stli"), 1, &d).ok())
             .map(|l| l.strings);
         let popup = crate::game_speed::SpeedPopup::new(list.as_deref(), index, now);
+        self.speed_popup_fade = popup.transparency(now);
+        self.speed_popup = Some(popup);
+        self.speed_popup_revision += 1;
+    }
+
+    pub(crate) fn show_volume_popup(
+        &mut self,
+        adjustment: Option<crate::audio_out::VolumeAdjustment>,
+        now: i32,
+    ) {
+        let list = self
+            .res
+            .tag(FourCC(*b"stli"), crate::audio_out::VOLUME_STRINGS_ID)
+            .and_then(|d| TflStringList::from_tag(FourCC(*b"stli"), 1, &d).ok())
+            .map(|l| l.strings);
+        let (title, text) = crate::audio_out::volume_feedback_parts(list.as_deref(), adjustment);
+        let popup = crate::game_speed::SpeedPopup {
+            title,
+            text,
+            stamp: now,
+        };
+        if self.speed_popup.as_ref() == Some(&popup) {
+            return;
+        }
         self.speed_popup_fade = popup.transparency(now);
         self.speed_popup = Some(popup);
         self.speed_popup_revision += 1;

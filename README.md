@@ -109,6 +109,7 @@ Myth III supports runtime `.tag` plugins (`--plugin NAME`, repeatable), loose ta
 - **GPU Requirements:** Mandrake requires a GPU supporting **DirectX 12 / Vulkan** (Windows), **Metal** (macOS), or **Vulkan** (Linux / Steam Deck). Update your GPU drivers if the window fails to open.
 - **Where are saves and recordings stored?** In `saved games/` and `recordings/` inside your Myth II folder, compatible with the original game. Mandrake does not overwrite the original game's preference files.
 - **How do I see debug logs?** Launch Mandrake from a terminal with `RUST_LOG=info` (stderr carries logs; stdout prints the carnage report when a map ends).
+- **How do I report a bug or crash?** Click **Report Bug** in `mandrake-launcher` (or if Mandrake crashes, the launcher opens the crash report dialog automatically with redacted logs and crash context). Every submission is strictly opt-in with a full preview, automatic redaction of usernames/home paths/IPs, and an offline **Save bundle** option.
 - **Antivirus false positives:** Unsigned Rust binaries occasionally trigger Windows Defender heuristics; you can verify any download against `SHA256SUMS.txt` on the Releases page or build from source below.
 
 ---

@@ -982,6 +982,7 @@ impl MapActionRuntime {
                             data,
                             objects,
                             monsters,
+                            Some(&self.datum_ids),
                             mi,
                             st.radius,
                             st.pick_radius,
@@ -1049,16 +1050,18 @@ impl MapActionRuntime {
     }
 }
 
-fn harass_find_fetch_object(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn harass_find_fetch_object(
     data: &M3Data,
     objects: &[M3Object],
     monsters: &[M3Monster],
+    datum_ids: Option<&crate::setup::DatumIds>,
     mi: usize,
     radius: i32,
     pick_radius: i32,
     claimed: &[i16],
 ) -> Option<usize> {
-    if monsters[mi].carried_object.is_some() {
+    if monsters[mi].carried_object.is_some() || radius <= 0 {
         return None;
     }
     let mons_def = data.monster_defs.get(&monsters[mi].monster_tag)?;
@@ -1070,48 +1073,87 @@ fn harass_find_fetch_object(
     let (px, py) = (mo.x, mo.y);
     let r2 = radius.wrapping_mul(radius);
     let mut best: Option<(usize, i32, i16)> = None;
-    for (oidx, obj) in objects.iter().enumerate() {
+
+    let mut consider = |oidx: usize, obj: &M3Object| {
         if (obj.flags & OBJ_FLAG_INACTIVE) != 0 || (obj.flags & 0x200) != 0 || obj.owner_type != 4 {
-            continue;
+            return;
         }
         let dx = obj.x.wrapping_sub(px);
         let dy = obj.y.wrapping_sub(py);
         if dx.wrapping_abs().max(dy.wrapping_abs()) >= radius
             || dy.wrapping_mul(dy).wrapping_add(dx.wrapping_mul(dx)) >= r2
         {
-            continue;
+            return;
         }
         let Some(proj_tag) = obj.dormant_proj_tag else {
-            continue;
+            return;
         };
         let Some(proj_def) = data.proj_defs.get(&proj_tag) else {
-            continue;
+            return;
         };
         if proj_def.i16_at(0x26) != carry_class {
-            continue;
+            return;
         }
         if claimed.iter().any(|&c| i32::from(c) == oidx as i32) {
-            continue;
+            return;
         }
         let d = distance_2d(px, py, obj.x, obj.y);
         if d >= pick_radius {
-            continue;
+            return;
         }
         let pclass = proj_def.i16_at(0x32);
         let take = match best {
             None => true,
-            Some((_, bd, bclass)) => match pclass {
+            Some((best_oidx, bd, bclass)) => match pclass {
                 6 => match bclass {
-                    6 => d < bd,
+                    6 => d < bd || (d == bd && oidx < best_oidx),
                     8 => false,
                     _ => true,
                 },
-                8 => bclass != 8 || d < bd,
-                _ => bclass != 6 && bclass != 8 && d < bd,
+                8 => bclass != 8 || d < bd || (d == bd && oidx < best_oidx),
+                _ => bclass != 6 && bclass != 8 && (d < bd || (d == bd && oidx < best_oidx)),
             },
         };
         if take {
             best = Some((oidx, d, pclass));
+        }
+    };
+
+    if let Some(dids) = datum_ids.filter(|d| d.object_grid.is_initialized()) {
+        let mw = i32::from(data.mesh.mesh.cell_width);
+        let mh = i32::from(data.mesh.mesh.cell_height);
+        let lo_x = px.saturating_sub(radius);
+        let hi_x = px.saturating_add(radius);
+        let lo_y = py.saturating_sub(radius);
+        let hi_y = py.saturating_add(radius);
+        let min_cx = (lo_x >> 9).max(0);
+        let max_cx = (hi_x >> 9).min(mw - 1);
+        let min_cy = (lo_y >> 9).max(0);
+        let max_cy = (hi_y >> 9).min(mh - 1);
+        let box_cells = (max_cx - min_cx + 1)
+            .max(0)
+            .saturating_mul((max_cy - min_cy + 1).max(0)) as usize;
+        if dids.dormant_proj_indices.len() <= box_cells {
+            for &oidx in &dids.dormant_proj_indices {
+                consider(oidx, &objects[oidx]);
+            }
+        } else {
+            for cy in min_cy..=max_cy {
+                for cx in min_cx..=max_cx {
+                    for oidx in dids.object_grid.iter_cell(cx, cy) {
+                        consider(oidx, &objects[oidx]);
+                    }
+                }
+            }
+            if lo_x < 0 || lo_y < 0 || (hi_x >> 9) >= mw || (hi_y >> 9) >= mh {
+                for &oidx in dids.object_grid.oob_objects() {
+                    consider(oidx, &objects[oidx]);
+                }
+            }
+        }
+    } else {
+        for (oidx, obj) in objects.iter().enumerate() {
+            consider(oidx, obj);
         }
     }
     best.map(|(oidx, _, _)| oidx)

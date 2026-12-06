@@ -2,19 +2,20 @@ use super::*;
 
 impl LauncherApp {
     pub(super) fn render_header(&mut self, ui: &mut egui::Ui) {
+        let palette = LauncherPalette::for_ui(ui);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Mandrake Launcher")
                     .size(19.0)
                     .strong()
-                    .color(Color32::from_rgb(235, 240, 248)),
+                    .color(palette.title_text),
             );
             ui.add_space(16.0);
             ui.label(
                 RichText::new("Game:")
                     .strong()
-                    .color(Color32::from_gray(180)),
+                    .color(palette.secondary_text),
             );
             for game in ALL_GAMES {
                 let selected = self.state.game == game;
@@ -33,6 +34,33 @@ impl LauncherApp {
                     self.select_game(game);
                 }
             }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding = Vec2::new(7.0, 4.0);
+                let mut picked_theme = None;
+                for theme in LauncherTheme::ALL.into_iter().rev() {
+                    let selected = self.active_theme == theme;
+                    if ui
+                        .selectable_label(selected, RichText::new(theme.label()).small())
+                        .clicked()
+                        && (!selected || self.state.theme != theme)
+                    {
+                        picked_theme = Some(theme);
+                    }
+                }
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Theme:")
+                        .small()
+                        .strong()
+                        .color(palette.secondary_text),
+                );
+                if let Some(theme) = picked_theme {
+                    let ctx = ui.ctx().clone();
+                    self.select_theme(&ctx, theme);
+                }
+            });
         });
 
         ui.add_space(6.0);
@@ -40,7 +68,7 @@ impl LauncherApp {
             ui.label(
                 RichText::new("Preset:")
                     .strong()
-                    .color(Color32::from_gray(180)),
+                    .color(palette.secondary_text),
             );
             let current_label = if self.shipped_modified {
                 format!("{} (Modified)", self.state.preset.display_name())
@@ -58,7 +86,7 @@ impl LauncherApp {
                     ui.label(
                         RichText::new("Shipped Presets (Read-Only)")
                             .small()
-                            .color(Color32::from_gray(150)),
+                            .color(palette.muted_text),
                     );
                     for shipped in ShippedPreset::ALL {
                         let id = PresetId::Shipped(shipped);
@@ -73,13 +101,13 @@ impl LauncherApp {
                     ui.label(
                         RichText::new("Custom Presets")
                             .small()
-                            .color(Color32::from_gray(150)),
+                            .color(palette.muted_text),
                     );
                     if self.store.custom_names().is_empty() {
                         ui.label(
                             RichText::new("  (None yet — click Clone to create one)")
                                 .italics()
-                                .color(Color32::from_gray(130)),
+                                .color(palette.muted_text),
                         );
                     } else {
                         for name in self.store.custom_names() {
@@ -140,7 +168,7 @@ impl LauncherApp {
                 ui.label(
                     RichText::new("(Modified — Save As...)")
                         .strong()
-                        .color(Color32::from_rgb(245, 195, 85)),
+                        .color(palette.status_warn_text),
                 );
                 if ui.button("Save as Custom Preset...").clicked() {
                     self.modal = Some(ModalDialog::ClonePreset {
@@ -183,11 +211,14 @@ impl LauncherApp {
     }
 
     pub(super) fn render_banners(&mut self, ui: &mut egui::Ui) {
+        let palette = LauncherPalette::for_ui(ui);
         if let Some(banner) = self.launch_error.clone() {
             let mut dismiss = false;
+            let mut open_report = false;
+            let mut save_bundle = false;
             egui::Frame::group(ui.style())
-                .fill(Color32::from_rgb(66, 26, 28))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(185, 72, 76)))
+                .fill(palette.error_banner_bg)
+                .stroke(Stroke::new(1.0, palette.error_banner_border))
                 .inner_margin(Margin::same(10))
                 .corner_radius(CornerRadius::same(6))
                 .show(ui, |ui| {
@@ -195,11 +226,34 @@ impl LauncherApp {
                         ui.label(
                             RichText::new(&banner.summary)
                                 .strong()
-                                .color(Color32::from_rgb(255, 195, 195)),
+                                .color(palette.error_banner_text),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("Dismiss").clicked() {
                                 dismiss = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.banner_save_rx.is_none(),
+                                    egui::Button::new("Save Bundle..."),
+                                )
+                                .on_hover_text("Save a redacted diagnostic bundle to disk")
+                                .clicked()
+                            {
+                                save_bundle = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Report Crash...")
+                                            .strong()
+                                            .color(palette.danger_btn_text),
+                                    )
+                                    .fill(palette.danger_btn_bg),
+                                )
+                                .clicked()
+                            {
+                                open_report = true;
                             }
                         });
                     });
@@ -214,13 +268,19 @@ impl LauncherApp {
                                         RichText::new(&banner.stderr_tail)
                                             .monospace()
                                             .size(12.0)
-                                            .color(Color32::from_rgb(245, 220, 220)),
+                                            .color(palette.error_banner_detail_text),
                                     )
                                     .selectable(true),
                                 );
                             });
                     }
                 });
+            if open_report {
+                self.open_report_modal(banner.pending_report, banner.source_pending_path);
+            } else if save_bundle {
+                let ctx = ui.ctx().clone();
+                self.trigger_banner_save_bundle(&ctx, banner.pending_report);
+            }
             if dismiss {
                 self.launch_error = None;
             }
@@ -230,13 +290,13 @@ impl LauncherApp {
         if let Some(err) = self.error_notice.clone() {
             let mut dismiss = false;
             egui::Frame::group(ui.style())
-                .fill(Color32::from_rgb(60, 32, 24))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(190, 100, 60)))
+                .fill(palette.notice_error_bg)
+                .stroke(Stroke::new(1.0, palette.notice_error_border))
                 .inner_margin(Margin::same(8))
                 .corner_radius(CornerRadius::same(6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(err).color(Color32::from_rgb(255, 210, 185)));
+                        ui.label(RichText::new(err).color(palette.notice_error_text));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("Dismiss").clicked() {
                                 dismiss = true;
@@ -259,8 +319,8 @@ impl LauncherApp {
                 FolderValidation::Valid { .. } => String::new(),
             };
             egui::Frame::group(ui.style())
-                .fill(Color32::from_rgb(56, 46, 22))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(190, 155, 65)))
+                .fill(palette.warn_banner_bg)
+                .stroke(Stroke::new(1.0, palette.warn_banner_border))
                 .inner_margin(Margin::same(8))
                 .corner_radius(CornerRadius::same(6))
                 .show(ui, |ui| {
@@ -270,7 +330,7 @@ impl LauncherApp {
                                 "{} data folder is {hint}.",
                                 game_label(self.state.game)
                             ))
-                            .color(Color32::from_rgb(250, 225, 145)),
+                            .color(palette.warn_banner_text),
                         );
                         if ui.button("Locate Folder...").clicked() {
                             self.active_tab = LauncherTab::GamesAndFolders;
@@ -282,9 +342,10 @@ impl LauncherApp {
     }
 
     pub(super) fn render_footer(&mut self, ui: &mut egui::Ui) {
+        let palette = LauncherPalette::for_ui(ui);
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            let left_width = (ui.available_width() - 185.0).max(160.0);
+            let left_width = (ui.available_width() - 315.0).max(160.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(left_width, 38.0),
                 egui::Layout::top_down(egui::Align::LEFT),
@@ -297,16 +358,14 @@ impl LauncherApp {
                                 self.state.preset.display_name()
                             ))
                             .strong()
-                            .color(Color32::from_gray(215)),
+                            .color(palette.body_text),
                         )
                         .truncate(),
                     );
                     if let Some(status) = &self.status_notice {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(status)
-                                    .small()
-                                    .color(Color32::from_rgb(145, 210, 165)),
+                                RichText::new(status).small().color(palette.status_ok_text),
                             )
                             .truncate(),
                         );
@@ -318,7 +377,7 @@ impl LauncherApp {
                                     self.config_dir.display()
                                 ))
                                 .small()
-                                .color(Color32::from_gray(140)),
+                                .color(palette.muted_text),
                             )
                             .truncate(),
                         );
@@ -334,16 +393,16 @@ impl LauncherApp {
                 } else {
                     format!("Play {}", game_short_label(self.state.game))
                 };
-                let fill = if enabled {
-                    Color32::from_rgb(44, 128, 74)
+                let (fill, text_color) = if enabled {
+                    (palette.play_enabled_bg, palette.play_enabled_text)
                 } else {
-                    Color32::from_rgb(55, 60, 68)
+                    (palette.play_disabled_bg, palette.play_disabled_text)
                 };
                 let btn = egui::Button::new(
                     RichText::new(btn_label)
                         .size(15.0)
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(text_color),
                 )
                 .fill(fill)
                 .min_size(Vec2::new(165.0, 36.0));
@@ -355,6 +414,17 @@ impl LauncherApp {
                 if response.clicked() {
                     let ctx = ui.ctx().clone();
                     self.trigger_play(&ctx);
+                }
+
+                ui.add_space(6.0);
+                if ui
+                    .add(egui::Button::new("Report a Bug").min_size(Vec2::new(112.0, 36.0)))
+                    .on_hover_text(
+                        "Review and send a diagnostic bug report or save an offline bundle",
+                    )
+                    .clicked()
+                {
+                    self.open_manual_bug_report();
                 }
             });
         });

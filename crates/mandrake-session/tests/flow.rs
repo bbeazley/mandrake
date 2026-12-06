@@ -1268,6 +1268,7 @@ fn plugin_campaign_reusing_base_mesh_id_uses_plugin_level_for_briefing_hints_vis
         panic!("expected postgame, got {:?}", s.screen());
     };
     assert_eq!(post.art, Some(tag(b"p1po")));
+    assert_eq!(post.art_plugins, vec!["My Plugin"]);
     let reqs = s.take_requests();
     let saved_progress = reqs
         .iter()

@@ -142,6 +142,7 @@ pub struct Simulation {
     pub net: Option<net_game::NetGame>,
     pub out_of_sync: Vec<net_game::OutOfSync>,
     first_body: bool,
+    pub local_formation_definition: Option<formations::FormationDefinition>,
     collision_cache: flight::CollisionList,
     sequence_headers_cache: entities::TagIdMap<std::sync::Arc<[mandrake_tag::SequenceHeader]>>,
 }
@@ -230,6 +231,34 @@ fn outgoing_packet(c: QueuedCommand) -> (map_actions::SniffedCommand, CommandPac
                 unit_ids: ids(&c.unit_ids),
             }),
         ),
+        QueuedCommand::Inventory(c) => {
+            let units = ids(&c.unit_ids);
+            raw_payload = inventory_payload(c.projectile_definition, c.slot, &units);
+            (
+                map_actions::SniffedCommand::Other(mandrake_rec::CommandType::Inventory.to_u8()),
+                mandrake_rec::CommandType::Inventory,
+                CommandPayload::Inventory(mandrake_rec::InventoryCommand {
+                    projectile_definition: c.projectile_definition,
+                    slot: c.slot,
+                    unit_ids: units,
+                }),
+            )
+        }
+        QueuedCommand::InventoryDrop(c) => {
+            let units = ids(&c.unit_ids);
+            raw_payload = inventory_payload(c.projectile_definition, c.slot, &units);
+            (
+                map_actions::SniffedCommand::Other(
+                    mandrake_rec::CommandType::InventoryDrop.to_u8(),
+                ),
+                mandrake_rec::CommandType::InventoryDrop,
+                CommandPayload::InventoryDrop(mandrake_rec::InventoryDropCommand {
+                    projectile_definition: c.projectile_definition,
+                    slot: c.slot,
+                    unit_ids: units,
+                }),
+            )
+        }
     };
     (
         sniffed,
@@ -282,6 +311,17 @@ fn pick_up_payload(p: &mandrake_rec::PickUpCommand) -> Vec<u8> {
     out.extend_from_slice(&p.object_identifier.to_be_bytes());
     out.extend_from_slice(&(p.unit_ids.len() as u16).to_be_bytes());
     for &u in &p.unit_ids {
+        out.extend_from_slice(&u.to_be_bytes());
+    }
+    out
+}
+
+fn inventory_payload(projectile_definition: i16, slot: i16, unit_ids: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + 2 * unit_ids.len());
+    out.extend_from_slice(&projectile_definition.to_be_bytes());
+    out.extend_from_slice(&slot.to_be_bytes());
+    out.extend_from_slice(&(unit_ids.len() as u16).to_be_bytes());
+    for &u in unit_ids {
         out.extend_from_slice(&u.to_be_bytes());
     }
     out
@@ -345,12 +385,28 @@ pub struct LocalPickUp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalInventory {
+    pub projectile_definition: i16,
+    pub slot: i16,
+    pub unit_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalInventoryDrop {
+    pub projectile_definition: i16,
+    pub slot: i16,
+    pub unit_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueuedCommand {
     Movement(LocalMovement),
     General(LocalGeneral),
     Target(LocalTarget),
     AttackLocation(LocalAttackLocation),
     PickUp(LocalPickUp),
+    Inventory(LocalInventory),
+    InventoryDrop(LocalInventoryDrop),
     Packet(CommandPacket),
     MatchedMovement(LocalMovement, (i32, i32)),
 }

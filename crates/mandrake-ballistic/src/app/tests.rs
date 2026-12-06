@@ -181,3 +181,114 @@ fn mesh_viewport_layout_idle_zero_repaint_and_60fps_cap() {
         );
     }
 }
+
+#[test]
+fn light_and_dark_themes_render_welcome_and_mesh_editor_cleanly() {
+    let ctx = egui::Context::default();
+    BallisticApp::configure_style(&ctx);
+
+    let mut app =
+        BallisticApp::new_with_options(None, None, None, Some(BallisticTheme::Light), None);
+    app.apply_active_theme(&ctx);
+    assert_eq!(app.active_theme(), BallisticTheme::Light);
+
+    let _ = run_virtual_frame(&ctx, &mut app, 0.0);
+    assert!(!ctx.global_style().visuals.dark_mode);
+
+    let mesh_key = app
+        .project_mut()
+        .create_tag(FourCC(*b"mesh"), FourCC(*b"thm1"), "Theme Test Mesh")
+        .expect("create theme test mesh");
+    let mesh_bytes = build_synthetic_mesh_bytes();
+    assert!(app.project_mut().replace_tag_data(mesh_key, mesh_bytes));
+    app.open_tab(&ctx, mesh_key);
+    app.viewport_mut().options.show_terrain_type = true;
+
+    let _ = run_virtual_frame(&ctx, &mut app, 0.5);
+    if let Some(session) = app.mesh_session_mut(mesh_key) {
+        session.show_palette_sidebar = true;
+        session.bottom_drawer = MeshBottomDrawer::MapActions;
+    }
+    let _ = run_virtual_frame(&ctx, &mut app, 1.0);
+
+    app.select_theme(&ctx, BallisticTheme::Dark);
+    assert_eq!(app.active_theme(), BallisticTheme::Dark);
+    let _ = run_virtual_frame(&ctx, &mut app, 1.5);
+    assert!(ctx.global_style().visuals.dark_mode);
+}
+
+#[test]
+fn drawer_toggling_popout_dock_and_visual_editor_render_all_modes() {
+    use crate::map_actions_ui::{MapActionsTab, default_parameter};
+
+    let ctx = egui::Context::default();
+    BallisticApp::configure_style(&ctx);
+
+    let mut app =
+        BallisticApp::new_with_options(None, None, None, Some(BallisticTheme::Light), None);
+    app.apply_active_theme(&ctx);
+
+    let mesh_key = app
+        .project_mut()
+        .create_tag(FourCC(*b"mesh"), FourCC(*b"act1"), "Map Actions Test Mesh")
+        .expect("create map actions test mesh");
+    let mesh_bytes = build_synthetic_mesh_bytes();
+    assert!(app.project_mut().replace_tag_data(mesh_key, mesh_bytes));
+    app.open_tab(&ctx, mesh_key);
+    let _ = run_virtual_frame(&ctx, &mut app, 0.0);
+
+    {
+        let session = app.mesh_session_mut(mesh_key).expect("mesh session");
+        let mut acts = Vec::new();
+        session.map_actions_add_new(&mut acts);
+        for kind in 0..=22i16 {
+            session.editable.map_actions.actions[0]
+                .parameters
+                .push(default_parameter(
+                    kind,
+                    FourCC([
+                        b'k',
+                        b'0',
+                        b'0' + (kind / 10) as u8,
+                        b'0' + (kind % 10) as u8,
+                    ]),
+                ));
+        }
+
+        session.bottom_drawer = MeshBottomDrawer::Details;
+        assert!(!session.is_map_actions_open());
+
+        session.open_map_actions_docked();
+        assert_eq!(session.bottom_drawer, MeshBottomDrawer::MapActions);
+        assert!(session.is_map_actions_open());
+        assert!(!session.map_actions_ui.popped_out);
+    }
+    let _ = run_virtual_frame(&ctx, &mut app, 0.5);
+
+    {
+        let session = app.mesh_session_mut(mesh_key).expect("mesh session");
+        session.open_map_actions_popout();
+        assert!(session.map_actions_ui.popped_out);
+        assert!(session.is_map_actions_open());
+        assert_eq!(session.bottom_drawer, MeshBottomDrawer::None);
+    }
+    let _ = run_virtual_frame(&ctx, &mut app, 1.0);
+
+    app.select_theme(&ctx, BallisticTheme::Dark);
+    {
+        let session = app.mesh_session_mut(mesh_key).expect("mesh session");
+        session.map_actions_ui.tab = MapActionsTab::ScriptText;
+    }
+    let _ = run_virtual_frame(&ctx, &mut app, 1.5);
+
+    {
+        let session = app.mesh_session_mut(mesh_key).expect("mesh session");
+        session.open_map_actions_docked();
+        assert!(!session.map_actions_ui.popped_out);
+        assert_eq!(session.bottom_drawer, MeshBottomDrawer::MapActions);
+        session.close_map_actions();
+        assert!(!session.is_map_actions_open());
+        assert_eq!(session.bottom_drawer, MeshBottomDrawer::None);
+    }
+    let _ = run_virtual_frame(&ctx, &mut app, 2.0);
+}

@@ -64,11 +64,14 @@ pub fn open(
 }
 
 fn make_dialog(data: &Postgame, res: &mut Resources) -> Option<Dialog> {
-    let (art_id, art, sequence) = match data.art.and_then(|id| Some((id, res.art(id)?))) {
+    let (art_id, art, sequence) = match data
+        .art
+        .and_then(|id| Some((id, res.art_of_plugins(&data.art_plugins, id)?)))
+    {
         Some((id, art)) => (id, art, i32::from(data.art_sequence)),
         None => (
             rules::FALLBACK_POST_ART,
-            res.art(rules::FALLBACK_POST_ART)?,
+            res.art_of_plugins(&data.art_plugins, rules::FALLBACK_POST_ART)?,
             0,
         ),
     };

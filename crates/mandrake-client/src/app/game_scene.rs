@@ -68,6 +68,16 @@ pub(crate) trait FrameScene: GameScene {
     fn shot_info(&self, size: (u32, u32)) -> crate::screenshot::ShotInfo;
 
     fn print_line(&mut self, _line: &str) {}
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn flush_last_recording(&mut self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn current_camera(&self) -> Option<[f32; 6]> {
+        None
+    }
 }
 
 pub(crate) struct Ended;

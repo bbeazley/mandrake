@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const STDERR_RING_CAPACITY: usize = 16 * 1024;
+pub const ENV_LAUNCHED_BY_LAUNCHER: &str = "MANDRAKE_LAUNCHED_BY_LAUNCHER";
 const MAX_STDERR_TAIL_LINES: usize = 30;
 const MAX_STDERR_TAIL_BYTES: usize = 4096;
 
@@ -180,6 +181,7 @@ impl LaunchCommand {
 pub struct LaunchOutcome {
     pub success: bool,
     pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
     pub stderr_tail: String,
     pub spawn_error: Option<String>,
 }
@@ -190,6 +192,48 @@ fn binary_name() -> &'static str {
     } else {
         "mandrake"
     }
+}
+
+fn launcher_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "mandrake-launcher.exe"
+    } else {
+        "mandrake-launcher"
+    }
+}
+
+pub fn resolve_mandrake_launcher_binary_from(sibling_exe: Option<&Path>) -> Option<PathBuf> {
+    let name = launcher_binary_name();
+    let exe = sibling_exe?;
+    let dir = exe.parent()?;
+    let sibling = dir.join(name);
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    if let Some(portable_dir) = crate::data_dirs::portable_dir_from_exe(exe) {
+        for app_name in ["Mandrake Launcher.app", "Mandrake.app"] {
+            let bundled = portable_dir
+                .join(app_name)
+                .join("Contents")
+                .join("MacOS")
+                .join(name);
+            if bundled.is_file() {
+                return Some(bundled);
+            }
+        }
+        if portable_dir != dir {
+            let beside_bundle = portable_dir.join(name);
+            if beside_bundle.is_file() {
+                return Some(beside_bundle);
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_mandrake_launcher_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    resolve_mandrake_launcher_binary_from(exe.as_deref())
 }
 
 pub fn resolve_mandrake_binary_from(
@@ -271,16 +315,25 @@ pub fn truncate_stderr_tail(stderr: &str) -> String {
 }
 
 pub fn run_mandrake_blocking(cmd: &LaunchCommand) -> LaunchOutcome {
-    let mut child = match Command::new(&cmd.program)
-        .args(&cmd.args)
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+    run_mandrake_blocking_with_env(cmd, &[])
+}
+
+pub fn run_mandrake_blocking_with_env(
+    cmd: &LaunchCommand,
+    extra_env: &[(&str, &str)],
+) -> LaunchOutcome {
+    let mut command = Command::new(&cmd.program);
+    command.args(&cmd.args).stderr(Stdio::piped());
+    for (key, val) in extra_env {
+        command.env(key, val);
+    }
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
             return LaunchOutcome {
                 success: false,
                 exit_code: None,
+                signal: None,
                 stderr_tail: String::new(),
                 spawn_error: Some(format!("Failed to launch {}: {e}", cmd.program.display())),
             };
@@ -296,9 +349,17 @@ pub fn run_mandrake_blocking(cmd: &LaunchCommand) -> LaunchOutcome {
     match child.wait() {
         Ok(status) => {
             let stderr_text = String::from_utf8_lossy(&stderr_buf);
+            #[cfg(unix)]
+            let signal = {
+                use std::os::unix::process::ExitStatusExt;
+                status.signal()
+            };
+            #[cfg(not(unix))]
+            let signal = None;
             LaunchOutcome {
                 success: status.success(),
                 exit_code: status.code(),
+                signal,
                 stderr_tail: truncate_stderr_tail(stderr_text.trim()),
                 spawn_error: None,
             }
@@ -306,6 +367,7 @@ pub fn run_mandrake_blocking(cmd: &LaunchCommand) -> LaunchOutcome {
         Err(e) => LaunchOutcome {
             success: false,
             exit_code: None,
+            signal: None,
             stderr_tail: String::new(),
             spawn_error: Some(format!("Failed while waiting for mandrake: {e}")),
         },
@@ -997,6 +1059,25 @@ mod tests {
     }
 
     #[test]
+    fn run_mandrake_blocking_with_env_sets_environment_variables() {
+        #[cfg(unix)]
+        {
+            let cmd = LaunchCommand {
+                program: PathBuf::from("sh"),
+                args: vec![
+                    OsString::from("-c"),
+                    OsString::from("echo \"FLAG=$MANDRAKE_LAUNCHED_BY_LAUNCHER\" >&2; exit 0"),
+                ],
+            };
+            let outcome = run_mandrake_blocking_with_env(&cmd, &[(ENV_LAUNCHED_BY_LAUNCHER, "1")]);
+            assert!(outcome.success);
+            assert_eq!(outcome.exit_code, Some(0));
+            assert_eq!(outcome.signal, None);
+            assert_eq!(outcome.stderr_tail, "FLAG=1");
+        }
+    }
+
+    #[test]
     fn applescript_escapes_quotes_backslashes_and_newlines() {
         let escaped = escape_applescript_string("path \"C:\\Users\\a\"\r\nline\t2\0");
         assert_eq!(escaped, "path \\\"C:\\\\Users\\\\a\\\"\\nline\\t2");
@@ -1069,6 +1150,53 @@ mod tests {
         assert_eq!(
             resolve_mandrake_binary_from(None, Some(&ballistic_exe), None),
             direct_sibling
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_mandrake_launcher_binary_finds_sibling_and_returns_none_when_missing() {
+        let root = unique_temp_dir("resolve-launcher");
+        let name = launcher_binary_name();
+        let mandrake_exe = root
+            .join("Mandrake.app")
+            .join("Contents")
+            .join("MacOS")
+            .join(binary_name());
+        fs::create_dir_all(mandrake_exe.parent().unwrap()).unwrap();
+        fs::write(&mandrake_exe, b"").unwrap();
+
+        assert_eq!(resolve_mandrake_launcher_binary_from(None), None);
+        assert_eq!(
+            resolve_mandrake_launcher_binary_from(Some(&mandrake_exe)),
+            None
+        );
+
+        let beside_bundle = root.join(name);
+        fs::write(&beside_bundle, b"").unwrap();
+        assert_eq!(
+            resolve_mandrake_launcher_binary_from(Some(&mandrake_exe)),
+            Some(beside_bundle)
+        );
+
+        let bundled_launcher = root
+            .join("Mandrake Launcher.app")
+            .join("Contents")
+            .join("MacOS")
+            .join(name);
+        fs::create_dir_all(bundled_launcher.parent().unwrap()).unwrap();
+        fs::write(&bundled_launcher, b"").unwrap();
+        assert_eq!(
+            resolve_mandrake_launcher_binary_from(Some(&mandrake_exe)),
+            Some(bundled_launcher)
+        );
+
+        let direct_sibling = mandrake_exe.parent().unwrap().join(name);
+        fs::write(&direct_sibling, b"").unwrap();
+        assert_eq!(
+            resolve_mandrake_launcher_binary_from(Some(&mandrake_exe)),
+            Some(direct_sibling)
         );
 
         let _ = fs::remove_dir_all(&root);

@@ -1,9 +1,10 @@
 use crate::app::frame_budget::{FrameClock, GpuTimer, Lap, lap};
 use crate::effects::{
-    lightning_billboards, lightning_overlays, local_projectile_billboards_from_surfaces,
-    local_projectile_overlays_from_surfaces, particle_billboards,
+    lightning_billboards, lightning_overlays, local_mirror_surfaces_from_into,
+    local_non_mirror_surfaces_from_into, local_projectile_billboards_from_surfaces_into,
+    local_projectile_overlays_from_surfaces_into, particle_billboards,
 };
-use crate::effects::{lightning_surfaces, local_surfaces_from};
+use crate::effects::{lightning_surfaces, local_surfaces_from_into};
 use crate::fog::MapFog;
 use crate::interface_state::InterfaceView;
 use crate::lightning_draw::LightningSurfaces;
@@ -17,8 +18,10 @@ use crate::overlays::{MoveGesture, band_rectangle_overlays, facing_gesture_arrow
 use crate::particles::ParticleField;
 use crate::projectile_local::LocalProjectiles;
 use crate::projectile_local::LocalSurface;
-use crate::region_view::frame_view_parts;
-use crate::region_view::{mark_region_models, retain_region_objects};
+use crate::region_view::{
+    billboard_in_region, frame_view_parts, mark_region_models, object_cell_in_region,
+    retain_region_objects_from,
+};
 use crate::render_passes::{
     ModelDraw, SceneLighting, SpriteAtlases, WorldDraws, WorldFiltering, WorldLook, WorldPasses,
     WorldTargets, encode_world, finish_sprites, world_uniforms,
@@ -27,7 +30,7 @@ use crate::scenery_billboards::ObjectShadow;
 use crate::sprite_manager::ClientSpriteManager;
 use crate::ui_scale::{Sampling, UiFilter};
 use crate::unit_anim::UnitAnimator;
-use crate::unit_billboards::generate_unit_billboards_with_fire;
+use crate::unit_billboards::{UnitShadowCache, generate_unit_billboards_into};
 use crate::world_view::{ClientRules, WorldView};
 use mandrake_common::LocalRandom;
 use mandrake_render::fire::{FireDistortion, FireEmber, FireShading};
@@ -53,6 +56,7 @@ struct Myth2Frame<'a> {
     lightning: &'a LightningSurfaces,
     local_overlays: &'a [LocalSurface],
     local_sprites: &'a [LocalSurface],
+    local_non_mirror_len: usize,
     models: &'a [ModelInstance],
 }
 
@@ -94,12 +98,15 @@ pub(crate) fn assemble_world(
 fn myth2_sprites(
     f: &Myth2Frame<'_>,
     mut objects: Vec<BillboardInstance>,
+    scenery_prefiltered_len: usize,
     mut shadows: Vec<ObjectShadow>,
+    caches: &mut Myth2FrameCaches,
 ) -> (WorldLists, Vec<ObjectShadow>) {
     let (region_view, view_region) = f.region;
     let fraction = f.v.animator.fraction();
     let aspect = f.v.size.0 as f32 / f.v.size.1 as f32;
-    let (units, unit_shadows) = generate_unit_billboards_with_fire(
+    let media_revision = caches.media_revision;
+    generate_unit_billboards_into(
         f.v.mesh_tag,
         f.v.world,
         f.v.camera,
@@ -109,17 +116,25 @@ fn myth2_sprites(
         f.v.interface,
         view_region,
         f.v.fire_enhanced,
+        Some(&mut caches.unit_shadows),
+        media_revision,
+        &mut objects,
+        &mut shadows,
     );
-    objects.extend(units);
-    shadows.extend(unit_shadows);
-    shadows.extend(local_projectile_overlays_from_surfaces(
+    local_projectile_overlays_from_surfaces_into(
         f.local_overlays,
         f.sprite_mgr,
         f.v.camera,
         f.v.mesh_tag,
-    ));
+        &mut shadows,
+    );
     shadows.extend(lightning_overlays(f.lightning, f.sprite_mgr, f.v.sim));
-    retain_region_objects(&mut objects, view_region, f.v.mesh_tag);
+    retain_region_objects_from(
+        &mut objects,
+        scenery_prefiltered_len,
+        view_region,
+        f.v.mesh_tag,
+    );
     objects.extend(
         f.sprite_mgr
             .marker_billboards(f.v.markers, f.v.local_time, f.v.sim),
@@ -145,15 +160,18 @@ fn myth2_sprites(
         ),
         _ => Vec::new(),
     };
+    let local_projectiles = build_local_projectile_billboards(
+        f.local_sprites,
+        f.local_non_mirror_len,
+        f.sprite_mgr,
+        f.v.camera,
+        f.v.mesh_tag,
+        f.v.fire_enhanced,
+        caches,
+    );
     let lists = WorldLists {
         objects,
-        local_projectiles: local_projectile_billboards_from_surfaces(
-            f.local_sprites,
-            f.sprite_mgr,
-            f.v.camera,
-            f.v.mesh_tag,
-            f.v.fire_enhanced,
-        ),
+        local_projectiles,
         lightning: lightning_billboards(
             f.lightning,
             f.sprite_mgr,
@@ -357,6 +375,75 @@ impl<'a> WorldFrame<'a> {
     }
 }
 
+fn build_local_projectile_billboards(
+    local_sprites: &[LocalSurface],
+    non_mirror_len: usize,
+    sprite_mgr: &ClientSpriteManager,
+    camera: &Camera,
+    mesh_tag: &MeshTag,
+    fire_enhanced: bool,
+    caches: &mut Myth2FrameCaches,
+) -> Vec<BillboardInstance> {
+    if local_sprites.is_empty() {
+        return Vec::new();
+    }
+    let non_mirror = &local_sprites[..non_mirror_len];
+    let mirror = &local_sprites[non_mirror_len..];
+    let mut out = Vec::with_capacity(local_sprites.len());
+    if !non_mirror.is_empty() {
+        local_projectile_billboards_from_surfaces_into(
+            non_mirror,
+            sprite_mgr,
+            camera,
+            mesh_tag,
+            fire_enhanced,
+            &mut out,
+        );
+    }
+    if !mirror.is_empty() {
+        let axes_bits = caches.mirror_billboards_velocity_aligned.then(|| {
+            let (r, u, f) = camera.view_axes();
+            [
+                r.map(f32::to_bits),
+                u.map(f32::to_bits),
+                f.map(f32::to_bits),
+            ]
+        });
+        let key = MirrorBillboardsKey {
+            surfaces_version: caches.mirror_surfaces_version,
+            fire_enhanced,
+            axes_bits,
+        };
+        if caches.mirror_billboards_key != Some(key) {
+            caches.mirror_billboards.clear();
+            let used_vel = local_projectile_billboards_from_surfaces_into(
+                mirror,
+                sprite_mgr,
+                camera,
+                mesh_tag,
+                fire_enhanced,
+                &mut caches.mirror_billboards,
+            );
+            caches.mirror_billboards_velocity_aligned = used_vel;
+            let stored_axes = used_vel.then(|| {
+                let (r, u, f) = camera.view_axes();
+                [
+                    r.map(f32::to_bits),
+                    u.map(f32::to_bits),
+                    f.map(f32::to_bits),
+                ]
+            });
+            caches.mirror_billboards_key = Some(MirrorBillboardsKey {
+                surfaces_version: caches.mirror_surfaces_version,
+                fire_enhanced,
+                axes_bits: stored_axes,
+            });
+        }
+        out.extend_from_slice(&caches.mirror_billboards);
+    }
+    out
+}
+
 fn combined_scenery_lights(
     static_lights: &[mandrake_render::PointLight],
     scenery_shadows: &[ObjectShadow],
@@ -369,6 +456,281 @@ fn combined_scenery_lights(
     lights
 }
 
+#[derive(Default)]
+pub(crate) struct StaticSceneryIndex {
+    cell_height: i32,
+    row_offsets: Vec<u32>,
+    entries: Vec<(i16, u32)>,
+    always_visible: Vec<u32>,
+    out_of_bounds: Vec<(i32, i32, u32)>,
+}
+
+impl StaticSceneryIndex {
+    pub(crate) fn build(
+        billboards: &[BillboardInstance],
+        cell_width: u16,
+        cell_height: u16,
+    ) -> Self {
+        use mandrake_view::billboard::{
+            BILLBOARD_FLAG_CONNECTOR, BILLBOARD_FLAG_FACING_ARROW, BILLBOARD_FLAG_SCREEN_OVERLAY,
+        };
+        let ch = i32::from(cell_height);
+        let frame = mandrake_view::model_surfaces::WorldFrame::new(cell_width, cell_height);
+        let mut counts = vec![0u32; ch as usize];
+        let mut always_visible = Vec::new();
+        let mut out_of_bounds = Vec::new();
+        let mut in_bounds_count = 0usize;
+
+        for (i, b) in billboards.iter().enumerate() {
+            if b.flags
+                & (BILLBOARD_FLAG_CONNECTOR
+                    | BILLBOARD_FLAG_FACING_ARROW
+                    | BILLBOARD_FLAG_SCREEN_OVERLAY)
+                != 0
+            {
+                always_visible.push(i as u32);
+                continue;
+            }
+            let e = frame.to_engine(b.position);
+            let col = e[0].floor() as i32 >> 9;
+            let row = e[1].floor() as i32 >> 9;
+            if row >= 0 && row < ch && i16::try_from(col).is_ok() {
+                counts[row as usize] += 1;
+                in_bounds_count += 1;
+            } else {
+                out_of_bounds.push((col, row, i as u32));
+            }
+        }
+
+        let mut row_offsets = Vec::with_capacity(ch as usize + 1);
+        let mut running = 0u32;
+        for &c in &counts {
+            row_offsets.push(running);
+            running += c;
+        }
+        row_offsets.push(running);
+
+        let mut cursor = row_offsets[..ch as usize].to_vec();
+        let mut entries = vec![(0i16, 0u32); in_bounds_count];
+        for (i, b) in billboards.iter().enumerate() {
+            if b.flags
+                & (BILLBOARD_FLAG_CONNECTOR
+                    | BILLBOARD_FLAG_FACING_ARROW
+                    | BILLBOARD_FLAG_SCREEN_OVERLAY)
+                != 0
+            {
+                continue;
+            }
+            let e = frame.to_engine(b.position);
+            let col = e[0].floor() as i32 >> 9;
+            let row = e[1].floor() as i32 >> 9;
+            if row >= 0
+                && row < ch
+                && let Ok(col16) = i16::try_from(col)
+            {
+                let pos = cursor[row as usize] as usize;
+                entries[pos] = (col16, i as u32);
+                cursor[row as usize] += 1;
+            }
+        }
+
+        Self {
+            cell_height: ch,
+            row_offsets,
+            entries,
+            always_visible,
+            out_of_bounds,
+        }
+    }
+
+    pub(crate) fn collect_visible_indices(&self, region: &ViewRegion, out: &mut Vec<u32>) {
+        out.clear();
+        out.extend_from_slice(&self.always_visible);
+        if self.cell_height > 0 && !self.row_offsets.is_empty() {
+            let r0 = region.first_row.max(0);
+            let r1 = region.last_row.min(self.cell_height);
+            for row in r0..r1 {
+                let Some((first, last)) = region.span(row) else {
+                    continue;
+                };
+                let start = self.row_offsets[row as usize] as usize;
+                let end = self.row_offsets[row as usize + 1] as usize;
+                for &(col, idx) in &self.entries[start..end] {
+                    if col >= first && col <= last {
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+        for &(col, row, idx) in &self.out_of_bounds {
+            if object_cell_in_region(region, col, row) {
+                out.push(idx);
+            }
+        }
+        out.sort_unstable();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewRegionCacheKey {
+    target: [u32; 3],
+    distance: u32,
+    yaw: u32,
+    pitch: u32,
+    fov_y: u32,
+    principal_offset_y: u32,
+    near: u32,
+    far: u32,
+    size: (u32, u32),
+    bars: (i32, i32),
+    local_time: i32,
+    sim_tick: u32,
+    media_ptr: usize,
+    media_revision: u64,
+    mesh_id: mandrake_common::FourCC,
+}
+
+impl ViewRegionCacheKey {
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        camera: &Camera,
+        mesh_tag: &MeshTag,
+        media_ptr: usize,
+        media_revision: u64,
+        size: (u32, u32),
+        bars: (i32, i32),
+        local_time: i32,
+        sim_tick: u32,
+    ) -> Self {
+        Self {
+            target: camera.target.map(f32::to_bits),
+            distance: camera.distance.to_bits(),
+            yaw: camera.yaw.to_bits(),
+            pitch: camera.pitch.to_bits(),
+            fov_y: camera.fov_y.to_bits(),
+            principal_offset_y: camera.principal_offset_y.to_bits(),
+            near: camera.near.to_bits(),
+            far: camera.far.to_bits(),
+            size,
+            bars,
+            local_time,
+            sim_tick,
+            media_ptr,
+            media_revision,
+            mesh_id: mesh_tag.mesh_id,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MirrorSurfacesKey {
+    local_ptr: usize,
+    local_gen: u64,
+    sim_tick: u32,
+    mirrors_len: usize,
+    media_ptr: usize,
+    media_revision: u64,
+    half_tick_shape: bool,
+    fraction: Option<i32>,
+    eye: Option<[i32; 3]>,
+    region_version: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MirrorBillboardsKey {
+    surfaces_version: u64,
+    fire_enhanced: bool,
+    axes_bits: Option<[[u32; 3]; 3]>,
+}
+
+#[derive(Default)]
+pub(crate) struct Myth2FrameCaches {
+    view_region_key: Option<ViewRegionCacheKey>,
+    pub(crate) view_region_version: u64,
+    view_region: Option<(RegionView, ViewRegion)>,
+    visible_static_key: Option<(u64, u64, u64)>,
+    visible_static: Vec<BillboardInstance>,
+    visible_indices_scratch: Vec<u32>,
+    local_surfaces_scratch: Vec<LocalSurface>,
+    local_overlays_scratch: Vec<LocalSurface>,
+    mirror_surfaces_key: Option<MirrorSurfacesKey>,
+    mirror_surfaces_version: u64,
+    mirror_surfaces: Vec<LocalSurface>,
+    mirror_billboards_key: Option<MirrorBillboardsKey>,
+    mirror_billboards_velocity_aligned: bool,
+    mirror_billboards: Vec<BillboardInstance>,
+    unit_shadows: UnitShadowCache,
+    pub(crate) media_revision: u64,
+}
+
+impl Myth2FrameCaches {
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_view_parts(
+        &mut self,
+        camera: &Camera,
+        mesh_tag: &MeshTag,
+        map_media: Option<&crate::media::MapMedia>,
+        size: (u32, u32),
+        bars: (i32, i32),
+        local_time: i32,
+        sim_tick: u32,
+    ) -> Option<(RegionView, ViewRegion)> {
+        let media_ptr = map_media.map_or(0, |m| m as *const _ as usize);
+        let key = ViewRegionCacheKey::of(
+            camera,
+            mesh_tag,
+            media_ptr,
+            self.media_revision,
+            size,
+            bars,
+            local_time,
+            sim_tick,
+        );
+        if self.view_region_key != Some(key) {
+            self.view_region =
+                frame_view_parts(camera, mesh_tag, map_media, size, bars, local_time);
+            self.view_region_key = Some(key);
+            self.view_region_version = self.view_region_version.wrapping_add(1);
+        }
+        self.view_region.clone()
+    }
+
+    fn visible_static_billboards<'a>(
+        &'a mut self,
+        static_all: &[BillboardInstance],
+        static_index: &StaticSceneryIndex,
+        static_gen: u64,
+        static_ripples_gen: u64,
+        region: &ViewRegion,
+    ) -> &'a [BillboardInstance] {
+        let key = (self.view_region_version, static_gen, static_ripples_gen);
+        if self.visible_static_key != Some(key) {
+            static_index.collect_visible_indices(region, &mut self.visible_indices_scratch);
+            self.visible_static.clear();
+            self.visible_static
+                .reserve(self.visible_indices_scratch.len());
+            for &idx in &self.visible_indices_scratch {
+                self.visible_static.push(static_all[idx as usize]);
+            }
+            self.visible_static_key = Some(key);
+        }
+        &self.visible_static
+    }
+}
+
+pub(crate) enum FrameScenery<'a> {
+    Direct(Vec<BillboardInstance>, Vec<ObjectShadow>),
+    Staged {
+        static_all: &'a [BillboardInstance],
+        static_index: &'a StaticSceneryIndex,
+        static_gen: u64,
+        static_ripples_gen: u64,
+        dynamic_billboards: &'a [BillboardInstance],
+        dynamic_shadows: &'a [ObjectShadow],
+        scratch: Vec<BillboardInstance>,
+    },
+}
+
 pub(crate) struct Myth2World<'a> {
     pub(crate) region_view: Option<RegionView>,
     pub(crate) view_region: Option<ViewRegion>,
@@ -378,43 +740,150 @@ pub(crate) struct Myth2World<'a> {
 }
 
 impl<'a> Myth2World<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         v: &Myth2View<'_>,
         gpu: &mut Myth2Gpu<'_, 'a>,
-        (scenery, scenery_shadows): (Vec<BillboardInstance>, Vec<ObjectShadow>),
+        scenery: FrameScenery<'_>,
+        caches: &mut Myth2FrameCaches,
         lightning_random: &mut LocalRandom,
         clock: &mut Option<FrameClock>,
         landscape: impl FnOnce(Vec<ObjectShadow>),
     ) -> Self {
         let sprite_mgr = gpu.sprite_mgr;
-        let (region_view, view_region) = frame_view_parts(
-            v.camera,
-            v.mesh_tag,
-            sprite_mgr.scenery_objects.media.as_deref(),
-            v.size,
-            v.bars,
-            v.local_time,
-        )
-        .unzip();
-        let local_surfaces = |region| {
-            v.local_projectiles.map_or_else(Vec::new, |local| {
-                local_surfaces_from(
-                    local,
-                    sprite_mgr,
-                    v.sim,
-                    (v.camera, v.mesh_tag),
-                    region,
-                    v.animator.fraction(),
-                )
-            })
-        };
-        let local_sprites = local_surfaces(view_region.as_ref());
-        let local_overlays = match v.local_overlays {
-            LocalOverlays::InRegion => None,
-            LocalOverlays::Whole if sprite_mgr.local_projectile_sprites.has_overlays() => {
-                Some(local_surfaces(None))
+        let (region_view, view_region) = caches
+            .resolve_view_parts(
+                v.camera,
+                v.mesh_tag,
+                sprite_mgr.scenery_objects.media.as_deref(),
+                v.size,
+                v.bars,
+                v.local_time,
+                v.sim.current_tick,
+            )
+            .unzip();
+        let (scenery_billboards, scenery_prefiltered_len, scenery_shadows) = match scenery {
+            FrameScenery::Direct(billboards, shadows) => (billboards, 0, shadows),
+            FrameScenery::Staged {
+                static_all,
+                static_index,
+                static_gen,
+                static_ripples_gen,
+                dynamic_billboards,
+                dynamic_shadows,
+                mut scratch,
+            } => {
+                scratch.clear();
+                let prefiltered_len = if let Some(region) = view_region.as_ref() {
+                    let vis_static = caches.visible_static_billboards(
+                        static_all,
+                        static_index,
+                        static_gen,
+                        static_ripples_gen,
+                        region,
+                    );
+                    scratch.extend_from_slice(vis_static);
+                    let world_frame = mandrake_view::model_surfaces::WorldFrame::new(
+                        v.mesh_tag.cell_width,
+                        v.mesh_tag.cell_height,
+                    );
+                    for b in dynamic_billboards {
+                        if billboard_in_region(b, region, &world_frame) {
+                            scratch.push(*b);
+                        }
+                    }
+                    scratch.len()
+                } else {
+                    scratch.extend_from_slice(static_all);
+                    scratch.extend_from_slice(dynamic_billboards);
+                    0
+                };
+                (scratch, prefiltered_len, dynamic_shadows.to_vec())
             }
-            LocalOverlays::Whole => Some(Vec::new()),
+        };
+        let mut local_sprites = std::mem::take(&mut caches.local_surfaces_scratch);
+        local_sprites.clear();
+        let mut local_non_mirror_len = 0usize;
+        if let Some(local) = v.local_projectiles {
+            let fraction = v.animator.fraction();
+            local_non_mirror_surfaces_from_into(
+                local,
+                sprite_mgr,
+                v.sim,
+                (v.camera, v.mesh_tag),
+                view_region.as_ref(),
+                fraction,
+                &mut local_sprites,
+            );
+            local_non_mirror_len = local_sprites.len();
+            let traits = local.mirror_surface_traits(&v.sim.engine.fire.groups);
+            if traits.has_mirrors {
+                let media_ptr = sprite_mgr
+                    .scenery_objects
+                    .media
+                    .as_deref()
+                    .map_or(0, |m| m as *const _ as usize);
+                let eye = traits.depends_on_eye.then(|| {
+                    let frame = mandrake_view::model_surfaces::WorldFrame::new(
+                        v.mesh_tag.cell_width,
+                        v.mesh_tag.cell_height,
+                    );
+                    frame.to_engine(v.camera.eye_position()).map(|c| c as i32)
+                });
+                let key = MirrorSurfacesKey {
+                    local_ptr: local as *const LocalProjectiles as usize,
+                    local_gen: local.generation(),
+                    sim_tick: v.sim.current_tick,
+                    mirrors_len: v.sim.engine.fire.groups.len(),
+                    media_ptr,
+                    media_revision: caches.media_revision,
+                    half_tick_shape: crate::object_history::shows_history_shape(fraction),
+                    fraction: traits.varies_with_fraction.then_some(fraction),
+                    eye,
+                    region_version: (traits.uses_region && view_region.is_some())
+                        .then_some(caches.view_region_version),
+                };
+                if caches.mirror_surfaces_key != Some(key) {
+                    caches.mirror_surfaces.clear();
+                    local_mirror_surfaces_from_into(
+                        local,
+                        sprite_mgr,
+                        v.sim,
+                        (v.camera, v.mesh_tag),
+                        view_region.as_ref(),
+                        fraction,
+                        &mut caches.mirror_surfaces,
+                    );
+                    caches.mirror_surfaces_key = Some(key);
+                    caches.mirror_surfaces_version = caches.mirror_surfaces_version.wrapping_add(1);
+                }
+                local_sprites.extend_from_slice(&caches.mirror_surfaces);
+            }
+        }
+        let mut local_overlays_buf = std::mem::take(&mut caches.local_overlays_scratch);
+        local_overlays_buf.clear();
+        let has_whole_overlays = match v.local_overlays {
+            LocalOverlays::InRegion => false,
+            LocalOverlays::Whole if sprite_mgr.local_projectile_sprites.has_overlays() => {
+                if let Some(local) = v.local_projectiles {
+                    local_surfaces_from_into(
+                        local,
+                        sprite_mgr,
+                        v.sim,
+                        (v.camera, v.mesh_tag),
+                        None,
+                        v.animator.fraction(),
+                        &mut local_overlays_buf,
+                    );
+                }
+                true
+            }
+            LocalOverlays::Whole => true,
+        };
+        let local_overlays_slice: &[LocalSurface] = if has_whole_overlays {
+            &local_overlays_buf
+        } else {
+            &local_sprites
         };
         let lightning = lightning_surfaces(
             sprite_mgr,
@@ -509,13 +978,20 @@ impl<'a> Myth2World<'a> {
                 sprite_mgr,
                 region: (region_view.as_ref(), view_region.as_ref()),
                 lightning: &lightning,
-                local_overlays: local_overlays.as_deref().unwrap_or(&local_sprites),
+                local_overlays: local_overlays_slice,
                 local_sprites: &local_sprites,
+                local_non_mirror_len,
                 models: gpu.model_instances,
             },
-            scenery,
+            scenery_billboards,
+            scenery_prefiltered_len,
             scenery_shadows,
+            caches,
         );
+        local_sprites.clear();
+        caches.local_surfaces_scratch = local_sprites;
+        local_overlays_buf.clear();
+        caches.local_overlays_scratch = local_overlays_buf;
         let feed = WorldFeed {
             rules: &ClientRules::MYTH2,
             camera: v.camera,
@@ -798,6 +1274,187 @@ mod tests {
                 ],
                 color: [1.0, 0.65, 0.2, 1.35],
             }
+        );
+    }
+
+    fn test_mesh_tag(cell_width: u16, cell_height: u16) -> MeshTag {
+        let tag = mandrake_common::FourCC::new(*b"test");
+        MeshTag {
+            mesh_id: tag,
+            landscape_tag: tag,
+            media_tag: mandrake_common::FourCC::new(*b"    "),
+            submesh_w: 1,
+            submesh_h: 1,
+            cell_width,
+            cell_height,
+            total_cells: u32::from(cell_width) * u32::from(cell_height),
+            mesh_offset: 0,
+            mesh_size: 0,
+            cells: Vec::new(),
+            palette_count: 0,
+            palette_offset: 0,
+            marker_count: 0,
+            marker_offset: 0,
+            palettes: Vec::new(),
+            markers: Vec::new(),
+            string_list_tag: None,
+            overhead_tag: None,
+            pregame_story_tag: None,
+            postgame_tag: None,
+            next_mesh_id: None,
+            landscape_shading: Default::default(),
+            reverb: None,
+        }
+    }
+
+    #[test]
+    fn static_scenery_index_matches_retain_region_objects_and_preserves_order() {
+        let mesh = test_mesh_tag(64, 64);
+        let frame = mandrake_view::model_surfaces::WorldFrame::new(64, 64);
+        let make = |col: i32, row: i32, flags: u32, id: f32| {
+            let mut b = BillboardInstance {
+                position: frame.from_engine([
+                    (col << 9) as f32 + 128.0,
+                    (row << 9) as f32 + 128.0,
+                    0.0,
+                ]),
+                flags,
+                ..Default::default()
+            };
+            b.tint[0] = id;
+            b
+        };
+        let all = vec![
+            make(5, 10, 0, 1.0),
+            make(30, 12, 0, 2.0),
+            make(
+                60,
+                60,
+                mandrake_view::billboard::BILLBOARD_FLAG_CONNECTOR,
+                3.0,
+            ),
+            make(12, 12, 0, 4.0),
+            make(-2, 11, 0, 5.0),
+            make(11, 11, 0, 6.0),
+            make(
+                2,
+                2,
+                mandrake_view::billboard::BILLBOARD_FLAG_SCREEN_OVERLAY,
+                7.0,
+            ),
+            make(15, 10, 0, 8.0),
+        ];
+        let index = StaticSceneryIndex::build(&all, 64, 64);
+        let region_a = ViewRegion {
+            first_row: 10,
+            last_row: 13,
+            rect_last_row: 13,
+            spans: vec![(5, 15), (10, 14), (10, 20)],
+            built: Vec::new(),
+        };
+        let region_b = ViewRegion {
+            first_row: 12,
+            last_row: 13,
+            rect_last_row: 13,
+            spans: vec![(25, 35)],
+            built: Vec::new(),
+        };
+
+        let mut indices = Vec::new();
+        for region in [&region_a, &region_b] {
+            index.collect_visible_indices(region, &mut indices);
+            let indexed: Vec<BillboardInstance> =
+                indices.iter().map(|&i| all[i as usize]).collect();
+            let mut expected = all.clone();
+            crate::region_view::retain_region_objects(&mut expected, Some(region), &mesh);
+            assert_eq!(indexed, expected);
+        }
+    }
+
+    #[test]
+    fn visible_static_cache_invalidates_on_scenery_ripples_and_region_changes() {
+        let frame = mandrake_view::model_surfaces::WorldFrame::new(32, 32);
+        let mut b0 = BillboardInstance {
+            position: frame.from_engine([(4 << 9) as f32 + 10.0, (4 << 9) as f32 + 10.0, 0.0]),
+            ..Default::default()
+        };
+        b0.tint[0] = 1.0;
+        let mut b1 = BillboardInstance {
+            position: frame.from_engine([(20 << 9) as f32 + 10.0, (20 << 9) as f32 + 10.0, 0.0]),
+            ..Default::default()
+        };
+        b1.tint[0] = 2.0;
+        let mut all = vec![b0, b1];
+        let mut index = StaticSceneryIndex::build(&all, 32, 32);
+        let region = ViewRegion {
+            first_row: 4,
+            last_row: 5,
+            rect_last_row: 5,
+            spans: vec![(3, 6)],
+            built: Vec::new(),
+        };
+        let mut caches = Myth2FrameCaches::default();
+
+        let first = caches
+            .visible_static_billboards(&all, &index, 0, 0, &region)
+            .to_vec();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].tint[0], 1.0);
+
+        all[0].media[2] = 0.75;
+        let stale_if_same_gen = caches
+            .visible_static_billboards(&all, &index, 0, 0, &region)
+            .to_vec();
+        assert_eq!(stale_if_same_gen[0].media[2], 0.0);
+
+        let updated_ripple = caches
+            .visible_static_billboards(&all, &index, 0, 1, &region)
+            .to_vec();
+        assert_eq!(updated_ripple[0].media[2], 0.75);
+
+        all.remove(0);
+        index = StaticSceneryIndex::build(&all, 32, 32);
+        let after_destroy = caches
+            .visible_static_billboards(&all, &index, 1, 1, &region)
+            .to_vec();
+        assert!(after_destroy.is_empty());
+
+        caches.view_region_version = 1;
+        let panned = ViewRegion {
+            first_row: 20,
+            last_row: 21,
+            rect_last_row: 21,
+            spans: vec![(18, 22)],
+            built: Vec::new(),
+        };
+        let after_pan = caches
+            .visible_static_billboards(&all, &index, 1, 1, &panned)
+            .to_vec();
+        assert_eq!(after_pan.len(), 1);
+        assert_eq!(after_pan[0].tint[0], 2.0);
+    }
+
+    #[test]
+    fn view_region_cache_key_distinguishes_camera_tick_and_media_changes() {
+        let mesh = test_mesh_tag(64, 64);
+        let cam = Camera::new([0.0, 0.0, 0.0], 12.0, 0.5, 0.7);
+        let base = ViewRegionCacheKey::of(&cam, &mesh, 100, 0, (1280, 720), (32, 32), 10, 5);
+        assert_eq!(
+            base,
+            ViewRegionCacheKey::of(&cam, &mesh, 100, 0, (1280, 720), (32, 32), 10, 5)
+        );
+        let turned = Camera::new([0.0, 0.0, 0.0], 12.0, 0.6, 0.7);
+        assert_ne!(
+            base,
+            ViewRegionCacheKey::of(&turned, &mesh, 100, 0, (1280, 720), (32, 32), 10, 5)
+        );
+        assert_ne!(
+            base,
+            ViewRegionCacheKey::of(&cam, &mesh, 100, 0, (1280, 720), (32, 32), 12, 6)
+        );
+        assert_ne!(
+            base,
+            ViewRegionCacheKey::of(&cam, &mesh, 100, 1, (1280, 720), (32, 32), 10, 5)
         );
     }
 }

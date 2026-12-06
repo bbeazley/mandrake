@@ -1643,6 +1643,7 @@ impl Session {
             screen: Postgame {
                 report,
                 art: Some(choice.art),
+                art_plugins: self.game.plugins.clone(),
                 art_sequence: choice.art_sequence,
                 ambient: Some(choice.ambient),
                 exits: choice.exits,

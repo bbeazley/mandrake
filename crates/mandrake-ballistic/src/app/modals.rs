@@ -57,7 +57,10 @@ impl BallisticApp {
 
                         if let Some(msg) = error {
                             ui.add_space(4.0);
-                            ui.label(RichText::new(msg.as_str()).color(Color32::LIGHT_RED));
+                            ui.label(
+                                RichText::new(msg.as_str())
+                                    .color(BallisticPalette::for_ui(ui).status_error_text),
+                            );
                         }
                         let is_mesh = MVP_CREATABLE_GROUPS
                             .get(*group_index)
@@ -149,7 +152,10 @@ impl BallisticApp {
 
                         if let Some(msg) = error {
                             ui.add_space(4.0);
-                            ui.label(RichText::new(msg.as_str()).color(Color32::LIGHT_RED));
+                            ui.label(
+                                RichText::new(msg.as_str())
+                                    .color(BallisticPalette::for_ui(ui).status_error_text),
+                            );
                         }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
@@ -227,7 +233,10 @@ impl BallisticApp {
 
                         if let Some(msg) = error {
                             ui.add_space(4.0);
-                            ui.label(RichText::new(msg.as_str()).color(Color32::LIGHT_RED));
+                            ui.label(
+                                RichText::new(msg.as_str())
+                                    .color(BallisticPalette::for_ui(ui).status_error_text),
+                            );
                         }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
@@ -367,7 +376,10 @@ impl BallisticApp {
 
                         if let Some(msg) = error {
                             ui.add_space(4.0);
-                            ui.label(RichText::new(msg.as_str()).color(Color32::LIGHT_RED));
+                            ui.label(
+                                RichText::new(msg.as_str())
+                                    .color(BallisticPalette::for_ui(ui).status_error_text),
+                            );
                         }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {

@@ -250,13 +250,14 @@ impl Simulation {
                     w.ally_with_team(a, b, !allied);
                 }
             }
+            CommandPayload::Inventory(inv) => {
+                self.execute_inventory(inv, player);
+            }
+            CommandPayload::InventoryDrop(drop) => {
+                self.execute_inventory_drop(drop, player);
+            }
             _ => {
                 let (site, name) = match c.command_type.to_u8() {
-                    17 => (draw_site::COMMAND_INVENTORY, "INVENTORY (sub_502750)"),
-                    18 => (
-                        draw_site::COMMAND_INVENTORY_DROP,
-                        "INVENTORY_DROP (sub_5061e0)",
-                    ),
                     19 => (draw_site::COMMAND_TYPE_19, "type 19 (sub_503490)"),
                     20 => (draw_site::COMMAND_TYPE_20, "type 20 (sub_502ed0)"),
                     21 | 23 | 24 | 0x1c.. => return,
@@ -271,6 +272,57 @@ impl Simulation {
                 ));
             }
         }
+    }
+
+    fn execute_inventory(&mut self, inv: &mandrake_rec::InventoryCommand, player: i16) {
+        let time = self.current_tick as i32;
+        let mut rng_state = std::mem::take(&mut self.rng);
+        let mut sites = std::mem::take(&mut self.engine_sites);
+        self.lend_objects();
+        let r = self.with_lent_movers(|w| {
+            let mut rng = engine_rng::EngineRng {
+                rng: &mut rng_state,
+                sites: &mut sites,
+            };
+            w.execute_inventory_command(
+                &inv.unit_ids,
+                inv.projectile_definition,
+                inv.slot,
+                player,
+                &mut rng,
+                time,
+            )
+        });
+        self.return_objects();
+        self.rng = rng_state;
+        self.engine_sites = sites;
+        self.after_engine_command(r);
+    }
+
+    fn execute_inventory_drop(&mut self, drop: &mandrake_rec::InventoryDropCommand, player: i16) {
+        let time = self.current_tick as i32;
+        let mut rng_state = std::mem::take(&mut self.rng);
+        let mut sites = std::mem::take(&mut self.engine_sites);
+        self.lend_objects();
+        let r = self.with_lent_movers(|w| {
+            let mut rng = engine_rng::EngineRng {
+                rng: &mut rng_state,
+                sites: &mut sites,
+            };
+            w.execute_inventory_drop_command(
+                &drop.unit_ids,
+                drop.projectile_definition,
+                drop.slot,
+                player,
+                &mut rng,
+                time,
+            )
+        });
+        self.return_objects();
+        self.drain_engine_launched_groups(self.current_tick);
+        self.rng = rng_state;
+        self.engine_sites = sites;
+        self.after_engine_command(r);
     }
 
     fn execute_rename(&mut self, c: &CommandPacket, player: i16) {
@@ -324,6 +376,7 @@ impl Simulation {
     }
 
     fn execute_drop_player(&mut self, player: i16) {
+        let before_ids = self.snapshot_live_monster_ids();
         let mut rng_state = std::mem::take(&mut self.rng);
         let mut sites = std::mem::take(&mut self.engine_sites);
         self.lend_objects();
@@ -350,6 +403,8 @@ impl Simulation {
         self.return_objects();
         self.rng = rng_state;
         self.engine_sites = sites;
+        self.drain_engine_launched_groups(self.current_tick);
+        self.prune_deleted_units(&before_ids);
         let (r, teams) = r;
         for (id, team) in teams {
             if let Some(u) = self.units.get_mut(&id) {
@@ -506,9 +561,11 @@ impl Simulation {
         };
         let count = word(2).max(0) as usize;
         let counts: Vec<i16> = (0..count).map(|i| word(4 + 2 * i)).collect();
+        let before_ids = self.snapshot_live_monster_ids();
         let mut rng_state = std::mem::take(&mut self.rng);
         let mut sites = std::mem::take(&mut self.engine_sites);
         self.lend_movers();
+        self.lend_objects();
         let r = Some({
             let mut rng = engine_rng::EngineRng {
                 rng: &mut rng_state,
@@ -520,8 +577,10 @@ impl Simulation {
             self.engine.players.teams[team as usize].flags |= 4;
             r
         });
+        self.return_objects();
         self.rng = rng_state;
         self.engine_sites = sites;
+        self.drain_engine_launched_groups(self.current_tick);
         let deleted = match r {
             Some(Ok(deleted)) => deleted,
             Some(Err(e)) => {
@@ -536,6 +595,7 @@ impl Simulation {
             }
         }
         self.return_movers();
+        self.prune_deleted_units(&before_ids);
     }
 
     fn execute_add_player(&mut self, c: &CommandPacket) {

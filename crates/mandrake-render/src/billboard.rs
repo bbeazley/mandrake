@@ -1,6 +1,87 @@
 pub(crate) use mandrake_view::billboard::*;
 
 use std::borrow::Cow;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const MULTI_ATLAS_SLOTS: usize = 8;
+pub const UNUSED_ATLAS_SLOT_KEY: u32 = u32::MAX;
+
+static NEXT_ATLAS_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_atlas_id() -> u64 {
+    NEXT_ATLAS_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct AtlasShardSlotsUniform {
+    keys: [u32; MULTI_ATLAS_SLOTS],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MultiShardCacheKey {
+    atlas_id: u64,
+    team_id: Option<u64>,
+    keys: [u32; MULTI_ATLAS_SLOTS],
+}
+
+const MULTI_SHARD_BG_CACHE_CAP: usize = 32;
+
+pub fn for_each_multi_shard_chunk(
+    instances: &[BillboardInstance],
+    range: core::ops::Range<u32>,
+    has_team: bool,
+    team_flag: u32,
+    include: impl Fn(&BillboardInstance) -> bool,
+    mut f: impl FnMut([u32; MULTI_ATLAS_SLOTS], core::ops::Range<u32>),
+) {
+    let end = range.end.min(instances.len() as u32);
+    let start = range.start.min(end);
+    let mut slots = [UNUSED_ATLAS_SLOT_KEY; MULTI_ATLAS_SLOTS];
+    let mut count = 0usize;
+    let mut chunk_start = 0u32;
+    let mut chunk_end = 0u32;
+
+    let emit = |slots: &mut [u32; MULTI_ATLAS_SLOTS],
+                count: usize,
+                chunk: core::ops::Range<u32>,
+                f: &mut dyn FnMut([u32; MULTI_ATLAS_SLOTS], core::ops::Range<u32>)| {
+        slots[..count].sort_unstable();
+        slots[count..].fill(UNUSED_ATLAS_SLOT_KEY);
+        f(*slots, chunk);
+    };
+
+    for i in start..end {
+        let inst = &instances[i as usize];
+        if !include(inst) {
+            continue;
+        }
+        let key = if has_team && (inst.flags & team_flag) != 0 {
+            (1u32 << 9) | inst.atlas_shard()
+        } else {
+            inst.atlas_shard()
+        };
+        if slots[..count].contains(&key) {
+            chunk_end = i + 1;
+            continue;
+        }
+        if count == MULTI_ATLAS_SLOTS {
+            emit(&mut slots, count, chunk_start..chunk_end, &mut f);
+            count = 0;
+        }
+        if count == 0 {
+            chunk_start = i;
+        }
+        slots[count] = key;
+        count += 1;
+        chunk_end = i + 1;
+    }
+
+    if count > 0 {
+        emit(&mut slots, count, chunk_start..chunk_end, &mut f);
+    }
+}
 
 use crate::gpu_buf::{GrowableGpuBuffer, clamp_extent_to_limits, clamp_rgba_image_to_limit};
 use crate::pipeline::RenderPipelineConfig;
@@ -65,6 +146,7 @@ struct AtlasAppendCursor {
 }
 
 pub struct TextureAtlas {
+    pub id: u64,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub sampler: wgpu::Sampler,
@@ -94,6 +176,12 @@ impl TextureAtlas {
         self.shards
             .get(shard as usize)
             .map_or(&self.bind_group, |s| &s.bind_group)
+    }
+
+    pub fn shard_view(&self, shard: u32) -> &wgpu::TextureView {
+        self.shards
+            .get(shard as usize)
+            .map_or(&self.view, |s| &s.view)
     }
 
     pub fn total_estimated_bytes(&self) -> u64 {
@@ -415,6 +503,13 @@ fn atlas_frames(
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtlasFrameRef {
+    pub image_index: usize,
+    pub offset_x: i16,
+    pub offset_y: i16,
+}
+
 fn sharded_atlas_frames(
     images: &[image::RgbaImage],
     offsets: &[(i16, i16)],
@@ -441,6 +536,39 @@ fn sharded_atlas_frames(
                 height: h,
                 offset_x: off_x,
                 offset_y: off_y,
+                layer: p.layer,
+                shard: p.shard,
+            }
+        })
+        .collect()
+}
+
+fn sharded_shared_atlas_frames(
+    images: &[image::RgbaImage],
+    frame_refs: &[AtlasFrameRef],
+    layout: &ShardedAtlasLayout,
+) -> Vec<AtlasFrame> {
+    frame_refs
+        .iter()
+        .enumerate()
+        .map(|(idx, fref)| {
+            let img = &images[fref.image_index];
+            let p = layout.placements[fref.image_index];
+            let spec = layout.shards[p.shard as usize];
+            let (atlas_w, atlas_h) = (spec.width, spec.height);
+            let (x, y) = (p.x + 1, p.y + 1);
+            let (w, h) = (img.width().max(1), img.height().max(1));
+            AtlasFrame {
+                index: idx,
+                uv_min: [x as f32 / atlas_w as f32, y as f32 / atlas_h as f32],
+                uv_max: [
+                    (x + w) as f32 / atlas_w as f32,
+                    (y + h) as f32 / atlas_h as f32,
+                ],
+                width: w,
+                height: h,
+                offset_x: fref.offset_x,
+                offset_y: fref.offset_y,
                 layer: p.layer,
                 shard: p.shard,
             }
@@ -475,6 +603,65 @@ fn scale_offset_i16(offset: i16, old_dim: u32, new_dim: u32) -> i16 {
 struct FittedAtlasInputs<'a> {
     images: Cow<'a, [image::RgbaImage]>,
     offsets: Cow<'a, [(i16, i16)]>,
+}
+
+struct FittedSharedAtlasInputs<'a> {
+    images: Cow<'a, [image::RgbaImage]>,
+    frame_refs: Cow<'a, [AtlasFrameRef]>,
+}
+
+fn fit_shared_atlas_images<'a>(
+    images: &'a [image::RgbaImage],
+    frame_refs: &'a [AtlasFrameRef],
+    max_dim: u32,
+) -> FittedSharedAtlasInputs<'a> {
+    let limit = max_dim.max(1);
+    let any_oversized = images.iter().any(|img| {
+        let (cw, ch) = frame_cell_size(img.width().max(1), img.height().max(1));
+        cw > limit || ch > limit
+    });
+    if !any_oversized {
+        return FittedSharedAtlasInputs {
+            images: Cow::Borrowed(images),
+            frame_refs: Cow::Borrowed(frame_refs),
+        };
+    }
+    let mut fitted_images = Vec::with_capacity(images.len());
+    let mut dims = Vec::with_capacity(images.len());
+    for (idx, img) in images.iter().enumerate() {
+        let (w, h) = (img.width().max(1), img.height().max(1));
+        let (dw, dh) = fit_frame_size_to_cell_limit(w, h, limit);
+        dims.push(((w, h), (dw, dh)));
+        if (dw, dh) != (w, h) {
+            tracing::warn!(
+                "Downscaling oversized atlas image {} from {}x{} to {}x{} to fit max_dim={}",
+                idx,
+                w,
+                h,
+                dw,
+                dh,
+                limit,
+            );
+            fitted_images.push(downsample_mip_level(img, dw, dh));
+        } else {
+            fitted_images.push(img.clone());
+        }
+    }
+    let fitted_refs = frame_refs
+        .iter()
+        .map(|fref| {
+            let ((w, h), (dw, dh)) = dims[fref.image_index];
+            AtlasFrameRef {
+                image_index: fref.image_index,
+                offset_x: scale_offset_i16(fref.offset_x, w, dw),
+                offset_y: scale_offset_i16(fref.offset_y, h, dh),
+            }
+        })
+        .collect();
+    FittedSharedAtlasInputs {
+        images: Cow::Owned(fitted_images),
+        frame_refs: Cow::Owned(fitted_refs),
+    }
 }
 
 fn fit_atlas_images<'a>(
@@ -1173,6 +1360,7 @@ fn atlas_from_shards(
     let first = &shards[0];
     let total_layers: u32 = shards.iter().map(|s| s.layers).sum();
     TextureAtlas {
+        id: next_atlas_id(),
         texture: first.texture.clone(),
         view: first.view.clone(),
         sampler,
@@ -1273,48 +1461,47 @@ pub fn create_atlas_from_images_with_offsets_max_dim(
     )
 }
 
-pub fn create_atlas_from_images_with_offsets_with_budget(
+fn empty_texture_atlas(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+) -> TextureAtlas {
+    let img = image::RgbaImage::new(1, 1);
+    let (texture, view, bind_group) =
+        create_texture_from_rgba(device, queue, layout, &img, Some("Empty Atlas"));
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+    let shard = AtlasShard {
+        texture: texture.clone(),
+        view: view.clone(),
+        bind_group: bind_group.clone(),
+        width: 1,
+        height: 1,
+        layers: 1,
+    };
+    TextureAtlas {
+        id: next_atlas_id(),
+        texture,
+        view,
+        sampler,
+        bind_group,
+        shards: vec![shard],
+        width: 1,
+        height: 1,
+        layers: 1,
+        frames: Vec::new(),
+        append_cursor: None,
+    }
+}
+
+fn pack_and_upload_sharded_images(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     layout: &wgpu::BindGroupLayout,
     images: &[image::RgbaImage],
-    offsets: &[(i16, i16)],
     max_dim: u32,
     max_shard_bytes: u64,
-) -> TextureAtlas {
-    if images.is_empty() {
-        let img = image::RgbaImage::new(1, 1);
-        let (texture, view, bind_group) =
-            create_texture_from_rgba(device, queue, layout, &img, Some("Empty Atlas"));
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
-        let shard = AtlasShard {
-            texture: texture.clone(),
-            view: view.clone(),
-            bind_group: bind_group.clone(),
-            width: 1,
-            height: 1,
-            layers: 1,
-        };
-        return TextureAtlas {
-            texture,
-            view,
-            sampler,
-            bind_group,
-            shards: vec![shard],
-            width: 1,
-            height: 1,
-            layers: 1,
-            frames: Vec::new(),
-            append_cursor: None,
-        };
-    }
-
-    let max_dim = max_dim.min(device.limits().max_texture_dimension_2d).max(1);
-    let max_layers = atlas_max_layers(device);
-    let fitted = fit_atlas_images(images, offsets, max_dim);
-    let images = fitted.images.as_ref();
-    let offsets = fitted.offsets.as_ref();
-
+    max_layers: u32,
+) -> (wgpu::Sampler, Vec<AtlasShard>, ShardedAtlasLayout) {
     let sharded = sharded_atlas_layout_with_limits(
         &atlas_cell_sizes(images),
         max_dim,
@@ -1346,6 +1533,37 @@ pub fn create_atlas_from_images_with_offsets_with_budget(
             &mut scratch_page,
         ));
     }
+    (sampler, shards, sharded)
+}
+
+pub fn create_atlas_from_images_with_offsets_with_budget(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    images: &[image::RgbaImage],
+    offsets: &[(i16, i16)],
+    max_dim: u32,
+    max_shard_bytes: u64,
+) -> TextureAtlas {
+    if images.is_empty() {
+        return empty_texture_atlas(device, queue, layout);
+    }
+
+    let max_dim = max_dim.min(device.limits().max_texture_dimension_2d).max(1);
+    let max_layers = atlas_max_layers(device);
+    let fitted = fit_atlas_images(images, offsets, max_dim);
+    let images = fitted.images.as_ref();
+    let offsets = fitted.offsets.as_ref();
+
+    let (sampler, shards, sharded) = pack_and_upload_sharded_images(
+        device,
+        queue,
+        layout,
+        images,
+        max_dim,
+        max_shard_bytes,
+        max_layers,
+    );
 
     let frames = sharded_atlas_frames(images, offsets, &sharded);
     let cursor = trailing_append_cursor(&sharded.shards, &sharded.placements);
@@ -1355,6 +1573,69 @@ pub fn create_atlas_from_images_with_offsets_with_budget(
             "Packed sprite atlas across {} shards ({} total layers, {} frames, est={:.1} MiB total)",
             atlas.shards.len(),
             atlas.layers,
+            atlas.frames.len(),
+            atlas.total_estimated_bytes() as f64 / (1024.0 * 1024.0),
+        );
+    }
+    atlas
+}
+
+pub fn create_atlas_from_shared_images(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    images: &[image::RgbaImage],
+    frame_refs: &[AtlasFrameRef],
+) -> TextureAtlas {
+    create_atlas_from_shared_images_with_budget(
+        device,
+        queue,
+        layout,
+        images,
+        frame_refs,
+        atlas_max_dim(device),
+        ATLAS_SHARD_MAX_BYTES,
+    )
+}
+
+pub fn create_atlas_from_shared_images_with_budget(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    images: &[image::RgbaImage],
+    frame_refs: &[AtlasFrameRef],
+    max_dim: u32,
+    max_shard_bytes: u64,
+) -> TextureAtlas {
+    if images.is_empty() || frame_refs.is_empty() {
+        return empty_texture_atlas(device, queue, layout);
+    }
+
+    let max_dim = max_dim.min(device.limits().max_texture_dimension_2d).max(1);
+    let max_layers = atlas_max_layers(device);
+    let fitted = fit_shared_atlas_images(images, frame_refs, max_dim);
+    let images = fitted.images.as_ref();
+    let frame_refs = fitted.frame_refs.as_ref();
+
+    let (sampler, shards, sharded) = pack_and_upload_sharded_images(
+        device,
+        queue,
+        layout,
+        images,
+        max_dim,
+        max_shard_bytes,
+        max_layers,
+    );
+
+    let frames = sharded_shared_atlas_frames(images, frame_refs, &sharded);
+    let cursor = trailing_append_cursor(&sharded.shards, &sharded.placements);
+    let atlas = atlas_from_shards(sampler, shards, frames, cursor);
+    if atlas.shards.len() > 1 {
+        tracing::info!(
+            "Packed sprite atlas across {} shards ({} total layers, {} unique images, {} frames, est={:.1} MiB total)",
+            atlas.shards.len(),
+            atlas.layers,
+            images.len(),
             atlas.frames.len(),
             atlas.total_estimated_bytes() as f64 / (1024.0 * 1024.0),
         );
@@ -1403,32 +1684,55 @@ pub fn sprite_mip_chain(img: &image::RgbaImage) -> Vec<image::RgbaImage> {
 
 struct BillboardPipelines {
     pipeline: wgpu::RenderPipeline,
+    pipeline_skip_fire: wgpu::RenderPipeline,
+    multi_pipeline: wgpu::RenderPipeline,
+    multi_pipeline_skip_fire: wgpu::RenderPipeline,
     reflection_pipeline: wgpu::RenderPipeline,
     soft_reflection_pipeline: wgpu::RenderPipeline,
+    multi_reflection_pipeline: wgpu::RenderPipeline,
+    multi_soft_reflection_pipeline: wgpu::RenderPipeline,
     interface_pipeline: wgpu::RenderPipeline,
     interface_format: wgpu::TextureFormat,
     uniform_bind_group_layout: wgpu::BindGroupLayout,
     texture_bind_group_layout: wgpu::BindGroupLayout,
+    multi_texture_bind_group_layout: wgpu::BindGroupLayout,
     default_texture_bind_group: wgpu::BindGroup,
 }
 
 pub struct BillboardRenderer {
     pub pipeline: wgpu::RenderPipeline,
+    pub pipeline_skip_fire: wgpu::RenderPipeline,
+    pub multi_pipeline: wgpu::RenderPipeline,
+    pub multi_pipeline_skip_fire: wgpu::RenderPipeline,
     pub reflection_pipeline: wgpu::RenderPipeline,
     pub soft_reflection_pipeline: wgpu::RenderPipeline,
+    pub multi_reflection_pipeline: wgpu::RenderPipeline,
+    pub multi_soft_reflection_pipeline: wgpu::RenderPipeline,
     pub interface_pipeline: wgpu::RenderPipeline,
     pub interface_format: wgpu::TextureFormat,
     pub uniform_bind_group_layout: wgpu::BindGroupLayout,
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
+    pub multi_texture_bind_group_layout: wgpu::BindGroupLayout,
     pub default_texture_bind_group: wgpu::BindGroup,
     instance_buffer: GrowableGpuBuffer<BillboardInstance>,
     uploaded_instances: Vec<u8>,
+    multi_bg_cache: Mutex<Vec<(MultiShardCacheKey, wgpu::BindGroup)>>,
 }
 
 impl BillboardRenderer {
     pub const BILLBOARD_SHADER_SRC: &'static str = concat!(
         include_str!("../shaders/scene_uniforms.wgsl"),
         include_str!("../shaders/filter_helpers.wgsl"),
+        include_str!("../shaders/billboard_atlas_single.wgsl"),
+        include_str!("../shaders/billboard.wgsl"),
+        include_str!("../shaders/reflection_edge_fade.wgsl"),
+        include_str!("../shaders/fog.wgsl")
+    );
+
+    pub const BILLBOARD_MULTI_SHADER_SRC: &'static str = concat!(
+        include_str!("../shaders/scene_uniforms.wgsl"),
+        include_str!("../shaders/filter_helpers.wgsl"),
+        include_str!("../shaders/billboard_atlas_multi.wgsl"),
         include_str!("../shaders/billboard.wgsl"),
         include_str!("../shaders/reflection_edge_fade.wgsl"),
         include_str!("../shaders/fog.wgsl")
@@ -1491,6 +1795,43 @@ impl BillboardRenderer {
                 ],
             });
 
+        let mut multi_entries = Vec::with_capacity(MULTI_ATLAS_SLOTS + 2);
+        for binding in 0..MULTI_ATLAS_SLOTS as u32 {
+            multi_entries.push(wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            });
+        }
+        multi_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: MULTI_ATLAS_SLOTS as u32,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        });
+        multi_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: (MULTI_ATLAS_SLOTS + 1) as u32,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: core::num::NonZeroU64::new(core::mem::size_of::<
+                    AtlasShardSlotsUniform,
+                >() as u64),
+            },
+            count: None,
+        });
+        let multi_texture_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Billboard Multi-Shard Texture Bind Group Layout"),
+                entries: &multi_entries,
+            });
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Billboard Pipeline Layout"),
             bind_group_layouts: &[
@@ -1499,10 +1840,23 @@ impl BillboardRenderer {
             ],
             immediate_size: 0,
         });
+        let multi_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Billboard Multi-Shard Pipeline Layout"),
+                bind_group_layouts: &[
+                    Some(&uniform_bind_group_layout),
+                    Some(&multi_texture_bind_group_layout),
+                ],
+                immediate_size: 0,
+            });
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Billboard WGSL Shader"),
             source: wgpu::ShaderSource::Wgsl(Self::BILLBOARD_SHADER_SRC.into()),
+        });
+        let multi_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Billboard Multi-Shard WGSL Shader"),
+            source: wgpu::ShaderSource::Wgsl(Self::BILLBOARD_MULTI_SHADER_SRC.into()),
         });
 
         let depth_stencil = config.depth_format.map(|format| wgpu::DepthStencilState {
@@ -1518,84 +1872,127 @@ impl BillboardRenderer {
         } else {
             "fs_main"
         };
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Billboard Render Pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(BillboardInstance::desc())],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some(sprite_entry),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: interface_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_sprite_pipeline =
+            |label, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, skip_fire: bool| {
+                let constants: &[(&str, f64)] = if skip_fire {
+                    &[("SKIP_FIRE_BILLBOARDS", 1.0)]
+                } else {
+                    &[]
+                };
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some("vs_main"),
+                        buffers: &[Some(BillboardInstance::desc())],
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants,
+                            ..Default::default()
+                        },
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some(sprite_entry),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: interface_format,
+                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        strip_index_format: None,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        unclipped_depth: false,
+                        polygon_mode: wgpu::PolygonMode::Fill,
+                        conservative: false,
+                    },
+                    depth_stencil: depth_stencil.clone(),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let pipeline = make_sprite_pipeline(
+            "Billboard Render Pipeline",
+            &pipeline_layout,
+            &shader,
+            false,
+        );
+        let pipeline_skip_fire = make_sprite_pipeline(
+            "Billboard Render Pipeline (Skip Fire)",
+            &pipeline_layout,
+            &shader,
+            true,
+        );
+        let multi_pipeline = make_sprite_pipeline(
+            "Billboard Multi-Shard Render Pipeline",
+            &multi_pipeline_layout,
+            &multi_shader,
+            false,
+        );
+        let multi_pipeline_skip_fire = make_sprite_pipeline(
+            "Billboard Multi-Shard Render Pipeline (Skip Fire)",
+            &multi_pipeline_layout,
+            &multi_shader,
+            true,
+        );
 
-        let category4_pipeline = |label, layout, entry| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[Some(BillboardInstance::desc())],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(entry),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: interface_format,
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: config.depth_format.map(|format| wgpu::DepthStencilState {
-                    format,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
+        let category4_pipeline =
+            |label, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some("vs_main"),
+                        buffers: &[Some(BillboardInstance::desc())],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some(entry),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: interface_format,
+                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        strip_index_format: None,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        unclipped_depth: false,
+                        polygon_mode: wgpu::PolygonMode::Fill,
+                        conservative: false,
+                    },
+                    depth_stencil: config.depth_format.map(|format| wgpu::DepthStencilState {
+                        format,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::Always),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let reflection_edge_bgl = crate::reflection_edge::ReflectionEdge::bind_group_layout(device);
+        let soft_entry = if interface_format.is_srgb() {
+            "fs_reflection_soft_srgb"
+        } else {
+            "fs_reflection_soft"
         };
         let reflection_pipeline = category4_pipeline(
             "Billboard Reflection Pipeline",
             &pipeline_layout,
+            &shader,
             sprite_entry,
         );
         let soft_reflection_pipeline = category4_pipeline(
@@ -1605,17 +2002,32 @@ impl BillboardRenderer {
                 bind_group_layouts: &[
                     Some(&uniform_bind_group_layout),
                     Some(&texture_bind_group_layout),
-                    Some(&crate::reflection_edge::ReflectionEdge::bind_group_layout(
-                        device,
-                    )),
+                    Some(&reflection_edge_bgl),
                 ],
                 immediate_size: 0,
             }),
-            if interface_format.is_srgb() {
-                "fs_reflection_soft_srgb"
-            } else {
-                "fs_reflection_soft"
-            },
+            &shader,
+            soft_entry,
+        );
+        let multi_reflection_pipeline = category4_pipeline(
+            "Billboard Multi-Shard Reflection Pipeline",
+            &multi_pipeline_layout,
+            &multi_shader,
+            sprite_entry,
+        );
+        let multi_soft_reflection_pipeline = category4_pipeline(
+            "Billboard Multi-Shard Soft Reflection Pipeline",
+            &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Billboard Multi-Shard Soft Reflection Pipeline Layout"),
+                bind_group_layouts: &[
+                    Some(&uniform_bind_group_layout),
+                    Some(&multi_texture_bind_group_layout),
+                    Some(&reflection_edge_bgl),
+                ],
+                immediate_size: 0,
+            }),
+            &multi_shader,
+            soft_entry,
         );
 
         let interface_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1673,12 +2085,18 @@ impl BillboardRenderer {
 
         Self::with_pipelines(BillboardPipelines {
             pipeline,
+            pipeline_skip_fire,
+            multi_pipeline,
+            multi_pipeline_skip_fire,
             reflection_pipeline,
             soft_reflection_pipeline,
+            multi_reflection_pipeline,
+            multi_soft_reflection_pipeline,
             interface_pipeline,
             interface_format,
             uniform_bind_group_layout,
             texture_bind_group_layout,
+            multi_texture_bind_group_layout,
             default_texture_bind_group,
         })
     }
@@ -1686,12 +2104,18 @@ impl BillboardRenderer {
     pub fn sharing_pipelines(&self, _device: &wgpu::Device, _queue: &wgpu::Queue) -> Self {
         Self::with_pipelines(BillboardPipelines {
             pipeline: self.pipeline.clone(),
+            pipeline_skip_fire: self.pipeline_skip_fire.clone(),
+            multi_pipeline: self.multi_pipeline.clone(),
+            multi_pipeline_skip_fire: self.multi_pipeline_skip_fire.clone(),
             reflection_pipeline: self.reflection_pipeline.clone(),
             soft_reflection_pipeline: self.soft_reflection_pipeline.clone(),
+            multi_reflection_pipeline: self.multi_reflection_pipeline.clone(),
+            multi_soft_reflection_pipeline: self.multi_soft_reflection_pipeline.clone(),
             interface_pipeline: self.interface_pipeline.clone(),
             interface_format: self.interface_format,
             uniform_bind_group_layout: self.uniform_bind_group_layout.clone(),
             texture_bind_group_layout: self.texture_bind_group_layout.clone(),
+            multi_texture_bind_group_layout: self.multi_texture_bind_group_layout.clone(),
             default_texture_bind_group: self.default_texture_bind_group.clone(),
         })
     }
@@ -1699,23 +2123,35 @@ impl BillboardRenderer {
     fn with_pipelines(pipelines: BillboardPipelines) -> Self {
         let BillboardPipelines {
             pipeline,
+            pipeline_skip_fire,
+            multi_pipeline,
+            multi_pipeline_skip_fire,
             reflection_pipeline,
             soft_reflection_pipeline,
+            multi_reflection_pipeline,
+            multi_soft_reflection_pipeline,
             interface_pipeline,
             interface_format,
             uniform_bind_group_layout,
             texture_bind_group_layout,
+            multi_texture_bind_group_layout,
             default_texture_bind_group,
         } = pipelines;
 
         Self {
             pipeline,
+            pipeline_skip_fire,
+            multi_pipeline,
+            multi_pipeline_skip_fire,
             reflection_pipeline,
             soft_reflection_pipeline,
+            multi_reflection_pipeline,
+            multi_soft_reflection_pipeline,
             interface_pipeline,
             interface_format,
             uniform_bind_group_layout,
             texture_bind_group_layout,
+            multi_texture_bind_group_layout,
             default_texture_bind_group,
             instance_buffer: GrowableGpuBuffer::new(
                 wgpu::BufferUsages::VERTEX,
@@ -1723,7 +2159,74 @@ impl BillboardRenderer {
                 "Billboard Instance Buffer",
             ),
             uploaded_instances: Vec::new(),
+            multi_bg_cache: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn multi_shard_bind_group(
+        &self,
+        device: &wgpu::Device,
+        atlas: &TextureAtlas,
+        team: Option<&TextureAtlas>,
+        keys: [u32; MULTI_ATLAS_SLOTS],
+    ) -> wgpu::BindGroup {
+        let cache_key = MultiShardCacheKey {
+            atlas_id: atlas.id,
+            team_id: team.map(|t| t.id),
+            keys,
+        };
+        let mut cache = self
+            .multi_bg_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, bg)) = cache.iter().find(|(k, _)| *k == cache_key) {
+            return bg.clone();
+        }
+        let fallback_view = atlas.shard_view(0);
+        let view_for_key = |key: u32| -> &wgpu::TextureView {
+            if key == UNUSED_ATLAS_SLOT_KEY {
+                return fallback_view;
+            }
+            let is_team = (key >> 9) != 0;
+            let shard = key & 0x1ff;
+            match (is_team, team) {
+                (true, Some(team_atlas)) => team_atlas.shard_view(shard),
+                _ => atlas.shard_view(shard),
+            }
+        };
+        let views: [&wgpu::TextureView; MULTI_ATLAS_SLOTS] =
+            core::array::from_fn(|i| view_for_key(keys[i]));
+        let uniform = AtlasShardSlotsUniform { keys };
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Billboard Multi-Shard Slots Uniform"),
+            contents: bytemuck::bytes_of(&uniform),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let mut entries = Vec::with_capacity(MULTI_ATLAS_SLOTS + 2);
+        for (i, &view) in views.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: wgpu::BindingResource::TextureView(view),
+            });
+        }
+        entries.push(wgpu::BindGroupEntry {
+            binding: MULTI_ATLAS_SLOTS as u32,
+            resource: wgpu::BindingResource::Sampler(&atlas.sampler),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: (MULTI_ATLAS_SLOTS + 1) as u32,
+            resource: uniform_buf.as_entire_binding(),
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Billboard Multi-Shard Texture Bind Group"),
+            layout: &self.multi_texture_bind_group_layout,
+            entries: &entries,
+        });
+        if cache.len() >= MULTI_SHARD_BG_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push((cache_key, bg.clone()));
+        bg
     }
 
     pub fn create_instance_buffer(
@@ -1819,15 +2322,101 @@ impl BillboardRenderer {
         instance_buffer: &'a wgpu::Buffer,
         instances: core::ops::Range<u32>,
     ) {
+        self.render_range_with_fire_skip(
+            render_pass,
+            uniform_bind_group,
+            texture_bind_group,
+            instance_buffer,
+            instances,
+            false,
+        );
+    }
+
+    pub fn render_range_with_fire_skip<'a>(
+        &'a self,
+        render_pass: &mut wgpu::RenderPass<'a>,
+        uniform_bind_group: Option<&'a wgpu::BindGroup>,
+        texture_bind_group: Option<&'a wgpu::BindGroup>,
+        instance_buffer: &'a wgpu::Buffer,
+        instances: core::ops::Range<u32>,
+        skip_fire: bool,
+    ) {
         if instances.is_empty() {
             return;
         }
-        render_pass.set_pipeline(&self.pipeline);
+        render_pass.set_pipeline(if skip_fire {
+            &self.pipeline_skip_fire
+        } else {
+            &self.pipeline
+        });
         if let Some(scene) = uniform_bind_group {
             render_pass.set_bind_group(0, scene, &[]);
         }
         let tex_bg = texture_bind_group.unwrap_or(&self.default_texture_bind_group);
         render_pass.set_bind_group(1, tex_bg, &[]);
+        render_pass.set_vertex_buffer(0, instance_buffer.slice(..));
+        render_pass.draw(0..6, instances);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_multi_range(
+        &self,
+        device: &wgpu::Device,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        uniform_bind_group: Option<&wgpu::BindGroup>,
+        atlas: &TextureAtlas,
+        team: Option<&TextureAtlas>,
+        keys: [u32; MULTI_ATLAS_SLOTS],
+        instance_buffer: &wgpu::Buffer,
+        instances: core::ops::Range<u32>,
+        skip_fire: bool,
+        bind_pipeline_and_vb: bool,
+    ) {
+        if instances.is_empty() {
+            return;
+        }
+        if bind_pipeline_and_vb {
+            render_pass.set_pipeline(if skip_fire {
+                &self.multi_pipeline_skip_fire
+            } else {
+                &self.multi_pipeline
+            });
+            render_pass.set_vertex_buffer(0, instance_buffer.slice(..));
+        }
+        if let Some(scene) = uniform_bind_group {
+            render_pass.set_bind_group(0, scene, &[]);
+        }
+        let tex_bg = self.multi_shard_bind_group(device, atlas, team, keys);
+        render_pass.set_bind_group(1, &tex_bg, &[]);
+        render_pass.draw(0..6, instances);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_multi_reflections(
+        &self,
+        device: &wgpu::Device,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        uniform_bind_group: &wgpu::BindGroup,
+        atlas: &TextureAtlas,
+        team: Option<&TextureAtlas>,
+        keys: [u32; MULTI_ATLAS_SLOTS],
+        instance_buffer: &wgpu::Buffer,
+        instances: core::ops::Range<u32>,
+        soft_edge: Option<&wgpu::BindGroup>,
+    ) {
+        if instances.is_empty() {
+            return;
+        }
+        match soft_edge {
+            Some(edge) => {
+                render_pass.set_pipeline(&self.multi_soft_reflection_pipeline);
+                render_pass.set_bind_group(2, edge, &[]);
+            }
+            None => render_pass.set_pipeline(&self.multi_reflection_pipeline),
+        }
+        render_pass.set_bind_group(0, uniform_bind_group, &[]);
+        let tex_bg = self.multi_shard_bind_group(device, atlas, team, keys);
+        render_pass.set_bind_group(1, &tex_bg, &[]);
         render_pass.set_vertex_buffer(0, instance_buffer.slice(..));
         render_pass.draw(0..6, instances);
     }
@@ -2764,6 +3353,10 @@ mod tests {
         use naga::back::glsl;
         for (name, src) in [
             ("billboard", BillboardRenderer::BILLBOARD_SHADER_SRC),
+            (
+                "billboard_multi",
+                BillboardRenderer::BILLBOARD_MULTI_SHADER_SRC,
+            ),
             ("model", crate::model::ModelRenderer::MODEL_SHADER_SRC),
             (
                 "terrain",
@@ -3487,5 +4080,144 @@ mod tests {
 
         uploaded.clear();
         assert_eq!(sync(&mut uploaded, &grown), Some(0..6));
+    }
+
+    #[test]
+    fn for_each_multi_shard_chunk_batches_sorts_filters_and_splits_on_ninth() {
+        const TEAM_FLAG: u32 = 1 << 31;
+        let make = |shard: u32, team: bool, fire: bool| {
+            let mut b = BillboardInstance::default().with_atlas_shard(shard);
+            if team {
+                b.flags |= TEAM_FLAG;
+            }
+            if fire {
+                b.flags |= BILLBOARD_FLAG_FIRE_FLAME;
+            }
+            b
+        };
+        let instances = [
+            make(10, false, false),
+            make(6, false, true),
+            make(0, false, false),
+            make(4, false, false),
+            make(27, false, false),
+            make(26, false, false),
+            make(6, false, false),
+            make(1, true, false),
+            make(2, false, false),
+            make(3, false, false),
+            make(5, false, false),
+        ];
+
+        let mut all_chunks = Vec::new();
+        super::for_each_multi_shard_chunk(
+            &instances,
+            0..instances.len() as u32,
+            true,
+            TEAM_FLAG,
+            |_| true,
+            |keys, range| all_chunks.push((keys, range)),
+        );
+        assert_eq!(all_chunks.len(), 2);
+        assert_eq!(all_chunks[0].1, 0..9);
+        assert_eq!(all_chunks[0].0, [0, 2, 4, 6, 10, 26, 27, (1 << 9) | 1]);
+        assert_eq!(all_chunks[1].1, 9..11);
+        assert_eq!(all_chunks[1].0[0..2], [3, 5]);
+        assert!(
+            all_chunks[1].0[2..]
+                .iter()
+                .all(|&k| k == super::UNUSED_ATLAS_SLOT_KEY)
+        );
+
+        let mut fire_only = Vec::new();
+        super::for_each_multi_shard_chunk(
+            &instances,
+            0..instances.len() as u32,
+            true,
+            TEAM_FLAG,
+            |b| (b.flags & BILLBOARD_FLAG_FIRE_ANY) != 0,
+            |keys, range| fire_only.push((keys, range)),
+        );
+        assert_eq!(fire_only.len(), 1);
+        assert_eq!(fire_only[0].1, 1..2);
+        assert_eq!(fire_only[0].0[0], 6);
+    }
+
+    #[test]
+    fn shared_atlas_frames_alias_packed_rect_with_distinct_offsets() {
+        let images = vec![
+            image::RgbaImage::from_pixel(32, 48, image::Rgba([255, 0, 0, 255])),
+            image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 255, 0, 255])),
+        ];
+        let frame_refs = vec![
+            super::AtlasFrameRef {
+                image_index: 0,
+                offset_x: 10,
+                offset_y: 40,
+            },
+            super::AtlasFrameRef {
+                image_index: 0,
+                offset_x: 22,
+                offset_y: 12,
+            },
+            super::AtlasFrameRef {
+                image_index: 1,
+                offset_x: 8,
+                offset_y: 8,
+            },
+        ];
+        let layout = sharded_atlas_layout_with_limits(
+            &super::atlas_cell_sizes(&images),
+            256,
+            ATLAS_SHARD_MAX_BYTES,
+            ATLAS_MAX_ARRAY_LAYERS,
+        );
+        assert_eq!(layout.placements.len(), 2);
+        let frames = super::sharded_shared_atlas_frames(&images, &frame_refs, &layout);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].index, 0);
+        assert_eq!(frames[1].index, 1);
+        assert_eq!(frames[0].uv_min, frames[1].uv_min);
+        assert_eq!(frames[0].uv_max, frames[1].uv_max);
+        assert_eq!(frames[0].width, frames[1].width);
+        assert_eq!(frames[0].height, frames[1].height);
+        assert_eq!(frames[0].layer, frames[1].layer);
+        assert_eq!(frames[0].shard, frames[1].shard);
+        assert_eq!((frames[0].offset_x, frames[0].offset_y), (10, 40));
+        assert_eq!((frames[1].offset_x, frames[1].offset_y), (22, 12));
+        assert_ne!(frames[0].uv_min, frames[2].uv_min);
+        assert_eq!((frames[2].offset_x, frames[2].offset_y), (8, 8));
+    }
+
+    #[test]
+    fn fit_shared_atlas_images_scales_all_aliased_frame_offsets() {
+        let images = vec![image::RgbaImage::new(100, 100)];
+        let frame_refs = vec![
+            super::AtlasFrameRef {
+                image_index: 0,
+                offset_x: 20,
+                offset_y: 80,
+            },
+            super::AtlasFrameRef {
+                image_index: 0,
+                offset_x: 60,
+                offset_y: 40,
+            },
+        ];
+        let fitted = super::fit_shared_atlas_images(&images, &frame_refs, 64);
+        let img = &fitted.images[0];
+        assert!(img.width() < 100 && img.height() < 100);
+        let expected_x0 = super::scale_offset_i16(20, 100, img.width());
+        let expected_y0 = super::scale_offset_i16(80, 100, img.height());
+        let expected_x1 = super::scale_offset_i16(60, 100, img.width());
+        let expected_y1 = super::scale_offset_i16(40, 100, img.height());
+        assert_eq!(
+            (fitted.frame_refs[0].offset_x, fitted.frame_refs[0].offset_y),
+            (expected_x0, expected_y0)
+        );
+        assert_eq!(
+            (fitted.frame_refs[1].offset_x, fitted.frame_refs[1].offset_y),
+            (expected_x1, expected_y1)
+        );
     }
 }

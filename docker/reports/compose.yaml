@@ -1,0 +1,30 @@
+# Standalone hardened bug-report ingest service.
+# From this folder:
+#   mkdir -m 0700 -p ./data && chown 1001:1001 ./data
+#   docker compose up -d --build
+# Relative paths are this folder's. Overrides can go in ./.env (KEY=value lines).
+name: myth2-reports
+services:
+  mandrake-reports:
+    image: mandrake-reports:latest
+    build:
+      context: ../..
+      dockerfile: docker/reports/Dockerfile
+      args:
+        REVISION: "${M2_REVISION:-unknown}"
+    restart: unless-stopped
+    user: "${M2_REPORTS_UID:-1001}:${M2_REPORTS_GID:-1001}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+    ports:
+      - "127.0.0.1:${M2_REPORTS_PORT:-8082}:8082/tcp"
+    volumes:
+      - "${M2_REPORTS_DIR:-./data}:/reports"
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m

@@ -8,6 +8,7 @@ use mandrake_common::FourCC;
 use mandrake_tag::m3::M3EditableMesh;
 
 use crate::camera::EditorCamera;
+use crate::map_actions_ui::MapActionsEditorState;
 use crate::map_script::{ScriptCompileError, compile_map_actions, decompile_map_actions};
 use crate::mesh_edit::{
     AxisMode, BandGridSession, BrushSettings, BrushShape, CellPaintStroke, MarkerDragSession,
@@ -22,6 +23,7 @@ use crate::picking::{
     ClickTarget, MeshPickHit, cells_in_screen_rect, markers_in_screen_rect, pick_marker,
     pick_mesh_grid, ray_horizontal_plane_xz, ray_vertical_axis_y,
 };
+use crate::theme::BallisticPalette;
 use crate::undo::{MeshEditCommand, MeshSyncScope, MeshUndoStack};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,6 +134,7 @@ pub struct MeshEditorSession {
     pub script_dirty: bool,
     pub script_error: Option<ScriptCompileError>,
     pub script_action_count: usize,
+    pub map_actions_ui: MapActionsEditorState,
 }
 
 impl MeshEditorSession {
@@ -163,6 +166,10 @@ impl MeshEditorSession {
             script_dirty: false,
             script_error: None,
             script_action_count,
+            map_actions_ui: MapActionsEditorState {
+                selected_action: (script_action_count > 0).then_some(0),
+                ..MapActionsEditorState::default()
+            },
         })
     }
 
@@ -179,6 +186,8 @@ impl MeshEditorSession {
             Some(0)
         };
         self.reload_script_from_mesh();
+        self.map_actions_ui.pending_point_pick = None;
+        self.ensure_selected_action_valid();
         Ok(())
     }
 
@@ -453,6 +462,7 @@ impl MeshEditorSession {
         {
             self.selected_palette = self.editable.mesh.palettes.len().checked_sub(1);
         }
+        self.ensure_selected_action_valid();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -528,6 +538,37 @@ impl MeshEditorSession {
             && rect.contains(pos)
         {
             let local = [pos.x - rect.min.x, pos.y - rect.min.y];
+
+            if !modifiers.alt && self.map_actions_ui.pending_point_pick.is_some() {
+                if is_read_only {
+                    self.map_actions_ui.pending_point_pick = None;
+                    actions.push(MeshUiAction::ReadOnlyBlocked);
+                    return;
+                }
+                let hit = pick_mesh_grid(
+                    &self.editable.mesh,
+                    camera,
+                    local,
+                    viewport_px,
+                    ClickTarget::Physics,
+                    self.brush.target_media_height,
+                )
+                .or(self.hover_hit);
+                if let Some(hit) = hit {
+                    self.apply_picked_map_point(
+                        hit.col,
+                        hit.row,
+                        hit.world_pos[1],
+                        modifiers.shift,
+                        actions,
+                    );
+                } else {
+                    actions.push(MeshUiAction::StatusMessage(
+                        "Click on the mesh terrain to pick a map coordinate".to_owned(),
+                    ));
+                }
+                return;
+            }
 
             if self.tool == MeshEditTool::BandMarkers
                 && modifiers.alt
@@ -1113,14 +1154,15 @@ impl MeshEditorSession {
         is_read_only: bool,
         actions: &mut Vec<MeshUiAction>,
     ) {
+        let palette = BallisticPalette::for_ui(ui);
         egui::ScrollArea::vertical()
             .id_salt("mesh_tools_sidebar_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if is_read_only {
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(56, 38, 22))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(165, 114, 42)))
+                        .fill(palette.readonly_banner_bg)
+                        .stroke(Stroke::new(1.0, palette.readonly_banner_border))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::same(6))
                         .show(ui, |ui| {
@@ -1128,7 +1170,7 @@ impl MeshEditorSession {
                                 RichText::new("Read-Only Archive Mesh")
                                     .small()
                                     .strong()
-                                    .color(Color32::from_rgb(255, 220, 150)),
+                                    .color(palette.readonly_banner_text),
                             );
                             if ui
                                 .button(RichText::new("Copy Mesh to Active Plugin to Edit").small())
@@ -1205,7 +1247,7 @@ impl MeshEditorSession {
                         ui.label(
                             RichText::new("Drag box to select; drag selected cell vertically to raise/lower.")
                                 .small()
-                                .color(Color32::from_rgb(155, 165, 180)),
+                                .color(palette.muted_text),
                         );
                         self.render_plateau_clamps(ui);
                     }
@@ -1224,6 +1266,12 @@ impl MeshEditorSession {
                                 let (swatch, _) =
                                     ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
                                 ui.painter().rect_filled(swatch, 2.0, c);
+                                ui.painter().rect_stroke(
+                                    swatch,
+                                    2.0,
+                                    Stroke::new(1.0, palette.panel_border),
+                                    egui::StrokeKind::Inside,
+                                );
                                 if ui
                                     .selectable_label(
                                         selected,
@@ -1327,7 +1375,7 @@ impl MeshEditorSession {
                                 "Click/box select; Shift multi; Alt+click team; drag XZ, Shift+drag Z; Ctrl+click place.",
                             )
                             .small()
-                            .color(Color32::from_rgb(155, 165, 180)),
+                            .color(palette.muted_text),
                         );
                     }
                 }
@@ -1533,6 +1581,7 @@ impl MeshEditorSession {
         });
         ui.separator();
 
+        let palette = BallisticPalette::for_ui(ui);
         let counts = palette_marker_counts(&self.editable);
         egui::ScrollArea::vertical()
             .id_salt("marker_palette_scroll")
@@ -1542,7 +1591,7 @@ impl MeshEditorSession {
                     ui.label(
                         RichText::new("No palettes on mesh. Click New to add one.")
                             .small()
-                            .color(Color32::from_rgb(145, 154, 170)),
+                            .color(palette.muted_text),
                     );
                     return;
                 }
@@ -1576,92 +1625,6 @@ impl MeshEditorSession {
                         self.selected_palette = Some(gi);
                         actions.push(MeshUiAction::OpenEditPaletteDialog(gi));
                     }
-                }
-            });
-    }
-
-    pub fn render_script_drawer(
-        &mut self,
-        ui: &mut egui::Ui,
-        is_read_only: bool,
-        actions: &mut Vec<MeshUiAction>,
-    ) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Map Actions Script").strong());
-            if ui
-                .add_enabled(
-                    !is_read_only && self.script_error.is_none(),
-                    egui::Button::new("Apply to Mesh").small(),
-                )
-                .clicked()
-            {
-                match self.apply_script_to_mesh() {
-                    Ok(scope) => {
-                        actions.push(MeshUiAction::PersistAndSync {
-                            scope,
-                            status: format!(
-                                "Applied {} map action(s) to mesh",
-                                self.script_action_count
-                            ),
-                        });
-                    }
-                    Err(err) => {
-                        actions.push(MeshUiAction::StatusMessage(format!(
-                            "Script compile error: {err}"
-                        )));
-                    }
-                }
-            }
-            if ui.small_button("Reload from Mesh").clicked() {
-                self.reload_script_from_mesh();
-            }
-            if ui
-                .add_enabled(
-                    !is_read_only,
-                    egui::Button::new("Import Map Actions...").small(),
-                )
-                .clicked()
-            {
-                actions.push(MeshUiAction::ImportMapActions);
-            }
-            if ui.small_button("Export Map Actions...").clicked() {
-                actions.push(MeshUiAction::ExportMapActions);
-            }
-            ui.separator();
-            if let Some(err) = &self.script_error {
-                ui.label(
-                    RichText::new(format!("Error: {err}"))
-                        .small()
-                        .color(Color32::from_rgb(255, 130, 130)),
-                );
-            } else {
-                let dirty_tag = if self.script_dirty {
-                    " (unapplied)"
-                } else {
-                    ""
-                };
-                ui.label(
-                    RichText::new(format!(
-                        "Valid: {} action(s){dirty_tag}",
-                        self.script_action_count
-                    ))
-                    .small()
-                    .color(Color32::from_rgb(130, 224, 150)),
-                );
-            }
-        });
-        ui.add_space(4.0);
-        egui::ScrollArea::vertical()
-            .id_salt("map_actions_script_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let edit = egui::TextEdit::multiline(&mut self.script_text)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(10);
-                if ui.add_enabled(!is_read_only, edit).changed() {
-                    self.script_dirty = true;
-                    self.validate_script();
                 }
             });
     }

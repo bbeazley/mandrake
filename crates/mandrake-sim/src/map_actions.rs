@@ -919,11 +919,7 @@ impl MapActions {
                 Ok(2)
             }
             b"ambi" => Ok(0),
-            b"fade" => Ok(if self.long(i, b"dura", TYPE_INTEGER).is_some() {
-                2
-            } else {
-                0
-            }),
+            b"fade" => Ok(self.fade_action(i, ctx)),
             b"ngty" => self.game_type_action(i, ctx),
             b"snif" => self.sniffer_action(i, ctx),
             b"atta" => self.attack_command(i, ctx),

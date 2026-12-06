@@ -176,6 +176,7 @@ pub(super) fn preflight_area_of_effect_projectile(
     center: [i32; 3],
     my_team: i16,
     radius: i16,
+    object_grid: Option<&crate::setup::ObjectCellGrid>,
 ) -> bool {
     let cell_r = i32::from(radius.wrapping_add(0x200) >> 9);
     let mw = i32::from(data.mesh.mesh.cell_width);
@@ -192,27 +193,46 @@ pub(super) fn preflight_area_of_effect_projectile(
 
     let mut ally_hp = 0i32;
     let mut enemy_hp = 0i32;
-    for obj in objects {
+    let mut accum = |obj: &M3Object| {
         if (obj.flags & 0x200) != 0 || obj.owner_type != 2 {
-            continue;
-        }
-        let ocx = obj.x >> 9;
-        let ocy = obj.y >> 9;
-        if ocx < min_cx || ocx > max_cx || ocy < min_cy || ocy > max_cy {
-            continue;
+            return;
         }
         let Some(omi) = obj.owner_index else {
-            continue;
+            return;
         };
         if omi >= monsters.len() {
-            continue;
+            return;
         }
         let other_team = monsters[omi].team;
-        let allied = my_team == other_team;
-        if allied {
+        if my_team == other_team {
             ally_hp = ally_hp.wrapping_add(i32::from(obj.vitality));
         } else {
             enemy_hp = enemy_hp.wrapping_add(i32::from(obj.vitality));
+        }
+    };
+
+    let box_cells = (max_cx - min_cx + 1)
+        .max(0)
+        .saturating_mul((max_cy - min_cy + 1).max(0)) as usize;
+    if let Some(grid) = object_grid.filter(|g| g.is_initialized() && box_cells < objects.len()) {
+        for cy in min_cy..=max_cy {
+            for cx in min_cx..=max_cx {
+                for oi in grid.iter_cell(cx, cy) {
+                    accum(&objects[oi]);
+                }
+            }
+        }
+    } else {
+        for obj in objects {
+            if (obj.flags & 0x200) != 0 || obj.owner_type != 2 {
+                continue;
+            }
+            let ocx = obj.x >> 9;
+            let ocy = obj.y >> 9;
+            if ocx < min_cx || ocx > max_cx || ocy < min_cy || ocy > max_cy {
+                continue;
+            }
+            accum(obj);
         }
     }
     ally_hp.wrapping_mul(3) <= enemy_hp

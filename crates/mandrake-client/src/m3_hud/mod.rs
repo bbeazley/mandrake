@@ -322,6 +322,7 @@ pub struct M3HudState {
     pub overhead_map_visible: bool,
     pub minimap_pen_active: bool,
     pub minimap_strokes: Vec<Vec<(f32, f32)>>,
+    pub minimap_strokes_rev: u64,
     pub status_bar_visible: bool,
     pub team_name: String,
     pub team_vitality_pct: u8,
@@ -329,6 +330,7 @@ pub struct M3HudState {
     pub populated_unit_sets: [bool; 10],
     pub active_bottom_button: Option<usize>,
     pub units: Vec<M3HudUnit>,
+    pub units_rev: u64,
     pub selection_box: Option<[f32; 4]>,
     pub formation_line: Option<([f32; 2], [f32; 2])>,
     pub fade: Option<M3ScreenFade>,
@@ -356,6 +358,7 @@ impl Default for M3HudState {
             overhead_map_visible: true,
             minimap_pen_active: false,
             minimap_strokes: Vec::new(),
+            minimap_strokes_rev: 0,
             status_bar_visible: true,
             team_name: "Light".to_owned(),
             team_vitality_pct: 100,
@@ -363,6 +366,7 @@ impl Default for M3HudState {
             populated_unit_sets: [false; 10],
             active_bottom_button: None,
             units: Vec::new(),
+            units_rev: 0,
             selection_box: None,
             formation_line: None,
             fade: None,
@@ -376,6 +380,7 @@ impl M3HudState {
     pub fn begin_minimap_stroke(&mut self, cell_x: f32, cell_y: f32) {
         self.minimap_strokes.push(vec![(cell_x, cell_y)]);
         self.trim_minimap_strokes();
+        self.minimap_strokes_rev = self.minimap_strokes_rev.wrapping_add(1).max(1);
     }
 
     pub fn extend_minimap_stroke(&mut self, cell_x: f32, cell_y: f32) {
@@ -389,13 +394,17 @@ impl M3HudState {
             }
             stroke.push((cell_x, cell_y));
             self.trim_minimap_strokes();
+            self.minimap_strokes_rev = self.minimap_strokes_rev.wrapping_add(1).max(1);
         } else {
             self.begin_minimap_stroke(cell_x, cell_y);
         }
     }
 
     pub fn clear_minimap_strokes(&mut self) {
-        self.minimap_strokes.clear();
+        if !self.minimap_strokes.is_empty() {
+            self.minimap_strokes.clear();
+            self.minimap_strokes_rev = self.minimap_strokes_rev.wrapping_add(1).max(1);
+        }
     }
 
     fn trim_minimap_strokes(&mut self) {

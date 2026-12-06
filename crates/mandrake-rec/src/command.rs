@@ -286,18 +286,20 @@ pub struct SyncFormationCommand {
     pub parameters: Vec<i16>,
 }
 
-/// Unit inventory action command.
+/// Unit inventory switch command.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InventoryCommand {
-    pub action: u16,
+    pub projectile_definition: i16,
+    pub slot: i16,
     pub unit_ids: Vec<u16>,
 }
 
 /// Unit inventory drop item command.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InventoryDropCommand {
-    pub unit_id: u16,
-    pub slot: u16,
+    pub projectile_definition: i16,
+    pub slot: i16,
+    pub unit_ids: Vec<u16>,
 }
 
 /// Unparsed or fallback command payload.
@@ -528,17 +530,25 @@ fn parse_payload(command_type: CommandType, payload_bytes: &[u8]) -> Option<Comm
             CommandPayload::SyncFormation(SyncFormationCommand { parameters })
         }
         CommandType::Inventory => {
-            let action = r.u16()?;
+            let projectile_definition = r.i16()?;
+            let slot = r.i16()?;
             let count = r.i16()?;
             CommandPayload::Inventory(InventoryCommand {
-                action,
+                projectile_definition,
+                slot,
                 unit_ids: r.u16_vec(count),
             })
         }
-        CommandType::InventoryDrop => CommandPayload::InventoryDrop(InventoryDropCommand {
-            unit_id: r.u16()?,
-            slot: r.u16()?,
-        }),
+        CommandType::InventoryDrop => {
+            let projectile_definition = r.i16()?;
+            let slot = r.i16()?;
+            let count = r.i16()?;
+            CommandPayload::InventoryDrop(InventoryDropCommand {
+                projectile_definition,
+                slot,
+                unit_ids: r.u16_vec(count),
+            })
+        }
         CommandType::Unknown(_) => return None,
     })
 }
@@ -832,7 +842,8 @@ mod tests {
             (CommandType::Rotation, 4),
             (CommandType::Detach, 2),
             (CommandType::PresetSelection, 2),
-            (CommandType::Inventory, 2),
+            (CommandType::Inventory, 4),
+            (CommandType::InventoryDrop, 4),
         ];
         for &(kind, prefix_len) in cases {
             let mut raw = vec![0u8; prefix_len];
@@ -847,10 +858,33 @@ mod tests {
                 CommandPayload::Detach(c) => c.unit_ids,
                 CommandPayload::PresetSelection(c) => c.unit_ids,
                 CommandPayload::Inventory(c) => c.unit_ids,
+                CommandPayload::InventoryDrop(c) => c.unit_ids,
                 other => panic!("unexpected {other:?}"),
             };
             assert_eq!(ids, vec![0x1234], "{kind:?}");
             assert!(ids.capacity() <= 4, "{kind:?}: cap {}", ids.capacity());
         }
+    }
+
+    #[test]
+    fn inventory_and_drop_decode_definition_slot_and_units() {
+        let raw = [0x00, 0x05, 0x00, 0x02, 0x00, 0x02, 0x27, 0x10, 0x27, 0x11];
+        assert_eq!(
+            CommandPacket::parse(10, 0, CommandType::Inventory.to_u8(), &raw).payload,
+            CommandPayload::Inventory(InventoryCommand {
+                projectile_definition: 5,
+                slot: 2,
+                unit_ids: vec![0x2710, 0x2711],
+            })
+        );
+        let drop_raw = [0xff, 0xff, 0xff, 0xff, 0x00, 0x01, 0x27, 0x12];
+        assert_eq!(
+            CommandPacket::parse(11, 0, CommandType::InventoryDrop.to_u8(), &drop_raw).payload,
+            CommandPayload::InventoryDrop(InventoryDropCommand {
+                projectile_definition: -1,
+                slot: -1,
+                unit_ids: vec![0x2712],
+            })
+        );
     }
 }

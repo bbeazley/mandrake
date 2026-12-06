@@ -164,16 +164,7 @@ impl ObjectSprites for ClientSpriteManager {
     }
 
     fn atlas_index(&self, o: &DrawnObject, base: usize) -> usize {
-        if o.monster.is_some() {
-            return self.permuted(o.core.as_ref(), base, o.permutation);
-        }
-        self.permuted(
-            o.core
-                .as_ref()
-                .or_else(|| self.collection_cores.get(&o.collection)),
-            base,
-            o.permutation,
-        )
+        self.permuted(o.core.as_ref(), base, o.permutation)
     }
 
     fn table_core(&self, o: &DrawnObject) -> media::CoreRef {
@@ -184,14 +175,8 @@ impl ObjectSprites for ClientSpriteManager {
                 .copied()
                 .unwrap_or_default();
         }
-        if let Some(core_id) = o.core
-            && let Some(&core) = self.core_tints.get(&core_id)
-        {
-            return core;
-        }
-        self.collection_core_tints
-            .get(&o.collection)
-            .copied()
+        o.core
+            .and_then(|core_id| self.core_tints.get(&core_id).copied())
             .unwrap_or_default()
     }
 
@@ -329,6 +314,7 @@ pub fn push_object_instances_with_rows<S: ObjectSprites + ?Sized>(
     out.extend(draw.reflection);
 }
 
+#[cfg(all(test, feature = "slow-tests"))]
 pub fn object_instances_with<S: ObjectSprites + ?Sized>(
     objects: &[DrawnObject],
     frame: &ObjectFrame<'_, S>,
@@ -808,5 +794,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn raw_table0_object_does_not_fallback_to_collection_cores() {
+        let Some((device, queue)) = crate::tests::test_gpu() else {
+            return;
+        };
+        let config = RenderPipelineConfig {
+            width: 16,
+            height: 16,
+            target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+        let renderer = BillboardRenderer::new(&device, &queue, &config);
+        let atlas = create_atlas_from_images_with_offsets(
+            &device,
+            &queue,
+            &renderer.texture_bind_group_layout,
+            &[
+                image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 211, 0, 255])),
+                image::RgbaImage::from_pixel(4, 4, image::Rgba([107, 75, 39, 255])),
+            ],
+            &[(0, 0), (0, 0)],
+        );
+        let mut mgr = ClientSpriteManager::for_unit_test(atlas, BTreeMap::new());
+        let coll = FourCC::new(*b"ouks");
+        let core = FourCC::new(*b"ouks");
+        mgr.collection_cores.insert(coll, core);
+        mgr.insert_test_permutation(core, 0, 0, 1);
+        mgr.core_tints.insert(
+            core,
+            media::CoreRef {
+                tint: media::CoreTint {
+                    fraction: 128,
+                    color: [65535, 0, 0],
+                },
+                global: false,
+            },
+        );
+
+        let raw_obj = DrawnObject {
+            kind: ObjectKind::Dormant,
+            object: 1,
+            world: [0; 3],
+            position: [0.0; 3],
+            velocity: [0; 3],
+            facing: 0,
+            collection: coll,
+            sequence: 0,
+            frame: 0,
+            view: 0,
+            scale: i32::from(mandrake_view::selection::OBJECT_SCALE_ONE),
+            flags: 0,
+            hidden: false,
+            mirror_x: false,
+            mirror_y: false,
+            permutation: 0,
+            player: -1,
+            shading_slot: 0,
+            core: None,
+            transfer: (0, 0, 0),
+            monster: None,
+        };
+        assert_eq!(mgr.atlas_index(&raw_obj, 0), 0);
+        assert_eq!(mgr.table_core(&raw_obj).tint.fraction, 0);
+
+        let mut core_obj = raw_obj;
+        core_obj.core = Some(core);
+        assert_eq!(mgr.atlas_index(&core_obj, 0), 1);
+        assert_eq!(mgr.table_core(&core_obj).tint.fraction, 128);
     }
 }

@@ -140,7 +140,7 @@ impl ClientApp {
         }
     }
 
-    fn game_tick(&mut self) {
+    pub(super) fn game_tick(&mut self) {
         self.apply_force_end();
         self.inject_test_stop();
         if let Some(mm) = self.minimap.as_mut() {

@@ -82,6 +82,12 @@ impl ClientApp {
             .renderers
             .get_or_init(|| MapRenderers::new(&device, &queue, &render_config, interface_format));
 
+        let terrain_texture = self.terrain_texture.take();
+        let interface_collection = self.interface_collection.take();
+        let hd_sprite_packs = std::mem::take(&mut self.hd_sprite_packs);
+        let interface_colors = self.interface_colors.take();
+        let scenery_objects = std::mem::take(&mut self.scenery_objects);
+
         let rig = Myth2RenderRig::new(
             device.clone(),
             queue,
@@ -93,23 +99,26 @@ impl ClientApp {
                 reflection_soft_edge: self.reflection_soft_edge,
                 fire_enhanced: self.fire_enhanced,
                 water: self.water.as_ref(),
-                terrain_texture: self.terrain_texture.as_ref(),
+                terrain_texture: terrain_texture.as_ref(),
                 landscape_detail: self.landscape_detail.as_deref(),
                 hd_sprites: self.hd_sprites,
-                hd_sprite_packs: &self.hd_sprite_packs,
+                hd_sprite_packs: &hd_sprite_packs,
                 archive: &self.archive,
                 large_archive: self.large_archive.as_ref(),
                 mesh_tag: &self.mesh_tag,
                 connectors: &self.connectors,
-                interface_collection: self.interface_collection.as_ref(),
-                interface_colors: self.interface_colors.clone(),
-                scenery_objects: self.scenery_objects.clone(),
+                interface_collection: interface_collection.as_ref(),
+                interface_colors,
+                scenery_objects,
                 sim: &self.sim,
                 camera_eye: self.render_camera.eye_position(),
                 mode: RigBuildMode::Incremental,
             },
             Some(&shared.world),
         );
+        drop(terrain_texture);
+        drop(interface_collection);
+        drop(hd_sprite_packs);
 
         let depth_view = if rig.scene_scale.is_none() {
             create_depth_view(&device, width, height)

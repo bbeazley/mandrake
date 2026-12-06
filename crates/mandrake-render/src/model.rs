@@ -6,7 +6,65 @@ use crate::pipeline::RenderPipelineConfig;
 use crate::vertex::VertexLayout;
 use bytemuck::{Pod, Zeroable};
 use mandrake_tag::{GeometryTag, ModelPermutation, collection::CollectionTag};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use wgpu::util::DeviceExt;
+
+static NEXT_MODEL_MESH_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_model_mesh_id() -> u64 {
+    NEXT_MODEL_MESH_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+struct CachedModelEntry {
+    model_bg: wgpu::BindGroup,
+    mesh_id: u64,
+    submesh_bgs: Vec<wgpu::BindGroup>,
+}
+
+struct CachedModelBundle {
+    scene_bg: wgpu::BindGroup,
+    entries: Vec<CachedModelEntry>,
+    bundle: wgpu::RenderBundle,
+}
+
+fn coalesced_opaque_submesh_runs<'a>(
+    mesh: &'a ModelMesh,
+    fallback_tex_bg: &'a wgpu::BindGroup,
+    mut f: impl FnMut(&'a wgpu::BindGroup, core::ops::Range<u32>),
+) {
+    if mesh.num_indices == 0 {
+        return;
+    }
+    if mesh.submeshes.is_empty() {
+        f(fallback_tex_bg, 0..mesh.num_indices);
+        return;
+    }
+    let mut run_bg: Option<&'a wgpu::BindGroup> = None;
+    let mut run_start = 0u32;
+    let mut run_end = 0u32;
+    for sub in &mesh.submeshes {
+        if sub.index_count == 0 || sub.translucent || sub.category2 {
+            continue;
+        }
+        let sub_tex_bg = sub.texture_bind_group.as_ref().unwrap_or(fallback_tex_bg);
+        let start = sub.index_offset;
+        let end = start + sub.index_count;
+        if let Some(prev_bg) = run_bg {
+            if prev_bg == sub_tex_bg && start == run_end {
+                run_end = end;
+                continue;
+            }
+            f(prev_bg, run_start..run_end);
+        }
+        run_bg = Some(sub_tex_bg);
+        run_start = start;
+        run_end = end;
+    }
+    if let Some(prev_bg) = run_bg {
+        f(prev_bg, run_start..run_end);
+    }
+}
 
 pub const MODEL_VERTEX_ATTRIBS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
     0 => Float32x3,
@@ -95,6 +153,7 @@ pub enum ModelSubmeshes {
 }
 
 pub struct ModelMesh {
+    pub id: u64,
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
     pub num_indices: u32,
@@ -157,6 +216,7 @@ impl ModelMesh {
         let translucent_triangles = TranslucentTriangle::collect(vertices, indices, &submeshes);
 
         Self {
+            id: next_model_mesh_id(),
             vertex_buffer,
             index_buffer,
             num_indices: indices.len() as u32,
@@ -858,6 +918,8 @@ struct ModelPipelines {
     category2_pipeline: wgpu::RenderPipeline,
     reflection_pipeline: wgpu::RenderPipeline,
     soft_reflection_pipeline: wgpu::RenderPipeline,
+    target_format: wgpu::TextureFormat,
+    depth_format: Option<wgpu::TextureFormat>,
     reflection_format: wgpu::TextureFormat,
     uniform_bind_group_layout: wgpu::BindGroupLayout,
     texture_bind_group_layout: wgpu::BindGroupLayout,
@@ -874,6 +936,8 @@ pub struct ModelRenderer {
     pub category2_pipeline: wgpu::RenderPipeline,
     pub reflection_pipeline: wgpu::RenderPipeline,
     pub soft_reflection_pipeline: wgpu::RenderPipeline,
+    target_format: wgpu::TextureFormat,
+    depth_format: Option<wgpu::TextureFormat>,
     pub reflection_format: wgpu::TextureFormat,
     pub uniform_bind_group_layout: wgpu::BindGroupLayout,
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
@@ -882,6 +946,8 @@ pub struct ModelRenderer {
     surface_sampler: wgpu::Sampler,
     pub default_model_bind_group: wgpu::BindGroup,
     pub default_model_buffer: wgpu::Buffer,
+    opaque_bundle: Mutex<Option<CachedModelBundle>>,
+    depth_only_bundle: Mutex<Option<CachedModelBundle>>,
 }
 
 impl ModelRenderer {
@@ -1254,6 +1320,8 @@ impl ModelRenderer {
                 category2_pipeline,
                 reflection_pipeline,
                 soft_reflection_pipeline,
+                target_format: config.target_format,
+                depth_format: config.depth_format,
                 reflection_format,
                 uniform_bind_group_layout,
                 texture_bind_group_layout,
@@ -1275,6 +1343,8 @@ impl ModelRenderer {
                 category2_pipeline: self.category2_pipeline.clone(),
                 reflection_pipeline: self.reflection_pipeline.clone(),
                 soft_reflection_pipeline: self.soft_reflection_pipeline.clone(),
+                target_format: self.target_format,
+                depth_format: self.depth_format,
                 reflection_format: self.reflection_format,
                 uniform_bind_group_layout: self.uniform_bind_group_layout.clone(),
                 texture_bind_group_layout: self.texture_bind_group_layout.clone(),
@@ -1294,6 +1364,8 @@ impl ModelRenderer {
             category2_pipeline,
             reflection_pipeline,
             soft_reflection_pipeline,
+            target_format,
+            depth_format,
             reflection_format,
             uniform_bind_group_layout,
             texture_bind_group_layout,
@@ -1326,6 +1398,8 @@ impl ModelRenderer {
             category2_pipeline,
             reflection_pipeline,
             soft_reflection_pipeline,
+            target_format,
+            depth_format,
             reflection_format,
             uniform_bind_group_layout,
             texture_bind_group_layout,
@@ -1334,6 +1408,8 @@ impl ModelRenderer {
             surface_sampler,
             default_model_bind_group,
             default_model_buffer,
+            opaque_bundle: Mutex::new(None),
+            depth_only_bundle: Mutex::new(None),
         }
     }
 
@@ -1782,6 +1858,186 @@ impl ModelRenderer {
         );
     }
 
+    pub fn render_opaque_batch(
+        &self,
+        device: Option<&wgpu::Device>,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        scene_bind_group: &wgpu::BindGroup,
+        models: &[(&wgpu::BindGroup, &ModelMesh)],
+    ) {
+        self.render_batch_with(
+            device,
+            &self.pipeline,
+            &self.opaque_bundle,
+            "Opaque Models Bundle",
+            render_pass,
+            scene_bind_group,
+            models,
+        );
+    }
+
+    pub fn render_depth_only_batch(
+        &self,
+        device: Option<&wgpu::Device>,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        scene_bind_group: &wgpu::BindGroup,
+        models: &[(&wgpu::BindGroup, &ModelMesh)],
+    ) {
+        self.render_batch_with(
+            device,
+            &self.depth_only_pipeline,
+            &self.depth_only_bundle,
+            "Depth-Only Models Bundle",
+            render_pass,
+            scene_bind_group,
+            models,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_batch_with(
+        &self,
+        device: Option<&wgpu::Device>,
+        pipeline: &wgpu::RenderPipeline,
+        cache_slot: &Mutex<Option<CachedModelBundle>>,
+        label: &str,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        scene_bind_group: &wgpu::BindGroup,
+        models: &[(&wgpu::BindGroup, &ModelMesh)],
+    ) {
+        if models.is_empty() {
+            return;
+        }
+        if let Some(device) = device {
+            let mut guard = cache_slot.lock().unwrap_or_else(|e| e.into_inner());
+            let matches = guard.as_ref().is_some_and(|cached| {
+                if cached.scene_bg != *scene_bind_group || cached.entries.len() != models.len() {
+                    return false;
+                }
+                cached
+                    .entries
+                    .iter()
+                    .zip(models.iter())
+                    .all(|(entry, &(bg, mesh))| {
+                        if entry.model_bg != *bg || entry.mesh_id != mesh.id {
+                            return false;
+                        }
+                        let fallback_tex_bg = mesh
+                            .texture_bind_group
+                            .as_ref()
+                            .unwrap_or(&self.default_texture_bind_group);
+                        let mut idx = 0usize;
+                        let mut ok = true;
+                        coalesced_opaque_submesh_runs(mesh, fallback_tex_bg, |tex_bg, _| {
+                            if entry.submesh_bgs.get(idx) != Some(tex_bg) {
+                                ok = false;
+                            }
+                            idx += 1;
+                        });
+                        ok && idx == entry.submesh_bgs.len()
+                    })
+            });
+            if !matches {
+                let mut bundle_encoder =
+                    device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                        label: Some(label),
+                        color_formats: &[Some(self.target_format)],
+                        depth_stencil: self.depth_format.map(|format| {
+                            wgpu::RenderBundleDepthStencil {
+                                format,
+                                depth_read_only: false,
+                                stencil_read_only: true,
+                            }
+                        }),
+                        sample_count: 1,
+                        multiview: None,
+                    });
+                bundle_encoder.set_pipeline(pipeline);
+                bundle_encoder.set_bind_group(0, scene_bind_group, &[]);
+                let mut entries = Vec::with_capacity(models.len());
+                let mut bound_mesh_id: Option<u64> = None;
+                let mut bound_tex_bg: Option<&wgpu::BindGroup> = None;
+                let mut bound_model_bg: Option<&wgpu::BindGroup> = None;
+                for &(model_bg, mesh) in models {
+                    let fallback_tex_bg = mesh
+                        .texture_bind_group
+                        .as_ref()
+                        .unwrap_or(&self.default_texture_bind_group);
+                    let mut submesh_bgs = Vec::new();
+                    if mesh.num_indices > 0 {
+                        if bound_model_bg != Some(model_bg) {
+                            bundle_encoder.set_bind_group(2, model_bg, &[]);
+                            bound_model_bg = Some(model_bg);
+                        }
+                        if bound_mesh_id != Some(mesh.id) {
+                            bundle_encoder.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                            bundle_encoder.set_index_buffer(
+                                mesh.index_buffer.slice(..),
+                                wgpu::IndexFormat::Uint32,
+                            );
+                            bound_mesh_id = Some(mesh.id);
+                        }
+                        coalesced_opaque_submesh_runs(mesh, fallback_tex_bg, |tex_bg, range| {
+                            if bound_tex_bg != Some(tex_bg) {
+                                bundle_encoder.set_bind_group(1, tex_bg, &[]);
+                                bound_tex_bg = Some(tex_bg);
+                            }
+                            bundle_encoder.draw_indexed(range, 0, 0..1);
+                            submesh_bgs.push(tex_bg.clone());
+                        });
+                    }
+                    entries.push(CachedModelEntry {
+                        model_bg: model_bg.clone(),
+                        mesh_id: mesh.id,
+                        submesh_bgs,
+                    });
+                }
+                let bundle =
+                    bundle_encoder.finish(&wgpu::RenderBundleDescriptor { label: Some(label) });
+                *guard = Some(CachedModelBundle {
+                    scene_bg: scene_bind_group.clone(),
+                    entries,
+                    bundle,
+                });
+            }
+            if let Some(cached) = guard.as_ref() {
+                render_pass.execute_bundles(core::iter::once(&cached.bundle));
+            }
+            return;
+        }
+        render_pass.set_pipeline(pipeline);
+        render_pass.set_bind_group(0, scene_bind_group, &[]);
+        let mut bound_mesh_id: Option<u64> = None;
+        let mut bound_tex_bg: Option<&wgpu::BindGroup> = None;
+        let mut bound_model_bg: Option<&wgpu::BindGroup> = None;
+        for &(model_bg, mesh) in models {
+            if mesh.num_indices == 0 {
+                continue;
+            }
+            if bound_model_bg != Some(model_bg) {
+                render_pass.set_bind_group(2, model_bg, &[]);
+                bound_model_bg = Some(model_bg);
+            }
+            if bound_mesh_id != Some(mesh.id) {
+                render_pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                render_pass
+                    .set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                bound_mesh_id = Some(mesh.id);
+            }
+            let fallback_tex_bg = mesh
+                .texture_bind_group
+                .as_ref()
+                .unwrap_or(&self.default_texture_bind_group);
+            coalesced_opaque_submesh_runs(mesh, fallback_tex_bg, |tex_bg, range| {
+                if bound_tex_bg != Some(tex_bg) {
+                    render_pass.set_bind_group(1, tex_bg, &[]);
+                    bound_tex_bg = Some(tex_bg);
+                }
+                render_pass.draw_indexed(range, 0, 0..1);
+            });
+        }
+    }
+
     fn render_opaque_with<'a>(
         &'a self,
         pipeline: &'a wgpu::RenderPipeline,
@@ -1810,18 +2066,10 @@ impl ModelRenderer {
         } else {
             render_pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             render_pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            for sub in &mesh.submeshes {
-                if sub.index_count == 0 || sub.translucent || sub.category2 {
-                    continue;
-                }
-                let sub_tex_bg = sub.texture_bind_group.as_ref().unwrap_or(fallback_tex_bg);
-                render_pass.set_bind_group(1, sub_tex_bg, &[]);
-                render_pass.draw_indexed(
-                    sub.index_offset..(sub.index_offset + sub.index_count),
-                    0,
-                    0..1,
-                );
-            }
+            coalesced_opaque_submesh_runs(mesh, fallback_tex_bg, |tex_bg, range| {
+                render_pass.set_bind_group(1, tex_bg, &[]);
+                render_pass.draw_indexed(range, 0, 0..1);
+            });
         }
     }
 }

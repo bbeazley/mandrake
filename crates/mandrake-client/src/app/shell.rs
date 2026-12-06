@@ -1,4 +1,4 @@
-use crate::app::bar_reservation::BarReservation;
+use crate::app::bar_reservation::{BarPreReserve, BarReservation};
 use crate::app::fps_cap::{self, FpsCap, Pacer};
 use crate::app::frame_budget;
 use crate::app::game_scene::{Ended, FrameScene, GameScene, SceneFrame, SceneSetup};
@@ -56,6 +56,7 @@ impl ShellGpu {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
+        let scale_factor = window.scale_factor() as f32;
         let monitor_hdr = if cfg!(not(target_arch = "wasm32")) {
             crate::win_hdr::query_monitor_hdr(&window)
         } else {
@@ -69,6 +70,14 @@ impl ShellGpu {
         } = window_surface::create_window_surface(window).await?;
 
         let info = adapter.get_info();
+        crate::crash_report::set_gpu_info(
+            &info.name,
+            &format!("{:?}", info.backend),
+            &info.driver,
+            &info.driver_info,
+            [width, height],
+            scale_factor,
+        );
         let timer_features = budget && adapter.features().contains(frame_budget::timer_features());
         let (
             device,
@@ -97,6 +106,15 @@ impl ShellGpu {
                 window_surface::surface_choice_line(choice, ten_bit, hdr, &surface_caps.formats)
             );
 
+            let bar_pre_reserve = BarPreReserve::take(&adapter);
+            if let Some(pre) = &bar_pre_reserve {
+                tracing::debug!(
+                    "pre-device PCIe BAR guard held {} of {} MiB ({} chunks) across request_device",
+                    pre.size >> 20,
+                    pre.heap_size >> 20,
+                    pre.chunks,
+                );
+            }
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
                     label: Some("Window Device"),
@@ -111,6 +129,8 @@ impl ShellGpu {
                     trace: wgpu::Trace::Off,
                 })
                 .await?;
+            drop(bar_pre_reserve);
+            let bar_reservation = BarReservation::take(&device);
             #[cfg(target_arch = "wasm32")]
             {
                 device.on_uncaptured_error(std::sync::Arc::new(|e| {
@@ -120,7 +140,6 @@ impl ShellGpu {
                     tracing::error!("WebGPU device lost ({reason:?}): {message}");
                 });
             }
-            let bar_reservation = BarReservation::take(&device);
             if let Some(bar) = &bar_reservation {
                 if bar.size > 0 {
                     info!(
@@ -401,6 +420,7 @@ pub(crate) struct ShellHost {
     cap_line: String,
     scene_title: String,
     scene_shot: bool,
+    scene_bug_bundle: bool,
     scene_min_window: Option<(u32, u32)>,
     scene_ended: bool,
 }
@@ -554,6 +574,25 @@ impl ShellHost {
             saved_zoom.map_or_else(Default::default, ui_scale::UiScaleMode::from_zoom)
         });
         let audio = open_audio_device(&args);
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            let audio_backend = if audio.is_some() {
+                Some(format!("{:?}", cpal::default_host().id()))
+            } else {
+                Some("silent".to_owned())
+            };
+            #[cfg(target_arch = "wasm32")]
+            let audio_backend = Some(
+                if audio.is_some() {
+                    "webaudio"
+                } else {
+                    "silent"
+                }
+                .to_owned(),
+            );
+            let sample_rate = audio.as_ref().map(|a| a.link().audio.device_rate());
+            crate::crash_report::set_audio_info(audio_backend, sample_rate);
+        }
         Self {
             window: None,
             gpu: None,
@@ -581,6 +620,7 @@ impl ShellHost {
             cap_line: String::new(),
             scene_title: String::new(),
             scene_shot: false,
+            scene_bug_bundle: false,
             scene_min_window: None,
             scene_ended: false,
         }
@@ -683,7 +723,9 @@ impl ShellHost {
             &frame,
             gpu.surface_config.color_space,
         );
-        let readback = std::mem::take(&mut self.scene_shot)
+        let want_shot = std::mem::take(&mut self.scene_shot);
+        let want_bug_bundle = std::mem::take(&mut self.scene_bug_bundle);
+        let readback = (want_shot || want_bug_bundle)
             .then(|| crate::screenshot::Readback::encode(&gpu.device, &mut encoder, shot_source));
         let timed = self.args.frame_budget.is_some().then(Instant::now);
         gpu.queue.submit(std::iter::once(encoder.finish()));
@@ -697,25 +739,58 @@ impl ShellHost {
             copy.ok_or_else(|| anyhow::anyhow!("this window's surface can't be read"))
                 .and_then(|copy| copy.read(&gpu.device))
         });
-        let shot = pixels.map(|pixels| {
-            pixels.and_then(|(size, rgba)| {
-                let dir = crate::screenshot::user_screenshot_dir();
-                let info = scene.shot_info(size);
-                let time = crate::screenshot::time_of_day();
-                crate::screenshot::write_shot(&dir, &info, &time, size, &rgba)
-            })
-        });
-        match shot {
-            Some(Ok(path)) => {
-                let line = crate::screenshot::saved_line(&path);
-                println!("{line}");
-                scene.print_line(&line);
+        if want_shot {
+            let shot = pixels.as_ref().map(|res| {
+                res.as_ref()
+                    .map_err(|e| anyhow::anyhow!("{e:#}"))
+                    .and_then(|(size, rgba)| {
+                        let dir = crate::screenshot::user_screenshot_dir();
+                        let info = scene.shot_info(*size);
+                        let time = crate::screenshot::time_of_day();
+                        crate::screenshot::write_shot(&dir, &info, &time, *size, rgba)
+                    })
+            });
+            match shot {
+                Some(Ok(path)) => {
+                    let line = crate::screenshot::saved_line(&path);
+                    println!("{line}");
+                    scene.print_line(&line);
+                }
+                Some(Err(e)) => {
+                    warn!("Screenshot failed: {e:#}");
+                    scene.print_line(&crate::screenshot::failed_line(&e));
+                }
+                None => {}
             }
-            Some(Err(e)) => {
-                warn!("Screenshot failed: {e:#}");
-                scene.print_line(&crate::screenshot::failed_line(&e));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if want_bug_bundle {
+            if let Some(cam) = scene.current_camera() {
+                crate::crash_report::update_camera_atomic(cam);
             }
-            None => {}
+            let film_path = scene.flush_last_recording();
+            match pixels {
+                Some(Ok((size, ref rgba))) => {
+                    match crate::crash_report::record_manual_bundle(
+                        size,
+                        rgba,
+                        film_path.as_deref(),
+                    ) {
+                        Ok(path) => {
+                            info!("Bug bundle saved to {}", path.display());
+                            println!("{}", crate::crash_report::MANUAL_BUNDLE_SAVED_NOTICE);
+                            scene.print_line(crate::crash_report::MANUAL_BUNDLE_SAVED_NOTICE);
+                        }
+                        Err(e) => {
+                            warn!("Bug bundle save failed: {e}");
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    warn!("Bug bundle screenshot readback failed: {e:#}");
+                }
+                None => {}
+            }
         }
     }
 
@@ -771,6 +846,11 @@ impl ShellHost {
                 let held = binding_modifiers(self.modifiers);
                 if let Some(delta) = pressed.and_then(|key| ui_scale::zoom_key_delta(key, held)) {
                     self.scene_ui_zoom(delta);
+                    return;
+                }
+                if pressed.is_some_and(|key| crate::crash_report::is_bug_bundle_shortcut(key, held))
+                {
+                    self.scene_bug_bundle = cfg!(not(target_arch = "wasm32"));
                     return;
                 }
                 if pressed.is_some_and(|key| {
@@ -1166,6 +1246,11 @@ impl ShellHost {
                     (gpu.surface_config.width, gpu.surface_config.height),
                 );
             }
+            let scale = self.window.as_ref().map(|w| w.scale_factor() as f32);
+            crate::crash_report::set_window_metrics(
+                [gpu.surface_config.width, gpu.surface_config.height],
+                scale,
+            );
         }
     }
 

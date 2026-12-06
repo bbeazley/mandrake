@@ -16,11 +16,15 @@ use crate::scenery;
 use crate::scenery_billboards::{
     ObjectShadow, ReflectionRipple, SceneryPart, SceneryView, apply_reflection_ripples,
     generate_connector_billboards, generate_scenery_billboards_with_fire,
+    generate_scenery_billboards_with_options,
 };
 use crate::sprite_manager::ClientSpriteManager;
 use crate::ui_scale::{Sampling, UiFilter};
 use crate::unit_anim::UnitAnimator;
-use crate::world_assembly::{LocalOverlays, Myth2Gpu, Myth2Lighting, Myth2View, Myth2World};
+use crate::world_assembly::{
+    FrameScenery, LocalOverlays, Myth2FrameCaches, Myth2Gpu, Myth2Lighting, Myth2View, Myth2World,
+    StaticSceneryIndex,
+};
 use mandrake_common::LocalRandom;
 use mandrake_render::{
     BillboardRenderer, LandscapeTexture, ModelMesh, ModelRenderer, RenderPipelineConfig,
@@ -31,7 +35,10 @@ use mandrake_tag::collection::TerrainTexture;
 use mandrake_tag::{InterfaceColorTable, MeshConnectorList, MeshTag, TagArchive};
 use mandrake_view::billboard::BillboardInstance;
 use mandrake_view::camera::Camera;
-use mandrake_view::landscape::{LandscapeTexels, PixelRect, ShadeOverlay, changed_overlay_rects};
+use mandrake_view::landscape::{
+    LandscapeTexels, OverlayDiffScratch, OverlayGrid, PixelRect, ShadeOverlay,
+    changed_overlay_rects_into,
+};
 use mandrake_view::selection;
 use mandrake_view::view_region::{RegionView, ViewRegion};
 use std::collections::BTreeMap;
@@ -89,21 +96,44 @@ impl LandscapeUpload {
         (rect.width as usize * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize)
     }
 
+    #[cfg(test)]
     pub(crate) fn add(&mut self, rect: PixelRect, rgba: &[u8]) {
+        let row = rect.width as usize * 4;
+        self.add_with(rect, |dst, padded| {
+            for (y, line) in rgba.chunks_exact(row).enumerate() {
+                let start = y * padded;
+                dst[start..start + row].copy_from_slice(line);
+            }
+        });
+    }
+
+    pub(crate) fn add_with(&mut self, rect: PixelRect, fill: impl FnOnce(&mut [u8], usize)) {
         if rect.width == 0 || rect.height == 0 {
             return;
         }
-        let row = rect.width as usize * 4;
         let padded = Self::padded_row(rect);
         let offset = self
             .bytes
             .len()
             .next_multiple_of(TEXTURE_COPY_OFFSET_ALIGNMENT);
-        self.bytes.resize(offset, 0);
+        let end = offset + rect.height as usize * padded;
+        self.bytes.resize(end, 0);
         self.copies.push((rect, offset as u64));
-        for line in rgba.chunks_exact(row) {
-            self.bytes.extend_from_slice(line);
-            self.bytes.resize(self.bytes.len() + padded - row, 0);
+        fill(&mut self.bytes[offset..end], padded);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_to_rgba(&self, dst: &mut [u8], tex_w: u32) {
+        let tex_stride = tex_w as usize * 4;
+        for &(rect, offset) in &self.copies {
+            let row = rect.width as usize * 4;
+            let padded = Self::padded_row(rect);
+            let base = offset as usize;
+            for y in 0..rect.height as usize {
+                let src = &self.bytes[base + y * padded..base + y * padded + row];
+                let dst_off = (rect.y as usize + y) * tex_stride + rect.x as usize * 4;
+                dst[dst_off..dst_off + row].copy_from_slice(src);
+            }
         }
     }
 
@@ -296,6 +326,466 @@ pub(crate) struct Myth2RenderRig {
     pub(crate) scenery_animator: scenery::SceneryAnimator,
     pub(crate) scenery_shadow_rects: Vec<PixelRect>,
     pub(crate) landscape_upload: LandscapeUpload,
+    static_shadow_grid: StaticShadowGridCache,
+    overlay_diff_scratch: OverlayDiffScratch,
+    deferred_tiles: DeferredLandscapeTiles,
+    static_scenery_index: StaticSceneryIndex,
+    static_scenery_gen: u64,
+    static_ripples_gen: u64,
+    dynamic_scenery_cache: DynamicSceneryCache,
+    frame_caches: Myth2FrameCaches,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DynamicSceneryShadowKey {
+    objects_gen: u64,
+    anim_gen: u64,
+    history_shape: bool,
+    media_ptr: usize,
+    media_revision: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DynamicSceneryBillboardKey {
+    shadow: DynamicSceneryShadowKey,
+    camera_ground: (i32, i32),
+    local_time: i32,
+    fire_enhanced: bool,
+}
+
+#[derive(Default)]
+struct DynamicSceneryCache {
+    shadow_key: Option<DynamicSceneryShadowKey>,
+    shadows: Vec<ObjectShadow>,
+    billboard_key: Option<DynamicSceneryBillboardKey>,
+    billboards: Vec<BillboardInstance>,
+    staged: bool,
+}
+
+const DEFERRED_TILE_SHIFT: u32 = 6;
+const DEFERRED_TILE_SIZE: u32 = 1 << DEFERRED_TILE_SHIFT;
+const FRUSTUM_PAD_XY: f32 = 2.0;
+const FRUSTUM_PAD_Y: f32 = 4.0;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct DeferredTileRect {
+    x0: u8,
+    y0: u8,
+    x1: u8,
+    y1: u8,
+}
+
+impl DeferredTileRect {
+    const EMPTY: Self = Self {
+        x0: 0,
+        y0: 0,
+        x1: 0,
+        y1: 0,
+    };
+
+    fn is_empty(self) -> bool {
+        self.x0 >= self.x1 || self.y0 >= self.y1
+    }
+
+    fn from_clipped(tx: u32, ty: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> Self {
+        let ox = tx * DEFERRED_TILE_SIZE;
+        let oy = ty * DEFERRED_TILE_SIZE;
+        Self {
+            x0: (x0 - ox) as u8,
+            y0: (y0 - oy) as u8,
+            x1: (x1 - ox) as u8,
+            y1: (y1 - oy) as u8,
+        }
+    }
+
+    fn contains(self, other: Self) -> bool {
+        !self.is_empty()
+            && self.x0 <= other.x0
+            && self.y0 <= other.y0
+            && self.x1 >= other.x1
+            && self.y1 >= other.y1
+    }
+
+    fn union(&mut self, other: Self) -> bool {
+        if self.is_empty() {
+            *self = other;
+            true
+        } else {
+            self.x0 = self.x0.min(other.x0);
+            self.y0 = self.y0.min(other.y0);
+            self.x1 = self.x1.max(other.x1);
+            self.y1 = self.y1.max(other.y1);
+            false
+        }
+    }
+
+    fn into_pixel_rect(self, tx: u32, ty: u32) -> PixelRect {
+        let ox = tx * DEFERRED_TILE_SIZE;
+        let oy = ty * DEFERRED_TILE_SIZE;
+        PixelRect {
+            x: ox + u32::from(self.x0),
+            y: oy + u32::from(self.y0),
+            width: u32::from(self.x1 - self.x0),
+            height: u32::from(self.y1 - self.y0),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DeferredLandscapeTiles {
+    tex_w: u32,
+    tex_h: u32,
+    tiles_x: u32,
+    tiles_y: u32,
+    aabbs: Vec<[f32; 6]>,
+    deferred: Vec<DeferredTileRect>,
+    visible: Vec<bool>,
+    deferred_count: usize,
+    scratch_dirty: Vec<PixelRect>,
+}
+
+impl DeferredLandscapeTiles {
+    pub(crate) fn from_grid(
+        cell_w: u32,
+        cell_h: u32,
+        cell_size: f32,
+        tex_w: u32,
+        tex_h: u32,
+        cell_y_bounds: impl Fn(u32, u32) -> Option<(f32, f32)>,
+    ) -> Self {
+        let tiles_x = tex_w.div_ceil(DEFERRED_TILE_SIZE);
+        let tiles_y = tex_h.div_ceil(DEFERRED_TILE_SIZE);
+        let count = (tiles_x * tiles_y) as usize;
+        let half_w = cell_w as f32 * cell_size * 0.5;
+        let half_d = cell_h as f32 * cell_size * 0.5;
+        let pad_xy = FRUSTUM_PAD_XY * cell_size.max(1.0);
+        let px_to_cell_x = if tex_w > 0 {
+            cell_w as f32 / tex_w as f32
+        } else {
+            0.0
+        };
+        let px_to_cell_y = if tex_h > 0 {
+            cell_h as f32 / tex_h as f32
+        } else {
+            0.0
+        };
+        let mut aabbs = Vec::with_capacity(count);
+        for ty in 0..tiles_y {
+            let py0 = ty * DEFERRED_TILE_SIZE;
+            let py1 = (py0 + DEFERRED_TILE_SIZE).min(tex_h);
+            let r0 = ((py0 as f32 * px_to_cell_y).floor() as u32).saturating_sub(2);
+            let r1 = ((py1 as f32 * px_to_cell_y).ceil() as u32 + 2).min(cell_h);
+            let z0 = py0 as f32 * px_to_cell_y * cell_size - half_d - pad_xy;
+            let z1 = py1 as f32 * px_to_cell_y * cell_size - half_d + pad_xy;
+            for tx in 0..tiles_x {
+                let px0 = tx * DEFERRED_TILE_SIZE;
+                let px1 = (px0 + DEFERRED_TILE_SIZE).min(tex_w);
+                let c0 = ((px0 as f32 * px_to_cell_x).floor() as u32).saturating_sub(2);
+                let c1 = ((px1 as f32 * px_to_cell_x).ceil() as u32 + 2).min(cell_w);
+                // Terrain render space mirrors X (`x = half_w - col * cell_size`) while Z grows with row.
+                let x0 = half_w - px1 as f32 * px_to_cell_x * cell_size - pad_xy;
+                let x1 = half_w - px0 as f32 * px_to_cell_x * cell_size + pad_xy;
+                let mut min_y = f32::INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for r in r0..r1 {
+                    for c in c0..c1 {
+                        if let Some((lo, hi)) = cell_y_bounds(c, r) {
+                            min_y = min_y.min(lo);
+                            max_y = max_y.max(hi);
+                        }
+                    }
+                }
+                if !min_y.is_finite() || !max_y.is_finite() {
+                    min_y = -64.0;
+                    max_y = 64.0;
+                }
+                aabbs.push([x0, x1, min_y - FRUSTUM_PAD_Y, max_y + FRUSTUM_PAD_Y, z0, z1]);
+            }
+        }
+        Self {
+            tex_w,
+            tex_h,
+            tiles_x,
+            tiles_y,
+            aabbs,
+            deferred: vec![DeferredTileRect::EMPTY; count],
+            visible: vec![false; count],
+            deferred_count: 0,
+            scratch_dirty: Vec::new(),
+        }
+    }
+
+    fn from_mesh(mesh_tag: &MeshTag, tex_w: u32, tex_h: u32) -> Self {
+        let cell_w = u32::from(mesh_tag.cell_width);
+        let cell_h = u32::from(mesh_tag.cell_height);
+        Self::from_grid(cell_w, cell_h, CELL_SIZE, tex_w, tex_h, |c, r| {
+            let cell = mesh_tag.cells.get((r * cell_w + c) as usize)?;
+            let ph = f32::from(cell.physical_height) / 512.0;
+            let mh = f32::from(cell.media_height) / 512.0;
+            Some((ph.min(mh), ph.max(mh)))
+        })
+    }
+
+    pub(crate) fn has_deferred(&self) -> bool {
+        self.deferred_count > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn aabb_of(&self, tx: u32, ty: u32) -> [f32; 6] {
+        self.aabbs[(ty * self.tiles_x + tx) as usize]
+    }
+
+    pub(crate) fn expand_cell_y(&mut self, col: u32, row: u32, cell_w: u32, cell_h: u32, y: f32) {
+        if self.aabbs.is_empty() || cell_w == 0 || cell_h == 0 {
+            return;
+        }
+        let px_per_cell_x = self.tex_w as f32 / cell_w as f32;
+        let px_per_cell_y = self.tex_h as f32 / cell_h as f32;
+        let px0 = ((col.saturating_sub(2) as f32 * px_per_cell_x).floor() as u32).min(self.tex_w);
+        let px1 = ((((col + 3).min(cell_w) as f32) * px_per_cell_x).ceil() as u32).min(self.tex_w);
+        let py0 = ((row.saturating_sub(2) as f32 * px_per_cell_y).floor() as u32).min(self.tex_h);
+        let py1 = ((((row + 3).min(cell_h) as f32) * px_per_cell_y).ceil() as u32).min(self.tex_h);
+        if px0 >= px1 || py0 >= py1 {
+            return;
+        }
+        let tx0 = px0 >> DEFERRED_TILE_SHIFT;
+        let tx1 = (px1 - 1) >> DEFERRED_TILE_SHIFT;
+        let ty0 = py0 >> DEFERRED_TILE_SHIFT;
+        let ty1 = (py1 - 1) >> DEFERRED_TILE_SHIFT;
+        let lo = y - FRUSTUM_PAD_Y;
+        let hi = y + FRUSTUM_PAD_Y;
+        for ty in ty0..=ty1 {
+            let row_base = (ty * self.tiles_x) as usize;
+            for tx in tx0..=tx1 {
+                let aabb = &mut self.aabbs[row_base + tx as usize];
+                aabb[2] = aabb[2].min(lo);
+                aabb[3] = aabb[3].max(hi);
+            }
+        }
+    }
+
+    fn frustum_planes(camera: &Camera, scene_size: (u32, u32)) -> Option<[[f32; 4]; 6]> {
+        if scene_size.0 == 0 || scene_size.1 == 0 {
+            return None;
+        }
+        let vp = camera.view_proj_matrix(scene_size.0 as f32 / scene_size.1 as f32);
+        let m = vp.cols;
+        let row = |r: usize| [m[0][r], m[1][r], m[2][r], m[3][r]];
+        let r0 = row(0);
+        let r1 = row(1);
+        let r2 = row(2);
+        let r3 = row(3);
+        let add = |a: [f32; 4], b: [f32; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+        let sub = |a: [f32; 4], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+        let planes = [
+            add(r3, r0),
+            sub(r3, r0),
+            add(r3, r1),
+            sub(r3, r1),
+            r2,
+            sub(r3, r2),
+        ];
+        planes
+            .iter()
+            .all(|p| p.iter().all(|v| v.is_finite()))
+            .then_some(planes)
+    }
+
+    fn aabb_visible(aabb: &[f32; 6], planes: &[[f32; 4]; 6]) -> bool {
+        let [x0, x1, y0, y1, z0, z1] = *aabb;
+        for &[a, b, c, d] in planes {
+            let px = if a >= 0.0 { x1 } else { x0 };
+            let py = if b >= 0.0 { y1 } else { y0 };
+            let pz = if c >= 0.0 { z1 } else { z0 };
+            if a * px + b * py + c * pz + d < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn mark_deferred_local(&mut self, idx: usize, local: DeferredTileRect) {
+        if self.deferred[idx].union(local) {
+            self.deferred_count += 1;
+        }
+    }
+
+    fn flush_tiles(&mut self, dirty: &mut Vec<PixelRect>, only_visible: bool) {
+        if self.deferred_count == 0 {
+            return;
+        }
+        let tiles_x = self.tiles_x;
+        for ty in 0..self.tiles_y {
+            let row_base = (ty * tiles_x) as usize;
+            let mut run: Option<PixelRect> = None;
+            for tx in 0..tiles_x {
+                let idx = row_base + tx as usize;
+                let rect = self.deferred[idx];
+                if !rect.is_empty() && (!only_visible || self.visible[idx]) {
+                    self.deferred[idx] = DeferredTileRect::EMPTY;
+                    self.deferred_count -= 1;
+                    let next = rect.into_pixel_rect(tx, ty);
+                    match run.as_mut() {
+                        Some(cur)
+                            if cur.x + cur.width == next.x
+                                && cur.y == next.y
+                                && cur.height == next.height =>
+                        {
+                            cur.width += next.width;
+                        }
+                        Some(cur) => {
+                            dirty.push(*cur);
+                            *cur = next;
+                        }
+                        None => run = Some(next),
+                    }
+                } else if let Some(cur) = run.take() {
+                    dirty.push(cur);
+                }
+            }
+            if let Some(cur) = run {
+                dirty.push(cur);
+            }
+            if self.deferred_count == 0 {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn filter_dirty(
+        &mut self,
+        dirty: &mut Vec<PixelRect>,
+        camera: &Camera,
+        scene_size: (u32, u32),
+    ) {
+        if self.aabbs.is_empty() || (dirty.is_empty() && self.deferred_count == 0) {
+            return;
+        }
+        let Some(planes) = Self::frustum_planes(camera, scene_size) else {
+            self.flush_tiles(dirty, false);
+            return;
+        };
+
+        for (vis, aabb) in self.visible.iter_mut().zip(&self.aabbs) {
+            *vis = Self::aabb_visible(aabb, &planes);
+        }
+
+        let tiles_x = self.tiles_x;
+        let tex_w = self.tex_w;
+        let tex_h = self.tex_h;
+        self.scratch_dirty.clear();
+        std::mem::swap(&mut self.scratch_dirty, dirty);
+
+        for i in 0..self.scratch_dirty.len() {
+            let r = self.scratch_dirty[i];
+            if r.width == 0 || r.height == 0 || r.x >= tex_w || r.y >= tex_h {
+                continue;
+            }
+            let rx1 = (r.x + r.width).min(tex_w);
+            let ry1 = (r.y + r.height).min(tex_h);
+            let tx0 = r.x >> DEFERRED_TILE_SHIFT;
+            let tx1 = (rx1 - 1) >> DEFERRED_TILE_SHIFT;
+            let ty0 = r.y >> DEFERRED_TILE_SHIFT;
+            let ty1 = (ry1 - 1) >> DEFERRED_TILE_SHIFT;
+
+            let mut any_vis = false;
+            let mut all_vis = true;
+            for ty in ty0..=ty1 {
+                let row_base = (ty * tiles_x) as usize;
+                for tx in tx0..=tx1 {
+                    if self.visible[row_base + tx as usize] {
+                        any_vis = true;
+                    } else {
+                        all_vis = false;
+                    }
+                }
+            }
+            if all_vis {
+                dirty.push(PixelRect {
+                    x: r.x,
+                    y: r.y,
+                    width: rx1 - r.x,
+                    height: ry1 - r.y,
+                });
+            } else if !any_vis {
+                for ty in ty0..=ty1 {
+                    let row_base = (ty * tiles_x) as usize;
+                    let cy0 = (ty * DEFERRED_TILE_SIZE).max(r.y);
+                    let cy1 = ((ty + 1) * DEFERRED_TILE_SIZE).min(ry1);
+                    for tx in tx0..=tx1 {
+                        let cx0 = (tx * DEFERRED_TILE_SIZE).max(r.x);
+                        let cx1 = ((tx + 1) * DEFERRED_TILE_SIZE).min(rx1);
+                        let local = DeferredTileRect::from_clipped(tx, ty, cx0, cy0, cx1, cy1);
+                        self.mark_deferred_local(row_base + tx as usize, local);
+                    }
+                }
+            } else {
+                for ty in ty0..=ty1 {
+                    let row_base = (ty * tiles_x) as usize;
+                    let cy0 = (ty * DEFERRED_TILE_SIZE).max(r.y);
+                    let cy1 = ((ty + 1) * DEFERRED_TILE_SIZE).min(ry1);
+                    for tx in tx0..=tx1 {
+                        let idx = row_base + tx as usize;
+                        let cx0 = (tx * DEFERRED_TILE_SIZE).max(r.x);
+                        let cx1 = ((tx + 1) * DEFERRED_TILE_SIZE).min(rx1);
+                        let local = DeferredTileRect::from_clipped(tx, ty, cx0, cy0, cx1, cy1);
+                        if self.visible[idx] {
+                            if !self.deferred[idx].contains(local) {
+                                dirty.push(PixelRect {
+                                    x: cx0,
+                                    y: cy0,
+                                    width: cx1 - cx0,
+                                    height: cy1 - cy0,
+                                });
+                            }
+                        } else {
+                            self.mark_deferred_local(idx, local);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.flush_tiles(dirty, true);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct StaticShadowGridCache {
+    pub(crate) grid: OverlayGrid,
+    ptr: usize,
+    len: usize,
+    map_size: (u32, u32),
+    pub(crate) valid: bool,
+}
+
+impl StaticShadowGridCache {
+    pub(crate) fn ensure(
+        &mut self,
+        static_shadows: &[ObjectShadow],
+        map_w: u32,
+        map_h: u32,
+        force_rebuild: bool,
+    ) {
+        let ptr = static_shadows.as_ptr() as usize;
+        let len = static_shadows.len();
+        if !self.valid
+            || force_rebuild
+            || self.ptr != ptr
+            || self.len != len
+            || self.map_size != (map_w, map_h)
+        {
+            self.grid.build(
+                static_shadows.iter().map(ObjectShadow::overlay),
+                map_w,
+                map_h,
+            );
+            self.ptr = ptr;
+            self.len = len;
+            self.map_size = (map_w, map_h);
+            self.valid = true;
+        }
+    }
 }
 
 impl Myth2RenderRig {
@@ -530,7 +1020,7 @@ impl Myth2RenderRig {
                         .map(ObjectShadow::overlay)
                         .chain(animating_shadow_overlays(&model_instances))
                         .collect();
-                    let rgba = texels.rgba(&overlays);
+                    let rgba = texels.rgba_tracking(&overlays);
                     if let Some(water) = water.as_mut() {
                         let painted = bed.as_ref().map(|_| {
                             crate::water_bed::painted_rgba(&rgba, &texels, &original.color_index)
@@ -570,6 +1060,19 @@ impl Myth2RenderRig {
                 )
             };
 
+        let deferred_tiles = landscape
+            .as_ref()
+            .map(|(texels, _)| {
+                DeferredLandscapeTiles::from_mesh(spec.mesh_tag, texels.width, texels.height)
+            })
+            .unwrap_or_default();
+
+        let static_scenery_index = StaticSceneryIndex::build(
+            &scenery_billboards,
+            spec.mesh_tag.cell_width,
+            spec.mesh_tag.cell_height,
+        );
+
         Self {
             device,
             queue,
@@ -606,6 +1109,14 @@ impl Myth2RenderRig {
             scenery_animator,
             scenery_shadow_rects: Vec::new(),
             landscape_upload: LandscapeUpload::default(),
+            static_shadow_grid: StaticShadowGridCache::default(),
+            overlay_diff_scratch: OverlayDiffScratch::default(),
+            deferred_tiles,
+            static_scenery_index,
+            static_scenery_gen: 0,
+            static_ripples_gen: 0,
+            dynamic_scenery_cache: DynamicSceneryCache::default(),
+            frame_caches: Myth2FrameCaches::default(),
         }
     }
 
@@ -708,6 +1219,15 @@ impl Myth2RenderRig {
         }
     }
 
+    pub(crate) fn on_static_scenery_rebuilt(&mut self, mesh_tag: &MeshTag) {
+        self.static_scenery_index = StaticSceneryIndex::build(
+            &self.scenery_billboards,
+            mesh_tag.cell_width,
+            mesh_tag.cell_height,
+        );
+        self.static_scenery_gen = self.static_scenery_gen.wrapping_add(1);
+    }
+
     pub(crate) fn scenery_billboards_for_frame(
         &mut self,
         mesh_tag: &MeshTag,
@@ -717,37 +1237,76 @@ impl Myth2RenderRig {
     ) -> (Vec<BillboardInstance>, Vec<ObjectShadow>) {
         if self.scenery_ripples_time != Some(local_time) {
             self.scenery_ripples_time = Some(local_time);
-            if let Some(map_media) = self.sprite_mgr.scenery_objects.media.as_deref() {
+            if !self.scenery_ripples.is_empty()
+                && let Some(map_media) = self.sprite_mgr.scenery_objects.media.as_deref()
+            {
                 apply_reflection_ripples(
                     &mut self.scenery_billboards,
                     &self.scenery_ripples,
                     map_media,
                     local_time,
                 );
+                self.static_ripples_gen = self.static_ripples_gen.wrapping_add(1);
             }
         }
-        let mut active_billboards = std::mem::take(&mut self.billboard_scratch);
-        active_billboards.clear();
-        active_billboards.extend_from_slice(&self.scenery_billboards);
-        let (mut dynamic_scenery, dynamic_ripples, moving_shadows) =
-            generate_scenery_billboards_with_fire(
-                mesh_tag,
-                &self.sprite_mgr,
-                local_time,
-                SceneryView::new(mesh_tag, eye, &self.scenery_animator, fraction),
-                SceneryPart::Dynamic,
-                self.fire.is_some(),
-            );
-        if let Some(map_media) = self.sprite_mgr.scenery_objects.media.as_deref() {
-            apply_reflection_ripples(
-                &mut dynamic_scenery,
-                &dynamic_ripples,
-                map_media,
-                local_time,
-            );
+        let history_shape = !self.sprite_mgr.scenery_objects.history.is_empty()
+            && crate::object_history::shows_history_shape(fraction);
+        let media_ptr = self
+            .sprite_mgr
+            .scenery_objects
+            .media
+            .as_deref()
+            .map_or(0, |m| m as *const _ as usize);
+        let shadow_key = DynamicSceneryShadowKey {
+            objects_gen: self.sprite_mgr.scenery_objects.generation,
+            anim_gen: self.scenery_animator.generation(),
+            history_shape,
+            media_ptr,
+            media_revision: self.frame_caches.media_revision,
+        };
+        let camera_ground = scenery::engine_ground_point(mesh_tag, [eye[0], eye[2]]);
+        let fire_enhanced = self.fire.is_some();
+        let billboard_key = DynamicSceneryBillboardKey {
+            shadow: shadow_key,
+            camera_ground,
+            local_time: if media_ptr != 0 { local_time } else { 0 },
+            fire_enhanced,
+        };
+        let need_shadows = self.dynamic_scenery_cache.shadow_key != Some(shadow_key);
+        let need_billboards =
+            need_shadows || self.dynamic_scenery_cache.billboard_key != Some(billboard_key);
+        if need_billboards {
+            let (mut dynamic_scenery, dynamic_ripples, moving_shadows) =
+                generate_scenery_billboards_with_options(
+                    mesh_tag,
+                    &self.sprite_mgr,
+                    local_time,
+                    SceneryView {
+                        camera: camera_ground,
+                        animator: &self.scenery_animator,
+                        history_shape,
+                    },
+                    SceneryPart::Dynamic,
+                    fire_enhanced,
+                    need_shadows,
+                );
+            if let Some(map_media) = self.sprite_mgr.scenery_objects.media.as_deref() {
+                apply_reflection_ripples(
+                    &mut dynamic_scenery,
+                    &dynamic_ripples,
+                    map_media,
+                    local_time,
+                );
+            }
+            self.dynamic_scenery_cache.billboards = dynamic_scenery;
+            self.dynamic_scenery_cache.billboard_key = Some(billboard_key);
+            if need_shadows {
+                self.dynamic_scenery_cache.shadows = moving_shadows;
+                self.dynamic_scenery_cache.shadow_key = Some(shadow_key);
+            }
         }
-        active_billboards.extend(dynamic_scenery);
-        (active_billboards, moving_shadows)
+        self.dynamic_scenery_cache.staged = true;
+        (Vec::new(), Vec::new())
     }
 
     pub(crate) fn single_frame_scenery(
@@ -802,6 +1361,9 @@ impl Myth2RenderRig {
             },
             &mut self.sprite_mgr.scenery_objects.media,
         );
+        if cells_released {
+            self.frame_caches.media_revision = self.frame_caches.media_revision.wrapping_add(1);
+        }
         let ripple = self.mesh_ripple.follow(mesh_tag, &sim.engine);
         let sine = &mandrake_math::engine::trig_tables().sine;
         let mut rebuild = force_terrain_rebuild || cells_released;
@@ -920,12 +1482,30 @@ impl Myth2RenderRig {
         let landscape = &mut self.landscape;
         let scenery_shadow_rects = &mut self.scenery_shadow_rects;
         let landscape_upload = &mut self.landscape_upload;
+        let static_shadow_grid = &mut self.static_shadow_grid;
+        let overlay_diff_scratch = &mut self.overlay_diff_scratch;
+        let deferred_tiles = &mut self.deferred_tiles;
         let landscape_edits_applied = &mut self.landscape_edits_applied;
         let stain_random = &mut self.stain_random;
         let moving_shadows = &mut self.moving_shadows;
         let water = &mut self.water;
         let fire = &mut self.fire;
         let scene_scale = self.scene_scale.as_ref();
+        let staged = std::mem::take(&mut self.dynamic_scenery_cache.staged);
+        let frame_scenery = if staged && frame.scenery.0.is_empty() && frame.scenery.1.is_empty() {
+            FrameScenery::Staged {
+                static_all: &self.scenery_billboards,
+                static_index: &self.static_scenery_index,
+                static_gen: self.static_scenery_gen,
+                static_ripples_gen: self.static_ripples_gen,
+                dynamic_billboards: &self.dynamic_scenery_cache.billboards,
+                dynamic_shadows: &self.dynamic_scenery_cache.shadows,
+                scratch: std::mem::take(&mut self.billboard_scratch),
+            }
+        } else {
+            FrameScenery::Direct(frame.scenery.0, frame.scenery.1)
+        };
+        let frame_caches = &mut self.frame_caches;
 
         let fire_enhanced = fire.is_some();
         let mut myth2 = Myth2Gpu {
@@ -983,7 +1563,8 @@ impl Myth2RenderRig {
                 fire_static_lights: static_lights,
             },
             &mut myth2,
-            frame.scenery,
+            frame_scenery,
+            frame_caches,
             frame.lightning_random,
             clock,
             |new_shadows| match landscape_mode {
@@ -998,6 +1579,11 @@ impl Myth2RenderRig {
                             landscape,
                             scenery_shadow_rects,
                             landscape_upload,
+                            static_shadow_grid,
+                            overlay_diff_scratch,
+                            deferred_tiles,
+                            camera,
+                            scene_size,
                             landscape_edits_applied,
                             stain_random,
                             moving_shadows,
@@ -1150,6 +1736,10 @@ impl Myth2RenderRig {
         }
     }
 
+    pub(crate) fn view_region_version(&self) -> u64 {
+        self.frame_caches.view_region_version
+    }
+
     pub(crate) fn default_world_passes(
         clear: wgpu::Color,
         skip: crate::render_passes::PassSkips,
@@ -1186,9 +1776,18 @@ struct LandscapeChangeContext<'a> {
     landscape: &'a mut Option<(LandscapeTexels, LandscapeTexture)>,
     scenery_shadow_rects: &'a mut Vec<PixelRect>,
     landscape_upload: &'a mut LandscapeUpload,
+    static_shadow_grid: &'a mut StaticShadowGridCache,
+    overlay_diff_scratch: &'a mut OverlayDiffScratch,
+    deferred_tiles: &'a mut DeferredLandscapeTiles,
+    camera: &'a Camera,
+    scene_size: (u32, u32),
     landscape_edits_applied: &'a mut usize,
     stain_random: &'a mut LocalRandom,
     moving_shadows: &'a mut Vec<ObjectShadow>,
+}
+
+pub(crate) fn shadows_equal(a: &[ObjectShadow], b: &[ObjectShadow]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.overlay() == y.overlay())
 }
 
 fn upload_landscape_changes(
@@ -1197,9 +1796,12 @@ fn upload_landscape_changes(
     moving_shadows: Vec<ObjectShadow>,
     encoder: &mut wgpu::CommandEncoder,
 ) {
-    let shadows_changed = *ctx.moving_shadows != moving_shadows;
+    let shadows_changed = !shadows_equal(ctx.moving_shadows, &moving_shadows);
     if let Some((texels, texture)) = ctx.landscape {
         let mut dirty = std::mem::take(ctx.scenery_shadow_rects);
+        if !dirty.is_empty() {
+            ctx.static_shadow_grid.valid = false;
+        }
         for edit in &landscape_edits[*ctx.landscape_edits_applied..] {
             dirty.extend(apply_landscape_edit(
                 ctx.sprite_mgr,
@@ -1217,12 +1819,14 @@ fn upload_landscape_changes(
                 .collect();
             let moving: Vec<ShadeOverlay<'_>> =
                 moving_shadows.iter().map(ObjectShadow::overlay).collect();
-            dirty.extend(changed_overlay_rects(
+            changed_overlay_rects_into(
                 &shown,
                 &moving,
                 texels.width,
                 texels.height,
-            ));
+                ctx.overlay_diff_scratch,
+                &mut dirty,
+            );
             Some(moving)
         } else {
             None
@@ -1232,20 +1836,25 @@ fn upload_landscape_changes(
             texels.width,
             texels.height,
         ));
+        ctx.deferred_tiles
+            .filter_dirty(&mut dirty, ctx.camera, ctx.scene_size);
         if !dirty.is_empty() {
-            let moving = moving
+            ctx.static_shadow_grid
+                .ensure(ctx.static_shadows, texels.width, texels.height, false);
+            let mut dynamic_overlays = moving
                 .unwrap_or_else(|| moving_shadows.iter().map(ObjectShadow::overlay).collect());
-            let overlays: Vec<ShadeOverlay<'_>> = ctx
-                .static_shadows
-                .iter()
-                .map(ObjectShadow::overlay)
-                .chain(moving.iter().copied())
-                .chain(animating_shadow_overlays(ctx.model_instances))
-                .collect();
+            dynamic_overlays.extend(animating_shadow_overlays(ctx.model_instances));
             ctx.landscape_upload.clear();
-            texels.rebuild_regions(&mut dirty, &overlays, |rect, rgba| {
-                ctx.landscape_upload.add(rect, rgba);
-            });
+            texels.rebuild_regions_with_static(
+                &mut dirty,
+                &ctx.static_shadow_grid.grid,
+                |i| ctx.static_shadows[i].overlay(),
+                &dynamic_overlays,
+                |rect, write_rgba| {
+                    ctx.landscape_upload
+                        .add_with(rect, |dst, padded| write_rgba(dst, padded));
+                },
+            );
             ctx.landscape_upload
                 .encode_into(ctx.device, ctx.queue, encoder, texture);
         }
@@ -1383,5 +1992,232 @@ mod tests {
         assert_eq!(upload.copies.len(), 2);
         assert_eq!(upload.copies[0].1, 0);
         assert_eq!(upload.copies[1].1, 512);
+    }
+
+    #[test]
+    fn landscape_upload_add_with_matches_add_and_preserves_512_byte_alignment() {
+        let rects = [
+            PixelRect {
+                x: 1,
+                y: 2,
+                width: 13,
+                height: 4,
+            },
+            PixelRect {
+                x: 20,
+                y: 10,
+                width: 65,
+                height: 3,
+            },
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 5,
+            },
+            PixelRect {
+                x: 40,
+                y: 30,
+                width: 1,
+                height: 1,
+            },
+        ];
+        let mut via_add = LandscapeUpload::default();
+        let mut via_with = LandscapeUpload::default();
+        for (i, &rect) in rects.iter().enumerate() {
+            let rgba = make_rgba(rect, (i as u8 + 3) * 29);
+            via_add.add(rect, &rgba);
+            let row = rect.width as usize * 4;
+            via_with.add_with(rect, |dst, padded| {
+                for (y, line) in rgba.chunks_exact(row).enumerate() {
+                    dst[y * padded..y * padded + row].copy_from_slice(line);
+                }
+            });
+        }
+        assert_eq!(via_add.copies, via_with.copies);
+        assert_eq!(via_add.bytes, via_with.bytes);
+        for &(_, offset) in &via_with.copies {
+            assert_eq!(offset % TEXTURE_COPY_OFFSET_ALIGNMENT as u64, 0);
+        }
+    }
+
+    fn synthetic_mesh(
+        cell_w: u16,
+        cell_h: u16,
+        cells: Vec<mandrake_tag::mesh::Myth2Cell>,
+    ) -> MeshTag {
+        let tag = mandrake_common::FourCC::new(*b"test");
+        MeshTag {
+            mesh_id: tag,
+            landscape_tag: tag,
+            media_tag: mandrake_common::FourCC::new(*b"    "),
+            submesh_w: cell_w / 32,
+            submesh_h: cell_h / 32,
+            cell_width: cell_w,
+            cell_height: cell_h,
+            total_cells: u32::from(cell_w) * u32::from(cell_h),
+            mesh_offset: 0,
+            mesh_size: 0,
+            cells,
+            palette_count: 0,
+            palette_offset: 0,
+            marker_count: 0,
+            marker_offset: 0,
+            palettes: Vec::new(),
+            markers: Vec::new(),
+            string_list_tag: None,
+            overhead_tag: None,
+            pregame_story_tag: None,
+            postgame_tag: None,
+            next_mesh_id: None,
+            landscape_shading: mandrake_tag::LandscapeShading::default(),
+            reverb: None,
+        }
+    }
+
+    #[test]
+    fn deferred_landscape_tiles_defers_offscreen_and_flushes_on_pan() {
+        let cell_w = 160u16;
+        let cell_h = 160u16;
+        let tex_w = u32::from(cell_w) * 8;
+        let tex_h = u32::from(cell_h) * 8;
+        let mesh = synthetic_mesh(cell_w, cell_h, Vec::new());
+        let mut tiles = DeferredLandscapeTiles::from_mesh(&mesh, tex_w, tex_h);
+        let mut camera = Camera::new([50.0, 0.0, -50.0], 20.0, 0.0, 0.7);
+        let size = (1280, 720);
+
+        let near_rect = PixelRect {
+            x: 240,
+            y: 240,
+            width: 16,
+            height: 16,
+        };
+        let far_rect = PixelRect {
+            x: 1100,
+            y: 1100,
+            width: 24,
+            height: 20,
+        };
+        let mut dirty = vec![near_rect, far_rect];
+        tiles.filter_dirty(&mut dirty, &camera, size);
+        assert!(dirty.contains(&near_rect), "visible rect stays dirty");
+        assert!(
+            !dirty.iter().any(|r| r.x >= 1000 && r.y >= 1000),
+            "far off-screen rect is deferred"
+        );
+        assert!(tiles.deferred_count > 0);
+
+        camera.target = [-58.0, 0.0, 58.0];
+        let mut flushed = Vec::new();
+        tiles.filter_dirty(&mut flushed, &camera, size);
+        assert_eq!(
+            flushed,
+            vec![far_rect],
+            "deferred sub-rect flushes tightly when entering the frustum"
+        );
+        assert_eq!(tiles.deferred_count, 0);
+    }
+
+    #[test]
+    fn deferred_landscape_tiles_matches_flipped_terrain_x() {
+        let cell_w = 160u16;
+        let cell_h = 224u16;
+        let tex_w = u32::from(cell_w) * 8;
+        let tex_h = u32::from(cell_h) * 8;
+        let mut cells = vec![
+            mandrake_tag::mesh::Myth2Cell::default();
+            usize::from(cell_w) * usize::from(cell_h)
+        ];
+        for r in 0..usize::from(cell_h) {
+            for c in 0..usize::from(cell_w) {
+                let h = if c < 32 { 2048i16 } else { -1024i16 };
+                cells[r * usize::from(cell_w) + c].physical_height = h;
+                cells[r * usize::from(cell_w) + c].media_height = h;
+            }
+        }
+        let mesh = synthetic_mesh(cell_w, cell_h, cells);
+        let mut tiles = DeferredLandscapeTiles::from_mesh(&mesh, tex_w, tex_h);
+
+        let half_w = f32::from(cell_w) * CELL_SIZE * 0.5;
+        let half_d = f32::from(cell_h) * CELL_SIZE * 0.5;
+        for (tx, ty) in [(0u32, 0u32), (19, 0), (0, 27), (19, 27), (5, 13)] {
+            let aabb = tiles.aabbs[(ty * tiles.tiles_x + tx) as usize];
+            assert!(aabb[0] < aabb[1] && aabb[2] < aabb[3] && aabb[4] < aabb[5]);
+            let px0 = tx * DEFERRED_TILE_SIZE;
+            let px1 = (px0 + DEFERRED_TILE_SIZE).min(tex_w);
+            let py0 = ty * DEFERRED_TILE_SIZE;
+            let py1 = (py0 + DEFERRED_TILE_SIZE).min(tex_h);
+            for (px, py) in [(px0, py0), (px1, py0), (px0, py1), (px1, py1)] {
+                let col = px as f32 / 8.0;
+                let row = py as f32 / 8.0;
+                let rx = half_w - col * CELL_SIZE;
+                let rz = row * CELL_SIZE - half_d;
+                assert!(
+                    rx >= aabb[0] && rx <= aabb[1],
+                    "tile ({tx},{ty}) X bounds {:?} missing render x {rx} (col {col})",
+                    &aabb[0..2]
+                );
+                assert!(
+                    rz >= aabb[4] && rz <= aabb[5],
+                    "tile ({tx},{ty}) Z bounds {:?} missing render z {rz} (row {row})",
+                    &aabb[4..6]
+                );
+            }
+        }
+
+        let size = (1280, 720);
+        let low_px = PixelRect {
+            x: 80,
+            y: 880,
+            width: 16,
+            height: 16,
+        };
+        let high_px = PixelRect {
+            x: 1184,
+            y: 880,
+            width: 16,
+            height: 16,
+        };
+
+        let mut camera = Camera::new([70.0, 4.0, 0.0], 20.0, 0.0, 0.7);
+        let mut dirty = vec![low_px, high_px];
+        tiles.filter_dirty(&mut dirty, &camera, size);
+        assert_eq!(dirty, vec![low_px], "low-px tile (+x) must stay visible");
+        assert_eq!(
+            tiles.deferred_count, 1,
+            "high-px tile (-x) must be deferred"
+        );
+
+        camera.target = [-68.0, -2.0, 0.0];
+        let mut dirty = vec![low_px];
+        tiles.filter_dirty(&mut dirty, &camera, size);
+        assert_eq!(dirty, vec![high_px], "high-px tile (-x) must flush on pan");
+        assert_eq!(tiles.deferred_count, 1, "low-px tile (+x) must now defer");
+
+        camera.target = [70.0, 4.0, 0.0];
+        let mut discard = Vec::new();
+        tiles.filter_dirty(&mut discard, &camera, size);
+        assert_eq!(tiles.deferred_count, 0);
+
+        let wide_offscreen = PixelRect {
+            x: 1088,
+            y: 896,
+            width: 192,
+            height: 64,
+        };
+        let mut dirty = vec![wide_offscreen];
+        tiles.filter_dirty(&mut dirty, &camera, size);
+        assert!(dirty.is_empty());
+        assert_eq!(tiles.deferred_count, 3);
+
+        camera.target = [-68.0, -2.0, 0.0];
+        let mut flushed = Vec::new();
+        tiles.filter_dirty(&mut flushed, &camera, size);
+        assert_eq!(
+            flushed,
+            vec![wide_offscreen],
+            "contiguous flushed tiles coalesce into one horizontal strip"
+        );
+        assert_eq!(tiles.deferred_count, 0);
     }
 }

@@ -68,6 +68,7 @@ thread_local! {
 }
 
 pub(crate) fn frame(tick: Option<u32>) {
+    crate::crash_report::update_tick_atomic(tick);
     let now = CLOCK.with(|c| c.borrow().as_ref().map(|f| f()));
     if let Some(now) = now {
         HEARTBEAT.store(now, Ordering::SeqCst);
@@ -106,7 +107,9 @@ fn watchdog(clock: impl Fn() -> u64) {
         if silent >= HANG_SECS * 1000 {
             if !reported {
                 reported = true;
-                tracing::error!("{}", hang_line(silent, TICK.load(Ordering::SeqCst)));
+                let tick = TICK.load(Ordering::SeqCst);
+                tracing::error!("{}", hang_line(silent, tick));
+                crate::crash_report::record_hang((tick != u32::MAX).then_some(tick), silent);
             }
         } else if reported {
             reported = false;

@@ -1,24 +1,35 @@
 const V = new URL(import.meta.url).search;
 const codeUrl = (path) => new URL(path + V, import.meta.url).href;
+const { installReporter } = await import(codeUrl('./js/mandrake-report.js'));
+const params = new URLSearchParams(location.search);
+const autoplay = ['autoplay', 'film', 'play', 'menu'].some((k) => params.has(k));
+const tfl = params.get('game') === 'tfl';
+let engineStarted = false;
+const reporter = installReporter({
+  getCanvas: () => document.getElementById('myth2'),
+  getDefaultGame: () => (tfl ? 'tfl' : 'myth2'),
+  isEngineStarted: () => engineStarted,
+  isAutoplay: () => autoplay,
+});
+
 const {
   default: init,
   add_game_file, film_plugin_names, engine_tag_set, start_game, set_audio_rate, mix_audio,
   net_player_name, net_player_colors, set_net_player, install_conf, client_version,
   tfl_net_player_name, tfl_net_player_colors, set_tfl_net_player,
+  report_context_json, last_recording_bytes, redact_report_text,
+  compute_report_signature, detect_recording_game,
 } = await import(codeUrl('./pkg/mandrake_web.js'));
 const { M2WebAudio } = await import(codeUrl('./js/mandrake-web-audio.js'));
 const { installNet } = await import(codeUrl('./js/mandrake-net-ws.js'));
 
 const DIRS = ['tags', 'plugins', 'recordings', 'preferences'];
 const HEAD = 128;
-const params = new URLSearchParams(location.search);
 const film = params.get('film') ?? 'salvation_vic_new';
 const play = params.get('play');
 let menu = params.has('menu');
 const extra = (params.get('args') ?? '').split(' ').filter(Boolean);
 const devGame = params.has('dev-game');
-const autoplay = ['autoplay', 'film', 'play', 'menu'].some((k) => params.has(k));
-const tfl = params.get('game') === 'tfl';
 const SERVED = tfl ? { list: '/game/tfl/list', url: '/game/tfl/', opfs: 'served-tfl', vfs: '/tfl/' }
   : { list: '/game/list', url: '/game/', opfs: 'served', vfs: '/game/' };
 const netPlayer = tfl
@@ -57,7 +68,11 @@ if (globalThis.GPUCanvasContext) {
   };
 }
 document.addEventListener('fullscreenchange', () => console.log('[page] fullscreen change: ' + displayLine()));
-const status = (s) => { statusEl.textContent += s + '\n'; console.log('[page] ' + s); };
+const status = (s) => {
+  statusEl.textContent += s + '\n';
+  reporter.pushPageLog(s);
+  console.log('[page] ' + s);
+};
 
 const PRESETS = {
   original: 'mandrake.original.toml',
@@ -364,8 +379,6 @@ async function keep(files, paths) {
   }
 }
 
-let engineStarted = false;
-
 async function run(files, picked, words0) {
   const t0 = performance.now();
   const paths = await needed(files);
@@ -399,6 +412,7 @@ async function run(files, picked, words0) {
   engineStarted = true;
   start_game(words);
   $('landing').hidden = !params.has('keep-status');
+  reporter.syncUi();
   const canvas = $('myth2');
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   canvas.focus();
@@ -500,6 +514,7 @@ function showError(e) {
   status('error: ' + msg);
   console.error(e);
   $('landing').hidden = false;
+  reporter.syncUi();
   $('error').hidden = false;
   $('error').textContent = (engineStarted ? 'The game could not start: ' : 'Could not load the game data: ')
     + msg;
@@ -547,6 +562,14 @@ function showNeeds(need) {
 
 try {
   await init({ module_or_path: codeUrl('./pkg/mandrake_web_bg.wasm') });
+  reporter.attachWasm({
+    client_version,
+    report_context_json,
+    last_recording_bytes,
+    redact_report_text,
+    compute_report_signature,
+    detect_recording_game,
+  });
   $('version').textContent = 'Version ' + client_version();
   const need = missingNeeds();
   if (need) {

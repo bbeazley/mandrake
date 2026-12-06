@@ -5,6 +5,7 @@ pub mod data_dir;
 pub mod defaults;
 pub mod importers;
 pub mod launch;
+pub mod map_actions_ui;
 pub mod map_script;
 pub mod mesh_edit;
 pub mod mesh_editor;
@@ -15,6 +16,7 @@ pub mod picking;
 pub mod project;
 pub mod scene;
 pub mod tag_editors;
+pub mod theme;
 pub mod txst_editor;
 pub mod undo;
 pub mod viewport;
@@ -22,11 +24,14 @@ pub mod viewport;
 use std::path::PathBuf;
 
 use crate::app::BallisticApp;
+use crate::theme::BallisticTheme;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BallisticCli {
     pub m3_data: Option<PathBuf>,
     pub plugin: Option<PathBuf>,
+    pub theme: Option<BallisticTheme>,
+    pub capture_ui_dir: Option<PathBuf>,
 }
 
 pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<BallisticCli, String> {
@@ -46,9 +51,24 @@ pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<BallisticCli,
                     .ok_or_else(|| "--plugin requires a .tag file path".to_owned())?;
                 cli.plugin = Some(PathBuf::from(val));
             }
+            "--theme" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--theme requires system, light, or dark".to_owned())?;
+                cli.theme = Some(BallisticTheme::parse(&val).ok_or_else(|| {
+                    format!("Invalid --theme value `{val}` (expected system, light, or dark)")
+                })?);
+            }
+            "--capture-ui" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--capture-ui requires an output directory".to_owned())?;
+                cli.capture_ui_dir = Some(PathBuf::from(val));
+            }
             "-h" | "--help" => {
                 return Err(
-                    "Usage: mandrake-ballistic [--m3-data DIR] [--plugin FILE.tag]".to_owned(),
+                    "Usage: mandrake-ballistic [--m3-data DIR] [--plugin FILE.tag] [--theme system|light|dark] [--capture-ui DIR]"
+                        .to_owned(),
                 );
             }
             other => {
@@ -79,16 +99,22 @@ pub fn run() -> anyhow::Result<()> {
 
     let m3_data = cli.m3_data;
     let plugin = cli.plugin;
+    let theme_override = cli.theme;
+    let capture_ui_dir = cli.capture_ui_dir;
     eframe::run_native(
         "Mandrake Ballistic",
         options,
         Box::new(move |cc| {
             BallisticApp::configure_style(&cc.egui_ctx);
-            Ok(Box::new(BallisticApp::new_with_wgpu(
+            let app = BallisticApp::new_with_options(
                 m3_data,
                 plugin,
                 cc.wgpu_render_state.clone(),
-            )))
+                theme_override,
+                capture_ui_dir,
+            );
+            app.apply_active_theme(&cc.egui_ctx);
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow::anyhow!("Ballistic UI error: {e}"))

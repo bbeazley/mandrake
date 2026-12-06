@@ -35,15 +35,6 @@ impl ObjectHistory {
     pub(crate) fn is_empty(&self) -> bool {
         self.objects.is_empty()
     }
-
-    fn copy(&self, index: i32, identifier: i16) -> Option<&DrawnObject> {
-        let i = self
-            .objects
-            .binary_search_by_key(&index, |(_, o)| o.object)
-            .ok()?;
-        let (id, o) = &self.objects[i];
-        (*id == identifier).then_some(o)
-    }
 }
 
 pub(crate) fn history(replay: &TflReplay) -> ObjectHistory {
@@ -54,26 +45,207 @@ pub(crate) fn history(replay: &TflReplay) -> ObjectHistory {
 }
 
 pub(crate) fn live_objects(replay: &TflReplay) -> Vec<(i16, DrawnObject)> {
+    let mut out = Vec::new();
+    live_objects_into(replay, &mut out);
+    out
+}
+
+pub(crate) fn live_objects_into(replay: &TflReplay, out: &mut Vec<(i16, DrawnObject)>) {
+    out.clear();
     let cells = replay.cells_across();
     let tick = replay.tick();
-    replay
-        .drawable()
-        .filter_map(|(index, o, look)| {
-            let world = [o.x, o.y, drawn_height(o.z, o.flags, index, tick)];
-            let mut drawn = drawn_object(
-                index,
-                world,
-                cells,
-                (o.facing, o.view, i32::from(o.frame.max(0))),
-                (o.collection, u8::try_from(o.sequence).ok()?),
-                (o.flags, o.flags & OBJECT_MIRRORED != 0, o.scale as u16),
-                look,
-            );
-            drawn.transfer = transfer(o.sub_kind, o.sub_count, o.sub_limit);
-            drawn.velocity = o.velocity;
-            Some((o.identifier, drawn))
-        })
-        .collect()
+    out.extend(replay.drawable().filter_map(|(index, o, look)| {
+        let world = [o.x, o.y, drawn_height(o.z, o.flags, index, tick)];
+        let mut drawn = drawn_object(
+            index,
+            world,
+            cells,
+            (o.facing, o.view, i32::from(o.frame.max(0))),
+            (o.collection, u8::try_from(o.sequence).ok()?),
+            (o.flags, o.flags & OBJECT_MIRRORED != 0, o.scale as u16),
+            look,
+        );
+        drawn.transfer = transfer(o.sub_kind, o.sub_count, o.sub_limit);
+        drawn.velocity = o.velocity;
+        Some((o.identifier, drawn))
+    }));
+}
+
+fn drawn_differs_for_interpolation(history: &DrawnObject, live: &DrawnObject) -> bool {
+    history.world != live.world
+        || history.velocity != live.velocity
+        || history.facing != live.facing
+        || (history.scale as i16) != (live.scale as i16)
+        || history.collection != live.collection
+        || history.sequence != live.sequence
+        || history.frame != live.frame
+        || history.view != live.view
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TflLiveCacheKey {
+    replay_ptr: usize,
+    sim_ptr: usize,
+    tick: u32,
+    rng_state: u32,
+    objects_len: usize,
+    monsters_len: usize,
+    history_tick: Option<u32>,
+    history_len: usize,
+    history_ptr: usize,
+}
+
+impl TflLiveCacheKey {
+    pub(crate) fn of(replay: &TflReplay) -> Self {
+        let sim = replay.sim();
+        let history = replay.history();
+        Self {
+            replay_ptr: replay as *const TflReplay as usize,
+            sim_ptr: sim.map_or(0, |s| s as *const TflSim as usize),
+            tick: replay.tick(),
+            rng_state: sim.map_or(0, |s| s.rng.state()),
+            objects_len: sim.map_or(0, |s| s.objects.len()),
+            monsters_len: sim.map_or(0, |s| s.monsters.len()),
+            history_tick: history.map(|h| h.tick),
+            history_len: history.map_or(0, |h| h.objects.len()),
+            history_ptr: history.map_or(0, |h| h.objects.as_ptr() as usize),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MovingTflObject {
+    pub(crate) live_index: usize,
+    pub(crate) history: DrawnObject,
+}
+
+#[derive(Default)]
+pub(crate) struct TflLiveCache {
+    key: Option<TflLiveCacheKey>,
+    version: u64,
+    live: ObjectHistory,
+    moving: Vec<MovingTflObject>,
+    moving_index_of: Vec<Option<u32>>,
+}
+
+impl TflLiveCache {
+    pub(crate) fn ensure(&mut self, replay: &TflReplay) -> bool {
+        let key = TflLiveCacheKey::of(replay);
+        if self.key == Some(key) {
+            return false;
+        }
+        self.live.tick = replay.tick();
+        live_objects_into(replay, &mut self.live.objects);
+        self.moving.clear();
+        self.moving_index_of.clear();
+        self.moving_index_of.resize(self.live.objects.len(), None);
+        if let Some(history) = replay.history() {
+            let mut hi = 0usize;
+            let hist = &history.objects;
+            for (li, &(live_id, ref live_obj)) in self.live.objects.iter().enumerate() {
+                while hi < hist.len() && hist[hi].1.object < live_obj.object {
+                    hi += 1;
+                }
+                if let Some(&(hist_id, ref hist_obj)) = hist.get(hi)
+                    && hist_obj.object == live_obj.object
+                    && hist_id == live_id
+                    && drawn_differs_for_interpolation(hist_obj, live_obj)
+                {
+                    let mi = self.moving.len() as u32;
+                    self.moving.push(MovingTflObject {
+                        live_index: li,
+                        history: hist_obj.clone(),
+                    });
+                    self.moving_index_of[li] = Some(mi);
+                }
+            }
+        }
+        self.key = Some(key);
+        self.version = self.version.wrapping_add(1);
+        true
+    }
+
+    pub(crate) fn matches(&self, replay: &TflReplay) -> bool {
+        self.key == Some(TflLiveCacheKey::of(replay))
+    }
+
+    pub(crate) fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub(crate) fn live_history(&self) -> &ObjectHistory {
+        &self.live
+    }
+
+    pub(crate) fn live_slice(&self) -> &[(i16, DrawnObject)] {
+        &self.live.objects
+    }
+
+    pub(crate) fn moving_slot(&self, live_index: usize) -> Option<usize> {
+        self.moving_index_of
+            .get(live_index)
+            .copied()
+            .flatten()
+            .map(|i| i as usize)
+    }
+
+    pub(crate) fn interpolate_one(
+        &self,
+        live_index: usize,
+        moving_slot: Option<usize>,
+        cells: (u32, u32),
+        fraction: i32,
+    ) -> DrawnObject {
+        let live = &self.live.objects[live_index].1;
+        if fraction >= FRACTION_ONE {
+            return live.clone();
+        }
+        match moving_slot {
+            Some(mi) => {
+                let mut d =
+                    object_history::interpolated_drawn(&self.moving[mi].history, live, fraction);
+                d.position = world_render_position(d.world, cells);
+                d
+            }
+            None => live.clone(),
+        }
+    }
+
+    pub(crate) fn interpolate_into(
+        &self,
+        cells: (u32, u32),
+        fraction: i32,
+        out: &mut Vec<DrawnObject>,
+    ) {
+        out.clear();
+        out.reserve(self.live.objects.len());
+        out.extend(self.live.objects.iter().map(|(_, o)| o.clone()));
+        if fraction < FRACTION_ONE {
+            for entry in &self.moving {
+                let mut d = object_history::interpolated_drawn(
+                    &entry.history,
+                    &self.live.objects[entry.live_index].1,
+                    fraction,
+                );
+                d.position = world_render_position(d.world, cells);
+                out[entry.live_index] = d;
+            }
+        }
+    }
+
+    pub(crate) fn pick_view(&self, replay: &TflReplay, fraction: i32) -> WorldView {
+        let mut objects = Vec::with_capacity(self.live.objects.len());
+        self.interpolate_into(replay.cells_across(), fraction, &mut objects);
+        let sim = replay.sim();
+        let units = sim.map_or_else(Vec::new, |sim| units(sim, &objects));
+        WorldView {
+            tick: replay.tick(),
+            engine_stopped: replay.stop().is_some(),
+            units,
+            objects,
+            ..WorldView::default()
+        }
+    }
 }
 
 pub(crate) fn objects(replay: &TflReplay, fraction: i32) -> Vec<DrawnObject> {
@@ -88,17 +260,28 @@ fn interpolate_live(
 ) -> Vec<DrawnObject> {
     let history = replay.history().filter(|_| fraction < FRACTION_ONE);
     let cells = replay.cells_across();
+    let Some(history) = history else {
+        return live.into_iter().map(|(_, o)| o).collect();
+    };
+    let hist = &history.objects;
+    let mut hi = 0usize;
     live.into_iter()
-        .map(
-            |(identifier, o)| match history.and_then(|h| h.copy(o.object, identifier)) {
-                Some(h) => {
-                    let mut d = object_history::interpolated_drawn(h, &o, fraction);
-                    d.position = world_render_position(d.world, cells);
-                    d
-                }
-                None => o,
-            },
-        )
+        .map(|(identifier, o)| {
+            while hi < hist.len() && hist[hi].1.object < o.object {
+                hi += 1;
+            }
+            if let Some(&(hid, ref h)) = hist.get(hi)
+                && h.object == o.object
+                && hid == identifier
+                && drawn_differs_for_interpolation(h, &o)
+            {
+                let mut d = object_history::interpolated_drawn(h, &o, fraction);
+                d.position = world_render_position(d.world, cells);
+                d
+            } else {
+                o
+            }
+        })
         .collect()
 }
 
@@ -109,17 +292,28 @@ fn interpolate_live_slice(
 ) -> Vec<DrawnObject> {
     let history = replay.history().filter(|_| fraction < FRACTION_ONE);
     let cells = replay.cells_across();
+    let Some(history) = history else {
+        return live.iter().map(|(_, o)| o.clone()).collect();
+    };
+    let hist = &history.objects;
+    let mut hi = 0usize;
     live.iter()
-        .map(
-            |(identifier, o)| match history.and_then(|h| h.copy(o.object, *identifier)) {
-                Some(h) => {
-                    let mut d = object_history::interpolated_drawn(h, o, fraction);
-                    d.position = world_render_position(d.world, cells);
-                    d
-                }
-                None => o.clone(),
-            },
-        )
+        .map(|(identifier, o)| {
+            while hi < hist.len() && hist[hi].1.object < o.object {
+                hi += 1;
+            }
+            if let Some(&(hid, ref h)) = hist.get(hi)
+                && h.object == o.object
+                && hid == *identifier
+                && drawn_differs_for_interpolation(h, o)
+            {
+                let mut d = object_history::interpolated_drawn(h, o, fraction);
+                d.position = world_render_position(d.world, cells);
+                d
+            } else {
+                o.clone()
+            }
+        })
         .collect()
 }
 
@@ -143,24 +337,36 @@ pub(crate) fn pick_view(
     }
 }
 
-pub(crate) fn units_for_water(sim: &TflSim, objects: &[DrawnObject]) -> Vec<ViewUnit> {
+pub(crate) fn units_for_water_cached(
+    sim: &TflSim,
+    cache: &TflLiveCache,
+    cells: (u32, u32),
+    fraction: i32,
+) -> Vec<ViewUnit> {
+    let live = cache.live_slice();
     let mut units: Vec<ViewUnit> = sim
         .monsters
         .iter()
         .filter(|m| m.identifier != 0)
         .filter_map(|m| {
             let index = i32::try_from(m.object).ok()?;
-            let i = objects.binary_search_by_key(&index, |o| o.object).ok()?;
-            Some(unit_view(m, &objects[i]))
+            let i = live.binary_search_by_key(&index, |(_, o)| o.object).ok()?;
+            let moving = cache.moving_slot(i);
+            if fraction < FRACTION_ONE && moving.is_some() {
+                let d = cache.interpolate_one(i, moving, cells, fraction);
+                Some(unit_view(m, &d))
+            } else {
+                Some(unit_view(m, &live[i].1))
+            }
         })
         .collect();
     units.sort_by_key(|u| u.id);
     units
 }
 
-pub(crate) fn framed_units(
+pub(crate) fn framed_units_from_live(
     sim: &TflSim,
-    objects: &[DrawnObject],
+    live: &[(i16, DrawnObject)],
     framed_objects: &[usize],
 ) -> Vec<ViewUnit> {
     if framed_objects.is_empty() {
@@ -173,9 +379,9 @@ pub(crate) fn framed_units(
         .filter(|(_, m)| m.identifier != 0 && framed_objects.contains(&m.object))
         .filter_map(|(slot, m)| {
             let index = i32::try_from(m.object).ok()?;
-            let i = objects.binary_search_by_key(&index, |o| o.object).ok()?;
-            let mut unit = unit_view(m, &objects[i]);
-            unit.pick = Some(unit_pick(sim, slot, &objects[i]));
+            let i = live.binary_search_by_key(&index, |(_, o)| o.object).ok()?;
+            let mut unit = unit_view(m, &live[i].1);
+            unit.pick = Some(unit_pick(sim, slot, &live[i].1));
             Some(unit)
         })
         .collect();

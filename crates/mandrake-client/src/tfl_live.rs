@@ -406,15 +406,23 @@ impl TflLive {
             .stop()
             .cloned()
             .unwrap_or_else(|| Stop::new(0, "the sim stopped"));
-        let film = match self.write_film() {
-            Some(Ok(path)) => format!("its film is {}", path.display()),
-            Some(Err(e)) => format!("its film wasn't written: {e}"),
+        let written_path = match self.write_film() {
+            Some(Ok(path)) => Some(path),
+            Some(Err(_)) | None => None,
+        };
+        let film = match &written_path {
+            Some(path) => format!("its film is {}", path.display()),
             None => "its film isn't written to a folder".to_string(),
         };
         tracing::error!(
             "TFL game stopped at tick {}: {stop}; {film} (the sim is still being built; the game \
              holds here)",
             self.tick
+        );
+        crate::crash_report::record_sim_stop(
+            "tfl_sim_stop",
+            &format!("tick {}: {stop}", self.tick),
+            written_path.as_deref(),
         );
         self.stop = Some(stop);
         false
@@ -426,6 +434,9 @@ impl TflLive {
     }
 
     pub(crate) fn record_to(&mut self, dir: Option<PathBuf>) {
+        crate::crash_report::set_last_recording_path(
+            dir.as_ref().map(|d| d.join("LAST RECORDING")),
+        );
         self.films = dir;
     }
 

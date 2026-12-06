@@ -232,6 +232,75 @@ fn resolve_plugins_and_enhancement_packs(
     (film_plugin_names, enhancement_packs)
 }
 
+fn load_local_formation_definition(
+    archive_path: &Path,
+    explicit_names: &[String],
+) -> Option<mandrake_sim::formations::FormationDefinition> {
+    let (name, data) = crate::map_load::find_addon_tag(
+        archive_path,
+        explicit_names,
+        FourCC::new(*b"form"),
+        FourCC::new(*b"info"),
+    )?;
+    match mandrake_sim::formations::FormationDefinition::from_tag(&data) {
+        Some(def) => {
+            info!("Loaded custom formation definition from add-on '{name}'");
+            Some(def)
+        }
+        None => {
+            warn!(
+                "Ignoring formation tag in add-on '{name}': expected at least 40 bytes, got {}",
+                data.len()
+            );
+            None
+        }
+    }
+}
+
+fn player_name_text(raw: &[u8]) -> mandrake_session::Text {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    mandrake_session::Text(raw[..end].to_vec())
+}
+
+fn player_names_for_startup(
+    film_bytes: Option<&[u8]>,
+    sim: &Simulation,
+) -> Vec<(mandrake_session::Text, mandrake_session::Text)> {
+    if let Some(names) = film_bytes
+        .and_then(|bytes| {
+            mandrake_session::films::read_header(bytes)
+                .or_else(|| mandrake_session::saves::read_header(bytes))
+        })
+        .map(mandrake_session::films::player_names)
+    {
+        return names;
+    }
+    if !sim.engine.players.names.is_empty() {
+        return sim
+            .engine
+            .players
+            .names
+            .iter()
+            .map(|raw| (player_name_text(raw), mandrake_session::Text(Vec::new())))
+            .collect();
+    }
+    sim.game_setup
+        .as_ref()
+        .map(|setup| {
+            setup
+                .players
+                .iter()
+                .map(|p| {
+                    (
+                        player_name_text(&p.name),
+                        mandrake_session::Text(Vec::new()),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn start_level_of(
     args: &Args,
     interface: InterfaceConfig,
@@ -270,11 +339,6 @@ fn start_level_of(
         });
     let interface =
         interface.for_game(replay_recording.is_some() && restore.is_none() && network.is_none());
-    let film_names = film_bytes
-        .as_deref()
-        .and_then(mandrake_session::films::read_header)
-        .map(mandrake_session::films::player_names)
-        .unwrap_or_default();
     let want_detail = detail_textures_wanted(args);
     let want_hd_sprites = hd_sprites_wanted(args);
     let (film_plugin_names, enhancement_packs) = resolve_plugins_and_enhancement_packs(
@@ -454,6 +518,12 @@ fn start_level_of(
     if args.play.is_some() || network.is_some() {
         game.sim.halt_on_stop = true;
     }
+    if replay_recording.is_none() || network.is_some() {
+        let explicit_addon_names =
+            explicit_enhancement_pack_names(&args.enhancement_packs, &args.plugin);
+        game.sim.local_formation_definition =
+            load_local_formation_definition(&args.archive, &explicit_addon_names);
+    }
     info!(
         "Initialized simulation: {} unit entities ({} map-load monsters, {} on the placeholder \
          locomotion), engine model {}",
@@ -506,6 +576,7 @@ fn start_level_of(
     let engine_idle = unit_anim::EngineIdleModel::new(&game.sim);
     let map_load_seed = game.rng_at_start;
     let sim = game.sim;
+    let film_names = player_names_for_startup(film_bytes.as_deref(), &sim);
     {
         let archives: Vec<&TagArchive> = large_archive
             .iter()
@@ -755,5 +826,154 @@ mod tests {
         let (sim2, _) = solo_simulation(&args, *b"le3e", &[]).unwrap();
         assert_eq!(sim2.carried_initializers, vec![veteran]);
         assert_eq!(sim2.carried_rankings, vec![ranking]);
+    }
+
+    #[test]
+    fn load_local_formation_definition_parses_type6_plugin_and_rejects_short_payload() {
+        use mandrake_tag::header::{SBMonoHeader, SBTagHeader, encode_c_string};
+        let root = std::env::temp_dir().join(format!("m2-local-form-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tags_dir = root.join("tags");
+        let plugins_dir = root.join("plugins");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        let archive = tags_dir.join("small install");
+        std::fs::write(&archive, []).unwrap();
+
+        let write_form_addon = |file: &str, version: u16, payload: &[u8]| {
+            let tag_offset = (SBMonoHeader::SIZE + SBTagHeader::SIZE) as u32;
+            let total_size = tag_offset + payload.len() as u32;
+            let mono = SBMonoHeader {
+                r#type: mandrake_tag::tag_files::TYPE_ADDON,
+                version,
+                name: encode_c_string::<32>(file),
+                description: [0; 64],
+                entry_tag_count: 0,
+                tag_list_count: 1,
+                checksum: [0xaa, 0xbb, 0xcc, 0xdd],
+                flags: 0,
+                size: total_size,
+                header_checksum: [0; 4],
+                padding: [0; 4],
+                signature: SBMonoHeader::SIG_DNG2,
+            };
+            let tag = SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: encode_c_string::<32>("internal formations"),
+                tag_type: FourCC::new(*b"form"),
+                tag_id: FourCC::new(*b"info"),
+                tag_data_offset: tag_offset as i32,
+                tag_data_size: payload.len() as i32,
+                user_data: u32::MAX,
+                version: 1,
+                destination: 0,
+                owner_index: -1,
+                signature: SBTagHeader::SIGNATURE,
+            };
+            let mut bytes = Vec::with_capacity(total_size as usize);
+            mono.write(&mut bytes).unwrap();
+            tag.write(&mut bytes).unwrap();
+            bytes.extend_from_slice(payload);
+            std::fs::write(plugins_dir.join(file), bytes).unwrap();
+        };
+
+        assert_eq!(load_local_formation_definition(&archive, &[]), None);
+
+        let asmo_bytes: [u8; 40] = [
+            0x00, 0x1e, 0x01, 0x33, 0x00, 0x08, 0x02, 0x66, 0x00, 0x08, 0x04, 0x00, 0x00, 0x1e,
+            0x06, 0x00, 0x01, 0x00, 0x04, 0x00, 0x01, 0x80, 0x06, 0x00, 0x01, 0x9a, 0x40, 0x00,
+            0x80, 0x00, 0x03, 0x00, 0x01, 0xcd, 0x01, 0xcd, 0x01, 0x9a, 0x00, 0x00,
+        ];
+        write_form_addon("Asmo's Competitive Formations", 100, &asmo_bytes);
+        let loaded = load_local_formation_definition(&archive, &[]).expect("asmo formation loaded");
+        assert_eq!(
+            loaded,
+            mandrake_sim::formations::FormationDefinition::from_tag(&asmo_bytes).unwrap()
+        );
+        assert_ne!(
+            loaded,
+            mandrake_sim::formations::FormationDefinition::STATIC_DEFAULT
+        );
+
+        write_form_addon("Broken Formation Addon", 200, &[0u8; 12]);
+        assert_eq!(load_local_formation_definition(&archive, &[]), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn solo_startup_populates_default_player_names() {
+        let solo_sim = Simulation::solo_game(SoloGame {
+            seed: 1,
+            difficulty: 0,
+            options: mandrake_sim::players::NEW_GAME_OPTIONS,
+        });
+        let expected = vec![
+            (
+                mandrake_session::Text(b"Light".to_vec()),
+                mandrake_session::Text(Vec::new()),
+            ),
+            (
+                mandrake_session::Text(b"Dark".to_vec()),
+                mandrake_session::Text(Vec::new()),
+            ),
+            (
+                mandrake_session::Text(b"Neutral".to_vec()),
+                mandrake_session::Text(Vec::new()),
+            ),
+        ];
+        assert_eq!(player_names_for_startup(None, &solo_sim), expected);
+
+        let cli_sim = Simulation::command_line_game(1);
+        assert_eq!(player_names_for_startup(None, &cli_sim), expected);
+
+        let mut loaded_sim = Simulation::solo_game(SoloGame {
+            seed: 1,
+            difficulty: 0,
+            options: mandrake_sim::players::NEW_GAME_OPTIONS,
+        });
+        let mut setup = loaded_sim.game_setup.clone().unwrap();
+        let (mut r, mut sites) = (
+            mandrake_math::BungieRng::new(1),
+            mandrake_sim::engine_rng::SiteCounts::default(),
+        );
+        let mut rng = mandrake_sim::engine_rng::EngineRng {
+            rng: &mut r,
+            sites: &mut sites,
+        };
+        loaded_sim.engine.players =
+            mandrake_sim::players::initialize_players(&mut setup, 3, (0, 0), 0x73c, &mut rng)
+                .unwrap();
+        assert_eq!(player_names_for_startup(None, &loaded_sim), expected);
+    }
+
+    #[test]
+    fn film_header_names_take_precedence_over_sim_players() {
+        let sim = Simulation::solo_game(SoloGame {
+            seed: 1,
+            difficulty: 0,
+            options: mandrake_sim::players::NEW_GAME_OPTIONS,
+        });
+        for tag in [*b"reco", *b"save"] {
+            let mut file = vec![0u8; 64 + mandrake_session::films::HEADER_SIZE];
+            file[36..40].copy_from_slice(&tag);
+            file[44..48].copy_from_slice(&64i32.to_be_bytes());
+            let d = 64 + 0x24;
+            file[d + 0x24..d + 0x28].copy_from_slice(&0x889i32.to_be_bytes());
+            file[d + 0x22c..d + 0x22e].copy_from_slice(&1i16.to_be_bytes());
+            let e = d + 0x230;
+            file[e + 0x2c..e + 0x2c + 5].copy_from_slice(b"Alice");
+            file[e + 0x4c..e + 0x4c + 7].copy_from_slice(b"Knights");
+
+            assert_eq!(
+                player_names_for_startup(Some(&file), &sim),
+                vec![(
+                    mandrake_session::Text(b"Alice".to_vec()),
+                    mandrake_session::Text(b"Knights".to_vec()),
+                )]
+            );
+        }
     }
 }

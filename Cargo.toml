@@ -23,6 +23,7 @@ members = [
     "crates/mandrake-ballistic",
     "crates/mandrake-web",
     "crates/mandrake-server",
+    "crates/mandrake-reports",
     "tools/m2-tag-dump",
     "tools/m2-rec-dump",
 ]

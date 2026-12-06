@@ -24,6 +24,13 @@ impl LauncherApp {
         }
     }
 
+    pub(super) fn select_theme(&mut self, ctx: &egui::Context, theme: LauncherTheme) {
+        self.active_theme = theme;
+        self.state.theme = theme;
+        ctx.set_theme(theme.to_egui_preference());
+        self.save_launcher_state();
+    }
+
     pub(super) fn resolved_default_preset(&self, game: Game) -> PresetId {
         let candidate = self.state.default_preset_for(game);
         if self.store.exists(&candidate) {
@@ -253,11 +260,24 @@ impl LauncherApp {
         self.status_notice = Some(format!("Running {}...", game_short_label(self.state.game)));
         self.save_launcher_state();
 
+        let cli_args = cmd
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        self.active_launch = Some(ActiveLaunchContext {
+            started_at: SystemTime::now(),
+            game: self.state.game,
+            preset_label: self.state.preset.display_name(),
+            conf_path,
+            cli_args,
+        });
+
         let (tx, rx) = mpsc::channel();
         self.running_rx = Some(rx);
         let repaint_ctx = ctx.clone();
         std::thread::spawn(move || {
-            let outcome = run_mandrake_blocking(&cmd);
+            let outcome = run_mandrake_from_launcher(&cmd);
             let _ = tx.send(outcome);
             repaint_ctx.request_repaint();
         });
@@ -338,26 +358,87 @@ impl LauncherApp {
             && let Ok(outcome) = rx.try_recv()
         {
             self.running_rx = None;
+            let launch_ctx = self.active_launch.take();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             if outcome.success {
-                self.status_notice = Some(format!(
-                    "{} exited cleanly.",
-                    game_short_label(self.state.game)
-                ));
+                let recent_note = launch_ctx.as_ref().and_then(|lc| {
+                    crate::bug_report::find_recent_pending_report(&self.config_dir, lc.started_at)
+                        .map(|(_, r)| r.kind)
+                });
+                self.status_notice = Some(match recent_note {
+                    Some(mandrake_common::report::ReportKind::Manual) => {
+                        "Bug bundle captured during session — click Report a Bug to review and send."
+                            .to_owned()
+                    }
+                    Some(mandrake_common::report::ReportKind::SimStop) => {
+                        "Game stop recorded during session — click Report a Bug to review and send."
+                            .to_owned()
+                    }
+                    _ => format!("{} exited cleanly.", game_short_label(self.state.game)),
+                });
                 self.launch_error = None;
             } else {
-                let summary = if let Some(err) = outcome.spawn_error {
-                    err
+                let summary = if let Some(err) = &outcome.spawn_error {
+                    err.clone()
+                } else if let Some(sig) = outcome.signal {
+                    format!("Mandrake terminated unexpectedly (signal {sig}).")
                 } else if let Some(code) = outcome.exit_code {
                     format!("Mandrake exited with non-zero status (exit code {code}).")
                 } else {
                     "Mandrake terminated unexpectedly.".to_owned()
                 };
+
+                let redaction_ctx = RedactionContext::from_env();
+                let launched_game = launch_ctx.as_ref().map_or(self.state.game, |lc| lc.game);
+                let preset_label = launch_ctx
+                    .as_ref()
+                    .map(|lc| lc.preset_label.clone())
+                    .unwrap_or_else(|| self.state.preset.display_name());
+                let active_toml = launch_ctx
+                    .as_ref()
+                    .and_then(|lc| std::fs::read_to_string(&lc.conf_path).ok())
+                    .or_else(|| self.store.read_raw_toml(&self.state.preset).ok());
+                let cli_args = launch_ctx
+                    .as_ref()
+                    .map(|lc| lc.cli_args.as_slice())
+                    .unwrap_or(&[]);
+                let started_at = launch_ctx.as_ref().map(|lc| lc.started_at);
+
+                let (source_pending_path, pending_report) = if let Some(since) = started_at
+                    && let Some((path, report)) =
+                        crate::bug_report::find_recent_pending_report(&self.config_dir, since)
+                {
+                    let lock = crate::bug_report::running_lock_path(&self.config_dir);
+                    if lock.is_file() {
+                        let _ = std::fs::remove_file(lock);
+                    }
+                    (Some(path), report)
+                } else {
+                    (
+                        None,
+                        crate::bug_report::synthesize_abnormal_exit_report(
+                            &crate::bug_report::AbnormalExitInput {
+                                config_dir: &self.config_dir,
+                                game: launched_game,
+                                preset_label: &preset_label,
+                                active_config_toml: active_toml.as_deref(),
+                                cli_args,
+                                outcome: &outcome,
+                                folders: &self.folders,
+                                launched_at: started_at,
+                            },
+                            &redaction_ctx,
+                        ),
+                    )
+                };
+
                 self.launch_error = Some(LaunchErrorBanner {
                     summary,
                     stderr_tail: outcome.stderr_tail,
+                    pending_report,
+                    source_pending_path,
                 });
                 self.status_notice = None;
             }
@@ -372,12 +453,69 @@ impl LauncherApp {
                 self.apply_folder_path(game, &raw);
             }
         }
+
+        self.poll_report_modal_tasks(ctx);
     }
 
     pub(super) fn step_capture_script(&mut self, ctx: &egui::Context) {
         let Some(script) = self.capture.as_mut() else {
             return;
         };
+
+        if let Some(modal) = self.report_modal.as_mut() {
+            if let Some(slot) = &script.pending_save {
+                let done = slot.lock().ok().and_then(|mut g| g.take());
+                if let Some(result) = done {
+                    script.pending_save = None;
+                    if let Err(e) = result {
+                        eprintln!("capture error: {e}");
+                    }
+                    script.modal_stage += 1;
+                    if script.modal_stage >= 2 {
+                        self.capture = None;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        return;
+                    }
+                    modal.inspect_expanded = true;
+                    script.settle_frames = 3;
+                }
+                ctx.request_repaint();
+                return;
+            }
+
+            if script.settle_frames > 0 {
+                script.settle_frames -= 1;
+                ctx.request_repaint();
+                return;
+            }
+
+            let filename = if script.modal_stage == 0 {
+                "report_modal.png"
+            } else {
+                "report_modal_inspect.png"
+            };
+            let out_path = script.out_dir.join(filename);
+            let slot: CaptureSlot = Arc::new(Mutex::new(None));
+            let slot_cb = Arc::clone(&slot);
+            let repaint_ctx = ctx.clone();
+            let cb = egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
+                let width = image.resolution()[0] as u32;
+                let height = image.resolution()[1] as u32;
+                let mut rgba = Vec::with_capacity(image.pixels().len() * 4);
+                for p in image.pixels() {
+                    rgba.extend_from_slice(&p.to_array());
+                }
+                let res = write_rgba_png(&out_path, width, height, &rgba);
+                if let Ok(mut guard) = slot_cb.lock() {
+                    *guard = Some(res);
+                }
+                repaint_ctx.request_repaint();
+            });
+            script.pending_save = Some(slot);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(cb));
+            ctx.request_repaint();
+            return;
+        }
 
         if let Some(slot) = &script.pending_save {
             let done = slot.lock().ok().and_then(|mut g| g.take());

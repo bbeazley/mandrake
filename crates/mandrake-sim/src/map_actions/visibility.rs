@@ -24,12 +24,7 @@ impl EngineWorld {
                 format!("make_monster_visible({identifier}) without the load's markers"),
             ));
         };
-        let Some(marker) = creation
-            .mesh
-            .markers
-            .iter()
-            .find(|m| m.marker_type == 3 && m.marker_id == identifier)
-        else {
+        let Some(marker) = creation.unit_marker(identifier) else {
             return Ok(None);
         };
         let created = self
@@ -89,11 +84,7 @@ impl EngineWorld {
                 format!("get_marker_by_identifier(3, {id}) without the load's markers"),
             ));
         };
-        Ok(creation
-            .mesh
-            .markers
-            .iter()
-            .any(|m| m.marker_type == 3 && m.marker_id == id))
+        Ok(creation.unit_marker(id).is_some())
     }
 
     pub fn raise_unit_marker(&mut self, id: i16, dz: i32) -> (i32, i32, i32) {
@@ -103,10 +94,7 @@ impl EngineWorld {
                 .expect("raise_unit_marker after has_unit_marker"),
         );
         let m = creation
-            .mesh
-            .markers
-            .iter_mut()
-            .find(|m| m.marker_type == 3 && m.marker_id == id)
+            .unit_marker_mut(id)
             .expect("raise_unit_marker after has_unit_marker");
         m.z = m.z.wrapping_add(dz);
         (m.x, m.y, m.z)

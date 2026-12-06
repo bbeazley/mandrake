@@ -557,25 +557,110 @@ impl ObjectCellGrid {
         self.insert(objects, oi);
     }
 
-    pub fn sync_positions(&mut self, objects: &[M3Object]) {
+    pub fn verify_invariants(&self, objects: &[M3Object]) -> Result<(), String> {
         if !self.initialized {
-            return;
+            return Ok(());
         }
-        if self.nodes.len() < objects.len() {
-            self.nodes.resize(objects.len(), ObjectCellNode::default());
-        }
-        for (oi, obj) in objects.iter().enumerate() {
-            let expected = if obj.identifier == 0 {
-                CELL_NONE
-            } else {
-                self.cell_index(obj.x >> 9, obj.y >> 9)
-                    .map_or(CELL_NONE, |c| c as u32)
-            };
-            if self.nodes[oi].cell != expected {
-                self.unlink(oi);
-                self.insert(objects, oi);
+        let mut seen = vec![false; objects.len()];
+        for (cidx, &head) in self.heads.iter().enumerate() {
+            let mut prev = CELL_NONE;
+            let mut cur = head;
+            let mut prev_key: Option<(u32, usize)> = None;
+            while cur != CELL_NONE {
+                let oi = cur as usize;
+                if oi >= objects.len() || oi >= self.nodes.len() {
+                    return Err(format!("cell {cidx}: node index {oi} out of bounds"));
+                }
+                if seen[oi] {
+                    return Err(format!("cell {cidx}: duplicate or cycle at object {oi}"));
+                }
+                seen[oi] = true;
+                let node = self.nodes[oi];
+                if node.cell != cidx as u32 {
+                    return Err(format!(
+                        "object {oi}: node.cell={} expected {cidx}",
+                        node.cell
+                    ));
+                }
+                if node.prev != prev {
+                    return Err(format!(
+                        "object {oi}: node.prev={} expected {prev}",
+                        node.prev
+                    ));
+                }
+                let obj = &objects[oi];
+                if obj.identifier == 0 {
+                    return Err(format!(
+                        "object {oi}: deleted object still linked in cell {cidx}"
+                    ));
+                }
+                let expected = self.cell_index(obj.x >> 9, obj.y >> 9);
+                if expected != Some(cidx) {
+                    return Err(format!(
+                        "object {oi}: linked in cell {cidx} but cell ({},{}) -> {expected:?}",
+                        obj.x >> 9,
+                        obj.y >> 9
+                    ));
+                }
+                let key = (obj.cell_order, oi);
+                if let Some(pk) = prev_key
+                    && pk <= key
+                {
+                    return Err(format!("cell {cidx}: order violated {pk:?} <= {key:?}"));
+                }
+                prev_key = Some(key);
+                prev = cur;
+                cur = node.next;
             }
         }
+        let mut prev_oob_key: Option<(u32, usize)> = None;
+        for &oi in &self.oob {
+            if oi >= objects.len() {
+                return Err(format!("oob: object {oi} out of bounds"));
+            }
+            if seen[oi] {
+                return Err(format!("oob: duplicate object {oi}"));
+            }
+            seen[oi] = true;
+            if oi < self.nodes.len() && self.nodes[oi].cell != CELL_NONE {
+                return Err(format!(
+                    "oob: object {oi} also has cell={}",
+                    self.nodes[oi].cell
+                ));
+            }
+            let obj = &objects[oi];
+            if obj.identifier == 0 {
+                return Err(format!("oob: deleted object {oi}"));
+            }
+            if self.cell_index(obj.x >> 9, obj.y >> 9).is_some() {
+                return Err(format!("oob: in-bounds object {oi}"));
+            }
+            let key = (obj.cell_order, oi);
+            if let Some(pk) = prev_oob_key
+                && pk <= key
+            {
+                return Err(format!("oob: order violated {pk:?} <= {key:?}"));
+            }
+            prev_oob_key = Some(key);
+        }
+        for (oi, obj) in objects.iter().enumerate() {
+            if obj.identifier == 0 {
+                if seen[oi] {
+                    return Err(format!("deleted object {oi} present in grid"));
+                }
+                if oi < self.nodes.len() && self.nodes[oi].cell != CELL_NONE {
+                    return Err(format!("deleted object {oi} has stale node.cell"));
+                }
+            } else if !seen[oi] {
+                return Err(format!(
+                    "live object {oi} (id={}, cell=({},{})) missing from grid",
+                    obj.identifier,
+                    obj.x >> 9,
+                    obj.y >> 9
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -587,10 +672,14 @@ pub struct DatumIds {
     pub next_skelmodel_id: u64,
     pub pending_impassable_updates: Vec<(i32, i32, i32, bool)>,
     pub(crate) occupied_object_ids: Box<[u64; 1024]>,
+    pub(crate) object_id_to_index: HashMap<i16, usize>,
     pub(crate) lowest_free_object_slot: usize,
     pub(crate) scenery_dirty: bool,
     pub(crate) object_grid: ObjectCellGrid,
     pub(crate) animating_scenery_indices: Vec<usize>,
+    pub(crate) dormant_proj_indices: Vec<usize>,
+    pub(crate) area_damage_cell_scratch: Vec<usize>,
+    pub(crate) area_damage_fallback_scratch: Vec<(u32, usize)>,
     pub(crate) carried_attack_proj_overrides: HashMap<(FourCC, usize), FourCC>,
 }
 
@@ -603,10 +692,14 @@ impl Default for DatumIds {
             next_skelmodel_id: 1,
             pending_impassable_updates: Vec::new(),
             occupied_object_ids: Box::new([0u64; 1024]),
+            object_id_to_index: HashMap::new(),
             lowest_free_object_slot: 0,
             scenery_dirty: true,
             object_grid: ObjectCellGrid::default(),
             animating_scenery_indices: Vec::new(),
+            dormant_proj_indices: Vec::new(),
+            area_damage_cell_scratch: Vec::new(),
+            area_damage_fallback_scratch: Vec::new(),
             carried_attack_proj_overrides: HashMap::new(),
         }
     }
@@ -695,6 +788,70 @@ impl DatumIds {
         last
     }
 
+    pub(crate) fn register_dormant_proj(&mut self, oi: usize) {
+        if let Err(pos) = self.dormant_proj_indices.binary_search(&oi) {
+            self.dormant_proj_indices.insert(pos, oi);
+        }
+    }
+
+    pub(crate) fn unregister_dormant_proj(&mut self, oi: usize) {
+        if let Ok(pos) = self.dormant_proj_indices.binary_search(&oi) {
+            self.dormant_proj_indices.remove(pos);
+        }
+    }
+
+    pub(crate) fn rebuild_indexes(&mut self, width: i32, height: i32, objects: &[M3Object]) {
+        self.object_grid = ObjectCellGrid::from_objects(width, height, objects);
+        self.object_id_to_index.clear();
+        self.object_id_to_index.reserve(objects.len());
+        self.dormant_proj_indices.clear();
+        for (oi, obj) in objects.iter().enumerate() {
+            if obj.identifier != 0 {
+                self.object_id_to_index.insert(obj.identifier, oi);
+                if obj.owner_type == 4 {
+                    self.dormant_proj_indices.push(oi);
+                }
+            }
+        }
+    }
+
+    pub fn verify_invariants(&self, objects: &[M3Object]) -> Result<(), String> {
+        self.object_grid.verify_invariants(objects)?;
+        if !self.object_grid.is_initialized() {
+            return Ok(());
+        }
+        let mut live_count = 0usize;
+        let mut expected_dormant = Vec::new();
+        for (oi, obj) in objects.iter().enumerate() {
+            if obj.identifier != 0 {
+                live_count += 1;
+                if self.object_id_to_index.get(&obj.identifier) != Some(&oi) {
+                    return Err(format!(
+                        "object_id_to_index mismatch for object {oi} id={}: got {:?}",
+                        obj.identifier,
+                        self.object_id_to_index.get(&obj.identifier)
+                    ));
+                }
+                if obj.owner_type == 4 {
+                    expected_dormant.push(oi);
+                }
+            }
+        }
+        if self.object_id_to_index.len() != live_count {
+            return Err(format!(
+                "object_id_to_index len={} != live_count={live_count}",
+                self.object_id_to_index.len()
+            ));
+        }
+        if self.dormant_proj_indices != expected_dormant {
+            return Err(format!(
+                "dormant_proj_indices mismatch: got {:?}, expected {:?}",
+                self.dormant_proj_indices, expected_dormant
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn alloc_object_slot_fast(
         &mut self,
         objects: &mut Vec<M3Object>,
@@ -709,6 +866,7 @@ impl DatumIds {
         let is_scenery = obj.scenery_tag.is_some();
         let is_anim_scenery =
             obj.owner_type == 1 && obj.animating_scenery && obj.skmd_tag.is_some();
+        let is_dormant = obj.owner_type == 4;
         if is_scenery {
             self.scenery_dirty = true;
         }
@@ -727,6 +885,12 @@ impl DatumIds {
         };
         if is_anim_scenery && let Err(pos) = self.animating_scenery_indices.binary_search(&idx) {
             self.animating_scenery_indices.insert(pos, idx);
+        }
+        if is_dormant && self.object_grid.is_initialized() {
+            self.register_dormant_proj(idx);
+        }
+        if self.object_grid.is_initialized() {
+            self.object_id_to_index.insert(id, idx);
         }
         self.object_grid.insert(objects, idx);
         idx
@@ -748,14 +912,27 @@ impl DatumIds {
             }
             return;
         }
+        let indexed = self.object_grid.is_initialized();
         let conflict = self.is_object_id_used(desired_id);
         if conflict {
             let id = self.alloc_object_id_fast();
             if old_id != 0 {
                 self.unmark_object_id(old_id);
+                if indexed {
+                    self.object_id_to_index.remove(&old_id);
+                }
             }
             objects[idx].identifier = id;
             self.mark_object_id(id);
+            if indexed {
+                self.object_id_to_index.insert(id, idx);
+                if old_id == 0 {
+                    if objects[idx].owner_type == 4 {
+                        self.register_dormant_proj(idx);
+                    }
+                    self.object_grid.insert(objects, idx);
+                }
+            }
             if id == self.next_object_id {
                 let _ = self.alloc_object_id_fast();
             }
@@ -763,19 +940,37 @@ impl DatumIds {
         }
         if old_id != 0 {
             self.unmark_object_id(old_id);
+            if indexed {
+                self.object_id_to_index.remove(&old_id);
+            }
         }
         objects[idx].identifier = desired_id;
         self.mark_object_id(desired_id);
+        if indexed {
+            self.object_id_to_index.insert(desired_id, idx);
+            if old_id == 0 {
+                if objects[idx].owner_type == 4 {
+                    self.register_dormant_proj(idx);
+                }
+                self.object_grid.insert(objects, idx);
+            }
+        }
         if desired_id == self.next_object_id {
             let _ = self.alloc_object_id_fast();
         }
     }
 
     pub(crate) fn delete_object_slot_fast(&mut self, objects: &mut [M3Object], idx: usize) {
+        let indexed = self.object_grid.is_initialized();
         if let Some(obj) = objects.get_mut(idx) {
             let old_id = obj.identifier;
+            let was_anim = obj.animating_scenery;
+            let was_dormant = obj.owner_type == 4;
             if old_id != 0 {
                 self.unmark_object_id(old_id);
+                if indexed {
+                    self.object_id_to_index.remove(&old_id);
+                }
             }
             if obj.scenery_tag.is_some() {
                 self.scenery_dirty = true;
@@ -786,10 +981,17 @@ impl DatumIds {
             obj.scenery_tag = None;
             obj.dormant_proj_tag = None;
             obj.active_proj_tag = None;
+            obj.animating_scenery = false;
             obj.flags |= crate::physics::OBJ_FLAG_INACTIVE;
             obj.generation = obj.generation.wrapping_add(1);
             if idx < self.lowest_free_object_slot {
                 self.lowest_free_object_slot = idx;
+            }
+            if was_anim && let Ok(pos) = self.animating_scenery_indices.binary_search(&idx) {
+                self.animating_scenery_indices.remove(pos);
+            }
+            if was_dormant && indexed {
+                self.unregister_dormant_proj(idx);
             }
         }
         self.object_grid.unlink(idx);
@@ -2090,7 +2292,7 @@ pub fn set_up_map(data: &mut M3Data, rng: &mut M3Rng) -> SetupResult {
         o.cell_order = idx as u32;
     }
     datum_ids.next_cell_order = (objects.len() as u32).max(1);
-    datum_ids.object_grid = ObjectCellGrid::from_objects(
+    datum_ids.rebuild_indexes(
         i32::from(data.mesh.mesh.cell_width),
         i32::from(data.mesh.mesh.cell_height),
         &objects,
@@ -2121,5 +2323,117 @@ mod tests {
         assert_eq!(rng.log.len(), 1);
         assert_eq!(rng.log[0].site, SITE_MONSTER_SPEED_JITTER);
         assert!((39..=40).contains(&jittered));
+    }
+
+    #[test]
+    fn object_grid_and_datum_ids_invariants_across_mutations() {
+        let mut datum_ids = DatumIds::default();
+        let mut objects: Vec<M3Object> = Vec::new();
+        datum_ids.rebuild_indexes(8, 8, &objects);
+        assert!(datum_ids.verify_invariants(&objects).is_ok());
+
+        let make_obj = |x: i32, y: i32, owner_type: u8, cell_order: u32| M3Object {
+            identifier: 0,
+            x,
+            y,
+            z: 0,
+            vx: 0,
+            vy: 0,
+            vz: 0,
+            height_above_mesh: 0,
+            hover_height: 0,
+            facing: 0,
+            pitch: 0,
+            roll: 0,
+            scale: 0x100,
+            vitality: 100,
+            max_vitality: 100,
+            radius: 0x100,
+            col_radius: 0x100,
+            min_z: 0,
+            max_z: 0x200,
+            object_tag: None,
+            skmd_tag: None,
+            is_skeletal: false,
+            owner_type,
+            owner_index: None,
+            owner_object: None,
+            attached_object: None,
+            fade_counter: 0,
+            dormant_proj_tag: None,
+            dormant_visual_owner: None,
+            active_proj_tag: None,
+            scenery_tag: None,
+            scenery_impassable: false,
+            animating_scenery: false,
+            sway: false,
+            skmd_part: 0,
+            attached_skmd_parts: AttachedSkmdParts::new(),
+            attached_skmds: Vec::new(),
+            txst_perm: 0,
+            flags: 0,
+            activation_flags: 0,
+            current_state: -1,
+            current_anim: None,
+            current_frame: -1,
+            prev_anim: None,
+            prev_frame: -1,
+            anim_speed: 0x10000,
+            anim_accum: 0,
+            blend_weight: 0.0,
+            blend_duration: 0.1,
+            anim_just_changed: false,
+            anim_finished: false,
+            anim_origin: [x, y, 0],
+            anim_prev_facing: 0,
+            cell_order,
+            generation: 1,
+            skelmodel_id: 0,
+            artifact_charges: -1,
+        };
+
+        let i0 = datum_ids.alloc_object_slot_fast(&mut objects, make_obj(2 << 9, 3 << 9, 2, 10));
+        let i1 = datum_ids.alloc_object_slot_fast(&mut objects, make_obj(2 << 9, 3 << 9, 4, 20));
+        let i2 = datum_ids.alloc_object_slot_fast(&mut objects, make_obj(-100, 3 << 9, 2, 30));
+        assert!(datum_ids.verify_invariants(&objects).is_ok());
+        assert_eq!(
+            datum_ids.object_grid.iter_cell(2, 3).collect::<Vec<_>>(),
+            vec![i1, i0]
+        );
+        assert_eq!(datum_ids.object_grid.oob_objects(), &[i2]);
+        assert_eq!(datum_ids.dormant_proj_indices, vec![i1]);
+
+        objects[i0].x = 5 << 9;
+        objects[i0].y = 6 << 9;
+        objects[i0].cell_order = datum_ids.alloc_cell_order() + 100;
+        datum_ids.object_grid.update_object(&objects, i0);
+        assert!(datum_ids.verify_invariants(&objects).is_ok());
+
+        objects[i2].x = 5 << 9;
+        objects[i2].y = 6 << 9;
+        datum_ids.object_grid.update_object(&objects, i2);
+        assert!(datum_ids.verify_invariants(&objects).is_ok());
+        assert_eq!(
+            datum_ids.object_grid.iter_cell(5, 6).collect::<Vec<_>>(),
+            vec![i0, i2]
+        );
+
+        datum_ids.set_object_identifier_fast(&mut objects, i0, 1234);
+        assert_eq!(datum_ids.object_id_to_index.get(&1234), Some(&i0));
+        assert!(datum_ids.verify_invariants(&objects).is_ok());
+
+        datum_ids.delete_object_slot_fast(&mut objects, i1);
+        assert!(datum_ids.dormant_proj_indices.is_empty());
+        assert!(datum_ids.verify_invariants(&objects).is_ok());
+
+        let i1_reused =
+            datum_ids.alloc_object_slot_fast(&mut objects, make_obj(2 << 9, 3 << 9, 4, 200));
+        assert_eq!(i1_reused, i1);
+        assert!(datum_ids.verify_invariants(&objects).is_ok());
+
+        objects[i0].x = 7 << 9;
+        assert!(datum_ids.verify_invariants(&objects).is_err());
+        datum_ids.object_grid.update_object(&objects, i0);
+        assert!(datum_ids.verify_invariants(&objects).is_ok());
     }
 }

@@ -62,6 +62,7 @@ impl BallisticApp {
                                 ui.end_row();
                             });
 
+                        let palette = BallisticPalette::for_ui(ui);
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(format!(
@@ -70,19 +71,19 @@ impl BallisticApp {
                                 sh * 32
                             ))
                             .small()
-                            .color(Color32::from_rgb(168, 198, 232)),
+                            .color(palette.accent_text),
                         );
                         ui.label(
                             RichText::new(
                                 "Creates mesh + blank terrain txst + default glli + stli + SBEntryTag.",
                             )
                             .small()
-                            .color(Color32::from_rgb(148, 158, 174)),
+                            .color(palette.muted_text),
                         );
 
                         if let Some(msg) = error {
                             ui.add_space(4.0);
-                            ui.label(RichText::new(msg.as_str()).color(Color32::LIGHT_RED));
+                            ui.label(RichText::new(msg.as_str()).color(palette.status_error_text));
                         }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
@@ -541,7 +542,10 @@ impl BallisticApp {
 
                         if let Some(msg) = error {
                             ui.add_space(4.0);
-                            ui.label(RichText::new(msg.as_str()).color(Color32::LIGHT_RED));
+                            ui.label(
+                                RichText::new(msg.as_str())
+                                    .color(BallisticPalette::for_ui(ui).status_error_text),
+                            );
                         }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
@@ -695,7 +699,7 @@ impl BallisticApp {
                             "Allow bilinear resize if image dimensions differ",
                         );
                         if let Some(err) = error.as_ref() {
-                            ui.colored_label(Color32::from_rgb(245, 130, 130), err);
+                            ui.colored_label(BallisticPalette::for_ui(ui).status_error_text, err);
                         }
                         ui.separator();
                         ui.horizontal(|ui| {
@@ -827,7 +831,7 @@ impl BallisticApp {
                         });
                         ui.checkbox(modify_markers, "Adjust marker heights with terrain");
                         if let Some(err) = error.as_ref() {
-                            ui.colored_label(Color32::from_rgb(245, 130, 130), err);
+                            ui.colored_label(BallisticPalette::for_ui(ui).status_error_text, err);
                         }
                         ui.separator();
                         ui.horizontal(|ui| {
@@ -930,7 +934,7 @@ impl BallisticApp {
                             }
                         });
                         if let Some(err) = error.as_ref() {
-                            ui.colored_label(Color32::from_rgb(245, 130, 130), err);
+                            ui.colored_label(BallisticPalette::for_ui(ui).status_error_text, err);
                         }
                         ui.separator();
                         ui.horizontal(|ui| {
@@ -1042,7 +1046,7 @@ impl BallisticApp {
                         }
                         ui.checkbox(clear_below, "Clear media flags below threshold");
                         if let Some(err) = error.as_ref() {
-                            ui.colored_label(Color32::from_rgb(245, 130, 130), err);
+                            ui.colored_label(BallisticPalette::for_ui(ui).status_error_text, err);
                         }
                         ui.separator();
                         ui.horizontal(|ui| {
@@ -1167,7 +1171,7 @@ impl BallisticApp {
                                 ui.end_row();
                             });
                         if let Some(err) = error.as_ref() {
-                            ui.colored_label(Color32::from_rgb(245, 130, 130), err);
+                            ui.colored_label(BallisticPalette::for_ui(ui).status_error_text, err);
                         }
                         ui.separator();
                         ui.horizontal(|ui| {
@@ -1275,7 +1279,7 @@ impl BallisticApp {
                             ui.add(egui::Slider::new(quality, 1..=100).text("Quality"));
                         }
                         if let Some(err) = error.as_ref() {
-                            ui.colored_label(Color32::from_rgb(245, 130, 130), err);
+                            ui.colored_label(BallisticPalette::for_ui(ui).status_error_text, err);
                         }
                         ui.separator();
                         ui.horizontal(|ui| {

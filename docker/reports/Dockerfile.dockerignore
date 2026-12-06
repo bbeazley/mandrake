@@ -1,0 +1,10 @@
+# The build context is the repo root; only what the build stage copies goes in.
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE-MIT
+!LICENSE-APACHE
+!crates
+!tools
+!docker/reports/reports.toml
+**/target

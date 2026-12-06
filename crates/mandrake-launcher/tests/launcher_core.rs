@@ -7,7 +7,7 @@ use mandrake_conf::{
     PreferencesPreset, PreferencesState, ReverbPref, SamplingPref, SpriteFilterPref,
     TflSelectionPref, TflSoundRulesPref, TflStatusBarPref, UiFilterPref, UiScalePref,
 };
-use mandrake_launcher::app::LauncherTab;
+use mandrake_launcher::app::{LauncherApp, LauncherTab};
 use mandrake_launcher::controls::{
     CapsLockOption, ControlAction, ControlsProfile, ControlsSet, HorizMouseMovementOption,
     KeyBinding, KeyModifiers, LayoutPreset, MouseWheelOption, MythKey, RightClickOption,
@@ -17,6 +17,7 @@ use mandrake_launcher::controls::{
 use mandrake_launcher::folders::{FolderValidation, GlobalGameFolders};
 use mandrake_launcher::launch::{resolve_mandrake_binary_from, run_mandrake_blocking};
 use mandrake_launcher::launcher_state::LauncherState;
+use mandrake_launcher::parse_cli;
 use mandrake_launcher::per_map::{
     AppendBlockResult, MapEntry, PerMapBlockKind, PerMapGame, SHIPPED_DEFAULT_CONF_TOML,
     append_map_block, extract_per_map_toml, generate_map_block, has_map_block, merge_per_map_toml,
@@ -25,6 +26,7 @@ use mandrake_launcher::per_map::{
 use mandrake_launcher::presets::{
     PresetId, PresetStore, ShippedPreset, parse_custom_preset_filename, validate_custom_name,
 };
+use mandrake_launcher::theme::{LauncherPalette, LauncherTheme};
 use mandrake_launcher::toml_patch::{
     compute_configured_water_maps, extract_display_water_maps, parse_resolution_scale_str,
     read_preferences, read_resolution_scale, shipped_water_map_ids, write_preferences,
@@ -420,6 +422,8 @@ fn launcher_state_and_binary_resolution_and_user_dirs() {
         tfl_preset: None,
         myth3_preset: None,
         extra_args: "--mesh 03di".to_owned(),
+        theme: LauncherTheme::Light,
+        report_url: None,
     };
     state.save(&dir).expect("save launcher.toml");
     let loaded = LauncherState::load(&dir);
@@ -1280,4 +1284,195 @@ fn global_game_folders_caches_validation_with_zero_per_frame_rescans() {
     );
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn launcher_state_theme_parse_save_round_trip_and_fallback() {
+    let dir = temp_dir("theme-state");
+
+    assert_eq!(LauncherState::default().theme, LauncherTheme::System);
+    assert_eq!(LauncherState::parse("").theme, LauncherTheme::System);
+    assert_eq!(
+        LauncherState::parse("[launcher]\ntheme = \"unknown-value\"\n").theme,
+        LauncherTheme::System
+    );
+    assert_eq!(
+        LauncherState::parse("[launcher]\ntheme = \"LIGHT\"\n").theme,
+        LauncherTheme::Light
+    );
+    assert_eq!(
+        LauncherState::parse("[launcher]\ntheme = \"dark\"\n").theme,
+        LauncherTheme::Dark
+    );
+
+    for theme in LauncherTheme::ALL {
+        let state = LauncherState {
+            theme,
+            ..LauncherState::default()
+        };
+        state.save(&dir).expect("save launcher.toml");
+        let loaded = LauncherState::load(&dir);
+        assert_eq!(loaded.theme, theme);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_cli_supports_theme_override_and_rejects_invalid_values() {
+    let default_cli = parse_cli(["mandrake-launcher".to_owned()]).expect("empty args");
+    assert_eq!(default_cli.theme, None);
+
+    for (arg, expected) in [
+        ("system", LauncherTheme::System),
+        ("light", LauncherTheme::Light),
+        ("dark", LauncherTheme::Dark),
+        ("Light", LauncherTheme::Light),
+    ] {
+        let cli = parse_cli([
+            "mandrake-launcher".to_owned(),
+            "--theme".to_owned(),
+            arg.to_owned(),
+        ])
+        .expect("parse valid --theme");
+        assert_eq!(cli.theme, Some(expected));
+    }
+
+    assert!(parse_cli(["mandrake-launcher".to_owned(), "--theme".to_owned()]).is_err());
+    assert!(
+        parse_cli([
+            "mandrake-launcher".to_owned(),
+            "--theme".to_owned(),
+            "sepia".to_owned(),
+        ])
+        .is_err()
+    );
+}
+
+fn relative_luminance(c: egui::Color32) -> f64 {
+    let channel = |v: u8| {
+        let s = f64::from(v) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+}
+
+fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[test]
+fn configure_style_populates_dark_and_light_themes_and_palettes_have_high_contrast() {
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+
+    let dark_style = ctx.style_of(egui::Theme::Dark);
+    let light_style = ctx.style_of(egui::Theme::Light);
+
+    assert!(dark_style.visuals.dark_mode);
+    assert!(!light_style.visuals.dark_mode);
+    assert_eq!(dark_style.spacing.item_spacing, egui::Vec2::new(8.0, 6.0));
+    assert_eq!(light_style.spacing.item_spacing, egui::Vec2::new(8.0, 6.0));
+    assert_eq!(dark_style.spacing.slider_width, 180.0);
+    assert_eq!(light_style.spacing.slider_width, 180.0);
+
+    assert!(relative_luminance(dark_style.visuals.panel_fill) < 0.05);
+    assert!(relative_luminance(light_style.visuals.panel_fill) > 0.85);
+    assert!(
+        contrast_ratio(
+            light_style.visuals.widgets.noninteractive.fg_stroke.color,
+            light_style.visuals.window_fill
+        ) >= 12.0
+    );
+    assert!(
+        contrast_ratio(
+            light_style.visuals.selection.stroke.color,
+            light_style.visuals.selection.bg_fill
+        ) >= 4.5
+    );
+    assert!(
+        contrast_ratio(
+            dark_style.visuals.selection.stroke.color,
+            dark_style.visuals.selection.bg_fill
+        ) >= 4.5
+    );
+
+    let dark_pal = LauncherPalette::for_dark_mode(true);
+    let light_pal = LauncherPalette::for_dark_mode(false);
+
+    assert!(relative_luminance(dark_pal.canvas_bg) < 0.05);
+    assert!(relative_luminance(dark_pal.card_bg) < 0.05);
+    assert!(relative_luminance(light_pal.canvas_bg) > 0.85);
+    assert!(relative_luminance(light_pal.card_bg) > 0.95);
+    assert!(relative_luminance(light_pal.body_text) < 0.05);
+    assert!(relative_luminance(dark_pal.body_text) > 0.75);
+
+    for (name, pal) in [("dark", dark_pal), ("light", light_pal)] {
+        let pairs = [
+            ("title_on_chrome", pal.title_text, pal.chrome_bg, 10.0),
+            ("heading_on_card", pal.heading_text, pal.card_bg, 10.0),
+            ("body_on_card", pal.body_text, pal.card_bg, 10.0),
+            ("secondary_on_card", pal.secondary_text, pal.card_bg, 4.5),
+            ("muted_on_card", pal.muted_text, pal.card_bg, 4.5),
+            ("accent_on_card", pal.accent_text, pal.card_bg, 4.5),
+            (
+                "title_on_selected",
+                pal.title_text,
+                pal.card_selected_bg,
+                10.0,
+            ),
+            ("badge", pal.selected_badge_text, pal.selected_badge_bg, 4.5),
+            ("capture", pal.capture_text, pal.capture_bg, 4.5),
+            ("status_ok", pal.status_ok_text, pal.card_bg, 4.5),
+            ("status_warn", pal.status_warn_text, pal.card_bg, 4.5),
+            ("status_error", pal.status_error_text, pal.card_bg, 4.5),
+            ("info_banner", pal.info_banner_text, pal.info_banner_bg, 6.0),
+            ("warn_banner", pal.warn_banner_text, pal.warn_banner_bg, 6.0),
+            (
+                "notice_error",
+                pal.notice_error_text,
+                pal.notice_error_bg,
+                6.0,
+            ),
+            (
+                "error_banner",
+                pal.error_banner_text,
+                pal.error_banner_bg,
+                6.0,
+            ),
+            (
+                "error_detail",
+                pal.error_banner_detail_text,
+                pal.error_banner_bg,
+                6.0,
+            ),
+            (
+                "play_enabled",
+                pal.play_enabled_text,
+                pal.play_enabled_bg,
+                4.5,
+            ),
+            (
+                "play_disabled",
+                pal.play_disabled_text,
+                pal.play_disabled_bg,
+                4.5,
+            ),
+            ("danger_btn", pal.danger_btn_text, pal.danger_btn_bg, 4.5),
+        ];
+        for (pair_name, fg, bg, min_ratio) in pairs {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= min_ratio,
+                "{name} palette `{pair_name}` contrast {ratio:.2} < {min_ratio:.1} (fg={fg:?}, bg={bg:?})"
+            );
+        }
+    }
 }

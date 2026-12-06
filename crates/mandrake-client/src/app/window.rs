@@ -12,7 +12,7 @@ use crate::effects::{load_local_projectiles, load_particle_field};
 use crate::game_speed::{GameMode, GameSpeed};
 use crate::interface_setup::{layout_interface, load_hud, load_minimap};
 use crate::render_passes::create_depth_view;
-use crate::start_camera::load_observer_physics_constants;
+use crate::start_camera::load_observer_physics_constants_with_addons;
 use crate::startup::Startup;
 use crate::{settings, ui_scale};
 use mandrake_rec::header::MonsterInitializer;
@@ -84,7 +84,10 @@ impl ClientApp {
             sim,
         } = start;
         let film_plugins: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
-        let observer_constants = load_observer_physics_constants(&archive);
+        let explicit_addons =
+            crate::map_load::explicit_addon_names(&args.enhancement_packs, &args.plugin);
+        let observer_constants =
+            load_observer_physics_constants_with_addons(&args.archive, &explicit_addons, &archive);
         info!("Starting interactive desktop window with tactical camera & unit orders...");
         info!(
             "Camera: W/S move, Z/X move left/right, A/D turn, Q/E orbit, C/V zoom (Shift: presets), \
@@ -243,6 +246,25 @@ impl ClientApp {
         if run != MapRun::Rebuild {
             play_debug_sound(&app, args);
         }
+        let telemetry_mode = if app.replay.is_some() {
+            "film_replay"
+        } else if args.net_host.is_some() {
+            "multiplayer_host"
+        } else if app.sim.is_network_game() || args.net_join.is_some() {
+            "multiplayer_join"
+        } else {
+            "solo"
+        };
+        crate::crash_report::enter_map(
+            "myth2",
+            telemetry_mode,
+            &app.mesh_name,
+            app.mesh_tag.mesh_id.as_str(),
+            Some(app.sim.engine.difficulty),
+            Some(f32::from(app.game_speed.speed()) / 256.0),
+            app.sim_paused,
+            &film_plugin_names,
+        );
         app
     }
 

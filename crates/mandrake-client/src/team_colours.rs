@@ -80,6 +80,29 @@ impl TeamColours {
                 }
             }
         }
+        if world.formation_globals.gameplay_version > mandrake_common::game_options::GAMEPLAY_1_7_2
+        {
+            for (_, a) in &world.catalog.artifacts {
+                if a.len() < 0x9c {
+                    continue;
+                }
+                let flags = u32::from_be_bytes([a[0], a[1], a[2], a[3]]);
+                if flags & 0x8_0004 != 0x8_0004 {
+                    continue;
+                }
+                let raw_tag = u32::from_be_bytes([a[0x98], a[0x99], a[0x9a], a[0x9b]]);
+                if raw_tag == 0 || raw_tag == u32::MAX {
+                    continue;
+                }
+                let tag = FourCC::new(raw_tag.to_be_bytes());
+                for j in 0..world.players.players.len() {
+                    let j = j as i16;
+                    if seen.insert((tag, j)) && custom(tag, j) {
+                        order.push((tag, j));
+                    }
+                }
+            }
+        }
         let rows_with_core = world.unit_rows.values().filter(|r| r.custom_core).count();
         if order.len() != rows_with_core || order.len() != draws.len() {
             warn!(

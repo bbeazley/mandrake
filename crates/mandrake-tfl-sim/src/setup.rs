@@ -914,28 +914,14 @@ impl TflSim {
         &mut self,
         identifier: i16,
     ) -> Result<Option<(usize, bool)>, Stop> {
-        let Some(k) = self
-            .data
-            .mesh
-            .markers
-            .iter()
-            .position(|m| m.marker_type == UNIT && m.marker_id == identifier)
-        else {
+        let Some(k) = self.data.unit_marker_index(identifier) else {
             return Ok(None);
         };
         self.data.mesh.markers[k].flags &= !1;
         let existing = marker_monster(&self.data.mesh.markers[k]);
         if existing == -1 {
             let m = self.data.mesh.markers[k].clone();
-            let Some(p) = self
-                .data
-                .mesh
-                .palettes
-                .iter()
-                .filter(|p| p.marker_type == UNIT)
-                .nth(m.palette_index.max(0) as usize)
-                .cloned()
-            else {
+            let Some(p) = self.data.unit_palette(m.palette_index).cloned() else {
                 return Ok(None);
             };
             let made = self.new_monster(k, &m, &p, true)?;

@@ -10,6 +10,7 @@ impl WaterCategory4 {
     pub(super) const SHADER_SRC: &'static str = concat!(
         include_str!("../../shaders/scene_uniforms.wgsl"),
         include_str!("../../shaders/filter_helpers.wgsl"),
+        include_str!("../../shaders/billboard_atlas_single.wgsl"),
         include_str!("../../shaders/billboard.wgsl"),
         include_str!("../../shaders/reflection_edge_fade.wgsl"),
         include_str!("../../shaders/fog.wgsl"),

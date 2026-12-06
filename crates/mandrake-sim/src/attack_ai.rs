@@ -808,7 +808,7 @@ impl crate::engine_rng::EngineWorld {
         Ok(p)
     }
 
-    pub(crate) fn attack_definition(
+    pub fn attack_definition(
         &self,
         i: usize,
         a: i16,

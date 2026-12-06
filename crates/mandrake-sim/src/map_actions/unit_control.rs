@@ -356,21 +356,29 @@ impl MapActions {
         }
         let kill = self.long(i, b"kill", TYPE_INTEGER);
         if self.has(i, b"dele") && !(gameplay > game_options::GAMEPLAY_1_5_1 && kill.is_some()) {
-            for &m in &monsters {
-                if ctx.world.monsters[m].identifier == 0 {
-                    continue;
+            let mut actions = Some(std::mem::take(self));
+            let r = (|| -> Result<(), Unmodelled> {
+                for &m in &monsters {
+                    if ctx.world.monsters[m].identifier == 0 {
+                        continue;
+                    }
+                    ctx.world.deleted_by_action_statistics(m);
+                    crate::engine_rng::WorldHooks {
+                        world: &mut *ctx.world,
+                        actions: &mut actions,
+                        rng: &mut *ctx.rng,
+                        monster: m,
+                        time: ctx.time,
+                        host: &mut crate::engine_attack::NoHost,
+                    }
+                    .delete_monster()?;
                 }
-                ctx.world.deleted_by_action_statistics(m);
-                crate::engine_rng::WorldHooks {
-                    world: &mut *ctx.world,
-                    actions: &mut None,
-                    rng: &mut *ctx.rng,
-                    monster: m,
-                    time: ctx.time,
-                    host: &mut crate::engine_attack::NoHost,
-                }
-                .delete_monster()?;
-            }
+                Ok(())
+            })();
+            *self = actions
+                .take()
+                .expect("map actions restored after ctrl dele");
+            r?;
         }
         self.give_subjects_to_player(i, ctx, &monsters)?;
         if gameplay > game_options::GAMEPLAY_1_3

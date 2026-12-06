@@ -1,11 +1,12 @@
 use anyhow::{Result, anyhow, bail};
-use egui::{Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
+use egui::{ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
 use mandrake_common::FourCC;
 use mandrake_tag::m3::{TxstFormat, TxstStack, TxstTag, TxstTexture, collapse_terrain_detail};
 
 use crate::catalog::{TagCatalog, TagKey};
 use crate::importers::LoadedImage;
 use crate::project::PluginProject;
+use crate::theme::BallisticPalette;
 
 pub const TXST_STACK_FLAG_DO_NOT_DOWNSAMPLE: u16 = 0x0001;
 
@@ -550,6 +551,7 @@ impl TxstEditorState {
         actions: &mut Vec<TxstUiAction>,
     ) {
         let ctx = ui.ctx().clone();
+        let palette = BallisticPalette::for_ui(ui);
         self.ensure_preview(&ctx, tag_key);
         self.ensure_size_preview();
 
@@ -557,8 +559,12 @@ impl TxstEditorState {
             if read_only {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("Copy to Active Plugin to Edit").strong())
-                            .fill(Color32::from_rgb(44, 96, 168)),
+                        egui::Button::new(
+                            RichText::new("Copy to Active Plugin to Edit")
+                                .strong()
+                                .color(palette.primary_btn_text),
+                        )
+                        .fill(palette.primary_btn_bg),
                     )
                     .clicked()
                 {
@@ -593,7 +599,7 @@ impl TxstEditorState {
                 actions.push(TxstUiAction::OpenCollapseDetailDialog);
             }
             if self.dirty {
-                ui.colored_label(Color32::from_rgb(245, 200, 90), "Modified");
+                ui.colored_label(palette.status_warn_text, "Modified");
             }
         });
         ui.separator();
@@ -741,7 +747,7 @@ impl TxstEditorState {
                             Vec2::new(draw_w.max(32.0), draw_h.max(32.0)),
                         ));
                     } else if let Some(err) = &self.preview_error {
-                        ui.colored_label(Color32::from_rgb(245, 130, 130), err);
+                        ui.colored_label(palette.status_error_text, err);
                     }
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {

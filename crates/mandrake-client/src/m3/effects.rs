@@ -132,6 +132,7 @@ pub(super) enum DynamicEffectOwner {
 
 pub(super) type DynamicLpgrKey = (DynamicEffectOwner, FourCC, usize, usize);
 
+#[derive(Clone, Copy)]
 pub(super) struct DynamicBoneEffect {
     pub(super) owner: DynamicEffectOwner,
     pub(super) slot: usize,

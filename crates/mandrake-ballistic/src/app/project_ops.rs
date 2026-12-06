@@ -527,9 +527,12 @@ impl BallisticApp {
                             session.script_text = text;
                             session.script_dirty = true;
                             session.validate_script();
-                            session.bottom_drawer = MeshBottomDrawer::MapActions;
+                            if !session.is_map_actions_open() {
+                                session.open_map_actions_docked();
+                            }
                             match session.apply_script_to_mesh() {
                                 Ok(scope) => {
+                                    session.ensure_selected_action_valid();
                                     let count = session.script_action_count;
                                     self.persist_and_sync_mesh(
                                         ctx,

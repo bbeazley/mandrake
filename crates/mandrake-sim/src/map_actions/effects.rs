@@ -165,6 +165,32 @@ impl MapActions {
         self.local_group_actions_total += 1;
     }
 
+    pub(super) fn fade_action(&mut self, i: usize, ctx: &mut MapActionContext) -> u32 {
+        if !self.local_proc_runs(i, ctx) {
+            return 0;
+        }
+        let Some(duration) = self.indexed(i, b"dura", TYPE_INTEGER, 0) else {
+            return 0;
+        };
+        let color = match (
+            self.indexed(i, b"colr", TYPE_INTEGER, 0),
+            self.indexed(i, b"colr", TYPE_INTEGER, 1),
+            self.indexed(i, b"colr", TYPE_INTEGER, 2),
+        ) {
+            (Some(r), Some(g), Some(b)) => [
+                r.clamp(0, 0xffff) as u16,
+                g.clamp(0, 0xffff) as u16,
+                b.clamp(0, 0xffff) as u16,
+            ],
+            _ => [0, 0, 0],
+        };
+        let start = self
+            .indexed(i, b"durs", TYPE_INTEGER, 0)
+            .unwrap_or(duration);
+        ctx.world.ingame_fade.set(color, duration, start);
+        2
+    }
+
     pub(crate) fn local_proc_runs(&self, i: usize, ctx: &MapActionContext) -> bool {
         let w = &*ctx.world;
         if w.formation_globals.gameplay_version <= game_options::GAMEPLAY_1_7_2 {

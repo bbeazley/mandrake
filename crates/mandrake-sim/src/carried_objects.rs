@@ -51,6 +51,19 @@ impl Artifact<'_> {
     fn recharge(&self) -> Option<FourCC> {
         tag_ref(self.0, 0x1c)
     }
+
+    fn recharges(&self) -> [Option<FourCC>; 4] {
+        [
+            tag_ref(self.0, 0x1c),
+            tag_ref(self.0, 0x20),
+            tag_ref(self.0, 0x24),
+            tag_ref(self.0, 0x28),
+        ]
+    }
+
+    fn recharges_with(&self, projectile: FourCC) -> bool {
+        self.recharges().contains(&Some(projectile))
+    }
 }
 
 impl EngineWorld {
@@ -122,10 +135,27 @@ impl EngineWorld {
         }
     }
 
+    fn artifact_becomes_mons(&self, a: &Artifact<'_>) -> Option<FourCC> {
+        let target = a.becomes()?;
+        if self.formation_globals.gameplay_version > game_options::GAMEPLAY_1_7_2
+            && a.flags() & 0x8_0000 != 0
+        {
+            self.artifact_units.get(&target).map(|info| info.mons)
+        } else {
+            Some(target)
+        }
+    }
+
     fn flag_4(&self, a: &Artifact<'_>) -> bool {
-        a.flags() & 4 != 0
-            && a.becomes()
-                .is_none_or(|t| self.monster_definitions.iter().any(|d| d.tag == t))
+        if a.flags() & 4 == 0 {
+            return false;
+        }
+        match a.becomes() {
+            None => true,
+            Some(_) => self
+                .artifact_becomes_mons(a)
+                .is_some_and(|t| self.monster_definitions.iter().any(|d| d.tag == t)),
+        }
     }
 
     fn held_definition(&self, index: i16) -> Option<FourCC> {
@@ -146,7 +176,7 @@ impl EngineWorld {
         let c = self.combat(m);
         if c.special != -1 {
             let a = Artifact(&self.catalog.artifacts[c.special as usize].1);
-            if c.carried != -1 && a.flags() & 0x2_0000 != 0 && a.recharge() == Some(projectile) {
+            if c.carried != -1 && a.flags() & 0x2_0000 != 0 && a.recharges_with(projectile) {
                 let charges = self.held_charges(c.carried);
                 if a.max_charges() > charges && charges != -1 {
                     return Ok(Some(c.carried));
@@ -174,7 +204,7 @@ impl EngineWorld {
             };
             let charges = self.held_charges(object);
             if a.flags() & 0x2_0000 != 0
-                && a.recharge() == Some(projectile)
+                && a.recharges_with(projectile)
                 && charges != -1
                 && a.max_charges() > charges
             {
@@ -281,7 +311,7 @@ impl EngineWorld {
             if a.flags() & 0x1004 != 0x1004 {
                 continue;
             }
-            let Some(t) = a.becomes() else {
+            let Some(t) = self.artifact_becomes_mons(&a) else {
                 return Err(Unmodelled::new(
                     draw_site::SPEED_ARTIFACT_WITHOUT_UNIT,
                     format!(
@@ -360,7 +390,8 @@ impl EngineWorld {
             let time = be_i16(a.0, 0x32);
             let new_charges =
                 (charges == -1).then(|| a.charges(rng, draw_site::SWITCH_ARTIFACT_CHARGES));
-            let becomes = (self.flag_4(&a) && self.carrier_becomes(m, &a)?).then(|| a.becomes());
+            let becomes = (self.flag_4(&a) && self.carrier_becomes(m, &a)?)
+                .then(|| self.artifact_becomes_mons(&a));
             let held = &mut self.projectiles[p];
             if let Some(v) = new_charges {
                 held.object.charges = v;
@@ -378,7 +409,7 @@ impl EngineWorld {
                     ));
                 };
                 target = d;
-                if flags & 0x80 != 0 {
+                if flags & 0x80 != 0 && time > 0 {
                     return Err(Unmodelled::new(
                         draw_site::SWITCH_ARTIFACT_SETS_AC,
                         format!("monster {id}: an artifact of flags 0x84 sets +0xac"),
@@ -453,30 +484,38 @@ impl EngineWorld {
                 "at gameplay <= 0x6ad",
             );
         }
-        let old = self.monsters[m].definition;
-        let new = &self.monster_definitions[d];
-        if new.ai.raw.get(4..8) != self.monster_definitions[old].ai.raw.get(4..8) {
-            return stop(
-                draw_site::CHANGE_DEFINITION_COLLECTION,
-                &format!("to {}, of another collection", new.tag),
-            );
-        }
-        if gameplay > game_options::GAMEPLAY_1_7_2 && self.monsters[m].flags_8 & 0x1000_0000 != 0 {
-            return stop(
-                draw_site::CHANGE_DEFINITION_OTHER_UNIT,
-                "of a monster with another unit (+0x08 & 0x10000000)",
-            );
-        }
+        let target_collection = tag_ref(&self.monster_definitions[d].ai.raw, 4);
+        let restore_unit =
+            gameplay > game_options::GAMEPLAY_1_7_2 && self.monsters[m].flags_8 & 0x1000_0000 != 0;
         let special = self.combat(m).special;
-        if gameplay > game_options::GAMEPLAY_1_7_2
-            && special != -1
-            && be_i32(&self.catalog.artifacts[special as usize].1, 0) as u32 & 0x8_0000 != 0
-        {
-            return stop(
-                draw_site::CHANGE_DEFINITION_ARTIFACT_UNIT,
-                "with an artifact of flag 0x80000 (its unit)",
-            );
-        }
+        let new_unit = if gameplay > game_options::GAMEPLAY_1_7_2 && special != -1 {
+            let a = Artifact(&self.catalog.artifacts[special as usize].1);
+            if a.flags() & 0x8_0000 != 0 {
+                a.becomes().and_then(|unit_tag| {
+                    let info = *self.artifact_units.get(&unit_tag)?;
+                    self.unit_rows
+                        .contains_key(&(u32::from_be_bytes(unit_tag.0), self.monsters[m].owner))
+                        .then_some((unit_tag, info))
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let effective_collection = if let Some((_, info)) = new_unit {
+            target_collection.unwrap_or(info.collection)
+        } else if restore_unit {
+            target_collection.unwrap_or_else(|| {
+                self.morphed_units
+                    .get(&m)
+                    .map_or(self.monsters[m].object.collection, |p| {
+                        p.original_collection
+                    })
+            })
+        } else {
+            self.monsters[m].object.collection
+        };
         let lent = m < self.movers.len();
         if !lent && self.monsters[m].mode != 1 {
             return stop(
@@ -487,12 +526,13 @@ impl EngineWorld {
                 ),
             );
         }
-        let movement = match self.movement_of(m, d) {
+        let new_tag = self.monster_definitions[d].tag;
+        let movement = match self.movement_of_collection(d, effective_collection) {
             Ok(v) => v,
             Err(e) => {
                 return stop(
                     draw_site::CHANGE_DEFINITION_COLLECTION,
-                    &format!("to {}: {e}", new.tag),
+                    &format!("to {new_tag}: {e}"),
                 );
             }
         };
@@ -519,6 +559,33 @@ impl EngineWorld {
         mv.speed = speed;
         let c = self.combat_mut(m);
         c.mana = c.mana.min(mana_max);
+        if restore_unit {
+            if let Some(prev) = self.morphed_units.remove(&m) {
+                let o = &mut self.monsters[m].object;
+                o.core = prev.original_core;
+                o.collection = target_collection.unwrap_or(prev.original_collection);
+                o.permutation = prev.original_permutation;
+            } else if let Some(coll) = target_collection {
+                self.monsters[m].object.collection = coll;
+            }
+            self.monsters[m].flags_8 &= !0x1000_0000;
+            self.combat_mut(m).byte_8d |= 0x20;
+        }
+        if let Some((unit_tag, info)) = new_unit {
+            let prev = crate::engine_rng::MorphedUnitState {
+                unit: unit_tag,
+                original_core: self.monsters[m].object.core,
+                original_collection: self.monsters[m].object.collection,
+                original_permutation: self.monsters[m].object.permutation,
+            };
+            let o = &mut self.monsters[m].object;
+            o.core = Some(info.core);
+            o.collection = target_collection.unwrap_or(info.collection);
+            o.permutation = 0;
+            self.monsters[m].flags_8 |= 0x1000_0000;
+            self.combat_mut(m).byte_8d |= 0x20;
+            self.morphed_units.insert(m, prev);
+        }
         let o = &mut self.monsters[m].object;
         o.flags &= !0x1800;
         if mons_flags & 4 != 0 {
@@ -583,11 +650,16 @@ impl EngineWorld {
         m: usize,
         d: usize,
     ) -> Result<crate::engine_move::MovementDefinition, String> {
+        self.movement_of_collection(d, self.monsters[m].object.collection)
+    }
+
+    fn movement_of_collection(
+        &self,
+        d: usize,
+        collection: FourCC,
+    ) -> Result<crate::engine_move::MovementDefinition, String> {
         let new = &self.monster_definitions[d];
-        let headers = self
-            .collections
-            .get(&self.monsters[m].object.collection)
-            .map_or(&[][..], |v| v);
+        let headers = self.collections.get(&collection).map_or(&[][..], |v| v);
         crate::engine_move::MovementDefinition::from_tags(
             new.tag,
             &new.ai.raw,
@@ -872,6 +944,7 @@ impl EngineWorld {
             let mut record = self.projectile_records.remove(at);
             if let Some(d) = crate::flight::sleep_projectile(&mut record, Some(&self.flag_data)) {
                 self.dormant_objects.push(d);
+                self.monster_index.mark_solid_dirty();
             }
         }
         if result & 8 != 0 {
@@ -1106,6 +1179,7 @@ impl EngineWorld {
                 elevation: d.elevation,
                 cell_link: d.cell_link,
             });
+            self.monster_index.mark_solid_dirty();
         }
         if let Some(s) = self
             .scenery
@@ -1128,6 +1202,7 @@ impl EngineWorld {
                 cell_link: s.cell_link,
             };
             self.projectiles.push(p);
+            self.monster_index.mark_solid_dirty();
         }
     }
 
@@ -1221,15 +1296,27 @@ impl EngineWorld {
         Ok(projectile)
     }
 
-    pub(crate) fn special_launched(&mut self, m: usize) -> Result<bool, Unmodelled> {
+    pub(crate) fn special_launched(
+        &mut self,
+        m: usize,
+        pre_launch_anim_state: u8,
+    ) -> Result<bool, Unmodelled> {
         let c = self.combat(m);
+        if c.special == -1 || c.carried == -1 {
+            return Ok(false);
+        }
         let special_attack = self.monsters[m].anim_state == 0xbb;
         let changed = self.own_definition(m) != self.monsters[m].definition;
-        if c.special == -1 || c.carried == -1 || !(special_attack || changed) {
+        let art = Artifact(&self.catalog.artifacts[c.special as usize].1).flags();
+        let charge_on_interrupt = !special_attack
+            && !changed
+            && pre_launch_anim_state == 0xbb
+            && self.formation_globals.gameplay_version > game_options::GAMEPLAY_1_8_3
+            && art & 0x20_0000 != 0;
+        if !(special_attack || changed || charge_on_interrupt) {
             return Ok(false);
         }
         let carried = i32::from(c.carried);
-        let art = Artifact(&self.catalog.artifacts[c.special as usize].1).flags();
         let Some(at) = self
             .projectiles
             .iter()
@@ -1245,7 +1332,7 @@ impl EngineWorld {
         };
         let mut charges = self.projectiles[at].object.charges;
         if charges > 0 {
-            if !special_attack && art & 0x4000 != 0 {
+            if !charge_on_interrupt && pre_launch_anim_state != 0xbb && art & 0x4000 != 0 {
                 return Ok(false);
             }
             charges -= 1;
@@ -1261,7 +1348,20 @@ impl EngineWorld {
         record: Option<i32>,
         rng: &mut EngineRng,
     ) -> Result<(), Unmodelled> {
+        let need_hold = self.carried_launched_prepare(m, record)?;
+        if need_hold {
+            self.set_monster_holding_mode(m, rng, 0)?;
+        }
+        self.carried_launched_finish(m, rng)
+    }
+
+    pub(crate) fn carried_launched_prepare(
+        &mut self,
+        m: usize,
+        record: Option<i32>,
+    ) -> Result<bool, Unmodelled> {
         let id = self.monsters[m].identifier;
+        let gameplay = self.formation_globals.gameplay_version;
         let carried = i32::from(self.combat(m).carried);
         let at = if carried != -1 {
             let Some(at) = self
@@ -1307,32 +1407,26 @@ impl EngineWorld {
         } else {
             None
         };
-        if self.combat(m).inventory.len != 0 {
-            return self.inventory_launched(m, carried, rng);
-        }
-        if let Some(at) = at {
+        let n = self.combat(m).inventory.len;
+        if n != 0 {
+            self.inventory_launched_prepare(m, carried)?;
+        } else if let Some(at) = at {
             let deleted = self.projectiles.remove(at);
             self.free_objects.insert(deleted.object.index);
-            self.combat_mut(m).carried = -1;
-        }
-        let gameplay = self.formation_globals.gameplay_version;
-        let c = self.combat_mut(m);
-        if gameplay > game_options::GAMEPLAY_1_7_2 {
+            let c = self.combat_mut(m);
+            c.carried = -1;
             c.special = -1;
         }
-        c.byte_8d |= 8;
-        if self.monsters[m].anim_state == 0xbb {
-            self.monsters[m].anim_state = 0xff;
-        }
-        Ok(())
+        let c = self.combat(m);
+        let need_hold = self.monsters[m].mode == 8
+            && ((c.inventory.len != 0 && c.carried != -1)
+                || (gameplay > game_options::GAMEPLAY_1_8_3
+                    && c.carried == -1
+                    && self.own_definition(m) != self.monsters[m].definition));
+        Ok(need_hold)
     }
 
-    fn inventory_launched(
-        &mut self,
-        m: usize,
-        old: i32,
-        rng: &mut EngineRng,
-    ) -> Result<(), Unmodelled> {
+    fn inventory_launched_prepare(&mut self, m: usize, old: i32) -> Result<(), Unmodelled> {
         let id = self.monsters[m].identifier;
         let gameplay = self.formation_globals.gameplay_version;
         let n = self.combat(m).inventory.len;
@@ -1412,13 +1506,16 @@ impl EngineWorld {
                 }
             }
         }
-        let c = self.combat(m);
-        if self.monsters[m].mode == 8 && c.inventory.len != 0 && c.carried != -1 {
-            return Err(Unmodelled::new(
-                draw_site::INVENTORY_LAUNCHED_MODE_8,
-                format!("monster {id}: sub_510e20(6) after a launch in mode 8 with an inventory"),
-            ));
-        }
+        Ok(())
+    }
+
+    pub(crate) fn carried_launched_finish(
+        &mut self,
+        m: usize,
+        rng: &mut EngineRng,
+    ) -> Result<(), Unmodelled> {
+        let id = self.monsters[m].identifier;
+        let gameplay = self.formation_globals.gameplay_version;
         if gameplay > game_options::GAMEPLAY_1_3 {
             let carried = i32::from(self.combat(m).carried);
             let p = if carried == -1 {
@@ -1554,5 +1651,520 @@ impl EngineWorld {
             self.monsters[m].anim_state = 0xff;
         }
         Ok(())
+    }
+
+    fn projectile_definition_table(&self) -> Vec<FourCC> {
+        let mut tags: Vec<FourCC> = self
+            .catalog
+            .projectiles
+            .keys()
+            .copied()
+            .chain(self.projectiles.iter().map(|p| p.definition))
+            .collect();
+        tags.sort_unstable_by_key(|t| t.0);
+        tags.dedup();
+        tags
+    }
+
+    pub fn projectile_definition_index(&self, tag: FourCC) -> i16 {
+        let tags = self.projectile_definition_table();
+        tags.binary_search_by_key(&tag.0, |t| t.0)
+            .ok()
+            .and_then(|i| i16::try_from(i).ok())
+            .unwrap_or(-1)
+    }
+
+    pub fn projectile_definition_by_index(&self, index: i16) -> Option<FourCC> {
+        let i = usize::try_from(index).ok()?;
+        let tags = self.projectile_definition_table();
+        tags.get(i).copied()
+    }
+
+    pub(crate) fn switch_inventory_slot(
+        &mut self,
+        m: usize,
+        target_proj: Option<FourCC>,
+        slot: i16,
+        rng: &mut EngineRng,
+        time: i32,
+    ) -> Result<(), Unmodelled> {
+        if slot == -1 {
+            if self.monsters[m].anim_state != 0xff && self.monsters[m].mode == 8 {
+                self.set_monster_action_holding_for_attack(m, rng, time)?;
+            }
+            self.combat_mut(m).carried = -1;
+            if self.combat(m).special != -1 {
+                self.switch_monster_artifact(m, None, rng)?;
+            }
+            self.combat_mut(m).byte_8d |= 8;
+            return Ok(());
+        }
+        let Some(target_proj) = target_proj else {
+            return Ok(());
+        };
+        let c = self.combat(m);
+        let len = c.inventory.len.clamp(0, 9) as usize;
+        let slots = c.inventory.slots;
+        let chosen = if slot >= 0
+            && (slot as usize) < len
+            && self.held_definition(slots[slot as usize]) == Some(target_proj)
+        {
+            Some(slot as usize)
+        } else {
+            slots[..len]
+                .iter()
+                .position(|&o| self.held_definition(o) == Some(target_proj))
+        };
+        if self.monsters[m].anim_state != 0xff && self.monsters[m].mode == 8 {
+            self.set_monster_action_holding_for_attack(m, rng, time)?;
+        }
+        let next_obj = chosen.map_or(-1, |k| slots[k]);
+        self.combat_mut(m).carried = next_obj;
+        let held_pos = if next_obj == -1 {
+            None
+        } else {
+            self.projectiles
+                .iter()
+                .position(|p| p.object.index == i32::from(next_obj))
+        };
+        self.switch_monster_artifact(m, held_pos, rng)?;
+        self.combat_mut(m).byte_8d |= 8;
+        Ok(())
+    }
+
+    pub(crate) fn drop_inventory_matching(
+        &mut self,
+        m: usize,
+        target_proj: Option<FourCC>,
+        slot: i16,
+        rng: &mut EngineRng,
+        time: i32,
+    ) -> Result<(), Unmodelled> {
+        let c = self.combat(m);
+        let len = c.inventory.len.clamp(0, 9) as usize;
+        if len == 0 {
+            return Ok(());
+        }
+        let slots = c.inventory.slots;
+        let chosen = if slot == -1 {
+            if c.carried == -1 {
+                return Ok(());
+            }
+            slots[..len].iter().position(|&o| o == c.carried)
+        } else {
+            let Some(target_proj) = target_proj else {
+                return Ok(());
+            };
+            if slot >= 0
+                && (slot as usize) < len
+                && self.held_definition(slots[slot as usize]) == Some(target_proj)
+            {
+                Some(slot as usize)
+            } else {
+                slots[..len]
+                    .iter()
+                    .position(|&o| self.held_definition(o) == Some(target_proj))
+            }
+        };
+        if let Some(k) = chosen {
+            self.drop_inventory_slot(m, k, rng, time)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drop_inventory_slot(
+        &mut self,
+        m: usize,
+        slot: usize,
+        rng: &mut EngineRng,
+        time: i32,
+    ) -> Result<(), Unmodelled> {
+        let len = self.combat(m).inventory.len.clamp(0, 9) as usize;
+        if slot >= len {
+            return Ok(());
+        }
+        let obj_idx = self.combat(m).inventory.slots[slot];
+        let Some(p_pos) = self
+            .projectiles
+            .iter()
+            .position(|p| p.object.index == i32::from(obj_idx))
+        else {
+            return Ok(());
+        };
+        let definition = self.projectiles[p_pos].definition;
+        let obj_identifier = self.projectiles[p_pos].object.identifier;
+        let obj_charges = self.projectiles[p_pos].object.charges;
+        let arti_flags = self.artifact_flags(definition)?.unwrap_or(0);
+        if arti_flags & 0x40 != 0 {
+            return Ok(());
+        }
+        if self.monsters[m].anim_state != 0xff && self.monsters[m].mode == 8 {
+            self.set_monster_action_holding_for_attack(m, rng, time)?;
+        }
+        let mon = &self.monsters[m];
+        let desc = crate::projectile_groups::ProjectileDescriptor {
+            definition,
+            flags: 0,
+            position: [mon.position.0, mon.position.1, mon.object.z],
+            velocity: [0; 3],
+            facing: mon.facing,
+            elevation: 0,
+            word_1c: 0,
+            owner_monster: m as i16,
+            parent: -1,
+            owner_object: i32::from(obj_idx),
+            target: -1,
+            target_point: [0; 3],
+        };
+        let made = crate::projectile_groups::new_projectile(
+            &mut crate::projectile_groups::EngineSpawn {
+                world: self,
+                rng,
+                source: None,
+                host: None,
+            },
+            &desc,
+        )?;
+        if let Some(record_idx) = made
+            && let Some(rec) = self
+                .projectile_records
+                .iter_mut()
+                .find(|p| p.index == record_idx)
+            && let Some(shape) = rec.shape.as_mut()
+        {
+            shape.identifier = obj_identifier;
+            if arti_flags & 8 != 0 {
+                shape.charges = obj_charges;
+            }
+        }
+        let was_carried = self.combat(m).carried == obj_idx;
+        if was_carried {
+            self.monsters[m].object.flags |= 4;
+            self.combat_mut(m).carried = -1;
+            self.switch_monster_artifact(m, None, rng)?;
+            self.combat_mut(m).byte_8d |= 8;
+        }
+        if let Some(at) = self
+            .projectiles
+            .iter()
+            .position(|p| p.object.index == i32::from(obj_idx))
+        {
+            let deleted = self.projectiles.remove(at);
+            self.free_objects.insert(deleted.object.index);
+        }
+        {
+            let inv = &mut self.combat_mut(m).inventory;
+            let cur_len = inv.len.clamp(0, 9) as usize;
+            inv.slots[slot] = -1;
+            if cur_len > 0 && slot < cur_len - 1 {
+                inv.slots.copy_within(slot + 1..cur_len, slot);
+                inv.slots[cur_len - 1] = -1;
+            }
+            inv.len = cur_len.saturating_sub(1) as i8;
+        }
+        self.calculate_monster_speed(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine_rng::{EngineObject, EngineProjectile, SiteCounts};
+    use mandrake_math::BungieRng;
+
+    fn make_arti(
+        flags: u32,
+        max_charges: i16,
+        recharge_slots: [Option<FourCC>; 4],
+        atk_flags_3c: u16,
+    ) -> Vec<u8> {
+        let mut raw = vec![0u8; 0xa8];
+        raw[0..4].copy_from_slice(&flags.to_be_bytes());
+        raw[4..8].copy_from_slice(&[0xff; 4]);
+        raw[0x08..0x0a].copy_from_slice(&max_charges.to_be_bytes());
+        raw[0x0a..0x0c].copy_from_slice(&max_charges.to_be_bytes());
+        for (i, slot) in recharge_slots.into_iter().enumerate() {
+            let off = 0x1c + i * 4;
+            let bytes = slot.map_or([0xff; 4], |t| t.0);
+            raw[off..off + 4].copy_from_slice(&bytes);
+        }
+        raw[0x90..0x92].copy_from_slice(&atk_flags_3c.to_be_bytes());
+        raw
+    }
+
+    fn register_projectile(w: &mut EngineWorld, proj: FourCC, arti: Option<FourCC>) {
+        let mut raw = vec![0u8; 0x100];
+        let obje_tag = FourCC(*b"obj0");
+        raw[0x04..0x08].copy_from_slice(b"coll");
+        raw[0x08..0x0a].copy_from_slice(&(-1i16).to_be_bytes());
+        raw[0x1c..0x20].copy_from_slice(&obje_tag.0);
+        if let Some(a) = arti {
+            raw[0x78..0x7c].copy_from_slice(&a.0);
+        } else {
+            raw[0x78..0x7c].copy_from_slice(&[0xff; 4]);
+        }
+        let def = mandrake_tag::projectile::ProjectileDefinition::from_bytes(proj, &raw)
+            .expect("proj def");
+        let obje = mandrake_tag::object::ObjectDefinition::from_bytes(obje_tag, &[0u8; 0x80])
+            .expect("obje def");
+        let flight =
+            crate::projectiles::FlightDefinition::new(&def, Default::default(), Default::default());
+        w.catalog.objects.entry(obje_tag).or_insert(obje);
+        w.catalog.projectiles.insert(proj, def);
+        w.catalog.flights.insert(proj, std::sync::Arc::new(flight));
+    }
+
+    fn add_held_object(w: &mut EngineWorld, obj_idx: i32, proj: FourCC, charges: i16) {
+        let mut obj = EngineObject::new(obj_idx, FourCC(*b"coll"));
+        obj.kind = 4;
+        obj.identifier = (obj_idx + 100) as i16;
+        obj.charges = charges;
+        w.projectiles.push(EngineProjectile {
+            marker: 0,
+            identifier: obj.identifier,
+            definition: proj,
+            first_draw: 0,
+            object: obj,
+            position: (0, 0),
+            elevation: 0,
+            facing: 0,
+            charge_time: 0,
+            cell_link: 0,
+        });
+    }
+
+    fn setup_inventory_world() -> EngineWorld {
+        let mut w = crate::collide::tests::world((10_000, 10_000), (20_000, 20_000));
+        w.formation_globals.gameplay_version = 0x73c;
+        w.players.players.push(crate::players::Player {
+            flags: 0,
+            field_09: 0,
+            team: 0,
+            field_0b: 0,
+            id: 0,
+        });
+        w.players.teams.push(crate::players::Team {
+            flags: 0,
+            players: 1,
+            player: 0,
+        });
+        w.monsters[0].owner = 0;
+        w.monsters[0].team = 0;
+        w.monster_definitions[0].flags |= MONS_HAS_INVENTORY;
+        w.movers.resize_with(w.monsters.len(), || None);
+        w.movers[0] = Some(crate::collide::tests::mover((10_000, 10_000), (0, 0)));
+        w.combat_mut(0).inventory_size = 9;
+        w
+    }
+
+    #[test]
+    fn inventory_command_switches_to_slot_and_none_and_exits_mode_8() {
+        let mut w = setup_inventory_world();
+        let p_a = FourCC(*b"prja");
+        let p_b = FourCC(*b"prjb");
+        let a_a = FourCC(*b"arta");
+        let a_b = FourCC(*b"artb");
+        w.catalog
+            .artifacts
+            .push((a_a, make_arti(0x0001, 5, [None; 4], 0)));
+        w.catalog
+            .artifacts
+            .push((a_b, make_arti(0x0001, 3, [None; 4], 0)));
+        register_projectile(&mut w, p_a, Some(a_a));
+        register_projectile(&mut w, p_b, Some(a_b));
+        add_held_object(&mut w, 50, p_a, 5);
+        add_held_object(&mut w, 51, p_b, 3);
+        let c = w.combat_mut(0);
+        c.inventory.push(50);
+        c.inventory.push(51);
+        c.carried = 50;
+        c.special = 0;
+        w.monsters[0].mode = 8;
+        w.monsters[0].anim_state = 0xbb;
+
+        let id = w.monsters[0].identifier as u16;
+        let idx_b = w.projectile_definition_index(p_b);
+        let (mut rng, mut sites) = (BungieRng::new(1), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+
+        w.execute_inventory_command(&[id], idx_b, 1, 0, &mut r, 0)
+            .unwrap();
+        assert_eq!(w.combat(0).carried, 51);
+        assert_eq!(w.combat(0).special, 1);
+        assert_eq!(w.monsters[0].mode, 6);
+        assert_ne!(w.combat(0).byte_8d & 8, 0);
+
+        w.combat_mut(0).byte_8d = 0;
+        w.execute_inventory_command(&[id], -1, -1, 0, &mut r, 0)
+            .unwrap();
+        assert_eq!(w.combat(0).carried, -1);
+        assert_eq!(w.combat(0).special, -1);
+        assert_ne!(w.combat(0).byte_8d & 8, 0);
+
+        w.execute_inventory_command(&[id], idx_b, 0, 0, &mut r, 0)
+            .unwrap();
+        assert_eq!(w.combat(0).carried, 51);
+        assert_eq!(w.combat(0).special, 1);
+    }
+
+    #[test]
+    fn inventory_drop_command_spawns_droppable_and_rejects_flag_40() {
+        let mut w = setup_inventory_world();
+        let p_drop = FourCC(*b"drop");
+        let p_keep = FourCC(*b"keep");
+        let a_drop = FourCC(*b"adrm");
+        let a_keep = FourCC(*b"akep");
+        w.catalog
+            .artifacts
+            .push((a_drop, make_arti(0x0009, 4, [None; 4], 0)));
+        w.catalog
+            .artifacts
+            .push((a_keep, make_arti(0x0041, 4, [None; 4], 0)));
+        register_projectile(&mut w, p_drop, Some(a_drop));
+        register_projectile(&mut w, p_keep, Some(a_keep));
+        add_held_object(&mut w, 60, p_drop, 4);
+        add_held_object(&mut w, 61, p_keep, 4);
+        let c = w.combat_mut(0);
+        c.inventory.push(60);
+        c.inventory.push(61);
+        c.carried = 60;
+        c.special = 0;
+
+        let id = w.monsters[0].identifier as u16;
+        let idx_keep = w.projectile_definition_index(p_keep);
+        let idx_drop = w.projectile_definition_index(p_drop);
+        let (mut rng, mut sites) = (BungieRng::new(2), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+
+        w.execute_inventory_drop_command(&[id], idx_keep, 1, 0, &mut r, 0)
+            .unwrap();
+        assert_eq!(w.combat(0).inventory.objects(), &[60, 61]);
+        assert!(w.projectile_records.is_empty());
+
+        w.execute_inventory_drop_command(&[id], idx_drop, 0, 0, &mut r, 0)
+            .unwrap();
+        assert_eq!(w.combat(0).inventory.objects(), &[61]);
+        assert_eq!(w.combat(0).carried, -1);
+        assert_eq!(w.combat(0).special, -1);
+        assert_eq!(w.projectile_records.len(), 1);
+        let shape = w.projectile_records[0].shape.as_ref().unwrap();
+        assert_eq!(shape.identifier, 160);
+        assert_eq!(shape.charges, 4);
+    }
+
+    #[test]
+    fn carried_launched_in_mode_8_with_inventory_transitions_to_holding() {
+        let mut w = setup_inventory_world();
+        let p_a = FourCC(*b"prja");
+        let p_b = FourCC(*b"prjb");
+        let a_a = FourCC(*b"arta");
+        let a_b = FourCC(*b"artb");
+        w.catalog
+            .artifacts
+            .push((a_a, make_arti(0x0003, 1, [None; 4], 0)));
+        w.catalog
+            .artifacts
+            .push((a_b, make_arti(0x0003, 2, [None; 4], 0)));
+        register_projectile(&mut w, p_a, Some(a_a));
+        register_projectile(&mut w, p_b, Some(a_b));
+        add_held_object(&mut w, 70, p_a, 0);
+        add_held_object(&mut w, 71, p_b, 2);
+        let c = w.combat_mut(0);
+        c.inventory.push(70);
+        c.inventory.push(71);
+        c.carried = 70;
+        c.special = 0;
+        w.monsters[0].mode = 8;
+        w.monsters[0].anim_state = 0xbb;
+
+        let (mut rng, mut sites) = (BungieRng::new(3), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        w.carried_launched(0, None, &mut r).unwrap();
+        assert_eq!(w.monsters[0].mode, 6);
+        assert_eq!(w.combat(0).carried, 71);
+        assert_eq!(w.combat(0).special, 1);
+        assert_eq!(w.combat(0).inventory.objects(), &[71]);
+        assert_eq!(w.monsters[0].anim_state, 0);
+    }
+
+    #[test]
+    fn recharge_target_checks_all_four_slots() {
+        let mut w = setup_inventory_world();
+        let r0 = FourCC(*b"rch0");
+        let r1 = FourCC(*b"rch1");
+        let r2 = FourCC(*b"rch2");
+        let r3 = FourCC(*b"rch3");
+        let other = FourCC(*b"othr");
+        let p_book = FourCC(*b"book");
+        let a_book = FourCC(*b"abok");
+        w.catalog.artifacts.push((
+            a_book,
+            make_arti(0x0002_0001, 5, [Some(r0), Some(r1), Some(r2), Some(r3)], 0),
+        ));
+        register_projectile(&mut w, p_book, Some(a_book));
+        add_held_object(&mut w, 80, p_book, 2);
+        let c = w.combat_mut(0);
+        c.inventory.push(80);
+        c.carried = 80;
+        c.special = 0;
+
+        for tag in [r0, r1, r2, r3] {
+            assert_eq!(w.recharge_target(0, tag).unwrap(), Some(80), "{tag}");
+        }
+        assert_eq!(w.recharge_target(0, other).unwrap(), None);
+    }
+
+    #[test]
+    fn special_launched_honors_flag_200000_above_1_8_3() {
+        let mut w = setup_inventory_world();
+        let p_heal = FourCC(*b"book");
+        let a_heal = FourCC(*b"m&sh");
+        w.catalog
+            .artifacts
+            .push((a_heal, make_arti(0x0020_000b, 1, [None; 4], 0)));
+        register_projectile(&mut w, p_heal, Some(a_heal));
+        add_held_object(&mut w, 90, p_heal, 1);
+        let c = w.combat_mut(0);
+        c.carried = 90;
+        c.special = 0;
+        w.monsters[0].anim_state = 0x1a;
+
+        w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_3;
+        assert!(!w.special_launched(0, 0xbb).unwrap());
+        assert_eq!(w.projectiles[0].object.charges, 1);
+
+        w.formation_globals.gameplay_version = 0x73c;
+        assert!(w.special_launched(0, 0xbb).unwrap());
+        assert_eq!(w.projectiles[0].object.charges, 0);
+        assert_ne!(w.combat(0).byte_8d & 8, 0);
+    }
+
+    #[test]
+    fn command_flags_resolves_artifact_attack_in_mode_8() {
+        let mut w = setup_inventory_world();
+        let p_book = FourCC(*b"book");
+        let a_book = FourCC(*b"abok");
+        w.catalog
+            .artifacts
+            .push((a_book, make_arti(0x0001, 5, [None; 4], 0x0004)));
+        register_projectile(&mut w, p_book, Some(a_book));
+        add_held_object(&mut w, 95, p_book, 5);
+        let c = w.combat_mut(0);
+        c.carried = 95;
+        c.special = 0;
+        w.monsters[0].mode = 8;
+        w.monsters[0].anim_state = 0xbb;
+
+        w.command_flags(&[0], false, false, false).unwrap();
+        assert_eq!(w.monsters[0].mode, 6);
     }
 }

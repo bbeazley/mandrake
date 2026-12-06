@@ -795,6 +795,8 @@ impl TflApp {
         self.game = None;
         #[cfg(not(target_arch = "wasm32"))]
         let message = error.clone();
+        crate::crash_report::record_sim_stop("tfl_restore_failed", &error, None);
+        crate::crash_report::enter_menu("tfl");
         if let Some(menus) = self.menus.as_mut() {
             menus.clear_held_input();
             menus
@@ -925,6 +927,7 @@ impl TflApp {
             Err(e) => {
                 let message = format!("{e:#}");
                 tracing::error!("TFL menus: {message}");
+                crate::crash_report::record_sim_stop("tfl_load_failed", &message, None);
                 menus
                     .session
                     .game_event(mandrake_session::GameEvent::LoadFailed(message.clone()));
@@ -963,6 +966,7 @@ impl TflApp {
             Err(e) => {
                 let message = format!("{e:#}");
                 tracing::error!("TFL menus: the network game's map: {message}");
+                crate::crash_report::record_sim_stop("tfl_net_load_failed", &message, None);
                 menus
                     .session
                     .game_event(mandrake_session::GameEvent::LoadFailed(message.clone()));
@@ -1188,6 +1192,7 @@ impl TflApp {
                 menus.clear_held_input();
                 menus.session.tfl_back_to_menu();
                 menus.dialogs.reset();
+                crate::crash_report::enter_menu("tfl");
             }
             None => self.exit = true,
         }
@@ -1584,6 +1589,7 @@ impl TflApp {
                         if matches!(res, crate::sprite_interp_gen::StepResult::Working) {
                             let cooldown = crate::sprite_interp_gen::adaptive_step_cooldown(
                                 step_start.elapsed(),
+                                overlay.is_integrated_or_cpu,
                             );
                             *next_step_at = Instant::now() + cooldown;
                         }

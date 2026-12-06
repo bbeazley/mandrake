@@ -720,7 +720,13 @@ pub(crate) struct TflSpriteCacheGen {
     status_text: String,
 }
 
-pub(crate) fn adaptive_step_cooldown(step_elapsed: Duration) -> Duration {
+pub(crate) fn adaptive_step_cooldown(
+    step_elapsed: Duration,
+    is_integrated_or_cpu: bool,
+) -> Duration {
+    if !is_integrated_or_cpu {
+        return Duration::ZERO;
+    }
     const FAST_STEP_BUDGET: Duration = Duration::from_millis(35);
     const MIN_COOLDOWN: Duration = Duration::from_millis(20);
     const MAX_COOLDOWN: Duration = Duration::from_millis(150);
@@ -1017,29 +1023,35 @@ mod tests {
 
     #[test]
     fn adaptive_step_cooldown_is_zero_when_fast_and_bounded_when_slow() {
-        assert_eq!(adaptive_step_cooldown(Duration::ZERO), Duration::ZERO);
+        for ms in [0, 20, 35, 36, 100, 250, 500] {
+            assert_eq!(
+                adaptive_step_cooldown(Duration::from_millis(ms), false),
+                Duration::ZERO
+            );
+        }
+        assert_eq!(adaptive_step_cooldown(Duration::ZERO, true), Duration::ZERO);
         assert_eq!(
-            adaptive_step_cooldown(Duration::from_millis(20)),
+            adaptive_step_cooldown(Duration::from_millis(20), true),
             Duration::ZERO
         );
         assert_eq!(
-            adaptive_step_cooldown(Duration::from_millis(35)),
+            adaptive_step_cooldown(Duration::from_millis(35), true),
             Duration::ZERO
         );
         assert_eq!(
-            adaptive_step_cooldown(Duration::from_millis(36)),
+            adaptive_step_cooldown(Duration::from_millis(36), true),
             Duration::from_millis(20)
         );
         assert_eq!(
-            adaptive_step_cooldown(Duration::from_millis(100)),
+            adaptive_step_cooldown(Duration::from_millis(100), true),
             Duration::from_millis(50)
         );
         assert_eq!(
-            adaptive_step_cooldown(Duration::from_millis(250)),
+            adaptive_step_cooldown(Duration::from_millis(250), true),
             Duration::from_millis(125)
         );
         assert_eq!(
-            adaptive_step_cooldown(Duration::from_millis(500)),
+            adaptive_step_cooldown(Duration::from_millis(500), true),
             Duration::from_millis(150)
         );
     }

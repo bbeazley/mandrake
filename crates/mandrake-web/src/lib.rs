@@ -7,3 +7,4 @@ mod client;
 mod film_bench;
 /// A film replayed headless from bytes, natively and in wasm.
 pub mod film_replay;
+pub mod report;

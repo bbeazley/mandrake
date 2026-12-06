@@ -71,6 +71,7 @@ pub fn mix_audio(out: &mut [f32]) -> bool {
 #[wasm_bindgen]
 pub fn start_game(words: Vec<String>) -> Result<(), JsValue> {
     game_files();
+    mandrake_client::web::set_build_revision(env!("M2_WEB_REVISION"));
     // TFL films kept in localStorage are exposed alongside the game files for Saved Films.
     mandrake_client::web::set_game_files(|path, bytes| match bytes {
         Some(bytes) => game_files().insert(path, bytes),
@@ -171,4 +172,40 @@ pub fn client_version() -> String {
     } else {
         format!("{version} ({revision}, {date})")
     }
+}
+
+#[wasm_bindgen]
+pub fn report_context_json() -> String {
+    mandrake_client::web::set_build_revision(env!("M2_WEB_REVISION"));
+    mandrake_client::web::report_context_json()
+}
+
+#[wasm_bindgen]
+pub fn last_recording_bytes() -> Option<Vec<u8>> {
+    mandrake_client::web::last_recording_bytes()
+}
+
+#[wasm_bindgen]
+pub fn redact_report_text(text: &str) -> String {
+    crate::report::redact_web_text(text)
+}
+
+#[wasm_bindgen]
+pub fn compute_report_signature(
+    kind: &str,
+    game: Option<String>,
+    location: Option<String>,
+    message: Option<String>,
+) -> String {
+    crate::report::compute_web_signature(
+        kind,
+        game.as_deref(),
+        location.as_deref(),
+        message.as_deref(),
+    )
+}
+
+#[wasm_bindgen]
+pub fn detect_recording_game(preferred_game: Option<String>, bytes: &[u8]) -> Option<String> {
+    crate::report::detect_film_game(preferred_game.as_deref(), bytes).map(str::to_owned)
 }

@@ -148,6 +148,7 @@ pub(crate) struct TflWaves {
     vertices: Vec<(u32, i32, i32, i32)>,
     cells: (u32, u32),
     time: Option<FrameTime>,
+    moved_scratch: Vec<(u32, [f32; 3])>,
 }
 
 impl TflWaves {
@@ -168,11 +169,15 @@ impl TflWaves {
                 }
             }
         }
-        (!vertices.is_empty()).then_some(Self {
-            waves,
-            vertices,
-            cells: (w, h),
-            time: None,
+        (!vertices.is_empty()).then(|| {
+            let cap = vertices.len();
+            Self {
+                waves,
+                vertices,
+                cells: (w, h),
+                time: None,
+                moved_scratch: Vec::with_capacity(cap),
+            }
         })
     }
 
@@ -192,10 +197,9 @@ impl TflWaves {
         self.time = Some(time);
         let half_w = self.cells.0 as f32 * TFL_CELL_SIZE * 0.5;
         let half_d = self.cells.1 as f32 * TFL_CELL_SIZE * 0.5;
-        let moved: Vec<(u32, [f32; 3])> = self
-            .vertices
-            .iter()
-            .map(|&(i, c, r, z)| {
+        self.moved_scratch.clear();
+        self.moved_scratch
+            .extend(self.vertices.iter().map(|&(i, c, r, z)| {
                 let [dx, dy, dz] = self.waves.offset_at(time, c << 10, r << 10);
                 let (x, y) = (c * 0x400 + dx, r * 0x400 + dy);
                 (
@@ -206,9 +210,8 @@ impl TflWaves {
                         y as f32 / WORLD_PER_RENDER_UNIT - half_d,
                     ],
                 )
-            })
-            .collect();
-        mesh.move_vertices(queue, &moved);
+            }));
+        mesh.move_vertices(queue, &self.moved_scratch);
     }
 }
 

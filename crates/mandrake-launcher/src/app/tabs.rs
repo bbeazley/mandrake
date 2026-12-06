@@ -2,12 +2,13 @@ use super::*;
 
 impl LauncherApp {
     pub(super) fn render_games_tab(&mut self, ui: &mut egui::Ui) {
+        let palette = LauncherPalette::for_ui(ui);
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(
                     "Click a game card to choose which game to play. Data folders are stored once globally in mandrake.toml ([game]) and shared across all presets.",
                 )
-                .color(Color32::from_gray(180)),
+                .color(palette.secondary_text),
             );
             if ui.button("Rescan Folders").clicked() {
                 self.folders.refresh_auto_detect();
@@ -45,19 +46,16 @@ impl LauncherApp {
                     }
                     let (fill, stroke) = if is_selected {
                         (
-                            Color32::from_rgb(28, 39, 56),
-                            Stroke::new(1.5, Color32::from_rgb(86, 152, 238)),
+                            palette.card_selected_bg,
+                            Stroke::new(1.5, palette.card_selected_border),
                         )
                     } else if hovered {
                         (
-                            Color32::from_rgb(31, 36, 46),
-                            Stroke::new(1.0, Color32::from_rgb(84, 102, 132)),
+                            palette.card_hover_bg,
+                            Stroke::new(1.0, palette.card_hover_border),
                         )
                     } else {
-                        (
-                            Color32::from_rgb(26, 29, 36),
-                            Stroke::new(1.0, Color32::from_rgb(48, 53, 66)),
-                        )
+                        (palette.card_bg, Stroke::new(1.0, palette.card_border))
                     };
 
                     egui::Frame::group(ui.style())
@@ -72,16 +70,16 @@ impl LauncherApp {
                                 ui.label(
                                     RichText::new(game_label(game)).size(15.0).strong().color(
                                         if is_selected {
-                                            Color32::from_rgb(242, 247, 255)
+                                            palette.title_text
                                         } else {
-                                            Color32::from_rgb(228, 234, 244)
+                                            palette.heading_text
                                         },
                                     ),
                                 );
                                 if is_selected {
                                     egui::Frame::new()
-                                        .fill(Color32::from_rgb(44, 96, 168))
-                                        .stroke(Stroke::new(1.0, Color32::from_rgb(104, 164, 245)))
+                                        .fill(palette.selected_badge_bg)
+                                        .stroke(Stroke::new(1.0, palette.selected_badge_border))
                                         .inner_margin(Margin::symmetric(7, 2))
                                         .corner_radius(CornerRadius::same(10))
                                         .show(ui, |ui| {
@@ -89,14 +87,14 @@ impl LauncherApp {
                                                 RichText::new("Selected")
                                                     .small()
                                                     .strong()
-                                                    .color(Color32::WHITE),
+                                                    .color(palette.selected_badge_text),
                                             );
                                         });
                                 } else if hovered {
                                     ui.label(
                                         RichText::new("Click to select")
                                             .small()
-                                            .color(Color32::from_rgb(150, 180, 225)),
+                                            .color(palette.accent_text),
                                     );
                                 }
                                 ui.with_layout(
@@ -112,7 +110,7 @@ impl LauncherApp {
                                                 RichText::new(text)
                                                     .small()
                                                     .strong()
-                                                    .color(Color32::from_rgb(115, 215, 145)),
+                                                    .color(palette.status_ok_text),
                                             );
                                         }
                                         FolderValidation::Unconfigured => {
@@ -120,7 +118,7 @@ impl LauncherApp {
                                                 RichText::new("Not configured")
                                                     .small()
                                                     .strong()
-                                                    .color(Color32::from_rgb(235, 185, 85)),
+                                                    .color(palette.status_warn_text),
                                             );
                                         }
                                         FolderValidation::Invalid { hint } => {
@@ -128,7 +126,7 @@ impl LauncherApp {
                                                 RichText::new(format!("Invalid: {hint}"))
                                                     .small()
                                                     .strong()
-                                                    .color(Color32::from_rgb(245, 115, 115)),
+                                                    .color(palette.status_error_text),
                                             );
                                         }
                                     },
@@ -172,7 +170,7 @@ impl LauncherApp {
                                 ui.label(
                                     RichText::new("Default Preset:")
                                         .small()
-                                        .color(Color32::from_gray(175)),
+                                        .color(palette.secondary_text),
                                 );
                                 let combo =
                                     egui::ComboBox::from_id_salt(("game_default_preset", idx))
@@ -182,7 +180,7 @@ impl LauncherApp {
                                             ui.label(
                                                 RichText::new("Shipped Presets")
                                                     .small()
-                                                    .color(Color32::from_gray(150)),
+                                                    .color(palette.muted_text),
                                             );
                                             for shipped in ShippedPreset::ALL {
                                                 let id = PresetId::Shipped(shipped);
@@ -201,7 +199,7 @@ impl LauncherApp {
                                                 ui.label(
                                                     RichText::new("Custom Presets")
                                                         .small()
-                                                        .color(Color32::from_gray(150)),
+                                                        .color(palette.muted_text),
                                                 );
                                                 for name in &custom_names {
                                                     let id = PresetId::Custom(name.clone());
@@ -592,12 +590,13 @@ impl LauncherApp {
                             {
                                 changed = true;
                             }
+                            let palette = LauncherPalette::for_ui(ui);
                             ui.label(
                                 RichText::new(
                                     "Client-side only; off by default and in Original.",
                                 )
                                 .small()
-                                .color(Color32::from_gray(155)),
+                                .color(palette.muted_text),
                             );
                         });
                         ui.end_row();

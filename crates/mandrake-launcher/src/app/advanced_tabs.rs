@@ -2,20 +2,21 @@ use super::*;
 
 impl LauncherApp {
     pub(super) fn render_per_map_tab(&mut self, ui: &mut egui::Ui) {
+        let palette = LauncherPalette::for_ui(ui);
         let is_shipped = self.state.preset.is_shipped();
 
         ui.label(
             RichText::new(
                 "Edit only this preset's [fog], [lighting], and [water] tables (including [fog.map.*], [fog.tfl.map.*], [lighting.map.*], [lighting.tfl.map.*], and [water.map.*]). Other tables are left untouched.",
             )
-            .color(Color32::from_gray(180)),
+            .color(palette.secondary_text),
         );
         ui.add_space(8.0);
 
         if is_shipped {
             egui::Frame::group(ui.style())
-                .fill(Color32::from_rgb(35, 42, 56))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(80, 120, 180)))
+                .fill(palette.info_banner_bg)
+                .stroke(Stroke::new(1.0, palette.info_banner_border))
                 .inner_margin(Margin::same(10))
                 .corner_radius(CornerRadius::same(6))
                 .show(ui, |ui| {
@@ -24,7 +25,7 @@ impl LauncherApp {
                             RichText::new(
                                 "Shipped presets are read-only. Clone into a custom preset to edit per-map TOML overrides.",
                             )
-                            .color(Color32::from_rgb(200, 220, 250)),
+                            .color(palette.info_banner_text),
                         );
                         if ui.button("Clone to Custom Preset...").clicked() {
                             self.modal = Some(ModalDialog::ClonePreset {
@@ -58,8 +59,8 @@ impl LauncherApp {
         }
 
         egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(26, 29, 36))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(48, 53, 66)))
+            .fill(palette.card_bg)
+            .stroke(Stroke::new(1.0, palette.card_border))
             .inner_margin(Margin::symmetric(11, 8))
             .corner_radius(CornerRadius::same(8))
             .show(ui, |ui| {
@@ -68,7 +69,7 @@ impl LauncherApp {
                     ui.label(
                         RichText::new("Add Map Block:")
                             .strong()
-                            .color(Color32::from_rgb(225, 232, 245)),
+                            .color(palette.heading_text),
                     );
 
                     for candidate in PerMapGame::ALL {
@@ -82,7 +83,7 @@ impl LauncherApp {
                     }
 
                     ui.separator();
-                    ui.label(RichText::new("Map:").color(Color32::from_gray(180)));
+                    ui.label(RichText::new("Map:").color(palette.secondary_text));
                     let map_label = selected_map
                         .as_ref()
                         .map_or_else(|| "(No maps)".to_owned(), MapEntry::display_label);
@@ -135,7 +136,7 @@ impl LauncherApp {
                                         ui.label(
                                             RichText::new("No maps match filter.")
                                                 .italics()
-                                                .color(Color32::from_gray(145)),
+                                                .color(palette.muted_text),
                                         );
                                     }
                                 });
@@ -145,7 +146,7 @@ impl LauncherApp {
                         self.per_map_add_notice = None;
                     }
 
-                    ui.label(RichText::new("Type:").color(Color32::from_gray(180)));
+                    ui.label(RichText::new("Type:").color(palette.secondary_text));
                     if enum_combo_width(
                         ui,
                         "per_map_block_kind",
@@ -199,9 +200,9 @@ impl LauncherApp {
                 if let Some((is_warning, msg)) = &self.per_map_add_notice {
                     ui.add_space(4.0);
                     let color = if *is_warning {
-                        Color32::from_rgb(245, 195, 85)
+                        palette.status_warn_text
                     } else {
-                        Color32::from_rgb(145, 210, 165)
+                        palette.status_ok_text
                     };
                     ui.label(RichText::new(msg).small().color(color));
                 }
@@ -244,17 +245,13 @@ impl LauncherApp {
                         } else {
                             "Valid TOML"
                         };
-                        ui.label(
-                            RichText::new(status)
-                                .strong()
-                                .color(Color32::from_rgb(115, 215, 145)),
-                        );
+                        ui.label(RichText::new(status).strong().color(palette.status_ok_text));
                     }
                     Err(_) => {
                         ui.label(
                             RichText::new("Invalid TOML — cannot save")
                                 .strong()
-                                .color(Color32::from_rgb(245, 115, 115)),
+                                .color(palette.status_error_text),
                         );
                     }
                 }
@@ -264,15 +261,15 @@ impl LauncherApp {
         if let Err(err) = &self.per_map_validation {
             ui.add_space(6.0);
             egui::Frame::group(ui.style())
-                .fill(Color32::from_rgb(66, 26, 28))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(185, 72, 76)))
+                .fill(palette.error_banner_bg)
+                .stroke(Stroke::new(1.0, palette.error_banner_border))
                 .inner_margin(Margin::same(8))
                 .corner_radius(CornerRadius::same(6))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(err.to_string())
                             .monospace()
-                            .color(Color32::from_rgb(255, 190, 190)),
+                            .color(palette.error_banner_text),
                     );
                 });
         }
@@ -303,6 +300,7 @@ impl LauncherApp {
     }
 
     pub(super) fn render_advanced_tab(&mut self, ui: &mut egui::Ui) {
+        let palette = LauncherPalette::for_ui(ui);
         let preview = self.launch_preview_result();
         Self::section_frame(
             ui,
@@ -326,7 +324,7 @@ impl LauncherApp {
                 Err(err) => {
                     ui.label(
                         RichText::new(format!("Cannot assemble command: {err}"))
-                            .color(Color32::from_rgb(245, 115, 115)),
+                            .color(palette.status_error_text),
                     );
                 }
             },
@@ -350,11 +348,7 @@ impl LauncherApp {
                     self.save_launcher_state();
                 }
                 if let Err(err) = split_extra_args(&self.state.extra_args) {
-                    ui.label(
-                        RichText::new(err)
-                            .small()
-                            .color(Color32::from_rgb(245, 115, 115)),
-                    );
+                    ui.label(RichText::new(err).small().color(palette.status_error_text));
                 }
             },
         );
@@ -370,19 +364,19 @@ impl LauncherApp {
                     RichText::new(format!("Config folder: {}", self.config_dir.display()))
                         .monospace()
                         .small()
-                        .color(Color32::from_gray(190)),
+                        .color(palette.secondary_text),
                 );
                 ui.label(
                     RichText::new(format!("Active preset file: {}", active_path.display()))
                         .monospace()
                         .small()
-                        .color(Color32::from_gray(190)),
+                        .color(palette.secondary_text),
                 );
                 ui.label(
                     RichText::new(format!("Mandrake binary: {}", self.mandrake_bin.display()))
                         .monospace()
                         .small()
-                        .color(Color32::from_gray(190)),
+                        .color(palette.secondary_text),
                 );
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {

@@ -237,28 +237,39 @@ impl MapActionRuntime {
             let max_x = (s.cx + 1).min(w - 1);
             let min_y = (s.cy - 1).max(0);
             let max_y = (s.cy + 1).min(h - 1);
-            for obj in objects.iter() {
-                if obj.owner_type == 2 {
-                    let ox = obj.x >> 9;
-                    let oy = obj.y >> 9;
-                    if ox >= min_x
-                        && ox <= max_x
-                        && oy >= min_y
-                        && oy <= max_y
-                        && let Some(mi) = obj.owner_index.and_then(|i| monsters.get_mut(i))
-                    {
-                        mi.flags |= 0x20;
-                        let imp = data
-                            .monster_defs
-                            .get(&mi.monster_tag)
-                            .map_or(0, |d| d.impassable_mask());
-                        mi.cell_impassability_flags =
-                            crate::monsters::build_cell_impassability_flags(
-                                &data.mesh.mesh,
-                                imp,
-                                obj.x,
-                                obj.y,
-                            );
+            let update_monster_imp = |obj: &M3Object, monsters: &mut [M3Monster]| {
+                if obj.owner_type == 2
+                    && let Some(mi) = obj.owner_index.and_then(|i| monsters.get_mut(i))
+                {
+                    mi.flags |= 0x20;
+                    let imp = data
+                        .monster_defs
+                        .get(&mi.monster_tag)
+                        .map_or(0, |d| d.impassable_mask());
+                    mi.cell_impassability_flags = crate::monsters::build_cell_impassability_flags(
+                        &data.mesh.mesh,
+                        imp,
+                        obj.x,
+                        obj.y,
+                    );
+                }
+            };
+            if self.datum_ids.object_grid.is_initialized() {
+                for oy in min_y..=max_y {
+                    for ox in min_x..=max_x {
+                        for oi in self.datum_ids.object_grid.iter_cell(ox, oy) {
+                            update_monster_imp(&objects[oi], monsters);
+                        }
+                    }
+                }
+            } else {
+                for obj in objects.iter() {
+                    if obj.owner_type == 2 {
+                        let ox = obj.x >> 9;
+                        let oy = obj.y >> 9;
+                        if ox >= min_x && ox <= max_x && oy >= min_y && oy <= max_y {
+                            update_monster_imp(obj, monsters);
+                        }
                     }
                 }
             }
@@ -277,6 +288,7 @@ impl MapActionRuntime {
                 adj_cells[adj_len] = (s.cx, s.cy - 1);
                 adj_len += 1;
             }
+            let mut scenery_z_changed = false;
             for &(ax, ay) in &adj_cells[..adj_len] {
                 let cflags = data
                     .mesh
@@ -284,14 +296,11 @@ impl MapActionRuntime {
                     .cells
                     .get((ay as usize) * stride + (ax as usize))
                     .map_or(0, |c| c.flags);
-                for obj in objects.iter_mut() {
-                    if (obj.x >> 9) != ax || (obj.y >> 9) != ay {
-                        continue;
-                    }
+                let mut adjust_obj = |obj: &mut M3Object| {
                     if (obj.flags & OBJ_FLAG_INACTIVE) != 0
                         || (obj.flags & crate::physics::OBJ_FLAG_ON_GROUND) == 0
                     {
-                        continue;
+                        return;
                     }
                     let should_adjust = if obj.owner_type == 2 {
                         obj.owner_index
@@ -309,10 +318,31 @@ impl MapActionRuntime {
                         } else {
                             crate::physics::MeshHeightMode::Physical
                         };
-                        obj.z =
+                        let new_z =
                             crate::physics::get_mesh_height(&data.mesh.mesh, obj.x, obj.y, mode);
+                        if obj.z != new_z {
+                            obj.z = new_z;
+                            if obj.scenery_tag.is_some() {
+                                scenery_z_changed = true;
+                            }
+                        }
+                    }
+                };
+                if self.datum_ids.object_grid.is_initialized() {
+                    for oi in self.datum_ids.object_grid.iter_cell(ax, ay) {
+                        adjust_obj(&mut objects[oi]);
+                    }
+                } else {
+                    for obj in objects.iter_mut() {
+                        if (obj.x >> 9) != ax || (obj.y >> 9) != ay {
+                            continue;
+                        }
+                        adjust_obj(obj);
                     }
                 }
+            }
+            if scenery_z_changed {
+                self.datum_ids.scenery_dirty = true;
             }
         }
         2
@@ -521,7 +551,7 @@ impl MapActionRuntime {
     }
 
     pub(super) fn execute_skan(
-        &self,
+        &mut self,
         idx: usize,
         data: &M3Data,
         rng: &mut M3Rng,
@@ -598,6 +628,9 @@ impl MapActionRuntime {
             }
             if stop {
                 crate::monsters::pick_skan_animation(data, rng, &mut objects[oi], -1, 0);
+                if objects[oi].scenery_tag.is_some() {
+                    self.datum_ids.scenery_dirty = true;
+                }
             }
             if let Some(ref name) = play {
                 if let Some(st) = skan.states.iter().position(|s| s.name == *name) {
@@ -609,12 +642,18 @@ impl MapActionRuntime {
                         0x10000,
                     );
                     objects[oi].anim_finished = false;
+                    if objects[oi].scenery_tag.is_some() {
+                        self.datum_ids.scenery_dirty = true;
+                    }
                 } else {
                     all_ok = false;
                 }
             }
             if let Some(r) = rate {
                 objects[oi].anim_speed = r;
+                if objects[oi].scenery_tag.is_some() {
+                    self.datum_ids.scenery_dirty = true;
+                }
             }
         }
         if all_ok { 2 } else { 0 }
@@ -637,7 +676,19 @@ impl MapActionRuntime {
         let targets = self.collect_action_objects(idx, false, false, true, objects, &[]);
         for oi in targets {
             let old = &objects[oi];
-            let (x, y, z, facing, pitch, roll, cell_order, generation, identifier) = (
+            let (
+                x,
+                y,
+                z,
+                facing,
+                pitch,
+                roll,
+                cell_order,
+                generation,
+                identifier,
+                was_dormant,
+                was_anim,
+            ) = (
                 old.x,
                 old.y,
                 old.z,
@@ -647,6 +698,8 @@ impl MapActionRuntime {
                 old.cell_order,
                 old.generation,
                 old.identifier,
+                old.owner_type == 4,
+                old.animating_scenery,
             );
             if let Some((mut new_obj, impassable)) = crate::setup::spawn_scenery_object(
                 data, rng, scen_tag, x, y, z, facing, pitch, roll,
@@ -657,12 +710,22 @@ impl MapActionRuntime {
                 let is_anim = new_obj.owner_type == 1
                     && new_obj.animating_scenery
                     && new_obj.skmd_tag.is_some();
+                let is_dormant = new_obj.owner_type == 4;
                 objects[oi] = new_obj;
                 self.datum_ids.scenery_dirty = true;
-                if is_anim
-                    && let Err(pos) = self.datum_ids.animating_scenery_indices.binary_search(&oi)
+                if is_anim {
+                    if let Err(pos) = self.datum_ids.animating_scenery_indices.binary_search(&oi) {
+                        self.datum_ids.animating_scenery_indices.insert(pos, oi);
+                    }
+                } else if was_anim
+                    && let Ok(pos) = self.datum_ids.animating_scenery_indices.binary_search(&oi)
                 {
-                    self.datum_ids.animating_scenery_indices.insert(pos, oi);
+                    self.datum_ids.animating_scenery_indices.remove(pos);
+                }
+                if is_dormant {
+                    self.datum_ids.register_dormant_proj(oi);
+                } else if was_dormant {
+                    self.datum_ids.unregister_dormant_proj(oi);
                 }
                 self.datum_ids.object_grid.update_object(objects, oi);
                 if let Some((ix, iy, ir)) = impassable {

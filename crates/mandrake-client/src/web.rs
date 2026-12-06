@@ -1,4 +1,10 @@
+use mandrake_common::report::{
+    FailureInfo, LocalReportBundle, MAX_FILM_BYTES, ReportKind, ReportSubmission,
+    validate_film_bytes,
+};
+use std::cell::Cell;
 use std::io;
+use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
 pub(crate) struct ConsoleLine(pub(crate) Vec<u8>);
@@ -38,12 +44,143 @@ pub fn set_game_files(sink: fn(&str, Option<Vec<u8>>)) {
     }
 }
 
+pub fn push_log_line(line: &str) {
+    crate::crash_report::push_web_log_line(line);
+}
+
+pub fn log_tail_snapshot() -> String {
+    crate::crash_report::web_log_tail_snapshot()
+}
+
+pub fn set_build_revision(revision: &str) {
+    crate::crash_report::set_web_build_commit(revision);
+}
+
 pub fn console(line: &str) {
+    push_log_line(line);
     web_sys::console::log_1(&web_sys::wasm_bindgen::JsValue::from_str(line));
 }
 
+fn call_report_on_failure(json: &str) {
+    use web_sys::wasm_bindgen::{JsCast, JsValue};
+    let global = js_sys::global();
+    let Ok(report) = js_sys::Reflect::get(&global, &JsValue::from_str("m2Report")) else {
+        return;
+    };
+    if !report.is_object() {
+        return;
+    }
+    let Ok(func) = js_sys::Reflect::get(&report, &JsValue::from_str("onFailure"))
+        .and_then(|v| v.dyn_into::<js_sys::Function>())
+    else {
+        return;
+    };
+    let _ = func.call1(&report, &JsValue::from_str(json));
+}
+
+fn submission_to_json(submission: ReportSubmission) -> Option<String> {
+    let wrapped = LocalReportBundle {
+        created_at: 0,
+        report: submission,
+    }
+    .to_json_pretty()
+    .ok()?;
+    let parsed = js_sys::JSON::parse(&wrapped).ok()?;
+    let report =
+        js_sys::Reflect::get(&parsed, &web_sys::wasm_bindgen::JsValue::from_str("report")).ok()?;
+    js_sys::JSON::stringify(&report).ok()?.as_string()
+}
+
+fn emit_web_failure(kind: ReportKind, failure: FailureInfo) {
+    let submission = crate::crash_report::build_web_report_submission(kind, Some(failure), None);
+    if let Some(json) = submission_to_json(submission) {
+        call_report_on_failure(&json);
+    }
+}
+
+pub(crate) fn notify_sim_stop(reason: &str, detail: &str) {
+    emit_web_failure(
+        ReportKind::SimStop,
+        FailureInfo {
+            message: Some(format!("{reason}: {detail}")),
+            location: None,
+            exit_code: None,
+            signal: None,
+            backtrace: None,
+        },
+    );
+}
+
+pub fn report_context_json() -> String {
+    let submission =
+        crate::crash_report::build_web_report_submission(ReportKind::Manual, None, None);
+    submission_to_json(submission).unwrap_or_else(|| "{}".to_owned())
+}
+
+pub fn last_recording_bytes() -> Option<Vec<u8>> {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(5);
+    if let Some(path) = crate::crash_report::last_recording_path() {
+        candidates.push(path);
+    }
+    if let Some(dir) = crate::tfl_live::our_films_dir() {
+        candidates.push(dir.join("LAST RECORDING"));
+    }
+    candidates.push(PathBuf::from("/game/recordings/Last Recording"));
+    candidates.push(PathBuf::from("/game/recordings/LAST RECORDING"));
+    candidates.push(PathBuf::from("/tfl/tags/Local/RECO/LAST RECORDING"));
+
+    for path in candidates {
+        let key = path.to_string_lossy().replace('\\', "/");
+        let bytes = mandrake_common::game_vfs()
+            .read_file(&key)
+            .ok()
+            .or_else(|| {
+                crate::config_store::read_to_string(&path)
+                    .ok()
+                    .map(|text| text.chars().map(|c| c as u32 as u8).collect())
+            });
+        let Some(bytes) = bytes else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_FILM_BYTES {
+            continue;
+        }
+        if validate_film_bytes("myth2", &bytes).is_ok()
+            || validate_film_bytes("tfl", &bytes).is_ok()
+            || validate_film_bytes("myth3", &bytes).is_ok()
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
 pub fn start(words: Vec<String>) -> Result<(), String> {
-    std::panic::set_hook(Box::new(|info| console(&format!("panic: {info}"))));
+    std::panic::set_hook(Box::new(|info| {
+        thread_local! {
+            static IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+        }
+        if IN_PANIC_HOOK.with(|flag| flag.replace(true)) {
+            console(&format!("panic: {info}"));
+            return;
+        }
+        console(&format!("panic: {info}"));
+        let message = crate::crash_report::panic_payload_message(info);
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
+        emit_web_failure(
+            ReportKind::Panic,
+            FailureInfo {
+                message: Some(message),
+                location,
+                exit_code: Some(101),
+                signal: None,
+                backtrace: None,
+            },
+        );
+        IN_PANIC_HOOK.with(|flag| flag.set(false));
+    }));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::new(
             "info,wgpu_core=warn,wgpu_hal=warn,naga=warn",
@@ -52,12 +189,45 @@ pub fn start(words: Vec<String>) -> Result<(), String> {
         .with_ansi(false)
         .with_writer(|| ConsoleLine(Vec::new()))
         .try_init();
+    crate::crash_report::record_raw_cli_args(&words);
     let words = std::iter::once("mandrake".to_owned())
         .chain(words)
         .map(Into::into)
         .collect();
-    let args = crate::conf::parse_args(words).map_err(|e| e.to_string())?;
-    crate::run(args).map_err(|e| format!("{e:#}"))
+    let args = match crate::conf::parse_args(words) {
+        Ok(args) => args,
+        Err(e) => {
+            let msg = e.to_string();
+            console(&format!("fatal error: {msg}"));
+            emit_web_failure(
+                ReportKind::FatalError,
+                FailureInfo {
+                    message: Some(msg.clone()),
+                    location: None,
+                    exit_code: Some(1),
+                    signal: None,
+                    backtrace: None,
+                },
+            );
+            return Err(msg);
+        }
+    };
+    if let Err(e) = crate::run(args) {
+        let msg = format!("{e:#}");
+        console(&format!("fatal error: {msg}"));
+        emit_web_failure(
+            ReportKind::FatalError,
+            FailureInfo {
+                message: Some(msg.clone()),
+                location: None,
+                exit_code: Some(1),
+                signal: None,
+                backtrace: None,
+            },
+        );
+        return Err(msg);
+    }
+    Ok(())
 }
 
 mod net_ws {

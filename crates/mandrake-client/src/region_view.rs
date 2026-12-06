@@ -311,30 +311,54 @@ pub(crate) fn object_cell_in_region(
         .is_some_and(|(first, last)| col >= i32::from(first) && col <= i32::from(last))
 }
 
+#[cfg(test)]
 pub(crate) fn retain_region_objects(
     billboards: &mut Vec<BillboardInstance>,
     region: Option<&mandrake_view::view_region::ViewRegion>,
     mesh_tag: &MeshTag,
 ) {
-    use mandrake_view::billboard::{
-        BILLBOARD_FLAG_CONNECTOR, BILLBOARD_FLAG_FACING_ARROW, BILLBOARD_FLAG_SCREEN_OVERLAY,
-    };
+    retain_region_objects_from(billboards, 0, region, mesh_tag);
+}
+
+pub(crate) fn retain_region_objects_from(
+    billboards: &mut Vec<BillboardInstance>,
+    start: usize,
+    region: Option<&mandrake_view::view_region::ViewRegion>,
+    mesh_tag: &MeshTag,
+) {
     let Some(region) = region else {
         return;
     };
     let frame =
         mandrake_view::model_surfaces::WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height);
-    billboards.retain(|b| {
-        if b.flags
-            & (BILLBOARD_FLAG_CONNECTOR
-                | BILLBOARD_FLAG_FACING_ARROW
-                | BILLBOARD_FLAG_SCREEN_OVERLAY)
-            != 0
-        {
-            return true;
+    let mut write = start;
+    for read in start..billboards.len() {
+        let b = billboards[read];
+        if billboard_in_region(&b, region, &frame) {
+            if write != read {
+                billboards[write] = b;
+            }
+            write += 1;
         }
-        point_in_region(region, &frame, b.position)
-    });
+    }
+    billboards.truncate(write);
+}
+
+pub(crate) fn billboard_in_region(
+    b: &BillboardInstance,
+    region: &mandrake_view::view_region::ViewRegion,
+    frame: &mandrake_view::model_surfaces::WorldFrame,
+) -> bool {
+    use mandrake_view::billboard::{
+        BILLBOARD_FLAG_CONNECTOR, BILLBOARD_FLAG_FACING_ARROW, BILLBOARD_FLAG_SCREEN_OVERLAY,
+    };
+    if b.flags
+        & (BILLBOARD_FLAG_CONNECTOR | BILLBOARD_FLAG_FACING_ARROW | BILLBOARD_FLAG_SCREEN_OVERLAY)
+        != 0
+    {
+        return true;
+    }
+    point_in_region(region, frame, b.position)
 }
 
 pub(crate) fn point_in_region(

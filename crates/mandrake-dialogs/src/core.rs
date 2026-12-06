@@ -1304,6 +1304,8 @@ impl DialogCanvasHost {
 
     pub(crate) fn reset(&mut self) {
         self.tick = None;
+        self.revision += 1;
+        self.static_revision = self.revision;
         self.canvas.take();
         self.static_composed = None;
     }
@@ -1888,5 +1890,18 @@ mod hit_tests {
             (host.static_canvas().width, host.static_canvas().height),
             (10, 8)
         );
+
+        let _ = host.canvas_or_init(|| Bitmap32::new(10, 8, 0xff22_3344));
+        assert!(host.has_cached_canvas());
+        let rev_before_reset = host.revision();
+        let static_rev_before_reset = host.static_revision();
+        host.reset();
+        assert_eq!(host.now_tick(), 0);
+        assert!(!host.has_cached_canvas());
+        assert!(host.revision() > rev_before_reset);
+        assert_eq!(host.static_revision(), host.revision());
+        assert!(host.static_revision() > static_rev_before_reset);
+        host.compose_static_with((10, 8), CANVAS_BLACK, |_| draws += 1);
+        assert_eq!(draws, 3);
     }
 }

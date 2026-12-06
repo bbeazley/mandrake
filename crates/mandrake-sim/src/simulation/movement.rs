@@ -47,6 +47,7 @@ impl Simulation {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn publish_movement(&mut self, ids: &[u32]) {
         if ids.is_empty() {
             return;

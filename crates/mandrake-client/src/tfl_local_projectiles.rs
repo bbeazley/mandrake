@@ -11,7 +11,7 @@ use mandrake_tfl_sim::local_groups::LocalGroupStart;
 use mandrake_view::billboard::BillboardInstance;
 use mandrake_view::camera::Camera;
 use mandrake_view::view_region::ViewRegion;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 use tracing::info;
 
 const AMBIENT_TRIES: i16 = 4;
@@ -30,8 +30,8 @@ pub(super) struct TflLocal {
     tick: u32,
     orders_run: usize,
     starts_run: usize,
-    tried: BTreeSet<FourCC>,
-    collections: BTreeMap<FourCC, FourCC>,
+    tried: HashSet<FourCC>,
+    collections: HashMap<FourCC, FourCC>,
     size: [i32; 2],
     no_splashes: bool,
     pub(super) surfaces: Vec<LocalSurface>,
@@ -78,7 +78,7 @@ fn local_sequence(visual: &SequenceVisual, sounds: [bool; 3]) -> LocalSequence {
 fn load_definition(
     local: &mut LocalProjectiles,
     sources: &mut Vec<crate::tfl_objects::LocalSpriteSource>,
-    collections: &mut BTreeMap<FourCC, FourCC>,
+    collections: &mut HashMap<FourCC, FourCC>,
     map: &TflMap,
     sprites: &mut TflSprites,
     id: FourCC,
@@ -177,7 +177,7 @@ impl TflLocal {
         }
         let mut local = LocalProjectiles::with_rules(0, Rules::Tfl);
         let mut sources = Vec::new();
-        let mut collections = BTreeMap::new();
+        let mut collections = HashMap::new();
         for id in ids {
             load_definition(&mut local, &mut sources, &mut collections, map, sprites, id);
         }
@@ -205,7 +205,7 @@ impl TflLocal {
             tick: replay.tick().saturating_sub(MOST_STARTED_TICKS),
             orders_run: 0,
             starts_run: 0,
-            tried: BTreeSet::new(),
+            tried: HashSet::new(),
             collections,
             size,
             no_splashes,
@@ -468,6 +468,7 @@ impl TflLocal {
         );
     }
 
+    #[cfg(all(test, feature = "slow-tests"))]
     pub(super) fn surfaces(
         &self,
         replay: &TflReplay,
@@ -475,8 +476,22 @@ impl TflLocal {
         cols: i32,
         fraction: i32,
     ) -> Vec<LocalSurface> {
+        let mut out = Vec::new();
+        self.surfaces_into(replay, cells, cols, fraction, &mut out);
+        out
+    }
+
+    pub(super) fn surfaces_into(
+        &self,
+        replay: &TflReplay,
+        cells: &[mandrake_tag::tfl::TflCell],
+        cols: i32,
+        fraction: i32,
+        out: &mut Vec<LocalSurface>,
+    ) {
+        out.clear();
         let Some(sim) = replay.sim() else {
-            return Vec::new();
+            return;
         };
         let height = |x: i32, y: i32| sim.mesh_height(x, y).unwrap_or(0);
         let zero = |_: i32, _: i32| 0;
@@ -487,7 +502,7 @@ impl TflLocal {
                     .get(r as usize * cols as usize + c as usize)
                     .is_some_and(|c| c.flags & 0x38 != 0)
         };
-        self.local.surfaces(
+        self.local.surfaces_into(
             fraction,
             &SurfaceView {
                 eye: [0; 3],
@@ -498,7 +513,20 @@ impl TflLocal {
                 reflective: &reflective,
                 mirrors: &[],
             },
-        )
+            out,
+        );
+    }
+
+    pub(super) fn update_surfaces(
+        &mut self,
+        replay: &TflReplay,
+        cells: &[mandrake_tag::tfl::TflCell],
+        cols: i32,
+        fraction: i32,
+    ) {
+        let mut out = std::mem::take(&mut self.surfaces);
+        self.surfaces_into(replay, cells, cols, fraction, &mut out);
+        self.surfaces = out;
     }
 
     pub(super) fn make_sprites(&mut self, atlas: &mandrake_render::TextureAtlas) {

@@ -9,7 +9,7 @@ use mandrake_render::TextureAtlas;
 use mandrake_sim::views::ObjectKind;
 use mandrake_tag::collection::{CollectionTag, CorePermutations};
 use mandrake_tag::mesh::{MarkerEntry, MarkerPaletteEntry};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use tracing::{debug, info, warn};
 
 pub(crate) const TFL_WORLD_PER_CELL: f32 = 1024.0;
@@ -83,53 +83,79 @@ type Colours = Option<(FourCC, usize, Option<PlayerColours>)>;
 
 type PlayerColours = ([u16; 4], [u16; 4]);
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SequenceCullBounds {
+    pub(crate) velocity_aligned: bool,
+    pub(crate) max_radius_world: f32,
+}
+
 #[derive(Default)]
 pub(crate) struct TflSprites {
-    collections: BTreeMap<FourCC, Option<CollectionTag>>,
-    sequences: BTreeMap<(FourCC, usize, Colours), Option<SequenceVisual>>,
-    instance_flags: BTreeMap<(FourCC, u8), Vec<u32>>,
-    atlas_of: BTreeMap<Colours, BTreeMap<(FourCC, usize), usize>>,
-    players: Vec<(i16, PlayerColours)>,
-    interp: BTreeMap<FourCC, Option<crate::sprite_interp::CollectionCache>>,
-    doubled: BTreeMap<(FourCC, usize), (usize, i16)>,
+    collections: HashMap<FourCC, Option<CollectionTag>>,
+    sequences: HashMap<(FourCC, usize, Colours), Option<SequenceVisual>>,
+    instance_flags: HashMap<(FourCC, u8), Vec<u32>>,
+    cull_bounds: HashMap<(FourCC, u8), SequenceCullBounds>,
+    atlas_of: HashMap<Colours, BTreeMap<(FourCC, usize), usize>>,
+    player_slots: [Option<PlayerColours>; 16],
+    players_extra: HashMap<i16, PlayerColours>,
+    has_player_colours: bool,
+    interp: HashMap<FourCC, Option<crate::sprite_interp::CollectionCache>>,
+    doubled: HashMap<(FourCC, usize), (usize, i16)>,
     pub(crate) inbetweens: (usize, usize),
     pub(crate) out: TflObjects,
 }
 
 impl TflSprites {
     pub(crate) fn new(map: &TflMap) -> Self {
-        let players = map.film.as_ref().map_or_else(Vec::new, |f| {
-            f.players
-                .iter()
-                .filter_map(|p| {
-                    let slot = i16::try_from(p.slot).ok()?;
-                    Some((slot, player_colours(map, slot)?))
-                })
-                .collect()
-        });
+        let mut player_slots = [None; 16];
+        let mut players_extra = HashMap::new();
+        let mut has_player_colours = false;
+        if let Some(film) = map.film.as_ref() {
+            for p in &film.players {
+                if let Ok(slot) = i16::try_from(p.slot)
+                    && let Some(colours) = player_colours(map, slot)
+                {
+                    has_player_colours = true;
+                    if let Ok(idx) = usize::try_from(slot)
+                        && idx < player_slots.len()
+                    {
+                        player_slots[idx] = Some(colours);
+                    } else {
+                        players_extra.insert(slot, colours);
+                    }
+                }
+            }
+        }
         Self {
-            players,
+            player_slots,
+            players_extra,
+            has_player_colours,
             ..Self::default()
+        }
+    }
+
+    fn player_colours_for(&self, player: i16) -> Option<PlayerColours> {
+        if !self.has_player_colours || player < 0 {
+            return None;
+        }
+        let idx = player as usize;
+        if idx < self.player_slots.len() {
+            self.player_slots[idx]
+        } else {
+            self.players_extra.get(&player).copied()
         }
     }
 
     fn look_colours(&self, look: Option<UnitLook>) -> Colours {
         let look = look?;
-        let player = self
-            .players
-            .iter()
-            .find(|(p, _)| *p == look.player)
-            .map(|(_, c)| *c);
+        let player = self.player_colours_for(look.player);
         Some((look.core, look.permutation, player))
     }
 
     fn colours_of(&self, o: &DrawnObject) -> Colours {
-        let look = o.core.map(|core| UnitLook {
-            core,
-            player: o.player,
-            permutation: usize::try_from(o.permutation).unwrap_or(0),
-        });
-        self.look_colours(look)
+        let core = o.core?;
+        let player = self.player_colours_for(o.player);
+        Some((core, usize::try_from(o.permutation).unwrap_or(0), player))
     }
 
     fn collection(&mut self, map: &TflMap, id: FourCC) -> Option<CollectionTag> {
@@ -246,7 +272,8 @@ impl TflSprites {
                 } else {
                     1
                 };
-                self.instance_flags
+                let flags = self
+                    .instance_flags
                     .entry((coll_id, sequence))
                     .or_insert_with(|| {
                         (0..nv * nf * k)
@@ -256,6 +283,47 @@ impl TflSprites {
                                     .map_or(0, |c| c.instance_flags(index, view, frame))
                             })
                             .collect()
+                    });
+                let velocity_aligned = flags
+                    .iter()
+                    .any(|&f| f & mandrake_tag::collection::INSTANCE_FLAG_VELOCITY_ALIGNED != 0);
+                let mut max_radius_world = 0.0f32;
+                for frame in &v.frames {
+                    for view_sprite in frame.views.iter().flatten() {
+                        let (ox, oy) = self
+                            .out
+                            .offsets
+                            .get(view_sprite.atlas_index)
+                            .copied()
+                            .unwrap_or((0, 0));
+                        let (w, h) = self
+                            .out
+                            .images
+                            .get(view_sprite.atlas_index)
+                            .map_or((1, 1), |img| (img.width().max(1), img.height().max(1)));
+                        let ax = f32::from(ox) / w as f32;
+                        let ay = f32::from(oy) / h as f32;
+                        let rx = view_sprite.world_size[0]
+                            * TFL_SPRITE_SCALE
+                            * ax.abs().max((1.0 - ax).abs());
+                        let ry = view_sprite.world_size[1]
+                            * TFL_SPRITE_SCALE
+                            * ay.abs().max((1.0 - ay).abs());
+                        let r_world = rx.hypot(ry) * WORLD_PER_RENDER_UNIT * 1.05 + 64.0;
+                        if r_world > max_radius_world {
+                            max_radius_world = r_world;
+                        }
+                    }
+                }
+                self.cull_bounds
+                    .entry((coll_id, sequence))
+                    .and_modify(|b| {
+                        b.velocity_aligned |= velocity_aligned;
+                        b.max_radius_world = b.max_radius_world.max(max_radius_world);
+                    })
+                    .or_insert(SequenceCullBounds {
+                        velocity_aligned,
+                        max_radius_world,
                     });
             }
             self.sequences.insert(key, built);
@@ -374,6 +442,21 @@ impl TflSprites {
         let colours = self.colours_of(o);
         self.sequence(map, o.collection, usize::from(o.sequence), colours)
             .is_some()
+    }
+
+    pub(crate) fn is_doubled(&self, coll: FourCC, seq: u8) -> bool {
+        self.doubled.contains_key(&(coll, usize::from(seq)))
+    }
+
+    pub(crate) fn cull_bounds(&self, coll: FourCC, seq: u8) -> Option<SequenceCullBounds> {
+        self.cull_bounds.get(&(coll, seq)).copied()
+    }
+
+    pub(crate) fn has_sequence(&self, o: &DrawnObject) -> Option<bool> {
+        let colours = self.colours_of(o);
+        self.sequences
+            .get(&(o.collection, usize::from(o.sequence), colours))
+            .map(Option::is_some)
     }
 
     pub(crate) fn doubled_frame(

@@ -1,16 +1,45 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use mandrake_common::FourCC;
 use mandrake_m3_render::M3ModelUniforms;
 use mandrake_m3_render::tree_sway::TreeSwayInstance;
-use mandrake_m3_sim::M3ProjectileSnapshot;
+use mandrake_m3_sim::{M3ProjectileSnapshot, M3ScenerySnapshot};
 use mandrake_render::PointLight;
 use mandrake_view::m3::{m3_bone_matrix_yup, m3_mat4_mul};
 
-use super::super::effects::{DynamicEffectOwner, LpgrChainInfo};
+use super::super::effects::{DynamicBoneEffect, DynamicEffectOwner, LpgrChainInfo};
 use super::super::skmd::SkmdPoseKey;
 
 pub(in crate::m3) const BASE_MODEL_CULL_RADIUS: f32 = 40.0;
 pub(in crate::m3) const TINY_PROJECTILE_SHADOW_MIN_RADIUS: f32 = 0.05;
 pub(in crate::m3) const RESTING_DEBRIS_SHADOW_MIN_RADIUS: f32 = 0.75;
+pub(in crate::m3) const SCENERY_SPATIAL_CHUNK_SIZE: f32 = 16.0;
+
+#[inline]
+pub(in crate::m3) fn f32_norm_bits(v: f32) -> u32 {
+    if v == 0.0 { 0 } else { v.to_bits() }
+}
+
+#[inline]
+pub(in crate::m3) fn vec3_norm_bits(v: [f32; 3]) -> [u32; 3] {
+    [
+        f32_norm_bits(v[0]),
+        f32_norm_bits(v[1]),
+        f32_norm_bits(v[2]),
+    ]
+}
+
+#[inline]
+pub(in crate::m3) fn mat4_norm_bits(m: [[f32; 4]; 4]) -> [[u32; 4]; 4] {
+    let mut out = [[0u32; 4]; 4];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c][r] = f32_norm_bits(m[c][r]);
+        }
+    }
+    out
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::m3) struct Frustum {
@@ -58,6 +87,176 @@ impl Frustum {
         }
         true
     }
+
+    #[inline]
+    pub(in crate::m3) fn intersects_aabb(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+        for p in &self.planes {
+            let px = if p[0] >= 0.0 { max[0] } else { min[0] };
+            let py = if p[1] >= 0.0 { max[1] } else { min[1] };
+            let pz = if p[2] >= 0.0 { max[2] } else { min[2] };
+            if p[0] * px + p[1] * py + p[2] * pz + p[3] < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(in crate::m3) fn plane_bits(&self) -> [[u32; 4]; 6] {
+        let mut out = [[0u32; 4]; 6];
+        for i in 0..6 {
+            for j in 0..4 {
+                out[i][j] = f32_norm_bits(self.planes[i][j]);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::m3) struct ScenerySpatialChunk {
+    pub(in crate::m3) pos_min_xz: [f32; 2],
+    pub(in crate::m3) pos_max_xz: [f32; 2],
+    pub(in crate::m3) bound_min: [f32; 3],
+    pub(in crate::m3) bound_max: [f32; 3],
+    pub(in crate::m3) has_lpgr: bool,
+    pub(in crate::m3) start: u32,
+    pub(in crate::m3) end: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::m3) struct ScenerySpatialItem {
+    pub(in crate::m3) index: u32,
+    pub(in crate::m3) world_pos: [f32; 3],
+    pub(in crate::m3) bound_center: [f32; 3],
+    pub(in crate::m3) bound_radius: f32,
+    pub(in crate::m3) has_lpgr: bool,
+}
+
+#[derive(Default, Debug)]
+pub(in crate::m3) struct ScenerySpatialGrid {
+    pub(in crate::m3) chunks: Vec<ScenerySpatialChunk>,
+    pub(in crate::m3) entries: Vec<u32>,
+}
+
+impl ScenerySpatialGrid {
+    pub(in crate::m3) fn build(&mut self, items: &[ScenerySpatialItem]) {
+        self.chunks.clear();
+        self.entries.clear();
+        if items.is_empty() {
+            return;
+        }
+        let inv_chunk = 1.0 / SCENERY_SPATIAL_CHUNK_SIZE;
+        let mut cell_to_chunk: HashMap<(i32, i32), usize> = HashMap::new();
+        let mut buckets: Vec<Vec<u32>> = Vec::new();
+        for item in items {
+            let cx = (item.world_pos[0] * inv_chunk).floor() as i32;
+            let cz = (item.world_pos[2] * inv_chunk).floor() as i32;
+            let r_pad = item.bound_radius.max(0.0) + 1e-3;
+            let bmin = [
+                item.bound_center[0] - r_pad,
+                item.bound_center[1] - r_pad,
+                item.bound_center[2] - r_pad,
+            ];
+            let bmax = [
+                item.bound_center[0] + r_pad,
+                item.bound_center[1] + r_pad,
+                item.bound_center[2] + r_pad,
+            ];
+            if let Some(&chunk_idx) = cell_to_chunk.get(&(cx, cz)) {
+                let chunk = &mut self.chunks[chunk_idx];
+                chunk.pos_min_xz[0] = chunk.pos_min_xz[0].min(item.world_pos[0]);
+                chunk.pos_min_xz[1] = chunk.pos_min_xz[1].min(item.world_pos[2]);
+                chunk.pos_max_xz[0] = chunk.pos_max_xz[0].max(item.world_pos[0]);
+                chunk.pos_max_xz[1] = chunk.pos_max_xz[1].max(item.world_pos[2]);
+                for a in 0..3 {
+                    chunk.bound_min[a] = chunk.bound_min[a].min(bmin[a]);
+                    chunk.bound_max[a] = chunk.bound_max[a].max(bmax[a]);
+                }
+                chunk.has_lpgr |= item.has_lpgr;
+                buckets[chunk_idx].push(item.index);
+            } else {
+                let chunk_idx = self.chunks.len();
+                cell_to_chunk.insert((cx, cz), chunk_idx);
+                self.chunks.push(ScenerySpatialChunk {
+                    pos_min_xz: [item.world_pos[0], item.world_pos[2]],
+                    pos_max_xz: [item.world_pos[0], item.world_pos[2]],
+                    bound_min: bmin,
+                    bound_max: bmax,
+                    has_lpgr: item.has_lpgr,
+                    start: 0,
+                    end: 0,
+                });
+                buckets.push(vec![item.index]);
+            }
+        }
+        self.entries.reserve(items.len());
+        for (chunk, bucket) in self.chunks.iter_mut().zip(buckets.iter()) {
+            let start = self.entries.len() as u32;
+            self.entries.extend_from_slice(bucket);
+            chunk.start = start;
+            chunk.end = self.entries.len() as u32;
+        }
+    }
+
+    pub(in crate::m3) fn query_into(
+        &self,
+        cam_target: [f32; 3],
+        cull_radius_sq: f32,
+        camera_frustum: &Frustum,
+        shadow_frustum: &Frustum,
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        for chunk in &self.chunks {
+            let dx = (chunk.pos_min_xz[0] - cam_target[0])
+                .max(0.0)
+                .max(cam_target[0] - chunk.pos_max_xz[0]);
+            let dz = (chunk.pos_min_xz[1] - cam_target[2])
+                .max(0.0)
+                .max(cam_target[2] - chunk.pos_max_xz[1]);
+            if dx * dx + dz * dz > cull_radius_sq {
+                continue;
+            }
+            if !chunk.has_lpgr
+                && !camera_frustum.intersects_aabb(chunk.bound_min, chunk.bound_max)
+                && !shadow_frustum.intersects_aabb(chunk.bound_min, chunk.bound_max)
+            {
+                continue;
+            }
+            out.extend_from_slice(&self.entries[chunk.start as usize..chunk.end as usize]);
+        }
+        out.sort_unstable();
+    }
+}
+
+#[derive(Default)]
+pub(in crate::m3) struct ScenerySpatialState {
+    pub(in crate::m3) source_arc: Option<Arc<[M3ScenerySnapshot]>>,
+    pub(in crate::m3) static_epoch: u64,
+    pub(in crate::m3) static_grid: ScenerySpatialGrid,
+    pub(in crate::m3) dynamic_grid: ScenerySpatialGrid,
+    pub(in crate::m3) sway_indices: Vec<u32>,
+    pub(in crate::m3) has_held_anim_scenery: bool,
+    pub(in crate::m3) scratch_build_static: Vec<ScenerySpatialItem>,
+    pub(in crate::m3) scratch_build_dynamic: Vec<ScenerySpatialItem>,
+    pub(in crate::m3) scratch_query_indices: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::m3) struct StaticSceneryCacheKey {
+    pub(in crate::m3) has_snapshot: bool,
+    pub(in crate::m3) static_scenery_epoch: u64,
+    pub(in crate::m3) camera_vp_bits: [[u32; 4]; 4],
+    pub(in crate::m3) shadow_vp_bits: [[u32; 4]; 4],
+    pub(in crate::m3) cam_target_bits: [u32; 3],
+    pub(in crate::m3) cull_radius_sq_bits: u32,
+    pub(in crate::m3) held_anim_alpha_bits: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::m3) struct OrderedStaticLpgr {
+    pub(in crate::m3) scenery_idx: u32,
+    pub(in crate::m3) effect: DynamicBoneEffect,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -369,4 +568,160 @@ pub(super) fn parse_skmd_selection_bounds(data: &[u8]) -> Vec<(f32, f32)> {
         out.push((radius_cells, height_cells));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use mandrake_m3_render::M3ShadowMapUniforms;
+    use mandrake_view::camera::Camera;
+    use mandrake_view::m3::M3GlobalLight;
+
+    use super::*;
+
+    #[test]
+    fn scenery_spatial_grid_matches_linear_scan_across_frustums_and_lpgr() {
+        let mut items = Vec::with_capacity(400);
+        let mut seed = 0x1234_5678u32;
+        let mut next_f = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0
+        };
+        for i in 0..400u32 {
+            let x = (next_f() - 0.5) * 240.0;
+            let z = (next_f() - 0.5) * 240.0;
+            let y = (next_f() - 0.5) * 8.0;
+            let bound_radius = 0.5 + next_f() * 7.5;
+            let bound_center = [
+                x + (next_f() - 0.5) * 1.5,
+                y + bound_radius * 0.4,
+                z + (next_f() - 0.5) * 1.5,
+            ];
+            let has_lpgr = i % 23 == 0;
+            items.push(ScenerySpatialItem {
+                index: i,
+                world_pos: [x, y, z],
+                bound_center,
+                bound_radius,
+                has_lpgr,
+            });
+        }
+
+        let mut grid = ScenerySpatialGrid::default();
+        grid.build(&items);
+        assert!(grid.chunks.len() > 40);
+
+        let light = M3GlobalLight::default();
+        let views = [
+            ([0.0, 0.0, 0.0], 14.0, 0.0, 0.65, 40.0),
+            ([55.0, 1.0, -40.0], 18.0, 1.1, 0.55, 45.0),
+            ([-70.0, 0.0, 65.0], 12.0, 2.4, 0.70, 40.0),
+            ([20.0, 2.0, 80.0], 26.0, -0.7, 0.50, 65.0),
+            ([-35.0, -1.0, -75.0], 10.0, 3.1, 0.80, 40.0),
+        ];
+
+        let mut candidates = Vec::new();
+        for (target, dist, yaw, pitch, cull_r) in views {
+            let cam = Camera::new(target, dist, yaw, pitch);
+            let vp = cam.view_proj_matrix(16.0 / 9.0).to_cols_array_2d();
+            let shadow_u = M3ShadowMapUniforms::from_light_and_target(
+                &light,
+                target,
+                (dist * 1.15).clamp(6.0, 32.0),
+            );
+            let cam_frustum = Frustum::from_view_proj(vp);
+            let shadow_frustum = Frustum::from_view_proj(shadow_u.light_view_proj);
+            let cull_r_sq = cull_r * cull_r;
+
+            let linear_visible: Vec<u32> = items
+                .iter()
+                .filter(|item| {
+                    let dx = item.world_pos[0] - target[0];
+                    let dz = item.world_pos[2] - target[2];
+                    if dx * dx + dz * dz > cull_r_sq {
+                        return false;
+                    }
+                    item.has_lpgr
+                        || cam_frustum.intersects_sphere(item.bound_center, item.bound_radius)
+                        || shadow_frustum.intersects_sphere(item.bound_center, item.bound_radius)
+                })
+                .map(|item| item.index)
+                .collect();
+
+            grid.query_into(
+                target,
+                cull_r_sq,
+                &cam_frustum,
+                &shadow_frustum,
+                &mut candidates,
+            );
+            assert!(
+                candidates.windows(2).all(|w| w[0] < w[1]),
+                "spatial query must preserve strict ascending index order without duplicates"
+            );
+
+            let filtered_spatial: Vec<u32> = candidates
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    let item = &items[idx as usize];
+                    let dx = item.world_pos[0] - target[0];
+                    let dz = item.world_pos[2] - target[2];
+                    if dx * dx + dz * dz > cull_r_sq {
+                        return false;
+                    }
+                    item.has_lpgr
+                        || cam_frustum.intersects_sphere(item.bound_center, item.bound_radius)
+                        || shadow_frustum.intersects_sphere(item.bound_center, item.bound_radius)
+                })
+                .collect();
+            assert_eq!(
+                filtered_spatial, linear_visible,
+                "spatial chunk query + per-item test must exactly match linear scan"
+            );
+            assert!(
+                candidates.len() < items.len() / 2,
+                "expected spatial grid to cull >50% of map items, visited {} of {}",
+                candidates.len(),
+                items.len()
+            );
+        }
+    }
+
+    #[test]
+    fn static_scenery_cache_key_normalizes_zero_and_invalidates_on_changes() {
+        let pos_zero = [[0.0f32; 4]; 4];
+        let neg_zero = [[-0.0f32; 4]; 4];
+        let base = StaticSceneryCacheKey {
+            has_snapshot: true,
+            static_scenery_epoch: 1,
+            camera_vp_bits: mat4_norm_bits(pos_zero),
+            shadow_vp_bits: mat4_norm_bits(pos_zero),
+            cam_target_bits: vec3_norm_bits([0.0, -0.0, 1.0]),
+            cull_radius_sq_bits: f32_norm_bits(1600.0),
+            held_anim_alpha_bits: None,
+        };
+        let same = StaticSceneryCacheKey {
+            camera_vp_bits: mat4_norm_bits(neg_zero),
+            shadow_vp_bits: mat4_norm_bits(neg_zero),
+            cam_target_bits: vec3_norm_bits([-0.0, 0.0, 1.0]),
+            ..base
+        };
+        assert_eq!(base, same);
+
+        let mut diff_epoch = base;
+        diff_epoch.static_scenery_epoch = 2;
+        assert_ne!(base, diff_epoch);
+
+        let mut diff_cam = base;
+        diff_cam.camera_vp_bits[0][0] = 1.0f32.to_bits();
+        assert_ne!(base, diff_cam);
+
+        let mut diff_shadow = base;
+        diff_shadow.shadow_vp_bits[3][0] = 1.0f32.to_bits();
+        assert_ne!(base, diff_shadow);
+
+        let mut diff_alpha = base;
+        diff_alpha.held_anim_alpha_bits = Some(0.5f32.to_bits());
+        assert_ne!(base, diff_alpha);
+    }
 }

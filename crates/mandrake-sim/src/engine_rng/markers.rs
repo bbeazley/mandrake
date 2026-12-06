@@ -3,6 +3,7 @@ use super::*;
 #[derive(Debug, Clone)]
 pub struct MarkerCreation {
     pub mesh: MeshTag,
+    unit_markers_by_id: HashMap<i16, usize>,
     tags: HashMap<([u8; 4], FourCC), Vec<u8>>,
     params: GameParameters,
     game_type: i16,
@@ -19,28 +20,38 @@ impl TagSource for MarkerCreation {
 }
 
 impl MarkerCreation {
+    pub fn unit_marker(&self, id: i16) -> Option<&MarkerEntry> {
+        self.unit_markers_by_id
+            .get(&id)
+            .and_then(|&i| self.mesh.markers.get(i))
+    }
+
+    pub fn unit_marker_mut(&mut self, id: i16) -> Option<&mut MarkerEntry> {
+        let &i = self.unit_markers_by_id.get(&id)?;
+        self.mesh.markers.get_mut(i)
+    }
+
     pub fn set_tag(&mut self, group: [u8; 4], id: FourCC, data: Vec<u8>) {
         self.tags.insert((group, id), data);
     }
 
-    pub(super) fn capture(ctx: &MarkerContext<'_>) -> Self {
-        let mut tags = HashMap::new();
+    pub(super) fn capture(
+        ctx: &MarkerContext<'_>,
+        catalog: &crate::projectile_groups::ProjectileCatalog,
+    ) -> Self {
+        let mut tags: HashMap<([u8; 4], FourCC), Vec<u8>> = HashMap::new();
         let mut keep = |group: [u8; 4], id: FourCC| -> Option<Vec<u8>> {
+            if let Some(d) = tags.get(&(group, id)) {
+                return Some(d.clone());
+            }
             let d = ctx.tags.tag(group, id)?;
             tags.insert((group, id), d.clone());
             Some(d)
         };
-        for p in ctx.mesh.palettes.iter().filter(|p| p.marker_type == 3) {
-            let Some(unit) = keep(*b"unit", p.tag_id).filter(|u| u.len() >= 8) else {
-                continue;
-            };
-            if let Some(core) = keep(*b"core", fourcc(&unit, 4))
-                && let Ok(c) = CollectionReference::from_bytes(&core)
-            {
-                keep(*b".256", c.collection_tag);
-            }
-            let Some(mons) = keep(*b"mons", fourcc(&unit, 0)) else {
-                continue;
+        let keep_mons = |keep: &mut dyn FnMut([u8; 4], FourCC) -> Option<Vec<u8>>,
+                         mons_id: FourCC| {
+            let Some(mons) = keep(*b"mons", mons_id) else {
+                return;
             };
             if mons.len() >= 8 {
                 keep(*b".256", fourcc(&mons, 4));
@@ -51,9 +62,53 @@ impl MarkerCreation {
             if let Some(n) = tag_ref(&mons, 0x1ac) {
                 keep(*b"stli", n);
             }
+        };
+        let keep_unit = |keep: &mut dyn FnMut([u8; 4], FourCC) -> Option<Vec<u8>>,
+                         unit_id: FourCC| {
+            let Some(unit) = keep(*b"unit", unit_id).filter(|u| u.len() >= 8) else {
+                return;
+            };
+            if let Some(core) = keep(*b"core", fourcc(&unit, 4))
+                && let Ok(c) = CollectionReference::from_bytes(&core)
+            {
+                keep(*b".256", c.collection_tag);
+            }
+            keep_mons(keep, fourcc(&unit, 0));
+        };
+        for p in ctx.mesh.palettes.iter().filter(|p| p.marker_type == 3) {
+            keep_unit(&mut keep, p.tag_id);
+        }
+        for p in catalog.projectiles.values() {
+            if p.raw.len() >= 0x94
+                && let Some(unit_id) = tag_ref(&p.raw, 0x90)
+            {
+                keep_unit(&mut keep, unit_id);
+            }
+        }
+        for (_, a) in &catalog.artifacts {
+            if a.len() < 0x9c {
+                continue;
+            }
+            let flags = be_i32(a, 0) as u32;
+            if flags & 4 != 0
+                && let Some(target) = tag_ref(a, 0x98)
+            {
+                if flags & 0x8_0000 != 0 {
+                    keep_unit(&mut keep, target);
+                } else {
+                    keep_mons(&mut keep, target);
+                }
+            }
+        }
+        let mut unit_markers_by_id = HashMap::new();
+        for (i, m) in ctx.mesh.markers.iter().enumerate() {
+            if m.marker_type == 3 {
+                unit_markers_by_id.entry(m.marker_id).or_insert(i);
+            }
         }
         Self {
             mesh: ctx.mesh.clone(),
+            unit_markers_by_id,
             tags,
             params: ctx.params,
             game_type: ctx.game_type,
@@ -739,6 +794,7 @@ pub(super) fn marker_words(mesh_data: &[u8], mesh: &MeshTag, i: usize) -> [i16; 
 pub(super) fn load_projectile_catalog(
     world: &mut EngineWorld,
     mesh: &MeshTag,
+    mesh_data: &[u8],
     actions: Option<&MeshMapActions>,
     tags: &dyn TagSource,
 ) {
@@ -838,12 +894,18 @@ pub(super) fn load_projectile_catalog(
         }
         new.sort_unstable();
         for p in new {
-            if let Some(a) = tags
-                .tag(*b"proj", p)
-                .filter(|d| d.len() >= 0x7c)
-                .and_then(|d| tag_ref(&d, 0x78))
-            {
-                catalog_artifact(&mut roots, a, gameplay, tags);
+            if let Some(d) = tags.tag(*b"proj", p) {
+                if d.len() >= 0x7c
+                    && let Some(a) = tag_ref(&d, 0x78)
+                {
+                    catalog_artifact(&mut roots, a, gameplay, tags);
+                }
+                if d.len() >= 0x94
+                    && let Some(unit_id) = tag_ref(&d, 0x90)
+                    && let Some(unit) = tags.tag(*b"unit", unit_id).filter(|u| u.len() >= 8)
+                {
+                    catalog_monster(&mut roots, fourcc(&unit, 0), tags);
+                }
             }
         }
     }
@@ -862,6 +924,28 @@ pub(super) fn load_projectile_catalog(
         &INTERNAL_PROJECTILES,
         &INTERNAL_PROJECTILE_GROUPS,
     );
+    catalog.collection_table0 = collection_table0_load_order(
+        mesh,
+        mesh_data,
+        actions,
+        tags,
+        gameplay,
+        &teams,
+        &INTERNAL_PROJECTILES,
+        &INTERNAL_PROJECTILE_GROUPS,
+    );
+    world.collection_table0_cores.clear();
+    world.collection_table0_raw.clear();
+    for (&collection, &owner) in &catalog.collection_table0 {
+        match owner {
+            crate::projectile_groups::CollectionTable0::Core(core) => {
+                world.collection_table0_cores.insert(collection, core);
+            }
+            crate::projectile_groups::CollectionTable0::Raw => {
+                world.collection_table0_raw.insert(collection);
+            }
+        }
+    }
     world.catalog = catalog;
 }
 
@@ -937,4 +1021,679 @@ pub(super) fn catalog_artifact(
         catalog_monster(roots, m, tags);
     }
     roots.projectiles.extend(tag_ref(&arti, 0x58));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Table0Class {
+    Media,
+    Group,
+    Projectile,
+    Artifact,
+    Monster,
+    Unit,
+    Scenery,
+    Core,
+    LocalGroup,
+    MeshEffect,
+    Lightning,
+    Particle,
+    Model,
+    Geometry,
+    Connector,
+}
+
+impl Table0Class {
+    fn group(self) -> ([u8; 4], usize) {
+        match self {
+            Self::Media => (*b"medi", 0x58),
+            Self::Group => (
+                *b"prgr",
+                mandrake_tag::projectile::PROJECTILE_GROUP_DEFINITION_SIZE,
+            ),
+            Self::Projectile => (
+                *b"proj",
+                mandrake_tag::projectile::PROJECTILE_DEFINITION_SIZE,
+            ),
+            Self::Artifact => (*b"arti", 0xa8),
+            Self::Monster => (*b"mons", 0x224),
+            Self::Unit => (*b"unit", 8),
+            Self::Scenery => (*b"scen", 0x20),
+            Self::Core => (*b"core", 8),
+            Self::LocalGroup => (*b"lpgr", 8),
+            Self::MeshEffect => (*b"meef", 0x14),
+            Self::Lightning => (*b"ligh", 8),
+            Self::Particle => (*b"part", 8),
+            Self::Model => (*b"mode", 8),
+            Self::Geometry => (*b"geom", 8),
+            Self::Connector => (*b"conn", 8),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Table0WalkState {
+    Loaded,
+    Failed,
+}
+
+fn table0_word(d: &[u8], o: usize) -> u32 {
+    d.get(o..o + 4)
+        .map_or(u32::MAX, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn table0_tag(v: u32) -> FourCC {
+    FourCC::new(v.to_be_bytes())
+}
+
+fn table0_named(v: u32) -> Option<FourCC> {
+    (v != u32::MAX).then(|| table0_tag(v))
+}
+
+fn table0_named_nonzero(v: u32) -> Option<FourCC> {
+    (v != u32::MAX && v != 0).then(|| table0_tag(v))
+}
+
+struct Table0Walk<'a> {
+    tags: &'a dyn TagSource,
+    gameplay: i32,
+    state: HashMap<(Table0Class, FourCC), Table0WalkState>,
+    table0: crate::entities::TagIdMap<crate::projectile_groups::CollectionTable0>,
+}
+
+impl Table0Walk<'_> {
+    fn load(&mut self, class: Table0Class, id: FourCC) -> bool {
+        match self.state.get(&(class, id)) {
+            Some(Table0WalkState::Loaded) => return true,
+            Some(Table0WalkState::Failed) => return false,
+            None => {}
+        }
+        let (group, size) = class.group();
+        let Some(d) = self.tags.tag(group, id).filter(|d| d.len() >= size) else {
+            return false;
+        };
+        self.state.insert((class, id), Table0WalkState::Loaded);
+        let ok = match class {
+            Table0Class::Media => self.media(&d),
+            Table0Class::Group => self.group(&d),
+            Table0Class::Projectile => self.projectile(&d),
+            Table0Class::Artifact => self.artifact(&d),
+            Table0Class::Monster => self.monster(&d),
+            Table0Class::Unit => self.unit(&d),
+            Table0Class::Scenery => self.scenery(&d),
+            Table0Class::Core => self.core(id, &d),
+            Table0Class::LocalGroup => {
+                self.optional(Table0Class::Core, table0_named(table0_word(&d, 4)))
+            }
+            Table0Class::MeshEffect => {
+                self.optional(Table0Class::Core, table0_named(table0_word(&d, 0x10)))
+            }
+            Table0Class::Lightning => {
+                self.optional(Table0Class::Core, table0_named(table0_word(&d, 4)))
+            }
+            Table0Class::Particle => self.particle(&d),
+            Table0Class::Model => {
+                self.optional(Table0Class::Geometry, table0_named(table0_word(&d, 4)))
+            }
+            Table0Class::Geometry => {
+                self.optional(Table0Class::Core, table0_named(table0_word(&d, 4)))
+            }
+            Table0Class::Connector => {
+                self.optional(Table0Class::Core, table0_named(table0_word(&d, 4)))
+            }
+        };
+        if !ok {
+            self.state.insert((class, id), Table0WalkState::Failed);
+        }
+        ok
+    }
+
+    fn optional(&mut self, class: Table0Class, id: Option<FourCC>) -> bool {
+        id.is_none_or(|id| self.load(class, id))
+    }
+
+    fn present(&self, group: [u8; 4], id: Option<FourCC>) -> bool {
+        id.is_none_or(|id| self.tags.tag(group, id).is_some())
+    }
+
+    fn core(&mut self, id: FourCC, d: &[u8]) -> bool {
+        let coll = table0_tag(table0_word(d, 0));
+        let perm_count = d.get(4..6).map_or(0, |b| i16::from_be_bytes([b[0], b[1]]));
+        if perm_count <= 0 || self.tags.tag(*b".256", coll).is_none() {
+            return false;
+        }
+        self.table0
+            .entry(coll)
+            .or_insert(crate::projectile_groups::CollectionTable0::Core(id));
+        true
+    }
+
+    fn media(&mut self, d: &[u8]) -> bool {
+        let Some(core) = table0_named(table0_word(d, 4)) else {
+            return false;
+        };
+        if !self.load(Table0Class::Core, core) {
+            return false;
+        }
+        let mut ok = true;
+        for k in 0..mandrake_tag::media::MEDIA_PROJECTILE_GROUP_COUNT {
+            ok &= self.optional(
+                Table0Class::Group,
+                table0_named(table0_word(d, 0x18 + 4 * k)),
+            );
+        }
+        ok & self.optional(
+            Table0Class::LocalGroup,
+            table0_named_nonzero(table0_word(d, 0x64)),
+        )
+    }
+
+    fn particle(&mut self, d: &[u8]) -> bool {
+        let Some(core) = table0_named(table0_word(d, 4)) else {
+            return false;
+        };
+        if !self.load(Table0Class::Core, core) {
+            return false;
+        }
+        self.optional(
+            Table0Class::LocalGroup,
+            table0_named_nonzero(table0_word(d, 0x58)),
+        )
+    }
+
+    fn group(&mut self, d: &[u8]) -> bool {
+        let meef_ok = self.optional(
+            Table0Class::MeshEffect,
+            table0_named_nonzero(table0_word(d, 0x08)),
+        );
+        let lpgr_ok = self.optional(
+            Table0Class::LocalGroup,
+            table0_named_nonzero(table0_word(d, 0x10)),
+        );
+        if !meef_ok || !lpgr_ok {
+            return false;
+        }
+        let count = d
+            .get(4..6)
+            .map_or(0, |b| i16::from_be_bytes([b[0], b[1]]))
+            .max(0) as usize;
+        for k in 0..count.min(d.len().saturating_sub(0x20) / 0x20) {
+            if !self.load(
+                Table0Class::Projectile,
+                table0_tag(table0_word(d, 0x20 + 0x20 * k)),
+            ) {
+                return false;
+            }
+            self.optional(
+                Table0Class::Projectile,
+                table0_named_nonzero(table0_word(d, 0x38 + 0x20 * k)),
+            );
+        }
+        true
+    }
+
+    fn projectile(&mut self, d: &[u8]) -> bool {
+        if !self.present(*b"obje", Some(table0_tag(table0_word(d, 0x1c)))) {
+            return false;
+        }
+        let flags = table0_word(d, 0);
+        if let Some(coll) = table0_named(table0_word(d, 4))
+            && self.tags.tag(*b".256", coll).is_some()
+            && flags & 1 == 0
+        {
+            self.table0
+                .entry(coll)
+                .or_insert(crate::projectile_groups::CollectionTable0::Raw);
+        }
+        let mut ok = true;
+        if flags & 0x0100_0000 != 0 {
+            ok &= self.optional(Table0Class::Lightning, table0_named(table0_word(d, 0x34)));
+        }
+        ok &= self.optional(Table0Class::Projectile, table0_named(table0_word(d, 0x14)));
+        ok &= self.optional(Table0Class::Group, table0_named(table0_word(d, 0x10)));
+        ok &= self.optional(
+            Table0Class::Artifact,
+            table0_named_nonzero(table0_word(d, 0x78)),
+        );
+        ok &= self.optional(Table0Class::Projectile, table0_named(table0_word(d, 0x5c)));
+        ok &= self.optional(Table0Class::Group, table0_named(table0_word(d, 0x60)));
+        ok &= self.optional(
+            Table0Class::Group,
+            table0_named_nonzero(table0_word(d, 0x7c)),
+        );
+        ok &= self.optional(
+            Table0Class::Group,
+            table0_named_nonzero(table0_word(d, 0x80)),
+        );
+        ok & self.optional(
+            Table0Class::LocalGroup,
+            table0_named_nonzero(table0_word(d, 0x88)),
+        )
+    }
+
+    fn artifact(&mut self, d: &[u8]) -> bool {
+        let flags = table0_word(d, 0);
+        let new = self.gameplay >= 0x6b9;
+        if new && flags & 0x2_0000 != 0 {
+            for at in [0x1c, 0x20, 0x24, 0x28] {
+                if !self.optional(
+                    Table0Class::Projectile,
+                    table0_named_nonzero(table0_word(d, at)),
+                ) {
+                    return false;
+                }
+            }
+        }
+        if flags & 4 != 0
+            && let Some(m) = table0_named(table0_word(d, 0x98))
+        {
+            let mut monster = m;
+            if new && flags & 0x8_0000 != 0 && self.load(Table0Class::Unit, m) {
+                let (group, _) = Table0Class::Unit.group();
+                if let Some(u) = self.tags.tag(group, m) {
+                    monster = table0_tag(table0_word(&u, 0));
+                }
+            }
+            self.load(Table0Class::Monster, monster);
+        }
+        if flags & 0x100 != 0
+            && self.gameplay > game_options::GAMEPLAY_1_5_1
+            && let Some(m) = table0_named(table0_word(d, 0x04))
+        {
+            self.load(Table0Class::Monster, m);
+        }
+        self.optional(Table0Class::Projectile, table0_named(table0_word(d, 0x58)))
+    }
+
+    fn monster(&mut self, d: &[u8]) -> bool {
+        let attacks = d
+            .get(0x88..0x8a)
+            .map_or(0, |b| i16::from_be_bytes([b[0], b[1]]))
+            .clamp(0, 4) as usize;
+        for k in 0..attacks {
+            if !self.optional(
+                Table0Class::Projectile,
+                table0_named(table0_word(d, 0x8c + 0x40 * k + 4)),
+            ) {
+                return false;
+            }
+        }
+        let chain = [
+            (Table0Class::Group, table0_named(table0_word(d, 0x194))),
+            (Table0Class::Group, table0_named(table0_word(d, 0x1a4))),
+            (Table0Class::Group, table0_named(table0_word(d, 0x3c))),
+            (Table0Class::Group, table0_named(table0_word(d, 0x1a0))),
+            (Table0Class::Group, table0_named(table0_word(d, 0x1e8))),
+            (Table0Class::Group, table0_named(table0_word(d, 0x1e4))),
+            (
+                Table0Class::Group,
+                table0_named_nonzero(table0_word(d, 0x204)),
+            ),
+            (
+                Table0Class::Group,
+                table0_named_nonzero(table0_word(d, 0x210)),
+            ),
+            (
+                Table0Class::Group,
+                table0_named_nonzero(table0_word(d, 0x220)),
+            ),
+            (Table0Class::Projectile, table0_named(table0_word(d, 0x1ec))),
+            (
+                Table0Class::LocalGroup,
+                table0_named_nonzero(table0_word(d, 0x208)),
+            ),
+        ];
+        chain.into_iter().all(|(c, id)| self.optional(c, id))
+    }
+
+    fn unit(&mut self, d: &[u8]) -> bool {
+        let mons_ok = self.load(Table0Class::Monster, table0_tag(table0_word(d, 0)));
+        let core_ok = self.load(Table0Class::Core, table0_tag(table0_word(d, 4)));
+        mons_ok && core_ok
+    }
+
+    fn scenery(&mut self, d: &[u8]) -> bool {
+        let obje_ok = self.present(*b"obje", table0_named(table0_word(d, 8)));
+        let core_ok =
+            table0_named(table0_word(d, 4)).is_some_and(|c| self.load(Table0Class::Core, c));
+        if !obje_ok || !core_ok {
+            return false;
+        }
+        let mut ok = self.optional(Table0Class::Projectile, table0_named(table0_word(d, 0x0c)));
+        ok &= self.optional(Table0Class::Group, table0_named(table0_word(d, 0x18)));
+        ok & self.optional(Table0Class::Group, table0_named(table0_word(d, 0x1c)))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collection_table0_load_order(
+    mesh: &MeshTag,
+    mesh_data: &[u8],
+    actions: Option<&MeshMapActions>,
+    tags: &dyn TagSource,
+    gameplay: i32,
+    player_teams: &[i16],
+    internal_projectiles: &[[u8; 4]],
+    internal_groups: &[[u8; 4]],
+) -> crate::entities::TagIdMap<crate::projectile_groups::CollectionTable0> {
+    let mut w = Table0Walk {
+        tags,
+        gameplay,
+        state: HashMap::new(),
+        table0: Default::default(),
+    };
+    w.optional(
+        Table0Class::Media,
+        table0_named(u32::from_be_bytes(mesh.media_tag.0)),
+    );
+    for &p in internal_projectiles {
+        w.optional(Table0Class::Projectile, table0_named(u32::from_be_bytes(p)));
+    }
+    for &g in internal_groups {
+        w.optional(Table0Class::Group, table0_named(u32::from_be_bytes(g)));
+    }
+    for p in actions
+        .iter()
+        .flat_map(|a| &a.actions)
+        .flat_map(|r| &r.parameters)
+    {
+        let class = match p.kind {
+            9 => Table0Class::Group,
+            12 => Table0Class::Projectile,
+            _ => continue,
+        };
+        for &v in &p.values {
+            w.optional(class, table0_named(v as u32));
+        }
+    }
+    if mesh_data.get(0x4f).is_some_and(|&b| b & 1 != 0) {
+        w.load(Table0Class::LocalGroup, FourCC::new(*b"smff"));
+        w.load(Table0Class::LocalGroup, FourCC::new(*b"fire"));
+    }
+    w.optional(
+        Table0Class::Particle,
+        table0_named_nonzero(table0_word(mesh_data, 0x50)),
+    );
+    for kind in [1, 3, 6, 9, 10] {
+        for e in mesh.palettes.iter().filter(|e| e.marker_type == kind) {
+            match kind {
+                1 => {
+                    w.load(Table0Class::Scenery, e.tag_id);
+                }
+                3 => {
+                    let team = e.team_index();
+                    let loaded = e.flags & 0x10 != 0
+                        || (team != -1
+                            && (gameplay > game_options::GAMEPLAY_1_7_2
+                                || player_teams.contains(&team)));
+                    if loaded {
+                        w.load(Table0Class::Unit, e.tag_id);
+                    }
+                }
+                6 => {
+                    w.load(Table0Class::Model, e.tag_id);
+                }
+                9 => {
+                    w.load(Table0Class::Projectile, e.tag_id);
+                }
+                _ => {
+                    w.load(Table0Class::LocalGroup, e.tag_id);
+                }
+            }
+        }
+    }
+    w.optional(
+        Table0Class::Connector,
+        table0_named_nonzero(table0_word(mesh_data, 0x48)),
+    );
+    w.table0
+}
+
+#[cfg(test)]
+mod table0_tests {
+    use super::*;
+    use crate::projectile_groups::CollectionTable0;
+    use mandrake_tag::mesh::{LandscapeShading, MarkerPaletteEntry};
+
+    #[derive(Default)]
+    struct MemTags(HashMap<([u8; 4], FourCC), Vec<u8>>);
+
+    impl MemTags {
+        fn insert(&mut self, group: [u8; 4], id: [u8; 4], data: Vec<u8>) {
+            self.0.insert((group, FourCC::new(id)), data);
+        }
+    }
+
+    impl TagSource for MemTags {
+        fn tag(&self, group: [u8; 4], id: FourCC) -> Option<Vec<u8>> {
+            self.0.get(&(group, id)).cloned()
+        }
+    }
+
+    fn write_fourcc(buf: &mut [u8], off: usize, tag: [u8; 4]) {
+        buf[off..off + 4].copy_from_slice(&tag);
+    }
+
+    fn make_core(coll: [u8; 4], perms: i16) -> Vec<u8> {
+        let mut d = vec![0u8; 0x180];
+        write_fourcc(&mut d, 0, coll);
+        d[4..6].copy_from_slice(&perms.to_be_bytes());
+        d
+    }
+
+    fn make_lpgr(core: [u8; 4]) -> Vec<u8> {
+        let mut d = vec![0u8; 0x80];
+        write_fourcc(&mut d, 4, core);
+        d
+    }
+
+    fn make_proj(flags: u32, coll: [u8; 4], obje: [u8; 4]) -> Vec<u8> {
+        let mut d = vec![0xffu8; mandrake_tag::projectile::PROJECTILE_DEFINITION_SIZE];
+        d[0..4].copy_from_slice(&flags.to_be_bytes());
+        write_fourcc(&mut d, 4, coll);
+        write_fourcc(&mut d, 0x1c, obje);
+        d
+    }
+
+    fn make_prgr(lpgr: Option<[u8; 4]>, parts: &[[u8; 4]]) -> Vec<u8> {
+        let mut d = vec![
+            0xffu8;
+            mandrake_tag::projectile::PROJECTILE_GROUP_DEFINITION_SIZE
+                + parts.len() * 0x20
+        ];
+        d[4..6].copy_from_slice(&(parts.len() as i16).to_be_bytes());
+        if let Some(l) = lpgr {
+            write_fourcc(&mut d, 0x10, l);
+        }
+        for (i, &p) in parts.iter().enumerate() {
+            write_fourcc(&mut d, 0x20 + i * 0x20, p);
+        }
+        d
+    }
+
+    fn make_scen(core: [u8; 4], obje: [u8; 4], prgr2: Option<[u8; 4]>) -> Vec<u8> {
+        let mut d = vec![0xffu8; 0x80];
+        d[0..4].copy_from_slice(&0u32.to_be_bytes());
+        write_fourcc(&mut d, 4, core);
+        write_fourcc(&mut d, 8, obje);
+        if let Some(g) = prgr2 {
+            write_fourcc(&mut d, 0x1c, g);
+        }
+        d
+    }
+
+    fn make_mons(attacks: &[[u8; 4]], death_group: Option<[u8; 4]>) -> Vec<u8> {
+        let mut d = vec![0xffu8; 0x224];
+        d[0x88..0x8a].copy_from_slice(&(attacks.len() as i16).to_be_bytes());
+        for (k, &proj) in attacks.iter().enumerate() {
+            write_fourcc(&mut d, 0x8c + 0x40 * k + 4, proj);
+        }
+        if let Some(g) = death_group {
+            write_fourcc(&mut d, 0x194, g);
+        }
+        d
+    }
+
+    fn make_unit(mons: [u8; 4], core: [u8; 4]) -> Vec<u8> {
+        let mut d = vec![0u8; 0x80];
+        write_fourcc(&mut d, 0, mons);
+        write_fourcc(&mut d, 4, core);
+        d
+    }
+
+    fn empty_mesh(palettes: Vec<MarkerPaletteEntry>) -> MeshTag {
+        MeshTag {
+            mesh_id: FourCC::new(*b"test"),
+            landscape_tag: FourCC::new(*b"land"),
+            media_tag: FourCC::new([0xff; 4]),
+            submesh_w: 1,
+            submesh_h: 1,
+            cell_width: 1,
+            cell_height: 1,
+            total_cells: 0,
+            mesh_offset: 0,
+            mesh_size: 0,
+            cells: Vec::new(),
+            palette_count: palettes.len() as u32,
+            palette_offset: 0,
+            marker_count: 0,
+            marker_offset: 0,
+            palettes,
+            markers: Vec::new(),
+            string_list_tag: None,
+            overhead_tag: None,
+            pregame_story_tag: None,
+            postgame_tag: None,
+            next_mesh_id: None,
+            landscape_shading: LandscapeShading::default(),
+            reverb: None,
+        }
+    }
+
+    fn palette(
+        marker_type: i16,
+        flags: i16,
+        tag_id: [u8; 4],
+        team_index: i16,
+    ) -> MarkerPaletteEntry {
+        let mut user_data = [0u8; 24];
+        user_data[0..2].copy_from_slice(&team_index.to_be_bytes());
+        MarkerPaletteEntry {
+            marker_type,
+            flags,
+            tag_id: FourCC::new(tag_id),
+            user_data,
+        }
+    }
+
+    #[test]
+    fn lpgr_core_owns_table0_for_f1_debris() {
+        let mut tags = MemTags::default();
+        tags.insert(*b"obje", *b"obj0", vec![0u8; 0x40]);
+        tags.insert(*b".256", *b"M&bs", vec![0u8; 8]);
+        tags.insert(*b".256", *b"MMTD", vec![0u8; 8]);
+        tags.insert(*b"core", *b"m&cb", make_core(*b"M&bs", 5));
+        tags.insert(*b"core", *b"mmtd", make_core(*b"MMTD", 4));
+        tags.insert(*b"lpgr", *b"mmbt", make_lpgr(*b"mmtd"));
+        tags.insert(*b"proj", *b"mmtl", make_proj(0x4a01, *b"MMTD", *b"obj0"));
+        tags.insert(*b"proj", *b"mmtb", make_proj(0x4a01, *b"MMTD", *b"obj0"));
+        tags.insert(*b"prgr", *b"mmbf", make_prgr(None, &[*b"mmtl"]));
+        tags.insert(
+            *b"prgr",
+            *b"mmtf",
+            make_prgr(Some(*b"mmbt"), &[*b"mmtl", *b"mmtb"]),
+        );
+        tags.insert(
+            *b"scen",
+            *b"m&b3",
+            make_scen(*b"m&cb", *b"obj0", Some(*b"mmbf")),
+        );
+        tags.insert(
+            *b"scen",
+            *b"m&t0",
+            make_scen(*b"m&cb", *b"obj0", Some(*b"mmtf")),
+        );
+
+        let mesh = empty_mesh(vec![palette(1, 0, *b"m&b3", 0), palette(1, 0, *b"m&t0", 0)]);
+        let table0 = collection_table0_load_order(
+            &mesh,
+            &[],
+            None,
+            &tags,
+            game_options::GAMEPLAY_1_8_5,
+            &[0],
+            &[],
+            &[],
+        );
+
+        assert_eq!(
+            table0.get(&FourCC::new(*b"M&bs")),
+            Some(&CollectionTable0::Core(FourCC::new(*b"m&cb")))
+        );
+        assert_eq!(
+            table0.get(&FourCC::new(*b"MMTD")),
+            Some(&CollectionTable0::Core(FourCC::new(*b"mmtd")))
+        );
+    }
+
+    #[test]
+    fn proj_f1_clear_before_core_claims_raw_table0() {
+        let mut tags = MemTags::default();
+        tags.insert(*b"obje", *b"obj0", vec![0u8; 0x40]);
+        for c in [*b"ouks", *b"arch", *b"wam2"] {
+            tags.insert(*b".256", c, vec![0u8; 8]);
+        }
+        tags.insert(*b"core", *b"ouks", make_core(*b"ouks", 1));
+        tags.insert(*b"core", *b"arch", make_core(*b"arch", 3));
+        tags.insert(*b"core", *b"wam1", make_core(*b"wam2", 3));
+
+        tags.insert(*b"proj", *b"04dl", make_proj(0, *b"ouks", *b"obj0"));
+        tags.insert(*b"scen", *b"sc01", make_scen(*b"ouks", *b"obj0", None));
+
+        tags.insert(*b"proj", *b"arow", make_proj(0, *b"arch", *b"obj0"));
+        tags.insert(*b"mons", *b"arch", make_mons(&[*b"arow"], None));
+        tags.insert(*b"unit", *b"arch", make_unit(*b"arch", *b"arch"));
+
+        tags.insert(*b"proj", *b"wbd0", make_proj(1, *b"wam2", *b"obj0"));
+        tags.insert(*b"prgr", *b"wdet", make_prgr(None, &[*b"wbd0"]));
+        tags.insert(*b"mons", *b"wam1", make_mons(&[], Some(*b"wdet")));
+        tags.insert(*b"unit", *b"wam1", make_unit(*b"wam1", *b"wam1"));
+
+        let mesh = empty_mesh(vec![
+            palette(1, 0, *b"sc01", 0),
+            palette(3, 0, *b"arch", 0),
+            palette(3, 0, *b"wam1", 0),
+        ]);
+        let table0 = collection_table0_load_order(
+            &mesh,
+            &[],
+            None,
+            &tags,
+            game_options::GAMEPLAY_1_8_5,
+            &[0],
+            &[*b"04dl"],
+            &[],
+        );
+
+        assert_eq!(
+            table0.get(&FourCC::new(*b"ouks")),
+            Some(&CollectionTable0::Raw)
+        );
+        assert_eq!(
+            table0.get(&FourCC::new(*b"arch")),
+            Some(&CollectionTable0::Raw)
+        );
+        assert_eq!(
+            table0.get(&FourCC::new(*b"wam2")),
+            Some(&CollectionTable0::Core(FourCC::new(*b"wam1")))
+        );
+
+        let mut world = EngineWorld::default();
+        world.collection_table0_raw.insert(FourCC::new(*b"ouks"));
+        world.record_collection_table0_core(FourCC::new(*b"ouks"), FourCC::new(*b"ouks"));
+        assert_eq!(world.collection_core(FourCC::new(*b"ouks")), None);
+        assert_eq!(
+            world.collection_table0(FourCC::new(*b"ouks")),
+            Some(CollectionTable0::Raw)
+        );
+    }
 }

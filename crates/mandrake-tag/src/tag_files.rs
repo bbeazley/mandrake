@@ -66,6 +66,7 @@ pub const TYPE_PATCH: i16 = 2;
 pub const TYPE_PLUGIN: i16 = 1;
 
 pub const TYPE_INTERFACE: i16 = 5;
+pub const TYPE_ADDON: i16 = crate::tagset::TYPE_6;
 pub const INTERFACE_800X600: &str = "Myth II Interface (800x600)";
 
 #[derive(Debug, Clone, Default)]
@@ -264,6 +265,61 @@ pub fn interface_plugins(game_dir: &Path) -> Vec<String> {
     names
 }
 
+pub fn order_addon_tag_files(installed: &[TagFileHead]) -> Vec<PathBuf> {
+    let mut addons: Vec<&TagFileHead> = installed
+        .iter()
+        .filter(|f| {
+            f.header.r#type == TYPE_ADDON && u32::from_be_bytes(f.header.checksum) != u32::MAX
+        })
+        .collect();
+    addons.sort_by(|a, b| {
+        (a.header.version as i16)
+            .cmp(&(b.header.version as i16))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    addons.into_iter().map(|f| f.path.clone()).collect()
+}
+
+pub fn addon_tag_files(game_dir: &Path) -> Vec<PathBuf> {
+    let installed: Vec<TagFileHead> = list_dir(&game_dir.join("plugins"))
+        .into_iter()
+        .filter(|p| is_file(p))
+        .filter_map(|path| {
+            Some(TagFileHead {
+                name: plugin_name(&path)?,
+                header: header(&path)?,
+                path,
+            })
+        })
+        .collect();
+    order_addon_tag_files(&installed)
+}
+
+pub fn find_addon_tag(
+    game_dir: &Path,
+    group: mandrake_common::FourCC,
+    id: mandrake_common::FourCC,
+) -> Option<(String, Vec<u8>)> {
+    let vfs = mandrake_common::game_vfs();
+    for path in addon_tag_files(game_dir).into_iter().rev() {
+        let Ok(archive) = crate::archive::TagArchive::open(vfs, &path.to_string_lossy()) else {
+            continue;
+        };
+        if let Some(entry) = archive.find_tag_by_id(group, id)
+            && let Ok(data) = archive.get_tag_data(entry)
+        {
+            let name = plugin_name(&path).unwrap_or_default();
+            return Some((name, data));
+        }
+    }
+    None
+}
+
 pub fn engine_interface_tag_files(game_dir: &Path, plugins: &[&str]) -> EngineTagFiles {
     engine_tag_files(game_dir, plugins).with_international(game_dir)
 }
@@ -314,10 +370,13 @@ impl TagLookup {
     }
 
     pub fn open(files: &EngineTagFiles) -> Self {
+        Self::open_paths(&files.paths)
+    }
+
+    pub fn open_paths(paths: &[PathBuf]) -> Self {
         let vfs = mandrake_common::game_vfs();
         Self {
-            archives: files
-                .paths
+            archives: paths
                 .iter()
                 .filter_map(|p| crate::archive::TagArchive::open(vfs, &p.to_string_lossy()).ok())
                 .collect(),
@@ -623,5 +682,141 @@ mod order_tests {
         let files = order_engine_tag_files(&tag_file, &installed, &["Gone"], "x");
         assert_eq!(files.missing_plugins, ["Gone"]);
         assert_eq!(files.missing_patches, ["Patch 1.2"]);
+    }
+
+    #[test]
+    fn addon_tag_files_order_by_signed_version_then_name_and_skip_invalid_checksum() {
+        let mut invalid = head("Corrupt Addon", TYPE_ADDON, 200);
+        invalid.header.checksum = [0xff; 4];
+
+        let installed = vec![
+            head("Magma - HD Megapack 1of2", TYPE_ADDON, 101),
+            head("Jon God's Casual Formations", TYPE_ADDON, 100),
+            head("Asmo's Competitive Formations", TYPE_ADDON, 100),
+            head("Patch Templates", TYPE_ADDON, 8),
+            head("Might & Magic - Detail Textures", TYPE_ADDON, 0),
+            head("Legacy Negative", TYPE_ADDON, (-1i16) as u16),
+            head("Regular Mod", TYPE_PLUGIN, 100),
+            head("Patch 1.5", TYPE_PATCH, 5),
+            invalid,
+        ];
+
+        let got: Vec<String> = order_addon_tag_files(&installed)
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "plugins/Legacy Negative",
+                "plugins/Might & Magic - Detail Textures",
+                "plugins/Patch Templates",
+                "plugins/Asmo's Competitive Formations",
+                "plugins/Jon God's Casual Formations",
+                "plugins/Magma - HD Megapack 1of2",
+            ]
+        );
+    }
+
+    fn write_type6_plugin(
+        path: &Path,
+        name: &str,
+        version: u16,
+        group: [u8; 4],
+        id: [u8; 4],
+        payload: &[u8],
+    ) {
+        let tag_offset = (SBMonoHeader::SIZE + crate::header::SBTagHeader::SIZE) as u32;
+        let total_size = tag_offset + payload.len() as u32;
+        let mono = SBMonoHeader {
+            r#type: TYPE_ADDON,
+            version,
+            name: crate::header::encode_c_string::<32>(name),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 1,
+            checksum: [0x12, 0x34, 0x56, 0x78],
+            flags: 0,
+            size: total_size,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_DNG2,
+        };
+        let tag = crate::header::SBTagHeader {
+            identifier: 0,
+            flags: 0,
+            tag_type_idx: 0,
+            name: crate::header::encode_c_string::<32>("internal formations"),
+            tag_type: mandrake_common::FourCC::new(group),
+            tag_id: mandrake_common::FourCC::new(id),
+            tag_data_offset: tag_offset as i32,
+            tag_data_size: payload.len() as i32,
+            user_data: u32::MAX,
+            version: 1,
+            destination: 0,
+            owner_index: -1,
+            signature: crate::header::SBTagHeader::SIGNATURE,
+        };
+        let mut bytes = Vec::with_capacity(total_size as usize);
+        mono.write(&mut bytes).unwrap();
+        tag.write(&mut bytes).unwrap();
+        bytes.extend_from_slice(payload);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn find_addon_tag_reads_highest_version_formation_and_obpc_tags() {
+        let dir = std::env::temp_dir().join(format!("mandrake-tag-addons-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+
+        let low_form = [0x11u8; 40];
+        let asmo_form: [u8; 40] = [
+            0x00, 0x1e, 0x01, 0x33, 0x00, 0x08, 0x02, 0x66, 0x00, 0x08, 0x04, 0x00, 0x00, 0x1e,
+            0x06, 0x00, 0x01, 0x00, 0x04, 0x00, 0x01, 0x80, 0x06, 0x00, 0x01, 0x9a, 0x40, 0x00,
+            0x80, 0x00, 0x03, 0x00, 0x01, 0xcd, 0x01, 0xcd, 0x01, 0x9a, 0x00, 0x00,
+        ];
+        let obpc_data = [0x42u8; 256];
+
+        write_type6_plugin(
+            &dir.join("plugins/Patch Templates"),
+            "Patch Templates",
+            8,
+            *b"form",
+            *b"info",
+            &low_form,
+        );
+        write_type6_plugin(
+            &dir.join("plugins/Asmo's Competitive Formations"),
+            "Asmo's Competitive Formations",
+            100,
+            *b"form",
+            *b"info",
+            &asmo_form,
+        );
+        write_type6_plugin(
+            &dir.join("plugins/Modern Camera Addon"),
+            "Modern Camera Addon",
+            100,
+            *b"obpc",
+            *b"obpc",
+            &obpc_data,
+        );
+
+        let fc = |s: &[u8; 4]| mandrake_common::FourCC::new(*s);
+        assert_eq!(
+            find_addon_tag(&dir, fc(b"form"), fc(b"info")),
+            Some((
+                "Asmo's Competitive Formations".to_owned(),
+                asmo_form.to_vec()
+            ))
+        );
+        assert_eq!(
+            find_addon_tag(&dir, fc(b"obpc"), fc(b"obpc")),
+            Some(("Modern Camera Addon".to_owned(), obpc_data.to_vec()))
+        );
+        assert_eq!(find_addon_tag(&dir, fc(b"mesh"), fc(b"00tm")), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

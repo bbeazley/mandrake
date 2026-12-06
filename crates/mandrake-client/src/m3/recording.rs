@@ -406,11 +406,13 @@ impl M3LiveRecorder {
         }
     }
 
-    pub(super) fn write_last_recording(&mut self, end_tick: u32, thumbnail: Option<M3Thumbnail>) {
+    pub(super) fn write_last_recording(
+        &mut self,
+        end_tick: u32,
+        thumbnail: Option<M3Thumbnail>,
+    ) -> Option<PathBuf> {
         self.join_pending_write();
-        let Some(dir) = self.last_recording_dir.as_deref() else {
-            return;
-        };
+        let dir = self.last_recording_dir.as_deref()?;
         let rec = self.snapshot_recording(end_tick, thumbnail);
         match crate::m3_menu::write_m3_last_recording(dir, &rec) {
             Ok(path) => {
@@ -419,9 +421,11 @@ impl M3LiveRecorder {
                     "Myth III recording: wrote {} at tick {end_tick}",
                     path.display()
                 );
+                Some(path)
             }
             Err(e) => {
                 warn!("Myth III recording: failed to write Last Recording: {e}");
+                None
             }
         }
     }

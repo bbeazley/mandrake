@@ -303,3 +303,36 @@ fn the_tutorial_cant_be_saved() {
     assert!(prompt(&s).is_none());
     assert_eq!(TUTORIAL, mandrake_session::rules::TUTORIAL);
 }
+
+#[test]
+fn loaded_plugin_save_carries_art_plugins_into_postgame() {
+    use mandrake_session::films::FilmPlugin;
+
+    let mut plugin_save = save("Enroth Save", 420);
+    plugin_save.game.plugins = vec![FilmPlugin {
+        checksum: 0x1234,
+        name: "Might & Magic - DATA".to_owned(),
+    }];
+    let saves = SaveFolder {
+        saves: vec![plugin_save],
+        any: true,
+        new_name: text("New Saved Game"),
+    };
+
+    let mut s = Session::new(catalog(), progress());
+    s.game_event(GameEvent::SavesListed(saves.clone()));
+    s.act(Action::OpenSavedGames);
+    answer(&mut s, &saves);
+    s.act(Action::ChooseSave(0));
+    s.act(Action::OpenSave);
+    s.take_requests();
+    s.game_event(GameEvent::Loaded);
+    s.game_event(GameEvent::MapOver {
+        report: report(WIN),
+        veterans: Vec::new(),
+    });
+    let Screen::Postgame(post) = s.screen() else {
+        panic!("expected postgame after loaded save, got {:?}", s.screen());
+    };
+    assert_eq!(post.art_plugins, vec!["Might & Magic - DATA"]);
+}

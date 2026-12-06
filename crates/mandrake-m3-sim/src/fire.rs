@@ -119,6 +119,7 @@ fn tell_nearby_monsters_to_recalculate_paths(
     data: &M3Data,
     objects: &mut [M3Object],
     monsters: &mut [M3Monster],
+    object_grid: Option<&crate::setup::ObjectCellGrid>,
     fx: i32,
     fy: i32,
     burning: bool,
@@ -137,6 +138,58 @@ fn tell_nearby_monsters_to_recalculate_paths(
     let max_y = (fy + 2).clamp(0, h - 1);
     let max_world_x = w * 512 - 1;
     let max_world_y = h * 512 - 1;
+
+    let apply =
+        |objects: &mut [M3Object], monsters: &mut [M3Monster], cy: i32, cx: i32, oi: usize| {
+            if objects[oi].owner_type != 2 {
+                return;
+            }
+            let obj_def = objects[oi]
+                .object_tag
+                .and_then(|t| data.object_defs.get(&t));
+            let fire_mod = obj_def.map_or(0x100i16, |d| d.effect_modifiers[4]);
+            if fire_mod <= 0 {
+                return;
+            }
+            let Some(mi) = objects[oi].owner_index else {
+                return;
+            };
+            if mi >= monsters.len() || !monsters[mi].alive {
+                return;
+            }
+            monsters[mi].flags |= 0x20;
+            if burning
+                && !monsters[mi].has_path
+                && (monsters[mi].flags & 0x8000_0000) == 0
+                && (cx - fx).abs() < 2
+                && (cy - fy).abs() < 2
+            {
+                let dest_x = (objects[oi].x + (cx - fx) * 512).clamp(0, max_world_x);
+                let dest_y = (objects[oi].y + (cy - fy) * 512).clamp(0, max_world_y);
+                if dest_x != objects[oi].x || dest_y != objects[oi].y {
+                    objects[oi].flags &= !0x0080_0000;
+                    monsters[mi].flags = (monsters[mi].flags & 0x7f07_b162) | 0x1022;
+                    monsters[mi].flags2 &= !0x0003_0600;
+                    monsters[mi].attack_target_pos = None;
+                    monsters[mi].guard_pos = None;
+                    monsters[mi].special_requested = false;
+                    monsters[mi].waypoint_count = 1;
+                    monsters[mi].waypoint_index = 0;
+                    monsters[mi].waypoints = vec![[dest_x, dest_y]];
+                }
+            }
+        };
+
+    if let Some(grid) = object_grid.filter(|g| g.is_initialized()) {
+        for cy in min_y..=max_y {
+            for cx in min_x..=max_x {
+                for oi in grid.iter_cell(cx, cy) {
+                    apply(objects, monsters, cy, cx, oi);
+                }
+            }
+        }
+        return;
+    }
 
     let mut candidates: Vec<(i32, i32, u32, usize)> = Vec::new();
     for (oi, o) in objects.iter().enumerate() {
@@ -157,40 +210,7 @@ fn tell_nearby_monsters_to_recalculate_paths(
     });
 
     for (cy, cx, _, oi) in candidates {
-        let obj_def = objects[oi]
-            .object_tag
-            .and_then(|t| data.object_defs.get(&t));
-        let fire_mod = obj_def.map_or(0x100i16, |d| d.effect_modifiers[4]);
-        if fire_mod <= 0 {
-            continue;
-        }
-        let Some(mi) = objects[oi].owner_index else {
-            continue;
-        };
-        if mi >= monsters.len() || !monsters[mi].alive {
-            continue;
-        }
-        monsters[mi].flags |= 0x20;
-        if burning
-            && !monsters[mi].has_path
-            && (monsters[mi].flags & 0x8000_0000) == 0
-            && (cx - fx).abs() < 2
-            && (cy - fy).abs() < 2
-        {
-            let dest_x = (objects[oi].x + (cx - fx) * 512).clamp(0, max_world_x);
-            let dest_y = (objects[oi].y + (cy - fy) * 512).clamp(0, max_world_y);
-            if dest_x != objects[oi].x || dest_y != objects[oi].y {
-                objects[oi].flags &= !0x0080_0000;
-                monsters[mi].flags = (monsters[mi].flags & 0x7f07_b162) | 0x1022;
-                monsters[mi].flags2 &= !0x0003_0600;
-                monsters[mi].attack_target_pos = None;
-                monsters[mi].guard_pos = None;
-                monsters[mi].special_requested = false;
-                monsters[mi].waypoint_count = 1;
-                monsters[mi].waypoint_index = 0;
-                monsters[mi].waypoints = vec![[dest_x, dest_y]];
-            }
-        }
+        apply(objects, monsters, cy, cx, oi);
     }
 }
 
@@ -200,6 +220,7 @@ fn start_fire(
     fire: &mut FireState,
     objects: &mut [M3Object],
     monsters: &mut [M3Monster],
+    object_grid: Option<&crate::setup::ObjectCellGrid>,
     cand: BurnableCandidate,
 ) {
     let w = i32::from(data.mesh.mesh.cell_width);
@@ -229,6 +250,7 @@ fn start_fire(
             data,
             objects,
             monsters,
+            object_grid,
             i32::from(cand.cx),
             i32::from(cand.cy),
             true,
@@ -250,6 +272,20 @@ pub fn try_to_start_fire(
     fire: &mut FireState,
     objects: &mut [M3Object],
     monsters: &mut [M3Monster],
+    owner: FireOwner,
+    cell: [i32; 2],
+) {
+    try_to_start_fire_with_grid(data, rng, fire, objects, monsters, None, owner, cell);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_to_start_fire_with_grid(
+    data: &M3Data,
+    rng: &mut M3Rng,
+    fire: &mut FireState,
+    objects: &mut [M3Object],
+    monsters: &mut [M3Monster],
+    object_grid: Option<&crate::setup::ObjectCellGrid>,
     owner: FireOwner,
     cell: [i32; 2],
 ) {
@@ -276,6 +312,7 @@ pub fn try_to_start_fire(
             fire,
             objects,
             monsters,
+            object_grid,
             BurnableCandidate {
                 cx: cx as i16,
                 cy: cy as i16,
@@ -389,6 +426,7 @@ pub(crate) fn update_fire(ctx: &mut M3SimCtx<'_>, fire: &mut FireState) {
                 ctx.data,
                 ctx.objects,
                 ctx.monsters,
+                ctx.datum_ids.as_deref().map(|d| &d.object_grid),
                 i32::from(cell.cx),
                 i32::from(cell.cy),
                 false,
@@ -399,13 +437,22 @@ pub(crate) fn update_fire(ctx: &mut M3SimCtx<'_>, fire: &mut FireState) {
     }
 
     if spread_tick {
+        let object_grid = ctx.datum_ids.as_deref().map(|d| &d.object_grid);
         for cand in burnable {
             let flags = cell_terrain_flags(ctx.data, i32::from(cand.cx), i32::from(cand.cy));
             let c1 = SPREAD_CHANCE[((flags >> 4) & 0xf) as usize];
             let c2 = SPREAD_CHANCE[(flags & 0xf) as usize];
             let threshold = (u32::from(c1) + u32::from(c2)) >> 1;
             if u32::from(ctx.rng.draw(SITE_SPREAD_FIRE)) <= threshold {
-                start_fire(ctx.data, ctx.rng, fire, ctx.objects, ctx.monsters, cand);
+                start_fire(
+                    ctx.data,
+                    ctx.rng,
+                    fire,
+                    ctx.objects,
+                    ctx.monsters,
+                    object_grid,
+                    cand,
+                );
             }
         }
     }

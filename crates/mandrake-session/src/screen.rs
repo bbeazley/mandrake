@@ -185,6 +185,7 @@ pub struct Narration {
 pub struct Postgame {
     pub report: PostgameReport,
     pub art: Option<FourCC>,
+    pub art_plugins: Vec<String>,
     pub art_sequence: i16,
     pub ambient: Option<FourCC>,
     pub narration_text: Option<FourCC>,

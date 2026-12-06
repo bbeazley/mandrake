@@ -38,10 +38,10 @@ use crate::ui_scale::{UiFilter, UiScale, UiScaleMode};
 
 use super::effects::{M3GroundMarkerKind, M3GroundMarkers, m3_marker_kind_for_slot};
 use super::hud_sync::{
-    END_CELEBRATION_TICKS, M3CasualtyTracker, M3EndGame, M3EntryFade, M3NotificationStrings,
-    M3UnitNameEntry, compose_entry_fade, compute_script_fade, initial_m3_hud_state,
-    load_m3_unit_names, selected_summary_from_snapshot, subtitle_tracker_from_snapshot,
-    team_vitality_pct_from_snapshot, update_hud_units_interpolated_with_set,
+    END_CELEBRATION_TICKS, M3CasualtyTracker, M3EndGame, M3EntryFade, M3HudUnitsSyncCache,
+    M3NotificationStrings, M3UnitNameEntry, compose_entry_fade, compute_script_fade,
+    initial_m3_hud_state, load_m3_unit_names, selected_summary_from_snapshot,
+    subtitle_tracker_from_snapshot, team_vitality_pct_from_snapshot,
 };
 use super::map::{
     M3Map, init_m3_sim_with_veterans, observer_limits, place_camera_at, start_camera,
@@ -230,10 +230,13 @@ pub(super) struct M3WindowApp {
     pub(super) pending_menu_overlay: Option<M3OverlayRequest>,
     pub(super) prev_snapshot: Option<M3SimSnapshot>,
     pub(super) latest_snapshot: Option<M3SimSnapshot>,
+    pub(super) snapshot_rev: u64,
     pub(super) render_alpha: f32,
     pub(super) pending_blood_marks: Vec<mandrake_m3_sim::M3BloodMark>,
     pub(super) pending_ground_stains: Vec<mandrake_m3_sim::M3GroundStain>,
     pub(super) audio: M3AudioPlayer,
+    pub(super) audio_link: Option<AudioLink>,
+    pub(super) volume_adjust: crate::audio_out::VolumeAdjuster,
     pub(super) controls: Controls,
     pub(super) keys: HeldKeys,
     pub(super) caps_lock_key: crate::interface_state::CapsLockKey,
@@ -290,6 +293,7 @@ pub(super) struct M3WindowApp {
     pub(super) unit_names: HashMap<FourCC, M3UnitNameEntry>,
     pub(super) pick_bounds: M3PickBoundsCache,
     pub(super) hud_state: M3HudState,
+    pub(super) hud_units_cache: M3HudUnitsSyncCache,
     pub(super) window: Option<std::sync::Arc<winit::window::Window>>,
     pub(super) has_custom_cursor: bool,
     pub(super) os_cursor_hidden: bool,
@@ -401,7 +405,7 @@ impl M3WindowApp {
         let mut hud_state = initial_m3_hud_state(&map, latest_snapshot.as_ref());
         hud_state.status_bar_visible = is_replay;
         let audio = M3AudioPlayer::new_with_config(
-            audio_link.map(|l| l.audio),
+            audio_link.as_ref().map(|l| l.audio.clone()),
             &map.archive,
             &map.mesh,
             &map.game_dir,
@@ -427,10 +431,13 @@ impl M3WindowApp {
             pending_menu_overlay: None,
             prev_snapshot: None,
             latest_snapshot,
+            snapshot_rev: 1,
             render_alpha: 1.0,
             pending_blood_marks: Vec::new(),
             pending_ground_stains: Vec::new(),
             audio,
+            audio_link,
+            volume_adjust: crate::audio_out::VolumeAdjuster::default(),
             controls,
             keys: HeldKeys::default(),
             caps_lock_key,
@@ -487,6 +494,7 @@ impl M3WindowApp {
             unit_names,
             pick_bounds: M3PickBoundsCache::default(),
             hud_state,
+            hud_units_cache: M3HudUnitsSyncCache::default(),
             window: None,
             has_custom_cursor,
             os_cursor_hidden: false,
@@ -511,6 +519,17 @@ impl M3WindowApp {
         if !cli_camera_override {
             app.sync_camera_hint();
         }
+        let difficulty = app.sim.as_ref().map(|s| s.difficulty);
+        crate::crash_report::enter_map(
+            "myth3",
+            if app.is_replay { "film_replay" } else { "solo" },
+            &app.map.mesh_name,
+            app.map.mesh.mesh.mesh_id.as_str(),
+            difficulty,
+            Some(f32::from(GAME_SPEEDS[app.speed_index]) / 256.0),
+            app.hud_state.paused,
+            &[],
+        );
         app
     }
 
@@ -959,6 +978,7 @@ impl M3WindowApp {
         }
         self.sync_console_prompt();
         if let Some(snap) = self.latest_snapshot.as_ref() {
+            self.snapshot_rev = self.snapshot_rev.wrapping_add(1).max(1);
             self.hud_state.team_vitality_pct = team_vitality_pct_from_snapshot(snap, 0);
             self.hud_state.selected_summary =
                 selected_summary_from_snapshot(snap, &self.selected_unit_ids, &self.unit_names);
@@ -1143,12 +1163,18 @@ impl M3WindowApp {
                         }
                         self.prev_snapshot = self.latest_snapshot.take();
                         self.latest_snapshot = Some(snap);
+                        self.snapshot_rev = self.snapshot_rev.wrapping_add(1).max(1);
                         if let Some(rec) = self.recording.as_mut() {
                             rec.maybe_checkpoint(self.sim_tick);
                         }
                     }
                     Err(stop) => {
                         warn!("Myth III sim stopped at tick {}: {}", sim.tick, stop.reason);
+                        crate::crash_report::record_sim_stop(
+                            "m3_sim_stop",
+                            &format!("tick {}: {}", sim.tick, stop.reason),
+                            None,
+                        );
                         outcome_to_trigger = Some((
                             M3GameOutcome {
                                 kind: M3GameOutcomeKind::Defeat,
@@ -1536,6 +1562,7 @@ impl FrameScene for M3WindowApp {
                 self.pending_waypoints.clear();
                 self.last_formation_press = None;
                 self.keys = HeldKeys::default();
+                self.volume_adjust.reset();
                 self.update_dialogue_history_open(None);
                 self.wheel.clear();
                 self.wheel_notches.clear();
@@ -1580,6 +1607,7 @@ impl FrameScene for M3WindowApp {
         let now = Instant::now();
         let frame_start = now;
         self.tick_to(now);
+        self.poll_volume_adjustment();
         if self.entry_fade.is_some_and(|f| f.is_done(now)) {
             self.entry_fade = None;
         }
@@ -1691,15 +1719,17 @@ impl FrameScene for M3WindowApp {
             self.pending_ground_stains.clear();
         }
         if let Some(snap) = self.latest_snapshot.as_ref() {
-            update_hud_units_interpolated_with_set(
-                &mut self.hud_state.units,
+            self.hud_units_cache.sync(
+                &mut self.hud_state,
                 &self.map.mesh.mesh,
+                self.snapshot_rev,
                 self.prev_snapshot.as_ref(),
                 snap,
                 self.render_alpha,
                 &self.selected_unit_ids,
                 &mut self.selected_set_scratch,
                 self.hovered_monster_id,
+                show_all_status_bars,
             );
         }
         self.ground_markers
@@ -1816,6 +1846,23 @@ impl FrameScene for M3WindowApp {
             self.show_popup(line.to_owned(), None, M3_POPUP_ACTION_HOLD_TICKS);
         }
     }
+
+    fn flush_last_recording(&mut self) -> Option<std::path::PathBuf> {
+        let rec = self.recording.as_mut()?;
+        rec.write_last_recording(self.sim_tick, None)
+    }
+
+    fn current_camera(&self) -> Option<[f32; 6]> {
+        let c = &self.camera;
+        Some([
+            c.target[0],
+            c.target[1],
+            c.target[2],
+            c.distance,
+            c.yaw,
+            c.pitch,
+        ])
+    }
 }
 
 impl M3WindowApp {
@@ -1863,6 +1910,9 @@ impl M3WindowApp {
     }
 
     pub(super) fn set_last_recording_dir(&mut self, dir: Option<PathBuf>) {
+        crate::crash_report::set_last_recording_path(
+            dir.as_ref().map(|d| d.join("Last Recording")),
+        );
         if let Some(rec) = self.recording.as_mut() {
             rec.last_recording_dir = dir;
         }

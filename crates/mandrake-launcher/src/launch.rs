@@ -2,8 +2,9 @@ use std::ffi::OsString;
 use std::path::Path;
 
 pub use mandrake_common::desktop::{
-    LaunchCommand, LaunchOutcome, quote_arg, resolve_mandrake_binary, resolve_mandrake_binary_from,
-    run_mandrake_blocking, truncate_stderr_tail,
+    ENV_LAUNCHED_BY_LAUNCHER, LaunchCommand, LaunchOutcome, quote_arg, resolve_mandrake_binary,
+    resolve_mandrake_binary_from, run_mandrake_blocking, run_mandrake_blocking_with_env,
+    truncate_stderr_tail,
 };
 use mandrake_tag::tfl::Game;
 
@@ -119,4 +120,8 @@ pub fn build_launch_command(spec: &LaunchSpec<'_>) -> Result<LaunchCommand, Stri
         program: spec.binary.to_path_buf(),
         args,
     })
+}
+
+pub fn run_mandrake_from_launcher(cmd: &LaunchCommand) -> LaunchOutcome {
+    run_mandrake_blocking_with_env(cmd, &[(ENV_LAUNCHED_BY_LAUNCHER, "1")])
 }

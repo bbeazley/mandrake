@@ -9,7 +9,8 @@ use crate::picking::{
 };
 use crate::region_view::{VIEW_BARS, ViewBars, view_bars};
 use crate::{
-    command_bar, controls, hud, media, move_marker, selection_input, selection_rules, ui_scale,
+    audio_out, command_bar, controls, hud, media, move_marker, selection_input, selection_rules,
+    ui_scale,
 };
 use mandrake_view::selection;
 use tracing::{debug, info};
@@ -756,6 +757,7 @@ impl ClientApp {
         };
         let (value, polls) = (speed.speed(), speed.polls());
         info!("Game speed: {value}/256 (index {index})");
+        crate::crash_report::set_pause_and_speed(self.sim_paused, Some(f32::from(value) / 256.0));
         if let Some(hud) = self.hud.as_mut() {
             hud.show_speed_popup(index, polls);
         }
@@ -773,6 +775,7 @@ impl ClientApp {
                     | ControlAction::ScatterUnits
                     | ControlAction::RetreatUnits
                     | ControlAction::SpecialAbility
+                    | ControlAction::Taunt
                     | ControlAction::ChatMessage
                     | ControlAction::DetachUnits
                     | ControlAction::FormBreakAlliance
@@ -814,6 +817,10 @@ impl ClientApp {
             ControlAction::PauseGame if self.own_pause.is_some() => self.open_own_pause(),
             ControlAction::PauseGame => {
                 self.sim_paused = !self.sim_paused;
+                crate::crash_report::set_pause_and_speed(
+                    self.sim_paused,
+                    Some(f32::from(self.game_speed.speed()) / 256.0),
+                );
                 info!(
                     "Game {}",
                     if self.sim_paused { "PAUSED" } else { "RESUMED" }
@@ -873,6 +880,10 @@ impl ClientApp {
             ControlAction::SpecialAbility => {
                 self.bar_action(command_bar::BarAction::Special, shift)
             }
+            ControlAction::Taunt => self.bar_action(
+                command_bar::BarAction::General(command_bar::GENERAL_TAUNT),
+                shift,
+            ),
             ControlAction::ChatMessage => {
                 let shift = shift || self.held_keys.modifiers().shift;
                 self.bar_action(command_bar::BarAction::Whisper, shift);
@@ -952,7 +963,7 @@ impl ClientApp {
         if self.detach_number(number, shift) {
             return;
         }
-        if self.inventory_number(number) {
+        if self.inventory_number(number, shift) {
             return;
         }
         let p = self.preset_poll(0);
@@ -1144,7 +1155,64 @@ impl ClientApp {
         self.hud.as_ref().is_some_and(|h| h.console.input.typing())
     }
 
+    fn apply_volume_adjustment(&mut self, down: bool, up: bool, shift: bool) {
+        let now_ms = self.machine_clock.elapsed().as_millis() as u32;
+        let current = self
+            .audio
+            .as_ref()
+            .map_or(0.0, audio_out::AudioLink::master_volume);
+        let Some(adj) = self.volume_adjust.update(down, up, shift, current, now_ms) else {
+            return;
+        };
+        let feedback = if let Some(audio) = self.audio.as_ref() {
+            audio.set_master_volume(adj.volume);
+            Some(adj)
+        } else {
+            None
+        };
+        if let Some(hud) = self.hud.as_mut() {
+            let list = hud
+                .tags_lookup()
+                .get(
+                    mandrake_common::FourCC(*b"stli"),
+                    audio_out::VOLUME_STRINGS_ID,
+                )
+                .map(|d| crate::unit_info::string_list(&d));
+            let (title, value) = audio_out::volume_feedback_parts(list.as_deref(), feedback);
+            let mut prefix = Vec::with_capacity(title.len() + 2);
+            prefix.extend_from_slice(&title);
+            prefix.extend_from_slice(b": ");
+            let mut line = Vec::with_capacity(prefix.len() + value.len());
+            line.extend_from_slice(&prefix);
+            line.extend_from_slice(&value);
+            let now = media::local_time(self.sim.current_tick);
+            hud.console_lines.cputs_transient(&prefix, &line, now);
+        }
+    }
+
+    pub(crate) fn poll_volume_adjustment(&mut self) {
+        let (down, up, shift) = if self.dialog_volume_keys.0 || self.dialog_volume_keys.1 {
+            self.dialog_volume_keys
+        } else {
+            (
+                self.held_keys.is_down(audio_out::VOLUME_DOWN_KEY),
+                self.held_keys.is_down(audio_out::VOLUME_UP_KEY),
+                self.held_keys.is_down(MythKey::SHIFT),
+            )
+        };
+        self.apply_volume_adjustment(down, up, shift);
+    }
+
     fn typing_key_myth(&mut self, key: Option<MythKey>, text: Option<&str>, repeat: bool) {
+        if let Some(k) =
+            key.filter(|&k| k == audio_out::VOLUME_DOWN_KEY || k == audio_out::VOLUME_UP_KEY)
+        {
+            self.held_keys.press(k);
+            if !repeat {
+                self.poll_volume_adjustment();
+            }
+            return;
+        }
         if key == Some(MythKey(0)) && !repeat {
             self.dispatch_press(ControlAction::PauseGame, false);
             return;
@@ -1395,6 +1463,7 @@ impl ClientApp {
         surface: Option<crate::window_surface::FrameSurface<'_>>,
         front_end: Option<&mut dyn mandrake_render::DrawInterface>,
     ) {
+        self.poll_volume_adjustment();
         match self.own_pause.take() {
             Some(mut own) if front_end.is_none() && own.is_open() => {
                 let actions = own.step(self.dialog_ui().logical);
@@ -1524,6 +1593,12 @@ impl ClientApp {
         match state {
             ElementState::Pressed => {
                 let held = self.held_keys.modifiers();
+                if crate::crash_report::is_bug_bundle_shortcut(key, held) {
+                    if !repeat {
+                        self.bug_bundle_requested = cfg!(not(target_arch = "wasm32"));
+                    }
+                    return;
+                }
                 if let Some(delta) = ui_scale::zoom_key_delta(key, held) {
                     if !repeat {
                         self.adjust_ui_zoom(delta);
@@ -1531,6 +1606,12 @@ impl ClientApp {
                     return;
                 }
                 self.held_keys.press(key);
+                if key == audio_out::VOLUME_DOWN_KEY || key == audio_out::VOLUME_UP_KEY {
+                    if !repeat {
+                        self.poll_volume_adjustment();
+                    }
+                    return;
+                }
                 if !repeat {
                     if key.0 == selection::state::CAPS_LOCK_KEY as u8 {
                         self.caps_lock_key.press();
@@ -1540,7 +1621,12 @@ impl ClientApp {
                     self.repeat_key(key);
                 }
             }
-            ElementState::Released => self.held_keys.release(key),
+            ElementState::Released => {
+                self.held_keys.release(key);
+                if key == audio_out::VOLUME_DOWN_KEY || key == audio_out::VOLUME_UP_KEY {
+                    self.poll_volume_adjustment();
+                }
+            }
         }
     }
 
@@ -1672,6 +1758,9 @@ impl ClientApp {
                             WheelEffect::CyclePresets { up } => {
                                 self.selection_machine.presets.wheel_notch(up);
                             }
+                            WheelEffect::NotImplemented(controls::MouseWheel::CycleInventory) => {
+                                self.cycle_inventory(up);
+                            }
                             WheelEffect::NotImplemented(mode) => {
                                 let label = match mode {
                                     controls::MouseWheel::Ignored => {
@@ -1699,6 +1788,8 @@ impl ClientApp {
 
     fn clear_held_input(&mut self) {
         self.held_keys.clear();
+        self.dialog_volume_keys = (false, false, false);
+        self.volume_adjust.reset();
         self.wheel.clear();
         self.wheel_notches.clear();
         self.observer.stop();
@@ -1766,12 +1857,7 @@ impl ClientApp {
 
     pub(crate) fn key_under_dialog(&mut self, event: &WindowEvent, held: ModifiersState) {
         let WindowEvent::KeyboardInput {
-            event:
-                key_event @ KeyEvent {
-                    state: ElementState::Pressed,
-                    repeat,
-                    ..
-                },
+            event: key_event @ KeyEvent { state, repeat, .. },
             ..
         } = event
         else {
@@ -1781,12 +1867,41 @@ impl ClientApp {
         else {
             return;
         };
+        if self.volume_key_under_dialog_myth(key, *state, *repeat, held) {
+            return;
+        }
+        if *state != ElementState::Pressed {
+            return;
+        }
         self.speed_key_under_dialog_myth(key, held);
         if *repeat {
             return;
         }
         self.zoom_key_under_dialog_myth(key, held);
         self.quicksave_key_under_dialog_myth(key, held);
+    }
+
+    fn volume_key_under_dialog_myth(
+        &mut self,
+        key: MythKey,
+        state: ElementState,
+        repeat: bool,
+        held: ModifiersState,
+    ) -> bool {
+        if key != audio_out::VOLUME_DOWN_KEY && key != audio_out::VOLUME_UP_KEY {
+            return false;
+        }
+        let pressed = state == ElementState::Pressed;
+        if key == audio_out::VOLUME_DOWN_KEY {
+            self.dialog_volume_keys.0 = pressed;
+        } else {
+            self.dialog_volume_keys.1 = pressed;
+        }
+        self.dialog_volume_keys.2 = held.shift_key();
+        if !pressed || !repeat {
+            self.poll_volume_adjustment();
+        }
+        true
     }
 
     fn speed_key_under_dialog_myth(&mut self, key: MythKey, held: ModifiersState) {
@@ -1860,6 +1975,7 @@ impl ClientApp {
             return true;
         }
         self.update_physics_and_simulation();
+        self.poll_volume_adjustment();
         let to_next_tick = (1.0 / 30.0 - self.physics_accumulator).max(0.001);
         event_loop.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + std::time::Duration::from_secs_f32(to_next_tick),

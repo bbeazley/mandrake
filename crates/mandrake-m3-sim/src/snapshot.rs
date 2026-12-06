@@ -291,6 +291,7 @@ impl<'a> IntoIterator for &'a M3AttachedSkmds {
 pub(crate) struct ScenerySnapshotCache {
     epoch: u64,
     objects_len: usize,
+    anim_entries: Vec<(usize, usize)>,
     scenery: Arc<[M3ScenerySnapshot]>,
 }
 
@@ -684,17 +685,21 @@ impl M3Sim {
             .unwrap_or_else(|e| e.into_inner());
         let dirty = self.map_actions.datum_ids.scenery_dirty;
         let epoch = self.scenery_snapshot_epoch;
+        let anim_indices = &self.map_actions.datum_ids.animating_scenery_indices;
         if !dirty
             && let Some(cache) = guard.as_ref()
             && cache.epoch == epoch
             && cache.objects_len == self.objects.len()
         {
+            if cache.anim_entries.is_empty() && anim_indices.is_empty() {
+                return Arc::clone(&cache.scenery);
+            }
             let mut any_changed = false;
             let mut set_changed = false;
-            for s in cache.scenery.iter() {
-                match self.objects.get(s.object_index) {
+            for &(slot_idx, oi) in &cache.anim_entries {
+                match self.objects.get(oi) {
                     Some(o) if is_snapshot_scenery(o) => {
-                        if !scenery_snapshot_matches_object(s, o) {
+                        if !scenery_snapshot_matches_object(&cache.scenery[slot_idx], o) {
                             any_changed = true;
                         }
                     }
@@ -708,15 +713,19 @@ impl M3Sim {
                 if !any_changed {
                     return Arc::clone(&cache.scenery);
                 }
-                let updated: Arc<[M3ScenerySnapshot]> = cache
-                    .scenery
-                    .iter()
-                    .map(|s| build_scenery_snapshot(s.object_index, &self.objects[s.object_index]))
-                    .collect::<Vec<_>>()
-                    .into();
+                let mut updated = cache.scenery.to_vec();
+                for &(slot_idx, oi) in &cache.anim_entries {
+                    let o = &self.objects[oi];
+                    if !scenery_snapshot_matches_object(&updated[slot_idx], o) {
+                        updated[slot_idx] = build_scenery_snapshot(oi, o);
+                    }
+                }
+                let updated: Arc<[M3ScenerySnapshot]> = updated.into();
+                let anim_entries = cache.anim_entries.clone();
                 *guard = Some(ScenerySnapshotCache {
                     epoch,
                     objects_len: self.objects.len(),
+                    anim_entries,
                     scenery: Arc::clone(&updated),
                 });
                 return updated;
@@ -731,9 +740,23 @@ impl M3Sim {
             .collect::<Vec<_>>()
             .into();
         if !dirty {
+            let mut anim_entries = Vec::new();
+            if !anim_indices.is_empty() {
+                let mut ai = 0usize;
+                for (slot_idx, s) in built.iter().enumerate() {
+                    while ai < anim_indices.len() && anim_indices[ai] < s.object_index {
+                        ai += 1;
+                    }
+                    if ai < anim_indices.len() && anim_indices[ai] == s.object_index {
+                        anim_entries.push((slot_idx, s.object_index));
+                        ai += 1;
+                    }
+                }
+            }
             *guard = Some(ScenerySnapshotCache {
                 epoch,
                 objects_len: self.objects.len(),
+                anim_entries,
                 scenery: Arc::clone(&built),
             });
         } else {
@@ -1046,13 +1069,7 @@ impl M3Sim {
 
         let local_lights = self.cached_local_lights.clone();
 
-        let mut minimap_hidden_mons_tags: Vec<FourCC> = self
-            .data
-            .monster_defs
-            .iter()
-            .filter_map(|(&tag, def)| def.is_invisible_on_overhead_map().then_some(tag))
-            .collect();
-        minimap_hidden_mons_tags.sort_unstable();
+        let minimap_hidden_mons_tags = self.cached_minimap_hidden_mons_tags.clone();
 
         M3SimSnapshot {
             tick: self.tick,

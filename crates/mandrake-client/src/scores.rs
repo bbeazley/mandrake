@@ -302,10 +302,14 @@ pub fn score_lines(
     let s = view.statistics;
     let players = view.players;
     let name_of = |p: usize, team: bool| -> Vec<u8> {
-        names
-            .get(p)
-            .map(|(n, t)| if team { t.0.clone() } else { n.0.clone() })
-            .unwrap_or_default()
+        if let Some((n, t)) = names.get(p) {
+            return if team { t.0.clone() } else { n.0.clone() };
+        }
+        if !team && let Some(raw) = players.names.get(p) {
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            return raw[..end].to_vec();
+        }
+        Vec::new()
     };
     let colour = |p: usize, which: usize| -> [u16; 3] {
         players

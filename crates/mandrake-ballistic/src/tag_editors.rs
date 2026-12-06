@@ -1,5 +1,5 @@
 use anyhow::Result;
-use egui::{Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
+use egui::{ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
 use mandrake_common::FourCC;
 use mandrake_tag::m3::{
     GlliTag, GrspTag, LoliTag, M3AmsoTag, M3MediTag, M3TempTag, M3TextTag, M3WindTag,
@@ -9,6 +9,7 @@ use mandrake_tag::stli::StringListTag;
 use crate::catalog::{TagCatalog, TagKey};
 use crate::mesh_header_editor::render_tag_picker;
 use crate::project::PluginProject;
+use crate::theme::BallisticPalette;
 use crate::txst_editor::{TxstEditorState, TxstUiAction};
 
 const FIXED_ONE: f32 = 65536.0;
@@ -182,12 +183,17 @@ fn render_editor_bar(
     actions: &mut Vec<TagEditorAction>,
     on_apply: impl FnOnce() -> Result<(Vec<u8>, String)>,
 ) {
+    let palette = BallisticPalette::for_ui(ui);
     ui.horizontal_wrapped(|ui| {
         if read_only {
             if ui
                 .add(
-                    egui::Button::new(RichText::new("Copy to Active Plugin to Edit").strong())
-                        .fill(Color32::from_rgb(44, 96, 168)),
+                    egui::Button::new(
+                        RichText::new("Copy to Active Plugin to Edit")
+                            .strong()
+                            .color(palette.primary_btn_text),
+                    )
+                    .fill(palette.primary_btn_bg),
                 )
                 .clicked()
             {
@@ -205,7 +211,7 @@ fn render_editor_bar(
             }
         }
         if dirty {
-            ui.colored_label(Color32::from_rgb(245, 200, 90), "Modified");
+            ui.colored_label(palette.status_warn_text, "Modified");
         }
     });
     ui.separator();

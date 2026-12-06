@@ -705,6 +705,7 @@ impl Myth2Scene {
         self.drop_map(host);
         #[cfg(not(target_arch = "wasm32"))]
         let message = error.clone();
+        crate::crash_report::record_sim_stop("map_load_failed", &error, None);
         if let Some(menu) = self.menu.as_mut() {
             let requests = menu.game_event(GameEvent::LoadFailed(error));
             self.perform(host, requests, event_loop);
@@ -739,6 +740,9 @@ impl Myth2Scene {
         let Some(mut app) = self.app.take() else {
             return Duration::ZERO;
         };
+        if self.menu.is_some() {
+            crate::crash_report::enter_menu("myth2");
+        }
         let started = Instant::now();
         if let Some(gpu) = host.gpu() {
             let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());

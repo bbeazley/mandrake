@@ -110,6 +110,15 @@ pub(crate) fn view_outline(
     let view =
         crate::region_view::region_view_in(camera, crate::tfl::world_frame(cells), size, (0, 0));
     let region = crate::tfl::tfl_region(camera, size, cells, ground);
+    view_outline_from_parts(&view, &region, cells, ground)
+}
+
+pub(crate) fn view_outline_from_parts(
+    view: &mandrake_view::view_region::RegionView,
+    region: &mandrake_view::view_region::ViewRegion,
+    cells: (u32, u32),
+    ground: &[mandrake_tag::tfl::TflCell],
+) -> OutlineView {
     let (mut sum, mut n) = (0i64, 0i64);
     for row in region.first_row..=region.last_row {
         let Some(&(first, last)) = region.spans.get((row - region.first_row) as usize) else {
@@ -139,6 +148,47 @@ pub(crate) fn view_outline(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TflMinimapFrameKey {
+    pub(crate) map_revision: u64,
+    pub(crate) viewport_size: (u32, u32),
+    pub(crate) logical_size: (i32, i32),
+    pub(crate) bar_rect: Option<Rect>,
+    pub(crate) camera_bits: [u32; 10],
+    pub(crate) cell_ground_version: u64,
+}
+
+impl TflMinimapFrameKey {
+    pub(crate) fn new(
+        map_revision: u64,
+        viewport_size: (u32, u32),
+        logical_size: (i32, i32),
+        bar_rect: Option<Rect>,
+        camera: &mandrake_view::camera::Camera,
+        cell_ground_version: u64,
+    ) -> Self {
+        Self {
+            map_revision,
+            viewport_size,
+            logical_size,
+            bar_rect,
+            camera_bits: [
+                camera.target[0].to_bits(),
+                camera.target[1].to_bits(),
+                camera.target[2].to_bits(),
+                camera.distance.to_bits(),
+                camera.yaw.to_bits(),
+                camera.pitch.to_bits(),
+                camera.fov_y.to_bits(),
+                camera.principal_offset_y.to_bits(),
+                camera.near.to_bits(),
+                camera.far.to_bits(),
+            ],
+            cell_ground_version,
+        }
+    }
+}
+
 pub(crate) struct TflOverheadMap {
     map: OverheadMap,
     slots: Vec<u8>,
@@ -147,6 +197,7 @@ pub(crate) struct TflOverheadMap {
     tick: u32,
     drawn_at: Option<u32>,
     revision: u64,
+    state_revision: u64,
     held: bool,
     sketch: Vec<u16>,
     local: LocalSketch,
@@ -256,6 +307,7 @@ impl TflOverheadMap {
             tick: 0,
             drawn_at: None,
             revision: 0,
+            state_revision: 0,
             held: false,
             sketch: Vec::new(),
             local: LocalSketch::default(),
@@ -280,12 +332,20 @@ impl TflOverheadMap {
     }
 
     pub(crate) fn set_shown(&mut self, show: bool) {
+        let before = (self.map.state, self.map.count);
         self.map.set_visible(show);
+        if (self.map.state, self.map.count) != before {
+            self.state_revision = self.state_revision.wrapping_add(1);
+        }
     }
 
     pub(crate) fn tick(&mut self) {
         if self.map.drawn() {
+            let before = (self.map.state, self.map.count, self.map.transparency);
             self.map.step_fade(1);
+            if (self.map.state, self.map.count, self.map.transparency) != before {
+                self.state_revision = self.state_revision.wrapping_add(1);
+            }
         }
     }
 
@@ -353,6 +413,7 @@ impl TflOverheadMap {
         let size = (self.map.overlay_w, self.map.overlay_h);
         index_line(&mut self.map.overlay, size, at(a), at(b), slot);
         self.revision += 1;
+        self.state_revision = self.state_revision.wrapping_add(1);
     }
 
     fn send_sketch(&mut self, flags: u16, points: Vec<u16>) {
@@ -379,6 +440,7 @@ impl TflOverheadMap {
         self.local.mode = on;
         self.local.pending.clear();
         self.map.redraw();
+        self.state_revision = self.state_revision.wrapping_add(1);
         if on {
             self.send_sketch(1, Vec::new());
             self.after_empty_send();
@@ -389,6 +451,7 @@ impl TflOverheadMap {
         self.sketch.clear();
         self.local.pending.clear();
         self.map.redraw();
+        self.state_revision = self.state_revision.wrapping_add(1);
         self.send_sketch(2, Vec::new());
         self.after_empty_send();
     }
@@ -413,6 +476,7 @@ impl TflOverheadMap {
         rules: &TflBlipRules,
     ) -> bool {
         self.tick = tick;
+        self.state_revision = self.state_revision.wrapping_add(1);
         let blips_sight_owned = match sight {
             Some(s) if !rules.observer => {
                 self.sight = s;
@@ -475,6 +539,7 @@ impl TflOverheadMap {
     pub(crate) fn erase_sketch(&mut self) {
         self.sketch.clear();
         self.map.redraw();
+        self.state_revision = self.state_revision.wrapping_add(1);
     }
 
     #[cfg(test)]
@@ -500,6 +565,7 @@ impl TflOverheadMap {
     }
 
     pub(crate) fn frame(&mut self, screen: (i32, i32), bar: Option<Rect>) {
+        let before = (self.map.screen, self.map.rect);
         if self.map.screen != screen {
             self.map.rezoom(screen);
         }
@@ -525,6 +591,9 @@ impl TflOverheadMap {
         {
             self.map.rect[0] += b.height();
             self.map.rect[2] += b.height();
+        }
+        if rebuilt || (self.map.screen, self.map.rect) != before {
+            self.state_revision = self.state_revision.wrapping_add(1);
         }
     }
 
@@ -552,6 +621,10 @@ impl TflOverheadMap {
 
     pub(crate) fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub(crate) fn state_revision(&self) -> u64 {
+        self.state_revision
     }
 
     pub(crate) fn draw(&self, dst: &mut Bitmap32, outline: Option<&OutlineView>, color: [u8; 3]) {
@@ -1065,5 +1138,89 @@ mod tests {
             m.mouse_poll(true, c, 21),
             Some(MapPoll::Centre(_))
         ));
+    }
+
+    #[test]
+    fn tfl_minimap_frame_key_tracks_all_inputs_and_state_revision() {
+        let mut m = large_map();
+        m.slots = vec![250, 249, 248, 247, 246, 245];
+        let cam = mandrake_view::camera::Camera {
+            target: [10.0, 2.0, -5.0],
+            distance: 18.0,
+            yaw: 0.4,
+            pitch: 0.6,
+            ..Default::default()
+        };
+        let bar = Some(Rect::new(0, 192, 64, 832));
+
+        let k0 =
+            TflMinimapFrameKey::new(m.state_revision(), (1280, 720), (1024, 768), bar, &cam, 0);
+        let k_same =
+            TflMinimapFrameKey::new(m.state_revision(), (1280, 720), (1024, 768), bar, &cam, 0);
+        assert_eq!(k0, k_same);
+
+        assert_ne!(
+            k0,
+            TflMinimapFrameKey::new(m.state_revision(), (1920, 1080), (1024, 768), bar, &cam, 0)
+        );
+        assert_ne!(
+            k0,
+            TflMinimapFrameKey::new(m.state_revision(), (1280, 720), (1366, 768), bar, &cam, 0)
+        );
+        assert_ne!(
+            k0,
+            TflMinimapFrameKey::new(m.state_revision(), (1280, 720), (1024, 768), None, &cam, 0)
+        );
+        assert_ne!(
+            k0,
+            TflMinimapFrameKey::new(m.state_revision(), (1280, 720), (1024, 768), bar, &cam, 1)
+        );
+        let mut moved_cam = cam.clone();
+        moved_cam.yaw += 0.01;
+        assert_ne!(
+            k0,
+            TflMinimapFrameKey::new(
+                m.state_revision(),
+                (1280, 720),
+                (1024, 768),
+                bar,
+                &moved_cam,
+                0
+            )
+        );
+
+        let r0 = m.state_revision();
+        m.set_shown(false);
+        assert_ne!(m.state_revision(), r0);
+        let r1 = m.state_revision();
+        m.tick();
+        assert_ne!(m.state_revision(), r1);
+
+        m.set_shown(true);
+        for _ in 0..20 {
+            m.tick();
+        }
+        let view = WorldView {
+            tick: 20,
+            ..WorldView::default()
+        };
+        let rules = TflBlipRules {
+            solo: false,
+            local_team: 0,
+            local_player: Some(0),
+            fog: false,
+            observer: false,
+        };
+        m.update(&view, &rules);
+        m.frame((1024, 768), bar);
+        let stable = m.state_revision();
+        m.frame((1024, 768), bar);
+        assert_eq!(m.state_revision(), stable);
+
+        m.add_sketch(&[10 | (10 << 8), 15 | (10 << 8)]);
+        assert_ne!(m.state_revision(), stable);
+        let after_sketch = m.state_revision();
+        m.erase_sketch();
+        assert_ne!(m.state_revision(), after_sketch);
     }
 }

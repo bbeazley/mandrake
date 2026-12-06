@@ -1063,12 +1063,10 @@ impl Rife46Gpu {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn ensure_scratch(&mut self, device: &wgpu::Device, pw: u32, ph: u32) {
-        if let Some(s) = &self.scratch
-            && s.pw >= pw
-            && s.ph >= ph
-        {
+        let current = self.scratch.as_ref().map(|s| (s.pw, s.ph));
+        let Some((pw, ph)) = next_scratch_dims(current, pw, ph) else {
             return;
-        }
+        };
         let phw = (pw as usize) * (ph as usize);
         // Worst-case intermediate sizes across blocks 0..3:
         // x_in: block3 has 12 * ph * pw
@@ -1618,6 +1616,15 @@ impl Rife46Gpu {
     }
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn next_scratch_dims(current: Option<(u32, u32)>, pw: u32, ph: u32) -> Option<(u32, u32)> {
+    match current {
+        Some((cw, ch)) if cw >= pw && ch >= ph => None,
+        Some((cw, ch)) => Some((pw.max(cw), ph.max(ch))),
+        None => Some((pw, ph)),
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 enum ConvKind {
     Conv0_0,
@@ -1667,6 +1674,23 @@ enum PassOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_dims_grow_monotonically() {
+        assert_eq!(next_scratch_dims(None, 384, 544), Some((384, 544)));
+        assert_eq!(next_scratch_dims(Some((384, 544)), 384, 544), None);
+        assert_eq!(next_scratch_dims(Some((384, 544)), 256, 320), None);
+        assert_eq!(
+            next_scratch_dims(Some((384, 544)), 512, 320),
+            Some((512, 544))
+        );
+        assert_eq!(next_scratch_dims(Some((512, 544)), 384, 544), None);
+        assert_eq!(next_scratch_dims(Some((512, 544)), 512, 320), None);
+        assert_eq!(
+            next_scratch_dims(Some((512, 544)), 320, 640),
+            Some((512, 640))
+        );
+    }
 
     #[test]
     fn rife46_wgsl_parses_cleanly() {

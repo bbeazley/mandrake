@@ -601,13 +601,7 @@ impl crate::TflSim {
         if let Some(p) = find(a, i, 0, b"heig", 6) {
             let (count, lo, hi) = (p.count, p.i32_at(0), p.i32_at(1));
             for &id in &subjects {
-                let Some(k) = self
-                    .data
-                    .mesh
-                    .markers
-                    .iter()
-                    .position(|m| m.marker_type == crate::setup::UNIT && m.marker_id == id)
-                else {
+                let Some(k) = self.data.unit_marker_index(id) else {
                     continue;
                 };
                 let range = hi.wrapping_sub(lo);
@@ -789,13 +783,10 @@ impl crate::TflSim {
         o: usize,
         group: FourCC,
     ) -> crate::projectiles::GroupRequest {
-        let position = self
-            .data
-            .mesh
-            .markers
-            .iter()
-            .find(|k| k.marker_type == crate::setup::UNIT && k.marker_id == identifier)
-            .map_or([0; 3], |k| [k.x, k.y, k.z]);
+        let position = self.data.unit_marker_index(identifier).map_or([0; 3], |k| {
+            let m = &self.data.mesh.markers[k];
+            [m.x, m.y, m.z]
+        });
         crate::projectiles::GroupRequest {
             flags: 0,
             group: Some(group),
@@ -843,13 +834,7 @@ impl crate::TflSim {
         identifier: i16,
         mode: i16,
     ) -> Result<(), Stop> {
-        let Some(k) = self
-            .data
-            .mesh
-            .markers
-            .iter()
-            .position(|m| m.marker_type == 3 && m.marker_id == identifier)
-        else {
+        let Some(k) = self.data.unit_marker_index(identifier) else {
             return Ok(());
         };
         let d = &self.data.mesh.markers[k].type_data;

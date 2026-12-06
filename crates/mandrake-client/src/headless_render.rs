@@ -17,8 +17,7 @@ use crate::projectile_local;
 use crate::projfx_log;
 use crate::region_view::{minimap_outline, view_bars};
 use crate::render_passes::{
-    BarTargets, PassRule, PassSkips, WorldPasses, WorldTargets, encode_bars, scale_bars,
-    scale_pixel_rect,
+    BarTargets, PassRule, PassSkips, WorldPasses, WorldTargets, scale_bars, scale_pixel_rect,
 };
 use crate::scenery;
 use crate::ui_scale;
@@ -417,6 +416,7 @@ pub(crate) fn render_headless_frame(
         );
         let interface_view = &target.interface;
 
+        let ingame_fade = sim.engine.ingame_fade.overlay();
         if let Some(hud) = hud {
             let mut overlay =
                 OverlayRenderer::new(&rig.device, rig.billboard_renderer.interface_format);
@@ -450,16 +450,19 @@ pub(crate) fn render_headless_frame(
                 mm.map
                     .draws(&outline, world_frame(ui.logical.0, ui.logical.1).1)
             });
-            let mut draws = map_frame
+            let mut scaler = mandrake_render::InterfaceScaler::new(&rig.device, overlay.format);
+            let map_draws = map_frame
                 .as_ref()
                 .map(|f| map_images.draws(f))
                 .unwrap_or_default();
+            let mut draws = Vec::new();
             draws.extend(images.console_draws());
             draws.extend(images.score_draws());
             draws.extend(images.key_binding_draws());
             draws.extend(images.draws(hud, translucent_bars));
-            let mut scaler = mandrake_render::InterfaceScaler::new(&rig.device, overlay.format);
-            encode_bars(
+            let fade =
+                ingame_fade.map(|_| mandrake_render::ScreenFade::new(&rig.device, overlay.format));
+            crate::app::render::encode_hud_with_ingame_fade(
                 BarTargets {
                     device: &rig.device,
                     queue: &rig.queue,
@@ -469,10 +472,18 @@ pub(crate) fn render_headless_frame(
                     window: (width, height),
                 },
                 &mut encoder,
+                fade.as_ref(),
                 (&ui, ui_filter.into()),
+                &map_draws,
                 &draws,
-                &mut None,
+                ingame_fade,
             );
+        } else if let Some((color, alpha)) = ingame_fade {
+            let fade = mandrake_render::ScreenFade::new(
+                &rig.device,
+                rig.billboard_renderer.interface_format,
+            );
+            fade.encode_color(&rig.queue, &mut encoder, interface_view, color, alpha);
         }
 
         let unpadded = target.read(&rig.device, &rig.queue, encoder)?;

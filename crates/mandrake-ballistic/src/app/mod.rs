@@ -10,13 +10,14 @@ mod workspace;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 
 use egui::{
     Color32, ColorImage, CornerRadius, Key, KeyboardShortcut, Margin, Modifiers, Pos2, Rect,
     RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use mandrake_common::FourCC;
-use mandrake_tag::m3::{m3_entry_tag_display_name, make_m3_entry_tag};
+use mandrake_tag::m3::{M3EditableMesh, m3_entry_tag_display_name, make_m3_entry_tag};
 
 use crate::catalog::{OriginFilter, TagCatalog, TagKey, TagOrigin};
 use crate::data_dir::{
@@ -53,6 +54,10 @@ use crate::os_dialog::{pick_folder, pick_open_file, pick_open_image_file, pick_s
 use crate::overlays::MarkerDisplayMode;
 use crate::project::{DependencyCollectSummary, PluginProject};
 use crate::tag_editors::{TagEditorAction, TagEditorSession};
+use crate::theme::{
+    BallisticPalette, BallisticState, BallisticTheme, dark_visuals, light_visuals,
+    resolve_config_dir,
+};
 use crate::txst_editor::{
     TxstUiAction, run_collapse_terrain_detail, txst_encode_from_image, txst_merge_rgb_and_alpha,
     txst_split_rgba,
@@ -287,7 +292,32 @@ struct CatalogGroupCache {
     groups: Vec<CachedCatalogGroup>,
 }
 
+type CaptureSlot = Arc<Mutex<Option<Result<(), String>>>>;
+
+struct CaptureScript {
+    out_dir: PathBuf,
+    stage: u8,
+    settle_frames: u8,
+    mesh_key: Option<TagKey>,
+    pending_save: Option<CaptureSlot>,
+}
+
+impl CaptureScript {
+    fn new(out_dir: PathBuf) -> Self {
+        Self {
+            out_dir,
+            stage: 0,
+            settle_frames: 4,
+            mesh_key: None,
+            pending_save: None,
+        }
+    }
+}
+
 pub struct BallisticApp {
+    config_dir: Option<PathBuf>,
+    saved_theme: BallisticTheme,
+    active_theme: BallisticTheme,
     game_dir: Option<PathBuf>,
     validation: DataDirValidation,
     catalog: Option<TagCatalog>,
@@ -316,11 +346,12 @@ pub struct BallisticApp {
     mesh_sessions: HashMap<TagKey, MeshEditorSession>,
     tag_editors: HashMap<TagKey, TagEditorSession>,
     catalog_revision: u64,
+    capture: Option<CaptureScript>,
 }
 
 impl BallisticApp {
     pub fn new(initial_game_dir: Option<PathBuf>, initial_plugin: Option<PathBuf>) -> Self {
-        Self::new_with_wgpu(initial_game_dir, initial_plugin, None)
+        Self::new_with_options(initial_game_dir, initial_plugin, None, None, None)
     }
 
     pub fn new_with_wgpu(
@@ -328,12 +359,32 @@ impl BallisticApp {
         initial_plugin: Option<PathBuf>,
         wgpu_state: Option<egui_wgpu::RenderState>,
     ) -> Self {
+        Self::new_with_options(initial_game_dir, initial_plugin, wgpu_state, None, None)
+    }
+
+    pub fn new_with_options(
+        initial_game_dir: Option<PathBuf>,
+        initial_plugin: Option<PathBuf>,
+        wgpu_state: Option<egui_wgpu::RenderState>,
+        theme_override: Option<BallisticTheme>,
+        capture_ui_dir: Option<PathBuf>,
+    ) -> Self {
+        let config_dir = resolve_config_dir();
+        let saved_theme = config_dir
+            .as_deref()
+            .map(BallisticState::load)
+            .unwrap_or_default()
+            .theme;
+        let active_theme = theme_override.unwrap_or(saved_theme);
         let game_dir = initial_game_dir
             .map(|p| normalize_myth3_dir(&p))
             .or_else(discover_myth3_dir);
         let mandrake_bin = resolve_mandrake_binary();
 
         let mut app = Self {
+            config_dir,
+            saved_theme,
+            active_theme,
             game_dir: None,
             validation: DataDirValidation::Unconfigured,
             catalog: None,
@@ -362,6 +413,7 @@ impl BallisticApp {
             mesh_sessions: HashMap::new(),
             tag_editors: HashMap::new(),
             catalog_revision: 1,
+            capture: capture_ui_dir.map(CaptureScript::new),
         };
 
         if let Some(dir) = game_dir {
@@ -372,6 +424,26 @@ impl BallisticApp {
         }
 
         app
+    }
+
+    pub fn apply_active_theme(&self, ctx: &egui::Context) {
+        ctx.set_theme(self.active_theme.to_egui_preference());
+    }
+
+    pub fn select_theme(&mut self, ctx: &egui::Context, theme: BallisticTheme) {
+        self.active_theme = theme;
+        self.saved_theme = theme;
+        ctx.set_theme(theme.to_egui_preference());
+        if let Some(dir) = self.config_dir.as_deref() {
+            let state = BallisticState { theme };
+            if let Err(err) = state.save(dir) {
+                self.error_banner = Some(format!("Failed to save ballistic.toml: {err}"));
+            }
+        }
+    }
+
+    pub fn active_theme(&self) -> BallisticTheme {
+        self.active_theme
     }
 
     pub fn viewport(&self) -> &MeshViewport {
@@ -399,38 +471,27 @@ impl BallisticApp {
     }
 
     pub fn configure_style(ctx: &egui::Context) {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(20, 22, 27);
-        visuals.window_fill = Color32::from_rgb(26, 29, 36);
-        visuals.extreme_bg_color = Color32::from_rgb(14, 16, 20);
-        visuals.faint_bg_color = Color32::from_rgb(28, 31, 39);
-        visuals.selection.bg_fill = Color32::from_rgb(48, 102, 178);
-        visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(35, 39, 48);
-        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(32, 36, 44);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(46, 52, 65);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(56, 65, 82);
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(48, 53, 64));
-        ctx.set_visuals(visuals);
-
-        let mut style = (*ctx.global_style()).clone();
-        style.spacing.item_spacing = Vec2::new(6.0, 4.0);
-        style.spacing.button_padding = Vec2::new(8.0, 4.0);
-        style.spacing.interact_size.y = 22.0;
-        ctx.set_global_style(style);
+        ctx.set_visuals_of(egui::Theme::Dark, dark_visuals());
+        ctx.set_visuals_of(egui::Theme::Light, light_visuals());
+        ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = Vec2::new(6.0, 4.0);
+            style.spacing.button_padding = Vec2::new(8.0, 4.0);
+            style.spacing.interact_size.y = 22.0;
+        });
     }
 
     pub fn render_root_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.poll_background_tasks(&ctx);
         self.handle_shortcuts(&ctx);
+        let palette = BallisticPalette::for_ui(ui);
 
         egui::Panel::top("ballistic_menu_bar")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(24, 27, 34))
+                    .fill(palette.chrome_bg)
                     .inner_margin(Margin::symmetric(8, 4))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(42, 47, 58))),
+                    .stroke(Stroke::new(1.0, palette.chrome_border)),
             )
             .show(ui, |ui| {
                 self.render_menu_bar(ui);
@@ -439,9 +500,9 @@ impl BallisticApp {
         egui::Panel::top("ballistic_toolbar")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(28, 31, 39))
+                    .fill(palette.toolbar_bg)
                     .inner_margin(Margin::symmetric(10, 6))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(42, 47, 58))),
+                    .stroke(Stroke::new(1.0, palette.chrome_border)),
             )
             .show(ui, |ui| {
                 self.render_toolbar(ui);
@@ -450,9 +511,9 @@ impl BallisticApp {
         egui::Panel::bottom("ballistic_status_bar")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(24, 27, 34))
+                    .fill(palette.chrome_bg)
                     .inner_margin(Margin::symmetric(10, 4))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(42, 47, 58))),
+                    .stroke(Stroke::new(1.0, palette.chrome_border)),
             )
             .show(ui, |ui| {
                 self.render_status_bar(ui);
@@ -464,9 +525,9 @@ impl BallisticApp {
                 .size_range(180.0..=480.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(22, 25, 31))
+                        .fill(palette.panel_bg)
                         .inner_margin(Margin::same(10))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(42, 47, 58))),
+                        .stroke(Stroke::new(1.0, palette.chrome_border)),
                 )
                 .show(ui, |ui| {
                     self.render_catalog_panel(ui);
@@ -479,9 +540,9 @@ impl BallisticApp {
                 .size_range(180.0..=480.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(22, 25, 31))
+                        .fill(palette.panel_bg)
                         .inner_margin(Margin::same(10))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(42, 47, 58))),
+                        .stroke(Stroke::new(1.0, palette.chrome_border)),
                 )
                 .show(ui, |ui| {
                     self.render_project_panel(ui);
@@ -491,7 +552,7 @@ impl BallisticApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(18, 20, 25))
+                    .fill(palette.canvas_bg)
                     .inner_margin(Margin::same(12)),
             )
             .show(ui, |ui| {
@@ -500,33 +561,215 @@ impl BallisticApp {
 
         self.render_modals(&ctx);
     }
+
+    fn ensure_capture_mesh(&mut self, ctx: &egui::Context) -> TagKey {
+        if let Some(catalog) = self.catalog.as_ref() {
+            let preferred = TagKey::new(FourCC(*b"mesh"), FourCC(*b"02ci"));
+            if catalog.get(preferred).is_some() {
+                self.open_or_focus_tab(ctx, preferred);
+                return preferred;
+            }
+            let meshes = catalog.filter_tags("", Some(FourCC(*b"mesh")), None);
+            if let Some(first) = meshes.first() {
+                let key = first.key;
+                self.open_or_focus_tab(ctx, key);
+                return key;
+            }
+        }
+        let key = TagKey::new(FourCC(*b"mesh"), FourCC(*b"cap1"));
+        if !self.project.contains(key)
+            && let Ok(created) =
+                self.project
+                    .create_tag(FourCC(*b"mesh"), FourCC(*b"cap1"), "Capture Mesh")
+            && let Ok(mut editable) = M3EditableMesh::new_flat(1, 1)
+        {
+            for r in 8..24usize {
+                for c in 8..24usize {
+                    let idx = r * 32 + c;
+                    editable.mesh.cells[idx].physical_height = -256;
+                    editable.mesh.cells[idx].media_height = 128;
+                    editable.mesh.cells[idx].flags = 0x1800 | (1 << 4) | 1;
+                }
+            }
+            if let Ok(sample_actions) = crate::map_script::compile_map_actions(
+                r#"
+action 1 none {
+    deactivates: on_trigger
+    flags: initially_active
+    string 'name' = "Mission Setup\0"
+}
+action 2 'move' {
+    deactivates: on_success
+    flags: initially_active, activates_only_once
+    delay: 60..30
+    indent: 1
+    string 'name' = "Advance Patrol\0"
+    monster 'subj' = [10001, 10002]
+    point2d 'wayp' = [(8192, 8192), (10240, 9216)]
+    angle 'faci' = [90deg]
+    action 'acos' = [3]
+}
+action 3 'endg' {
+    deactivates: on_execution
+    indent: 1
+    string 'name' = "Victory Trigger\0"
+    flag 'vict' = [true]
+}
+"#,
+            ) {
+                editable.map_actions = sample_actions;
+            }
+            if let Ok(bytes) = editable.to_bytes() {
+                self.project.replace_tag_data(created, bytes);
+            }
+        }
+        self.open_or_focus_tab(ctx, key);
+        key
+    }
+
+    fn step_capture_script(&mut self, ctx: &egui::Context) {
+        let Some(mut script) = self.capture.take() else {
+            return;
+        };
+
+        if let Some(slot) = &script.pending_save {
+            self.viewport.poll_wgpu_device();
+            let done = slot.lock().ok().and_then(|mut g| g.take());
+            if let Some(result) = done {
+                script.pending_save = None;
+                if let Err(err) = result {
+                    tracing::error!("capture error: {err}");
+                    eprintln!("capture error: {err}");
+                }
+                script.stage += 1;
+                match script.stage {
+                    1 => {
+                        let mesh_key = self.ensure_capture_mesh(ctx);
+                        self.ensure_mesh_session(mesh_key);
+                        script.mesh_key = Some(mesh_key);
+                        self.show_active_plugin_panel = false;
+                        self.viewport.options.show_terrain_type = true;
+                        if let Some(session) = self.mesh_sessions.get_mut(&mesh_key) {
+                            session.show_palette_sidebar = true;
+                            session.open_map_actions_docked();
+                            if let Some(rich_idx) = session
+                                .editable
+                                .map_actions
+                                .actions
+                                .iter()
+                                .position(|a| a.parameters.len() >= 3)
+                            {
+                                session.map_actions_ui.selected_action = Some(rich_idx);
+                            }
+                        }
+                        script.settle_frames = 2;
+                    }
+                    2 => {
+                        self.show_active_plugin_panel = true;
+                        self.viewport.options.show_terrain_type = false;
+                        if let Some(mesh_key) = script.mesh_key
+                            && let Some(session) = self.mesh_sessions.get_mut(&mesh_key)
+                        {
+                            session.show_palette_sidebar = false;
+                            session.close_map_actions();
+                            session.bottom_drawer = MeshBottomDrawer::Details;
+                        }
+                        script.settle_frames = 2;
+                    }
+                    3 => {
+                        self.show_active_plugin_panel = false;
+                        self.viewport.options.show_terrain_type = false;
+                        if let Some(mesh_key) = script.mesh_key
+                            && let Some(session) = self.mesh_sessions.get_mut(&mesh_key)
+                        {
+                            session.show_palette_sidebar = false;
+                            session.bottom_drawer = MeshBottomDrawer::None;
+                            session.open_map_actions_popout();
+                            if let Some(rich_idx) = session
+                                .editable
+                                .map_actions
+                                .actions
+                                .iter()
+                                .position(|a| a.parameters.len() >= 3)
+                            {
+                                session.map_actions_ui.selected_action = Some(rich_idx);
+                            }
+                        }
+                        script.settle_frames = 2;
+                    }
+                    _ => {
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        return;
+                    }
+                }
+            }
+            self.capture = Some(script);
+            ctx.request_repaint();
+            return;
+        }
+
+        if script.settle_frames > 0 {
+            script.settle_frames -= 1;
+            self.capture = Some(script);
+            ctx.request_repaint();
+            return;
+        }
+
+        let filename = match script.stage {
+            0 => "01_welcome.png",
+            1 => "02_mesh_editor.png",
+            2 => "03_mesh_details.png",
+            _ => "04_map_actions.png",
+        };
+        let out_path = script.out_dir.join(filename);
+        let slot: CaptureSlot = Arc::new(Mutex::new(None));
+        let slot_cb = Arc::clone(&slot);
+        let repaint_ctx = ctx.clone();
+        let cb = egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
+            let width = image.resolution()[0] as u32;
+            let height = image.resolution()[1] as u32;
+            let mut rgba = Vec::with_capacity(image.pixels().len() * 4);
+            for p in image.pixels() {
+                rgba.extend_from_slice(&p.to_array());
+            }
+            let res = out_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .map_err(|e| format!("{e}"))
+                .and_then(|()| {
+                    save_rgba_png(&out_path, width, height, &rgba).map_err(|e| format!("{e}"))
+                });
+            if let Ok(mut guard) = slot_cb.lock() {
+                *guard = Some(res);
+            }
+            repaint_ctx.request_repaint();
+        });
+        script.pending_save = Some(slot);
+        self.capture = Some(script);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(cb));
+        ctx.request_repaint();
+    }
 }
 
 impl eframe::App for BallisticApp {
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {}
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         self.render_root_ui(ui);
+        self.step_capture_script(&ctx);
     }
 }
 
-fn origin_color(origin: &TagOrigin) -> Color32 {
-    match origin {
-        TagOrigin::Base(_) => Color32::from_rgb(64, 72, 86),
-        TagOrigin::Patch(_) => Color32::from_rgb(142, 98, 34),
-        TagOrigin::Plugin(_) => Color32::from_rgb(46, 92, 152),
-        TagOrigin::Local => Color32::from_rgb(46, 124, 72),
-        TagOrigin::Project => Color32::from_rgb(112, 68, 156),
-    }
-}
-
-fn badge(ui: &mut egui::Ui, text: &str, fill: Color32) {
+fn badge(ui: &mut egui::Ui, text: &str, fill: Color32, text_color: Color32) {
     egui::Frame::new()
         .fill(fill)
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(5, 1))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).small().color(Color32::WHITE));
+            ui.label(RichText::new(text).small().color(text_color));
         });
 }
 

@@ -220,6 +220,18 @@ impl BallisticApp {
                         self.open_mesh_header_modal(key);
                     }
                 }
+                if ui
+                    .add_enabled(is_mesh_active, egui::Button::new("Edit Map Actions..."))
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some((key, _)) = active_mesh {
+                        self.ensure_mesh_session(key);
+                        if let Some(session) = self.mesh_sessions.get_mut(&key) {
+                            session.open_map_actions_popout();
+                        }
+                    }
+                }
                 ui.separator();
 
                 ui.checkbox(&mut self.viewport.options.show_colormap, "Show Colormap");
@@ -341,6 +353,26 @@ impl BallisticApp {
                     ui.checkbox(&mut session.show_palette_sidebar, "Show Marker Palette");
                 }
                 ui.separator();
+                let mut map_actions_open = active_mesh
+                    .and_then(|(key, _)| self.mesh_sessions.get(&key))
+                    .is_some_and(MeshEditorSession::is_map_actions_open);
+                if ui
+                    .add_enabled(
+                        is_mesh_active,
+                        egui::Checkbox::new(&mut map_actions_open, "Show Map Actions Panel"),
+                    )
+                    .changed()
+                    && let Some((key, _)) = active_mesh
+                {
+                    self.ensure_mesh_session(key);
+                    if let Some(session) = self.mesh_sessions.get_mut(&key) {
+                        if map_actions_open {
+                            session.open_map_actions_docked();
+                        } else {
+                            session.close_map_actions();
+                        }
+                    }
+                }
                 if ui
                     .add_enabled(is_editable_mesh, egui::Button::new("Import Map Actions..."))
                     .clicked()
@@ -367,10 +399,26 @@ impl BallisticApp {
                     ui.close();
                     self.viewport.reset_camera();
                 }
-                ui.checkbox(
-                    &mut self.viewport.show_metadata_drawer,
-                    "Show Mesh Details Drawer",
-                );
+                let mut details_open = active_mesh
+                    .and_then(|(key, _)| self.mesh_sessions.get(&key))
+                    .is_some_and(|s| s.bottom_drawer == MeshBottomDrawer::Details);
+                if ui
+                    .add_enabled(
+                        is_mesh_active,
+                        egui::Checkbox::new(&mut details_open, "Show Mesh Details Drawer"),
+                    )
+                    .changed()
+                    && let Some((key, _)) = active_mesh
+                {
+                    self.ensure_mesh_session(key);
+                    if let Some(session) = self.mesh_sessions.get_mut(&key) {
+                        session.bottom_drawer = if details_open {
+                            MeshBottomDrawer::Details
+                        } else {
+                            MeshBottomDrawer::None
+                        };
+                    }
+                }
             });
 
             ui.menu_button("Import", |ui| {
@@ -483,8 +531,29 @@ impl BallisticApp {
             });
 
             ui.menu_button("View", |ui| {
+                let palette = BallisticPalette::for_ui(ui);
                 ui.checkbox(&mut self.show_all_tags_panel, "All Tags Panel");
                 ui.checkbox(&mut self.show_active_plugin_panel, "Active Plugin Panel");
+                ui.separator();
+                ui.label(
+                    RichText::new("Theme")
+                        .small()
+                        .strong()
+                        .color(palette.secondary_text),
+                );
+                let mut picked_theme = None;
+                for theme in BallisticTheme::ALL {
+                    let selected = self.active_theme == theme;
+                    if ui.selectable_label(selected, theme.label()).clicked()
+                        && (!selected || self.saved_theme != theme)
+                    {
+                        picked_theme = Some(theme);
+                        ui.close();
+                    }
+                }
+                if let Some(theme) = picked_theme {
+                    self.select_theme(&ctx, theme);
+                }
             });
 
             ui.menu_button("Help", |ui| {
@@ -493,11 +562,39 @@ impl BallisticApp {
                     self.modal = Some(ModalDialog::About);
                 }
             });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let palette = BallisticPalette::for_ui(ui);
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
+                let mut picked_theme = None;
+                for theme in BallisticTheme::ALL.into_iter().rev() {
+                    let selected = self.active_theme == theme;
+                    if ui
+                        .selectable_label(selected, RichText::new(theme.label()).small())
+                        .clicked()
+                        && (!selected || self.saved_theme != theme)
+                    {
+                        picked_theme = Some(theme);
+                    }
+                }
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Theme:")
+                        .small()
+                        .strong()
+                        .color(palette.secondary_text),
+                );
+                if let Some(theme) = picked_theme {
+                    self.select_theme(&ctx, theme);
+                }
+            });
         });
     }
 
     pub(super) fn render_toolbar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let palette = BallisticPalette::for_ui(ui);
         ui.horizontal_wrapped(|ui| {
             if ui.button("New").clicked() {
                 self.request_guarded_action(PendingAction::NewPlugin, &ctx);
@@ -507,8 +604,12 @@ impl BallisticApp {
             }
             let save_label = if self.project.dirty { "Save *" } else { "Save" };
             let save_btn = if self.project.dirty {
-                egui::Button::new(RichText::new(save_label).strong())
-                    .fill(Color32::from_rgb(44, 96, 168))
+                egui::Button::new(
+                    RichText::new(save_label)
+                        .strong()
+                        .color(palette.primary_btn_text),
+                )
+                .fill(palette.primary_btn_bg)
             } else {
                 egui::Button::new(save_label)
             };
@@ -553,8 +654,13 @@ impl BallisticApp {
             } else {
                 "Test in Mandrake".to_owned()
             };
-            let run_btn = egui::Button::new(RichText::new(test_label).strong())
-                .fill(Color32::from_rgb(38, 118, 72));
+            let (run_fill, run_text) = if can_run {
+                (palette.run_btn_bg, palette.run_btn_text)
+            } else {
+                (palette.run_btn_disabled_bg, palette.run_btn_disabled_text)
+            };
+            let run_btn = egui::Button::new(RichText::new(test_label).strong().color(run_text))
+                .fill(run_fill);
             if ui.add_enabled(can_run, run_btn).clicked() {
                 self.launch_test_in_mandrake(&ctx, mesh_id);
             }
@@ -572,15 +678,35 @@ impl BallisticApp {
                         ballistic_plugin, ..
                     } => {
                         if ballistic_plugin.is_some() {
-                            badge(ui, "ballistic.tag", Color32::from_rgb(45, 110, 95));
+                            badge(
+                                ui,
+                                "ballistic.tag",
+                                palette.badge_ballistic_bg,
+                                palette.badge_text,
+                            );
                         }
-                        badge(ui, "Myth III Valid", Color32::from_rgb(40, 120, 68));
+                        badge(
+                            ui,
+                            "Myth III Valid",
+                            palette.badge_valid_bg,
+                            palette.badge_text,
+                        );
                     }
                     DataDirValidation::Unconfigured => {
-                        badge(ui, "No Myth III Folder", Color32::from_rgb(138, 96, 36));
+                        badge(
+                            ui,
+                            "No Myth III Folder",
+                            palette.badge_unconfigured_bg,
+                            palette.badge_text,
+                        );
                     }
                     DataDirValidation::Invalid { .. } => {
-                        badge(ui, "Invalid Folder", Color32::from_rgb(156, 48, 48));
+                        badge(
+                            ui,
+                            "Invalid Folder",
+                            palette.badge_invalid_bg,
+                            palette.badge_text,
+                        );
                     }
                 }
             });
@@ -589,6 +715,7 @@ impl BallisticApp {
 
     pub(super) fn render_catalog_panel(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let palette = BallisticPalette::for_ui(ui);
         ui.heading("All Tags");
         ui.add_space(4.0);
 
@@ -635,7 +762,7 @@ impl BallisticApp {
             ui.add(
                 egui::Label::new(
                     RichText::new("Select a valid Myth III data folder to browse tags.")
-                        .color(Color32::from_rgb(160, 168, 182)),
+                        .color(palette.muted_text),
                 )
                 .wrap(),
             );
@@ -690,9 +817,7 @@ impl BallisticApp {
                 ui.set_max_width(panel_w);
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 if groups.is_empty() {
-                    ui.label(
-                        RichText::new("No matching tags").color(Color32::from_rgb(140, 148, 162)),
-                    );
+                    ui.label(RichText::new("No matching tags").color(palette.muted_text));
                     return;
                 }
                 for entry in groups {
@@ -747,10 +872,16 @@ impl BallisticApp {
                                                 badge(
                                                     ui,
                                                     "Proj",
-                                                    origin_color(&TagOrigin::Project),
+                                                    palette.origin_color(&TagOrigin::Project),
+                                                    palette.badge_text,
                                                 );
                                             }
-                                            badge(ui, origin.short_label(), origin_color(origin));
+                                            badge(
+                                                ui,
+                                                origin.short_label(),
+                                                palette.origin_color(origin),
+                                                palette.badge_text,
+                                            );
                                         },
                                     );
                                 });
@@ -776,6 +907,7 @@ impl BallisticApp {
 
     pub(super) fn render_project_panel(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let palette = BallisticPalette::for_ui(ui);
         ui.horizontal(|ui| {
             let title = if self.project.dirty {
                 format!("{} *", self.project.name)
@@ -790,11 +922,7 @@ impl BallisticApp {
             .as_deref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "Unsaved .tag project".to_owned());
-        ui.label(
-            RichText::new(path_text)
-                .small()
-                .color(Color32::from_rgb(150, 158, 172)),
-        );
+        ui.label(RichText::new(path_text).small().color(palette.muted_text));
         ui.label(
             RichText::new(format!(
                 "{} tag(s)  |  {} map entry tag(s)",
@@ -802,7 +930,7 @@ impl BallisticApp {
                 self.project.entry_tags.len()
             ))
             .small()
-            .color(Color32::from_rgb(168, 180, 198)),
+            .color(palette.secondary_text),
         );
         ui.add_space(4.0);
 
@@ -913,7 +1041,7 @@ impl BallisticApp {
                         RichText::new(
                             "Active plugin is empty.\nCopy tags from All Tags or click New.",
                         )
-                        .color(Color32::from_rgb(140, 148, 162)),
+                        .color(palette.muted_text),
                     );
                     return;
                 }
@@ -949,7 +1077,7 @@ impl BallisticApp {
                             ui.label(
                                 RichText::new(format_bytes(size))
                                     .small()
-                                    .color(Color32::from_rgb(130, 138, 152)),
+                                    .color(palette.muted_text),
                             );
                         });
                     });
@@ -997,7 +1125,7 @@ impl BallisticApp {
                     ui.label(
                         RichText::new("No map entries")
                             .small()
-                            .color(Color32::from_rgb(135, 142, 156)),
+                            .color(palette.muted_text),
                     );
                 } else {
                     for entry in &self.project.entry_tags {
@@ -1005,7 +1133,7 @@ impl BallisticApp {
                         ui.label(
                             RichText::new(format!("[{}] {}", entry.tag_id, disp))
                                 .small()
-                                .color(Color32::from_rgb(198, 210, 228)),
+                                .color(palette.body_text),
                         );
                     }
                 }
@@ -1013,11 +1141,12 @@ impl BallisticApp {
     }
 
     pub(super) fn render_status_bar(&self, ui: &mut egui::Ui) {
+        let palette = BallisticPalette::for_ui(ui);
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(&self.status_message)
                     .small()
-                    .color(Color32::from_rgb(185, 194, 210)),
+                    .color(palette.secondary_text),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let catalog_count = self.catalog.as_ref().map_or(0, TagCatalog::total_tags);
@@ -1027,7 +1156,7 @@ impl BallisticApp {
                         self.project.tags.len()
                     ))
                     .small()
-                    .color(Color32::from_rgb(150, 158, 174)),
+                    .color(palette.muted_text),
                 );
             });
         });

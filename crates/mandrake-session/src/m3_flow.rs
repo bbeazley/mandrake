@@ -245,6 +245,7 @@ impl Session {
                 let page = Postgame {
                     report,
                     art: Some(choice.art),
+                    art_plugins: Vec::new(),
                     art_sequence: choice.art_sequence,
                     ambient,
                     narration_text,

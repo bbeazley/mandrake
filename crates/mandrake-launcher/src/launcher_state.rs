@@ -4,6 +4,7 @@ use mandrake_tag::tfl::Game;
 
 use crate::folders::game_cli_name;
 use crate::presets::PresetId;
+use crate::theme::LauncherTheme;
 use crate::toml_patch::{Value, remove_file_keys, set_file_values};
 use crate::user_dirs::LAUNCHER_STATE_NAME;
 
@@ -15,6 +16,8 @@ pub struct LauncherState {
     pub tfl_preset: Option<PresetId>,
     pub myth3_preset: Option<PresetId>,
     pub extra_args: String,
+    pub theme: LauncherTheme,
+    pub report_url: Option<String>,
 }
 
 impl Default for LauncherState {
@@ -26,6 +29,8 @@ impl Default for LauncherState {
             tfl_preset: None,
             myth3_preset: None,
             extra_args: String::new(),
+            theme: LauncherTheme::default(),
+            report_url: None,
         }
     }
 }
@@ -71,6 +76,17 @@ impl LauncherState {
         }
         if let Some(extra) = table.get("extra_args").and_then(|i| i.as_str()) {
             state.extra_args = extra.to_owned();
+        }
+        if let Some(theme_str) = table.get("theme").and_then(|i| i.as_str())
+            && let Some(theme) = LauncherTheme::parse(theme_str)
+        {
+            state.theme = theme;
+        }
+        if let Some(url) = table.get("report_url").and_then(|i| i.as_str()) {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() {
+                state.report_url = Some(trimmed.to_owned());
+            }
         }
         state
     }
@@ -146,7 +162,11 @@ impl LauncherState {
             ("game", Value::from(game_cli_name(self.game))),
             ("preset", Value::from(preset_key)),
             ("extra_args", Value::from(self.extra_args.as_str())),
+            ("theme", Value::from(self.theme.config_value())),
         ];
+        if let Some(url) = &self.report_url {
+            set_pairs.push(("report_url", Value::from(url.as_str())));
+        }
         let mut remove_keys: Vec<&str> = Vec::new();
         for (key, slot) in [
             ("myth2_preset", &self.myth2_preset),

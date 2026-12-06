@@ -649,6 +649,123 @@ impl EngineWorld {
         done
     }
 
+    pub(crate) fn set_monster_holding_mode(
+        &mut self,
+        i: usize,
+        rng: &mut EngineRng,
+        time: i32,
+    ) -> Result<(), Unmodelled> {
+        let Some(mut mv) = self.movers.get_mut(i).and_then(Option::take) else {
+            self.monsters[i].mode = 6;
+            return Ok(());
+        };
+        let mut actions = self.map_actions.take();
+        let mut host = crate::engine_attack::NoHost;
+        let mut hooks = WorldHooks {
+            world: self,
+            actions: &mut actions,
+            rng,
+            monster: i,
+            time,
+            host: &mut host,
+        };
+        let done = mv.set_mode(MoveMode::Holding, ModeState::Value(0), &mut hooks);
+        self.map_actions = actions;
+        self.movers[i] = Some(mv);
+        done
+    }
+
+    pub(crate) fn set_monster_action_holding_for_attack(
+        &mut self,
+        i: usize,
+        rng: &mut EngineRng,
+        time: i32,
+    ) -> Result<(), Unmodelled> {
+        if self.formation_globals.gameplay_version > 0x6ad {
+            self.set_monster_holding_mode(i, rng, time)
+        } else {
+            self.monsters[i].mode = 6;
+            if let Some(Some(mv)) = self.movers.get_mut(i) {
+                mv.mode = MoveMode::Holding;
+            }
+            Ok(())
+        }
+    }
+
+    pub fn execute_inventory_command(
+        &mut self,
+        unit_ids: &[u16],
+        projectile_definition: i16,
+        slot: i16,
+        player: i16,
+        rng: &mut EngineRng,
+        time: i32,
+    ) -> Result<(), Unmodelled> {
+        let max = if self.formation_globals.gameplay_version > game_options::GAMEPLAY_1_3 {
+            0x7e
+        } else {
+            0x1e
+        };
+        let monsters: Vec<usize> = unit_ids
+            .iter()
+            .take(max)
+            .filter_map(|&id| self.monster_index_by_identifier(id))
+            .collect();
+        let filtered = self.filter_command_monsters(&monsters, -1, player);
+        if filtered.is_empty() {
+            return Ok(());
+        }
+        let target_proj = if slot == -1 {
+            None
+        } else {
+            let Some(tag) = self.projectile_definition_by_index(projectile_definition) else {
+                return Ok(());
+            };
+            Some(tag)
+        };
+        for m in filtered {
+            self.switch_inventory_slot(m, target_proj, slot, rng, time)?;
+        }
+        Ok(())
+    }
+
+    pub fn execute_inventory_drop_command(
+        &mut self,
+        unit_ids: &[u16],
+        projectile_definition: i16,
+        slot: i16,
+        player: i16,
+        rng: &mut EngineRng,
+        time: i32,
+    ) -> Result<(), Unmodelled> {
+        let max = if self.formation_globals.gameplay_version > game_options::GAMEPLAY_1_3 {
+            0x7e
+        } else {
+            0x1e
+        };
+        let monsters: Vec<usize> = unit_ids
+            .iter()
+            .take(max)
+            .filter_map(|&id| self.monster_index_by_identifier(id))
+            .collect();
+        let filtered = self.filter_command_monsters(&monsters, -1, player);
+        if filtered.is_empty() {
+            return Ok(());
+        }
+        let target_proj = if slot == -1 {
+            None
+        } else {
+            let Some(tag) = self.projectile_definition_by_index(projectile_definition) else {
+                return Ok(());
+            };
+            Some(tag)
+        };
+        for m in filtered {
+            self.drop_inventory_matching(m, target_proj, slot, rng, time)?;
+        }
+        Ok(())
+    }
+
     pub fn command_flags(
         &mut self,
         monsters: &[usize],
@@ -659,13 +776,15 @@ impl EngineWorld {
         let version = self.formation_globals.gameplay_version;
         for &m in monsters {
             let (mode, state) = (self.monsters[m].mode, self.monsters[m].anim_state as i8);
-            if mode == 8 && state != -1 {
-                let def = &self.monster_definitions[self.monsters[m].definition].ai;
-                if def.attack(state).is_some_and(|a| a.flags_3c & 4 != 0) {
-                    self.monsters[m].mode = 6;
-                    if let Some(Some(mv)) = self.movers.get_mut(m) {
-                        mv.mode = MoveMode::Holding;
-                    }
+            if mode == 8
+                && state != -1
+                && self
+                    .attack_definition(m, i16::from(state))?
+                    .is_some_and(|a| a.flags_3c & 4 != 0)
+            {
+                self.monsters[m].mode = 6;
+                if let Some(Some(mv)) = self.movers.get_mut(m) {
+                    mv.mode = MoveMode::Holding;
                 }
             }
             if version > game_options::GAMEPLAY_1_3 {

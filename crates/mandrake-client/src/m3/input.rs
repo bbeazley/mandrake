@@ -1065,6 +1065,12 @@ impl M3WindowApp {
                 ElementState::Pressed => self.keys.press(key),
                 ElementState::Released => self.keys.release(key),
             }
+            if key == crate::audio_out::VOLUME_DOWN_KEY || key == crate::audio_out::VOLUME_UP_KEY {
+                if state == ElementState::Released || !repeat {
+                    self.poll_volume_adjustment();
+                }
+                return;
+            }
         }
         if state == ElementState::Pressed
             && !repeat
@@ -1278,6 +1284,32 @@ impl M3WindowApp {
                 _ => {}
             }
         }
+    }
+
+    pub(super) fn poll_volume_adjustment(&mut self) {
+        let now_ms = self.machine_clock.elapsed().as_millis() as u32;
+        let down = self.keys.is_down(crate::audio_out::VOLUME_DOWN_KEY);
+        let up = self.keys.is_down(crate::audio_out::VOLUME_UP_KEY);
+        let shift = self.keys.is_down(crate::controls::MythKey::SHIFT);
+        let current = self
+            .audio_link
+            .as_ref()
+            .map_or(0.0, crate::audio_out::AudioLink::master_volume);
+        let Some(adj) = self.volume_adjust.update(down, up, shift, current, now_ms) else {
+            return;
+        };
+        let feedback = if let Some(audio) = self.audio_link.as_ref() {
+            audio.set_master_volume(adj.volume);
+            Some(adj)
+        } else {
+            None
+        };
+        let (title, value) = crate::audio_out::volume_feedback_parts(None, feedback);
+        self.show_popup(
+            String::from_utf8_lossy(&title).into_owned(),
+            Some(String::from_utf8_lossy(&value).into_owned()),
+            M3_POPUP_SPEED_HOLD_TICKS,
+        );
     }
 
     pub(super) fn adjust_speed(&mut self, delta: isize) {

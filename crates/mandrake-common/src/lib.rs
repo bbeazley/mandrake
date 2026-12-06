@@ -16,6 +16,7 @@ pub mod desktop;
 pub mod game_options;
 pub mod legacy_config;
 pub mod mac_roman;
+pub mod report;
 pub mod stop;
 pub mod user_dirs;
 pub mod world;

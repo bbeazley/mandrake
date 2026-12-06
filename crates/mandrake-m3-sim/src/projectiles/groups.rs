@@ -156,7 +156,13 @@ pub(super) fn spawn_projectile_group_part(
     let mut snap_pos = [px, py, pz];
     if let Some(pdef) = data.proj_defs.get(&proj_tag) {
         if (pdef.tag.flags & crate::data::PROJ_FLAG_AUTO_TARGET) != 0 {
-            let (tmi, toi) = find_auto_target_monster(data, objects, snap_pos, pdef.i16_at(0x8c))?;
+            let (tmi, toi) = find_auto_target_monster(
+                data,
+                objects,
+                datum_ids.as_deref().map(|d| &d.object_grid),
+                snap_pos,
+                pdef.i16_at(0x8c),
+            )?;
             auto_target_monster = Some(tmi);
             auto_target_obj = Some(toi);
         }
@@ -710,9 +716,13 @@ pub(super) fn dud_projectile_depth(ctx: &mut M3SimCtx<'_>, proj_idx: usize, dept
         let mut can_spawn = true;
         if let Some(sdef) = ctx.data.proj_defs.get(&sec_proj) {
             if (sdef.tag.flags & crate::data::PROJ_FLAG_AUTO_TARGET) != 0 {
-                if let Some((tmi, _)) =
-                    find_auto_target_monster(ctx.data, ctx.objects, spawn_pos, sdef.i16_at(0x8c))
-                {
+                if let Some((tmi, _)) = find_auto_target_monster(
+                    ctx.data,
+                    ctx.objects,
+                    ctx.datum_ids.as_deref().map(|d| &d.object_grid),
+                    spawn_pos,
+                    sdef.i16_at(0x8c),
+                ) {
                     sec_target_monster = Some(tmi);
                 } else {
                     sec_target_monster = None;
@@ -1017,12 +1027,13 @@ pub(super) fn detonate_projectile_depth(
             .unwrap_or(-1);
         let cx = ctx.objects[obj_idx].x >> 9;
         let cy = ctx.objects[obj_idx].y >> 9;
-        crate::fire::try_to_start_fire(
+        crate::fire::try_to_start_fire_with_grid(
             ctx.data,
             ctx.rng,
             fire,
             ctx.objects,
             ctx.monsters,
+            ctx.datum_ids.as_deref().map(|d| &d.object_grid),
             crate::fire::FireOwner {
                 team: owner_team,
                 monster: owner_monster,

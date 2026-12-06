@@ -49,7 +49,8 @@ fn fs_sprite_depth_stamp(in: VertexOutput) {
         length(vec2<f32>(tex0_dx.y, tex0_dy.y)),
     );
     let layer = i32(round(in.shade_xyz.w));
-    let sample = sample_sprite(in.frame, layer, in.uv, rho, rate);
+    let slot = in.flags >> 22u;
+    let sample = sample_sprite(in.frame, layer, in.uv, rho, rate, slot);
     if (sample.a * in.tint.a < 0.72) {
         discard;
     }
@@ -104,11 +105,12 @@ fn fs_fire_hdr(in: VertexOutput) -> @location(0) vec4<f32> {
     let software_uv = sample_uv + dpdx(in.uv) * shift.x + dpdy(in.uv) * shift.y;
 
     let layer = i32(round(in.shade_xyz.w));
+    let slot = in.flags >> 22u;
     var color: vec4<f32>;
     if (u32(scene.render_params.y) == SPRITE_FILTER_SOFTWARE) {
-        color = sample_sprite_level(in.frame, layer, sprite_nearest_coord(in.frame, software_uv), 0u);
+        color = sample_sprite_level(in.frame, layer, sprite_nearest_coord(in.frame, software_uv), 0u, slot);
     } else {
-        color = sample_sprite(in.frame, layer, sample_uv, rho, rate);
+        color = sample_sprite(in.frame, layer, sample_uv, rho, rate, slot);
     }
 
     if ((in.flags & 8192u) != 0u) {

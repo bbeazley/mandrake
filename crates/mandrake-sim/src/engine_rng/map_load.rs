@@ -412,8 +412,8 @@ fn load_stages_with(
             ctx.game_type,
         );
         world.game_options = options.option_flags;
-        load_projectile_catalog(&mut world, &mesh, mesh_actions.as_ref(), tags);
-        ctx.load_artifact_definitions(&mut world)?;
+        load_projectile_catalog(&mut world, &mesh, mesh_data, mesh_actions.as_ref(), tags);
+        ctx.load_artifact_definitions(&mut world, &mut r)?;
         let before = r.sites.total();
         world.unit_markers = crate::geometry_filter::unit_markers(&mesh);
         for m in mesh.markers.iter().filter(|m| m.marker_type == 3) {
@@ -452,7 +452,10 @@ fn load_stages_with(
             }
         }
         draws.model_animations = r.sites.total() - before;
-        world.marker_creation = Some(std::sync::Arc::new(MarkerCreation::capture(&ctx)));
+        world.marker_creation = Some(std::sync::Arc::new(MarkerCreation::capture(
+            &ctx,
+            &world.catalog,
+        )));
         world.monster_def_index = std::mem::take(&mut ctx.monster_def_index);
         marker_stops = ctx.stops;
     }
@@ -1031,10 +1034,7 @@ impl MarkerContext<'_> {
             r.draw(draw_site::SCENERY_PITCH);
         }
         world.load_collection(self.tags, core.collection_tag)?;
-        world
-            .collection_table0_cores
-            .entry(core.collection_tag)
-            .or_insert(core_tag);
+        world.record_collection_table0_core(core.collection_tag, core_tag);
         let mut obj = self.new_object(world, &obje, core.collection_tag, scale, (m.x, m.y, m.z), r);
         obj.flags |= 0x10;
         obj.permutation = perm as i16;
@@ -1234,27 +1234,59 @@ impl MarkerContext<'_> {
         matches!((run(true), run(false)), (Some(a), Some(b)) if a == b)
     }
 
-    fn load_artifact_definitions(&mut self, world: &mut EngineWorld) -> Result<(), Unmodelled> {
-        let names: Vec<FourCC> = world
+    fn load_artifact_definitions(
+        &mut self,
+        world: &mut EngineWorld,
+        r: &mut EngineRng,
+    ) -> Result<(), Unmodelled> {
+        let gameplay = world.formation_globals.gameplay_version;
+        let targets: Vec<(FourCC, bool)> = world
             .catalog
             .artifacts
             .iter()
             .filter_map(|(_, a)| {
                 let flags = be_i32(a, 0) as u32;
-                let m = tag_ref(a, 0x98).filter(|_| flags & 4 != 0)?;
-                Some(if flags & 0x8_0000 != 0 {
-                    self.tags
-                        .tag(*b"unit", m)
-                        .filter(|u| u.len() >= 4)
-                        .map_or(m, |u| fourcc(&u, 0))
-                } else {
-                    m
-                })
+                let target = tag_ref(a, 0x98).filter(|_| flags & 4 != 0)?;
+                let is_unit = gameplay > game_options::GAMEPLAY_1_7_2 && flags & 0x8_0000 != 0;
+                Some((target, is_unit))
             })
             .collect();
-        for m in names {
-            if self.tags.tag(*b"mons", m).is_some() {
-                self.monster_definition(world, m)?;
+        for (target, is_unit) in targets {
+            if is_unit {
+                let Some(unit) = self.tags.tag(*b"unit", target).filter(|u| u.len() >= 8) else {
+                    continue;
+                };
+                let mons = fourcc(&unit, 0);
+                let core_tag = fourcc(&unit, 4);
+                if let Some(core) = self
+                    .tags
+                    .tag(*b"core", core_tag)
+                    .and_then(|c| CollectionReference::from_bytes(&c).ok())
+                {
+                    world.load_collection(self.tags, core.collection_tag)?;
+                    world.record_collection_table0_core(core.collection_tag, core_tag);
+                    world.artifact_units.insert(
+                        target,
+                        ArtifactUnitInfo {
+                            mons,
+                            core: core_tag,
+                            collection: core.collection_tag,
+                        },
+                    );
+                }
+                let unit_u32 = u32::from_be_bytes(target.0);
+                let mons_u32 = u32::from_be_bytes(mons.0);
+                world.statistics.tag_row(unit_u32, Some(mons_u32));
+                for p in 0..self.players.players.len() {
+                    let player = p as i16;
+                    self.customize_unit_definition(world, target, player, r)?;
+                    world.statistics.player_row(unit_u32, player);
+                }
+                if self.tags.tag(*b"mons", mons).is_some() {
+                    self.monster_definition(world, mons)?;
+                }
+            } else if self.tags.tag(*b"mons", target).is_some() {
+                self.monster_definition(world, target)?;
             }
         }
         Ok(())
@@ -1568,16 +1600,16 @@ impl MarkerContext<'_> {
                     format!("player {player} missing"),
                 )
             })?;
-        let statistics = world
-            .statistics
-            .find_unit(player, u32::from_be_bytes(unit_tag.0))
-            .map(|i| i as i16)
-            .ok_or_else(|| {
-                Unmodelled::new(
-                    draw_site::AT_LOCATION_NO_STATISTICS,
-                    format!("unit {unit_tag} of player {player}: no statistics row"),
-                )
-            })?;
+        let unit_u32 = u32::from_be_bytes(unit_tag.0);
+        let statistics = match world.statistics.find_unit(player, unit_u32) {
+            Some(i) => i as i16,
+            None => {
+                world
+                    .statistics
+                    .tag_row(unit_u32, Some(u32::from_be_bytes(mons.0)));
+                world.statistics.player_row(unit_u32, player)
+            }
+        };
         self.create_monster(
             world,
             NewMonster {
@@ -1605,33 +1637,49 @@ impl MarkerContext<'_> {
             r,
         )?;
         let def_flags = world.monster_definitions[di].flags;
-        let m = &mut world.monsters[index];
-        let height = i32::from(m.flying_height);
+        let height = i32::from(world.monsters[index].flying_height);
+        let mut kill = false;
         if def_flags & 8 == 0 && height > 0 {
+            let m = &mut world.monsters[index];
             let headers = world.collections.get(&m.object.collection);
             let top = headers
                 .and_then(|h| m.object.bounds(h))
                 .map_or(0, |b| i32::from(b.2));
             if height > 2 * top {
-                return Err(Unmodelled::new(
-                    draw_site::AT_LOCATION_TOO_HIGH,
-                    format!(
-                        "new_monster_at_location: monster {identifier} made {height} above the ground is killed"
-                    ),
-                ));
+                kill = true;
+            } else {
+                m.object.z -= height;
+                m.flying_height = 0;
             }
-            m.object.z -= height;
-            m.flying_height = 0;
         }
-        let m = &world.monsters[index];
-        let terrain = world.cells.terrain_type(at.x, at.y);
-        if (u32::from(m.impassable) >> (terrain & 0x1f)) & 1 != 0 {
-            return Err(Unmodelled::new(
-                draw_site::AT_LOCATION_TOO_HIGH,
-                format!(
-                    "new_monster_at_location: monster {identifier} made on terrain {terrain} it can't take is killed"
-                ),
-            ));
+        if !kill {
+            let m = &world.monsters[index];
+            let terrain = world.cells.terrain_type(at.x, at.y);
+            if (u32::from(m.impassable) >> (terrain & 0x1f)) & 1 != 0 {
+                kill = true;
+            }
+        }
+        if kill {
+            let (vitality, f8) = {
+                let m = &world.monsters[index];
+                (m.object.vitality as i16, m.flags_8)
+            };
+            let (carried, no_blame) = if world.formation_globals.gameplay_version > 0x69f {
+                (f8 & 0x2800, f8 & 0x1000)
+            } else {
+                (0, 0)
+            };
+            world.adjust_damage_statistics(
+                crate::statistics::UnitRef::NONE,
+                index,
+                vitality,
+                true,
+                carried,
+                no_blame,
+                true,
+            );
+            world.kill_monster_born_dead(index, None, r)?;
+            return Ok(None);
         }
         Ok(Some(index))
     }
@@ -1693,10 +1741,7 @@ impl MarkerContext<'_> {
                 0
             };
         world.load_collection(self.tags, core.collection_tag)?;
-        world
-            .collection_table0_cores
-            .entry(core.collection_tag)
-            .or_insert(core_tag);
+        world.record_collection_table0_core(core.collection_tag, core_tag);
         let mut obj = self.new_object(world, &obje, core.collection_tag, scale, (x, y, z), r);
         obj.permutation = perm as i16;
         obj.core = Some(core_tag);
@@ -1907,6 +1952,7 @@ impl MarkerContext<'_> {
             cell_link,
             flying_height,
         };
+        world.morphed_units.remove(&index);
         match world.monsters.get_mut(index) {
             Some(slot) => *slot = monster,
             None => world.monsters.push(monster),

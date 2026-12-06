@@ -2,7 +2,10 @@ use std::collections::HashMap;
 
 use mandrake_common::FourCC;
 use mandrake_m3_render::lpgr::LPGR_FLAG_HAS_FADE_OUT;
-use mandrake_m3_render::{LPGR_FLAG_DIES_WHEN_EMPTY, LpgrGroup, LpgrGroupState, LpgrTargetBounds};
+use mandrake_m3_render::{
+    FireSparkInstance, FireVolumeInstance, GroundFireCardInstance, LPGR_FLAG_DIES_WHEN_EMPTY,
+    LpgrGroup, LpgrGroupState, LpgrTargetBounds,
+};
 use mandrake_render::billboard::grow_atlas_append;
 use mandrake_render::{BillboardRenderer, TextureAtlas};
 use mandrake_tag::TagArchive;
@@ -130,6 +133,7 @@ pub(super) struct DynamicEffectsRenderKey {
     eye_bits: [u32; 3],
     target_bits: [u32; 3],
     state_revision: u64,
+    fire_t_sec_bits: Option<u32>,
 }
 
 pub(in crate::m3) struct M3DynamicEffects {
@@ -146,6 +150,9 @@ pub(in crate::m3) struct M3DynamicEffects {
     pub(in crate::m3) instances_buf: DynamicBillboardBuffer,
     pub(in crate::m3) scratch_instances: Vec<BillboardInstance>,
     pub(in crate::m3) scratch_active_keys: std::collections::HashSet<DynamicLpgrKey>,
+    cached_fire_ground_cards: Vec<GroundFireCardInstance>,
+    cached_fire_volumes: Vec<FireVolumeInstance>,
+    cached_fire_sparks: Vec<FireSparkInstance>,
     state_revision: u64,
     last_render_key: Option<DynamicEffectsRenderKey>,
     #[cfg(test)]
@@ -168,6 +175,9 @@ impl M3DynamicEffects {
             instances_buf: DynamicBillboardBuffer::default(),
             scratch_instances: Vec::new(),
             scratch_active_keys: std::collections::HashSet::new(),
+            cached_fire_ground_cards: Vec::new(),
+            cached_fire_volumes: Vec::new(),
+            cached_fire_sparks: Vec::new(),
             state_revision: 0,
             last_render_key: None,
             #[cfg(test)]
@@ -180,6 +190,9 @@ impl M3DynamicEffects {
         self.group_motion.clear();
         self.detached_groups.clear();
         self.detached_standalone_lights.clear();
+        self.cached_fire_ground_cards.clear();
+        self.cached_fire_volumes.clear();
+        self.cached_fire_sparks.clear();
         self.last_tick = None;
         self.state_revision = self.state_revision.wrapping_add(1);
         self.last_render_key = None;
@@ -388,6 +401,9 @@ impl M3DynamicEffects {
             && self.detached_standalone_lights.is_empty()
         {
             self.group_motion.clear();
+            self.cached_fire_ground_cards.clear();
+            self.cached_fire_volumes.clear();
+            self.cached_fire_sparks.clear();
             self.last_tick = Some(sim_tick);
             self.last_render_key = None;
             self.instances_buf.clear();
@@ -407,9 +423,9 @@ impl M3DynamicEffects {
                 camera_target[2].to_bits(),
             ],
             state_revision: self.state_revision,
+            fire_t_sec_bits: enhanced_fire.as_ref().map(|s| s.t_sec.to_bits()),
         };
-        if enhanced_fire.is_none()
-            && self.last_tick == Some(sim_tick)
+        if self.last_tick == Some(sim_tick)
             && self.pending_images.is_empty()
             && self.last_render_key == Some(render_key)
         {
@@ -419,13 +435,25 @@ impl M3DynamicEffects {
                 if extinguished.contains(&inp.key) {
                     continue;
                 }
-                if !self.groups.contains_key(&inp.key) {
+                if !self.groups.contains_key(&inp.key)
+                    || !self.group_motion.get(&inp.key).is_some_and(|m| {
+                        m.render_world_pos[0].to_bits() == inp.render_world_pos[0].to_bits()
+                            && m.render_world_pos[1].to_bits() == inp.render_world_pos[1].to_bits()
+                            && m.render_world_pos[2].to_bits() == inp.render_world_pos[2].to_bits()
+                    })
+                {
                     all_present = false;
                     break;
                 }
                 self.scratch_active_keys.insert(inp.key);
             }
             if all_present && self.scratch_active_keys.len() == self.groups.len() {
+                if let Some(sink) = enhanced_fire.as_mut() {
+                    sink.ground_cards
+                        .extend_from_slice(&self.cached_fire_ground_cards);
+                    sink.volumes.extend_from_slice(&self.cached_fire_volumes);
+                    sink.sparks.extend_from_slice(&self.cached_fire_sparks);
+                }
                 return;
             }
         }
@@ -457,6 +485,10 @@ impl M3DynamicEffects {
         }
 
         let Some(atlas) = self.atlas.as_ref() else {
+            self.cached_fire_ground_cards.clear();
+            self.cached_fire_volumes.clear();
+            self.cached_fire_sparks.clear();
+            self.last_render_key = None;
             self.instances_buf.clear();
             return;
         };
@@ -759,6 +791,9 @@ impl M3DynamicEffects {
         }
 
         let cam_basis = camera_basis_from_eye_target(camera_eye, camera_target);
+        let fire_starts = enhanced_fire
+            .as_ref()
+            .map(|s| (s.ground_cards.len(), s.volumes.len(), s.sparks.len()));
         self.scratch_instances.clear();
         for (key, (spri_tag, group)) in &self.groups {
             if let Some(sink) = enhanced_fire.as_mut() {
@@ -884,7 +919,18 @@ impl M3DynamicEffects {
         let _ = billboard_renderer;
         self.instances_buf
             .upload(device, queue, &self.scratch_instances);
-        self.last_render_key = enhanced_fire.is_none().then_some(DynamicEffectsRenderKey {
+        self.cached_fire_ground_cards.clear();
+        self.cached_fire_volumes.clear();
+        self.cached_fire_sparks.clear();
+        if let (Some(sink), Some((cs, vs, ss))) = (enhanced_fire.as_ref(), fire_starts) {
+            self.cached_fire_ground_cards
+                .extend_from_slice(&sink.ground_cards[cs..]);
+            self.cached_fire_volumes
+                .extend_from_slice(&sink.volumes[vs..]);
+            self.cached_fire_sparks
+                .extend_from_slice(&sink.sparks[ss..]);
+        }
+        self.last_render_key = Some(DynamicEffectsRenderKey {
             state_revision: self.state_revision,
             ..render_key
         });

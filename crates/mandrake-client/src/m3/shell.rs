@@ -102,10 +102,12 @@ impl M3ShellApp {
             M3Mode::Game(mut app) => {
                 app.finish();
                 app.release_gpu();
+                crate::crash_report::enter_menu("myth3");
             }
             M3Mode::Restoring { mut app, .. } => {
                 app.audio.stop_all();
                 app.release_gpu();
+                crate::crash_report::enter_menu("myth3");
             }
             M3Mode::Menu => {}
         }
@@ -248,6 +250,7 @@ impl M3ShellApp {
             }
             Err(err) => {
                 warn!("Myth III: failed to load level {level}: {err}");
+                crate::crash_report::record_sim_stop("m3_load_failed", &err.to_string(), None);
                 let step = self.menus.notify_load_failed(err.to_string());
                 self.apply_menu_step(step);
             }
@@ -293,6 +296,7 @@ impl M3ShellApp {
             }
             Err(err) => {
                 warn!("Myth III: failed to load film {}: {err}", path.display());
+                crate::crash_report::record_sim_stop("m3_film_load_failed", &err.to_string(), None);
                 let step = self.menus.notify_load_failed(err.to_string());
                 self.apply_menu_step(step);
             }
@@ -346,6 +350,7 @@ impl M3ShellApp {
 
         if let Some(reason) = err {
             warn!("Myth III restore failed at tick {tick}: {reason}");
+            crate::crash_report::record_sim_stop("m3_restore_failed", &reason, None);
             self.drop_active_game();
             let step = self.menus.notify_load_failed(reason);
             self.apply_menu_step(step);
@@ -704,6 +709,20 @@ impl FrameScene for M3ShellApp {
     fn print_line(&mut self, line: &str) {
         if let M3Mode::Game(app) | M3Mode::Restoring { app, .. } = &mut self.mode {
             app.print_line(line);
+        }
+    }
+
+    fn flush_last_recording(&mut self) -> Option<std::path::PathBuf> {
+        match &mut self.mode {
+            M3Mode::Game(app) => app.flush_last_recording(),
+            M3Mode::Menu | M3Mode::Restoring { .. } => None,
+        }
+    }
+
+    fn current_camera(&self) -> Option<[f32; 6]> {
+        match &self.mode {
+            M3Mode::Game(app) | M3Mode::Restoring { app, .. } => app.current_camera(),
+            M3Mode::Menu => None,
         }
     }
 }

@@ -42,9 +42,10 @@ impl Simulation {
     }
 
     fn broadcast_formation_definition(&mut self) {
-        let parameters = formations::FormationDefinition::STATIC_DEFAULT
-            .fields
-            .to_vec();
+        let def = self
+            .local_formation_definition
+            .unwrap_or(self.engine.formation_definition);
+        let parameters = def.fields.to_vec();
         let payload =
             CommandPayload::SyncFormation(mandrake_rec::SyncFormationCommand { parameters });
         self.local_commands
@@ -81,6 +82,7 @@ impl Simulation {
         self.update_engine_fire_and_wind(body_tick);
         self.sync_solid_objects();
         self.update_engine_model_animations();
+        self.engine.ingame_fade.update();
 
         self.refresh_flag_positions();
         self.update_engine_player_statistics(body_tick as i32);
@@ -140,6 +142,7 @@ impl Simulation {
         if self.engine_stop.is_some() {
             return;
         }
+        let before_ids = self.snapshot_live_monster_ids();
         self.lend_movers();
         let mut world = std::mem::take(&mut self.engine);
         let terrain = self.engine_terrain.take();
@@ -165,7 +168,16 @@ impl Simulation {
         for i in std::mem::take(&mut world.scenery_taken) {
             self.combat.flight.scenery.retain(|c| c.object != i);
         }
-        for (d, media_height) in std::mem::take(&mut world.launched_groups) {
+        self.engine_terrain = terrain;
+        self.engine = world;
+        self.drain_engine_launched_groups(time);
+        self.sync_solid_objects();
+        self.return_movers_and_publish();
+        self.prune_deleted_units(&before_ids);
+    }
+
+    pub(crate) fn drain_engine_launched_groups(&mut self, time: u32) {
+        for (d, media_height) in std::mem::take(&mut self.engine.launched_groups) {
             self.combat
                 .events
                 .push(combat::CombatEvent::ProjectileGroupLaunched {
@@ -182,12 +194,6 @@ impl Simulation {
             p.id = self.combat.next_projectile_id;
             p.launched_tick = time;
         }
-        self.engine_terrain = terrain;
-        self.engine = world;
-        self.sync_solid_objects();
-        let mut moved = Vec::new();
-        self.return_movers_to(Some(&mut moved));
-        self.publish_movement(&moved);
     }
 
     fn update_engine_mesh_effects(&mut self) {
@@ -351,6 +357,7 @@ impl Simulation {
             return;
         }
         self.sync_engine_positions();
+        let before_ids = self.snapshot_live_monster_ids();
         self.lend_movers();
         self.lend_objects();
         let mut rng = engine_rng::EngineRng {
@@ -364,7 +371,9 @@ impl Simulation {
         let stop = w.statistics_stop.take();
 
         self.return_objects();
+        self.drain_engine_launched_groups(tick as u32);
         self.return_movers();
+        self.prune_deleted_units(&before_ids);
         if let Some(e) = stop {
             self.engine_stop = Some(e);
         }
@@ -386,6 +395,7 @@ impl Simulation {
             return;
         }
         self.sync_engine_positions();
+        let before_ids = self.snapshot_live_monster_ids();
         self.lend_movers();
         self.lend_objects();
         let mut selection: Vec<i16> = self
@@ -405,7 +415,9 @@ impl Simulation {
         };
         let r = Some(self.engine.update_map_actions(time as i32, &mut rng));
         self.return_objects();
+        self.drain_engine_launched_groups(time);
         self.return_movers();
+        self.prune_deleted_units(&before_ids);
         if let Some(Err(e)) = r {
             self.engine_stop = Some(e);
         }
@@ -497,13 +509,19 @@ impl Simulation {
     }
 
     pub fn eliminate_team(&mut self, team: i16) -> Result<(), engine_rng::Unmodelled> {
-        let w = &mut self.engine;
+        self.sync_engine_positions();
+        let before_ids = self.snapshot_live_monster_ids();
+        self.lend_movers();
+        self.lend_objects();
         let mut rng = engine_rng::EngineRng {
             rng: &mut self.rng,
             sites: &mut self.engine_sites,
         };
-        let r = w.eliminate_team(team, Some(&mut rng));
-        self.units.retain(|_, u| u.team != team as u8);
+        let r = self.engine.eliminate_team(team, Some(&mut rng));
+        self.return_objects();
+        self.drain_engine_launched_groups(self.current_tick);
+        self.return_movers();
+        self.prune_deleted_units(&before_ids);
         r
     }
 
@@ -546,5 +564,119 @@ impl Simulation {
 
     pub fn step(&mut self) -> TickStateHash {
         self.step_with_commands()
+    }
+}
+
+#[cfg(test)]
+mod formation_broadcast_tests {
+    use super::*;
+    use crate::formations::FormationDefinition;
+    use crate::net_game::{NetGame, NetRole};
+    use crate::players::{SOLO_GAME_OPTIONS, SoloGame};
+
+    const ASMO_FORM_BYTES: [u8; 40] = [
+        0x00, 0x1e, 0x01, 0x33, 0x00, 0x08, 0x02, 0x66, 0x00, 0x08, 0x04, 0x00, 0x00, 0x1e, 0x06,
+        0x00, 0x01, 0x00, 0x04, 0x00, 0x01, 0x80, 0x06, 0x00, 0x01, 0x9a, 0x40, 0x00, 0x80, 0x00,
+        0x03, 0x00, 0x01, 0xcd, 0x01, 0xcd, 0x01, 0x9a, 0x00, 0x00,
+    ];
+
+    fn test_solo_game() -> SoloGame {
+        SoloGame {
+            seed: 1,
+            difficulty: 2,
+            options: SOLO_GAME_OPTIONS,
+        }
+    }
+
+    fn minimal_world(mode: i16) -> engine_rng::EngineWorld {
+        let mut world = engine_rng::EngineWorld::default();
+        world.mode = mode;
+        world.players.teams.push(crate::players::Team::default());
+        world.players.players.push(crate::players::Player {
+            flags: 0,
+            field_09: 0,
+            team: 0,
+            field_0b: 0,
+            id: 0,
+        });
+        world.statistics = crate::statistics::Statistics::new_map(&world.players, &[]);
+        world
+    }
+
+    #[test]
+    fn live_solo_broadcasts_and_applies_local_formation_without_mutating_shared_default() {
+        let asmo = FormationDefinition::from_tag(&ASMO_FORM_BYTES).unwrap();
+        let mut sim = Simulation::solo_game(test_solo_game());
+        sim.set_engine_world(minimal_world(2));
+        sim.command_lead = 1;
+        sim.local_formation_definition = Some(asmo);
+
+        sim.step_with_commands();
+        assert_eq!(sim.local_commands.len(), 1);
+        match &sim.local_commands[0] {
+            QueuedCommand::Packet(pkt) => {
+                assert_eq!(pkt.command_type, mandrake_rec::CommandType::SyncFormation);
+                assert_eq!(
+                    pkt.payload,
+                    CommandPayload::SyncFormation(mandrake_rec::SyncFormationCommand {
+                        parameters: asmo.fields.to_vec(),
+                    })
+                );
+            }
+            other => panic!("expected SyncFormation packet, got {other:?}"),
+        }
+
+        sim.step_with_commands();
+        assert!(sim.engine.player_formations.is_empty());
+
+        sim.step_with_commands();
+        assert_eq!(sim.engine.player_formations, vec![(0, asmo)]);
+        assert_eq!(
+            sim.engine.formation_definition,
+            FormationDefinition::STATIC_DEFAULT
+        );
+    }
+
+    #[test]
+    fn live_network_queues_local_formation_for_peers() {
+        let asmo = FormationDefinition::from_tag(&ASMO_FORM_BYTES).unwrap();
+        let mut sim = Simulation::new(1);
+        sim.set_engine_world(minimal_world(1));
+        let mut net = NetGame::new(NetRole::Joiner);
+        net.horizon = 10;
+        sim.net = Some(net);
+        sim.local_formation_definition = Some(asmo);
+
+        sim.step_with_commands();
+        let outgoing = sim.take_outgoing_commands();
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(
+            outgoing[0].command_type,
+            mandrake_rec::CommandType::SyncFormation
+        );
+        assert_eq!(
+            outgoing[0].payload,
+            CommandPayload::SyncFormation(mandrake_rec::SyncFormationCommand {
+                parameters: asmo.fields.to_vec(),
+            })
+        );
+    }
+
+    #[test]
+    fn replay_never_broadcasts_local_formation_definition() {
+        let asmo = FormationDefinition::from_tag(&ASMO_FORM_BYTES).unwrap();
+        let mut sim = Simulation::new(1);
+        sim.set_engine_world(minimal_world(0));
+        sim.local_formation_definition = Some(asmo);
+
+        sim.step_with_commands();
+        sim.step_with_commands();
+        sim.step_with_commands();
+        assert!(sim.local_commands.is_empty());
+        assert!(sim.engine.player_formations.is_empty());
+        assert_eq!(
+            sim.engine.formation_definition,
+            FormationDefinition::STATIC_DEFAULT
+        );
     }
 }

@@ -1709,6 +1709,7 @@ impl<'r> WorldHooks<'_, 'r> {
                 }
             }
         }
+        let pre_launch_anim_state = self.world.monsters[i].anim_state;
         let mut record = None;
         if let Some(definition) = definition {
             let desc = ProjectileDescriptor {
@@ -1737,9 +1738,13 @@ impl<'r> WorldHooks<'_, 'r> {
         let ebp2 = mode == 2
             && atk.flags & 0x10 != 0
             && self.world.formation_globals.gameplay_version > game_options::GAMEPLAY_1_3;
-        let spent = self.world.special_launched(i)?;
+        let spent = self.world.special_launched(i, pre_launch_anim_state)?;
         if spent || atk.flags & 0x20 != 0 {
-            self.world.carried_launched(i, record, self.rng)?;
+            let need_hold = self.world.carried_launched_prepare(i, record)?;
+            if need_hold {
+                mv.set_mode(MoveMode::Holding, ModeState::Value(0), self)?;
+            }
+            self.world.carried_launched_finish(i, self.rng)?;
         }
         let c = self.world.combat_mut(i);
         if atk.flags & 0x10 != 0 {

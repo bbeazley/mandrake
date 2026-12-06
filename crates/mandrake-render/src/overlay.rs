@@ -1,4 +1,7 @@
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_OVERLAY_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
 
 const SCREEN_RING_SLOTS: u32 = 64;
 const INITIAL_INSTANCE_CAPACITY: usize = 256;
@@ -34,10 +37,18 @@ pub fn transparency_alpha(transparency: u16) -> u8 {
 pub const TRANSLUCENT_BAR_TRANSPARENCY: u16 = 0xb333;
 
 pub struct OverlayImage {
+    id: u64,
+    revision: AtomicU64,
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     pub width: u32,
     pub height: u32,
+}
+
+impl OverlayImage {
+    pub fn cache_key(&self) -> (u64, u64) {
+        (self.id, self.revision.load(Ordering::Relaxed))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -115,6 +126,7 @@ pub struct OverlayRenderer {
     screen_bind_group: wgpu::BindGroup,
     screen_stride: u32,
     screen_slot: u32,
+    last_screen: Option<([u32; 2], u32)>,
     instances: crate::gpu_buf::GrowableGpuBuffer<Instance>,
     instance_cursor: usize,
     order_scratch: Vec<usize>,
@@ -289,6 +301,7 @@ impl OverlayRenderer {
             screen_bind_group,
             screen_stride,
             screen_slot: 0,
+            last_screen: None,
             instances: crate::gpu_buf::GrowableGpuBuffer::with_capacity(
                 device,
                 capacity,
@@ -389,6 +402,8 @@ impl OverlayRenderer {
             ],
         });
         let image = OverlayImage {
+            id: NEXT_OVERLAY_IMAGE_ID.fetch_add(1, Ordering::Relaxed),
+            revision: AtomicU64::new(0),
             texture,
             bind_group,
             width: img_w,
@@ -416,6 +431,7 @@ impl OverlayRenderer {
             );
             return;
         }
+        image.revision.fetch_add(1, Ordering::Relaxed);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &image.texture,
@@ -542,16 +558,24 @@ impl OverlayRenderer {
         } else {
             None
         };
-        let screen_offset = self.screen_slot * self.screen_stride;
-        self.screen_slot = (self.screen_slot + 1) % SCREEN_RING_SLOTS;
-        queue.write_buffer(
-            &self.screen_buffer,
-            u64::from(screen_offset),
-            bytemuck::bytes_of(&Screen {
-                size: [screen.0.max(1) as f32, screen.1.max(1) as f32],
-                _pad: [0.0; 2],
-            }),
-        );
+        let screen_key = [screen.0.max(1), screen.1.max(1)];
+        let screen_offset = match self.last_screen {
+            Some((prev, offset)) if prev == screen_key => offset,
+            _ => {
+                let offset = self.screen_slot * self.screen_stride;
+                self.screen_slot = (self.screen_slot + 1) % SCREEN_RING_SLOTS;
+                queue.write_buffer(
+                    &self.screen_buffer,
+                    u64::from(offset),
+                    bytemuck::bytes_of(&Screen {
+                        size: [screen_key[0] as f32, screen_key[1] as f32],
+                        _pad: [0.0; 2],
+                    }),
+                );
+                self.last_screen = Some((screen_key, offset));
+                offset
+            }
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Interface Overlay Pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {

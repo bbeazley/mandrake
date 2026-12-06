@@ -20,7 +20,9 @@ use super::super::enhanced_fire::{
 use super::super::map::{M3Map, tag_data};
 use super::super::picking::monster_is_hidden_submerged_enemy;
 use super::super::ragdoll::{M3RagdollManager, PendingVisualLpgr};
-use super::super::skmd::{BoneEffectTag, interpolate_projectile_transform, m3_fixed_to_world};
+use super::super::skmd::{
+    BoneEffectTag, MAX_CACHED_POSES_PER_SKMD, interpolate_projectile_transform, m3_fixed_to_world,
+};
 use super::collect::CollectVisibleModelsCtx;
 use super::*;
 
@@ -604,10 +606,28 @@ impl M3GpuScene {
             }
             self.scratch_active_lights.push(pl);
         }
-        self.m3_model_renderer
-            .update_local_lights(queue, &self.scratch_active_lights);
-        if let Some(detail) = self.m3_detail.as_ref() {
-            detail.update_local_lights(queue, &self.scratch_active_lights);
+        let lights_changed = self.scratch_active_lights.len() != self.uploaded_local_lights.len()
+            || self
+                .scratch_active_lights
+                .iter()
+                .zip(self.uploaded_local_lights.iter())
+                .any(|(a, b)| {
+                    a.pos.map(f32::to_bits) != b.pos.map(f32::to_bits)
+                        || a.color.map(f32::to_bits) != b.color.map(f32::to_bits)
+                });
+        if lights_changed {
+            self.m3_model_renderer
+                .update_local_lights(queue, &self.scratch_active_lights);
+            if let Some(detail) = self.m3_detail.as_ref() {
+                detail.update_local_lights(queue, &self.scratch_active_lights);
+            }
+            self.uploaded_local_lights.clear();
+            self.uploaded_local_lights
+                .extend_from_slice(&self.scratch_active_lights);
+            #[cfg(test)]
+            {
+                self.local_lights_upload_count = self.local_lights_upload_count.wrapping_add(1);
+            }
         }
         let scene_light_count = self
             .scratch_active_lights
@@ -685,77 +705,84 @@ impl M3GpuScene {
             gm.update(device, queue, &map.mesh.mesh, ground_markers);
         }
         if self.selection_rings.is_some() {
-            self.scratch_unit_selection_extras.clear();
-            if let Some(snap) = snapshot {
-                self.scratch_unit_selection_extras.extend(
-                    snap.monsters
-                        .iter()
-                        .filter(|m| m.active && !monster_is_hidden_submerged_enemy(m))
-                        .map(|m| UnitSelectionExtra {
-                            mana_fraction: m.mana_fraction,
-                            floats: m.floats,
-                            alive: m.alive,
-                            skmd_tag: m.skmd_tag,
-                            skmd_part: m.skmd_part,
-                        }),
-                );
-            }
-            let extras_aligned = self.scratch_unit_selection_extras.len() == hud_state.units.len();
+            let any_unit_ring = self.show_all_status_bars
+                || hud_state.units.iter().any(|u| u.selected || u.hovered);
             self.scratch_selection_units.clear();
-            for (idx, u) in hud_state.units.iter().enumerate() {
-                if u.is_ambient || (u.submerged && u.team != 0) {
-                    continue;
+            if any_unit_ring {
+                self.scratch_unit_selection_extras.clear();
+                if let Some(snap) = snapshot {
+                    self.scratch_unit_selection_extras.extend(
+                        snap.monsters
+                            .iter()
+                            .filter(|m| m.active && !monster_is_hidden_submerged_enemy(m))
+                            .map(|m| UnitSelectionExtra {
+                                mana_fraction: m.mana_fraction,
+                                floats: m.floats,
+                                alive: m.alive,
+                                skmd_tag: m.skmd_tag,
+                                skmd_part: m.skmd_part,
+                            }),
+                    );
                 }
-                let extra = if extras_aligned {
-                    self.scratch_unit_selection_extras[idx]
-                } else {
-                    UnitSelectionExtra {
-                        mana_fraction: None,
-                        floats: false,
-                        alive: true,
-                        skmd_tag: None,
-                        skmd_part: 0,
+                let extras_aligned =
+                    self.scratch_unit_selection_extras.len() == hud_state.units.len();
+                for (idx, u) in hud_state.units.iter().enumerate() {
+                    if u.is_ambient || (u.submerged && u.team != 0) {
+                        continue;
                     }
-                };
-                let show_status_bars = self.show_all_status_bars
-                    && u.team == 0
-                    && extra.alive
-                    && u.health_fraction > 0.0;
-                if !(u.selected || u.hovered || show_status_bars) {
-                    continue;
+                    let extra = if extras_aligned {
+                        self.scratch_unit_selection_extras[idx]
+                    } else {
+                        UnitSelectionExtra {
+                            mana_fraction: None,
+                            floats: false,
+                            alive: true,
+                            skmd_tag: None,
+                            skmd_part: 0,
+                        }
+                    };
+                    let show_status_bars = self.show_all_status_bars
+                        && u.team == 0
+                        && extra.alive
+                        && u.health_fraction > 0.0;
+                    if !(u.selected || u.hovered || show_status_bars) {
+                        continue;
+                    }
+                    let team_kind = match u.team {
+                        0 if u.controllable => M3SelectionTeamKind::ControllableAlly,
+                        0 => M3SelectionTeamKind::UncontrollableAlly,
+                        1 => M3SelectionTeamKind::Enemy,
+                        _ => M3SelectionTeamKind::UncontrollableAlly,
+                    };
+                    let (radius_cells, height_cells) = self.selection_bounds_for_unit(
+                        &map.archive,
+                        extra.skmd_tag,
+                        extra.skmd_part,
+                        u.mons_tag,
+                        u.radius_cells,
+                    );
+                    self.scratch_selection_units.push(M3SelectionUnitDraw {
+                        cell_xy: [u.cell_pos.0, u.cell_pos.1],
+                        radius_cells,
+                        height_cells,
+                        team_kind,
+                        selected: u.selected,
+                        hovered: u.hovered,
+                        show_status_bars,
+                        // M3SelectionUnitDraw.submerged controls include_water on vitality columns,
+                        // which the original engine enables for floating units rather than submerged ones.
+                        submerged: extra.floats,
+                        health_fraction: Some(u.health_fraction),
+                        mana_fraction: extra.mana_fraction,
+                    });
                 }
-                let team_kind = match u.team {
-                    0 if u.controllable => M3SelectionTeamKind::ControllableAlly,
-                    0 => M3SelectionTeamKind::UncontrollableAlly,
-                    1 => M3SelectionTeamKind::Enemy,
-                    _ => M3SelectionTeamKind::UncontrollableAlly,
-                };
-                let (radius_cells, height_cells) = self.selection_bounds_for_unit(
-                    &map.archive,
-                    extra.skmd_tag,
-                    extra.skmd_part,
-                    u.mons_tag,
-                    u.radius_cells,
-                );
-                self.scratch_selection_units.push(M3SelectionUnitDraw {
-                    cell_xy: [u.cell_pos.0, u.cell_pos.1],
-                    radius_cells,
-                    height_cells,
-                    team_kind,
-                    selected: u.selected,
-                    hovered: u.hovered,
-                    show_status_bars,
-                    // M3SelectionUnitDraw.submerged controls include_water on vitality columns,
-                    // which the original engine enables for floating units rather than submerged ones.
-                    submerged: extra.floats,
-                    health_fraction: Some(u.health_fraction),
-                    mana_fraction: extra.mana_fraction,
-                });
             }
             if let Some(hl) = self.target_object_highlight {
                 self.scratch_selection_units.push(hl);
             }
-            if let Some(sr) = self.selection_rings.as_mut() {
+            if let Some(sr) = self.selection_rings.as_mut()
+                && (!self.scratch_selection_units.is_empty() || sr.has_vertices())
+            {
                 sr.update(
                     device,
                     queue,
@@ -771,12 +798,15 @@ impl M3GpuScene {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_main_pass(
         &self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         shadow_uniforms: &M3ShadowMapUniforms,
-        static_batches: &[M3InstancedBatch<'_>],
+        has_static_batches: bool,
+        static_bundle_epoch: u64,
+        static_batches: Option<&[M3InstancedBatch<'_>]>,
         static_occluder_batches: &[M3InstancedBatch<'_>],
         dynamic_batches: &[M3InstancedBatch<'_>],
         shadow_dynamic_batches: &[M3InstancedBatch<'_>],
@@ -861,17 +891,32 @@ impl M3GpuScene {
                 terrain_vb,
             );
 
-            self.m3_model_renderer.draw_instanced_groups(
+            if has_static_batches {
+                self.m3_model_renderer.draw_instanced_cached_bundle(
+                    device,
+                    &mut pass,
+                    &self.terrain_renderer.uniform_bind_group,
+                    static_buf,
+                    static_bundle_epoch,
+                    static_batches,
+                );
+            }
+            self.m3_model_renderer.draw_instanced(
                 &mut pass,
                 &self.terrain_renderer.uniform_bind_group,
-                &[(static_buf, static_batches), (dynamic_buf, dynamic_batches)],
+                dynamic_buf,
+                dynamic_batches,
             );
-            self.shadow_map.draw_on_models(
-                &mut pass,
-                &self.terrain_renderer.uniform_bind_group,
-                static_buf,
-                static_batches,
-            );
+            if has_static_batches {
+                self.shadow_map.draw_on_models_cached_bundle(
+                    device,
+                    &mut pass,
+                    &self.terrain_renderer.uniform_bind_group,
+                    static_buf,
+                    static_bundle_epoch,
+                    static_batches,
+                );
+            }
             self.m3_model_renderer.draw_instanced_translucent(
                 &mut pass,
                 &self.terrain_renderer.uniform_bind_group,
@@ -883,29 +928,54 @@ impl M3GpuScene {
 
     pub(super) fn render_atlas_billboards<'a>(
         &'a self,
+        device: &wgpu::Device,
         pass: &mut wgpu::RenderPass<'a>,
         atlas: &'a mandrake_render::TextureAtlas,
         instances: &[mandrake_view::billboard::BillboardInstance],
         buf: &'a wgpu::Buffer,
         count: u32,
     ) {
-        crate::render_passes::SpriteAtlases { atlas, team: None }.for_each_run(
+        if count == 0 {
+            return;
+        }
+        if atlas.shard_count() <= 1 {
+            self.billboard_renderer.render_range(
+                pass,
+                Some(&self.terrain_renderer.uniform_bind_group),
+                Some(atlas.shard_bind_group(0)),
+                buf,
+                0..count,
+            );
+            return;
+        }
+        let mut bound = false;
+        mandrake_render::billboard::for_each_multi_shard_chunk(
             instances,
             0..count,
-            |bg, range| {
-                self.billboard_renderer.render_range(
+            false,
+            0,
+            |_| true,
+            |keys, range| {
+                self.billboard_renderer.render_multi_range(
+                    device,
                     pass,
-                    Some(&self.terrain_renderer.uniform_bind_group),
-                    Some(bg),
+                    (!bound).then_some(&self.terrain_renderer.uniform_bind_group),
+                    atlas,
+                    None,
+                    keys,
                     buf,
                     range,
+                    false,
+                    !bound,
                 );
+                bound = true;
             },
         );
     }
 
     pub(super) fn encode_billboard_pass(
         &self,
+        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         interface: &wgpu::TextureView,
         depth: &wgpu::TextureView,
@@ -986,6 +1056,7 @@ impl M3GpuScene {
                 && let Some((buf, count)) = grsp.instances_buf.as_slice()
             {
                 self.render_atlas_billboards(
+                    device,
                     &mut pass,
                     &grsp.atlas,
                     &grsp.scratch_instances,
@@ -997,6 +1068,7 @@ impl M3GpuScene {
                 && let Some((buf, count)) = effects.instances_buf.as_slice()
             {
                 self.render_atlas_billboards(
+                    device,
                     &mut pass,
                     &effects.atlas,
                     &effects.scratch_instances,
@@ -1009,6 +1081,7 @@ impl M3GpuScene {
                 self.dynamic_effects.instances_buf.as_slice(),
             ) {
                 self.render_atlas_billboards(
+                    device,
                     &mut pass,
                     atlas,
                     &self.dynamic_effects.scratch_instances,
@@ -1021,6 +1094,7 @@ impl M3GpuScene {
                 self.proj_sprites.instances_buf.as_slice(),
             ) {
                 self.render_atlas_billboards(
+                    device,
                     &mut pass,
                     atlas,
                     &self.proj_sprites.scratch_instances,
@@ -1039,6 +1113,7 @@ impl M3GpuScene {
                 && let Some((buf, count)) = rain.instances_buf.as_slice()
             {
                 self.render_atlas_billboards(
+                    device,
                     &mut pass,
                     &rain.atlas,
                     &rain.scratch_instances,
@@ -1196,9 +1271,43 @@ impl M3GpuScene {
 
         let rewound = sim_tick < self.last_lpgr_tick;
 
+        if let Some(snap) = snapshot {
+            self.sync_scenery_spatial_index(device, queue, map, snap);
+        }
+        let held_anim_alpha_bits = snapshot.and_then(|snap| {
+            (self.scenery_spatial.has_held_anim_scenery
+                && alpha < 0.9999
+                && prev_snapshot
+                    .is_some_and(|ps| !std::sync::Arc::ptr_eq(&ps.scenery, &snap.scenery)))
+            .then_some(f32_norm_bits(alpha))
+        });
+        let static_cache_key = StaticSceneryCacheKey {
+            has_snapshot: snapshot.is_some(),
+            static_scenery_epoch: self.scenery_spatial.static_epoch,
+            camera_vp_bits: mat4_norm_bits(uniforms.view_proj),
+            shadow_vp_bits: mat4_norm_bits(shadow_uniforms.light_view_proj),
+            cam_target_bits: vec3_norm_bits(cam_target),
+            cull_radius_sq_bits: f32_norm_bits(cull_radius_sq),
+            held_anim_alpha_bits,
+        };
+        let static_poses_safe = self.static_pose_skmds.iter().all(|&skmd_idx| {
+            self.skmd_cache
+                .get(skmd_idx)
+                .is_some_and(|c| c.pose_cache.len() < MAX_CACHED_POSES_PER_SKMD)
+        });
+        let static_cache_hit = !rewound
+            && !self.static_cache_has_dynamic_arena
+            && static_poses_safe
+            && self.static_cache_tick_dep.is_none_or(|t| t == sim_tick)
+            && self.static_visibility_cache_key == Some(static_cache_key);
+        #[cfg(test)]
+        if static_cache_hit {
+            self.static_visibility_cache_hits = self.static_visibility_cache_hits.wrapping_add(1);
+        }
+
         let mut pending_visual_lpgrs = std::mem::take(&mut self.scratch_pending_visual_lpgrs);
         pending_visual_lpgrs.clear();
-        self.collect_visible_models(&mut CollectVisibleModelsCtx {
+        let static_uses_sim_tick = self.collect_visible_models(&mut CollectVisibleModelsCtx {
             device,
             queue,
             map,
@@ -1212,6 +1321,7 @@ impl M3GpuScene {
             sim_tick,
             frame_id,
             rewound,
+            static_cache_hit,
             ragdolls: ragdolls.as_deref_mut(),
             visible_scenery: &mut visible_scenery,
             shadow_static: &mut shadow_static,
@@ -1274,57 +1384,82 @@ impl M3GpuScene {
         }
 
         let mut static_uniforms = std::mem::take(&mut self.scratch_static_uniforms);
-        static_uniforms.clear();
         let mut static_specs = std::mem::take(&mut self.scratch_static_batch_specs);
-        static_specs.clear();
-        pack_instanced_batches(
-            &mut visible_scenery,
-            true,
-            &mut static_uniforms,
-            &mut static_specs,
-        );
-        if static_uniforms != self.uploaded_static_uniforms {
-            self.static_instance_buffer
-                .upload(device, queue, &static_uniforms);
-            self.uploaded_static_uniforms.clear();
-            self.uploaded_static_uniforms
-                .extend_from_slice(&static_uniforms);
-            self.static_upload_count = self.static_upload_count.wrapping_add(1);
-        }
-
         let mut static_occluder_uniforms =
             std::mem::take(&mut self.scratch_static_occluder_uniforms);
-        static_occluder_uniforms.clear();
         let mut static_occluder_specs =
             std::mem::take(&mut self.scratch_static_occluder_batch_specs);
-        static_occluder_specs.clear();
-        pack_instanced_batches(
-            &mut shadow_static,
-            true,
-            &mut static_occluder_uniforms,
-            &mut static_occluder_specs,
-        );
-        let static_occ_has_dynamic_arena = static_occluder_specs
-            .iter()
-            .any(|s| matches!(s.pose_ref, PoseBufferRef::DynamicArena(_)));
-        let static_occ_uniforms_changed =
-            static_occluder_uniforms != self.uploaded_static_occluder_uniforms;
-        if static_occ_uniforms_changed {
-            self.static_occluder_instance_buffer
-                .upload(device, queue, &static_occluder_uniforms);
-            self.uploaded_static_occluder_uniforms.clear();
-            self.uploaded_static_occluder_uniforms
-                .extend_from_slice(&static_occluder_uniforms);
-        }
-        if static_occ_uniforms_changed
-            || static_occluder_specs != self.uploaded_static_occluder_specs
-            || static_occ_has_dynamic_arena
-        {
-            self.uploaded_static_occluder_specs.clear();
-            self.uploaded_static_occluder_specs
-                .extend_from_slice(&static_occluder_specs);
-            self.static_occluder_manifest_epoch =
-                self.static_occluder_manifest_epoch.wrapping_add(1);
+
+        if !static_cache_hit {
+            static_uniforms.clear();
+            static_specs.clear();
+            pack_instanced_batches(
+                &mut visible_scenery,
+                true,
+                &mut static_uniforms,
+                &mut static_specs,
+            );
+            let static_uniforms_changed = static_uniforms != self.uploaded_static_uniforms;
+            if static_uniforms_changed {
+                self.static_instance_buffer
+                    .upload(device, queue, &static_uniforms);
+                self.uploaded_static_uniforms.clear();
+                self.uploaded_static_uniforms
+                    .extend_from_slice(&static_uniforms);
+                self.static_upload_count = self.static_upload_count.wrapping_add(1);
+            }
+
+            static_occluder_uniforms.clear();
+            static_occluder_specs.clear();
+            pack_instanced_batches(
+                &mut shadow_static,
+                true,
+                &mut static_occluder_uniforms,
+                &mut static_occluder_specs,
+            );
+            let static_main_has_dynamic_arena = static_specs
+                .iter()
+                .any(|s| matches!(s.pose_ref, PoseBufferRef::DynamicArena(_)));
+            let static_occ_has_dynamic_arena = static_occluder_specs
+                .iter()
+                .any(|s| matches!(s.pose_ref, PoseBufferRef::DynamicArena(_)));
+            self.static_cache_has_dynamic_arena =
+                static_main_has_dynamic_arena || static_occ_has_dynamic_arena;
+
+            let static_occ_uniforms_changed =
+                static_occluder_uniforms != self.uploaded_static_occluder_uniforms;
+            if static_occ_uniforms_changed {
+                self.static_occluder_instance_buffer.upload(
+                    device,
+                    queue,
+                    &static_occluder_uniforms,
+                );
+                self.uploaded_static_occluder_uniforms.clear();
+                self.uploaded_static_occluder_uniforms
+                    .extend_from_slice(&static_occluder_uniforms);
+            }
+            if static_occ_uniforms_changed
+                || static_occluder_specs != self.uploaded_static_occluder_specs
+                || static_occ_has_dynamic_arena
+            {
+                self.uploaded_static_occluder_specs.clear();
+                self.uploaded_static_occluder_specs
+                    .extend_from_slice(&static_occluder_specs);
+                self.static_occluder_manifest_epoch =
+                    self.static_occluder_manifest_epoch.wrapping_add(1);
+            }
+
+            self.static_pose_skmds.clear();
+            for spec in static_specs.iter().chain(static_occluder_specs.iter()) {
+                if !self.static_pose_skmds.contains(&spec.skmd_idx) {
+                    self.static_pose_skmds.push(spec.skmd_idx);
+                }
+            }
+            let next_epoch = self.static_bundle_epoch.wrapping_add(1);
+            self.static_bundle_epoch = if next_epoch == 0 { 1 } else { next_epoch };
+            self.static_visibility_cache_key =
+                (!self.static_cache_has_dynamic_arena).then_some(static_cache_key);
+            self.static_cache_tick_dep = static_uses_sim_tick.then_some(sim_tick);
         }
 
         let mut dynamic_uniforms = std::mem::take(&mut self.scratch_dynamic_uniforms);
@@ -1396,7 +1531,28 @@ impl M3GpuScene {
             self.terrain_mesh.num_indices,
             self.static_occluder_manifest_epoch,
         );
-        let static_batches = resolve_batches(&static_specs);
+        let static_bundle_epoch = if self.static_cache_has_dynamic_arena {
+            0
+        } else {
+            self.static_bundle_epoch
+        };
+        let static_buf = self.static_instance_buffer.buffer();
+        let has_static_batches = !static_specs.is_empty();
+        let need_resolve_static = has_static_batches
+            && (!static_cache_hit
+                || static_bundle_epoch == 0
+                || !self.m3_model_renderer.has_cached_static_bundle(
+                    &self.terrain_renderer.uniform_bind_group,
+                    static_buf,
+                    static_bundle_epoch,
+                )
+                || (!shadow_dynamic_specs.is_empty()
+                    && !self.shadow_map.has_cached_receiver_bundle(
+                        &self.terrain_renderer.uniform_bind_group,
+                        static_buf,
+                        static_bundle_epoch,
+                    )));
+        let static_batches = need_resolve_static.then(|| resolve_batches(&static_specs));
         let static_occluder_batches = if self.shadow_map.is_static_occluder_cached(occluder_key) {
             Vec::new()
         } else {
@@ -1415,18 +1571,21 @@ impl M3GpuScene {
             None => (color, interface, depth),
         };
         self.encode_main_pass(
+            device,
             queue,
             encoder,
             scene_color,
             scene_depth,
             &shadow_uniforms,
-            &static_batches,
+            has_static_batches,
+            static_bundle_epoch,
+            static_batches.as_deref(),
             &static_occluder_batches,
             &dynamic_batches,
             &shadow_dynamic_batches,
             &translucent_batches,
         );
-        self.encode_billboard_pass(encoder, scene_interface, scene_depth);
+        self.encode_billboard_pass(device, encoder, scene_interface, scene_depth);
         if let Some(ef) = self.enhanced_fire.as_mut() {
             let vp = camera.view_proj_matrix(aspect);
             let inv_vp = vp
@@ -1463,7 +1622,8 @@ impl M3GpuScene {
             scaled.blit(encoder, color);
         }
 
-        let draw_count = static_batches.len() + dynamic_batches.len() + translucent_batches.len();
+        let static_draw_count = static_batches.as_ref().map_or(static_specs.len(), Vec::len);
+        let draw_count = static_draw_count + dynamic_batches.len() + translucent_batches.len();
         drop(static_batches);
         drop(static_occluder_batches);
         drop(dynamic_batches);

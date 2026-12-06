@@ -2,6 +2,7 @@ mod advanced_tabs;
 mod chrome;
 mod controls_tab;
 mod modals;
+mod report_modal;
 mod state;
 mod tabs;
 #[cfg(test)]
@@ -10,8 +11,10 @@ mod tests;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
-use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use egui::{CornerRadius, Margin, RichText, Stroke, Vec2};
+use mandrake_common::report::{PendingCrashReport, RedactionContext};
 use mandrake_conf::{
     CutsceneFilterPref, EnhancedWaterPref, FirePref, FogPref, FpsCapPref, HdrPref, MenuArtPref,
     PreferencesState, RESOLUTION_SCALE_MAX, RESOLUTION_SCALE_MIN, ReverbPref, SamplingPref,
@@ -29,7 +32,7 @@ use crate::controls::{
 use crate::folders::{FolderValidation, GlobalGameFolders, game_label, game_short_label};
 use crate::launch::{
     LaunchOutcome, LaunchSpec, build_launch_command, resolve_mandrake_binary,
-    run_mandrake_blocking, split_extra_args,
+    run_mandrake_from_launcher, split_extra_args,
 };
 use crate::launcher_state::LauncherState;
 use crate::os_integration::{open_in_os, pick_folder};
@@ -39,6 +42,7 @@ use crate::per_map::{
 };
 use crate::png_out::write_rgba_png;
 use crate::presets::{PresetId, PresetStore, ShippedPreset, validate_custom_name};
+use crate::theme::{LauncherPalette, LauncherTheme, dark_visuals, light_visuals};
 
 const ALL_GAMES: [Game; 3] = [Game::Myth2, Game::Tfl, Game::Myth3];
 
@@ -118,6 +122,7 @@ type CaptureSlot = Arc<Mutex<Option<Result<(), String>>>>;
 struct CaptureScript {
     out_dir: PathBuf,
     tab_index: usize,
+    modal_stage: u8,
     settle_frames: u8,
     pending_save: Option<CaptureSlot>,
 }
@@ -127,10 +132,20 @@ impl CaptureScript {
         Self {
             out_dir,
             tab_index: 0,
+            modal_stage: 0,
             settle_frames: 3,
             pending_save: None,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveLaunchContext {
+    started_at: SystemTime,
+    game: Game,
+    preset_label: String,
+    conf_path: PathBuf,
+    cli_args: Vec<String>,
 }
 
 pub struct LauncherApp {
@@ -140,6 +155,7 @@ pub struct LauncherApp {
     folder_inputs: [String; 3],
     store: PresetStore,
     state: LauncherState,
+    active_theme: LauncherTheme,
 
     active_tab: LauncherTab,
     prefs: PreferencesState,
@@ -163,12 +179,15 @@ pub struct LauncherApp {
     shipped_per_map_reference: String,
 
     modal: Option<ModalDialog>,
+    report_modal: Option<report_modal::ReportModalState>,
     status_notice: Option<String>,
     error_notice: Option<String>,
     launch_error: Option<LaunchErrorBanner>,
 
+    active_launch: Option<ActiveLaunchContext>,
     running_rx: Option<Receiver<LaunchOutcome>>,
     picker_rx: Option<Receiver<(Game, Option<PathBuf>)>>,
+    banner_save_rx: Option<Receiver<Option<Result<PathBuf, String>>>>,
 
     capture: Option<CaptureScript>,
 }
@@ -177,14 +196,21 @@ pub struct LauncherApp {
 struct LaunchErrorBanner {
     summary: String,
     stderr_tail: String,
+    pending_report: PendingCrashReport,
+    source_pending_path: Option<PathBuf>,
 }
 
 impl LauncherApp {
-    pub fn new(config_dir: PathBuf, capture_dir: Option<PathBuf>) -> Self {
+    pub fn new(
+        config_dir: PathBuf,
+        capture_dir: Option<PathBuf>,
+        theme_override: Option<LauncherTheme>,
+    ) -> Self {
         let mandrake_bin = resolve_mandrake_binary();
         let folders = GlobalGameFolders::load(&config_dir);
         let store = PresetStore::discover(config_dir.clone());
         let mut state = LauncherState::load(&config_dir);
+        let active_theme = theme_override.unwrap_or(state.theme);
         let startup_preset = state.startup_preset();
         state.preset = if store.exists(&startup_preset) {
             startup_preset
@@ -225,6 +251,7 @@ impl LauncherApp {
             folder_inputs,
             store,
             state,
+            active_theme,
             active_tab: LauncherTab::GamesAndFolders,
             prefs: loaded.preferences,
             controls: loaded.controls,
@@ -244,36 +271,31 @@ impl LauncherApp {
             per_map_add_notice: None,
             shipped_per_map_reference: shipped_per_map_defaults(),
             modal: None,
+            report_modal: None,
             status_notice: None,
             error_notice: None,
             launch_error: None,
+            active_launch: None,
             running_rx: None,
             picker_rx: None,
+            banner_save_rx: None,
             capture: capture_dir.map(CaptureScript::new),
         }
     }
 
-    pub fn configure_style(ctx: &egui::Context) {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(20, 22, 27);
-        visuals.window_fill = Color32::from_rgb(26, 29, 36);
-        visuals.extreme_bg_color = Color32::from_rgb(14, 16, 20);
-        visuals.faint_bg_color = Color32::from_rgb(28, 31, 39);
-        visuals.selection.bg_fill = Color32::from_rgb(48, 102, 178);
-        visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(35, 39, 48);
-        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(32, 36, 44);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(46, 52, 65);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(56, 65, 82);
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(48, 53, 64));
-        ctx.set_visuals(visuals);
+    pub fn apply_active_theme(&self, ctx: &egui::Context) {
+        ctx.set_theme(self.active_theme.to_egui_preference());
+    }
 
-        let mut style = (*ctx.global_style()).clone();
-        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-        style.spacing.button_padding = Vec2::new(10.0, 5.0);
-        style.spacing.interact_size.y = 26.0;
-        style.spacing.slider_width = 180.0;
-        ctx.set_global_style(style);
+    pub fn configure_style(ctx: &egui::Context) {
+        ctx.set_visuals_of(egui::Theme::Dark, dark_visuals());
+        ctx.set_visuals_of(egui::Theme::Light, light_visuals());
+        ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+            style.spacing.button_padding = Vec2::new(10.0, 5.0);
+            style.spacing.interact_size.y = 26.0;
+            style.spacing.slider_width = 180.0;
+        });
     }
 
     fn section_frame(
@@ -282,9 +304,10 @@ impl LauncherApp {
         subtitle: Option<&str>,
         body: impl FnOnce(&mut egui::Ui),
     ) {
+        let palette = LauncherPalette::for_ui(ui);
         egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(26, 29, 36))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(48, 53, 66)))
+            .fill(palette.card_bg)
+            .stroke(Stroke::new(1.0, palette.card_border))
             .inner_margin(Margin::same(14))
             .corner_radius(CornerRadius::same(8))
             .show(ui, |ui| {
@@ -293,10 +316,10 @@ impl LauncherApp {
                     RichText::new(title)
                         .size(15.0)
                         .strong()
-                        .color(Color32::from_rgb(228, 234, 246)),
+                        .color(palette.heading_text),
                 );
                 if let Some(sub) = subtitle {
-                    ui.label(RichText::new(sub).small().color(Color32::from_gray(155)));
+                    ui.label(RichText::new(sub).small().color(palette.muted_text));
                 }
                 ui.add_space(8.0);
                 body(ui);
@@ -312,13 +335,14 @@ impl eframe::App for LauncherApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_background_tasks(&ctx);
+        let palette = LauncherPalette::for_ui(ui);
 
         egui::Panel::top("launcher_header")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(24, 27, 34))
+                    .fill(palette.chrome_bg)
                     .inner_margin(Margin::symmetric(16, 10))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(42, 47, 58))),
+                    .stroke(Stroke::new(1.0, palette.chrome_border)),
             )
             .show(ui, |ui| {
                 self.render_header(ui);
@@ -327,9 +351,9 @@ impl eframe::App for LauncherApp {
         egui::Panel::bottom("launcher_footer")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(24, 27, 34))
+                    .fill(palette.chrome_bg)
                     .inner_margin(Margin::symmetric(16, 10))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(42, 47, 58))),
+                    .stroke(Stroke::new(1.0, palette.chrome_border)),
             )
             .show(ui, |ui| {
                 self.render_footer(ui);
@@ -338,7 +362,7 @@ impl eframe::App for LauncherApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(20, 22, 27))
+                    .fill(palette.canvas_bg)
                     .inner_margin(Margin::same(16)),
             )
             .show(ui, |ui| {
@@ -358,6 +382,7 @@ impl eframe::App for LauncherApp {
             });
 
         self.render_modals(&ctx);
+        self.render_report_modal(&ctx);
         self.step_capture_script(&ctx);
     }
 }

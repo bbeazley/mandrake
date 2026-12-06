@@ -1,0 +1,19 @@
+listen = "0.0.0.0:8082"
+data_dir = "/reports"
+trust_cf_header = true
+allowed_origins = ["https://myth.beaz.dev"]
+
+pow_difficulty = 16            # 0 disables PoW (tests/local dev)
+max_body_bytes = 4194304       # 4 MiB compressed
+max_uncompressed_bytes = 8388608
+max_connections = 16
+
+ip_limit_10m = 3
+ip_limit_24h = 10
+global_limit_1h = 30
+global_limit_24h = 100
+max_dupes_per_sig_24h = 10
+
+max_storage_bytes = 536870912  # 512 MiB
+max_reports = 500
+min_free_bytes = 2147483648    # 2 GiB host partition floor

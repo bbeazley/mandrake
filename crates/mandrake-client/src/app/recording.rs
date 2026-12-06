@@ -352,6 +352,9 @@ impl ClientApp {
             },
             mesh.as_str(),
         );
+        if let Some(ref file) = recording.file {
+            crate::crash_report::set_last_recording_path(Some(file.path()));
+        }
         self.sim.recorded_commands = Some(Vec::new());
         self.sim.recording_ended = false;
         self.recording = Some(recording);
@@ -379,7 +382,7 @@ impl ClientApp {
         Some(data)
     }
 
-    fn write_recording_now(&mut self) -> Option<PathBuf> {
+    pub(super) fn write_recording_now(&mut self) -> Option<PathBuf> {
         let tick = self.sim.current_tick;
         let recording = self.recording.as_mut()?;
         let commands = self.sim.recorded_commands.as_deref().unwrap_or_default();
@@ -403,6 +406,14 @@ impl ClientApp {
         };
         let line = stop_line(&self.mesh_name, tick, &stop, &film);
         error!("{line}");
+        crate::crash_report::record_sim_stop(
+            "engine_stop",
+            &format!(
+                "{} @ tick {tick} (site {:#x}): {}",
+                self.mesh_name, stop.site, stop.reason
+            ),
+            path.as_deref(),
+        );
         self.stop_report = Some(match &path {
             Some(path) => format!(
                 " (film: {})",

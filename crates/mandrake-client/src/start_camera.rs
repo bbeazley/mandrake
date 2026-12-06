@@ -6,6 +6,7 @@ use mandrake_sim::Simulation;
 use mandrake_tag::{MarkerEntry, MeshTag, TagArchive};
 use mandrake_view::camera::myth_observer::ObserverPhysicsConstants;
 use mandrake_view::camera::{Camera, ObserverLimits, myth_observer};
+use std::path::Path;
 use tracing::{info, warn};
 
 const LEGACY_ZOOM: f32 = 18.0;
@@ -30,6 +31,32 @@ pub(crate) fn load_observer_physics_constants(archive: &TagArchive) -> ObserverP
             ObserverPhysicsConstants::SHIPPED_TAG
         }
     }
+}
+
+pub(crate) fn load_observer_physics_constants_with_addons(
+    archive_path: &Path,
+    explicit_addons: &[String],
+    archive: &TagArchive,
+) -> ObserverPhysicsConstants {
+    let obpc = FourCC::new(*b"obpc");
+    if let Some((addon_name, data)) =
+        crate::map_load::find_addon_tag(archive_path, explicit_addons, obpc, obpc)
+    {
+        match ObserverPhysicsConstants::from_tag_bytes(&data) {
+            Some(constants) => {
+                info!("Observer physics constants from add-on '{addon_name}': {constants:?}");
+                return constants;
+            }
+            None => {
+                warn!(
+                    "Ignoring obpc tag in add-on '{addon_name}': expected at least {} bytes, got {}",
+                    ObserverPhysicsConstants::RECORDS_SIZE,
+                    data.len()
+                );
+            }
+        }
+    }
+    load_observer_physics_constants(archive)
 }
 
 fn camera_overridden(args: &Args) -> bool {
@@ -264,5 +291,249 @@ mod tests {
         );
         assert_eq!(start_min_zoom(&[], &teams(2, 0), false), standard);
         assert_eq!(start_min_zoom(&[], &teams(0, 0), false), extended);
+    }
+
+    fn encode_obpc_tag(c: &ObserverPhysicsConstants) -> [u8; 256] {
+        let mut buf = [0u8; 256];
+        let axes = [
+            c.forward,
+            c.strafe,
+            c.turn,
+            c.orbit,
+            c.unknown_0x60,
+            c.unknown_0x78,
+            c.zoom,
+        ];
+        for (i, a) in axes.iter().enumerate() {
+            let base = i * 24;
+            let fields = [
+                a.negative_max,
+                a.negative_acceleration,
+                a.negative_deceleration,
+                a.positive_max,
+                a.positive_acceleration,
+                a.positive_deceleration,
+            ];
+            for (j, v) in fields.iter().enumerate() {
+                buf[base + j * 4..base + (j + 1) * 4].copy_from_slice(&v.to_be_bytes());
+            }
+        }
+        buf
+    }
+
+    fn write_monolith_with_single_tag(
+        path: &Path,
+        header_type: i16,
+        version: u16,
+        plugin_name: &str,
+        group: [u8; 4],
+        id: [u8; 4],
+        payload: &[u8],
+    ) {
+        use mandrake_tag::header::{SBMonoHeader, SBTagHeader, encode_c_string};
+        let data_offset = (SBMonoHeader::SIZE + SBTagHeader::SIZE) as i32;
+        let total_size = data_offset as u32 + payload.len() as u32;
+        let mono = SBMonoHeader {
+            r#type: header_type,
+            version,
+            name: encode_c_string::<32>(plugin_name),
+            description: encode_c_string::<64>(""),
+            entry_tag_count: 0,
+            tag_list_count: 1,
+            checksum: [0xc0, 0xcb, 0x22, 0x9b],
+            flags: 0,
+            size: total_size,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_DNG2,
+        };
+        let tag = SBTagHeader {
+            identifier: 0,
+            flags: 0,
+            tag_type_idx: 0,
+            name: encode_c_string::<32>("observer physics constants"),
+            tag_type: FourCC::new(group),
+            tag_id: FourCC::new(id),
+            tag_data_offset: data_offset,
+            tag_data_size: payload.len() as i32,
+            user_data: u32::MAX,
+            version: 1,
+            destination: 0,
+            owner_index: -1,
+            signature: SBTagHeader::SIGNATURE,
+        };
+        let mut bytes = Vec::with_capacity(total_size as usize);
+        mono.write(&mut bytes).unwrap();
+        tag.write(&mut bytes).unwrap();
+        bytes.extend_from_slice(payload);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn modern_camera_constants() -> ObserverPhysicsConstants {
+        use mandrake_view::camera::myth_observer::AxisConstants;
+        let sym = |max, acc, dec| AxisConstants {
+            negative_max: max,
+            negative_acceleration: acc,
+            negative_deceleration: dec,
+            positive_max: max,
+            positive_acceleration: acc,
+            positive_deceleration: dec,
+        };
+        ObserverPhysicsConstants {
+            forward: sym(295, 59, 32),
+            strafe: sym(295, 59, 32),
+            turn: sym(654, 163, 163),
+            orbit: sym(654, 197, 163),
+            unknown_0x60: sym(17, 5, 5),
+            unknown_0x78: sym(34, 34, 34),
+            zoom: sym(8192, 1310, 1310),
+        }
+    }
+
+    #[test]
+    fn type6_camera_addon_overrides_base_archive_obpc_and_respects_precedence() {
+        let root = std::env::temp_dir().join(format!("m2-camera-addon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tags_dir = root.join("tags");
+        let plugins_dir = root.join("plugins");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        let base_constants = ObserverPhysicsConstants::BUILT_IN;
+        let base_archive_path = tags_dir.join("small install");
+        write_monolith_with_single_tag(
+            &base_archive_path,
+            0,
+            1,
+            "small install",
+            *b"obpc",
+            *b"obpc",
+            &encode_obpc_tag(&base_constants),
+        );
+        let base_archive = TagArchive::open(
+            mandrake_common::game_vfs(),
+            &base_archive_path.to_string_lossy(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            load_observer_physics_constants_with_addons(&base_archive_path, &[], &base_archive),
+            base_constants,
+            "without a camera add-on, uses the base archive obpc tag"
+        );
+
+        let modern = modern_camera_constants();
+        write_monolith_with_single_tag(
+            &plugins_dir.join("Modern Camera Addon"),
+            mandrake_tag::tag_files::TYPE_ADDON,
+            100,
+            "Modern Camera Addon",
+            *b"obpc",
+            *b"obpc",
+            &encode_obpc_tag(&modern),
+        );
+        write_monolith_with_single_tag(
+            &plugins_dir.join("Magma - HD Megapack 1of2"),
+            mandrake_tag::tag_files::TYPE_ADDON,
+            101,
+            "Magma - HD Megapack 1of2",
+            *b"dmap",
+            *b"test",
+            &[0u8; 16],
+        );
+
+        assert_eq!(
+            load_observer_physics_constants_with_addons(&base_archive_path, &[], &base_archive),
+            modern,
+            "type-6 Modern Camera Addon overrides the base archive obpc tag"
+        );
+
+        let explicit_unrelated =
+            crate::map_load::explicit_addon_names(&["Magma - HD Megapack 1of2".to_owned()], &[]);
+        assert_eq!(
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &explicit_unrelated,
+                &base_archive,
+            ),
+            modern,
+            "explicit graphics pack without obpc still picks up auto-discovered camera add-on"
+        );
+
+        let mut turbo = modern;
+        turbo.forward.positive_max = 400;
+        turbo.forward.negative_max = 400;
+        write_monolith_with_single_tag(
+            &plugins_dir.join("Turbo Camera Addon"),
+            mandrake_tag::tag_files::TYPE_ADDON,
+            105,
+            "Turbo Camera Addon",
+            *b"obpc",
+            *b"obpc",
+            &encode_obpc_tag(&turbo),
+        );
+
+        assert_eq!(
+            load_observer_physics_constants_with_addons(&base_archive_path, &[], &base_archive),
+            turbo,
+            "higher-version type-6 camera add-on wins by default"
+        );
+
+        let explicit_modern =
+            crate::map_load::explicit_addon_names(&[], &["Modern Camera Addon".to_owned()]);
+        assert_eq!(
+            load_observer_physics_constants_with_addons(
+                &base_archive_path,
+                &explicit_modern,
+                &base_archive,
+            ),
+            modern,
+            "explicit --plugin / --enhancement-packs selection overrides default add-on order"
+        );
+
+        write_monolith_with_single_tag(
+            &plugins_dir.join("Broken Camera Addon"),
+            mandrake_tag::tag_files::TYPE_ADDON,
+            200,
+            "Broken Camera Addon",
+            *b"obpc",
+            *b"obpc",
+            &[0u8; 16],
+        );
+        assert_eq!(
+            load_observer_physics_constants_with_addons(&base_archive_path, &[], &base_archive),
+            base_constants,
+            "truncated obpc tag in highest-precedence add-on falls back to base archive"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_obpc_in_addons_and_archive_falls_back_to_shipped_tag() {
+        let root =
+            std::env::temp_dir().join(format!("m2-camera-addon-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tags_dir = root.join("tags");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        let archive_path = tags_dir.join("small install");
+        write_monolith_with_single_tag(
+            &archive_path,
+            0,
+            1,
+            "small install",
+            *b"stli",
+            *b"none",
+            &[0u8; 8],
+        );
+        let archive =
+            TagArchive::open(mandrake_common::game_vfs(), &archive_path.to_string_lossy()).unwrap();
+
+        assert_eq!(
+            load_observer_physics_constants_with_addons(&archive_path, &[], &archive),
+            ObserverPhysicsConstants::SHIPPED_TAG
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

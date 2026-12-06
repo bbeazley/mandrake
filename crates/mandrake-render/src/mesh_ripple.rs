@@ -538,6 +538,7 @@ impl TerrainMesh {
                 v.media_height = cells.cell(g % vw, g / vw).media_height;
                 let v = *v;
                 self.vertices[g as usize].position = self.media_position(&v, &cells, g, sine);
+                self.media_schedule = None;
             } else {
                 self.vertices[g as usize].position = self.grid_render_position(&cells, g);
             }
@@ -625,6 +626,7 @@ impl TerrainMesh {
         self.media_vertex_runs
             .extend(write_runs(&writes.media_entries, MEDIA_WRITE_GAP));
         writes.indices = lay_out_segments(&mut slots, segments);
+        self.media_schedule = None;
         self.ripple_cells = Some(cells);
         self.slots = Some(slots);
         ok

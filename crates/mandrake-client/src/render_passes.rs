@@ -63,39 +63,6 @@ impl<'a> SpriteAtlases<'a> {
         }
         f(bind_group_of(run_key), run_start..range.end);
     }
-
-    pub(crate) fn for_each_run_excluding(
-        self,
-        instances: &[BillboardInstance],
-        range: Range<u32>,
-        exclude_flags: u32,
-        mut f: impl FnMut(&'a wgpu::BindGroup, Range<u32>),
-    ) {
-        if range.is_empty() {
-            return;
-        }
-        let mut cursor = range.start;
-        while cursor < range.end {
-            while cursor < range.end
-                && instances
-                    .get(cursor as usize)
-                    .is_some_and(|b| b.flags & exclude_flags != 0)
-            {
-                cursor += 1;
-            }
-            let seg_start = cursor;
-            while cursor < range.end
-                && instances
-                    .get(cursor as usize)
-                    .is_none_or(|b| b.flags & exclude_flags == 0)
-            {
-                cursor += 1;
-            }
-            if seg_start < cursor {
-                self.for_each_run(instances, seg_start..cursor, &mut f);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -327,11 +294,12 @@ pub(crate) fn encode_world(
             );
         }
         if !passes.skip.opaque {
-            for (bind_group, mesh) in draws.opaque_models {
-                draws
-                    .model_renderer
-                    .render(&mut pass, scene, None, Some(bind_group), mesh);
-            }
+            draws.model_renderer.render_opaque_batch(
+                draws.device,
+                &mut pass,
+                scene,
+                draws.opaque_models,
+            );
         }
         mark_pass(&mut pass, Mark::OpaqueModels);
         if !passes.skip.opaque && water.is_none() {
@@ -348,19 +316,20 @@ pub(crate) fn encode_world(
             mark_pass(pass, Mark::SpriteOccluders);
         });
         if let (Some(fire), Some(device)) = (draws.fire, draws.device) {
-            fire.encode(
+            fire.encode_batched(
                 device,
                 encoder,
                 targets.color,
                 targets.color_texture,
                 targets.depth,
                 scene,
+                draws.billboard_renderer,
+                draws.atlases.atlas,
+                draws.atlases.team,
+                TEAM_CACHE_FLAG,
                 draws.billboard_buf,
                 draws.billboards,
                 draws.sprite_order,
-                |range, f| {
-                    draws.atlases.for_each_run(draws.billboards, range, f);
-                },
             );
         }
     }
@@ -457,9 +426,12 @@ fn encode_sprite_category(
             timestamp_writes: None,
             multiview_mask: None,
         });
-        for (bind_group, mesh) in draws.opaque_models {
-            models.render_depth_only(&mut pass, scene_bind_group, None, Some(bind_group), mesh);
-        }
+        models.render_depth_only_batch(
+            draws.device,
+            &mut pass,
+            scene_bind_group,
+            draws.opaque_models,
+        );
         draws
             .terrain_renderer
             .render_terrain_occluders(&mut pass, draws.terrain_mesh);
@@ -492,40 +464,66 @@ fn encode_sprite_category(
         multiview_mask: None,
     });
     let mut triangle_state = TrianglePassState::default();
+    let skip_fire = draws.fire.is_some();
+    let multi_shard_device = draws
+        .device
+        .filter(|_| draws.atlases.team.is_some() || draws.atlases.atlas.shard_count() > 1);
+    let mut billboard_pipeline_bound = false;
     for step in &steps {
         match step {
-            SpriteStep::Triangles(range) => models.render_sprite_triangles(
-                &mut pass,
-                scene_bind_group,
-                translucent_batch,
-                draws.translucent_draws,
-                range.clone(),
-                &mut triangle_state,
-            ),
+            SpriteStep::Triangles(range) => {
+                billboard_pipeline_bound = false;
+                models.render_sprite_triangles(
+                    &mut pass,
+                    scene_bind_group,
+                    translucent_batch,
+                    draws.translucent_draws,
+                    range.clone(),
+                    &mut triangle_state,
+                );
+            }
             SpriteStep::Billboards(range) if !range.is_empty() => {
-                let mut draw_run = |atlas, run| {
-                    draws.billboard_renderer.render_range(
-                        &mut pass,
-                        triangle_state.scene_to_bind(scene_bind_group),
-                        Some(atlas),
-                        draws.billboard_buf,
-                        run,
-                    );
-                };
-                if draws.fire.is_some() {
-                    draws.atlases.for_each_run_excluding(
+                if let Some(device) = multi_shard_device {
+                    mandrake_render::billboard::for_each_multi_shard_chunk(
                         instances,
                         range.clone(),
-                        BILLBOARD_FLAG_FIRE_ANY,
-                        &mut draw_run,
+                        draws.atlases.team.is_some(),
+                        TEAM_CACHE_FLAG,
+                        |b| !skip_fire || (b.flags & BILLBOARD_FLAG_FIRE_ANY) == 0,
+                        |keys, run| {
+                            draws.billboard_renderer.render_multi_range(
+                                device,
+                                &mut pass,
+                                triangle_state.scene_to_bind(scene_bind_group),
+                                draws.atlases.atlas,
+                                draws.atlases.team,
+                                keys,
+                                draws.billboard_buf,
+                                run,
+                                skip_fire,
+                                !billboard_pipeline_bound,
+                            );
+                            billboard_pipeline_bound = true;
+                        },
                     );
                 } else {
                     draws
                         .atlases
-                        .for_each_run(instances, range.clone(), &mut draw_run);
+                        .for_each_run(instances, range.clone(), |atlas, run| {
+                            draws.billboard_renderer.render_range_with_fire_skip(
+                                &mut pass,
+                                triangle_state.scene_to_bind(scene_bind_group),
+                                Some(atlas),
+                                draws.billboard_buf,
+                                run,
+                                skip_fire,
+                            );
+                        });
+                    billboard_pipeline_bound = false;
                 }
             }
             SpriteStep::Interface(range) if !range.is_empty() => {
+                billboard_pipeline_bound = false;
                 draws.billboard_renderer.render_interface_range(
                     &mut pass,
                     triangle_state.scene_to_bind(scene_bind_group),
@@ -578,32 +576,61 @@ fn encode_category4(
         for step in steps.iter().cloned() {
             match step {
                 Category4Step::Billboards(range) => {
-                    draws
-                        .atlases
-                        .for_each_run(draws.billboards, range, |atlas, run| {
-                            let split = draws.water.is_some_and(|w| {
-                                w.render_category4_billboards(
+                    let water_handles = draws.water.is_some_and(|w| w.reflection_layer().is_some());
+                    let multi_device = draws.device.filter(|_| {
+                        !water_handles
+                            && (draws.atlases.team.is_some()
+                                || draws.atlases.atlas.shard_count() > 1)
+                    });
+                    if let Some(device) = multi_device {
+                        mandrake_render::billboard::for_each_multi_shard_chunk(
+                            draws.billboards,
+                            range,
+                            draws.atlases.team.is_some(),
+                            TEAM_CACHE_FLAG,
+                            |_| true,
+                            |keys, run| {
+                                draws.billboard_renderer.render_multi_reflections(
+                                    device,
                                     &mut pass,
-                                    draws.billboard_renderer,
                                     uniform_bind_group,
-                                    Some(atlas),
-                                    draws.billboard_buf,
-                                    run.clone(),
-                                    edge,
-                                    false,
-                                )
-                            });
-                            if !split {
-                                draws.billboard_renderer.render_reflections(
-                                    &mut pass,
-                                    uniform_bind_group,
-                                    Some(atlas),
+                                    draws.atlases.atlas,
+                                    draws.atlases.team,
+                                    keys,
                                     draws.billboard_buf,
                                     run,
                                     edge,
                                 );
-                            }
-                        });
+                            },
+                        );
+                    } else {
+                        draws
+                            .atlases
+                            .for_each_run(draws.billboards, range, |atlas, run| {
+                                let split = draws.water.is_some_and(|w| {
+                                    w.render_category4_billboards(
+                                        &mut pass,
+                                        draws.billboard_renderer,
+                                        uniform_bind_group,
+                                        Some(atlas),
+                                        draws.billboard_buf,
+                                        run.clone(),
+                                        edge,
+                                        false,
+                                    )
+                                });
+                                if !split {
+                                    draws.billboard_renderer.render_reflections(
+                                        &mut pass,
+                                        uniform_bind_group,
+                                        Some(atlas),
+                                        draws.billboard_buf,
+                                        run,
+                                        edge,
+                                    );
+                                }
+                            });
+                    }
                 }
                 Category4Step::Triangles(range) => {
                     draws.model_renderer.render_reflection_triangles(
@@ -778,10 +805,14 @@ pub(crate) fn encode_bars(
         overlay.encode(device, queue, encoder, view, window, draws);
         return;
     }
-    let layer = scaler.layer_view(device, ui.logical);
-    overlay.encode_cleared(device, queue, encoder, layer, ui.logical, draws);
     let dialog = dialog.take();
     let had_dialog = dialog.is_some();
+    if !had_dialog && let Some(cached_content) = scaler.cached_layer_content(ui.logical, draws) {
+        scaler.composite_content(queue, encoder, view, window, filter, cached_content);
+        return;
+    }
+    let layer = scaler.layer_view(device, ui.logical);
+    overlay.encode_cleared(device, queue, encoder, layer, ui.logical, draws);
     if let Some(dialog) = dialog {
         dialog.draw(&mut mandrake_render::InterfaceFrame {
             device,
@@ -793,10 +824,14 @@ pub(crate) fn encode_bars(
         });
     }
     if had_dialog {
+        scaler.invalidate_layer_cache();
         scaler.composite(queue, encoder, view, window, filter);
     } else {
-        let content: Vec<[i32; 4]> = draws.iter().map(|d| d.dst).collect();
-        scaler.composite_content(queue, encoder, view, window, filter, &content);
+        scaler.set_layer_cache(draws);
+        let content = scaler
+            .cached_layer_content(ui.logical, draws)
+            .unwrap_or(&[]);
+        scaler.composite_content(queue, encoder, view, window, filter, content);
     }
 }
 

@@ -469,7 +469,7 @@ pub(super) fn apply_pickup_result(
     mi: usize,
     tidx: usize,
     kind: u32,
-    datum_ids: Option<&mut crate::setup::DatumIds>,
+    mut datum_ids: Option<&mut crate::setup::DatumIds>,
 ) {
     if objects[tidx].owner_type == 3 {
         if let Some(pi) = objects[tidx].owner_index
@@ -485,6 +485,9 @@ pub(super) fn apply_pickup_result(
         objects[tidx].owner_index = None;
         objects[tidx].active_proj_tag = None;
         objects[tidx].flags |= 0x110;
+        if let Some(d) = datum_ids.as_deref_mut() {
+            d.register_dormant_proj(tidx);
+        }
     }
     if (kind & 8) != 0
         && let Some(cur_tag) = objects[tidx].dormant_proj_tag

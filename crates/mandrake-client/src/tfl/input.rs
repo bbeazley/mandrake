@@ -592,6 +592,32 @@ pub(super) fn press_actions(game: &mut GameView, presses: Vec<(ControlAction, bo
 }
 
 impl TflApp {
+    pub(super) fn poll_volume_adjustment(&mut self) {
+        let Some(game) = self.game.as_mut() else {
+            return;
+        };
+        let now_ms = self.started.elapsed().as_millis() as u32;
+        let down = self.keys.is_down(crate::audio_out::VOLUME_DOWN_KEY);
+        let up = self.keys.is_down(crate::audio_out::VOLUME_UP_KEY);
+        let shift = self.keys.is_down(crate::controls::MythKey::SHIFT);
+        let current = self
+            .audio
+            .as_ref()
+            .map_or(0.0, crate::audio_out::AudioLink::master_volume);
+        let Some(adj) = game.volume_adjust.update(down, up, shift, current, now_ms) else {
+            return;
+        };
+        let feedback = if let Some(audio) = self.audio.as_ref() {
+            audio.set_master_volume(adj.volume);
+            Some(adj)
+        } else {
+            None
+        };
+        if let Some(hud) = game.hud.as_mut() {
+            hud.show_volume_popup(feedback, game.speed.polls());
+        }
+    }
+
     pub(super) fn press(&mut self, key: crate::controls::MythKey) {
         let shift = self.keys.modifiers().shift;
         let Some(game) = self.game.as_mut() else {

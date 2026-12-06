@@ -255,12 +255,13 @@ pub struct TerrainMesh {
     media_occluder_triangles: Vec<u32>,
     media_vertex_runs: Vec<Range<u32>>,
     media_occluder_runs: Vec<Range<u32>>,
-    media_moved_vertices: Vec<u32>,
     media_moved_occluders: Vec<u32>,
     media_dirty_vertex_runs: Vec<Range<u32>>,
     media_dirty_occluder_runs: Vec<Range<u32>>,
     media_staging: Option<wgpu::Buffer>,
-    media_staging_bytes: Vec<u8>,
+    media_schedule: Option<MediaSchedule>,
+    media_scatter_pipeline: Option<MediaScatterPipeline>,
+    vertex_buffer_is_storage: bool,
     cell_size: f32,
     half_w: f32,
     half_d: f32,
@@ -277,6 +278,386 @@ pub struct TerrainMesh {
 struct MediaMid {
     index: u32,
     corners: [Result<MediaVertex, [f32; 3]>; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UniqueMediaGrid {
+    phase_base: i32,
+    col_512: i32,
+    row_512: i32,
+    media_height: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MidCornerRef {
+    Grid(u32),
+    Fixed([f32; 3]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum MidCornerKey {
+    Grid(u32),
+    Fixed([u32; 3]),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UniqueMediaMid {
+    a: MidCornerRef,
+    b: MidCornerRef,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct MediaScatter {
+    dst: u32,
+    src: u32,
+}
+
+const GPU_SCATTER_WORKGROUP_SIZE: u32 = 64;
+const GPU_SCATTER_MIN_ENTRIES: usize = 256;
+
+fn supports_compute_scatter(device: &wgpu::Device) -> bool {
+    let limits = device.limits();
+    limits.max_compute_workgroups_per_dimension > 0
+        && limits.max_storage_buffers_per_shader_stage >= 3
+        && limits.max_compute_invocations_per_workgroup >= GPU_SCATTER_WORKGROUP_SIZE
+        && limits.max_compute_workgroup_size_x >= GPU_SCATTER_WORKGROUP_SIZE
+}
+
+struct MediaScatterPipeline {
+    pipeline: wgpu::ComputePipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+}
+
+impl MediaScatterPipeline {
+    fn new(device: &wgpu::Device) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Terrain Media Scatter Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/media_scatter.wgsl").into()),
+        });
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Terrain Media Scatter Bind Group Layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Terrain Media Scatter Pipeline Layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Terrain Media Scatter Pipeline"),
+            layout: Some(&layout),
+            module: &module,
+            entry_point: Some("cs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        Self {
+            pipeline,
+            bind_group_layout,
+        }
+    }
+}
+
+struct MediaScatterGpu {
+    positions_buffer: wgpu::Buffer,
+    _scatters_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    workgroups: u32,
+}
+
+struct MediaSchedule {
+    grids: Vec<UniqueMediaGrid>,
+    mids: Vec<UniqueMediaMid>,
+    scatters: Vec<MediaScatter>,
+    occluder_triangles: Vec<u32>,
+    positions: Vec<[f32; 3]>,
+    positions_valid: bool,
+    gpu: Option<MediaScatterGpu>,
+}
+
+impl MediaSchedule {
+    fn build(
+        media_vertices: &[MediaVertex],
+        media_mids: &[MediaMid],
+        media_occluder_triangles: &[u32],
+        occluder_depth: &[OccluderDepth],
+    ) -> Self {
+        let mut grid_map: std::collections::HashMap<(i32, i32, i16), u32> =
+            std::collections::HashMap::new();
+        let mut grids = Vec::new();
+        let mut intern_grid = |v: &MediaVertex| -> u32 {
+            let key = (v.col, v.row, v.media_height);
+            *grid_map.entry(key).or_insert_with(|| {
+                let id = grids.len() as u32;
+                grids.push(UniqueMediaGrid {
+                    phase_base: v
+                        .col
+                        .wrapping_mul(0x179)
+                        .wrapping_add(v.row.wrapping_mul(0xd3)),
+                    col_512: v.col * 512,
+                    row_512: v.row * 512,
+                    media_height: i32::from(v.media_height),
+                });
+                id
+            })
+        };
+
+        let mut direct = Vec::with_capacity(media_vertices.len());
+        for v in media_vertices {
+            if v.index == u32::MAX {
+                continue;
+            }
+            let g = intern_grid(v);
+            direct.push((v.index, g));
+        }
+
+        let mut mid_map: std::collections::HashMap<(MidCornerKey, MidCornerKey), u32> =
+            std::collections::HashMap::new();
+        let mut mids = Vec::new();
+        let mut mid_entries = Vec::with_capacity(media_mids.len());
+        for m in media_mids {
+            if m.index == u32::MAX {
+                continue;
+            }
+            let mut resolve = |c: Result<MediaVertex, [f32; 3]>| match c {
+                Ok(v) => {
+                    let g = intern_grid(&v);
+                    (MidCornerKey::Grid(g), MidCornerRef::Grid(g))
+                }
+                Err(p) => (
+                    MidCornerKey::Fixed([p[0].to_bits(), p[1].to_bits(), p[2].to_bits()]),
+                    MidCornerRef::Fixed(p),
+                ),
+            };
+            let (ka, ra) = resolve(m.corners[0]);
+            let (kb, rb) = resolve(m.corners[1]);
+            let (key, mid) = if ka <= kb {
+                ((ka, kb), UniqueMediaMid { a: ra, b: rb })
+            } else {
+                ((kb, ka), UniqueMediaMid { a: rb, b: ra })
+            };
+            let mid_id = *mid_map.entry(key).or_insert_with(|| {
+                let id = mids.len() as u32;
+                mids.push(mid);
+                id
+            });
+            mid_entries.push((m.index, mid_id));
+        }
+
+        let n_grids = grids.len() as u32;
+        let mut scatters = Vec::with_capacity(direct.len() + mid_entries.len());
+        for (dst, g) in direct {
+            scatters.push(MediaScatter { dst, src: g });
+        }
+        for (dst, mid_id) in mid_entries {
+            scatters.push(MediaScatter {
+                dst,
+                src: n_grids + mid_id,
+            });
+        }
+        scatters.sort_unstable_by_key(|s| s.dst);
+
+        let mut occluder_triangles: Vec<u32> = media_occluder_triangles
+            .iter()
+            .copied()
+            .filter(|&t| {
+                occluder_depth
+                    .get(t as usize)
+                    .is_some_and(|d| !d.0.is_empty())
+            })
+            .collect();
+        occluder_triangles.sort_unstable();
+        occluder_triangles.dedup();
+
+        let positions = vec![[0.0; 3]; grids.len() + mids.len()];
+        Self {
+            grids,
+            mids,
+            scatters,
+            occluder_triangles,
+            positions,
+            positions_valid: false,
+            gpu: None,
+        }
+    }
+
+    fn init_gpu(
+        &mut self,
+        device: &wgpu::Device,
+        vertex_buffer: &wgpu::Buffer,
+        pipeline: &MediaScatterPipeline,
+    ) {
+        if self.scatters.len() < GPU_SCATTER_MIN_ENTRIES || self.positions.is_empty() {
+            return;
+        }
+        let limits = device.limits();
+        let max_binding = limits.max_storage_buffer_binding_size;
+        let pos_bytes = (self.positions.len() * core::mem::size_of::<[f32; 3]>()) as u64;
+        let scat_bytes = (self.scatters.len() * core::mem::size_of::<MediaScatter>()) as u64;
+        let workgroups = (self.scatters.len() as u32).div_ceil(GPU_SCATTER_WORKGROUP_SIZE);
+        if pos_bytes > max_binding
+            || scat_bytes > max_binding
+            || vertex_buffer.size() > max_binding
+            || workgroups > limits.max_compute_workgroups_per_dimension
+        {
+            return;
+        }
+        let positions_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Terrain Media Positions Buffer"),
+            size: pos_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let scatters_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Terrain Media Scatters Buffer"),
+            contents: bytemuck::cast_slice(&self.scatters),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Terrain Media Scatter Bind Group"),
+            layout: &pipeline.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: positions_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: scatters_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: vertex_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.gpu = Some(MediaScatterGpu {
+            positions_buffer,
+            _scatters_buffer: scatters_buffer,
+            bind_group,
+            workgroups,
+        });
+    }
+
+    fn compute_positions(
+        &mut self,
+        media: Option<MediaSurface>,
+        cell_size: f32,
+        half_w: f32,
+        half_d: f32,
+        local_time: i32,
+        sine: &[i16; 1024],
+    ) -> bool {
+        let n_grids = self.grids.len();
+        let (grid_pos, mid_pos) = self.positions.split_at_mut(n_grids);
+        let wobble = media.map(|m| m.wobble).unwrap_or_default();
+        let [ax, ay, az] = wobble.amplitude.map(i32::from);
+        let [fx, fy, fz] = wobble.frequency.map(i32::from);
+        let first = !self.positions_valid;
+        if (ax | ay | az) == 0 {
+            if !first {
+                return false;
+            }
+            for (g, out) in self.grids.iter().zip(grid_pos.iter_mut()) {
+                let wx = g.col_512 as f32 / 512.0;
+                let wy = g.row_512 as f32 / 512.0;
+                *out = [
+                    half_w - wx * cell_size,
+                    g.media_height as f32 / 512.0,
+                    wy * cell_size - half_d,
+                ];
+            }
+        } else {
+            let mut any_changed = first;
+            for (g, out) in self.grids.iter().zip(grid_pos.iter_mut()) {
+                let t = local_time.wrapping_add(g.phase_base);
+                let dx = if ax != 0 {
+                    let idx =
+                        ((t.wrapping_mul(fx).wrapping_add(0x20) as u32 & 0xffff) >> 6) as usize;
+                    (ax * i32::from(sine[idx])) >> 14
+                } else {
+                    0
+                };
+                let dy = if ay != 0 {
+                    let idx =
+                        ((t.wrapping_mul(fy).wrapping_add(0x20) as u32 & 0xffff) >> 6) as usize;
+                    (ay * i32::from(sine[idx])) >> 14
+                } else {
+                    0
+                };
+                let dz = if az != 0 {
+                    let idx =
+                        ((t.wrapping_mul(fz).wrapping_add(0x20) as u32 & 0xffff) >> 6) as usize;
+                    (az * i32::from(sine[idx])) >> 14
+                } else {
+                    0
+                };
+                let wx = (g.col_512 + dx) as f32 / 512.0;
+                let wy = (g.row_512 + dy) as f32 / 512.0;
+                let next = [
+                    half_w - wx * cell_size,
+                    (g.media_height + dz) as f32 / 512.0,
+                    wy * cell_size - half_d,
+                ];
+                if next != *out {
+                    *out = next;
+                    any_changed = true;
+                }
+            }
+            if !any_changed {
+                return false;
+            }
+        }
+        for (m, out) in self.mids.iter().zip(mid_pos.iter_mut()) {
+            let a = match m.a {
+                MidCornerRef::Grid(g) => grid_pos[g as usize],
+                MidCornerRef::Fixed(p) => p,
+            };
+            let b = match m.b {
+                MidCornerRef::Grid(g) => grid_pos[g as usize],
+                MidCornerRef::Fixed(p) => p,
+            };
+            *out = [
+                (a[0] + b[0]) * 0.5,
+                (a[1] + b[1]) * 0.5,
+                (a[2] + b[2]) * 0.5,
+            ];
+        }
+        self.positions_valid = true;
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,10 +709,19 @@ impl TerrainMesh {
         occluder_indices: &[u32],
         occluder_depth: Vec<OccluderDepth>,
     ) -> Self {
+        let vertex_buffer_is_storage = supports_compute_scatter(device);
+        let mut vertex_usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        if vertex_buffer_is_storage {
+            vertex_usage |= wgpu::BufferUsages::STORAGE;
+        }
+        #[cfg(test)]
+        {
+            vertex_usage |= wgpu::BufferUsages::COPY_SRC;
+        }
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("{} Vertex Buffer", label)),
             contents: bytemuck::cast_slice(vertices),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: vertex_usage,
         });
 
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -377,12 +767,13 @@ impl TerrainMesh {
             media_occluder_triangles: Vec::new(),
             media_vertex_runs: Vec::new(),
             media_occluder_runs: Vec::new(),
-            media_moved_vertices: Vec::new(),
             media_moved_occluders: Vec::new(),
             media_dirty_vertex_runs: Vec::new(),
             media_dirty_occluder_runs: Vec::new(),
             media_staging: None,
-            media_staging_bytes: Vec::new(),
+            media_schedule: None,
+            media_scatter_pipeline: None,
+            vertex_buffer_is_storage,
             cell_size: 1.0,
             half_w: 0.0,
             half_d: 0.0,
@@ -550,6 +941,8 @@ impl TerrainMesh {
         sine: &[i16; 1024],
     ) {
         const {
+            assert!(core::mem::size_of::<TerrainVertex>() == 24);
+            assert!(core::mem::offset_of!(TerrainVertex, position) == 0);
             assert!(
                 core::mem::size_of::<TerrainVertex>()
                     .is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize)
@@ -563,41 +956,180 @@ impl TerrainMesh {
             return;
         }
         self.media_time = Some(local_time);
-        if (self.media_vertices.is_empty() && self.media_mids.is_empty())
-            || !self.move_media(local_time, sine)
-        {
+        if self.media_vertices.is_empty() && self.media_mids.is_empty() {
+            return;
+        }
+        let mut schedule = self.media_schedule.take().unwrap_or_else(|| {
+            let mut s = MediaSchedule::build(
+                &self.media_vertices,
+                &self.media_mids,
+                &self.media_occluder_triangles,
+                &self.occluder_depth,
+            );
+            if self.vertex_buffer_is_storage && s.scatters.len() >= GPU_SCATTER_MIN_ENTRIES {
+                let pipeline = self
+                    .media_scatter_pipeline
+                    .get_or_insert_with(|| MediaScatterPipeline::new(device));
+                s.init_gpu(device, &self.vertex_buffer, pipeline);
+            }
+            s
+        });
+        if schedule.scatters.is_empty() {
+            self.media_schedule = Some(schedule);
             return;
         }
 
-        collect_dirty_media_runs(
-            &mut self.media_moved_vertices,
-            MEDIA_WRITE_GAP,
-            &mut self.media_dirty_vertex_runs,
-        );
-        collect_dirty_media_runs(
+        let was_valid = schedule.positions_valid;
+        if !schedule.compute_positions(
+            self.media,
+            self.cell_size,
+            self.half_w,
+            self.half_d,
+            local_time,
+            sine,
+        ) {
+            self.media_schedule = Some(schedule);
+            return;
+        }
+
+        if let (Some(gpu), Some(pipeline)) = (&schedule.gpu, &self.media_scatter_pipeline) {
+            let positions = schedule.positions.as_slice();
+            let vertices = self.vertices.as_mut_slice();
+            let static_media = self.media.is_none_or(|m| m.wobble.amplitude == [0, 0, 0]);
+            let mut any_vertex_changed = !static_media || was_valid;
+            if static_media && !was_valid {
+                for &s in &schedule.scatters {
+                    let pos = positions[s.src as usize];
+                    let dst = &mut vertices[s.dst as usize].position;
+                    if *dst != pos {
+                        *dst = pos;
+                        any_vertex_changed = true;
+                    }
+                }
+            } else {
+                for &s in &schedule.scatters {
+                    vertices[s.dst as usize].position = positions[s.src as usize];
+                }
+            }
+
+            if !any_vertex_changed {
+                self.media_schedule = Some(schedule);
+                return;
+            }
+
+            queue.write_buffer(&gpu.positions_buffer, 0, bytemuck::cast_slice(positions));
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Terrain Media Scatter Pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&pipeline.pipeline);
+                pass.set_bind_group(0, &gpu.bind_group, &[]);
+                pass.dispatch_workgroups(gpu.workgroups, 1, 1);
+            }
+
+            self.media_dirty_vertex_runs.clear();
+            self.update_media_occluders(&schedule.occluder_triangles);
+            self.media_schedule = Some(schedule);
+            self.upload_dirty_media_runs(device, queue, encoder);
+            return;
+        }
+
+        self.media_dirty_vertex_runs.clear();
+        let mut cur_run: Option<Range<u32>> = None;
+        for &s in &schedule.scatters {
+            let pos = schedule.positions[s.src as usize];
+            let dst_pos = &mut self.vertices[s.dst as usize].position;
+            if *dst_pos != pos {
+                *dst_pos = pos;
+                match &mut cur_run {
+                    Some(run) if s.dst - run.end <= MEDIA_WRITE_GAP => run.end = s.dst + 1,
+                    Some(run) => {
+                        self.media_dirty_vertex_runs.push(run.clone());
+                        *run = s.dst..s.dst + 1;
+                    }
+                    None => cur_run = Some(s.dst..s.dst + 1),
+                }
+            }
+        }
+        if let Some(run) = cur_run {
+            self.media_dirty_vertex_runs.push(run);
+        }
+
+        if self.media_dirty_vertex_runs.is_empty() {
+            self.media_schedule = Some(schedule);
+            return;
+        }
+
+        self.update_media_occluders(&schedule.occluder_triangles);
+        self.media_schedule = Some(schedule);
+        self.upload_dirty_media_runs(device, queue, encoder);
+    }
+
+    fn update_media_occluders(&mut self, occluder_triangles: &[u32]) {
+        self.media_dirty_occluder_runs.clear();
+        if occluder_triangles.is_empty() {
+            return;
+        }
+        self.media_moved_occluders.clear();
+        move_occluder_triangles_tracked(
+            &self.vertices,
+            &self.occluder_indices,
+            &self.occluder_depth,
+            occluder_triangles,
+            &mut self.occluders,
             &mut self.media_moved_occluders,
+        );
+        collect_sorted_runs(
+            &self.media_moved_occluders,
             MEDIA_WRITE_GAP / 3,
             &mut self.media_dirty_occluder_runs,
         );
+    }
 
+    fn upload_dirty_media_runs(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
         let vert_stride = core::mem::size_of::<TerrainVertex>() as u64;
         let occ_tri_stride = 3 * core::mem::size_of::<OccluderVertex>() as u64;
-
-        self.media_staging_bytes.clear();
-        for run in &self.media_dirty_vertex_runs {
-            let bytes = bytemuck::cast_slice(&self.vertices[run.start as usize..run.end as usize]);
-            self.media_staging_bytes.extend_from_slice(bytes);
-        }
-        for run in &self.media_dirty_occluder_runs {
-            let bytes =
-                bytemuck::cast_slice(&self.occluders[run.start as usize * 3..run.end as usize * 3]);
-            self.media_staging_bytes.extend_from_slice(bytes);
-        }
-        if self.media_staging_bytes.is_empty() {
+        let total_runs = self.media_dirty_vertex_runs.len() + self.media_dirty_occluder_runs.len();
+        if total_runs == 0 {
             return;
         }
 
-        let needed = self.media_staging_bytes.len() as u64;
+        let mut needed = 0u64;
+        for run in &self.media_dirty_vertex_runs {
+            needed += u64::from(run.end - run.start) * vert_stride;
+        }
+        for run in &self.media_dirty_occluder_runs {
+            needed += u64::from(run.end - run.start) * occ_tri_stride;
+        }
+        let Some(needed_nz) = core::num::NonZeroU64::new(needed) else {
+            return;
+        };
+
+        if total_runs == 1 {
+            if let Some(run) = self.media_dirty_vertex_runs.first() {
+                queue.write_buffer(
+                    &self.vertex_buffer,
+                    u64::from(run.start) * vert_stride,
+                    bytemuck::cast_slice(&self.vertices[run.start as usize..run.end as usize]),
+                );
+            } else if let Some(run) = self.media_dirty_occluder_runs.first() {
+                queue.write_buffer(
+                    &self.occluder_buffer,
+                    u64::from(run.start) * occ_tri_stride,
+                    bytemuck::cast_slice(
+                        &self.occluders[run.start as usize * 3..run.end as usize * 3],
+                    ),
+                );
+            }
+            return;
+        }
+
         if self
             .media_staging
             .as_ref()
@@ -611,7 +1143,23 @@ impl TerrainMesh {
             }));
         }
         let staging = self.media_staging.as_ref().unwrap();
-        queue.write_buffer(staging, 0, &self.media_staging_bytes);
+        if let Some(mut view) = queue.write_buffer_with(staging, 0, needed_nz) {
+            let mut off = 0usize;
+            for run in &self.media_dirty_vertex_runs {
+                let bytes: &[u8] =
+                    bytemuck::cast_slice(&self.vertices[run.start as usize..run.end as usize]);
+                view.slice(off..off + bytes.len()).copy_from_slice(bytes);
+                off += bytes.len();
+            }
+            for run in &self.media_dirty_occluder_runs {
+                let bytes: &[u8] = bytemuck::cast_slice(
+                    &self.occluders[run.start as usize * 3..run.end as usize * 3],
+                );
+                view.slice(off..off + bytes.len()).copy_from_slice(bytes);
+                off += bytes.len();
+            }
+            debug_assert_eq!(off as u64, needed);
+        }
 
         let mut src_off = 0u64;
         for run in &self.media_dirty_vertex_runs {
@@ -633,41 +1181,6 @@ impl TerrainMesh {
             src_off += len;
         }
         debug_assert_eq!(src_off, needed);
-    }
-
-    fn move_media(&mut self, local_time: i32, sine: &[i16; 1024]) -> bool {
-        let (media, cell_size, half_w, half_d) =
-            (self.media, self.cell_size, self.half_w, self.half_d);
-        let position = |v: &MediaVertex| {
-            media_vertex_render_position(v, media, cell_size, half_w, half_d, local_time, sine)
-        };
-        self.media_moved_vertices.clear();
-        self.media_moved_occluders.clear();
-        let moved = move_media_mids_tracked(
-            &mut self.vertices,
-            &self.media_mids,
-            position,
-            &mut self.media_moved_vertices,
-        );
-        let moved_vertices = move_media_vertices_tracked(
-            &mut self.vertices,
-            &self.media_vertices,
-            position,
-            &mut self.media_moved_vertices,
-        );
-        if moved || moved_vertices {
-            move_occluder_triangles_tracked(
-                &self.vertices,
-                &self.occluder_indices,
-                &self.occluder_depth,
-                &self.media_occluder_triangles,
-                &mut self.occluders,
-                &mut self.media_moved_occluders,
-            );
-            true
-        } else {
-            false
-        }
     }
 
     pub fn generate_grid<F>(
@@ -959,11 +1472,12 @@ fn detail_media_plan(
         .zip(&terrain.occluder_depth)
         .enumerate()
         .filter(|(_, (tri, depth))| {
-            tri.iter().any(|&i| is_media[i as usize])
-                || depth
-                    .0
-                    .iter()
-                    .any(|p| matches!(*p, DepthPoint::Vertex(i) if is_media[i as usize]))
+            !depth.0.is_empty()
+                && (tri.iter().any(|&i| is_media[i as usize])
+                    || depth
+                        .0
+                        .iter()
+                        .any(|p| matches!(*p, DepthPoint::Vertex(i) if is_media[i as usize])))
         })
         .map(|(t, _)| t as u32)
         .collect();
@@ -1011,6 +1525,7 @@ fn media_vertex_render_position(
     ]
 }
 
+#[cfg(test)]
 fn move_media_mids_tracked(
     vertices: &mut [TerrainVertex],
     mids: &[MediaMid],
@@ -1042,6 +1557,7 @@ fn move_media_mids(
     move_media_mids_tracked(vertices, mids, position_of, &mut moved)
 }
 
+#[cfg(test)]
 fn move_media_vertices_tracked(
     vertices: &mut [TerrainVertex],
     media_vertices: &[MediaVertex],
@@ -1193,6 +1709,25 @@ fn move_occluder_triangles_inner(
     }
 }
 
+fn collect_sorted_runs(items: &[u32], gap: u32, out: &mut Vec<Range<u32>>) {
+    out.clear();
+    let mut cur: Option<Range<u32>> = None;
+    for &i in items {
+        match &mut cur {
+            Some(run) if i - run.end <= gap => run.end = i + 1,
+            Some(run) => {
+                out.push(run.clone());
+                *run = i..i + 1;
+            }
+            None => cur = Some(i..i + 1),
+        }
+    }
+    if let Some(run) = cur {
+        out.push(run);
+    }
+}
+
+#[cfg(test)]
 fn collect_dirty_media_runs(moved: &mut Vec<u32>, gap: u32, out: &mut Vec<Range<u32>>) {
     out.clear();
     if moved.is_empty() {
@@ -1732,5 +2267,487 @@ mod tests {
             &mut changed_occ,
         );
         assert_eq!(changed_occ, vec![1]);
+    }
+
+    fn test_block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut f = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn test_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::default();
+        let adapter =
+            test_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        test_block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .ok()
+    }
+
+    fn test_sine_table() -> [i16; 1024] {
+        core::array::from_fn(|i| {
+            ((i as f32 / 1024.0 * core::f32::consts::TAU).sin() * 16384.0) as i16
+        })
+    }
+
+    fn synthetic_water_mesh(cols: u16, rows: u16) -> (mandrake_tag::MeshTag, MeshLod) {
+        let w = usize::from(cols);
+        let h = usize::from(rows);
+        let mut cells = vec![mandrake_tag::mesh::Myth2Cell::default(); w * h];
+        for r in 0..h {
+            for c in 0..w {
+                let wet = c < w - 2 && r < h - 2;
+                let partial = c == w - 2 && r < h - 2;
+                let shore = !wet && !partial && c < w - 1 && r < h - 1;
+                cells[r * w + c] = mandrake_tag::mesh::Myth2Cell {
+                    physical_height: if wet || partial { -700 } else { 128 },
+                    flags: if wet {
+                        0x3d00
+                    } else if partial {
+                        0x0d00
+                    } else if shore {
+                        0x2100
+                    } else {
+                        0
+                    },
+                    first_object_index: -1,
+                    media_height: -512,
+                    model_index: -1,
+                    ..Default::default()
+                };
+            }
+        }
+        let bw = w / 2;
+        let bh = h / 2;
+        let mut words = Vec::with_capacity(bw * bh);
+        for by in 0..bh {
+            for bx in 0..bw {
+                let f = |dc: usize, dr: usize| cells[(2 * by + dr) * w + (2 * bx + dc)].flags;
+                let media_bits = mandrake_tag::mesh::lod_media_bits_from_cells(
+                    f(0, 0),
+                    f(1, 0),
+                    f(1, 1),
+                    f(0, 1),
+                );
+                let edges = if (bx + by) % 2 == 0 { 0x0000 } else { 0x000f };
+                words.push(edges | 0x00f0 | media_bits);
+            }
+        }
+        let mesh = mandrake_tag::MeshTag {
+            mesh_id: mandrake_common::FourCC::new(*b"test"),
+            landscape_tag: mandrake_common::FourCC::new(*b"land"),
+            media_tag: mandrake_common::FourCC::new(*b"wate"),
+            submesh_w: 1,
+            submesh_h: 1,
+            cell_width: cols,
+            cell_height: rows,
+            total_cells: (w * h) as u32,
+            mesh_offset: 0,
+            mesh_size: 0,
+            cells,
+            palette_count: 0,
+            palette_offset: 0,
+            marker_count: 0,
+            marker_offset: 0,
+            palettes: Vec::new(),
+            markers: Vec::new(),
+            string_list_tag: None,
+            overhead_tag: None,
+            pregame_story_tag: None,
+            postgame_tag: None,
+            next_mesh_id: None,
+            landscape_shading: Default::default(),
+            reverb: None,
+        };
+        let lod = MeshLod {
+            block_width: bw,
+            block_height: bh,
+            words,
+        };
+        (mesh, lod)
+    }
+
+    fn empty_landscape_detail(cols: u16, rows: u16) -> crate::detail::LandscapeDetail {
+        let w = u32::from(cols);
+        let h = u32::from(rows);
+        crate::detail::LandscapeDetail {
+            table: crate::detail::DetailLayerTable {
+                width: w,
+                height: h,
+                entries: Vec::new(),
+                cell_entries: vec![0; (w * h) as usize],
+                triangle_entries: vec![0; (w * h * 2) as usize],
+                words: vec![[crate::detail::DETAIL_WORD_MIXED; 2]; (w * h) as usize],
+            },
+            textures: Vec::new(),
+            entry_layers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn media_scatter_shader_validates() {
+        let module = naga::front::wgsl::parse_str(include_str!("../shaders/media_scatter.wgsl"))
+            .expect("media_scatter.wgsl should parse");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("media_scatter.wgsl should validate");
+    }
+
+    #[test]
+    fn detail_media_schedule_matches_reference_across_ticks() {
+        let (mesh, lod) = synthetic_water_mesh(8, 8);
+        let detail = empty_landscape_detail(8, 8);
+        let sine = test_sine_table();
+        let wavy = MediaSurface {
+            mesh_flags: 0,
+            wobble: crate::media::MediaWobble {
+                amplitude: [0x33, 0x22, 0x66],
+                frequency: [0x100, 0x180, 0x200],
+            },
+        };
+        let geometry = crate::detail::detail_landscape_geometry(
+            &mesh,
+            1.0,
+            wavy.mesh_flags,
+            Some(&lod),
+            &detail.table,
+        );
+        let n = geometry.vertices.len();
+        let num_media_indices = geometry.num_media_triangles * 3;
+        let (half_w, half_d) = cols_half(&mesh, 1.0);
+        let vw = u32::from(mesh.cell_width) + 1;
+
+        let by_grid: std::collections::HashMap<u32, MediaVertex> =
+            media_vertices(&mesh, wavy.mesh_flags)
+                .into_iter()
+                .map(|v| (v.index, v))
+                .collect();
+        let mut ref_media_verts = Vec::new();
+        let mut ref_media_mids = Vec::new();
+        for (i, corner) in geometry.corners.iter().enumerate() {
+            let index = i as u32;
+            match corner.averaged {
+                None => {
+                    if let Some(v) = by_grid.get(&(corner.row * vw + corner.col)).copied() {
+                        ref_media_verts.push(MediaVertex { index, ..v });
+                    }
+                }
+                Some(pair) => {
+                    let corners = pair.map(|(c, r)| {
+                        by_grid.get(&(r * vw + c)).copied().ok_or_else(|| {
+                            let cx = (c as usize).min(mesh.cell_width as usize - 1);
+                            let cy = (r as usize).min(mesh.cell_height as usize - 1);
+                            let cell = mesh.cell_at(cx, cy).copied().unwrap_or_default();
+                            [
+                                half_w - c as f32,
+                                cell_render_height(&cell, wavy.mesh_flags),
+                                r as f32 - half_d,
+                            ]
+                        })
+                    });
+                    if corners.iter().any(|c| c.is_ok()) {
+                        ref_media_mids.push(MediaMid { index, corners });
+                    }
+                }
+            }
+        }
+        assert!(!ref_media_verts.is_empty());
+        assert!(!ref_media_mids.is_empty());
+
+        let occluder_indices: Vec<u32> = (num_media_indices..n as u32).collect();
+        let occluder_depth = detail_occluder_depth(&mesh, &geometry);
+        let mut is_media = vec![false; n];
+        for i in ref_media_verts
+            .iter()
+            .map(|v| v.index)
+            .chain(ref_media_mids.iter().map(|m| m.index))
+        {
+            is_media[i as usize] = true;
+        }
+        let media_occ_tris: Vec<u32> = occluder_indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(&occluder_depth)
+            .enumerate()
+            .filter(|(_, (tri, depth))| {
+                !depth.0.is_empty()
+                    && (tri.iter().any(|&i| is_media[i as usize])
+                        || depth
+                            .0
+                            .iter()
+                            .any(|p| matches!(*p, DepthPoint::Vertex(i) if is_media[i as usize])))
+            })
+            .map(|(t, _)| t as u32)
+            .collect();
+        assert!(!media_occ_tris.is_empty());
+
+        let mut ref_verts = geometry.vertices.clone();
+        let mut opt_verts = geometry.vertices.clone();
+        let mut ref_occs =
+            vec![<OccluderVertex as bytemuck::Zeroable>::zeroed(); occluder_indices.len() / 3 * 3];
+        let all_occ: Vec<u32> = (0..occluder_depth.len() as u32).collect();
+        move_occluder_triangles(
+            &ref_verts,
+            &occluder_indices,
+            &occluder_depth,
+            &all_occ,
+            &mut ref_occs,
+        );
+        let mut opt_occs = ref_occs.clone();
+
+        let mut schedule = MediaSchedule::build(
+            &ref_media_verts,
+            &ref_media_mids,
+            &media_occ_tris,
+            &occluder_depth,
+        );
+        assert!(schedule.grids.len() < ref_media_verts.len());
+        assert!(schedule.mids.len() < ref_media_mids.len());
+
+        for tick in [0, 1, 2, 17, 100] {
+            let mut ref_moved_v = Vec::new();
+            let mut ref_moved_o = Vec::new();
+            let pos_fn = |v: &MediaVertex| {
+                media_vertex_render_position(v, Some(wavy), 1.0, half_w, half_d, tick, &sine)
+            };
+            let moved_m =
+                move_media_mids_tracked(&mut ref_verts, &ref_media_mids, pos_fn, &mut ref_moved_v);
+            let moved_v = move_media_vertices_tracked(
+                &mut ref_verts,
+                &ref_media_verts,
+                pos_fn,
+                &mut ref_moved_v,
+            );
+            if moved_m || moved_v {
+                move_occluder_triangles_tracked(
+                    &ref_verts,
+                    &occluder_indices,
+                    &occluder_depth,
+                    &media_occ_tris,
+                    &mut ref_occs,
+                    &mut ref_moved_o,
+                );
+            }
+            let mut ref_vruns = Vec::new();
+            let mut ref_oruns = Vec::new();
+            collect_dirty_media_runs(&mut ref_moved_v, MEDIA_WRITE_GAP, &mut ref_vruns);
+            collect_dirty_media_runs(&mut ref_moved_o, MEDIA_WRITE_GAP / 3, &mut ref_oruns);
+
+            let changed = schedule.compute_positions(Some(wavy), 1.0, half_w, half_d, tick, &sine);
+            assert!(changed);
+            let mut opt_vruns = Vec::new();
+            let mut cur: Option<Range<u32>> = None;
+            for &s in &schedule.scatters {
+                let pos = schedule.positions[s.src as usize];
+                let dst = &mut opt_verts[s.dst as usize].position;
+                if *dst != pos {
+                    *dst = pos;
+                    match &mut cur {
+                        Some(run) if s.dst - run.end <= MEDIA_WRITE_GAP => run.end = s.dst + 1,
+                        Some(run) => {
+                            opt_vruns.push(run.clone());
+                            *run = s.dst..s.dst + 1;
+                        }
+                        None => cur = Some(s.dst..s.dst + 1),
+                    }
+                }
+            }
+            if let Some(run) = cur {
+                opt_vruns.push(run);
+            }
+            let mut opt_moved_o = Vec::new();
+            move_occluder_triangles_tracked(
+                &opt_verts,
+                &occluder_indices,
+                &occluder_depth,
+                &schedule.occluder_triangles,
+                &mut opt_occs,
+                &mut opt_moved_o,
+            );
+            let mut opt_oruns = Vec::new();
+            collect_sorted_runs(&opt_moved_o, MEDIA_WRITE_GAP / 3, &mut opt_oruns);
+
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&opt_verts),
+                bytemuck::cast_slice::<_, u8>(&ref_verts),
+                "tick {tick}: vertex bytes differ"
+            );
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&opt_occs),
+                bytemuck::cast_slice::<_, u8>(&ref_occs),
+                "tick {tick}: occluder bytes differ"
+            );
+            assert_eq!(opt_vruns, ref_vruns, "tick {tick}: vertex runs differ");
+            assert_eq!(opt_oruns, ref_oruns, "tick {tick}: occluder runs differ");
+        }
+
+        let still = MediaSurface::default();
+        let mut still_schedule = MediaSchedule::build(
+            &ref_media_verts,
+            &ref_media_mids,
+            &media_occ_tris,
+            &occluder_depth,
+        );
+        assert!(still_schedule.compute_positions(Some(still), 1.0, half_w, half_d, 0, &sine));
+        assert!(!still_schedule.compute_positions(Some(still), 1.0, half_w, half_d, 1, &sine));
+    }
+
+    #[test]
+    fn detail_media_plan_excludes_unused_spare_occluders() {
+        let Some((device, _)) = test_gpu() else {
+            return;
+        };
+        let (mesh, lod) = synthetic_water_mesh(6, 6);
+        let detail = empty_landscape_detail(6, 6);
+        let wavy = MediaSurface {
+            mesh_flags: 0,
+            wobble: crate::media::MediaWobble {
+                amplitude: [0x20, 0x20, 0x40],
+                frequency: [0x100, 0x100, 0x200],
+            },
+        };
+        let terrain = TerrainMesh::from_mesh_tag_detailed(
+            &device,
+            &mesh,
+            1.0,
+            Some(wavy),
+            Some(&lod),
+            Some(&detail),
+        );
+        let live_occluders = terrain.num_occluder_vertices / 3;
+        assert!(
+            terrain
+                .media_occluder_triangles
+                .iter()
+                .all(|&t| t < live_occluders && !terrain.occluder_depth[t as usize].0.is_empty()),
+            "unused spare occluder slots must not enter media_occluder_triangles"
+        );
+    }
+
+    fn readback_vertex_buffer(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh: &TerrainMesh,
+    ) -> Vec<u8> {
+        let size = mesh.vertex_buffer.size();
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Vertex Readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_buffer_to_buffer(&mesh.vertex_buffer, 0, &readback, 0, size);
+        queue.submit(std::iter::once(encoder.finish()));
+        let slice = readback.slice(..);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_cb = done.clone();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            res.expect("readback map");
+            done_cb.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert!(done.load(std::sync::atomic::Ordering::Acquire));
+        let out = slice.get_mapped_range().expect("mapped range").to_vec();
+        readback.unmap();
+        out
+    }
+
+    #[test]
+    fn gpu_compute_scatter_matches_cpu_and_survives_ripples() {
+        let Some((device, queue)) = test_gpu() else {
+            return;
+        };
+        let (mesh, lod) = synthetic_water_mesh(24, 24);
+        let detail = empty_landscape_detail(24, 24);
+        let sine = test_sine_table();
+        let wavy = MediaSurface {
+            mesh_flags: 0,
+            wobble: crate::media::MediaWobble {
+                amplitude: [0x33, 0x22, 0x66],
+                frequency: [0x100, 0x180, 0x200],
+            },
+        };
+
+        for with_detail in [None, Some(&detail)] {
+            let mut terrain = TerrainMesh::from_mesh_tag_detailed(
+                &device,
+                &mesh,
+                1.0,
+                Some(wavy),
+                Some(&lod),
+                with_detail,
+            );
+            for tick in [1, 5, 19] {
+                let mut encoder =
+                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                terrain.update_media(&device, &queue, &mut encoder, tick, &sine);
+                queue.submit(std::iter::once(encoder.finish()));
+                if supports_compute_scatter(&device) {
+                    assert!(
+                        terrain
+                            .media_schedule
+                            .as_ref()
+                            .is_some_and(|s| s.gpu.is_some()),
+                        "expected GPU scatter path on 24x24 water mesh"
+                    );
+                }
+                let gpu_bytes = readback_vertex_buffer(&device, &queue, &terrain);
+                let cpu_bytes: &[u8] = bytemuck::cast_slice(terrain.cpu_buffers().0);
+                assert_eq!(
+                    gpu_bytes,
+                    cpu_bytes,
+                    "detail={} tick={tick}: GPU vertex buffer differs from CPU",
+                    with_detail.is_some()
+                );
+            }
+
+            let mut moved_mesh = mesh.clone();
+            let mut changes = Vec::new();
+            for r in 4..10usize {
+                for c in 4..10usize {
+                    let i = r * usize::from(mesh.cell_width) + c;
+                    moved_mesh.cells[i].physical_height += 64;
+                    moved_mesh.cells[i].media_height += 32;
+                    changes.push((
+                        i,
+                        moved_mesh.cells[i].physical_height,
+                        moved_mesh.cells[i].media_height,
+                    ));
+                }
+            }
+            terrain.apply_cell_heights(&queue, &changes, &sine);
+            let mut next_lod = lod.clone();
+            make_cell_region_high_lod(&mut next_lod, 4, 4, 9, 9);
+            terrain
+                .apply_lod_words(&device, &queue, Some(&next_lod), &sine)
+                .expect("spare slots");
+
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            terrain.update_media(&device, &queue, &mut encoder, 25, &sine);
+            queue.submit(std::iter::once(encoder.finish()));
+
+            let gpu_bytes = readback_vertex_buffer(&device, &queue, &terrain);
+            let cpu_bytes: &[u8] = bytemuck::cast_slice(terrain.cpu_buffers().0);
+            assert_eq!(
+                gpu_bytes,
+                cpu_bytes,
+                "detail={}: GPU vertex buffer differs after ripple + LOD change",
+                with_detail.is_some()
+            );
+        }
     }
 }

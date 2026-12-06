@@ -268,7 +268,9 @@ impl TflDialogs {
     pub fn reset(&mut self) {
         self.stack.clear();
         self.shown = None;
+        self.prologue_scroll = None;
         self.main = None;
+        self.levels.clear();
         self.narration = None;
         self.epilogue = None;
         self.shared = None;

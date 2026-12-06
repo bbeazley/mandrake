@@ -493,16 +493,61 @@ impl UnitInfo {
         texts: Option<&MonsterTexts>,
         ctx: SelectionContext,
     ) -> StatusIcon {
+        const ARTIFACT_TIMED: u32 = 0x80;
+        const ARTIFACT_SHOW_PERCENTAGE: u32 = 0x800;
+
         let m = &world.monsters[i];
         let c = world.combat(i);
-        if c.carried == -1 || (m.team != ctx.local_team && ctx.mode != 0) || c.special != -1 {
+        if c.carried == -1 || (m.team != ctx.local_team && ctx.mode != 0) {
             return StatusIcon::NONE;
         }
+        if c.special == -1 {
+            return StatusIcon {
+                count: 0,
+                collection: Some(m.object.collection),
+                sequence: texts.map_or(-1, |t| t.ammunition_sequence),
+                extra: m.object.permutation,
+            };
+        }
+        let Some((_, arti)) = usize::try_from(c.special)
+            .ok()
+            .and_then(|idx| world.catalog.artifacts.get(idx))
+        else {
+            return StatusIcon::NONE;
+        };
+        let Some(collection) = tag_ref(arti, 0x10) else {
+            return StatusIcon::NONE;
+        };
+        let sequence = be16(arti, 0x14);
+        if sequence == -1 {
+            return StatusIcon::NONE;
+        }
+        let charges = world
+            .projectiles
+            .iter()
+            .find(|p| p.object.index == i32::from(c.carried))
+            .map_or(0, |p| p.object.charges);
+        let flags = arti
+            .get(0..4)
+            .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+        let count = if flags & ARTIFACT_SHOW_PERCENTAGE != 0 {
+            let denom = i32::from(be16(arti, 0x0a)) + i32::from(be16(arti, 0x0c));
+            if denom == 0 {
+                0
+            } else {
+                let pct = ((f32::from(charges) / denom as f32) as f64 * 100.0) as i32;
+                pct.wrapping_neg() as i16
+            }
+        } else if flags & ARTIFACT_TIMED != 0 {
+            0
+        } else {
+            charges
+        };
         StatusIcon {
-            count: 0,
-            collection: Some(m.object.collection),
-            sequence: texts.map_or(-1, |t| t.ammunition_sequence),
-            extra: m.object.permutation,
+            count,
+            collection: Some(collection),
+            sequence,
+            extra: -1,
         }
     }
 }
@@ -573,9 +618,18 @@ pub fn draw_status_control(
                 out: &mut StatusLayout,
                 art: &InterfaceArt,
                 bm: &interface_bitmap::StoredBitmap,
-                x| {
-        interface_bitmap::copy_bitmap(bmp, bm, art.palette(), x, b.top, full, 0);
+                x,
+                y| {
+        interface_bitmap::copy_bitmap(bmp, bm, art.palette(), x, y, full, 0);
         out.icons.push((x, bm.width));
+    };
+    let centered_y = |bm: &interface_bitmap::StoredBitmap| {
+        let h = b.height();
+        if h > bm.height {
+            b.top + (h - bm.height) / 2
+        } else {
+            b.top
+        }
     };
     let mut p = (0, 0);
     if !record.name.is_empty() {
@@ -603,7 +657,7 @@ pub fn draw_status_control(
             && let Some((bm, _)) = art.bitmap(i32::from(a.sequence), -1, i32::from(record.seed))
         {
             x -= bm.width;
-            icon(bmp, &mut out, art, bm, x);
+            icon(bmp, &mut out, art, bm, x, centered_y(bm));
             x -= 10;
         }
     }
@@ -627,7 +681,7 @@ pub fn draw_status_control(
         }
         if let Some((art, bm)) = found {
             x -= bm.width;
-            icon(bmp, &mut out, art, bm, x);
+            icon(bmp, &mut out, art, bm, x, centered_y(bm));
             x -= 10;
         }
     }
@@ -667,7 +721,7 @@ pub fn draw_status_control(
             out.counts.push(rect);
             if let Some(bm) = first {
                 x -= bm.width;
-                icon(bmp, &mut out, exp, bm, x);
+                icon(bmp, &mut out, exp, bm, x, b.top);
                 x -= 2;
             }
         } else {
@@ -676,7 +730,7 @@ pub fn draw_status_control(
                     continue;
                 };
                 x -= bm.width;
-                icon(bmp, &mut out, exp, bm, x);
+                icon(bmp, &mut out, exp, bm, x, b.top);
                 x -= 2;
                 if b.left + p.0 + 9 >= x {
                     break;
@@ -858,5 +912,221 @@ mod tests {
         let dummy_rng = mandrake_math::BungieRng::new(0);
         let names = name_indices(&world, dummy_rng, &tags);
         assert_eq!(names, vec![4]);
+    }
+
+    fn make_artifact_tag(
+        flags: u32,
+        init_charges: i16,
+        delta_charges: i16,
+        collection: Option<FourCC>,
+        sequence: i16,
+    ) -> Vec<u8> {
+        let mut raw = vec![0u8; 0xa8];
+        raw[0..4].copy_from_slice(&flags.to_be_bytes());
+        raw[0x0a..0x0c].copy_from_slice(&init_charges.to_be_bytes());
+        raw[0x0c..0x0e].copy_from_slice(&delta_charges.to_be_bytes());
+        match collection {
+            Some(c) => raw[0x10..0x14].copy_from_slice(c.as_bytes()),
+            None => raw[0x10..0x14].copy_from_slice(&[0xff; 4]),
+        }
+        raw[0x14..0x16].copy_from_slice(&sequence.to_be_bytes());
+        raw
+    }
+
+    fn world_with_carried_artifact(
+        arti: Vec<u8>,
+        charges: i16,
+        special: i16,
+        team: i16,
+        mode: i16,
+    ) -> mandrake_sim::engine_rng::EngineWorld {
+        use mandrake_sim::engine_rng::{
+            EngineMonster, EngineObject, EngineProjectile, EngineWorld,
+        };
+        let mut world = EngineWorld::default();
+        world.mode = mode;
+        world.monsters.push(EngineMonster {
+            index: 0,
+            identifier: 10000,
+            first_draw: 0,
+            definition: 0,
+            object: {
+                let mut obj = EngineObject::new(0, FourCC::new(*b"unit"));
+                obj.permutation = 2;
+                obj
+            },
+            mode: 1,
+            anim_state: 0x1a,
+            speed: 0,
+            position: (0, 0),
+            flags: 0,
+            flags_8: 0,
+            ambient: None,
+            unmodelled: None,
+            mirrored: false,
+            team,
+            owner: 0,
+            facing: 0,
+            impassable: 0,
+            neighbours: 0,
+            formation: Default::default(),
+            cell_link: 0,
+            flying_height: 0,
+        });
+        world.monster_definitions.push(
+            mandrake_sim::engine_rng::MonsterDefinition::from_bytes(
+                FourCC::new(*b"mons"),
+                &[0u8; 0x224],
+            )
+            .unwrap(),
+        );
+        world.catalog.artifacts.push((FourCC::new(*b"arti"), arti));
+        let mut proj_obj = EngineObject::new(42, FourCC::new(*b"proj"));
+        proj_obj.kind = 4;
+        proj_obj.charges = charges;
+        world.projectiles.push(EngineProjectile {
+            marker: 0,
+            identifier: 0,
+            definition: FourCC::new(*b"proj"),
+            first_draw: 0,
+            object: proj_obj,
+            position: (0, 0),
+            charge_time: 0,
+            facing: 0,
+            elevation: 0,
+            cell_link: 0,
+        });
+        *world.combat_mut(0) = mandrake_sim::attack_ai::MonsterCombat {
+            carried: 42,
+            special,
+            ..Default::default()
+        };
+        world
+    }
+
+    fn ctx_for(world: &EngineWorld) -> SelectionContext {
+        SelectionContext {
+            local_team: 0,
+            ..SelectionContext::of(world, 0)
+        }
+    }
+
+    #[test]
+    fn special_ability_artifact_item_icon_and_counts() {
+        let coll = FourCC::new(*b"MMZe");
+        let tags = mandrake_tag::TagLookup::empty();
+        let mut cache = UnitTags::default();
+
+        let arti = make_artifact_tag(0x20000b, 6, 0, Some(coll), 17);
+        let world = world_with_carried_artifact(arti, 6, 0, 0, 2);
+        let ctx = ctx_for(&world);
+        let info = UnitInfo::from_selection(&world, &[0], &[0], ctx, &tags, &mut cache);
+        assert_eq!(
+            info.record.item,
+            StatusIcon {
+                count: 6,
+                collection: Some(coll),
+                sequence: 17,
+                extra: -1,
+            }
+        );
+
+        let arti_zero = make_artifact_tag(0x1, 0, 0, Some(FourCC::new(*b"masw")), 1);
+        let world = world_with_carried_artifact(arti_zero, 0, 0, 0, 2);
+        let ctx = ctx_for(&world);
+        let info = UnitInfo::from_selection(&world, &[0], &[0], ctx, &tags, &mut cache);
+        assert_eq!(
+            info.record.item,
+            StatusIcon {
+                count: 0,
+                collection: Some(FourCC::new(*b"masw")),
+                sequence: 1,
+                extra: -1,
+            }
+        );
+
+        let arti_pct = make_artifact_tag(0x803, 100, 0, Some(FourCC::new(*b"MMSw")), 19);
+        let world = world_with_carried_artifact(arti_pct, 75, 0, 0, 2);
+        let ctx = ctx_for(&world);
+        let info = UnitInfo::from_selection(&world, &[0], &[0], ctx, &tags, &mut cache);
+        assert_eq!(info.record.item.count, -75);
+        assert_eq!(count_text(info.record.item.count, true), b"75%");
+        assert_eq!(info.record.item.collection, Some(FourCC::new(*b"MMSw")));
+        assert_eq!(info.record.item.sequence, 19);
+
+        let arti_frac = make_artifact_tag(0x803, 2, 1, Some(coll), 5);
+        let world = world_with_carried_artifact(arti_frac, 1, 0, 0, 2);
+        let ctx = ctx_for(&world);
+        let info = UnitInfo::from_selection(&world, &[0], &[0], ctx, &tags, &mut cache);
+        assert_eq!(info.record.item.count, -33);
+        assert_eq!(count_text(info.record.item.count, true), b"33%");
+
+        let arti_div0 = make_artifact_tag(0x803, 0, 0, Some(coll), 5);
+        let world = world_with_carried_artifact(arti_div0, 5, 0, 0, 2);
+        let ctx = ctx_for(&world);
+        let info = UnitInfo::from_selection(&world, &[0], &[0], ctx, &tags, &mut cache);
+        assert_eq!(info.record.item.count, 0);
+
+        let arti_timed = make_artifact_tag(0x81, 5, 0, Some(coll), 9);
+        let world = world_with_carried_artifact(arti_timed, 5, 0, 0, 2);
+        let ctx = ctx_for(&world);
+        let info = UnitInfo::from_selection(&world, &[0], &[0], ctx, &tags, &mut cache);
+        assert_eq!(info.record.item.count, 0);
+        assert_eq!(info.record.item.collection, Some(coll));
+        assert_eq!(info.record.item.sequence, 9);
+
+        let arti_no_coll = make_artifact_tag(0x1, 3, 0, None, 17);
+        let world = world_with_carried_artifact(arti_no_coll, 3, 0, 0, 2);
+        let ctx = ctx_for(&world);
+        assert_eq!(
+            UnitInfo::from_selection(&world, &[0], &[0], ctx, &tags, &mut cache)
+                .record
+                .item,
+            StatusIcon::NONE
+        );
+
+        let arti_no_seq = make_artifact_tag(0x1, 3, 0, Some(coll), -1);
+        let world = world_with_carried_artifact(arti_no_seq, 3, 0, 0, 2);
+        let ctx = ctx_for(&world);
+        assert_eq!(
+            UnitInfo::from_selection(&world, &[0], &[0], ctx, &tags, &mut cache)
+                .record
+                .item,
+            StatusIcon::NONE
+        );
+
+        let arti_enemy = make_artifact_tag(0x1, 4, 0, Some(coll), 17);
+        let world_enemy = world_with_carried_artifact(arti_enemy.clone(), 4, 0, 1, 2);
+        let ctx_enemy = ctx_for(&world_enemy);
+        assert_eq!(
+            UnitInfo::from_selection(&world_enemy, &[0], &[0], ctx_enemy, &tags, &mut cache)
+                .record
+                .item,
+            StatusIcon::NONE
+        );
+        let world_obs = world_with_carried_artifact(arti_enemy, 4, 0, 1, 0);
+        let ctx_obs = ctx_for(&world_obs);
+        assert_eq!(
+            UnitInfo::from_selection(&world_obs, &[0], &[0], ctx_obs, &tags, &mut cache)
+                .record
+                .item
+                .count,
+            4
+        );
+
+        let arti_unused = make_artifact_tag(0x1, 4, 0, Some(coll), 17);
+        let world_plain = world_with_carried_artifact(arti_unused, 4, -1, 0, 2);
+        let ctx_plain = ctx_for(&world_plain);
+        assert_eq!(
+            UnitInfo::from_selection(&world_plain, &[0], &[0], ctx_plain, &tags, &mut cache)
+                .record
+                .item,
+            StatusIcon {
+                count: 0,
+                collection: Some(FourCC::new(*b"unit")),
+                sequence: -1,
+                extra: 2,
+            }
+        );
     }
 }

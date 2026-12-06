@@ -261,6 +261,7 @@ pub(crate) fn update_monsters_ctx(
                     let Some((tmi, toi)) = crate::projectiles::find_auto_target_monster(
                         data,
                         objects,
+                        map_actions.as_deref().map(|ma| &ma.datum_ids.object_grid),
                         spawn_pos,
                         pdef.i16_at(0x8c),
                     ) else {

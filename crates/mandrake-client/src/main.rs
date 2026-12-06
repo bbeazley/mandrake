@@ -7,14 +7,26 @@ fn main() -> anyhow::Result<()> {
     // SAFETY: called at process startup before any worker threads are spawned.
     unsafe { mandrake_client::init_audio_env() };
     // Stderr: a map's end prints the carnage report on stdout, which holds nothing else.
+    let log_writer = mandrake_client::crash_report::init_tee_log_writer();
     tracing_subscriber::fmt()
         .with_env_filter(mandrake_client::log_filter())
-        .with_writer(std::io::stderr)
+        .with_writer(log_writer)
         .init();
+    mandrake_client::crash_report::install_panic_hook();
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let raw_cli: Vec<String> = raw_args
+        .iter()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    mandrake_client::crash_report::record_raw_cli_args(&raw_cli);
     // `--help` and a bad command line exit here, as clap's `parse` does.
-    let args = mandrake_client::parse_command_line(std::env::args_os().collect())
-        .unwrap_or_else(|e| e.exit());
-    mandrake_client::run(args)
+    let args = mandrake_client::parse_command_line(raw_args).unwrap_or_else(|e| e.exit());
+    if let Err(err) = mandrake_client::run(args) {
+        mandrake_client::crash_report::record_fatal_error(&err);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

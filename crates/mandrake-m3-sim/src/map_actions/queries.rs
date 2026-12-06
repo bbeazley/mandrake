@@ -359,25 +359,71 @@ impl MapActionRuntime {
             let tags = self
                 .find_first_param_values(idx, b"type", Some(TYPE_TAG_NAME), 0)
                 .unwrap_or_default();
-            for o in objects {
-                if o.identifier == 0 || (o.flags & (OBJ_FLAG_INACTIVE | 0x200)) != 0 {
-                    continue;
+            if self.datum_ids.object_grid.is_initialized() {
+                let mut matched: Vec<usize> = Vec::new();
+                for &oi in &self.datum_ids.dormant_proj_indices {
+                    let o = &objects[oi];
+                    if o.identifier == 0
+                        || (o.flags & (OBJ_FLAG_INACTIVE | 0x200)) != 0
+                        || o.owner_type != 4
+                    {
+                        continue;
+                    }
+                    if let Some(tag) = o.dormant_proj_tag
+                        && tags.contains(&i32::from_be_bytes(tag.0))
+                    {
+                        matched.push(oi);
+                    }
                 }
-                let ptag = match o.owner_type {
-                    4 => o.dormant_proj_tag,
-                    3 => o
-                        .owner_index
-                        .and_then(|pi| projectiles.get(pi))
-                        .filter(|p| p.alive)
-                        .map(|p| p.def_tag),
-                    _ => None,
-                };
-                if let Some(tag) = ptag
-                    && tags.contains(&i32::from_be_bytes(tag.0))
-                {
+                for (pi, p) in projectiles.iter().enumerate() {
+                    if !p.alive {
+                        continue;
+                    }
+                    let oi = p.object_index;
+                    let Some(o) = objects.get(oi) else {
+                        continue;
+                    };
+                    if o.identifier == 0
+                        || (o.flags & (OBJ_FLAG_INACTIVE | 0x200)) != 0
+                        || o.owner_type != 3
+                        || o.owner_index != Some(pi)
+                    {
+                        continue;
+                    }
+                    if tags.contains(&i32::from_be_bytes(p.def_tag.0)) {
+                        matched.push(oi);
+                    }
+                }
+                matched.sort_unstable();
+                matched.dedup();
+                for oi in matched {
+                    let o = &objects[oi];
                     add_record(&mut records, o.identifier, (o.x, o.y));
                     if records.len() >= MAX_RECORDS {
                         break;
+                    }
+                }
+            } else {
+                for o in objects {
+                    if o.identifier == 0 || (o.flags & (OBJ_FLAG_INACTIVE | 0x200)) != 0 {
+                        continue;
+                    }
+                    let ptag = match o.owner_type {
+                        4 => o.dormant_proj_tag,
+                        3 => o
+                            .owner_index
+                            .and_then(|pi| projectiles.get(pi))
+                            .filter(|p| p.alive)
+                            .map(|p| p.def_tag),
+                        _ => None,
+                    };
+                    if let Some(tag) = ptag
+                        && tags.contains(&i32::from_be_bytes(tag.0))
+                    {
+                        add_record(&mut records, o.identifier, (o.x, o.y));
+                        if records.len() >= MAX_RECORDS {
+                            break;
+                        }
                     }
                 }
             }
@@ -387,19 +433,36 @@ impl MapActionRuntime {
             let ids = self
                 .find_first_param_values(idx, b"obje", Some(TYPE_OBJECTS), 0)
                 .unwrap_or_default();
-            for &id in &ids {
-                if records.len() >= MAX_RECORDS {
-                    break;
-                }
-                for o in objects {
+            if self.datum_ids.object_grid.is_initialized() {
+                for &id in &ids {
                     if records.len() >= MAX_RECORDS {
                         break;
                     }
-                    if o.identifier != 0
-                        && i32::from(o.identifier) == id
+                    if let Ok(id16) = i16::try_from(id)
+                        && id16 != 0
+                        && let Some(&oi) = self.datum_ids.object_id_to_index.get(&id16)
+                        && let Some(o) = objects.get(oi)
+                        && o.identifier == id16
                         && (o.flags & (OBJ_FLAG_INACTIVE | 0x200)) == 0
                     {
                         add_record(&mut records, o.identifier, (o.x, o.y));
+                    }
+                }
+            } else {
+                for &id in &ids {
+                    if records.len() >= MAX_RECORDS {
+                        break;
+                    }
+                    for o in objects {
+                        if records.len() >= MAX_RECORDS {
+                            break;
+                        }
+                        if o.identifier != 0
+                            && i32::from(o.identifier) == id
+                            && (o.flags & (OBJ_FLAG_INACTIVE | 0x200)) == 0
+                        {
+                            add_record(&mut records, o.identifier, (o.x, o.y));
+                        }
                     }
                 }
             }

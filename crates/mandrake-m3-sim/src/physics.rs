@@ -1153,7 +1153,7 @@ pub fn update_mesh_effects(
     objects: &mut [M3Object],
     monsters: &[crate::setup::M3Monster],
 ) {
-    update_mesh_effects_with_grid(data, effects, objects, monsters, None, None);
+    let _ = update_mesh_effects_with_grid(data, effects, objects, monsters, None, None);
 }
 
 pub(crate) fn update_mesh_effects_with_grid(
@@ -1163,13 +1163,14 @@ pub(crate) fn update_mesh_effects_with_grid(
     monsters: &[crate::setup::M3Monster],
     object_grid: Option<&crate::setup::ObjectCellGrid>,
     mut visual_events: Option<&mut crate::projectiles::M3ProjectileVisualEvents>,
-) {
+) -> bool {
     let w = i32::from(data.mesh.mesh.cell_width);
     let h = i32::from(data.mesh.mesh.cell_height);
     if w <= 0 || h <= 0 || data.mesh.mesh.cells.is_empty() {
-        return;
+        return false;
     }
     let mut any_height_changed = false;
+    let mut any_scenery_z_changed = false;
     for slot in effects.iter_mut() {
         let Some(mut effect) = *slot else {
             continue;
@@ -1241,7 +1242,7 @@ pub(crate) fn update_mesh_effects_with_grid(
                     }
                     cell.flags
                 };
-                let update_obj = |obj: &mut M3Object| {
+                let mut update_obj = |obj: &mut M3Object| {
                     if (obj.flags & OBJ_FLAG_INACTIVE) != 0 || (obj.flags & OBJ_FLAG_ON_GROUND) == 0
                     {
                         return;
@@ -1264,7 +1265,13 @@ pub(crate) fn update_mesh_effects_with_grid(
                     } else {
                         MeshHeightMode::Media
                     };
-                    obj.z = get_mesh_height(&data.mesh.mesh, obj.x, obj.y, mode);
+                    let new_z = get_mesh_height(&data.mesh.mesh, obj.x, obj.y, mode);
+                    if obj.z != new_z {
+                        obj.z = new_z;
+                        if obj.scenery_tag.is_some() {
+                            any_scenery_z_changed = true;
+                        }
+                    }
                 };
                 if let Some(grid) = object_grid.filter(|g| g.is_initialized()) {
                     for oi in grid.iter_cell(x, y) {
@@ -1286,6 +1293,7 @@ pub(crate) fn update_mesh_effects_with_grid(
     if any_height_changed && let Some(ve) = visual_events {
         ve.mesh_height_epoch = ve.mesh_height_epoch.wrapping_add(1);
     }
+    any_scenery_z_changed
 }
 
 #[cfg(test)]

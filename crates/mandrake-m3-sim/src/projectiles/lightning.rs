@@ -42,6 +42,7 @@ pub(super) fn evaluate_bezier_curve(
 pub(crate) fn find_auto_target_monster(
     data: &M3Data,
     objects: &mut [M3Object],
+    object_grid: Option<&crate::setup::ObjectCellGrid>,
     origin: [i32; 3],
     radius_cells: i16,
 ) -> Option<(usize, usize)> {
@@ -55,22 +56,51 @@ pub(crate) fn find_auto_target_monster(
     let mh = i32::from(data.mesh.mesh.cell_height);
     let start_x = ((origin[0] >> 9) - rad).clamp(0, (mw - span).max(0));
     let start_y = ((origin[1] >> 9) - rad).clamp(0, (mh - span).max(0));
+    let end_x = start_x + span;
+    let end_y = start_y + span;
     let mut best: Option<(i32, usize, usize)> = None;
-    for (oi, o) in objects.iter().enumerate() {
+
+    let mut consider = |oi: usize, o: &M3Object| {
         if o.owner_type != 2 || (o.flags & 0x0200_0200) != 0 {
-            continue;
+            return;
         }
         let Some(mi) = o.owner_index else {
-            continue;
+            return;
         };
-        let cx = o.x >> 9;
-        let cy = o.y >> 9;
-        if cx < start_x || cx >= start_x + span || cy < start_y || cy >= start_y + span {
-            continue;
-        }
         let dist = crate::monsters::distance_2d(origin[0], origin[1], o.x, o.y);
-        if best.is_none_or(|(bd, _, _)| dist < bd) {
+        if best.is_none_or(|(bd, _, best_oi)| dist < bd || (dist == bd && oi < best_oi)) {
             best = Some((dist, mi, oi));
+        }
+    };
+
+    if let Some(grid) = object_grid.filter(|g| g.is_initialized()) {
+        let grid_end_x = end_x.min(mw);
+        let grid_end_y = end_y.min(mh);
+        for cy in start_y..grid_end_y {
+            for cx in start_x..grid_end_x {
+                for oi in grid.iter_cell(cx, cy) {
+                    consider(oi, &objects[oi]);
+                }
+            }
+        }
+        if end_x > mw || end_y > mh {
+            for &oi in grid.oob_objects() {
+                let o = &objects[oi];
+                let cx = o.x >> 9;
+                let cy = o.y >> 9;
+                if cx >= start_x && cx < end_x && cy >= start_y && cy < end_y {
+                    consider(oi, o);
+                }
+            }
+        }
+    } else {
+        for (oi, o) in objects.iter().enumerate() {
+            let cx = o.x >> 9;
+            let cy = o.y >> 9;
+            if cx < start_x || cx >= end_x || cy < start_y || cy >= end_y {
+                continue;
+            }
+            consider(oi, o);
         }
     }
     let (_, mi, oi) = best?;

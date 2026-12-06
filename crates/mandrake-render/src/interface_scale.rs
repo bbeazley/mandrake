@@ -232,6 +232,35 @@ pub struct ScrollDraw {
     pub alpha: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CachedOverlayDraw {
+    layer: crate::OverlayLayer,
+    image_key: (u64, u64),
+    src: [i32; 4],
+    dst: [i32; 4],
+    alpha: u8,
+    tint: [u8; 3],
+}
+
+impl CachedOverlayDraw {
+    fn of(d: &crate::OverlayDraw<'_>) -> Self {
+        Self {
+            layer: d.layer,
+            image_key: d.image.cache_key(),
+            src: d.src,
+            dst: d.dst,
+            alpha: d.alpha,
+            tint: d.tint,
+        }
+    }
+}
+
+struct LayerCache {
+    generation: u64,
+    draws: Vec<CachedOverlayDraw>,
+    content: Vec<[i32; 4]>,
+}
+
 struct Layer {
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
@@ -263,10 +292,12 @@ pub struct InterfaceScaler {
     easu_params: wgpu::Buffer,
     rcas_params: wgpu::Buffer,
     fsr_target: std::sync::Mutex<Option<FsrTarget>>,
+    last_params: std::sync::Mutex<Option<([u8; std::mem::size_of::<Params>()], u32)>>,
     device: wgpu::Device,
     layers_made: u64,
     pub format: wgpu::TextureFormat,
     layer: Option<Layer>,
+    layer_cache: Option<LayerCache>,
     scroll_layer: Option<Layer>,
 }
 
@@ -426,10 +457,12 @@ impl InterfaceScaler {
             easu_params: ring_buffer("FSR1 EASU Params"),
             rcas_params: ring_buffer("FSR1 RCAS Params"),
             fsr_target: std::sync::Mutex::new(None),
+            last_params: std::sync::Mutex::new(None),
             device: device.clone(),
             layers_made: 0,
             format,
             layer: None,
+            layer_cache: None,
             scroll_layer: None,
         }
     }
@@ -484,6 +517,7 @@ impl InterfaceScaler {
                 ],
             });
             self.layers_made += 1;
+            self.layer_cache = None;
             self.layer = Some(Layer {
                 view,
                 bind_group,
@@ -492,6 +526,56 @@ impl InterfaceScaler {
             });
         }
         &self.layer.as_ref().expect("layer just made").view
+    }
+
+    pub fn cached_layer_content(
+        &self,
+        size: (u32, u32),
+        draws: &[crate::OverlayDraw<'_>],
+    ) -> Option<&[[i32; 4]]> {
+        let size = (size.0.max(1), size.1.max(1));
+        let layer = self.layer.as_ref()?;
+        if layer.size != size {
+            return None;
+        }
+        let cache = self.layer_cache.as_ref()?;
+        if cache.generation != layer.generation || cache.draws.len() != draws.len() {
+            return None;
+        }
+        let matches = cache
+            .draws
+            .iter()
+            .zip(draws.iter())
+            .all(|(a, b)| *a == CachedOverlayDraw::of(b));
+        matches.then_some(cache.content.as_slice())
+    }
+
+    pub fn set_layer_cache(&mut self, draws: &[crate::OverlayDraw<'_>]) {
+        let Some(layer) = &self.layer else {
+            self.layer_cache = None;
+            return;
+        };
+        let generation = layer.generation;
+        match &mut self.layer_cache {
+            Some(cache) => {
+                cache.generation = generation;
+                cache.draws.clear();
+                cache.draws.extend(draws.iter().map(CachedOverlayDraw::of));
+                cache.content.clear();
+                cache.content.extend(draws.iter().map(|d| d.dst));
+            }
+            slot => {
+                *slot = Some(LayerCache {
+                    generation,
+                    draws: draws.iter().map(CachedOverlayDraw::of).collect(),
+                    content: draws.iter().map(|d| d.dst).collect(),
+                });
+            }
+        }
+    }
+
+    pub fn invalidate_layer_cache(&mut self) {
+        self.layer_cache = None;
     }
 
     pub fn composite(
@@ -631,21 +715,26 @@ impl InterfaceScaler {
         } else {
             ([0.0, 0.0], [lw, lh])
         };
+        let params = Params {
+            size: [lw, lh],
+            scale,
+            uv_offset,
+            view_size,
+            fade_rows: 0.0,
+            alpha: 1.0,
+            mode: filter.mode(),
+            sharpen: lanczos_sharpen(),
+        };
+        let raw: [u8; std::mem::size_of::<Params>()] = bytemuck::cast(params);
+        let mut last = self.last_params.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((prev, offset)) = *last
+            && prev == raw
+        {
+            return offset;
+        }
         let offset = self.next_offset(&self.params_slot);
-        queue.write_buffer(
-            &self.params,
-            u64::from(offset),
-            bytemuck::bytes_of(&Params {
-                size: [lw, lh],
-                scale,
-                uv_offset,
-                view_size,
-                fade_rows: 0.0,
-                alpha: 1.0,
-                mode: filter.mode(),
-                sharpen: lanczos_sharpen(),
-            }),
-        );
+        queue.write_buffer(&self.params, u64::from(offset), &raw);
+        *last = Some((raw, offset));
         offset
     }
 
@@ -1396,5 +1485,74 @@ mod tests {
         }
         queue.submit(Some(encoder.finish()));
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
+    #[test]
+    fn layer_cache_hits_on_unchanged_draws_and_invalidates_on_image_update_or_resize() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        fn block_on<F: Future>(f: F) -> F::Output {
+            let mut f = pin!(f);
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            loop {
+                match f.as_mut().poll(&mut cx) {
+                    Poll::Ready(v) => return v,
+                    Poll::Pending => std::thread::yield_now(),
+                }
+            }
+        }
+
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .ok() else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let overlay = crate::OverlayRenderer::new(&device, format);
+        let mut scaler = InterfaceScaler::new(&device, format);
+        let img = overlay.create_image(&device, &queue, 4, 4, &[255u8; 64]);
+        let draw = [crate::OverlayDraw::at(
+            crate::OverlayLayer::Dialog,
+            &img,
+            10,
+            20,
+            255,
+        )];
+
+        assert!(scaler.cached_layer_content((64, 64), &draw).is_none());
+        let _ = scaler.layer_view(&device, (64, 64));
+        scaler.set_layer_cache(&draw);
+        assert_eq!(
+            scaler.cached_layer_content((64, 64), &draw),
+            Some(&[[10, 20, 4, 4]][..])
+        );
+
+        crate::OverlayRenderer::update_image(&queue, &img, &[128u8; 64]);
+        assert!(scaler.cached_layer_content((64, 64), &draw).is_none());
+
+        scaler.set_layer_cache(&draw);
+        assert!(scaler.cached_layer_content((64, 64), &draw).is_some());
+        assert!(scaler.cached_layer_content((128, 64), &draw).is_none());
+
+        let _ = scaler.layer_view(&device, (128, 64));
+        assert!(scaler.cached_layer_content((128, 64), &draw).is_none());
+
+        scaler.set_layer_cache(&draw);
+        scaler.invalidate_layer_cache();
+        assert!(scaler.cached_layer_content((128, 64), &draw).is_none());
     }
 }

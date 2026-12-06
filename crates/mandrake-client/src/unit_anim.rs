@@ -493,6 +493,8 @@ pub struct DrawnUnit {
     pub mirrored: bool,
     pub bob_height: i32,
     pub visibility: Option<minimap::ObjectVisibility>,
+    pub hidden: bool,
+    pub bounds_sequences: (Option<usize>, Option<usize>, i32),
 }
 
 #[derive(Default)]
@@ -507,6 +509,7 @@ pub struct UnitAnimator {
     fraction: i32,
     strides: BTreeMap<u32, Stride>,
     glide: bool,
+    generation: u64,
 }
 
 impl UnitAnimator {
@@ -522,6 +525,46 @@ impl UnitAnimator {
         }
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn varies_with_fraction(&self, id: u32) -> bool {
+        if let Some(live) = self.live.units.get(&id) {
+            if self.history.get(&id).is_some_and(|h| h != live) {
+                return true;
+            }
+            if self.glide && self.strides.get(&id).is_some_and(|s| s.duration > 1) {
+                return true;
+            }
+        }
+        let engine_unit = self.engine.as_ref().and_then(|e| e.unit(id));
+        if let Some(hist) = self.shape_history.get(&id)
+            && Some(*hist) != self.live_shape_with(id, engine_unit)
+        {
+            return true;
+        }
+        if let Some(u) = engine_unit {
+            let cosine = &mandrake_math::engine::trig_tables().cosine;
+            let live_bob = mandrake_view::projectile::bob_offset(
+                u.object.flags,
+                u.object.index,
+                self.live.tick,
+                cosine,
+            );
+            let next_bob = mandrake_view::projectile::bob_offset(
+                u.object.flags,
+                u.object.index,
+                self.live.tick.wrapping_add(1),
+                cosine,
+            );
+            if live_bob != next_bob {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn seed_motions(&mut self, motions: UnitMotions) {
         self.live = motions;
         self.strides.clear();
@@ -530,6 +573,7 @@ impl UnitAnimator {
             self.strides
                 .insert(id, Stride::start(i64::from(id), m.world, tick));
         }
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn observe(&mut self, sim: &Simulation) {
@@ -550,6 +594,7 @@ impl UnitAnimator {
         }
         fill_unit_motions(sim, self.engine.as_ref(), &mut self.live);
         self.update_strides();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn replay_tick(&mut self, engine: Option<EngineIdleModel>, motions: UnitMotions) {
@@ -573,6 +618,7 @@ impl UnitAnimator {
         }
         self.live = motions;
         self.update_strides();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     fn update_strides(&mut self) {
@@ -645,7 +691,10 @@ impl UnitAnimator {
     }
 
     pub fn set_glide(&mut self, enabled: bool) {
-        self.glide = enabled;
+        if self.glide != enabled {
+            self.glide = enabled;
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     pub fn fraction(&self) -> i32 {
@@ -831,6 +880,7 @@ impl UnitAnimator {
             }
         }
         self.states.retain(|id, _| seen.binary_search(id).is_ok());
+        self.generation = self.generation.wrapping_add(1);
         events
     }
 
@@ -950,12 +1000,14 @@ impl UnitAnimator {
         };
         let engine = self.engine.as_ref();
         let engine_unit = engine.and_then(|e| e.unit(id));
+        let hist_shape = self.shape_history.get(&id).copied();
+        let live_shape = self.live_shape_with(id, engine_unit);
         let shape = if shows_history_shape(self.fraction)
-            && let Some(shape) = self.shape_history.get(&id)
+            && let Some(shape) = hist_shape
         {
-            Some(*shape)
+            Some(shape)
         } else {
-            self.live_shape_with(id, engine_unit)
+            live_shape
         };
         let flags = engine_unit.map_or(0, |u| u.object.flags | u32::from(u.mirrored) << 17);
         let mirrored = engine_unit.is_some_and(|u| u.mirrored);
@@ -971,6 +1023,10 @@ impl UnitAnimator {
             }
             _ => None,
         };
+        let hidden =
+            engine_unit.is_some_and(|u| u.object.no_shape) || visibility.is_some_and(|v| !v.drawn);
+        let live_seq = live_shape.map(|s| s.sequence);
+        let hist_seq = hist_shape.map(|s| s.sequence);
         DrawnUnit {
             motion,
             shape,
@@ -981,6 +1037,8 @@ impl UnitAnimator {
             mirrored,
             bob_height,
             visibility,
+            hidden,
+            bounds_sequences: (hist_seq.or(live_seq), live_seq, self.fraction),
         }
     }
 
@@ -988,6 +1046,7 @@ impl UnitAnimator {
         self.engine.as_ref()
     }
 
+    #[cfg(test)]
     pub fn hidden(&self, id: u32) -> bool {
         let no_shape = self
             .engine
@@ -1028,10 +1087,6 @@ impl UnitAnimator {
             return Some(*shape);
         }
         self.live_shape(id)
-    }
-
-    pub fn drawn_sequence_of(&self, id: u32) -> Option<usize> {
-        self.drawn_shape(id).map(|s| s.sequence)
     }
 
     #[cfg(test)]
@@ -1647,5 +1702,45 @@ mod tests {
         assert_eq!(ids, [5, 0x8000, 10270, 7]);
         follow_renamed(&mut ids, &[(10270, 0x8000)]);
         assert_eq!(ids, [5, 0x8000, 7]);
+    }
+
+    fn stride_motions(id: u32, world: [i32; 3], tpf: i8, tick: i32) -> UnitMotions {
+        let mut m = UnitMotions {
+            tick,
+            ..Default::default()
+        };
+        m.units.insert(
+            id,
+            ObjectMotion {
+                world,
+                ..Default::default()
+            },
+        );
+        m.ticks_per_frame.insert(id, tpf);
+        m
+    }
+
+    #[test]
+    fn animator_generation_and_varies_with_fraction_track_motion_and_glide() {
+        let mut anim = UnitAnimator::new();
+        let id = 22;
+        let g0 = anim.generation();
+        anim.set_fraction(0x4000);
+        assert_eq!(anim.generation(), g0);
+
+        anim.seed_motions(stride_motions(id, [100, 200, 0], 4, 0));
+        let g1 = anim.generation();
+        assert_ne!(g1, g0);
+        assert!(!anim.varies_with_fraction(id));
+
+        anim.replay_tick(None, stride_motions(id, [140, 200, 0], 4, 1));
+        assert_ne!(anim.generation(), g1);
+        assert!(anim.varies_with_fraction(id));
+
+        anim.replay_tick(None, stride_motions(id, [140, 200, 0], 4, 2));
+        assert!(!anim.varies_with_fraction(id));
+
+        anim.set_glide(true);
+        assert_ne!(anim.generation(), g1);
     }
 }

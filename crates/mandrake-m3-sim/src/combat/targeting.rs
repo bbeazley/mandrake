@@ -360,6 +360,7 @@ pub(crate) fn try_engage_target_with_grid(
                             aim_pos,
                             monsters[mi].team,
                             aoe_radius,
+                            datum_ids.as_deref().map(|d| &d.object_grid),
                         ) && (monsters[mi].flags & 0x4) == 0
                         {
                             can_attack = false;

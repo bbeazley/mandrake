@@ -647,6 +647,9 @@ pub(crate) fn update_projectiles_ctx(ctx: &mut M3SimCtx<'_>) {
                 ctx.objects[obj_idx].dormant_visual_owner = ctx.projectiles[idx].visual_owner;
                 ctx.objects[obj_idx].active_proj_tag = None;
                 ctx.objects[obj_idx].flags |= 0x110;
+                if let Some(d) = ctx.datum_ids.as_deref_mut() {
+                    d.register_dormant_proj(obj_idx);
+                }
                 if let Some(events) = ctx.visual_events.as_deref_mut() {
                     events.dormant_projectiles.push(M3DormantProjectile {
                         def_tag,

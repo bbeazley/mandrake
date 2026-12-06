@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use mandrake_ballistic::app::BallisticApp;
 use mandrake_ballistic::catalog::{OriginFilter, TagCatalog, TagKey, TagOrigin};
 use mandrake_ballistic::data_dir::{
     DataDirValidation, normalize_myth3_dir, read_myth3_dir_from_toml, validate_myth3_dir,
@@ -10,6 +11,9 @@ use mandrake_ballistic::defaults::{MVP_CREATABLE_GROUPS, inspect_tag, validate_f
 use mandrake_ballistic::launch::prepare_plugin_for_launch;
 use mandrake_ballistic::parse_cli;
 use mandrake_ballistic::project::PluginProject;
+use mandrake_ballistic::theme::{
+    BALLISTIC_STATE_NAME, BallisticPalette, BallisticState, BallisticTheme,
+};
 use mandrake_common::FourCC;
 use mandrake_tag::archive_writer::{MonolithTag, write_monolith};
 use mandrake_tag::header::{SBEntryTag, SBMonoHeader, SBTagHeader, encode_c_string};
@@ -638,4 +642,309 @@ fn atomic_plugin_saves_replace_without_temp_leaks() {
         leftover_temps.is_empty(),
         "unexpected temp files left in plugins/: {leftover_temps:?}"
     );
+}
+
+#[test]
+fn ballistic_theme_state_parse_and_save_preserves_unrelated_keys() {
+    let tmp = TempDir::new("theme_state");
+
+    assert_eq!(BallisticState::default().theme, BallisticTheme::System);
+    assert_eq!(BallisticState::parse("").theme, BallisticTheme::System);
+    assert_eq!(
+        BallisticState::parse("[ballistic]\ntheme = \"unknown\"\n").theme,
+        BallisticTheme::System
+    );
+    assert_eq!(
+        BallisticState::parse("[ballistic]\ntheme = \"LIGHT\"\n").theme,
+        BallisticTheme::Light
+    );
+    assert_eq!(
+        BallisticState::parse("[ballistic]\ntheme = \"dark\"\n").theme,
+        BallisticTheme::Dark
+    );
+
+    assert_eq!(
+        BallisticTheme::System.to_egui_preference(),
+        egui::ThemePreference::System
+    );
+    assert_eq!(
+        BallisticTheme::Light.to_egui_preference(),
+        egui::ThemePreference::Light
+    );
+    assert_eq!(
+        BallisticTheme::Dark.to_egui_preference(),
+        egui::ThemePreference::Dark
+    );
+
+    let seed = "\
+# Ballistic user config
+[ballistic]
+# Unrelated editor setting
+grid_snap = true
+
+[custom]
+note = \"keep me\"
+";
+    fs::write(tmp.path().join(BALLISTIC_STATE_NAME), seed).expect("write seed ballistic.toml");
+
+    for theme in BallisticTheme::ALL {
+        let state = BallisticState { theme };
+        state.save(tmp.path()).expect("save ballistic.toml");
+        let loaded = BallisticState::load(tmp.path());
+        assert_eq!(loaded.theme, theme);
+
+        let raw =
+            fs::read_to_string(tmp.path().join(BALLISTIC_STATE_NAME)).expect("read ballistic.toml");
+        assert!(raw.contains("# Ballistic user config"));
+        assert!(raw.contains("grid_snap = true"));
+        assert!(raw.contains("[custom]"));
+        assert!(raw.contains("note = \"keep me\""));
+    }
+}
+
+#[test]
+fn parse_cli_supports_theme_and_capture_ui_and_rejects_invalid() {
+    let default_cli = parse_cli(["mandrake-ballistic".to_owned()]).expect("empty args");
+    assert_eq!(default_cli.theme, None);
+    assert_eq!(default_cli.capture_ui_dir, None);
+
+    for (arg, expected) in [
+        ("system", BallisticTheme::System),
+        ("light", BallisticTheme::Light),
+        ("dark", BallisticTheme::Dark),
+        ("Light", BallisticTheme::Light),
+    ] {
+        let cli = parse_cli([
+            "mandrake-ballistic".to_owned(),
+            "--theme".to_owned(),
+            arg.to_owned(),
+            "--capture-ui".to_owned(),
+            "/tmp/ballistic-shots".to_owned(),
+        ])
+        .expect("parse valid --theme and --capture-ui");
+        assert_eq!(cli.theme, Some(expected));
+        assert_eq!(
+            cli.capture_ui_dir,
+            Some(PathBuf::from("/tmp/ballistic-shots"))
+        );
+    }
+
+    assert!(parse_cli(["mandrake-ballistic".to_owned(), "--theme".to_owned()]).is_err());
+    assert!(parse_cli(["mandrake-ballistic".to_owned(), "--capture-ui".to_owned()]).is_err());
+    assert!(
+        parse_cli([
+            "mandrake-ballistic".to_owned(),
+            "--theme".to_owned(),
+            "sepia".to_owned(),
+        ])
+        .is_err()
+    );
+}
+
+fn relative_luminance(c: egui::Color32) -> f64 {
+    let channel = |v: u8| {
+        let s = f64::from(v) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+}
+
+fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[test]
+fn configure_style_populates_dark_and_light_and_palettes_meet_wcag_contrast() {
+    let ctx = egui::Context::default();
+    BallisticApp::configure_style(&ctx);
+
+    let dark_style = ctx.style_of(egui::Theme::Dark);
+    let light_style = ctx.style_of(egui::Theme::Light);
+
+    assert!(dark_style.visuals.dark_mode);
+    assert!(!light_style.visuals.dark_mode);
+    assert_eq!(dark_style.spacing.item_spacing, egui::Vec2::new(6.0, 4.0));
+    assert_eq!(light_style.spacing.item_spacing, egui::Vec2::new(6.0, 4.0));
+    assert_eq!(dark_style.spacing.button_padding, egui::Vec2::new(8.0, 4.0));
+    assert_eq!(
+        light_style.spacing.button_padding,
+        egui::Vec2::new(8.0, 4.0)
+    );
+    assert_eq!(dark_style.spacing.interact_size.y, 22.0);
+    assert_eq!(light_style.spacing.interact_size.y, 22.0);
+
+    assert!(relative_luminance(dark_style.visuals.panel_fill) < 0.05);
+    assert!(relative_luminance(light_style.visuals.panel_fill) > 0.85);
+    assert!(
+        contrast_ratio(
+            dark_style.visuals.widgets.noninteractive.fg_stroke.color,
+            dark_style.visuals.window_fill
+        ) >= 11.0
+    );
+    assert!(
+        contrast_ratio(
+            light_style.visuals.widgets.noninteractive.fg_stroke.color,
+            light_style.visuals.window_fill
+        ) >= 12.0
+    );
+    assert!(
+        contrast_ratio(
+            light_style.visuals.selection.stroke.color,
+            light_style.visuals.selection.bg_fill
+        ) >= 4.5
+    );
+    assert!(
+        contrast_ratio(
+            dark_style.visuals.selection.stroke.color,
+            dark_style.visuals.selection.bg_fill
+        ) >= 4.5
+    );
+
+    let dark_pal = BallisticPalette::for_dark_mode(true);
+    let light_pal = BallisticPalette::for_dark_mode(false);
+    assert_eq!(dark_pal, BallisticPalette::dark());
+    assert_eq!(light_pal, BallisticPalette::light());
+
+    assert!(relative_luminance(dark_pal.canvas_bg) < 0.05);
+    assert!(relative_luminance(dark_pal.card_bg) < 0.05);
+    assert!(relative_luminance(light_pal.canvas_bg) > 0.85);
+    assert!(relative_luminance(light_pal.card_bg) > 0.95);
+    assert!(relative_luminance(light_pal.body_text) < 0.05);
+    assert!(relative_luminance(dark_pal.body_text) > 0.70);
+
+    let sample_origins = [
+        TagOrigin::Base("small.tag".to_owned()),
+        TagOrigin::Patch("ffPatch.tag".to_owned()),
+        TagOrigin::Plugin("custom.tag".to_owned()),
+        TagOrigin::Local,
+        TagOrigin::Project,
+    ];
+
+    for (name, pal) in [("dark", dark_pal), ("light", light_pal)] {
+        let pairs = [
+            ("title_on_chrome", pal.title_text, pal.chrome_bg, 10.0),
+            ("heading_on_card", pal.heading_text, pal.card_bg, 10.0),
+            ("body_on_card", pal.body_text, pal.card_bg, 10.0),
+            ("body_on_panel", pal.body_text, pal.panel_bg, 10.0),
+            ("secondary_on_card", pal.secondary_text, pal.card_bg, 4.5),
+            ("secondary_on_panel", pal.secondary_text, pal.panel_bg, 4.5),
+            (
+                "secondary_on_canvas",
+                pal.secondary_text,
+                pal.canvas_bg,
+                4.5,
+            ),
+            (
+                "secondary_on_legend",
+                pal.secondary_text,
+                pal.legend_bg,
+                4.5,
+            ),
+            ("muted_on_card", pal.muted_text, pal.card_bg, 4.5),
+            ("muted_on_panel", pal.muted_text, pal.panel_bg, 4.5),
+            ("muted_on_canvas", pal.muted_text, pal.canvas_bg, 4.5),
+            ("muted_on_chrome", pal.muted_text, pal.chrome_bg, 4.5),
+            ("accent_on_card", pal.accent_text, pal.card_bg, 4.5),
+            (
+                "viewport_placeholder",
+                pal.viewport_placeholder_text,
+                pal.viewport_placeholder_bg,
+                4.5,
+            ),
+            ("status_ok_on_panel", pal.status_ok_text, pal.panel_bg, 4.5),
+            (
+                "status_ok_on_canvas",
+                pal.status_ok_text,
+                pal.canvas_bg,
+                4.5,
+            ),
+            (
+                "status_warn_on_card",
+                pal.status_warn_text,
+                pal.card_bg,
+                4.5,
+            ),
+            (
+                "status_error_on_card",
+                pal.status_error_text,
+                pal.card_bg,
+                4.5,
+            ),
+            (
+                "status_error_on_panel",
+                pal.status_error_text,
+                pal.panel_bg,
+                4.5,
+            ),
+            ("info_banner", pal.info_banner_text, pal.info_banner_bg, 6.0),
+            ("warn_banner", pal.warn_banner_text, pal.warn_banner_bg, 6.0),
+            (
+                "readonly_banner",
+                pal.readonly_banner_text,
+                pal.readonly_banner_bg,
+                6.0,
+            ),
+            (
+                "error_banner",
+                pal.error_banner_text,
+                pal.error_banner_bg,
+                6.0,
+            ),
+            (
+                "error_banner_detail",
+                pal.error_banner_detail_text,
+                pal.error_banner_bg,
+                6.0,
+            ),
+            ("primary_btn", pal.primary_btn_text, pal.primary_btn_bg, 4.5),
+            ("run_btn", pal.run_btn_text, pal.run_btn_bg, 4.5),
+            (
+                "run_btn_disabled",
+                pal.run_btn_disabled_text,
+                pal.run_btn_disabled_bg,
+                4.5,
+            ),
+            ("danger_btn", pal.danger_btn_text, pal.danger_btn_bg, 4.5),
+            ("meta_badge", pal.meta_badge_text, pal.meta_badge_bg, 4.5),
+            ("badge_valid", pal.badge_text, pal.badge_valid_bg, 4.5),
+            (
+                "badge_ballistic",
+                pal.badge_text,
+                pal.badge_ballistic_bg,
+                4.5,
+            ),
+            (
+                "badge_unconfigured",
+                pal.badge_text,
+                pal.badge_unconfigured_bg,
+                4.5,
+            ),
+            ("badge_invalid", pal.badge_text, pal.badge_invalid_bg, 4.5),
+        ];
+
+        for (pair_name, fg, bg, min_ratio) in pairs {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= min_ratio,
+                "{name} palette `{pair_name}` contrast {ratio:.2} < {min_ratio:.1} (fg={fg:?}, bg={bg:?})"
+            );
+        }
+
+        for origin in &sample_origins {
+            let bg = pal.origin_color(origin);
+            let ratio = contrast_ratio(pal.badge_text, bg);
+            assert!(
+                ratio >= 4.5,
+                "{name} palette origin badge `{}` contrast {ratio:.2} < 4.5 (bg={bg:?})",
+                origin.short_label()
+            );
+        }
+    }
 }

@@ -19,6 +19,7 @@ pub enum BarAction {
 pub const GENERAL_STOP: u16 = 0;
 pub const GENERAL_SCATTER: u16 = 1;
 pub const GENERAL_HOLD: u16 = 4;
+pub const GENERAL_TAUNT: u16 = 5;
 
 pub fn bar_action(kind: u8) -> Option<BarAction> {
     Some(match kind {
@@ -187,8 +188,15 @@ fn artifact_bytes<'a>(
     tags: &TagLookup,
     projectile: FourCC,
 ) -> Option<std::borrow::Cow<'a, [u8]>> {
-    let proj_raw = tags.get(FourCC(*b"proj"), projectile)?;
-    let arti_tag = raw_tag_ref(&proj_raw, 0x78)?;
+    let arti_tag = w
+        .catalog
+        .projectiles
+        .get(&projectile)
+        .and_then(|p| raw_tag_ref(&p.raw, 0x78))
+        .or_else(|| {
+            let proj_raw = tags.get(FourCC(*b"proj"), projectile)?;
+            raw_tag_ref(&proj_raw, 0x78)
+        })?;
     if let Some((_, bytes)) = w.catalog.artifacts.iter().find(|(t, _)| *t == arti_tag) {
         return Some(std::borrow::Cow::Borrowed(bytes.as_slice()));
     }
@@ -226,7 +234,6 @@ impl SelectionInventory {
         selection: &[usize],
         tags: &TagLookup,
         ignore_unswitchable: bool,
-        overrides: &std::collections::HashMap<u32, (i16, i32)>,
     ) -> Option<Self> {
         if selection.is_empty() {
             return None;
@@ -279,23 +286,6 @@ impl SelectionInventory {
             if monster_projs.is_empty() {
                 return None;
             }
-            let unit_id = u32::from(m.identifier as u16);
-            let effective_carried = match overrides.get(&unit_id) {
-                Some(&(sim_carried, slot)) if sim_carried == c.carried => {
-                    if slot < 0 {
-                        None
-                    } else {
-                        let mut uniq = Vec::new();
-                        for &proj in &monster_projs {
-                            if !uniq.contains(&proj) {
-                                uniq.push(proj);
-                            }
-                        }
-                        uniq.get(slot as usize).copied()
-                    }
-                }
-                _ => carried_proj,
-            };
             match &mut shared {
                 None => shared = Some(monster_projs),
                 Some(common) => {
@@ -314,8 +304,8 @@ impl SelectionInventory {
                 }
             }
             active_state = Some(match active_state {
-                None => Some(effective_carried),
-                Some(Some(prev)) if prev == effective_carried => Some(prev),
+                None => Some(carried_proj),
+                Some(Some(prev)) if prev == carried_proj => Some(prev),
                 _ => None,
             });
         }
@@ -721,8 +711,7 @@ fn special_attack(w: &EngineWorld, i: usize) -> Result<Option<AttackDefinition>,
     if a == -1 {
         return Ok(None);
     }
-    let d = &w.monster_definitions[m.definition].ai;
-    Ok(d.attack(a as i8).cloned())
+    w.attack_definition(i, a)
 }
 
 fn definition_special_strings(mons: &[u8]) -> Option<FourCC> {
@@ -1285,8 +1274,7 @@ mod tests {
         add_monster(&mut w, 2, 20, &[20, 21]);
 
         let tags = TagLookup::open(&mandrake_tag::EngineTagFiles::default());
-        let overrides = std::collections::HashMap::new();
-        let inv = SelectionInventory::from_selection(&w, &[0, 1], &tags, false, &overrides)
+        let inv = SelectionInventory::from_selection(&w, &[0, 1], &tags, false)
             .expect("shared inventory");
         assert_eq!(inv.none_label, b"None");
         assert_eq!(inv.items.len(), 2);
@@ -1296,7 +1284,7 @@ mod tests {
         assert_eq!(inv.items[1].count, 1);
         assert_eq!(inv.active_unique, 0);
 
-        let single = SelectionInventory::from_selection(&w, &[0], &tags, false, &overrides)
+        let single = SelectionInventory::from_selection(&w, &[0], &tags, false)
             .expect("single monster inventory");
         assert_eq!(single.items[0].count, 2);
         assert_eq!(
@@ -1307,5 +1295,151 @@ mod tests {
             single.format_slot(INVENTORY_SLOT_NONE, true, false, true, true),
             b"0.|x\xc3None"
         );
+    }
+
+    fn artifact_world(
+        built_in_attacks: u16,
+        arti_flags: u32,
+        arti_atk_flags: u16,
+        arti_atk_flags_3c: u16,
+        charges: i16,
+    ) -> EngineWorld {
+        let mut w = EngineWorld::default();
+        w.formation_globals.gameplay_version = 0x73c;
+        w.mode = 2;
+        w.local_player = 0;
+        w.players.players.push(mandrake_sim::players::Player {
+            flags: 0,
+            field_09: 0,
+            team: 0,
+            field_0b: 0,
+            id: 0,
+        });
+        w.players.teams.push(mandrake_sim::players::Team {
+            flags: 0,
+            players: 1,
+            player: 0,
+        });
+        let mut raw_mons = vec![0u8; 0x300];
+        raw_mons[0..4].copy_from_slice(&MONS_HAS_INVENTORY.to_be_bytes());
+        raw_mons[0x88..0x8a].copy_from_slice(&built_in_attacks.to_be_bytes());
+        for k in 0..usize::from(built_in_attacks) {
+            let base = 0x8c + k * 0x40;
+            raw_mons[base..base + 2].copy_from_slice(&0u16.to_be_bytes());
+            raw_mons[base + 0x04..base + 0x08].copy_from_slice(b"norm");
+            raw_mons[base + 0x0a..base + 0x0c].copy_from_slice(&1024i16.to_be_bytes());
+            raw_mons[base + 0x3c..base + 0x3e].copy_from_slice(&0u16.to_be_bytes());
+        }
+        let mdef =
+            mandrake_sim::engine_rng::MonsterDefinition::from_bytes(FourCC(*b"zeal"), &raw_mons)
+                .expect("monster def");
+        w.monster_definitions.push(mdef);
+
+        let proj_tag = FourCC(*b"book");
+        let arti_tag = FourCC(*b"m&sh");
+        let mut proj_raw = vec![0u8; 0x100];
+        proj_raw[0x78..0x7c].copy_from_slice(&arti_tag.0);
+        w.catalog.projectiles.insert(
+            proj_tag,
+            mandrake_tag::projectile::ProjectileDefinition::from_bytes(proj_tag, &proj_raw)
+                .expect("proj def"),
+        );
+        let spell_tag = FourCC(*b"heal");
+        w.catalog.projectiles.insert(
+            spell_tag,
+            mandrake_tag::projectile::ProjectileDefinition::from_bytes(spell_tag, &[0u8; 0x100])
+                .expect("spell def"),
+        );
+        w.catalog.projectiles.insert(
+            FourCC(*b"norm"),
+            mandrake_tag::projectile::ProjectileDefinition::from_bytes(
+                FourCC(*b"norm"),
+                &[0u8; 0x100],
+            )
+            .expect("norm def"),
+        );
+
+        let mut arti_raw = vec![0u8; 0xa8];
+        arti_raw[0..4].copy_from_slice(&arti_flags.to_be_bytes());
+        arti_raw[4..8].copy_from_slice(&[0xff; 4]);
+        arti_raw[0x08..0x0a].copy_from_slice(&charges.to_be_bytes());
+        arti_raw[0x0a..0x0c].copy_from_slice(&charges.to_be_bytes());
+        arti_raw[0x54..0x56].copy_from_slice(&arti_atk_flags.to_be_bytes());
+        arti_raw[0x58..0x5c].copy_from_slice(&spell_tag.0);
+        arti_raw[0x5e..0x60].copy_from_slice(&2048i16.to_be_bytes());
+        arti_raw[0x90..0x92].copy_from_slice(&arti_atk_flags_3c.to_be_bytes());
+        w.catalog.artifacts.push((arti_tag, arti_raw));
+
+        let mut obj = mandrake_sim::engine_rng::EngineObject::new(10, FourCC(*b"test"));
+        obj.kind = 4;
+        obj.charges = charges;
+        w.projectiles
+            .push(mandrake_sim::engine_rng::EngineProjectile {
+                marker: 0,
+                identifier: 10,
+                definition: proj_tag,
+                first_draw: 0,
+                object: obj,
+                position: (0, 0),
+                elevation: 0,
+                facing: 0,
+                charge_time: 0,
+                cell_link: 0,
+            });
+
+        w.monsters.push(mandrake_sim::engine_rng::EngineMonster {
+            index: 0,
+            identifier: 1,
+            first_draw: 0,
+            definition: 0,
+            object: mandrake_sim::engine_rng::EngineObject::new(0, FourCC(*b"test")),
+            mode: 1,
+            anim_state: 0x1a,
+            speed: 0,
+            position: (0, 0),
+            flags: 0,
+            flags_8: 0,
+            ambient: None,
+            unmodelled: None,
+            mirrored: false,
+            team: 0,
+            owner: 0,
+            facing: 0,
+            impassable: 0,
+            neighbours: 0,
+            formation: Default::default(),
+            cell_link: 0,
+            flying_height: 0,
+        });
+        let mut inv = mandrake_sim::attack_ai::Inventory::default();
+        inv.push(10);
+        w.combat.push(mandrake_sim::attack_ai::MonsterCombat {
+            carried: 10,
+            special: 0,
+            inventory_size: 9,
+            inventory: inv,
+            ..Default::default()
+        });
+        w
+    }
+
+    #[test]
+    fn artifact_special_ability_resolves_friendly_targeting_no_target_and_zero_attacks() {
+        let zealot = artifact_world(1, 0x0020_000b, 0x0080, 0x0001, 6);
+        assert_eq!(special_ability_of_selection(&zealot, &[0]).unwrap().0, 1);
+        assert!(special_against_friendlies(&zealot, 0).unwrap());
+
+        let no_target = artifact_world(1, 0x0000_0003, 0x00c0, 0x0000, 3);
+        assert_eq!(special_ability_of_selection(&no_target, &[0]).unwrap().0, 0);
+        assert!(!special_against_friendlies(&no_target, 0).unwrap());
+
+        let zero_atk = artifact_world(0, 0x0000_0003, 0x0080, 0x0001, 2);
+        assert_eq!(special_ability_of_selection(&zero_atk, &[0]).unwrap().0, 1);
+        assert!(special_against_friendlies(&zero_atk, 0).unwrap());
+
+        let unswitchable = artifact_world(1, 0x0000_0021, 0x0080, 0x0000, 1);
+        let tags = TagLookup::open(&mandrake_tag::EngineTagFiles::default());
+        assert!(SelectionInventory::from_selection(&unswitchable, &[0], &tags, false).is_none());
+        assert!(SelectionInventory::from_selection(&unswitchable, &[0], &tags, true).is_some());
     }
 }

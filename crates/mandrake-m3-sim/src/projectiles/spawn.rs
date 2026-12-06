@@ -76,6 +76,7 @@ pub(super) fn adopt_dormant_projectile_object(
         dst.dormant_visual_owner = None;
     }
     if let Some(d) = datum_ids {
+        d.unregister_dormant_proj(dst_obj_idx);
         d.object_grid.update_object(objects, dst_obj_idx);
     }
     projectiles[proj_idx].object_index = dst_obj_idx;

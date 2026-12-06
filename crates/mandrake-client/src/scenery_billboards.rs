@@ -74,6 +74,7 @@ fn scenery_object_shape<'a>(
     Some((marker, visual.shape(&object)?, object))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scenery_instance_from(
     mesh_tag: &MeshTag,
     sprite_mgr: &ClientSpriteManager,
@@ -82,27 +83,37 @@ fn scenery_instance_from(
     visual: &scenery::SceneryVisual,
     object: scenery::SceneryObject,
     view: SceneryView<'_>,
+    compute_shadow: bool,
 ) -> Option<(
     Option<scenery::ScenerySprite>,
     Option<ShadowSprite>,
+    bool,
     scenery::SceneryObject,
 )> {
     let frame = view.animator.frame(index, &object);
     let relative =
         scenery::camera_relative_angle((marker.x, marker.y), marker.yaw as u16, view.camera);
     let drawn_view = visual.view(&object, relative);
-    let shadow = visual.frame(frame).and_then(|f| {
-        crate::shadowgen::drawn_shadow(
-            &visual.sequence,
-            f,
-            &crate::shadowgen::ShadowObject {
-                facing: marker.yaw as u16,
-                stored_view: object.view,
-                scale: object.scale,
-                flags: 0,
-            },
-        )
-    });
+    let frame_visual = visual.frame(frame);
+    let is_lighten = frame_visual
+        .and_then(|f| f.shadow.as_ref())
+        .is_some_and(|s| OverlayMode::from_descriptor_flags(s.flags) == OverlayMode::Lighten);
+    let shadow = if compute_shadow {
+        frame_visual.and_then(|f| {
+            crate::shadowgen::drawn_shadow(
+                &visual.sequence,
+                f,
+                &crate::shadowgen::ShadowObject {
+                    facing: marker.yaw as u16,
+                    stored_view: object.view,
+                    scale: object.scale,
+                    flags: 0,
+                },
+            )
+        })
+    } else {
+        None
+    };
     let scen = mesh_tag.palette_tag_for_marker(marker)?;
     let core = sprite_mgr.scenery_core_ids.get(&scen);
     let sprite = visual.sprite(&object, frame, drawn_view).map(|mut s| {
@@ -112,7 +123,7 @@ fn scenery_instance_from(
             .unwrap_or_else(|| sprite_mgr.permuted(core, s.atlas_index, object.permutation));
         s
     });
-    Some((sprite, shadow, object))
+    Some((sprite, shadow, is_lighten, object))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -241,6 +252,30 @@ pub(crate) fn generate_scenery_billboards_with_fire(
     Vec<ReflectionRipple>,
     Vec<ObjectShadow>,
 ) {
+    generate_scenery_billboards_with_options(
+        mesh_tag,
+        sprite_mgr,
+        local_time,
+        view,
+        part,
+        fire_enhanced,
+        true,
+    )
+}
+
+pub(crate) fn generate_scenery_billboards_with_options(
+    mesh_tag: &MeshTag,
+    sprite_mgr: &ClientSpriteManager,
+    local_time: i32,
+    view: SceneryView<'_>,
+    part: SceneryPart,
+    fire_enhanced: bool,
+    compute_shadows: bool,
+) -> (
+    Vec<BillboardInstance>,
+    Vec<ReflectionRipple>,
+    Vec<ObjectShadow>,
+) {
     let mut instances = Vec::new();
     let mut ripples = Vec::new();
     let mut shadows = Vec::new();
@@ -254,20 +289,26 @@ pub(crate) fn generate_scenery_billboards_with_fire(
         else {
             return;
         };
-        let Some((sprite, shadow, object)) =
-            scenery_instance_from(mesh_tag, sprite_mgr, index, marker, visual, object, view)
-        else {
+        let Some((sprite, shadow, is_lighten, object)) = scenery_instance_from(
+            mesh_tag,
+            sprite_mgr,
+            index,
+            marker,
+            visual,
+            object,
+            view,
+            compute_shadows,
+        ) else {
             return;
         };
         let (wx, wy, wz) = mesh_tag.marker_world_position(marker, 1.0);
-        let top = media::object_top(visual.object_bounds, object.scale);
-        let is_lighten = shadow
-            .as_ref()
-            .is_some_and(|s| OverlayMode::from_descriptor_flags(s.flags) == OverlayMode::Lighten);
-        if let Some(s) = shadow.and_then(|s| {
-            object_shadow(mesh_tag, map_media, &s, (marker.x, marker.y, marker.z), top)
-        }) {
-            shadows.push(s);
+        if compute_shadows {
+            let top = media::object_top(visual.object_bounds, object.scale);
+            if let Some(s) = shadow.and_then(|s| {
+                object_shadow(mesh_tag, map_media, &s, (marker.x, marker.y, marker.z), top)
+            }) {
+                shadows.push(s);
+            }
         }
 
         if let Some(sprite) = sprite
@@ -420,6 +461,7 @@ pub(crate) fn refresh_static_scenery(
     rig.scenery_billboards = billboards;
     rig.scenery_ripples = ripples;
     rig.static_shadows = shadows;
+    rig.on_static_scenery_rebuilt(mesh_tag);
     rig.static_lights =
         crate::lighting::extract_static_torch_lights(&rig.static_shadows, sim, mesh_tag);
     info!(

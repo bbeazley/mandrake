@@ -51,6 +51,7 @@ fn is_client_notice(text: &[u8]) -> bool {
     [
         SAVED_PREFIX.as_bytes(),
         FAILED_PREFIX.as_bytes(),
+        crate::crash_report::MANUAL_BUNDLE_SAVED_NOTICE.as_bytes(),
         b"Autosave created.",
         b"Quicksave created.",
     ]

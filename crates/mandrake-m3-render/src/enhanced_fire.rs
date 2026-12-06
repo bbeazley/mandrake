@@ -209,6 +209,7 @@ struct FireTargets {
     hdr_src_bg: wgpu::BindGroup,
     bloom: [BloomLevel; BLOOM_LEVELS],
     composite_uniform_bg: wgpu::BindGroup,
+    depth_bg: std::sync::Mutex<Option<(wgpu::TextureView, wgpu::BindGroup)>>,
 }
 
 pub struct M3EnhancedFireRenderer {
@@ -238,6 +239,8 @@ pub struct M3EnhancedFireRenderer {
     ground_card_buf: GrowableGpuBuffer<GroundFireCardInstance>,
     volume_buf: GrowableGpuBuffer<FireVolumeInstance>,
     spark_buf: GrowableGpuBuffer<FireSparkInstance>,
+    #[cfg(test)]
+    depth_bg_builds: std::sync::atomic::AtomicU64,
 }
 
 impl M3EnhancedFireRenderer {
@@ -679,6 +682,8 @@ impl M3EnhancedFireRenderer {
                 64,
                 "M3 Fire Spark Instances",
             ),
+            #[cfg(test)]
+            depth_bg_builds: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -928,6 +933,7 @@ impl M3EnhancedFireRenderer {
             hdr_src_bg,
             bloom,
             composite_uniform_bg,
+            depth_bg: std::sync::Mutex::new(None),
         }
     }
 
@@ -1025,6 +1031,36 @@ impl M3EnhancedFireRenderer {
         self.spark_buf.len()
     }
 
+    fn depth_bind_group(
+        &self,
+        device: &wgpu::Device,
+        scene_depth: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let mut cache = self
+            .targets
+            .depth_bg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_view, cached_bg)) = cache.as_ref()
+            && cached_view == scene_depth
+        {
+            return cached_bg.clone();
+        }
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("M3 Fire Scene Depth BG"),
+            layout: &self.depth_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(scene_depth),
+            }],
+        });
+        *cache = Some((scene_depth.clone(), bg.clone()));
+        #[cfg(test)]
+        self.depth_bg_builds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        bg
+    }
+
     pub fn encode(
         &self,
         device: &wgpu::Device,
@@ -1036,14 +1072,7 @@ impl M3EnhancedFireRenderer {
             return;
         }
 
-        let depth_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("M3 Fire Scene Depth BG"),
-            layout: &self.depth_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(scene_depth),
-            }],
-        });
+        let depth_bg = self.depth_bind_group(device, scene_depth);
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1264,5 +1293,86 @@ mod tests {
                 std::str::from_utf8(&non_fire)
             );
         }
+    }
+
+    #[test]
+    fn depth_bind_group_caches_by_view_identity_and_invalidates_on_resize() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::sync::atomic::Ordering;
+        use std::task::{Context, Poll, Waker};
+
+        fn block_on<F: Future>(f: F) -> F::Output {
+            let mut f = pin!(f);
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            loop {
+                match f.as_mut().poll(&mut cx) {
+                    Poll::Ready(v) => return v,
+                    Poll::Pending => std::thread::yield_now(),
+                }
+            }
+        }
+
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        }) else {
+            return;
+        };
+        let Ok((device, _queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let make_depth_view = |w: u32, h: u32| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Test Depth"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            tex.create_view(&wgpu::TextureViewDescriptor::default())
+        };
+
+        let mut renderer =
+            M3EnhancedFireRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, (64, 64));
+        let depth_a = make_depth_view(64, 64);
+        let depth_b = make_depth_view(64, 64);
+
+        let _ = renderer.depth_bind_group(&device, &depth_a);
+        assert_eq!(renderer.depth_bg_builds.load(Ordering::Relaxed), 1);
+
+        let _ = renderer.depth_bind_group(&device, &depth_a);
+        assert_eq!(renderer.depth_bg_builds.load(Ordering::Relaxed), 1);
+
+        let _ = renderer.depth_bind_group(&device, &depth_b);
+        assert_eq!(renderer.depth_bg_builds.load(Ordering::Relaxed), 2);
+
+        let _ = renderer.depth_bind_group(&device, &depth_b);
+        assert_eq!(renderer.depth_bg_builds.load(Ordering::Relaxed), 2);
+
+        renderer.ensure_size(&device, (128, 128));
+        let _ = renderer.depth_bind_group(&device, &depth_b);
+        assert_eq!(renderer.depth_bg_builds.load(Ordering::Relaxed), 3);
     }
 }

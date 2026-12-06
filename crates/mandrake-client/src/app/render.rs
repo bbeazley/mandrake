@@ -234,11 +234,13 @@ impl ClientApp {
                     &monsters,
                     hud.tags_lookup(),
                     false,
-                    &self.inventory_slot_overrides,
                 );
                 hud.set_control_bar_inventory_items(inv);
             }
         }
+        let ingame_fade = (!skips.fade)
+            .then(|| self.sim.engine.ingame_fade.overlay())
+            .flatten();
         if let Some(hud) = self.hud.as_mut().filter(|_| !skips.interface) {
             hud.set_paused(self.sim_paused && self.hints_open != Some(true));
             hud.update_console(media::local_time(self.sim.current_tick));
@@ -284,7 +286,6 @@ impl ClientApp {
                             &monsters,
                             hud.tags_lookup(),
                             false,
-                            &self.inventory_slot_overrides,
                         )
                         .map(|inv| {
                             let active = (mode == detach::MENU_INVENTORY_EAGER_FADE)
@@ -307,22 +308,62 @@ impl ClientApp {
             }
             let ui = self.ui;
             let (size, origin) = world_frame(ui.logical.0, ui.logical.1);
-            let map_frame = self.minimap.as_mut().and_then(|mm| {
-                mm.update(&world, media::local_time(self.sim.current_tick), size);
-                let outline = minimap_outline(
+            let map_draws = if let Some(mm) = self.minimap.as_mut() {
+                let mm_local = media::local_time(self.sim.current_tick);
+                let mm_key = minimap::MinimapFrameKey::of(
+                    mm,
+                    self.sim.current_tick,
+                    mm_local,
+                    size,
+                    origin,
+                    gpu.rig.view_region_version(),
                     &self.render_camera,
-                    &self.mesh_tag,
-                    gpu.rig.sprite_mgr.scenery_objects.media.as_deref(),
-                    region_view.zip(view_region),
                 );
+                let cache_hit =
+                    mm_key.can_reuse(mm) && gpu.minimap_images.cached_frame(mm_key).is_some();
+                if !cache_hit {
+                    mm.update(&world, mm_local, size);
+                    let outline = minimap_outline(
+                        &self.render_camera,
+                        &self.mesh_tag,
+                        gpu.rig.sprite_mgr.scenery_objects.media.as_deref(),
+                        region_view.zip(view_region),
+                    );
+                    gpu.minimap_images.update(
+                        &gpu.overlay,
+                        &gpu.rig.device,
+                        &gpu.rig.queue,
+                        &mm.map,
+                    );
+                    let frame = mm.map.draws(&outline, origin);
+                    let post_key = minimap::MinimapFrameKey::of(
+                        mm,
+                        self.sim.current_tick,
+                        mm_local,
+                        size,
+                        origin,
+                        gpu.rig.view_region_version(),
+                        &self.render_camera,
+                    );
+                    gpu.minimap_images.store_frame(post_key, frame);
+                }
                 gpu.minimap_images
-                    .update(&gpu.overlay, &gpu.rig.device, &gpu.rig.queue, &mm.map);
-                mm.map.draws(&outline, origin)
-            });
+                    .cached_frame(minimap::MinimapFrameKey::of(
+                        mm,
+                        self.sim.current_tick,
+                        mm_local,
+                        size,
+                        origin,
+                        gpu.rig.view_region_version(),
+                        &self.render_camera,
+                    ))
+                    .flatten()
+                    .map(|frame| gpu.minimap_images.draws(frame))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let mut draws = Vec::with_capacity(64);
-            if let Some(frame) = map_frame.as_ref() {
-                draws.extend(gpu.minimap_images.draws(frame));
-            }
             draws.extend(gpu.hud_images.console_draws());
             if let Some((_, band, text)) = menu {
                 draws.extend(gpu.detach_menu_images.draws(band, text));
@@ -331,7 +372,7 @@ impl ClientApp {
             draws.extend(gpu.hud_images.fps_draws());
             draws.extend(gpu.hud_images.key_binding_draws());
             draws.extend(gpu.hud_images.draws(hud, self.translucent_bars));
-            encode_bars(
+            encode_hud_with_ingame_fade(
                 BarTargets {
                     device: &gpu.rig.device,
                     queue: &gpu.rig.queue,
@@ -341,9 +382,19 @@ impl ClientApp {
                     window,
                 },
                 &mut encoder,
+                Some(&gpu.screen_fade),
                 (&ui, self.ui_mode.filter(self.ui_filter).into()),
+                &map_draws,
                 &draws,
-                &mut None,
+                ingame_fade,
+            );
+        } else if let Some((color, alpha)) = ingame_fade {
+            gpu.screen_fade.encode_color(
+                &gpu.rig.queue,
+                &mut encoder,
+                &interface_view,
+                color,
+                alpha,
             );
         }
 
@@ -386,7 +437,9 @@ impl ClientApp {
             }
         }
         let shot_source = window_surface::screenshot_texture(canvas, &frame, config.color_space);
-        let readback = std::mem::take(&mut self.screenshot_requested)
+        let want_shot = std::mem::take(&mut self.screenshot_requested);
+        let want_bug_bundle = std::mem::take(&mut self.bug_bundle_requested);
+        let readback = (want_shot || want_bug_bundle)
             .then(|| Readback::encode(&gpu.rig.device, &mut encoder, shot_source));
         let command_buffer = encoder.finish();
         lap(&mut clock, Lap::Encode);
@@ -427,10 +480,43 @@ impl ClientApp {
             copy.ok_or_else(|| anyhow::anyhow!("this window's surface can't be read"))
                 .and_then(|copy| copy.read(&gpu.rig.device))
         });
-        match pixels {
-            Some(Ok((size, pixels))) => self.save_screenshot(size, &pixels),
-            Some(Err(e)) => self.screenshot_failed(&e),
-            None => {}
+        if want_shot {
+            match pixels.as_ref() {
+                Some(Ok((size, pixels))) => self.save_screenshot(*size, pixels),
+                Some(Err(e)) => self.screenshot_failed(e),
+                None => {}
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if want_bug_bundle {
+            let cam = &self.render_camera;
+            crate::crash_report::update_camera_atomic([
+                cam.target[0],
+                cam.target[1],
+                cam.target[2],
+                cam.distance,
+                cam.yaw,
+                cam.pitch,
+            ]);
+            let film_path = self.write_recording_now();
+            match pixels {
+                Some(Ok((size, ref pixels))) => {
+                    match crate::crash_report::record_manual_bundle(
+                        size,
+                        pixels,
+                        film_path.as_deref(),
+                    ) {
+                        Ok(path) => {
+                            info!("Bug bundle saved to {}", path.display());
+                            println!("{}", crate::crash_report::MANUAL_BUNDLE_SAVED_NOTICE);
+                            self.print_line(crate::crash_report::MANUAL_BUNDLE_SAVED_NOTICE);
+                        }
+                        Err(e) => warn!("Bug bundle save failed: {e}"),
+                    }
+                }
+                Some(Err(e)) => warn!("Bug bundle screenshot readback failed: {e:#}"),
+                None => {}
+            }
         }
         if let Some(read) = world_pixels {
             let rect = self.world_rect(window);
@@ -574,4 +660,255 @@ pub(crate) fn draw_dialogs(
         size: dialogs.logical,
     });
     scaler.composite(queue, encoder, view, window, filter);
+}
+
+pub(crate) fn encode_hud_with_ingame_fade(
+    to: BarTargets<'_>,
+    encoder: &mut wgpu::CommandEncoder,
+    screen_fade: Option<&mandrake_render::ScreenFade>,
+    ui_filter: (
+        &ui_scale::UiScale,
+        mandrake_view::interface_picture::InterfaceFilter,
+    ),
+    map_draws: &[mandrake_render::OverlayDraw<'_>],
+    hud_draws: &[mandrake_render::OverlayDraw<'_>],
+    ingame_fade: Option<([f32; 3], f32)>,
+) {
+    let BarTargets {
+        device,
+        queue,
+        overlay,
+        scaler,
+        view,
+        window,
+    } = to;
+    if let (Some(screen_fade), Some((color, alpha))) = (screen_fade, ingame_fade) {
+        if !map_draws.is_empty() {
+            encode_bars(
+                BarTargets {
+                    device,
+                    queue,
+                    overlay,
+                    scaler,
+                    view,
+                    window,
+                },
+                encoder,
+                ui_filter,
+                map_draws,
+                &mut None,
+            );
+        }
+        screen_fade.encode_color(queue, encoder, view, color, alpha);
+        encode_bars(
+            BarTargets {
+                device,
+                queue,
+                overlay,
+                scaler,
+                view,
+                window,
+            },
+            encoder,
+            ui_filter,
+            hud_draws,
+            &mut None,
+        );
+    } else if map_draws.is_empty() {
+        encode_bars(
+            BarTargets {
+                device,
+                queue,
+                overlay,
+                scaler,
+                view,
+                window,
+            },
+            encoder,
+            ui_filter,
+            hud_draws,
+            &mut None,
+        );
+    } else {
+        let mut combined = Vec::with_capacity(map_draws.len() + hud_draws.len());
+        combined.extend_from_slice(map_draws);
+        combined.extend_from_slice(hud_draws);
+        encode_bars(
+            BarTargets {
+                device,
+                queue,
+                overlay,
+                scaler,
+                view,
+                window,
+            },
+            encoder,
+            ui_filter,
+            &combined,
+            &mut None,
+        );
+    }
+}
+
+#[cfg(all(test, feature = "slow-tests"))]
+mod tests {
+    use super::*;
+    use mandrake_render::{OverlayDraw, OverlayLayer, OverlayRenderer, ScreenFade};
+
+    struct SolidDialog {
+        rect: [i32; 4],
+        rgba: [u8; 4],
+    }
+
+    impl DrawInterface for SolidDialog {
+        fn draw(&mut self, frame: &mut InterfaceFrame<'_>) {
+            let mut overlay = OverlayRenderer::new(frame.device, frame.format);
+            let img = overlay.create_image(frame.device, frame.queue, 1, 1, &self.rgba);
+            overlay.encode(
+                frame.device,
+                frame.queue,
+                frame.encoder,
+                frame.target,
+                frame.size,
+                &[OverlayDraw::fill(
+                    OverlayLayer::Dialog,
+                    &img,
+                    self.rect,
+                    [255, 255, 255],
+                    255,
+                )],
+            );
+        }
+    }
+
+    #[test]
+    fn ingame_fade_covers_world_and_minimap_but_keeps_hud_and_dialogs_visible() {
+        let Some((device, queue)) = crate::tests::test_gpu() else {
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let size = (8u32, 8u32);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Ingame Fade Layering Test"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Ingame Fade Layering Readback"),
+            size: 256 * u64::from(size.1),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut overlay = OverlayRenderer::new(&device, format);
+        let mut interface_scaler = mandrake_render::InterfaceScaler::new(&device, format);
+        let mut dialog_scaler = mandrake_render::InterfaceScaler::new(&device, format);
+        let screen_fade = ScreenFade::new(&device, format);
+        let map_img = overlay.create_image(&device, &queue, 1, 1, &[40, 200, 80, 255]);
+        let hud_img = overlay.create_image(&device, &queue, 1, 1, &[200, 160, 40, 255]);
+        let map_draws = [OverlayDraw::fill(
+            OverlayLayer::PostRasterization(3),
+            &map_img,
+            [2, 0, 2, 2],
+            [255, 255, 255],
+            255,
+        )];
+        let hud_draws = [OverlayDraw::fill(
+            OverlayLayer::PostRasterization(1),
+            &hud_img,
+            [4, 0, 2, 2],
+            [255, 255, 255],
+            255,
+        )];
+        let ui = ui_scale::UiScale::new(ui_scale::UiScaleMode::Native, size.0, size.1);
+        let filter = mandrake_view::interface_picture::InterfaceFilter::Nearest;
+        let mut dialog = SolidDialog {
+            rect: [6, 0, 2, 2],
+            rgba: [240, 220, 180, 255],
+        };
+
+        let mut encoder = device.create_command_encoder(&Default::default());
+        clear_target(
+            &mut encoder,
+            &view,
+            wgpu::Color {
+                r: 0.2,
+                g: 0.6,
+                b: 0.9,
+                a: 1.0,
+            },
+            "World Base",
+        );
+        encode_hud_with_ingame_fade(
+            BarTargets {
+                device: &device,
+                queue: &queue,
+                overlay: &mut overlay,
+                scaler: &mut interface_scaler,
+                view: &view,
+                window: size,
+            },
+            &mut encoder,
+            Some(&screen_fade),
+            (&ui, filter),
+            &map_draws,
+            &hud_draws,
+            Some(([0.0, 0.0, 0.0], 1.0)),
+        );
+        draw_dialogs(
+            DialogTargets {
+                device: &device,
+                queue: &queue,
+                scaler: &mut dialog_scaler,
+                view: &view,
+                window: size,
+                format,
+            },
+            &mut encoder,
+            (ui, filter),
+            &mut dialog,
+        );
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &read,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(size.1),
+                },
+            },
+            wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let slice = read.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let px = |x: usize| &data[x * 4..x * 4 + 4];
+        assert_eq!(px(0), &[0, 0, 0, 255]);
+        assert_eq!(px(2), &[0, 0, 0, 255]);
+        assert_eq!(px(4), &[200, 160, 40, 255]);
+        assert_eq!(px(6), &[240, 220, 180, 255]);
+    }
 }

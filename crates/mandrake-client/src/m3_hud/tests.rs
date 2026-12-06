@@ -1,4 +1,5 @@
 use mandrake_tag::font::TextLocale;
+use mandrake_tag::m3::M3MeshTag;
 use mandrake_view::camera::Camera;
 
 use super::bitmaps::*;
@@ -1196,4 +1197,132 @@ fn dialogue_history_hit_test_toggles_scrolls_and_consumes_panel_clicks() {
             M3HudAction::ScrollDialogueHistory(-1)
         );
     }
+}
+
+#[test]
+fn scaled_hud_layer_cache_reuses_unchanged_layer_and_isolates_cursor_and_units_rev() {
+    let Ok((device, queue)) = pollster::block_on(crate::headless_render::headless_device(
+        "M3 Scaled HUD Cache",
+    )) else {
+        return;
+    };
+    let cell_count = 32 * 32;
+    let cell_bytes = cell_count * 32;
+    let mut raw = vec![0u8; M3MeshTag::HEADER_SIZE + cell_bytes];
+    raw[0x08..0x0a].copy_from_slice(&1u16.to_be_bytes());
+    raw[0x0a..0x0c].copy_from_slice(&1u16.to_be_bytes());
+    raw[0x18..0x1c].copy_from_slice(&(M3MeshTag::HEADER_SIZE as u32).to_be_bytes());
+    raw[0x1c..0x20].copy_from_slice(&(cell_bytes as u32).to_be_bytes());
+    let mesh = M3MeshTag::from_bytes(&raw).expect("synthetic M3 mesh");
+    let archive = TagArchive::from_tfl_tags("test", Vec::new());
+
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut hud = M3HudGpu::new(&device, &queue, &archive, &mesh, None, format);
+    let cursor_rgba = vec![255u8; 4 * 4 * 4];
+    let cursor_img = hud
+        .overlay
+        .create_image(&device, &queue, 4, 4, &cursor_rgba);
+    hud.cursors[M3CursorKind::Default.slot()] = Some((cursor_img, (0, 0)));
+
+    let (w, h) = (1280u32, 960u32);
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("M3 Scaled HUD Cache Target"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut camera = Camera::new([0.0, 0.0, 0.0], 20.0, 0.0, 0.5);
+    let ui = UiScale::new(crate::ui_scale::UiScaleMode::Lines768, w, h);
+    assert!(ui.is_scaled());
+
+    let mut state = M3HudState {
+        overhead_map_visible: true,
+        units: vec![M3HudUnit {
+            world_pos: [0.0, 0.0, 0.0],
+            cell_pos: (16.0, 16.0),
+            team: 0,
+            controllable: true,
+            is_ambient: false,
+            submerged: false,
+            selected: false,
+            hovered: false,
+            health_fraction: 1.0,
+            radius_cells: 0.5,
+            mons_tag: FourCC(*b"warr"),
+        }],
+        units_rev: 1,
+        ..M3HudState::default()
+    };
+
+    let render_once = |hud: &mut M3HudGpu, state: &M3HudState, cam: &Camera| {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("M3 Scaled HUD Cache Pass"),
+        });
+        hud.render(&device, &queue, &mut encoder, &view, ui, None, cam, state);
+        queue.submit(std::iter::once(encoder.finish()));
+    };
+
+    render_once(&mut hud, &state, &camera);
+    assert_eq!(hud.scaled_layer_encodes, 1);
+    assert_eq!(hud.visibility_sync_scans, 1);
+    assert_eq!(hud.minimap_dot_scans, 1);
+    assert_eq!(hud.minimap_overlay_uploads, 1);
+
+    for _ in 0..4 {
+        render_once(&mut hud, &state, &camera);
+    }
+    assert_eq!(hud.scaled_layer_encodes, 1);
+    assert_eq!(hud.visibility_sync_scans, 1);
+    assert_eq!(hud.minimap_dot_scans, 1);
+    assert_eq!(hud.minimap_overlay_uploads, 1);
+
+    state.cursor = Some(M3HudCursor {
+        pos: (200.0, 200.0),
+        kind: M3CursorKind::Default,
+    });
+    render_once(&mut hud, &state, &camera);
+    assert_eq!(hud.scaled_layer_encodes, 1);
+    assert_eq!(hud.cursor_layer_encodes, 1);
+
+    render_once(&mut hud, &state, &camera);
+    assert_eq!(hud.scaled_layer_encodes, 1);
+    assert_eq!(hud.cursor_layer_encodes, 1);
+
+    state.cursor = Some(M3HudCursor {
+        pos: (320.0, 240.0),
+        kind: M3CursorKind::Default,
+    });
+    render_once(&mut hud, &state, &camera);
+    assert_eq!(hud.scaled_layer_encodes, 1);
+    assert_eq!(hud.cursor_layer_encodes, 2);
+
+    state.paused = true;
+    render_once(&mut hud, &state, &camera);
+    assert_eq!(hud.scaled_layer_encodes, 2);
+
+    render_once(&mut hud, &state, &camera);
+    assert_eq!(hud.scaled_layer_encodes, 2);
+
+    camera.target[0] += 4.0;
+    render_once(&mut hud, &state, &camera);
+    assert_eq!(hud.minimap_overlay_uploads, 2);
+    assert_eq!(hud.minimap_dot_scans, 1);
+    assert_eq!(hud.scaled_layer_encodes, 3);
+
+    state.units[0].selected = true;
+    state.units_rev = 2;
+    render_once(&mut hud, &state, &camera);
+    assert_eq!(hud.visibility_sync_scans, 2);
+    assert_eq!(hud.minimap_dot_scans, 2);
+    assert_eq!(hud.minimap_overlay_uploads, 3);
+    assert_eq!(hud.scaled_layer_encodes, 4);
 }

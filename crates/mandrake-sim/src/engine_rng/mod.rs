@@ -358,6 +358,21 @@ pub struct MarkerPlace {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactUnitInfo {
+    pub mons: FourCC,
+    pub core: FourCC,
+    pub collection: FourCC,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MorphedUnitState {
+    pub unit: FourCC,
+    pub original_core: Option<FourCC>,
+    pub original_collection: FourCC,
+    pub original_permutation: i16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonsterLocation {
     pub x: i32,
     pub y: i32,
@@ -381,6 +396,7 @@ pub struct EngineWorld {
     pub key_points: crate::entities::TagIdMap<Vec<Vec<[i16; 3]>>>,
     pub equalized: crate::entities::TagIdMap<(FourCC, i16)>,
     pub collection_table0_cores: crate::entities::TagIdMap<FourCC>,
+    pub collection_table0_raw: std::collections::HashSet<FourCC>,
     pub monster_definitions: Vec<MonsterDefinition>,
     pub monsters: Vec<EngineMonster>,
     pub scenery: Vec<EngineScenery>,
@@ -423,6 +439,8 @@ pub struct EngineWorld {
     pub spatial_groups: Vec<crate::spatial_groups::SpatialGroup>,
     pub players: crate::players::Players,
     pub unit_rows: BTreeMap<(u32, i16), UnitRow>,
+    pub artifact_units: crate::entities::TagIdMap<ArtifactUnitInfo>,
+    pub morphed_units: BTreeMap<usize, MorphedUnitState>,
     pub local_player: i16,
     pub mode: i16,
     pub local_selection: Vec<i16>,
@@ -458,6 +476,77 @@ pub struct EngineWorld {
     pub marker_owners: BTreeMap<i16, i16>,
     pub marker_places: BTreeMap<i16, MarkerPlace>,
     pub renamed_monsters: Vec<(i16, i16)>,
+    pub ingame_fade: IngameFade,
+}
+
+impl EngineWorld {
+    pub(crate) fn record_collection_table0_core(&mut self, collection: FourCC, core: FourCC) {
+        if !self.collection_table0_raw.contains(&collection) {
+            self.collection_table0_cores
+                .entry(collection)
+                .or_insert(core);
+        }
+    }
+
+    pub fn collection_table0(
+        &self,
+        collection: FourCC,
+    ) -> Option<crate::projectile_groups::CollectionTable0> {
+        if let Some(&core) = self.collection_table0_cores.get(&collection) {
+            Some(crate::projectile_groups::CollectionTable0::Core(core))
+        } else if self.collection_table0_raw.contains(&collection) {
+            Some(crate::projectile_groups::CollectionTable0::Raw)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IngameFade {
+    pub duration: i32,
+    pub ticks: i32,
+    pub color: [u16; 3],
+}
+
+impl IngameFade {
+    pub fn set(&mut self, color: [u16; 3], duration: i32, start: i32) {
+        self.duration = duration;
+        self.ticks = if duration > 0 {
+            start.clamp(1, duration)
+        } else if duration < 0 {
+            start.clamp(duration, -1)
+        } else {
+            0
+        };
+        self.color = color;
+    }
+
+    pub fn update(&mut self) {
+        if self.ticks < -1 {
+            self.ticks += 1;
+        } else if self.ticks > 0 {
+            self.ticks -= 1;
+        }
+    }
+
+    pub fn overlay(&self) -> Option<([f32; 3], f32)> {
+        if self.ticks == 0 || self.duration == 0 {
+            return None;
+        }
+        let ratio = if self.duration > 0 {
+            self.ticks as f32 / self.duration as f32
+        } else {
+            self.duration.wrapping_sub(self.ticks) as f32 / self.duration as f32
+        };
+        let transparency = ((ratio * 65535.0_f32) as i32) as u16;
+        let alpha8 = (!transparency >> 8) as u8;
+        if alpha8 == 0 {
+            return None;
+        }
+        let color = self.color.map(|c| f32::from((c >> 8) as u8) / 255.0);
+        Some((color, f32::from(alpha8) / 255.0))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

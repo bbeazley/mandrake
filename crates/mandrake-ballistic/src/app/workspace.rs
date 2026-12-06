@@ -3,10 +3,11 @@ use super::*;
 impl BallisticApp {
     pub(super) fn render_central_workspace(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let palette = BallisticPalette::for_ui(ui);
         if let Some(err) = self.error_banner.clone() {
             egui::Frame::new()
-                .fill(Color32::from_rgb(72, 26, 28))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(168, 62, 66)))
+                .fill(palette.error_banner_bg)
+                .stroke(Stroke::new(1.0, palette.error_banner_border))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
@@ -14,7 +15,7 @@ impl BallisticApp {
                         ui.label(
                             RichText::new(&err)
                                 .strong()
-                                .color(Color32::from_rgb(255, 210, 210)),
+                                .color(palette.error_banner_text),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Dismiss").clicked() {
@@ -29,7 +30,7 @@ impl BallisticApp {
                             RichText::new(detail)
                                 .monospace()
                                 .small()
-                                .color(Color32::from_rgb(238, 198, 198)),
+                                .color(palette.error_banner_detail_text),
                         );
                     }
                 });
@@ -95,19 +96,27 @@ impl BallisticApp {
 
             ui.horizontal_wrapped(|ui| {
                 ui.heading(format!("{} — {}", tab.key, tab.name));
-                badge(ui, &tab.origin.display_label(), origin_color(&tab.origin));
+                badge(
+                    ui,
+                    &tab.origin.display_label(),
+                    palette.origin_color(&tab.origin),
+                    palette.badge_text,
+                );
                 badge(
                     ui,
                     &format!("{}  |  v{}", format_bytes(tab.byte_len), tab.version),
-                    Color32::from_rgb(56, 62, 74),
+                    palette.meta_badge_bg,
+                    palette.meta_badge_text,
                 );
                 if is_read_only {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Copy Mesh to Active Plugin to Edit").strong(),
+                                RichText::new("Copy Mesh to Active Plugin to Edit")
+                                    .strong()
+                                    .color(palette.primary_btn_text),
                             )
-                            .fill(Color32::from_rgb(44, 96, 168))
+                            .fill(palette.primary_btn_bg)
                             .small(),
                         )
                         .clicked()
@@ -174,24 +183,24 @@ impl BallisticApp {
                 }
                 if has_session && let Some(session) = self.mesh_sessions.get_mut(&tab.key) {
                     ui.toggle_value(&mut session.show_palette_sidebar, "Palettes");
-                    let script_open = session.bottom_drawer == MeshBottomDrawer::MapActions;
-                    if ui.selectable_label(script_open, "Map Actions").clicked() {
-                        session.bottom_drawer = if script_open {
+                    let map_actions_open = session.is_map_actions_open();
+                    if ui
+                        .selectable_label(map_actions_open, "Map Actions")
+                        .clicked()
+                    {
+                        if map_actions_open {
+                            session.close_map_actions();
+                        } else {
+                            session.open_map_actions_docked();
+                        }
+                    }
+                    let details_open = session.bottom_drawer == MeshBottomDrawer::Details;
+                    if ui.selectable_label(details_open, "Mesh Details").clicked() {
+                        session.bottom_drawer = if details_open {
                             MeshBottomDrawer::None
                         } else {
-                            MeshBottomDrawer::MapActions
+                            MeshBottomDrawer::Details
                         };
-                    }
-                    let details_open = session.bottom_drawer == MeshBottomDrawer::Details
-                        || self.viewport.show_metadata_drawer;
-                    if ui.selectable_label(details_open, "Mesh Details").clicked() {
-                        if details_open {
-                            session.bottom_drawer = MeshBottomDrawer::None;
-                            self.viewport.show_metadata_drawer = false;
-                        } else {
-                            session.bottom_drawer = MeshBottomDrawer::Details;
-                            self.viewport.show_metadata_drawer = false;
-                        }
                     }
                 }
                 if ui
@@ -284,8 +293,8 @@ impl BallisticApp {
                     |ui| {
                         ui.set_clip_rect(tools_rect.intersect(base_clip));
                         egui::Frame::new()
-                            .fill(Color32::from_rgb(22, 25, 31))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(44, 49, 60)))
+                            .fill(palette.panel_bg)
+                            .stroke(Stroke::new(1.0, palette.panel_border))
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::same(6))
                             .show(ui, |ui| {
@@ -306,20 +315,62 @@ impl BallisticApp {
                     |ui| {
                         ui.set_clip_rect(center_rect.intersect(base_clip));
                         ui.set_width(center_w);
-                        let active_drawer = if self.viewport.show_metadata_drawer {
-                            MeshBottomDrawer::Details
+
+                        let pick_banner = session.pending_pick_banner_text();
+                        let banner_h = if let Some(msg) = pick_banner {
+                            let before_y = ui.cursor().min.y;
+                            egui::Frame::new()
+                                .fill(palette.info_banner_bg)
+                                .stroke(Stroke::new(1.0, palette.info_banner_border))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(msg)
+                                                .small()
+                                                .strong()
+                                                .color(palette.info_banner_text),
+                                        );
+                                        if ui.small_button("Cancel Pick").clicked() {
+                                            session.map_actions_ui.pending_point_pick = None;
+                                        }
+                                    });
+                                });
+                            ui.add_space(4.0);
+                            (ui.cursor().min.y - before_y).max(0.0)
+                        } else {
+                            0.0
+                        };
+
+                        let avail_center_h = (total_h - banner_h).max(160.0);
+                        let active_drawer = if session.map_actions_ui.popped_out
+                            && session.bottom_drawer == MeshBottomDrawer::MapActions
+                        {
+                            MeshBottomDrawer::None
                         } else {
                             session.bottom_drawer
                         };
-                        let drawer_h = match active_drawer {
+                        let raw_drawer_h = match active_drawer {
                             MeshBottomDrawer::None => 0.0,
-                            MeshBottomDrawer::Details => 190.0f32.min(total_h * 0.36),
-                            MeshBottomDrawer::MapActions => 230.0f32.min(total_h * 0.42),
+                            MeshBottomDrawer::Details => 210.0f32.min(avail_center_h * 0.36),
+                            MeshBottomDrawer::MapActions => {
+                                if session.map_actions_ui.drawer_tall {
+                                    480.0f32.min(avail_center_h * 0.68)
+                                } else {
+                                    350.0f32.min(avail_center_h * 0.56)
+                                }
+                            }
                         };
-                        let canvas_h = if drawer_h > 0.0 {
-                            (total_h - drawer_h - 10.0).max(160.0)
+                        let canvas_h = if raw_drawer_h > 0.0 {
+                            (avail_center_h - raw_drawer_h - 10.0).max(140.0)
                         } else {
-                            total_h
+                            avail_center_h
+                        };
+                        let drawer_h = if raw_drawer_h > 0.0 {
+                            (avail_center_h - canvas_h - 10.0).max(0.0)
+                        } else {
+                            0.0
                         };
 
                         let marquee = session.current_marquee();
@@ -384,9 +435,13 @@ impl BallisticApp {
                                             });
                                     }
                                     MeshBottomDrawer::MapActions => {
-                                        session.render_script_drawer(
+                                        session.render_map_actions_editor(
                                             ui,
+                                            tab.key,
+                                            &self.project,
+                                            self.catalog.as_ref(),
                                             is_read_only,
+                                            false,
                                             &mut mesh_actions,
                                         );
                                     }
@@ -396,6 +451,35 @@ impl BallisticApp {
                         }
                     },
                 );
+
+                if session.map_actions_ui.popped_out {
+                    let mut win_open = true;
+                    let screen = ctx.content_rect().size();
+                    let win_w = 880.0f32.min((screen.x - 32.0).max(560.0));
+                    let win_h = 560.0f32.min((screen.y - 48.0).max(360.0));
+                    let pos_x = ((screen.x - win_w) * 0.5).max(16.0);
+                    let pos_y = ((screen.y - win_h) * 0.5).max(24.0);
+                    egui::Window::new(format!("Map Actions — {} ({})", tab.name, tab.key.id))
+                        .open(&mut win_open)
+                        .default_pos([pos_x, pos_y])
+                        .default_size([win_w, win_h])
+                        .min_size([560.0, 360.0])
+                        .resizable(true)
+                        .show(&ctx, |ui| {
+                            session.render_map_actions_editor(
+                                ui,
+                                tab.key,
+                                &self.project,
+                                self.catalog.as_ref(),
+                                is_read_only,
+                                true,
+                                &mut mesh_actions,
+                            );
+                        });
+                    if !win_open {
+                        session.close_map_actions();
+                    }
+                }
 
                 if session.show_palette_sidebar {
                     let project = &self.project;
@@ -407,8 +491,8 @@ impl BallisticApp {
                         |ui| {
                             ui.set_clip_rect(palette_rect.intersect(base_clip));
                             egui::Frame::new()
-                                .fill(Color32::from_rgb(22, 25, 31))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(44, 49, 60)))
+                                .fill(palette.panel_bg)
+                                .stroke(Stroke::new(1.0, palette.panel_border))
                                 .corner_radius(CornerRadius::same(4))
                                 .inner_margin(Margin::same(6))
                                 .show(ui, |ui| {
@@ -462,11 +546,17 @@ impl BallisticApp {
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.heading(format!("{} — {}", tab.key, tab.name));
-                        badge(ui, &tab.origin.display_label(), origin_color(&tab.origin));
+                        badge(
+                            ui,
+                            &tab.origin.display_label(),
+                            palette.origin_color(&tab.origin),
+                            palette.badge_text,
+                        );
                         badge(
                             ui,
                             &format!("{}  |  v{}", format_bytes(tab.byte_len), tab.version),
-                            Color32::from_rgb(56, 62, 74),
+                            palette.meta_badge_bg,
+                            palette.meta_badge_text,
                         );
                         if !tab.origin.is_read_only() && ui.small_button("Tag Info...").clicked() {
                             open_info = true;
@@ -542,18 +632,18 @@ impl BallisticApp {
         tab: &OpenTab,
         open_ref: &mut Option<TagKey>,
     ) {
+        let palette = BallisticPalette::for_ui(ui);
         if let Some(err) = &tab.inspection.parse_error {
             ui.label(
-                RichText::new(format!("Parse warning: {err}"))
-                    .color(Color32::from_rgb(235, 165, 95)),
+                RichText::new(format!("Parse warning: {err}")).color(palette.status_warn_text),
             );
             ui.add_space(6.0);
         }
 
         if !tab.inspection.summary_lines.is_empty() {
             egui::Frame::new()
-                .fill(Color32::from_rgb(26, 29, 36))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(46, 51, 62)))
+                .fill(palette.card_bg)
+                .stroke(Stroke::new(1.0, palette.card_border))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
@@ -568,7 +658,7 @@ impl BallisticApp {
                         .striped(true)
                         .show(ui, |ui| {
                             for (k, v) in &tab.inspection.summary_lines {
-                                ui.label(RichText::new(k).color(Color32::from_rgb(160, 168, 182)));
+                                ui.label(RichText::new(k).color(palette.secondary_text));
                                 ui.label(RichText::new(v).monospace());
                                 ui.end_row();
                             }
@@ -579,8 +669,8 @@ impl BallisticApp {
 
         if !tab.textures.is_empty() {
             egui::Frame::new()
-                .fill(Color32::from_rgb(26, 29, 36))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(46, 51, 62)))
+                .fill(palette.card_bg)
+                .stroke(Stroke::new(1.0, palette.card_border))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
@@ -592,11 +682,7 @@ impl BallisticApp {
                                 let size = handle.resolution_vec2();
                                 let scale = (256.0 / size.x.max(size.y).max(1.0)).min(2.0);
                                 ui.image((handle.id(), size * scale));
-                                ui.label(
-                                    RichText::new(label)
-                                        .small()
-                                        .color(Color32::from_rgb(156, 164, 178)),
-                                );
+                                ui.label(RichText::new(label).small().color(palette.muted_text));
                             });
                         }
                     });
@@ -606,8 +692,8 @@ impl BallisticApp {
 
         if let Some(body) = &tab.inspection.text_body {
             egui::Frame::new()
-                .fill(Color32::from_rgb(22, 25, 31))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(46, 51, 62)))
+                .fill(palette.panel_bg)
+                .stroke(Stroke::new(1.0, palette.card_border))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
@@ -620,8 +706,8 @@ impl BallisticApp {
 
         if !tab.inspection.referenced_tags.is_empty() {
             egui::Frame::new()
-                .fill(Color32::from_rgb(26, 29, 36))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(46, 51, 62)))
+                .fill(palette.card_bg)
+                .stroke(Stroke::new(1.0, palette.card_border))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
@@ -633,9 +719,7 @@ impl BallisticApp {
                         .show(ui, |ui| {
                             for (group, id, role) in &tab.inspection.referenced_tags {
                                 let ref_key = TagKey::new(*group, *id);
-                                ui.label(
-                                    RichText::new(role).color(Color32::from_rgb(160, 168, 182)),
-                                );
+                                ui.label(RichText::new(role).color(palette.secondary_text));
                                 if ui.link(ref_key.to_string()).clicked() {
                                     *open_ref = Some(ref_key);
                                 }
@@ -660,17 +744,18 @@ impl BallisticApp {
 
     pub(super) fn render_welcome_pane(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let palette = BallisticPalette::for_ui(ui);
         ui.add_space(16.0);
         ui.heading("Mandrake Ballistic");
         ui.label(
             RichText::new("Native Myth III: The Wolf Age Tag Workspace & Map Editor")
-                .color(Color32::from_rgb(165, 174, 190)),
+                .color(palette.secondary_text),
         );
         ui.add_space(16.0);
 
         egui::Frame::new()
-            .fill(Color32::from_rgb(26, 29, 36))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(46, 51, 62)))
+            .fill(palette.card_bg)
+            .stroke(Stroke::new(1.0, palette.card_border))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
@@ -702,9 +787,7 @@ impl BallisticApp {
                         ));
                     }
                     DataDirValidation::Invalid { reason } => {
-                        ui.label(
-                            RichText::new(reason).color(Color32::from_rgb(235, 120, 120)),
-                        );
+                        ui.label(RichText::new(reason).color(palette.status_error_text));
                     }
                     DataDirValidation::Unconfigured => {
                         ui.label("Click Select Myth III Folder to locate a Myth III install.");

@@ -4,7 +4,7 @@ use crate::media;
 use crate::object_bounds;
 use crate::object_sprites::{
     DrawnObject, OUTER_RING_OPACITY, ObjectKind, ObjectSprites, drawn_at_point, drawn_point,
-    object_draw, object_instances_with,
+    object_draw,
 };
 use crate::overlays::{
     object_overlay, object_selection_overlays, unit_overlay, unit_selection_overlays,
@@ -20,6 +20,188 @@ use mandrake_tag::{MarkerEntry, MeshTag};
 use mandrake_view::projectile::{EngineViewRows, bob_offset, fade_ratio};
 use mandrake_view::view_region::ViewRegion;
 use mandrake_view::{billboard::BillboardInstance, camera::Camera, selection};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct MonsterShadowKey {
+    collection: mandrake_common::FourCC,
+    sequence: u8,
+    frame: i32,
+    view: u8,
+    facing: u16,
+    scale: i32,
+    flags: u32,
+    world: [i32; 3],
+    top: i16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ProjectileShadowKey {
+    collection: mandrake_common::FourCC,
+    sequence: u8,
+    frame: i32,
+    view: u8,
+    facing: u16,
+    scale: i32,
+    flags: u32,
+    world: [i32; 3],
+    transfer: (u8, u8, u8),
+    bob_height: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShadowCacheContext {
+    mesh_id: mandrake_common::FourCC,
+    media_ptr: usize,
+    media_revision: u64,
+    stopped: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct UnitShadowCache {
+    context: Option<ShadowCacheContext>,
+    prev_monsters: Vec<(MonsterShadowKey, Option<ObjectShadow>)>,
+    monster_map: HashMap<MonsterShadowKey, Option<ObjectShadow>>,
+    prev_objects: Vec<(ProjectileShadowKey, Option<ObjectShadow>)>,
+    object_map: HashMap<ProjectileShadowKey, Option<ObjectShadow>>,
+}
+
+impl UnitShadowCache {
+    fn begin_frame(
+        &mut self,
+        mesh_tag: &MeshTag,
+        sprite_mgr: &ClientSpriteManager,
+        media_revision: u64,
+        stopped: bool,
+    ) {
+        let ctx = ShadowCacheContext {
+            mesh_id: mesh_tag.mesh_id,
+            media_ptr: sprite_mgr
+                .scenery_objects
+                .media
+                .as_deref()
+                .map_or(0, |m| m as *const _ as usize),
+            media_revision,
+            stopped,
+        };
+        if self.context != Some(ctx) {
+            self.prev_monsters.clear();
+            self.monster_map.clear();
+            self.prev_objects.clear();
+            self.object_map.clear();
+            self.context = Some(ctx);
+        }
+        if self.monster_map.len() > 4096 {
+            self.monster_map.clear();
+        }
+        if self.object_map.len() > 8192 {
+            self.object_map.clear();
+        }
+    }
+
+    fn finish_frame(&mut self, monster_count: usize, object_count: usize) {
+        self.prev_monsters.truncate(monster_count);
+        self.prev_objects.truncate(object_count);
+    }
+
+    fn monster_shadow(
+        &mut self,
+        slot: usize,
+        mesh_tag: &MeshTag,
+        sprite_mgr: &ClientSpriteManager,
+        o: &DrawnObject,
+    ) -> Option<ObjectShadow> {
+        let m = o.monster.as_ref()?;
+        let key = MonsterShadowKey {
+            collection: o.collection,
+            sequence: o.sequence,
+            frame: o.frame,
+            view: o.view,
+            facing: o.facing,
+            scale: o.scale,
+            flags: o.flags,
+            world: o.world,
+            top: m.bounds.top,
+        };
+        if let Some((prev_key, prev_val)) = self.prev_monsters.get(slot)
+            && *prev_key == key
+        {
+            return prev_val.clone();
+        }
+        let computed = if let Some(cached) = self.monster_map.get(&key) {
+            cached.clone()
+        } else {
+            let s = unit_contact_shadow(mesh_tag, sprite_mgr, o);
+            self.monster_map.insert(key, s.clone());
+            s
+        };
+        if slot < self.prev_monsters.len() {
+            self.prev_monsters[slot] = (key, computed.clone());
+        } else {
+            debug_assert_eq!(slot, self.prev_monsters.len());
+            self.prev_monsters.push((key, computed.clone()));
+        }
+        computed
+    }
+
+    fn projectile_shadow(
+        &mut self,
+        slot: usize,
+        mesh_tag: &MeshTag,
+        o: &DrawnObject,
+        frame: &corpse::ProjectileFrame<'_>,
+    ) -> Option<ObjectShadow> {
+        const OBJECT_FLAG_NO_OVERLAY: u32 = 0x20_0000;
+        let skip = o.flags & (OBJECT_FLAG_NO_OVERLAY | media::OBJECT_FLAG_MEDIA_SURFACE) != 0
+            || o.hidden
+            || o.sequence == 0xff
+            || (frame.stopped && o.kind == ObjectKind::Projectile);
+        if skip {
+            return None;
+        }
+        let bob_height = if o.flags & 0x800 == 0 && o.flags & 0x1020 != 0x1020 {
+            0
+        } else {
+            bob_offset(
+                o.flags,
+                o.object,
+                frame.tick,
+                &mandrake_math::engine::trig_tables().cosine,
+            )
+        };
+        let key = ProjectileShadowKey {
+            collection: o.collection,
+            sequence: o.sequence,
+            frame: o.frame,
+            view: o.view,
+            facing: o.facing,
+            scale: o.scale,
+            flags: o.flags,
+            world: o.world,
+            transfer: o.transfer,
+            bob_height,
+        };
+        if let Some((prev_key, prev_val)) = self.prev_objects.get(slot)
+            && *prev_key == key
+        {
+            return prev_val.clone();
+        }
+        let computed = if let Some(cached) = self.object_map.get(&key) {
+            cached.clone()
+        } else {
+            let s = projectile_shadow_uncached(mesh_tag, o, frame, bob_height);
+            self.object_map.insert(key, s.clone());
+            s
+        };
+        if slot < self.prev_objects.len() {
+            self.prev_objects[slot] = (key, computed.clone());
+        } else {
+            debug_assert_eq!(slot, self.prev_objects.len());
+            self.prev_objects.push((key, computed.clone()));
+        }
+        computed
+    }
+}
 
 pub(crate) fn drawn_surface_position(
     unit: &(impl UnitPose + ?Sized),
@@ -28,24 +210,6 @@ pub(crate) fn drawn_surface_position(
     let mut position = animator.drawn_position(unit);
     position[1] += animator.bob_height(unit.id()) as f32 / MarkerEntry::WORLD_ONE;
     position
-}
-
-pub(crate) fn drawn_unit_sequence_index(
-    unit: &(impl UnitPose + ?Sized),
-    visual: &UnitSpriteVisual,
-    animator: &UnitAnimator,
-) -> Option<usize> {
-    if animator.hidden(unit.id()) {
-        return None;
-    }
-    animator
-        .drawn_sequence_of(unit.id())
-        .filter(|i| visual.sequences.contains_key(i))
-        .or_else(|| {
-            visual
-                .slot_index(unit.state_slot())
-                .filter(|i| visual.sequences.contains_key(i))
-        })
 }
 
 pub(crate) fn drawn_unit_bounds(
@@ -84,7 +248,7 @@ pub(crate) fn unit_original_vitality(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn generate_unit_billboards_with_fire(
+pub(crate) fn generate_unit_billboards_into(
     mesh_tag: &MeshTag,
     view: &WorldView,
     camera: &Camera,
@@ -94,10 +258,20 @@ pub(crate) fn generate_unit_billboards_with_fire(
     iface: &interface_state::InterfaceView,
     region: Option<&ViewRegion>,
     fire_enhanced: bool,
-) -> (Vec<BillboardInstance>, Vec<ObjectShadow>) {
-    let mut instances = Vec::new();
-    let mut shadows = Vec::new();
+    mut shadow_cache: Option<&mut UnitShadowCache>,
+    media_revision: u64,
+    instances: &mut Vec<BillboardInstance>,
+    shadows: &mut Vec<ObjectShadow>,
+) {
     let projectile_frame = projectile_frame(view, camera, sprite_mgr);
+    if let Some(cache) = shadow_cache.as_deref_mut() {
+        cache.begin_frame(
+            mesh_tag,
+            sprite_mgr,
+            media_revision,
+            projectile_frame.stopped,
+        );
+    }
     let parasites = &view.parasites;
     let object_frame = projectile_frame.objects();
     let view_rows = mandrake_view::projectile::EngineViewRows::from_camera_axes(
@@ -105,48 +279,103 @@ pub(crate) fn generate_unit_billboards_with_fire(
         object_frame.axes.1,
         object_frame.axes.2,
     );
-    shadows.extend(
-        view.monsters
-            .iter()
-            .filter_map(|o| object_shadow(mesh_tag, o, &projectile_frame)),
-    );
-    object_instances_with(
-        &view.monsters,
-        &object_frame,
-        |_, o, whole, out| {
-            let Some(m) = &o.monster else {
-                return;
+    let world_frame =
+        mandrake_view::model_surfaces::WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height);
+    let map_media = sprite_mgr.scenery_objects.media.as_deref();
+
+    let mut monster_slot = 0usize;
+    for o in &view.monsters {
+        let shadow = match shadow_cache.as_deref_mut() {
+            Some(cache) if o.monster.is_some() => {
+                let s = cache.monster_shadow(monster_slot, mesh_tag, sprite_mgr, o);
+                monster_slot += 1;
+                s
+            }
+            _ => object_shadow(mesh_tag, o, &projectile_frame),
+        };
+        if let Some(s) = shadow {
+            shadows.push(s);
+        }
+    }
+
+    for o in &view.monsters {
+        if let Some(region) = region
+            && let Some(m) = &o.monster
+            && !o.hidden
+            && o.sequence != 0xff
+            && !point_in_region(region, &world_frame, o.position)
+            && !sprite_mgr.unit_sequence_has_velocity_aligned(o.collection, o.sequence)
+            && (parasites.is_empty() || !parasites.iter().any(|(host, _)| *host == m.id))
+        {
+            if let Some(map) = map_media {
+                let [x, y, z] = o.world;
+                let pos = (x, y, z);
+                let mut tracked = sprite_mgr.unit_media.borrow_mut();
+                if tracked.get(&m.id).is_none_or(|p| p.position != pos) {
+                    let top = i32::from(m.bounds.top);
+                    let now = map.update_monster_media(
+                        tracked.get(&m.id).copied(),
+                        pos,
+                        top,
+                        m.definition_199,
+                    );
+                    tracked.insert(m.id, now);
+                }
+            }
+            continue;
+        }
+        let Some(mut draw) = object_draw(o, &object_frame, &view_rows) else {
+            continue;
+        };
+        if let Some(m) = &o.monster {
+            let Some(own) = draw.own.as_mut() else {
+                continue;
             };
-            let Some(unit) = view.unit(m.id) else {
-                return;
-            };
+            if m.outer_ring {
+                if !draw.whole {
+                    own.tint[3] *= OUTER_RING_OPACITY;
+                }
+                if let Some(r) = draw.reflection.as_mut() {
+                    r.tint[3] *= OUTER_RING_OPACITY;
+                }
+            }
+        }
+        instances.extend(draw.copy);
+        instances.extend(draw.own);
+        if let Some(m) = &o.monster
+            && let Some(unit) = view.unit(m.id)
+        {
             let outer_ring = m.outer_ring;
-            for (_, p) in parasites.iter().filter(|(host, _)| *host == unit.id) {
-                let start = out.len();
-                crate::object_sprites::push_object_instances_with_rows(
-                    p,
-                    &object_frame,
-                    &view_rows,
-                    out,
-                );
-                let mut i = start;
-                while i < out.len() {
-                    if out[i].flags & mandrake_view::billboard::BILLBOARD_FLAG_REFLECTION != 0 {
-                        out.remove(i);
-                    } else {
-                        if outer_ring {
-                            out[i].tint[3] *= OUTER_RING_OPACITY;
+            if !parasites.is_empty() {
+                for (_, p) in parasites.iter().filter(|(host, _)| *host == unit.id) {
+                    let start = instances.len();
+                    crate::object_sprites::push_object_instances_with_rows(
+                        p,
+                        &object_frame,
+                        &view_rows,
+                        instances,
+                    );
+                    let mut i = start;
+                    while i < instances.len() {
+                        if instances[i].flags & mandrake_view::billboard::BILLBOARD_FLAG_REFLECTION
+                            != 0
+                        {
+                            instances.remove(i);
+                        } else {
+                            if outer_ring {
+                                instances[i].tint[3] *= OUTER_RING_OPACITY;
+                            }
+                            i += 1;
                         }
-                        i += 1;
                     }
                 }
             }
             if let Some(colors) = &sprite_mgr.interface_colors
                 && let Some(visual) = sprite_mgr.unit_visuals.get(&unit.archetype)
                 && let Some(overlay) =
-                    unit_overlay(&view.game, unit, visual, sprite_mgr, iface, whole)
+                    unit_overlay(&view.game, unit, visual, sprite_mgr, iface, draw.whole)
             {
-                out.extend(unit_selection_overlays(
+                instances.extend(unit_selection_overlays(
                     unit,
                     drawn_point(o, &ClientRules::MYTH2, view.tick as i32),
                     visual,
@@ -157,12 +386,11 @@ pub(crate) fn generate_unit_billboards_with_fire(
                     overlay,
                 ));
             }
-        },
-        &mut instances,
-    );
+        }
+        instances.extend(draw.reflection);
+    }
 
-    let world_frame =
-        mandrake_view::model_surfaces::WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height);
+    let mut shadow_slot = 0usize;
     for object in &view.objects {
         let seen = animator.other_object_visibility(
             object.flags,
@@ -172,18 +400,35 @@ pub(crate) fn generate_unit_billboards_with_fire(
         if seen.is_some_and(|v| !v.drawn) {
             continue;
         }
-        let obj_shadow = object_shadow(mesh_tag, object, &projectile_frame);
+        let obj_shadow = match shadow_cache.as_deref_mut() {
+            Some(cache) => {
+                const OBJECT_FLAG_NO_OVERLAY: u32 = 0x20_0000;
+                let skip =
+                    object.flags & (OBJECT_FLAG_NO_OVERLAY | media::OBJECT_FLAG_MEDIA_SURFACE) != 0
+                        || object.hidden
+                        || object.sequence == 0xff
+                        || (projectile_frame.stopped && object.kind == ObjectKind::Projectile);
+                if skip {
+                    None
+                } else {
+                    let s =
+                        cache.projectile_shadow(shadow_slot, mesh_tag, object, &projectile_frame);
+                    shadow_slot += 1;
+                    s
+                }
+            }
+            None => object_shadow(mesh_tag, object, &projectile_frame),
+        };
         let is_lighten = obj_shadow
             .as_ref()
             .is_some_and(|s| s.overlay().mode == mandrake_view::landscape::OverlayMode::Lighten);
         shadows.extend(obj_shadow);
         if let Some(region) = region
-            && !point_in_region(
-                region,
-                &world_frame,
-                drawn_point(object, &ClientRules::MYTH2, projectile_frame.tick),
-            )
-            && drawn_at_point(object, &object_frame)
+            && !point_in_region(region, &world_frame, object.position)
+            && (!sprite_mgr
+                .corpse_sprites
+                .sequence_has_velocity_aligned(object.collection, object.sequence)
+                || drawn_at_point(object, &object_frame))
         {
             continue;
         }
@@ -192,7 +437,7 @@ pub(crate) fn generate_unit_billboards_with_fire(
             object,
             &object_frame,
             &view_rows,
-            &mut instances,
+            instances,
         );
         if fire_enhanced {
             let fire_flag = crate::fire_fx::classify_drawn_object(
@@ -215,7 +460,7 @@ pub(crate) fn generate_unit_billboards_with_fire(
             }
         }
         if object.flags & media::OBJECT_FLAG_MEDIA_SURFACE != 0
-            && let Some(map) = sprite_mgr.scenery_objects.media.as_deref()
+            && let Some(map) = map_media
         {
             let surface = media::MapMedia::surface_effect_instance(
                 &instances[start..],
@@ -242,7 +487,9 @@ pub(crate) fn generate_unit_billboards_with_fire(
         }
     }
 
-    (instances, shadows)
+    if let Some(cache) = shadow_cache {
+        cache.finish_frame(monster_slot, shadow_slot);
+    }
 }
 
 fn object_frame_overlays(
@@ -361,6 +608,25 @@ pub(crate) fn object_shadow(
     {
         return None;
     }
+    let bob_height = if view.flags & 0x800 == 0 && view.flags & 0x1020 != 0x1020 {
+        0
+    } else {
+        bob_offset(
+            view.flags,
+            view.object,
+            frame.tick,
+            &mandrake_math::engine::trig_tables().cosine,
+        )
+    };
+    projectile_shadow_uncached(mesh_tag, view, frame, bob_height)
+}
+
+fn projectile_shadow_uncached(
+    mesh_tag: &MeshTag,
+    view: &DrawnObject,
+    frame: &corpse::ProjectileFrame<'_>,
+    bob_height: i32,
+) -> Option<ObjectShadow> {
     let sprite_mgr = frame.sprite_mgr;
     let sequence = sprite_mgr
         .corpse_sprites
@@ -393,12 +659,6 @@ pub(crate) fn object_shadow(
     )?;
     let (mode, count, period) = view.transfer;
     let phase = fade_ratio(count, period).unwrap_or(0) as i16;
-    let bob_height = bob_offset(
-        view.flags,
-        view.object,
-        frame.tick,
-        &mandrake_math::engine::trig_tables().cosine,
-    );
     placed_shadow(
         mesh_tag,
         &shadow,
@@ -458,4 +718,46 @@ pub(crate) fn drawn_monster_sprite(
     let frame = frame.objects();
     let rows = EngineViewRows::from_camera_axes(frame.axes.0, frame.axes.1, frame.axes.2);
     object_draw(o, &frame, &rows)?.own
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use mandrake_common::FourCC;
+
+    #[test]
+    fn shadow_cache_keys_invalidate_on_movement_turn_scale_and_context_change() {
+        let base = MonsterShadowKey {
+            collection: FourCC::new(*b"unit"),
+            sequence: 1,
+            frame: 0,
+            view: 0,
+            facing: 0x1000,
+            scale: 0x100,
+            flags: 0,
+            world: [1000, 2000, 0],
+            top: 256,
+        };
+        assert_ne!(
+            base,
+            MonsterShadowKey {
+                world: [1024, 2000, 0],
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            MonsterShadowKey {
+                facing: 0x2000,
+                ..base
+            }
+        );
+        assert_ne!(base, MonsterShadowKey { frame: 1, ..base });
+
+        let mut cache = UnitShadowCache::default();
+        cache.prev_monsters.push((base, None));
+        cache.prev_monsters.push((base, None));
+        cache.finish_frame(1, 0);
+        assert_eq!(cache.prev_monsters.len(), 1);
+    }
 }

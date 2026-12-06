@@ -14,6 +14,7 @@ use crate::overlays::{
     BrushCursorOverlay, GridOverlayKind, MarkerDisplayMode, TERRAIN_TYPES, ViewportDisplayOptions,
 };
 use crate::scene::{BallisticMeshScene, SceneStats, load_ballistic_helper_archive};
+use crate::theme::BallisticPalette;
 use crate::undo::MeshSyncScope;
 
 pub const MAX_GPU_RENDER_INTERVAL: Duration = Duration::from_nanos(16_666_667);
@@ -167,7 +168,6 @@ pub struct MeshViewport {
     active_key: Option<(TagKey, u64)>,
     pub camera: EditorCamera,
     pub options: ViewportDisplayOptions,
-    pub show_metadata_drawer: bool,
     last_frame: Option<Instant>,
     last_gpu_render: Option<Instant>,
     last_water_tick: Option<Instant>,
@@ -210,7 +210,6 @@ impl MeshViewport {
                 far: 600.0,
             },
             options: ViewportDisplayOptions::default(),
-            show_metadata_drawer: false,
             last_frame: None,
             last_gpu_render: None,
             last_water_tick: None,
@@ -229,6 +228,12 @@ impl MeshViewport {
 
     pub fn has_gpu(&self) -> bool {
         self.wgpu_state.is_some()
+    }
+
+    pub fn poll_wgpu_device(&self) {
+        if let Some(state) = self.wgpu_state.as_ref() {
+            let _ = state.device.poll(wgpu::PollType::Poll);
+        }
     }
 
     pub fn last_canvas_rect(&self) -> Option<Rect> {
@@ -593,14 +598,14 @@ impl MeshViewport {
             if ui.button("Reset Camera").clicked() {
                 self.reset_camera();
             }
-            ui.toggle_value(&mut self.show_metadata_drawer, "Mesh Details");
         });
     }
 
     pub fn render_terrain_type_legend(ui: &mut egui::Ui) {
+        let palette = BallisticPalette::for_ui(ui);
         egui::Frame::new()
-            .fill(Color32::from_rgb(24, 27, 34))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(48, 53, 66)))
+            .fill(palette.legend_bg)
+            .stroke(Stroke::new(1.0, palette.legend_border))
             .corner_radius(CornerRadius::same(4))
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
@@ -617,10 +622,16 @@ impl MeshViewport {
                             let (rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                             ui.painter().rect_filled(rect, 2.0, c);
+                            ui.painter().rect_stroke(
+                                rect,
+                                2.0,
+                                Stroke::new(1.0, palette.panel_border),
+                                egui::StrokeKind::Inside,
+                            );
                             ui.label(
                                 RichText::new(format!("{}:{}", info.index, info.name))
                                     .small()
-                                    .color(Color32::from_rgb(198, 206, 220)),
+                                    .color(palette.secondary_text),
                             );
                         });
                     }
@@ -640,6 +651,7 @@ impl MeshViewport {
         hover_info: Option<&str>,
     ) -> Option<(Rect, egui::Response)> {
         let ctx = ui.ctx().clone();
+        let palette = BallisticPalette::for_ui(ui);
 
         let avail = ui.available_size();
         let desired = Vec2::new(avail.x.max(64.0), (avail.y - 26.0).max(64.0));
@@ -647,12 +659,11 @@ impl MeshViewport {
         if let Some(err) = &self.last_error {
             let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
             self.last_canvas_rect = Some(rect);
-            ui.painter()
-                .rect_filled(rect, 4.0, Color32::from_rgb(46, 26, 28));
+            ui.painter().rect_filled(rect, 4.0, palette.error_banner_bg);
             ui.painter().rect_stroke(
                 rect,
                 4.0,
-                Stroke::new(1.0, Color32::from_rgb(142, 58, 62)),
+                Stroke::new(1.0, palette.error_banner_border),
                 egui::StrokeKind::Inside,
             );
             ui.painter().text(
@@ -660,7 +671,7 @@ impl MeshViewport {
                 egui::Align2::CENTER_CENTER,
                 err,
                 egui::FontId::proportional(14.0),
-                Color32::from_rgb(255, 210, 210),
+                palette.error_banner_text,
             );
             return None;
         }
@@ -824,9 +835,13 @@ impl MeshViewport {
                     self.elapsed_sec,
                 );
                 state.queue.submit(Some(encoder.finish()));
+                let submitted_at = Instant::now();
 
                 if let Some(prev) = self.last_gpu_render {
-                    let render_dt = now.saturating_duration_since(prev).as_secs_f32().max(0.001);
+                    let render_dt = submitted_at
+                        .saturating_duration_since(prev)
+                        .as_secs_f32()
+                        .max(0.001);
                     let inst_fps = (1.0 / render_dt).min(60.0);
                     self.smoothed_fps = if self.smoothed_fps <= 1.0 {
                         inst_fps
@@ -834,7 +849,7 @@ impl MeshViewport {
                         self.smoothed_fps * 0.85 + inst_fps * 0.15
                     };
                 }
-                self.last_gpu_render = Some(now);
+                self.last_gpu_render = Some(submitted_at);
                 self.last_rendered_camera = Some(cam_key);
                 self.last_rendered_options = Some(self.options);
                 self.viewport_dirty = false;
@@ -865,7 +880,7 @@ impl MeshViewport {
             ui.painter().rect_stroke(
                 rect,
                 0.0,
-                Stroke::new(1.0, Color32::from_rgb(52, 58, 72)),
+                Stroke::new(1.0, palette.viewport_border),
                 egui::StrokeKind::Inside,
             );
 
@@ -883,13 +898,13 @@ impl MeshViewport {
             }
         } else {
             ui.painter()
-                .rect_filled(rect, 4.0, Color32::from_rgb(16, 18, 24));
+                .rect_filled(rect, 4.0, palette.viewport_placeholder_bg);
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "3D Viewport Initializing...",
                 egui::FontId::proportional(15.0),
-                Color32::from_rgb(150, 160, 178),
+                palette.viewport_placeholder_text,
             );
         }
 
@@ -902,6 +917,7 @@ impl MeshViewport {
         let Some(scene) = self.scene.as_ref() else {
             return;
         };
+        let palette = BallisticPalette::for_ui(ui);
         let stats = scene.stats();
         let (col, row) = world_to_cell_coords(&scene.mesh().mesh, self.camera.target);
         let yaw_deg = self.camera.yaw.to_degrees().rem_euclid(360.0);
@@ -923,7 +939,7 @@ impl MeshViewport {
                 ))
                 .monospace()
                 .small()
-                .color(Color32::from_rgb(185, 198, 218)),
+                .color(palette.secondary_text),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
@@ -938,7 +954,7 @@ impl MeshViewport {
                         stats.local_lights
                     ))
                     .small()
-                    .color(Color32::from_rgb(154, 164, 182)),
+                    .color(palette.muted_text),
                 );
             });
         });

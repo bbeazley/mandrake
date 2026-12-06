@@ -851,20 +851,20 @@ impl M3GpuScene {
         mut main_target: Option<&mut Vec<VisibleModelEntry>>,
         mut shadow_target: Option<&mut Vec<VisibleModelEntry>>,
         dynamic_lpgrs: &mut Vec<DynamicBoneEffect>,
-    ) {
+    ) -> bool {
         if depth >= 4 {
-            return;
+            return false;
         }
         let Some(parent_cached) = self.skmd_cache.get(parent_skmd_idx) else {
-            return;
+            return false;
         };
         let Some(parent_part) = parent_cached.parts.get(parent_part_idx) else {
-            return;
+            return false;
         };
         let parent_scale = parent_part.prepared.part_scale();
         let pending: Vec<(FourCC, i16, [[f32; 4]; 4])> = if let Some(runtime) = runtime_attached {
             if runtime.is_empty() {
-                return;
+                return false;
             }
             match parent_pose_ref {
                 PoseBufferRef::Cached(parent_pose_key) => {
@@ -873,7 +873,7 @@ impl M3GpuScene {
                         .get(&parent_pose_key)
                         .map(|p| &p.all_bones)
                     else {
-                        return;
+                        return false;
                     };
                     runtime
                         .iter()
@@ -896,7 +896,7 @@ impl M3GpuScene {
             }
         } else {
             if parent_part.skmd_attachments.is_empty() {
-                return;
+                return false;
             }
             match parent_pose_ref {
                 PoseBufferRef::Cached(parent_pose_key) => {
@@ -905,7 +905,7 @@ impl M3GpuScene {
                         .get(&parent_pose_key)
                         .map(|p| &p.attach_bones)
                     else {
-                        return;
+                        return false;
                     };
                     parent_part
                         .skmd_attachments
@@ -933,6 +933,7 @@ impl M3GpuScene {
             }
         };
 
+        let mut uses_sim_tick = false;
         for (att_i, (child_id, child_req_part, bone_zup)) in pending.into_iter().enumerate() {
             let Some(child_skmd_idx) = self.ensure_skmd(
                 archive,
@@ -946,18 +947,22 @@ impl M3GpuScene {
                 continue;
             };
             let child_seed = seed.wrapping_mul(31).wrapping_add(att_i);
-            let (child_part_idx, child_scale, child_default_anim, child_frame, child_alpha_tested) = {
+            let (
+                child_part_idx,
+                child_scale,
+                child_default_anim,
+                child_frame,
+                child_alpha_tested,
+                child_animated,
+            ) = {
                 let child_cached = &self.skmd_cache[child_skmd_idx];
                 let child_part_idx = child_cached.pick_part_index(child_req_part, child_seed);
                 let child_scale = child_cached
                     .parts
                     .get(child_part_idx)
                     .map_or(1.0, |p| p.prepared.part_scale());
-                let child_frame = if child_cached.default_frame_count > 1 {
-                    sim_tick as usize
-                } else {
-                    0
-                };
+                let child_animated = child_cached.default_frame_count > 1;
+                let child_frame = if child_animated { sim_tick as usize } else { 0 };
                 let child_alpha_tested = child_cached
                     .parts
                     .get(child_part_idx)
@@ -968,8 +973,10 @@ impl M3GpuScene {
                     child_cached.default_anim,
                     child_frame,
                     child_alpha_tested,
+                    child_animated,
                 )
             };
+            uses_sim_tick |= child_animated;
             let child_pose_ref = PoseBufferRef::Cached(self.ensure_cached_pose(
                 device,
                 child_skmd_idx,
@@ -1025,7 +1032,7 @@ impl M3GpuScene {
                 dynamic_lpgrs,
             );
 
-            self.emit_attached_skmds(
+            uses_sim_tick |= self.emit_attached_skmds(
                 device,
                 queue,
                 archive,
@@ -1049,5 +1056,6 @@ impl M3GpuScene {
                 dynamic_lpgrs,
             );
         }
+        uses_sim_tick
     }
 }

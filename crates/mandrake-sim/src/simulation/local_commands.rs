@@ -130,6 +130,27 @@ impl Simulation {
         self.local_commands.push(QueuedCommand::PickUp(command));
     }
 
+    pub fn queue_local_inventory(&mut self, mut command: LocalInventory) {
+        let max = if self.engine.formation_globals.gameplay_version <= game_options::GAMEPLAY_1_3 {
+            0x1e
+        } else {
+            0x7e
+        };
+        command.unit_ids.truncate(max);
+        self.local_commands.push(QueuedCommand::Inventory(command));
+    }
+
+    pub fn queue_local_inventory_drop(&mut self, mut command: LocalInventoryDrop) {
+        let max = if self.engine.formation_globals.gameplay_version <= game_options::GAMEPLAY_1_3 {
+            0x1e
+        } else {
+            0x7e
+        };
+        command.unit_ids.truncate(max);
+        self.local_commands
+            .push(QueuedCommand::InventoryDrop(command));
+    }
+
     pub fn could_pick_up(&self, unit_ids: &[u32], index: i32) -> Option<i16> {
         let w = &self.engine;
         if unit_ids.is_empty() {

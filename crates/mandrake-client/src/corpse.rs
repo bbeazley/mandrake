@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mandrake_common::FourCC;
 use mandrake_sim::flight::Stain;
+use mandrake_tag::collection::INSTANCE_FLAG_VELOCITY_ALIGNED;
 use mandrake_tag::{
     CollectionTag, ProjectileDefinition, ProjectileGroupDefinition, TagArchive,
     view_for_relative_angle,
@@ -13,7 +14,7 @@ use mandrake_view::projectile::{fade_ratio, transfer_transparency};
 use crate::object_sprites::ObjectFrame;
 #[cfg(all(test, feature = "slow-tests"))]
 use crate::object_sprites::{DrawnObject, object_instances};
-use crate::sprite_manager::{ClientSpriteManager, sequence_frame_visuals};
+use crate::sprite_manager::{ClientSpriteManager, SpriteAtlasBuilder, sequence_frame_visuals_into};
 use crate::unit_anim::SequenceVisual;
 use mandrake_tag::MarkerEntry;
 
@@ -23,12 +24,19 @@ const MAX_DEPTH: usize = 4;
 
 #[derive(Default)]
 pub struct CorpseSprites {
-    pub sequences: BTreeMap<(FourCC, u8), SequenceVisual>,
-    pub instance_flags: BTreeMap<(FourCC, u8), Vec<u32>>,
+    pub sequences: HashMap<(FourCC, u8), SequenceVisual>,
+    pub instance_flags: HashMap<(FourCC, u8), Vec<u32>>,
+    pub velocity_aligned_sequences: HashSet<(FourCC, u8)>,
     pub stains: BTreeMap<(FourCC, i16), StainSequence>,
 }
 
 impl CorpseSprites {
+    pub(crate) fn sequence_has_velocity_aligned(&self, collection: FourCC, sequence: u8) -> bool {
+        !self.velocity_aligned_sequences.is_empty()
+            && self
+                .velocity_aligned_sequences
+                .contains(&(collection, sequence))
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert_sequence(
         &mut self,
@@ -36,9 +44,7 @@ impl CorpseSprites {
         coll: &CollectionTag,
         sequence: u8,
         object_bounds: &mut crate::object_bounds::SequenceBoundsTable<'_>,
-        images: &mut Vec<image::RgbaImage>,
-        offsets: &mut Vec<(i16, i16)>,
-        atlas_of: &mut BTreeMap<(FourCC, usize), usize>,
+        atlas: &mut SpriteAtlasBuilder,
     ) {
         if self.sequences.contains_key(&(coll_id, sequence)) {
             return;
@@ -47,20 +53,22 @@ impl CorpseSprites {
             return;
         };
         let (nv, nf) = (usize::from(seq.num_views), usize::from(seq.frames_per_view));
-        self.instance_flags.insert(
-            (coll_id, sequence),
-            (0..nv * nf)
-                .map(|i| coll.instance_flags(usize::from(sequence), i / nf.max(1), i % nf.max(1)))
-                .collect(),
-        );
-        let frames = sequence_frame_visuals(
+        let flags: Vec<u32> = (0..nv * nf)
+            .map(|i| coll.instance_flags(usize::from(sequence), i / nf.max(1), i % nf.max(1)))
+            .collect();
+        if flags
+            .iter()
+            .any(|&f| f & INSTANCE_FLAG_VELOCITY_ALIGNED != 0)
+        {
+            self.velocity_aligned_sequences.insert((coll_id, sequence));
+        }
+        self.instance_flags.insert((coll_id, sequence), flags);
+        let frames = sequence_frame_visuals_into(
             coll_id,
             coll,
             &seq,
             mandrake_view::selection::OBJECT_SCALE_ONE as u16,
-            images,
-            offsets,
-            atlas_of,
+            atlas,
         );
         self.sequences.insert(
             (coll_id, sequence),
@@ -147,6 +155,7 @@ impl DeathGroupTags for RawTags<'_> {
 pub struct EngineDeathGroups<'a> {
     pub roots: Vec<FourCC>,
     catalog: &'a mandrake_sim::projectile_groups::ProjectileCatalog,
+    scenery: &'a [mandrake_sim::engine_rng::EngineScenery],
 }
 
 impl<'a> EngineDeathGroups<'a> {
@@ -168,6 +177,7 @@ impl<'a> EngineDeathGroups<'a> {
         Self {
             roots,
             catalog: &world.catalog,
+            scenery: &world.scenery,
         }
     }
 }
@@ -175,6 +185,10 @@ impl<'a> EngineDeathGroups<'a> {
 impl<'a> EngineDeathGroups<'a> {
     pub fn catalog(&self) -> &'a mandrake_sim::projectile_groups::ProjectileCatalog {
         self.catalog
+    }
+
+    pub fn scenery(&self) -> &'a [mandrake_sim::engine_rng::EngineScenery] {
+        self.scenery
     }
 }
 
@@ -281,15 +295,13 @@ fn walk_projectile(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn load_corpse_sprites(
+pub(crate) fn load_corpse_sprites(
     archive: &TagArchive,
     roots: &[FourCC],
     engine: Option<&EngineDeathGroups<'_>>,
     object_bounds: &mut crate::object_bounds::SequenceBoundsTable<'_>,
     get_collection: &mut dyn FnMut(FourCC) -> Option<std::sync::Arc<CollectionTag>>,
-    images: &mut Vec<image::RgbaImage>,
-    offsets: &mut Vec<(i16, i16)>,
-    atlas_of: &mut BTreeMap<(FourCC, usize), usize>,
+    atlas: &mut SpriteAtlasBuilder,
 ) -> CorpseSprites {
     let lookup = |kind: [u8; 4], id: FourCC| {
         let e = archive.find_tag_by_id(FourCC::new(kind), id)?;
@@ -318,15 +330,7 @@ pub fn load_corpse_sprites(
         let Some(coll) = get_collection(coll_id) else {
             continue;
         };
-        sprites.insert_sequence(
-            coll_id,
-            &coll,
-            sequence,
-            object_bounds,
-            images,
-            offsets,
-            atlas_of,
-        );
+        sprites.insert_sequence(coll_id, &coll, sequence, object_bounds, atlas);
     }
     tracing::info!(
         "Projectile sprites: {} sequences and {} stain sequences loaded ({} death groups)",

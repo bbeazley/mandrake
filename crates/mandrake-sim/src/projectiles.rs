@@ -140,6 +140,20 @@ impl FlightTerrain {
         i32::from(self.corner(cx, cy).1)
     }
 
+    pub fn move_may_touch_media(&self, x: i32, y: i32, vx: i16, vy: i16) -> bool {
+        if self.width <= 0 || self.height <= 0 {
+            return false;
+        }
+        let max_x = self.width * 512 - MAP_EDGE;
+        let max_y = self.height * 512 - MAP_EDGE;
+        if max_x <= MAP_EDGE || max_y <= MAP_EDGE {
+            return true;
+        }
+        let nx = (x + i32::from(vx)).clamp(MAP_EDGE, max_x - 1);
+        let ny = (y + i32::from(vy)).clamp(MAP_EDGE, max_y - 1);
+        self.cell_flags(nx, ny) & 0x1800 != 0
+    }
+
     pub fn flat(width: i32, height: i32, h: i16) -> Self {
         Self::new(width, height, vec![(h, h, 0); (width * height) as usize])
     }
@@ -2337,5 +2351,21 @@ mod tests {
         let _ = p
             .update(&def, &[], &terrain, CollisionObjects::NONE, 7, &mut world)
             .unwrap();
+    }
+
+    #[test]
+    fn move_may_touch_media_matches_cell_flags() {
+        let mut cells = vec![(0i16, 0i16, 0u16); 16 * 16];
+        cells[5 * 16 + 4].2 = 0x0800;
+        cells[7 * 16 + 9].2 = 0x1000;
+        cells[16 + 1].2 = 0x0800;
+        let terrain = FlightTerrain::new(16, 16, cells);
+
+        assert!(!terrain.move_may_touch_media(2 * 512 + 100, 2 * 512 + 100, 50, -30));
+        assert!(terrain.move_may_touch_media(4 * 512 + 10, 5 * 512 + 10, 20, 20));
+        assert!(terrain.move_may_touch_media(3 * 512 + 450, 5 * 512 + 100, 100, 0));
+        assert!(terrain.move_may_touch_media(9 * 512 + 100, 7 * 512 + 100, 0, 0));
+        assert!(terrain.move_may_touch_media(200, 200, -500, -500));
+        assert!(!FlightTerrain::default().move_may_touch_media(100, 100, 10, 10));
     }
 }

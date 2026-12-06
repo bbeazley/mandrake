@@ -277,6 +277,182 @@ pub(super) fn update_hud_units_interpolated(
     );
 }
 
+fn update_hud_unit_ring_positions(
+    units: &mut [M3HudUnit],
+    mesh: &mandrake_tag::mesh::MeshTag,
+    prev_snapshot: Option<&M3SimSnapshot>,
+    snapshot: &M3SimSnapshot,
+    alpha: f32,
+    show_all_status_bars: bool,
+) {
+    let interp_prev = if alpha < 0.9999 { prev_snapshot } else { None };
+    let a = alpha.clamp(0.0, 1.0);
+    for (u, m) in units.iter_mut().zip(
+        snapshot
+            .monsters
+            .iter()
+            .filter(|m| m.active && !monster_is_hidden_submerged_enemy(m)),
+    ) {
+        let show_status = show_all_status_bars && u.team == 0 && u.health_fraction > 0.0;
+        if !(u.selected || u.hovered || show_status) {
+            continue;
+        }
+        let prev_m = interp_prev.and_then(|ps| {
+            ps.monsters
+                .get(m.monster_index)
+                .filter(|pm| pm.monster_id == m.monster_id && pm.object_index == m.object_index)
+        });
+        let (world_pos, smooth) = interpolate_fixed_pos(
+            mesh,
+            prev_m.map(|p| (p.x, p.y, p.z)),
+            (m.x, m.y, m.z),
+            alpha,
+        );
+        u.world_pos = world_pos;
+        u.cell_pos = if smooth && let Some(pm) = prev_m {
+            let ix = pm.x as f32 + m.x.saturating_sub(pm.x) as f32 * a;
+            let iy = pm.y as f32 + m.y.saturating_sub(pm.y) as f32 * a;
+            (ix / 512.0, iy / 512.0)
+        } else {
+            (m.x as f32 / 512.0, m.y as f32 / 512.0)
+        };
+    }
+}
+
+#[derive(Default)]
+pub(super) struct M3HudUnitsSyncCache {
+    snapshot_key: Option<(u64, u32, usize, usize, Option<u32>)>,
+    status_bar_active_alive: Option<(usize, usize)>,
+    selected: Vec<i16>,
+    hovered: Option<i16>,
+    ring_alpha_bits: Option<u32>,
+    show_all_status_bars: bool,
+    #[cfg(test)]
+    pub(super) full_rebuilds: u64,
+    #[cfg(test)]
+    pub(super) ring_interp_updates: u64,
+}
+
+impl M3HudUnitsSyncCache {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sync(
+        &mut self,
+        hud_state: &mut M3HudState,
+        mesh: &mandrake_tag::mesh::MeshTag,
+        snapshot_rev: u64,
+        prev_snapshot: Option<&M3SimSnapshot>,
+        snapshot: &M3SimSnapshot,
+        alpha: f32,
+        selected: &[i16],
+        selected_scratch: &mut std::collections::HashSet<i16>,
+        hovered: Option<i16>,
+        show_all_status_bars: bool,
+    ) {
+        let snap_key = (
+            snapshot_rev,
+            snapshot.tick,
+            snapshot.monsters.as_ptr() as usize,
+            snapshot.monsters.len(),
+            prev_snapshot.map(|ps| ps.tick),
+        );
+        let status_bar_active_alive = show_all_status_bars.then(|| {
+            snapshot
+                .monsters
+                .iter()
+                .fold((0usize, 0usize), |(a, l), m| {
+                    (a + usize::from(m.active), l + usize::from(m.alive))
+                })
+        });
+        let needs_ring_interp = prev_snapshot.is_some()
+            && alpha < 0.9999
+            && (!selected.is_empty() || hovered.is_some() || show_all_status_bars);
+        let base_changed = self.snapshot_key != Some(snap_key)
+            || (show_all_status_bars && self.status_bar_active_alive != status_bar_active_alive)
+            || self.selected.as_slice() != selected
+            || self.hovered != hovered;
+
+        if base_changed {
+            update_hud_units_interpolated_with_set(
+                &mut hud_state.units,
+                mesh,
+                None,
+                snapshot,
+                1.0,
+                selected,
+                selected_scratch,
+                hovered,
+            );
+            if needs_ring_interp {
+                update_hud_unit_ring_positions(
+                    &mut hud_state.units,
+                    mesh,
+                    prev_snapshot,
+                    snapshot,
+                    alpha,
+                    show_all_status_bars,
+                );
+            }
+            hud_state.units_rev = hud_state.units_rev.wrapping_add(1).max(1);
+            self.snapshot_key = Some(snap_key);
+            self.status_bar_active_alive = status_bar_active_alive;
+            self.selected.clear();
+            self.selected.extend_from_slice(selected);
+            self.hovered = hovered;
+            self.ring_alpha_bits = needs_ring_interp.then(|| alpha.to_bits());
+            self.show_all_status_bars = show_all_status_bars;
+            #[cfg(test)]
+            {
+                self.full_rebuilds = self.full_rebuilds.wrapping_add(1);
+            }
+        } else if needs_ring_interp {
+            let alpha_bits = alpha.to_bits();
+            if self.ring_alpha_bits != Some(alpha_bits)
+                || self.show_all_status_bars != show_all_status_bars
+            {
+                if self.show_all_status_bars && !show_all_status_bars {
+                    update_hud_unit_ring_positions(
+                        &mut hud_state.units,
+                        mesh,
+                        None,
+                        snapshot,
+                        1.0,
+                        true,
+                    );
+                }
+                update_hud_unit_ring_positions(
+                    &mut hud_state.units,
+                    mesh,
+                    prev_snapshot,
+                    snapshot,
+                    alpha,
+                    show_all_status_bars,
+                );
+                self.ring_alpha_bits = Some(alpha_bits);
+                self.show_all_status_bars = show_all_status_bars;
+                #[cfg(test)]
+                {
+                    self.ring_interp_updates = self.ring_interp_updates.wrapping_add(1);
+                }
+            }
+        } else if self.ring_alpha_bits.is_some() {
+            update_hud_unit_ring_positions(
+                &mut hud_state.units,
+                mesh,
+                None,
+                snapshot,
+                1.0,
+                show_all_status_bars || self.show_all_status_bars,
+            );
+            self.ring_alpha_bits = None;
+            self.show_all_status_bars = show_all_status_bars;
+            #[cfg(test)]
+            {
+                self.ring_interp_updates = self.ring_interp_updates.wrapping_add(1);
+            }
+        }
+    }
+}
+
 pub(super) fn hud_units_from_snapshot(
     mesh: &mandrake_tag::mesh::MeshTag,
     snapshot: &M3SimSnapshot,
@@ -1149,6 +1325,136 @@ mod tests {
             team_tracker.poll_voice(5 + M3_CASUALTY_COALESCE_TICKS),
             Some(M3_GAME_SOUND_CASUALTY)
         );
+    }
+
+    #[test]
+    fn hud_units_sync_cache_gates_sub_tick_rebuilds_and_interpolates_active_rings() {
+        let map = test_map();
+        let mesh = map.mesh.mesh;
+        let mut prev_a = make_monster(1, 10 * 512, 20 * 512, 0, true, *b"warr");
+        prev_a.monster_index = 0;
+        prev_a.object_index = 0;
+        let mut prev_b = make_monster(2, 30 * 512, 40 * 512, 0, true, *b"arch");
+        prev_b.monster_index = 1;
+        prev_b.object_index = 1;
+        let mut prev_snap = test_snapshot(vec![prev_a, prev_b]);
+        prev_snap.tick = 10;
+
+        let mut cur_a = make_monster(1, 12 * 512, 20 * 512, 0, true, *b"warr");
+        cur_a.monster_index = 0;
+        cur_a.object_index = 0;
+        let mut cur_b = make_monster(2, 32 * 512, 40 * 512, 0, true, *b"arch");
+        cur_b.monster_index = 1;
+        cur_b.object_index = 1;
+        let mut cur_snap = test_snapshot(vec![cur_a, cur_b]);
+        cur_snap.tick = 11;
+
+        let mut hud_state = M3HudState::default();
+        let mut cache = M3HudUnitsSyncCache::default();
+        let mut scratch = std::collections::HashSet::new();
+
+        cache.sync(
+            &mut hud_state,
+            &mesh,
+            1,
+            Some(&prev_snap),
+            &cur_snap,
+            0.25,
+            &[],
+            &mut scratch,
+            None,
+            false,
+        );
+        assert_eq!(cache.full_rebuilds, 1);
+        assert_eq!(cache.ring_interp_updates, 0);
+        assert_eq!(hud_state.units_rev, 1);
+        assert!((hud_state.units[0].cell_pos.0 - 12.0).abs() < 1e-4);
+
+        for alpha in [0.5, 0.75, 0.9] {
+            cache.sync(
+                &mut hud_state,
+                &mesh,
+                1,
+                Some(&prev_snap),
+                &cur_snap,
+                alpha,
+                &[],
+                &mut scratch,
+                None,
+                false,
+            );
+        }
+        assert_eq!(cache.full_rebuilds, 1);
+        assert_eq!(cache.ring_interp_updates, 0);
+        assert_eq!(hud_state.units_rev, 1);
+
+        cache.sync(
+            &mut hud_state,
+            &mesh,
+            1,
+            Some(&prev_snap),
+            &cur_snap,
+            0.25,
+            &[1],
+            &mut scratch,
+            None,
+            false,
+        );
+        assert_eq!(cache.full_rebuilds, 2);
+        assert_eq!(hud_state.units_rev, 2);
+        assert!(hud_state.units[0].selected);
+        assert!((hud_state.units[0].cell_pos.0 - 10.5).abs() < 1e-4);
+        assert!((hud_state.units[1].cell_pos.0 - 32.0).abs() < 1e-4);
+
+        cache.sync(
+            &mut hud_state,
+            &mesh,
+            1,
+            Some(&prev_snap),
+            &cur_snap,
+            0.75,
+            &[1],
+            &mut scratch,
+            None,
+            false,
+        );
+        assert_eq!(cache.full_rebuilds, 2);
+        assert_eq!(cache.ring_interp_updates, 1);
+        assert_eq!(hud_state.units_rev, 2);
+        assert!((hud_state.units[0].cell_pos.0 - 11.5).abs() < 1e-4);
+        assert!((hud_state.units[1].cell_pos.0 - 32.0).abs() < 1e-4);
+
+        cache.sync(
+            &mut hud_state,
+            &mesh,
+            1,
+            Some(&prev_snap),
+            &cur_snap,
+            1.0,
+            &[1],
+            &mut scratch,
+            None,
+            false,
+        );
+        assert_eq!(cache.full_rebuilds, 2);
+        assert_eq!(cache.ring_interp_updates, 2);
+        assert!((hud_state.units[0].cell_pos.0 - 12.0).abs() < 1e-4);
+
+        cur_snap.tick = 12;
+        cache.sync(
+            &mut hud_state,
+            &mesh,
+            2,
+            Some(&prev_snap),
+            &cur_snap,
+            0.5,
+            &[1],
+            &mut scratch,
+            None,
+            false,
+        );
+        assert_eq!(cache.full_rebuilds, 3);
+        assert_eq!(hud_state.units_rev, 3);
     }
 
     #[test]

@@ -114,6 +114,7 @@ pub struct Console {
     pub life: i32,
     pub cap: usize,
     teams: Vec<bool>,
+    transient: Vec<bool>,
     cached_teams: Vec<bool>,
     revision: u64,
 }
@@ -127,6 +128,7 @@ impl Console {
             life,
             cap,
             teams: Vec::new(),
+            transient: Vec::new(),
             cached_teams: Vec::new(),
             revision: 0,
         }
@@ -163,6 +165,50 @@ impl Console {
         self.teams.get(k).copied().unwrap_or(false)
     }
 
+    pub fn is_transient_line(&self, k: usize) -> bool {
+        self.transient.get(k).copied().unwrap_or(false)
+    }
+
+    pub fn cputs_transient(&mut self, prefix: &[u8], text: &[u8], now: i32) {
+        let text = &text[..text.iter().position(|&b| b == 0).unwrap_or(text.len())];
+        if text.len() + 1 > CONSOLE_TEXT_LIMIT {
+            return;
+        }
+        if self.is_transient_line(0)
+            && let Some(first) = self.lines.first()
+            && first.player == -1
+            && first.stamp == now
+            && first.text == text
+        {
+            return;
+        }
+        if let Some(pos) = self.lines.iter().enumerate().position(|(i, l)| {
+            self.is_transient_line(i) && l.player == -1 && l.text.starts_with(prefix)
+        }) {
+            self.lines.remove(pos);
+            self.teams.remove(pos);
+            self.transient.remove(pos);
+        }
+        while !self.lines.is_empty()
+            && (text.len() + self.text_bytes() > CONSOLE_TEXT_LIMIT || self.lines.len() >= self.cap)
+        {
+            self.lines.pop();
+            self.teams.truncate(self.lines.len());
+            self.transient.truncate(self.lines.len());
+        }
+        self.lines.insert(
+            0,
+            ConsoleLine {
+                player: -1,
+                stamp: now,
+                text: text.to_vec(),
+            },
+        );
+        self.teams.insert(0, false);
+        self.transient.insert(0, true);
+        self.revision += 1;
+    }
+
     pub fn cputs_line(&mut self, player: i16, text: &[u8], team: bool, now: i32) {
         let text = &text[..text.iter().position(|&b| b == 0).unwrap_or(text.len())];
         while !self.lines.is_empty()
@@ -170,6 +216,7 @@ impl Console {
         {
             self.lines.pop();
             self.teams.truncate(self.lines.len());
+            self.transient.truncate(self.lines.len());
         }
         if text.len() + 1 > CONSOLE_TEXT_LIMIT {
             return;
@@ -193,6 +240,7 @@ impl Console {
             },
         );
         self.teams.insert(0, team);
+        self.transient.insert(0, false);
         self.revision += 1;
     }
 
@@ -204,6 +252,7 @@ impl Console {
         {
             self.lines.truncate(k);
             self.teams.truncate(k);
+            self.transient.truncate(k);
             self.revision += 1;
         }
     }
@@ -264,6 +313,7 @@ pub fn displayed_rows(console: &Console, tags: &PromptTags, band_width: i32) -> 
     rows(
         console.lines(),
         |k| console.is_team_line(k),
+        |k| console.is_transient_line(k),
         tags,
         band_width,
     )
@@ -272,22 +322,31 @@ pub fn displayed_rows(console: &Console, tags: &PromptTags, band_width: i32) -> 
 fn rows(
     lines: &[ConsoleLine],
     team: impl Fn(usize) -> bool,
+    transient: impl Fn(usize) -> bool,
     tags: &PromptTags,
     band_width: i32,
 ) -> Vec<ShownLine> {
-    let mut texts: Vec<ShownLine> = Vec::new();
+    let mut texts: Vec<(ShownLine, bool)> = Vec::new();
     for (k, line) in lines.iter().enumerate().rev() {
-        if line.player != -1 {
-            texts.push(ShownLine {
-                player: line.player,
-                team: team(k),
-                stamp: line.stamp,
-                text: line.text.clone(),
-            });
+        let is_transient = transient(k);
+        if line.player != -1 || is_transient {
+            texts.push((
+                ShownLine {
+                    player: line.player,
+                    team: team(k),
+                    stamp: line.stamp,
+                    text: line.text.clone(),
+                },
+                is_transient,
+            ));
             continue;
         }
-        match texts.iter_mut().rev().find(|t| t.player == -1) {
-            Some(t) if t.stamp == line.stamp && !ends_sentence(&t.text) => {
+        match texts
+            .iter_mut()
+            .rev()
+            .find(|(t, tr)| t.player == -1 && !*tr)
+        {
+            Some((t, _)) if t.stamp == line.stamp && !ends_sentence(&t.text) => {
                 let end = t
                     .text
                     .iter()
@@ -297,17 +356,20 @@ fn rows(
                 t.text.push(b' ');
                 t.text.extend_from_slice(&line.text);
             }
-            _ => texts.push(ShownLine {
-                player: -1,
-                team: false,
-                stamp: line.stamp,
-                text: line.text.clone(),
-            }),
+            _ => texts.push((
+                ShownLine {
+                    player: -1,
+                    team: false,
+                    stamp: line.stamp,
+                    text: line.text.clone(),
+                },
+                false,
+            )),
         }
     }
     let mut shown: Vec<ShownLine> = texts
         .into_iter()
-        .flat_map(|row| {
+        .flat_map(|(row, _)| {
             if row.player != -1 {
                 return vec![row];
             }
@@ -790,5 +852,25 @@ mod tests {
         assert_eq!(line_band(frame, 0, true), Rect::new(686, 0, 706, 1024));
         let frame = Rect::new(64, 0, 2128, 3840);
         assert_eq!(line_band(frame, 0, false), Rect::new(2108, 0, 2128, 3840));
+    }
+
+    #[test]
+    fn transient_lines_replace_in_place_and_skip_cache() {
+        let mut c = Console::for_mode(1);
+        c.cputs(-1, b"Narrator line.", 10);
+        c.cputs_transient(b"Sound Volume: ", b"Sound Volume: 90%", 12);
+        assert_eq!(c.lines().len(), 2);
+        assert_eq!(c.lines()[0].text, b"Sound Volume: 90%");
+        assert_eq!(c.cached().len(), 1);
+        assert_eq!(c.cached()[0].text, b"Narrator line.");
+
+        c.cputs_transient(b"Sound Volume: ", b"Sound Volume: 80%", 15);
+        assert_eq!(c.lines().len(), 2);
+        assert_eq!(c.lines()[0].text, b"Sound Volume: 80%");
+        assert_eq!(c.lines()[0].stamp, 15);
+        assert_eq!(c.cached().len(), 1);
+
+        c.expire(15 + c.life + LINE_FADE);
+        assert!(c.lines().is_empty());
     }
 }

@@ -577,6 +577,7 @@ pub(crate) struct TflNetWindow {
     pub(crate) names: Vec<String>,
     film_path: Option<std::path::PathBuf>,
     film_written: bool,
+    oos_reported: usize,
     loaded: bool,
     stopped: Option<String>,
     script_every: Option<u32>,
@@ -611,6 +612,7 @@ impl TflNetWindow {
             names,
             film_path,
             film_written: false,
+            oos_reported: 0,
             loaded: false,
             stopped: None,
             script_every,
@@ -774,6 +776,17 @@ impl TflNetWindow {
         };
         let tick = sim.tick;
         self.tick = tick;
+        if self.play.net.out_of_sync.len() > self.oos_reported {
+            self.oos_reported = self.play.net.out_of_sync.len();
+            crate::crash_report::record_sim_stop(
+                "out_of_sync",
+                &format!(
+                    "TFL network game out of sync at tick {tick} ({} mismatch(es))",
+                    self.oos_reported
+                ),
+                self.film_path.as_deref(),
+            );
+        }
         if news.host_lost && !self.play.ended {
             println!("The host is gone.");
             out.host_lost = true;

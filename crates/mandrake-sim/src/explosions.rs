@@ -60,13 +60,13 @@ struct ScanObject {
 
 #[derive(Debug, Clone, Copy)]
 enum ScanScope {
-    #[cfg_attr(not(feature = "identity-checks"), expect(dead_code))]
+    #[cfg_attr(not(any(feature = "identity-checks", test)), expect(dead_code))]
     All,
     Cells {
         x: (i32, i32),
         y: (i32, i32),
     },
-    #[cfg_attr(not(feature = "identity-checks"), expect(dead_code))]
+    #[cfg_attr(not(any(feature = "identity-checks", test)), expect(dead_code))]
     Cell(i32, i32),
     One(VictimObject),
 }
@@ -99,10 +99,26 @@ impl ScanScope {
 struct AreaObjects {
     x: (i32, i32),
     y: (i32, i32),
-    cells: Option<Vec<Vec<ScanObject>>>,
+    built: bool,
+    items: Vec<ScanObject>,
+    offsets: Vec<u32>,
 }
 
 impl AreaObjects {
+    fn new(x: (i32, i32), y: (i32, i32)) -> Self {
+        Self {
+            x,
+            y,
+            built: false,
+            items: Vec::new(),
+            offsets: Vec::new(),
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.built = false;
+    }
+
     fn cell(
         &mut self,
         sim: &Simulation,
@@ -113,18 +129,32 @@ impl AreaObjects {
         let ((x0, x1), (y0, y1)) = (self.x, self.y);
         let width = (x1 - x0) as usize;
         let at = |cx: i32, cy: i32| (cy - y0) as usize * width + (cx - x0) as usize;
-        let cells = self.cells.get_or_insert_with(|| {
-            let mut cells = vec![Vec::new(); width * (y1 - y0 + 1) as usize];
+        if !self.built {
+            let cell_count = width * (y1 - y0 + 1) as usize;
             let scope = ScanScope::Cells {
                 x: (x0, x1),
                 y: (y0, y1),
             };
-            for o in sim.scan_objects(source, scope) {
-                cells[at(o.position[0] >> 9, o.position[1] >> 9)].push(o);
+            self.items.clear();
+            sim.scan_objects_into(source, scope, &mut self.items);
+            self.items.sort_by_key(|o| {
+                (
+                    at(o.position[0] >> 9, o.position[1] >> 9),
+                    std::cmp::Reverse(o.link),
+                )
+            });
+            self.offsets.clear();
+            self.offsets.resize(cell_count + 1, 0);
+            for o in &self.items {
+                self.offsets[at(o.position[0] >> 9, o.position[1] >> 9) + 1] += 1;
             }
-            cells
-        });
-        &cells[at(x, y)]
+            for k in 0..cell_count {
+                self.offsets[k + 1] += self.offsets[k];
+            }
+            self.built = true;
+        }
+        let k = at(x, y);
+        &self.items[self.offsets[k] as usize..self.offsets[k + 1] as usize]
     }
 }
 
@@ -787,36 +817,56 @@ impl Simulation {
     }
 
     fn scan_objects(&self, source: Option<ExplosionSource>, scope: ScanScope) -> Vec<ScanObject> {
-        let out = self.scan_objects_in(source, scope);
-        #[cfg(feature = "identity-checks")]
-        assert_eq!(
-            out,
-            self.scan_objects_in(source, ScanScope::All)
-                .into_iter()
-                .filter(|o| scope.keeps(o.object, o.position))
-                .collect::<Vec<_>>()
-        );
+        let mut out = Vec::new();
+        self.scan_objects_into(source, scope, &mut out);
         out
+    }
+
+    fn scan_objects_into(
+        &self,
+        source: Option<ExplosionSource>,
+        scope: ScanScope,
+        out: &mut Vec<ScanObject>,
+    ) {
+        self.scan_objects_in(source, scope, out);
+        #[cfg(feature = "identity-checks")]
+        {
+            let mut expected = Vec::new();
+            self.scan_objects_in(source, ScanScope::All, &mut expected);
+            expected.retain(|o| scope.keeps(o.object, o.position));
+            assert_eq!(out.as_slice(), expected.as_slice());
+        }
     }
 
     fn scan_objects_in(
         &self,
         source: Option<ExplosionSource>,
         scope: ScanScope,
-    ) -> Vec<ScanObject> {
-        let mut out = Vec::new();
+        out: &mut Vec<ScanObject>,
+    ) {
         let held = &self.combat.flight.detonating_records;
-        let mut seen: Vec<u32> = Vec::new();
+        let mut seen: [u32; 8] = [0; 8];
+        let mut seen_len = 0usize;
+        let mut seen_overflow: Vec<u32> = Vec::new();
         let flights = &self.combat.flight.flights;
         let held = held
             .iter()
             .filter(|s| flights.iter().all(|p| p.id != s.id))
             .copied();
         for s in source.into_iter().chain(held) {
-            if seen.contains(&s.id) || !scope.keeps(VictimObject::Flight(s.id), s.position) {
+            if !scope.keeps(VictimObject::Flight(s.id), s.position) {
                 continue;
             }
-            seen.push(s.id);
+            let already = seen[..seen_len].contains(&s.id) || seen_overflow.contains(&s.id);
+            if already {
+                continue;
+            }
+            if seen_len < seen.len() {
+                seen[seen_len] = s.id;
+                seen_len += 1;
+            } else {
+                seen_overflow.push(s.id);
+            }
             let catalog = &self.engine.catalog;
             let undamaged = catalog
                 .projectiles
@@ -838,49 +888,13 @@ impl Simulation {
             ScanScope::One(o) => Some(o),
             _ => None,
         };
-        let first_map: Option<crate::entities::UnitIdMap<usize>> = match scope {
-            ScanScope::All | ScanScope::Cells { .. } => {
-                let mut first: crate::entities::UnitIdMap<usize> = Default::default();
-                for (i, m) in self.engine.monsters.iter().enumerate() {
-                    if let Some(key) = m.unit_key() {
-                        first.entry(key).or_insert(i);
-                    }
-                }
-                Some(first)
-            }
-            _ => None,
-        };
-        let first = |id: u32| -> Option<usize> {
-            match &first_map {
-                Some(map) => map.get(&id).copied(),
-                None => self
-                    .engine
-                    .monsters
-                    .iter()
-                    .position(|m| m.unit_key() == Some(id)),
-            }
-        };
-        let units: Box<dyn Iterator<Item = (&u32, &crate::entities::UnitEntity)>> = match one {
-            Some(VictimObject::Unit(id)) => Box::new(self.units.get_key_value(&id).into_iter()),
-            Some(_) => Box::new(std::iter::empty()),
-            None => Box::new(self.units.iter()),
-        };
-        for (id, u) in units {
-            if !scope.kind(VictimObject::Unit(*id)) {
-                continue;
-            }
-            let (x, y) = match u.engine.as_ref() {
-                Some(m) => (m.x, m.y),
-                None => self.world_to_command_point(u.position),
-            };
-            if !scope.cell(x, y) {
-                continue;
-            }
-            let Some(m) = first(*id).map(|i| &self.engine.monsters[i]) else {
-                continue;
-            };
+        let push_unit = |out: &mut Vec<ScanObject>,
+                         id: u32,
+                         x: i32,
+                         y: i32,
+                         m: &crate::engine_rng::EngineMonster| {
             out.push(ScanObject {
-                object: VictimObject::Unit(*id),
+                object: VictimObject::Unit(id),
                 index: m.object.index,
                 identifier: m.object.identifier,
                 kind: 2,
@@ -889,37 +903,183 @@ impl Simulation {
                 undamaged: false,
                 link: m.cell_link,
             });
+        };
+        match one {
+            Some(VictimObject::Unit(id)) => {
+                if let Some(u) = self.units.get(&id) {
+                    let (x, y) = match u.engine.as_ref() {
+                        Some(m) => (m.x, m.y),
+                        None => self.world_to_command_point(u.position),
+                    };
+                    if let Some(m) = self
+                        .engine
+                        .monsters
+                        .iter()
+                        .find(|m| m.unit_key() == Some(id))
+                    {
+                        push_unit(out, id, x, y, m);
+                    }
+                }
+            }
+            Some(_) => {}
+            None => {
+                let mut matched_units: [(u32, i32, i32); 8] = [(0, 0, 0); 8];
+                let mut matched_len = 0usize;
+                let mut matched_overflow: Vec<(u32, i32, i32)> = Vec::new();
+                for (&id, u) in &self.units {
+                    let (x, y) = match u.engine.as_ref() {
+                        Some(m) => (m.x, m.y),
+                        None => self.world_to_command_point(u.position),
+                    };
+                    if !scope.cell(x, y) {
+                        continue;
+                    }
+                    if matched_len < matched_units.len() {
+                        matched_units[matched_len] = (id, x, y);
+                        matched_len += 1;
+                    } else {
+                        matched_overflow.push((id, x, y));
+                    }
+                }
+                if matched_len > 0 {
+                    if matched_overflow.is_empty() && matched_len <= 4 {
+                        for &(id, x, y) in &matched_units[..matched_len] {
+                            if let Some(m) = self
+                                .engine
+                                .monsters
+                                .iter()
+                                .find(|m| m.unit_key() == Some(id))
+                            {
+                                push_unit(out, id, x, y, m);
+                            }
+                        }
+                    } else {
+                        thread_local! {
+                            static FIRST_MONSTER: std::cell::RefCell<crate::entities::UnitIdMap<usize>> =
+                                std::cell::RefCell::new(Default::default());
+                        }
+                        FIRST_MONSTER.with(|cell| {
+                            let mut fallback;
+                            let mut borrowed = cell.try_borrow_mut().ok();
+                            let first = match borrowed.as_mut() {
+                                Some(m) => &mut **m,
+                                None => {
+                                    fallback = Default::default();
+                                    &mut fallback
+                                }
+                            };
+                            first.clear();
+                            for (i, m) in self.engine.monsters.iter().enumerate() {
+                                if let Some(key) = m.unit_key() {
+                                    first.entry(key).or_insert(i);
+                                }
+                            }
+                            for &(id, x, y) in matched_units[..matched_len]
+                                .iter()
+                                .chain(matched_overflow.iter())
+                            {
+                                if let Some(&i) = first.get(&id) {
+                                    push_unit(out, id, x, y, &self.engine.monsters[i]);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
         }
         let w = &self.engine;
-        let scenery: Box<dyn Iterator<Item = (usize, &crate::engine_rng::EngineScenery)>> =
-            match one {
-                Some(VictimObject::Scenery(i)) => {
-                    Box::new(w.scenery.get(i).map(|sc| (i, sc)).into_iter())
+        let push_scenery =
+            |out: &mut Vec<ScanObject>, i: usize, sc: &crate::engine_rng::EngineScenery| {
+                let o = &sc.object;
+                if sc.deleted || !matches!(o.kind, 1 | 4 | crate::flags::OBJECT_KIND_FLAG) {
+                    return;
                 }
-                Some(_) => Box::new(std::iter::empty()),
-                None => Box::new(w.scenery.iter().enumerate()),
+                let Some(d) = self.combat.flight.scenery_damage.get(&o.index) else {
+                    return;
+                };
+                out.push(ScanObject {
+                    object: VictimObject::Scenery(i),
+                    index: o.index,
+                    identifier: o.identifier,
+                    kind: o.kind,
+                    position: [sc.position.0, sc.position.1, o.z],
+                    flags: o.flags | if o.no_shape { 0x200 } else { 0 },
+                    undamaged: d.object_flags & 0x40 != 0,
+                    link: sc.cell_link,
+                });
             };
-        for (i, sc) in scenery {
-            let o = &sc.object;
-            if sc.deleted
-                || !matches!(o.kind, 1 | 4 | crate::flags::OBJECT_KIND_FLAG)
-                || !scope.keeps(VictimObject::Scenery(i), [sc.position.0, sc.position.1, 0])
-            {
-                continue;
+        match scope {
+            ScanScope::One(VictimObject::Scenery(i)) => {
+                if let Some(sc) = w.scenery.get(i) {
+                    push_scenery(out, i, sc);
+                }
             }
-            let Some(d) = self.combat.flight.scenery_damage.get(&o.index) else {
-                continue;
-            };
-            out.push(ScanObject {
-                object: VictimObject::Scenery(i),
-                index: o.index,
-                identifier: o.identifier,
-                kind: o.kind,
-                position: [sc.position.0, sc.position.1, o.z],
-                flags: o.flags | if o.no_shape { 0x200 } else { 0 },
-                undamaged: d.object_flags & 0x40 != 0,
-                link: sc.cell_link,
-            });
+            ScanScope::One(_) => {}
+            ScanScope::Cell(cx, cy) => {
+                let sc_index = w.scenery_index.of(&w.scenery);
+                let cell_items = sc_index.cell(cx, cy);
+                if !cell_items.is_empty() {
+                    thread_local! {
+                        static SC_SCRATCH: std::cell::RefCell<Vec<u32>> =
+                            const { std::cell::RefCell::new(Vec::new()) };
+                    }
+                    SC_SCRATCH.with(|cell| {
+                        let mut fallback;
+                        let mut borrowed = cell.try_borrow_mut().ok();
+                        let idxs = match borrowed.as_mut() {
+                            Some(v) => &mut **v,
+                            None => {
+                                fallback = Vec::new();
+                                &mut fallback
+                            }
+                        };
+                        idxs.clear();
+                        idxs.extend_from_slice(cell_items);
+                        idxs.sort_unstable();
+                        for &idx in idxs.iter() {
+                            let i = idx as usize;
+                            push_scenery(out, i, &w.scenery[i]);
+                        }
+                    });
+                }
+            }
+            ScanScope::Cells {
+                x: (x0, x1),
+                y: (y0, y1),
+            } => {
+                let sc_index = w.scenery_index.of(&w.scenery);
+                thread_local! {
+                    static SC_BOX_SCRATCH: std::cell::RefCell<Vec<u32>> =
+                        const { std::cell::RefCell::new(Vec::new()) };
+                }
+                SC_BOX_SCRATCH.with(|cell| {
+                    let mut fallback;
+                    let mut borrowed = cell.try_borrow_mut().ok();
+                    let idxs = match borrowed.as_mut() {
+                        Some(v) => &mut **v,
+                        None => {
+                            fallback = Vec::new();
+                            &mut fallback
+                        }
+                    };
+                    idxs.clear();
+                    for cy in y0..=y1 {
+                        for cx in x0..x1 {
+                            idxs.extend_from_slice(sc_index.cell(cx, cy));
+                        }
+                    }
+                    idxs.sort_unstable();
+                    for &idx in idxs.iter() {
+                        let i = idx as usize;
+                        push_scenery(out, i, &w.scenery[i]);
+                    }
+                });
+            }
+            ScanScope::All => {
+                for (i, sc) in w.scenery.iter().enumerate() {
+                    push_scenery(out, i, sc);
+                }
+            }
         }
         let undamaged = |definition: FourCC| {
             w.catalog
@@ -999,7 +1159,6 @@ impl Simulation {
                 link: p.cell_link,
             });
         }
-        out
     }
 
     fn in_scan(o: &ScanObject, damage: &DamageDefinition, mask: u32, owner: u32) -> bool {
@@ -1041,11 +1200,7 @@ impl Simulation {
             return Ok(None);
         }
         self.combat.flight.area_scans += 1;
-        let mut objects = AreaObjects {
-            x: (x0, x1),
-            y: (y0, y1),
-            cells: None,
-        };
+        let mut objects = AreaObjects::new((x0, x1), (y0, y1));
         let r = (|| {
             for y in y0..=y1 {
                 for x in x0..x1 {
@@ -1087,26 +1242,31 @@ impl Simulation {
         objects: &mut AreaObjects,
     ) -> Result<(), Unmodelled> {
         let damage = *damage;
-        let read = |sim: &Self, objects: &mut AreaObjects, below: u64| {
-            let mut cell: Vec<ScanObject> = objects
-                .cell(sim, source, x, y)
-                .iter()
-                .filter(|o| o.link < below)
-                .copied()
-                .collect();
+        let read = |sim: &Self, objects: &mut AreaObjects, below: u64| -> Vec<ScanObject> {
+            let slice = objects.cell(sim, source, x, y);
+            let cell: Vec<ScanObject> = if below == u64::MAX {
+                slice.to_vec()
+            } else {
+                slice.iter().filter(|o| o.link < below).copied().collect()
+            };
             #[cfg(feature = "identity-checks")]
-            assert_eq!(
-                cell,
-                sim.scan_objects(source, ScanScope::Cell(x, y))
+            {
+                let mut expected: Vec<ScanObject> = sim
+                    .scan_objects(source, ScanScope::Cell(x, y))
                     .into_iter()
-                    .filter(|o| o.position[0] >> 9 == x
-                        && o.position[1] >> 9 == y
-                        && o.link < below)
-                    .collect::<Vec<_>>()
-            );
-            cell.sort_by_key(|o| std::cmp::Reverse(o.link));
+                    .filter(|o| {
+                        o.position[0] >> 9 == x && o.position[1] >> 9 == y && o.link < below
+                    })
+                    .collect();
+                expected.sort_by_key(|o| std::cmp::Reverse(o.link));
+                assert_eq!(cell, expected);
+            }
             cell
         };
+        let first_slice = objects.cell(self, source, x, y);
+        if first_slice.is_empty() {
+            return Ok(());
+        }
         let mut cell = read(self, objects, u64::MAX);
         let mut at = 0;
         while at < cell.len() {
@@ -1143,7 +1303,7 @@ impl Simulation {
                 scale: area_scale(d, radius),
                 site: draw_site::DAMAGE_AMOUNT,
             };
-            objects.cells = None;
+            objects.invalidate();
             if let Some(g) = self.object_hit(tick, o.object, &hit)? {
                 *started = Some(g);
             }
@@ -1258,6 +1418,47 @@ impl Simulation {
     }
 
     fn victim_now(&self, v: &Victim) -> Option<VictimObject> {
+        let fast = self.victim_now_fast(v);
+        #[cfg(feature = "identity-checks")]
+        assert_eq!(fast, self.victim_now_scan(v));
+        fast
+    }
+
+    fn victim_now_fast(&self, v: &Victim) -> Option<VictimObject> {
+        let w = &self.engine;
+        let same = |o: &crate::engine_rng::EngineObject| {
+            o.index == v.index && o.identifier == v.identifier
+        };
+        let in_use = |o: &crate::engine_rng::EngineObject, object| {
+            (same(o) && !o.no_shape).then_some(object)
+        };
+        match v.object {
+            VictimObject::Scenery(i) => {
+                if let Some(sc) = w.scenery.get(i)
+                    && !sc.deleted
+                    && same(&sc.object)
+                    && !sc.object.no_shape
+                {
+                    return Some(VictimObject::Scenery(i));
+                }
+            }
+            VictimObject::Unit(unit) => {
+                if let Some(u) = self.units.get(&unit)
+                    && let Some(idx) = u.engine.as_ref().and_then(|mv| mv.monster_index)
+                    && let Some(m) = w.monsters.get(idx)
+                    && m.identifier != 0
+                    && same(&m.object)
+                    && m.unit_key() == Some(unit)
+                {
+                    return in_use(&m.object, VictimObject::Unit(unit));
+                }
+            }
+            _ => {}
+        }
+        self.victim_now_scan(v)
+    }
+
+    fn victim_now_scan(&self, v: &Victim) -> Option<VictimObject> {
         let w = &self.engine;
         let same = |o: &crate::engine_rng::EngineObject| {
             o.index == v.index && o.identifier == v.identifier
@@ -1278,11 +1479,11 @@ impl Simulation {
             };
         }
         let flight = &self.combat.flight;
-        w.scenery
-            .iter()
-            .enumerate()
-            .filter(|(_, sc)| !sc.deleted)
-            .find_map(|(i, sc)| in_use(&sc.object, VictimObject::Scenery(i)))
+        let sc_index = w.scenery_index.of(&w.scenery);
+        sc_index
+            .of_object(v.index)
+            .filter(|&i| !w.scenery[i].deleted)
+            .find_map(|i| in_use(&w.scenery[i].object, VictimObject::Scenery(i)))
             .or_else(|| {
                 flight
                     .flights
@@ -1303,6 +1504,9 @@ impl Simulation {
     }
 
     pub(crate) fn update_explosions(&mut self, tick: u32) {
+        if self.combat.explosions.is_empty() {
+            return;
+        }
         let mut last = -1i16;
         while let Some(k) = self.combat.explosions.iter().position(|e| e.slot > last) {
             last = self.combat.explosions[k].slot;
@@ -2184,5 +2388,140 @@ mod tests {
         assert_eq!(explosion_scale(0x7fff, 1152), 0);
         assert_eq!(distance3d([0, 0, 0], [3, 4, 0]), 5);
         assert_eq!(distance3d([0, 0, 0], [0x8000, 0, 0]), 0x7fff);
+    }
+
+    #[test]
+    fn indexed_scan_and_victim_now_match_linear_reference() {
+        use crate::engine_rng::{EngineObject, EngineScenery};
+
+        let mut sim = Simulation::new(1);
+        let mut w = crate::collide::tests::world((2 * 512 + 100, 3 * 512 + 100), (9_000, 9_000));
+        w.mesh_cells = (16, 16);
+        w.monsters[0].identifier = 42;
+        w.monsters[0].object.index = 20;
+        w.monsters[0].object.identifier = 200;
+        w.monsters[0].cell_link = 500;
+
+        let make_sc =
+            |idx: i32, id: i16, pos: (i32, i32), link: u64, deleted: bool, no_shape: bool| {
+                let mut o = EngineObject::new(idx, FourCC::new(*b"test"));
+                o.identifier = id;
+                o.kind = 1;
+                o.no_shape = no_shape;
+                EngineScenery {
+                    marker: 0,
+                    identifier: id,
+                    first_draw: 0,
+                    object: o,
+                    position: pos,
+                    facing: 0,
+                    cell_link: link,
+                    deleted,
+                    scenery_flags: 0,
+                    projectile: None,
+                }
+            };
+        w.scenery = vec![
+            make_sc(10, 100, (2 * 512 + 50, 3 * 512 + 50), 100, false, false),
+            make_sc(11, 101, (2 * 512 + 200, 3 * 512 + 200), 200, true, false),
+            make_sc(12, 102, (3 * 512 + 50, 3 * 512 + 50), 300, false, true),
+            make_sc(13, 103, (8 * 512 + 50, 8 * 512 + 50), 400, false, false),
+        ];
+        for idx in 10..=13 {
+            sim.combat.flight.scenery_damage.insert(
+                idx,
+                SceneryDamage {
+                    flags: 0,
+                    destroyed_sequence: -1,
+                    damaged_group: None,
+                    destroyed_group: None,
+                    object_flags: 0,
+                    modifiers: [0x100; 9],
+                    threshold: 0,
+                    largest_scale: 0x100,
+                    model_permutation: 0,
+                },
+            );
+        }
+        sim.set_engine_world(w);
+
+        let mut unit = crate::entities::UnitEntity::new(
+            42,
+            FourCC::new(*b"warr"),
+            0,
+            mandrake_math::Vec3Fixed::ZERO,
+            mandrake_math::Fixed16::from_i32(100),
+            mandrake_math::Fixed16::ONE,
+        );
+        let mut mv = crate::collide::tests::mover((2 * 512 + 100, 3 * 512 + 100), (0, 0));
+        mv.monster_index = Some(0);
+        unit.engine = Some(mv);
+        sim.units.insert(42, unit);
+
+        let all = sim.scan_objects(None, ScanScope::All);
+        for scope in [
+            ScanScope::Cells {
+                x: (2, 4),
+                y: (3, 3),
+            },
+            ScanScope::Cell(2, 3),
+            ScanScope::One(VictimObject::Scenery(0)),
+            ScanScope::One(VictimObject::Scenery(1)),
+            ScanScope::One(VictimObject::Unit(42)),
+        ] {
+            let expected: Vec<ScanObject> = all
+                .iter()
+                .copied()
+                .filter(|o| scope.keeps(o.object, o.position))
+                .collect();
+            assert_eq!(sim.scan_objects(None, scope), expected);
+        }
+
+        for v in [
+            Victim {
+                object: VictimObject::Scenery(0),
+                index: 10,
+                identifier: 100,
+                kind: 1,
+                distance: 0,
+            },
+            Victim {
+                object: VictimObject::Scenery(1),
+                index: 11,
+                identifier: 101,
+                kind: 1,
+                distance: 0,
+            },
+            Victim {
+                object: VictimObject::Scenery(2),
+                index: 12,
+                identifier: 102,
+                kind: 1,
+                distance: 0,
+            },
+            Victim {
+                object: VictimObject::Scenery(0),
+                index: 10,
+                identifier: 999,
+                kind: 1,
+                distance: 0,
+            },
+            Victim {
+                object: VictimObject::Unit(42),
+                index: 20,
+                identifier: 200,
+                kind: 2,
+                distance: 0,
+            },
+            Victim {
+                object: VictimObject::Unit(42),
+                index: 20,
+                identifier: 999,
+                kind: 2,
+                distance: 0,
+            },
+        ] {
+            assert_eq!(sim.victim_now_fast(&v), sim.victim_now_scan(&v));
+        }
     }
 }

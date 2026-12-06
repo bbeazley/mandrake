@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use egui::{Color32, RichText};
+use egui::RichText;
 use mandrake_common::FourCC;
 use mandrake_tag::m3::{M3EditableMesh, M3MeshHeader};
 use mandrake_tag::mesh::MeshFog;
@@ -8,6 +8,7 @@ use mandrake_tag::mesh::MeshFog;
 use crate::catalog::TagCatalog;
 use crate::defaults::validate_fourcc_input;
 use crate::project::PluginProject;
+use crate::theme::BallisticPalette;
 
 pub const MESH_FLAG_DEFS: &[(u32, &str)] = &[
     (1 << 16, "Single Player Entry Point"),
@@ -337,9 +338,10 @@ pub fn render_mesh_header_window(
         .default_height(560.0)
         .resizable(true)
         .show(ctx, |ui| {
+            let palette = BallisticPalette::for_ui(ui);
             if read_only {
                 ui.colored_label(
-                    Color32::from_rgb(240, 196, 98),
+                    palette.status_warn_text,
                     "Read-only base/patch mesh. Copy the mesh into the active plugin to save changes.",
                 );
                 ui.add_space(4.0);
@@ -931,7 +933,7 @@ pub fn render_mesh_header_window(
                     action = MeshHeaderModalAction::Cancel;
                 }
                 if state.draft.dirty {
-                    ui.colored_label(Color32::from_rgb(245, 200, 90), "Unsaved changes");
+                    ui.colored_label(palette.status_warn_text, "Unsaved changes");
                 }
             });
         });

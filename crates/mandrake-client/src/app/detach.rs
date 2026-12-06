@@ -422,7 +422,6 @@ impl ClientApp {
             &monsters,
             hud.tags_lookup(),
             false,
-            &self.inventory_slot_overrides,
         )
     }
 
@@ -486,6 +485,15 @@ impl ClientApp {
     }
 
     pub(super) fn inventory_select_slot(&mut self, slot: i32, drop: bool, from_menu: bool) -> bool {
+        if self.selected_unit_ids.is_empty()
+            || self.selection_machine.looking()
+            || self.sim.engine.mode == 0
+        {
+            if from_menu {
+                self.clear_local_order_marks(true);
+            }
+            return false;
+        }
         let Some(inv) = self.selection_inventory() else {
             if from_menu {
                 self.clear_local_order_marks(true);
@@ -504,28 +512,58 @@ impl ClientApp {
         } else {
             true
         };
-        if changed && !drop {
-            let w = &self.sim.engine;
-            for &id in &self.selected_unit_ids {
-                if let Some(m) = w.monster_index_by_identifier(id as u16) {
-                    let carried = w.combat(m).carried;
-                    self.inventory_slot_overrides.insert(id, (carried, slot));
-                }
+        if changed {
+            let (projectile_definition, raw_slot) = if slot == command_bar::INVENTORY_SLOT_NONE {
+                (-1, -1)
+            } else {
+                let proj = inv.items[slot as usize].projectile;
+                let w = &self.sim.engine;
+                let def_idx = w.projectile_definition_index(proj);
+                let first_slot = self
+                    .selected_monsters()
+                    .into_iter()
+                    .next()
+                    .and_then(|m| {
+                        w.combat(m).inventory.objects().iter().position(|&o| {
+                            w.projectiles.iter().any(|p| {
+                                p.object.index == i32::from(o)
+                                    && p.object.kind == 4
+                                    && p.definition == proj
+                            })
+                        })
+                    })
+                    .map_or(-1, |k| k as i16);
+                (def_idx, first_slot)
+            };
+            let unit_ids = self.selected_unit_ids.clone();
+            if drop {
+                self.sim
+                    .queue_local_inventory_drop(mandrake_sim::LocalInventoryDrop {
+                        projectile_definition,
+                        slot: raw_slot,
+                        unit_ids,
+                    });
+                info!(
+                    "Inventory: queued drop for slot {slot} (def {projectile_definition}, raw slot {raw_slot}) on {} unit(s)",
+                    self.selected_unit_ids.len()
+                );
+            } else {
+                self.sim
+                    .queue_local_inventory(mandrake_sim::LocalInventory {
+                        projectile_definition,
+                        slot: raw_slot,
+                        unit_ids,
+                    });
+                info!(
+                    "Inventory: queued select for slot {slot} (def {projectile_definition}, raw slot {raw_slot}) on {} unit(s)",
+                    self.selected_unit_ids.len()
+                );
             }
-            info!(
-                "Inventory: selected slot {slot} for {} unit(s)",
-                self.selected_unit_ids.len()
-            );
-        } else if changed && drop {
-            info!(
-                "Inventory: drop requested for slot {slot} on {} unit(s)",
-                self.selected_unit_ids.len()
-            );
         }
         if from_menu {
             self.clear_local_order_marks(true);
             let at = self.menu_now();
-            if changed {
+            if changed && !drop {
                 self.detach_menu.set_inventory_eager_fade(slot, at);
             } else {
                 self.detach_menu.set(-1, at);
@@ -537,7 +575,7 @@ impl ClientApp {
         changed
     }
 
-    pub(super) fn inventory_number(&mut self, number: usize) -> bool {
+    pub(super) fn inventory_number(&mut self, number: usize, shift: bool) -> bool {
         if self.selection_mode() != command_bar::SELECTION_MODE_INVENTORY {
             return false;
         }
@@ -546,8 +584,36 @@ impl ClientApp {
         } else {
             number as i32
         };
-        self.inventory_select_slot(slot, false, true);
+        self.inventory_select_slot(slot, shift, true);
         true
+    }
+
+    pub(super) fn cycle_inventory(&mut self, up: bool) {
+        if self.selected_unit_ids.is_empty()
+            || self.selection_machine.looking()
+            || self.sim.engine.mode == 0
+        {
+            return;
+        }
+        let Some(inv) = self.selection_inventory() else {
+            return;
+        };
+        let count = inv.items.len() as i32 + 1;
+        let cur = if inv.active_unique >= command_bar::INVENTORY_SLOT_NONE {
+            inv.active_unique + 1
+        } else {
+            0
+        };
+        let next = if up {
+            (cur + count - 1) % count
+        } else {
+            (cur + 1) % count
+        };
+        let next_slot = next - 1;
+        if self.inventory_select_slot(next_slot, false, false) {
+            let at = self.menu_now();
+            self.detach_menu.set_inventory_eager_fade(next_slot, at);
+        }
     }
 }
 

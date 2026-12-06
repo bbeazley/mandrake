@@ -660,6 +660,16 @@ impl BallisticApp {
             return;
         }
 
+        if let Some((mesh_key, _)) = self.active_mesh_tab_info()
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+            && let Some(session) = self.mesh_sessions.get_mut(&mesh_key)
+            && session.map_actions_ui.pending_point_pick.is_some()
+        {
+            session.map_actions_ui.pending_point_pick = None;
+            self.status_message = "Cancelled map coordinate pick".to_owned();
+            return;
+        }
+
         if ctx.egui_wants_keyboard_input() {
             return;
         }

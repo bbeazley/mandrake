@@ -171,15 +171,16 @@ pub(crate) fn local_projectile_tags<'a>(
     move |group, id| crate::map_load::find_tag_data(small_archive, large_archive, *group, id, false)
 }
 
-pub(crate) fn local_projectile_overlays_from_surfaces(
+pub(crate) fn local_projectile_overlays_from_surfaces_into(
     surfaces: &[projectile_local::LocalSurface],
     sprite_mgr: &ClientSpriteManager,
     camera: &Camera,
     mesh_tag: &MeshTag,
-) -> Vec<ObjectShadow> {
+    out: &mut Vec<ObjectShadow>,
+) {
     let sprites = &sprite_mgr.local_projectile_sprites;
     if !sprites.has_overlays() || surfaces.is_empty() {
-        return Vec::new();
+        return;
     }
     let frame =
         mandrake_view::model_surfaces::WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height);
@@ -187,51 +188,93 @@ pub(crate) fn local_projectile_overlays_from_surfaces(
     let (right, up, forward) = camera.view_axes();
     let depth =
         mandrake_view::projectile::EngineViewRows::from_camera_axes(right, up, forward).depth;
-    sprites.overlays(surfaces, eye, depth)
+    sprites.overlays_into(surfaces, eye, depth, out);
 }
 
-pub(crate) fn local_surfaces_from(
+pub(crate) fn local_surfaces_from_into(
     local: &projectile_local::LocalProjectiles,
     sprite_mgr: &ClientSpriteManager,
     sim: &Simulation,
     (camera, mesh_tag): (&Camera, &MeshTag),
     region: Option<&mandrake_view::view_region::ViewRegion>,
     fraction: i32,
-) -> Vec<projectile_local::LocalSurface> {
+    out: &mut Vec<projectile_local::LocalSurface>,
+) {
     let frame =
         mandrake_view::model_surfaces::WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height);
     let eye = frame.to_engine(camera.eye_position()).map(|c| c as i32);
-    local_surfaces(local, sprite_mgr, sim, mesh_tag, region, fraction, eye)
+    local_surfaces_into(local, sprite_mgr, sim, mesh_tag, region, fraction, eye, out);
 }
 
-pub(crate) fn local_projectile_billboards_from_surfaces(
+pub(crate) fn local_non_mirror_surfaces_from_into(
+    local: &projectile_local::LocalProjectiles,
+    sprite_mgr: &ClientSpriteManager,
+    sim: &Simulation,
+    (camera, mesh_tag): (&Camera, &MeshTag),
+    region: Option<&mandrake_view::view_region::ViewRegion>,
+    fraction: i32,
+    out: &mut Vec<projectile_local::LocalSurface>,
+) {
+    let frame =
+        mandrake_view::model_surfaces::WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height);
+    let eye = frame.to_engine(camera.eye_position()).map(|c| c as i32);
+    with_local_surface_view(sprite_mgr, sim, mesh_tag, region, eye, |view| {
+        local.non_mirror_surfaces_into(fraction, view, out);
+    });
+}
+
+pub(crate) fn local_mirror_surfaces_from_into(
+    local: &projectile_local::LocalProjectiles,
+    sprite_mgr: &ClientSpriteManager,
+    sim: &Simulation,
+    (camera, mesh_tag): (&Camera, &MeshTag),
+    region: Option<&mandrake_view::view_region::ViewRegion>,
+    fraction: i32,
+    out: &mut Vec<projectile_local::LocalSurface>,
+) {
+    let frame =
+        mandrake_view::model_surfaces::WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height);
+    let eye = frame.to_engine(camera.eye_position()).map(|c| c as i32);
+    with_local_surface_view(sprite_mgr, sim, mesh_tag, region, eye, |view| {
+        local.mirror_surfaces_into(fraction, view, out);
+    });
+}
+
+pub(crate) fn local_projectile_billboards_from_surfaces_into(
     surfaces: &[projectile_local::LocalSurface],
     sprite_mgr: &ClientSpriteManager,
     camera: &Camera,
     mesh_tag: &MeshTag,
     fire_enhanced: bool,
-) -> Vec<BillboardInstance> {
+    out: &mut Vec<BillboardInstance>,
+) -> bool {
     if surfaces.is_empty() {
-        return Vec::new();
+        return false;
     }
     let frame =
         mandrake_view::model_surfaces::WorldFrame::new(mesh_tag.cell_width, mesh_tag.cell_height);
     let map = sprite_mgr.scenery_objects.media.as_deref();
-    sprite_mgr.local_projectile_sprites.instances_with_fire(
-        surfaces,
-        &sprite_mgr.atlas,
-        frame,
-        camera.view_axes(),
-        &|reference, base, permutation| sprite_mgr.permuted(Some(&reference), base, permutation),
-        (
-            map.map_or_else(Default::default, |m| m.global_tint),
-            &|core| map.map_or([0; 8], |m| m.reflection_tint(core)),
-        ),
-        fire_enhanced,
-    )
+    sprite_mgr
+        .local_projectile_sprites
+        .instances_with_fire_into(
+            surfaces,
+            &sprite_mgr.atlas,
+            frame,
+            camera.view_axes(),
+            &|reference, base, permutation| {
+                sprite_mgr.permuted(Some(&reference), base, permutation)
+            },
+            (
+                map.map_or_else(Default::default, |m| m.global_tint),
+                &|core| map.map_or([0; 8], |m| m.reflection_tint(core)),
+            ),
+            fire_enhanced,
+            out,
+        )
 }
 
-pub(crate) fn local_surfaces(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn local_surfaces_into(
     local: &projectile_local::LocalProjectiles,
     sprite_mgr: &ClientSpriteManager,
     sim: &Simulation,
@@ -239,7 +282,21 @@ pub(crate) fn local_surfaces(
     region: Option<&mandrake_view::view_region::ViewRegion>,
     fraction: i32,
     eye: [i32; 3],
-) -> Vec<projectile_local::LocalSurface> {
+    out: &mut Vec<projectile_local::LocalSurface>,
+) {
+    with_local_surface_view(sprite_mgr, sim, mesh_tag, region, eye, |view| {
+        local.surfaces_into(fraction, view, out);
+    });
+}
+
+fn with_local_surface_view(
+    sprite_mgr: &ClientSpriteManager,
+    sim: &Simulation,
+    mesh_tag: &MeshTag,
+    region: Option<&mandrake_view::view_region::ViewRegion>,
+    eye: [i32; 3],
+    f: impl FnOnce(&projectile_local::SurfaceView<'_>),
+) {
     let height = |x: i32, y: i32| sim.mesh_height_at(x, y);
     let map = sprite_mgr.scenery_objects.media.as_deref();
     let media_height = |x: i32, y: i32| {
@@ -262,18 +319,16 @@ pub(crate) fn local_surfaces(
                     .is_some_and(|c| c.flags & media::CELL_FLAG_REFLECTIVE != 0)
         })
     };
-    local.surfaces(
-        fraction,
-        &projectile_local::SurfaceView {
-            eye,
-            height: &height,
-            media_height: &media_height,
-            region,
-            media_transparency: map.map_or(0, |m| m.reflection_transparency),
-            reflective: &reflective,
-            mirrors: (&sim.engine.fire.groups),
-        },
-    )
+    let view = projectile_local::SurfaceView {
+        eye,
+        height: &height,
+        media_height: &media_height,
+        region,
+        media_transparency: map.map_or(0, |m| m.reflection_transparency),
+        reflective: &reflective,
+        mirrors: (&sim.engine.fire.groups),
+    };
+    f(&view);
 }
 
 pub(crate) fn load_particle_field(

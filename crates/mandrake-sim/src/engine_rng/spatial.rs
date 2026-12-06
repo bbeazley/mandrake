@@ -107,6 +107,9 @@ pub(crate) struct MonsterIndex {
     by_object: Vec<u16>,
     def_impassable: Vec<u32>,
     sort_scratch: Vec<(u64, std::cmp::Reverse<usize>)>,
+    pub(crate) flights_has_solid: bool,
+    pub(crate) dormant_has_solid: bool,
+    pub(crate) markers_has_solid: bool,
 }
 
 impl Clone for MonsterIndex {
@@ -295,6 +298,12 @@ impl MonsterIndex {
         let o = usize::try_from(index).ok()?;
         let &slot = self.by_object.get(o)?;
         (slot != MONSTER_INDEX_EMPTY).then_some(slot as usize)
+    }
+
+    pub(crate) fn mark_solid_dirty(&mut self) {
+        self.flights_has_solid = true;
+        self.dormant_has_solid = true;
+        self.markers_has_solid = true;
     }
 
     #[inline]
@@ -618,25 +627,34 @@ impl crate::pathfinding::ObstacleWorld for EngineWorld {
         for r in self.solid_copies() {
             mark(r.position);
         }
-        for p in &self.projectile_records {
-            if let Some(o) = p.shape.as_ref()
-                && !o.no_shape
-                && o.flags & 0x600 == 0x400
-            {
-                mark((p.object.x, p.object.y));
+        let scan_flights = !self.monster_index.active || self.monster_index.flights_has_solid;
+        let scan_dormant = !self.monster_index.active || self.monster_index.dormant_has_solid;
+        let scan_markers = !self.monster_index.active || self.monster_index.markers_has_solid;
+        if scan_flights {
+            for p in &self.projectile_records {
+                if let Some(o) = p.shape.as_ref()
+                    && !o.no_shape
+                    && o.flags & 0x600 == 0x400
+                {
+                    mark((p.object.x, p.object.y));
+                }
             }
         }
-        for d in &self.dormant_objects {
-            if !d.object.no_shape && d.object.flags & 0x600 == 0x400 {
-                mark((d.position[0], d.position[1]));
+        if scan_dormant {
+            for d in &self.dormant_objects {
+                if !d.object.no_shape && d.object.flags & 0x600 == 0x400 {
+                    mark((d.position[0], d.position[1]));
+                }
             }
         }
         for (_, o) in &self.solid_elsewhere {
             mark(o.position);
         }
-        for pr in &self.projectiles {
-            if !pr.object.no_shape && pr.object.flags & 0x600 == 0x400 {
-                mark(pr.position);
+        if scan_markers {
+            for pr in &self.projectiles {
+                if !pr.object.no_shape && pr.object.flags & 0x600 == 0x400 {
+                    mark(pr.position);
+                }
             }
         }
         cells
@@ -853,6 +871,14 @@ impl EngineWorld {
         };
         self.monster_index
             .build(w, h, &self.monsters, self.monster_definitions.len());
+        let solid = |o: &EngineObject| !o.no_shape && o.flags & 0x600 == 0x400;
+        self.monster_index.flights_has_solid = self
+            .projectile_records
+            .iter()
+            .any(|p| p.shape.as_ref().is_some_and(solid));
+        self.monster_index.dormant_has_solid =
+            self.dormant_objects.iter().any(|d| solid(&d.object));
+        self.monster_index.markers_has_solid = self.projectiles.iter().any(|pr| solid(&pr.object));
     }
 
     pub(crate) fn deactivate_monster_index(&mut self) {
@@ -1147,23 +1173,30 @@ impl EngineWorld {
             }
         };
         let solid = |o: &EngineObject| !o.no_shape && o.flags & 0x600 == 0x400;
-        for p in &self.projectile_records {
-            if let Some(o) = p.shape.as_ref()
-                && solid(o)
-                && let Some(k) = place((p.object.x, p.object.y))
-            {
-                let at = [p.object.x, p.object.y, p.object.z];
-                keyed.push((k, std::cmp::Reverse(p.cell_link), 3, moving.len()));
-                moving.push(Some(view(o, at, p.facing, p.index as i16, 3)));
+        let scan_flights = !self.monster_index.active || self.monster_index.flights_has_solid;
+        let scan_dormant = !self.monster_index.active || self.monster_index.dormant_has_solid;
+        let scan_markers = !self.monster_index.active || self.monster_index.markers_has_solid;
+        if scan_flights {
+            for p in &self.projectile_records {
+                if let Some(o) = p.shape.as_ref()
+                    && solid(o)
+                    && let Some(k) = place((p.object.x, p.object.y))
+                {
+                    let at = [p.object.x, p.object.y, p.object.z];
+                    keyed.push((k, std::cmp::Reverse(p.cell_link), 3, moving.len()));
+                    moving.push(Some(view(o, at, p.facing, p.index as i16, 3)));
+                }
             }
         }
-        for d in &self.dormant_objects {
-            let o = &d.object;
-            if solid(o)
-                && let Some(k) = place((d.position[0], d.position[1]))
-            {
-                keyed.push((k, std::cmp::Reverse(d.cell_link), 3, moving.len()));
-                moving.push(Some(view(o, d.position, d.facing, o.owner, o.kind)));
+        if scan_dormant {
+            for d in &self.dormant_objects {
+                let o = &d.object;
+                if solid(o)
+                    && let Some(k) = place((d.position[0], d.position[1]))
+                {
+                    keyed.push((k, std::cmp::Reverse(d.cell_link), 3, moving.len()));
+                    moving.push(Some(view(o, d.position, d.facing, o.owner, o.kind)));
+                }
             }
         }
         for &(link, o) in &self.solid_elsewhere {
@@ -1172,7 +1205,7 @@ impl EngineWorld {
                 moving.push(Some(o));
             }
         }
-        if include_resting {
+        if include_resting && scan_markers {
             for pr in &self.projectiles {
                 if solid(&pr.object)
                     && let Some(k) = place(pr.position)
@@ -1183,10 +1216,76 @@ impl EngineWorld {
             }
         }
         keyed.sort_unstable();
+        let mut last_coll: Option<(FourCC, &[SequenceHeader])> = None;
+        let mut headers_for = |c: FourCC| -> &[SequenceHeader] {
+            if let Some((k, h)) = last_coll
+                && k == c
+            {
+                return h;
+            }
+            let h = self.headers(c);
+            last_coll = Some((c, h));
+            h
+        };
         for &(k, _, kind, i) in keyed.iter() {
             cells[k].push(match kind {
-                0 => self.scenery_view(i),
-                1 => self.monster_object_view(i),
+                0 => {
+                    let sc = &self.scenery[i];
+                    let o = &sc.object;
+                    let (radius, low, high) =
+                        o.bounds(headers_for(o.collection)).unwrap_or((0, 0, 0));
+                    let mut flags = o.flags;
+                    if o.no_shape {
+                        flags |= 0x200;
+                    }
+                    crate::pathfinding::ObjectView {
+                        index: o.index as i16,
+                        identifier: 0,
+                        flags,
+                        position: sc.position,
+                        facing: sc.facing,
+                        radius,
+                        bounds_low: low,
+                        bounds_high: high,
+                        owner: o.owner,
+                        kind: o.kind,
+                        z: o.z,
+                    }
+                }
+                1 => {
+                    let m = &self.monsters[i];
+                    let def = &self.monster_definitions[m.definition];
+                    let o = &m.object;
+                    let (radius, low, high) =
+                        o.bounds(headers_for(o.collection)).unwrap_or((0, 0, 0));
+                    let mut flags = o.flags;
+                    if def.flags & 0x4000 != 0 {
+                        if matches!(m.mode, 4 | 5) {
+                            flags &= !0x400;
+                        } else {
+                            flags |= 0x400;
+                        }
+                    }
+                    if o.no_shape {
+                        flags |= 0x200;
+                    }
+                    if m.mirrored {
+                        flags |= 0x20000;
+                    }
+                    crate::pathfinding::ObjectView {
+                        index: o.index as i16,
+                        identifier: 0,
+                        flags,
+                        position: m.position,
+                        facing: m.facing,
+                        radius,
+                        bounds_low: low,
+                        bounds_high: high,
+                        owner: i as i16,
+                        kind: 2,
+                        z: o.z,
+                    }
+                }
                 2 => self.copy_view(&self.fade_records[i]),
                 _ => moving[i].take().expect("each once"),
             });

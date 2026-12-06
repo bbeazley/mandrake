@@ -46,7 +46,7 @@ Client:
 
 ## Crates
 
-Twenty-two crates in `crates/`, two tools in `tools/`. All are in one Cargo workspace, edition 2024,
+Twenty-three crates in `crates/`, two tools in `tools/`. All are in one Cargo workspace, edition 2024,
 licensed MIT OR Apache-2.0.
 
 ### Dependency graph
@@ -74,6 +74,7 @@ mandrake-dialogs    -> mandrake-common, mandrake-math, mandrake-tag, mandrake-vi
 mandrake-launcher   -> mandrake-common, mandrake-conf, mandrake-session, mandrake-tag
 mandrake-ballistic  -> mandrake-common, mandrake-m3-render, mandrake-render, mandrake-tag, mandrake-view
 mandrake-server     -> mandrake-common, mandrake-tag, mandrake-rec, mandrake-sim, mandrake-tfl-sim, mandrake-net, mandrake-session
+mandrake-reports    -> mandrake-common
 mandrake-client     -> mandrake-common, mandrake-conf, mandrake-math, mandrake-tag, mandrake-rec, mandrake-session, mandrake-net,
                        mandrake-sim, mandrake-tfl-sim, mandrake-m3-sim, mandrake-render, mandrake-m3-render,
                        mandrake-view, mandrake-audio, mandrake-dialogs, mandrake-smacker, mandrake-mov
@@ -100,7 +101,8 @@ and `world` types (including the presentation `LocalRandom`), `game_options`, Ma
 (`mac_roman`), the game-folder file system `VirtualFileSystem` with `NativeVfs` (disk) and `MemoryVfs`
 (the browser; accessed via `game_vfs()` / `set_game_vfs()`), data/user folder discovery (`data_dirs`,
 `user_dirs`, `legacy_config`), and native desktop helpers (`desktop`: OS file/folder/message dialogs,
-`open_in_os`, atomic `write_replacing`, `LaunchCommand`, `run_mandrake_blocking`, `BoundedTailBuffer`).
+`open_in_os`, atomic `write_replacing`, `LaunchCommand`, `run_mandrake_blocking`, `BoundedTailBuffer`),
+and the opt-in bug/crash reporting schema, PII redactor, and Proof-of-Work helpers (`report`).
 
 **mandrake-math**: deterministic math that gives the same bits on x86, ARM and wasm.
 - `Fixed16` is 16.16 fixed point.
@@ -238,7 +240,8 @@ simulation. It is a library (`mandrake_client::run`) with a native binary, `mand
 
 **mandrake-launcher**: the native `eframe`/`egui` pre-game launcher (`mandrake-launcher` binary) for
 choosing the game (Myth II, TFL, Myth III), configuring data folders, switching visual/audio presets
-and per-map overrides, editing controls (`mandrake-conf`), and launching `mandrake`.
+and per-map overrides, editing controls (`mandrake-conf`), reviewing and submitting opt-in bug/crash
+reports, and launching `mandrake`.
 
 **mandrake-ballistic**: the native `eframe`/`egui` + `wgpu` Myth III map and tag editor
 (`mandrake-ballistic` binary). Shares `mandrake-m3-render` for its 3D viewport and supports interactive
@@ -257,6 +260,11 @@ It runs `mandrake-client` unchanged. See [web.md](web.md).
 - `mandrake-ws-tunnel` binary: a test tunnel.
 
 Docker setup in `docker/`. See [server.md](server.md).
+
+**mandrake-reports**: the standalone, hardened HTTP/1.1 bug- and crash-report ingest service
+(`mandrake-reports` binary). Validates bounded submissions and Proof-of-Work challenges, enforces
+per-IP/global rate limits and storage quotas, and writes reports atomically with mode `0600`.
+Isolated Docker setup in `docker/reports/`.
 
 **tools/m2-tag-dump**: a command-line inspector for tag archives. It lists tags (`--info`, `-t`,
 `-n`) and extracts tags (`-e`, `dump-raw`). Its subcommands inspect a tag type or write a report:

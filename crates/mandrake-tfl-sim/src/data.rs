@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use mandrake_common::FourCC;
 use mandrake_rec::tfl::TflRecording;
+use mandrake_tag::mesh::{MarkerEntry, MarkerPaletteEntry};
 use mandrake_tag::tfl::TflMesh;
 use mandrake_tag::{SequenceHeader, TagArchive, sequence_headers};
 
@@ -122,6 +123,27 @@ pub struct TflData {
     sequences: FxMap<FourCC, Vec<SequenceHeader>>,
     sequence_sounds: FxMap<FourCC, Vec<[Option<FourCC>; 3]>>,
     key_points: FxMap<FourCC, Option<Vec<Vec<[i16; 3]>>>>,
+    unit_markers_by_id: FxMap<i16, usize>,
+    indexed_marker_count: usize,
+    unit_palette_indices: Vec<usize>,
+}
+
+pub(crate) fn index_unit_markers(markers: &[MarkerEntry]) -> FxMap<i16, usize> {
+    let mut map = FxMap::default();
+    for (k, m) in markers.iter().enumerate() {
+        if m.marker_type == crate::setup::UNIT {
+            map.entry(m.marker_id).or_insert(k);
+        }
+    }
+    map
+}
+
+pub(crate) fn index_unit_palettes(palettes: &[MarkerPaletteEntry]) -> Vec<usize> {
+    palettes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| (p.marker_type == crate::setup::UNIT).then_some(i))
+        .collect()
 }
 
 fn load_err(what: String) -> Stop {
@@ -141,6 +163,9 @@ impl TflData {
             .get_tag_data(entry)
             .map_err(|e| load_err(format!("mesh {mesh_id}: {e}")))?;
         let mesh = TflMesh::from_bytes(&bytes).map_err(|e| load_err(format!("mesh: {e}")))?;
+        let unit_markers_by_id = index_unit_markers(&mesh.markers);
+        let indexed_marker_count = mesh.markers.len();
+        let unit_palette_indices = index_unit_palettes(&mesh.palettes);
         Ok(Self {
             archive,
             film,
@@ -151,7 +176,38 @@ impl TflData {
             sequences: FxMap::default(),
             sequence_sounds: FxMap::default(),
             key_points: FxMap::default(),
+            unit_markers_by_id,
+            indexed_marker_count,
+            unit_palette_indices,
         })
+    }
+
+    #[inline]
+    pub(crate) fn unit_marker_index(&self, identifier: i16) -> Option<usize> {
+        if let Some(&k) = self.unit_markers_by_id.get(&identifier)
+            && self
+                .mesh
+                .markers
+                .get(k)
+                .is_some_and(|m| m.marker_type == crate::setup::UNIT && m.marker_id == identifier)
+        {
+            return Some(k);
+        }
+        if self.mesh.markers.len() > self.indexed_marker_count {
+            return self.mesh.markers[self.indexed_marker_count..]
+                .iter()
+                .position(|m| m.marker_type == crate::setup::UNIT && m.marker_id == identifier)
+                .map(|rel| self.indexed_marker_count + rel);
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn unit_palette(&self, palette_index: i16) -> Option<&MarkerPaletteEntry> {
+        let &pal_idx = self
+            .unit_palette_indices
+            .get(palette_index.max(0) as usize)?;
+        self.mesh.palettes.get(pal_idx)
     }
 
     pub fn peek_def(&self, group: &[u8; 4], id: FourCC) -> Option<&Def> {
@@ -420,4 +476,78 @@ pub fn collection_key_points(c: &[u8]) -> Option<Vec<Vec<[i16; 3]>>> {
         out.push(seq);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn marker(marker_type: i16, marker_id: i16, x: i32) -> MarkerEntry {
+        MarkerEntry {
+            flags: 0,
+            marker_type,
+            palette_index: 0,
+            marker_id,
+            x,
+            y: 0,
+            z: 0,
+            yaw: 0,
+            pitch: 0,
+            roll: 0,
+            difficulty_flags: 0,
+            type_data: [0; 32],
+        }
+    }
+
+    fn palette(marker_type: i16, tag: [u8; 4]) -> MarkerPaletteEntry {
+        MarkerPaletteEntry {
+            marker_type,
+            flags: 0,
+            tag_id: FourCC(tag),
+            user_data: [0; 24],
+        }
+    }
+
+    #[test]
+    fn unit_marker_and_palette_index_match_linear_scan_with_duplicates() {
+        let unit = crate::setup::UNIT;
+        let markers = vec![
+            marker(1, 10, 100),
+            marker(unit, 10, 200),
+            marker(unit, 20, 300),
+            marker(unit, 10, 400),
+            marker(9, 20, 500),
+            marker(unit, -5, 600),
+        ];
+        let map = index_unit_markers(&markers);
+
+        for id in [-5i16, 0, 10, 20, 99] {
+            let expected = markers
+                .iter()
+                .position(|m| m.marker_type == unit && m.marker_id == id);
+            assert_eq!(map.get(&id).copied(), expected, "marker_id {id}");
+        }
+        assert_eq!(map.get(&10), Some(&1));
+
+        let palettes = vec![
+            palette(1, *b"sc01"),
+            palette(unit, *b"un00"),
+            palette(9, *b"pr01"),
+            palette(unit, *b"un01"),
+            palette(unit, *b"un02"),
+        ];
+        let pal_indices = index_unit_palettes(&palettes);
+        for pi in [-2i16, 0, 1, 2, 3, 10] {
+            let expected = palettes
+                .iter()
+                .filter(|p| p.marker_type == unit)
+                .nth(pi.max(0) as usize)
+                .map(|p| p.tag_id);
+            let got = pal_indices
+                .get(pi.max(0) as usize)
+                .and_then(|&idx| palettes.get(idx))
+                .map(|p| p.tag_id);
+            assert_eq!(got, expected, "palette_index {pi}");
+        }
+    }
 }

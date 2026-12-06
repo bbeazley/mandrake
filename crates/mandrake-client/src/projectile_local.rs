@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use mandrake_common::FourCC;
 use mandrake_math::engine::{arctangent, trig_tables};
@@ -447,6 +447,15 @@ pub struct LocalProjectiles {
     rules: Rules,
     serial: u32,
     view_cells: Option<[i32; 4]>,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MirrorSurfaceTraits {
+    pub has_mirrors: bool,
+    pub varies_with_fraction: bool,
+    pub depends_on_eye: bool,
+    pub uses_region: bool,
 }
 
 fn range16(random: &mut LocalRandom, (base, delta): (i16, i16)) -> i16 {
@@ -811,7 +820,12 @@ impl LocalProjectiles {
             rules: Rules::Myth2,
             serial: 0,
             view_cells: None,
+            generation: 0,
         }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn with_rules(seed: u32, rules: Rules) -> Self {
@@ -856,6 +870,7 @@ impl LocalProjectiles {
     }
 
     pub fn new_group(&mut self, new: &NewGroup) -> Option<usize> {
+        self.generation = self.generation.wrapping_add(1);
         let &(definition, sequence) = self.definitions.get(&new.definition)?;
         let index = match self.groups.iter().position(Option::is_none) {
             Some(i) => i,
@@ -1118,6 +1133,7 @@ impl LocalProjectiles {
     }
 
     fn delete_group(&mut self, index: usize) {
+        self.generation = self.generation.wrapping_add(1);
         if let Some(id) = self.groups[index].and_then(|g| g.identifier)
             && let Some(m) = self.markers.iter_mut().find(|m| m.identifier == id)
         {
@@ -1262,6 +1278,7 @@ impl LocalProjectiles {
     }
 
     pub fn update(&mut self, ticks: i32, world: &LocalWorld<'_>) {
+        self.generation = self.generation.wrapping_add(1);
         let ticks = ticks.clamp(0, 6);
         let mut by_group: Vec<Vec<usize>> = vec![Vec::new(); self.groups.len()];
         for (at, p) in self.projectiles.iter().enumerate() {
@@ -1572,13 +1589,36 @@ impl LocalProjectiles {
     }
 
     pub fn record_history(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         for (h, p) in self.history.iter_mut().zip(&self.projectiles) {
             *h = p.filter(|p| p.world.is_some());
         }
     }
 
+    #[cfg(test)]
     pub fn surfaces(&self, fraction: i32, scene: &SurfaceView<'_>) -> Vec<LocalSurface> {
         let mut out = Vec::new();
+        self.surfaces_into(fraction, scene, &mut out);
+        out
+    }
+
+    pub fn surfaces_into(
+        &self,
+        fraction: i32,
+        scene: &SurfaceView<'_>,
+        out: &mut Vec<LocalSurface>,
+    ) {
+        out.clear();
+        self.non_mirror_surfaces_into(fraction, scene, out);
+        self.mirror_surfaces(fraction, scene, out);
+    }
+
+    pub fn non_mirror_surfaces_into(
+        &self,
+        fraction: i32,
+        scene: &SurfaceView<'_>,
+        out: &mut Vec<LocalSurface>,
+    ) {
         for (live, history) in self.projectiles.iter().zip(&self.history) {
             let Some(live) = live else { continue };
             let Some(live_world) = live.world else {
@@ -1628,24 +1668,92 @@ impl LocalProjectiles {
                 ));
             }
         }
-        self.mirror_surfaces(fraction, scene, &mut out);
-        out
+    }
+
+    pub fn mirror_surface_traits(&self, mirrors: &[Option<MirrorGroup>]) -> MirrorSurfaceTraits {
+        let mut traits = MirrorSurfaceTraits::default();
+        if !mirrors.iter().any(Option::is_some) {
+            return traits;
+        }
+        traits.has_mirrors = true;
+        for group_idx in self
+            .smoke_groups
+            .iter()
+            .chain(self.flame_groups.iter())
+            .flatten()
+        {
+            if let Some(g) = self.groups[*group_idx].as_ref() {
+                if !g.sequence.stored_view && g.sequence.views > 1 {
+                    traits.depends_on_eye = true;
+                }
+                if g.definition.flags & FLAG_REFLECTED != 0 {
+                    traits.uses_region = true;
+                }
+            }
+        }
+        for (at, p) in self.projectiles.iter().enumerate() {
+            let Some(live) = p else {
+                continue;
+            };
+            let is_mirror_template = self.smoke_groups.contains(&Some(live.group))
+                || self.flame_groups.contains(&Some(live.group));
+            if !is_mirror_template {
+                continue;
+            }
+            if let Some(h) = self.history[at].as_ref()
+                && h.world.is_some()
+            {
+                if h.scale != live.scale {
+                    traits.varies_with_fraction = true;
+                    break;
+                }
+                if traits.depends_on_eye && h.facing != live.facing {
+                    traits.varies_with_fraction = true;
+                    break;
+                }
+            }
+        }
+        traits
+    }
+
+    pub fn mirror_surfaces_into(
+        &self,
+        fraction: i32,
+        scene: &SurfaceView<'_>,
+        out: &mut Vec<LocalSurface>,
+    ) {
+        self.mirror_surfaces(fraction, scene, out);
     }
 
     fn mirror_surfaces(&self, fraction: i32, scene: &SurfaceView<'_>, out: &mut Vec<LocalSurface>) {
         if !scene.mirrors.iter().any(Option::is_some) {
             return;
         }
-        let mut smoke_slots: [Vec<usize>; 3] = Default::default();
-        let mut flame_slots: [Vec<usize>; 5] = Default::default();
+        let mut smoke_slots: [Vec<(usize, Projectile)>; 3] = Default::default();
+        let mut flame_slots: [Vec<(usize, Projectile)>; 5] = Default::default();
         for (at, p) in self.projectiles.iter().enumerate() {
-            let Some(p) = p else {
+            let Some(live) = p else {
                 continue;
             };
-            if let Some(s) = self.smoke_groups.iter().position(|&g| g == Some(p.group)) {
-                smoke_slots[s].push(at);
-            } else if let Some(s) = self.flame_groups.iter().position(|&g| g == Some(p.group)) {
-                flame_slots[s].push(at);
+            let Some(live_world) = live.world else {
+                continue;
+            };
+            if let Some(s) = self
+                .smoke_groups
+                .iter()
+                .position(|&g| g == Some(live.group))
+            {
+                let (drawn, _) =
+                    interpolated(live, self.history[at].as_ref(), live_world, fraction);
+                smoke_slots[s].push((at, drawn));
+            } else if let Some(s) = self
+                .flame_groups
+                .iter()
+                .position(|&g| g == Some(live.group))
+            {
+                let (drawn, _) =
+                    interpolated(live, self.history[at].as_ref(), live_world, fraction);
+                flame_slots[s].push((at, drawn));
             }
         }
         for mirror in scene.mirrors.iter().flatten() {
@@ -1664,21 +1772,25 @@ impl LocalProjectiles {
             } else {
                 &smoke_slots[slot]
             };
-            for &at in slots {
+            for &(at, drawn) in slots {
                 let Some(live) = self.projectiles[at].as_ref() else {
                     continue;
                 };
-                let Some(live_world) = live.world else {
-                    continue;
-                };
-                let history = self.history[at].as_ref();
-                let (drawn, _) = interpolated(live, history, live_world, fraction);
                 let world = [0, 1, 2].map(|i| mirror.point[i].wrapping_add(live.relative[i]));
-                for reflection in [false, true] {
-                    if reflection && !reflected_at(self.rules, g, world, scene) {
-                        continue;
-                    }
-                    out.extend(surface(
+                if let Some(s) = surface(
+                    g,
+                    live,
+                    &drawn,
+                    world,
+                    mirror.strength as u16,
+                    (-1, -1),
+                    scene,
+                    false,
+                ) {
+                    out.push(s);
+                }
+                if reflected_at(self.rules, g, world, scene)
+                    && let Some(s) = surface(
                         g,
                         live,
                         &drawn,
@@ -1686,8 +1798,10 @@ impl LocalProjectiles {
                         mirror.strength as u16,
                         (-1, -1),
                         scene,
-                        reflection,
-                    ));
+                        true,
+                    )
+                {
+                    out.push(s);
                 }
             }
         }
@@ -1764,12 +1878,12 @@ fn surface(
     }
     let eye = scene.eye;
     let s = &g.sequence;
-    let view = if s.stored_view {
+    let view = if s.stored_view || s.views <= 1 {
         0
     } else {
         let a = arctangent(eye[0] - world[0], eye[1] - world[1]);
         let u = u32::from(a.wrapping_sub(drawn.facing));
-        let v = ((u * s.views.max(1) as u32 + 0x8000) >> 16) as i16;
+        let v = ((u * s.views as u32 + 0x8000) >> 16) as i16;
         if v == s.views { 0 } else { v }
     };
     let opacity = u32::from(opacity);
@@ -2181,6 +2295,7 @@ impl LocalProjectiles {
     }
 
     pub fn build_ambient(&mut self, world: &AmbientWorld<'_>) {
+        self.generation = self.generation.wrapping_add(1);
         if let Some((mut a, chance)) = self.media_effect.filter(|m| m.0.timer < 0) {
             self.each_media_cell(world.region, world.cell, |local, col, row, height| {
                 for _ in 0..a.tries {
@@ -2261,6 +2376,7 @@ impl LocalProjectiles {
     }
 
     pub fn run_order(&mut self, groups: &[i16], on: bool, opacity: Option<u16>, off: bool) {
+        self.generation = self.generation.wrapping_add(1);
         self.run_group_action(&LocalGroupAction {
             groups: groups.to_vec(),
             on,
@@ -2375,12 +2491,18 @@ pub(crate) struct LocalBitmap {
     pub(crate) flags: u32,
 }
 
-type LocalBitmaps = (Vec<Option<LocalBitmap>>, usize, CoreRef);
+#[derive(Clone, Debug)]
+struct LocalSequenceEntry {
+    bitmaps: Vec<Option<LocalBitmap>>,
+    frames: usize,
+    core: CoreRef,
+    lighten_frames: Vec<bool>,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct LocalSprites {
-    sequences: BTreeMap<(FourCC, u8), LocalBitmaps>,
-    overlays: BTreeMap<(FourCC, u8), Vec<Option<ShadowSprite>>>,
+    sequences: HashMap<(FourCC, u8), LocalSequenceEntry>,
+    overlays: HashMap<(FourCC, u8), Vec<Option<ShadowSprite>>>,
 }
 
 impl LocalSprites {
@@ -2425,7 +2547,20 @@ impl LocalSprites {
                 }));
             }
         }
-        self.sequences.insert(key, (bitmaps, frames, core));
+        let lighten_frames: Vec<bool> = visual
+            .frames
+            .iter()
+            .map(|f| f.shadow.as_ref().is_some_and(|s| s.flags & 1 != 0))
+            .collect();
+        self.sequences.insert(
+            key,
+            LocalSequenceEntry {
+                bitmaps,
+                frames,
+                core,
+                lighten_frames,
+            },
+        );
         if visual.frames.iter().any(|f| f.shadow.is_some()) {
             self.overlays.insert(
                 key,
@@ -2435,8 +2570,8 @@ impl LocalSprites {
     }
 
     pub(crate) fn bitmap(&self, key: &(FourCC, u8), at: usize) -> Option<(LocalBitmap, CoreRef)> {
-        let (bitmaps, _, core) = self.sequences.get(key)?;
-        Some(((*bitmaps.get(at)?)?, *core))
+        let entry = self.sequences.get(key)?;
+        Some(((*entry.bitmaps.get(at)?)?, entry.core))
     }
 
     pub(crate) fn overlay(&self, key: &(FourCC, u8), frame: usize) -> Option<&ShadowSprite> {
@@ -2455,37 +2590,69 @@ impl LocalSprites {
             .is_some_and(|shadow| shadow.flags & 1 != 0)
     }
 
+    #[cfg(test)]
     pub fn overlays(
         &self,
         surfaces: &[LocalSurface],
         eye: [i32; 3],
         depth_row: [i16; 3],
     ) -> Vec<ObjectShadow> {
+        let mut out = Vec::new();
+        self.overlays_into(surfaces, eye, depth_row, &mut out);
+        out
+    }
+
+    pub fn overlays_into(
+        &self,
+        surfaces: &[LocalSurface],
+        eye: [i32; 3],
+        depth_row: [i16; 3],
+        out: &mut Vec<ObjectShadow>,
+    ) {
         const IN_FRONT: i32 = -0x23;
-        surfaces
-            .iter()
-            .filter(|s| s.reflection.is_none() && !s.media_surface)
-            .filter(|s| {
-                let depth = (0..3).fold(0i32, |sum, i| {
-                    sum.wrapping_add(
-                        s.world[i]
-                            .wrapping_sub(eye[i])
-                            .wrapping_mul(i32::from(depth_row[i])),
-                    )
-                }) >> 14;
-                depth <= IN_FRONT
-            })
-            .filter_map(|s| {
-                let frames = self.overlays.get(&(s.collection_reference, s.sequence))?;
-                let shadow = frames.get(usize::try_from(s.frame).ok()?)?.as_ref()?;
-                local_projectile_overlay(
-                    shadow,
-                    (s.world[0], s.world[1]),
-                    s.above_ground,
-                    !s.transparency,
+        let mut cached_key: Option<(FourCC, u8)> = None;
+        let mut cached_frames: Option<&[Option<ShadowSprite>]> = None;
+        for s in surfaces {
+            if s.reflection.is_some() || s.media_surface {
+                continue;
+            }
+            let depth = (0..3).fold(0i32, |sum, i| {
+                sum.wrapping_add(
+                    s.world[i]
+                        .wrapping_sub(eye[i])
+                        .wrapping_mul(i32::from(depth_row[i])),
                 )
-            })
-            .collect()
+            }) >> 14;
+            if depth > IN_FRONT {
+                continue;
+            }
+            let key = (s.collection_reference, s.sequence);
+            let frames = if cached_key == Some(key) {
+                cached_frames
+            } else {
+                let f = self.overlays.get(&key).map(Vec::as_slice);
+                cached_key = Some(key);
+                cached_frames = f;
+                f
+            };
+            let Some(frames) = frames else {
+                continue;
+            };
+            let Some(frame_idx) = usize::try_from(s.frame).ok() else {
+                continue;
+            };
+            let Some(Some(shadow)) = frames.get(frame_idx) else {
+                continue;
+            };
+            if let Some(ovl) = local_projectile_overlay(
+                shadow,
+                (s.world[0], s.world[1]),
+                s.above_ground,
+                !s.transparency,
+            ) {
+                out.push(ovl);
+            }
+        }
     }
 
     pub fn instances(
@@ -2508,20 +2675,68 @@ impl LocalSprites {
         frame: WorldFrame,
         axes: ([f32; 3], [f32; 3], [f32; 3]),
         permuted: &dyn Fn(FourCC, usize, i16) -> usize,
-        (global_tint, reflection_tint): (media::CoreTint, &dyn Fn(CoreRef) -> [u8; 8]),
+        tints: (media::CoreTint, &dyn Fn(CoreRef) -> [u8; 8]),
         fire_enhanced: bool,
     ) -> Vec<BillboardInstance> {
-        let rows = EngineViewRows::from_camera_axes(axes.0, axes.1, axes.2);
         let mut out = Vec::with_capacity(surfaces.len());
+        self.instances_with_fire_into(
+            surfaces,
+            atlas,
+            frame,
+            axes,
+            permuted,
+            tints,
+            fire_enhanced,
+            &mut out,
+        );
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn instances_with_fire_into(
+        &self,
+        surfaces: &[LocalSurface],
+        atlas: &TextureAtlas,
+        frame: WorldFrame,
+        axes: ([f32; 3], [f32; 3], [f32; 3]),
+        permuted: &dyn Fn(FourCC, usize, i16) -> usize,
+        (global_tint, reflection_tint): (media::CoreTint, &dyn Fn(CoreRef) -> [u8; 8]),
+        fire_enhanced: bool,
+        out: &mut Vec<BillboardInstance>,
+    ) -> bool {
+        let rows = EngineViewRows::from_camera_axes(axes.0, axes.1, axes.2);
+        out.reserve(surfaces.len());
+        let mut used_velocity_aligned = false;
+        type CachedLocalSeq<'a> = (&'a LocalSequenceEntry, Option<[u8; 8]>, [u8; 8]);
+        let mut last_key: Option<(FourCC, u8)> = None;
+        let mut last_entry: Option<CachedLocalSeq<'_>> = None;
         for s in surfaces {
-            let Some((bitmaps, frames, core)) =
-                self.sequences.get(&(s.collection_reference, s.sequence))
-            else {
+            let key = (s.collection_reference, s.sequence);
+            let resolved = if last_key == Some(key) {
+                last_entry
+            } else {
+                let next = self.sequences.get(&key).map(|entry| {
+                    let tint = entry.core.resolve(global_tint);
+                    let shade = (tint.fraction != 0).then(|| {
+                        let slot = ShadingSlot {
+                            kind: -1,
+                            ..ShadingSlot::default()
+                        };
+                        build_tinting_shader(slot, tint.fraction, tint.color, slot)
+                    });
+                    let refl_tint = reflection_tint(entry.core);
+                    (entry, shade, refl_tint)
+                });
+                last_key = Some(key);
+                last_entry = next;
+                next
+            };
+            let Some((entry, shade, refl_tint)) = resolved else {
                 continue;
             };
-            let at = usize::try_from(s.view).unwrap_or(0) * frames
+            let at = usize::try_from(s.view).unwrap_or(0) * entry.frames
                 + usize::try_from(s.frame).unwrap_or(0);
-            let Some(Some(bitmap)) = bitmaps.get(at) else {
+            let Some(Some(bitmap)) = entry.bitmaps.get(at) else {
                 continue;
             };
             let position = frame.from_engine(s.world.map(|c| c as f32));
@@ -2536,6 +2751,7 @@ impl LocalSprites {
                 continue;
             };
             if velocity_aligned {
+                used_velocity_aligned = true;
                 let reflection = s.reflection.is_some();
                 let base = match s.reflection {
                     Some(surface) => corpse::reflected_origin(instance, surface, axes.1),
@@ -2555,39 +2771,30 @@ impl LocalSprites {
             if s.transparency != 0 {
                 instance.tint[3] *= mandrake_view::media::surface_opacity(s.transparency);
             }
-            let tint = core.resolve(global_tint);
-            if tint.fraction != 0 {
-                let slot = ShadingSlot {
-                    kind: -1,
-                    ..ShadingSlot::default()
-                };
-                instance = instance.with_shade(build_tinting_shader(
-                    slot,
-                    tint.fraction,
-                    tint.color,
-                    slot,
-                ));
+            if let Some(shade) = shade {
+                instance = instance.with_shade(shade);
             }
             if s.media_surface {
                 instance.flags |= BILLBOARD_FLAG_MEDIA_EFFECT;
             }
             if let Some(surface) = s.reflection {
-                let tint = reflection_tint(*core);
                 instance = if velocity_aligned {
-                    instance.with_shade(tint)
+                    instance.with_shade(refl_tint)
                 } else {
                     instance.reflection(
                         f32::from(surface) / MarkerEntry::WORLD_ONE,
                         0.0,
                         false,
-                        tint,
+                        refl_tint,
                     )
                 };
             }
             if fire_enhanced && s.reflection.is_none() && !s.media_surface {
-                let is_lighten = usize::try_from(s.frame).ok().is_some_and(|f| {
-                    self.is_lighten_overlay(&(s.collection_reference, s.sequence), f)
-                });
+                let is_lighten = usize::try_from(s.frame)
+                    .ok()
+                    .and_then(|f| entry.lighten_frames.get(f))
+                    .copied()
+                    .unwrap_or(false);
                 let kind = crate::fire_fx::classify_local_surface(
                     s.collection_reference,
                     s.sequence,
@@ -2597,7 +2804,7 @@ impl LocalSprites {
             }
             out.push(instance);
         }
-        out
+        used_velocity_aligned
     }
 }
 

@@ -1492,11 +1492,86 @@ impl OverheadMap {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MinimapFrameKey {
+    tick: u32,
+    local_time: i32,
+    size: (i32, i32),
+    origin: (i32, i32),
+    view_region_version: u64,
+    camera_bits: [u32; 9],
+    state: MapState,
+    count: i32,
+    transparency: (u16, u16),
+    zoom_bits: u32,
+    offset: (i16, i16),
+    scroll: (i16, i16),
+    rect: [i32; 4],
+    view_drop: i32,
+    team_mode: bool,
+    overlay_rev: u64,
+    stamp_local: i32,
+    stamp_tick: i32,
+    blip_tick: i32,
+    last_local: i32,
+}
+
+impl MinimapFrameKey {
+    pub fn of(
+        mm: &Minimap,
+        tick: u32,
+        local_time: i32,
+        size: (i32, i32),
+        origin: (i32, i32),
+        view_region_version: u64,
+        camera: &mandrake_view::camera::Camera,
+    ) -> Self {
+        let m = &mm.map;
+        Self {
+            tick,
+            local_time,
+            size,
+            origin,
+            view_region_version,
+            camera_bits: [
+                camera.target[0].to_bits(),
+                camera.target[1].to_bits(),
+                camera.target[2].to_bits(),
+                camera.distance.to_bits(),
+                camera.yaw.to_bits(),
+                camera.pitch.to_bits(),
+                camera.fov_y.to_bits(),
+                camera.near.to_bits(),
+                camera.far.to_bits(),
+            ],
+            state: m.state,
+            count: m.count,
+            transparency: m.transparency,
+            zoom_bits: m.zoom.to_bits(),
+            offset: m.offset,
+            scroll: m.scroll,
+            rect: m.rect,
+            view_drop: m.view_drop,
+            team_mode: m.team_mode,
+            overlay_rev: m.overlay_rev,
+            stamp_local: m.stamp_local,
+            stamp_tick: m.stamp_tick,
+            blip_tick: m.blip_tick,
+            last_local: mm.last_local,
+        }
+    }
+
+    pub fn can_reuse(&self, mm: &Minimap) -> bool {
+        !mm.map.drawn() || mm.map.stamp_local != 0
+    }
+}
+
 #[derive(Default)]
 pub struct MinimapImages {
     map: Option<mandrake_render::OverlayImage>,
     white: Option<mandrake_render::OverlayImage>,
     uploaded: Option<(u64, bool, u32, u32)>,
+    cached_frame: Option<(MinimapFrameKey, Option<MinimapFrame>)>,
 }
 
 impl MinimapImages {
@@ -1528,6 +1603,22 @@ impl MinimapImages {
         if self.white.is_none() {
             self.white = Some(renderer.create_image(device, queue, 1, 1, &[0xff; 4]));
         }
+    }
+
+    pub fn cached_frame(&self, key: MinimapFrameKey) -> Option<Option<&MinimapFrame>> {
+        self.cached_frame
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, frame)| frame.as_ref())
+    }
+
+    pub fn store_frame(
+        &mut self,
+        key: MinimapFrameKey,
+        frame: Option<MinimapFrame>,
+    ) -> Option<&MinimapFrame> {
+        self.cached_frame = Some((key, frame));
+        self.cached_frame.as_ref().and_then(|(_, f)| f.as_ref())
     }
 
     pub fn draws<'a>(&'a self, frame: &MinimapFrame) -> Vec<mandrake_render::OverlayDraw<'a>> {

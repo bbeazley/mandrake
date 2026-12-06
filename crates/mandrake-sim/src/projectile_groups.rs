@@ -104,6 +104,12 @@ pub struct ProjectileDescriptor {
     pub target_point: [i32; 3],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectionTable0 {
+    Raw,
+    Core(FourCC),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProjectileCatalog {
     pub projectiles: crate::entities::TagIdMap<ProjectileDefinition>,
@@ -114,9 +120,17 @@ pub struct ProjectileCatalog {
     pub lightnings: crate::entities::TagIdMap<crate::lightning::LightningDefinition>,
     pub artifacts: Vec<(FourCC, Vec<u8>)>,
     pub media_groups: Option<[Option<FourCC>; mandrake_tag::media::MEDIA_PROJECTILE_GROUP_COUNT]>,
+    pub collection_table0: crate::entities::TagIdMap<CollectionTable0>,
 }
 
 impl ProjectileCatalog {
+    pub fn table0_core(&self, collection: FourCC) -> Option<FourCC> {
+        match self.collection_table0.get(&collection) {
+            Some(CollectionTable0::Core(core)) => Some(*core),
+            _ => None,
+        }
+    }
+
     pub fn load_media_groups(&mut self, tags: &dyn TagSource, media_tag: FourCC) {
         self.media_groups = tags
             .tag(*b"medi", media_tag)
@@ -1557,10 +1571,17 @@ impl ProjectileWorld for EngineSpawn<'_, '_> {
         {
             p.owner = u32::from(m.identifier as u16);
         }
+        if p.shape
+            .as_ref()
+            .is_some_and(|o| !o.no_shape && o.flags & 0x600 == 0x400)
+        {
+            self.world.monster_index.flights_has_solid = true;
+        }
         self.world.projectile_records.push(Box::new(p));
         index
     }
     fn projectile_mut(&mut self, index: i32) -> Option<&mut FlightProjectile> {
+        self.world.monster_index.flights_has_solid = true;
         self.world
             .projectile_records
             .iter_mut()

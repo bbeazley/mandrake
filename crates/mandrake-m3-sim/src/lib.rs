@@ -83,6 +83,7 @@ pub struct M3Sim {
     pub(crate) pending_player_commands: Vec<M3PlayerCommand>,
     pub(crate) scenery_grid: physics::SceneryCollisionGrid,
     pub(crate) cached_local_lights: Vec<M3LocalLightSnapshot>,
+    pub(crate) cached_minimap_hidden_mons_tags: Vec<FourCC>,
     pub(crate) path_scratch: pathfinding::PathScratch,
     pub(crate) scenery_snapshot_epoch: u64,
     pub(crate) scenery_snapshot_cache: std::sync::Mutex<Option<snapshot::ScenerySnapshotCache>>,
@@ -293,6 +294,12 @@ impl M3Sim {
                 })
             })
             .collect();
+        let mut cached_minimap_hidden_mons_tags: Vec<FourCC> = data
+            .monster_defs
+            .iter()
+            .filter_map(|(&tag, def)| def.is_invisible_on_overhead_map().then_some(tag))
+            .collect();
+        cached_minimap_hidden_mons_tags.sort_unstable();
         Self {
             difficulty: data.film.header.difficulty,
             tick: 0,
@@ -320,6 +327,7 @@ impl M3Sim {
             pending_player_commands: Vec::new(),
             scenery_grid,
             cached_local_lights,
+            cached_minimap_hidden_mons_tags,
             path_scratch: pathfinding::PathScratch::default(),
             scenery_snapshot_epoch: 0,
             scenery_snapshot_cache: std::sync::Mutex::new(None),
@@ -380,16 +388,19 @@ impl M3Sim {
         }
     }
 
+    pub fn update_object_grid(&mut self, oi: usize) {
+        self.map_actions
+            .datum_ids
+            .object_grid
+            .update_object(&self.objects, oi);
+    }
+
     pub fn kill_monster(&mut self, monster_index: usize, death_kind: u32) {
         let mut ctx = self.sim_ctx_without_fire();
         projectiles::kill_monster_ctx(&mut ctx, monster_index, death_kind, None, None);
     }
 
     pub fn step(&mut self) -> Result<(), Stop> {
-        self.map_actions
-            .datum_ids
-            .object_grid
-            .sync_positions(&self.objects);
         self.sound_events.clear();
         self.map_actions.sound_events.clear();
         self.map_actions.narration_events.clear();
@@ -468,14 +479,16 @@ impl M3Sim {
             &self.objects,
             &mut self.map_actions.datum_ids,
         );
-        physics::update_mesh_effects_with_grid(
+        if physics::update_mesh_effects_with_grid(
             &mut self.data,
             &mut self.mesh_effects,
             &mut self.objects,
             &self.monsters,
             Some(&self.map_actions.datum_ids.object_grid),
             Some(&mut self.visual_events),
-        );
+        ) {
+            self.map_actions.datum_ids.scenery_dirty = true;
+        }
         self.map_actions.lpgr_spawns.clear();
         self.map_actions.touched_mesh_cells.clear();
         self.map_actions.update(

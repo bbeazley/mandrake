@@ -375,6 +375,68 @@ pub(crate) fn enhancement_packs_for_plugins(
     packs.into_iter().map(|(p, name)| (name, p)).collect()
 }
 
+pub(crate) fn explicit_addon_names(
+    enhancement_packs: &[String],
+    plugins: &[String],
+) -> Vec<String> {
+    let mut names = enhancement_packs.to_vec();
+    for plugin in plugins {
+        let trimmed = plugin.trim();
+        if !names
+            .iter()
+            .any(|existing| existing.trim().eq_ignore_ascii_case(trimmed))
+        {
+            names.push(plugin.clone());
+        }
+    }
+    names
+}
+
+pub(crate) fn find_addon_tag(
+    archive_path: &Path,
+    explicit_names: &[String],
+    group: FourCC,
+    id: FourCC,
+) -> Option<(String, Vec<u8>)> {
+    let game_dir = archive_path.parent().and_then(Path::parent)?;
+    let addons = mandrake_tag::tag_files::addon_tag_files(game_dir);
+    let vfs = mandrake_common::game_vfs();
+    let read_from = |path: &Path| -> Option<(String, Vec<u8>)> {
+        let archive = TagArchive::open(vfs, &path.to_string_lossy()).ok()?;
+        let entry = archive.find_tag_by_id(group, id)?;
+        let data = archive.get_tag_data(entry).ok()?;
+        let name = mandrake_tag::tag_files::plugin_name(path).unwrap_or_default();
+        Some((name, data))
+    };
+
+    let mut checked = Vec::new();
+    for wanted in explicit_names {
+        let trimmed = wanted.trim();
+        if let Some(path) = addons.iter().rev().find(|p| {
+            mandrake_tag::tag_files::plugin_name(p)
+                .is_some_and(|name| name.eq_ignore_ascii_case(trimmed))
+        }) {
+            if checked.contains(&path) {
+                continue;
+            }
+            if let Some(found) = read_from(path) {
+                return Some(found);
+            }
+            checked.push(path);
+        }
+    }
+
+    for path in addons.iter().rev() {
+        if checked.contains(&path) {
+            continue;
+        }
+        if let Some(found) = read_from(path) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 pub(crate) fn load_landscape_detail(
     archives: &[&TagArchive],
     mesh: &MeshTag,
@@ -788,6 +850,172 @@ mod tests {
                 "Might & Magic - Detail Textures",
             ],
             "explicit pack list preserves order without re-tiering"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_type6_tag_plugin(
+        path: &Path,
+        name: &str,
+        version: u16,
+        group: [u8; 4],
+        id: [u8; 4],
+        payload: &[u8],
+    ) {
+        use mandrake_tag::header::{SBMonoHeader, SBTagHeader, encode_c_string};
+        let tag_offset = (SBMonoHeader::SIZE + SBTagHeader::SIZE) as u32;
+        let total_size = tag_offset + payload.len() as u32;
+        let mono = SBMonoHeader {
+            r#type: TYPE_ENHANCEMENT,
+            version,
+            name: encode_c_string::<32>(name),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 1,
+            checksum: [0x11, 0x22, 0x33, 0x44],
+            flags: 0,
+            size: total_size,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_DNG2,
+        };
+        let tag = SBTagHeader {
+            identifier: 0,
+            flags: 0,
+            tag_type_idx: 0,
+            name: encode_c_string::<32>(name),
+            tag_type: FourCC::new(group),
+            tag_id: FourCC::new(id),
+            tag_data_offset: tag_offset as i32,
+            tag_data_size: payload.len() as i32,
+            user_data: u32::MAX,
+            version: 1,
+            destination: 0,
+            owner_index: -1,
+            signature: SBTagHeader::SIGNATURE,
+        };
+        let mut bytes = Vec::with_capacity(total_size as usize);
+        mono.write(&mut bytes).unwrap();
+        tag.write(&mut bytes).unwrap();
+        bytes.extend_from_slice(payload);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn find_addon_tag_respects_version_precedence_and_explicit_override() {
+        let root = std::env::temp_dir().join(format!("m2-addon-tag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tags_dir = root.join("tags");
+        let plugins_dir = root.join("plugins");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        let archive = tags_dir.join("small install");
+        std::fs::write(&archive, []).unwrap();
+
+        let asmo_form: [u8; 40] = [
+            0x00, 0x1e, 0x01, 0x33, 0x00, 0x08, 0x02, 0x66, 0x00, 0x08, 0x04, 0x00, 0x00, 0x1e,
+            0x06, 0x00, 0x01, 0x00, 0x04, 0x00, 0x01, 0x80, 0x06, 0x00, 0x01, 0x9a, 0x40, 0x00,
+            0x80, 0x00, 0x03, 0x00, 0x01, 0xcd, 0x01, 0xcd, 0x01, 0x9a, 0x00, 0x00,
+        ];
+        let jongod_form: [u8; 40] = [
+            0x00, 0x14, 0x02, 0x80, 0x00, 0x14, 0x00, 0x00, 0x00, 0x04, 0x04, 0x00, 0x00, 0x04,
+            0x04, 0x00, 0x02, 0x80, 0x03, 0x00, 0x01, 0x80, 0x06, 0x00, 0x03, 0x00, 0x40, 0x00,
+            0x55, 0x55, 0x01, 0x00, 0x02, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x00,
+        ];
+        let obpc_bytes = [0x7au8; 256];
+
+        write_type6_tag_plugin(
+            &plugins_dir.join("Patch Templates"),
+            "Patch Templates",
+            8,
+            *b"temp",
+            *b"snif",
+            &[1, 2, 3, 4],
+        );
+        write_type6_tag_plugin(
+            &plugins_dir.join("Magma - HD Megapack 1of2"),
+            "Magma - HD Megapack 1of2",
+            101,
+            *b"d256",
+            *b"test",
+            &[9, 8, 7, 6],
+        );
+        write_type6_tag_plugin(
+            &plugins_dir.join("Asmo's Competitive Formations"),
+            "Asmo's Competitive Formations",
+            100,
+            *b"form",
+            *b"info",
+            &asmo_form,
+        );
+        write_type6_tag_plugin(
+            &plugins_dir.join("Modern Camera Addon"),
+            "Modern Camera Addon",
+            100,
+            *b"obpc",
+            *b"obpc",
+            &obpc_bytes,
+        );
+
+        let form = FourCC::new(*b"form");
+        let info_id = FourCC::new(*b"info");
+        let obpc = FourCC::new(*b"obpc");
+
+        assert_eq!(
+            find_addon_tag(&archive, &[], form, info_id),
+            Some((
+                "Asmo's Competitive Formations".to_owned(),
+                asmo_form.to_vec()
+            ))
+        );
+        assert_eq!(
+            find_addon_tag(
+                &archive,
+                &["Magma - HD Megapack 1of2".to_owned()],
+                form,
+                info_id
+            ),
+            Some((
+                "Asmo's Competitive Formations".to_owned(),
+                asmo_form.to_vec()
+            )),
+            "unrelated explicit graphics pack falls back to auto-discovered formation add-on"
+        );
+        assert_eq!(
+            find_addon_tag(&archive, &[], obpc, obpc),
+            Some(("Modern Camera Addon".to_owned(), obpc_bytes.to_vec()))
+        );
+
+        write_type6_tag_plugin(
+            &plugins_dir.join("Jon God's Casual Formations"),
+            "Jon God's Casual Formations",
+            100,
+            *b"form",
+            *b"info",
+            &jongod_form,
+        );
+
+        assert_eq!(
+            find_addon_tag(&archive, &[], form, info_id),
+            Some((
+                "Jon God's Casual Formations".to_owned(),
+                jongod_form.to_vec()
+            )),
+            "same-version tie breaks by later filename"
+        );
+        assert_eq!(
+            find_addon_tag(
+                &archive,
+                &["Asmo's Competitive Formations".to_owned()],
+                form,
+                info_id,
+            ),
+            Some((
+                "Asmo's Competitive Formations".to_owned(),
+                asmo_form.to_vec()
+            )),
+            "explicit selection overrides tie-break order"
         );
 
         let _ = std::fs::remove_dir_all(&root);

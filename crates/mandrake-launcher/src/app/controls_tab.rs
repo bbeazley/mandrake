@@ -119,12 +119,13 @@ impl LauncherApp {
     pub(super) fn render_controls_tab(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.poll_key_capture(&ctx);
+        let palette = LauncherPalette::for_ui(ui);
 
         let mut changed = false;
 
         egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(26, 29, 36))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(48, 53, 66)))
+            .fill(palette.card_bg)
+            .stroke(Stroke::new(1.0, palette.card_border))
             .inner_margin(Margin::symmetric(11, 8))
             .corner_radius(CornerRadius::same(8))
             .show(ui, |ui| {
@@ -133,7 +134,7 @@ impl LauncherApp {
                     ui.label(
                         RichText::new("Profile:")
                             .strong()
-                            .color(Color32::from_gray(185)),
+                            .color(palette.secondary_text),
                     );
                     for candidate in ControlsProfile::ALL {
                         let selected = self.controls_profile == candidate;
@@ -158,7 +159,7 @@ impl LauncherApp {
                     ui.label(
                         RichText::new("Layout:")
                             .strong()
-                            .color(Color32::from_gray(185)),
+                            .color(palette.secondary_text),
                     );
                     let current_preset = self.controls.profile(self.controls_profile).preset;
                     if ui
@@ -345,7 +346,7 @@ impl LauncherApp {
 
         Self::section_frame(ui, "Key Bindings", Some(bindings_table_label), |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Filter:").color(Color32::from_gray(180)));
+                ui.label(RichText::new("Filter:").color(palette.secondary_text));
                 let filter_width = (ui.available_width() - 75.0).max(160.0);
                 let search_resp = ui.add_sized(
                     Vec2::new(filter_width, 26.0),
@@ -366,8 +367,8 @@ impl LauncherApp {
             if !duplicates.is_empty() {
                 ui.add_space(8.0);
                 egui::Frame::group(ui.style())
-                    .fill(Color32::from_rgb(56, 45, 22))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(195, 155, 65)))
+                    .fill(palette.warn_banner_bg)
+                    .stroke(Stroke::new(1.0, palette.warn_banner_border))
                     .inner_margin(Margin::same(8))
                     .corner_radius(CornerRadius::same(6))
                     .show(ui, |ui| {
@@ -387,7 +388,7 @@ impl LauncherApp {
                         ui.label(
                             RichText::new(format!("Duplicate bindings: {summary}"))
                                 .small()
-                                .color(Color32::from_rgb(252, 224, 142)),
+                                .color(palette.warn_banner_text),
                         );
                     });
             }
@@ -423,7 +424,7 @@ impl LauncherApp {
                     RichText::new(group.label())
                         .size(13.5)
                         .strong()
-                        .color(Color32::from_rgb(148, 192, 248)),
+                        .color(palette.accent_text),
                 );
                 ui.separator();
 
@@ -443,8 +444,7 @@ impl LauncherApp {
                             ui.add_sized(
                                 Vec2::new(230.0, 24.0),
                                 egui::Label::new(
-                                    RichText::new(action.label())
-                                        .color(Color32::from_rgb(228, 234, 244)),
+                                    RichText::new(action.label()).color(palette.body_text),
                                 )
                                 .halign(egui::Align::LEFT),
                             )
@@ -453,25 +453,25 @@ impl LauncherApp {
                             let btn_text = if is_capturing {
                                 RichText::new("Press a key... (Esc cancel)")
                                     .strong()
-                                    .color(Color32::WHITE)
+                                    .color(palette.capture_text)
                             } else if bindings.is_empty() {
                                 RichText::new("(Unbound)")
                                     .italics()
-                                    .color(Color32::from_gray(135))
+                                    .color(palette.muted_text)
                             } else {
                                 RichText::new(format_binding_list(bindings))
                                     .monospace()
-                                    .color(Color32::from_rgb(235, 242, 252))
+                                    .color(palette.body_text)
                             };
 
                             let mut btn =
                                 egui::Button::new(btn_text).min_size(Vec2::new(210.0, 25.0));
                             if is_capturing {
                                 btn = btn
-                                    .fill(Color32::from_rgb(48, 102, 178))
-                                    .stroke(Stroke::new(1.5, Color32::from_rgb(130, 188, 255)));
+                                    .fill(palette.capture_bg)
+                                    .stroke(Stroke::new(1.5, palette.capture_border));
                             } else if !conflicts.is_empty() {
-                                btn = btn.stroke(Stroke::new(1.0, Color32::from_rgb(215, 168, 65)));
+                                btn = btn.stroke(Stroke::new(1.0, palette.warn_banner_border));
                             }
 
                             if ui.add(btn).clicked() {
@@ -511,8 +511,8 @@ impl LauncherApp {
                                     .collect::<Vec<_>>()
                                     .join("\n");
                                 egui::Frame::new()
-                                    .fill(Color32::from_rgb(78, 58, 22))
-                                    .stroke(Stroke::new(1.0, Color32::from_rgb(215, 168, 65)))
+                                    .fill(palette.warn_banner_bg)
+                                    .stroke(Stroke::new(1.0, palette.warn_banner_border))
                                     .inner_margin(Margin::symmetric(6, 2))
                                     .corner_radius(CornerRadius::same(8))
                                     .show(ui, |ui| {
@@ -520,7 +520,7 @@ impl LauncherApp {
                                             RichText::new("Duplicate")
                                                 .small()
                                                 .strong()
-                                                .color(Color32::from_rgb(252, 220, 130)),
+                                                .color(palette.warn_banner_text),
                                         )
                                         .on_hover_text(detail);
                                     });
@@ -538,7 +538,7 @@ impl LauncherApp {
                 ui.label(
                     RichText::new("No bindings match your search filter.")
                         .italics()
-                        .color(Color32::from_gray(150)),
+                        .color(palette.muted_text),
                 );
             }
         });

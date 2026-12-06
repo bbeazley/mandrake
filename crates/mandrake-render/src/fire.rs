@@ -6,7 +6,9 @@
 //! velocity-stretched embers and explosion sparks, half-res screen-space heat-haze shimmer,
 //! a 4-level Dual-Kawase bloom chain, and a warm filmic composite onto the scene target.
 
-use crate::billboard::{BILLBOARD_FLAG_FIRE_ANY, BillboardRenderer};
+use crate::billboard::{
+    BILLBOARD_FLAG_FIRE_ANY, BillboardRenderer, TextureAtlas, for_each_multi_shard_chunk,
+};
 use crate::pipeline::RenderPipelineConfig;
 use crate::vertex::VertexLayout;
 use bytemuck::{Pod, Zeroable};
@@ -21,6 +23,7 @@ const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const BLOOM_LEVELS: usize = 4;
 const FIRE_HDR_EXCLUDED_FLAGS: u32 =
     BILLBOARD_FLAG_INTERFACE_RECT | BILLBOARD_FLAG_REFLECTION | BILLBOARD_FLAG_SUBMERGED;
+const FIRE_NON_SOLID_MASK: u32 = 2 | 4 | 32 | 64 | 128 | 1024 | 4096 | 16384 | 131072 | 262144;
 pub const MAX_FIRE_EMBERS: usize = 384;
 pub const MAX_FIRE_DISTORTIONS: usize = 128;
 
@@ -35,6 +38,10 @@ fn needs_scene_copy(distort_count: u32, encode_srgb: bool) -> bool {
 fn is_fire_hdr_instance(instance: &BillboardInstance) -> bool {
     (instance.flags & BILLBOARD_FLAG_FIRE_ANY) != 0
         && (instance.flags & FIRE_HDR_EXCLUDED_FLAGS) == 0
+}
+
+fn is_solid_depth_stamp_instance(instance: &BillboardInstance) -> bool {
+    (instance.flags & FIRE_NON_SOLID_MASK) == 0 && instance.tint[3] >= 0.85
 }
 
 fn for_each_fire_range(
@@ -156,6 +163,18 @@ struct FireTargets {
     fire_depth_bg: Mutex<Option<(wgpu::TextureView, wgpu::BindGroup)>>,
 }
 
+enum FireDrawMode<'b, 'a> {
+    SingleAtlas(&'a wgpu::BindGroup),
+    MultiAtlas {
+        renderer: &'b BillboardRenderer,
+        atlas: &'a TextureAtlas,
+        team: Option<&'a TextureAtlas>,
+        team_flag: u32,
+    },
+    #[allow(clippy::type_complexity)]
+    Callback(&'b mut dyn FnMut(Range<u32>, &mut dyn FnMut(&'a wgpu::BindGroup, Range<u32>))),
+}
+
 pub struct FireShading {
     target_format: wgpu::TextureFormat,
     encode_srgb: bool,
@@ -170,7 +189,9 @@ pub struct FireShading {
     composite_bgl: wgpu::BindGroupLayout,
     linear_sampler: wgpu::Sampler,
     depth_stamp_pipeline: wgpu::RenderPipeline,
+    multi_depth_stamp_pipeline: wgpu::RenderPipeline,
     fire_hdr_pipeline: wgpu::RenderPipeline,
+    multi_fire_hdr_pipeline: wgpu::RenderPipeline,
     ember_pipeline: wgpu::RenderPipeline,
     distort_pipeline: wgpu::RenderPipeline,
     prefilter_pipeline: wgpu::RenderPipeline,
@@ -184,6 +205,17 @@ impl FireShading {
     pub const FIRE_SPRITE_SHADER_SRC: &'static str = concat!(
         include_str!("../shaders/scene_uniforms.wgsl"),
         include_str!("../shaders/filter_helpers.wgsl"),
+        include_str!("../shaders/billboard_atlas_single.wgsl"),
+        include_str!("../shaders/billboard.wgsl"),
+        include_str!("../shaders/reflection_edge_fade.wgsl"),
+        include_str!("../shaders/fog.wgsl"),
+        include_str!("../shaders/fire_sprite.wgsl"),
+    );
+
+    pub const FIRE_SPRITE_MULTI_SHADER_SRC: &'static str = concat!(
+        include_str!("../shaders/scene_uniforms.wgsl"),
+        include_str!("../shaders/filter_helpers.wgsl"),
+        include_str!("../shaders/billboard_atlas_multi.wgsl"),
         include_str!("../shaders/billboard.wgsl"),
         include_str!("../shaders/reflection_edge_fade.wgsl"),
         include_str!("../shaders/fog.wgsl"),
@@ -339,6 +371,10 @@ impl FireShading {
             label: Some("Fire Sprite Shader"),
             source: wgpu::ShaderSource::Wgsl(Self::FIRE_SPRITE_SHADER_SRC.into()),
         });
+        let multi_sprite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Fire Multi-Shard Sprite Shader"),
+            source: wgpu::ShaderSource::Wgsl(Self::FIRE_SPRITE_MULTI_SHADER_SRC.into()),
+        });
         let ember_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Fire Embers Shader"),
             source: wgpu::ShaderSource::Wgsl(Self::FIRE_EMBERS_SHADER_SRC.into()),
@@ -352,87 +388,113 @@ impl FireShading {
             source: wgpu::ShaderSource::Wgsl(Self::FIRE_POST_SHADER_SRC.into()),
         });
 
-        let depth_stamp_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Fire Sprite Depth Stamp Layout"),
-            bind_group_layouts: &[
-                Some(&billboard_renderer.uniform_bind_group_layout),
-                Some(&billboard_renderer.texture_bind_group_layout),
-            ],
-            immediate_size: 0,
-        });
-        let depth_stamp_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Fire Sprite Depth Stamp Pipeline"),
-            layout: Some(&depth_stamp_layout),
-            vertex: wgpu::VertexState {
-                module: &sprite_shader,
-                entry_point: Some("vs_sprite_depth_stamp"),
-                buffers: &[Some(BillboardInstance::desc())],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &sprite_shader,
-                entry_point: Some("fs_sprite_depth_stamp"),
-                targets: &[],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: config
-                    .depth_format
-                    .unwrap_or(wgpu::TextureFormat::Depth32Float),
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_depth_stamp_pipeline =
+            |label, tex_bgl: &wgpu::BindGroupLayout, module: &wgpu::ShaderModule| {
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(label),
+                    bind_group_layouts: &[
+                        Some(&billboard_renderer.uniform_bind_group_layout),
+                        Some(tex_bgl),
+                    ],
+                    immediate_size: 0,
+                });
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some("vs_sprite_depth_stamp"),
+                        buffers: &[Some(BillboardInstance::desc())],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some("fs_sprite_depth_stamp"),
+                        targets: &[],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: config
+                            .depth_format
+                            .unwrap_or(wgpu::TextureFormat::Depth32Float),
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let depth_stamp_pipeline = make_depth_stamp_pipeline(
+            "Fire Sprite Depth Stamp Pipeline",
+            &billboard_renderer.texture_bind_group_layout,
+            &sprite_shader,
+        );
+        let multi_depth_stamp_pipeline = make_depth_stamp_pipeline(
+            "Fire Multi-Shard Sprite Depth Stamp Pipeline",
+            &billboard_renderer.multi_texture_bind_group_layout,
+            &multi_sprite_shader,
+        );
 
-        let fire_hdr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Fire HDR Pipeline Layout"),
-            bind_group_layouts: &[
-                Some(&billboard_renderer.uniform_bind_group_layout),
-                Some(&billboard_renderer.texture_bind_group_layout),
-                Some(&empty_bgl),
-                Some(&fire_depth_bgl),
-            ],
-            immediate_size: 0,
-        });
-        let fire_hdr_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Fire HDR Sprite Pipeline"),
-            layout: Some(&fire_hdr_layout),
-            vertex: wgpu::VertexState {
-                module: &sprite_shader,
-                entry_point: Some("vs_fire_hdr"),
-                buffers: &[Some(BillboardInstance::desc())],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &sprite_shader,
-                entry_point: Some("fs_fire_hdr"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_fire_hdr_pipeline =
+            |label, tex_bgl: &wgpu::BindGroupLayout, module: &wgpu::ShaderModule| {
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(label),
+                    bind_group_layouts: &[
+                        Some(&billboard_renderer.uniform_bind_group_layout),
+                        Some(tex_bgl),
+                        Some(&empty_bgl),
+                        Some(&fire_depth_bgl),
+                    ],
+                    immediate_size: 0,
+                });
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some("vs_fire_hdr"),
+                        buffers: &[Some(BillboardInstance::desc())],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some("fs_fire_hdr"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: HDR_FORMAT,
+                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let fire_hdr_pipeline = make_fire_hdr_pipeline(
+            "Fire HDR Sprite Pipeline",
+            &billboard_renderer.texture_bind_group_layout,
+            &sprite_shader,
+        );
+        let multi_fire_hdr_pipeline = make_fire_hdr_pipeline(
+            "Fire Multi-Shard HDR Sprite Pipeline",
+            &billboard_renderer.multi_texture_bind_group_layout,
+            &multi_sprite_shader,
+        );
 
         let ember_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Fire Ember Pipeline Layout"),
@@ -626,7 +688,9 @@ impl FireShading {
             composite_bgl,
             linear_sampler,
             depth_stamp_pipeline,
+            multi_depth_stamp_pipeline,
             fire_hdr_pipeline,
+            multi_fire_hdr_pipeline,
             ember_pipeline,
             distort_pipeline,
             prefilter_pipeline,
@@ -991,6 +1055,59 @@ impl FireShading {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn encode_batched(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        color_target: &wgpu::TextureView,
+        color_texture: Option<&wgpu::Texture>,
+        depth_target: &wgpu::TextureView,
+        scene_bind_group: &wgpu::BindGroup,
+        billboard_renderer: &BillboardRenderer,
+        atlas: &TextureAtlas,
+        team: Option<&TextureAtlas>,
+        team_flag: u32,
+        billboard_buf: &wgpu::Buffer,
+        billboards: &[BillboardInstance],
+        sprite_order: &SpritePassOrder,
+    ) {
+        let use_multi = team.is_some() || atlas.shard_count() > 1;
+        if !use_multi {
+            let bg = atlas.shard_bind_group(0);
+            self.encode_inner(
+                device,
+                encoder,
+                color_target,
+                color_texture,
+                depth_target,
+                scene_bind_group,
+                billboard_buf,
+                billboards,
+                sprite_order,
+                FireDrawMode::SingleAtlas(bg),
+            );
+        } else {
+            self.encode_inner(
+                device,
+                encoder,
+                color_target,
+                color_texture,
+                depth_target,
+                scene_bind_group,
+                billboard_buf,
+                billboards,
+                sprite_order,
+                FireDrawMode::MultiAtlas {
+                    renderer: billboard_renderer,
+                    atlas,
+                    team,
+                    team_flag,
+                },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn encode<'a>(
         &self,
         device: &wgpu::Device,
@@ -1004,15 +1121,53 @@ impl FireShading {
         sprite_order: &SpritePassOrder,
         mut for_each_atlas_run: impl FnMut(Range<u32>, &mut dyn FnMut(&'a wgpu::BindGroup, Range<u32>)),
     ) {
+        self.encode_inner(
+            device,
+            encoder,
+            color_target,
+            color_texture,
+            depth_target,
+            scene_bind_group,
+            billboard_buf,
+            billboards,
+            sprite_order,
+            FireDrawMode::Callback(&mut for_each_atlas_run),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_inner<'a>(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        color_target: &wgpu::TextureView,
+        color_texture: Option<&wgpu::Texture>,
+        depth_target: &wgpu::TextureView,
+        scene_bind_group: &wgpu::BindGroup,
+        billboard_buf: &wgpu::Buffer,
+        billboards: &[BillboardInstance],
+        sprite_order: &SpritePassOrder,
+        mut draw_mode: FireDrawMode<'_, 'a>,
+    ) {
         let Some(targets) = self.targets.as_ref() else {
             return;
         };
         let sorted_end = sprite_order.sorted.end.min(billboards.len() as u32);
         let sorted_start = sprite_order.sorted.start.min(sorted_end);
         let sorted = sorted_start..sorted_end;
-        let has_fire_sprites = billboards[sorted_start as usize..sorted_end as usize]
+        let mut fire_first = u32::MAX;
+        let mut fire_last = 0u32;
+        for (offset, b) in billboards[sorted_start as usize..sorted_end as usize]
             .iter()
-            .any(is_fire_hdr_instance);
+            .enumerate()
+        {
+            if is_fire_hdr_instance(b) {
+                let idx = sorted_start + offset as u32;
+                fire_first = fire_first.min(idx);
+                fire_last = idx + 1;
+            }
+        }
+        let has_fire_sprites = fire_first < fire_last;
         if !has_fire_sprites && self.ember_count == 0 && self.distort_count == 0 {
             return;
         }
@@ -1033,15 +1188,44 @@ impl FireShading {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.depth_stamp_pipeline);
             pass.set_bind_group(0, scene_bind_group, &[]);
             pass.set_vertex_buffer(0, billboard_buf.slice(..));
-            for_each_atlas_run(sorted.clone(), &mut |atlas, run| {
-                if !run.is_empty() {
-                    pass.set_bind_group(1, atlas, &[]);
-                    pass.draw(0..6, run);
+            match &mut draw_mode {
+                FireDrawMode::SingleAtlas(bg) => {
+                    pass.set_pipeline(&self.depth_stamp_pipeline);
+                    pass.set_bind_group(1, *bg, &[]);
+                    pass.draw(0..6, sorted.clone());
                 }
-            });
+                FireDrawMode::MultiAtlas {
+                    renderer,
+                    atlas,
+                    team,
+                    team_flag,
+                } => {
+                    pass.set_pipeline(&self.multi_depth_stamp_pipeline);
+                    for_each_multi_shard_chunk(
+                        billboards,
+                        sorted.clone(),
+                        team.is_some(),
+                        *team_flag,
+                        is_solid_depth_stamp_instance,
+                        |keys, run| {
+                            let bg = renderer.multi_shard_bind_group(device, atlas, *team, keys);
+                            pass.set_bind_group(1, &bg, &[]);
+                            pass.draw(0..6, run);
+                        },
+                    );
+                }
+                FireDrawMode::Callback(for_each_atlas_run) => {
+                    pass.set_pipeline(&self.depth_stamp_pipeline);
+                    for_each_atlas_run(sorted.clone(), &mut |atlas, run| {
+                        if !run.is_empty() {
+                            pass.set_bind_group(1, atlas, &[]);
+                            pass.draw(0..6, run);
+                        }
+                    });
+                }
+            }
         }
 
         let fire_depth_bg = self.fire_depth_bind_group(device, targets, depth_target);
@@ -1064,24 +1248,55 @@ impl FireShading {
                 multiview_mask: None,
             });
             if has_fire_sprites {
-                pass.set_pipeline(&self.fire_hdr_pipeline);
                 pass.set_bind_group(0, scene_bind_group, &[]);
                 pass.set_bind_group(2, &self.empty_bg, &[]);
                 pass.set_bind_group(3, &fire_depth_bg, &[]);
                 pass.set_vertex_buffer(0, billboard_buf.slice(..));
-                let mut last_atlas: Option<*const wgpu::BindGroup> = None;
-                for_each_fire_range(billboards, sorted, |seg| {
-                    for_each_atlas_run(seg, &mut |atlas, run| {
-                        if !run.is_empty() {
-                            let ptr = core::ptr::from_ref(atlas);
-                            if last_atlas != Some(ptr) {
-                                pass.set_bind_group(1, atlas, &[]);
-                                last_atlas = Some(ptr);
-                            }
-                            pass.draw(0..6, run);
-                        }
-                    });
-                });
+                let fire_span = fire_first..fire_last;
+                match &mut draw_mode {
+                    FireDrawMode::SingleAtlas(bg) => {
+                        pass.set_pipeline(&self.fire_hdr_pipeline);
+                        pass.set_bind_group(1, *bg, &[]);
+                        pass.draw(0..6, fire_span);
+                    }
+                    FireDrawMode::MultiAtlas {
+                        renderer,
+                        atlas,
+                        team,
+                        team_flag,
+                    } => {
+                        pass.set_pipeline(&self.multi_fire_hdr_pipeline);
+                        for_each_multi_shard_chunk(
+                            billboards,
+                            fire_span,
+                            team.is_some(),
+                            *team_flag,
+                            is_fire_hdr_instance,
+                            |keys, run| {
+                                let bg =
+                                    renderer.multi_shard_bind_group(device, atlas, *team, keys);
+                                pass.set_bind_group(1, &bg, &[]);
+                                pass.draw(0..6, run);
+                            },
+                        );
+                    }
+                    FireDrawMode::Callback(for_each_atlas_run) => {
+                        pass.set_pipeline(&self.fire_hdr_pipeline);
+                        let mut last_atlas: Option<*const wgpu::BindGroup> = None;
+                        for_each_fire_range(billboards, sorted, |seg| {
+                            for_each_atlas_run(seg, &mut |atlas, run| {
+                                if !run.is_empty() {
+                                    let ptr = core::ptr::from_ref(atlas);
+                                    if last_atlas != Some(ptr) {
+                                        pass.set_bind_group(1, atlas, &[]);
+                                        last_atlas = Some(ptr);
+                                    }
+                                    pass.draw(0..6, run);
+                                }
+                            });
+                        });
+                    }
+                }
             }
             if self.ember_count > 0 {
                 pass.set_pipeline(&self.ember_pipeline);
@@ -1218,6 +1433,10 @@ mod tests {
     fn fire_wgsl_shaders_parse_cleanly() {
         for (name, src) in [
             ("fire_sprite", FireShading::FIRE_SPRITE_SHADER_SRC),
+            (
+                "fire_sprite_multi",
+                FireShading::FIRE_SPRITE_MULTI_SHADER_SRC,
+            ),
             ("fire_embers", FireShading::FIRE_EMBERS_SHADER_SRC),
             ("fire_distort", FireShading::FIRE_DISTORT_SHADER_SRC),
             ("fire_post", FireShading::FIRE_POST_SHADER_SRC),

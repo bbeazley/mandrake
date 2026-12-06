@@ -94,6 +94,7 @@ impl Myth2Scene {
             host.fullscreen_setting = menu.config.fullscreen;
         }
         self.menu = Some(menu);
+        crate::crash_report::enter_menu("myth2");
         Ok(())
     }
 

@@ -307,9 +307,13 @@ impl EngineWorld {
                 r = Err((i, e));
                 break;
             }
+            let shown_before = self.shown_monsters.len();
             let mut mover = self.movers[i].take();
             let u = self.update_monster(i, mover.as_mut(), rng, terrain, time, &mut actions, host);
-            self.movers[i] = mover;
+            if self.monsters[i].identifier != 0 && !self.shown_monsters[shown_before..].contains(&i)
+            {
+                self.movers[i] = mover;
+            }
             let n = rng.sites.total() - before;
             if n > 0 {
                 self.monster_draws.push((i, n));

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use mandrake_common::FourCC;
-use mandrake_m3_render::{M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, SpriDef};
+use mandrake_m3_render::{FireVolumeInstance, M3_BILLBOARD_FLAG_PREMULT_ADDITIVE, SpriDef};
 use mandrake_m3_sim::M3SimSnapshot;
 use mandrake_render::billboard::grow_atlas_append;
 use mandrake_render::{BillboardRenderer, TextureAtlas};
@@ -112,6 +112,62 @@ pub(in crate::m3) struct ProjectilePendingSpri {
     pub(in crate::m3) tint: [f32; 4],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProjectileSpritesDirtyKey {
+    sim_tick: u32,
+    prev_tick: Option<(u32, usize)>,
+    alpha_bits: u32,
+    eye_bits: [u32; 3],
+    target_bits: [u32; 3],
+    cull_radius_sq_bits: u32,
+    frustum_bits: Option<[[u32; 4]; 6]>,
+    fire_enabled: bool,
+    contrails_summary: (usize, u64),
+    projectiles_summary: (usize, u64),
+}
+
+fn summarize_contrails(
+    contrails: &[mandrake_m3_sim::projectiles::M3SpriteContrailEvent],
+) -> (usize, u64) {
+    let mut h = contrails.len() as u64;
+    if let Some(first) = contrails.first() {
+        h = h
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(u64::from(first.tick))
+            ^ (u64::from(first.x as u32) << 32 | u64::from(first.y as u32))
+            ^ u64::from(u32::from_be_bytes(first.spri_tag.0));
+    }
+    if let Some(last) = contrails.last() {
+        h = h
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            .wrapping_add(u64::from(last.tick))
+            ^ (u64::from(last.x as u32) << 32 | u64::from(last.y as u32))
+            ^ u64::from(u32::from_be_bytes(last.spri_tag.0));
+    }
+    (contrails.len(), h)
+}
+
+fn summarize_projectiles(projs: &[mandrake_m3_sim::M3ProjectileSnapshot]) -> (usize, u64) {
+    let mut h = projs.len() as u64;
+    if let Some(first) = projs.first() {
+        h = h
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(first.object_index as u64)
+            ^ (u64::from(first.object_generation) << 32)
+            ^ u64::from(first.x as u32)
+            ^ (u64::from(first.y as u32) << 16);
+    }
+    if let Some(last) = projs.last() {
+        h = h
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            .wrapping_add(last.object_index as u64)
+            ^ (u64::from(last.object_generation) << 32)
+            ^ u64::from(last.x as u32)
+            ^ (u64::from(last.y as u32) << 16);
+    }
+    (projs.len(), h)
+}
+
 pub(in crate::m3) struct M3ProjectileSprites {
     pub(in crate::m3) pending_images: Vec<image::RgbaImage>,
     pub(in crate::m3) pending_offsets: Vec<(i16, i16)>,
@@ -123,6 +179,10 @@ pub(in crate::m3) struct M3ProjectileSprites {
     pub(in crate::m3) instances_buf: DynamicBillboardBuffer,
     pub(in crate::m3) scratch_pending: Vec<ProjectilePendingSpri>,
     pub(in crate::m3) scratch_instances: Vec<BillboardInstance>,
+    cached_fire_volumes: Vec<FireVolumeInstance>,
+    last_update_key: Option<ProjectileSpritesDirtyKey>,
+    #[cfg(test)]
+    pub(super) upload_count: u64,
 }
 
 impl M3ProjectileSprites {
@@ -138,6 +198,10 @@ impl M3ProjectileSprites {
             instances_buf: DynamicBillboardBuffer::default(),
             scratch_pending: Vec::new(),
             scratch_instances: Vec::new(),
+            cached_fire_volumes: Vec::new(),
+            last_update_key: None,
+            #[cfg(test)]
+            upload_count: 0,
         }
     }
 
@@ -163,6 +227,7 @@ impl M3ProjectileSprites {
         self.pending_images.shrink_to_fit();
         self.pending_offsets.clear();
         self.pending_offsets.shrink_to_fit();
+        self.last_update_key = None;
     }
 
     pub(in crate::m3) fn ensure_spri(
@@ -297,18 +362,45 @@ impl M3ProjectileSprites {
         camera_frustum: Option<&super::super::scene::Frustum>,
         enhanced_fire: Option<EnhancedFireSink<'_>>,
     ) {
+        let sim_tick = snapshot.tick;
+        let alpha_clamped = alpha.clamp(0.0, 1.0);
+        let fire_enabled = enhanced_fire.is_some();
+        let dirty_key = ProjectileSpritesDirtyKey {
+            sim_tick,
+            prev_tick: prev_snapshot.map(|ps| (ps.tick, ps.projectiles.len())),
+            alpha_bits: alpha_clamped.to_bits(),
+            eye_bits: [
+                camera_eye[0].to_bits(),
+                camera_eye[1].to_bits(),
+                camera_eye[2].to_bits(),
+            ],
+            target_bits: [
+                camera_target[0].to_bits(),
+                camera_target[1].to_bits(),
+                camera_target[2].to_bits(),
+            ],
+            cull_radius_sq_bits: cull_radius_sq.to_bits(),
+            frustum_bits: camera_frustum.map(super::super::scene::Frustum::plane_bits),
+            fire_enabled,
+            contrails_summary: summarize_contrails(&snapshot.sprite_contrails),
+            projectiles_summary: summarize_projectiles(&snapshot.projectiles),
+        };
+        if self.pending_images.is_empty() && self.last_update_key == Some(dirty_key) {
+            if let Some(sink) = enhanced_fire {
+                sink.volumes.extend_from_slice(&self.cached_fire_volumes);
+            }
+            return;
+        }
+
         let mut pending = std::mem::take(&mut self.scratch_pending);
         pending.clear();
-        let sim_tick = snapshot.tick;
         let rewound = self.last_tick.is_some_and(|prev| sim_tick < prev);
         if rewound {
             self.proj_birth_ticks.clear();
         }
         let tick_changed = self.last_tick != Some(sim_tick);
         self.last_tick = Some(sim_tick);
-        let alpha_clamped = alpha.clamp(0.0, 1.0);
 
-        let fire_enabled = enhanced_fire.is_some();
         let mut doco_points: Vec<DocoContrailPoint> = Vec::new();
         let mut doco_tips: Vec<DocoProjectileTip> = Vec::new();
         let mut last_tag_max_age: Option<(FourCC, u32)> = None;
@@ -550,16 +642,21 @@ impl M3ProjectileSprites {
             self.proj_birth_ticks.retain(|k, _| seen.contains(k));
         }
 
+        self.cached_fire_volumes.clear();
         if let Some(sink) = enhanced_fire
             && (!doco_points.is_empty() || !doco_tips.is_empty())
         {
+            let vols_start = sink.volumes.len();
             collect_doco_contrail_enhanced(&doco_points, &doco_tips, sink.volumes);
+            self.cached_fire_volumes
+                .extend_from_slice(&sink.volumes[vols_start..]);
         }
 
         self.flush_atlas(device, queue, billboard_renderer);
         let Some(atlas) = self.atlas.as_ref() else {
             self.scratch_pending = pending;
             self.instances_buf.clear();
+            self.last_update_key = Some(dirty_key);
             return;
         };
         self.scratch_instances.clear();
@@ -588,5 +685,35 @@ impl M3ProjectileSprites {
         let _ = billboard_renderer;
         self.instances_buf
             .upload(device, queue, &self.scratch_instances);
+        self.last_update_key = Some(dirty_key);
+        #[cfg(test)]
+        {
+            self.upload_count = self.upload_count.wrapping_add(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projectile_sprites_dirty_key_detects_contrail_and_projectile_changes() {
+        let mut contrails = Vec::new();
+        let s0 = summarize_contrails(&contrails);
+        contrails.push(mandrake_m3_sim::projectiles::M3SpriteContrailEvent {
+            tick: 1,
+            x: 512,
+            y: 512,
+            z: 0,
+            spri_tag: FourCC(*b"doco"),
+            scale: 256,
+        });
+        let s1 = summarize_contrails(&contrails);
+        assert_ne!(s0, s1);
+
+        contrails[0].x = 1024;
+        let s2 = summarize_contrails(&contrails);
+        assert_ne!(s1, s2);
     }
 }

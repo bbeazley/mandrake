@@ -52,6 +52,7 @@ impl Simulation {
             out_of_sync: Vec::new(),
 
             first_body: true,
+            local_formation_definition: None,
         }
     }
 
@@ -198,6 +199,7 @@ impl Simulation {
             out_of_sync: Vec::new(),
 
             first_body: true,
+            local_formation_definition: None,
         }
     }
 
@@ -512,6 +514,10 @@ impl Simulation {
             return Ok(());
         };
         let unit_tag = FourCC(world.combat(i).unit.0.to_be_bytes());
+        let display_archetype = world
+            .morphed_units
+            .get(&i)
+            .map_or(unit_tag, |state| state.unit);
         if units.contains_key(&id) {
             return Err(engine_rng::Unmodelled::new(
                 draw_site::NEW_MONSTER_AT_LOCATION_NO_TAGS,
@@ -528,10 +534,14 @@ impl Simulation {
             Fixed16::from_f32(py),
             Fixed16::from_f32(pz),
         );
-        let mut unit = UnitEntity::spawn_archetype(id, unit_tag, m.team.max(0) as u8, position);
-        if let Some(grid) = grid {
-            unit.position.y = unit.ground_height(grid);
-        }
+        let mut unit =
+            UnitEntity::spawn_archetype(id, display_archetype, m.team.max(0) as u8, position);
+        let _ = grid;
+        unit.position.y = Fixed16::from_raw(
+            m.object
+                .z
+                .wrapping_mul(65536 / mandrake_rec::WORLD_UNITS_PER_CELL),
+        );
         let myth = (m.facing >> 7) as i32;
         unit.facing = Angle::from_raw((256 - myth).rem_euclid(512) as u16);
         let object = EngineUnitObject {
@@ -542,10 +552,11 @@ impl Simulation {
         unit.engine_object = Some(object);
         unit.health = Fixed16::from_i32(i32::from(object.vitality));
         unit.max_health = engine_max_health(&m.object);
-        let def = Self::unit_movement_definition(
+        let def = Self::unit_movement_definition_with_world(
             &creation.mesh,
             unit_tag,
             creation,
+            Some(world),
             world.formation_globals.gameplay_version,
         )
         .map_err(|e| {
@@ -647,6 +658,77 @@ impl Simulation {
         self.return_movers_to(None);
     }
 
+    pub(crate) fn return_movers_and_publish(&mut self) {
+        let running = self.engine_stop.is_none();
+        let (half_w, half_d, cell_size) = self.client_frame();
+        let grid = self.mesh_grid.as_ref();
+        let world = &mut self.engine;
+        for &(old, new) in &world.renamed_monsters {
+            if let (Some(old), Some(new)) = (engine_rng::unit_key(old), engine_rng::unit_key(new))
+                && !self.units.contains_key(&new)
+                && let Some(mut u) = self.units.remove(&old)
+            {
+                u.id = new;
+                self.units.insert(new, u);
+            }
+        }
+        let mut movers = std::mem::take(&mut world.movers);
+        for (m, mover) in world.monsters.iter().zip(movers.drain(..)) {
+            if let (Some(id), Some(mover)) = (m.unit_key(), mover)
+                && let Some(u) = self.units.get_mut(&id)
+            {
+                let (x, y, facing) = (mover.x, mover.y, mover.facing);
+                let monster_idx = mover.monster_index.filter(|&i| {
+                    world
+                        .monsters
+                        .get(i)
+                        .is_some_and(|mon| mon.identifier != 0 && mon.unit_key() == Some(id))
+                });
+                let flags = monster_idx.map_or(0, |i| world.monsters[i].flags);
+                let moving = mover.is_moving(flags);
+                u.engine = Some(mover);
+                let col =
+                    Fixed16::from_raw(x.wrapping_mul(65536 / mandrake_rec::WORLD_UNITS_PER_CELL));
+                let row =
+                    Fixed16::from_raw(y.wrapping_mul(65536 / mandrake_rec::WORLD_UNITS_PER_CELL));
+                u.position.x = half_w - col * cell_size;
+                u.position.z = row * cell_size - half_d;
+                if let Some(i) = monster_idx {
+                    let z = if running {
+                        world.monsters[i].object.z
+                    } else {
+                        world.monster_location_height(i, (x, y))
+                    };
+                    u.position.y = Fixed16::from_raw(
+                        z.wrapping_mul(65536 / mandrake_rec::WORLD_UNITS_PER_CELL),
+                    );
+                    let unit_tag = world
+                        .morphed_units
+                        .get(&i)
+                        .map(|s| s.unit)
+                        .unwrap_or_else(|| FourCC(world.combat(i).unit.0.to_be_bytes()));
+                    if unit_tag.0 != [0; 4] {
+                        u.archetype = unit_tag;
+                    }
+                    if let Some(o) = u.engine_object.as_mut() {
+                        o.permutation = world.monsters[i].object.permutation;
+                    }
+                } else if let Some(g) = grid {
+                    u.position.y = u.ground_height(g);
+                }
+                let myth = i32::from(facing >> 7);
+                u.facing = Angle::from_raw((256 - myth).rem_euclid(512) as u16);
+                u.state = match (moving, u.state) {
+                    (true, UnitState::Idle) => UnitState::Moving,
+                    (false, UnitState::Moving) => UnitState::Idle,
+                    (_, s) => s,
+                };
+            }
+        }
+        world.movers = movers;
+        self.attach_shown_monsters();
+    }
+
     pub(crate) fn return_movers_to(&mut self, mut ids: Option<&mut Vec<u32>>) {
         let world = &mut self.engine;
         for &(old, new) in &world.renamed_monsters {
@@ -671,6 +753,42 @@ impl Simulation {
         }
         world.movers = movers;
         self.attach_shown_monsters();
+    }
+
+    pub(crate) fn snapshot_live_monster_ids(&self) -> Vec<i16> {
+        self.engine.monsters.iter().map(|m| m.identifier).collect()
+    }
+
+    pub(crate) fn prune_deleted_units(&mut self, before_ids: &[i16]) {
+        for (i, &old_id) in before_ids.iter().enumerate() {
+            if old_id == 0
+                || self
+                    .engine
+                    .monsters
+                    .get(i)
+                    .is_some_and(|m| m.identifier == old_id)
+            {
+                continue;
+            }
+            if let Some(old_key) = engine_rng::unit_key(old_id) {
+                let current_key = self.engine.renamed_unit(old_key);
+                if self
+                    .engine
+                    .monster_index_by_identifier(current_key as u16)
+                    .is_none()
+                {
+                    self.units.remove(&current_key);
+                }
+                if current_key != old_key
+                    && self
+                        .engine
+                        .monster_index_by_identifier(old_key as u16)
+                        .is_none()
+                {
+                    self.units.remove(&old_key);
+                }
+            }
+        }
     }
 
     pub(crate) fn sync_engine_positions(&mut self) {
@@ -721,6 +839,16 @@ impl Simulation {
         tags: &dyn engine_rng::TagSource,
         gameplay_version: i32,
     ) -> Result<engine_move::MovementDefinition, String> {
+        Self::unit_movement_definition_with_world(mesh, unit_tag, tags, None, gameplay_version)
+    }
+
+    fn unit_movement_definition_with_world(
+        mesh: &MeshTag,
+        unit_tag: FourCC,
+        tags: &dyn engine_rng::TagSource,
+        world: Option<&engine_rng::EngineWorld>,
+        gameplay_version: i32,
+    ) -> Result<engine_move::MovementDefinition, String> {
         let unit = tags
             .tag(*b"unit", unit_tag)
             .filter(|u| u.len() >= 8)
@@ -735,6 +863,14 @@ impl Simulation {
             .and_then(|c| mandrake_tag::CollectionReference::from_bytes(&c).ok())
             .ok_or_else(|| format!("core {core_tag} missing"))?
             .collection_tag;
+        if let Some(headers) = world.and_then(|w| w.collections.get(&collection)) {
+            return engine_move::MovementDefinition::from_tags(
+                mons_tag,
+                &mons,
+                headers,
+                gameplay_version,
+            );
+        }
         let mut headers = tags
             .tag(*b".256", collection)
             .and_then(|d| mandrake_tag::sequence_headers(&d).ok())

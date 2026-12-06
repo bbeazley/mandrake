@@ -84,16 +84,22 @@ pub fn solo_game_options(start: SoloStart, mesh: [u8; 4]) -> u32 {
     }
 }
 
+const SOLO_LIGHT_COLORS: [PlayerColor; 2] = [[0xffff, 0xffff, 0xffff, 0]; 2];
+const SOLO_DARK_COLORS: [PlayerColor; 2] = [[0x4000, 0x4000, 0x4000, 0]; 2];
+const SOLO_NEUTRAL_COLORS: [PlayerColor; 2] = [[0x4000, 0, 0, 0]; 2];
+
 impl GameSetup {
     pub fn solo(game: SoloGame) -> Self {
-        let p = |team: i16, field_02: i16, id: i32, name: &[u8]| PlayerSetup {
-            team,
-            field_02,
-            flags: 0,
-            follow: -1,
-            id,
-            colors: [[0; 4]; 2],
-            name: player_name(name),
+        let p = |team: i16, field_02: i16, id: i32, name: &[u8], colors: [PlayerColor; 2]| {
+            PlayerSetup {
+                team,
+                field_02,
+                flags: 0,
+                follow: -1,
+                id,
+                colors,
+                name: player_name(name),
+            }
         };
         Self {
             options: game.options,
@@ -101,22 +107,22 @@ impl GameSetup {
             maximum_teams: 0,
             local_player: 0,
             players: vec![
-                p(0, 0, 0, b"Light"),
-                p(1, 1, -1, b"Dark"),
-                p(2, 1, -1, b"Neutral"),
+                p(0, 0, 0, b"Light", SOLO_LIGHT_COLORS),
+                p(1, 1, -1, b"Dark", SOLO_DARK_COLORS),
+                p(2, 1, -1, b"Neutral", SOLO_NEUTRAL_COLORS),
             ],
             complete: true,
         }
     }
 
     pub fn command_line(options: u32, seed: u32) -> Self {
-        let p = |team: i16, field_02: i16, name: &[u8]| PlayerSetup {
+        let p = |team: i16, field_02: i16, name: &[u8], colors: [PlayerColor; 2]| PlayerSetup {
             team,
             field_02,
             flags: 0,
             follow: -1,
             id: 0,
-            colors: [[0; 4]; 2],
+            colors,
             name: player_name(name),
         };
         Self {
@@ -124,7 +130,11 @@ impl GameSetup {
             team_seed: seed as u16,
             maximum_teams: 0,
             local_player: 0,
-            players: vec![p(0, 0, b"Light"), p(1, 1, b"Dark"), p(2, 1, b"Neutral")],
+            players: vec![
+                p(0, 0, b"Light", SOLO_LIGHT_COLORS),
+                p(1, 1, b"Dark", SOLO_DARK_COLORS),
+                p(2, 1, b"Neutral", SOLO_NEUTRAL_COLORS),
+            ],
             complete: true,
         }
     }
@@ -698,6 +708,34 @@ mod solo_options_tests {
         assert_eq!(solo_game_options(restart, *b"cr01"), 0x200e_40fc);
         assert_eq!(solo_game_options(next, TRAINING_MESH), 0x200c_40bc);
         assert_eq!(solo_game_options(restart, TRAINING_MESH), 0x200e_40bc);
+    }
+
+    #[test]
+    fn solo_players_keep_default_names_and_colors() {
+        let mut setup = GameSetup::solo(SoloGame {
+            seed: 1,
+            difficulty: 0,
+            options: NEW_GAME_OPTIONS,
+        });
+        let (mut r, mut sites) = (BungieRng::new(1), crate::engine_rng::SiteCounts::default());
+        let mut rng = EngineRng {
+            rng: &mut r,
+            sites: &mut sites,
+        };
+        let players = initialize_players(&mut setup, 3, (0, 0), 0x73c, &mut rng).unwrap();
+        assert_eq!(
+            players.names,
+            [
+                player_name(b"Light"),
+                player_name(b"Dark"),
+                player_name(b"Neutral"),
+            ]
+        );
+        assert_eq!(
+            players.colors,
+            [SOLO_LIGHT_COLORS, SOLO_DARK_COLORS, SOLO_NEUTRAL_COLORS]
+        );
+        assert_eq!(sites.total(), 0);
     }
 }
 

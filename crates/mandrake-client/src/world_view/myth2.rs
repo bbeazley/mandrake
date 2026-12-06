@@ -21,14 +21,339 @@ use crate::sprite_manager::ClientSpriteManager;
 use crate::unit_anim;
 use crate::unit_billboards;
 
+#[derive(Clone, PartialEq, Eq)]
+struct DrawnWorldCacheKey {
+    sim_ptr: usize,
+    tick: u32,
+    rng_state: u32,
+    engine_stopped: bool,
+    trace_present: bool,
+    units_len: usize,
+    monsters_len: usize,
+    dormant_len: usize,
+    flights_len: usize,
+    projectiles_len: usize,
+    fade_records_len: usize,
+    object_history_len: usize,
+    local_player: i16,
+    mode: i16,
+    game_type: i16,
+    game_options: u32,
+    alliances: mandrake_view::selection::state::Alliances,
+    animator_ptr: usize,
+    animator_gen: u64,
+}
+
+impl DrawnWorldCacheKey {
+    fn of(
+        sim: &Simulation,
+        animator: &unit_anim::UnitAnimator,
+        sprite_mgr: &ClientSpriteManager,
+    ) -> Self {
+        let w = &sim.engine;
+        Self {
+            sim_ptr: sim as *const Simulation as usize,
+            tick: sim.current_tick,
+            rng_state: sim.rng.state,
+            engine_stopped: sim.engine_stop.is_some(),
+            trace_present: sprite_mgr.projfx_log.is_some(),
+            units_len: sim.units.len(),
+            monsters_len: w.monsters.len(),
+            dormant_len: sim.combat.flight.dormant.len(),
+            flights_len: sim.combat.flight.flights.len(),
+            projectiles_len: w.projectiles.len(),
+            fade_records_len: w.fade_records.len(),
+            object_history_len: w.object_history.len(),
+            local_player: w.local_player,
+            mode: w.mode,
+            game_type: w.game_type,
+            game_options: w.game_options,
+            alliances: interface_state::game_alliances(w),
+            animator_ptr: animator as *const unit_anim::UnitAnimator as usize,
+            animator_gen: animator.generation(),
+        }
+    }
+}
+
+struct MovingProjectileShape {
+    collection: mandrake_common::FourCC,
+    sequence: u8,
+    frame: i32,
+    view: u8,
+    permutation: i16,
+    shading_slot: u8,
+    core: Option<mandrake_common::FourCC>,
+}
+
+struct MovingProjectileEntry {
+    index: usize,
+    history_motion: object_history::ObjectMotion,
+    live_motion: object_history::ObjectMotion,
+    history_shape: MovingProjectileShape,
+    live_shape: MovingProjectileShape,
+    motion_differs: bool,
+    shape_differs: bool,
+}
+
+enum MonsterTickSlot {
+    Static(Option<DrawnObject>),
+    Dynamic(usize),
+}
+
+pub(crate) struct DrawnWorldCache {
+    key: DrawnWorldCacheKey,
+    tick: u32,
+    engine_stopped: bool,
+    game: ViewGame,
+    origin: [f32; 2],
+    units: Vec<ViewUnit>,
+    minimap: Option<MinimapView>,
+    blips: Vec<minimap::BlipMonster>,
+    parasites: Vec<(u32, DrawnObject)>,
+    base_objects: Vec<DrawnObject>,
+    moving_objects: Vec<MovingProjectileEntry>,
+    fade_copies_history: Vec<DrawnObject>,
+    fade_copies_live: Vec<DrawnObject>,
+    monster_slots: Vec<MonsterTickSlot>,
+}
+
+impl DrawnWorldCache {
+    fn build(
+        key: DrawnWorldCacheKey,
+        sim: &Simulation,
+        animator: &unit_anim::UnitAnimator,
+        sprite_mgr: &ClientSpriteManager,
+    ) -> Self {
+        let trace = sprite_mgr.projfx_log.as_ref();
+        let (base_objects, moving_objects, fade_copies_history, fade_copies_live, parasites) =
+            match trace {
+                Some(t) => {
+                    let objs = t
+                        .objects_at(sim.current_tick)
+                        .iter()
+                        .map(|v| {
+                            let mut obj = DrawnObject::from(v);
+                            if obj.core.is_none() {
+                                obj.core =
+                                    sprite_mgr.collection_cores.get(&obj.collection).copied();
+                            }
+                            obj
+                        })
+                        .collect();
+                    (objs, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                }
+                None => {
+                    let live_views = sim.projectile_views();
+                    let marker_views = object_history::marker_projectile_views(sim);
+                    let mut base_objects =
+                        Vec::with_capacity(live_views.len() + marker_views.len());
+                    let mut moving_objects = Vec::new();
+                    for (index, live_v) in live_views.iter().enumerate() {
+                        if let Some(h) = sim.engine.object_history.get(&live_v.object) {
+                            let history_motion = object_history::ObjectMotion {
+                                world: h.position,
+                                velocity: h.velocity,
+                                facing: h.facing,
+                                elevation: h.elevation,
+                                scale: h.scale as i16,
+                            };
+                            let live_motion = object_history::ObjectMotion {
+                                world: live_v.world,
+                                velocity: live_v.velocity,
+                                facing: live_v.facing,
+                                elevation: live_v.elevation,
+                                scale: live_v.scale as i16,
+                            };
+                            let motion_differs = history_motion != live_motion;
+                            let shape_differs = h.collection != live_v.collection
+                                || h.sequence != live_v.sequence
+                                || i32::from(h.frame) != i32::from(live_v.frame)
+                                || h.view != live_v.view
+                                || h.permutation != live_v.permutation
+                                || h.shading_slot != live_v.shading_slot
+                                || h.core != live_v.core;
+                            if motion_differs || shape_differs {
+                                moving_objects.push(MovingProjectileEntry {
+                                    index,
+                                    history_motion,
+                                    live_motion,
+                                    history_shape: MovingProjectileShape {
+                                        collection: h.collection,
+                                        sequence: h.sequence,
+                                        frame: i32::from(h.frame),
+                                        view: h.view,
+                                        permutation: h.permutation,
+                                        shading_slot: h.shading_slot,
+                                        core: h.core,
+                                    },
+                                    live_shape: MovingProjectileShape {
+                                        collection: live_v.collection,
+                                        sequence: live_v.sequence,
+                                        frame: i32::from(live_v.frame),
+                                        view: live_v.view,
+                                        permutation: live_v.permutation,
+                                        shading_slot: live_v.shading_slot,
+                                        core: live_v.core,
+                                    },
+                                    motion_differs,
+                                    shape_differs,
+                                });
+                            }
+                        }
+                        base_objects.push(DrawnObject::from(live_v));
+                    }
+                    base_objects.extend(marker_views.iter().map(DrawnObject::from));
+                    let fade_copies_history = sim
+                        .drawn_fade_copy_views()
+                        .iter()
+                        .map(DrawnObject::from)
+                        .collect();
+                    let fade_copies_live = sim
+                        .fade_copy_views()
+                        .iter()
+                        .map(DrawnObject::from)
+                        .collect();
+                    let parasites = object_history::parasite_views(sim)
+                        .iter()
+                        .map(|p| (p.host, DrawnObject::from(&p.view)))
+                        .collect();
+                    (
+                        base_objects,
+                        moving_objects,
+                        fade_copies_history,
+                        fade_copies_live,
+                        parasites,
+                    )
+                }
+            };
+        let units = live_unit_views(sim);
+        let minimap = minimap_view(sim);
+        let blips = blip_monsters(&sim.engine);
+        let hdr = header(sim);
+        let monster_slots = units
+            .iter()
+            .enumerate()
+            .map(|(idx, u)| {
+                if animator.varies_with_fraction(u.id) {
+                    MonsterTickSlot::Dynamic(idx)
+                } else {
+                    MonsterTickSlot::Static(unit_object(u, &hdr.game, animator, sprite_mgr))
+                }
+            })
+            .collect();
+        Self {
+            key,
+            tick: hdr.tick,
+            engine_stopped: hdr.engine_stopped,
+            game: hdr.game,
+            origin: hdr.origin,
+            units,
+            minimap,
+            blips,
+            parasites,
+            base_objects,
+            moving_objects,
+            fade_copies_history,
+            fade_copies_live,
+            monster_slots,
+        }
+    }
+
+    fn materialize(
+        &self,
+        sim: &Simulation,
+        animator: &unit_anim::UnitAnimator,
+        sprite_mgr: &ClientSpriteManager,
+    ) -> WorldView {
+        let fraction = animator.fraction();
+        let history_shape = object_history::shows_history_shape(fraction);
+        let fade_copies = if history_shape {
+            &self.fade_copies_history
+        } else {
+            &self.fade_copies_live
+        };
+        let mut objects = Vec::with_capacity(self.base_objects.len() + fade_copies.len());
+        objects.extend_from_slice(&self.base_objects);
+        for entry in &self.moving_objects {
+            let obj = &mut objects[entry.index];
+            if entry.shape_differs {
+                let s = if history_shape {
+                    &entry.history_shape
+                } else {
+                    &entry.live_shape
+                };
+                obj.collection = s.collection;
+                obj.sequence = s.sequence;
+                obj.frame = s.frame;
+                obj.view = s.view;
+                obj.permutation = s.permutation;
+                obj.shading_slot = s.shading_slot;
+                obj.core = s.core;
+            }
+            if entry.motion_differs {
+                let m = object_history::ObjectMotion::interpolated(
+                    &entry.history_motion,
+                    &entry.live_motion,
+                    fraction,
+                );
+                obj.world = m.world;
+                let p = sim.world_units_to_sim(m.world);
+                obj.position = [p.x.to_f32(), p.y.to_f32(), p.z.to_f32()];
+                obj.velocity = m.velocity;
+                obj.facing = m.facing;
+                obj.scale = i32::from(m.scale);
+            }
+        }
+        objects.extend_from_slice(fade_copies);
+
+        let mut units = self.units.clone();
+        for u in &mut units {
+            if let Some(su) = sim.units.get(&u.id) {
+                u.selected = su.selected;
+            }
+        }
+
+        let mut monsters = Vec::with_capacity(self.monster_slots.len());
+        for slot in &self.monster_slots {
+            match slot {
+                MonsterTickSlot::Static(Some(obj)) => monsters.push(obj.clone()),
+                MonsterTickSlot::Static(None) => {}
+                MonsterTickSlot::Dynamic(idx) => {
+                    if let Some(obj) = unit_object(&units[*idx], &self.game, animator, sprite_mgr) {
+                        monsters.push(obj);
+                    }
+                }
+            }
+        }
+
+        WorldView {
+            tick: self.tick,
+            engine_stopped: self.engine_stopped,
+            game: self.game.clone(),
+            units,
+            objects,
+            parasites: self.parasites.clone(),
+            monsters,
+            origin: self.origin,
+            minimap: self.minimap.clone(),
+            blips: self.blips.clone(),
+            sight: None,
+        }
+    }
+}
+
 pub(crate) fn drawn_world(
     sim: &Simulation,
     animator: &unit_anim::UnitAnimator,
     sprite_mgr: &ClientSpriteManager,
 ) -> WorldView {
-    let mut world = world_view(sim, animator.fraction(), sprite_mgr.projfx_log.as_ref());
-    world.monsters = monsters(&world, animator, sprite_mgr);
-    world
+    let key = DrawnWorldCacheKey::of(sim, animator, sprite_mgr);
+    let mut cache = sprite_mgr.drawn_world_cache.borrow_mut();
+    let entry = match cache.as_ref() {
+        Some(c) if c.key == key => c,
+        _ => cache.insert(DrawnWorldCache::build(key, sim, animator, sprite_mgr)),
+    };
+    entry.materialize(sim, animator, sprite_mgr)
 }
 
 pub(crate) fn drawn_units(
@@ -70,7 +395,16 @@ pub(crate) fn world_view(sim: &Simulation, fraction: i32, trace: Option<&ProjfxL
             .collect()
     };
     WorldView {
-        objects: objects.iter().map(DrawnObject::from).collect(),
+        objects: objects
+            .iter()
+            .map(|v| {
+                let mut obj = DrawnObject::from(v);
+                if trace.is_some() && obj.core.is_none() {
+                    obj.core = sim.engine.collection_core(obj.collection);
+                }
+                obj
+            })
+            .collect(),
         parasites,
         ..units_view(sim)
     }
@@ -168,14 +502,24 @@ fn unit_view_with_index(sim: &Simulation, unit: &UnitEntity, index: Option<usize
             mana: def.map(|d| (w.combat(i).mana, d.ai.word(0x214), d.ai.byte_198)),
         }
     });
+    let morphed = index.and_then(|i| w.morphed_units.get(&i).map(|s| s.unit));
+    let archetype = morphed.unwrap_or(unit.archetype);
     let colour_row = u16::try_from(unit.id).ok().and_then(|_| {
         let i = index?;
-        let (tag, player) = w.combat(i).unit;
-        Some((mandrake_common::FourCC::new(tag.to_be_bytes()), player))
+        if let Some(u) = morphed {
+            Some((u, w.monsters[i].owner))
+        } else {
+            let (tag, player) = w.combat(i).unit;
+            Some((mandrake_common::FourCC::new(tag.to_be_bytes()), player))
+        }
     });
+    let mut object = unit.object();
+    if let (Some(o), Some(i)) = (object.as_mut(), index) {
+        o.permutation = w.monsters[i].object.permutation;
+    }
     ViewUnit {
         id: unit.id,
-        archetype: unit.archetype,
+        archetype,
         team: unit.team,
         selected: unit.selected,
         position: unit.position(),
@@ -186,7 +530,7 @@ fn unit_view_with_index(sim: &Simulation, unit: &UnitEntity, index: Option<usize
             && unit.velocity.z == Fixed16::ZERO,
         health: unit.health.to_f32(),
         max_health: unit.max_health.to_f32(),
-        object: unit.object(),
+        object,
         monster,
         colour_row,
         pick: None,
@@ -200,9 +544,36 @@ pub(crate) fn unit_object(
     sprite_mgr: &ClientSpriteManager,
 ) -> Option<DrawnObject> {
     let visual = sprite_mgr.unit_visuals.get(&unit.archetype)?;
-    let index = unit_billboards::drawn_unit_sequence_index(unit, visual, animator)?;
-    let sequence = visual.sequences.get(&index)?;
     let drawn = animator.drawn(unit);
+    if drawn.hidden {
+        return None;
+    }
+    let index = drawn
+        .shape
+        .map(|s| s.sequence)
+        .filter(|i| visual.sequences.contains_key(i))
+        .or_else(|| {
+            visual
+                .slot_index(unit.state_slot)
+                .filter(|i| visual.sequences.contains_key(i))
+        })?;
+    let sequence = visual.sequences.get(&index)?;
+    let scale = unit_billboards::unit_object_scale(unit, visual);
+    let (hist_seq, live_seq, fraction) = drawn.bounds_sequences;
+    let bounds = if hist_seq == live_seq {
+        let s = live_seq
+            .and_then(|i| visual.sequences.get(&i))
+            .unwrap_or(sequence);
+        mandrake_view::selection::ObjectBounds::from_sequence(s.object_bounds, scale as i16)
+    } else {
+        let of = |seq_idx: Option<usize>| {
+            let s = seq_idx
+                .and_then(|i| visual.sequences.get(&i))
+                .unwrap_or(sequence);
+            mandrake_view::selection::ObjectBounds::from_sequence(s.object_bounds, scale as i16)
+        };
+        crate::object_bounds::interpolated_bounds(of(hist_seq), of(live_seq), fraction)
+    };
     let team = unit.monster.map_or(i16::from(unit.team), |m| m.team);
     let flags_8 = unit.monster.map_or(0, |m| m.flags_8);
     Some(DrawnObject {
@@ -216,7 +587,7 @@ pub(crate) fn unit_object(
         sequence: u8::try_from(index).ok().filter(|&s| s != 0xff)?,
         frame: drawn.shape.map_or(0, |s| s.frame as i32),
         view: drawn.shape.map_or(0, |s| s.view),
-        scale: i32::from(unit_billboards::unit_object_scale(unit, visual)),
+        scale: i32::from(scale),
         flags: drawn.flags,
         hidden: false,
         mirror_x: drawn.mirrored,
@@ -230,7 +601,7 @@ pub(crate) fn unit_object(
             id: unit.id,
             bob_height: drawn.bob_height,
             colour_row: unit.colour_row,
-            bounds: unit_billboards::drawn_unit_bounds(unit, visual, sequence, animator),
+            bounds,
             still: drawn.motion.map_or(unit.still, |m| m.velocity == [0; 3]),
             definition_199: unit.monster.map_or(0, |m| m.definition_199),
             underwater: game.underwater.monster(team, flags_8),
@@ -572,6 +943,7 @@ impl super::pick::Myth2PickSim for Simulation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mandrake_common::FourCC;
 
     #[test]
     fn observer_underwater_game_passes_minus_one_local_team() {
@@ -582,5 +954,62 @@ mod tests {
         assert_eq!(ug.mode, 1);
         assert_eq!(ug.local_team, -1);
         assert_eq!(ug.monster(2, 0), media::UnderwaterVisibility::Visible);
+    }
+
+    #[test]
+    fn morphed_unit_view_uses_morphed_archetype_colour_row_and_permutation() {
+        let mut sim = Simulation::command_line_game(1);
+        let orig = FourCC(*b"m&7v");
+        let morphed = FourCC(*b"m&7u");
+        let id = sim.spawn_unit_with_id(10001, orig, 0, mandrake_math::Vec3Fixed::ZERO);
+        let mut obj = mandrake_sim::engine_rng::EngineObject::new(0, FourCC(*b"MMCr"));
+        obj.permutation = 0;
+        let mut mon = mandrake_sim::engine_rng::EngineMonster {
+            index: 0,
+            identifier: 10001,
+            first_draw: 0,
+            definition: 0,
+            object: obj,
+            mode: 1,
+            anim_state: 0x1a,
+            speed: 19,
+            position: (0, 0),
+            flags: 0,
+            flags_8: 0x1000_0000,
+            neighbours: 0,
+            impassable: 0,
+            ambient: None,
+            unmodelled: None,
+            mirrored: false,
+            team: 0,
+            owner: 0,
+            facing: 0,
+            formation: Default::default(),
+            cell_link: 0,
+            flying_height: 0,
+        };
+        mon.object.permutation = 0;
+        sim.engine.monsters.push(mon);
+        sim.engine.combat_mut(0).unit = (u32::from_be_bytes(orig.0), 0);
+        sim.engine.morphed_units.insert(
+            0,
+            mandrake_sim::engine_rng::MorphedUnitState {
+                unit: morphed,
+                original_core: Some(FourCC(*b"m&7e")),
+                original_collection: FourCC(*b"MMSw"),
+                original_permutation: 2,
+            },
+        );
+        if let Some(u) = sim.units.get_mut(&id) {
+            u.engine_object = Some(mandrake_sim::EngineUnitObject {
+                scale: 0x100,
+                vitality: 100,
+                permutation: 2,
+            });
+        }
+        let view = unit_view(&sim, &sim.units[&id]);
+        assert_eq!(view.archetype, morphed);
+        assert_eq!(view.colour_row, Some((morphed, 0)));
+        assert_eq!(view.object.unwrap().permutation, 0);
     }
 }

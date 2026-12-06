@@ -23,6 +23,7 @@ impl LauncherApp {
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
+                        let palette = LauncherPalette::for_ui(ui);
                         ui.label("New custom preset name (stored as mandrake.<name>.toml):");
                         let resp = ui.add_sized(
                             Vec2::new(320.0, 28.0),
@@ -39,11 +40,7 @@ impl LauncherApp {
                             }
                         });
                         if let Err(err) = &validation {
-                            ui.label(
-                                RichText::new(err)
-                                    .small()
-                                    .color(Color32::from_rgb(245, 115, 115)),
-                            );
+                            ui.label(RichText::new(err).small().color(palette.status_error_text));
                         }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
@@ -107,6 +104,7 @@ impl LauncherApp {
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
+                        let palette = LauncherPalette::for_ui(ui);
                         ui.label(format!("Rename `{old_name}` to:"));
                         let resp = ui.add_sized(
                             Vec2::new(320.0, 28.0),
@@ -123,11 +121,7 @@ impl LauncherApp {
                             }
                         });
                         if let Err(err) = &validation {
-                            ui.label(
-                                RichText::new(err)
-                                    .small()
-                                    .color(Color32::from_rgb(245, 115, 115)),
-                            );
+                            ui.label(RichText::new(err).small().color(palette.status_error_text));
                         }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
@@ -171,22 +165,23 @@ impl LauncherApp {
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
+                        let palette = LauncherPalette::for_ui(ui);
                         ui.label(format!(
                             "Delete custom preset `{name}` (mandrake.{name}.toml)?"
                         ));
                         ui.label(
                             RichText::new("This removes the file from disk and cannot be undone.")
                                 .small()
-                                .color(Color32::from_gray(170)),
+                                .color(palette.muted_text),
                         );
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Delete").color(Color32::WHITE),
+                                        RichText::new("Delete").color(palette.danger_btn_text),
                                     )
-                                    .fill(Color32::from_rgb(165, 48, 52)),
+                                    .fill(palette.danger_btn_bg),
                                 )
                                 .clicked()
                             {

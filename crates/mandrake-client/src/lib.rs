@@ -36,6 +36,7 @@ mod config_store;
 mod config_watch;
 mod console;
 mod controls;
+pub mod crash_report;
 mod effects;
 mod fire_fx;
 mod fog;
@@ -187,6 +188,12 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
 
     conf::migrate(args.conf.as_deref());
     conf::set_in_use(args.conf.clone());
+    crash_report::init_session_from_args(&args);
+    let _running_sentinel = if !args.is_headless() {
+        crash_report::RunningSentinel::acquire()
+    } else {
+        None
+    };
     #[cfg(not(target_arch = "wasm32"))]
     if !folder_picker::ensure_game_data(&mut args)? {
         return Ok(());

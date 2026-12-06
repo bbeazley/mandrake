@@ -1,9 +1,3 @@
-@group(1) @binding(0)
-var t_diffuse: texture_2d_array<f32>;
-
-@group(1) @binding(1)
-var s_diffuse: sampler;
-
 @group(2) @binding(0)
 var t_reflection_edge: texture_2d<f32>;
 
@@ -332,12 +326,14 @@ fn connector_screen_x(p: vec3<f32>) -> f32 {
     return clip.x / max(clip.w, 1.0e-4);
 }
 
+override SKIP_FIRE_BILLBOARDS: bool = false;
+
 @vertex
 fn vs_main(
     @builtin(vertex_index) vertex_idx: u32,
     instance: InstanceInput,
 ) -> VertexOutput {
-    if ((instance.flags & 4u) != 0u) {
+    if ((instance.flags & 4u) != 0u || (SKIP_FIRE_BILLBOARDS && (instance.flags & 192u) != 0u)) {
         return culled_vertex(instance);
     }
     return billboard_vertex(vertex_idx, instance);
@@ -380,12 +376,13 @@ fn billboard_vertex(vertex_idx: u32, instance: InstanceInput) -> VertexOutput {
 
     out.uv = vec2<f32>(u, v);
     out.quad_uv = corner;
-    let dims = vec2<f32>(textureDimensions(t_diffuse));
+    let atlas_slot = atlas_slot_of(instance.flags);
+    let dims = atlas_dims(atlas_slot);
     let rect_min = round(min(instance.uv_min, instance.uv_max) * dims);
     let rect_size = max(round(abs(instance.uv_max - instance.uv_min) * dims), vec2<f32>(1.0));
     out.frame = vec4<f32>(rect_min, rect_size);
     out.tint = instance.tint;
-    out.flags = instance.flags;
+    out.flags = (instance.flags & 0x003fffffu) | (atlas_slot << 22u);
     out.overlay = vec4<f32>(0.0);
     out.shade_kpqr = instance.shade_kpqr;
     out.shade_xyz = instance.shade_xyz;
@@ -524,12 +521,12 @@ fn sprite_level_origin(frame: vec4<f32>, k: u32) -> vec2<f32> {
     return vec2<f32>(frame.x + frame.z + 1.0, y);
 }
 
-fn sample_sprite_level(frame: vec4<f32>, layer: i32, f: vec2<f32>, k: u32) -> vec4<f32> {
+fn sample_sprite_level(frame: vec4<f32>, layer: i32, f: vec2<f32>, k: u32, slot: u32) -> vec4<f32> {
     let base = vec2<u32>(frame.zw);
     let size = vec2<f32>(max(base >> vec2<u32>(k), vec2<u32>(1u)));
     let t = clamp(f * size, vec2<f32>(-0.5), size + vec2<f32>(0.5));
-    let dims = vec2<f32>(textureDimensions(t_diffuse));
-    return textureSampleLevel(t_diffuse, s_diffuse, (sprite_level_origin(frame, k) + t) / dims, layer, 0.0);
+    let dims = atlas_dims(slot);
+    return atlas_sample_level(slot, (sprite_level_origin(frame, k) + t) / dims, layer);
 }
 
 const SPRITE_FILTER_SHARP: u32 = 1u;
@@ -563,7 +560,7 @@ fn sprite_lanczos2_weight(x: f32) -> f32 {
     return 2.0 * sin(px) * sin(px * 0.5) / (px * px);
 }
 
-fn sprite_lanczos2(frame: vec4<f32>, layer: i32, f: vec2<f32>) -> vec4<f32> {
+fn sprite_lanczos2(frame: vec4<f32>, layer: i32, f: vec2<f32>, slot: u32) -> vec4<f32> {
     let c = f * frame.zw - vec2<f32>(0.5);
     let base = floor(c);
     var wx: array<f32, 4>;
@@ -590,7 +587,7 @@ fn sprite_lanczos2(frame: vec4<f32>, layer: i32, f: vec2<f32>) -> vec4<f32> {
         for (var i = 0; i < 4; i++) {
             let x = first.x + i;
             if (x >= 0 && x < size.x) {
-                row += wx[i] * textureLoad(t_diffuse, origin + vec2<i32>(x, y), layer, 0);
+                row += wx[i] * atlas_load(slot, origin + vec2<i32>(x, y), layer);
             }
         }
         sum += wy[j] * row;
@@ -599,40 +596,40 @@ fn sprite_lanczos2(frame: vec4<f32>, layer: i32, f: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(min(p.rgb, vec3<f32>(p.a)), p.a);
 }
 
-fn sample_sprite_base(frame: vec4<f32>, layer: i32, f: vec2<f32>, rho: f32, rate: vec2<f32>) -> vec4<f32> {
+fn sample_sprite_base(frame: vec4<f32>, layer: i32, f: vec2<f32>, rho: f32, rate: vec2<f32>, slot: u32) -> vec4<f32> {
     let mode = u32(scene.render_params.y);
     if (mode == SPRITE_FILTER_SHARP) {
-        return sample_sprite_level(frame, layer, sprite_sharp_coord(frame, f, rate), 0u);
+        return sample_sprite_level(frame, layer, sprite_sharp_coord(frame, f, rate), 0u, slot);
     }
     if (mode != SPRITE_FILTER_NEAREST && mode != SPRITE_FILTER_LANCZOS2) {
-        return sample_sprite_level(frame, layer, f, 0u);
+        return sample_sprite_level(frame, layer, f, 0u, slot);
     }
     var filtered: vec4<f32>;
     if (mode == SPRITE_FILTER_NEAREST) {
-        filtered = sample_sprite_level(frame, layer, sprite_nearest_coord(frame, f), 0u);
+        filtered = sample_sprite_level(frame, layer, sprite_nearest_coord(frame, f), 0u, slot);
     } else {
-        filtered = sprite_lanczos2(frame, layer, f);
+        filtered = sprite_lanczos2(frame, layer, f, slot);
     }
     if (rho <= 1.0) {
         return filtered;
     }
     let fade = (rho - 1.0) / (SPRITE_FILTER_FADE_END - 1.0);
-    return mix(filtered, sample_sprite_level(frame, layer, f, 0u), clamp(fade, 0.0, 1.0));
+    return mix(filtered, sample_sprite_level(frame, layer, f, 0u, slot), clamp(fade, 0.0, 1.0));
 }
 
-fn sample_sprite(frame: vec4<f32>, layer: i32, f: vec2<f32>, rho: f32, rate: vec2<f32>) -> vec4<f32> {
+fn sample_sprite(frame: vec4<f32>, layer: i32, f: vec2<f32>, rho: f32, rate: vec2<f32>, slot: u32) -> vec4<f32> {
     let lambda = log2(rho) + SPRITE_LOD_BIAS;
     if (!(lambda > 0.0)) {
-        return sample_sprite_base(frame, layer, f, rho, rate);
+        return sample_sprite_base(frame, layer, f, rho, rate, slot);
     }
     let q = f32(firstLeadingBit(u32(max(frame.z, frame.w))));
     let d1 = min(floor(lambda), q);
     let d2 = min(floor(lambda) + 1.0, q);
-    let a = sample_sprite_level(frame, layer, f, u32(d1));
+    let a = sample_sprite_level(frame, layer, f, u32(d1), slot);
     if (d2 <= d1) {
         return a;
     }
-    let b = sample_sprite_level(frame, layer, f, u32(d2));
+    let b = sample_sprite_level(frame, layer, f, u32(d2), slot);
     return mix(a, b, fract(lambda));
 }
 
@@ -665,11 +662,12 @@ fn shade_sprite(in: VertexOutput) -> vec4<f32> {
     }
 
     let layer = i32(round(in.shade_xyz.w));
+    let slot = in.flags >> 22u;
     var color: vec4<f32>;
     if (u32(scene.render_params.y) == SPRITE_FILTER_SOFTWARE) {
-        color = sample_sprite_level(in.frame, layer, sprite_nearest_coord(in.frame, software_uv), 0u);
+        color = sample_sprite_level(in.frame, layer, sprite_nearest_coord(in.frame, software_uv), 0u, slot);
     } else {
-        color = sample_sprite(in.frame, layer, in.uv, rho, rate);
+        color = sample_sprite(in.frame, layer, in.uv, rho, rate, slot);
     }
 
     if ((in.flags & 8192u) != 0u) {

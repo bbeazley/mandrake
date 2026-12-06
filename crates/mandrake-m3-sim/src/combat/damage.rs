@@ -1755,8 +1755,14 @@ pub(crate) fn cause_immediate_area_damage_ctx(
 
     let type_mask: u32 = if dmg.damage_type == 10 { 0x04 } else { 0x5e };
     let mut prgr_override: Option<(Option<FourCC>, usize)> = None;
-    let mut cell_list: Vec<usize> = Vec::new();
-    let mut fallback_list: Vec<(u32, usize)> = Vec::new();
+    let (mut cell_list, mut fallback_list) = if let Some(d) = ctx.datum_ids.as_deref_mut() {
+        (
+            std::mem::take(&mut d.area_damage_cell_scratch),
+            std::mem::take(&mut d.area_damage_fallback_scratch),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     for cy in min_y..=max_y {
         for cx in min_x..max_x {
             cell_list.clear();
@@ -1899,6 +1905,16 @@ pub(crate) fn cause_immediate_area_damage_ctx(
                     pos += 1;
                 }
             }
+        }
+    }
+    if let Some(d) = ctx.datum_ids.as_deref_mut() {
+        cell_list.clear();
+        if cell_list.capacity() >= d.area_damage_cell_scratch.capacity() {
+            d.area_damage_cell_scratch = cell_list;
+        }
+        fallback_list.clear();
+        if fallback_list.capacity() >= d.area_damage_fallback_scratch.capacity() {
+            d.area_damage_fallback_scratch = fallback_list;
         }
     }
     prgr_override

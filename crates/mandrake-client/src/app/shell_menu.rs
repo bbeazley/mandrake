@@ -20,7 +20,7 @@ use mandrake_session::{
 };
 use mandrake_tag::TagLookup;
 use mandrake_tag::mesh_links::CampaignTags;
-use mandrake_tag::tag_files::{dialog_tag_files, engine_tag_files};
+use mandrake_tag::tag_files::{dialog_tag_files, engine_interface_tag_files_with_plugin};
 use mandrake_view::interface_picture::InterfaceFilter;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -50,7 +50,7 @@ fn engine_front_end(
     ui_filter: Option<InterfaceFilter>,
     seed: u32,
 ) -> anyhow::Result<Box<dyn WindowFrontEnd>> {
-    let interface = config.menu_art.plugin_name();
+    let mut interface = config.menu_art.plugin_name();
     let mut files = dialog_tag_files(game_dir, interface);
     if !files.missing_plugins.is_empty() {
         warn!(
@@ -58,6 +58,7 @@ fn engine_front_end(
             files.missing_plugins,
             game_dir.display()
         );
+        interface = None;
         files = dialog_tag_files(game_dir, None);
     }
     anyhow::ensure!(
@@ -67,6 +68,7 @@ fn engine_front_end(
     );
     let filter = ui_filter.unwrap_or_else(|| config.menu_filter.into());
     let game_dir = game_dir.to_path_buf();
+    let interface_plugin = interface.map(str::to_owned);
     let art_cache: std::cell::RefCell<Option<(Vec<String>, TagLookup)>> =
         std::cell::RefCell::new(None);
     Ok(Box::new(DialogsWindow::new(
@@ -74,7 +76,13 @@ fn engine_front_end(
             .with_menu_filter(filter)
             .with_random_seed(seed)
             .with_campaign_art(Box::new(move |plugins, id| {
-                campaign_art(&game_dir, &art_cache, plugins, id)
+                campaign_art(
+                    &game_dir,
+                    &art_cache,
+                    interface_plugin.as_deref(),
+                    plugins,
+                    id,
+                )
             })),
     )))
 }
@@ -117,6 +125,7 @@ impl DrawInterface for DialogsWindow {
 fn campaign_art(
     game_dir: &Path,
     cache: &std::cell::RefCell<Option<(Vec<String>, TagLookup)>>,
+    interface: Option<&str>,
     plugins: &[String],
     id: FourCC,
 ) -> Option<Vec<u8>> {
@@ -128,7 +137,9 @@ fn campaign_art(
         let names: Vec<&str> = plugins.iter().map(String::as_str).collect();
         *cached = Some((
             plugins.to_vec(),
-            TagLookup::open(&engine_tag_files(game_dir, &names)),
+            TagLookup::open(&engine_interface_tag_files_with_plugin(
+                game_dir, &names, interface,
+            )),
         ));
     }
     cached.as_ref()?.1.get(FourCC(*b".256"), id)
@@ -847,8 +858,10 @@ impl Menu {
             shift_held,
             ctrl_held,
         };
-        if let Screen::Briefing(briefing) = self.session.screen() {
-            self.sound.set_plugins(&briefing.art_plugins);
+        match self.session.screen() {
+            Screen::Briefing(briefing) => self.sound.set_plugins(&briefing.art_plugins),
+            Screen::Postgame(postgame) => self.sound.set_plugins(&postgame.art_plugins),
+            _ => {}
         }
         let out = self.front_end.frame(&self.session.screen(), &input);
         self.event_buf.clear();
@@ -1432,5 +1445,252 @@ pub(crate) mod tests {
         );
         assert!(key(KeyCode::F1, None, ModifiersState::empty()).is_empty());
         assert_eq!(ui_key(KeyCode::NumpadEnter), Some(UiKey::Return));
+    }
+
+    fn write_synthetic_archive(path: &Path, archive_type: i16, tags: &[(FourCC, FourCC, Vec<u8>)]) {
+        let header = mandrake_tag::SBMonoHeader {
+            r#type: archive_type,
+            version: 1,
+            name: mandrake_tag::encode_c_string("synthetic"),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: tags.len() as u16,
+            checksum: [0; 4],
+            flags: 0,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: mandrake_tag::SBMonoHeader::SIG_MTH2,
+        };
+        let mono_tags: Vec<mandrake_tag::MonolithTag> = tags
+            .iter()
+            .map(|(group, id, data)| mandrake_tag::MonolithTag {
+                header: mandrake_tag::SBTagHeader {
+                    identifier: 0,
+                    flags: 0,
+                    tag_type_idx: 0,
+                    name: mandrake_tag::encode_c_string("tag"),
+                    tag_type: *group,
+                    tag_id: *id,
+                    tag_data_offset: 0,
+                    tag_data_size: 0,
+                    user_data: 0,
+                    version: 1,
+                    destination: -1,
+                    owner_index: -1,
+                    signature: mandrake_tag::SBTagHeader::SIGNATURE,
+                },
+                data: data.clone(),
+            })
+            .collect();
+        let bytes = mandrake_tag::write_monolith(&header, &[], &mono_tags).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn campaign_art_includes_active_interface_plugin_before_campaign_plugins() {
+        let dir = std::env::temp_dir().join(format!(
+            "m2-campaign-art-iface-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(dir.join("tags")).unwrap();
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+
+        let art = FourCC(*b".256");
+        let inge = FourCC(*b"inge");
+        let shared = FourCC(*b"shrd");
+        let iface_only = FourCC(*b"ifac");
+        let mod_art = FourCC(*b"M&0n");
+
+        write_synthetic_archive(
+            &dir.join("tags/small install"),
+            0,
+            &[
+                (art, inge, b"stock-inge".to_vec()),
+                (art, shared, b"stock-shrd".to_vec()),
+            ],
+        );
+        write_synthetic_archive(
+            &dir.join("plugins/Custom Interface"),
+            mandrake_tag::tag_files::TYPE_INTERFACE,
+            &[
+                (art, inge, b"iface-inge".to_vec()),
+                (art, shared, b"iface-shrd".to_vec()),
+                (art, iface_only, b"iface-only".to_vec()),
+            ],
+        );
+        write_synthetic_archive(
+            &dir.join("plugins/Campaign Mod"),
+            mandrake_tag::tag_files::TYPE_PLUGIN,
+            &[
+                (art, shared, b"campaign-shrd".to_vec()),
+                (art, mod_art, b"campaign-m0n".to_vec()),
+            ],
+        );
+
+        let plugins = vec!["Campaign Mod".to_owned()];
+        let cache = RefCell::new(None);
+        assert_eq!(
+            campaign_art(&dir, &cache, Some("Custom Interface"), &plugins, inge).as_deref(),
+            Some(b"iface-inge".as_slice())
+        );
+        assert_eq!(
+            campaign_art(&dir, &cache, Some("Custom Interface"), &plugins, iface_only).as_deref(),
+            Some(b"iface-only".as_slice())
+        );
+        assert_eq!(
+            campaign_art(&dir, &cache, Some("Custom Interface"), &plugins, shared).as_deref(),
+            Some(b"campaign-shrd".as_slice())
+        );
+        assert_eq!(
+            campaign_art(&dir, &cache, Some("Custom Interface"), &plugins, mod_art).as_deref(),
+            Some(b"campaign-m0n".as_slice())
+        );
+
+        let no_iface_cache = RefCell::new(None);
+        assert_eq!(
+            campaign_art(&dir, &no_iface_cache, None, &plugins, inge).as_deref(),
+            Some(b"stock-inge".as_slice())
+        );
+        assert_eq!(
+            campaign_art(&dir, &no_iface_cache, None, &plugins, iface_only),
+            None
+        );
+        assert_eq!(
+            campaign_art(&dir, &no_iface_cache, None, &plugins, mod_art).as_deref(),
+            Some(b"campaign-m0n".as_slice())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn postgame_screen_sets_menu_sound_plugins() {
+        use crate::audio_out::CallbackStats;
+        use mandrake_audio::SharedAudio;
+        use mandrake_session::catalog::{Campaign, Level, ListEntry};
+        use mandrake_session::rules::{ENTRY_LISTED, ENTRY_SOLO};
+        use mandrake_session::{GameEvent, PostgameReport, SoundCue, text::Text};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "m2-postgame-sound-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(dir.join("tags")).unwrap();
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+
+        let perm_off = 0x40usize;
+        let data_off = perm_off + 32;
+        let data_size = 32 + 34;
+        let mut soun = vec![0u8; data_off + data_size];
+        soun[0..4].copy_from_slice(&1u32.to_be_bytes());
+        soun[4..6].copy_from_slice(&2i16.to_be_bytes());
+        soun[6..8].copy_from_slice(&0xffffu16.to_be_bytes());
+        soun[8..10].copy_from_slice(&0x0100i16.to_be_bytes());
+        soun[10..12].copy_from_slice(&0x0100i16.to_be_bytes());
+        soun[14..16].copy_from_slice(&0x0100i16.to_be_bytes());
+        soun[18..20].copy_from_slice(&(-2i16).to_be_bytes());
+        soun[20..24].copy_from_slice(&(data_off as u32).to_be_bytes());
+        soun[24..28].copy_from_slice(&(data_size as u32).to_be_bytes());
+        soun[28..32].copy_from_slice(&[0xff; 4]);
+        soun[36..40].copy_from_slice(&1u32.to_be_bytes());
+        soun[40..44].copy_from_slice(&(perm_off as u32).to_be_bytes());
+        soun[44..48].copy_from_slice(&32u32.to_be_bytes());
+        soun[perm_off + 6..perm_off + 10].copy_from_slice(b"tone");
+        soun[data_off..data_off + 4].copy_from_slice(&1u32.to_be_bytes());
+        soun[data_off + 4..data_off + 6].copy_from_slice(&16u16.to_be_bytes());
+        soun[data_off + 6..data_off + 8].copy_from_slice(&1u16.to_be_bytes());
+        soun[data_off + 8..data_off + 10].copy_from_slice(&1u16.to_be_bytes());
+        soun[data_off + 12..data_off + 16].copy_from_slice(&0x5622_0000u32.to_be_bytes());
+        soun[data_off + 16..data_off + 20].copy_from_slice(&1u32.to_be_bytes());
+        soun[data_off + 32..data_off + 34].copy_from_slice(&0x2000u16.to_be_bytes());
+
+        let sound_id = FourCC(*b"m&pg");
+        write_synthetic_archive(&dir.join("tags/small install"), 0, &[]);
+        write_synthetic_archive(
+            &dir.join("plugins/Campaign Mod"),
+            mandrake_tag::tag_files::TYPE_PLUGIN,
+            &[(FourCC(*b"soun"), sound_id, soun)],
+        );
+
+        struct PostgameCue(FourCC);
+        impl FrontEnd for PostgameCue {
+            fn frame(&mut self, screen: &Screen<'_>, _input: &FrameInput<'_>) -> FrameOutput {
+                let sounds = match screen {
+                    Screen::Postgame(_) => vec![SoundCue::Music(self.0)],
+                    _ => Vec::new(),
+                };
+                FrameOutput {
+                    actions: Vec::new(),
+                    sounds,
+                }
+            }
+        }
+        impl DrawInterface for PostgameCue {
+            fn draw(&mut self, _frame: &mut InterfaceFrame<'_>) {}
+        }
+
+        let mesh = FourCC(*b"yewh");
+        let catalog = Catalog {
+            campaigns: vec![Campaign {
+                plugins: vec!["Campaign Mod".to_owned()],
+                entries: vec![ListEntry {
+                    mesh,
+                    name: Text::default(),
+                    flags: ENTRY_SOLO | ENTRY_LISTED,
+                    order: 1,
+                    extra_flags: 0,
+                    plugin_checksum: 1,
+                }],
+                checksum: 1,
+                ..Campaign::default()
+            }],
+            levels: vec![Level {
+                mesh,
+                plugin_checksum: 1,
+                ..Level::new(mesh)
+            }],
+            difficulties: vec![mandrake_session::Difficulty::default()],
+            ..Catalog::default()
+        };
+
+        let audio = SharedAudio::new(44100, 1.0);
+        let link = AudioLink {
+            audio,
+            stats: Arc::new(CallbackStats::default()),
+        };
+        let mut menu = Menu::with(
+            Box::new(PostgameCue(sound_id)),
+            catalog,
+            Progress::default(),
+        );
+        menu.sound = MenuSound::new(Some(link), dir.clone(), None, 1);
+
+        menu.session.act(Action::NewGame {
+            all_levels: true,
+            include_secret: false,
+        });
+        menu.session.act(Action::StartLevel);
+        menu.game_event(GameEvent::Loaded);
+        menu.game_event(GameEvent::MapOver {
+            report: PostgameReport {
+                end_code: 1,
+                ..PostgameReport::default()
+            },
+            veterans: Vec::new(),
+        });
+        assert!(matches!(menu.session.screen(), Screen::Postgame(_)));
+        assert!(!menu.sound.busy());
+        menu.step((800, 600), false, false, None);
+        assert!(menu.sound.busy());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -206,6 +206,7 @@ pub(crate) struct NetPlay {
     pub(crate) postgame: Option<Box<Simulation>>,
     pub(crate) joining: bool,
     asked_at: u32,
+    oos_reported: usize,
     pub(crate) restore: Option<save::Restore>,
     pub(crate) host_save: Option<save::HostRestore>,
     save_told: (Option<bool>, Option<u32>),
@@ -248,6 +249,7 @@ impl NetPlay {
             postgame: None,
             joining: false,
             asked_at: 0,
+            oos_reported: 0,
             restore: None,
             host_save: None,
             save_told: (None, None),
@@ -748,6 +750,17 @@ impl NetPlay {
     pub(crate) fn after_batch(&mut self, sim: &mut Simulation, step: FrameStep) -> bool {
         let begun = Instant::now();
         sim.net_end_of_batch(step.requested);
+        if sim.out_of_sync.len() > self.oos_reported {
+            self.oos_reported = sim.out_of_sync.len();
+            crate::crash_report::record_sim_stop(
+                "out_of_sync",
+                &format!(
+                    "Myth II network game out of sync at tick {} ({} mismatch(es))",
+                    sim.current_tick, self.oos_reported
+                ),
+                None,
+            );
+        }
         let forced = sim.net.as_ref().map_or(0, |n| n.forced_end);
         if forced != 0 && !self.forced_end_told {
             self.forced_end_told = true;

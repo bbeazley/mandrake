@@ -557,6 +557,7 @@ fn effective_loop_frame(sequence: &CollectionSequence) -> i16 {
 #[derive(Clone, Debug, Default)]
 pub struct SceneryAnimator {
     records: BTreeMap<usize, (FourCC, AnimatingScenery)>,
+    generation: u64,
 }
 
 impl SceneryAnimator {
@@ -580,14 +581,29 @@ impl SceneryAnimator {
                 );
             }
         }
-        Self { records }
+        Self {
+            records,
+            generation: 0,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn tick(&mut self, visuals: &BTreeMap<FourCC, SceneryVisual>) {
+        let mut frame_changed = false;
         for (tag, record) in self.records.values_mut() {
             if let Some(visual) = visuals.get(tag) {
+                let prev_frame = record.frame;
                 record.tick(&visual.sequence);
+                if record.frame != prev_frame {
+                    frame_changed = true;
+                }
             }
+        }
+        if frame_changed {
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
@@ -964,5 +980,57 @@ pub(crate) mod tests {
         assert_eq!((drawn.sequence, drawn.frame, drawn.kind), (0, 1, 0));
         assert_eq!(objects.drawn(7, 0x100, false), Some(remains));
         assert_eq!(objects.drawn(8, 0x100, true), None);
+    }
+
+    #[test]
+    fn scenery_animator_generation_bumps_only_when_frame_advances() {
+        let tag = FourCC::new(*b"anim");
+        let seq = CollectionSequence {
+            index: 0,
+            name: String::new(),
+            flags: 0,
+            pixels_to_world: 1,
+            num_views: 1,
+            frames_per_view: 3,
+            ticks_per_frame: 2,
+            key_frame: 0,
+            loop_frame: 0,
+            bitmap_indices: vec![0, 0, 0],
+            shadow_indices: vec![-1, -1, -1],
+            bounds: SequenceBounds::default(),
+        };
+        let visual = SceneryVisual {
+            sequence: seq.clone(),
+            sequence_index: 0,
+            frames: Vec::new(),
+            base_scale: 0x100,
+            object_bounds: seq.bounds.world(),
+            scen_flags: SCEN_FLAG_ANIMATING,
+            remains: None,
+        };
+        let mut visuals = BTreeMap::new();
+        visuals.insert(tag, visual);
+
+        let mut anim = SceneryAnimator {
+            records: BTreeMap::from([(
+                0usize,
+                (
+                    tag,
+                    AnimatingScenery {
+                        frame: 0,
+                        tick: 0,
+                        ticks_per_frame: 2,
+                        reverse: false,
+                    },
+                ),
+            )]),
+            generation: 0,
+        };
+        anim.tick(&visuals);
+        assert_eq!(anim.generation(), 0);
+        anim.tick(&visuals);
+        assert_eq!(anim.generation(), 0);
+        anim.tick(&visuals);
+        assert_eq!(anim.generation(), 1);
     }
 }
