@@ -2468,7 +2468,7 @@ mod tests {
         let cache_path = archive_digest_cache_path(&dir);
         let tags_dir = dir.join("tags");
         std::fs::create_dir_all(&tags_dir).unwrap();
-        let archive = tags_dir.join("small \"install\"");
+        let archive = tags_dir.join("small install");
         std::fs::write(&archive, b"original-archive-bytes").unwrap();
         let t1 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         std::fs::OpenOptions::new()
@@ -2534,7 +2534,20 @@ mod tests {
         );
         assert_ne!(d4.sha256_prefix, d3.sha256_prefix);
         assert_ne!(d4.size_bytes, d3.size_bytes);
+        reloaded.entries.insert(
+            ("small \"install\" \\path".to_owned(), 42, 123),
+            "deadbeef".to_owned(),
+        );
+        reloaded.dirty = true;
         reloaded.save_if_dirty(&cache_path).unwrap();
+        let escaped = ArchiveDigestCache::load(&cache_path);
+        assert_eq!(
+            escaped
+                .entries
+                .get(&("small \"install\" \\path".to_owned(), 42, 123))
+                .map(String::as_str),
+            Some("deadbeef")
+        );
 
         std::fs::write(&cache_path, "{corrupt json").unwrap();
         let corrupt = ArchiveDigestCache::load(&cache_path);

@@ -645,8 +645,8 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         );
     }
     film_report::finish(&sim);
-    let water_settings = (args.water == Some(args::Water::Enhanced))
-        .then(|| crate::water_config::load(args.conf.as_deref(), true, mesh_tag.mesh_id.as_str()));
+    let water_settings =
+        headless_water_settings(&view, args.conf.as_deref(), mesh_tag.mesh_id.as_str());
     render_headless_frame(
         &mesh_tag,
         &connectors,
@@ -700,4 +700,51 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
     )?;
     info!("SUCCESS: Rendered frame saved to {:?}", output_path);
     Ok(())
+}
+
+pub(crate) fn headless_water_settings(
+    view: &crate::app::view_settings::ViewSettings,
+    conf: Option<&std::path::Path>,
+    mesh_id: &str,
+) -> Option<mandrake_view::water::WaterSettings> {
+    view.water_on(mesh_id)
+        .then(|| crate::water_config::load(conf, true, mesh_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::view_settings::ViewSettings;
+    use clap::Parser;
+
+    #[test]
+    fn headless_water_settings_honors_water_maps_filter() {
+        let filtered_args = Args::parse_from([
+            "mandrake",
+            "--water",
+            "enhanced",
+            "--water-maps",
+            "85tl,85tk,85tc",
+        ]);
+        let filtered_view = ViewSettings::of(&filtered_args);
+        assert!(headless_water_settings(&filtered_view, None, "cr01").is_none());
+        assert!(headless_water_settings(&filtered_view, None, "85tl").is_some());
+        assert!(headless_water_settings(&filtered_view, None, "85tk").is_some());
+        assert!(headless_water_settings(&filtered_view, None, "85tc").is_some());
+
+        let all_maps_args = Args::parse_from(["mandrake", "--water", "enhanced"]);
+        let all_maps_view = ViewSettings::of(&all_maps_args);
+        assert!(headless_water_settings(&all_maps_view, None, "cr01").is_some());
+        assert!(headless_water_settings(&all_maps_view, None, "85tl").is_some());
+
+        let off_args = Args::parse_from([
+            "mandrake",
+            "--water",
+            "off",
+            "--water-maps",
+            "85tl,85tk,85tc",
+        ]);
+        let off_view = ViewSettings::of(&off_args);
+        assert!(headless_water_settings(&off_view, None, "85tl").is_none());
+    }
 }

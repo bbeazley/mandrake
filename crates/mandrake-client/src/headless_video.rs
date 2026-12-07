@@ -276,8 +276,11 @@ pub(crate) fn run_myth2_video_capture(
     let view = crate::app::view_settings::ViewSettings::of(&args);
     let fire_enhanced = view.fire == args::Fire::Enhanced;
     let mut fire_state = crate::fire_fx::FireFxState::default();
-    let water_settings = (args.water == Some(args::Water::Enhanced))
-        .then(|| crate::water_config::load(args.conf.as_deref(), true, mesh_tag.mesh_id.as_str()));
+    let water_settings = crate::headless_run::headless_water_settings(
+        &view,
+        args.conf.as_deref(),
+        mesh_tag.mesh_id.as_str(),
+    );
 
     if let Some(team) = args.select_team {
         for unit in sim.units.values_mut() {

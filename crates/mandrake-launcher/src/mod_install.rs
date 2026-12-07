@@ -563,10 +563,10 @@ fn resolve_target_status(
         );
     }
 
-    let (target_path, status) = if default_path.exists() {
-        (default_path, InstallItemStatus::OverwriteExisting)
-    } else if let Some(ci_match) = existing_ci_match(dir, file_name) {
+    let (target_path, status) = if let Some(ci_match) = existing_ci_match(dir, file_name) {
         (ci_match, InstallItemStatus::OverwriteExisting)
+    } else if default_path.exists() {
+        (default_path, InstallItemStatus::OverwriteExisting)
     } else {
         (default_path, InstallItemStatus::Ready)
     };
@@ -670,13 +670,18 @@ fn is_unsafe_target_file_name(file_name: &str) -> bool {
 
 fn existing_ci_match(dir: &Path, file_name: &str) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
+    let mut first_ci_match = None;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name.to_string_lossy().eq_ignore_ascii_case(file_name) {
+        let name_str = name.to_string_lossy();
+        if name_str == file_name {
             return Some(entry.path());
         }
+        if first_ci_match.is_none() && name_str.eq_ignore_ascii_case(file_name) {
+            first_ci_match = Some(entry.path());
+        }
     }
-    None
+    first_ci_match
 }
 
 pub fn is_myth2_required_patch_name(name: &str) -> bool {
