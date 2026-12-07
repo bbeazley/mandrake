@@ -176,6 +176,14 @@ impl TflSim {
         Self::set_up(game_dir, film).map_err(|b| b.1)
     }
 
+    pub fn new_with_plugin(
+        game_dir: &Path,
+        plugin_path: Option<&Path>,
+        film: &[u8],
+    ) -> Result<Self, Stop> {
+        Self::set_up_with_plugin(game_dir, plugin_path, film).map_err(|b| b.1)
+    }
+
     pub fn new_recording(game_dir: &Path, film: &[u8]) -> Result<Self, Stop> {
         Self::set_up_recording(game_dir, film).map_err(|b| b.1)
     }
@@ -350,5 +358,193 @@ impl TflSim {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TflSimCheckpoint {
+    rng: TflRng,
+    difficulty: i16,
+    tick: u32,
+    objects: Vec<TflObject>,
+    monsters: Vec<TflMonster>,
+    mons_counters: HashMap<FourCC, i16>,
+    unit_copies: Vec<setup::UnitCopy>,
+    map_actions: map_actions::MapActions,
+    orders: Vec<Order>,
+    record_orders: bool,
+    command_cursor: usize,
+    cached_local_team: Option<(i16, Option<i16>, bool)>,
+    meanders: HashMap<usize, Meander>,
+    spatial_groups: Option<Vec<groups::Group>>,
+    mesh_effects: mesh_effects::MeshEffects,
+    spatial_supergroups: Option<Vec<groups::Supergroup>>,
+    legions: HashMap<usize, legion::LegionState>,
+    suicides: HashMap<usize, suicide::SuicideState>,
+    game_mode: i16,
+    cells: Vec<mandrake_tag::tfl::TflCell>,
+    cell_heads: Vec<i16>,
+    game_options: u32,
+    obstacles: Vec<obstacles::Obstacle>,
+    paths: paths::PathPool,
+    winning_team: i16,
+    object_pool: objects::DatumPool,
+    monster_pool: objects::DatumPool,
+    projectiles: projectiles::Projectiles,
+    monster_initializers: Vec<setup::MonsterInitializer>,
+    attack_ai: attack::AttackAi,
+    sight: sight::SightMaps,
+    explosions: damage::Explosions,
+    lightning: lightning::Lightnings,
+    model_instances: Vec<models::ModelInstance>,
+    model_pool: objects::DatumPool,
+    model_effects: model_effects::ModelEffects,
+    marker_motion: Vec<[i16; 4]>,
+    particles: Option<particles::ParticleSystem>,
+    sound_events: Vec<sounds::SoundEvent>,
+    sound_sources: Vec<sounds::SoundSource>,
+    stains: Vec<stains::Stain>,
+    marks: Vec<stains::Mark>,
+    colour_sources: Vec<projectiles::ColourSource>,
+    mark_count: u32,
+    local_group_starts: Vec<local_groups::LocalGroupStart>,
+    interest_events: Vec<tracking::InterestEvent>,
+    local_projectile_group_orders: Vec<procs::LocalProjectileGroupOrder>,
+    sniffer: Option<procs::Sniffer>,
+    overhead_map_state: Option<i16>,
+    camera_control_flags: u16,
+    camera_movements: Vec<procs::CameraMoveEvent>,
+    statistics: statistics::Statistics,
+    flags: flags::FlagData,
+    player_table: Option<net_commands::PlayerTable>,
+    interface_commands: Vec<net_commands::InterfaceCommand>,
+    markers: Vec<mandrake_tag::mesh::MarkerEntry>,
+}
+
+impl TflSimCheckpoint {
+    pub fn tick(&self) -> u32 {
+        self.tick
+    }
+}
+
+impl TflSim {
+    pub fn checkpoint(&self) -> TflSimCheckpoint {
+        TflSimCheckpoint {
+            rng: self.rng.clone(),
+            difficulty: self.difficulty,
+            tick: self.tick,
+            objects: self.objects.clone(),
+            monsters: self.monsters.clone(),
+            mons_counters: self.mons_counters.clone(),
+            unit_copies: self.unit_copies.clone(),
+            map_actions: self.map_actions.clone(),
+            orders: self.orders.clone(),
+            record_orders: self.record_orders,
+            command_cursor: self.command_cursor,
+            cached_local_team: self.cached_local_team,
+            meanders: self.meanders.clone(),
+            spatial_groups: self.spatial_groups.clone(),
+            mesh_effects: self.mesh_effects.clone(),
+            spatial_supergroups: self.spatial_supergroups.clone(),
+            legions: self.legions.clone(),
+            suicides: self.suicides.clone(),
+            game_mode: self.game_mode,
+            cells: self.cells.clone(),
+            cell_heads: self.cell_heads.clone(),
+            game_options: self.game_options,
+            obstacles: self.obstacles.clone(),
+            paths: self.paths.clone(),
+            winning_team: self.winning_team,
+            object_pool: self.object_pool.clone(),
+            monster_pool: self.monster_pool.clone(),
+            projectiles: self.projectiles.clone(),
+            monster_initializers: self.monster_initializers.clone(),
+            attack_ai: self.attack_ai.clone(),
+            sight: self.sight.clone(),
+            explosions: self.explosions.clone(),
+            lightning: self.lightning.clone(),
+            model_instances: self.model_instances.clone(),
+            model_pool: self.model_pool.clone(),
+            model_effects: self.model_effects.clone(),
+            marker_motion: self.marker_motion.clone(),
+            particles: self.particles.clone(),
+            sound_events: self.sound_events.clone(),
+            sound_sources: self.sound_sources.clone(),
+            stains: self.stains.clone(),
+            marks: self.marks.clone(),
+            colour_sources: self.colour_sources.clone(),
+            mark_count: self.mark_count,
+            local_group_starts: self.local_group_starts.clone(),
+            interest_events: self.interest_events.clone(),
+            local_projectile_group_orders: self.local_projectile_group_orders.clone(),
+            sniffer: self.sniffer,
+            overhead_map_state: self.overhead_map_state,
+            camera_control_flags: self.camera_control_flags,
+            camera_movements: self.camera_movements.clone(),
+            statistics: self.statistics.clone(),
+            flags: self.flags.clone(),
+            player_table: self.player_table.clone(),
+            interface_commands: self.interface_commands.clone(),
+            markers: self.data.mesh.markers.clone(),
+        }
+    }
+
+    pub fn restore_checkpoint(&mut self, cp: &TflSimCheckpoint) {
+        self.rng = cp.rng.clone();
+        self.difficulty = cp.difficulty;
+        self.tick = cp.tick;
+        self.objects = cp.objects.clone();
+        self.monsters = cp.monsters.clone();
+        self.mons_counters = cp.mons_counters.clone();
+        self.unit_copies = cp.unit_copies.clone();
+        self.map_actions = cp.map_actions.clone();
+        self.orders = cp.orders.clone();
+        self.record_orders = cp.record_orders;
+        self.command_cursor = cp.command_cursor;
+        self.cached_local_team = cp.cached_local_team;
+        self.meanders = cp.meanders.clone();
+        self.spatial_groups = cp.spatial_groups.clone();
+        self.mesh_effects = cp.mesh_effects.clone();
+        self.spatial_supergroups = cp.spatial_supergroups.clone();
+        self.legions = cp.legions.clone();
+        self.suicides = cp.suicides.clone();
+        self.game_mode = cp.game_mode;
+        self.cells = cp.cells.clone();
+        self.cell_heads = cp.cell_heads.clone();
+        self.game_options = cp.game_options;
+        self.obstacles = cp.obstacles.clone();
+        self.paths = cp.paths.clone();
+        self.winning_team = cp.winning_team;
+        self.object_pool = cp.object_pool.clone();
+        self.monster_pool = cp.monster_pool.clone();
+        self.projectiles = cp.projectiles.clone();
+        self.monster_initializers = cp.monster_initializers.clone();
+        self.attack_ai = cp.attack_ai.clone();
+        self.sight = cp.sight.clone();
+        self.explosions = cp.explosions.clone();
+        self.lightning = cp.lightning.clone();
+        self.model_instances = cp.model_instances.clone();
+        self.model_pool = cp.model_pool.clone();
+        self.model_effects = cp.model_effects.clone();
+        self.marker_motion = cp.marker_motion.clone();
+        self.particles = cp.particles.clone();
+        self.sound_events = cp.sound_events.clone();
+        self.sound_sources = cp.sound_sources.clone();
+        self.stains = cp.stains.clone();
+        self.marks = cp.marks.clone();
+        self.colour_sources = cp.colour_sources.clone();
+        self.mark_count = cp.mark_count;
+        self.local_group_starts = cp.local_group_starts.clone();
+        self.interest_events = cp.interest_events.clone();
+        self.local_projectile_group_orders = cp.local_projectile_group_orders.clone();
+        self.sniffer = cp.sniffer;
+        self.overhead_map_state = cp.overhead_map_state;
+        self.camera_control_flags = cp.camera_control_flags;
+        self.camera_movements = cp.camera_movements.clone();
+        self.statistics = cp.statistics.clone();
+        self.flags = cp.flags.clone();
+        self.player_table = cp.player_table.clone();
+        self.interface_commands = cp.interface_commands.clone();
+        self.data.mesh.markers = cp.markers.clone();
     }
 }

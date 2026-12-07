@@ -95,34 +95,63 @@ pub(crate) fn tfl_landscape_texels(
 }
 
 fn resolve_tfl_enhancement_packs(
-    archive: &std::path::Path,
+    tfl_dir: &std::path::Path,
+    myth2_archive: &std::path::Path,
     plugin_args: &[String],
-    enhancement_pack_args: &[String],
+    selection: &crate::args::EnhancementPackSelection,
 ) -> Vec<(String, std::path::PathBuf)> {
-    let mut explicit_names = enhancement_pack_args.to_vec();
-    for plugin in plugin_args {
-        let trimmed = plugin.trim();
-        if !explicit_names
-            .iter()
-            .any(|existing| existing.trim().eq_ignore_ascii_case(trimmed))
-        {
-            explicit_names.push(plugin.clone());
-        }
+    if matches!(selection, crate::args::EnhancementPackSelection::None) {
+        return Vec::new();
     }
-    let explicit_packs = crate::map_load::enhancement_packs(archive, &explicit_names, false);
-    for wanted in enhancement_pack_args {
-        let trimmed = wanted.trim();
-        if !explicit_packs
-            .iter()
-            .any(|(found, _)| found.trim().eq_ignore_ascii_case(trimmed))
-        {
-            tracing::warn!("Enhancement pack {wanted:?} was not found in plugins/");
-        }
+    let mut plugin_dirs = vec![tfl_dir.join("plugins")];
+    if let Some(myth2_plugins) = myth2_archive
+        .parent()
+        .and_then(std::path::Path::parent)
+        .map(|g| g.join("plugins"))
+        && myth2_plugins != plugin_dirs[0]
+    {
+        plugin_dirs.push(myth2_plugins);
     }
-    if !enhancement_pack_args.is_empty() || !explicit_packs.is_empty() {
-        explicit_packs
-    } else {
-        crate::map_load::enhancement_packs(archive, &[], true)
+
+    match selection {
+        crate::args::EnhancementPackSelection::None => Vec::new(),
+        crate::args::EnhancementPackSelection::Explicit(enhancement_pack_args) => {
+            let mut explicit_names = enhancement_pack_args.clone();
+            for plugin in plugin_args {
+                let trimmed = plugin.trim();
+                if !explicit_names
+                    .iter()
+                    .any(|existing| existing.trim().eq_ignore_ascii_case(trimmed))
+                {
+                    explicit_names.push(plugin.clone());
+                }
+            }
+            let explicit_packs = crate::map_load::enhancement_packs_in_dirs(
+                &plugin_dirs,
+                &explicit_names,
+                &[],
+                false,
+            );
+            for wanted in enhancement_pack_args {
+                let trimmed = wanted.trim();
+                if !explicit_packs
+                    .iter()
+                    .any(|(found, _)| found.trim().eq_ignore_ascii_case(trimmed))
+                {
+                    tracing::warn!("Enhancement pack {wanted:?} was not found in plugins/");
+                }
+            }
+            explicit_packs
+        }
+        crate::args::EnhancementPackSelection::Auto => {
+            let from_plugins =
+                crate::map_load::enhancement_packs_in_dirs(&plugin_dirs, plugin_args, &[], false);
+            if !from_plugins.is_empty() {
+                from_plugins
+            } else {
+                crate::map_load::enhancement_packs_in_dirs(&plugin_dirs, &[], &[], true)
+            }
+        }
     }
 }
 
@@ -131,8 +160,13 @@ pub(super) fn tfl_landscape_detail(
     map: &TflMap,
 ) -> Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>> {
     let vfs = mandrake_common::game_vfs();
+    let tfl_dir = args
+        .tfl_data
+        .clone()
+        .unwrap_or_else(crate::tfl_map::default_tfl_dir);
+    let selection = args.enhancement_pack_selection();
     let packs: Vec<mandrake_tag::TagArchive> =
-        resolve_tfl_enhancement_packs(&args.archive, &args.plugin, &args.enhancement_packs)
+        resolve_tfl_enhancement_packs(&tfl_dir, &args.archive, &args.plugin, &selection)
             .iter()
             .filter_map(|(_, p)| mandrake_tag::TagArchive::open(vfs, &p.to_string_lossy()).ok())
             .collect();
@@ -150,11 +184,20 @@ pub(crate) struct TflLook {
     pub(super) detail: Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>>,
     pub(super) water: Option<mandrake_view::water::WaterSettings>,
     pub(super) fog_seconds_override: Option<f32>,
+    pub(super) point_shadows: bool,
 }
 
 fn tfl_fire_enhanced_warning(fire: crate::args::Fire) -> Option<&'static str> {
     (fire == crate::args::Fire::Enhanced)
         .then_some("--fire enhanced is not supported in TFL and is ignored")
+}
+
+fn tfl_point_shadows_enabled(args: &Args, extras: crate::args::TflExtras, headless: bool) -> bool {
+    if headless {
+        extras.lighting && args.lighting == Some(crate::args::Lighting::On)
+    } else {
+        extras.lighting
+    }
 }
 
 impl TflLook {
@@ -214,6 +257,7 @@ impl TflLook {
         let water = view
             .water_on(mesh_id)
             .then(|| crate::water_config::load(args.conf.as_deref(), headless, mesh_id));
+        let point_shadows = tfl_point_shadows_enabled(args, extras, headless);
         Self {
             view: view.clone(),
             fog,
@@ -223,6 +267,7 @@ impl TflLook {
             detail,
             water,
             fog_seconds_override: None,
+            point_shadows,
         }
     }
 
@@ -258,6 +303,7 @@ impl TflLook {
             detail: None,
             water: None,
             fog_seconds_override: None,
+            point_shadows: false,
         }
     }
 
@@ -288,6 +334,7 @@ impl TflLook {
                 lights,
             }),
             fire_lights: &[],
+            point_shadows_enabled: self.point_shadows,
         }
     }
 }
@@ -354,6 +401,7 @@ pub(crate) struct TflScene {
     pub(super) weather_tried: bool,
     pub(super) look: TflLook,
     pub(super) reflection_edge: Option<((u32, u32), mandrake_render::ReflectionEdge)>,
+    pub(super) point_shadow_atlas: mandrake_render::PointLightShadowAtlas,
     pub(super) detail_applied: bool,
     pub(super) water: Option<crate::tfl_water::TflWater>,
     pub(super) water_followed: bool,
@@ -1317,6 +1365,39 @@ pub(crate) fn world_frame((cols, rows): (u32, u32)) -> mandrake_view::model_surf
     }
 }
 
+pub(super) fn tfl_ground_height_at(
+    (cols, rows): (u32, u32),
+    cell_flags: &[mandrake_tag::tfl::TflCell],
+    x: f32,
+    z: f32,
+) -> f32 {
+    if cols == 0 || rows == 0 || cell_flags.len() < (cols * rows) as usize {
+        return 0.0;
+    }
+    let half_w = cols as f32 * TFL_CELL_SIZE * 0.5;
+    let half_d = rows as f32 * TFL_CELL_SIZE * 0.5;
+    let col = ((half_w - x) / TFL_CELL_SIZE).clamp(0.0, (cols - 1) as f32);
+    let row = ((z + half_d) / TFL_CELL_SIZE).clamp(0.0, (rows - 1) as f32);
+    let c0 = (col.floor() as u32).min(cols - 1);
+    let r0 = (row.floor() as u32).min(rows - 1);
+    let c1 = (c0 + 1).min(cols - 1);
+    let r1 = (r0 + 1).min(rows - 1);
+    let fc = col - c0 as f32;
+    let fr = row - r0 as f32;
+    let height = |c: u32, r: u32| {
+        f32::from(crate::tfl_landscape::drawn_height(
+            &cell_flags[(r * cols + c) as usize],
+        )) / WORLD_PER_RENDER_UNIT
+    };
+    let h00 = height(c0, r0);
+    let h10 = height(c1, r0);
+    let h01 = height(c0, r1);
+    let h11 = height(c1, r1);
+    let top = h00 + (h10 - h00) * fc;
+    let bot = h01 + (h11 - h01) * fc;
+    top + (bot - top) * fr
+}
+
 pub(crate) fn tfl_region(
     camera: &Camera,
     size: (u32, u32),
@@ -1491,6 +1572,8 @@ impl TflScene {
         );
         let mut terrain_renderer = TerrainRenderer::new(device, queue, config);
         terrain_renderer.enable_tfl_buckets(device);
+        let point_shadow_atlas = mandrake_render::PointLightShadowAtlas::new(device, queue);
+        terrain_renderer.attach_point_shadow_atlas(device, &point_shadow_atlas);
         let model_renderer = ModelRenderer::new(device, queue, config);
         let billboard_renderer =
             BillboardRenderer::with_interface_format(device, queue, config, interface_format);
@@ -1590,6 +1673,7 @@ impl TflScene {
             weather_tried: false,
             look: TflLook::tfl_1_5(),
             reflection_edge: None,
+            point_shadow_atlas,
             detail_applied: false,
             water: None,
             water_followed: false,
@@ -1633,6 +1717,47 @@ impl TflScene {
             .map_or((0, 0), |g| (g.stains.painted, g.stains.marks_painted));
         let (orders, starts) = self.local.as_ref().map_or((0, 0), TflLocal::consumed);
         (stains, marks, orders, starts)
+    }
+
+    pub(super) fn reset_for_jump(&mut self, map: &TflMap, rewound: bool) {
+        if let Some(g) = self.ground.as_mut() {
+            if rewound && let Some(tex) = map.texture.as_ref() {
+                let texels = tfl_landscape_texels(tex);
+                let (w, h) = (texels.width, texels.height);
+                g.stains = TflStains::new(map, texels);
+                g.static_shadows.clear();
+                g.dynamic_shadows.clear();
+                g.static_grid = crate::myth2_rig::StaticShadowGridCache::default();
+                g.deferred_tiles = tfl_deferred_tiles(
+                    &map.tfl_mesh.cells,
+                    (map.tfl_mesh.cell_width, map.tfl_mesh.cell_height),
+                    w,
+                    h,
+                );
+                g.pending_dirty.clear();
+                g.pending_dirty.push(mandrake_view::landscape::PixelRect {
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    height: h,
+                });
+                self.applied_static_version = None;
+                self.applied_dynamic_version = None;
+            } else {
+                g.stains.painted = 0;
+                g.stains.marks_painted = 0;
+            }
+        }
+        self.local = None;
+        self.local_tried = false;
+        self.bolts = TflBolts::new();
+        self.prepared = None;
+        self.ground_tick = None;
+        self.ground_version = self.ground_version.wrapping_add(1);
+        self.sight_cache = None;
+        self.live_cache = crate::world_view::tfl::TflLiveCache::default();
+        self.tick_cache = TflTickCache::default();
+        self.shadow_cache = TflShadowCache::default();
     }
 
     pub(crate) fn set_glide(&mut self, smoothed: bool) {
@@ -2720,6 +2845,8 @@ impl TflScene {
         let pending_dynamic = self.pending_dynamic_shadows.take();
         let ground = &mut self.ground;
         let models = &self.models;
+        let cells = self.cells;
+        let cell_flags = &self.cell_flags;
         let frame = WorldFrame::prepare(
             device,
             queue,
@@ -2734,6 +2861,7 @@ impl TflScene {
                 shadows: Vec::new(),
             },
             &mut None,
+            |x, z| tfl_ground_height_at(cells, cell_flags, x, z),
             |_| {
                 if let Some(g) = ground.as_mut() {
                     g.upload_changes(
@@ -2772,6 +2900,8 @@ impl TflScene {
                 soft_edge: self.reflection_edge.as_ref().map(|(_, edge)| edge),
                 translucent: &self.translucent_batch,
                 device: Some(device),
+                queue: Some(queue),
+                point_shadow_atlas: Some(&self.point_shadow_atlas),
             },
             encoder,
             targets,
@@ -3105,27 +3235,71 @@ mod tests {
     }
 
     #[test]
-    fn tfl_enhancement_packs_respect_explicit_list_and_auto_discover() {
+    fn tfl_enhancement_packs_respect_explicit_list_none_and_tfl_dir_precedence() {
         let root =
             std::env::temp_dir().join(format!("mandrake-tfl-enh-packs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let tags = root.join("tags");
-        let plugins = root.join("plugins");
-        std::fs::create_dir_all(&tags).unwrap();
-        std::fs::create_dir_all(&plugins).unwrap();
-        let archive = tags.join("international large install");
-        write_enhancement_pack(&plugins, "Alpha Pack");
-        write_enhancement_pack(&plugins, "Beta Pack");
+        let tfl_root = root.join("tfl");
+        let tfl_plugins = tfl_root.join("plugins");
+        let m2_root = root.join("myth2");
+        let m2_tags = m2_root.join("tags");
+        let m2_plugins = m2_root.join("plugins");
+        std::fs::create_dir_all(&tfl_plugins).unwrap();
+        std::fs::create_dir_all(&m2_tags).unwrap();
+        std::fs::create_dir_all(&m2_plugins).unwrap();
+        let archive = m2_tags.join("international large install");
 
-        let auto = resolve_tfl_enhancement_packs(&archive, &[], &[]);
-        let auto_names: Vec<&str> = auto.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(auto_names, vec!["Alpha Pack", "Beta Pack"]);
+        write_enhancement_pack(&tfl_plugins, "TFL Pack");
+        write_enhancement_pack(&tfl_plugins, "Shared Pack");
+        write_enhancement_pack(&m2_plugins, "Shared Pack");
+        write_enhancement_pack(&m2_plugins, "Myth2 Pack");
 
-        let explicit = resolve_tfl_enhancement_packs(&archive, &[], &["Beta Pack".to_owned()]);
-        let explicit_names: Vec<&str> = explicit.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(explicit_names, vec!["Beta Pack"]);
+        let auto = resolve_tfl_enhancement_packs(
+            &tfl_root,
+            &archive,
+            &[],
+            &crate::args::EnhancementPackSelection::Auto,
+        );
+        assert_eq!(
+            auto,
+            vec![
+                ("Shared Pack".to_owned(), tfl_plugins.join("Shared Pack")),
+                ("TFL Pack".to_owned(), tfl_plugins.join("TFL Pack")),
+                ("Myth2 Pack".to_owned(), m2_plugins.join("Myth2 Pack")),
+            ]
+        );
 
-        let missing = resolve_tfl_enhancement_packs(&archive, &[], &["No Such Pack".to_owned()]);
+        let none = resolve_tfl_enhancement_packs(
+            &tfl_root,
+            &archive,
+            &[],
+            &crate::args::EnhancementPackSelection::None,
+        );
+        assert!(none.is_empty());
+
+        let explicit = resolve_tfl_enhancement_packs(
+            &tfl_root,
+            &archive,
+            &[],
+            &crate::args::EnhancementPackSelection::Explicit(vec![
+                "Shared Pack".to_owned(),
+                "Myth2 Pack".to_owned(),
+            ]),
+        );
+        assert_eq!(
+            explicit,
+            vec![
+                ("Shared Pack".to_owned(), tfl_plugins.join("Shared Pack")),
+                ("Myth2 Pack".to_owned(), m2_plugins.join("Myth2 Pack")),
+            ]
+        );
+
+        let missing = resolve_tfl_enhancement_packs(
+            &tfl_root,
+            &archive,
+            &[],
+            &crate::args::EnhancementPackSelection::Explicit(vec!["No Such Pack".to_owned()]),
+        );
         assert!(missing.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -3612,5 +3786,67 @@ mod tests {
             .collect();
         let reference = texels.rgba(&all_overlays);
         assert_eq!(framebuffer, reference);
+    }
+
+    #[test]
+    fn tfl_ground_height_interpolates_bilinearly() {
+        let cell = |h: i16| mandrake_tag::tfl::TflCell {
+            physical_height: h,
+            word_2: 0,
+            flags: 0,
+            byte_5: 0,
+            first_object_index: 0,
+        };
+        let cells = [cell(0), cell(512), cell(1024), cell(1536)];
+        let half_w = 2.0 * TFL_CELL_SIZE * 0.5;
+        let half_d = 2.0 * TFL_CELL_SIZE * 0.5;
+        assert!((tfl_ground_height_at((2, 2), &cells, half_w, -half_d) - 0.0).abs() < 1e-5);
+        assert!(
+            (tfl_ground_height_at((2, 2), &cells, half_w - TFL_CELL_SIZE, -half_d) - 1.0).abs()
+                < 1e-5
+        );
+        assert!(
+            (tfl_ground_height_at(
+                (2, 2),
+                &cells,
+                half_w - TFL_CELL_SIZE * 0.5,
+                TFL_CELL_SIZE * 0.5 - half_d
+            ) - 1.5)
+                .abs()
+                < 1e-5
+        );
+    }
+
+    #[test]
+    fn tfl_look_point_shadows_toggle_policy() {
+        assert!(!TflLook::tfl_1_5().point_shadows);
+
+        let args_default = Args::parse_from(["mandrake"]);
+        let args_on = Args::parse_from(["mandrake", "--lighting", "on"]);
+        let args_off = Args::parse_from(["mandrake", "--lighting", "off"]);
+
+        let view_default = ViewSettings::of(&args_default);
+        let view_on = ViewSettings::of(&args_on);
+        let view_off = ViewSettings::of(&args_off);
+
+        assert!(tfl_point_shadows_enabled(
+            &args_default,
+            view_default.extras,
+            false
+        ));
+        assert!(tfl_point_shadows_enabled(&args_on, view_on.extras, false));
+        assert!(!tfl_point_shadows_enabled(
+            &args_off,
+            view_off.extras,
+            false
+        ));
+
+        assert!(!tfl_point_shadows_enabled(
+            &args_default,
+            view_default.extras,
+            true
+        ));
+        assert!(tfl_point_shadows_enabled(&args_on, view_on.extras, true));
+        assert!(!tfl_point_shadows_enabled(&args_off, view_off.extras, true));
     }
 }

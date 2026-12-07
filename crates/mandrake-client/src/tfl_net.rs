@@ -157,7 +157,8 @@ impl TflNetPlay {
     }
 
     pub(crate) fn set_up(&mut self, game_dir: &Path) -> Result<TflSim, Stop> {
-        let sim = TflSim::network_game(game_dir, &self.film(0))?;
+        let plugin = resolve_plugin_path(game_dir, self.description.field_230);
+        let sim = TflSim::network_game_with_plugin(game_dir, plugin.as_deref(), &self.film(0))?;
         self.set_up_done(&sim);
         Ok(sim)
     }
@@ -523,10 +524,21 @@ fn refuse_myth2_aids(args: &Args) -> anyhow::Result<()> {
 }
 
 pub(crate) fn lobby(args: &Args) -> anyhow::Result<TflNetPlay> {
+    let tfl_dir = args
+        .tfl_data
+        .clone()
+        .unwrap_or_else(crate::tfl_map::default_tfl_dir);
+    let wire_mode = if args.tfl_15_wire {
+        mandrake_net::tfl::TflWireMode::Stock15
+    } else {
+        mandrake_net::tfl::TflWireMode::Mandrake
+    };
+    let host_mode = mandrake_net::endpoint::HostMode::tfl(wire_mode);
     let lobbied = if args.net_host.is_some() && args.net_description.is_some() {
         let d = crate::net_game::host_game_description(args)?;
-        crate::net_game::host_lobby(args, d, |_| Ok(()))?
+        crate::net_game::host_lobby_with_mode(args, d, host_mode, |_| Ok(()))?
     } else if args.net_host.is_some() {
+        let checksums = film::checksums(&tfl_dir, None);
         let mut d = mandrake_session::net::tfl_host_description(
             &mandrake_session::Text(
                 args.net_name
@@ -535,10 +547,10 @@ pub(crate) fn lobby(args: &Args) -> anyhow::Result<TflNetPlay> {
                     .into_bytes(),
             ),
             &mandrake_session::Text(args.net_password.clone().unwrap_or_default().into_bytes()),
-            film::CHECKSUMS,
+            checksums,
         );
         crate::net_game::host_overrides(args, &mut d)?;
-        crate::net_game::host_lobby(args, d, |_| Ok(()))?
+        crate::net_game::host_lobby_with_mode(args, d, host_mode, |_| Ok(()))?
     } else {
         crate::net_game::join_lobby(args, GameKind::Tfl)?
     };
@@ -689,7 +701,13 @@ impl TflNetWindow {
         game_dir: &Path,
     ) -> anyhow::Result<(crate::tfl_map::TflMap, Option<crate::tfl_game::TflReplay>)> {
         let mesh = self.play.new_game.parameters.mesh;
-        let mut map = crate::tfl_map::load_tfl_map(game_dir, None, Some(mesh.as_str().trim_end()))?;
+        let plugin = resolve_plugin_path(game_dir, self.play.description.field_230);
+        let mut map = crate::tfl_map::load_tfl_map_with_plugin(
+            game_dir,
+            None,
+            Some(mesh.as_str().trim_end()),
+            plugin.as_deref(),
+        )?;
         let inmn = mandrake_common::FourCC(*b"inmn");
         self.strings = mandrake_session::tfl::tfl_tag(&map.archive, b"stli", inmn)
             .and_then(|(v, d)| mandrake_tag::tfl::menus::TflStringList::from_tag(inmn, v, &d).ok())
@@ -700,7 +718,12 @@ impl TflNetWindow {
             .ok()
             .map(|r| crate::tfl_map::with_game_colours(r.header));
         map.film_bytes = Some(bytes);
-        let replay = crate::tfl_game::TflReplay::new_as(game_dir, &map, NETWORK_GAME_MODE);
+        let replay = crate::tfl_game::TflReplay::new_as_with_plugin(
+            game_dir,
+            &map,
+            NETWORK_GAME_MODE,
+            plugin.as_deref(),
+        );
         self.trading = (false, false);
         let mut replay = replay;
         self.trade = replay
@@ -1116,6 +1139,20 @@ impl TflNetPlay {
     pub(crate) fn is_host(&self) -> bool {
         self.core.endpoint.as_host().is_some()
     }
+}
+
+pub(crate) fn resolve_plugin_path(
+    game_dir: &Path,
+    plugin_checksum: u32,
+) -> Option<std::path::PathBuf> {
+    if plugin_checksum == mandrake_net::tfl::NO_PLUGIN {
+        return None;
+    }
+    if mandrake_tag::tag_files::tfl_private_checksum(game_dir).ok() == Some(plugin_checksum) {
+        return None;
+    }
+    mandrake_tag::tag_files::find_tfl_external_plugin_by_checksum(game_dir, plugin_checksum)
+        .map(|p| p.path)
 }
 
 #[cfg(all(test, feature = "slow-tests"))]

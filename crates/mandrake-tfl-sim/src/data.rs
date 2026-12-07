@@ -152,7 +152,15 @@ fn load_err(what: String) -> Stop {
 
 impl TflData {
     pub fn load(game_dir: &Path, film: &[u8]) -> Result<Self, Stop> {
-        let archive = mandrake_tag::tag_files::open_tfl_tags(game_dir)
+        Self::load_with_plugin(game_dir, None, film)
+    }
+
+    pub fn load_with_plugin(
+        game_dir: &Path,
+        plugin_path: Option<&Path>,
+        film: &[u8],
+    ) -> Result<Self, Stop> {
+        let archive = mandrake_tag::tag_files::open_tfl_tags_with_plugin(game_dir, plugin_path)
             .map_err(|e| load_err(format!("tags in {}: {e}", game_dir.display())))?;
         let film = TflRecording::from_bytes(film).map_err(|e| load_err(format!("film: {e}")))?;
         let mesh_id = film.header.mesh_tag_id;

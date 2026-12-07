@@ -12,6 +12,14 @@ use crate::project::PluginProject;
 use crate::theme::BallisticPalette;
 use crate::txst_editor::{TxstEditorState, TxstUiAction};
 
+#[path = "gameplay_editors.rs"]
+pub mod gameplay_editors;
+
+pub use gameplay_editors::{
+    LpgrEditorState, MonsterEditorState, ProjectileEditorState, ProjectileGroupEditorState,
+    SceneryEditorState, TagEditUndo, UnitEditorState,
+};
+
 const FIXED_ONE: f32 = 65536.0;
 const SHORT_FIXED_ONE: f32 = 256.0;
 const WU_FIXED_ONE: f32 = 512.0;
@@ -176,14 +184,23 @@ pub enum TagEditorAction {
     Error(String),
 }
 
-fn render_editor_bar(
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EditorBarClicks {
+    pub undo: bool,
+    pub redo: bool,
+}
+
+pub(crate) fn render_editor_bar_with_undo(
     ui: &mut egui::Ui,
     read_only: bool,
     dirty: bool,
+    undo_len: usize,
+    redo_len: usize,
     actions: &mut Vec<TagEditorAction>,
     on_apply: impl FnOnce() -> Result<(Vec<u8>, String)>,
-) {
+) -> EditorBarClicks {
     let palette = BallisticPalette::for_ui(ui);
+    let mut clicks = EditorBarClicks::default();
     ui.horizontal_wrapped(|ui| {
         if read_only {
             if ui
@@ -199,8 +216,23 @@ fn render_editor_bar(
             {
                 actions.push(TagEditorAction::CopyToPlugin);
             }
+            ui.label(
+                RichText::new("Read-only")
+                    .small()
+                    .color(palette.readonly_banner_text),
+            );
         } else {
-            if ui.add_enabled(dirty, egui::Button::new("Apply")).clicked() {
+            let apply_btn = if dirty {
+                egui::Button::new(
+                    RichText::new("Apply")
+                        .strong()
+                        .color(palette.primary_btn_text),
+                )
+                .fill(palette.primary_btn_bg)
+            } else {
+                egui::Button::new("Apply")
+            };
+            if ui.add_enabled(dirty, apply_btn).clicked() {
                 match on_apply() {
                     Ok((bytes, status)) => actions.push(TagEditorAction::Apply { bytes, status }),
                     Err(e) => actions.push(TagEditorAction::Error(format!("{e}"))),
@@ -209,16 +241,45 @@ fn render_editor_bar(
             if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
                 actions.push(TagEditorAction::Revert);
             }
+            ui.separator();
+            let undo_label = if undo_len > 0 {
+                format!("Undo ({undo_len})")
+            } else {
+                "Undo".to_owned()
+            };
+            if ui
+                .add_enabled(undo_len > 0, egui::Button::new(undo_label))
+                .on_hover_text("Undo (Ctrl+Z)")
+                .clicked()
+            {
+                clicks.undo = true;
+            }
+            let redo_label = if redo_len > 0 {
+                format!("Redo ({redo_len})")
+            } else {
+                "Redo".to_owned()
+            };
+            if ui
+                .add_enabled(redo_len > 0, egui::Button::new(redo_label))
+                .on_hover_text("Redo (Ctrl+Y / Ctrl+Shift+Z)")
+                .clicked()
+            {
+                clicks.redo = true;
+            }
         }
         if dirty {
             ui.colored_label(palette.status_warn_text, "Modified");
+        } else if !read_only {
+            ui.label(RichText::new("Saved").small().color(palette.muted_text));
         }
     });
     ui.separator();
+    clicks
 }
 
 pub struct GlliEditorState {
     pub glli: GlliTag,
+    pub undo: TagEditUndo<GlliTag>,
     pub dirty: bool,
     sphere_tex: Option<TextureHandle>,
     sphere_rev: u64,
@@ -229,11 +290,32 @@ impl GlliEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         Ok(Self {
             glli: GlliTag::from_bytes(data)?,
+            undo: TagEditUndo::default(),
             dirty: false,
             sphere_tex: None,
             sphere_rev: 0,
             rev: 1,
         })
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.undo.undo(&mut self.glli) {
+            self.dirty = true;
+            self.rev = self.rev.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.undo.redo(&mut self.glli) {
+            self.dirty = true;
+            self.rev = self.rev.wrapping_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     fn build_sphere_preview(&self) -> ColorImage {
@@ -303,9 +385,22 @@ impl GlliEditorState {
         actions: &mut Vec<TagEditorAction>,
     ) {
         let glli_clone = self.glli.clone();
-        render_editor_bar(ui, read_only, self.dirty, actions, || {
-            Ok((glli_clone.to_bytes(), format!("Saved glli {key}")))
-        });
+        let bar = render_editor_bar_with_undo(
+            ui,
+            read_only,
+            self.dirty,
+            self.undo.undo_len(),
+            self.undo.redo_len(),
+            actions,
+            || Ok((glli_clone.to_bytes(), format!("Saved glli {key}"))),
+        );
+        if bar.undo {
+            self.undo();
+        }
+        if bar.redo {
+            self.redo();
+        }
+        let before = self.glli.clone();
 
         if self.sphere_rev != self.rev {
             let img = self.build_sphere_preview();
@@ -436,6 +531,7 @@ impl GlliEditorState {
         });
 
         if changed {
+            self.undo.record(before, &self.glli);
             self.dirty = true;
             self.rev = self.rev.wrapping_add(1);
         }
@@ -444,6 +540,7 @@ impl GlliEditorState {
 
 pub struct LoliEditorState {
     pub fields: LoliFields,
+    pub undo: TagEditUndo<LoliFields>,
     pub dirty: bool,
 }
 
@@ -452,8 +549,27 @@ impl LoliEditorState {
         let tag = LoliTag::from_bytes(data)?;
         Ok(Self {
             fields: LoliFields::from_tag(&tag),
+            undo: TagEditUndo::default(),
             dirty: false,
         })
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.undo.undo(&mut self.fields) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.undo.redo(&mut self.fields) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn render_ui(
@@ -464,9 +580,22 @@ impl LoliEditorState {
         actions: &mut Vec<TagEditorAction>,
     ) {
         let serialized = self.fields.to_tag().to_bytes();
-        render_editor_bar(ui, read_only, self.dirty, actions, || {
-            Ok((serialized, format!("Saved loli {key}")))
-        });
+        let bar = render_editor_bar_with_undo(
+            ui,
+            read_only,
+            self.dirty,
+            self.undo.undo_len(),
+            self.undo.redo_len(),
+            actions,
+            || Ok((serialized, format!("Saved loli {key}"))),
+        );
+        if bar.undo {
+            self.undo();
+        }
+        if bar.redo {
+            self.redo();
+        }
+        let before = self.fields.clone();
 
         let mut changed = false;
         ui.add_enabled_ui(!read_only, |ui| {
@@ -603,6 +732,7 @@ impl LoliEditorState {
         });
 
         if changed {
+            self.undo.record(before, &self.fields);
             self.dirty = true;
         }
     }
@@ -610,6 +740,7 @@ impl LoliEditorState {
 
 pub struct GrspEditorState {
     pub grsp: GrspTag,
+    pub undo: TagEditUndo<GrspTag>,
     pub dirty: bool,
     pub mask_quality: u8,
     mask_textures: [Option<TextureHandle>; 4],
@@ -622,6 +753,7 @@ impl GrspEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         Ok(Self {
             grsp: GrspTag::from_bytes(data)?,
+            undo: TagEditUndo::default(),
             dirty: false,
             mask_quality: 85,
             mask_textures: [None, None, None, None],
@@ -629,6 +761,30 @@ impl GrspEditorState {
             mask_revs: [0; 4],
             slot_revs: [1; 4],
         })
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.undo.undo(&mut self.grsp) {
+            self.dirty = true;
+            for r in &mut self.slot_revs {
+                *r = r.wrapping_add(1);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.undo.redo(&mut self.grsp) {
+            self.dirty = true;
+            for r in &mut self.slot_revs {
+                *r = r.wrapping_add(1);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     pub fn set_slot_mask_luma(
@@ -639,9 +795,11 @@ impl GrspEditorState {
         luma: &[u8],
         filename: String,
     ) -> Result<()> {
+        let before = self.grsp.clone();
         if let Some(slot) = self.grsp.slots.get_mut(slot_idx) {
             slot.set_density_mask_luma(width, height, luma, self.mask_quality)?;
             slot.mask_filename = filename;
+            self.undo.record(before, &self.grsp);
             self.dirty = true;
             self.slot_revs[slot_idx] = self.slot_revs[slot_idx].wrapping_add(1);
         }
@@ -649,9 +807,11 @@ impl GrspEditorState {
     }
 
     pub fn clear_slot_mask(&mut self, slot_idx: usize) {
+        let before = self.grsp.clone();
         if let Some(slot) = self.grsp.slots.get_mut(slot_idx) {
             slot.mask_jfif.clear();
             slot.mask_filename.clear();
+            self.undo.record(before, &self.grsp);
             self.dirty = true;
             self.slot_revs[slot_idx] = self.slot_revs[slot_idx].wrapping_add(1);
         }
@@ -693,9 +853,22 @@ impl GrspEditorState {
         actions: &mut Vec<TagEditorAction>,
     ) {
         let grsp_clone = self.grsp.clone();
-        render_editor_bar(ui, read_only, self.dirty, actions, || {
-            Ok((grsp_clone.to_bytes()?, format!("Saved grsp {key}")))
-        });
+        let bar = render_editor_bar_with_undo(
+            ui,
+            read_only,
+            self.dirty,
+            self.undo.undo_len(),
+            self.undo.redo_len(),
+            actions,
+            || Ok((grsp_clone.to_bytes()?, format!("Saved grsp {key}"))),
+        );
+        if bar.undo {
+            self.undo();
+        }
+        if bar.redo {
+            self.redo();
+        }
+        let before = self.grsp.clone();
 
         ui.horizontal(|ui| {
             ui.label("Mask JPEG Quality");
@@ -783,6 +956,7 @@ impl GrspEditorState {
         }
 
         if changed {
+            self.undo.record(before, &self.grsp);
             self.dirty = true;
         }
     }
@@ -790,6 +964,7 @@ impl GrspEditorState {
 
 pub struct MediEditorState {
     pub medi: M3MediTag,
+    pub undo: TagEditUndo<M3MediTag>,
     pub dirty: bool,
 }
 
@@ -797,8 +972,27 @@ impl MediEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         Ok(Self {
             medi: M3MediTag::from_bytes(data)?,
+            undo: TagEditUndo::default(),
             dirty: false,
         })
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.undo.undo(&mut self.medi) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.undo.redo(&mut self.medi) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn render_ui(
@@ -811,9 +1005,22 @@ impl MediEditorState {
         actions: &mut Vec<TagEditorAction>,
     ) {
         let medi_clone = self.medi.clone();
-        render_editor_bar(ui, read_only, self.dirty, actions, || {
-            Ok((medi_clone.to_bytes(), format!("Saved medi {key}")))
-        });
+        let bar = render_editor_bar_with_undo(
+            ui,
+            read_only,
+            self.dirty,
+            self.undo.undo_len(),
+            self.undo.redo_len(),
+            actions,
+            || Ok((medi_clone.to_bytes(), format!("Saved medi {key}"))),
+        );
+        if bar.undo {
+            self.undo();
+        }
+        if bar.redo {
+            self.redo();
+        }
+        let before = self.medi.clone();
 
         let mut changed = false;
         ui.add_enabled_ui(!read_only, |ui| {
@@ -1014,6 +1221,7 @@ impl MediEditorState {
             });
 
         if changed {
+            self.undo.record(before, &self.medi);
             self.dirty = true;
         }
     }
@@ -1021,6 +1229,7 @@ impl MediEditorState {
 
 pub struct AmsoEditorState {
     pub amso: M3AmsoTag,
+    pub undo: TagEditUndo<M3AmsoTag>,
     pub dirty: bool,
 }
 
@@ -1028,8 +1237,27 @@ impl AmsoEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         Ok(Self {
             amso: M3AmsoTag::from_bytes(data)?,
+            undo: TagEditUndo::default(),
             dirty: false,
         })
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.undo.undo(&mut self.amso) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.undo.redo(&mut self.amso) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn render_ui(
@@ -1042,9 +1270,22 @@ impl AmsoEditorState {
         actions: &mut Vec<TagEditorAction>,
     ) {
         let amso_clone = self.amso.clone();
-        render_editor_bar(ui, read_only, self.dirty, actions, || {
-            Ok((amso_clone.to_bytes(), format!("Saved amso {key}")))
-        });
+        let bar = render_editor_bar_with_undo(
+            ui,
+            read_only,
+            self.dirty,
+            self.undo.undo_len(),
+            self.undo.redo_len(),
+            actions,
+            || Ok((amso_clone.to_bytes(), format!("Saved amso {key}"))),
+        );
+        if bar.undo {
+            self.undo();
+        }
+        if bar.redo {
+            self.redo();
+        }
+        let before = self.amso.clone();
 
         let mut changed = false;
         ui.add_enabled_ui(!read_only, |ui| {
@@ -1138,6 +1379,7 @@ impl AmsoEditorState {
             });
 
         if changed {
+            self.undo.record(before, &self.amso);
             self.dirty = true;
         }
     }
@@ -1145,6 +1387,7 @@ impl AmsoEditorState {
 
 pub struct WindEditorState {
     pub wind: M3WindTag,
+    pub undo: TagEditUndo<M3WindTag>,
     pub dirty: bool,
 }
 
@@ -1152,8 +1395,27 @@ impl WindEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         Ok(Self {
             wind: M3WindTag::from_bytes(data)?,
+            undo: TagEditUndo::default(),
             dirty: false,
         })
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.undo.undo(&mut self.wind) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.undo.redo(&mut self.wind) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn render_ui(
@@ -1164,9 +1426,22 @@ impl WindEditorState {
         actions: &mut Vec<TagEditorAction>,
     ) {
         let wind_clone = self.wind.clone();
-        render_editor_bar(ui, read_only, self.dirty, actions, || {
-            Ok((wind_clone.to_bytes(), format!("Saved wind {key}")))
-        });
+        let bar = render_editor_bar_with_undo(
+            ui,
+            read_only,
+            self.dirty,
+            self.undo.undo_len(),
+            self.undo.redo_len(),
+            actions,
+            || Ok((wind_clone.to_bytes(), format!("Saved wind {key}"))),
+        );
+        if bar.undo {
+            self.undo();
+        }
+        if bar.redo {
+            self.redo();
+        }
+        let before = self.wind.clone();
 
         let mut changed = false;
         ui.add_enabled_ui(!read_only, |ui| {
@@ -1232,6 +1507,7 @@ impl WindEditorState {
         });
 
         if changed {
+            self.undo.record(before, &self.wind);
             self.dirty = true;
         }
     }
@@ -1239,6 +1515,7 @@ impl WindEditorState {
 
 pub struct StliEditorState {
     pub stli: StringListTag,
+    pub undo: TagEditUndo<StringListTag>,
     pub dirty: bool,
 }
 
@@ -1246,8 +1523,27 @@ impl StliEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         Ok(Self {
             stli: StringListTag::from_bytes(data)?,
+            undo: TagEditUndo::default(),
             dirty: false,
         })
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.undo.undo(&mut self.stli) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.undo.redo(&mut self.stli) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn render_ui(
@@ -1258,9 +1554,22 @@ impl StliEditorState {
         actions: &mut Vec<TagEditorAction>,
     ) {
         let stli_clone = self.stli.clone();
-        render_editor_bar(ui, read_only, self.dirty, actions, || {
-            Ok((stli_clone.to_bytes(), format!("Saved stli {key}")))
-        });
+        let bar = render_editor_bar_with_undo(
+            ui,
+            read_only,
+            self.dirty,
+            self.undo.undo_len(),
+            self.undo.redo_len(),
+            actions,
+            || Ok((stli_clone.to_bytes(), format!("Saved stli {key}"))),
+        );
+        if bar.undo {
+            self.undo();
+        }
+        if bar.redo {
+            self.redo();
+        }
+        let before = self.stli.clone();
 
         let mut changed = false;
         let mut remove_idx: Option<usize> = None;
@@ -1317,6 +1626,7 @@ impl StliEditorState {
             changed = true;
         }
         if changed {
+            self.undo.record(before, &self.stli);
             self.dirty = true;
         }
     }
@@ -1324,6 +1634,7 @@ impl StliEditorState {
 
 pub struct TextEditorState {
     pub text: String,
+    pub undo: TagEditUndo<String>,
     pub is_temp: bool,
     pub dirty: bool,
 }
@@ -1337,8 +1648,27 @@ impl TextEditorState {
         };
         Self {
             text,
+            undo: TagEditUndo::default(),
             is_temp,
             dirty: false,
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.undo.undo(&mut self.text) {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.undo.redo(&mut self.text) {
+            self.dirty = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -1365,9 +1695,22 @@ impl TextEditorState {
     ) {
         let bytes = self.serialize();
         let kind = if self.is_temp { "temp" } else { "text" };
-        render_editor_bar(ui, read_only, self.dirty, actions, || {
-            Ok((bytes, format!("Saved {kind} {key}")))
-        });
+        let bar = render_editor_bar_with_undo(
+            ui,
+            read_only,
+            self.dirty,
+            self.undo.undo_len(),
+            self.undo.redo_len(),
+            actions,
+            || Ok((bytes, format!("Saved {kind} {key}"))),
+        );
+        if bar.undo {
+            self.undo();
+        }
+        if bar.redo {
+            self.redo();
+        }
+        let before = self.text.clone();
 
         let line_count = self.text.lines().count().max(1);
         ui.label(
@@ -1388,6 +1731,7 @@ impl TextEditorState {
                     .desired_rows(24),
             );
             if resp.changed() {
+                self.undo.record(before, &self.text);
                 self.dirty = true;
             }
         });
@@ -1404,6 +1748,12 @@ pub enum TagEditorSession {
     Wind(WindEditorState),
     Stli(StliEditorState),
     Text(TextEditorState),
+    Unit(Box<UnitEditorState>),
+    Monster(Box<MonsterEditorState>),
+    Projectile(Box<ProjectileEditorState>),
+    ProjectileGroup(Box<ProjectileGroupEditorState>),
+    Lpgr(Box<LpgrEditorState>),
+    Scenery(Box<SceneryEditorState>),
 }
 
 impl TagEditorSession {
@@ -1420,6 +1770,12 @@ impl TagEditorSession {
                 | b"stli"
                 | b"text"
                 | b"temp"
+                | b"unit"
+                | b"mons"
+                | b"proj"
+                | b"prgr"
+                | b"lpgr"
+                | b"scen"
         )
     }
 
@@ -1435,6 +1791,20 @@ impl TagEditorSession {
             b"stli" => Some(Self::Stli(StliEditorState::from_bytes(data)?)),
             b"text" => Some(Self::Text(TextEditorState::from_bytes(data, false))),
             b"temp" => Some(Self::Text(TextEditorState::from_bytes(data, true))),
+            b"unit" => Some(Self::Unit(Box::new(UnitEditorState::from_bytes(data)?))),
+            b"mons" => Some(Self::Monster(Box::new(MonsterEditorState::from_bytes(
+                data,
+            )?))),
+            b"proj" => Some(Self::Projectile(Box::new(
+                ProjectileEditorState::from_bytes(data)?,
+            ))),
+            b"prgr" => Some(Self::ProjectileGroup(Box::new(
+                ProjectileGroupEditorState::from_bytes(data)?,
+            ))),
+            b"lpgr" => Some(Self::Lpgr(Box::new(LpgrEditorState::from_bytes(data)?))),
+            b"scen" => Some(Self::Scenery(Box::new(SceneryEditorState::from_bytes(
+                data,
+            )?))),
             _ => None,
         };
         Ok(state)
@@ -1451,6 +1821,132 @@ impl TagEditorSession {
             Self::Wind(s) => s.dirty = false,
             Self::Stli(s) => s.dirty = false,
             Self::Text(s) => s.dirty = false,
+            Self::Unit(s) => s.mark_clean(),
+            Self::Monster(s) => s.mark_clean(),
+            Self::Projectile(s) => s.mark_clean(),
+            Self::ProjectileGroup(s) => s.mark_clean(),
+            Self::Lpgr(s) => s.mark_clean(),
+            Self::Scenery(s) => s.mark_clean(),
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        match self {
+            Self::Txst(s) => s.dirty,
+            Self::Glli(s) => s.dirty,
+            Self::Loli(s) => s.dirty,
+            Self::Grsp(s) => s.dirty,
+            Self::Medi(s) => s.dirty,
+            Self::Amso(s) => s.dirty,
+            Self::Wind(s) => s.dirty,
+            Self::Stli(s) => s.dirty,
+            Self::Text(s) => s.dirty,
+            Self::Unit(s) => s.dirty,
+            Self::Monster(s) => s.dirty,
+            Self::Projectile(s) => s.dirty,
+            Self::ProjectileGroup(s) => s.dirty,
+            Self::Lpgr(s) => s.dirty,
+            Self::Scenery(s) => s.dirty,
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        match self {
+            Self::Txst(_) => false,
+            Self::Glli(s) => s.undo.can_undo(),
+            Self::Loli(s) => s.undo.can_undo(),
+            Self::Grsp(s) => s.undo.can_undo(),
+            Self::Medi(s) => s.undo.can_undo(),
+            Self::Amso(s) => s.undo.can_undo(),
+            Self::Wind(s) => s.undo.can_undo(),
+            Self::Stli(s) => s.undo.can_undo(),
+            Self::Text(s) => s.undo.can_undo(),
+            Self::Unit(s) => s.can_undo(),
+            Self::Monster(s) => s.can_undo(),
+            Self::Projectile(s) => s.can_undo(),
+            Self::ProjectileGroup(s) => s.can_undo(),
+            Self::Lpgr(s) => s.can_undo(),
+            Self::Scenery(s) => s.can_undo(),
+        }
+    }
+
+    pub fn can_redo(&self) -> bool {
+        match self {
+            Self::Txst(_) => false,
+            Self::Glli(s) => s.undo.can_redo(),
+            Self::Loli(s) => s.undo.can_redo(),
+            Self::Grsp(s) => s.undo.can_redo(),
+            Self::Medi(s) => s.undo.can_redo(),
+            Self::Amso(s) => s.undo.can_redo(),
+            Self::Wind(s) => s.undo.can_redo(),
+            Self::Stli(s) => s.undo.can_redo(),
+            Self::Text(s) => s.undo.can_redo(),
+            Self::Unit(s) => s.can_redo(),
+            Self::Monster(s) => s.can_redo(),
+            Self::Projectile(s) => s.can_redo(),
+            Self::ProjectileGroup(s) => s.can_redo(),
+            Self::Lpgr(s) => s.can_redo(),
+            Self::Scenery(s) => s.can_redo(),
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        match self {
+            Self::Txst(_) => false,
+            Self::Glli(s) => s.undo(),
+            Self::Loli(s) => s.undo(),
+            Self::Grsp(s) => s.undo(),
+            Self::Medi(s) => s.undo(),
+            Self::Amso(s) => s.undo(),
+            Self::Wind(s) => s.undo(),
+            Self::Stli(s) => s.undo(),
+            Self::Text(s) => s.undo(),
+            Self::Unit(s) => s.undo(),
+            Self::Monster(s) => s.undo(),
+            Self::Projectile(s) => s.undo(),
+            Self::ProjectileGroup(s) => s.undo(),
+            Self::Lpgr(s) => s.undo(),
+            Self::Scenery(s) => s.undo(),
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        match self {
+            Self::Txst(_) => false,
+            Self::Glli(s) => s.redo(),
+            Self::Loli(s) => s.redo(),
+            Self::Grsp(s) => s.redo(),
+            Self::Medi(s) => s.redo(),
+            Self::Amso(s) => s.redo(),
+            Self::Wind(s) => s.redo(),
+            Self::Stli(s) => s.redo(),
+            Self::Text(s) => s.redo(),
+            Self::Unit(s) => s.redo(),
+            Self::Monster(s) => s.redo(),
+            Self::Projectile(s) => s.redo(),
+            Self::ProjectileGroup(s) => s.redo(),
+            Self::Lpgr(s) => s.redo(),
+            Self::Scenery(s) => s.redo(),
+        }
+    }
+
+    pub fn serialize_bytes(&self) -> Result<Vec<u8>> {
+        match self {
+            Self::Txst(s) => Ok(s.txst.to_bytes()?),
+            Self::Glli(s) => Ok(s.glli.to_bytes()),
+            Self::Loli(s) => Ok(s.fields.to_tag().to_bytes()),
+            Self::Grsp(s) => Ok(s.grsp.to_bytes()?),
+            Self::Medi(s) => Ok(s.medi.to_bytes()),
+            Self::Amso(s) => Ok(s.amso.to_bytes()),
+            Self::Wind(s) => Ok(s.wind.to_bytes()),
+            Self::Stli(s) => Ok(s.stli.to_bytes()),
+            Self::Text(s) => Ok(s.serialize()),
+            Self::Unit(s) => Ok(s.to_bytes()),
+            Self::Monster(s) => Ok(s.to_bytes()),
+            Self::Projectile(s) => Ok(s.to_bytes()),
+            Self::ProjectileGroup(s) => Ok(s.to_bytes()),
+            Self::Lpgr(s) => Ok(s.to_bytes()),
+            Self::Scenery(s) => Ok(s.to_bytes()),
         }
     }
 
@@ -1487,6 +1983,12 @@ impl TagEditorSession {
             Self::Wind(s) => s.render_ui(ui, key, read_only, actions),
             Self::Stli(s) => s.render_ui(ui, key, read_only, actions),
             Self::Text(s) => s.render_ui(ui, key, read_only, actions),
+            Self::Unit(s) => s.render_ui(ui, key, project, catalog, read_only, actions),
+            Self::Monster(s) => s.render_ui(ui, key, project, catalog, read_only, actions),
+            Self::Projectile(s) => s.render_ui(ui, key, project, catalog, read_only, actions),
+            Self::ProjectileGroup(s) => s.render_ui(ui, key, project, catalog, read_only, actions),
+            Self::Lpgr(s) => s.render_ui(ui, key, project, catalog, read_only, actions),
+            Self::Scenery(s) => s.render_ui(ui, key, project, catalog, read_only, actions),
         }
     }
 }

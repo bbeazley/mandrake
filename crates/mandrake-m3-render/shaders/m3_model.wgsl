@@ -127,7 +127,10 @@ fn shade_model(in: VertexOutput, tex: vec4<f32>, apply_envmap: bool) -> vec3<f32
                     let lc = m3_local_lights.lights[i].color;
                     let atten = 1.0 - (dist_sq / rad_sq);
                     let ndl = max(dot(n, to_light / max(dist, 0.001)), 0.0);
-                    light_srgb += lc.rgb * (lc.w * atten * ndl);
+                    if (ndl > 0.0) {
+                        let shadow = point_light_shadow_visibility(in.world_pos, i, n * 0.08);
+                        light_srgb += lc.rgb * (lc.w * atten * ndl * shadow);
+                    }
                 }
             }
         }
@@ -146,7 +149,10 @@ fn shade_model(in: VertexOutput, tex: vec4<f32>, apply_envmap: bool) -> vec3<f32
                         let lc = scene.lights[i].color;
                         let atten = 1.0 - (dist_sq / rad_sq);
                         let ndl = max(dot(n, to_light / max(dist, 0.001)), 0.0);
-                        light_srgb += lc.rgb * (lc.w * atten * ndl);
+                        if (ndl > 0.0) {
+                            let shadow = point_light_shadow_visibility(in.world_pos, i, n * 0.08);
+                            light_srgb += lc.rgb * (lc.w * atten * ndl * shadow);
+                        }
                     }
                 }
             }

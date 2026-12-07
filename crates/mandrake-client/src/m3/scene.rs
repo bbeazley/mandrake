@@ -5,13 +5,14 @@ use mandrake_m3_render::tree_sway::{ExplosionWaveInput, ExplosionWaveSlice, Expl
 use mandrake_m3_render::{
     FireSparkInstance, FireVolumeInstance, GroundFireCardInstance, M3DetailRenderer,
     M3DynamicVertexBuffer, M3EnhancedFireRenderer, M3GroundMarkerRenderer, M3InstanceBuffer,
-    M3InstancedBatch, M3ModelRenderer, M3ModelUniforms, M3SelectionAnimState, M3SelectionRenderer,
-    M3SelectionUnitDraw, M3ShadowMapRenderer, M3StainDirtyCoalescer, M3TerrainStainSurface,
-    M3WaterRenderer,
+    M3InstancedBatch, M3ModelRenderer, M3ModelUniforms, M3PointShadowRenderer,
+    M3PointShadowSlotDraws, M3SelectionAnimState, M3SelectionRenderer, M3SelectionUnitDraw,
+    M3ShadowMapRenderer, M3StainDirtyCoalescer, M3TerrainStainSurface, M3WaterRenderer,
 };
 use mandrake_render::{
-    BillboardRenderer, LandscapeTexture, PointLight, RenderPipelineConfig, TerrainMesh,
-    TerrainRenderer,
+    BillboardRenderer, LandscapeTexture, MAX_SHADOWED_POINT_LIGHTS, PointLight,
+    PointLightShadowAtlas, RenderPipelineConfig, SelectedPointShadows, TerrainMesh,
+    TerrainRenderer, select_shadowed_lights,
 };
 use mandrake_tag::TagArchive;
 use mandrake_tag::m3::TxstTag;
@@ -56,6 +57,15 @@ pub(super) struct M3GpuScene {
     pub(super) m3_detail: Option<M3DetailRenderer>,
     pub(super) m3_model_renderer: M3ModelRenderer,
     pub(super) shadow_map: M3ShadowMapRenderer,
+    pub(super) point_shadow_atlas: PointLightShadowAtlas,
+    pub(super) point_shadow_renderer: M3PointShadowRenderer,
+    pub(super) point_shadow_instance_buffer: M3InstanceBuffer,
+    pub(super) point_light_shadows_enabled: bool,
+    pub(super) last_selected_point_shadows: SelectedPointShadows,
+    pub(super) scratch_point_shadow_uniforms: Vec<M3ModelUniforms>,
+    pub(super) scratch_point_shadow_entries: Vec<VisibleModelEntry>,
+    pub(super) scratch_point_shadow_specs: Vec<InstancedBatchSpec>,
+    pub(super) scratch_point_shadow_scenery_indices: Vec<u32>,
     pub(super) water: Option<M3WaterRenderer>,
     pub(super) lowered_terrain_vb: Option<wgpu::Buffer>,
     pub(super) lowered_terrain_verts: Option<Vec<mandrake_render::TerrainVertex>>,
@@ -200,12 +210,19 @@ impl M3GpuScene {
             depth_format: Some(wgpu::TextureFormat::Depth32Float),
         };
 
-        let terrain_renderer = TerrainRenderer::new(device, queue, &config);
+        let mut terrain_renderer = TerrainRenderer::new(device, queue, &config);
+        let point_shadow_atlas = PointLightShadowAtlas::new(device, queue);
+        terrain_renderer.attach_point_shadow_atlas(device, &point_shadow_atlas);
         let mut m3_model_renderer = M3ModelRenderer::new(
             device,
             queue,
             &terrain_renderer.uniform_bind_group_layout,
             &config,
+        );
+        let point_shadow_renderer = M3PointShadowRenderer::new(
+            device,
+            point_shadow_atlas.face_bind_group_layout(),
+            &m3_model_renderer.texture_bind_group_layout,
         );
         let billboard_renderer = BillboardRenderer::new(
             device,
@@ -416,6 +433,19 @@ impl M3GpuScene {
             m3_detail,
             m3_model_renderer,
             shadow_map,
+            point_shadow_atlas,
+            point_shadow_renderer,
+            point_shadow_instance_buffer: M3InstanceBuffer::new(
+                device,
+                128,
+                "M3 Point Shadow Model Instance Buffer",
+            ),
+            point_light_shadows_enabled: false,
+            last_selected_point_shadows: SelectedPointShadows::empty(),
+            scratch_point_shadow_uniforms: Vec::new(),
+            scratch_point_shadow_entries: Vec::new(),
+            scratch_point_shadow_specs: Vec::new(),
+            scratch_point_shadow_scenery_indices: Vec::new(),
             water,
             lowered_terrain_vb,
             lowered_terrain_verts: None,
@@ -588,6 +618,15 @@ impl M3GpuScene {
             self.ground_fire_birth.clear();
             self.last_ground_fire_t = None;
         }
+    }
+
+    pub(in crate::m3) fn set_point_light_shadows_enabled(&mut self, enabled: bool) {
+        self.point_light_shadows_enabled = enabled;
+    }
+
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(in crate::m3) fn point_light_shadows_enabled(&self) -> bool {
+        self.point_light_shadows_enabled
     }
 
     pub(super) fn grsp_count(&self) -> u32 {

@@ -227,6 +227,31 @@ impl ScenerySpatialGrid {
         }
         out.sort_unstable();
     }
+
+    pub(in crate::m3) fn query_sphere_into(
+        &self,
+        center: [f32; 3],
+        radius: f32,
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        let r_sq = radius * radius;
+        for chunk in &self.chunks {
+            let dx = (chunk.bound_min[0] - center[0])
+                .max(0.0)
+                .max(center[0] - chunk.bound_max[0]);
+            let dy = (chunk.bound_min[1] - center[1])
+                .max(0.0)
+                .max(center[1] - chunk.bound_max[1]);
+            let dz = (chunk.bound_min[2] - center[2])
+                .max(0.0)
+                .max(center[2] - chunk.bound_max[2]);
+            if dx * dx + dy * dy + dz * dz > r_sq {
+                continue;
+            }
+            out.extend_from_slice(&self.entries[chunk.start as usize..chunk.end as usize]);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -684,6 +709,66 @@ mod tests {
                 candidates.len(),
                 items.len()
             );
+        }
+    }
+
+    #[test]
+    fn scenery_spatial_grid_query_sphere_matches_linear_scan() {
+        let mut items = Vec::with_capacity(200);
+        let mut seed = 0x9e37_79b9u32;
+        let mut next_f = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 16_777_216.0
+        };
+        for i in 0..200u32 {
+            let x = (next_f() - 0.5) * 160.0;
+            let z = (next_f() - 0.5) * 160.0;
+            let y = (next_f() - 0.5) * 6.0;
+            let bound_radius = 0.5 + next_f() * 4.5;
+            items.push(ScenerySpatialItem {
+                index: i,
+                world_pos: [x, y, z],
+                bound_center: [x, y + bound_radius * 0.3, z],
+                bound_radius,
+                has_lpgr: false,
+            });
+        }
+        let mut grid = ScenerySpatialGrid::default();
+        grid.build(&items);
+
+        let mut candidates = Vec::new();
+        for (center, radius) in [
+            ([0.0, 0.5, 0.0], 10.0),
+            ([35.0, 1.0, -25.0], 14.0),
+            ([-45.0, 0.0, 40.0], 8.5),
+        ] {
+            grid.query_sphere_into(center, radius, &mut candidates);
+            let mut from_grid: Vec<u32> = candidates
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    let item = &items[idx as usize];
+                    let dx = item.bound_center[0] - center[0];
+                    let dy = item.bound_center[1] - center[1];
+                    let dz = item.bound_center[2] - center[2];
+                    let limit = radius + item.bound_radius;
+                    dx * dx + dy * dy + dz * dz <= limit * limit
+                })
+                .collect();
+            from_grid.sort_unstable();
+            let linear: Vec<u32> = items
+                .iter()
+                .filter(|item| {
+                    let dx = item.bound_center[0] - center[0];
+                    let dy = item.bound_center[1] - center[1];
+                    let dz = item.bound_center[2] - center[2];
+                    let limit = radius + item.bound_radius;
+                    dx * dx + dy * dy + dz * dz <= limit * limit
+                })
+                .map(|item| item.index)
+                .collect();
+            assert_eq!(from_grid, linear);
+            assert!(candidates.len() < items.len() / 2);
         }
     }
 

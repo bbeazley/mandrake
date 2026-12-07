@@ -2,12 +2,16 @@ use mandrake_tag::m3::{M3EditableMesh, M3MarkerExtra};
 use mandrake_tag::map_action::MeshMapActions;
 use mandrake_tag::mesh::{MarkerEntry, MarkerPaletteEntry, Myth2Cell};
 
+use crate::colormap_paint::{ColormapCanvas, DirtyTilePatch, PixelRect};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MeshSyncScope {
     pub terrain: bool,
     pub water: bool,
     pub markers: bool,
     pub map_actions: bool,
+    pub colormap: bool,
+    pub lightmap: bool,
 }
 
 impl MeshSyncScope {
@@ -16,6 +20,8 @@ impl MeshSyncScope {
         water: false,
         markers: false,
         map_actions: false,
+        colormap: false,
+        lightmap: false,
     };
 
     pub const TERRAIN_AND_WATER: Self = Self {
@@ -23,6 +29,8 @@ impl MeshSyncScope {
         water: true,
         markers: false,
         map_actions: false,
+        colormap: false,
+        lightmap: false,
     };
 
     pub const MARKERS: Self = Self {
@@ -30,6 +38,8 @@ impl MeshSyncScope {
         water: false,
         markers: true,
         map_actions: false,
+        colormap: false,
+        lightmap: false,
     };
 
     pub const MAP_ACTIONS: Self = Self {
@@ -37,10 +47,35 @@ impl MeshSyncScope {
         water: false,
         markers: false,
         map_actions: true,
+        colormap: false,
+        lightmap: false,
+    };
+
+    pub const COLORMAP: Self = Self {
+        terrain: false,
+        water: false,
+        markers: false,
+        map_actions: false,
+        colormap: true,
+        lightmap: false,
+    };
+
+    pub const LIGHTMAP: Self = Self {
+        terrain: false,
+        water: false,
+        markers: false,
+        map_actions: false,
+        colormap: false,
+        lightmap: true,
     };
 
     pub fn any(self) -> bool {
-        self.terrain || self.water || self.markers || self.map_actions
+        self.terrain
+            || self.water
+            || self.markers
+            || self.map_actions
+            || self.colormap
+            || self.lightmap
     }
 
     pub fn merge(&mut self, other: Self) {
@@ -48,6 +83,8 @@ impl MeshSyncScope {
         self.water |= other.water;
         self.markers |= other.markers;
         self.map_actions |= other.map_actions;
+        self.colormap |= other.colormap;
+        self.lightmap |= other.lightmap;
     }
 }
 
@@ -97,6 +134,10 @@ pub enum MeshEditCommand {
         before: MeshMapActions,
         after: MeshMapActions,
     },
+    ColormapTiles {
+        label: String,
+        tiles: Vec<DirtyTilePatch>,
+    },
 }
 
 impl MeshEditCommand {
@@ -105,7 +146,8 @@ impl MeshEditCommand {
             Self::Cells { label, .. }
             | Self::Markers { label, .. }
             | Self::PalettesAndMarkers { label, .. }
-            | Self::MapActions { label, .. } => label,
+            | Self::MapActions { label, .. }
+            | Self::ColormapTiles { label, .. } => label,
         }
     }
 
@@ -125,10 +167,20 @@ impl MeshEditCommand {
                 ..
             } => before_palettes == after_palettes && before_markers == after_markers,
             Self::MapActions { before, after, .. } => before == after,
+            Self::ColormapTiles { tiles, .. } => tiles.is_empty(),
         }
     }
 
     pub fn apply(&self, editable: &mut M3EditableMesh, forward: bool) -> MeshSyncScope {
+        self.apply_with_colormap(editable, None, forward).0
+    }
+
+    pub fn apply_with_colormap(
+        &self,
+        editable: &mut M3EditableMesh,
+        canvas: Option<&mut ColormapCanvas>,
+        forward: bool,
+    ) -> (MeshSyncScope, Vec<PixelRect>) {
         match self {
             Self::Cells {
                 changes,
@@ -154,16 +206,21 @@ impl MeshEditCommand {
                         e.height = if forward { new_h } else { old_h };
                     }
                 }
-                MeshSyncScope {
-                    terrain: !changes.is_empty(),
-                    water: *affects_water,
-                    markers: !marker_heights.is_empty(),
-                    map_actions: false,
-                }
+                (
+                    MeshSyncScope {
+                        terrain: !changes.is_empty(),
+                        water: *affects_water,
+                        markers: !marker_heights.is_empty(),
+                        map_actions: false,
+                        colormap: false,
+                        lightmap: false,
+                    },
+                    Vec::new(),
+                )
             }
             Self::Markers { before, after, .. } => {
                 restore_markers(editable, if forward { after } else { before });
-                MeshSyncScope::MARKERS
+                (MeshSyncScope::MARKERS, Vec::new())
             }
             Self::PalettesAndMarkers {
                 before_palettes,
@@ -186,7 +243,7 @@ impl MeshEditCommand {
                         before_markers
                     },
                 );
-                MeshSyncScope::MARKERS
+                (MeshSyncScope::MARKERS, Vec::new())
             }
             Self::MapActions { before, after, .. } => {
                 editable.map_actions = if forward {
@@ -194,7 +251,13 @@ impl MeshEditCommand {
                 } else {
                     before.clone()
                 };
-                MeshSyncScope::MAP_ACTIONS
+                (MeshSyncScope::MAP_ACTIONS, Vec::new())
+            }
+            Self::ColormapTiles { tiles, .. } => {
+                let rects = canvas
+                    .map(|c| c.apply_tile_patches(tiles, forward))
+                    .unwrap_or_default();
+                (MeshSyncScope::COLORMAP, rects)
             }
         }
     }
@@ -249,24 +312,56 @@ impl MeshUndoStack {
         self.redo_stack.last().map(MeshEditCommand::label)
     }
 
+    pub fn next_undo_is_colormap(&self) -> bool {
+        matches!(
+            self.undo_stack.last(),
+            Some(MeshEditCommand::ColormapTiles { .. })
+        )
+    }
+
+    pub fn next_redo_is_colormap(&self) -> bool {
+        matches!(
+            self.redo_stack.last(),
+            Some(MeshEditCommand::ColormapTiles { .. })
+        )
+    }
+
     pub fn clear(&mut self) {
         self.undo_stack.clear();
         self.redo_stack.clear();
     }
 
     pub fn undo(&mut self, editable: &mut M3EditableMesh) -> Option<(String, MeshSyncScope)> {
-        let cmd = self.undo_stack.pop()?;
-        let label = cmd.label().to_owned();
-        let scope = cmd.apply(editable, false);
-        self.redo_stack.push(cmd);
+        let (label, scope, _) = self.undo_with_colormap(editable, None)?;
         Some((label, scope))
     }
 
     pub fn redo(&mut self, editable: &mut M3EditableMesh) -> Option<(String, MeshSyncScope)> {
+        let (label, scope, _) = self.redo_with_colormap(editable, None)?;
+        Some((label, scope))
+    }
+
+    pub fn undo_with_colormap(
+        &mut self,
+        editable: &mut M3EditableMesh,
+        canvas: Option<&mut ColormapCanvas>,
+    ) -> Option<(String, MeshSyncScope, Vec<PixelRect>)> {
+        let cmd = self.undo_stack.pop()?;
+        let label = cmd.label().to_owned();
+        let (scope, rects) = cmd.apply_with_colormap(editable, canvas, false);
+        self.redo_stack.push(cmd);
+        Some((label, scope, rects))
+    }
+
+    pub fn redo_with_colormap(
+        &mut self,
+        editable: &mut M3EditableMesh,
+        canvas: Option<&mut ColormapCanvas>,
+    ) -> Option<(String, MeshSyncScope, Vec<PixelRect>)> {
         let cmd = self.redo_stack.pop()?;
         let label = cmd.label().to_owned();
-        let scope = cmd.apply(editable, true);
+        let (scope, rects) = cmd.apply_with_colormap(editable, canvas, true);
         self.undo_stack.push(cmd);
-        Some((label, scope))
+        Some((label, scope, rects))
     }
 }

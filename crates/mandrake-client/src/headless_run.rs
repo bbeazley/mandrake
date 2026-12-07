@@ -10,7 +10,7 @@ use crate::headless::{
     parse_move_click, parse_point, record_unit_tick,
 };
 use crate::headless_render::render_headless_frame;
-use crate::interface_setup::{load_hud, load_minimap, world_frame};
+use crate::interface_setup::{load_hud_with_metaserver, load_minimap_with_metaserver, world_frame};
 use crate::region_view::view_bars;
 use crate::startup::Startup;
 use crate::{
@@ -175,11 +175,13 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         );
     }
     let (logical_w, logical_h) = ui.logical;
+    let metaserver = args.metaserver_plugin.as_deref();
     let mut headless_minimap = if args.hud {
-        load_minimap(
+        load_minimap_with_metaserver(
             &args.archive,
             &film_plugins,
             interface.menu_art.plugin_name(),
+            metaserver,
             Some(&mesh_data),
             &mesh_tag,
             &sim,
@@ -201,9 +203,10 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         .map(|c| parse_hud_click(c))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let mut headless_hud = if args.hud {
-        load_hud(
+        load_hud_with_metaserver(
             &args.archive,
             &film_plugins,
+            metaserver,
             Some(&mesh_data),
             &mesh_tag,
             &sim,

@@ -646,6 +646,7 @@ pub fn init_session_from_args(args: &crate::args::Args) {
             .plugin
             .iter()
             .chain(args.enhancement_packs.iter())
+            .chain(args.enhancement_pack.iter())
             .cloned()
             .collect();
         schedule_archive_digest_scan(tags_dir, plugins_dir, plugin_names);

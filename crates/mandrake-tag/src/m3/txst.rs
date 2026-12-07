@@ -708,6 +708,95 @@ pub fn slice_colormap_to_txst(
     })
 }
 
+pub fn update_terrain_txst_tiles(
+    txst: &mut TxstTag,
+    submesh_w: usize,
+    submesh_h: usize,
+    stitched_rgba: &[u8],
+    dirty_tiles: &[(usize, usize)],
+    quality: u8,
+) -> Result<(), M2Error> {
+    let max_dim = usize::from(M3_MAX_SUBMESH_DIM);
+    if !(1..=max_dim).contains(&submesh_w) || !(1..=max_dim).contains(&submesh_h) {
+        return Err(M2Error::TagParse(format!(
+            "terrain txst submesh dimensions {}x{} out of range 1..={max_dim}",
+            submesh_w, submesh_h
+        )));
+    }
+    let tiles_x = submesh_w * 2;
+    let tiles_y = submesh_h * 2;
+    let tile_count = tiles_x * tiles_y;
+    if txst.stacks.len() < tile_count {
+        return Err(M2Error::TagParse(format!(
+            "terrain txst has {} stacks, need at least {tile_count} for {tiles_x}x{tiles_y} tiles",
+            txst.stacks.len()
+        )));
+    }
+    let full_w = tiles_x * M3_TERRAIN_TILE_SIZE;
+    let full_h = tiles_y * M3_TERRAIN_TILE_SIZE;
+    let expected = full_w
+        .checked_mul(full_h)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| M2Error::TagParse("terrain colormap size overflow".to_string()))?;
+    if stitched_rgba.len() != expected {
+        return Err(M2Error::TagParse(format!(
+            "stitched colormap rgba length {} != expected {expected} ({full_w}x{full_h}x4)",
+            stitched_rgba.len()
+        )));
+    }
+
+    let mut seen = vec![false; tile_count];
+    let mut unique_tiles = Vec::with_capacity(dirty_tiles.len());
+    for &(tx, ty) in dirty_tiles {
+        if tx >= tiles_x || ty >= tiles_y {
+            return Err(M2Error::TagParse(format!(
+                "dirty terrain tile ({tx}, {ty}) out of bounds for {tiles_x}x{tiles_y}"
+            )));
+        }
+        let linear = ty * tiles_x + tx;
+        if !seen[linear] {
+            seen[linear] = true;
+            unique_tiles.push((tx, ty));
+        }
+    }
+    if unique_tiles.is_empty() {
+        return Ok(());
+    }
+
+    let mut tile_rgb = vec![0u8; M3_TERRAIN_TILE_SIZE * M3_TERRAIN_TILE_SIZE * 3];
+    for (tx, ty) in unique_tiles {
+        for yy in 0..M3_TERRAIN_TILE_SIZE {
+            let sy = ty * M3_TERRAIN_TILE_SIZE + yy;
+            let src_row = sy * full_w;
+            let dst_row = yy * M3_TERRAIN_TILE_SIZE;
+            for xx in 0..M3_TERRAIN_TILE_SIZE {
+                let ux = M3_TERRAIN_TILE_SIZE - 1 - xx;
+                let src = (src_row + tx * M3_TERRAIN_TILE_SIZE + ux) * 4;
+                let dst = (dst_row + xx) * 3;
+                tile_rgb[dst] = stitched_rgba[src];
+                tile_rgb[dst + 1] = stitched_rgba[src + 1];
+                tile_rgb[dst + 2] = stitched_rgba[src + 2];
+            }
+        }
+        let mut encoded = TxstTexture::encode_jpeg_rgb(
+            M3_TERRAIN_TILE_SIZE as u16,
+            M3_TERRAIN_TILE_SIZE as u16,
+            &tile_rgb,
+            quality,
+        )?;
+        let stack_idx = ty * tiles_x + (tiles_x - 1 - tx);
+        let stack = &mut txst.stacks[stack_idx];
+        if let Some(existing) = stack.textures.first_mut() {
+            encoded.flags = existing.flags;
+            encoded.metadata = existing.metadata;
+            *existing = encoded;
+        } else {
+            stack.textures.push(encoded);
+        }
+    }
+    Ok(())
+}
+
 fn sample_detail_layer_rgb(
     tex: &TxstTexture,
     work_w: usize,
@@ -936,5 +1025,44 @@ mod tests {
             data: vec![11, 22, 33, 44, 55, 66],
         };
         assert_eq!(rgb.decode_luma().expect("rgb luma"), vec![11, 44]);
+    }
+
+    #[test]
+    fn update_terrain_txst_tiles_validates_and_preserves_masks() {
+        let mut rgba = vec![80u8; 256 * 256 * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let mut txst = slice_colormap_to_txst(&rgba, 256, 256, 1, 1, 90).expect("slice 1x1");
+        let mask = TxstTexture {
+            format: TxstFormat::Raw8,
+            flags: 0x0102,
+            width: 4,
+            height: 4,
+            metadata: [1, 2, 3],
+            data: vec![0xaa; 16],
+        };
+        txst.stacks[1].flags = 0x55;
+        txst.stacks[1].textures.push(mask.clone());
+        let orig_untouched = txst.stacks[0].clone();
+
+        for yy in 0..M3_TERRAIN_TILE_SIZE {
+            for xx in 0..M3_TERRAIN_TILE_SIZE {
+                let off = (yy * 256 + xx) * 4;
+                rgba[off..off + 4].copy_from_slice(&[240, 20, 20, 255]);
+            }
+        }
+        update_terrain_txst_tiles(&mut txst, 1, 1, &rgba, &[(0, 0)], 92).expect("update (0,0)");
+        assert_eq!(txst.stacks[0], orig_untouched);
+        assert_eq!(txst.stacks[1].flags, 0x55);
+        assert_eq!(txst.stacks[1].textures[1], mask);
+
+        let dec = txst.stacks[1].textures[0]
+            .decode_rgba()
+            .expect("decode updated base");
+        assert!(dec[0] > 200 && dec[1] < 50 && dec[2] < 50);
+
+        assert!(update_terrain_txst_tiles(&mut txst, 1, 1, &rgba, &[(2, 0)], 92).is_err());
+        assert!(update_terrain_txst_tiles(&mut txst, 1, 1, &rgba[..16], &[(0, 0)], 92).is_err());
     }
 }

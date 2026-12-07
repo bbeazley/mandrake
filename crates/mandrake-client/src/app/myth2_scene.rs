@@ -26,6 +26,16 @@ pub(crate) struct Myth2Scene {
     pub(super) connecting: Option<crate::web::Connecting>,
     pub(super) net_clock: Instant,
     pub(super) net_announced: bool,
+    pub(super) metaserver: crate::metaserver::MetaserverConnection,
+    pub(super) metaserver_waker_set: bool,
+    pub(super) recording_stream: crate::metaserver::MetaserverRecordingStream,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) pending_proxy_peers: Vec<crate::net_game::PendingProxyPeer>,
+    pub(super) foundation_checksum: u32,
+    pub(super) active_metaserver_game_id: u32,
+    pub(super) metaserver_user_id: u32,
+    pub(super) disk_host_override: Option<String>,
+    pub(super) last_net_settings: Option<mandrake_session::net::NetSettings>,
     #[cfg(target_arch = "wasm32")]
     web_frames: u64,
     pub(crate) app: Option<ClientApp>,
@@ -51,6 +61,16 @@ impl Myth2Scene {
             connecting: None,
             net_clock: Instant::now(),
             net_announced: false,
+            metaserver: crate::metaserver::MetaserverConnection::new(),
+            metaserver_waker_set: false,
+            recording_stream: crate::metaserver::MetaserverRecordingStream::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_proxy_peers: Vec::new(),
+            foundation_checksum: 0,
+            active_metaserver_game_id: 0,
+            metaserver_user_id: 0,
+            disk_host_override: None,
+            last_net_settings: None,
             #[cfg(target_arch = "wasm32")]
             web_frames: 0,
             app: None,
@@ -91,7 +111,15 @@ impl Myth2Scene {
 
     pub(crate) fn start_menu(&mut self, host: &mut ShellHost) -> anyhow::Result<()> {
         let link = host.audio.as_ref().map(AudioOutput::link);
+        self.disk_host_override = crate::settings::user_settings_path()
+            .and_then(|p| crate::settings::load_metaserver_settings(&p).ok())
+            .and_then(|s| s.host_override);
         let menu = Menu::new(&host.args, link)?;
+        if host.args.metaserver_plugin.is_none()
+            && let Some(plugin) = menu.metaserver_plugin()
+        {
+            host.args.metaserver_plugin = Some(plugin.to_owned());
+        }
         if host.window().is_none() {
             host.fullscreen_setting = menu.config.fullscreen;
         }
@@ -105,6 +133,7 @@ impl Myth2Scene {
         else {
             return;
         };
+        app.sync_map_reverb();
         app.attach_window(window.clone(), host.window_facts);
         set_window_title(window, &app.title());
         gpu.top_up_bar();

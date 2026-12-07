@@ -410,7 +410,16 @@ fn sample_of(sim: &TflSim) -> (u32, u32) {
 
 impl TflSim {
     pub fn network_game(game_dir: &Path, film: &[u8]) -> Result<Self, Stop> {
-        let mut sim = Self::set_up_as(game_dir, film, 1).map_err(|b| b.1)?;
+        Self::network_game_with_plugin(game_dir, None, film)
+    }
+
+    pub fn network_game_with_plugin(
+        game_dir: &Path,
+        plugin_path: Option<&Path>,
+        film: &[u8],
+    ) -> Result<Self, Stop> {
+        let mut sim =
+            Self::set_up_as_with_plugin(game_dir, plugin_path, film, 1).map_err(|b| b.1)?;
         sim.data.film.tick_commands.clear();
         Ok(sim)
     }

@@ -213,6 +213,7 @@ pub(crate) struct Myth2Lighting<'a> {
     pub(crate) enabled: bool,
     pub(crate) intensity: f32,
     pub(crate) static_lights: &'a [mandrake_render::PointLight],
+    pub(crate) point_shadows: bool,
 }
 
 pub(crate) struct Myth2View<'a> {
@@ -255,6 +256,7 @@ pub(crate) struct Myth2Gpu<'g, 'a> {
     pub(crate) reflection_batch: &'g mut ReflectionBatch,
     pub(crate) translucent_batch: &'g mut TranslucentBatch,
     pub(crate) reflection_edge: Option<&'g ReflectionEdge>,
+    pub(crate) point_shadow_atlas: &'g mandrake_render::PointLightShadowAtlas,
     pub(crate) fire_state: Option<&'g mut crate::fire_fx::FireFxState>,
 }
 
@@ -287,6 +289,8 @@ pub(crate) struct WorldGpu<'g> {
     pub(crate) soft_edge: Option<&'g ReflectionEdge>,
     pub(crate) translucent: &'g TranslucentBatch,
     pub(crate) device: Option<&'g wgpu::Device>,
+    pub(crate) queue: Option<&'g wgpu::Queue>,
+    pub(crate) point_shadow_atlas: Option<&'g mandrake_render::PointLightShadowAtlas>,
 }
 
 pub(crate) struct WorldFrame<'a> {
@@ -294,6 +298,7 @@ pub(crate) struct WorldFrame<'a> {
     sprite_order: SpritePassOrder,
     billboard_buf: wgpu::Buffer,
     models: WorldModels<'a>,
+    pub(crate) point_shadows: mandrake_render::SelectedPointShadows,
 }
 
 impl<'a> WorldFrame<'a> {
@@ -305,11 +310,18 @@ impl<'a> WorldFrame<'a> {
         billboard_renderer: &mut BillboardRenderer,
         feed: WorldFeed<'_>,
         clock: &mut Option<FrameClock>,
+        ground_height: impl Fn(f32, f32) -> f32,
         landscape: impl FnOnce(Vec<ObjectShadow>),
         models: impl FnOnce() -> WorldModels<'a>,
     ) -> Self {
-        terrain_renderer
-            .update_uniforms(queue, &world_uniforms(feed.camera, feed.size, &feed.look));
+        let uniforms = world_uniforms(feed.camera, feed.size, &feed.look);
+        terrain_renderer.update_uniforms(queue, &uniforms);
+        let point_shadows = crate::render_passes::select_world_point_shadows(
+            &uniforms,
+            feed.camera.target,
+            feed.look.point_shadows_enabled,
+            ground_height,
+        );
         let (billboards, sprite_order) = assemble_world(feed.rules, feed.camera, feed.lists);
         lap(clock, Lap::Billboards);
         landscape(feed.shadows);
@@ -322,6 +334,7 @@ impl<'a> WorldFrame<'a> {
             sprite_order,
             billboard_buf,
             models,
+            point_shadows,
         }
     }
 
@@ -341,6 +354,13 @@ impl<'a> WorldFrame<'a> {
             self.models.reflections.as_slice(),
             ModelMediaDraws::reflection_instances,
         );
+        let shadow_models: &[ModelDraw<'_>] = if self.models.opaque.is_empty()
+            && passes.rule == crate::render_passes::PassRule::Tfl
+        {
+            self.models.translucent.as_slice()
+        } else {
+            self.models.opaque.as_slice()
+        };
         encode_world(
             encoder,
             targets,
@@ -365,6 +385,10 @@ impl<'a> WorldFrame<'a> {
                 water,
                 fire,
                 device: gpu.device,
+                queue: gpu.queue,
+                point_shadow_atlas: gpu.point_shadow_atlas,
+                point_shadows: Some(&self.point_shadows),
+                shadow_models,
                 opaque_models: &self.models.opaque,
                 translucent: gpu.translucent,
                 translucent_draws: &self.models.translucent,
@@ -971,6 +995,7 @@ impl<'a> Myth2World<'a> {
                 lights: &lights,
             }),
             fire_lights: &fire_lights,
+            point_shadows_enabled: v.lighting.is_some_and(|l| l.point_shadows),
         };
         let (lists, shadows) = myth2_sprites(
             &Myth2Frame {
@@ -1033,6 +1058,9 @@ impl<'a> Myth2World<'a> {
                 translucent,
             }
         };
+        let half_w = f32::from(v.mesh_tag.cell_width) * 0.5;
+        let half_d = f32::from(v.mesh_tag.cell_height) * 0.5;
+        let mesh_tag = v.mesh_tag;
         let frame = WorldFrame::prepare(
             gpu.device,
             gpu.queue,
@@ -1040,6 +1068,7 @@ impl<'a> Myth2World<'a> {
             gpu.billboard_renderer,
             feed,
             clock,
+            |x, z| mesh_tag.terrain_height_at(half_w - x, z + half_d),
             landscape,
             models,
         );
@@ -1080,6 +1109,8 @@ impl<'a> Myth2World<'a> {
                 soft_edge: gpu.reflection_edge,
                 translucent: gpu.translucent_batch,
                 device: Some(gpu.device),
+                queue: Some(gpu.queue),
+                point_shadow_atlas: Some(gpu.point_shadow_atlas),
             },
             encoder,
             targets,

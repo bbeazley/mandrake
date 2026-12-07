@@ -55,6 +55,7 @@ impl ClientApp {
             .as_mut()
             .map(|budget| budget.start_frame(self.sim.current_tick));
         self.update_physics_and_simulation();
+        self.sync_replay_theater_for_render();
         lap(&mut clock, Lap::Sim);
 
         let (
@@ -372,6 +373,29 @@ impl ClientApp {
             draws.extend(gpu.hud_images.fps_draws());
             draws.extend(gpu.hud_images.key_binding_draws());
             draws.extend(gpu.hud_images.draws(hud, self.translucent_bars));
+            if let Some(theater) = self.replay_theater.as_ref().filter(|t| t.state.visible) {
+                let (font, locale) = hud
+                    .prompt_tags()
+                    .map_or((None, None), |t| (Some(&t.family), Some(&t.locale)));
+                gpu.replay_hud_renderer.update(
+                    &gpu.overlay,
+                    &gpu.rig.device,
+                    &gpu.rig.queue,
+                    ui.logical.0 as i32,
+                    ui.logical.1 as i32,
+                    &theater.state,
+                    &theater.stats,
+                    &theater.kill_feed,
+                    font,
+                    locale,
+                );
+                draws.extend(gpu.replay_hud_renderer.draws(
+                    ui.logical.0 as i32,
+                    ui.logical.1 as i32,
+                    &theater.state,
+                    &theater.stats,
+                ));
+            }
             encode_hud_with_ingame_fade(
                 BarTargets {
                     device: &gpu.rig.device,

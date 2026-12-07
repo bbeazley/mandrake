@@ -4,13 +4,17 @@ pub mod controls;
 pub mod folders;
 pub mod launch;
 pub mod launcher_state;
+pub mod mod_install;
 pub mod os_integration;
 pub mod per_map;
+pub mod plugins_tab;
 pub mod png_out;
 pub mod presets;
+pub mod tfl_sprite_cache;
 pub mod theme;
 pub mod toml_patch;
 pub mod user_dirs;
+pub mod zip_extract;
 
 use std::path::PathBuf;
 

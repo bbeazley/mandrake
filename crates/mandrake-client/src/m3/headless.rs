@@ -9,7 +9,7 @@ use crate::headless_render::{Offscreen, headless_device};
 use crate::m3_hud::M3ScreenFade;
 use crate::ui_scale::UiScale;
 
-use super::hud_sync::{M3CasualtyTracker, compute_script_fade, initial_m3_hud_state};
+use super::hud_sync::{M3CasualtyTracker, compute_script_fade, initial_m3_hud_state_for_team};
 use super::map::{M3Map, init_m3_sim, start_camera};
 use super::ragdoll::M3RagdollManager;
 use super::scene::M3GpuScene;
@@ -22,12 +22,14 @@ pub(super) fn run_m3_headless(args: &Args, map: &M3Map) -> anyhow::Result<()> {
     let mut ragdolls = args.m3_ragdolls_enabled().then(M3RagdollManager::new);
     let mut casualty_tracker = M3CasualtyTracker::default();
     if let Some(sim) = sim_opt.as_mut() {
+        let local_team = sim.local_player_team();
         casualty_tracker.observe_team_units(
             sim.tick,
             sim.monsters
                 .iter()
                 .filter(|m| {
-                    m.team == 0
+                    local_team >= 0
+                        && m.team == local_team
                         && !sim
                             .data
                             .monster_defs
@@ -73,7 +75,8 @@ pub(super) fn run_m3_headless(args: &Args, map: &M3Map) -> anyhow::Result<()> {
                 sim.monsters
                     .iter()
                     .filter(|m| {
-                        m.team == 0
+                        local_team >= 0
+                            && m.team == local_team
                             && !sim
                                 .data
                                 .monster_defs
@@ -128,7 +131,12 @@ pub(super) fn run_m3_headless(args: &Args, map: &M3Map) -> anyhow::Result<()> {
         snapshot.is_some(),
     );
     scene.set_enhanced_fire(&device, &queue, &map.archive, args.fire_enhanced_enabled());
-    let mut hud_state = initial_m3_hud_state(map, snapshot.as_ref());
+    scene.set_point_light_shadows_enabled(args.lighting == Some(crate::args::Lighting::On));
+    let local_team = sim_opt.as_ref().map_or(0, M3Sim::local_player_team);
+    let is_mp = sim_opt.as_ref().is_some_and(M3Sim::is_network_game);
+    let alliances = sim_opt.as_ref().map_or([0; 16], |s| s.data.alliances);
+    let mut hud_state =
+        initial_m3_hud_state_for_team(map, snapshot.as_ref(), local_team, is_mp, alliances);
     hud_state.event_banner = casualty_tracker.current(sim_tick);
     if let Some(snap) = snapshot.as_ref() {
         if let Some(outcome) = snap.game_over {
@@ -216,12 +224,14 @@ fn run_m3_video_capture(
     let mut ragdolls = args.m3_ragdolls_enabled().then(M3RagdollManager::new);
     let mut casualty_tracker = M3CasualtyTracker::default();
     let observe_units = |sim: &M3Sim, tracker: &mut M3CasualtyTracker| {
+        let local_team = sim.local_player_team();
         tracker.observe_team_units(
             sim.tick,
             sim.monsters
                 .iter()
                 .filter(|m| {
-                    m.team == 0
+                    local_team >= 0
+                        && m.team == local_team
                         && !sim
                             .data
                             .monster_defs
@@ -293,6 +303,7 @@ fn run_m3_video_capture(
         latest_snapshot.is_some(),
     );
     scene.set_enhanced_fire(&device, &queue, &map.archive, args.fire_enhanced_enabled());
+    scene.set_point_light_shadows_enabled(args.lighting == Some(crate::args::Lighting::On));
     let offscreen = Offscreen::new(&device, (width, height), wgpu::TextureFormat::Rgba8Unorm);
     let mut scene_scale = None;
     let scaled = mandrake_render::SceneScaleTarget::ensure(
@@ -341,7 +352,16 @@ fn run_m3_video_capture(
         }
 
         let current_tick = latest_snapshot.as_ref().map_or(sim_tick, |s| s.tick);
-        let mut hud_state = initial_m3_hud_state(map, latest_snapshot.as_ref());
+        let local_team = sim_opt.as_ref().map_or(0, M3Sim::local_player_team);
+        let is_mp = sim_opt.as_ref().is_some_and(M3Sim::is_network_game);
+        let alliances = sim_opt.as_ref().map_or([0; 16], |s| s.data.alliances);
+        let mut hud_state = initial_m3_hud_state_for_team(
+            map,
+            latest_snapshot.as_ref(),
+            local_team,
+            is_mp,
+            alliances,
+        );
         hud_state.event_banner = casualty_tracker.current(current_tick);
         if let Some(snap) = latest_snapshot.as_ref() {
             if let Some(outcome) = snap.game_over {

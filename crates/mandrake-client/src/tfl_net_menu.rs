@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use mandrake_net::endpoint::{Endpoint, HostOptions};
+use mandrake_net::endpoint::{Endpoint, HostMode, HostOptions};
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::player_data::{JoinRequest, until_nul};
+use mandrake_net::tfl::TflWireMode;
 use mandrake_session::net::{NetEvent, NetRequest, Networking};
 use mandrake_session::net_game::NetLoop;
 use mandrake_session::{GameEvent, Request, Session, Text};
@@ -73,16 +74,30 @@ pub(crate) struct TflMenuNet {
     carry_serial: u32,
     internal: Vec<Vec<u8>>,
     settings_path: Option<PathBuf>,
+    game_dir: Option<PathBuf>,
+    tfl_wire: TflWireMode,
+    base_archive: Option<std::sync::Arc<mandrake_tag::TagArchive>>,
     archive: std::sync::Arc<mandrake_tag::TagArchive>,
     #[cfg(all(test, feature = "slow-tests"))]
     join_answer_timeout_ms: Option<u64>,
 }
 
 impl TflMenuNet {
+    #[cfg(all(test, feature = "slow-tests"))]
     pub(crate) fn new(
         archive: impl Into<std::sync::Arc<mandrake_tag::TagArchive>>,
         offered: bool,
         settings_path: Option<PathBuf>,
+    ) -> Self {
+        Self::new_with_options(archive, offered, settings_path, None, TflWireMode::Mandrake)
+    }
+
+    pub(crate) fn new_with_options(
+        archive: impl Into<std::sync::Arc<mandrake_tag::TagArchive>>,
+        offered: bool,
+        settings_path: Option<PathBuf>,
+        game_dir: Option<PathBuf>,
+        tfl_wire: TflWireMode,
     ) -> Self {
         let archive = archive.into();
         let id = mandrake_common::FourCC(*b"inns");
@@ -101,6 +116,9 @@ impl TflMenuNet {
             carry_serial: 0,
             internal,
             settings_path,
+            game_dir,
+            tfl_wire,
+            base_archive: None,
             archive,
             #[cfg(all(test, feature = "slow-tests"))]
             join_answer_timeout_ms: None,
@@ -289,7 +307,7 @@ impl TflMenuNet {
                     description: *description,
                 };
                 self.clock = Instant::now();
-                match Endpoint::host(port, options, 0) {
+                match Endpoint::host_with_mode(port, options, HostMode::tfl(self.tfl_wire), 0) {
                     Ok(mut endpoint) => {
                         info!("TFL net: hosting on {:?}", endpoint.listen_addr());
                         endpoint.set_internal_messages(self.internal.clone());
@@ -314,6 +332,40 @@ impl TflMenuNet {
             }
             Request::Net(NetRequest::ReloadPlugins) => {
                 out.push(NetEvent::Plugins(Vec::new()));
+                return out;
+            }
+            Request::Net(NetRequest::SwitchTflPlugin(checksum)) => {
+                if let Some(dir) = &self.game_dir {
+                    match super::resolve_plugin_path(dir, checksum) {
+                        Some(path) => {
+                            match mandrake_tag::tag_files::open_tfl_tags_with_plugin(
+                                dir,
+                                Some(&path),
+                            ) {
+                                Ok(archive) => {
+                                    if self.base_archive.is_none() {
+                                        self.base_archive =
+                                            Some(std::sync::Arc::clone(&self.archive));
+                                    }
+                                    self.archive = std::sync::Arc::new(archive);
+                                    info!(
+                                        "TFL net: switched active external plugin to {} ({checksum:08x})",
+                                        path.display()
+                                    );
+                                }
+                                Err(e) => warn!(
+                                    "TFL net: failed to open external plugin {}: {e}",
+                                    path.display()
+                                ),
+                            }
+                        }
+                        None => {
+                            if let Some(base) = self.base_archive.take() {
+                                self.archive = base;
+                            }
+                        }
+                    }
+                }
                 return out;
             }
             Request::DescribeNetGame(mut game) => {
@@ -419,6 +471,11 @@ impl TflMenuNet {
         self.sync_counter = window.play.net.sync_counter();
         self.survivors = window.play.survivors().to_vec();
         self.held = Held::Game(window);
+    }
+
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(crate) fn has_endpoint(&self) -> bool {
+        !matches!(self.held, Held::None)
     }
 
     #[cfg(all(test, feature = "slow-tests"))]

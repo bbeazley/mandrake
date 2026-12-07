@@ -1,11 +1,14 @@
 pub mod app;
 pub mod camera;
 pub mod catalog;
+pub mod colormap_paint;
 pub mod data_dir;
 pub mod defaults;
 pub mod importers;
 pub mod launch;
+pub mod lightmap_bake;
 pub mod map_actions_ui;
+pub mod map_linter;
 pub mod map_script;
 pub mod mesh_edit;
 pub mod mesh_editor;

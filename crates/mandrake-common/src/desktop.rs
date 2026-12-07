@@ -668,6 +668,235 @@ pub fn pick_open_image_file(prompt: &str, start_dir: Option<&Path>) -> Option<Pa
     }
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
+fn clean_extensions(exts: &[&str]) -> Vec<String> {
+    let mut cleaned = Vec::new();
+    for ext in exts {
+        let trimmed = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !trimmed.is_empty() && !cleaned.contains(&trimmed) {
+            cleaned.push(trimmed);
+        }
+    }
+    cleaned
+}
+
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn zenity_file_filters(filter_name: &str, exts: &[&str]) -> Vec<String> {
+    let cleaned = clean_extensions(exts);
+    let mut filters = Vec::new();
+    if !cleaned.is_empty() {
+        let mut patterns = Vec::with_capacity(cleaned.len() * 2);
+        for ext in &cleaned {
+            patterns.push(format!("*.{ext}"));
+            let upper = ext.to_ascii_uppercase();
+            if upper != *ext {
+                patterns.push(format!("*.{upper}"));
+            }
+        }
+        filters.push(format!("{filter_name} | {}", patterns.join(" ")));
+    }
+    filters.push("All files | *".to_owned());
+    filters
+}
+
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn kdialog_file_filter(filter_name: &str, exts: &[&str]) -> String {
+    let cleaned = clean_extensions(exts);
+    if cleaned.is_empty() {
+        "All Files (*)".to_owned()
+    } else {
+        let patterns: Vec<String> = cleaned.iter().map(|ext| format!("*.{ext}")).collect();
+        format!("{}|{filter_name}\n*|All Files", patterns.join(" "))
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn powershell_file_filter(filter_name: &str, exts: &[&str]) -> String {
+    let cleaned = clean_extensions(exts);
+    if cleaned.is_empty() {
+        "All Files (*.*)|*.*".to_owned()
+    } else {
+        let patterns: Vec<String> = cleaned.iter().map(|ext| format!("*.{ext}")).collect();
+        let joined = patterns.join(";");
+        format!("{filter_name} ({joined})|{joined}|All Files (*.*)|*.*")
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn powershell_open_files_script(
+    prompt: &str,
+    start_dir: Option<&Path>,
+    filter_name: &str,
+    exts: &[&str],
+    multiple: bool,
+) -> String {
+    let title = powershell_string_expr(prompt);
+    let filter = powershell_string_expr(&powershell_file_filter(filter_name, exts));
+    let init_dir = start_dir
+        .filter(|p| p.is_dir())
+        .map(|p| {
+            let s = powershell_string_expr(&p.to_string_lossy());
+            format!("$d.InitialDirectory = {s}; ")
+        })
+        .unwrap_or_default();
+    let multi = if multiple {
+        "$d.Multiselect = $true; "
+    } else {
+        ""
+    };
+    let output = if multiple {
+        "[Console]::Out.Write(($d.FileNames -join [char]10))"
+    } else {
+        "[Console]::Out.Write($d.FileName)"
+    };
+    format!(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $d = New-Object System.Windows.Forms.OpenFileDialog; \
+         $d.Title = {title}; \
+         $d.Filter = {filter}; \
+         {multi}{init_dir}\
+         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
+             {output} \
+         }}"
+    )
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn applescript_open_files_script(prompt: &str, multiple: bool) -> String {
+    let escaped = escape_applescript_string(prompt);
+    if multiple {
+        format!(
+            "set chosenFiles to choose file with prompt \"{escaped}\" with multiple selections allowed\n\
+             set outText to \"\"\n\
+             repeat with f in chosenFiles\n\
+                 set outText to outText & POSIX path of f & linefeed\n\
+             end repeat\n\
+             return outText"
+        )
+    } else {
+        format!("POSIX path of (choose file with prompt \"{escaped}\")")
+    }
+}
+
+pub fn pick_open_file_multi_ext(
+    prompt: &str,
+    start_dir: Option<&Path>,
+    filter_name: &str,
+    exts: &[&str],
+) -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = powershell_open_files_script(prompt, start_dir, filter_name, exts, false);
+        run_powershell_dialog(&script)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (start_dir, filter_name, exts);
+        let script = applescript_open_files_script(prompt, false);
+        run_osascript_dialog(&script)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut zenity = Command::new("zenity");
+        zenity.args(["--file-selection", "--title", prompt]);
+        for filter in zenity_file_filters(filter_name, exts) {
+            zenity.args(["--file-filter", &filter]);
+        }
+        if let Some(dir) = start_dir.filter(|p| p.is_dir()) {
+            let mut arg = dir.as_os_str().to_owned();
+            arg.push("/");
+            zenity.arg("--filename").arg(arg);
+        }
+        if let Ok(out) = zenity.output() {
+            return parse_stdout_path(&out);
+        }
+
+        let start = start_dir
+            .filter(|p| p.is_dir())
+            .map(Path::as_os_str)
+            .unwrap_or_else(|| OsStr::new("."));
+        if let Ok(out) = Command::new("kdialog")
+            .arg("--getopenfilename")
+            .arg(start)
+            .arg(kdialog_file_filter(filter_name, exts))
+            .args(["--title", prompt])
+            .output()
+        {
+            return parse_stdout_path(&out);
+        }
+        None
+    }
+}
+
+pub fn pick_open_files(
+    prompt: &str,
+    start_dir: Option<&Path>,
+    filter_name: &str,
+    exts: &[&str],
+) -> Vec<PathBuf> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = powershell_open_files_script(prompt, start_dir, filter_name, exts, true);
+        run_powershell_dialog_multi(&script)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (start_dir, filter_name, exts);
+        let script = applescript_open_files_script(prompt, true);
+        run_osascript_dialog_multi(&script)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut zenity = Command::new("zenity");
+        zenity.args([
+            "--file-selection",
+            "--multiple",
+            "--separator",
+            "\n",
+            "--title",
+            prompt,
+        ]);
+        for filter in zenity_file_filters(filter_name, exts) {
+            zenity.args(["--file-filter", &filter]);
+        }
+        if let Some(dir) = start_dir.filter(|p| p.is_dir()) {
+            let mut arg = dir.as_os_str().to_owned();
+            arg.push("/");
+            zenity.arg("--filename").arg(arg);
+        }
+        if let Ok(out) = zenity.output() {
+            return parse_stdout_paths(&out);
+        }
+
+        let start = start_dir
+            .filter(|p| p.is_dir())
+            .map(Path::as_os_str)
+            .unwrap_or_else(|| OsStr::new("."));
+        if let Ok(out) = Command::new("kdialog")
+            .args(["--getopenfilename", "--multiple", "--separate-output"])
+            .arg(start)
+            .arg(kdialog_file_filter(filter_name, exts))
+            .args(["--title", prompt])
+            .output()
+        {
+            return parse_stdout_paths(&out);
+        }
+        Vec::new()
+    }
+}
+
 pub fn pick_save_file(
     prompt: &str,
     start_dir: Option<&Path>,
@@ -846,6 +1075,15 @@ pub fn open_in_os(path: &Path) -> Result<(), String> {
     }
 }
 
+fn parse_stdout_paths_str(stdout: &str) -> Vec<PathBuf> {
+    stdout
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 fn parse_stdout_path(out: &std::process::Output) -> Option<PathBuf> {
     if !out.status.success() {
@@ -853,6 +1091,14 @@ fn parse_stdout_path(out: &std::process::Output) -> Option<PathBuf> {
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (!s.is_empty()).then(|| PathBuf::from(s))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn parse_stdout_paths(out: &std::process::Output) -> Vec<PathBuf> {
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_stdout_paths_str(&String::from_utf8_lossy(&out.stdout))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -884,6 +1130,27 @@ fn run_powershell_dialog(script: &str) -> Option<PathBuf> {
     (!s.is_empty()).then(|| PathBuf::from(s))
 }
 
+#[cfg(target_os = "windows")]
+fn run_powershell_dialog_multi(script: &str) -> Vec<PathBuf> {
+    let Ok(out) = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-STA",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_stdout_paths_str(&String::from_utf8_lossy(&out.stdout))
+}
+
 #[cfg(target_os = "macos")]
 fn run_osascript_dialog(script: &str) -> Option<PathBuf> {
     let out = Command::new("osascript")
@@ -895,6 +1162,17 @@ fn run_osascript_dialog(script: &str) -> Option<PathBuf> {
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (!s.is_empty()).then(|| PathBuf::from(s))
+}
+
+#[cfg(target_os = "macos")]
+fn run_osascript_dialog_multi(script: &str) -> Vec<PathBuf> {
+    let Ok(out) = Command::new("osascript").args(["-e", script]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_stdout_paths_str(&String::from_utf8_lossy(&out.stdout))
 }
 
 #[cfg(test)]
@@ -1200,5 +1478,82 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_ext_picker_formats_filters_and_scripts_for_all_platforms() {
+        assert_eq!(
+            clean_extensions(&[".ZIP", " tag ", "", ".gor", "zip"]),
+            vec!["zip", "tag", "gor"]
+        );
+
+        assert_eq!(
+            zenity_file_filters("Mod Archives", &["zip", "tag", "gor"]),
+            vec![
+                "Mod Archives | *.zip *.ZIP *.tag *.TAG *.gor *.GOR",
+                "All files | *",
+            ]
+        );
+        assert_eq!(
+            zenity_file_filters("Mod Archives", &[]),
+            vec!["All files | *"]
+        );
+
+        assert_eq!(
+            kdialog_file_filter("Mod Archives", &["zip", "tag", "gor"]),
+            "*.zip *.tag *.gor|Mod Archives\n*|All Files"
+        );
+        assert_eq!(kdialog_file_filter("Mod Archives", &[]), "All Files (*)");
+
+        assert_eq!(
+            powershell_file_filter("Mod Archives", &["zip", "tag", "gor"]),
+            "Mod Archives (*.zip;*.tag;*.gor)|*.zip;*.tag;*.gor|All Files (*.*)|*.*"
+        );
+        assert_eq!(
+            powershell_file_filter("Mod Archives", &[]),
+            "All Files (*.*)|*.*"
+        );
+
+        let ps_single = powershell_open_files_script(
+            "Select Mod",
+            None,
+            "Mod Archives",
+            &["zip", "tag"],
+            false,
+        );
+        assert!(!ps_single.contains("Multiselect"));
+        assert!(ps_single.contains("$d.FileName)"));
+        assert!(ps_single.contains("Mod Archives (*.zip;*.tag)|*.zip;*.tag|All Files (*.*)|*.*"));
+
+        let ps_multi = powershell_open_files_script(
+            "Select Mods",
+            None,
+            "Mod Archives",
+            &["zip", "tag"],
+            true,
+        );
+        assert!(ps_multi.contains("$d.Multiselect = $true;"));
+        assert!(ps_multi.contains("$d.FileNames -join [char]10"));
+
+        let as_single = applescript_open_files_script("Choose \"Mod\"", false);
+        assert_eq!(
+            as_single,
+            "POSIX path of (choose file with prompt \"Choose \\\"Mod\\\"\")"
+        );
+        let as_multi = applescript_open_files_script("Choose Mods", true);
+        assert!(as_multi.contains("with multiple selections allowed"));
+        assert!(as_multi.contains("POSIX path of f"));
+
+        assert_eq!(
+            parse_stdout_paths_str("/a/one.zip\r\n/b/two tag\n\n"),
+            vec![PathBuf::from("/a/one.zip"), PathBuf::from("/b/two tag")]
+        );
+        assert!(parse_stdout_paths_str("\n\r\n").is_empty());
+
+        assert_eq!(
+            pick_open_file_multi_ext("test", None, "Mods", &["zip"]),
+            None
+        );
+        assert!(pick_open_files("test", None, "Mods", &["zip"]).is_empty());
     }
 }

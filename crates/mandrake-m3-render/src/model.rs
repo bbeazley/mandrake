@@ -1386,34 +1386,9 @@ mod tests {
             target_format: wgpu::TextureFormat::Rgba8Unorm,
             depth_format: Some(wgpu::TextureFormat::Depth32Float),
         };
-        let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Test Scene BGL"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let scene_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Test Scene Uniforms"),
-            contents: bytemuck::bytes_of(&mandrake_render::SceneUniforms::default()),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Test Scene BG"),
-            layout: &scene_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: scene_buf.as_entire_binding(),
-            }],
-        });
-
-        let mut renderer = M3ModelRenderer::new(&device, &queue, &scene_bgl, &config);
+        let terrain = mandrake_render::TerrainRenderer::new(&device, &queue, &config);
+        let mut renderer =
+            M3ModelRenderer::new(&device, &queue, &terrain.uniform_bind_group_layout, &config);
         let tex_bg = renderer.create_texture_bind_group(&device, &queue, 1, 1, &[255; 4]);
         let part = renderer.upload_static_part_with_alpha(&device, &[0, 1, 2], tex_bg, false);
         let verts = [
@@ -1494,7 +1469,12 @@ mod tests {
                     multiview_mask: None,
                 });
                 renderer.draw_instanced_cached_bundle(
-                    &device, &mut pass, &scene_bg, inst_buf, epoch, batches,
+                    &device,
+                    &mut pass,
+                    &terrain.uniform_bind_group,
+                    inst_buf,
+                    epoch,
+                    batches,
                 );
             }
             queue.submit(Some(encoder.finish()));
@@ -1508,14 +1488,22 @@ mod tests {
         }];
         run_draw(&renderer, inst_buf_a.buffer(), 1, Some(&batch_one));
         assert_eq!(renderer.static_bundle_build_count(), 1);
-        assert!(renderer.has_cached_static_bundle(&scene_bg, inst_buf_a.buffer(), 1));
+        assert!(renderer.has_cached_static_bundle(
+            &terrain.uniform_bind_group,
+            inst_buf_a.buffer(),
+            1
+        ));
 
         run_draw(&renderer, inst_buf_a.buffer(), 1, None);
         assert_eq!(renderer.static_bundle_build_count(), 1);
 
         run_draw(&renderer, inst_buf_a.buffer(), 2, Some(&batch_one));
         assert_eq!(renderer.static_bundle_build_count(), 1);
-        assert!(renderer.has_cached_static_bundle(&scene_bg, inst_buf_a.buffer(), 2));
+        assert!(renderer.has_cached_static_bundle(
+            &terrain.uniform_bind_group,
+            inst_buf_a.buffer(),
+            2
+        ));
 
         let batch_two = [M3InstancedBatch {
             part: &part,
@@ -1526,12 +1514,20 @@ mod tests {
         run_draw(&renderer, inst_buf_a.buffer(), 3, Some(&batch_two));
         assert_eq!(renderer.static_bundle_build_count(), 2);
 
-        assert!(!renderer.has_cached_static_bundle(&scene_bg, inst_buf_b.buffer(), 3));
+        assert!(!renderer.has_cached_static_bundle(
+            &terrain.uniform_bind_group,
+            inst_buf_b.buffer(),
+            3
+        ));
         run_draw(&renderer, inst_buf_b.buffer(), 3, Some(&batch_two));
         assert_eq!(renderer.static_bundle_build_count(), 3);
 
         renderer.set_envmap(&device, &queue, 1, 1, &[128, 128, 128, 255]);
-        assert!(!renderer.has_cached_static_bundle(&scene_bg, inst_buf_b.buffer(), 3));
+        assert!(!renderer.has_cached_static_bundle(
+            &terrain.uniform_bind_group,
+            inst_buf_b.buffer(),
+            3
+        ));
         run_draw(&renderer, inst_buf_b.buffer(), 4, Some(&batch_two));
         assert_eq!(renderer.static_bundle_build_count(), 4);
     }

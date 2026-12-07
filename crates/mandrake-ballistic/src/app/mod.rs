@@ -17,9 +17,12 @@ use egui::{
     RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use mandrake_common::FourCC;
-use mandrake_tag::m3::{M3EditableMesh, m3_entry_tag_display_name, make_m3_entry_tag};
+use mandrake_tag::m3::{
+    GlliTag, M3EditableMesh, TxstTag, m3_entry_tag_display_name, make_m3_entry_tag,
+};
 
 use crate::catalog::{OriginFilter, TagCatalog, TagKey, TagOrigin};
+use crate::colormap_paint::ColormapCanvas;
 use crate::data_dir::{
     DataDirValidation, discover_myth3_dir, normalize_myth3_dir, validate_myth3_dir,
 };
@@ -36,17 +39,21 @@ use crate::launch::{
     LaunchOutcome, TestLaunchSpec, build_test_command, prepare_plugin_for_launch,
     resolve_mandrake_binary, run_mandrake_blocking,
 };
+use crate::lightmap_bake::GlliLightmapBaker;
+use crate::map_linter::{LintReport, LintTarget, lint_mesh, render_linter_panel};
 use crate::mesh_edit::{
     AxisMode, HeightLockMode, MARKER_FLAG_DETONATES_IMMEDIATELY, MARKER_FLAG_INVISIBLE,
     MARKER_FLAG_INVISIBLE_OBSERVER, MARKER_FLAG_NETGAME_TARGET, MARKER_FLAG_STONE, MESH_MAX_PIXELS,
-    MESH_MIN_PIXELS, MarkerEditPatch, NETGAME_TYPE_NAMES, NewMeshSpec, PALETTE_FLAG_AMBIENT_LIFE,
-    PALETTE_FLAG_HUNTED_CREATURE, PALETTE_FLAG_MAY_BE_TRADED, PALETTE_FLAG_MAY_USE_VETERANS,
-    PALETTE_FLAG_MUST_USE_VETERANS, PALETTE_FLAG_UNCONTROLLABLE, PALETTE_TYPE_OPTIONS,
-    angle_to_degrees, cmd_add_palette, cmd_batch_edit_markers, cmd_edit_palette,
-    create_new_mesh_in_project, make_palette_entry, palette_extra_flags, palette_type_label,
-    palette_type_tag_group, snap_mesh_pixels,
+    MESH_MIN_PIXELS, MarkerEditPatch, MeshEditTool, NETGAME_TYPE_NAMES, NewMeshSpec,
+    PALETTE_FLAG_AMBIENT_LIFE, PALETTE_FLAG_HUNTED_CREATURE, PALETTE_FLAG_MAY_BE_TRADED,
+    PALETTE_FLAG_MAY_USE_VETERANS, PALETTE_FLAG_MUST_USE_VETERANS, PALETTE_FLAG_UNCONTROLLABLE,
+    PALETTE_TYPE_OPTIONS, angle_to_degrees, cmd_add_palette, cmd_batch_edit_markers,
+    cmd_edit_palette, create_new_mesh_in_project, make_palette_entry, palette_extra_flags,
+    palette_type_label, palette_type_tag_group, select_markers_for_palette, snap_mesh_pixels,
 };
-use crate::mesh_editor::{ActiveViewportDrag, MeshBottomDrawer, MeshEditorSession, MeshUiAction};
+use crate::mesh_editor::{
+    ActiveViewportDrag, ColormapAccess, MeshBottomDrawer, MeshEditorSession, MeshUiAction,
+};
 use crate::mesh_header_editor::{
     MeshHeaderModalAction, MeshHeaderModalState, render_mesh_header_window, render_tag_picker,
 };
@@ -62,7 +69,7 @@ use crate::txst_editor::{
     TxstUiAction, run_collapse_terrain_detail, txst_encode_from_image, txst_merge_rgb_and_alpha,
     txst_split_rgba,
 };
-use crate::undo::MeshSyncScope;
+use crate::undo::{MeshEditCommand, MeshSyncScope};
 use crate::viewport::MeshViewport;
 
 #[derive(Clone)]
@@ -217,6 +224,10 @@ enum ModalDialog {
         quality: u8,
         error: Option<String>,
     },
+    BakeLightmap {
+        mesh_key: TagKey,
+        error: Option<String>,
+    },
     About,
 }
 
@@ -270,6 +281,10 @@ enum PickerRequest {
     GrspPickMask {
         grsp_key: TagKey,
         slot_idx: usize,
+        path: Option<PathBuf>,
+    },
+    ExportBakedLightmap {
+        mesh_key: TagKey,
         path: Option<PathBuf>,
     },
 }
@@ -462,8 +477,28 @@ impl BallisticApp {
         self.open_or_focus_tab(ctx, key);
     }
 
+    pub fn mesh_session(&self, key: TagKey) -> Option<&MeshEditorSession> {
+        self.mesh_sessions.get(&key)
+    }
+
     pub fn mesh_session_mut(&mut self, key: TagKey) -> Option<&mut MeshEditorSession> {
         self.mesh_sessions.get_mut(&key)
+    }
+
+    pub fn is_mesh_header_modal_open(&self) -> bool {
+        matches!(self.modal, Some(ModalDialog::MeshHeader(_)))
+    }
+
+    pub fn is_bake_lightmap_modal_open(&self) -> bool {
+        matches!(self.modal, Some(ModalDialog::BakeLightmap { .. }))
+    }
+
+    pub fn status_message(&self) -> &str {
+        &self.status_message
+    }
+
+    pub fn error_banner(&self) -> Option<&str> {
+        self.error_banner.as_deref()
     }
 
     fn bump_scene_revision(&mut self) {
@@ -697,6 +732,31 @@ action 3 'endg' {
                         }
                         script.settle_frames = 2;
                     }
+                    4 => {
+                        self.show_active_plugin_panel = false;
+                        self.viewport.options.show_terrain_type = false;
+                        if let Some(mesh_key) = script.mesh_key {
+                            if let Some(session) = self.mesh_sessions.get_mut(&mesh_key) {
+                                session.show_palette_sidebar = false;
+                                session.close_map_actions();
+                                session.set_tool(MeshEditTool::ColormapPaint);
+                            }
+                            self.open_problems_drawer(mesh_key);
+                        }
+                        script.settle_frames = 2;
+                    }
+                    5 => {
+                        self.show_active_plugin_panel = false;
+                        self.viewport.options.show_terrain_type = false;
+                        if let Some(mesh_key) = script.mesh_key {
+                            if let Some(session) = self.mesh_sessions.get_mut(&mesh_key) {
+                                session.bottom_drawer = MeshBottomDrawer::None;
+                                session.set_tool(MeshEditTool::ColormapPaint);
+                            }
+                            self.open_bake_lightmap_modal(mesh_key);
+                        }
+                        script.settle_frames = 2;
+                    }
                     _ => {
                         self.allow_close = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -720,7 +780,9 @@ action 3 'endg' {
             0 => "01_welcome.png",
             1 => "02_mesh_editor.png",
             2 => "03_mesh_details.png",
-            _ => "04_map_actions.png",
+            3 => "04_map_actions.png",
+            4 => "05_colormap_problems.png",
+            _ => "06_bake_lightmap_modal.png",
         };
         let out_path = script.out_dir.join(filename);
         let slot: CaptureSlot = Arc::new(Mutex::new(None));

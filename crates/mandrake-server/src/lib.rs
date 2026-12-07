@@ -1,6 +1,8 @@
 pub mod autohost;
 pub mod config;
 pub mod game;
+pub mod m3_game;
+pub mod metaserver;
 pub mod owner;
 pub mod proxy;
 pub mod site;

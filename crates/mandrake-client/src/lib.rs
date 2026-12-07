@@ -53,11 +53,13 @@ mod interface_setup;
 mod landscape_edit;
 mod lighting;
 mod lightning_draw;
-mod m3;
+pub mod m3;
 mod m3_audio;
 pub mod m3_hud;
-mod m3_menu;
+pub mod m3_menu;
+pub mod m3_menu_net;
 mod map_load;
+pub mod metaserver;
 mod model_effects;
 mod model_instances;
 mod myth2_rig;
@@ -66,6 +68,7 @@ mod overlays;
 mod picking;
 mod region_view;
 mod render_passes;
+pub mod replay_hud;
 mod scenery_billboards;
 mod sprite_interp;
 #[cfg(not(target_arch = "wasm32"))]
@@ -123,7 +126,7 @@ mod scores;
 mod screenshot;
 mod selection_input;
 mod selection_rules;
-mod settings;
+pub mod settings;
 mod shadowgen;
 mod team_colours;
 mod ui_scale;
@@ -188,6 +191,10 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
 
     conf::migrate(args.conf.as_deref());
     conf::set_in_use(args.conf.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    if args.tfl_sprite_cache_cli_requested() {
+        return sprite_interp_gen::run_tfl_sprite_cache_cli(&args);
+    }
     crash_report::init_session_from_args(&args);
     let _running_sentinel = if !args.is_headless() {
         crash_report::RunningSentinel::acquire()
@@ -209,6 +216,9 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
             return tfl::run_tfl(&args, &dir);
         }
         (mandrake_tag::tfl::Game::Myth3, Some(dir)) => {
+            if args.net_host.is_some() || args.net_join.is_some() {
+                return m3::net::run(&args, &dir);
+            }
             return m3::run_m3(&args, &dir);
         }
         _ => {}

@@ -16,6 +16,7 @@ pub(crate) mod myth2_scene;
 pub(crate) mod orders;
 pub(crate) mod recording;
 pub(crate) mod render;
+pub(crate) mod replay_theater;
 pub(crate) mod save_game;
 pub(crate) mod shell;
 pub(crate) mod shell_game;
@@ -172,6 +173,8 @@ pub(crate) struct ClientApp {
     sim: Simulation,
     replay: Option<Recording>,
     replay_path: Option<PathBuf>,
+    replay_theater: Option<crate::replay_hud::ReplayTheater<mandrake_sim::SimulationCheckpoint>>,
+    replay_tracker: replay_theater::ReplayTracker,
     restore: Option<crate::startup::SavedGameStart>,
     restore_queued: bool,
     recording: Option<recording::LiveRecording>,
@@ -287,6 +290,7 @@ pub(crate) struct GpuWindowState {
     hud_images: hud::HudImages,
     detach_menu_images: detach::MenuImages,
     minimap_images: minimap::MinimapImages,
+    replay_hud_renderer: crate::replay_hud::ReplayHudRenderer,
     interface_scaler: mandrake_render::InterfaceScaler,
     dialog_scaler: mandrake_render::InterfaceScaler,
     gpu_timer: Option<frame_budget::GpuTimer>,
@@ -324,7 +328,10 @@ impl ClientApp {
         let right_click = right_click_mode(controls.options.right_click);
         let mut unit_animator = UnitAnimator::with_engine_idle(engine_idle);
         unit_animator.seed_motions(unit_anim::unit_motions(&sim, None));
-        Self {
+        let replay_theater = replay
+            .as_ref()
+            .map(|rec| replay_theater::new_replay_theater(rec, &sim));
+        let mut app = Self {
             mesh_tag,
             connectors,
             mesh_name,
@@ -334,6 +341,8 @@ impl ClientApp {
             sim,
             replay,
             replay_path: None,
+            replay_theater,
+            replay_tracker: replay_theater::ReplayTracker::default(),
             restore: None,
             restore_queued: false,
             recording: None,
@@ -443,6 +452,8 @@ impl ClientApp {
             shell_fade: 0.0,
             force_end: None,
             sound_load: std::time::Duration::ZERO,
-        }
+        };
+        app.reseed_replay_alive_monsters();
+        app
     }
 }

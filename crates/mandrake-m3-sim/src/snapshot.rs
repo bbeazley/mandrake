@@ -485,6 +485,21 @@ pub struct M3FireCellSnapshot {
     pub timer: i16,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M3MultiplayerSnapshot {
+    pub enabled: bool,
+    pub game_type: crate::scoring::M3GameType,
+    pub local_player: i16,
+    pub local_team: i16,
+    pub planning_ticks_remaining: u32,
+    pub time_remaining: Option<u32>,
+    pub overtime: bool,
+    pub winning_team: Option<i16>,
+    pub team_scores: Vec<crate::scoring::M3TeamScoreSnapshot>,
+    pub unit_trading_state: Option<crate::scoring::M3UnitTradingState>,
+    pub alliances: [u16; 16],
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct M3SimSnapshot {
     pub tick: u32,
@@ -787,11 +802,7 @@ impl M3Sim {
                         None
                     }
                 });
-                let controllable = m.controllable
-                    && m.team == 0
-                    && active
-                    && !is_ambient
-                    && (m.flags & crate::monsters::MONS_FLAG_UNCONTROLLABLE) == 0;
+                let controllable = self.monster_is_locally_controllable(m, active, is_ambient);
                 let (anim_index, frame_index, frame_frac, prev_anim, prev_frame, blend_weight) =
                     if let Some(anim) = obj.current_anim {
                         (
@@ -1073,7 +1084,7 @@ impl M3Sim {
 
         M3SimSnapshot {
             tick: self.tick,
-            game_over: self.map_actions.game_outcome,
+            game_over: self.local_game_outcome(),
             monsters,
             minimap_hidden_mons_tags,
             projectiles,
@@ -1115,7 +1126,78 @@ impl M3Sim {
         }
     }
 
+    fn monster_is_locally_controllable(
+        &self,
+        m: &crate::setup::M3Monster,
+        active: bool,
+        is_ambient: bool,
+    ) -> bool {
+        if !m.controllable
+            || !active
+            || is_ambient
+            || (m.flags & crate::monsters::MONS_FLAG_UNCONTROLLABLE) != 0
+        {
+            return false;
+        }
+        if !self.is_network_game() {
+            return m.team == 0;
+        }
+        let local = self.data.film.header.local_player;
+        let local_team = self.local_player_team();
+        if local < 0 || local_team < 0 || m.team != local_team {
+            return false;
+        }
+        let is_captain = self.mp_state.is_team_captain(local, local_team);
+        m.owner_player == local || (m.owner_player < 0 && is_captain)
+    }
+
+    pub fn planning_ticks_remaining(&self) -> u32 {
+        self.mp_state.planning_ticks_remaining
+    }
+
+    pub fn time_remaining(&self) -> Option<u32> {
+        self.mp_state.time_remaining
+    }
+
+    pub fn team_scores(&self) -> &[crate::scoring::M3TeamScoreSnapshot] {
+        &self.mp_state.team_rankings
+    }
+
+    pub fn unit_trading_state(&self, team: i16) -> Option<crate::scoring::M3UnitTradingState> {
+        self.mp_state
+            .unit_trading_state(team, self.data.film.header.game_options_flags)
+    }
+
+    pub fn local_unit_trading_state(&self) -> Option<crate::scoring::M3UnitTradingState> {
+        let local_team = self.local_player_team();
+        if local_team < 0 {
+            return None;
+        }
+        self.unit_trading_state(local_team)
+    }
+
+    pub fn multiplayer_snapshot(&self) -> M3MultiplayerSnapshot {
+        M3MultiplayerSnapshot {
+            enabled: self.mp_state.enabled,
+            game_type: self.mp_state.game_type,
+            local_player: self.data.film.header.local_player,
+            local_team: self.local_player_team(),
+            planning_ticks_remaining: self.mp_state.planning_ticks_remaining,
+            time_remaining: self.mp_state.time_remaining,
+            overtime: self.mp_state.overtime,
+            winning_team: self.mp_state.winning_team,
+            team_scores: self.mp_state.team_rankings.clone(),
+            unit_trading_state: self.local_unit_trading_state(),
+            alliances: self.data.alliances,
+        }
+    }
+
     fn is_solo_game(&self) -> bool {
+        if self.is_network_game() {
+            return (self.data.film.header.game_options_flags
+                & mandrake_common::game_options::COOPERATIVE)
+                != 0;
+        }
         self.data.film.header.game_type == 13
             || (self.data.film.header.mode == 0 && self.data.film.header.players.is_empty())
     }
@@ -1236,7 +1318,7 @@ impl M3Sim {
         M3CarnageReport {
             mesh_id: self.data.film.header.mesh_tag_id,
             tick: self.tick,
-            outcome: self.map_actions.game_outcome,
+            outcome: self.local_game_outcome(),
             teams: by_team.into_values().collect(),
             units,
         }

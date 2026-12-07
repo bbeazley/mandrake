@@ -27,17 +27,65 @@ fn load_level(tags: &TagArchive, mesh: FourCC) -> Option<mandrake_session::tfl::
     mandrake_session::tfl::TflLevelHeader::from_mesh(&data)
 }
 
+pub(crate) fn resolve_plugin_for_checksum(
+    game_dir: &Path,
+    default_plugin_checksum: u32,
+    requested_checksum: u32,
+) -> Result<Option<PathBuf>, String> {
+    if requested_checksum == mandrake_net::tfl::NO_PLUGIN {
+        return Ok(None);
+    }
+    if let Ok(private) = mandrake_tag::tag_files::tfl_private_checksum(game_dir)
+        && requested_checksum == private
+    {
+        return Ok(None);
+    }
+    if let Some(plugin) =
+        mandrake_tag::tag_files::find_tfl_external_plugin_by_checksum(game_dir, requested_checksum)
+    {
+        return Ok(Some(plugin.path));
+    }
+    if requested_checksum == default_plugin_checksum {
+        return Ok(None);
+    }
+    Err(String::from_utf8_lossy(
+        &mandrake_session::net::tfl_data_text(mandrake_net::tfl::DataMismatch::Plugin {
+            host: requested_checksum,
+            ours: default_plugin_checksum,
+        })
+        .0,
+    )
+    .into_owned())
+}
+
 pub(crate) fn check_description_with_name(
     game_dir: &Path,
     words: DataChecksums,
     d: &GameDescription,
 ) -> Result<Vec<u8>, String> {
-    mandrake_net::lobby::check_as(GameKind::Tfl, d).map_err(|e| format!("{e:?}"))?;
-    mandrake_net::tfl::check_data(d, words).map_err(|m| {
-        String::from_utf8_lossy(&mandrake_session::net::tfl_data_text(m).0).into_owned()
-    })?;
+    if d.parameters.version != mandrake_net::game_kind::TFL_GAMEPLAY_VERSION
+        && d.parameters.version != 0
+    {
+        return Err(format!(
+            "{:?}",
+            mandrake_net::lobby::InvalidGame::OtherGame(GameKind::of(d))
+        ));
+    }
+    let host_archive = mandrake_net::tfl::archive_checksum(d);
+    if host_archive != words[0] {
+        return Err(String::from_utf8_lossy(
+            &mandrake_session::net::tfl_data_text(mandrake_net::tfl::DataMismatch::Archive {
+                host: host_archive,
+                ours: words[0],
+            })
+            .0,
+        )
+        .into_owned());
+    }
+    let plugin_path = resolve_plugin_for_checksum(game_dir, words[1], d.field_230)?;
     let mesh = FourCC::new(d.parameters.mesh);
-    mesh_name(game_dir, mesh).ok_or_else(|| format!("the map {mesh} isn't on the server"))
+    mesh_name_with_plugin(game_dir, plugin_path.as_deref(), mesh)
+        .ok_or_else(|| format!("the map {mesh} isn't on the server"))
 }
 
 pub fn check_description(
@@ -49,7 +97,15 @@ pub fn check_description(
 }
 
 pub fn mesh_name(game_dir: &Path, mesh: FourCC) -> Option<Vec<u8>> {
-    let tags = mandrake_tag::tag_files::open_tfl_tags(game_dir).ok()?;
+    mesh_name_with_plugin(game_dir, None, mesh)
+}
+
+pub fn mesh_name_with_plugin(
+    game_dir: &Path,
+    plugin_path: Option<&Path>,
+    mesh: FourCC,
+) -> Option<Vec<u8>> {
+    let tags = mandrake_tag::tag_files::open_tfl_tags_with_plugin(game_dir, plugin_path).ok()?;
     let header = load_level(&tags, mesh)?;
     Some(mandrake_session::tfl::level_name(&tags, mesh, &header))
 }
@@ -130,12 +186,13 @@ pub fn next_level(game_dir: &Path, mesh: FourCC, end_code: i16) -> Option<FourCC
     .filter(|&n| n != mesh)
 }
 
-fn next_level_with_name(
+fn next_level_with_name_with_plugin(
     game_dir: &Path,
+    plugin_path: Option<&Path>,
     mesh: FourCC,
     end_code: i16,
 ) -> Option<(FourCC, Option<Vec<u8>>)> {
-    let tags = mandrake_tag::tag_files::open_tfl_tags(game_dir).ok()?;
+    let tags = mandrake_tag::tag_files::open_tfl_tags_with_plugin(game_dir, plugin_path).ok()?;
     let header = load_level(&tags, mesh)?;
     let next = match end_code {
         1 => header.next,
@@ -224,9 +281,24 @@ impl Server {
                     .collect()
             })
             .unwrap_or_default();
+        let plugin_path = match resolve_plugin_for_checksum(
+            &self.game_dir,
+            self.config.tfl_data_words[1],
+            description.field_230,
+        ) {
+            Ok(path) => path,
+            Err(why) => {
+                warn!("game: the start is refused, every player is dropped: {why}");
+                play.core.endpoint.leave();
+                return Ok((GameResult::refused(why), Next::Leave));
+            }
+        };
         let loading = Instant::now();
-        let set_up =
-            TflSim::network_game(&self.game_dir, &film(&game, words, b"", 0, &carried, &[]));
+        let set_up = TflSim::network_game_with_plugin(
+            &self.game_dir,
+            plugin_path.as_deref(),
+            &film(&game, words, b"", 0, &carried, &[]),
+        );
         let mut sim = match set_up {
             Ok(sim) => sim,
             Err(stop) => {
@@ -345,8 +417,12 @@ impl Server {
                     };
                     info!("game: {} survivors kept", self.tfl_survivors.len());
                     let mesh = game.parameters.mesh;
-                    next_mesh =
-                        next_level_with_name(&self.game_dir, mesh, sim.map_actions.game.end_reason);
+                    next_mesh = next_level_with_name_with_plugin(
+                        &self.game_dir,
+                        plugin_path.as_deref(),
+                        mesh,
+                        sim.map_actions.game.end_reason,
+                    );
                 } else {
                     self.tfl_survivors.clear();
                 }

@@ -306,6 +306,7 @@ pub(crate) struct Myth2RenderRig {
     pub(crate) stain_random: LocalRandom,
     pub(crate) scene_scale: Option<mandrake_render::SceneScaleTarget>,
     pub(crate) reflection_edge: Option<mandrake_render::ReflectionEdge>,
+    pub(crate) point_shadow_atlas: mandrake_render::PointLightShadowAtlas,
     pub(crate) water: Option<mandrake_render::water::WaterShading>,
     pub(crate) fire: Option<mandrake_render::fire::FireShading>,
     pub(crate) ripple_sources: crate::water_ripples_input::RippleSources,
@@ -847,6 +848,8 @@ impl Myth2RenderRig {
                 ),
             };
         terrain_renderer.set_detail(&device, &queue, spec.landscape_detail);
+        let point_shadow_atlas = mandrake_render::PointLightShadowAtlas::new(&device, &queue);
+        terrain_renderer.attach_point_shadow_atlas(&device, &point_shadow_atlas);
 
         let translucent_batch = TranslucentBatch::new(&device);
         let category2_batch = TranslucentBatch::new(&device);
@@ -1096,6 +1099,7 @@ impl Myth2RenderRig {
             stain_random: LocalRandom::new(0),
             scene_scale,
             reflection_edge,
+            point_shadow_atlas,
             water,
             fire,
             ripple_sources: Default::default(),
@@ -1490,6 +1494,7 @@ impl Myth2RenderRig {
         let reflection_batch = &mut self.reflection_batch;
         let translucent_batch = &mut self.translucent_batch;
         let reflection_edge = self.reflection_edge.as_ref();
+        let point_shadow_atlas = &self.point_shadow_atlas;
         let static_shadows = &self.static_shadows;
         let static_lights = &self.static_lights;
         let landscape = &mut self.landscape;
@@ -1535,6 +1540,7 @@ impl Myth2RenderRig {
             reflection_batch,
             translucent_batch,
             reflection_edge,
+            point_shadow_atlas,
             fire_state: frame.fire_state,
         };
         let scene_size = frame.scene_size;
@@ -1569,6 +1575,7 @@ impl Myth2RenderRig {
                     enabled: frame.lighting.enabled,
                     intensity: frame.lighting.light_intensity,
                     static_lights,
+                    point_shadows: frame.lighting.point_shadows,
                 }),
                 fire_enhanced,
                 fire_time,
@@ -1751,6 +1758,66 @@ impl Myth2RenderRig {
 
     pub(crate) fn view_region_version(&self) -> u64 {
         self.frame_caches.view_region_version
+    }
+
+    pub(crate) fn reset_landscape_for_rewind(
+        &mut self,
+        terrain_texture: Option<&TerrainTexture>,
+        water_settings: Option<&mandrake_view::water::WaterSettings>,
+        mesh_tag: &MeshTag,
+    ) {
+        let bed = repainted_water_bed(
+            terrain_texture,
+            self.water.as_ref(),
+            water_settings,
+            self.sprite_mgr.scenery_objects.media.as_deref(),
+            mesh_tag,
+        );
+        if let Some(original) = terrain_texture {
+            let tex = bed.as_ref().unwrap_or(original);
+            let mut texels = LandscapeTexels::new(tex, &mesh_tag.landscape_shading);
+            texels.prepare_stains();
+            let overlays: Vec<ShadeOverlay<'_>> = self
+                .static_shadows
+                .iter()
+                .map(ObjectShadow::overlay)
+                .chain(animating_shadow_overlays(&self.model_instances))
+                .collect();
+            let rgba = texels.rgba_tracking(&overlays);
+            if let Some(water) = self.water.as_mut() {
+                let painted = bed
+                    .as_ref()
+                    .map(|_| crate::water_bed::painted_rgba(&rgba, &texels, &original.color_index));
+                water.set_landscape(
+                    &self.queue,
+                    mesh_tag,
+                    &texels,
+                    painted.as_deref().unwrap_or(&rgba),
+                );
+            }
+            let texture = self.terrain_renderer.create_landscape_texture(
+                &self.device,
+                &self.queue,
+                texels.width,
+                texels.height,
+                &rgba,
+            );
+            self.deferred_tiles =
+                DeferredLandscapeTiles::from_mesh(mesh_tag, texels.width, texels.height);
+            self.landscape = Some((texels, texture));
+        }
+        self.landscape_edits_applied = 0;
+        self.stain_random = LocalRandom::new(0);
+        self.moving_shadows.clear();
+        self.scenery_shadow_rects.clear();
+        self.static_shadow_grid.valid = false;
+        self.invalidate_dynamic_caches_after_jump();
+    }
+
+    pub(crate) fn invalidate_dynamic_caches_after_jump(&mut self) {
+        self.team_cache_tick = None;
+        self.scenery_ripples_time = None;
+        self.dynamic_scenery_cache = DynamicSceneryCache::default();
     }
 
     pub(crate) fn default_world_passes(

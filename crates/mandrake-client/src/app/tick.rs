@@ -203,6 +203,7 @@ impl ClientApp {
             }
         }
         self.take_status_bar_flags();
+        self.maybe_capture_replay_checkpoint();
     }
 
     pub(super) fn take_status_bar_flags(&mut self) {
@@ -228,7 +229,7 @@ impl ClientApp {
             ));
     }
 
-    fn after_ticks(&mut self, game_ticks: i32) {
+    pub(super) fn after_ticks(&mut self, game_ticks: i32) {
         if game_ticks > 0 {
             self.checkpoint_recording();
         }
@@ -521,9 +522,15 @@ impl ClientApp {
         self.physics_accumulator += dt;
 
         let polls = self.poll_input_steps(TICK_INTERVAL);
-        let game_ticks = self.run_tick_bodies(polls);
-        self.after_ticks(game_ticks);
-        self.play_local_projectile_sounds();
+        let game_ticks = if self.is_replay_seeking() {
+            self.step_replay_seek_budgeted();
+            0
+        } else {
+            let ticks = self.run_tick_bodies(polls);
+            self.after_ticks(ticks);
+            self.play_local_projectile_sounds();
+            ticks
+        };
         self.update_frame_effects(game_ticks);
         self.update_render_camera(TICK_INTERVAL);
         self.update_frame_sound(polls);

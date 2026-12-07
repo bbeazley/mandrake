@@ -626,6 +626,8 @@ impl BallisticApp {
                     MeshHeaderModalAction::Apply | MeshHeaderModalAction::ApplyAndClose => {
                         if let Some(session) = self.mesh_sessions.get_mut(&mesh_key) {
                             state.draft.apply_to_editable(&mut session.editable);
+                            session.invalidate_colormap_cache();
+                            session.lint_dirty = true;
                             state.draft.dirty = false;
                             match session.editable.to_bytes() {
                                 Ok(bytes) => {
@@ -742,6 +744,10 @@ impl BallisticApp {
                         Ok((txst_id, dim_match)) => {
                             self.tag_editors
                                 .remove(&TagKey::new(FourCC(*b"txst"), txst_id));
+                            if let Some(session) = self.mesh_sessions.get_mut(mesh_key) {
+                                session.invalidate_colormap_cache();
+                                session.lint_dirty = true;
+                            }
                             self.bump_scene_revision();
                             if let Some(tab_idx) =
                                 self.open_tabs.iter().position(|t| t.key == *mesh_key)
@@ -890,6 +896,8 @@ impl BallisticApp {
                                 water: false,
                                 markers: has_markers,
                                 map_actions: false,
+                                colormap: false,
+                                lightmap: false,
                             };
                             self.persist_and_sync_mesh(
                                 ctx,
@@ -1348,6 +1356,266 @@ impl BallisticApp {
                             *error = Some(e.to_string());
                         }
                     }
+                }
+                if !open {
+                    *keep_open = false;
+                }
+            }
+            ModalDialog::BakeLightmap { mesh_key, error } => {
+                let key = *mesh_key;
+                let mut open = true;
+                let mut do_preview = false;
+                let mut do_bake_to_colormap = false;
+                let mut do_reset_preview = false;
+                let mut do_export_png = false;
+                let mut do_copy_editable = false;
+
+                let mesh_read_only = !self.project.contains(key);
+                let colormap_access = self.colormap_access_for_mesh(key);
+                let can_bake_to_colormap =
+                    !mesh_read_only && matches!(colormap_access, ColormapAccess::Editable(_));
+                let glli_label = self
+                    .mesh_sessions
+                    .get(&key)
+                    .and_then(|s| s.editable.header.global_lighting_tag)
+                    .map_or_else(
+                        || "(none — using default global light)".to_owned(),
+                        |id| format!("glli:{id}"),
+                    );
+                let preview_active = self
+                    .mesh_sessions
+                    .get(&key)
+                    .is_some_and(|s| s.lightmap_preview_active);
+                let baked_dims = self
+                    .mesh_sessions
+                    .get(&key)
+                    .and_then(|s| s.last_baked_lightmap.as_ref())
+                    .map(|lm| (lm.width, lm.height));
+
+                egui::Window::new(format!("Bake Lightmap — {key}"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .min_width(480.0)
+                    .default_width(500.0)
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        let palette = BallisticPalette::for_ui(ui);
+
+                        egui::Frame::new()
+                            .fill(palette.card_bg)
+                            .stroke(Stroke::new(1.0, palette.card_border))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_min_width((ui.available_width() - 2.0).max(200.0));
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Global Lighting:")
+                                            .small()
+                                            .strong()
+                                            .color(palette.secondary_text),
+                                    );
+                                    ui.label(
+                                        RichText::new(&glli_label)
+                                            .monospace()
+                                            .small()
+                                            .color(palette.body_text),
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Viewport Status:")
+                                            .small()
+                                            .strong()
+                                            .color(palette.secondary_text),
+                                    );
+                                    if preview_active {
+                                        let dims = baked_dims.map_or_else(
+                                            String::new,
+                                            |(w, h)| format!(" ({w}x{h})"),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("Preview active{dims}"))
+                                                .small()
+                                                .strong()
+                                                .color(palette.accent_text),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Live glli lightmap")
+                                                .small()
+                                                .color(palette.muted_text),
+                                        );
+                                    }
+                                });
+                            });
+
+                        ui.add_space(6.0);
+
+                        if let Some(session) = self.mesh_sessions.get_mut(&key) {
+                            let opts = &mut session.lightmap_options;
+                            egui::Grid::new("bake_lightmap_options_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Sun Shadow Strength")
+                                            .color(palette.body_text),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut opts.sun_shadow_strength, 0.0..=1.0)
+                                            .fixed_decimals(2),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label(
+                                        RichText::new("Soft Blur Radius (cells)")
+                                            .color(palette.body_text),
+                                    );
+                                    ui.add(egui::Slider::new(&mut opts.soft_blur_radius, 0..=16));
+                                    ui.end_row();
+
+                                    ui.label(
+                                        RichText::new("Ambient Floor").color(palette.body_text),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut opts.ambient_floor, 0.0..=1.0)
+                                            .fixed_decimals(2),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label(
+                                        RichText::new("Bake-to-Colormap Blend")
+                                            .color(palette.body_text),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut opts.bake_to_colormap_blend,
+                                            0.0..=1.0,
+                                        )
+                                        .fixed_decimals(2),
+                                    );
+                                    ui.end_row();
+                                });
+
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut opts.enable_terrain_shadows,
+                                "Heightfield self-shadowing (ray-marched sun shadows)",
+                            );
+                            ui.checkbox(
+                                &mut opts.include_loli_lights,
+                                "Include local point lights (loli)",
+                            );
+                            ui.checkbox(
+                                &mut opts.include_scenery_shadows,
+                                "Include scenery shadow casters",
+                            );
+                        }
+
+                        if !can_bake_to_colormap {
+                            ui.add_space(6.0);
+                            let banner_msg = match colormap_access {
+                                ColormapAccess::MissingTag => {
+                                    "Mesh has no terrain_txst assigned; Bake to Colormap is unavailable."
+                                        .to_owned()
+                                }
+                                ColormapAccess::ReadOnly(txst_key) => format!(
+                                    "Read-only mesh or colormap ({txst_key}). Preview & Export PNG work; copy to active plugin to bake onto colormap."
+                                ),
+                                ColormapAccess::Editable(_) => {
+                                    "Mesh is read-only. Copy mesh to active plugin to bake onto colormap."
+                                        .to_owned()
+                                }
+                            };
+                            egui::Frame::new()
+                                .fill(palette.readonly_banner_bg)
+                                .stroke(Stroke::new(1.0, palette.readonly_banner_border))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(banner_msg)
+                                            .small()
+                                            .color(palette.readonly_banner_text),
+                                    );
+                                    if !matches!(colormap_access, ColormapAccess::MissingTag)
+                                        && ui
+                                            .button(
+                                                RichText::new("Copy Mesh & Colormap to Plugin")
+                                                    .small(),
+                                            )
+                                            .clicked()
+                                    {
+                                        do_copy_editable = true;
+                                    }
+                                });
+                        }
+
+                        if let Some(err) = error.as_deref() {
+                            ui.add_space(4.0);
+                            ui.colored_label(palette.status_error_text, err);
+                        }
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            let preview_btn = egui::Button::new(
+                                RichText::new("Preview")
+                                    .strong()
+                                    .color(palette.primary_btn_text),
+                            )
+                            .fill(palette.primary_btn_bg);
+                            if ui.add(preview_btn).clicked() {
+                                do_preview = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    can_bake_to_colormap,
+                                    egui::Button::new("Bake to Colormap"),
+                                )
+                                .clicked()
+                            {
+                                do_bake_to_colormap = true;
+                            }
+                            if ui
+                                .add_enabled(preview_active, egui::Button::new("Reset Preview"))
+                                .clicked()
+                            {
+                                do_reset_preview = true;
+                            }
+                            if ui.button("Export PNG...").clicked() {
+                                do_export_png = true;
+                            }
+                            ui.add_space(8.0);
+                            if ui.button("Close").clicked() {
+                                *keep_open = false;
+                            }
+                        });
+                    });
+
+                if do_copy_editable {
+                    self.copy_colormap_editable_to_plugin(ctx, key);
+                    *error = None;
+                }
+                if do_preview {
+                    match self.preview_baked_lightmap(ctx, key) {
+                        Ok(()) => *error = None,
+                        Err(e) => *error = Some(e),
+                    }
+                }
+                if do_bake_to_colormap {
+                    match self.bake_lightmap_to_colormap(ctx, key) {
+                        Ok(_) => *error = None,
+                        Err(e) => *error = Some(e),
+                    }
+                }
+                if do_reset_preview {
+                    self.reset_lightmap_preview(ctx, key);
+                    *error = None;
+                }
+                if do_export_png {
+                    self.trigger_export_baked_lightmap(ctx, key);
                 }
                 if !open {
                     *keep_open = false;

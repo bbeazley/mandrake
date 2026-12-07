@@ -6,7 +6,7 @@ use crate::effects::{
 use crate::game_speed::NORMAL_SPEED;
 use crate::headless::{HeadlessInterface, UnitTickRecord, record_unit_tick};
 use crate::headless_render::{Offscreen, headless_device};
-use crate::interface_setup::{load_hud, load_minimap, world_frame};
+use crate::interface_setup::{load_hud_with_metaserver, load_minimap_with_metaserver, world_frame};
 use crate::model_instances::{follow_sim_model_animations, tick_model_animations};
 use crate::myth2_rig::{
     Myth2RenderRig, RigBuildMode, RigBuildSpec, RigFrame, RigLandscapeMode, RigTargets,
@@ -87,11 +87,13 @@ pub(crate) fn run_myth2_video_capture(
     let ui_filter = ui_mode.filter(args.ui_filter);
     let (logical_w, logical_h) = ui.logical;
 
+    let metaserver = args.metaserver_plugin.as_deref();
     let mut headless_minimap = if args.hud {
-        load_minimap(
+        load_minimap_with_metaserver(
             &args.archive,
             &film_plugins,
             interface.menu_art.plugin_name(),
+            metaserver,
             Some(&mesh_data),
             &mesh_tag,
             &sim,
@@ -108,9 +110,10 @@ pub(crate) fn run_myth2_video_capture(
         );
     }
     let mut headless_hud = if args.hud {
-        load_hud(
+        load_hud_with_metaserver(
             &args.archive,
             &film_plugins,
+            metaserver,
             Some(&mesh_data),
             &mesh_tag,
             &sim,

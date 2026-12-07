@@ -93,6 +93,15 @@ impl BallisticApp {
         if tab.key.group == FourCC(*b"mesh") {
             let has_session = self.ensure_mesh_session(tab.key);
             let is_read_only = tab.origin.is_read_only();
+            if has_session
+                && self
+                    .mesh_sessions
+                    .get(&tab.key)
+                    .is_some_and(|s| s.lint_report.is_none() || s.lint_dirty)
+            {
+                let _ = self.refresh_mesh_lint(tab.key);
+            }
+            let colormap_access = self.colormap_access_for_mesh(tab.key);
 
             ui.horizontal_wrapped(|ui| {
                 ui.heading(format!("{} — {}", tab.key, tab.name));
@@ -202,6 +211,40 @@ impl BallisticApp {
                             MeshBottomDrawer::Details
                         };
                     }
+                    let problems_open = session.bottom_drawer == MeshBottomDrawer::Problems;
+                    let (err_cnt, warn_cnt) = session
+                        .lint_report
+                        .as_ref()
+                        .map_or((0, 0), |r| (r.error_count(), r.warning_count()));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        if ui.selectable_label(problems_open, "Problems").clicked() {
+                            session.bottom_drawer = if problems_open {
+                                MeshBottomDrawer::None
+                            } else {
+                                MeshBottomDrawer::Problems
+                            };
+                        }
+                        if err_cnt > 0 {
+                            badge(
+                                ui,
+                                &format!("{err_cnt}E"),
+                                palette.badge_invalid_bg,
+                                palette.badge_text,
+                            );
+                        }
+                        if warn_cnt > 0 {
+                            badge(
+                                ui,
+                                &format!("{warn_cnt}W"),
+                                palette.badge_unconfigured_bg,
+                                palette.badge_text,
+                            );
+                        }
+                        if err_cnt == 0 && warn_cnt == 0 {
+                            badge(ui, "0", palette.badge_valid_bg, palette.badge_text);
+                        }
+                    });
                 }
                 if ui
                     .add_enabled(
@@ -303,7 +346,12 @@ impl BallisticApp {
                                 ui.set_width(inner_w);
                                 ui.set_min_size(Vec2::new(inner_w, inner_h));
                                 ui.set_max_size(Vec2::new(inner_w, inner_h));
-                                session.render_tools_sidebar(ui, is_read_only, &mut mesh_actions);
+                                session.render_tools_sidebar(
+                                    ui,
+                                    is_read_only,
+                                    colormap_access,
+                                    &mut mesh_actions,
+                                );
                             });
                     },
                 );
@@ -354,6 +402,7 @@ impl BallisticApp {
                         let raw_drawer_h = match active_drawer {
                             MeshBottomDrawer::None => 0.0,
                             MeshBottomDrawer::Details => 210.0f32.min(avail_center_h * 0.36),
+                            MeshBottomDrawer::Problems => 240.0f32.min(avail_center_h * 0.42),
                             MeshBottomDrawer::MapActions => {
                                 if session.map_actions_ui.drawer_tall {
                                     480.0f32.min(avail_center_h * 0.68)
@@ -404,6 +453,20 @@ impl BallisticApp {
                             } else {
                                 Vec::new()
                             };
+                            if session.tool == MeshEditTool::ColormapPaint
+                                && session.colormap_canvas.is_none()
+                                && session.colormap_error.is_none()
+                                && response.hovered()
+                                && ctx.input(|i| {
+                                    i.pointer.button_pressed(egui::PointerButton::Primary)
+                                })
+                            {
+                                let _ = editors::load_colormap_canvas_for_session(
+                                    session,
+                                    &self.project,
+                                    self.catalog.as_ref(),
+                                );
+                            }
                             session.handle_viewport_input(
                                 rect,
                                 &response,
@@ -411,6 +474,7 @@ impl BallisticApp {
                                 &self.viewport.camera,
                                 &marker_overlays,
                                 is_read_only,
+                                colormap_access,
                                 &mut mesh_actions,
                             );
                         }
@@ -444,6 +508,18 @@ impl BallisticApp {
                                             false,
                                             &mut mesh_actions,
                                         );
+                                    }
+                                    MeshBottomDrawer::Problems => {
+                                        if let Some(report) = session.lint_report.as_ref()
+                                            && let Some(target) = render_linter_panel(
+                                                ui,
+                                                report,
+                                                &mut session.lint_filter,
+                                            )
+                                        {
+                                            mesh_actions
+                                                .push(MeshUiAction::JumpToLintTarget(target));
+                                        }
                                     }
                                     MeshBottomDrawer::None => {}
                                 },

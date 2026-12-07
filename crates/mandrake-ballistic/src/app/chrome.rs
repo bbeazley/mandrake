@@ -86,11 +86,7 @@ impl BallisticApp {
                 {
                     ui.close();
                     if let Some((key, false)) = active_mesh {
-                        let mut acts = Vec::new();
-                        if let Some(s) = self.mesh_sessions.get_mut(&key) {
-                            s.run_undo(&mut acts);
-                        }
-                        self.process_mesh_actions(&ctx, key, acts);
+                        self.undo_mesh(&ctx, key);
                     }
                 }
                 if ui
@@ -99,11 +95,7 @@ impl BallisticApp {
                 {
                     ui.close();
                     if let Some((key, false)) = active_mesh {
-                        let mut acts = Vec::new();
-                        if let Some(s) = self.mesh_sessions.get_mut(&key) {
-                            s.run_redo(&mut acts);
-                        }
-                        self.process_mesh_actions(&ctx, key, acts);
+                        self.redo_mesh(&ctx, key);
                     }
                 }
                 ui.separator();
@@ -230,6 +222,24 @@ impl BallisticApp {
                         if let Some(session) = self.mesh_sessions.get_mut(&key) {
                             session.open_map_actions_popout();
                         }
+                    }
+                }
+                if ui
+                    .add_enabled(is_mesh_active, egui::Button::new("Bake Lightmap..."))
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some((key, _)) = active_mesh {
+                        self.open_bake_lightmap_modal(key);
+                    }
+                }
+                if ui
+                    .add_enabled(is_mesh_active, egui::Button::new("Validate Map..."))
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some((key, _)) = active_mesh {
+                        self.open_problems_drawer(key);
                     }
                 }
                 ui.separator();
@@ -417,6 +427,23 @@ impl BallisticApp {
                         } else {
                             MeshBottomDrawer::None
                         };
+                    }
+                }
+                let mut problems_open = active_mesh
+                    .and_then(|(key, _)| self.mesh_sessions.get(&key))
+                    .is_some_and(|s| s.bottom_drawer == MeshBottomDrawer::Problems);
+                if ui
+                    .add_enabled(
+                        is_mesh_active,
+                        egui::Checkbox::new(&mut problems_open, "Show Problems Drawer"),
+                    )
+                    .changed()
+                    && let Some((key, _)) = active_mesh
+                {
+                    if problems_open {
+                        self.open_problems_drawer(key);
+                    } else if let Some(session) = self.mesh_sessions.get_mut(&key) {
+                        session.bottom_drawer = MeshBottomDrawer::None;
                     }
                 }
             });

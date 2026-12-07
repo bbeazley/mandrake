@@ -1788,6 +1788,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "mandrake-common",
+ "mandrake-m3-sim",
  "mandrake-net",
  "mandrake-rec",
  "mandrake-session",
@@ -1871,6 +1872,7 @@ dependencies = [
  "mandrake-rec",
  "mandrake-sim",
  "mandrake-tag",
+ "mandrake-tfl-sim",
  "wasm-bindgen",
 ]
 
