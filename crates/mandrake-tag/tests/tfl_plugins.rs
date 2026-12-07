@@ -214,7 +214,15 @@ fn external_plugin_discovery_validates_filters_and_sorts() {
     .unwrap();
     fs::create_dir_all(plugins_dir.join("subdir.gor")).unwrap();
 
-    let discovered = tfl_external_plugins(&tmp.0);
+    fn canonical(mut plugin: TflExternalPlugin) -> TflExternalPlugin {
+        plugin.path = fs::canonicalize(&plugin.path).expect("canonical plugin path");
+        plugin
+    }
+
+    let discovered: Vec<_> = tfl_external_plugins(&tmp.0)
+        .into_iter()
+        .map(canonical)
+        .collect();
     assert_eq!(
         discovered,
         vec![
@@ -237,16 +245,19 @@ fn external_plugin_discovery_validates_filters_and_sorts() {
                 tag_count: 2,
             },
         ]
+        .into_iter()
+        .map(canonical)
+        .collect::<Vec<_>>()
     );
 
     assert_eq!(
-        find_tfl_external_plugin_by_checksum(&tmp.0, 0x1111_2222),
-        Some(TflExternalPlugin {
+        find_tfl_external_plugin_by_checksum(&tmp.0, 0x1111_2222).map(canonical),
+        Some(canonical(TflExternalPlugin {
             path: zeta_path,
             name: "Zeta Pack".to_owned(),
             checksum: 0x1111_2222,
             tag_count: 2,
-        })
+        }))
     );
     assert_eq!(
         find_tfl_external_plugin_by_checksum(&tmp.0, 0x9999_9999),
