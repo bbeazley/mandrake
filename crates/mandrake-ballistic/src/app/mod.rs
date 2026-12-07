@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use egui::{
     Color32, ColorImage, CornerRadius, Key, KeyboardShortcut, Margin, Modifiers, Pos2, Rect,
@@ -295,6 +296,42 @@ struct RunningMandrake {
     temp_plugin: Option<PathBuf>,
 }
 
+struct LightmapBakeJobInputs {
+    mesh: mandrake_tag::mesh::MeshTag,
+    light: mandrake_view::m3::M3GlobalLight,
+    options: crate::lightmap_bake::LightmapBakeOptions,
+    local_lights: Vec<crate::lightmap_bake::BakedLocalLight>,
+    scenery_casters: Vec<crate::lightmap_bake::SceneryShadowCaster>,
+}
+
+enum LightmapBakeJobOutcome {
+    Preview {
+        mesh_key: TagKey,
+        options: crate::lightmap_bake::LightmapBakeOptions,
+        baked: crate::lightmap_bake::BakedLightmap,
+    },
+    BakeToColormap {
+        mesh_key: TagKey,
+        txst_key: TagKey,
+        options: crate::lightmap_bake::LightmapBakeOptions,
+        baked: crate::lightmap_bake::BakedLightmap,
+        patches: Vec<crate::colormap_paint::DirtyTilePatch>,
+        canvas: ColormapCanvas,
+        encoded_txst: Option<Vec<u8>>,
+    },
+    Error {
+        mesh_key: TagKey,
+        canvas: Option<ColormapCanvas>,
+        message: String,
+    },
+}
+
+struct RunningLightmapBake {
+    mesh_key: TagKey,
+    label: &'static str,
+    rx: Receiver<LightmapBakeJobOutcome>,
+}
+
 struct CachedCatalogGroup {
     group: FourCC,
     items: Vec<(TagKey, String, TagOrigin)>,
@@ -356,6 +393,7 @@ pub struct BallisticApp {
     launch_error_detail: Option<String>,
     picker_rx: Option<Receiver<PickerRequest>>,
     running: Option<RunningMandrake>,
+    lightmap_bake: Option<RunningLightmapBake>,
     allow_close: bool,
     viewport: MeshViewport,
     mesh_sessions: HashMap<TagKey, MeshEditorSession>,
@@ -423,6 +461,7 @@ impl BallisticApp {
             launch_error_detail: None,
             picker_rx: None,
             running: None,
+            lightmap_bake: None,
             allow_close: false,
             viewport: MeshViewport::new(wgpu_state),
             mesh_sessions: HashMap::new(),

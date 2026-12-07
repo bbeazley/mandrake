@@ -1,4 +1,7 @@
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+pub const MESH_LINT_DEBOUNCE: Duration = Duration::from_millis(250);
 
 use anyhow::Result;
 use egui::{
@@ -139,6 +142,8 @@ pub enum MeshUiAction {
     OpenEditPaletteDialog(usize),
     ImportMapActions,
     ExportMapActions,
+    Undo,
+    Redo,
     StatusMessage(String),
     ReadOnlyBlocked,
 }
@@ -154,10 +159,12 @@ pub struct MeshEditorSession {
     pub colormap_quality: u8,
     pub lightmap_options: LightmapBakeOptions,
     pub last_baked_lightmap: Option<BakedLightmap>,
+    pub last_baked_lightmap_options: Option<LightmapBakeOptions>,
     pub lightmap_preview_active: bool,
     pub lint_report: Option<LintReport>,
     pub lint_filter: LintFilterState,
     pub lint_dirty: bool,
+    pub lint_dirty_since: Option<Instant>,
     pub water_erase_mode: bool,
     pub marker_place_mode: bool,
     pub selected_cells: HashSet<usize>,
@@ -196,10 +203,12 @@ impl MeshEditorSession {
             colormap_quality: 85,
             lightmap_options: LightmapBakeOptions::default(),
             last_baked_lightmap: None,
+            last_baked_lightmap_options: None,
             lightmap_preview_active: false,
             lint_report: None,
             lint_filter: LintFilterState::default(),
             lint_dirty: true,
+            lint_dirty_since: None,
             water_erase_mode: false,
             marker_place_mode: false,
             selected_cells: HashSet::new(),
@@ -228,9 +237,11 @@ impl MeshEditorSession {
         self.colormap_canvas = None;
         self.colormap_error = None;
         self.last_baked_lightmap = None;
+        self.last_baked_lightmap_options = None;
         self.lightmap_preview_active = false;
         self.lint_report = None;
         self.lint_dirty = true;
+        self.lint_dirty_since = None;
         self.selected_cells.clear();
         self.selected_markers.clear();
         self.active_drag = ActiveViewportDrag::None;
@@ -240,14 +251,45 @@ impl MeshEditorSession {
             Some(0)
         };
         self.reload_script_from_mesh();
+        self.map_actions_ui.bump_revision();
         self.map_actions_ui.pending_point_pick = None;
+        self.map_actions_ui.pending_edit = None;
         self.ensure_selected_action_valid();
         Ok(())
+    }
+
+    pub fn mark_lint_dirty(&mut self) {
+        self.lint_dirty = true;
+        self.lint_dirty_since = Some(Instant::now());
+    }
+
+    pub fn debounced_lint_wait(&self, now: Instant) -> Option<Duration> {
+        if self.lint_report.is_none() {
+            return Some(Duration::ZERO);
+        }
+        if !self.lint_dirty {
+            return None;
+        }
+        let Some(since) = self.lint_dirty_since else {
+            return Some(Duration::ZERO);
+        };
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed >= MESH_LINT_DEBOUNCE {
+            Some(Duration::ZERO)
+        } else {
+            Some(MESH_LINT_DEBOUNCE.saturating_sub(elapsed))
+        }
     }
 
     pub fn invalidate_colormap_cache(&mut self) {
         self.colormap_canvas = None;
         self.colormap_error = None;
+        self.undo.prune_colormap_commands();
+    }
+
+    pub fn invalidate_baked_lightmap(&mut self) {
+        self.last_baked_lightmap = None;
+        self.last_baked_lightmap_options = None;
     }
 
     pub fn apply_colormap_stroke_points(
@@ -316,6 +358,7 @@ impl MeshEditorSession {
         self.script_action_count = compiled.actions.len();
         let before = self.editable.map_actions.clone();
         self.editable.map_actions = compiled.clone();
+        self.map_actions_ui.bump_revision();
         self.undo.push(MeshEditCommand::MapActions {
             label: "Edit Map Actions".to_owned(),
             before,
@@ -466,6 +509,7 @@ impl MeshEditorSession {
         {
             self.clamp_selections();
             if scope.map_actions {
+                self.map_actions_ui.bump_revision();
                 self.reload_script_from_mesh();
             }
             if scope.colormap {
@@ -489,6 +533,7 @@ impl MeshEditorSession {
         {
             self.clamp_selections();
             if scope.map_actions {
+                self.map_actions_ui.bump_revision();
                 self.reload_script_from_mesh();
             }
             if scope.colormap {
@@ -1472,7 +1517,7 @@ impl MeshEditorSession {
                         .on_hover_text(undo_text)
                         .clicked()
                     {
-                        self.run_undo(actions);
+                        actions.push(MeshUiAction::Undo);
                     }
                     if ui
                         .add_enabled(
@@ -1482,7 +1527,7 @@ impl MeshEditorSession {
                         .on_hover_text(redo_text)
                         .clicked()
                     {
-                        self.run_redo(actions);
+                        actions.push(MeshUiAction::Redo);
                     }
                 });
                 ui.separator();

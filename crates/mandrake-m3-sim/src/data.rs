@@ -513,6 +513,8 @@ pub struct M3Data {
     pub txst_stack_counts: HashMap<FourCC, usize>,
     pub sound_subtitles: HashMap<FourCC, String>,
     pub sound_durations: HashMap<FourCC, i32>,
+    pub(crate) flag_10_units: HashSet<FourCC>,
+    mesh_cells_snapshot: std::sync::Mutex<Option<std::sync::Arc<Vec<mandrake_tag::Myth2Cell>>>>,
 }
 
 fn be_i16(b: &[u8], o: usize) -> Option<i16> {
@@ -713,6 +715,45 @@ pub fn default_solo_players() -> Vec<M3PlayerInfo> {
 }
 
 impl M3Data {
+    pub(crate) fn snapshot_mesh_cells(&self) -> std::sync::Arc<Vec<mandrake_tag::Myth2Cell>> {
+        let mut guard = self
+            .mesh_cells_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref arc) = *guard {
+            return std::sync::Arc::clone(arc);
+        }
+        let arc = std::sync::Arc::new(self.mesh.mesh.cells.clone());
+        *guard = Some(std::sync::Arc::clone(&arc));
+        arc
+    }
+
+    pub(crate) fn mesh_cells_mut(&mut self) -> &mut [mandrake_tag::Myth2Cell] {
+        *self
+            .mesh_cells_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        &mut self.mesh.mesh.cells
+    }
+
+    pub(crate) fn restore_mesh_cells(
+        &mut self,
+        cells: &std::sync::Arc<Vec<mandrake_tag::Myth2Cell>>,
+    ) {
+        let mut guard = self
+            .mesh_cells_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, cells))
+        {
+            return;
+        }
+        self.mesh.mesh.cells = (**cells).clone();
+        *guard = Some(std::sync::Arc::clone(cells));
+    }
+
     pub fn load(game_dir: &Path, film_bytes: &[u8]) -> Result<Self, Stop> {
         let film = M3Recording::from_bytes(film_bytes)
             .map_err(|e| Stop::new(0, format!("data: recording parse: {e}")))?;
@@ -900,6 +941,14 @@ impl M3Data {
             })
             .map_or([None; 16], |m| m.projectile_groups);
 
+        let flag_10_units: HashSet<FourCC> = mesh
+            .mesh
+            .palettes
+            .iter()
+            .filter(|p| p.marker_type == 3 && (p.flags & 0x10) != 0)
+            .map(|p| p.tag_id)
+            .collect();
+
         let mut data = Self {
             film,
             mesh,
@@ -931,6 +980,8 @@ impl M3Data {
             txst_stack_counts: HashMap::new(),
             sound_subtitles: HashMap::new(),
             sound_durations: HashMap::new(),
+            flag_10_units,
+            mesh_cells_snapshot: std::sync::Mutex::new(None),
         };
 
         let mut visiting = HashSet::new();

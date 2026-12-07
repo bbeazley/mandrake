@@ -1,11 +1,15 @@
 use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use mandrake_tag::archive::{ArchiveFormat, TagArchive};
+use mandrake_tag::header::SBMonoHeader;
 use mandrake_tag::m3::plugins::M3_PATCH_ARCHIVE;
 use mandrake_tag::plugin_catalog::{Myth2PluginKind, TFL_STOCK_GOR_FILES, classify_myth2_archive};
 use mandrake_tag::tag_files::{REQUIRED_PATCHES, TYPE_PATCH, TYPE_PLUGIN};
@@ -13,7 +17,9 @@ use mandrake_tag::tfl::Game;
 use mandrake_tag::tfl::gor::read_gor_directory;
 
 use crate::folders::game_short_label;
-use crate::zip_extract::{ZipArchiveReader, is_zip_magic};
+use crate::zip_extract::{
+    ZipArchiveReader, is_windows_reserved_name, is_zip_magic, normalize_windows_name,
+};
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 static INSTALL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -89,11 +95,28 @@ struct StagingGuard {
 
 impl StagingGuard {
     fn create() -> io::Result<Self> {
-        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("mandrake-mod-stage-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nonce = staging_nonce(pid, seq);
+            let dir = base.join(format!("mandrake-mod-stage-{pid}-{seq}-{nonce:016x}"));
+            let mut builder = DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { dir }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted attempts to create unique staging directory",
+        ))
     }
 
     fn alloc_file_path(&self, index: usize, file_name: &str) -> PathBuf {
@@ -214,7 +237,13 @@ impl InstallPreviewModal {
             let Some(target) = &item.target_path else {
                 continue;
             };
-            if is_protected_target_name(&item.file_name, item.target_game) {
+            let target_file_name = target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if is_protected_target_name(&item.file_name, item.target_game)
+                || is_protected_target_name(&target_file_name, item.target_game)
+            {
                 outcome.errors.push(format!(
                     "Refused to overwrite protected file `{}`.",
                     item.file_name
@@ -258,22 +287,25 @@ fn inspect_zip_source(
         }
     };
 
-    if staging.is_none() {
-        match StagingGuard::create() {
-            Ok(guard) => *staging = Some(guard),
-            Err(err) => {
-                errors.push(format!("Cannot create temporary staging folder: {err}"));
-                return;
-            }
-        }
-    }
-    let guard = staging.as_ref().expect("staging initialized");
-
     let entry_count = archive.entries().len();
     let mut found_any_in_zip = false;
 
     for idx in 0..entry_count {
         let entry = archive.entries()[idx].clone();
+        if should_skip_zip_entry_before_extract(&entry.file_name, entry.uncompressed_size) {
+            skipped_files.push(format!("{zip_name} :: {}", entry.normalized_path));
+            continue;
+        }
+        if staging.is_none() {
+            match StagingGuard::create() {
+                Ok(guard) => *staging = Some(guard),
+                Err(err) => {
+                    errors.push(format!("Cannot create temporary staging folder: {err}"));
+                    return;
+                }
+            }
+        }
+        let guard = staging.as_ref().expect("staging initialized");
         let staged_file =
             guard.alloc_file_path(items.len() + skipped_files.len() + idx, &entry.file_name);
         let extract_result = (|| -> Result<(), String> {
@@ -401,7 +433,8 @@ fn inspect_single_file(
         header_name
     };
 
-    if file_name.eq_ignore_ascii_case(M3_PATCH_ARCHIVE) {
+    let normalized_file_name = normalize_windows_name(file_name);
+    if normalized_file_name.eq_ignore_ascii_case(M3_PATCH_ARCHIVE) {
         return Ok(Some(StagedInstallItem {
             file_name: file_name.to_owned(),
             display_name,
@@ -500,6 +533,15 @@ fn resolve_target_status(
     file_name: &str,
     seen_targets: &mut HashSet<(Game, String)>,
 ) -> (Option<PathBuf>, InstallItemStatus) {
+    if is_unsafe_target_file_name(file_name) {
+        return (
+            None,
+            InstallItemStatus::Blocked(format!(
+                "Refused: `{file_name}` is not a safe cross-platform filename."
+            )),
+        );
+    }
+
     let Some(dir) = target_dir else {
         return (
             None,
@@ -510,24 +552,120 @@ fn resolve_target_status(
         );
     };
 
-    let key = (game, file_name.to_ascii_lowercase());
-    let target_path = dir.join(file_name);
+    let key = (game, normalize_windows_name(file_name).to_ascii_lowercase());
+    let default_path = dir.join(file_name);
     if !seen_targets.insert(key) {
         return (
-            Some(target_path),
+            Some(default_path),
             InstallItemStatus::Blocked(format!(
                 "Duplicate filename `{file_name}` in this install batch."
             )),
         );
     }
 
-    let exists = target_path.exists() || existing_ci_match(dir, file_name).is_some();
-    let status = if exists {
-        InstallItemStatus::OverwriteExisting
+    let (target_path, status) = if default_path.exists() {
+        (default_path, InstallItemStatus::OverwriteExisting)
+    } else if let Some(ci_match) = existing_ci_match(dir, file_name) {
+        (ci_match, InstallItemStatus::OverwriteExisting)
     } else {
-        InstallItemStatus::Ready
+        (default_path, InstallItemStatus::Ready)
     };
     (Some(target_path), status)
+}
+
+fn staging_nonce(pid: u32, seq: u64) -> u64 {
+    let mut hasher = RandomState::new().build_hasher();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.write_u32(pid);
+    hasher.write_u64(seq);
+    hasher.write_u128(nanos);
+    hasher.finish()
+}
+
+fn should_skip_zip_entry_before_extract(file_name: &str, uncompressed_size: u64) -> bool {
+    if uncompressed_size < SBMonoHeader::SIZE as u64 {
+        return true;
+    }
+    let Some(ext) = Path::new(file_name).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "txt"
+            | "md"
+            | "rtf"
+            | "pdf"
+            | "doc"
+            | "docx"
+            | "htm"
+            | "html"
+            | "css"
+            | "js"
+            | "xml"
+            | "json"
+            | "csv"
+            | "log"
+            | "ini"
+            | "cfg"
+            | "url"
+            | "lnk"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "bmp"
+            | "tga"
+            | "tif"
+            | "tiff"
+            | "webp"
+            | "ico"
+            | "svg"
+            | "psd"
+            | "mp3"
+            | "wav"
+            | "ogg"
+            | "flac"
+            | "m4a"
+            | "aac"
+            | "wma"
+            | "mp4"
+            | "avi"
+            | "mov"
+            | "mkv"
+            | "wmv"
+            | "webm"
+            | "exe"
+            | "dll"
+            | "msi"
+            | "bat"
+            | "cmd"
+            | "sh"
+            | "so"
+            | "dylib"
+            | "dmg"
+            | "pkg"
+            | "zip"
+            | "rar"
+            | "7z"
+            | "gz"
+            | "tar"
+            | "bz2"
+            | "xz"
+            | "sit"
+            | "hqx"
+    )
+}
+
+fn is_unsafe_target_file_name(file_name: &str) -> bool {
+    file_name.is_empty()
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains(':')
+        || file_name.contains('\0')
+        || is_windows_reserved_name(file_name)
 }
 
 fn existing_ci_match(dir: &Path, file_name: &str) -> Option<PathBuf> {
@@ -542,22 +680,28 @@ fn existing_ci_match(dir: &Path, file_name: &str) -> Option<PathBuf> {
 }
 
 pub fn is_myth2_required_patch_name(name: &str) -> bool {
+    let normalized = normalize_windows_name(name);
     REQUIRED_PATCHES
         .iter()
-        .any(|patch| patch.eq_ignore_ascii_case(name))
+        .any(|patch| patch.eq_ignore_ascii_case(normalized))
 }
 
 pub fn is_tfl_stock_gor(name: &str) -> bool {
+    let normalized = normalize_windows_name(name);
     TFL_STOCK_GOR_FILES
         .iter()
-        .any(|stock| stock.eq_ignore_ascii_case(name))
+        .any(|stock| stock.eq_ignore_ascii_case(normalized))
 }
 
 pub fn is_protected_target_name(file_name: &str, target_game: Game) -> bool {
+    if is_unsafe_target_file_name(file_name) {
+        return true;
+    }
+    let normalized = normalize_windows_name(file_name);
     match target_game {
-        Game::Myth2 => is_myth2_required_patch_name(file_name),
-        Game::Tfl => is_tfl_stock_gor(file_name) || is_myth2_required_patch_name(file_name),
-        Game::Myth3 => file_name.eq_ignore_ascii_case(M3_PATCH_ARCHIVE),
+        Game::Myth2 => is_myth2_required_patch_name(normalized),
+        Game::Tfl => is_tfl_stock_gor(normalized) || is_myth2_required_patch_name(normalized),
+        Game::Myth3 => normalized.eq_ignore_ascii_case(M3_PATCH_ARCHIVE),
     }
 }
 
@@ -929,5 +1073,113 @@ mod tests {
             modal.items[0].target_path,
             Some(tfl_dir.join("plugins").join("TFL Detail Pack"))
         );
+    }
+
+    #[test]
+    fn case_insensitive_overwrite_replaces_existing_file_without_duplicate() {
+        let tmp = TempDir::new("ci-overwrite");
+        let m2_dir = tmp.0.join("myth2");
+        let plugins_dir = m2_dir.join("plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+
+        let existing = plugins_dir.join("ExistingMod");
+        fs::write(&existing, b"old-payload").unwrap();
+
+        let src_dir = tmp.0.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let incoming_bytes = build_monolith_bytes(TYPE_PLUGIN, "ExistingMod", true, &[]);
+        let incoming = src_dir.join("existingmod");
+        fs::write(&incoming, &incoming_bytes).unwrap();
+
+        let dirs = GameInstallDirs {
+            myth2: Some(&m2_dir),
+            tfl: None,
+            myth3: None,
+        };
+        let modal = InstallPreviewModal::inspect_sources(&[incoming], Game::Myth2, dirs);
+        assert_eq!(modal.items.len(), 1);
+        assert_eq!(modal.items[0].status, InstallItemStatus::OverwriteExisting);
+        assert_eq!(modal.items[0].target_path, Some(existing.clone()));
+
+        let outcome = modal.execute_install();
+        assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
+        assert_eq!(outcome.installed.len(), 1);
+
+        let dir_entries: Vec<String> = fs::read_dir(&plugins_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(dir_entries, vec!["ExistingMod"]);
+        assert_eq!(fs::read(&existing).unwrap(), incoming_bytes);
+    }
+
+    #[test]
+    fn staging_guard_creates_unique_private_directory() {
+        let g1 = StagingGuard::create().expect("create first staging dir");
+        let g2 = StagingGuard::create().expect("create second staging dir");
+        assert_ne!(g1.dir, g2.dir);
+        assert!(g1.dir.is_dir());
+        assert!(g2.dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&g1.dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let d1 = g1.dir.clone();
+        drop(g1);
+        assert!(!d1.exists());
+    }
+
+    #[test]
+    fn protected_names_strip_trailing_dots_spaces_and_reject_reserved_devices() {
+        assert!(is_protected_target_name("Patch 1.5.", Game::Myth2));
+        assert!(is_protected_target_name("Patch 1.5  ", Game::Myth2));
+        assert!(is_protected_target_name("Patch 1.5 . ", Game::Myth2));
+        assert!(is_protected_target_name("ffPatch.tag.", Game::Myth3));
+        assert!(is_protected_target_name("ffPatch.tag ", Game::Myth3));
+        assert!(is_protected_target_name("TAGS.GOR.", Game::Tfl));
+        assert!(is_protected_target_name("TAGS.GOR .", Game::Tfl));
+
+        for reserved in ["CON", "NUL.tag", "AUX", "PRN.gor", "COM1", "LPT9.tag"] {
+            assert!(
+                is_protected_target_name(reserved, Game::Myth2),
+                "expected {reserved} to be protected"
+            );
+            assert!(
+                is_protected_target_name(reserved, Game::Myth3),
+                "expected {reserved} to be protected"
+            );
+        }
+        assert!(!is_protected_target_name("WolfMod.tag", Game::Myth3));
+    }
+
+    #[test]
+    fn zip_skips_obvious_non_mod_entries_without_staging() {
+        let tmp = TempDir::new("skip-non-mod");
+        let m2_dir = tmp.0.join("myth2");
+        fs::create_dir_all(m2_dir.join("plugins")).unwrap();
+
+        let huge_image = vec![0xABu8; 4096];
+        let m2_mod = build_monolith_bytes(TYPE_PLUGIN, "RealMod", true, &[]);
+        let zip_bytes = build_zip(&[
+            ZipSpecEntry::stored("Pack/screenshot.png", &huge_image),
+            ZipSpecEntry::stored("Pack/readme.txt", b"tiny"),
+            ZipSpecEntry::deflated("Pack/RealMod", &m2_mod),
+        ]);
+        let zip_path = tmp.0.join("pack.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+
+        let dirs = GameInstallDirs {
+            myth2: Some(&m2_dir),
+            tfl: None,
+            myth3: None,
+        };
+        let modal = InstallPreviewModal::inspect_sources(&[zip_path], Game::Myth2, dirs);
+        assert!(modal.errors.is_empty(), "errors: {:?}", modal.errors);
+        assert_eq!(modal.items.len(), 1);
+        assert_eq!(modal.items[0].file_name, "RealMod");
+        assert_eq!(modal.skipped_files.len(), 2);
     }
 }

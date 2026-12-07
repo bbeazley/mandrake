@@ -310,18 +310,7 @@ impl M3PointShadowRenderer {
         if terrain_mesh.num_indices > 0 {
             pass.set_pipeline(&self.terrain_pipeline);
             pass.set_vertex_buffer(0, terrain_vb.slice(..));
-            pass.set_index_buffer(
-                terrain_mesh.index_buffer.slice(..),
-                wgpu::IndexFormat::Uint32,
-            );
-            for slot in 0..count {
-                for face in 0..POINT_SHADOW_FACES {
-                    PointLightShadowAtlas::set_face_viewport(&mut pass, slot, face);
-                    let offset = atlas.face_uniform_offset(slot, face);
-                    pass.set_bind_group(0, atlas.face_bind_group(), &[offset]);
-                    pass.draw_indexed(0..terrain_mesh.num_indices, 0, 0..1);
-                }
-            }
+            atlas.draw_terrain_shadow_chunks(&mut pass, selected, terrain_mesh);
         }
 
         let active_slots = &slot_draws[..slot_draws.len().min(count)];
@@ -1249,6 +1238,222 @@ mod tests {
         assert!(
             (restored - flat_lit).abs() < 6.0,
             "upload_disabled should restore ridge-shadowed terrain: restored={restored}, lit={flat_lit}"
+        );
+    }
+
+    #[test]
+    fn m3_point_shadow_large_offset_structure_beyond_legacy_margin_occludes() {
+        let Some((device, queue)) = headless_device() else {
+            return;
+        };
+
+        let width = 128u32;
+        let height = 128u32;
+        let config = RenderPipelineConfig {
+            width,
+            height,
+            target_format: wgpu::TextureFormat::Rgba8Unorm,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+
+        let mut terrain_renderer = TerrainRenderer::new(&device, &queue, &config);
+        let atlas = PointLightShadowAtlas::new(&device, &queue);
+        terrain_renderer.attach_point_shadow_atlas(&device, &atlas);
+
+        let dark_lightmap = [0u8, 0, 0, 255];
+        let detail_renderer = M3DetailRenderer::new(
+            &device,
+            &queue,
+            &terrain_renderer,
+            None,
+            (1, 1, &dark_lightmap),
+        );
+        let model_renderer = M3ModelRenderer::new(
+            &device,
+            &queue,
+            &terrain_renderer.uniform_bind_group_layout,
+            &config,
+        );
+        let point_shadow_renderer = M3PointShadowRenderer::new(
+            &device,
+            atlas.face_bind_group_layout(),
+            &model_renderer.texture_bind_group_layout,
+        );
+
+        let terrain_verts = [
+            TerrainVertex {
+                position: [-10.0, 0.0, -10.0],
+                uv: [0.0, 0.0],
+                cell_flags: 0,
+            },
+            TerrainVertex {
+                position: [-10.0, 0.0, 10.0],
+                uv: [0.0, 1.0],
+                cell_flags: 0,
+            },
+            TerrainVertex {
+                position: [10.0, 0.0, 10.0],
+                uv: [1.0, 1.0],
+                cell_flags: 0,
+            },
+            TerrainVertex {
+                position: [10.0, 0.0, -10.0],
+                uv: [1.0, 0.0],
+                cell_flags: 0,
+            },
+        ];
+        let terrain_mesh = TerrainMesh::from_raw(
+            &device,
+            "M3 Offset Wall Floor",
+            &terrain_verts,
+            &[0, 1, 2, 0, 2, 3],
+        );
+
+        let light_radius = 10.0f32;
+        let wall_origin_x = light_radius + 10.0;
+        let wall_local_shift_x = -(wall_origin_x - 3.0);
+        let (mut wall_verts, wall_indices) = build_box_mesh(0.5, 0.0, 3.0, 2.0);
+        for v in &mut wall_verts {
+            v.position[0] += wall_local_shift_x;
+        }
+        let wall_vb = model_renderer.upload_vertices(&device, &wall_verts);
+        let white_tex_bg =
+            model_renderer.create_texture_bind_group(&device, &queue, 1, 1, &[255, 255, 255, 255]);
+        let wall_part = model_renderer.upload_static_part_with_alpha(
+            &device,
+            &wall_indices,
+            white_tex_bg,
+            false,
+        );
+        let mut wall_inst_buf = M3InstanceBuffer::new(&device, 1, "M3 Offset Wall Instance");
+        wall_inst_buf.upload(
+            &device,
+            &queue,
+            &[M3ModelUniforms::from_matrix(translation_matrix(
+                wall_origin_x,
+                0.0,
+                0.0,
+            ))],
+        );
+        let wall_batches = [M3InstancedBatch {
+            part: &wall_part,
+            vertex_buffer: &wall_vb,
+            vertex_offset: 0,
+            instances: 0..1,
+        }];
+
+        let light = PointLight {
+            pos: [0.0, 1.5, 0.0, light_radius],
+            color: [1.0, 0.9, 0.7, 2.5],
+        };
+        let selected = select_shadowed_lights(
+            &[light],
+            [0.0, 0.0, 0.0],
+            MAX_SHADOWED_POINT_LIGHTS,
+            |_, _| 0.0,
+        );
+        detail_renderer.update_local_lights(&queue, &[light]);
+
+        let view = Mat4::look_at_rh([0.0, 18.0, 0.01], [0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+        let proj = Mat4::perspective_rh_zo(std::f32::consts::FRAC_PI_3, 1.0, 0.5, 64.0);
+        let view_proj = proj * view;
+        let scene_uniforms = SceneUniforms {
+            view_proj: view_proj.to_cols_array_2d(),
+            camera_pos: [0.0, 18.0, 0.01, 1.0],
+            ..SceneUniforms::default()
+        };
+        terrain_renderer.update_uniforms(&queue, &scene_uniforms);
+
+        atlas.prepare_lights(&queue, &selected);
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("M3 Offset Wall Color"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("M3 Offset Wall Depth"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut enc = device.create_command_encoder(&Default::default());
+        point_shadow_renderer.render_lights_per_slot(
+            &mut enc,
+            &atlas,
+            &selected,
+            &terrain_mesh,
+            &terrain_mesh.vertex_buffer,
+            &[M3PointShadowSlotDraws::static_only(
+                wall_inst_buf.buffer(),
+                &wall_batches,
+            )],
+        );
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("M3 Offset Wall Scene Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            detail_renderer.render_terrain(
+                &mut pass,
+                &terrain_renderer,
+                &terrain_mesh,
+                None,
+                &terrain_mesh.vertex_buffer,
+            );
+        }
+        queue.submit(Some(enc.finish()));
+        let pixels = readback_rgba(&device, &queue, &color_tex, width, height);
+
+        let (px_blocked, py_blocked) = world_to_pixel(&view_proj, [6.0, 0.0, 0.0], width, height);
+        let (px_lit, py_lit) = world_to_pixel(&view_proj, [-6.0, 0.0, 0.0], width, height);
+        let blocked = pixel_luma(&pixels, width, px_blocked, py_blocked);
+        let lit = pixel_luma(&pixels, width, px_lit, py_lit);
+        assert!(
+            lit > 100.0,
+            "unblocked terrain opposite large offset wall should be lit, got {lit}"
+        );
+        assert!(
+            blocked < lit * 0.2,
+            "large offset wall (origin at radius+10, geometry at x=3) must occlude terrain: blocked={blocked}, lit={lit}"
         );
     }
 }

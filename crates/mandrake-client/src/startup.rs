@@ -17,13 +17,14 @@ use mandrake_tag::{InterfaceColorTable, MeshConnectorList, MeshTag, TagArchive};
 use mandrake_view::camera::Camera;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use tracing::{info, warn};
 
 #[derive(Debug, Default)]
 pub(crate) struct LoadProgress {
     fraction: AtomicU16,
     name: Mutex<Option<Vec<u8>>>,
+    cancelled: AtomicBool,
 }
 
 impl LoadProgress {
@@ -46,6 +47,24 @@ impl LoadProgress {
     pub(crate) fn take_name(&self) -> Option<Vec<u8>> {
         self.name.lock().ok().and_then(|mut guard| guard.take())
     }
+
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) const LOAD_CANCELLED_MSG: &str = "map load cancelled";
+
+fn check_cancelled(progress: Option<&LoadProgress>) -> anyhow::Result<()> {
+    if progress.is_some_and(LoadProgress::is_cancelled) {
+        anyhow::bail!("{LOAD_CANCELLED_MSG}");
+    }
+    Ok(())
 }
 
 fn level_display_name(
@@ -197,6 +216,7 @@ pub(crate) fn start_level_with_progress(
     veterans: &[MonsterInitializer],
     progress: Option<&LoadProgress>,
 ) -> anyhow::Result<Startup> {
+    check_cancelled(progress)?;
     let film_bytes = match &args.replay {
         Some(replay_path) => {
             let replay_path = resolve_film_path(replay_path, &args.archive);
@@ -394,6 +414,7 @@ fn start_level_of(
     network: Option<mandrake_sim::net_game::NetRole>,
     progress: Option<&LoadProgress>,
 ) -> anyhow::Result<Startup> {
+    check_cancelled(progress)?;
     let replay_recording = if let Some(data) = &film_bytes {
         let rec = Recording::from_bytes(data)
             .map_err(|e| anyhow::anyhow!("Failed to parse replay file {:?}: {}", args.replay, e))?;
@@ -462,6 +483,7 @@ fn start_level_of(
     };
     info!("Target mesh: {}", mesh_query);
 
+    check_cancelled(progress)?;
     MODEL_ARCHIVES.get_or_init(|| open_model_archives(&args.archive));
     let metaserver = args.metaserver_plugin.as_deref();
     let LoadedMap {
@@ -489,6 +511,7 @@ fn start_level_of(
         ));
         progress.set_fraction(8);
     }
+    check_cancelled(progress)?;
     VIEW_BARS.init(
         || {
             crate::region_view::open_view_bars_with_metaserver(
@@ -559,6 +582,7 @@ fn start_level_of(
         warn!("No landscape texture found; rendering with untextured fallback pipeline");
     }
 
+    check_cancelled(progress)?;
     let mut game = {
         let film_params = film_bytes.as_deref().and_then(GameParameters::from_film);
         if film_bytes.is_some() && args.seed.is_some() {
@@ -644,6 +668,7 @@ fn start_level_of(
             Some(e) => format!("stopped at load ({e})"),
         }
     );
+    check_cancelled(progress)?;
     {
         let archives: Vec<&TagArchive> = large_archive
             .iter()
@@ -660,6 +685,7 @@ fn start_level_of(
         game.sim.set_combat_definitions(defs);
     }
 
+    check_cancelled(progress)?;
     let interface_colors = crate::interface_setup::load_interface_colors_with_metaserver(
         &args.archive,
         &[Some(&archive), large_archive.as_ref()],
@@ -695,6 +721,7 @@ fn start_level_of(
         )));
     }
 
+    check_cancelled(progress)?;
     if let Some(progress) = progress {
         progress.set_fraction(20);
     }
@@ -1118,5 +1145,30 @@ mod tests {
                 )]
             );
         }
+    }
+
+    #[test]
+    fn load_progress_cancel_aborts_start_level_before_io() {
+        let args = Args::try_parse_from([
+            "mandrake",
+            "--archive",
+            "/nonexistent/tags/small install",
+            "--play",
+            "le3e",
+        ])
+        .unwrap();
+        let progress = LoadProgress::default();
+        assert!(!progress.is_cancelled());
+        progress.cancel();
+        assert!(progress.is_cancelled());
+        let err = start_level_with_progress(
+            &args,
+            crate::interface_config::InterfaceConfig::defaults(),
+            &[],
+            Some(&progress),
+        )
+        .err()
+        .expect("cancelled load must fail immediately");
+        assert!(err.to_string().contains(LOAD_CANCELLED_MSG), "{err}");
     }
 }

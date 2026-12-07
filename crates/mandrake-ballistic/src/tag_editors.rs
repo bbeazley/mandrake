@@ -1,5 +1,7 @@
+use std::ops::{Deref, DerefMut};
+
 use anyhow::Result;
-use egui::{ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
+use egui::{Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
 use mandrake_common::FourCC;
 use mandrake_tag::m3::{
     GlliTag, GrspTag, LoliTag, M3AmsoTag, M3MediTag, M3TempTag, M3TextTag, M3WindTag,
@@ -16,9 +18,28 @@ use crate::txst_editor::{TxstEditorState, TxstUiAction};
 pub mod gameplay_editors;
 
 pub use gameplay_editors::{
-    LpgrEditorState, MonsterEditorState, ProjectileEditorState, ProjectileGroupEditorState,
-    SceneryEditorState, TagEditUndo, UnitEditorState,
+    EditableTagBuffer, LpgrEditorState, MonsterEditorState, ProjectileEditorState,
+    ProjectileGroupEditorState, SceneryEditorState, TagEditUndo, UnitEditorState,
 };
+
+macro_rules! impl_buffered_editor_deref {
+    ($editor:ty => $tag:ty) => {
+        impl Deref for $editor {
+            type Target = EditableTagBuffer<$tag>;
+
+            fn deref(&self) -> &Self::Target {
+                &self.buf
+            }
+        }
+
+        impl DerefMut for $editor {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.buf
+            }
+        }
+    };
+}
+pub(crate) use impl_buffered_editor_deref;
 
 const FIXED_ONE: f32 = 65536.0;
 const SHORT_FIXED_ONE: f32 = 256.0;
@@ -46,7 +67,7 @@ pub const AMSO_SOUND_LABELS: &[&str] = &[
     "Extra Sound 6",
 ];
 
-fn rgb16_to_f32(c: [u16; 3]) -> [f32; 3] {
+pub(crate) fn rgb16_to_f32(c: [u16; 3]) -> [f32; 3] {
     [
         f32::from(c[0]) / 65535.0,
         f32::from(c[1]) / 65535.0,
@@ -54,12 +75,33 @@ fn rgb16_to_f32(c: [u16; 3]) -> [f32; 3] {
     ]
 }
 
-fn f32_to_rgb16(c: [f32; 3]) -> [u16; 3] {
+pub(crate) fn f32_to_rgb16(c: [f32; 3]) -> [u16; 3] {
     [
         (c[0].clamp(0.0, 1.0) * 65535.0).round() as u16,
         (c[1].clamp(0.0, 1.0) * 65535.0).round() as u16,
         (c[2].clamp(0.0, 1.0) * 65535.0).round() as u16,
     ]
+}
+
+pub(crate) fn rgb16_to_srgb(c: [u16; 3]) -> [u8; 3] {
+    [(c[0] >> 8) as u8, (c[1] >> 8) as u8, (c[2] >> 8) as u8]
+}
+
+pub(crate) fn srgb_to_rgb16(c: [u8; 3]) -> [u16; 3] {
+    [
+        u16::from(c[0]) * 257,
+        u16::from(c[1]) * 257,
+        u16::from(c[2]) * 257,
+    ]
+}
+
+pub(crate) fn rgb16_to_color32(c: [u16; 3]) -> Color32 {
+    let [r, g, b] = rgb16_to_srgb(c);
+    Color32::from_rgb(r, g, b)
+}
+
+pub(crate) fn rgb16_hex_string(c: [u16; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", c[0] >> 8, c[1] >> 8, c[2] >> 8)
 }
 
 fn vec3_normalize(v: [f32; 3]) -> [f32; 3] {
@@ -186,6 +228,7 @@ pub enum TagEditorAction {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct EditorBarClicks {
+    pub apply_clicked: bool,
     pub undo: bool,
     pub redo: bool,
 }
@@ -197,7 +240,6 @@ pub(crate) fn render_editor_bar_with_undo(
     undo_len: usize,
     redo_len: usize,
     actions: &mut Vec<TagEditorAction>,
-    on_apply: impl FnOnce() -> Result<(Vec<u8>, String)>,
 ) -> EditorBarClicks {
     let palette = BallisticPalette::for_ui(ui);
     let mut clicks = EditorBarClicks::default();
@@ -233,10 +275,7 @@ pub(crate) fn render_editor_bar_with_undo(
                 egui::Button::new("Apply")
             };
             if ui.add_enabled(dirty, apply_btn).clicked() {
-                match on_apply() {
-                    Ok((bytes, status)) => actions.push(TagEditorAction::Apply { bytes, status }),
-                    Err(e) => actions.push(TagEditorAction::Error(format!("{e}"))),
-                }
+                clicks.apply_clicked = true;
             }
             if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
                 actions.push(TagEditorAction::Revert);
@@ -278,29 +317,31 @@ pub(crate) fn render_editor_bar_with_undo(
 }
 
 pub struct GlliEditorState {
-    pub glli: GlliTag,
-    pub undo: TagEditUndo<GlliTag>,
-    pub dirty: bool,
+    pub buf: EditableTagBuffer<GlliTag>,
     sphere_tex: Option<TextureHandle>,
     sphere_rev: u64,
     rev: u64,
 }
 
+impl_buffered_editor_deref!(GlliEditorState => GlliTag);
+
 impl GlliEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let glli = GlliTag::from_bytes(data)?;
         Ok(Self {
-            glli: GlliTag::from_bytes(data)?,
-            undo: TagEditUndo::default(),
-            dirty: false,
+            buf: EditableTagBuffer::new(glli),
             sphere_tex: None,
             sphere_rev: 0,
             rev: 1,
         })
     }
 
+    pub fn to_bytes_result(&self) -> Result<Vec<u8>> {
+        Ok(self.buf.value.to_bytes())
+    }
+
     pub fn undo(&mut self) -> bool {
-        if self.undo.undo(&mut self.glli) {
-            self.dirty = true;
+        if self.buf.undo() {
             self.rev = self.rev.wrapping_add(1);
             true
         } else {
@@ -309,8 +350,7 @@ impl GlliEditorState {
     }
 
     pub fn redo(&mut self) -> bool {
-        if self.undo.redo(&mut self.glli) {
-            self.dirty = true;
+        if self.buf.redo() {
             self.rev = self.rev.wrapping_add(1);
             true
         } else {
@@ -320,35 +360,20 @@ impl GlliEditorState {
 
     fn build_sphere_preview(&self) -> ColorImage {
         const SIZE: usize = 96;
-        let amb = rgb16_to_f32([
-            self.glli.colors[0][0],
-            self.glli.colors[0][1],
-            self.glli.colors[0][2],
-        ]);
-        let sky = rgb16_to_f32([
-            self.glli.colors[1][0],
-            self.glli.colors[1][1],
-            self.glli.colors[1][2],
-        ]);
-        let key = rgb16_to_f32([
-            self.glli.colors[2][0],
-            self.glli.colors[2][1],
-            self.glli.colors[2][2],
-        ]);
-        let fill = rgb16_to_f32([
-            self.glli.colors[3][0],
-            self.glli.colors[3][1],
-            self.glli.colors[3][2],
-        ]);
+        let glli = &self.buf.value;
+        let amb = rgb16_to_f32([glli.colors[0][0], glli.colors[0][1], glli.colors[0][2]]);
+        let sky = rgb16_to_f32([glli.colors[1][0], glli.colors[1][1], glli.colors[1][2]]);
+        let key = rgb16_to_f32([glli.colors[2][0], glli.colors[2][1], glli.colors[2][2]]);
+        let fill = rgb16_to_f32([glli.colors[3][0], glli.colors[3][1], glli.colors[3][2]]);
         let kd = vec3_normalize([
-            self.glli.vectors[0] as f32 / FIXED_ONE,
-            self.glli.vectors[1] as f32 / FIXED_ONE,
-            self.glli.vectors[2] as f32 / FIXED_ONE,
+            glli.vectors[0] as f32 / FIXED_ONE,
+            glli.vectors[1] as f32 / FIXED_ONE,
+            glli.vectors[2] as f32 / FIXED_ONE,
         ]);
         let fd = vec3_normalize([
-            self.glli.vectors[3] as f32 / FIXED_ONE,
-            self.glli.vectors[4] as f32 / FIXED_ONE,
-            self.glli.vectors[5] as f32 / FIXED_ONE,
+            glli.vectors[3] as f32 / FIXED_ONE,
+            glli.vectors[4] as f32 / FIXED_ONE,
+            glli.vectors[5] as f32 / FIXED_ONE,
         ]);
         let mut rgba = vec![0u8; SIZE * SIZE * 4];
         for y in 0..SIZE {
@@ -384,23 +409,12 @@ impl GlliEditorState {
         read_only: bool,
         actions: &mut Vec<TagEditorAction>,
     ) {
-        let glli_clone = self.glli.clone();
-        let bar = render_editor_bar_with_undo(
-            ui,
-            read_only,
-            self.dirty,
-            self.undo.undo_len(),
-            self.undo.redo_len(),
-            actions,
-            || Ok((glli_clone.to_bytes(), format!("Saved glli {key}"))),
-        );
-        if bar.undo {
-            self.undo();
+        if self.buf.render_bar(ui, read_only, actions, |glli| {
+            Ok((glli.to_bytes(), format!("Saved glli {key}")))
+        }) {
+            self.rev = self.rev.wrapping_add(1);
         }
-        if bar.redo {
-            self.redo();
-        }
-        let before = self.glli.clone();
+        let before = self.buf.value.clone();
 
         if self.sphere_rev != self.rev {
             let img = self.build_sphere_preview();
@@ -430,15 +444,15 @@ impl GlliEditorState {
                             for (i, label) in labels.iter().enumerate() {
                                 ui.label(*label);
                                 let mut rgb = rgb16_to_f32([
-                                    self.glli.colors[i][0],
-                                    self.glli.colors[i][1],
-                                    self.glli.colors[i][2],
+                                    self.buf.value.colors[i][0],
+                                    self.buf.value.colors[i][1],
+                                    self.buf.value.colors[i][2],
                                 ]);
                                 if ui.color_edit_button_rgb(&mut rgb).changed() {
                                     let out = f32_to_rgb16(rgb);
-                                    self.glli.colors[i][0] = out[0];
-                                    self.glli.colors[i][1] = out[1];
-                                    self.glli.colors[i][2] = out[2];
+                                    self.buf.value.colors[i][0] = out[0];
+                                    self.buf.value.colors[i][1] = out[1];
+                                    self.buf.value.colors[i][2] = out[2];
                                     changed = true;
                                 }
                                 ui.end_row();
@@ -470,9 +484,9 @@ impl GlliEditorState {
             for (title, base) in vec_specs {
                 ui.label(RichText::new(title).strong());
                 let mut v = [
-                    self.glli.vectors[base] as f32 / FIXED_ONE,
-                    self.glli.vectors[base + 1] as f32 / FIXED_ONE,
-                    self.glli.vectors[base + 2] as f32 / FIXED_ONE,
+                    self.buf.value.vectors[base] as f32 / FIXED_ONE,
+                    self.buf.value.vectors[base + 1] as f32 / FIXED_ONE,
+                    self.buf.value.vectors[base + 2] as f32 / FIXED_ONE,
                 ];
                 let (mut az, mut el) = dir_to_az_el_deg(v);
                 let mut vec_changed = false;
@@ -513,7 +527,7 @@ impl GlliEditorState {
                 }
                 if vec_changed {
                     for c in 0..3 {
-                        self.glli.vectors[base + c] = (v[c] * FIXED_ONE).round() as i32;
+                        self.buf.value.vectors[base + c] = (v[c] * FIXED_ONE).round() as i32;
                     }
                     changed = true;
                 }
@@ -530,46 +544,30 @@ impl GlliEditorState {
             }
         });
 
+        self.buf.record_with_ui(ui.ctx(), before);
         if changed {
-            self.undo.record(before, &self.glli);
-            self.dirty = true;
             self.rev = self.rev.wrapping_add(1);
         }
     }
 }
 
 pub struct LoliEditorState {
-    pub fields: LoliFields,
-    pub undo: TagEditUndo<LoliFields>,
-    pub dirty: bool,
+    pub buf: EditableTagBuffer<LoliFields>,
 }
+
+impl_buffered_editor_deref!(LoliEditorState => LoliFields);
 
 impl LoliEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let tag = LoliTag::from_bytes(data)?;
+        let fields = LoliFields::from_tag(&tag);
         Ok(Self {
-            fields: LoliFields::from_tag(&tag),
-            undo: TagEditUndo::default(),
-            dirty: false,
+            buf: EditableTagBuffer::new(fields),
         })
     }
 
-    pub fn undo(&mut self) -> bool {
-        if self.undo.undo(&mut self.fields) {
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn redo(&mut self) -> bool {
-        if self.undo.redo(&mut self.fields) {
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
+    pub fn to_bytes_result(&self) -> Result<Vec<u8>> {
+        Ok(self.buf.value.to_tag().to_bytes())
     }
 
     pub fn render_ui(
@@ -579,77 +577,52 @@ impl LoliEditorState {
         read_only: bool,
         actions: &mut Vec<TagEditorAction>,
     ) {
-        let serialized = self.fields.to_tag().to_bytes();
-        let bar = render_editor_bar_with_undo(
-            ui,
-            read_only,
-            self.dirty,
-            self.undo.undo_len(),
-            self.undo.redo_len(),
-            actions,
-            || Ok((serialized, format!("Saved loli {key}"))),
-        );
-        if bar.undo {
-            self.undo();
-        }
-        if bar.redo {
-            self.redo();
-        }
-        let before = self.fields.clone();
+        self.buf.render_bar(ui, read_only, actions, |fields| {
+            Ok((fields.to_tag().to_bytes(), format!("Saved loli {key}")))
+        });
+        let before = self.buf.value.clone();
 
-        let mut changed = false;
         ui.add_enabled_ui(!read_only, |ui| {
+            let fields = &mut self.buf.value;
             egui::Grid::new(("loli_grid", key.id.0))
                 .num_columns(2)
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
                     ui.label("Flags");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.fields.flags))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut fields.flags));
                     ui.end_row();
 
                     ui.label("Radius (WU)");
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut self.fields.radius_wu)
-                                .speed(0.1)
-                                .range(0.0..=256.0),
-                        )
-                        .changed();
+                    ui.add(
+                        egui::DragValue::new(&mut fields.radius_wu)
+                            .speed(0.1)
+                            .range(0.0..=256.0),
+                    );
                     ui.end_row();
 
                     ui.label("Fade In (ticks)");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.fields.fade_in_ticks))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut fields.fade_in_ticks));
                     ui.end_row();
 
                     ui.label("Sustain (ticks, -1 = forever)");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.fields.sustain_ticks))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut fields.sustain_ticks));
                     ui.end_row();
 
                     ui.label("Fade Out (ticks)");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.fields.fade_out_ticks))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut fields.fade_out_ticks));
                     ui.end_row();
 
                     ui.label("Color A (Dim)");
-                    let mut dim = rgb16_to_f32(self.fields.dim_color);
+                    let mut dim = rgb16_to_f32(fields.dim_color);
                     if ui.color_edit_button_rgb(&mut dim).changed() {
-                        self.fields.dim_color = f32_to_rgb16(dim);
-                        changed = true;
+                        fields.dim_color = f32_to_rgb16(dim);
                     }
                     ui.end_row();
 
                     ui.label("Color B (Bright)");
-                    let mut bright = rgb16_to_f32(self.fields.bright_color);
+                    let mut bright = rgb16_to_f32(fields.bright_color);
                     if ui.color_edit_button_rgb(&mut bright).changed() {
-                        self.fields.bright_color = f32_to_rgb16(bright);
-                        changed = true;
+                        fields.bright_color = f32_to_rgb16(bright);
                     }
                     ui.end_row();
                 });
@@ -660,7 +633,7 @@ impl LoliEditorState {
                 .num_columns(4)
                 .spacing([10.0, 6.0])
                 .show(ui, |ui| {
-                    let mut f0_deg = f32::from(self.fields.flicker_speed_0) * ANGLE_DEG_SCALE;
+                    let mut f0_deg = f32::from(fields.flicker_speed_0) * ANGLE_DEG_SCALE;
                     ui.label("Wave 0 Speed (deg/tick)");
                     if ui
                         .add(
@@ -670,17 +643,14 @@ impl LoliEditorState {
                         )
                         .changed()
                     {
-                        self.fields.flicker_speed_0 =
+                        fields.flicker_speed_0 =
                             (f0_deg / ANGLE_DEG_SCALE).round().clamp(0.0, 65535.0) as u16;
-                        changed = true;
                     }
                     ui.label("Amplitude 0");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.fields.flicker_amplitude_0))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut fields.flicker_amplitude_0));
                     ui.end_row();
 
-                    let mut f1_deg = f32::from(self.fields.flicker_speed_1) * ANGLE_DEG_SCALE;
+                    let mut f1_deg = f32::from(fields.flicker_speed_1) * ANGLE_DEG_SCALE;
                     ui.label("Wave 1 Speed (deg/tick)");
                     if ui
                         .add(
@@ -690,14 +660,11 @@ impl LoliEditorState {
                         )
                         .changed()
                     {
-                        self.fields.flicker_speed_1 =
+                        fields.flicker_speed_1 =
                             (f1_deg / ANGLE_DEG_SCALE).round().clamp(0.0, 65535.0) as u16;
-                        changed = true;
                     }
                     ui.label("Amplitude 1");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.fields.flicker_amplitude_1))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut fields.flicker_amplitude_1));
                     ui.end_row();
                 });
 
@@ -709,39 +676,31 @@ impl LoliEditorState {
                 .show(ui, |ui| {
                     for (axis, name) in ["X", "Y", "Z"].iter().enumerate() {
                         ui.label(format!("{name} Amplitude (WU)"));
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut self.fields.jitter_size_wu[axis])
-                                    .speed(0.02)
-                                    .range(-63.0..=63.0),
-                            )
-                            .changed();
+                        ui.add(
+                            egui::DragValue::new(&mut fields.jitter_size_wu[axis])
+                                .speed(0.02)
+                                .range(-63.0..=63.0),
+                        );
                         ui.label(format!("{name} Speed (deg/tick)"));
-                        let mut deg = f32::from(self.fields.jitter_speed[axis]) * ANGLE_DEG_SCALE;
+                        let mut deg = f32::from(fields.jitter_speed[axis]) * ANGLE_DEG_SCALE;
                         if ui
                             .add(egui::DragValue::new(&mut deg).speed(0.5).range(0.0..=360.0))
                             .changed()
                         {
-                            self.fields.jitter_speed[axis] =
+                            fields.jitter_speed[axis] =
                                 (deg / ANGLE_DEG_SCALE).round().clamp(0.0, 65535.0) as u16;
-                            changed = true;
                         }
                         ui.end_row();
                     }
                 });
         });
 
-        if changed {
-            self.undo.record(before, &self.fields);
-            self.dirty = true;
-        }
+        self.buf.record_with_ui(ui.ctx(), before);
     }
 }
 
 pub struct GrspEditorState {
-    pub grsp: GrspTag,
-    pub undo: TagEditUndo<GrspTag>,
-    pub dirty: bool,
+    pub buf: EditableTagBuffer<GrspTag>,
     pub mask_quality: u8,
     mask_textures: [Option<TextureHandle>; 4],
     mask_dims: [Option<(u16, u16)>; 4],
@@ -749,12 +708,13 @@ pub struct GrspEditorState {
     slot_revs: [u64; 4],
 }
 
+impl_buffered_editor_deref!(GrspEditorState => GrspTag);
+
 impl GrspEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let grsp = GrspTag::from_bytes(data)?;
         Ok(Self {
-            grsp: GrspTag::from_bytes(data)?,
-            undo: TagEditUndo::default(),
-            dirty: false,
+            buf: EditableTagBuffer::new(grsp),
             mask_quality: 85,
             mask_textures: [None, None, None, None],
             mask_dims: [None; 4],
@@ -763,9 +723,12 @@ impl GrspEditorState {
         })
     }
 
+    pub fn to_bytes_result(&self) -> Result<Vec<u8>> {
+        Ok(self.buf.value.to_bytes()?)
+    }
+
     pub fn undo(&mut self) -> bool {
-        if self.undo.undo(&mut self.grsp) {
-            self.dirty = true;
+        if self.buf.undo() {
             for r in &mut self.slot_revs {
                 *r = r.wrapping_add(1);
             }
@@ -776,8 +739,7 @@ impl GrspEditorState {
     }
 
     pub fn redo(&mut self) -> bool {
-        if self.undo.redo(&mut self.grsp) {
-            self.dirty = true;
+        if self.buf.redo() {
             for r in &mut self.slot_revs {
                 *r = r.wrapping_add(1);
             }
@@ -795,24 +757,22 @@ impl GrspEditorState {
         luma: &[u8],
         filename: String,
     ) -> Result<()> {
-        let before = self.grsp.clone();
-        if let Some(slot) = self.grsp.slots.get_mut(slot_idx) {
+        let before = self.buf.value.clone();
+        if let Some(slot) = self.buf.value.slots.get_mut(slot_idx) {
             slot.set_density_mask_luma(width, height, luma, self.mask_quality)?;
             slot.mask_filename = filename;
-            self.undo.record(before, &self.grsp);
-            self.dirty = true;
+            self.buf.record_discrete(before);
             self.slot_revs[slot_idx] = self.slot_revs[slot_idx].wrapping_add(1);
         }
         Ok(())
     }
 
     pub fn clear_slot_mask(&mut self, slot_idx: usize) {
-        let before = self.grsp.clone();
-        if let Some(slot) = self.grsp.slots.get_mut(slot_idx) {
+        let before = self.buf.value.clone();
+        if let Some(slot) = self.buf.value.slots.get_mut(slot_idx) {
             slot.mask_jfif.clear();
             slot.mask_filename.clear();
-            self.undo.record(before, &self.grsp);
-            self.dirty = true;
+            self.buf.record_discrete(before);
             self.slot_revs[slot_idx] = self.slot_revs[slot_idx].wrapping_add(1);
         }
     }
@@ -824,7 +784,7 @@ impl GrspEditorState {
         self.mask_revs[idx] = self.slot_revs[idx];
         self.mask_textures[idx] = None;
         self.mask_dims[idx] = None;
-        if let Ok(Some(decoded)) = self.grsp.slots[idx].decode_density_mask() {
+        if let Ok(Some(decoded)) = self.buf.value.slots[idx].decode_density_mask() {
             let mut rgba = Vec::with_capacity(decoded.pixels.len() * 4);
             for v in decoded.pixels {
                 rgba.extend_from_slice(&[v, v, v, 255]);
@@ -852,23 +812,19 @@ impl GrspEditorState {
         read_only: bool,
         actions: &mut Vec<TagEditorAction>,
     ) {
-        let grsp_clone = self.grsp.clone();
-        let bar = render_editor_bar_with_undo(
-            ui,
-            read_only,
-            self.dirty,
-            self.undo.undo_len(),
-            self.undo.redo_len(),
-            actions,
-            || Ok((grsp_clone.to_bytes()?, format!("Saved grsp {key}"))),
-        );
-        if bar.undo {
-            self.undo();
+        if self.buf.render_bar(ui, read_only, actions, |grsp| {
+            Ok((grsp.to_bytes()?, format!("Saved grsp {key}")))
+        }) {
+            for r in &mut self.slot_revs {
+                *r = r.wrapping_add(1);
+            }
         }
-        if bar.redo {
-            self.redo();
-        }
-        let before = self.grsp.clone();
+
+        let before_slots: [(Option<FourCC>, u16); 4] = std::array::from_fn(|i| {
+            let s = &self.buf.value.slots[i];
+            (s.sprite_or_model_tag, s.density)
+        });
+        let mut clear_mask_slot: Option<usize> = None;
 
         ui.horizontal(|ui| {
             ui.label("Mask JPEG Quality");
@@ -877,7 +833,6 @@ impl GrspEditorState {
         ui.add_space(6.0);
 
         let ctx = ui.ctx().clone();
-        let mut changed = false;
         for idx in 0..4 {
             self.ensure_slot_preview(&ctx, key, idx);
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -888,11 +843,11 @@ impl GrspEditorState {
                             .num_columns(2)
                             .spacing([10.0, 6.0])
                             .show(ui, |ui| {
-                                changed |= render_tag_picker(
+                                render_tag_picker(
                                     ui,
                                     &format!("grsp_{}_{idx}", key.id),
                                     "Sprite / Model (spri / skmd)",
-                                    &mut self.grsp.slots[idx].sprite_or_model_tag,
+                                    &mut self.buf.value.slots[idx].sprite_or_model_tag,
                                     &[FourCC(*b"spri"), FourCC(*b"skmd")],
                                     project,
                                     catalog,
@@ -902,12 +857,10 @@ impl GrspEditorState {
 
                                 ui.label("Density");
                                 ui.add_enabled_ui(!read_only, |ui| {
-                                    changed |= ui
-                                        .add(egui::Slider::new(
-                                            &mut self.grsp.slots[idx].density,
-                                            0..=65535,
-                                        ))
-                                        .changed();
+                                    ui.add(egui::Slider::new(
+                                        &mut self.buf.value.slots[idx].density,
+                                        0..=65535,
+                                    ));
                                 });
                                 ui.end_row();
                             });
@@ -921,23 +874,23 @@ impl GrspEditorState {
                             }
                             if ui
                                 .add_enabled(
-                                    !read_only && !self.grsp.slots[idx].mask_jfif.is_empty(),
+                                    !read_only && !self.buf.value.slots[idx].mask_jfif.is_empty(),
                                     egui::Button::new("Clear Mask"),
                                 )
                                 .clicked()
                             {
-                                self.clear_slot_mask(idx);
+                                clear_mask_slot = Some(idx);
                             }
-                            let mask_info = if self.grsp.slots[idx].mask_jfif.is_empty() {
+                            let mask_info = if self.buf.value.slots[idx].mask_jfif.is_empty() {
                                 "No mask".to_owned()
                             } else if let Some((w, h)) = self.mask_dims[idx] {
                                 format!(
                                     "{} ({w}x{h}, {} B)",
-                                    self.grsp.slots[idx].mask_filename,
-                                    self.grsp.slots[idx].mask_jfif.len()
+                                    self.buf.value.slots[idx].mask_filename,
+                                    self.buf.value.slots[idx].mask_jfif.len()
                                 )
                             } else {
-                                format!("{} B", self.grsp.slots[idx].mask_jfif.len())
+                                format!("{} B", self.buf.value.slots[idx].mask_jfif.len())
                             };
                             ui.label(RichText::new(mask_info).small());
                         });
@@ -955,44 +908,42 @@ impl GrspEditorState {
             ui.add_space(4.0);
         }
 
-        if changed {
-            self.undo.record(before, &self.grsp);
-            self.dirty = true;
+        let slots_changed = (0..4).any(|i| {
+            let s = &self.buf.value.slots[i];
+            (s.sprite_or_model_tag, s.density) != before_slots[i]
+        });
+        if slots_changed {
+            let mut before = self.buf.value.clone();
+            for (i, (tag, density)) in before_slots.into_iter().enumerate() {
+                before.slots[i].sprite_or_model_tag = tag;
+                before.slots[i].density = density;
+            }
+            self.buf.record_with_ui(ui.ctx(), before);
+        } else {
+            self.buf.record_unchanged_with_ui(ui.ctx());
+        }
+        if let Some(idx) = clear_mask_slot {
+            self.clear_slot_mask(idx);
         }
     }
 }
 
 pub struct MediEditorState {
-    pub medi: M3MediTag,
-    pub undo: TagEditUndo<M3MediTag>,
-    pub dirty: bool,
+    pub buf: EditableTagBuffer<M3MediTag>,
 }
+
+impl_buffered_editor_deref!(MediEditorState => M3MediTag);
 
 impl MediEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let medi = M3MediTag::from_bytes(data)?;
         Ok(Self {
-            medi: M3MediTag::from_bytes(data)?,
-            undo: TagEditUndo::default(),
-            dirty: false,
+            buf: EditableTagBuffer::new(medi),
         })
     }
 
-    pub fn undo(&mut self) -> bool {
-        if self.undo.undo(&mut self.medi) {
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn redo(&mut self) -> bool {
-        if self.undo.redo(&mut self.medi) {
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
+    pub fn to_bytes_result(&self) -> Result<Vec<u8>> {
+        Ok(self.buf.value.to_bytes())
     }
 
     pub fn render_ui(
@@ -1004,34 +955,20 @@ impl MediEditorState {
         read_only: bool,
         actions: &mut Vec<TagEditorAction>,
     ) {
-        let medi_clone = self.medi.clone();
-        let bar = render_editor_bar_with_undo(
-            ui,
-            read_only,
-            self.dirty,
-            self.undo.undo_len(),
-            self.undo.redo_len(),
-            actions,
-            || Ok((medi_clone.to_bytes(), format!("Saved medi {key}"))),
-        );
-        if bar.undo {
-            self.undo();
-        }
-        if bar.redo {
-            self.redo();
-        }
-        let before = self.medi.clone();
+        self.buf.render_bar(ui, read_only, actions, |medi| {
+            Ok((medi.to_bytes(), format!("Saved medi {key}")))
+        });
+        let before = self.buf.value.clone();
+        let medi = &mut self.buf.value;
 
-        let mut changed = false;
         ui.add_enabled_ui(!read_only, |ui| {
-            let mut no_reflect = (self.medi.flags & MEDI_FLAG_DOES_NOT_REFLECT) != 0;
+            let mut no_reflect = (medi.flags & MEDI_FLAG_DOES_NOT_REFLECT) != 0;
             if ui.checkbox(&mut no_reflect, "Does Not Reflect").changed() {
                 if no_reflect {
-                    self.medi.flags |= MEDI_FLAG_DOES_NOT_REFLECT;
+                    medi.flags |= MEDI_FLAG_DOES_NOT_REFLECT;
                 } else {
-                    self.medi.flags &= !MEDI_FLAG_DOES_NOT_REFLECT;
+                    medi.flags &= !MEDI_FLAG_DOES_NOT_REFLECT;
                 }
-                changed = true;
             }
         });
 
@@ -1039,22 +976,22 @@ impl MediEditorState {
             .num_columns(2)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                changed |= render_tag_picker(
+                render_tag_picker(
                     ui,
                     &format!("medi_txst_{}", key.id),
                     "Surface Texture Stack (txst)",
-                    &mut self.medi.texture_stack,
+                    &mut medi.texture_stack,
                     &[FourCC(*b"txst")],
                     project,
                     catalog,
                     read_only,
                 );
                 ui.end_row();
-                changed |= render_tag_picker(
+                render_tag_picker(
                     ui,
                     &format!("medi_lpgr_{}", key.id),
                     "Surface Effect (lpgr)",
-                    &mut self.medi.surface_effect_lpgr,
+                    &mut medi.surface_effect_lpgr,
                     &[FourCC(*b"lpgr")],
                     project,
                     catalog,
@@ -1071,14 +1008,12 @@ impl MediEditorState {
                 .spacing([10.0, 5.0])
                 .show(ui, |ui| {
                     ui.label("Reflection Tint Color");
-                    let mut tint = rgb16_to_f32(self.medi.reflection_tint_color);
+                    let mut tint = rgb16_to_f32(medi.reflection_tint_color);
                     if ui.color_edit_button_rgb(&mut tint).changed() {
-                        self.medi.reflection_tint_color = f32_to_rgb16(tint);
-                        changed = true;
+                        medi.reflection_tint_color = f32_to_rgb16(tint);
                     }
                     ui.label("Tint Fraction");
-                    let mut tint_f =
-                        f32::from(self.medi.reflection_tint_fraction) / SHORT_FIXED_ONE;
+                    let mut tint_f = f32::from(medi.reflection_tint_fraction) / SHORT_FIXED_ONE;
                     if ui
                         .add(
                             egui::DragValue::new(&mut tint_f)
@@ -1087,62 +1022,40 @@ impl MediEditorState {
                         )
                         .changed()
                     {
-                        self.medi.reflection_tint_fraction =
-                            (tint_f * SHORT_FIXED_ONE).round() as i16;
-                        changed = true;
+                        medi.reflection_tint_fraction = (tint_f * SHORT_FIXED_ONE).round() as i16;
                     }
                     ui.end_row();
 
                     ui.label("Reflection Transparency");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.medi.reflection_transparency))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut medi.reflection_transparency));
                     ui.label("Surface Effect Density");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.medi.surface_effect_density))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut medi.surface_effect_density));
                     ui.end_row();
 
                     ui.label("Min Opacity");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.medi.min_opacity))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut medi.min_opacity));
                     ui.label("Max Opacity");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.medi.max_opacity))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut medi.max_opacity));
                     ui.end_row();
 
                     ui.label("Max Opacity Depth");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.medi.max_opacity_depth))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut medi.max_opacity_depth));
                     ui.label("Emboss Fraction");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.medi.emboss_fraction))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut medi.emboss_fraction));
                     ui.end_row();
 
                     ui.label("Specular Min");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.medi.spec_min))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut medi.spec_min));
                     ui.label("Specular Max");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.medi.spec_max))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut medi.spec_max));
                     ui.end_row();
 
                     ui.label("Effects Per Cell");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.medi.effects_per_cell))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut medi.effects_per_cell));
                     ui.label("Time Between Building Effects");
-                    changed |= ui
-                        .add(egui::DragValue::new(
-                            &mut self.medi.time_between_building_effects,
-                        ))
-                        .changed();
+                    ui.add(egui::DragValue::new(
+                        &mut medi.time_between_building_effects,
+                    ));
                     ui.end_row();
                 });
 
@@ -1150,12 +1063,12 @@ impl MediEditorState {
             ui.label(RichText::new("Wobble (X / Y / Z)").strong());
             ui.horizontal(|ui| {
                 ui.label("Magnitude:");
-                for v in &mut self.medi.wobble_magnitude {
-                    changed |= ui.add(egui::DragValue::new(v)).changed();
+                for v in &mut medi.wobble_magnitude {
+                    ui.add(egui::DragValue::new(v));
                 }
                 ui.label("Phase:");
-                for v in &mut self.medi.wobble_phase_multiplier {
-                    changed |= ui.add(egui::DragValue::new(v)).changed();
+                for v in &mut medi.wobble_phase_multiplier {
+                    ui.add(egui::DragValue::new(v));
                 }
             });
 
@@ -1163,30 +1076,18 @@ impl MediEditorState {
             egui::CollapsingHeader::new("Texture Layers (4)")
                 .default_open(false)
                 .show(ui, |ui| {
-                    for (i, layer) in self.medi.tex_layers.iter_mut().enumerate() {
+                    for (i, layer) in medi.tex_layers.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
                             ui.label(format!("Layer {i}:"));
                             ui.label("Wobble S/Spd");
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut layer.wobble_scale))
-                                .changed();
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut layer.wobble_speed))
-                                .changed();
+                            ui.add(egui::DragValue::new(&mut layer.wobble_scale));
+                            ui.add(egui::DragValue::new(&mut layer.wobble_speed));
                             ui.label("Scale");
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut layer.base_scale[0]))
-                                .changed();
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut layer.base_scale[1]))
-                                .changed();
+                            ui.add(egui::DragValue::new(&mut layer.base_scale[0]));
+                            ui.add(egui::DragValue::new(&mut layer.base_scale[1]));
                             ui.label("Speed");
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut layer.base_speed[0]))
-                                .changed();
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut layer.base_speed[1]))
-                                .changed();
+                            ui.add(egui::DragValue::new(&mut layer.base_speed[0]));
+                            ui.add(egui::DragValue::new(&mut layer.base_speed[1]));
                         });
                     }
                 });
@@ -1200,12 +1101,12 @@ impl MediEditorState {
                     .num_columns(2)
                     .spacing([10.0, 4.0])
                     .show(ui, |ui| {
-                        for (i, pg) in self.medi.projectile_groups.iter_mut().enumerate() {
+                        for (i, pg) in medi.projectile_groups.iter_mut().enumerate() {
                             let label = MEDI_PROJ_GROUP_LABELS
                                 .get(i)
                                 .copied()
                                 .unwrap_or("Extra Splash");
-                            changed |= render_tag_picker(
+                            render_tag_picker(
                                 ui,
                                 &format!("medi_pg_{}_{i}", key.id),
                                 &format!("[{i}] {label}"),
@@ -1220,44 +1121,26 @@ impl MediEditorState {
                     });
             });
 
-        if changed {
-            self.undo.record(before, &self.medi);
-            self.dirty = true;
-        }
+        self.buf.record_with_ui(ui.ctx(), before);
     }
 }
 
 pub struct AmsoEditorState {
-    pub amso: M3AmsoTag,
-    pub undo: TagEditUndo<M3AmsoTag>,
-    pub dirty: bool,
+    pub buf: EditableTagBuffer<M3AmsoTag>,
 }
+
+impl_buffered_editor_deref!(AmsoEditorState => M3AmsoTag);
 
 impl AmsoEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let amso = M3AmsoTag::from_bytes(data)?;
         Ok(Self {
-            amso: M3AmsoTag::from_bytes(data)?,
-            undo: TagEditUndo::default(),
-            dirty: false,
+            buf: EditableTagBuffer::new(amso),
         })
     }
 
-    pub fn undo(&mut self) -> bool {
-        if self.undo.undo(&mut self.amso) {
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn redo(&mut self) -> bool {
-        if self.undo.redo(&mut self.amso) {
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
+    pub fn to_bytes_result(&self) -> Result<Vec<u8>> {
+        Ok(self.buf.value.to_bytes())
     }
 
     pub fn render_ui(
@@ -1269,36 +1152,23 @@ impl AmsoEditorState {
         read_only: bool,
         actions: &mut Vec<TagEditorAction>,
     ) {
-        let amso_clone = self.amso.clone();
-        let bar = render_editor_bar_with_undo(
-            ui,
-            read_only,
-            self.dirty,
-            self.undo.undo_len(),
-            self.undo.redo_len(),
-            actions,
-            || Ok((amso_clone.to_bytes(), format!("Saved amso {key}"))),
-        );
-        if bar.undo {
-            self.undo();
-        }
-        if bar.redo {
-            self.redo();
-        }
-        let before = self.amso.clone();
+        self.buf.render_bar(ui, read_only, actions, |amso| {
+            Ok((amso.to_bytes(), format!("Saved amso {key}")))
+        });
+        let before = self.buf.value.clone();
+        let amso = &mut self.buf.value;
 
-        let mut changed = false;
         ui.add_enabled_ui(!read_only, |ui| {
             egui::Grid::new(("amso_grid", key.id.0))
                 .num_columns(2)
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
                     ui.label("Flags");
-                    changed |= ui.add(egui::DragValue::new(&mut self.amso.flags)).changed();
+                    ui.add(egui::DragValue::new(&mut amso.flags));
                     ui.end_row();
 
                     ui.label("Inner Radius (WU)");
-                    let mut inner_wu = f32::from(self.amso.inner_radius) / WU_FIXED_ONE;
+                    let mut inner_wu = f32::from(amso.inner_radius) / WU_FIXED_ONE;
                     if ui
                         .add(
                             egui::DragValue::new(&mut inner_wu)
@@ -1307,13 +1177,12 @@ impl AmsoEditorState {
                         )
                         .changed()
                     {
-                        self.amso.inner_radius = (inner_wu * WU_FIXED_ONE).round() as i16;
-                        changed = true;
+                        amso.inner_radius = (inner_wu * WU_FIXED_ONE).round() as i16;
                     }
                     ui.end_row();
 
                     ui.label("Outer Radius (WU)");
-                    let mut outer_wu = f32::from(self.amso.outer_radius) / WU_FIXED_ONE;
+                    let mut outer_wu = f32::from(amso.outer_radius) / WU_FIXED_ONE;
                     if ui
                         .add(
                             egui::DragValue::new(&mut outer_wu)
@@ -1322,13 +1191,12 @@ impl AmsoEditorState {
                         )
                         .changed()
                     {
-                        self.amso.outer_radius = (outer_wu * WU_FIXED_ONE).round() as i16;
-                        changed = true;
+                        amso.outer_radius = (outer_wu * WU_FIXED_ONE).round() as i16;
                     }
                     ui.end_row();
 
                     ui.label("Random Sound Radius (WU)");
-                    let mut rand_wu = f32::from(self.amso.random_sound_radius) / WU_FIXED_ONE;
+                    let mut rand_wu = f32::from(amso.random_sound_radius) / WU_FIXED_ONE;
                     if ui
                         .add(
                             egui::DragValue::new(&mut rand_wu)
@@ -1337,21 +1205,16 @@ impl AmsoEditorState {
                         )
                         .changed()
                     {
-                        self.amso.random_sound_radius = (rand_wu * WU_FIXED_ONE).round() as i16;
-                        changed = true;
+                        amso.random_sound_radius = (rand_wu * WU_FIXED_ONE).round() as i16;
                     }
                     ui.end_row();
 
                     ui.label("Period Lower Bound (ticks)");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.amso.period_lower_bound))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut amso.period_lower_bound));
                     ui.end_row();
 
                     ui.label("Period Delta (ticks)");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.amso.period_delta))
-                        .changed();
+                    ui.add(egui::DragValue::new(&mut amso.period_delta));
                     ui.end_row();
                 });
         });
@@ -1362,9 +1225,9 @@ impl AmsoEditorState {
             .num_columns(2)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                for (i, snd) in self.amso.sound_tags.iter_mut().enumerate() {
+                for (i, snd) in amso.sound_tags.iter_mut().enumerate() {
                     let label = AMSO_SOUND_LABELS.get(i).copied().unwrap_or("Sound");
-                    changed |= render_tag_picker(
+                    render_tag_picker(
                         ui,
                         &format!("amso_snd_{}_{i}", key.id),
                         label,
@@ -1378,44 +1241,26 @@ impl AmsoEditorState {
                 }
             });
 
-        if changed {
-            self.undo.record(before, &self.amso);
-            self.dirty = true;
-        }
+        self.buf.record_with_ui(ui.ctx(), before);
     }
 }
 
 pub struct WindEditorState {
-    pub wind: M3WindTag,
-    pub undo: TagEditUndo<M3WindTag>,
-    pub dirty: bool,
+    pub buf: EditableTagBuffer<M3WindTag>,
 }
+
+impl_buffered_editor_deref!(WindEditorState => M3WindTag);
 
 impl WindEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let wind = M3WindTag::from_bytes(data)?;
         Ok(Self {
-            wind: M3WindTag::from_bytes(data)?,
-            undo: TagEditUndo::default(),
-            dirty: false,
+            buf: EditableTagBuffer::new(wind),
         })
     }
 
-    pub fn undo(&mut self) -> bool {
-        if self.undo.undo(&mut self.wind) {
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn redo(&mut self) -> bool {
-        if self.undo.redo(&mut self.wind) {
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
+    pub fn to_bytes_result(&self) -> Result<Vec<u8>> {
+        Ok(self.buf.value.to_bytes())
     }
 
     pub fn render_ui(
@@ -1425,68 +1270,49 @@ impl WindEditorState {
         read_only: bool,
         actions: &mut Vec<TagEditorAction>,
     ) {
-        let wind_clone = self.wind.clone();
-        let bar = render_editor_bar_with_undo(
-            ui,
-            read_only,
-            self.dirty,
-            self.undo.undo_len(),
-            self.undo.redo_len(),
-            actions,
-            || Ok((wind_clone.to_bytes(), format!("Saved wind {key}"))),
-        );
-        if bar.undo {
-            self.undo();
-        }
-        if bar.redo {
-            self.redo();
-        }
-        let before = self.wind.clone();
+        self.buf.render_bar(ui, read_only, actions, |wind| {
+            Ok((wind.to_bytes(), format!("Saved wind {key}")))
+        });
+        let before = self.buf.value.clone();
+        let wind = &mut self.buf.value;
 
-        let mut changed = false;
         ui.add_enabled_ui(!read_only, |ui| {
             egui::Grid::new(("wind_grid", key.id.0))
                 .num_columns(2)
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
                     ui.label("Flags");
-                    changed |= ui.add(egui::DragValue::new(&mut self.wind.flags)).changed();
+                    ui.add(egui::DragValue::new(&mut wind.flags));
                     ui.end_row();
 
                     ui.label("Time Between Adjustments (Lower Bound ticks)");
-                    changed |= ui
-                        .add(egui::DragValue::new(
-                            &mut self.wind.time_between_adjustments_lower_bound,
-                        ))
-                        .changed();
+                    ui.add(egui::DragValue::new(
+                        &mut wind.time_between_adjustments_lower_bound,
+                    ));
                     ui.end_row();
 
                     ui.label("Time Between Adjustments (Delta ticks)");
-                    changed |= ui
-                        .add(egui::DragValue::new(
-                            &mut self.wind.time_between_adjustments_delta,
-                        ))
-                        .changed();
+                    ui.add(egui::DragValue::new(
+                        &mut wind.time_between_adjustments_delta,
+                    ));
                     ui.end_row();
 
                     ui.label("Max Adjustment / Tick");
-                    let mut adj = self.wind.maximum_adjustment_per_tick as f32 / FIXED_ONE;
+                    let mut adj = wind.maximum_adjustment_per_tick as f32 / FIXED_ONE;
                     if ui
                         .add(egui::DragValue::new(&mut adj).speed(0.005))
                         .changed()
                     {
-                        self.wind.maximum_adjustment_per_tick = (adj * FIXED_ONE).round() as i32;
-                        changed = true;
+                        wind.maximum_adjustment_per_tick = (adj * FIXED_ONE).round() as i32;
                     }
                     ui.end_row();
 
                     ui.label("Velocity Lower Bound (X / Y / Z)");
                     ui.horizontal(|ui| {
-                        for slot in &mut self.wind.velocity_lower_bound {
+                        for slot in &mut wind.velocity_lower_bound {
                             let mut val = *slot as f32 / FIXED_ONE;
                             if ui.add(egui::DragValue::new(&mut val).speed(0.01)).changed() {
                                 *slot = (val * FIXED_ONE).round() as i32;
-                                changed = true;
                             }
                         }
                     });
@@ -1494,11 +1320,10 @@ impl WindEditorState {
 
                     ui.label("Velocity Delta (X / Y / Z)");
                     ui.horizontal(|ui| {
-                        for slot in &mut self.wind.velocity_delta {
+                        for slot in &mut wind.velocity_delta {
                             let mut val = *slot as f32 / FIXED_ONE;
                             if ui.add(egui::DragValue::new(&mut val).speed(0.01)).changed() {
                                 *slot = (val * FIXED_ONE).round() as i32;
-                                changed = true;
                             }
                         }
                     });
@@ -1506,98 +1331,61 @@ impl WindEditorState {
                 });
         });
 
-        if changed {
-            self.undo.record(before, &self.wind);
-            self.dirty = true;
-        }
+        self.buf.record_with_ui(ui.ctx(), before);
     }
 }
 
 pub struct StliEditorState {
-    pub stli: StringListTag,
-    pub undo: TagEditUndo<StringListTag>,
-    pub dirty: bool,
+    pub buf: EditableTagBuffer<StringListTag>,
 }
+
+impl_buffered_editor_deref!(StliEditorState => StringListTag);
 
 impl StliEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let stli = StringListTag::from_bytes(data)?;
         Ok(Self {
-            stli: StringListTag::from_bytes(data)?,
-            undo: TagEditUndo::default(),
-            dirty: false,
+            buf: EditableTagBuffer::new(stli),
         })
     }
 
-    pub fn undo(&mut self) -> bool {
-        if self.undo.undo(&mut self.stli) {
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn redo(&mut self) -> bool {
-        if self.undo.redo(&mut self.stli) {
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
+    pub fn to_bytes_result(&self) -> Result<Vec<u8>> {
+        Ok(self.buf.value.to_bytes())
     }
 
     pub fn render_ui(
         &mut self,
         ui: &mut egui::Ui,
-        key: TagKey,
+        _key: TagKey,
         read_only: bool,
         actions: &mut Vec<TagEditorAction>,
     ) {
-        let stli_clone = self.stli.clone();
-        let bar = render_editor_bar_with_undo(
-            ui,
-            read_only,
-            self.dirty,
-            self.undo.undo_len(),
-            self.undo.redo_len(),
-            actions,
-            || Ok((stli_clone.to_bytes(), format!("Saved stli {key}"))),
-        );
-        if bar.undo {
-            self.undo();
-        }
-        if bar.redo {
-            self.redo();
-        }
-        let before = self.stli.clone();
+        self.buf.render_bar(ui, read_only, actions, |stli| {
+            Ok((stli.to_bytes(), format!("Saved stli {_key}")))
+        });
+        let before = self.buf.value.clone();
+        let stli = &mut self.buf.value;
 
-        let mut changed = false;
         let mut remove_idx: Option<usize> = None;
         let mut swap_pair: Option<(usize, usize)> = None;
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Entries ({})", self.stli.strings.len())).strong());
+            ui.label(RichText::new(format!("Entries ({})", stli.strings.len())).strong());
             if !read_only && ui.button("+ Add String").clicked() {
-                self.stli.strings.push(String::new());
-                changed = true;
+                stli.strings.push(String::new());
             }
         });
         ui.add_space(4.0);
 
-        let len = self.stli.strings.len();
-        for (i, line) in self.stli.strings.iter_mut().enumerate() {
+        let len = stli.strings.len();
+        for (i, line) in stli.strings.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("[{i:02}]")).monospace());
                 ui.add_enabled_ui(!read_only, |ui| {
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(line)
-                                .desired_width((ui.available_width() - 120.0).max(180.0)),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
+                    ui.add(
+                        egui::TextEdit::singleline(line)
+                            .desired_width((ui.available_width() - 120.0).max(180.0)),
+                    );
                     if ui
                         .add_enabled(i > 0, egui::Button::new("Up").small())
                         .clicked()
@@ -1618,26 +1406,21 @@ impl StliEditorState {
         }
 
         if let Some((a, b)) = swap_pair {
-            self.stli.strings.swap(a, b);
-            changed = true;
+            stli.strings.swap(a, b);
         }
         if let Some(idx) = remove_idx {
-            self.stli.strings.remove(idx);
-            changed = true;
+            stli.strings.remove(idx);
         }
-        if changed {
-            self.undo.record(before, &self.stli);
-            self.dirty = true;
-        }
+        self.buf.record_with_ui(ui.ctx(), before);
     }
 }
 
 pub struct TextEditorState {
-    pub text: String,
-    pub undo: TagEditUndo<String>,
+    pub buf: EditableTagBuffer<String>,
     pub is_temp: bool,
-    pub dirty: bool,
 }
+
+impl_buffered_editor_deref!(TextEditorState => String);
 
 impl TextEditorState {
     pub fn from_bytes(data: &[u8], is_temp: bool) -> Self {
@@ -1647,43 +1430,31 @@ impl TextEditorState {
             M3TextTag::from_bytes(data).text
         };
         Self {
-            text,
-            undo: TagEditUndo::default(),
+            buf: EditableTagBuffer::new(text),
             is_temp,
-            dirty: false,
-        }
-    }
-
-    pub fn undo(&mut self) -> bool {
-        if self.undo.undo(&mut self.text) {
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn redo(&mut self) -> bool {
-        if self.undo.redo(&mut self.text) {
-            self.dirty = true;
-            true
-        } else {
-            false
         }
     }
 
     pub fn serialize(&self) -> Vec<u8> {
-        if self.is_temp {
+        Self::serialize_text(&self.buf.value, self.is_temp)
+    }
+
+    fn serialize_text(text: &str, is_temp: bool) -> Vec<u8> {
+        if is_temp {
             M3TempTag {
-                text: self.text.clone(),
+                text: text.to_owned(),
             }
             .to_bytes()
         } else {
             M3TextTag {
-                text: self.text.clone(),
+                text: text.to_owned(),
             }
             .to_bytes()
         }
+    }
+
+    pub fn to_bytes_result(&self) -> Result<Vec<u8>> {
+        Ok(self.serialize())
     }
 
     pub fn render_ui(
@@ -1693,30 +1464,21 @@ impl TextEditorState {
         read_only: bool,
         actions: &mut Vec<TagEditorAction>,
     ) {
-        let bytes = self.serialize();
-        let kind = if self.is_temp { "temp" } else { "text" };
-        let bar = render_editor_bar_with_undo(
-            ui,
-            read_only,
-            self.dirty,
-            self.undo.undo_len(),
-            self.undo.redo_len(),
-            actions,
-            || Ok((bytes, format!("Saved {kind} {key}"))),
-        );
-        if bar.undo {
-            self.undo();
-        }
-        if bar.redo {
-            self.redo();
-        }
-        let before = self.text.clone();
+        let is_temp = self.is_temp;
+        let kind = if is_temp { "temp" } else { "text" };
+        self.buf.render_bar(ui, read_only, actions, |text| {
+            Ok((
+                Self::serialize_text(text, is_temp),
+                format!("Saved {kind} {key}"),
+            ))
+        });
+        let before = self.buf.value.clone();
 
-        let line_count = self.text.lines().count().max(1);
+        let line_count = self.buf.value.lines().count().max(1);
         ui.label(
             RichText::new(format!(
                 "{} characters, {} lines",
-                self.text.chars().count(),
+                self.buf.value.chars().count(),
                 line_count
             ))
             .small(),
@@ -1724,26 +1486,45 @@ impl TextEditorState {
         ui.add_space(4.0);
 
         ui.add_enabled_ui(!read_only, |ui| {
-            let resp = ui.add(
-                egui::TextEdit::multiline(&mut self.text)
+            ui.add(
+                egui::TextEdit::multiline(&mut self.buf.value)
                     .code_editor()
                     .desired_width(f32::INFINITY)
                     .desired_rows(24),
             );
-            if resp.changed() {
-                self.undo.record(before, &self.text);
-                self.dirty = true;
-            }
         });
+        self.buf.record_with_ui(ui.ctx(), before);
     }
+}
+
+macro_rules! dispatch_buffered_editors {
+    ($self:expr, $txst:expr, |$ed:ident| $body:expr) => {
+        match $self {
+            Self::Txst(_) => $txst,
+            Self::Glli($ed) => $body,
+            Self::Loli($ed) => $body,
+            Self::Grsp($ed) => $body,
+            Self::Medi($ed) => $body,
+            Self::Amso($ed) => $body,
+            Self::Wind($ed) => $body,
+            Self::Stli($ed) => $body,
+            Self::Text($ed) => $body,
+            Self::Unit($ed) => $body,
+            Self::Monster($ed) => $body,
+            Self::Projectile($ed) => $body,
+            Self::ProjectileGroup($ed) => $body,
+            Self::Lpgr($ed) => $body,
+            Self::Scenery($ed) => $body,
+        }
+    };
 }
 
 pub enum TagEditorSession {
     Txst(TxstEditorState),
     Glli(GlliEditorState),
     Loli(LoliEditorState),
-    Grsp(GrspEditorState),
-    Medi(MediEditorState),
+    Grsp(Box<GrspEditorState>),
+    Medi(Box<MediEditorState>),
     Amso(AmsoEditorState),
     Wind(WindEditorState),
     Stli(StliEditorState),
@@ -1784,8 +1565,8 @@ impl TagEditorSession {
             b"txst" => Some(Self::Txst(TxstEditorState::from_bytes(data)?)),
             b"glli" => Some(Self::Glli(GlliEditorState::from_bytes(data)?)),
             b"loli" => Some(Self::Loli(LoliEditorState::from_bytes(data)?)),
-            b"grsp" => Some(Self::Grsp(GrspEditorState::from_bytes(data)?)),
-            b"medi" => Some(Self::Medi(MediEditorState::from_bytes(data)?)),
+            b"grsp" => Some(Self::Grsp(Box::new(GrspEditorState::from_bytes(data)?))),
+            b"medi" => Some(Self::Medi(Box::new(MediEditorState::from_bytes(data)?))),
             b"amso" => Some(Self::Amso(AmsoEditorState::from_bytes(data)?)),
             b"wind" => Some(Self::Wind(WindEditorState::from_bytes(data)?)),
             b"stli" => Some(Self::Stli(StliEditorState::from_bytes(data)?)),
@@ -1813,140 +1594,37 @@ impl TagEditorSession {
     pub fn mark_clean(&mut self) {
         match self {
             Self::Txst(s) => s.dirty = false,
-            Self::Glli(s) => s.dirty = false,
-            Self::Loli(s) => s.dirty = false,
-            Self::Grsp(s) => s.dirty = false,
-            Self::Medi(s) => s.dirty = false,
-            Self::Amso(s) => s.dirty = false,
-            Self::Wind(s) => s.dirty = false,
-            Self::Stli(s) => s.dirty = false,
-            Self::Text(s) => s.dirty = false,
-            Self::Unit(s) => s.mark_clean(),
-            Self::Monster(s) => s.mark_clean(),
-            Self::Projectile(s) => s.mark_clean(),
-            Self::ProjectileGroup(s) => s.mark_clean(),
-            Self::Lpgr(s) => s.mark_clean(),
-            Self::Scenery(s) => s.mark_clean(),
+            other => dispatch_buffered_editors!(other, (), |s| s.mark_clean()),
         }
     }
 
     pub fn is_dirty(&self) -> bool {
         match self {
             Self::Txst(s) => s.dirty,
-            Self::Glli(s) => s.dirty,
-            Self::Loli(s) => s.dirty,
-            Self::Grsp(s) => s.dirty,
-            Self::Medi(s) => s.dirty,
-            Self::Amso(s) => s.dirty,
-            Self::Wind(s) => s.dirty,
-            Self::Stli(s) => s.dirty,
-            Self::Text(s) => s.dirty,
-            Self::Unit(s) => s.dirty,
-            Self::Monster(s) => s.dirty,
-            Self::Projectile(s) => s.dirty,
-            Self::ProjectileGroup(s) => s.dirty,
-            Self::Lpgr(s) => s.dirty,
-            Self::Scenery(s) => s.dirty,
+            other => dispatch_buffered_editors!(other, false, |s| s.dirty),
         }
     }
 
     pub fn can_undo(&self) -> bool {
-        match self {
-            Self::Txst(_) => false,
-            Self::Glli(s) => s.undo.can_undo(),
-            Self::Loli(s) => s.undo.can_undo(),
-            Self::Grsp(s) => s.undo.can_undo(),
-            Self::Medi(s) => s.undo.can_undo(),
-            Self::Amso(s) => s.undo.can_undo(),
-            Self::Wind(s) => s.undo.can_undo(),
-            Self::Stli(s) => s.undo.can_undo(),
-            Self::Text(s) => s.undo.can_undo(),
-            Self::Unit(s) => s.can_undo(),
-            Self::Monster(s) => s.can_undo(),
-            Self::Projectile(s) => s.can_undo(),
-            Self::ProjectileGroup(s) => s.can_undo(),
-            Self::Lpgr(s) => s.can_undo(),
-            Self::Scenery(s) => s.can_undo(),
-        }
+        dispatch_buffered_editors!(self, false, |s| s.can_undo())
     }
 
     pub fn can_redo(&self) -> bool {
-        match self {
-            Self::Txst(_) => false,
-            Self::Glli(s) => s.undo.can_redo(),
-            Self::Loli(s) => s.undo.can_redo(),
-            Self::Grsp(s) => s.undo.can_redo(),
-            Self::Medi(s) => s.undo.can_redo(),
-            Self::Amso(s) => s.undo.can_redo(),
-            Self::Wind(s) => s.undo.can_redo(),
-            Self::Stli(s) => s.undo.can_redo(),
-            Self::Text(s) => s.undo.can_redo(),
-            Self::Unit(s) => s.can_redo(),
-            Self::Monster(s) => s.can_redo(),
-            Self::Projectile(s) => s.can_redo(),
-            Self::ProjectileGroup(s) => s.can_redo(),
-            Self::Lpgr(s) => s.can_redo(),
-            Self::Scenery(s) => s.can_redo(),
-        }
+        dispatch_buffered_editors!(self, false, |s| s.can_redo())
     }
 
     pub fn undo(&mut self) -> bool {
-        match self {
-            Self::Txst(_) => false,
-            Self::Glli(s) => s.undo(),
-            Self::Loli(s) => s.undo(),
-            Self::Grsp(s) => s.undo(),
-            Self::Medi(s) => s.undo(),
-            Self::Amso(s) => s.undo(),
-            Self::Wind(s) => s.undo(),
-            Self::Stli(s) => s.undo(),
-            Self::Text(s) => s.undo(),
-            Self::Unit(s) => s.undo(),
-            Self::Monster(s) => s.undo(),
-            Self::Projectile(s) => s.undo(),
-            Self::ProjectileGroup(s) => s.undo(),
-            Self::Lpgr(s) => s.undo(),
-            Self::Scenery(s) => s.undo(),
-        }
+        dispatch_buffered_editors!(self, false, |s| s.undo())
     }
 
     pub fn redo(&mut self) -> bool {
-        match self {
-            Self::Txst(_) => false,
-            Self::Glli(s) => s.redo(),
-            Self::Loli(s) => s.redo(),
-            Self::Grsp(s) => s.redo(),
-            Self::Medi(s) => s.redo(),
-            Self::Amso(s) => s.redo(),
-            Self::Wind(s) => s.redo(),
-            Self::Stli(s) => s.redo(),
-            Self::Text(s) => s.redo(),
-            Self::Unit(s) => s.redo(),
-            Self::Monster(s) => s.redo(),
-            Self::Projectile(s) => s.redo(),
-            Self::ProjectileGroup(s) => s.redo(),
-            Self::Lpgr(s) => s.redo(),
-            Self::Scenery(s) => s.redo(),
-        }
+        dispatch_buffered_editors!(self, false, |s| s.redo())
     }
 
     pub fn serialize_bytes(&self) -> Result<Vec<u8>> {
         match self {
             Self::Txst(s) => Ok(s.txst.to_bytes()?),
-            Self::Glli(s) => Ok(s.glli.to_bytes()),
-            Self::Loli(s) => Ok(s.fields.to_tag().to_bytes()),
-            Self::Grsp(s) => Ok(s.grsp.to_bytes()?),
-            Self::Medi(s) => Ok(s.medi.to_bytes()),
-            Self::Amso(s) => Ok(s.amso.to_bytes()),
-            Self::Wind(s) => Ok(s.wind.to_bytes()),
-            Self::Stli(s) => Ok(s.stli.to_bytes()),
-            Self::Text(s) => Ok(s.serialize()),
-            Self::Unit(s) => Ok(s.to_bytes()),
-            Self::Monster(s) => Ok(s.to_bytes()),
-            Self::Projectile(s) => Ok(s.to_bytes()),
-            Self::ProjectileGroup(s) => Ok(s.to_bytes()),
-            Self::Lpgr(s) => Ok(s.to_bytes()),
-            Self::Scenery(s) => Ok(s.to_bytes()),
+            other => dispatch_buffered_editors!(other, unreachable!(), |s| s.to_bytes_result()),
         }
     }
 

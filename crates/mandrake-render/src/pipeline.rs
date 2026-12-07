@@ -575,6 +575,7 @@ impl TerrainRenderer {
         device: &wgpu::Device,
         atlas: &crate::point_shadow::PointLightShadowAtlas,
     ) {
+        atlas.ensure_allocated(device);
         self.uniform_bind_group = crate::point_shadow::create_scene_uniform_bind_group(
             device,
             &self.uniform_bind_group_layout,

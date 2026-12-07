@@ -750,6 +750,7 @@ impl TflApp {
         let held = !matches!(self.load, LoadFlow::Idle);
         if let Some(game) = self.game.as_mut() {
             self.last_tick = catch_up_from(self.last_tick, now);
+            let was_seeking = !held && game.is_replay_seeking();
             while !held && now.duration_since(self.last_tick) >= TICK {
                 if game.live.is_some()
                     && let Some(sim) = game.replay.as_mut().and_then(TflReplay::sim_mut)
@@ -867,9 +868,6 @@ impl TflApp {
                         edge.forward, edge.left, game.observer.origin, game.observer.yaw
                     );
                 }
-                if !held && game.is_replay_seeking() {
-                    game.step_replay_seek_budgeted();
-                }
                 game.place_camera();
                 let before = game.replay.as_ref().filter(|_| game.smooth).map(|r| {
                     let history = game
@@ -936,7 +934,7 @@ impl TflApp {
                         r.set_overhead_map_state(hud.map_state());
                     }
                     let mut stepped = 0;
-                    if !game.is_replay_seeking() {
+                    if !was_seeking && !game.is_replay_seeking() {
                         let paused = game.paused || game.quit.is_some();
                         let steps = game.speed.advance(1, paused);
                         for _ in 0..steps {
@@ -966,7 +964,7 @@ impl TflApp {
                             );
                         }
                     }
-                    if !game.is_replay_seeking() {
+                    if !was_seeking && !game.is_replay_seeking() {
                         let Some(r) = game.replay.as_mut() else {
                             continue;
                         };
@@ -1041,12 +1039,17 @@ impl TflApp {
                     self.exit = true;
                 }
             }
-            if !held && game.is_replay_seeking() {
+            let frame_now = if !held && game.is_replay_seeking() {
                 game.step_replay_seek_budgeted();
-            }
+                let after = Instant::now();
+                self.last_tick = after;
+                after
+            } else {
+                now
+            };
             game.place_camera();
             game.begin_frame(
-                now.duration_since(self.last_tick),
+                frame_now.duration_since(self.last_tick),
                 self.started.elapsed().as_millis() as u32,
             );
         }

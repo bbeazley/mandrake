@@ -644,7 +644,7 @@ fn billboard_shadow_visibility(
     light_idx: u32,
     dir_to_light: vec3<f32>,
 ) -> f32 {
-    if ((in.flags & 256u) != 0u) {
+    if ((in.flags & (256u | 32768u | 524288u)) != 0u) {
         return point_light_shadow_visibility(in.world_pos, light_idx, dir_to_light * 0.28);
     }
     let shadow_pos = vec3<f32>(in.shadow_center.x, in.world_pos.y, in.shadow_center.y);
@@ -722,9 +722,13 @@ fn shade_sprite(in: VertexOutput) -> vec4<f32> {
                     let d = sqrt(d2);
                     let norm_d = 1.0 - d / radius;
                     let atten = (norm_d * norm_d) / (1.0 + 0.1 * d2);
-                    let dir_to_light = delta / max(d, 0.0001);
-                    let shadow = billboard_shadow_visibility(in, light_pos, i, dir_to_light);
-                    lit_color += light.color.rgb * (light.color.w * atten * shadow) * color.rgb;
+                    let weight = light.color.w * atten;
+                    var shadow = 1.0;
+                    if (weight > 0.004) {
+                        let dir_to_light = delta / max(d, 0.0001);
+                        shadow = billboard_shadow_visibility(in, light_pos, i, dir_to_light);
+                    }
+                    lit_color += light.color.rgb * (weight * shadow) * color.rgb;
                 }
             }
         }
@@ -742,9 +746,13 @@ fn shade_sprite(in: VertexOutput) -> vec4<f32> {
                 let d = sqrt(d2);
                 let norm_d = 1.0 - d / radius;
                 let atten = (norm_d * norm_d) / (1.0 + 0.09 * d2);
-                let dir_to_light = delta / max(d, 0.0001);
-                let shadow = billboard_shadow_visibility(in, light.pos.xyz, i, dir_to_light);
-                bounce += light.color.rgb * (light.color.w * atten * shadow);
+                let weight = light.color.w * atten;
+                var shadow = 1.0;
+                if (weight > 0.004) {
+                    let dir_to_light = delta / max(d, 0.0001);
+                    shadow = billboard_shadow_visibility(in, light.pos.xyz, i, dir_to_light);
+                }
+                bounce += light.color.rgb * (weight * shadow);
             }
         }
         let straight = color.rgb / max(color.a, 1.0e-4);

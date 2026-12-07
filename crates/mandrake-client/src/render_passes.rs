@@ -92,6 +92,7 @@ pub(crate) struct WorldTargets<'v> {
 }
 
 pub(crate) type ModelDraw<'r> = (&'r wgpu::BindGroup, &'r ModelMesh);
+pub(crate) type ModelBoundSphere = ([f32; 3], f32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PassRule {
@@ -129,6 +130,7 @@ pub(crate) struct WorldDraws<'r> {
     pub(crate) point_shadow_atlas: Option<&'r mandrake_render::PointLightShadowAtlas>,
     pub(crate) point_shadows: Option<&'r mandrake_render::SelectedPointShadows>,
     pub(crate) shadow_models: &'r [ModelDraw<'r>],
+    pub(crate) shadow_model_bounds: Option<&'r [ModelBoundSphere]>,
     pub(crate) opaque_models: &'r [ModelDraw<'r>],
     pub(crate) translucent: &'r TranslucentBatch,
     pub(crate) translucent_draws: &'r [ModelDraw<'r>],
@@ -200,13 +202,14 @@ pub(crate) fn encode_world(
     let rule = passes.order(draws.water.is_some());
     if let (Some(atlas), Some(queue)) = (draws.point_shadow_atlas, draws.queue) {
         if let Some(selected) = draws.point_shadows.filter(|s| !s.is_empty()) {
-            atlas.render_myth2_tfl(
+            atlas.render_myth2_tfl_with_bounds(
                 draws.device,
                 queue,
                 encoder,
                 selected,
                 draws.terrain_mesh,
                 draws.shadow_models,
+                draws.shadow_model_bounds,
                 draws.billboard_renderer,
                 draws.atlases.atlas,
                 draws.atlases.team,

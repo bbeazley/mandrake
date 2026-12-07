@@ -1338,6 +1338,25 @@ fn scenery_only_core_permutations(
     allowed
 }
 
+fn normalized_hd_target_colors(
+    target_colors: &[[u16; 4]],
+    hue_change_count: usize,
+) -> Arc<[[u16; 4]]> {
+    let limit = target_colors.len().min(hue_change_count).min(8);
+    let mut out = Vec::with_capacity(limit);
+    for &c in &target_colors[..limit] {
+        if c[3] & 4 != 0 {
+            out.push([0, 0, 0, 4]);
+        } else {
+            out.push([c[0], c[1], c[2], c[3] & 1]);
+        }
+    }
+    while matches!(out.last(), Some(&[0, 0, 0, 4])) {
+        out.pop();
+    }
+    Arc::from(out)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum PaletteImageKey {
     Indexed {
@@ -1351,7 +1370,7 @@ enum PaletteImageKey {
     Hd {
         coll_id: FourCC,
         bitmap: usize,
-        palette: Arc<[[u8; 4]]>,
+        target_colors: Arc<[[u16; 4]]>,
     },
 }
 
@@ -1485,6 +1504,9 @@ impl SpriteAtlasBuilder {
             }
             let base_diff = palette_diff_mask(palette, group.coll.palette());
             let palette_key: Arc<[[u8; 4]]> = Arc::from(palette);
+            let hd_target_colors = group
+                .detail
+                .map(|_| normalized_hd_target_colors(target_colors, group.coll.hue_changes.len()));
 
             for &(bitmap, base) in group.bitmaps {
                 let Some(f) = group
@@ -1495,11 +1517,11 @@ impl SpriteAtlasBuilder {
                     continue;
                 };
                 let hd_detail = group.detail.filter(|d| d.has_bitmap(bitmap));
-                if let Some(d) = hd_detail {
+                if let (Some(d), Some(hd_colors)) = (hd_detail, hd_target_colors.as_ref()) {
                     let key = PaletteImageKey::Hd {
                         coll_id: group.coll_id,
                         bitmap,
-                        palette: Arc::clone(&palette_key),
+                        target_colors: Arc::clone(hd_colors),
                     };
                     if let Some(&img_idx) = self.palette_images.get(&key) {
                         let img = &self.images[img_idx];
@@ -3219,5 +3241,115 @@ mod tests {
             assert_eq!(a.dimensions(), b.dimensions(), "image {idx} dims");
             assert_eq!(a.as_raw(), b.as_raw(), "image {idx} pixels");
         }
+    }
+
+    #[test]
+    fn hd_palette_cache_keys_on_normalized_target_colors_not_8bit_palette() {
+        let orig_pixels = [1u8, 1, 1, 1];
+        let orig_w = 2u16;
+        let orig_h = 2u16;
+        let orig_dims = (u32::from(orig_w) << 16) | u32::from(orig_h);
+        let orig_crc = mandrake_tag::detail_collection::myth_crc32(&orig_pixels);
+
+        let mut coll_bytes = vec![0u8; 0x140 + 0x80 + 0x34 + orig_pixels.len()];
+        coll_bytes[0x60..0x64].copy_from_slice(&1i32.to_be_bytes());
+        coll_bytes[0x64..0x68].copy_from_slice(&0i32.to_be_bytes());
+        let ro = 0x140;
+        coll_bytes[ro + 0x40..ro + 0x44].copy_from_slice(&0x80i32.to_be_bytes());
+        coll_bytes[ro + 0x44..ro + 0x48]
+            .copy_from_slice(&((0x34 + orig_pixels.len()) as i32).to_be_bytes());
+        coll_bytes[ro + 0x4c..ro + 0x50].copy_from_slice(&orig_dims.to_be_bytes());
+        let bo = 0x140 + 0x80;
+        coll_bytes[bo..bo + 2].copy_from_slice(&(orig_w as i16).to_be_bytes());
+        coll_bytes[bo + 2..bo + 4].copy_from_slice(&(orig_h as i16).to_be_bytes());
+        coll_bytes[bo + 6..bo + 8].copy_from_slice(&0x0020u16.to_be_bytes());
+        coll_bytes[bo + 0x34..bo + 0x34 + orig_pixels.len()].copy_from_slice(&orig_pixels);
+
+        let hd_payload = [0x00u8, 0x3e, 0xfe, 0xff, 0x00];
+        let mut d256 = vec![0u8; 0x40 + 0x80 + 0x34 + hd_payload.len()];
+        d256[0x08..0x0c].copy_from_slice(&1i32.to_be_bytes());
+        d256[0x0c..0x10].copy_from_slice(&0i32.to_be_bytes());
+        d256[0x10..0x14].copy_from_slice(&0x80i32.to_be_bytes());
+        let dro = 0x40;
+        d256[dro + 0x40..dro + 0x44].copy_from_slice(&0x80u32.to_be_bytes());
+        d256[dro + 0x44..dro + 0x48]
+            .copy_from_slice(&((0x34 + hd_payload.len()) as u32).to_be_bytes());
+        d256[dro + 0x50..dro + 0x52].copy_from_slice(&1u16.to_be_bytes());
+        d256[dro + 0x52..dro + 0x54].copy_from_slice(&1u16.to_be_bytes());
+        d256[dro + 0x54..dro + 0x58].copy_from_slice(&orig_crc.to_be_bytes());
+        d256[dro + 0x64..dro + 0x68].copy_from_slice(&orig_dims.to_be_bytes());
+        let dbo = 0x40 + 0x80;
+        d256[dbo..dbo + 2].copy_from_slice(&1i16.to_be_bytes());
+        d256[dbo + 2..dbo + 4].copy_from_slice(&1i16.to_be_bytes());
+        d256[dbo + 6..dbo + 8].copy_from_slice(&0x0020u16.to_be_bytes());
+        d256[dbo + 0x10..dbo + 0x12].copy_from_slice(&14u16.to_be_bytes());
+        d256[dbo + 0x34..dbo + 0x34 + hd_payload.len()].copy_from_slice(&hd_payload);
+
+        let coll = make_test_hue_collection(vec![mandrake_tag::BitmapFrame {
+            index: 0,
+            name: "f0".to_string(),
+            width: orig_w,
+            height: orig_h,
+            offset_x: 0,
+            offset_y: 0,
+            flags: 0x0002,
+            pixel_data_offset: 0,
+            pixel_data_size: orig_pixels.len(),
+            pixels: Arc::from(orig_pixels.as_slice()),
+            wide_pixels: Arc::default(),
+        }]);
+        let detail = DetailCollection::from_bytes(&d256).expect("synthetic d256 parses");
+        let bound = detail
+            .bind_to_collection(&coll, &coll_bytes)
+            .expect("synthetic d256 binds");
+
+        let coll_id = FourCC(*b"thdc");
+        let mut builder = SpriteAtlasBuilder::default();
+        let bitmaps = [(0usize, 0usize)];
+        let shared_palette = coll.palette.clone();
+
+        let green_a = [[0x1000u16, 0xf000, 0x1000, 0], [0xaaaa, 0xbbbb, 0xcccc, 4]];
+        let green_b = [[0x1000u16, 0xf000, 0x1000, 0], [0x1111, 0x2222, 0x3333, 6]];
+        let blue = [[0x1000u16, 0x1000, 0xf000, 0], [0xaaaa, 0xbbbb, 0xcccc, 4]];
+
+        let out_green_a = builder.decode_paletted(
+            coll_id,
+            &coll,
+            Some(&bound),
+            &bitmaps,
+            &shared_palette,
+            &green_a,
+        );
+        let out_blue = builder.decode_paletted(
+            coll_id,
+            &coll,
+            Some(&bound),
+            &bitmaps,
+            &shared_palette,
+            &blue,
+        );
+        let out_green_b = builder.decode_paletted(
+            coll_id,
+            &coll,
+            Some(&bound),
+            &bitmaps,
+            &shared_palette,
+            &green_b,
+        );
+
+        assert_eq!(out_green_a.len(), 1);
+        assert_eq!(out_blue.len(), 1);
+        assert_eq!(out_green_b.len(), 1);
+        let img_green_a = builder.frame_refs[out_green_a[0].1].image_index;
+        let img_blue = builder.frame_refs[out_blue[0].1].image_index;
+        let img_green_b = builder.frame_refs[out_green_b[0].1].image_index;
+
+        assert_ne!(img_green_a, img_blue);
+        assert_ne!(
+            builder.images[img_green_a].as_raw(),
+            builder.images[img_blue].as_raw(),
+        );
+        assert_eq!(img_green_a, img_green_b);
+        assert_eq!(builder.images.len(), 2);
     }
 }

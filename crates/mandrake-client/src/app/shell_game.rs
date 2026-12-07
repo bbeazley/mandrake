@@ -173,6 +173,7 @@ pub(super) struct BackgroundLoad<T = BackgroundLoadedMap> {
     speculative: bool,
     progress: std::sync::Arc<crate::startup::LoadProgress>,
     rx: std::sync::mpsc::Receiver<Result<T, String>>,
+    handle: Option<std::thread::JoinHandle<()>>,
     result: Option<Result<T, String>>,
     last_sent: Option<(i16, bool)>,
     shown_bar: bool,
@@ -192,20 +193,35 @@ enum BackgroundPoll<T> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<T> BackgroundLoad<T> {
-    fn new(
+    pub(super) fn with_handle(
         target: GameStart,
         speculative: bool,
         progress: std::sync::Arc<crate::startup::LoadProgress>,
         rx: std::sync::mpsc::Receiver<Result<T, String>>,
+        handle: Option<std::thread::JoinHandle<()>>,
     ) -> Self {
         Self {
             target,
             speculative,
             progress,
             rx,
+            handle,
             result: None,
             last_sent: None,
             shown_bar: false,
+        }
+    }
+
+    pub(super) fn cancel_and_join(&mut self) {
+        self.progress.cancel();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn finish(mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
     }
 
@@ -257,6 +273,20 @@ impl<T> BackgroundLoad<T> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl<T> Drop for BackgroundLoad<T> {
+    fn drop(&mut self) {
+        self.cancel_and_join();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cancel_background_slot<T>(slot: &mut Option<BackgroundLoad<T>>) {
+    if let Some(mut bg) = slot.take() {
+        bg.cancel_and_join();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreloadSync {
     Keep,
@@ -276,12 +306,12 @@ fn reconcile_speculative_preload<T>(
                 bg.poll_into_cache();
                 return PreloadSync::Keep;
             }
-            *slot = None;
+            cancel_background_slot(slot);
             PreloadSync::Spawn
         }
         None => {
             if slot.as_ref().is_some_and(|bg| bg.speculative) {
-                *slot = None;
+                cancel_background_slot(slot);
             }
             PreloadSync::Keep
         }
@@ -295,7 +325,7 @@ fn prepare_fading_out_preload<T>(
     can_overlap: bool,
 ) -> PreloadSync {
     if !can_overlap {
-        *slot = None;
+        cancel_background_slot(slot);
         return PreloadSync::Keep;
     }
     if let Some(bg) = slot.as_mut()
@@ -305,7 +335,7 @@ fn prepare_fading_out_preload<T>(
         bg.poll_into_cache();
         return PreloadSync::Keep;
     }
-    *slot = None;
+    cancel_background_slot(slot);
     PreloadSync::Spawn
 }
 
@@ -313,6 +343,7 @@ fn prepare_fading_out_preload<T>(
 pub(super) struct BackgroundLoadedMap {
     app: ClientApp,
     args: Args,
+    film_plugin_names: Vec<String>,
     start_game: Duration,
     for_map: Duration,
     sound: Duration,
@@ -707,9 +738,7 @@ impl Myth2Scene {
                 Request::DropGame => {
                     if self.load.drop_game(reloads) {
                         #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            self.bg_load = None;
-                        }
+                        cancel_background_slot(&mut self.bg_load);
                         self.pending_map = None;
                         self.drop_map(host);
                     }
@@ -805,6 +834,7 @@ impl Myth2Scene {
         speculative: bool,
         fail_next_load: bool,
     ) -> Result<(), String> {
+        cancel_background_slot(&mut self.bg_load);
         let Some(gpu) = host.gpu() else {
             return Err("no GPU available".to_owned());
         };
@@ -834,9 +864,12 @@ impl Myth2Scene {
         let worker_progress = progress.clone();
         let veterans = game.veterans.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("map-load".to_owned())
             .spawn(move || {
+                if worker_progress.is_cancelled() {
+                    return;
+                }
                 let start_t = Instant::now();
                 let level = match net_load {
                     Some((film, role)) => crate::startup::start_network_level_with_progress(
@@ -853,6 +886,9 @@ impl Myth2Scene {
                         Some(&worker_progress),
                     ),
                 };
+                if worker_progress.is_cancelled() {
+                    return;
+                }
                 let start_game = start_t.elapsed();
                 let startup = match level {
                     Ok(startup) if Some(startup.mesh_tag.mesh_id) == wanted => startup,
@@ -868,19 +904,30 @@ impl Myth2Scene {
                         return;
                     }
                 };
+                if worker_progress.is_cancelled() {
+                    return;
+                }
+                let film_plugin_names = startup.film_plugin_names.clone();
                 let for_map_t = Instant::now();
                 let mut app =
                     ClientApp::for_map_with_context(map_ctx, &args, startup, MapRun::Session);
                 app.session_map = true;
                 let sound = app.sound_load;
                 let for_map = for_map_t.elapsed();
+                if worker_progress.is_cancelled() {
+                    return;
+                }
                 worker_progress.set_fraction(28);
                 let attach_t = Instant::now();
                 app.attach_gpu_with_context(&gpu_ctx, Some(&worker_progress));
                 let attach_gpu = attach_t.elapsed();
+                if worker_progress.is_cancelled() {
+                    return;
+                }
                 let _ = tx.send(Ok(BackgroundLoadedMap {
                     app,
                     args,
+                    film_plugin_names,
                     start_game,
                     for_map,
                     sound,
@@ -888,7 +935,13 @@ impl Myth2Scene {
                 }));
             })
             .map_err(|e| format!("failed to spawn map load thread: {e}"))?;
-        self.bg_load = Some(BackgroundLoad::new(game.clone(), speculative, progress, rx));
+        self.bg_load = Some(BackgroundLoad::with_handle(
+            game.clone(),
+            speculative,
+            progress,
+            rx,
+            Some(handle),
+        ));
         Ok(())
     }
 
@@ -962,7 +1015,7 @@ impl Myth2Scene {
                         self.poll_background_load(host, event_loop, false);
                         return;
                     }
-                    self.bg_load = None;
+                    cancel_background_slot(&mut self.bg_load);
                     match self.spawn_background_load(host, &game, false, fail_next_load) {
                         Ok(()) => {
                             self.load.begin_background(self.load_clock());
@@ -1066,10 +1119,13 @@ impl Myth2Scene {
                 value: loaded,
                 shown_bar,
             } => {
-                self.bg_load = None;
+                if let Some(bg) = self.bg_load.take() {
+                    bg.finish();
+                }
                 let BackgroundLoadedMap {
                     mut app,
                     args,
+                    film_plugin_names,
                     start_game,
                     for_map,
                     sound,
@@ -1092,6 +1148,7 @@ impl Myth2Scene {
                     let size = window.inner_size();
                     app.gpu_resized(size);
                 }
+                app.report_enter_map(&args, &film_plugin_names);
                 self.load_times.start_game = start_game;
                 self.load_times.for_map = for_map;
                 self.load_times.sound = sound;
@@ -1123,7 +1180,9 @@ impl Myth2Scene {
                 }
             }
             BackgroundPoll::Failed(error) => {
-                self.bg_load = None;
+                if let Some(bg) = self.bg_load.take() {
+                    bg.finish();
+                }
                 self.load_failed(host, error, event_loop);
             }
             BackgroundPoll::Pending { progress } => {
@@ -1166,6 +1225,7 @@ impl Myth2Scene {
         let Some(startup) = self.pending_map.take() else {
             return;
         };
+        let film_plugin_names = startup.film_plugin_names.clone();
         let level_args = self.pending_args.take();
         let map_args = level_args.as_ref().unwrap_or(&host.args);
         let started = Instant::now();
@@ -1181,6 +1241,7 @@ impl Myth2Scene {
             let file = FilmFile::new(menu.game_dir(), menu.last_recording_name());
             app.start_recording(args, menu.game_dir(), Some(file));
         }
+        app.report_enter_map(map_args, &film_plugin_names);
         self.load_times.sound = app.sound_load;
         self.app = Some(app);
         self.load_times.for_map = started.elapsed();
@@ -1190,9 +1251,7 @@ impl Myth2Scene {
         error!("the level didn't load: {error}");
         self.load = LoadFlow::Idle;
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.bg_load = None;
-        }
+        cancel_background_slot(&mut self.bg_load);
         self.pending_map = None;
         self.pending_args = None;
         self.drop_map(host);

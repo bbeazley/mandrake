@@ -1050,10 +1050,42 @@ impl BallisticMeshScene {
         self.stats.ballistic_helpers_loaded = ballistic_helpers_loaded;
     }
 
-    pub fn write_landscape_region(&self, queue: &wgpu::Queue, rect: PixelRect, rgba: &[u8]) {
-        if let Some(tex) = self.landscape_tex.as_ref() {
-            tex.write_region(queue, rect, rgba);
+    pub fn write_landscape_region(
+        &self,
+        queue: &wgpu::Queue,
+        rect: PixelRect,
+        rgba: &[u8],
+    ) -> bool {
+        if rect.width == 0 || rect.height == 0 {
+            return false;
         }
+        let Some(tex) = self.landscape_tex.as_ref() else {
+            return false;
+        };
+        let tex_w = tex.texture.width();
+        let tex_h = tex.texture.height();
+        let in_bounds = rect.x.checked_add(rect.width).is_some_and(|x1| x1 <= tex_w)
+            && rect
+                .y
+                .checked_add(rect.height)
+                .is_some_and(|y1| y1 <= tex_h);
+        if !in_bounds
+            || mandrake_render::checked_rgba_len(rect.width, rect.height) != Some(rgba.len())
+        {
+            tracing::warn!(
+                "Skipping misaligned landscape region write ({},{} {}x{}, {} B) for {}x{} texture",
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                rgba.len(),
+                tex_w,
+                tex_h,
+            );
+            return false;
+        }
+        tex.write_region(queue, rect, rgba);
+        true
     }
 
     pub fn replace_landscape_rgba(

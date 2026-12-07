@@ -24,6 +24,7 @@ pub const METHOD_DEFLATE: u16 = 8;
 pub const METHOD_DEFLATE64: u16 = 9;
 
 pub const DEFAULT_MAX_ENTRIES: usize = 256;
+pub const DEFAULT_MAX_CENTRAL_DIR_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_RATIO_GUARD_THRESHOLD_BYTES: u64 = 64 * 1024;
@@ -32,6 +33,7 @@ pub const DEFAULT_MAX_EXPANSION_RATIO: u64 = 100;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ZipLimits {
     pub max_entries: usize,
+    pub max_central_dir_bytes: u64,
     pub max_entry_bytes: u64,
     pub max_total_bytes: u64,
     pub ratio_threshold_bytes: u64,
@@ -42,6 +44,7 @@ impl Default for ZipLimits {
     fn default() -> Self {
         Self {
             max_entries: DEFAULT_MAX_ENTRIES,
+            max_central_dir_bytes: DEFAULT_MAX_CENTRAL_DIR_BYTES,
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
             ratio_threshold_bytes: DEFAULT_RATIO_GUARD_THRESHOLD_BYTES,
@@ -247,6 +250,13 @@ impl<R: Read + Seek> ZipArchiveReader<R> {
                 count: usize::from(eocd.total_entries),
                 max: limits.max_entries,
             });
+        }
+
+        if cd_size > limits.max_central_dir_bytes {
+            return Err(ZipError::InvalidArchive(format!(
+                "central directory size ({cd_size} bytes) exceeds limit ({} bytes)",
+                limits.max_central_dir_bytes
+            )));
         }
 
         reader.seek(SeekFrom::Start(cd_offset))?;
@@ -619,6 +629,47 @@ fn check_expansion_ratio(
     Ok(())
 }
 
+pub(crate) fn normalize_windows_name(name: &str) -> &str {
+    name.trim_end_matches(['.', ' '])
+}
+
+pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
+    let trimmed = normalize_windows_name(name);
+    if trimmed.is_empty() {
+        return true;
+    }
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches(' ');
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn sanitize_zip_entry_path(raw: &[u8]) -> Result<Option<(String, String)>, ZipError> {
     if raw.contains(&0) {
         return Err(ZipError::UnsafePath(
@@ -645,7 +696,14 @@ pub fn sanitize_zip_entry_path(raw: &[u8]) -> Result<Option<(String, String)>, Z
         if segment.is_empty() || segment == "." {
             continue;
         }
-        if segment == ".." || segment.contains(':') {
+        let win_norm = normalize_windows_name(segment);
+        if segment == ".."
+            || segment.contains(':')
+            || win_norm.is_empty()
+            || win_norm == "."
+            || win_norm == ".."
+            || is_windows_reserved_name(segment)
+        {
             return Err(ZipError::UnsafePath(normalized));
         }
         parts.push(segment);
@@ -881,6 +939,7 @@ mod tests {
 
         let small_limits = ZipLimits {
             max_entries: 2,
+            max_central_dir_bytes: DEFAULT_MAX_CENTRAL_DIR_BYTES,
             max_entry_bytes: 100,
             max_total_bytes: 150,
             ratio_threshold_bytes: 64 * 1024,
@@ -945,5 +1004,100 @@ mod tests {
             ZipArchiveReader::from_reader(Cursor::new(zip64_eocd)),
             Err(ZipError::Zip64Unsupported)
         ));
+    }
+
+    #[test]
+    fn rejects_windows_reserved_device_names_and_dot_space_segments() {
+        for bad_path in [
+            "CON",
+            "con.txt",
+            "NUL.tag",
+            "aux.",
+            "PRN ",
+            "COM1",
+            "com9.gor",
+            "LPT1.bin",
+            "lpt9 .tag",
+            "Bundle/CON.tag",
+            "CON/mod.tag",
+            "Bundle/...",
+            "Bundle/.. ",
+            "Bundle/ . ",
+        ] {
+            let bytes = build_zip(&[ZipSpecEntry::stored(bad_path, b"x")]);
+            let err = ZipArchiveReader::from_reader(Cursor::new(bytes))
+                .err()
+                .expect("reserved or dot/space path must fail");
+            assert!(
+                matches!(err, ZipError::UnsafePath(_)),
+                "expected UnsafePath for {bad_path:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_central_directory_before_allocation() {
+        struct SparseTailReader {
+            len: u64,
+            pos: u64,
+            tail_start: u64,
+            tail: Vec<u8>,
+        }
+
+        impl Read for SparseTailReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.len {
+                    return Ok(0);
+                }
+                let avail = (self.len - self.pos).min(buf.len() as u64) as usize;
+                for (i, slot) in buf[..avail].iter_mut().enumerate() {
+                    let abs = self.pos + i as u64;
+                    *slot = if abs >= self.tail_start {
+                        self.tail[(abs - self.tail_start) as usize]
+                    } else {
+                        0
+                    };
+                }
+                self.pos += avail as u64;
+                Ok(avail)
+            }
+        }
+
+        impl Seek for SparseTailReader {
+            fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+                let next = match style {
+                    SeekFrom::Start(n) => n as i64,
+                    SeekFrom::End(n) => self.len as i64 + n,
+                    SeekFrom::Current(n) => self.pos as i64 + n,
+                };
+                if next < 0 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
+                }
+                self.pos = next as u64;
+                Ok(self.pos)
+            }
+        }
+
+        let huge_cd_size = DEFAULT_MAX_CENTRAL_DIR_BYTES as u32 + 64;
+        let mut eocd = vec![0u8; EOCD_MIN_SIZE];
+        eocd[0..4].copy_from_slice(&EOCD_SIGNATURE.to_le_bytes());
+        eocd[8..10].copy_from_slice(&1u16.to_le_bytes());
+        eocd[10..12].copy_from_slice(&1u16.to_le_bytes());
+        eocd[12..16].copy_from_slice(&huge_cd_size.to_le_bytes());
+        eocd[16..20].copy_from_slice(&0u32.to_le_bytes());
+
+        let reader = SparseTailReader {
+            len: u64::from(huge_cd_size) + EOCD_MIN_SIZE as u64,
+            pos: 0,
+            tail_start: u64::from(huge_cd_size),
+            tail: eocd,
+        };
+        let err = ZipArchiveReader::from_reader(reader)
+            .err()
+            .expect("oversized central directory must fail");
+        assert!(
+            matches!(err, ZipError::InvalidArchive(ref msg) if msg.contains("central directory size")),
+            "unexpected error: {err:?}"
+        );
     }
 }

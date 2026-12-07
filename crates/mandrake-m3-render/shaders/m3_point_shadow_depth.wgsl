@@ -15,7 +15,6 @@ var s_diffuse: sampler;
 
 const SELF_EMITTER_CULL_RADIUS: f32 = 0.45;
 const SELF_EMITTER_CULL_MAX_DY: f32 = 2.5;
-const CASTER_RADIUS_MARGIN: f32 = 8.0;
 const ALPHA_CUTOFF: f32 = 0.5;
 
 struct TerrainVertexInput {
@@ -49,17 +48,10 @@ fn should_cull_instance(inst_origin: vec3<f32>, tint_alpha: f32) -> bool {
     if (tint_alpha < ALPHA_CUTOFF) {
         return true;
     }
-    let light_origin = face.light_origin_radius.xyz;
-    let light_radius = face.light_origin_radius.w;
-    let delta = inst_origin - light_origin;
+    let delta = inst_origin - face.light_origin_radius.xyz;
     let horiz_sq = delta.x * delta.x + delta.z * delta.z;
-    if (horiz_sq < SELF_EMITTER_CULL_RADIUS * SELF_EMITTER_CULL_RADIUS
-        && abs(delta.y) < SELF_EMITTER_CULL_MAX_DY)
-    {
-        return true;
-    }
-    let max_dist = light_radius + CASTER_RADIUS_MARGIN;
-    return dot(delta, delta) > max_dist * max_dist;
+    return horiz_sq < SELF_EMITTER_CULL_RADIUS * SELF_EMITTER_CULL_RADIUS
+        && abs(delta.y) < SELF_EMITTER_CULL_MAX_DY;
 }
 
 @vertex

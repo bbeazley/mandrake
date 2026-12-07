@@ -1623,10 +1623,11 @@ pub(crate) fn clear_scenery_impassable(
     let y0 = (y.saturating_sub(radius) >> 9).clamp(0, h - 1);
     let y1 = (y.saturating_add(radius) >> 9).clamp(0, h - 1);
     let stride = w as usize;
+    let cells = data.mesh_cells_mut();
     for cy in y0..=y1 {
         for cx in x0..=x1 {
             let idx = (cy as usize) * stride + (cx as usize);
-            if let Some(cell) = data.mesh.mesh.cells.get_mut(idx)
+            if let Some(cell) = cells.get_mut(idx)
                 && (cell.flags & 0x4000) == 0
             {
                 cell.flags = (cell.flags & 0xff00) | 0x0066;

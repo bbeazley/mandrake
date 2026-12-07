@@ -3,20 +3,22 @@ use std::time::Instant;
 
 use anyhow::Context;
 use mandrake_common::FourCC;
-use mandrake_net::endpoint::{Endpoint, Event, HostEvent};
+use mandrake_net::endpoint::{Endpoint, Event};
 use mandrake_net::game_description::GameDescription;
 use mandrake_net::game_kind::GameKind;
-use mandrake_net::ours::Ours;
 use mandrake_net::tfl::DataChecksums;
 use mandrake_rec::tfl::TflNewGame;
 use mandrake_rec::{CommandPacket, TickCommands};
-use mandrake_session::net_game::{NetLoop, NetNews, NetSim, PollClock, log_host_event};
+use mandrake_session::net_game::NetNews;
 use mandrake_tag::TagArchive;
 use mandrake_tfl_sim::TflSim;
 use mandrake_tfl_sim::net_game::NetGame;
 use tracing::{info, warn};
 
-use crate::game::{FRAME, GameResult, Next, Postgame, Server, alone, log_event, run_postgame};
+use crate::game::{GameResult, Next, Server};
+use crate::match_loop::{
+    DedicatedGameDriver, MatchNet, NetQueue, RestartState, SyncSummary, run_match_loop,
+};
 use crate::owner::Owner;
 
 const FILM_ID: FourCC = FourCC(*b"lare");
@@ -110,52 +112,6 @@ pub fn mesh_name_with_plugin(
     Some(mandrake_session::tfl::level_name(&tags, mesh, &header))
 }
 
-struct Incoming<'a> {
-    net: &'a mut NetGame,
-    tick: u32,
-}
-
-impl NetSim for Incoming<'_> {
-    fn current_tick(&self) -> u32 {
-        self.tick
-    }
-    fn net_horizon(&self) -> Option<u32> {
-        Some(self.net.horizon)
-    }
-    fn queue_incoming_command(&mut self, packet: CommandPacket) {
-        self.net.queue_incoming_command(packet);
-    }
-    fn take_outgoing_commands(&mut self) -> Vec<CommandPacket> {
-        self.net.take_outgoing_commands()
-    }
-    fn update_head(&mut self, _filling: bool) {}
-    fn net_game_speed(&self) -> Option<i16> {
-        None
-    }
-    fn ticks_stopped(&self) -> bool {
-        false
-    }
-    fn net_body_may_run(&mut self) -> bool {
-        true
-    }
-}
-
-fn poll_into(
-    core: &mut NetLoop,
-    net: &mut NetGame,
-    tick: u32,
-    host_events: &mut Vec<HostEvent>,
-) -> (NetNews, Vec<Event>) {
-    let mut sim = Incoming { net, tick };
-    let (news, events) = core.poll_events(Some(&mut sim), |_| {});
-    if let Some(host) = core.endpoint.as_host_mut() {
-        host_events.extend(host.take_events());
-    }
-    core.end_poll(Some(&mut sim));
-    core.send_outgoing(&mut sim, Vec::new(), |_| {});
-    (news, events)
-}
-
 pub fn film(
     game: &TflNewGame,
     words: DataChecksums,
@@ -204,41 +160,133 @@ fn next_level_with_name_with_plugin(
     Some((next, name))
 }
 
-struct TflNet {
-    core: NetLoop,
+impl NetQueue for NetGame {
+    fn horizon(&self) -> u32 {
+        self.horizon
+    }
+
+    fn queue_incoming_command(&mut self, packet: CommandPacket) {
+        NetGame::queue_incoming_command(self, packet);
+    }
+
+    fn take_outgoing_commands(&mut self) -> Vec<CommandPacket> {
+        NetGame::take_outgoing_commands(self)
+    }
+}
+
+struct TflDriver {
+    sim: TflSim,
     net: NetGame,
-    host_events: Vec<HostEvent>,
+    game: TflNewGame,
+    words: DataChecksums,
+    names: Vec<String>,
+    veterans: Vec<u8>,
+    plugin_path: Option<PathBuf>,
+    next_mesh: Option<(FourCC, Option<Vec<u8>>)>,
+    dropped: Vec<usize>,
 }
 
-impl TflNet {
-    fn host(&mut self) -> &mut mandrake_net::endpoint::Host {
-        self.core.endpoint.as_host_mut().expect("a host")
+impl DedicatedGameDriver for TflDriver {
+    fn game_label(&self) -> &'static str {
+        "TFL"
     }
 
-    fn poll(&mut self, tick: u32) -> NetNews {
-        let (news, events) = poll_into(&mut self.core, &mut self.net, tick, &mut self.host_events);
-        log_events(&events);
-        news
-    }
-}
-
-struct TflPostgame<'a> {
-    play: &'a mut TflNet,
-    tick: u32,
-}
-
-impl Postgame for TflPostgame<'_> {
-    fn poll(&mut self) -> Vec<HostEvent> {
-        self.play.poll(self.tick);
-        std::mem::take(&mut self.play.host_events)
+    fn tick(&self) -> u32 {
+        self.sim.tick
     }
 
-    fn endpoint(&self) -> &Endpoint {
-        &self.play.core.endpoint
+    fn game_over(&self) -> bool {
+        self.sim.game_over()
     }
 
-    fn endpoint_mut(&mut self) -> &mut Endpoint {
-        &mut self.play.core.endpoint
+    fn step_frame(
+        &mut self,
+        net: &mut MatchNet,
+        polls: i16,
+    ) -> Result<Option<(NetNews, Vec<Event>)>, String> {
+        let tick = self.sim.tick;
+        let mut seen = None;
+        self.net
+            .frame(&mut self.sim, polls, false, |q| {
+                seen = Some(net.poll_queue(q, tick));
+            })
+            .map_err(|stop| stop.to_string())?;
+        Ok(seen)
+    }
+
+    fn poll(&mut self, net: &mut MatchNet) -> NetNews {
+        net.poll_and_log(&mut self.net, self.sim.tick)
+    }
+
+    fn on_tick_advanced(&mut self) {
+        for p in self.sim.dropped_players() {
+            if !self.dropped.contains(&p) {
+                self.dropped.push(p);
+                info!(
+                    "game: tick {}: DROP_PLAYER {p} ({})",
+                    self.sim.tick,
+                    self.names.get(p).map_or("", String::as_str)
+                );
+            }
+        }
+        for chat in self.net.take_chats() {
+            info!(
+                "game: tick {}: chat from player {}",
+                self.sim.tick, chat.player
+            );
+        }
+    }
+
+    fn on_match_end(&mut self, server: &mut Server, game_over: bool) -> Option<PathBuf> {
+        if game_over {
+            server.tfl_survivors = match self.sim.map_end_initializers() {
+                Ok(v) => v,
+                Err(stop) => {
+                    warn!("game: the survivors weren't kept: {stop}");
+                    Vec::new()
+                }
+            };
+            info!("game: {} survivors kept", server.tfl_survivors.len());
+            let mesh = self.game.parameters.mesh;
+            self.next_mesh = next_level_with_name_with_plugin(
+                &server.game_dir,
+                self.plugin_path.as_deref(),
+                mesh,
+                self.sim.map_actions.game.end_reason,
+            );
+        } else {
+            server.tfl_survivors.clear();
+        }
+        server.write_tfl_film(
+            &self.game,
+            self.words,
+            &self.veterans,
+            &self.net.recorded,
+            self.sim.tick,
+        )
+    }
+
+    fn sync_summary(&self) -> SyncSummary {
+        SyncSummary {
+            syncs_checked: self.net.syncs_checked,
+            out_of_sync: self
+                .net
+                .out_of_sync
+                .iter()
+                .map(|o| (o.tick, o.line_text()))
+                .collect(),
+        }
+    }
+
+    fn save_sync_counter(&self, server: &mut Server) {
+        server.tfl_sync_counter = self.net.sync_counter();
+    }
+
+    fn prepare_restart(&mut self, _server: &Server) -> RestartState {
+        RestartState {
+            next_mesh: self.next_mesh.take(),
+            vets: Vec::new(),
+        }
     }
 }
 
@@ -256,12 +304,8 @@ impl Server {
             .cloned()
             .context("no game description at the start")?;
         let words = mandrake_net::tfl::film_checksums(&description);
-        let mut play = TflNet {
-            core: NetLoop::new(endpoint, Box::new(move || clock.elapsed()), "game"),
-            net: NetGame::new(0, self.tfl_sync_counter),
-            host_events: Vec::new(),
-        };
-        play.core.begin_map();
+        let mut net = MatchNet::new(endpoint, clock);
+        net.core.begin_map();
         let names: Vec<String> = game.players.iter().map(|p| p.name.clone()).collect();
         info!(
             "game: TFL, map {}, seed {:#x}, the players {names:?} (the server in none)",
@@ -269,7 +313,7 @@ impl Server {
         );
         let carried =
             mandrake_tfl_sim::statistics::encode_monster_initializers(&self.tfl_survivors);
-        self.tfl_last_players = play
+        self.tfl_last_players = net
             .core
             .endpoint
             .as_host()
@@ -289,7 +333,7 @@ impl Server {
             Ok(path) => path,
             Err(why) => {
                 warn!("game: the start is refused, every player is dropped: {why}");
-                play.core.endpoint.leave();
+                net.core.endpoint.leave();
                 return Ok((GameResult::refused(why), Next::Leave));
             }
         };
@@ -299,12 +343,12 @@ impl Server {
             plugin_path.as_deref(),
             &film(&game, words, b"", 0, &carried, &[]),
         );
-        let mut sim = match set_up {
+        let sim = match set_up {
             Ok(sim) => sim,
             Err(stop) => {
                 let why = format!("the TFL map doesn't load: {stop}");
                 warn!("game: the start is refused, every player is dropped: {why}");
-                play.core.endpoint.leave();
+                net.core.endpoint.leave();
                 return Ok((GameResult::refused(why), Next::Leave));
             }
         };
@@ -312,205 +356,25 @@ impl Server {
             "game: the map is loaded in {} ms",
             loading.elapsed().as_millis()
         );
+        // The film's block carries the previous game's survivors before map setup flags any as taken.
         let veterans = carried;
         let taken = sim.monster_initializers().iter().filter(|v| v.used).count();
         info!(
             "game: {} veterans carried, {taken} taken",
             sim.monster_initializers().len()
         );
-        let mut next_mesh: Option<(FourCC, Option<Vec<u8>>)> = None;
-        play.core.map_loaded();
-        let mut polls_clock = PollClock::new(play.core.elapsed());
-        let mut film_path: Option<PathBuf> = None;
-        let mut written = false;
-        let mut stopped: Option<String> = None;
-        let mut owner_left = false;
-        let mut dropped: Vec<usize> = Vec::new();
-        loop {
-            let begun = Instant::now();
-            let polls = if play.core.started && !written && stopped.is_none() {
-                polls_clock.polls(play.core.elapsed())
-            } else {
-                0
-            };
-            let tick = sim.tick;
-            let mut seen = None;
-            let step = if polls > 0 {
-                let (core, events) = (&mut play.core, &mut play.host_events);
-                play.net
-                    .frame(&mut sim, polls.min(i16::MAX as u32) as i16, false, |n| {
-                        seen = Some(poll_into(core, n, tick, events));
-                    })
-            } else {
-                Ok(None)
-            };
-            if let Err(stop) = step {
-                warn!("game: the TFL sim stopped at tick {}: {stop}", sim.tick);
-                stopped = Some(stop.to_string());
-            }
-            let news = match seen {
-                Some((news, events)) => {
-                    log_events(&events);
-                    news
-                }
-                None => play.poll(tick),
-            };
-            if news.started {
-                info!("game: begins");
-                polls_clock = PollClock::new(play.core.elapsed());
-            }
-            for e in std::mem::take(&mut play.host_events) {
-                match e {
-                    HostEvent::PlayerLeft { id, .. } => {
-                        let was_owner = owner.left(id);
-                        log_host_event("", &e, Some(sim.tick));
-                        if was_owner {
-                            owner_left = true;
-                        }
-                    }
-                    HostEvent::Ours {
-                        from,
-                        ours: Ours::ForceEnd { kind },
-                    } => {
-                        warn!("game: player {from}'s forced end, kind {kind}: TFL has none");
-                        play.host().chat_as_to(
-                            crate::owner::SERVER_NAME,
-                            mandrake_net::lobby::ChatTo::Player(u16::from(from)),
-                            b"A TFL game has no Rehost or Restart.",
-                        );
-                    }
-                    other => log_host_event("", &other, Some(sim.tick)),
-                }
-            }
-            if sim.tick != tick {
-                for p in sim.dropped_players() {
-                    if !dropped.contains(&p) {
-                        dropped.push(p);
-                        info!(
-                            "game: tick {}: DROP_PLAYER {p} ({})",
-                            sim.tick,
-                            names.get(p).map_or("", String::as_str)
-                        );
-                    }
-                }
-                for chat in play.net.take_chats() {
-                    info!("game: tick {}: chat from player {}", sim.tick, chat.player);
-                }
-            }
-            let abandon = (stopped.is_some() || owner_left) && !sim.game_over();
-            let deserted = play.core.started && !written && alone(&play.core.endpoint);
-            if (sim.game_over() || abandon || deserted) && !written {
-                written = true;
-                if deserted {
-                    info!(
-                        "game: every player has left at tick {}: the game ends",
-                        sim.tick
-                    );
-                }
-                if sim.game_over() {
-                    self.tfl_survivors = match sim.map_end_initializers() {
-                        Ok(v) => v,
-                        Err(stop) => {
-                            warn!("game: the survivors weren't kept: {stop}");
-                            Vec::new()
-                        }
-                    };
-                    info!("game: {} survivors kept", self.tfl_survivors.len());
-                    let mesh = game.parameters.mesh;
-                    next_mesh = next_level_with_name_with_plugin(
-                        &self.game_dir,
-                        plugin_path.as_deref(),
-                        mesh,
-                        sim.map_actions.game.end_reason,
-                    );
-                } else {
-                    self.tfl_survivors.clear();
-                }
-                film_path =
-                    self.write_tfl_film(&game, words, &veterans, &play.net.recorded, sim.tick);
-                play.core.map_over();
-            }
-            let result = |play: &TflNet, sim: &TflSim, film: &Option<PathBuf>| GameResult {
-                film: film.clone(),
-                end_tick: sim.tick,
-                out_of_sync: play.net.out_of_sync.len(),
-                owner_left,
-                stopped: stopped.clone(),
-            };
-            if abandon || (written && alone(&play.core.endpoint) && !play.core.ended) {
-                if owner_left {
-                    info!(
-                        "game: the owner left at tick {}: TFL has no forced end, so the server \
-                         leaves and the game ends for everyone",
-                        sim.tick
-                    );
-                } else if stopped.is_some() {
-                    warn!("game: the server leaves: the game ends for everyone");
-                }
-                self.log_done(&play, &sim);
-                let r = result(&play, &sim, &film_path);
-                self.tfl_sync_counter = play.net.sync_counter();
-                play.core.endpoint.leave();
-                return Ok((r, Next::Leave));
-            }
-            if play.core.ended || (written && play.core.end_given_up()) {
-                self.log_done(&play, &sim);
-                let r = result(&play, &sim, &film_path);
-                self.tfl_sync_counter = play.net.sync_counter();
-                let more = self.max_games.is_none_or(|n| self.games < n);
-                let restart = run_postgame(
-                    &mut TflPostgame {
-                        play: &mut play,
-                        tick: sim.tick,
-                    },
-                    owner,
-                    owner_left,
-                    more,
-                    self.games,
-                    self.autohost_restart,
-                );
-                if restart {
-                    if let Some((mesh, name)) = next_mesh {
-                        let host = play.host();
-                        let mut d = host.lobby().description().clone();
-                        d.parameters.mesh = mesh.0;
-                        if let Some(name) = name {
-                            d.map_name = name;
-                        }
-                        info!("game: the next level is {mesh}");
-                        host.set_description(d);
-                    }
-                    return Ok((
-                        r,
-                        Next::Lobby {
-                            endpoint: play.core.endpoint,
-                            vets: Vec::new(),
-                            start_now: false,
-                        },
-                    ));
-                }
-                play.core.endpoint.leave();
-                return Ok((r, Next::Leave));
-            }
-            if let Some(rest) = FRAME.checked_sub(begun.elapsed()) {
-                play.core.endpoint.wait(rest);
-            }
-        }
-    }
-
-    fn log_done(&self, play: &TflNet, sim: &TflSim) {
-        info!(
-            "game: done at tick {}: {} commands received, {} sent, {} SYNCs checked, {} out of \
-             sync",
-            sim.tick,
-            play.core.received,
-            play.core.sent,
-            play.net.syncs_checked,
-            play.net.out_of_sync.len()
-        );
-        for o in &play.net.out_of_sync {
-            warn!("game: OUT OF SYNC at tick {}: {}", o.tick, o.line_text());
-        }
+        let driver = TflDriver {
+            sim,
+            net: NetGame::new(0, self.tfl_sync_counter),
+            game,
+            words,
+            names,
+            veterans,
+            plugin_path,
+            next_mesh: None,
+            dropped: Vec::new(),
+        };
+        run_match_loop(self, net, driver, owner)
     }
 
     fn write_tfl_film(
@@ -529,14 +393,6 @@ impl Server {
         let name = format!("Server Game {}", self.games);
         let data = film(game, words, name.as_bytes(), end_tick, veterans, &ran);
         self.save_film("tflrec", &data, end_tick, ran.len())
-    }
-}
-
-fn log_events(events: &[Event]) {
-    for e in events {
-        if !matches!(e, Event::Commands { .. } | Event::AllSynced { .. }) {
-            log_event(e);
-        }
     }
 }
 

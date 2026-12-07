@@ -64,6 +64,7 @@ mod model_effects;
 mod model_instances;
 mod myth2_rig;
 mod net_game;
+mod net_menu_common;
 mod overlays;
 mod picking;
 mod region_view;
@@ -191,6 +192,9 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
 
     conf::migrate(args.conf.as_deref());
     conf::set_in_use(args.conf.clone());
+    if let Some(output) = args.export_menu_music.as_deref() {
+        return video_capture::export_menu_music(&args, output);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if args.tfl_sprite_cache_cli_requested() {
         return sprite_interp_gen::run_tfl_sprite_cache_cli(&args);

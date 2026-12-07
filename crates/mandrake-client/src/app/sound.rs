@@ -32,7 +32,7 @@ fn load_debug_sound(
 const SOUND_ARCHIVE_NAMES: [&str; 2] =
     ["international small install", "international large install"];
 
-fn open_sound_archives(archive_path: &Path) -> Vec<TagArchive> {
+pub(crate) fn open_sound_archives(archive_path: &Path) -> Vec<TagArchive> {
     let vfs = mandrake_common::game_vfs();
     let Some(dir) = archive_path.parent() else {
         return Vec::new();
@@ -340,7 +340,9 @@ impl ClientApp {
             self.minimap.as_ref().map(|m| m.vis.visible.as_slice()),
             listener.as_ref(),
         );
-        if let Some(hud) = self.hud.as_mut() {
+        if !self.is_replay_seeking()
+            && let Some(hud) = self.hud.as_mut()
+        {
             hud.print_sound_plays(&plays);
         }
         if let (Some(out), Some(map_sound), Some(listener)) =

@@ -57,6 +57,7 @@ impl BallisticApp {
 
             ui.menu_button("Edit", |ui| {
                 let active_mesh = self.active_mesh_tab_info();
+                let active_tag = self.active_tag_editor_tab_info();
                 let (can_undo, undo_lbl, can_redo, redo_lbl, can_del) = match active_mesh {
                     Some((key, false)) => self.mesh_sessions.get(&key).map_or(
                         (false, None, false, None, false),
@@ -70,7 +71,15 @@ impl BallisticApp {
                             )
                         },
                     ),
-                    _ => (false, None, false, None, false),
+                    _ => match active_tag {
+                        Some((key, false)) => self
+                            .tag_editors
+                            .get(&key)
+                            .map_or((false, None, false, None, false), |e| {
+                                (e.can_undo(), None, e.can_redo(), None, false)
+                            }),
+                        _ => (false, None, false, None, false),
+                    },
                 };
                 let undo_btn = match undo_lbl {
                     Some(l) => format!("Undo {l}  (Ctrl+Z)"),
@@ -87,6 +96,12 @@ impl BallisticApp {
                     ui.close();
                     if let Some((key, false)) = active_mesh {
                         self.undo_mesh(&ctx, key);
+                    } else if let Some((tag_key, false)) = active_tag
+                        && let Some(editor) = self.tag_editors.get_mut(&tag_key)
+                        && editor.undo()
+                    {
+                        self.status_message = format!("Undid edit to {tag_key}");
+                        ctx.request_repaint();
                     }
                 }
                 if ui
@@ -96,6 +111,12 @@ impl BallisticApp {
                     ui.close();
                     if let Some((key, false)) = active_mesh {
                         self.redo_mesh(&ctx, key);
+                    } else if let Some((tag_key, false)) = active_tag
+                        && let Some(editor) = self.tag_editors.get_mut(&tag_key)
+                        && editor.redo()
+                    {
+                        self.status_message = format!("Redid edit to {tag_key}");
+                        ctx.request_repaint();
                     }
                 }
                 ui.separator();

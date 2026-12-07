@@ -239,10 +239,18 @@ impl GlliLightmapBaker {
                 }
                 let r = pl.radius_cells;
                 let r_sq = r * r;
-                let x0 = (pl.cell_x - r).floor().max(0.0) as usize;
-                let y0 = (pl.cell_y - r).floor().max(0.0) as usize;
-                let x1 = (pl.cell_x + r).ceil().min((cw - 1) as f32).max(0.0) as usize;
-                let y1 = (pl.cell_y + r).ceil().min((ch - 1) as f32).max(0.0) as usize;
+                let min_c = pl.cell_x - r;
+                let max_c = pl.cell_x + r;
+                let min_r = pl.cell_y - r;
+                let max_r = pl.cell_y + r;
+                if max_c < 0.0 || min_c > (cw - 1) as f32 || max_r < 0.0 || min_r > (ch - 1) as f32
+                {
+                    continue;
+                }
+                let x0 = min_c.floor().max(0.0) as usize;
+                let y0 = min_r.floor().max(0.0) as usize;
+                let x1 = max_c.ceil().min((cw - 1) as f32) as usize;
+                let y1 = max_r.ceil().min((ch - 1) as f32) as usize;
                 if x0 > x1 || y0 > y1 {
                     continue;
                 }
@@ -294,12 +302,16 @@ impl GlliLightmapBaker {
         Self::bake(mesh, &light, options, local_lights, scenery_casters)
     }
 
-    pub fn bake_with_archive(
+    pub fn prepare_inputs_with_archive(
         mesh: &MeshTag,
         glli: Option<&GlliTag>,
         archive: Option<&TagArchive>,
         options: &LightmapBakeOptions,
-    ) -> BakedLightmap {
+    ) -> (
+        M3GlobalLight,
+        Vec<BakedLocalLight>,
+        Vec<SceneryShadowCaster>,
+    ) {
         let light = glli.map(M3GlobalLight::from_glli).unwrap_or_default();
         let scenery_casters = if options.include_scenery_shadows {
             collect_scenery_shadow_casters(mesh, archive)
@@ -310,6 +322,17 @@ impl GlliLightmapBaker {
             (true, Some(arch)) => collect_baked_local_lights(mesh, arch),
             _ => Vec::new(),
         };
+        (light, local_lights, scenery_casters)
+    }
+
+    pub fn bake_with_archive(
+        mesh: &MeshTag,
+        glli: Option<&GlliTag>,
+        archive: Option<&TagArchive>,
+        options: &LightmapBakeOptions,
+    ) -> BakedLightmap {
+        let (light, local_lights, scenery_casters) =
+            Self::prepare_inputs_with_archive(mesh, glli, archive, options);
         Self::bake(mesh, &light, options, &local_lights, &scenery_casters)
     }
 }
@@ -618,10 +641,13 @@ fn apply_scenery_shadow_casters(
         let min_r = caster.cell_y.min(caster.cell_y + proj_row) - caster.radius_cells;
         let max_r = caster.cell_y.max(caster.cell_y + proj_row) + caster.radius_cells;
 
+        if max_c < 0.0 || min_c > (cw - 1) as f32 || max_r < 0.0 || min_r > (ch - 1) as f32 {
+            continue;
+        }
         let x0 = min_c.floor().max(0.0) as usize;
         let y0 = min_r.floor().max(0.0) as usize;
-        let x1 = max_c.ceil().min((cw - 1) as f32).max(0.0) as usize;
-        let y1 = max_r.ceil().min((ch - 1) as f32).max(0.0) as usize;
+        let x1 = max_c.ceil().min((cw - 1) as f32) as usize;
+        let y1 = max_r.ceil().min((ch - 1) as f32) as usize;
         if x0 > x1 || y0 > y1 {
             continue;
         }

@@ -1,12 +1,13 @@
 use std::collections::VecDeque;
+use std::ops::{BitAnd, BitAndAssign, BitOrAssign, Deref, DerefMut, Not};
 
 use anyhow::Result;
 use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 use mandrake_common::FourCC;
 use mandrake_tag::m3::{
-    M3EditableDamage, M3EditableLpgrTag, M3EditableMonsterAttack, M3EditableMonsterTag,
-    M3EditableProjectileGroupPart, M3EditableProjectileGroupTag, M3EditableProjectileTag,
-    M3EditableSceneryTag, M3EditableUnitTag,
+    M3_DAMAGE_TYPES, M3EditableDamage, M3EditableLpgrTag, M3EditableMonsterAttack,
+    M3EditableMonsterTag, M3EditableProjectileGroupPart, M3EditableProjectileGroupTag,
+    M3EditableProjectileTag, M3EditableSceneryTag, M3EditableUnitTag,
 };
 use mandrake_tag::projectile::{
     DAMAGE_FLAG_AREA, DAMAGE_FLAG_DELAYED_EXPLOSION, DAMAGE_FLAG_PROJECTILE,
@@ -19,7 +20,10 @@ use crate::catalog::{TagCatalog, TagKey};
 use crate::mesh_header_editor::render_tag_picker;
 use crate::overlays::TERRAIN_TYPES;
 use crate::project::PluginProject;
-use crate::tag_editors::{TagEditorAction, render_editor_bar_with_undo};
+use crate::tag_editors::{
+    TagEditorAction, impl_buffered_editor_deref, render_editor_bar_with_undo, rgb16_hex_string,
+    rgb16_to_color32, rgb16_to_srgb, srgb_to_rgb16,
+};
 use crate::theme::BallisticPalette;
 
 const MONSTER_FLAG_DEFS: &[(u32, &str)] = &[
@@ -52,18 +56,7 @@ const SCENERY_FLAG_DEFS: &[(u32, &str)] = &[(
     "Marks Cells Impassable",
 )];
 
-const DAMAGE_TYPE_OPTIONS: &[(i16, &str)] = &[
-    (-1, "None (-1)"),
-    (0, "Explosive (0)"),
-    (1, "Electrical (1)"),
-    (2, "Fire (2)"),
-    (3, "Kinetic (3)"),
-    (4, "Slashing (4)"),
-    (5, "Stoning (5)"),
-    (6, "Piercing (6)"),
-    (7, "Paralysis (7)"),
-    (8, "Healing (8)"),
-];
+pub const DAMAGE_TYPE_OPTIONS: &[(i16, &str)] = M3_DAMAGE_TYPES;
 
 const UNIT_TXST_LABELS: [&str; M3EditableUnitTag::TXST_SLOT_COUNT] = [
     "Portrait / Slot 0 (txst)",
@@ -118,11 +111,22 @@ const SCENERY_PRGR_LABELS: [&str; M3EditableSceneryTag::PRGR_COUNT] = [
     "Extra Group 4 (prgr)",
 ];
 
+pub fn active_continuous_widget_id(ctx: &egui::Context) -> Option<egui::Id> {
+    ctx.dragged_id().or_else(|| {
+        if ctx.egui_wants_keyboard_input() {
+            ctx.memory(|m| m.focused())
+        } else {
+            None
+        }
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct TagEditUndo<T> {
     undo_stack: VecDeque<T>,
     redo_stack: VecDeque<T>,
     max_entries: usize,
+    active_gesture: Option<egui::Id>,
 }
 
 impl<T> Default for TagEditUndo<T> {
@@ -139,6 +143,7 @@ impl<T> TagEditUndo<T> {
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
             max_entries: max_entries.max(1),
+            active_gesture: None,
         }
     }
 
@@ -158,14 +163,20 @@ impl<T> TagEditUndo<T> {
         self.redo_stack.len()
     }
 
+    pub fn end_gesture(&mut self) {
+        self.active_gesture = None;
+    }
+
     pub fn clear(&mut self) {
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.active_gesture = None;
     }
 }
 
 impl<T: Clone + PartialEq> TagEditUndo<T> {
     pub fn record(&mut self, before: T, after: &T) {
+        self.active_gesture = None;
         if before == *after {
             return;
         }
@@ -176,7 +187,58 @@ impl<T: Clone + PartialEq> TagEditUndo<T> {
         self.redo_stack.clear();
     }
 
+    pub fn record_unchanged_with_ui(&mut self, ctx: &egui::Context, current: &T) {
+        let continuous_id = active_continuous_widget_id(ctx);
+        if self.active_gesture.is_some() && self.active_gesture != continuous_id {
+            self.active_gesture = None;
+            if self.undo_stack.back() == Some(current) {
+                self.undo_stack.pop_back();
+            }
+        }
+    }
+
+    pub fn record_with_ui(&mut self, ctx: &egui::Context, before: T, after: &T) {
+        let continuous_id = active_continuous_widget_id(ctx);
+        if before == *after {
+            self.record_unchanged_with_ui(ctx, after);
+            return;
+        }
+
+        if let Some(id) = continuous_id {
+            if self.active_gesture == Some(id) && !self.undo_stack.is_empty() {
+                self.redo_stack.clear();
+                return;
+            }
+            if self.active_gesture.is_some() && self.undo_stack.back() == Some(&before) {
+                self.undo_stack.pop_back();
+            }
+            self.record(before, after);
+            self.active_gesture = Some(id);
+            return;
+        }
+
+        let stopped_same =
+            self.active_gesture.is_some() && ctx.drag_stopped_id() == self.active_gesture;
+        if stopped_same && !self.undo_stack.is_empty() {
+            self.active_gesture = None;
+            self.redo_stack.clear();
+            if self.undo_stack.back() == Some(after) {
+                self.undo_stack.pop_back();
+            }
+            return;
+        }
+
+        if self.active_gesture.is_some() {
+            self.active_gesture = None;
+            if self.undo_stack.back() == Some(&before) {
+                self.undo_stack.pop_back();
+            }
+        }
+        self.record(before, after);
+    }
+
     pub fn undo(&mut self, current: &mut T) -> bool {
+        self.active_gesture = None;
         let Some(prev) = self.undo_stack.pop_back() else {
             return false;
         };
@@ -189,6 +251,7 @@ impl<T: Clone + PartialEq> TagEditUndo<T> {
     }
 
     pub fn redo(&mut self, current: &mut T) -> bool {
+        self.active_gesture = None;
         let Some(next) = self.redo_stack.pop_back() else {
             return false;
         };
@@ -201,25 +264,127 @@ impl<T: Clone + PartialEq> TagEditUndo<T> {
     }
 }
 
-fn rgb16_to_srgb(c: [u16; 3]) -> [u8; 3] {
-    [(c[0] >> 8) as u8, (c[1] >> 8) as u8, (c[2] >> 8) as u8]
+#[derive(Clone, Debug)]
+pub struct EditableTagBuffer<T> {
+    pub value: T,
+    saved: T,
+    pub undo: TagEditUndo<T>,
+    pub dirty: bool,
+    pub edit_epoch: u64,
 }
 
-fn srgb_to_rgb16(c: [u8; 3]) -> [u16; 3] {
-    [
-        u16::from(c[0]) * 257,
-        u16::from(c[1]) * 257,
-        u16::from(c[2]) * 257,
-    ]
+impl<T: Clone> EditableTagBuffer<T> {
+    pub fn new(value: T) -> Self {
+        let saved = value.clone();
+        Self {
+            value,
+            saved,
+            undo: TagEditUndo::default(),
+            dirty: false,
+            edit_epoch: 0,
+        }
+    }
+
+    pub fn mark_clean(&mut self) {
+        self.saved = self.value.clone();
+        self.dirty = false;
+        self.undo.end_gesture();
+    }
 }
 
-fn rgb16_to_color32(c: [u16; 3]) -> Color32 {
-    let [r, g, b] = rgb16_to_srgb(c);
-    Color32::from_rgb(r, g, b)
+impl<T> EditableTagBuffer<T> {
+    pub fn can_undo(&self) -> bool {
+        self.undo.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.undo.can_redo()
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.undo.undo_len()
+    }
+
+    pub fn redo_len(&self) -> usize {
+        self.undo.redo_len()
+    }
 }
 
-fn rgb16_hex_string(c: [u16; 3]) -> String {
-    format!("#{:02X}{:02X}{:02X}", c[0] >> 8, c[1] >> 8, c[2] >> 8)
+impl<T: Clone + PartialEq> EditableTagBuffer<T> {
+    pub fn apply_edit(&mut self, edit: impl FnOnce(&mut T)) {
+        let before = self.value.clone();
+        edit(&mut self.value);
+        if self.value != before {
+            self.undo.record(before, &self.value);
+            self.dirty = self.value != self.saved;
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.undo.undo(&mut self.value) {
+            self.edit_epoch = self.edit_epoch.wrapping_add(1);
+            self.dirty = self.value != self.saved;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.undo.redo(&mut self.value) {
+            self.edit_epoch = self.edit_epoch.wrapping_add(1);
+            self.dirty = self.value != self.saved;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn record_discrete(&mut self, before: T) {
+        self.undo.record(before, &self.value);
+        self.dirty = self.value != self.saved;
+    }
+
+    pub fn record_with_ui(&mut self, ctx: &egui::Context, before: T) {
+        self.undo.record_with_ui(ctx, before, &self.value);
+        self.dirty = self.value != self.saved;
+    }
+
+    pub fn record_unchanged_with_ui(&mut self, ctx: &egui::Context) {
+        self.undo.record_unchanged_with_ui(ctx, &self.value);
+        self.dirty = self.value != self.saved;
+    }
+
+    pub(crate) fn render_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        read_only: bool,
+        actions: &mut Vec<TagEditorAction>,
+        on_apply: impl FnOnce(&T) -> Result<(Vec<u8>, String)>,
+    ) -> bool {
+        let bar = render_editor_bar_with_undo(
+            ui,
+            read_only,
+            self.dirty,
+            self.undo.undo_len(),
+            self.undo.redo_len(),
+            actions,
+        );
+        if bar.apply_clicked {
+            match on_apply(&self.value) {
+                Ok((bytes, status)) => actions.push(TagEditorAction::Apply { bytes, status }),
+                Err(e) => actions.push(TagEditorAction::Error(format!("{e}"))),
+            }
+        }
+        let mut history_changed = false;
+        if bar.undo {
+            history_changed |= self.undo();
+        }
+        if bar.redo {
+            history_changed |= self.redo();
+        }
+        history_changed
+    }
 }
 
 fn section_card(
@@ -296,59 +461,54 @@ fn draw_color_swatch(ui: &mut egui::Ui, color: Color32, size: Vec2) {
     );
 }
 
-fn render_hex_u32_field(ui: &mut egui::Ui, value: &mut u32, read_only: bool) {
+trait BitFlagsValue:
+    egui::emath::Numeric
+    + Copy
+    + PartialEq
+    + BitAnd<Output = Self>
+    + BitOrAssign
+    + BitAndAssign
+    + Not<Output = Self>
+{
+    const HEX_DIGITS: usize;
+    const ZERO: Self;
+}
+
+impl BitFlagsValue for u32 {
+    const HEX_DIGITS: usize = 8;
+    const ZERO: Self = 0;
+}
+
+impl BitFlagsValue for u16 {
+    const HEX_DIGITS: usize = 4;
+    const ZERO: Self = 0;
+}
+
+fn render_hex_flag_field<T: BitFlagsValue>(ui: &mut egui::Ui, value: &mut T, read_only: bool) {
     ui.add_enabled(
         !read_only,
         egui::DragValue::new(value)
-            .hexadecimal(8, false, false)
+            .hexadecimal(T::HEX_DIGITS, false, false)
             .prefix("0x"),
     );
 }
 
-fn render_hex_u16_field(ui: &mut egui::Ui, value: &mut u16, read_only: bool) {
-    ui.add_enabled(
-        !read_only,
-        egui::DragValue::new(value)
-            .hexadecimal(4, false, false)
-            .prefix("0x"),
-    );
-}
-
-fn render_flag_bits_u32(ui: &mut egui::Ui, flags: &mut u32, defs: &[(u32, &str)], read_only: bool) {
+fn render_flag_bits<T: BitFlagsValue>(
+    ui: &mut egui::Ui,
+    flags: &mut T,
+    defs: &[(T, &str)],
+    read_only: bool,
+) {
     ui.horizontal_wrapped(|ui| {
         ui.label("Raw Flags");
-        render_hex_u32_field(ui, flags, read_only);
+        render_hex_flag_field(ui, flags, read_only);
     });
     if !defs.is_empty() {
         ui.add_space(4.0);
         ui.add_enabled_ui(!read_only, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for &(bit, label) in defs {
-                    let mut active = (*flags & bit) != 0;
-                    if ui.checkbox(&mut active, label).changed() {
-                        if active {
-                            *flags |= bit;
-                        } else {
-                            *flags &= !bit;
-                        }
-                    }
-                }
-            });
-        });
-    }
-}
-
-fn render_flag_bits_u16(ui: &mut egui::Ui, flags: &mut u16, defs: &[(u16, &str)], read_only: bool) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Raw Flags");
-        render_hex_u16_field(ui, flags, read_only);
-    });
-    if !defs.is_empty() {
-        ui.add_space(4.0);
-        ui.add_enabled_ui(!read_only, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for &(bit, label) in defs {
-                    let mut active = (*flags & bit) != 0;
+                    let mut active = (*flags & bit) != T::ZERO;
                     if ui.checkbox(&mut active, label).changed() {
                         if active {
                             *flags |= bit;
@@ -399,70 +559,24 @@ fn damage_type_label(ty: i16) -> String {
 }
 
 pub struct UnitEditorState {
-    pub unit: M3EditableUnitTag,
-    saved: M3EditableUnitTag,
-    pub undo: TagEditUndo<M3EditableUnitTag>,
-    pub dirty: bool,
-    edit_epoch: u64,
+    pub buf: EditableTagBuffer<M3EditableUnitTag>,
 }
+
+impl_buffered_editor_deref!(UnitEditorState => M3EditableUnitTag);
 
 impl UnitEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        let unit = M3EditableUnitTag::from_bytes(data)?;
-        let saved = unit.clone();
         Ok(Self {
-            unit,
-            saved,
-            undo: TagEditUndo::default(),
-            dirty: false,
-            edit_epoch: 0,
+            buf: EditableTagBuffer::new(M3EditableUnitTag::from_bytes(data)?),
         })
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.unit.to_bytes()
+        self.buf.value.to_bytes()
     }
 
-    pub fn mark_clean(&mut self) {
-        self.saved = self.unit.clone();
-        self.dirty = false;
-    }
-
-    pub fn can_undo(&self) -> bool {
-        self.undo.can_undo()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        self.undo.can_redo()
-    }
-
-    pub fn apply_edit(&mut self, edit: impl FnOnce(&mut M3EditableUnitTag)) {
-        let before = self.unit.clone();
-        edit(&mut self.unit);
-        if self.unit != before {
-            self.undo.record(before, &self.unit);
-            self.dirty = self.unit != self.saved;
-        }
-    }
-
-    pub fn undo(&mut self) -> bool {
-        if self.undo.undo(&mut self.unit) {
-            self.edit_epoch = self.edit_epoch.wrapping_add(1);
-            self.dirty = self.unit != self.saved;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn redo(&mut self) -> bool {
-        if self.undo.redo(&mut self.unit) {
-            self.edit_epoch = self.edit_epoch.wrapping_add(1);
-            self.dirty = self.unit != self.saved;
-            true
-        } else {
-            false
-        }
+    pub fn to_bytes_result(&self) -> Result<Vec<u8>> {
+        Ok(self.to_bytes())
     }
 
     pub fn render_ui(
@@ -474,27 +588,14 @@ impl UnitEditorState {
         read_only: bool,
         actions: &mut Vec<TagEditorAction>,
     ) {
-        let serialized = self.unit.to_bytes();
-        let bar = render_editor_bar_with_undo(
-            ui,
-            read_only,
-            self.dirty,
-            self.undo.undo_len(),
-            self.undo.redo_len(),
-            actions,
-            || Ok((serialized, format!("Saved unit {key}"))),
-        );
-        if bar.undo {
-            self.undo();
-        }
-        if bar.redo {
-            self.redo();
-        }
+        self.buf.render_bar(ui, read_only, actions, |unit| {
+            Ok((unit.to_bytes(), format!("Saved unit {key}")))
+        });
 
-        let before = self.unit.clone();
-        let epoch = self.edit_epoch;
+        let before = self.buf.value.clone();
+        let epoch = self.buf.edit_epoch;
 
-        if self.unit.monster_tag.is_none() {
+        if self.buf.value.monster_tag.is_none() {
             warn_banner(
                 ui,
                 "Monster reference (mons) is unset — placed markers of this unit will not resolve a model or stats.",
@@ -514,7 +615,7 @@ impl UnitEditorState {
                             ui,
                             &format!("unit_mons_{}_{epoch}", key.id),
                             "Monster Definition (mons)",
-                            &mut self.unit.monster_tag,
+                            &mut self.buf.value.monster_tag,
                             &[FourCC(*b"mons")],
                             project,
                             catalog,
@@ -523,7 +624,7 @@ impl UnitEditorState {
                         ui.end_row();
 
                         ui.label("Flags");
-                        render_hex_u32_field(ui, &mut self.unit.flags, read_only);
+                        render_hex_flag_field(ui, &mut self.buf.value.flags, read_only);
                         ui.end_row();
                     });
             },
@@ -543,19 +644,19 @@ impl UnitEditorState {
                     );
                     draw_color_swatch(
                         ui,
-                        rgb16_to_color32(self.unit.primary_color),
+                        rgb16_to_color32(self.buf.value.primary_color),
                         Vec2::new(64.0, 22.0),
                     );
                     draw_color_swatch(
                         ui,
-                        rgb16_to_color32(self.unit.secondary_color),
+                        rgb16_to_color32(self.buf.value.secondary_color),
                         Vec2::new(64.0, 22.0),
                     );
                     ui.label(
                         RichText::new(format!(
                             "Primary {}  /  Secondary {}",
-                            rgb16_hex_string(self.unit.primary_color),
-                            rgb16_hex_string(self.unit.secondary_color)
+                            rgb16_hex_string(self.buf.value.primary_color),
+                            rgb16_hex_string(self.buf.value.secondary_color)
                         ))
                         .small()
                         .monospace()
@@ -570,14 +671,14 @@ impl UnitEditorState {
                         render_rgb16_color_row(
                             ui,
                             "Primary Color",
-                            &mut self.unit.primary_color,
+                            &mut self.buf.value.primary_color,
                             read_only,
                         );
                         ui.end_row();
                         render_rgb16_color_row(
                             ui,
                             "Secondary Color",
-                            &mut self.unit.secondary_color,
+                            &mut self.buf.value.secondary_color,
                             read_only,
                         );
                         ui.end_row();
@@ -594,7 +695,7 @@ impl UnitEditorState {
                     .num_columns(2)
                     .spacing([14.0, 6.0])
                     .show(ui, |ui| {
-                        for (i, slot) in self.unit.txst_slots.iter_mut().enumerate() {
+                        for (i, slot) in self.buf.value.txst_slots.iter_mut().enumerate() {
                             render_tag_picker(
                                 ui,
                                 &format!("unit_txst_{}_{i}_{epoch}", key.id),
@@ -611,78 +712,29 @@ impl UnitEditorState {
             },
         );
 
-        if self.unit != before {
-            self.undo.record(before, &self.unit);
-            self.dirty = self.unit != self.saved;
-        }
+        self.buf.record_with_ui(ui.ctx(), before);
     }
 }
 
 pub struct MonsterEditorState {
-    pub monster: M3EditableMonsterTag,
-    saved: M3EditableMonsterTag,
-    pub undo: TagEditUndo<M3EditableMonsterTag>,
-    pub dirty: bool,
-    edit_epoch: u64,
+    pub buf: EditableTagBuffer<M3EditableMonsterTag>,
 }
+
+impl_buffered_editor_deref!(MonsterEditorState => M3EditableMonsterTag);
 
 impl MonsterEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        let monster = M3EditableMonsterTag::from_bytes(data)?;
-        let saved = monster.clone();
         Ok(Self {
-            monster,
-            saved,
-            undo: TagEditUndo::default(),
-            dirty: false,
-            edit_epoch: 0,
+            buf: EditableTagBuffer::new(M3EditableMonsterTag::from_bytes(data)?),
         })
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.monster.to_bytes()
+        self.buf.value.to_bytes()
     }
 
-    pub fn mark_clean(&mut self) {
-        self.saved = self.monster.clone();
-        self.dirty = false;
-    }
-
-    pub fn can_undo(&self) -> bool {
-        self.undo.can_undo()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        self.undo.can_redo()
-    }
-
-    pub fn apply_edit(&mut self, edit: impl FnOnce(&mut M3EditableMonsterTag)) {
-        let before = self.monster.clone();
-        edit(&mut self.monster);
-        if self.monster != before {
-            self.undo.record(before, &self.monster);
-            self.dirty = self.monster != self.saved;
-        }
-    }
-
-    pub fn undo(&mut self) -> bool {
-        if self.undo.undo(&mut self.monster) {
-            self.edit_epoch = self.edit_epoch.wrapping_add(1);
-            self.dirty = self.monster != self.saved;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn redo(&mut self) -> bool {
-        if self.undo.redo(&mut self.monster) {
-            self.edit_epoch = self.edit_epoch.wrapping_add(1);
-            self.dirty = self.monster != self.saved;
-            true
-        } else {
-            false
-        }
+    pub fn to_bytes_result(&self) -> Result<Vec<u8>> {
+        Ok(self.to_bytes())
     }
 
     pub fn render_ui(
@@ -694,28 +746,15 @@ impl MonsterEditorState {
         read_only: bool,
         actions: &mut Vec<TagEditorAction>,
     ) {
-        let serialized = self.monster.to_bytes();
-        let bar = render_editor_bar_with_undo(
-            ui,
-            read_only,
-            self.dirty,
-            self.undo.undo_len(),
-            self.undo.redo_len(),
-            actions,
-            || Ok((serialized, format!("Saved mons {key}"))),
-        );
-        if bar.undo {
-            self.undo();
-        }
-        if bar.redo {
-            self.redo();
-        }
+        self.buf.render_bar(ui, read_only, actions, |monster| {
+            Ok((monster.to_bytes(), format!("Saved mons {key}")))
+        });
 
-        let before = self.monster.clone();
-        let epoch = self.edit_epoch;
+        let before = self.buf.value.clone();
+        let epoch = self.buf.edit_epoch;
         let palette = BallisticPalette::for_ui(ui);
 
-        if self.monster.skmd_tag.is_none() {
+        if self.buf.value.skmd_tag.is_none() {
             warn_banner(
                 ui,
                 "Skeletal model (skmd) is unset — this monster will have no 3D mesh in the viewport or game.",
@@ -727,7 +766,7 @@ impl MonsterEditorState {
             "Flags & Core Stats",
             Some("Movement, vision, physical bounds, ammo, mana, and combat thresholds"),
             |ui| {
-                render_flag_bits_u32(ui, &mut self.monster.flags, MONSTER_FLAG_DEFS, read_only);
+                render_flag_bits(ui, &mut self.buf.value.flags, MONSTER_FLAG_DEFS, read_only);
                 ui.add_space(8.0);
                 ui.add_enabled_ui(!read_only, |ui| {
                     egui::Grid::new(("mons_stats", key.id.0))
@@ -735,49 +774,51 @@ impl MonsterEditorState {
                         .spacing([14.0, 6.0])
                         .show(ui, |ui| {
                             ui.label("Sight Range");
-                            ui.add(egui::DragValue::new(&mut self.monster.sight_range));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.sight_range));
                             ui.label("Movement Speed");
-                            ui.add(egui::DragValue::new(&mut self.monster.movement_speed));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.movement_speed));
                             ui.end_row();
 
                             ui.label("Turn Rate");
-                            ui.add(egui::DragValue::new(&mut self.monster.turn_rate));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.turn_rate));
                             ui.label("Left-Handed Fraction");
-                            ui.add(egui::DragValue::new(&mut self.monster.left_handed_fraction));
+                            ui.add(egui::DragValue::new(
+                                &mut self.buf.value.left_handed_fraction,
+                            ));
                             ui.end_row();
 
                             ui.label("Radius");
-                            ui.add(egui::DragValue::new(&mut self.monster.radius));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.radius));
                             ui.label("Height");
-                            ui.add(egui::DragValue::new(&mut self.monster.height));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.height));
                             ui.end_row();
 
                             ui.label("Monster Class");
-                            ui.add(egui::DragValue::new(&mut self.monster.monster_class));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.monster_class));
                             ui.label("Carry Class");
-                            ui.add(egui::DragValue::new(&mut self.monster.carry_class));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.carry_class));
                             ui.end_row();
 
                             ui.label("Ammo Min / Delta");
                             ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut self.monster.ammo_min));
+                                ui.add(egui::DragValue::new(&mut self.buf.value.ammo_min));
                                 ui.label("±");
-                                ui.add(egui::DragValue::new(&mut self.monster.ammo_delta));
+                                ui.add(egui::DragValue::new(&mut self.buf.value.ammo_delta));
                             });
                             ui.label("Max Ammo");
-                            ui.add(egui::DragValue::new(&mut self.monster.max_ammo));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.max_ammo));
                             ui.end_row();
 
                             ui.label("Max Mana");
-                            ui.add(egui::DragValue::new(&mut self.monster.max_mana));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.max_mana));
                             ui.label("Mana Regen");
-                            ui.add(egui::DragValue::new(&mut self.monster.mana_regen));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.mana_regen));
                             ui.end_row();
 
                             ui.label("Explode Threshold");
-                            ui.add(egui::DragValue::new(&mut self.monster.explode_threshold));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.explode_threshold));
                             ui.label("Flinch Threshold");
-                            ui.add(egui::DragValue::new(&mut self.monster.flinch_threshold));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.flinch_threshold));
                             ui.end_row();
                         });
                 });
@@ -797,7 +838,7 @@ impl MonsterEditorState {
                             ui,
                             &format!("mons_skmd_{}_{epoch}", key.id),
                             "Skeletal Model (skmd)",
-                            &mut self.monster.skmd_tag,
+                            &mut self.buf.value.skmd_tag,
                             &[FourCC(*b"skmd")],
                             project,
                             catalog,
@@ -809,7 +850,7 @@ impl MonsterEditorState {
                             ui,
                             &format!("mons_obje_{}_{epoch}", key.id),
                             "Object Physics (obje)",
-                            &mut self.monster.object_tag,
+                            &mut self.buf.value.object_tag,
                             &[FourCC(*b"obje")],
                             project,
                             catalog,
@@ -821,7 +862,7 @@ impl MonsterEditorState {
                             ui,
                             &format!("mons_lpgr_{}_{epoch}", key.id),
                             "Local Effect (lpgr)",
-                            &mut self.monster.lpgr_tag,
+                            &mut self.buf.value.lpgr_tag,
                             &[FourCC(*b"lpgr")],
                             project,
                             catalog,
@@ -833,7 +874,7 @@ impl MonsterEditorState {
                             ui,
                             &format!("mons_proj_ammo_{}_{epoch}", key.id),
                             "Ammo Projectile (proj)",
-                            &mut self.monster.proj_ammo,
+                            &mut self.buf.value.proj_ammo,
                             &[FourCC(*b"proj")],
                             project,
                             catalog,
@@ -845,7 +886,7 @@ impl MonsterEditorState {
                             ui,
                             &format!("mons_ammo_icon_{}_{epoch}", key.id),
                             "Ammo Icon (txst / spri / .256)",
-                            &mut self.monster.ammo_icon_tag,
+                            &mut self.buf.value.ammo_icon_tag,
                             &[FourCC(*b"txst"), FourCC(*b"spri"), FourCC(*b".256")],
                             project,
                             catalog,
@@ -857,7 +898,7 @@ impl MonsterEditorState {
                             ui,
                             &format!("mons_prgr_exp_{}_{epoch}", key.id),
                             "Exploding Group (prgr)",
-                            &mut self.monster.prgr_exploding,
+                            &mut self.buf.value.prgr_exploding,
                             &[FourCC(*b"prgr")],
                             project,
                             catalog,
@@ -869,7 +910,7 @@ impl MonsterEditorState {
                             ui,
                             &format!("mons_prgr_die_{}_{epoch}", key.id),
                             "Dying Group (prgr)",
-                            &mut self.monster.prgr_dying,
+                            &mut self.buf.value.prgr_dying,
                             &[FourCC(*b"prgr")],
                             project,
                             catalog,
@@ -881,7 +922,7 @@ impl MonsterEditorState {
                             ui,
                             &format!("mons_prgr_mel_{}_{epoch}", key.id),
                             "Melee Death Group (prgr)",
-                            &mut self.monster.prgr_melee_death,
+                            &mut self.buf.value.prgr_melee_death,
                             &[FourCC(*b"prgr")],
                             project,
                             catalog,
@@ -899,7 +940,7 @@ impl MonsterEditorState {
                             .num_columns(2)
                             .spacing([14.0, 5.0])
                             .show(ui, |ui| {
-                                for (i, stli) in self.monster.stli_refs.iter_mut().enumerate() {
+                                for (i, stli) in self.buf.value.stli_refs.iter_mut().enumerate() {
                                     render_tag_picker(
                                         ui,
                                         &format!("mons_stli_{}_{i}_{epoch}", key.id),
@@ -912,7 +953,8 @@ impl MonsterEditorState {
                                     );
                                     ui.end_row();
                                 }
-                                for (i, prgr) in self.monster.extra_prgr_refs.iter_mut().enumerate()
+                                for (i, prgr) in
+                                    self.buf.value.extra_prgr_refs.iter_mut().enumerate()
                                 {
                                     render_tag_picker(
                                         ui,
@@ -931,7 +973,8 @@ impl MonsterEditorState {
 
                 ui.add_space(4.0);
                 let set_sounds = self
-                    .monster
+                    .buf
+                    .value
                     .sound_tags
                     .iter()
                     .filter(|s| s.is_some())
@@ -944,7 +987,7 @@ impl MonsterEditorState {
                             .num_columns(2)
                             .spacing([14.0, 5.0])
                             .show(ui, |ui| {
-                                for (i, snd) in self.monster.sound_tags.iter_mut().enumerate() {
+                                for (i, snd) in self.buf.value.sound_tags.iter_mut().enumerate() {
                                     render_tag_picker(
                                         ui,
                                         &format!("mons_snd_{}_{i}_{epoch}", key.id),
@@ -963,7 +1006,8 @@ impl MonsterEditorState {
         );
 
         let impassable_count = self
-            .monster
+            .buf
+            .value
             .terrain_speed_factors
             .iter()
             .filter(|&&sf| sf == 0)
@@ -1004,7 +1048,7 @@ impl MonsterEditorState {
                         ui.end_row();
 
                         for (i, info) in TERRAIN_TYPES.iter().enumerate() {
-                            let speed = self.monster.terrain_speed_factors[i];
+                            let speed = self.buf.value.terrain_speed_factors[i];
                             let impassable = speed == 0;
                             ui.horizontal(|ui| {
                                 let swatch = Color32::from_rgb(
@@ -1026,14 +1070,14 @@ impl MonsterEditorState {
 
                             ui.add_enabled(
                                 !read_only,
-                                egui::DragValue::new(&mut self.monster.terrain_costs[i]),
+                                egui::DragValue::new(&mut self.buf.value.terrain_costs[i]),
                             );
                             ui.add_enabled(
                                 !read_only,
-                                egui::DragValue::new(&mut self.monster.terrain_speed_factors[i]),
+                                egui::DragValue::new(&mut self.buf.value.terrain_speed_factors[i]),
                             );
 
-                            let updated_speed = self.monster.terrain_speed_factors[i];
+                            let updated_speed = self.buf.value.terrain_speed_factors[i];
                             if updated_speed == 0 {
                                 ui.label(
                                     RichText::new("0%")
@@ -1066,7 +1110,7 @@ impl MonsterEditorState {
             },
         );
 
-        let active_attacks = self.monster.clamped_attack_count();
+        let active_attacks = self.buf.value.clamped_attack_count();
         section_card(
             ui,
             "Attacks (up to 4)",
@@ -1076,14 +1120,14 @@ impl MonsterEditorState {
                     ui.label("Active Attack Count");
                     ui.add_enabled(
                         !read_only,
-                        egui::DragValue::new(&mut self.monster.attack_count)
+                        egui::DragValue::new(&mut self.buf.value.attack_count)
                             .range(0..=M3EditableMonsterTag::MAX_ATTACKS as i16),
                     );
                 });
                 ui.add_space(6.0);
 
-                let active_count = self.monster.clamped_attack_count();
-                for (i, atk) in self.monster.attacks.iter_mut().enumerate() {
+                let active_count = self.buf.value.clamped_attack_count();
+                for (i, atk) in self.buf.value.attacks.iter_mut().enumerate() {
                     let is_active = i < active_count;
                     let proj_text = atk
                         .projectile_tag
@@ -1124,7 +1168,7 @@ impl MonsterEditorState {
                                 .spacing([8.0, 4.0])
                                 .show(ui, |ui| {
                                     for (i, state) in
-                                        self.monster.anim_states.iter_mut().enumerate()
+                                        self.buf.value.anim_states.iter_mut().enumerate()
                                     {
                                         ui.label(
                                             RichText::new(format!("[{i:02}]"))
@@ -1143,10 +1187,7 @@ impl MonsterEditorState {
             },
         );
 
-        if self.monster != before {
-            self.undo.record(before, &self.monster);
-            self.dirty = self.monster != self.saved;
-        }
+        self.buf.record_with_ui(ui.ctx(), before);
     }
 }
 
@@ -1184,9 +1225,9 @@ fn render_monster_attack_editor(
             .spacing([12.0, 5.0])
             .show(ui, |ui| {
                 ui.label("Flags");
-                render_hex_u16_field(ui, &mut atk.flags, read_only);
+                render_hex_flag_field(ui, &mut atk.flags, read_only);
                 ui.label("Extra Flags");
-                render_hex_u16_field(ui, &mut atk.flags_3c, read_only);
+                render_hex_flag_field(ui, &mut atk.flags_3c, read_only);
                 ui.end_row();
 
                 ui.label("Min Range");
@@ -1223,70 +1264,24 @@ fn render_monster_attack_editor(
 }
 
 pub struct ProjectileEditorState {
-    pub projectile: M3EditableProjectileTag,
-    saved: M3EditableProjectileTag,
-    pub undo: TagEditUndo<M3EditableProjectileTag>,
-    pub dirty: bool,
-    edit_epoch: u64,
+    pub buf: EditableTagBuffer<M3EditableProjectileTag>,
 }
+
+impl_buffered_editor_deref!(ProjectileEditorState => M3EditableProjectileTag);
 
 impl ProjectileEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        let projectile = M3EditableProjectileTag::from_bytes(data)?;
-        let saved = projectile.clone();
         Ok(Self {
-            projectile,
-            saved,
-            undo: TagEditUndo::default(),
-            dirty: false,
-            edit_epoch: 0,
+            buf: EditableTagBuffer::new(M3EditableProjectileTag::from_bytes(data)?),
         })
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.projectile.to_bytes()
+        self.buf.value.to_bytes()
     }
 
-    pub fn mark_clean(&mut self) {
-        self.saved = self.projectile.clone();
-        self.dirty = false;
-    }
-
-    pub fn can_undo(&self) -> bool {
-        self.undo.can_undo()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        self.undo.can_redo()
-    }
-
-    pub fn apply_edit(&mut self, edit: impl FnOnce(&mut M3EditableProjectileTag)) {
-        let before = self.projectile.clone();
-        edit(&mut self.projectile);
-        if self.projectile != before {
-            self.undo.record(before, &self.projectile);
-            self.dirty = self.projectile != self.saved;
-        }
-    }
-
-    pub fn undo(&mut self) -> bool {
-        if self.undo.undo(&mut self.projectile) {
-            self.edit_epoch = self.edit_epoch.wrapping_add(1);
-            self.dirty = self.projectile != self.saved;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn redo(&mut self) -> bool {
-        if self.undo.redo(&mut self.projectile) {
-            self.edit_epoch = self.edit_epoch.wrapping_add(1);
-            self.dirty = self.projectile != self.saved;
-            true
-        } else {
-            false
-        }
+    pub fn to_bytes_result(&self) -> Result<Vec<u8>> {
+        Ok(self.to_bytes())
     }
 
     pub fn render_ui(
@@ -1298,34 +1293,21 @@ impl ProjectileEditorState {
         read_only: bool,
         actions: &mut Vec<TagEditorAction>,
     ) {
-        let serialized = self.projectile.to_bytes();
-        let bar = render_editor_bar_with_undo(
-            ui,
-            read_only,
-            self.dirty,
-            self.undo.undo_len(),
-            self.undo.redo_len(),
-            actions,
-            || Ok((serialized, format!("Saved proj {key}"))),
-        );
-        if bar.undo {
-            self.undo();
-        }
-        if bar.redo {
-            self.redo();
-        }
+        self.buf.render_bar(ui, read_only, actions, |projectile| {
+            Ok((projectile.to_bytes(), format!("Saved proj {key}")))
+        });
 
-        let before = self.projectile.clone();
-        let epoch = self.edit_epoch;
+        let before = self.buf.value.clone();
+        let epoch = self.buf.edit_epoch;
 
         section_card(
             ui,
             "Flags, Classification & Sequences",
             Some("Behavior flags, class IDs, scale, and visual sequence slots"),
             |ui| {
-                render_flag_bits_u32(
+                render_flag_bits(
                     ui,
-                    &mut self.projectile.flags,
+                    &mut self.buf.value.flags,
                     PROJECTILE_FLAG_DEFS,
                     read_only,
                 );
@@ -1336,32 +1318,32 @@ impl ProjectileEditorState {
                         .spacing([10.0, 5.0])
                         .show(ui, |ui| {
                             ui.label("Class");
-                            ui.add(egui::DragValue::new(&mut self.projectile.class));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.class));
                             ui.label("Carry Class");
-                            ui.add(egui::DragValue::new(&mut self.projectile.carry_class));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.carry_class));
                             ui.end_row();
 
                             ui.label("Media Group");
-                            ui.add(egui::DragValue::new(&mut self.projectile.media_group_type));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.media_group_type));
                             ui.label("Group / Extra Scale");
                             ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut self.projectile.group_scale));
+                                ui.add(egui::DragValue::new(&mut self.buf.value.group_scale));
                                 ui.label("/");
-                                ui.add(egui::DragValue::new(&mut self.projectile.extra_scale));
+                                ui.add(egui::DragValue::new(&mut self.buf.value.extra_scale));
                             });
                             ui.end_row();
 
                             ui.label("Sequences (0/1/2)");
                             ui.horizontal(|ui| {
-                                for seq in &mut self.projectile.sequences {
+                                for seq in &mut self.buf.value.sequences {
                                     ui.add(egui::DragValue::new(seq));
                                 }
                             });
                             ui.label("Anim Speed ± Δ");
                             ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut self.projectile.anim_speed));
+                                ui.add(egui::DragValue::new(&mut self.buf.value.anim_speed));
                                 ui.label("±");
-                                ui.add(egui::DragValue::new(&mut self.projectile.anim_speed_delta));
+                                ui.add(egui::DragValue::new(&mut self.buf.value.anim_speed_delta));
                             });
                             ui.end_row();
                         });
@@ -1381,60 +1363,60 @@ impl ProjectileEditorState {
                         .show(ui, |ui| {
                             ui.label("Speed ± Δ");
                             ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut self.projectile.speed));
+                                ui.add(egui::DragValue::new(&mut self.buf.value.speed));
                                 ui.label("±");
-                                ui.add(egui::DragValue::new(&mut self.projectile.speed_delta));
+                                ui.add(egui::DragValue::new(&mut self.buf.value.speed_delta));
                             });
                             ui.label("Velocity Error");
-                            ui.add(egui::DragValue::new(&mut self.projectile.velocity_error));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.velocity_error));
                             ui.end_row();
 
                             ui.label("Lifespan ± Δ");
                             ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut self.projectile.lifespan));
+                                ui.add(egui::DragValue::new(&mut self.buf.value.lifespan));
                                 ui.label("±");
-                                ui.add(egui::DragValue::new(&mut self.projectile.lifespan_delta));
+                                ui.add(egui::DragValue::new(&mut self.buf.value.lifespan_delta));
                             });
                             ui.label("Delay ± Δ");
                             ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut self.projectile.delay));
+                                ui.add(egui::DragValue::new(&mut self.buf.value.delay));
                                 ui.label("±");
-                                ui.add(egui::DragValue::new(&mut self.projectile.delay_delta));
+                                ui.add(egui::DragValue::new(&mut self.buf.value.delay_delta));
                             });
                             ui.end_row();
 
                             ui.label("Homing Turn Rate");
-                            ui.add(egui::DragValue::new(&mut self.projectile.turn_rate));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.turn_rate));
                             ui.label("Contrail Ticks / #");
                             ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut self.projectile.contrail_ticks));
+                                ui.add(egui::DragValue::new(&mut self.buf.value.contrail_ticks));
                                 ui.label("/");
-                                ui.add(egui::DragValue::new(&mut self.projectile.contrail_count));
+                                ui.add(egui::DragValue::new(&mut self.buf.value.contrail_count));
                             });
                             ui.end_row();
 
                             ui.label("Contrail Fraction");
-                            ui.add(egui::DragValue::new(&mut self.projectile.contrail_fraction));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.contrail_fraction));
                             ui.label("Target / Step");
                             ui.horizontal(|ui| {
                                 ui.add(egui::DragValue::new(
-                                    &mut self.projectile.contrail_fraction_target,
+                                    &mut self.buf.value.contrail_fraction_target,
                                 ));
                                 ui.label("/");
                                 ui.add(egui::DragValue::new(
-                                    &mut self.projectile.contrail_fraction_step,
+                                    &mut self.buf.value.contrail_fraction_step,
                                 ));
                             });
                             ui.end_row();
 
                             ui.label("Impact / Coll.");
                             ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(&mut self.projectile.impact_chance));
+                                ui.add(egui::DragValue::new(&mut self.buf.value.impact_chance));
                                 ui.label("/");
-                                ui.add(egui::DragValue::new(&mut self.projectile.collision_chance));
+                                ui.add(egui::DragValue::new(&mut self.buf.value.collision_chance));
                             });
                             ui.label("Media Chance");
-                            ui.add(egui::DragValue::new(&mut self.projectile.media_chance));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.media_chance));
                             ui.end_row();
                         });
                 });
@@ -1446,7 +1428,7 @@ impl ProjectileEditorState {
             "Damage Definition (16 B)",
             Some("Damage type, flags, rolled amount, blast radius, expansion, and velocity scale"),
             |ui| {
-                render_damage_definition_editor(ui, key, &mut self.projectile.damage, read_only);
+                render_damage_definition_editor(ui, key, &mut self.buf.value.damage, read_only);
             },
         );
 
@@ -1463,7 +1445,7 @@ impl ProjectileEditorState {
                             ui,
                             &format!("proj_vis_{}_{epoch}", key.id),
                             "Visual (skmd / spri / .256)",
-                            &mut self.projectile.visual_tag,
+                            &mut self.buf.value.visual_tag,
                             &[FourCC(*b"skmd"), FourCC(*b"spri"), FourCC(*b".256")],
                             project,
                             catalog,
@@ -1475,7 +1457,7 @@ impl ProjectileEditorState {
                             ui,
                             &format!("proj_obje_{}_{epoch}", key.id),
                             "Object Physics (obje)",
-                            &mut self.projectile.object_tag,
+                            &mut self.buf.value.object_tag,
                             &[FourCC(*b"obje")],
                             project,
                             catalog,
@@ -1487,7 +1469,7 @@ impl ProjectileEditorState {
                             ui,
                             &format!("proj_det_{}_{epoch}", key.id),
                             "Detonation Group (prgr)",
-                            &mut self.projectile.detonation_group,
+                            &mut self.buf.value.detonation_group,
                             &[FourCC(*b"prgr")],
                             project,
                             catalog,
@@ -1499,7 +1481,7 @@ impl ProjectileEditorState {
                             ui,
                             &format!("proj_ctrail_{}_{epoch}", key.id),
                             "Contrail (proj / lpgr / spri)",
-                            &mut self.projectile.contrail_tag,
+                            &mut self.buf.value.contrail_tag,
                             &[FourCC(*b"proj"), FourCC(*b"lpgr"), FourCC(*b"spri")],
                             project,
                             catalog,
@@ -1511,7 +1493,7 @@ impl ProjectileEditorState {
                             ui,
                             &format!("proj_ligh_{}_{epoch}", key.id),
                             "Lightning (ligh)",
-                            &mut self.projectile.lightning_tag,
+                            &mut self.buf.value.lightning_tag,
                             &[FourCC(*b"ligh")],
                             project,
                             catalog,
@@ -1523,7 +1505,7 @@ impl ProjectileEditorState {
                             ui,
                             &format!("proj_secp_{}_{epoch}", key.id),
                             "Secondary Projectile (proj)",
-                            &mut self.projectile.secondary_projectile,
+                            &mut self.buf.value.secondary_projectile,
                             &[FourCC(*b"proj")],
                             project,
                             catalog,
@@ -1535,7 +1517,7 @@ impl ProjectileEditorState {
                             ui,
                             &format!("proj_secg_{}_{epoch}", key.id),
                             "Secondary Group (prgr)",
-                            &mut self.projectile.secondary_group,
+                            &mut self.buf.value.secondary_group,
                             &[FourCC(*b"prgr")],
                             project,
                             catalog,
@@ -1547,7 +1529,7 @@ impl ProjectileEditorState {
                             ui,
                             &format!("proj_prgr7c_{}_{epoch}", key.id),
                             "Extra Group (prgr)",
-                            &mut self.projectile.prgr_7c,
+                            &mut self.buf.value.prgr_7c,
                             &[FourCC(*b"prgr")],
                             project,
                             catalog,
@@ -1559,7 +1541,7 @@ impl ProjectileEditorState {
                             ui,
                             &format!("proj_lpgr_{}_{epoch}", key.id),
                             "Local Group (lpgr)",
-                            &mut self.projectile.lpgr_tag,
+                            &mut self.buf.value.lpgr_tag,
                             &[FourCC(*b"lpgr")],
                             project,
                             catalog,
@@ -1571,7 +1553,7 @@ impl ProjectileEditorState {
                             ui,
                             &format!("proj_txst64_{}_{epoch}", key.id),
                             "Primary Texture Stack (txst)",
-                            &mut self.projectile.txst_64,
+                            &mut self.buf.value.txst_64,
                             &[FourCC(*b"txst")],
                             project,
                             catalog,
@@ -1583,7 +1565,7 @@ impl ProjectileEditorState {
                             ui,
                             &format!("proj_txst80_{}_{epoch}", key.id),
                             "Effect Texture Stack (txst)",
-                            &mut self.projectile.texture_stack,
+                            &mut self.buf.value.texture_stack,
                             &[FourCC(*b"txst")],
                             project,
                             catalog,
@@ -1595,7 +1577,7 @@ impl ProjectileEditorState {
                             ui,
                             &format!("proj_arti_{}_{epoch}", key.id),
                             "Artifact (arti)",
-                            &mut self.projectile.artifact_tag,
+                            &mut self.buf.value.artifact_tag,
                             &[FourCC(*b"arti")],
                             project,
                             catalog,
@@ -1603,7 +1585,7 @@ impl ProjectileEditorState {
                         );
                         ui.end_row();
 
-                        for (i, snd) in self.projectile.sounds.iter_mut().enumerate() {
+                        for (i, snd) in self.buf.value.sounds.iter_mut().enumerate() {
                             render_tag_picker(
                                 ui,
                                 &format!("proj_snd_{}_{i}_{epoch}", key.id),
@@ -1620,10 +1602,7 @@ impl ProjectileEditorState {
             },
         );
 
-        if self.projectile != before {
-            self.undo.record(before, &self.projectile);
-            self.dirty = self.projectile != self.saved;
-        }
+        self.buf.record_with_ui(ui.ctx(), before);
     }
 }
 
@@ -1633,7 +1612,7 @@ fn render_damage_definition_editor(
     dmg: &mut M3EditableDamage,
     read_only: bool,
 ) {
-    render_flag_bits_u16(ui, &mut dmg.flags, DAMAGE_FLAG_DEFS, read_only);
+    render_flag_bits(ui, &mut dmg.flags, DAMAGE_FLAG_DEFS, read_only);
     ui.add_space(6.0);
     ui.add_enabled_ui(!read_only, |ui| {
         egui::Grid::new(("proj_dmg_grid", key.id.0))
@@ -1678,122 +1657,77 @@ fn render_damage_definition_editor(
 }
 
 pub struct ProjectileGroupEditorState {
-    pub group: M3EditableProjectileGroupTag,
-    saved: M3EditableProjectileGroupTag,
-    pub undo: TagEditUndo<M3EditableProjectileGroupTag>,
-    pub dirty: bool,
-    edit_epoch: u64,
+    pub buf: EditableTagBuffer<M3EditableProjectileGroupTag>,
 }
+
+impl_buffered_editor_deref!(ProjectileGroupEditorState => M3EditableProjectileGroupTag);
 
 impl ProjectileGroupEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        let group = M3EditableProjectileGroupTag::from_bytes(data)?;
-        let saved = group.clone();
         Ok(Self {
-            group,
-            saved,
-            undo: TagEditUndo::default(),
-            dirty: false,
-            edit_epoch: 0,
+            buf: EditableTagBuffer::new(M3EditableProjectileGroupTag::from_bytes(data)?),
         })
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.group.to_bytes()
+        self.buf.value.to_bytes()
     }
 
-    pub fn mark_clean(&mut self) {
-        self.saved = self.group.clone();
-        self.dirty = false;
-    }
-
-    pub fn can_undo(&self) -> bool {
-        self.undo.can_undo()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        self.undo.can_redo()
-    }
-
-    pub fn apply_edit(&mut self, edit: impl FnOnce(&mut M3EditableProjectileGroupTag)) {
-        let before = self.group.clone();
-        edit(&mut self.group);
-        if self.group != before {
-            self.undo.record(before, &self.group);
-            self.dirty = self.group != self.saved;
-        }
+    pub fn to_bytes_result(&self) -> Result<Vec<u8>> {
+        Ok(self.to_bytes())
     }
 
     pub fn add_part(&mut self) -> bool {
-        if self.group.parts.len() >= M3EditableProjectileGroupTag::MAX_PARTS {
+        if self.buf.value.parts.len() >= M3EditableProjectileGroupTag::MAX_PARTS {
             return false;
         }
-        self.apply_edit(|g| g.parts.push(M3EditableProjectileGroupPart::default()));
-        self.edit_epoch = self.edit_epoch.wrapping_add(1);
+        self.buf
+            .apply_edit(|g| g.parts.push(M3EditableProjectileGroupPart::default()));
+        self.buf.edit_epoch = self.buf.edit_epoch.wrapping_add(1);
         true
     }
 
     pub fn duplicate_part(&mut self, index: usize) -> bool {
-        if index >= self.group.parts.len()
-            || self.group.parts.len() >= M3EditableProjectileGroupTag::MAX_PARTS
+        if index >= self.buf.value.parts.len()
+            || self.buf.value.parts.len() >= M3EditableProjectileGroupTag::MAX_PARTS
         {
             return false;
         }
-        self.apply_edit(|g| {
+        self.buf.apply_edit(|g| {
             let copy = g.parts[index].clone();
             g.parts.insert(index + 1, copy);
         });
-        self.edit_epoch = self.edit_epoch.wrapping_add(1);
+        self.buf.edit_epoch = self.buf.edit_epoch.wrapping_add(1);
         true
     }
 
     pub fn remove_part(&mut self, index: usize) -> bool {
-        if index >= self.group.parts.len() {
+        if index >= self.buf.value.parts.len() {
             return false;
         }
-        self.apply_edit(|g| {
+        self.buf.apply_edit(|g| {
             g.parts.remove(index);
         });
-        self.edit_epoch = self.edit_epoch.wrapping_add(1);
+        self.buf.edit_epoch = self.buf.edit_epoch.wrapping_add(1);
         true
     }
 
     pub fn move_part_up(&mut self, index: usize) -> bool {
-        if index == 0 || index >= self.group.parts.len() {
+        if index == 0 || index >= self.buf.value.parts.len() {
             return false;
         }
-        self.apply_edit(|g| g.parts.swap(index, index - 1));
-        self.edit_epoch = self.edit_epoch.wrapping_add(1);
+        self.buf.apply_edit(|g| g.parts.swap(index, index - 1));
+        self.buf.edit_epoch = self.buf.edit_epoch.wrapping_add(1);
         true
     }
 
     pub fn move_part_down(&mut self, index: usize) -> bool {
-        if index + 1 >= self.group.parts.len() {
+        if index + 1 >= self.buf.value.parts.len() {
             return false;
         }
-        self.apply_edit(|g| g.parts.swap(index, index + 1));
-        self.edit_epoch = self.edit_epoch.wrapping_add(1);
+        self.buf.apply_edit(|g| g.parts.swap(index, index + 1));
+        self.buf.edit_epoch = self.buf.edit_epoch.wrapping_add(1);
         true
-    }
-
-    pub fn undo(&mut self) -> bool {
-        if self.undo.undo(&mut self.group) {
-            self.edit_epoch = self.edit_epoch.wrapping_add(1);
-            self.dirty = self.group != self.saved;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn redo(&mut self) -> bool {
-        if self.undo.redo(&mut self.group) {
-            self.edit_epoch = self.edit_epoch.wrapping_add(1);
-            self.dirty = self.group != self.saved;
-            true
-        } else {
-            false
-        }
     }
 
     pub fn render_ui(
@@ -1805,25 +1739,12 @@ impl ProjectileGroupEditorState {
         read_only: bool,
         actions: &mut Vec<TagEditorAction>,
     ) {
-        let serialized = self.group.to_bytes();
-        let bar = render_editor_bar_with_undo(
-            ui,
-            read_only,
-            self.dirty,
-            self.undo.undo_len(),
-            self.undo.redo_len(),
-            actions,
-            || Ok((serialized, format!("Saved prgr {key}"))),
-        );
-        if bar.undo {
-            self.undo();
-        }
-        if bar.redo {
-            self.redo();
-        }
+        self.buf.render_bar(ui, read_only, actions, |group| {
+            Ok((group.to_bytes(), format!("Saved prgr {key}")))
+        });
 
-        let before = self.group.clone();
-        let epoch = self.edit_epoch;
+        let before = self.buf.value.clone();
+        let epoch = self.buf.edit_epoch;
         let palette = BallisticPalette::for_ui(ui);
 
         section_card(
@@ -1836,14 +1757,14 @@ impl ProjectileGroupEditorState {
                     .spacing([14.0, 6.0])
                     .show(ui, |ui| {
                         ui.label("Flags");
-                        render_hex_u32_field(ui, &mut self.group.flags, read_only);
+                        render_hex_flag_field(ui, &mut self.buf.value.flags, read_only);
                         ui.end_row();
 
                         render_tag_picker(
                             ui,
                             &format!("prgr_meef_{}_{epoch}", key.id),
                             "Mesh Effect (meef)",
-                            &mut self.group.mesh_effect,
+                            &mut self.buf.value.mesh_effect,
                             &[FourCC(*b"meef")],
                             project,
                             catalog,
@@ -1855,7 +1776,7 @@ impl ProjectileGroupEditorState {
                             ui,
                             &format!("prgr_soun_{}_{epoch}", key.id),
                             "Sound (soun)",
-                            &mut self.group.sound,
+                            &mut self.buf.value.sound,
                             &[FourCC(*b"soun")],
                             project,
                             catalog,
@@ -1867,7 +1788,7 @@ impl ProjectileGroupEditorState {
                             ui,
                             &format!("prgr_lpgr_{}_{epoch}", key.id),
                             "Local Group (lpgr)",
-                            &mut self.group.local_group,
+                            &mut self.buf.value.local_group,
                             &[FourCC(*b"lpgr")],
                             project,
                             catalog,
@@ -1887,7 +1808,7 @@ impl ProjectileGroupEditorState {
         }
         let mut pending_op: Option<PartListOp> = None;
 
-        let part_count = self.group.parts.len();
+        let part_count = self.buf.value.parts.len();
         let can_add = !read_only && part_count < M3EditableProjectileGroupTag::MAX_PARTS;
         section_card(
             ui,
@@ -1926,14 +1847,14 @@ impl ProjectileGroupEditorState {
                 });
                 ui.add_space(6.0);
 
-                if self.group.parts.is_empty() {
+                if self.buf.value.parts.is_empty() {
                     ui.label(
                         RichText::new("No parts configured. Click '+ Add Part' to add one.")
                             .color(palette.muted_text),
                     );
                 }
 
-                for (idx, part) in self.group.parts.iter_mut().enumerate() {
+                for (idx, part) in self.buf.value.parts.iter_mut().enumerate() {
                     let sub_w = (ui.available_width() - 28.0).max(220.0);
                     egui::Frame::new()
                         .fill(palette.panel_bg)
@@ -2051,7 +1972,7 @@ impl ProjectileGroupEditorState {
                                     .spacing([12.0, 5.0])
                                     .show(ui, |ui| {
                                         ui.label("Part Flags");
-                                        render_hex_u32_field(ui, &mut part.flags, read_only);
+                                        render_hex_flag_field(ui, &mut part.flags, read_only);
                                         ui.label("Threshold");
                                         ui.add(egui::DragValue::new(&mut part.threshold));
                                         ui.end_row();
@@ -2079,118 +2000,70 @@ impl ProjectileGroupEditorState {
         if let Some(op) = pending_op {
             match op {
                 PartListOp::Add => {
-                    if self.group.parts.len() < M3EditableProjectileGroupTag::MAX_PARTS {
-                        self.group
+                    if self.buf.value.parts.len() < M3EditableProjectileGroupTag::MAX_PARTS {
+                        self.buf
+                            .value
                             .parts
                             .push(M3EditableProjectileGroupPart::default());
                         list_mutated = true;
                     }
                 }
                 PartListOp::Duplicate(i) => {
-                    if i < self.group.parts.len()
-                        && self.group.parts.len() < M3EditableProjectileGroupTag::MAX_PARTS
+                    if i < self.buf.value.parts.len()
+                        && self.buf.value.parts.len() < M3EditableProjectileGroupTag::MAX_PARTS
                     {
-                        let copy = self.group.parts[i].clone();
-                        self.group.parts.insert(i + 1, copy);
+                        let copy = self.buf.value.parts[i].clone();
+                        self.buf.value.parts.insert(i + 1, copy);
                         list_mutated = true;
                     }
                 }
                 PartListOp::Delete(i) => {
-                    if i < self.group.parts.len() {
-                        self.group.parts.remove(i);
+                    if i < self.buf.value.parts.len() {
+                        self.buf.value.parts.remove(i);
                         list_mutated = true;
                     }
                 }
                 PartListOp::MoveUp(i) => {
-                    if i > 0 && i < self.group.parts.len() {
-                        self.group.parts.swap(i, i - 1);
+                    if i > 0 && i < self.buf.value.parts.len() {
+                        self.buf.value.parts.swap(i, i - 1);
                         list_mutated = true;
                     }
                 }
                 PartListOp::MoveDown(i) => {
-                    if i + 1 < self.group.parts.len() {
-                        self.group.parts.swap(i, i + 1);
+                    if i + 1 < self.buf.value.parts.len() {
+                        self.buf.value.parts.swap(i, i + 1);
                         list_mutated = true;
                     }
                 }
             }
         }
         if list_mutated {
-            self.edit_epoch = self.edit_epoch.wrapping_add(1);
+            self.buf.edit_epoch = self.buf.edit_epoch.wrapping_add(1);
         }
 
-        if self.group != before {
-            self.undo.record(before, &self.group);
-            self.dirty = self.group != self.saved;
-        }
+        self.buf.record_with_ui(ui.ctx(), before);
     }
 }
 
 pub struct LpgrEditorState {
-    pub lpgr: M3EditableLpgrTag,
-    saved: M3EditableLpgrTag,
-    pub undo: TagEditUndo<M3EditableLpgrTag>,
-    pub dirty: bool,
-    edit_epoch: u64,
+    pub buf: EditableTagBuffer<M3EditableLpgrTag>,
 }
+
+impl_buffered_editor_deref!(LpgrEditorState => M3EditableLpgrTag);
 
 impl LpgrEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        let lpgr = M3EditableLpgrTag::from_bytes(data)?;
-        let saved = lpgr.clone();
         Ok(Self {
-            lpgr,
-            saved,
-            undo: TagEditUndo::default(),
-            dirty: false,
-            edit_epoch: 0,
+            buf: EditableTagBuffer::new(M3EditableLpgrTag::from_bytes(data)?),
         })
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.lpgr.to_bytes()
+        self.buf.value.to_bytes()
     }
 
-    pub fn mark_clean(&mut self) {
-        self.saved = self.lpgr.clone();
-        self.dirty = false;
-    }
-
-    pub fn can_undo(&self) -> bool {
-        self.undo.can_undo()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        self.undo.can_redo()
-    }
-
-    pub fn apply_edit(&mut self, edit: impl FnOnce(&mut M3EditableLpgrTag)) {
-        let before = self.lpgr.clone();
-        edit(&mut self.lpgr);
-        if self.lpgr != before {
-            self.undo.record(before, &self.lpgr);
-            self.dirty = self.lpgr != self.saved;
-        }
-    }
-
-    pub fn undo(&mut self) -> bool {
-        if self.undo.undo(&mut self.lpgr) {
-            self.edit_epoch = self.edit_epoch.wrapping_add(1);
-            self.dirty = self.lpgr != self.saved;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn redo(&mut self) -> bool {
-        if self.undo.redo(&mut self.lpgr) {
-            self.edit_epoch = self.edit_epoch.wrapping_add(1);
-            self.dirty = self.lpgr != self.saved;
-            true
-        } else {
-            false
-        }
+    pub fn to_bytes_result(&self) -> Result<Vec<u8>> {
+        Ok(self.to_bytes())
     }
 
     pub fn render_ui(
@@ -2202,25 +2075,12 @@ impl LpgrEditorState {
         read_only: bool,
         actions: &mut Vec<TagEditorAction>,
     ) {
-        let serialized = self.lpgr.to_bytes();
-        let bar = render_editor_bar_with_undo(
-            ui,
-            read_only,
-            self.dirty,
-            self.undo.undo_len(),
-            self.undo.redo_len(),
-            actions,
-            || Ok((serialized, format!("Saved lpgr {key}"))),
-        );
-        if bar.undo {
-            self.undo();
-        }
-        if bar.redo {
-            self.redo();
-        }
+        self.buf.render_bar(ui, read_only, actions, |lpgr| {
+            Ok((lpgr.to_bytes(), format!("Saved lpgr {key}")))
+        });
 
-        let before = self.lpgr.clone();
-        let epoch = self.edit_epoch;
+        let before = self.buf.value.clone();
+        let epoch = self.buf.edit_epoch;
 
         section_card(
             ui,
@@ -2232,14 +2092,14 @@ impl LpgrEditorState {
                     .spacing([14.0, 6.0])
                     .show(ui, |ui| {
                         ui.label("Flags");
-                        render_hex_u32_field(ui, &mut self.lpgr.flags, read_only);
+                        render_hex_flag_field(ui, &mut self.buf.value.flags, read_only);
                         ui.end_row();
 
                         render_tag_picker(
                             ui,
                             &format!("lpgr_spri_{}_{epoch}", key.id),
                             "Sprite (spri / .256)",
-                            &mut self.lpgr.sprite_tag,
+                            &mut self.buf.value.sprite_tag,
                             &[FourCC(*b"spri"), FourCC(*b".256")],
                             project,
                             catalog,
@@ -2251,7 +2111,7 @@ impl LpgrEditorState {
                             ui,
                             &format!("lpgr_phys_{}_{epoch}", key.id),
                             "Physics (phys)",
-                            &mut self.lpgr.physics_tag,
+                            &mut self.buf.value.physics_tag,
                             &[FourCC(*b"phys")],
                             project,
                             catalog,
@@ -2263,7 +2123,7 @@ impl LpgrEditorState {
                             ui,
                             &format!("lpgr_next_{}_{epoch}", key.id),
                             "Next Chained LPGR (lpgr)",
-                            &mut self.lpgr.next_lpgr_tag,
+                            &mut self.buf.value.next_lpgr_tag,
                             &[FourCC(*b"lpgr")],
                             project,
                             catalog,
@@ -2275,7 +2135,7 @@ impl LpgrEditorState {
                             ui,
                             &format!("lpgr_loli_{}_{epoch}", key.id),
                             "Local Light (loli)",
-                            &mut self.lpgr.local_light_tag,
+                            &mut self.buf.value.local_light_tag,
                             &[FourCC(*b"loli")],
                             project,
                             catalog,
@@ -2297,51 +2157,55 @@ impl LpgrEditorState {
                         .spacing([14.0, 6.0])
                         .show(ui, |ui| {
                             ui.label("Scale Base");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.scale_base));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.scale_base));
                             ui.label("Scale Delta");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.scale_delta));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.scale_delta));
                             ui.end_row();
 
                             ui.label("Target Count Base");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.target_count_base));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.target_count_base));
                             ui.label("Target Count Delta");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.target_count_delta));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.target_count_delta));
                             ui.end_row();
 
                             ui.label("Initial Radius Base");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.initial_radius_base));
+                            ui.add(egui::DragValue::new(
+                                &mut self.buf.value.initial_radius_base,
+                            ));
                             ui.label("Initial Radius Delta");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.initial_radius_delta));
+                            ui.add(egui::DragValue::new(
+                                &mut self.buf.value.initial_radius_delta,
+                            ));
                             ui.end_row();
 
                             ui.label("Lifespan Base");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.lifespan_base));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.lifespan_base));
                             ui.label("Lifespan Delta");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.lifespan_delta));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.lifespan_delta));
                             ui.end_row();
 
                             ui.label("Duration Base");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.duration_base));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.duration_base));
                             ui.label("Duration Delta");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.duration_delta));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.duration_delta));
                             ui.end_row();
 
                             ui.label("Fade In Base");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.fade_in_base));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.fade_in_base));
                             ui.label("Fade In Delta");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.fade_in_delta));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.fade_in_delta));
                             ui.end_row();
 
                             ui.label("Fade Out Base");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.fade_out_base));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.fade_out_base));
                             ui.label("Fade Out Delta");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.fade_out_delta));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.fade_out_delta));
                             ui.end_row();
 
                             ui.label("Delay Base");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.delay_base));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.delay_base));
                             ui.label("Delay Delta");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.delay_delta));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.delay_delta));
                             ui.end_row();
                         });
                 });
@@ -2359,89 +2223,40 @@ impl LpgrEditorState {
                         .spacing([12.0, 6.0])
                         .show(ui, |ui| {
                             ui.label("Z Offset");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.z_offset));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.z_offset));
                             ui.label("Z Velocity");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.z_vel));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.z_vel));
                             ui.label("Z Accel");
-                            ui.add(egui::DragValue::new(&mut self.lpgr.z_accel));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.z_accel));
                             ui.end_row();
                         });
                 });
             },
         );
 
-        if self.lpgr != before {
-            self.undo.record(before, &self.lpgr);
-            self.dirty = self.lpgr != self.saved;
-        }
+        self.buf.record_with_ui(ui.ctx(), before);
     }
 }
 
 pub struct SceneryEditorState {
-    pub scenery: M3EditableSceneryTag,
-    saved: M3EditableSceneryTag,
-    pub undo: TagEditUndo<M3EditableSceneryTag>,
-    pub dirty: bool,
-    edit_epoch: u64,
+    pub buf: EditableTagBuffer<M3EditableSceneryTag>,
 }
+
+impl_buffered_editor_deref!(SceneryEditorState => M3EditableSceneryTag);
 
 impl SceneryEditorState {
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        let scenery = M3EditableSceneryTag::from_bytes(data)?;
-        let saved = scenery.clone();
         Ok(Self {
-            scenery,
-            saved,
-            undo: TagEditUndo::default(),
-            dirty: false,
-            edit_epoch: 0,
+            buf: EditableTagBuffer::new(M3EditableSceneryTag::from_bytes(data)?),
         })
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.scenery.to_bytes()
+        self.buf.value.to_bytes()
     }
 
-    pub fn mark_clean(&mut self) {
-        self.saved = self.scenery.clone();
-        self.dirty = false;
-    }
-
-    pub fn can_undo(&self) -> bool {
-        self.undo.can_undo()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        self.undo.can_redo()
-    }
-
-    pub fn apply_edit(&mut self, edit: impl FnOnce(&mut M3EditableSceneryTag)) {
-        let before = self.scenery.clone();
-        edit(&mut self.scenery);
-        if self.scenery != before {
-            self.undo.record(before, &self.scenery);
-            self.dirty = self.scenery != self.saved;
-        }
-    }
-
-    pub fn undo(&mut self) -> bool {
-        if self.undo.undo(&mut self.scenery) {
-            self.edit_epoch = self.edit_epoch.wrapping_add(1);
-            self.dirty = self.scenery != self.saved;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn redo(&mut self) -> bool {
-        if self.undo.redo(&mut self.scenery) {
-            self.edit_epoch = self.edit_epoch.wrapping_add(1);
-            self.dirty = self.scenery != self.saved;
-            true
-        } else {
-            false
-        }
+    pub fn to_bytes_result(&self) -> Result<Vec<u8>> {
+        Ok(self.to_bytes())
     }
 
     pub fn render_ui(
@@ -2453,32 +2268,19 @@ impl SceneryEditorState {
         read_only: bool,
         actions: &mut Vec<TagEditorAction>,
     ) {
-        let serialized = self.scenery.to_bytes();
-        let bar = render_editor_bar_with_undo(
-            ui,
-            read_only,
-            self.dirty,
-            self.undo.undo_len(),
-            self.undo.redo_len(),
-            actions,
-            || Ok((serialized, format!("Saved scen {key}"))),
-        );
-        if bar.undo {
-            self.undo();
-        }
-        if bar.redo {
-            self.redo();
-        }
+        self.buf.render_bar(ui, read_only, actions, |scenery| {
+            Ok((scenery.to_bytes(), format!("Saved scen {key}")))
+        });
 
-        let before = self.scenery.clone();
-        let epoch = self.edit_epoch;
+        let before = self.buf.value.clone();
+        let epoch = self.buf.edit_epoch;
 
         section_card(
             ui,
             "Flags & Animation Sequences",
             Some("Passability behavior and intact/destroyed sequence indices (-1 = unset)"),
             |ui| {
-                render_flag_bits_u32(ui, &mut self.scenery.flags, SCENERY_FLAG_DEFS, read_only);
+                render_flag_bits(ui, &mut self.buf.value.flags, SCENERY_FLAG_DEFS, read_only);
                 ui.add_space(6.0);
                 ui.add_enabled_ui(!read_only, |ui| {
                     egui::Grid::new(("scen_seq", key.id.0))
@@ -2486,10 +2288,10 @@ impl SceneryEditorState {
                         .spacing([14.0, 6.0])
                         .show(ui, |ui| {
                             ui.label("Intact Sequence");
-                            ui.add(egui::DragValue::new(&mut self.scenery.sequence_index));
+                            ui.add(egui::DragValue::new(&mut self.buf.value.sequence_index));
                             ui.label("Destroyed Sequence");
                             ui.add(egui::DragValue::new(
-                                &mut self.scenery.destroyed_sequence_index,
+                                &mut self.buf.value.destroyed_sequence_index,
                             ));
                             ui.end_row();
                         });
@@ -2506,7 +2308,7 @@ impl SceneryEditorState {
                     .num_columns(2)
                     .spacing([14.0, 6.0])
                     .show(ui, |ui| {
-                        for (i, skmd) in self.scenery.skmd_tags.iter_mut().enumerate() {
+                        for (i, skmd) in self.buf.value.skmd_tags.iter_mut().enumerate() {
                             render_tag_picker(
                                 ui,
                                 &format!("scen_skmd_{}_{i}_{epoch}", key.id),
@@ -2536,7 +2338,7 @@ impl SceneryEditorState {
                             ui,
                             &format!("scen_core_{}_{epoch}", key.id),
                             "Sound / Collection Ref (soun / core / .256)",
-                            &mut self.scenery.sound_or_core_tag,
+                            &mut self.buf.value.sound_or_core_tag,
                             &[FourCC(*b"soun"), FourCC(*b"core"), FourCC(*b".256")],
                             project,
                             catalog,
@@ -2548,7 +2350,7 @@ impl SceneryEditorState {
                             ui,
                             &format!("scen_obje_{}_{epoch}", key.id),
                             "Object Physics (obje)",
-                            &mut self.scenery.object_tag,
+                            &mut self.buf.value.object_tag,
                             &[FourCC(*b"obje")],
                             project,
                             catalog,
@@ -2560,7 +2362,7 @@ impl SceneryEditorState {
                             ui,
                             &format!("scen_proj_{}_{epoch}", key.id),
                             "Projectile (proj)",
-                            &mut self.scenery.projectile_tag,
+                            &mut self.buf.value.projectile_tag,
                             &[FourCC(*b"proj")],
                             project,
                             catalog,
@@ -2580,7 +2382,7 @@ impl SceneryEditorState {
                     .num_columns(2)
                     .spacing([14.0, 6.0])
                     .show(ui, |ui| {
-                        for (i, prgr) in self.scenery.prgr_tags.iter_mut().enumerate() {
+                        for (i, prgr) in self.buf.value.prgr_tags.iter_mut().enumerate() {
                             render_tag_picker(
                                 ui,
                                 &format!("scen_prgr_{}_{i}_{epoch}", key.id),
@@ -2597,9 +2399,57 @@ impl SceneryEditorState {
             },
         );
 
-        if self.scenery != before {
-            self.undo.record(before, &self.scenery);
-            self.dirty = self.scenery != self.saved;
-        }
+        self.buf.record_with_ui(ui.ctx(), before);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn editable_tag_buffer_undo_redo_mark_clean_and_lazy_apply() {
+        let mut buf = EditableTagBuffer::new(10i32);
+        assert!(!buf.dirty);
+        assert!(!buf.can_undo());
+        assert!(!buf.can_redo());
+        assert_eq!(buf.edit_epoch, 0);
+
+        buf.apply_edit(|v| *v = 42);
+        assert!(buf.dirty);
+        assert!(buf.can_undo());
+        assert_eq!(buf.value, 42);
+
+        let ctx = egui::Context::default();
+        let serialized_calls = Cell::new(0usize);
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            buf.render_bar(ui, false, &mut actions, |v| {
+                serialized_calls.set(serialized_calls.get() + 1);
+                Ok((v.to_be_bytes().to_vec(), "saved".to_owned()))
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            serialized_calls.get(),
+            0,
+            "serializer must not run when Apply is not clicked"
+        );
+        assert!(actions.is_empty());
+
+        assert!(buf.undo());
+        assert_eq!(buf.value, 10);
+        assert!(!buf.dirty);
+        assert_eq!(buf.edit_epoch, 1);
+
+        assert!(buf.redo());
+        assert_eq!(buf.value, 42);
+        assert!(buf.dirty);
+        assert_eq!(buf.edit_epoch, 2);
+
+        buf.mark_clean();
+        assert!(!buf.dirty);
     }
 }

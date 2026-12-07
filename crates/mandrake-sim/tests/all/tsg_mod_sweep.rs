@@ -91,8 +91,9 @@ fn synthetic_world(monsters: Vec<EngineMonster>, vision_radius: i16, byte_199: u
         height: 160,
         flags: vec![0; 160 * 160],
         models: vec![-1; 160 * 160],
-    };
-    w.heights = vec![(0, 0); 160 * 160];
+    }
+    .into();
+    w.heights = vec![(0, 0); 160 * 160].into();
     w.collections.insert(
         COLL,
         vec![test_sequence(3), test_sequence(3), test_sequence(30)],

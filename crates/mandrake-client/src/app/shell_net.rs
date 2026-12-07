@@ -1,8 +1,9 @@
 use crate::clock::Instant;
 
-use mandrake_net::endpoint::{Endpoint, HostMode, HostOptions};
+use mandrake_net::endpoint::{Endpoint, HostMode};
 use mandrake_net::metaserver::client::MetaserverEvent;
-use mandrake_net::player_data::{JoinRequest, until_nul};
+#[cfg(not(target_arch = "wasm32"))]
+use mandrake_net::player_data::until_nul;
 use mandrake_session::metaserver::{MetaserverRequest, MetaserverSessionEvent};
 use mandrake_session::net::{NetEvent, NetRequest, Networking, Plugin};
 use mandrake_session::{GameEvent, Request, Text};
@@ -78,31 +79,11 @@ impl Myth2Scene {
     }
 
     fn owner_request(&mut self, request: &NetRequest) -> bool {
-        use mandrake_net::lobby::code;
-        use mandrake_net::ours::Ours;
         let Some(net) = self.net_play() else {
             return false;
         };
-        let sent = match request {
-            NetRequest::Description(d) | NetRequest::Options(d) => {
-                net.as_owner(|j| j.send_ours(Ours::Description(d.to_bytes())))
-            }
-            NetRequest::Start { .. } | NetRequest::Restart => {
-                net.as_owner(|j| j.owner_configure(code::START, 0))
-            }
-            NetRequest::Kick(id) => match u16::try_from(*id) {
-                Ok(id) => net.as_owner(|j| j.send_ours(Ours::Boot { id })),
-                Err(_) => false,
-            },
-            NetRequest::Lock(locked) => {
-                net.as_owner(|j| j.send_ours(Ours::Lock { locked: *locked }))
-            }
-            NetRequest::Password(p) => net.as_owner(|j| j.send_ours(Ours::Password(p.0.clone()))),
-            NetRequest::ForceEnd(kind) => {
-                net.as_owner(|j| j.send_ours(Ours::ForceEnd { kind: *kind }))
-            }
-            _ => false,
-        };
+        let sent =
+            net.as_owner(|j| crate::net_menu_common::send_owner_joiner_request(j, request, true));
         if sent {
             let what = match request {
                 NetRequest::Description(_) | NetRequest::Options(_) => {
@@ -252,15 +233,8 @@ impl Myth2Scene {
                 } else {
                     HostMode::LAN
                 };
-                let options = HostOptions {
-                    player: JoinRequest {
-                        name: until_nul(&player.appearance.name).to_vec(),
-                        password: Vec::new(),
-                        player: *player,
-                    },
-                    password: password.0,
-                    description: *description,
-                };
+                let options =
+                    crate::net_menu_common::build_host_options(*player, password.0, *description);
                 self.net_clock = Instant::now();
                 match Endpoint::host_with_mode(port, options, mode, 0) {
                     Ok(endpoint) => {

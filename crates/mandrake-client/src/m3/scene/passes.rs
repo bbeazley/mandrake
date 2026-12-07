@@ -32,7 +32,7 @@ use super::collect::CollectVisibleModelsCtx;
 use super::*;
 
 impl M3GpuScene {
-    pub(in crate::m3) fn reset_for_rewind(&mut self, queue: &wgpu::Queue, map: &M3Map) {
+    pub(in crate::m3) fn reset_transient_vfx(&mut self) {
         self.extinguished_lpgrs.clear();
         self.last_lpgr_spawn_id = 0;
         self.dynamic_effects.reset();
@@ -40,11 +40,15 @@ impl M3GpuScene {
         self.ground_fire_birth.clear();
         self.last_ground_fire_t = None;
         self.footprint_tracker = M3FootprintTracker::default();
-        self.painted_blood_marks = 0;
-        self.painted_ground_stains = 0;
         if let Some(lightning) = self.lightning.as_mut() {
             lightning.clear();
         }
+    }
+
+    pub(in crate::m3) fn reset_for_rewind(&mut self, queue: &wgpu::Queue, map: &M3Map) {
+        self.reset_transient_vfx();
+        self.painted_blood_marks = 0;
+        self.painted_ground_stains = 0;
         if self.terrain_stains.is_some()
             && let Some(tex) = self.landscape_tex.as_ref()
             && let Some(txst_id) = map.mesh.terrain_txst
@@ -557,7 +561,7 @@ impl M3GpuScene {
                     self.prev_proj_lookup_key = Some(lookup_key);
                 }
             }
-            self.proj_sprites.update(
+            self.proj_sprites.update_with_contrail_scratch(
                 device,
                 queue,
                 &mut self.billboard_renderer,
@@ -576,6 +580,7 @@ impl M3GpuScene {
                     sparks: &mut fire_sparks,
                     t_sec,
                 }),
+                &mut self.contrail_scratch,
             );
         }
         if fire_enabled {
@@ -588,6 +593,7 @@ impl M3GpuScene {
                     sim_tick,
                     t_sec,
                     &mut self.ground_fire_birth,
+                    &mut self.ground_fire_stamp,
                     &mut self.last_ground_fire_t,
                     &mut fire_ground_cards,
                     &mut fire_sparks,
@@ -897,6 +903,14 @@ impl M3GpuScene {
         ps_uniforms.clear();
         let mut slot_entries = std::mem::take(&mut self.scratch_point_shadow_entries);
         let mut query_indices = std::mem::take(&mut self.scratch_point_shadow_scenery_indices);
+        let mut dyn_keys = std::mem::take(&mut self.scratch_point_shadow_dyn_keys);
+        let mut dedup_dynamic = std::mem::take(&mut self.scratch_point_shadow_dedup_dynamic);
+        deduplicate_point_shadow_dynamic_entries(
+            shadow_dynamic,
+            visible_dynamic,
+            &mut dyn_keys,
+            &mut dedup_dynamic,
+        );
         let self_cull_r_sq =
             M3_POINT_SHADOW_SELF_EMITTER_CULL_RADIUS * M3_POINT_SHADOW_SELF_EMITTER_CULL_RADIUS;
 
@@ -1028,13 +1042,9 @@ impl M3GpuScene {
                 }
             }
 
-            let dyn_start = slot_entries.len();
             let dyn_limit = max_r + M3_POINT_SHADOW_CASTER_RADIUS_MARGIN;
             let dyn_limit_sq = dyn_limit * dyn_limit;
-            for entry in shadow_dynamic {
-                if entry.uniforms.tint[3] < 0.5 {
-                    continue;
-                }
+            for entry in &dedup_dynamic {
                 let pos = [
                     entry.uniforms.model_matrix[3][0],
                     entry.uniforms.model_matrix[3][1],
@@ -1048,45 +1058,28 @@ impl M3GpuScene {
                 }
                 slot_entries.push(*entry);
             }
-            for entry in visible_dynamic {
-                if entry.uniforms.tint[3] < 0.5 {
-                    continue;
-                }
-                let pos = [
-                    entry.uniforms.model_matrix[3][0],
-                    entry.uniforms.model_matrix[3][1],
-                    entry.uniforms.model_matrix[3][2],
-                ];
-                let dx = pos[0] - origin[0];
-                let dy = pos[1] - origin[1];
-                let dz = pos[2] - origin[2];
-                if dx * dx + dy * dy + dz * dz > dyn_limit_sq || is_self_emitter(pos) {
-                    continue;
-                }
-                let already_added = slot_entries[dyn_start..].iter().any(|e| {
-                    e.skmd_idx == entry.skmd_idx
-                        && e.part_idx == entry.part_idx
-                        && e.pose_ref == entry.pose_ref
-                        && e.uniforms.model_matrix[3].map(f32::to_bits)
-                            == entry.uniforms.model_matrix[3].map(f32::to_bits)
-                });
-                if !already_added {
-                    slot_entries.push(*entry);
-                }
-            }
 
             let spec_start = ps_specs.len();
             pack_instanced_batches(&mut slot_entries, true, &mut ps_uniforms, ps_specs);
             slot_spec_ranges[slot] = (spec_start, ps_specs.len());
         }
 
-        if !ps_uniforms.is_empty() {
+        if !ps_uniforms.is_empty() && ps_uniforms != self.uploaded_point_shadow_uniforms {
             self.point_shadow_instance_buffer
                 .upload(device, queue, &ps_uniforms);
+            self.uploaded_point_shadow_uniforms.clear();
+            self.uploaded_point_shadow_uniforms
+                .extend_from_slice(&ps_uniforms);
+            #[cfg(all(test, feature = "slow-tests"))]
+            {
+                self.point_shadow_upload_count = self.point_shadow_upload_count.wrapping_add(1);
+            }
         }
         self.scratch_point_shadow_uniforms = ps_uniforms;
         self.scratch_point_shadow_entries = slot_entries;
         self.scratch_point_shadow_scenery_indices = query_indices;
+        self.scratch_point_shadow_dyn_keys = dyn_keys;
+        self.scratch_point_shadow_dedup_dynamic = dedup_dynamic;
         self.last_selected_point_shadows = selected;
         slot_spec_ranges
     }

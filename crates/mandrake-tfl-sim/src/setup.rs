@@ -320,8 +320,8 @@ impl TflSim {
             legions: std::collections::HashMap::new(),
             suicides: std::collections::HashMap::new(),
             game_mode,
-            cells: Vec::new(),
-            cell_heads: Vec::new(),
+            cells: crate::SharedVec::default(),
+            cell_heads: crate::SharedVec::default(),
             winning_team: -1,
             game_options,
             paths: crate::paths::PathPool::default(),
@@ -362,8 +362,8 @@ impl TflSim {
             player_table: None,
             interface_commands: Vec::new(),
         };
-        sim.cell_heads = vec![-1; sim.data.mesh.cells.len()];
-        sim.cells = sim.data.mesh.cells.clone();
+        sim.cell_heads = vec![-1; sim.data.mesh.cells.len()].into();
+        sim.cells = sim.data.mesh.cells.clone().into();
         sim.sight = crate::sight::SightMaps::new(
             sim.data.mesh.cell_width as i32,
             sim.data.mesh.cell_height as i32,

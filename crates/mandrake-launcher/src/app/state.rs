@@ -581,8 +581,10 @@ impl LauncherApp {
             }
         }
 
-        self.plugins_tab
-            .poll_background(self.state.game, &self.folders);
+        let plugins_notice = self
+            .plugins_tab
+            .poll_background(ctx, self.state.game, &self.folders);
+        self.apply_plugins_notice(plugins_notice);
         let tfl_dir = self.valid_tfl_dir();
         self.tfl_sprite_cache.ensure_status_checked(
             &self.mandrake_bin,

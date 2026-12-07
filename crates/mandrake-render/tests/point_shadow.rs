@@ -8,7 +8,9 @@ use mandrake_render::{
     PointLight, PointLightShadowAtlas, ReflectionEdge, RenderPipelineConfig, SceneUniforms,
     TerrainMesh, TerrainRenderer, TerrainVertex, create_atlas_from_images, select_shadowed_lights,
 };
-use mandrake_view::billboard::{BILLBOARD_FLAG_FIRE_FLAME, BILLBOARD_FLAG_SCREEN_ALIGNED};
+use mandrake_view::billboard::{
+    BILLBOARD_FLAG_FIRE_FLAME, BILLBOARD_FLAG_SCREEN_ALIGNED, BillboardInstance,
+};
 use mandrake_view::camera::Mat4;
 use mandrake_view::model::ModelVertex;
 
@@ -54,10 +56,10 @@ fn point_shadow_atlas_occludes_model_and_billboard_blockers_and_respects_toggle(
     let floor_mesh = TerrainMesh::from_raw(&device, "floor", &floor_verts, &[0, 1, 2, 0, 2, 3]);
 
     let blocker_verts = [
-        ModelVertex::new([2.0, 0.0, -1.5], [-1.0, 0.0, 0.0], [0.0, 1.0]),
-        ModelVertex::new([2.0, 0.0, 1.5], [-1.0, 0.0, 0.0], [1.0, 1.0]),
-        ModelVertex::new([2.0, 3.0, 1.5], [-1.0, 0.0, 0.0], [1.0, 0.0]),
-        ModelVertex::new([2.0, 3.0, -1.5], [-1.0, 0.0, 0.0], [0.0, 0.0]),
+        ModelVertex::new([0.0, 0.0, -1.5], [-1.0, 0.0, 0.0], [0.0, 1.0]),
+        ModelVertex::new([0.0, 0.0, 1.5], [-1.0, 0.0, 0.0], [1.0, 1.0]),
+        ModelVertex::new([0.0, 3.0, 1.5], [-1.0, 0.0, 0.0], [1.0, 0.0]),
+        ModelVertex::new([0.0, 3.0, -1.5], [-1.0, 0.0, 0.0], [0.0, 0.0]),
     ];
     let blocker_mesh = ModelMesh::from_raw(
         &device,
@@ -65,11 +67,10 @@ fn point_shadow_atlas_occludes_model_and_billboard_blockers_and_respects_toggle(
         &blocker_verts,
         &[0, 1, 2, 0, 2, 3],
     );
-    let (_blocker_buf, blocker_bg) = model_renderer.create_model_bind_group(
-        &device,
-        &ModelUniforms::default().model_matrix,
-        &[1.0, 1.0, 1.0, 1.0],
-    );
+    let mut blocker_matrix = ModelUniforms::default().model_matrix;
+    blocker_matrix[3] = [2.0, 0.0, 0.0, 1.0];
+    let (_blocker_buf, blocker_bg) =
+        model_renderer.create_model_bind_group(&device, &blocker_matrix, &[1.0, 1.0, 1.0, 1.0]);
 
     let solid_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 255, 255, 255]));
     let sprite_atlas = create_atlas_from_images(
@@ -652,4 +653,397 @@ fn billboard_shaders_validate_wgsl_and_glsl_es_300() {
             assert!(out.starts_with("#version 300 es"), "{name}::{}", ep.name);
         }
     }
+}
+
+#[test]
+fn colocated_brazier_model_does_not_black_out_point_light() {
+    let Some((device, queue)) = gpu("colocated brazier model test", wgpu::Features::empty()) else {
+        return;
+    };
+
+    let size = (128u32, 128u32);
+    let config = RenderPipelineConfig {
+        width: size.0,
+        height: size.1,
+        target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+    };
+
+    let mut terrain_renderer = TerrainRenderer::new(&device, &queue, &config);
+    let billboard_renderer = BillboardRenderer::new(&device, &queue, &config);
+    let model_renderer = ModelRenderer::new(&device, &queue, &config);
+    let atlas = PointLightShadowAtlas::new(&device, &queue);
+    terrain_renderer.attach_point_shadow_atlas(&device, &atlas);
+
+    let floor_verts = [
+        TerrainVertex::new([-8.0, 0.0, -8.0], [0.0, 0.0], 0),
+        TerrainVertex::new([-8.0, 0.0, 8.0], [0.0, 1.0], 0),
+        TerrainVertex::new([8.0, 0.0, 8.0], [1.0, 1.0], 0),
+        TerrainVertex::new([8.0, 0.0, -8.0], [1.0, 0.0], 0),
+    ];
+    let floor_mesh = TerrainMesh::from_raw(&device, "floor", &floor_verts, &[0, 1, 2, 0, 2, 3]);
+
+    let brazier_verts = [
+        ModelVertex::new([-0.55, 0.0, -0.55], [0.0, 0.0, -1.0], [0.0, 1.0]),
+        ModelVertex::new([0.55, 0.0, -0.55], [0.0, 0.0, -1.0], [1.0, 1.0]),
+        ModelVertex::new([0.55, 2.2, -0.55], [0.0, 0.0, -1.0], [1.0, 0.0]),
+        ModelVertex::new([-0.55, 2.2, -0.55], [0.0, 0.0, -1.0], [0.0, 0.0]),
+        ModelVertex::new([-0.55, 0.0, 0.55], [0.0, 0.0, 1.0], [0.0, 1.0]),
+        ModelVertex::new([0.55, 0.0, 0.55], [0.0, 0.0, 1.0], [1.0, 1.0]),
+        ModelVertex::new([0.55, 2.2, 0.55], [0.0, 0.0, 1.0], [1.0, 0.0]),
+        ModelVertex::new([-0.55, 2.2, 0.55], [0.0, 0.0, 1.0], [0.0, 0.0]),
+        ModelVertex::new([0.55, 0.0, -0.55], [1.0, 0.0, 0.0], [0.0, 1.0]),
+        ModelVertex::new([0.55, 0.0, 0.55], [1.0, 0.0, 0.0], [1.0, 1.0]),
+        ModelVertex::new([0.55, 2.2, 0.55], [1.0, 0.0, 0.0], [1.0, 0.0]),
+        ModelVertex::new([0.55, 2.2, -0.55], [1.0, 0.0, 0.0], [0.0, 0.0]),
+        ModelVertex::new([-0.55, 0.0, -0.55], [-1.0, 0.0, 0.0], [0.0, 1.0]),
+        ModelVertex::new([-0.55, 0.0, 0.55], [-1.0, 0.0, 0.0], [1.0, 1.0]),
+        ModelVertex::new([-0.55, 2.2, 0.55], [-1.0, 0.0, 0.0], [1.0, 0.0]),
+        ModelVertex::new([-0.55, 2.2, -0.55], [-1.0, 0.0, 0.0], [0.0, 0.0]),
+    ];
+    let brazier_indices = [
+        0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11, 12, 13, 14, 12, 14, 15,
+    ];
+    let brazier_mesh = ModelMesh::from_raw(
+        &device,
+        "colocated_brazier",
+        &brazier_verts,
+        &brazier_indices,
+    );
+    let mut brazier_matrix = ModelUniforms::default().model_matrix;
+    brazier_matrix[3] = [-0.1, 0.0, 0.05, 1.0];
+    let (_brazier_buf, brazier_bg) =
+        model_renderer.create_model_bind_group(&device, &brazier_matrix, &[1.0, 1.0, 1.0, 1.0]);
+
+    let wall_verts = [
+        ModelVertex::new([0.0, 0.0, -1.5], [-1.0, 0.0, 0.0], [0.0, 1.0]),
+        ModelVertex::new([0.0, 0.0, 1.5], [-1.0, 0.0, 0.0], [1.0, 1.0]),
+        ModelVertex::new([0.0, 3.0, 1.5], [-1.0, 0.0, 0.0], [1.0, 0.0]),
+        ModelVertex::new([0.0, 3.0, -1.5], [-1.0, 0.0, 0.0], [0.0, 0.0]),
+    ];
+    let wall_mesh = ModelMesh::from_raw(&device, "distant_wall", &wall_verts, &[0, 1, 2, 0, 2, 3]);
+    let mut wall_matrix = ModelUniforms::default().model_matrix;
+    wall_matrix[3] = [2.0, 0.0, 0.0, 1.0];
+    let (_wall_buf, wall_bg) =
+        model_renderer.create_model_bind_group(&device, &wall_matrix, &[1.0, 1.0, 1.0, 1.0]);
+
+    let solid_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 255, 255, 255]));
+    let sprite_atlas = create_atlas_from_images(
+        &device,
+        &queue,
+        &billboard_renderer.texture_bind_group_layout,
+        &[solid_img],
+    );
+    let empty_billboard_buf = BillboardRenderer::create_instance_buffer(&device, &[]);
+
+    let view = Mat4::look_at_rh([0.0, 20.0, 0.001], [0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let proj = Mat4::perspective_rh_zo(55.0f32.to_radians(), 1.0, 0.5, 100.0);
+    let vp = proj.mul_mat4(&view);
+
+    let lights = [PointLight {
+        pos: [0.0, 1.0, 0.0, 10.0],
+        color: [1.0, 0.95, 0.85, 4.0],
+    }];
+    let lit_uniforms = SceneUniforms {
+        view_proj: vp.to_cols_array_2d(),
+        camera_pos: [0.0, 20.0, 0.001, 1.0],
+        ..Default::default()
+    }
+    .with_lighting([0.08, 0.08, 0.08], true, &lights);
+    terrain_renderer.update_uniforms(&queue, &lit_uniforms);
+
+    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Brazier Test Depth"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let selected = select_shadowed_lights(
+        &lights,
+        [0.0, 0.0, 0.0],
+        MAX_SHADOWED_POINT_LIGHTS,
+        |_, _| 0.0,
+    );
+    let target = OffscreenTarget::new(&device, config.target_format, size);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    atlas.render_myth2_tfl(
+        Some(&device),
+        &queue,
+        &mut encoder,
+        &selected,
+        &floor_mesh,
+        &[(&brazier_bg, &brazier_mesh), (&wall_bg, &wall_mesh)],
+        &billboard_renderer,
+        &sprite_atlas,
+        None,
+        0,
+        &empty_billboard_buf,
+        &[],
+        0..0,
+    );
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Brazier Floor Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: &target.view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        terrain_renderer.render_terrain(&mut pass, &floor_mesh, None);
+    }
+    queue.submit([encoder.finish()]);
+    let px = target.read(&device, &queue);
+
+    let p_blocked = world_to_pixel(&vp, [4.5, 0.0, 0.0], size.0, size.1);
+    let p_neg_x = world_to_pixel(&vp, [-4.5, 0.0, 0.0], size.0, size.1);
+    let p_pos_z = world_to_pixel(&vp, [0.0, 0.0, 4.5], size.0, size.1);
+    let p_neg_z = world_to_pixel(&vp, [0.0, 0.0, -4.5], size.0, size.1);
+
+    let l_blocked = luma_at(&px, size.0, p_blocked.0, p_blocked.1);
+    let l_neg_x = luma_at(&px, size.0, p_neg_x.0, p_neg_x.1);
+    let l_pos_z = luma_at(&px, size.0, p_pos_z.0, p_pos_z.1);
+    let l_neg_z = luma_at(&px, size.0, p_neg_z.0, p_neg_z.1);
+
+    assert!(
+        l_neg_x > 0.35 && l_pos_z > 0.35 && l_neg_z > 0.35,
+        "colocated brazier model must not black out surrounding floor: -X={l_neg_x} +Z={l_pos_z} -Z={l_neg_z}"
+    );
+    assert!(
+        l_blocked < l_pos_z * 0.35,
+        "distant wall model must still cast shadow: blocked={l_blocked} lit={l_pos_z}"
+    );
+}
+
+#[test]
+fn world_quad_spanning_shadow_boundary_evaluates_shadow_per_fragment() {
+    let Some((device, queue)) = gpu("world quad shadow boundary test", wgpu::Features::empty())
+    else {
+        return;
+    };
+
+    let size = (128u32, 128u32);
+    let config = RenderPipelineConfig {
+        width: size.0,
+        height: size.1,
+        target_format: wgpu::TextureFormat::Rgba8Unorm,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+    };
+
+    let mut terrain_renderer = TerrainRenderer::new(&device, &queue, &config);
+    let mut billboard_renderer = BillboardRenderer::new(&device, &queue, &config);
+    let model_renderer = ModelRenderer::new(&device, &queue, &config);
+    let atlas = PointLightShadowAtlas::new(&device, &queue);
+    terrain_renderer.attach_point_shadow_atlas(&device, &atlas);
+
+    let floor_verts = [
+        TerrainVertex::new([-8.0, 0.0, -8.0], [0.0, 0.0], 0),
+        TerrainVertex::new([-8.0, 0.0, 8.0], [0.0, 1.0], 0),
+        TerrainVertex::new([8.0, 0.0, 8.0], [1.0, 1.0], 0),
+        TerrainVertex::new([8.0, 0.0, -8.0], [1.0, 0.0], 0),
+    ];
+    let floor_mesh = TerrainMesh::from_raw(&device, "floor", &floor_verts, &[0, 1, 2, 0, 2, 3]);
+
+    let blocker_verts = [
+        ModelVertex::new([0.0, 0.0, -1.5], [-1.0, 0.0, 0.0], [0.0, 1.0]),
+        ModelVertex::new([0.0, 0.0, 1.5], [-1.0, 0.0, 0.0], [1.0, 1.0]),
+        ModelVertex::new([0.0, 3.0, 1.5], [-1.0, 0.0, 0.0], [1.0, 0.0]),
+        ModelVertex::new([0.0, 3.0, -1.5], [-1.0, 0.0, 0.0], [0.0, 0.0]),
+    ];
+    let blocker_mesh =
+        ModelMesh::from_raw(&device, "wall_blocker", &blocker_verts, &[0, 1, 2, 0, 2, 3]);
+    let mut blocker_matrix = ModelUniforms::default().model_matrix;
+    blocker_matrix[3] = [2.0, 0.0, 0.0, 1.0];
+    let (_blocker_buf, blocker_bg) =
+        model_renderer.create_model_bind_group(&device, &blocker_matrix, &[1.0, 1.0, 1.0, 1.0]);
+
+    let solid_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 255, 255, 255]));
+    let sprite_atlas = create_atlas_from_images(
+        &device,
+        &queue,
+        &billboard_renderer.texture_bind_group_layout,
+        &[solid_img],
+    );
+    let frame = sprite_atlas.frame(0).expect("frame 0");
+    let quad = BillboardInstance::world_quad(
+        [
+            [3.5, 0.1, 4.5],
+            [5.5, 0.1, 4.5],
+            [5.5, 0.1, -1.0],
+            [3.5, 0.1, -1.0],
+        ],
+        frame.uv_min,
+        frame.uv_max,
+    )
+    .with_layer(frame.layer)
+    .with_atlas_shard(frame.shard)
+    .with_tint([1.0, 1.0, 1.0, 1.0]);
+    let quads = [quad];
+    let quad_buf = billboard_renderer.upload_instances(&device, &queue, &quads);
+
+    let view = Mat4::look_at_rh([4.5, 14.0, 1.8], [4.5, 0.1, 1.75], [0.0, 0.0, -1.0]);
+    let proj = Mat4::perspective_rh_zo(55.0f32.to_radians(), 1.0, 0.5, 100.0);
+    let vp = proj.mul_mat4(&view);
+
+    let lights = [PointLight {
+        pos: [0.0, 1.2, 0.0, 14.0],
+        color: [1.0, 0.95, 0.85, 5.0],
+    }];
+    let lit_uniforms = SceneUniforms {
+        view_proj: vp.to_cols_array_2d(),
+        camera_pos: [4.5, 14.0, 1.8, 1.0],
+        ..Default::default()
+    }
+    .with_lighting([0.08, 0.08, 0.08], true, &lights);
+    terrain_renderer.update_uniforms(&queue, &lit_uniforms);
+
+    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("World Quad Shadow Depth"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let selected = select_shadowed_lights(
+        &lights,
+        [0.0, 0.0, 0.0],
+        MAX_SHADOWED_POINT_LIGHTS,
+        |_, _| 0.0,
+    );
+    let target = OffscreenTarget::new(&device, config.target_format, size);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    atlas.render_myth2_tfl(
+        Some(&device),
+        &queue,
+        &mut encoder,
+        &selected,
+        &floor_mesh,
+        &[(&blocker_bg, &blocker_mesh)],
+        &billboard_renderer,
+        &sprite_atlas,
+        None,
+        0,
+        &quad_buf,
+        &quads,
+        0..1,
+    );
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("World Quad Shadow Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                depth_slice: None,
+                view: &target.view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        billboard_renderer.render_range(
+            &mut pass,
+            Some(&terrain_renderer.uniform_bind_group),
+            Some(&sprite_atlas.bind_group),
+            &quad_buf,
+            0..1,
+        );
+    }
+    queue.submit([encoder.finish()]);
+    let px = target.read(&device, &queue);
+
+    let p_lit = world_to_pixel(&vp, [4.5, 0.1, 3.8], size.0, size.1);
+    let p_shadowed = world_to_pixel(&vp, [4.5, 0.1, 0.0], size.0, size.1);
+    let l_lit = luma_at(&px, size.0, p_lit.0, p_lit.1);
+    let l_shadowed = luma_at(&px, size.0, p_shadowed.0, p_shadowed.1);
+    assert!(
+        l_lit > 0.3,
+        "unblocked half of WORLD_QUAD should be brightly lit, got {l_lit}"
+    );
+    assert!(
+        l_shadowed < l_lit * 0.35,
+        "blocked half of WORLD_QUAD must be shadowed even when c0 is lit: shadowed={l_shadowed} lit={l_lit}"
+    );
+}
+
+#[test]
+fn lazy_point_shadow_atlas_allocates_on_first_use_and_shares_pipelines() {
+    let Some((device, queue)) = gpu("lazy point shadow atlas test", wgpu::Features::empty()) else {
+        return;
+    };
+
+    let shared_pipelines = std::sync::Arc::new(std::sync::OnceLock::new());
+    let atlas_a = PointLightShadowAtlas::new_lazy(Some(std::sync::Arc::clone(&shared_pipelines)));
+    assert!(!atlas_a.is_allocated());
+    assert!(shared_pipelines.get().is_none());
+
+    atlas_a.upload_disabled(&queue);
+    assert!(!atlas_a.is_allocated());
+    assert!(shared_pipelines.get().is_none());
+
+    assert!(atlas_a.ensure_allocated(&device));
+    assert!(atlas_a.is_allocated());
+    assert!(shared_pipelines.get().is_some());
+    assert!(!atlas_a.ensure_allocated(&device));
+
+    let atlas_b = PointLightShadowAtlas::new_lazy(Some(std::sync::Arc::clone(&shared_pipelines)));
+    assert!(!atlas_b.is_allocated());
+    assert!(atlas_b.ensure_allocated(&device));
+    assert!(atlas_b.is_allocated());
+    assert_eq!(
+        atlas_a.face_bind_group_layout(),
+        atlas_b.face_bind_group_layout()
+    );
+
+    let pipelines = shared_pipelines.get().expect("pipelines initialized");
+    let atlas_c = PointLightShadowAtlas::sharing_pipelines(&device, &queue, pipelines);
+    assert!(atlas_c.is_allocated());
+    assert_eq!(
+        atlas_a.face_bind_group_layout(),
+        atlas_c.face_bind_group_layout()
+    );
 }

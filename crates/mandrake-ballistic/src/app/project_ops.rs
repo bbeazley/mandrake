@@ -813,8 +813,14 @@ impl BallisticApp {
                     let baked = self
                         .mesh_sessions
                         .get(&mesh_key)
-                        .and_then(|s| s.last_baked_lightmap.clone())
-                        .ok_or_else(|| "no baked lightmap".to_owned())
+                        .and_then(|s| {
+                            if s.last_baked_lightmap_options == Some(s.lightmap_options) {
+                                s.last_baked_lightmap.clone()
+                            } else {
+                                None
+                            }
+                        })
+                        .ok_or_else(|| "no fresh baked lightmap".to_owned())
                         .or_else(|_| self.compute_baked_lightmap(mesh_key));
                     match baked.and_then(|lm| lm.export_png(&path).map_err(|e| e.to_string())) {
                         Ok(()) => {
@@ -868,6 +874,19 @@ impl BallisticApp {
                     if let Some(temp) = running.temp_plugin {
                         let _ = std::fs::remove_file(temp);
                     }
+                }
+            }
+        }
+
+        if let Some(job) = self.lightmap_bake.take() {
+            match job.rx.try_recv() {
+                Ok(outcome) => self.apply_lightmap_bake_outcome(ctx, outcome),
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.lightmap_bake = Some(job);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.error_banner =
+                        Some("Lightmap bake worker stopped unexpectedly".to_owned());
                 }
             }
         }

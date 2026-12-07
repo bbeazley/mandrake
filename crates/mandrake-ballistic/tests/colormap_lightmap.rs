@@ -1,3 +1,4 @@
+use mandrake_ballistic::app::BallisticApp;
 use mandrake_ballistic::camera::EditorCamera;
 use mandrake_ballistic::catalog::TagKey;
 use mandrake_ballistic::colormap_paint::{
@@ -6,16 +7,20 @@ use mandrake_ballistic::colormap_paint::{
 use mandrake_ballistic::lightmap_bake::{
     BakedLocalLight, GlliLightmapBaker, LightmapBakeOptions, SceneryShadowCaster,
 };
+use mandrake_ballistic::mesh_edit::{MeshEditTool, NewMeshSpec, create_new_mesh_in_project};
+use mandrake_ballistic::mesh_editor::{MeshEditorSession, MeshUiAction};
 use mandrake_ballistic::overlays::ViewportDisplayOptions;
 use mandrake_ballistic::scene::BallisticMeshScene;
+use mandrake_ballistic::tag_editors::TagEditorSession;
+use mandrake_ballistic::undo::{MeshEditCommand, MeshUndoStack};
 use mandrake_ballistic::viewport::{MeshViewport, OffscreenTarget};
 use mandrake_common::FourCC;
 use mandrake_tag::TagArchive;
 use mandrake_tag::archive_writer::MonolithTag;
 use mandrake_tag::header::SBTagHeader;
 use mandrake_tag::m3::{
-    GlliTag, LoliTag, M3_TERRAIN_TILE_SIZE, M3EditableMesh, TxstFormat, TxstTexture,
-    build_m3_plugin, slice_colormap_to_txst,
+    GlliTag, LoliTag, M3_TERRAIN_TILE_SIZE, M3EditableMesh, TxstFormat, TxstStack, TxstTag,
+    TxstTexture, build_m3_plugin, slice_colormap_to_txst,
 };
 use mandrake_view::m3::M3GlobalLight;
 
@@ -798,4 +803,422 @@ fn gpu_partial_landscape_update_custom_lightmap_and_live_tag_sync() {
         white_luma > base_luma + 15.0,
         "replace_landscape_rgba should upload full white colormap: base={base_luma:.1}, white={white_luma:.1}"
     );
+}
+
+#[test]
+fn non_128_colormap_canvas_round_trip_and_mixed_stack_rejection() {
+    for tile_dim in [64usize, 256usize] {
+        let base_rgb = vec![50u8; tile_dim * tile_dim * 3];
+        let base_tex =
+            TxstTexture::encode_jpeg_rgb(tile_dim as u16, tile_dim as u16, &base_rgb, 92)
+                .expect("encode non-128 base tile");
+        let mut txst = TxstTag {
+            stacks: (0..4)
+                .map(|_| TxstStack {
+                    flags: 0,
+                    textures: vec![base_tex.clone()],
+                })
+                .collect(),
+        };
+
+        let mut canvas = ColormapCanvas::from_txst(&txst, 1, 1).expect("load non-128 canvas");
+        assert_eq!(canvas.tile_w(), tile_dim);
+        assert_eq!(canvas.tile_h(), tile_dim);
+        assert_eq!(canvas.width(), (tile_dim * 2) as u32);
+        assert_eq!(canvas.height(), (tile_dim * 2) as u32);
+        let original_rgba = canvas.rgba().to_vec();
+
+        canvas.begin_stroke();
+        let brush = ColormapBrushSettings {
+            mode: ColormapBrushMode::Paint,
+            shape: ColormapBrushShape::Square,
+            radius_px: 10.0,
+            softness: 0.0,
+            opacity: 1.0,
+            color: [230, 30, 40],
+        };
+        let rect = canvas
+            .apply_dab(16.0, 8.0, 32, 32, &brush)
+            .expect("dab across vertical seam");
+        assert!(rect.width > 0 && rect.height > 0);
+        let seam_y = (tile_dim / 2) as u32;
+        assert_eq!(
+            canvas.pixel_rgb((tile_dim - 2) as u32, seam_y),
+            canvas.pixel_rgb(tile_dim as u32, seam_y),
+            "left inner pixel must propagate to right tile gutter for {tile_dim}px tiles"
+        );
+        assert_eq!(
+            canvas.pixel_rgb((tile_dim + 1) as u32, seam_y),
+            canvas.pixel_rgb((tile_dim - 1) as u32, seam_y),
+            "right inner pixel must propagate to left tile gutter for {tile_dim}px tiles"
+        );
+
+        let patches = canvas.finish_stroke();
+        assert!(
+            patches.len() >= 2,
+            "seam stroke should dirty both adjacent tiles"
+        );
+        for p in &patches {
+            assert_eq!(p.tile_w, tile_dim);
+            assert_eq!(p.tile_h, tile_dim);
+            assert_eq!(p.before_rgba.len(), tile_dim * tile_dim * 4);
+            assert_eq!(p.after_rgba.len(), tile_dim * tile_dim * 4);
+        }
+
+        let committed = canvas
+            .commit_dirty_tiles(&mut txst, 95)
+            .expect("commit non-128 tiles");
+        assert_eq!(committed, patches.len());
+        for stack in &txst.stacks {
+            let tex = stack.textures.first().expect("stack base tex");
+            assert_eq!(usize::from(tex.width), tile_dim);
+            assert_eq!(usize::from(tex.height), tile_dim);
+        }
+
+        let reloaded = ColormapCanvas::from_txst(&txst, 1, 1).expect("reload updated non-128");
+        let px = reloaded
+            .pixel_rgb((tile_dim - 2) as u32, seam_y)
+            .expect("painted pixel");
+        assert!(px[0] > 180 && px[1] < 80 && px[2] < 80, "got {px:?}");
+
+        let undo_rects = canvas.apply_tile_patches(&patches, false);
+        assert_eq!(undo_rects.len(), patches.len());
+        assert_eq!(canvas.rgba(), original_rgba.as_slice());
+
+        let mixed_tex =
+            TxstTexture::encode_jpeg_rgb(32, 32, &vec![10u8; 32 * 32 * 3], 90).expect("32x32");
+        txst.stacks[2].textures[0] = mixed_tex;
+        assert!(
+            ColormapCanvas::from_txst(&txst, 1, 1).is_err(),
+            "mixed stack tile sizes must be rejected"
+        );
+    }
+}
+
+#[test]
+fn colormap_undo_invariants_prune_refuse_none_dirty_after_save_and_preserve_dirty_txst_tab() {
+    let ctx = egui::Context::default();
+    BallisticApp::configure_style(&ctx);
+    let mut app = BallisticApp::new_with_wgpu(None, None, None);
+    let bundle = create_new_mesh_in_project(
+        app.project_mut(),
+        &NewMeshSpec {
+            mesh_id: FourCC(*b"e2cm"),
+            name: "E2 Test Mesh".to_owned(),
+            pixel_width: 252,
+            pixel_height: 252,
+        },
+    )
+    .expect("create mesh bundle");
+
+    let mesh_bytes = app
+        .project_mut()
+        .get_tag(bundle.mesh_key)
+        .expect("mesh tag")
+        .data
+        .clone();
+    let mut standalone = MeshEditorSession::from_bytes(&mesh_bytes).expect("session");
+    let txst_bytes = app
+        .project_mut()
+        .get_tag(bundle.txst_key)
+        .expect("txst tag")
+        .data
+        .clone();
+    let txst = TxstTag::from_bytes(&txst_bytes).expect("parse txst");
+    let mut canvas = ColormapCanvas::from_txst(&txst, 1, 1).expect("canvas");
+    canvas.begin_stroke();
+    let _ = canvas.apply_dab(
+        10.0,
+        10.0,
+        32,
+        32,
+        &ColormapBrushSettings {
+            mode: ColormapBrushMode::Paint,
+            shape: ColormapBrushShape::Square,
+            radius_px: 8.0,
+            softness: 0.0,
+            opacity: 1.0,
+            color: [220, 40, 40],
+        },
+    );
+    let patches = canvas.finish_stroke();
+    assert!(!patches.is_empty());
+
+    let mut stack = MeshUndoStack::default();
+    let mut editable = standalone.editable.clone();
+    let before_cell = editable.mesh.cells[0];
+    let mut after_cell = before_cell;
+    after_cell.physical_height = 512;
+    stack.push(MeshEditCommand::Cells {
+        label: "Raise".to_owned(),
+        changes: vec![(0, before_cell, after_cell)],
+        marker_heights: Vec::new(),
+        affects_water: false,
+    });
+    stack.push(MeshEditCommand::ColormapTiles {
+        label: "Paint".to_owned(),
+        tiles: patches.clone(),
+    });
+    assert!(
+        stack.undo_with_colormap(&mut editable, None).is_none(),
+        "undo_with_colormap must refuse to pop ColormapTiles when canvas is None"
+    );
+    assert!(stack.next_undo_is_colormap());
+    assert!(
+        stack
+            .undo_with_colormap(&mut editable, Some(&mut canvas))
+            .is_some()
+    );
+    assert!(
+        stack.redo_with_colormap(&mut editable, None).is_none(),
+        "redo_with_colormap must refuse to pop ColormapTiles when canvas is None"
+    );
+    assert!(stack.next_redo_is_colormap());
+
+    standalone.undo = stack;
+    standalone.colormap_canvas = Some(canvas);
+    standalone.invalidate_colormap_cache();
+    assert!(standalone.colormap_canvas.is_none());
+    assert!(!standalone.undo.next_undo_is_colormap());
+    assert!(!standalone.undo.next_redo_is_colormap());
+    assert!(
+        standalone.undo.can_undo(),
+        "non-colormap undo entries must survive invalidate_colormap_cache"
+    );
+
+    app.open_tab(&ctx, bundle.mesh_key);
+    assert!(app.ensure_colormap_canvas(bundle.mesh_key));
+    let mut actions = Vec::new();
+    {
+        let session = app.mesh_session_mut(bundle.mesh_key).expect("session");
+        session.set_tool(MeshEditTool::ColormapPaint);
+        session.colormap_brush.color = [210, 50, 30];
+        session.colormap_brush.opacity = 1.0;
+        let n = session.apply_colormap_stroke_points(&[(16.0, 16.0)], &mut actions);
+        assert!(n > 0);
+        assert!(session.colormap_canvas.as_ref().unwrap().has_dirty_tiles());
+    }
+
+    let saved_txst_bytes = app
+        .project_mut()
+        .get_tag(bundle.txst_key)
+        .expect("txst")
+        .data
+        .clone();
+    app.project_mut().delete_tag(bundle.txst_key);
+    let err = app.commit_colormap_tiles(&ctx, bundle.mesh_key, "Paint".to_owned());
+    assert!(err.is_err());
+    assert!(
+        app.mesh_session(bundle.mesh_key)
+            .unwrap()
+            .colormap_canvas
+            .as_ref()
+            .unwrap()
+            .has_dirty_tiles(),
+        "dirty_tiles must remain set when commit fails"
+    );
+
+    app.project_mut()
+        .create_tag(bundle.txst_key.group, bundle.txst_key.id, "Colormap")
+        .expect("recreate txst");
+    app.project_mut()
+        .replace_tag_data(bundle.txst_key, saved_txst_bytes);
+
+    app.open_tab(&ctx, bundle.txst_key);
+    let mut open_out = ctx.run_ui(egui::RawInput::default(), |ui| app.render_root_ui(ui));
+    open_out.textures_delta.clear();
+    match app.tag_editor_mut(bundle.txst_key) {
+        Some(TagEditorSession::Txst(ed)) => ed.dirty = true,
+        other => panic!("expected open TXST editor, got {}", other.is_some()),
+    }
+    let committed = app
+        .commit_colormap_tiles(&ctx, bundle.mesh_key, "Paint ok".to_owned())
+        .expect("commit with dirty txst tab");
+    assert!(committed > 0);
+    assert!(
+        !app.mesh_session(bundle.mesh_key)
+            .unwrap()
+            .colormap_canvas
+            .as_ref()
+            .unwrap()
+            .has_dirty_tiles()
+    );
+    assert!(
+        app.tag_editor(bundle.txst_key)
+            .is_some_and(TagEditorSession::is_dirty),
+        "dirty open TXST editor tab must be preserved, not destroyed"
+    );
+    assert!(
+        app.error_banner()
+            .is_some_and(|m| m.contains("unsaved changes")),
+        "expected warning banner for dirty open TXST tab, got {:?}",
+        app.error_banner()
+    );
+
+    if let Some(TagEditorSession::Txst(ed)) = app.tag_editor_mut(bundle.txst_key) {
+        ed.dirty = false;
+    }
+    let mut actions2 = Vec::new();
+    {
+        let session = app.mesh_session_mut(bundle.mesh_key).expect("session");
+        let n = session.apply_colormap_stroke_points(&[(18.0, 18.0)], &mut actions2);
+        assert!(n > 0);
+    }
+    app.commit_colormap_tiles(&ctx, bundle.mesh_key, "Paint clean tab".to_owned())
+        .expect("commit with clean txst tab");
+    assert!(app.error_banner().is_none());
+    assert!(
+        app.tag_editor(bundle.txst_key)
+            .is_some_and(|e| !e.is_dirty()),
+        "clean open TXST tab should reload cleanly"
+    );
+
+    {
+        let session = app.mesh_session_mut(bundle.mesh_key).expect("session");
+        session.colormap_canvas = None;
+        assert!(session.undo.next_undo_is_colormap());
+    }
+    assert!(
+        app.undo_mesh(&ctx, bundle.mesh_key),
+        "undo_mesh must reload missing canvas and undo ColormapTiles"
+    );
+    assert!(
+        app.mesh_session(bundle.mesh_key)
+            .unwrap()
+            .colormap_canvas
+            .is_some()
+    );
+    assert!(
+        app.redo_mesh(&ctx, bundle.mesh_key),
+        "redo_mesh must redo ColormapTiles cleanly"
+    );
+    let _ = MeshUiAction::Undo;
+    let _ = MeshUiAction::Redo;
+}
+
+#[test]
+fn lightmap_bake_invalidates_stale_preview_and_guards_off_edge_aabbs() {
+    let mut flat = M3EditableMesh::new_flat(1, 1).expect("flat 1x1");
+    let glli_bytes =
+        mandrake_ballistic::defaults::default_payload_for_group(FourCC(*b"glli"), "glli")
+            .expect("default glli payload");
+    let glli = GlliTag::from_bytes(&glli_bytes).expect("default glli");
+    let base_opts = LightmapBakeOptions {
+        sun_shadow_strength: 0.8,
+        enable_terrain_shadows: true,
+        soft_blur_radius: 0,
+        include_loli_lights: true,
+        include_scenery_shadows: true,
+        ambient_floor: 0.1,
+        bake_to_colormap_blend: 0.5,
+    };
+
+    let clean = GlliLightmapBaker::bake(
+        &flat.mesh,
+        &M3GlobalLight::from_glli(&glli),
+        &base_opts,
+        &[],
+        &[],
+    );
+    let off_edge_light = BakedLocalLight {
+        cell_x: -5.0,
+        cell_y: 16.0,
+        height: 1.0,
+        radius_cells: 1.0,
+        color: [1.0, 1.0, 1.0],
+        intensity: 4.0,
+    };
+    let off_edge_caster = SceneryShadowCaster {
+        cell_x: -5.0,
+        cell_y: 16.0,
+        base_height: 0.0,
+        radius_cells: 1.0,
+        height_cells: 10.0,
+    };
+    let with_off_edge = GlliLightmapBaker::bake(
+        &flat.mesh,
+        &M3GlobalLight::from_glli(&glli),
+        &base_opts,
+        &[off_edge_light],
+        &[off_edge_caster],
+    );
+    assert_eq!(
+        clean.rgba, with_off_edge.rgba,
+        "off-edge local light and shadow caster must not darken or brighten edge cells"
+    );
+
+    let ctx = egui::Context::default();
+    BallisticApp::configure_style(&ctx);
+    let mut app = BallisticApp::new_with_wgpu(None, None, None);
+    let bundle = create_new_mesh_in_project(
+        app.project_mut(),
+        &NewMeshSpec {
+            mesh_id: FourCC(*b"lm12"),
+            name: "E12 Lightmap Mesh".to_owned(),
+            pixel_width: 252,
+            pixel_height: 252,
+        },
+    )
+    .expect("create mesh");
+    app.open_tab(&ctx, bundle.mesh_key);
+    let mut init_out = ctx.run_ui(egui::RawInput::default(), |ui| app.render_root_ui(ui));
+    init_out.textures_delta.clear();
+    {
+        let session = app.mesh_session_mut(bundle.mesh_key).expect("mesh session");
+        let cw = usize::from(session.editable.mesh.cell_width);
+        for r in 4..28 {
+            for c in 12..18 {
+                session.editable.mesh.cells[r * cw + c].physical_height = 6 * 512;
+                session.editable.mesh.cells[r * cw + c].model_index = 6 * 512;
+            }
+        }
+        session.lightmap_options.ambient_floor = 0.0;
+        session.lightmap_options.sun_shadow_strength = 1.0;
+    }
+    app.preview_baked_lightmap(&ctx, bundle.mesh_key)
+        .expect("preview lightmap");
+    let first_rgba = app
+        .mesh_session(bundle.mesh_key)
+        .unwrap()
+        .last_baked_lightmap
+        .as_ref()
+        .unwrap()
+        .rgba
+        .clone();
+    assert_eq!(
+        app.mesh_session(bundle.mesh_key)
+            .unwrap()
+            .last_baked_lightmap_options,
+        Some(app.mesh_session(bundle.mesh_key).unwrap().lightmap_options)
+    );
+
+    app.mesh_session_mut(bundle.mesh_key)
+        .unwrap()
+        .lightmap_options
+        .enable_terrain_shadows = false;
+    app.mesh_session_mut(bundle.mesh_key)
+        .unwrap()
+        .lightmap_options
+        .ambient_floor = 0.95;
+    app.mesh_session_mut(bundle.mesh_key)
+        .unwrap()
+        .invalidate_baked_lightmap();
+    assert!(
+        app.mesh_session(bundle.mesh_key)
+            .unwrap()
+            .last_baked_lightmap
+            .is_none()
+    );
+    app.preview_baked_lightmap(&ctx, bundle.mesh_key)
+        .expect("re-preview after option change");
+    let updated_rgba = app
+        .mesh_session(bundle.mesh_key)
+        .unwrap()
+        .last_baked_lightmap
+        .as_ref()
+        .unwrap()
+        .rgba
+        .clone();
+    assert_ne!(first_rgba, updated_rgba);
+    let _ = &mut flat;
 }

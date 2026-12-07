@@ -438,7 +438,14 @@ async function needed(files) {
 }
 
 async function keep(files, paths) {
-  const game = await opfsGame(true);
+  const root = await navigator.storage.getDirectory();
+  try {
+    await root.removeEntry(SERVED.ownOpfs, { recursive: true });
+  } catch {  }
+  const game = await root.getDirectoryHandle(SERVED.ownOpfs, { create: true });
+  for await (const [entryName] of game.entries()) {
+    await game.removeEntry(entryName, { recursive: true });
+  }
   const total = paths.reduce((n, p) => n + files.get(p).size, 0);
   let done = 0;
   for (const p of paths) {

@@ -795,3 +795,66 @@ fn filter_state_and_panel_render_and_jump_in_light_and_dark_themes() {
         out.textures_delta.clear();
     }
 }
+
+#[test]
+fn negative_terrain_cost_marks_unit_impassable() {
+    let (mut editable, mut project) = make_clean_fixture();
+    let mut mons = mandrake_tag::m3::M3EditableMonsterTag {
+        terrain_speed_factors: [100; 16],
+        terrain_costs: [1; 16],
+        ..Default::default()
+    };
+    mons.terrain_costs[5] = -1;
+    add_raw_tag(&mut project, b"mons", b"mneg", "CostMons", mons.to_bytes());
+
+    let unit = mandrake_tag::m3::M3EditableUnitTag {
+        monster_tag: Some(FourCC(*b"mneg")),
+        ..Default::default()
+    };
+    add_raw_tag(&mut project, b"unit", b"uneg", "CostUnit", unit.to_bytes());
+
+    let unit_pal_idx = editable
+        .mesh
+        .palettes
+        .iter()
+        .filter(|p| p.marker_type == MarkerPaletteEntry::TYPE_UNIT)
+        .count() as i16;
+    editable.mesh.palettes.push(make_palette_entry(
+        MarkerPaletteEntry::TYPE_UNIT,
+        FourCC(*b"uneg"),
+        0,
+        0,
+        0,
+    ));
+    editable.mesh.palette_count = editable.mesh.palettes.len() as u32;
+    let cw = usize::from(editable.mesh.cell_width);
+    editable.mesh.cells[10 * cw + 10].flags = (5u16 << 4) | 5u16;
+    editable.mesh.markers.push(MarkerEntry {
+        flags: 0,
+        marker_type: MarkerPaletteEntry::TYPE_UNIT,
+        palette_index: unit_pal_idx,
+        marker_id: 77,
+        difficulty_flags: 0,
+        x: 10 * 512 + 256,
+        y: 10 * 512 + 256,
+        z: 0,
+        yaw: 0,
+        pitch: 0,
+        roll: 0,
+        type_data: [0u8; 32],
+    });
+    editable
+        .marker_extras
+        .push(mandrake_tag::m3::M3MarkerExtra::default());
+    editable.mesh.marker_count = editable.mesh.markers.len() as u32;
+
+    let report = lint_mesh(&editable, &project, None);
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| i.code == "marker.unit_on_impassable"),
+        "negative terrain_costs[t] must trigger marker.unit_on_impassable even with non-zero speeds: {:?}",
+        report.issues
+    );
+}

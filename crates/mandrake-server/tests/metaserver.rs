@@ -16,9 +16,9 @@ use mandrake_net::metaserver::client::{
 };
 use mandrake_net::metaserver::crypto::AuthType;
 use mandrake_net::metaserver::wire::{
-    ChatPacket, FrameSplitter, GamePlayerTeamEntry, GamePlayerTeams, GameScorePacket,
-    GameScorePlayer, GameScoreTeam, LoginPacket, MetaserverGameBlob, MetaserverPacket,
-    MetaserverPlayerData, player_mode,
+    CHAT_FLAG_LOCAL_ECHO, ChatPacket, FrameSplitter, GamePlayerTeamEntry, GamePlayerTeams,
+    GameScorePacket, GameScorePlayer, GameScoreTeam, LoginPacket, MetaserverGameBlob,
+    MetaserverPacket, MetaserverPlayerData, message_code, player_mode,
 };
 use mandrake_net::player_data::{JoinRequest, PlayerData};
 use mandrake_net::transport::Connection;
@@ -388,13 +388,25 @@ fn guests_disabled_and_connection_cap_enforced() {
 
     let mut guest = TcpMetaClient::connect_login(addr, login_cfg(addr, "Guest", "", true));
     let evs = guest.wait_for(|evs, _| {
-        evs.iter()
-            .any(|e| matches!(e, MetaserverEvent::ServerMessage { code: 14, .. }))
+        evs.iter().any(|e| {
+            matches!(
+                e,
+                MetaserverEvent::ServerMessage {
+                    code: message_code::GUEST_NOT_ALLOWED,
+                    ..
+                }
+            )
+        })
     });
-    assert!(
-        evs.iter()
-            .any(|e| matches!(e, MetaserverEvent::ServerMessage { code: 14, .. }))
-    );
+    assert!(evs.iter().any(|e| {
+        matches!(
+            e,
+            MetaserverEvent::ServerMessage {
+                code: message_code::GUEST_NOT_ALLOWED,
+                ..
+            }
+        )
+    }));
 
     let s1 = TcpStream::connect(addr).unwrap();
     let s2 = TcpStream::connect(addr).unwrap();
@@ -475,7 +487,7 @@ fn md5_login_wrong_password_room_switch_duplicate_full_and_whisper_anti_spoof() 
         1,
         303,
         202,
-        b"Alric".to_vec(),
+        b"Impostor".to_vec(),
         b"Secret plan".to_vec(),
     );
     assert!(
@@ -503,8 +515,9 @@ fn md5_login_wrong_password_room_switch_duplicate_full_and_whisper_anti_spoof() 
     assert_eq!(w_sender, 101);
     assert_eq!(w_target, 202);
     assert_eq!(w_chat.sender_id, 101);
+    assert_eq!(w_chat.sender_name, b"Alric");
     assert_eq!(w_chat.message, b"Secret plan");
-    assert_eq!(w_chat.flags & 2, 0);
+    assert_eq!(w_chat.flags & CHAT_FLAG_LOCAL_ECHO, 0);
 
     let alric_echo_evs = alric.wait_for(|evs, _| {
         evs.iter()
@@ -518,7 +531,8 @@ fn md5_login_wrong_password_room_switch_duplicate_full_and_whisper_anti_spoof() 
         })
         .unwrap();
     assert_eq!(echo_chat.sender_id, 101);
-    assert_ne!(echo_chat.flags & 2, 0);
+    assert_eq!(echo_chat.sender_name, b"Alric");
+    assert_ne!(echo_chat.flags & CHAT_FLAG_LOCAL_ECHO, 0);
 
     alric.client.send_change_room(1, alric.now_ms);
     alric.flush_outgoing();
@@ -866,14 +880,32 @@ fn buddies_order_search_player_info_and_profile_edit() {
     alric.client.update_buddy(202, true, alric.now_ms);
     alric.flush_outgoing();
     alric.wait_for(|_, c| c.buddies().iter().any(|b| b.player_id == 202));
-    shiver.wait_for(|_, c| c.buddies().iter().any(|b| b.player_id == 101));
 
+    shiver.client.query_player_info(202, shiver.now_ms);
+    shiver.flush_outgoing();
+    shiver.wait_for(|evs, _| {
+        evs.iter()
+            .any(|e| matches!(e, MetaserverEvent::PlayerInfoReply(i) if i.user_id == 202))
+    });
+    assert!(
+        !shiver.client.buddies().iter().any(|b| b.player_id == 101),
+        "adding a buddy must not mutate the target user's buddy list"
+    );
+
+    alric.client.update_buddy(999_999, true, alric.now_ms);
     alric.client.query_buddies(alric.now_ms);
     alric.flush_outgoing();
     let buddy_evs = alric.wait_for(|evs, _| {
         evs.iter()
             .any(|e| matches!(e, MetaserverEvent::BuddyQueryReply(_)))
     });
+    assert!(
+        !alric
+            .client
+            .buddies()
+            .iter()
+            .any(|b| b.player_id == 999_999)
+    );
     assert!(buddy_evs.iter().any(|e| matches!(
         e,
         MetaserverEvent::BuddyQueryReply(entries)
@@ -883,7 +915,6 @@ fn buddies_order_search_player_info_and_profile_edit() {
     alric.client.update_buddy(202, false, alric.now_ms);
     alric.flush_outgoing();
     alric.wait_for(|_, c| !c.buddies().iter().any(|b| b.player_id == 202));
-    shiver.wait_for(|_, c| !c.buddies().iter().any(|b| b.player_id == 101));
 
     alric.client.update_player_info(
         b"Scale",
@@ -1090,6 +1121,35 @@ fn live_recording_stream_writes_valid_m2rec_to_disk() {
     host.wait_for(|_, c| !c.games().is_empty());
     let game_id = *host.client.games().keys().next().unwrap();
 
+    let mut non_host = TcpMetaClient::connect_login(addr, login_cfg(addr, "Balor", "crown", false));
+    non_host.complete_login();
+    non_host.enter_room(1);
+    non_host.client.set_recording_stream_enabled(true);
+    non_host
+        .client
+        .send_recording_header(b"spoofed recording header", non_host.now_ms);
+    non_host.client.send_recording_end(777, non_host.now_ms);
+    non_host.client.query_player_info(303, non_host.now_ms);
+    non_host.flush_outgoing();
+    non_host.wait_for(|evs, _| {
+        evs.iter()
+            .any(|e| matches!(e, MetaserverEvent::PlayerInfoReply(_)))
+    });
+    assert!(!rec_dir.join(sanitize_recording_filename(0, 777)).exists());
+    assert!(
+        !rec_dir
+            .join(sanitize_recording_filename(game_id, 777))
+            .exists()
+    );
+
+    assert!(host.client.send_start_game(game_id, host.now_ms));
+    host.flush_outgoing();
+    host.wait_for(|_, c| {
+        c.games()
+            .get(&game_id)
+            .is_some_and(|g| g.aux.seconds_remaining > 0)
+    });
+
     let final_tick = 1234u32;
     let game_data = NewGameData::solo(&SoloNewGame {
         mesh: FourCC(*b"02wi"),
@@ -1239,6 +1299,461 @@ fn keepalive_pings_active_client_and_respects_deaf_mode() {
         evs.iter()
             .any(|e| matches!(e, MetaserverEvent::PlayerInfoReply(i) if i.user_id == 101))
     );
+
+    server.shutdown();
+}
+
+fn make_two_player_score(game_id: u32, host_id: u32, player_ids: &[u32]) -> GameScorePacket {
+    let mut score = GameScorePacket {
+        game_id,
+        game_type: 2,
+        options_or_flags: 0,
+        coop_flag: 0,
+        time_limit: 18_000,
+        elapsed_time: 6_000,
+        host_player_id: host_id as i32,
+        player_count: player_ids.len() as u16,
+        team_count: 2,
+        ..GameScorePacket::default()
+    };
+    score.teams[0] = GameScoreTeam {
+        place: 0,
+        place_tie: 0,
+        spectators_or_valid: 1,
+        eliminated: 0,
+        team_score: 100,
+    };
+    score.teams[1] = GameScoreTeam {
+        place: 1,
+        place_tie: 0,
+        spectators_or_valid: 1,
+        eliminated: 1,
+        team_score: 20,
+    };
+    score.players = player_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &uid)| GameScorePlayer {
+            team_index: if i == 0 { 0 } else { 1 },
+            dropped: 0,
+            player_id: i as u32,
+            units_killed: 10,
+            units_lost: 2,
+            damage_given: 300,
+            damage_taken: 100,
+            metaserver_id: uid as i32,
+        })
+        .collect();
+    score
+}
+
+fn query_games_played(client: &mut TcpMetaClient, target_id: u32) -> u16 {
+    client.client.query_player_info(target_id, client.now_ms);
+    client.flush_outgoing();
+    let evs = client.wait_for(|evs, _| {
+        evs.iter()
+            .any(|e| matches!(e, MetaserverEvent::PlayerInfoReply(i) if i.user_id == target_id))
+    });
+    evs.iter()
+        .find_map(|e| match e {
+            MetaserverEvent::PlayerInfoReply(i) if i.user_id == target_id => {
+                Some(i.scores[0].games_played)
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn game_score_rejects_guests_non_hosts_unstarted_out_of_roster_and_replays() {
+    let server = MetaserverHandle::start(test_config(sample_accounts(), None)).unwrap();
+    let addr = server.login_addr();
+
+    let mut alric = TcpMetaClient::connect_login(addr, login_cfg(addr, "Alric", "sword", false));
+    alric.complete_login();
+    alric.enter_room(1);
+
+    let mut shiver = TcpMetaClient::connect_login(addr, login_cfg(addr, "Shiver", "frost", false));
+    shiver.complete_login();
+    shiver.enter_room(1);
+
+    let mut guest = TcpMetaClient::connect_login(addr, login_cfg(addr, "Guest", "", true));
+    guest.complete_login();
+    guest.enter_room(1);
+
+    let desc = sample_game_description(b"Auth Score Match", b"Gimbl");
+    let blob = MetaserverGameBlob::from_game_description(&desc, 1);
+    alric.client.add_game(3453, 0, &blob, alric.now_ms);
+    alric.flush_outgoing();
+    alric.wait_for(|_, c| !c.games().is_empty());
+    let game_id = *alric.client.games().keys().next().unwrap();
+
+    let pre_start = make_two_player_score(game_id, 101, &[101, 303]);
+    assert!(
+        alric
+            .client
+            .send_game_score(pre_start.clone(), alric.now_ms)
+    );
+    alric.flush_outgoing();
+    assert_eq!(query_games_played(&mut alric, 101), 0);
+
+    assert!(
+        alric
+            .client
+            .send_game_player_list(game_id, &[101, 303], alric.now_ms)
+    );
+    assert!(alric.client.send_start_game(game_id, alric.now_ms));
+    alric.flush_outgoing();
+    alric.wait_for(|_, c| {
+        c.games()
+            .get(&game_id)
+            .is_some_and(|g| g.aux.seconds_remaining > 0)
+    });
+
+    assert!(
+        guest
+            .client
+            .send_game_score(pre_start.clone(), guest.now_ms)
+    );
+    guest.flush_outgoing();
+    assert_eq!(query_games_played(&mut guest, 101), 0);
+
+    assert!(
+        shiver
+            .client
+            .send_game_score(pre_start.clone(), shiver.now_ms)
+    );
+    shiver.flush_outgoing();
+    assert_eq!(query_games_played(&mut shiver, 101), 0);
+
+    let with_outsider =
+        make_two_player_score(game_id, 101, &[101, 303, 202, FIRST_GUEST_USER_ID + 1]);
+    assert!(
+        alric
+            .client
+            .send_game_score(with_outsider.clone(), alric.now_ms)
+    );
+    alric.flush_outgoing();
+    assert_eq!(query_games_played(&mut alric, 101), 1);
+    assert_eq!(query_games_played(&mut alric, 303), 1);
+    assert_eq!(query_games_played(&mut alric, 202), 0);
+
+    assert!(alric.client.send_game_score(with_outsider, alric.now_ms));
+    alric.flush_outgoing();
+    assert_eq!(query_games_played(&mut alric, 101), 1);
+    assert_eq!(query_games_played(&mut alric, 303), 1);
+
+    server.shutdown();
+}
+
+#[test]
+fn room_login_reserves_seat_atomically_before_set_player_data() {
+    let mut cfg = test_config(sample_accounts(), None);
+    cfg.rooms[1].max_players = 1;
+    let server = MetaserverHandle::start(cfg).unwrap();
+    let addr = server.login_addr();
+
+    let mut alric = TcpMetaClient::connect_login(addr, login_cfg(addr, "Alric", "sword", false));
+    alric.complete_login();
+    let alric_token = *alric.client.room_token().unwrap();
+
+    let mut shiver = TcpMetaClient::connect_login(addr, login_cfg(addr, "Shiver", "frost", false));
+    shiver.complete_login();
+
+    let room1_addr = server.room_addr(1).unwrap();
+    let mut raw_alric = TcpStream::connect(room1_addr).unwrap();
+    raw_alric
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut splitter = FrameSplitter::new();
+    raw_alric
+        .write_all(
+            &MetaserverPacket::RoomLogin {
+                token: alric_token,
+                login: b"Alric".to_vec(),
+            }
+            .encode(None)
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut buf = [0u8; 4096];
+    let mut got_ok = false;
+    while !got_ok {
+        while let Some(raw) = splitter.next_frame().unwrap() {
+            if let MetaserverPacket::Message {
+                code: message_code::ROOM_LOGIN_OK,
+                ..
+            } = MetaserverPacket::decode_raw(&raw).unwrap()
+            {
+                got_ok = true;
+            }
+        }
+        if !got_ok {
+            let n = raw_alric.read(&mut buf).unwrap();
+            assert!(n > 0);
+            splitter.push(&buf[..n]);
+        }
+    }
+
+    let mut dup_alric =
+        TcpMetaClient::connect_login(addr, login_cfg(addr, "Alric", "sword", false));
+    dup_alric.complete_login();
+    let dup_target = dup_alric.client.connect_room(1, 0).unwrap();
+    let dup_stream =
+        TcpStream::connect(format!("{}:{}", dup_target.host, dup_target.port)).unwrap();
+    dup_stream.set_nonblocking(true).unwrap();
+    dup_alric.stream = dup_stream;
+    dup_alric.flush_outgoing();
+    let dup_evs = dup_alric.wait_for(|evs, _| {
+        evs.iter().any(|e| {
+            matches!(
+                e,
+                MetaserverEvent::ServerMessage {
+                    code: message_code::ALREADY_LOGGED_IN,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(dup_evs.iter().any(|e| {
+        matches!(
+            e,
+            MetaserverEvent::ServerMessage {
+                code: message_code::ALREADY_LOGGED_IN,
+                ..
+            }
+        )
+    }));
+
+    let full_target = shiver.client.connect_room(1, 0).unwrap();
+    let full_stream =
+        TcpStream::connect(format!("{}:{}", full_target.host, full_target.port)).unwrap();
+    full_stream.set_nonblocking(true).unwrap();
+    shiver.stream = full_stream;
+    shiver.flush_outgoing();
+    let full_evs = shiver.wait_for(|evs, _| {
+        evs.iter().any(|e| {
+            matches!(
+                e,
+                MetaserverEvent::ServerMessage {
+                    code: message_code::ROOM_FULL,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(full_evs.iter().any(|e| {
+        matches!(
+            e,
+            MetaserverEvent::ServerMessage {
+                code: message_code::ROOM_FULL,
+                ..
+            }
+        )
+    }));
+
+    drop(raw_alric);
+    let mut shiver2 = TcpMetaClient::connect_login(addr, login_cfg(addr, "Shiver", "frost", false));
+    shiver2.complete_login();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if server.active_connections() <= 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    shiver2.enter_room(1);
+    assert_eq!(shiver2.client.phase(), ClientPhase::InRoom { room_id: 1 });
+
+    server.shutdown();
+}
+
+#[test]
+fn pre_login_room_idle_timeout_and_broadcast_sanitization() {
+    let mut cfg = test_config(sample_accounts(), None);
+    cfg.login_idle_timeout_secs = 1;
+    let server = MetaserverHandle::start(cfg).unwrap();
+    let addr = server.login_addr();
+    let room0_addr = server.room_addr(0).unwrap();
+
+    let mut idle_sock = TcpStream::connect(room0_addr).unwrap();
+    idle_sock
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    assert_eq!(
+        idle_sock.read(&mut byte).unwrap(),
+        0,
+        "pre-login idle room connection must be closed after timeout"
+    );
+    drop(idle_sock);
+
+    let mut alric = TcpMetaClient::connect_login(addr, login_cfg(addr, "Alric", "sword", false));
+    alric.complete_login();
+    alric.enter_room(0);
+
+    let mut shiver = TcpMetaClient::connect_login(addr, login_cfg(addr, "Shiver", "frost", false));
+    shiver.complete_login();
+    shiver.enter_room(0);
+    alric.wait_for(|_, c| c.players().contains_key(&202));
+
+    let spoofed_chat = ChatPacket::new(
+        [0; 4],
+        0,
+        202,
+        0,
+        b"FakeAdmin".to_vec(),
+        b"Hello everyone".to_vec(),
+    );
+    assert!(alric.client.send_room_chat(&spoofed_chat, alric.now_ms));
+    alric.flush_outgoing();
+    let evs = shiver.wait_for(|evs, _| {
+        evs.iter()
+            .any(|e| matches!(e, MetaserverEvent::RoomChat(c) if c.message == b"Hello everyone"))
+    });
+    let received = evs
+        .iter()
+        .find_map(|e| match e {
+            MetaserverEvent::RoomChat(c) if c.message == b"Hello everyone" => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(received.sender_id, 101);
+    assert_eq!(received.sender_name, b"Alric");
+
+    let mut raw_room = TcpStream::connect(room0_addr).unwrap();
+    raw_room
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut balor = TcpMetaClient::connect_login(addr, login_cfg(addr, "Balor", "crown", false));
+    balor.complete_login();
+    let balor_token = *balor.client.room_token().unwrap();
+    raw_room
+        .write_all(
+            &MetaserverPacket::RoomLogin {
+                token: balor_token,
+                login: b"Balor".to_vec(),
+            }
+            .encode(None)
+            .unwrap(),
+        )
+        .unwrap();
+    raw_room
+        .write_all(
+            &MetaserverPacket::SetPlayerData(player_data(b"Balor", b"Fallen").to_bytes())
+                .encode(None)
+                .unwrap(),
+        )
+        .unwrap();
+    shiver.wait_for(|_, c| c.players().contains_key(&303));
+    raw_room
+        .write_all(
+            &MetaserverPacket::RoomBroadcast(vec![0xff, 0xfe, 0xfd])
+                .encode(None)
+                .unwrap(),
+        )
+        .unwrap();
+    let follow_up = ChatPacket::new(
+        [0; 4],
+        0,
+        303,
+        0,
+        b"Spoofed".to_vec(),
+        b"AfterMalformed".to_vec(),
+    );
+    raw_room
+        .write_all(
+            &MetaserverPacket::RoomBroadcast(follow_up.to_bytes())
+                .encode(None)
+                .unwrap(),
+        )
+        .unwrap();
+    let after_evs = shiver.wait_for(|evs, _| {
+        evs.iter()
+            .any(|e| matches!(e, MetaserverEvent::RoomChat(c) if c.message == b"AfterMalformed"))
+    });
+    assert!(
+        !after_evs
+            .iter()
+            .any(|e| matches!(e, MetaserverEvent::RoomBroadcastRaw(_))),
+        "unparseable RoomBroadcast must be dropped by server"
+    );
+
+    server.shutdown();
+}
+
+#[test]
+fn full_room_server_message_keeps_session_in_current_room() {
+    use mandrake_session::metaserver::{
+        ErrorReturn, MetaserverConfig as SessionMetaConfig, MetaserverScreen,
+    };
+    use mandrake_session::{Action, MetaserverAction, Progress, Session, Text};
+
+    let mut cfg = test_config(sample_accounts(), None);
+    cfg.rooms[1].max_players = 1;
+    let server = MetaserverHandle::start(cfg).unwrap();
+    let addr = server.login_addr();
+
+    let mut alric = TcpMetaClient::connect_login(addr, login_cfg(addr, "Alric", "sword", false));
+    alric.complete_login();
+    alric.enter_room(1);
+
+    let mut shiver = TcpMetaClient::connect_login(addr, login_cfg(addr, "Shiver", "frost", false));
+    let login_evs = shiver.complete_login();
+    let enter_evs = shiver.enter_room(0);
+
+    let mut session = Session::new(mandrake_session::Catalog::default(), Progress::default());
+    session.set_metaserver_config(SessionMetaConfig {
+        default_host: addr.ip().to_string(),
+        default_port: addr.port(),
+        ..SessionMetaConfig::default()
+    });
+    session.act(Action::Multiplayer);
+    session.metaserver_action(MetaserverAction::Connect {
+        login: Text(b"Shiver".to_vec()),
+        password: Text(b"frost".to_vec()),
+        guest: false,
+        save_password: false,
+        update_appearance: false,
+    });
+    let _ = session.drain_metaserver_requests();
+    for ev in login_evs.into_iter().chain(enter_evs) {
+        session.metaserver_wire_event(ev);
+    }
+    assert!(matches!(
+        session.metaserver_screen(),
+        Some(MetaserverScreen::Room(r)) if r.active_room_id == Some(0)
+    ));
+
+    let full_target = shiver.client.connect_room(1, shiver.now_ms).unwrap();
+    let full_stream =
+        TcpStream::connect(format!("{}:{}", full_target.host, full_target.port)).unwrap();
+    full_stream.set_nonblocking(true).unwrap();
+    shiver.stream = full_stream;
+    shiver.flush_outgoing();
+    let full_evs = shiver.wait_for(|evs, _| {
+        evs.iter().any(|e| {
+            matches!(
+                e,
+                MetaserverEvent::ServerMessage {
+                    code: message_code::ROOM_FULL,
+                    ..
+                }
+            )
+        })
+    });
+    for ev in full_evs {
+        if matches!(ev, MetaserverEvent::ServerMessage { .. }) {
+            session.metaserver_wire_event(ev);
+        }
+    }
+    assert!(matches!(
+        session.metaserver_screen(),
+        Some(MetaserverScreen::Error(Some(_), e))
+            if e.code == Some(message_code::ROOM_FULL) && e.return_to == ErrorReturn::Room
+    ));
 
     server.shutdown();
 }

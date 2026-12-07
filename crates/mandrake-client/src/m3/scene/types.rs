@@ -384,10 +384,55 @@ pub(in crate::m3) fn bones_within_eps(a: &[[[f32; 4]; 4]], b: &[[[f32; 4]; 4]], 
     true
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in crate::m3) enum PoseBufferRef {
     Cached(SkmdPoseKey),
     DynamicArena(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::m3) struct PointShadowDynKey {
+    skmd_idx: usize,
+    part_idx: usize,
+    pose_ref: PoseBufferRef,
+    translation_bits: [u32; 4],
+}
+
+impl PointShadowDynKey {
+    #[inline]
+    pub(in crate::m3) fn from_entry(entry: &VisibleModelEntry) -> Self {
+        Self {
+            skmd_idx: entry.skmd_idx,
+            part_idx: entry.part_idx,
+            pose_ref: entry.pose_ref,
+            translation_bits: entry.uniforms.model_matrix[3].map(f32::to_bits),
+        }
+    }
+}
+
+pub(in crate::m3) fn deduplicate_point_shadow_dynamic_entries(
+    shadow_dynamic: &[VisibleModelEntry],
+    visible_dynamic: &[VisibleModelEntry],
+    seen_keys: &mut std::collections::HashSet<PointShadowDynKey>,
+    out: &mut Vec<VisibleModelEntry>,
+) {
+    seen_keys.clear();
+    out.clear();
+    for entry in shadow_dynamic {
+        if entry.uniforms.tint[3] < 0.5 {
+            continue;
+        }
+        seen_keys.insert(PointShadowDynKey::from_entry(entry));
+        out.push(*entry);
+    }
+    for entry in visible_dynamic {
+        if entry.uniforms.tint[3] < 0.5 {
+            continue;
+        }
+        if seen_keys.insert(PointShadowDynKey::from_entry(entry)) {
+            out.push(*entry);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -808,5 +853,141 @@ mod tests {
         let mut diff_alpha = base;
         diff_alpha.held_anim_alpha_bits = Some(0.5f32.to_bits());
         assert_ne!(base, diff_alpha);
+    }
+
+    #[test]
+    fn point_shadow_dynamic_dedup_matches_per_slot_linear_scan() {
+        let make_entry = |skmd_idx: usize,
+                          part_idx: usize,
+                          pose_ref: PoseBufferRef,
+                          pos: [f32; 3],
+                          alpha: f32| {
+            let m = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [pos[0], pos[1], pos[2], 1.0],
+            ];
+            let mut uniforms = M3ModelUniforms::from_matrix(m);
+            uniforms.tint[3] = alpha;
+            VisibleModelEntry {
+                skmd_idx,
+                part_idx,
+                pose_ref,
+                alpha_tested: false,
+                uniforms,
+            }
+        };
+        let pose_a = PoseBufferRef::DynamicArena(64);
+        let pose_b = PoseBufferRef::DynamicArena(128);
+        let shadow_dynamic = vec![
+            make_entry(0, 0, pose_a, [2.0, 0.0, 1.0], 1.0),
+            make_entry(1, 0, pose_b, [3.0, 0.0, 2.0], 0.2),
+            make_entry(2, 1, pose_a, [12.0, 0.0, 0.0], 1.0),
+            make_entry(0, 0, pose_a, [2.0, 0.0, 1.0], 1.0),
+        ];
+        let visible_dynamic = vec![
+            make_entry(0, 0, pose_a, [2.0, 0.0, 1.0], 1.0),
+            make_entry(1, 0, pose_b, [3.0, 0.0, 2.0], 1.0),
+            make_entry(1, 0, pose_b, [3.0, 0.0, 2.0], 1.0),
+            make_entry(3, 0, pose_b, [4.0, 0.0, 1.0], 0.4),
+            make_entry(4, 0, pose_b, [5.0, 0.0, -1.0], 1.0),
+        ];
+
+        let mut seen_keys = std::collections::HashSet::new();
+        let mut deduped = Vec::new();
+        deduplicate_point_shadow_dynamic_entries(
+            &shadow_dynamic,
+            &visible_dynamic,
+            &mut seen_keys,
+            &mut deduped,
+        );
+
+        let lights: [([f32; 3], f32); 3] = [
+            ([0.0, 0.5, 0.0], 8.0),
+            ([10.0, 0.5, 0.0], 6.0),
+            ([2.0, 0.5, 1.0], 12.0),
+        ];
+        for (origin, max_r) in lights {
+            let limit_sq = (max_r + 2.0) * (max_r + 2.0);
+            let is_self_emitter = |pos: [f32; 3]| {
+                let ex = pos[0] - origin[0];
+                let ey = pos[1] - origin[1];
+                let ez = pos[2] - origin[2];
+                ex * ex + ez * ez < 0.35 * 0.35 && ey.abs() < 1.5
+            };
+            let mut expected = Vec::new();
+            for entry in &shadow_dynamic {
+                if entry.uniforms.tint[3] < 0.5 {
+                    continue;
+                }
+                let pos = [
+                    entry.uniforms.model_matrix[3][0],
+                    entry.uniforms.model_matrix[3][1],
+                    entry.uniforms.model_matrix[3][2],
+                ];
+                let dx = pos[0] - origin[0];
+                let dy = pos[1] - origin[1];
+                let dz = pos[2] - origin[2];
+                if dx * dx + dy * dy + dz * dz > limit_sq || is_self_emitter(pos) {
+                    continue;
+                }
+                expected.push(*entry);
+            }
+            for entry in &visible_dynamic {
+                if entry.uniforms.tint[3] < 0.5 {
+                    continue;
+                }
+                let pos = [
+                    entry.uniforms.model_matrix[3][0],
+                    entry.uniforms.model_matrix[3][1],
+                    entry.uniforms.model_matrix[3][2],
+                ];
+                let dx = pos[0] - origin[0];
+                let dy = pos[1] - origin[1];
+                let dz = pos[2] - origin[2];
+                if dx * dx + dy * dy + dz * dz > limit_sq || is_self_emitter(pos) {
+                    continue;
+                }
+                let already_added = expected.iter().any(|e| {
+                    e.skmd_idx == entry.skmd_idx
+                        && e.part_idx == entry.part_idx
+                        && e.pose_ref == entry.pose_ref
+                        && e.uniforms.model_matrix[3].map(f32::to_bits)
+                            == entry.uniforms.model_matrix[3].map(f32::to_bits)
+                });
+                if !already_added {
+                    expected.push(*entry);
+                }
+            }
+
+            let mut actual = Vec::new();
+            for entry in &deduped {
+                let pos = [
+                    entry.uniforms.model_matrix[3][0],
+                    entry.uniforms.model_matrix[3][1],
+                    entry.uniforms.model_matrix[3][2],
+                ];
+                let dx = pos[0] - origin[0];
+                let dy = pos[1] - origin[1];
+                let dz = pos[2] - origin[2];
+                if dx * dx + dy * dy + dz * dz > limit_sq || is_self_emitter(pos) {
+                    continue;
+                }
+                actual.push(*entry);
+            }
+
+            let sig = |e: &VisibleModelEntry| {
+                (
+                    e.skmd_idx,
+                    e.part_idx,
+                    e.pose_ref,
+                    e.uniforms.model_matrix[3].map(f32::to_bits),
+                )
+            };
+            let expected_sigs: Vec<_> = expected.iter().map(sig).collect();
+            let actual_sigs: Vec<_> = actual.iter().map(sig).collect();
+            assert_eq!(actual_sigs, expected_sigs);
+        }
     }
 }

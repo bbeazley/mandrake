@@ -10,7 +10,7 @@ use crate::interface_state::InterfaceView;
 use crate::lightning_draw::LightningSurfaces;
 use crate::model_instances::ModelInstance;
 use crate::model_instances::{
-    ModelMediaDraws, ModelMeshKey, opaque_model_draws, prepare_model_media,
+    ModelMediaDraws, ModelMeshKey, opaque_model_draws_with_bounds, prepare_model_media,
     prepare_translucent_models, translucent_model_instances,
 };
 use crate::move_marker::LocalSprites;
@@ -275,6 +275,7 @@ pub(crate) struct WorldModels<'a> {
     pub(crate) media: Option<ModelMediaDraws<'a>>,
     pub(crate) reflections: Vec<ModelDraw<'a>>,
     pub(crate) opaque: Vec<ModelDraw<'a>>,
+    pub(crate) shadow_model_bounds: Vec<crate::render_passes::ModelBoundSphere>,
     pub(crate) translucent: Vec<ModelDraw<'a>>,
 }
 
@@ -354,12 +355,14 @@ impl<'a> WorldFrame<'a> {
             self.models.reflections.as_slice(),
             ModelMediaDraws::reflection_instances,
         );
-        let shadow_models: &[ModelDraw<'_>] = if self.models.opaque.is_empty()
+        let (shadow_models, shadow_model_bounds) = if self.models.opaque.is_empty()
             && passes.rule == crate::render_passes::PassRule::Tfl
         {
-            self.models.translucent.as_slice()
+            (self.models.translucent.as_slice(), None)
         } else {
-            self.models.opaque.as_slice()
+            let bounds = (!self.models.shadow_model_bounds.is_empty())
+                .then_some(self.models.shadow_model_bounds.as_slice());
+            (self.models.opaque.as_slice(), bounds)
         };
         encode_world(
             encoder,
@@ -389,6 +392,7 @@ impl<'a> WorldFrame<'a> {
                 point_shadow_atlas: gpu.point_shadow_atlas,
                 point_shadows: Some(&self.point_shadows),
                 shadow_models,
+                shadow_model_bounds,
                 opaque_models: &self.models.opaque,
                 translucent: gpu.translucent,
                 translucent_draws: &self.models.translucent,
@@ -1050,11 +1054,14 @@ impl<'a> Myth2World<'a> {
                 v.camera,
                 v.size.0 as f32 / v.size.1 as f32,
             );
+            let (opaque, shadow_model_bounds) =
+                opaque_model_draws_with_bounds(gpu.model_instances, gpu.model_meshes);
             WorldModels {
                 category2: std::mem::take(&mut media.category2),
                 media: Some(media),
                 reflections: Vec::new(),
-                opaque: opaque_model_draws(gpu.model_instances, gpu.model_meshes),
+                opaque,
+                shadow_model_bounds,
                 translucent,
             }
         };

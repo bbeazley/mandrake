@@ -4,6 +4,32 @@ use crate::parse::{be_i16, be_i32, be_u16, be_u32, optional_fourcc};
 
 const UNSET_FOURCC: [u8; 4] = 0xffff_ffffu32.to_be_bytes();
 
+pub const M3_DAMAGE_TYPE_NONE: i16 = -1;
+pub const M3_DAMAGE_TYPE_EXPLOSION: i16 = 0;
+pub const M3_DAMAGE_TYPE_MAGIC: i16 = 1;
+pub const M3_DAMAGE_TYPE_HOLDING: i16 = 2;
+pub const M3_DAMAGE_TYPE_HEALING_M3: i16 = 3;
+pub const M3_DAMAGE_TYPE_STONING: i16 = 6;
+pub const M3_DAMAGE_TYPE_LIGHTNING: i16 = 8;
+pub const M3_DAMAGE_TYPE_FIRE: i16 = 9;
+pub const M3_DAMAGE_TYPE_HEALING: i16 = 10;
+pub const M3_DAMAGE_TYPE_DREAM: i16 = 11;
+pub const M3_DAMAGE_TYPE_TAIN: i16 = 12;
+
+pub const M3_DAMAGE_TYPES: &[(i16, &str)] = &[
+    (M3_DAMAGE_TYPE_NONE, "None (-1)"),
+    (M3_DAMAGE_TYPE_EXPLOSION, "Explosion (0)"),
+    (M3_DAMAGE_TYPE_MAGIC, "Magic (1)"),
+    (M3_DAMAGE_TYPE_HOLDING, "Holding (2)"),
+    (M3_DAMAGE_TYPE_HEALING_M3, "Healing (M3) (3)"),
+    (M3_DAMAGE_TYPE_STONING, "Stoning (6)"),
+    (M3_DAMAGE_TYPE_LIGHTNING, "Lightning (8)"),
+    (M3_DAMAGE_TYPE_FIRE, "Fire (9)"),
+    (M3_DAMAGE_TYPE_HEALING, "Healing (10)"),
+    (M3_DAMAGE_TYPE_DREAM, "Dream (11)"),
+    (M3_DAMAGE_TYPE_TAIN, "Tain (12)"),
+];
+
 fn patch_optional_fourcc(buf: &mut [u8], offset: usize, value: Option<FourCC>) {
     match value {
         Some(fcc) => buf[offset..offset + 4].copy_from_slice(&fcc.0),
@@ -753,6 +779,13 @@ impl M3EditableProjectileGroupTag {
             out[base..base + M3EditableProjectileGroupPart::SIZE]
                 .copy_from_slice(&part.to_fixed_bytes());
         }
+        let orig_count = usize::try_from(be_i16(&self.raw, 0x04).unwrap_or(0))
+            .unwrap_or(0)
+            .min(Self::MAX_PARTS);
+        for i in count..orig_count {
+            let base = Self::PARTS_OFFSET + i * M3EditableProjectileGroupPart::SIZE;
+            out[base..base + M3EditableProjectileGroupPart::SIZE].fill(0);
+        }
         out.to_vec()
     }
 }
@@ -1012,5 +1045,59 @@ mod tests {
         reparsed.object_tag = None;
         let cleared = reparsed.to_bytes();
         assert_eq!(&cleared[0x08..0x0c], &UNSET_FOURCC);
+    }
+
+    #[test]
+    fn prgr_to_bytes_zeroes_deleted_tail_part_slots() {
+        let mut prgr = M3EditableProjectileGroupTag::default();
+        let p0 = M3EditableProjectileGroupPart {
+            projectile_tag: Some(fc(b"prj0")),
+            count_min: 2,
+            ..Default::default()
+        };
+        let p1 = M3EditableProjectileGroupPart {
+            projectile_tag: Some(fc(b"prj1")),
+            alt_projectile_tag: Some(fc(b"alt1")),
+            count_min: 5,
+            ..Default::default()
+        };
+        prgr.parts = vec![p0, p1];
+
+        let with_two = prgr.to_bytes();
+        let mut reloaded =
+            M3EditableProjectileGroupTag::from_bytes(&with_two).expect("reparse two parts");
+        assert_eq!(reloaded.parts.len(), 2);
+
+        reloaded.parts.pop();
+        let after_delete = reloaded.to_bytes();
+        assert_eq!(be_i16(&after_delete, 0x04), Some(1));
+        let slot0 = M3EditableProjectileGroupTag::PARTS_OFFSET;
+        assert_eq!(&after_delete[slot0..slot0 + 4], b"prj0");
+        let slot1 = slot0 + M3EditableProjectileGroupPart::SIZE;
+        assert!(
+            after_delete[slot1..].iter().all(|&b| b == 0),
+            "deleted tail part slots must be zeroed"
+        );
+    }
+
+    #[test]
+    fn m3_damage_types_match_sim_ids() {
+        let lookup = |id: i16| {
+            M3_DAMAGE_TYPES
+                .iter()
+                .find(|&&(k, _)| k == id)
+                .map(|&(_, label)| label)
+        };
+        assert_eq!(lookup(-1), Some("None (-1)"));
+        assert_eq!(lookup(0), Some("Explosion (0)"));
+        assert_eq!(lookup(1), Some("Magic (1)"));
+        assert_eq!(lookup(2), Some("Holding (2)"));
+        assert_eq!(lookup(3), Some("Healing (M3) (3)"));
+        assert_eq!(lookup(6), Some("Stoning (6)"));
+        assert_eq!(lookup(8), Some("Lightning (8)"));
+        assert_eq!(lookup(9), Some("Fire (9)"));
+        assert_eq!(lookup(10), Some("Healing (10)"));
+        assert_eq!(lookup(11), Some("Dream (11)"));
+        assert_eq!(lookup(12), Some("Tain (12)"));
     }
 }

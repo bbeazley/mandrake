@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
@@ -260,15 +261,79 @@ fn tag_exists(project: &PluginProject, catalog: Option<&TagCatalog>, key: TagKey
     project.contains(key) || catalog.is_some_and(|c| c.get(key).is_some())
 }
 
-fn resolve_tag_bytes(
-    project: &PluginProject,
+fn resolve_tag_cow<'a>(
+    project: &'a PluginProject,
     catalog: Option<&TagCatalog>,
     key: TagKey,
-) -> Option<Vec<u8>> {
-    project
-        .resolve_tag(catalog, key)
-        .ok()
-        .map(|(_, _, data)| data)
+) -> Option<Cow<'a, [u8]>> {
+    if let Some(tag) = project.get_tag(key) {
+        return Some(Cow::Borrowed(&tag.data));
+    }
+    catalog
+        .and_then(|c| c.read_tag_bytes(key).ok())
+        .map(Cow::Owned)
+}
+
+struct UnitLintCache<'a> {
+    project: &'a PluginProject,
+    catalog: Option<&'a TagCatalog>,
+    unit_monsters: HashMap<FourCC, Option<FourCC>>,
+    mons_exists: HashMap<FourCC, bool>,
+    mons_terrain: HashMap<FourCC, Option<MonsterTerrain>>,
+}
+
+impl<'a> UnitLintCache<'a> {
+    fn new(project: &'a PluginProject, catalog: Option<&'a TagCatalog>) -> Self {
+        Self {
+            project,
+            catalog,
+            unit_monsters: HashMap::new(),
+            mons_exists: HashMap::new(),
+            mons_terrain: HashMap::new(),
+        }
+    }
+
+    fn unit_monster_tag(&mut self, unit_id: FourCC) -> Option<FourCC> {
+        if let Some(&cached) = self.unit_monsters.get(&unit_id) {
+            return cached;
+        }
+        let key = TagKey::new(FourCC(*b"unit"), unit_id);
+        let resolved = resolve_tag_cow(self.project, self.catalog, key)
+            .and_then(|bytes| M3UnitTag::from_bytes(&bytes).ok())
+            .map(|unit| unit.monster_tag);
+        self.unit_monsters.insert(unit_id, resolved);
+        resolved
+    }
+
+    fn monster_exists(&mut self, mons_id: FourCC) -> bool {
+        if let Some(&cached) = self.mons_exists.get(&mons_id) {
+            return cached;
+        }
+        let exists = tag_exists(
+            self.project,
+            self.catalog,
+            TagKey::new(FourCC(*b"mons"), mons_id),
+        );
+        self.mons_exists.insert(mons_id, exists);
+        exists
+    }
+
+    fn unit_monster_terrain(&mut self, unit_id: FourCC) -> Option<&MonsterTerrain> {
+        let mons_id = self.unit_monster_tag(unit_id)?;
+        if is_unset_fourcc(mons_id) {
+            return None;
+        }
+        if !self.mons_terrain.contains_key(&mons_id) {
+            let terrain = resolve_tag_cow(
+                self.project,
+                self.catalog,
+                TagKey::new(FourCC(*b"mons"), mons_id),
+            )
+            .and_then(|bytes| MonsterTerrain::from_mons_bytes(&bytes).ok());
+            self.mons_terrain.insert(mons_id, terrain);
+        }
+        self.mons_terrain.get(&mons_id).and_then(Option::as_ref)
+    }
 }
 
 fn cell_terrain_type_at(flags: u16, x: i32, y: i32) -> u8 {
@@ -299,11 +364,12 @@ pub fn lint_mesh<'a>(
 ) -> LintReport {
     let catalog = catalog.into();
     let mut report = LintReport::default();
+    let mut unit_cache = UnitLintCache::new(project, catalog);
 
     lint_mesh_header_and_media(editable, project, catalog, &mut report);
     lint_terrain(editable, &mut report);
-    lint_palettes(editable, project, catalog, &mut report);
-    lint_markers(editable, project, catalog, &mut report);
+    lint_palettes(editable, project, catalog, &mut unit_cache, &mut report);
+    lint_markers(editable, &mut unit_cache, &mut report);
     lint_map_actions(editable, project, catalog, &mut report);
 
     report
@@ -334,7 +400,7 @@ fn lint_mesh_header_and_media(
         }
         Some(txst_id) => {
             let key = TagKey::new(FourCC(*b"txst"), txst_id);
-            match resolve_tag_bytes(project, catalog, key) {
+            match resolve_tag_cow(project, catalog, key) {
                 None => {
                     report.push(
                         LintSeverity::Error,
@@ -344,7 +410,7 @@ fn lint_mesh_header_and_media(
                         LintTarget::MeshHeader,
                     );
                 }
-                Some(bytes) => match TxstTag::from_bytes(&bytes) {
+                Some(bytes) => match TxstTag::validate_structure_and_stack_count(&bytes) {
                     Err(e) => {
                         report.push(
                             LintSeverity::Error,
@@ -354,18 +420,17 @@ fn lint_mesh_header_and_media(
                             LintTarget::MeshHeader,
                         );
                     }
-                    Ok(txst) => {
+                    Ok(stack_count) => {
                         let required = usize::from(editable.mesh.submesh_w)
                             .saturating_mul(2)
                             .saturating_mul(usize::from(editable.mesh.submesh_h).saturating_mul(2));
-                        if txst.stacks.len() < required {
+                        if stack_count < required {
                             report.push(
                                 LintSeverity::Error,
                                 LintCategory::MeshHeader,
                                 "header.txst_stack_count",
                                 format!(
-                                    "Terrain colormap {key} has {} stack(s), but {}x{} submeshes require at least {required}",
-                                    txst.stacks.len(),
+                                    "Terrain colormap {key} has {stack_count} stack(s), but {}x{} submeshes require at least {required}",
                                     editable.mesh.submesh_w,
                                     editable.mesh.submesh_h,
                                 ),
@@ -557,6 +622,7 @@ fn lint_palettes(
     editable: &M3EditableMesh,
     project: &PluginProject,
     catalog: Option<&TagCatalog>,
+    unit_cache: &mut UnitLintCache<'_>,
     report: &mut LintReport,
 ) {
     for (pal_idx, pal) in editable.mesh.palettes.iter().enumerate() {
@@ -586,11 +652,10 @@ fn lint_palettes(
             continue;
         }
         if pal.marker_type == MarkerPaletteEntry::TYPE_UNIT
-            && let Some(unit_bytes) = resolve_tag_bytes(project, catalog, key)
-            && let Ok(unit) = M3UnitTag::from_bytes(&unit_bytes)
+            && let Some(monster_tag) = unit_cache.unit_monster_tag(pal.tag_id)
         {
-            let mons_key = TagKey::new(FourCC(*b"mons"), unit.monster_tag);
-            if is_unset_fourcc(unit.monster_tag) || !tag_exists(project, catalog, mons_key) {
+            let mons_key = TagKey::new(FourCC(*b"mons"), monster_tag);
+            if is_unset_fourcc(monster_tag) || !unit_cache.monster_exists(monster_tag) {
                 report.push(
                     LintSeverity::Error,
                     LintCategory::Palettes,
@@ -607,8 +672,7 @@ fn lint_palettes(
 
 fn lint_markers(
     editable: &M3EditableMesh,
-    project: &PluginProject,
-    catalog: Option<&TagCatalog>,
+    unit_cache: &mut UnitLintCache<'_>,
     report: &mut LintReport,
 ) {
     let cw = i32::from(editable.mesh.cell_width);
@@ -631,7 +695,6 @@ fn lint_markers(
         }
     }
 
-    let mut unit_terrain_cache: HashMap<FourCC, Option<MonsterTerrain>> = HashMap::new();
     let mut margin_other_count = 0usize;
     let mut first_margin_other: Option<LintTarget> = None;
 
@@ -762,27 +825,27 @@ fn lint_markers(
                     );
                 } else if let Some(pal) = resolved_pal
                     && !is_unset_fourcc(pal.tag_id)
+                    && let Some(mons_terrain) = unit_cache.unit_monster_terrain(pal.tag_id)
+                    && (mons_terrain.speeds.iter().any(|&s| s != 0)
+                        || mons_terrain.costs.iter().any(|&c| c < 0))
                 {
-                    let terrain = unit_terrain_cache.entry(pal.tag_id).or_insert_with(|| {
-                        resolve_unit_monster_terrain(project, catalog, pal.tag_id)
-                    });
-                    if let Some(mons_terrain) = terrain
-                        && mons_terrain.speeds.iter().any(|&s| s != 0)
-                    {
-                        let t = cell_terrain_type_at(cell.flags, m.x, m.y);
-                        if mons_terrain.speeds[usize::from(t & 0x0f)] == 0 {
-                            let t_name = TERRAIN_TYPES[usize::from(t & 0x0f)].name;
-                            report.push(
-                                LintSeverity::Warning,
-                                LintCategory::Markers,
-                                "marker.unit_on_impassable",
-                                format!(
-                                    "Unit marker #{idx} (id {}, unit {}) spawns on impassable terrain '{t_name}' (type {t}) at cell ({cell_c}, {cell_r})",
-                                    m.marker_id, pal.tag_id
-                                ),
-                                target,
-                            );
-                        }
+                    let t = cell_terrain_type_at(cell.flags, m.x, m.y);
+                    let t_idx = usize::from(t & 0x0f);
+                    let speed_impassable = mons_terrain.speeds.iter().any(|&s| s != 0)
+                        && mons_terrain.speeds[t_idx] == 0;
+                    let cost_impassable = mons_terrain.costs[t_idx] < 0;
+                    if speed_impassable || cost_impassable {
+                        let t_name = TERRAIN_TYPES[t_idx].name;
+                        report.push(
+                            LintSeverity::Warning,
+                            LintCategory::Markers,
+                            "marker.unit_on_impassable",
+                            format!(
+                                "Unit marker #{idx} (id {}, unit {}) spawns on impassable terrain '{t_name}' (type {t}) at cell ({cell_c}, {cell_r})",
+                                m.marker_id, pal.tag_id
+                            ),
+                            target,
+                        );
                     }
                 }
             }
@@ -836,24 +899,6 @@ fn lint_markers(
             first_target,
         );
     }
-}
-
-fn resolve_unit_monster_terrain(
-    project: &PluginProject,
-    catalog: Option<&TagCatalog>,
-    unit_id: FourCC,
-) -> Option<MonsterTerrain> {
-    let unit_bytes = resolve_tag_bytes(project, catalog, TagKey::new(FourCC(*b"unit"), unit_id))?;
-    let unit = M3UnitTag::from_bytes(&unit_bytes).ok()?;
-    if is_unset_fourcc(unit.monster_tag) {
-        return None;
-    }
-    let mons_bytes = resolve_tag_bytes(
-        project,
-        catalog,
-        TagKey::new(FourCC(*b"mons"), unit.monster_tag),
-    )?;
-    MonsterTerrain::from_mons_bytes(&mons_bytes).ok()
 }
 
 fn lint_map_actions(
@@ -1211,11 +1256,13 @@ pub fn render_linter_panel(
         return None;
     }
 
+    let row_height = (ui.text_style_height(&egui::TextStyle::Body) + 14.0).max(28.0);
     egui::ScrollArea::vertical()
         .id_salt("linter_issues_scroll")
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for (row_idx, issue) in visible.iter().enumerate() {
+        .show_rows(ui, row_height, visible.len(), |ui, row_range| {
+            for row_idx in row_range {
+                let issue = visible[row_idx];
                 let (sev_bg, sev_fg) = severity_badge_colors(&palette, issue.severity);
                 let dot_color = severity_dot_color(&palette, issue.severity);
                 let row_bg = if row_idx % 2 == 0 {
@@ -1261,7 +1308,12 @@ pub fn render_linter_panel(
                                     );
                                 });
 
-                            ui.label(RichText::new(&issue.message).color(palette.body_text));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&issue.message).color(palette.body_text),
+                                )
+                                .truncate(),
+                            );
 
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -1304,7 +1356,6 @@ pub fn render_linter_panel(
                 if row_click.clicked() {
                     jumped = Some(issue.target);
                 }
-                ui.add_space(2.0);
             }
         });
 

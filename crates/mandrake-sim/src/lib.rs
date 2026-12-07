@@ -538,11 +538,7 @@ fn resync_flight_terrain(
 
 impl Simulation {
     pub fn checkpoint(&self) -> SimulationCheckpoint {
-        let mut engine = self.engine.clone();
-        engine.catalog = Default::default();
-        engine.media = Default::default();
-        engine.collections.clear();
-        engine.key_points.clear();
+        let engine = self.engine.clone_for_checkpoint();
         SimulationCheckpoint {
             current_tick: self.current_tick,
             rng: self.rng,
@@ -641,7 +637,7 @@ impl Simulation {
         self.engine_stop = cp.engine_stop.clone();
         self.engine_sites = cp.engine_sites.clone();
         self.engine_terrain = if cp.has_engine_terrain {
-            Some(self.engine.cells.clone())
+            Some((*self.engine.cells).clone())
         } else {
             None
         };

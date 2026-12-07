@@ -115,43 +115,11 @@ pub struct ReplayReport {
 
 impl ReplayReport {
     pub fn tick_stats(&self) -> (f64, f64, f64, f64, f64, usize) {
-        let mut v = self.tick_ms.clone();
-        if v.is_empty() {
-            return (0.0, 0.0, 0.0, 0.0, 0.0, 0);
-        }
-        let total: f64 = v.iter().sum();
-        let slowest = self
-            .tick_ms
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map_or(0, |(i, _)| i);
-        v.sort_by(f64::total_cmp);
-        let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
-        (
-            total / v.len() as f64,
-            q(0.5),
-            q(0.99),
-            v[v.len() - 1],
-            total,
-            slowest,
-        )
+        tick_stats_of(&self.tick_ms)
     }
 
     pub fn heaviest_window(&self, window: usize) -> (f64, usize) {
-        if self.tick_ms.len() < window || window == 0 {
-            return (0.0, 0);
-        }
-        let mut sum: f64 = self.tick_ms[..window].iter().sum();
-        let (mut best, mut at) = (sum, 0);
-        for i in window..self.tick_ms.len() {
-            sum += self.tick_ms[i] - self.tick_ms[i - window];
-            if sum > best {
-                best = sum;
-                at = i + 1 - window;
-            }
-        }
-        (best / window as f64, at)
+        heaviest_window_of(&self.tick_ms, window)
     }
 
     pub fn summary(&self) -> String {

@@ -1,47 +1,26 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(all(test, feature = "slow-tests"))]
 use std::time::Duration;
 
+use mandrake_common::FourCC;
 use mandrake_m3_sim::{M3DeathVisualEvent, M3Sim, M3SimCheckpoint, M3SimSnapshot};
-use tracing::info;
 
-use crate::clock::Instant;
 use crate::game_speed::GAME_SPEEDS;
+use crate::replay_hud::host::{self, AliveUnitTracker, ReplayTheaterHost, TrackedUnit};
 use crate::replay_hud::{
-    KillFeedEntry, ReplayHudAction, ReplayStatsSnapshot, ReplayTheater, TeamArmyRow,
+    KillFeedEntry, ReplayStatsSnapshot, ReplayTheater, TeamArmyRow, fallback_team_color,
+    rgb16_to_rgb8,
 };
 
-use super::game_scene::M3WindowApp;
+use super::game_scene::{M3SceneJumpReset, M3WindowApp};
 use super::hud_sync::{M3CasualtyTracker, subtitle_tracker_from_snapshot};
 
-const SEEK_FRAME_BUDGET: Duration = Duration::from_millis(16);
-
-const FALLBACK_TEAM_COLORS: [[u8; 3]; 8] = [
-    [72, 136, 224],
-    [212, 68, 60],
-    [76, 176, 92],
-    [220, 176, 60],
-    [176, 96, 212],
-    [68, 192, 196],
-    [228, 128, 56],
-    [196, 196, 196],
-];
-
-const ENEMY_TEAM_COLOR: [u8; 3] = [204, 68, 58];
 const MIN_REPLAY_SPEED_INDEX: usize = 3;
 const MAX_REPLAY_SPEED_INDEX: usize = 9;
 
-#[derive(Clone, Debug)]
-pub(super) struct M3AliveMonsterInfo {
-    pub(super) monster_index: usize,
-    pub(super) name: String,
-    pub(super) team: i16,
-    pub(super) color: [u8; 3],
-    pub(super) world_pos: [f32; 3],
-}
-
 #[derive(Default)]
 pub(super) struct M3ReplayTracker {
-    pub(super) alive_monsters: HashMap<i16, M3AliveMonsterInfo>,
+    pub(super) alive: AliveUnitTracker<i16, (FourCC, FourCC)>,
 }
 
 pub(super) fn m3_recording_total_ticks(sim: &M3Sim) -> u32 {
@@ -58,22 +37,17 @@ pub(super) fn new_m3_replay_theater(sim: &M3Sim) -> ReplayTheater<M3SimCheckpoin
 }
 
 fn m3_team_color_rgb8(sim: &M3Sim, team_index: i16) -> [u8; 3] {
-    if team_index < 0 {
-        return ENEMY_TEAM_COLOR;
-    }
-    for p in &sim.data.film.header.players {
-        if p.team == team_index && !p.is_observer() {
-            let rgb = [
-                (p.primary_color[0] >> 8) as u8,
-                (p.primary_color[1] >> 8) as u8,
-                (p.primary_color[2] >> 8) as u8,
-            ];
-            if rgb != [0, 0, 0] {
+    if team_index >= 0 {
+        for p in &sim.data.film.header.players {
+            if p.team == team_index
+                && !p.is_observer()
+                && let Some(rgb) = rgb16_to_rgb8(&p.primary_color)
+            {
                 return rgb;
             }
         }
     }
-    FALLBACK_TEAM_COLORS[(team_index as usize) % FALLBACK_TEAM_COLORS.len()]
+    fallback_team_color(team_index)
 }
 
 fn m3_team_display_label(sim: &M3Sim, team_index: i16) -> String {
@@ -126,6 +100,38 @@ fn is_tracked_m3_sim_monster(sim: &M3Sim, m: &mandrake_m3_sim::setup::M3Monster)
         .get(&m.monster_tag)
         .is_some_and(|d| d.is_ambient() || d.monster_class() == 6);
     !is_ambient
+}
+
+fn resolve_m3_monster_name(
+    unit_names: &HashMap<FourCC, super::hud_sync::M3UnitNameEntry>,
+    (monster_tag, unit_tag): (FourCC, FourCC),
+) -> String {
+    unit_names
+        .get(&monster_tag)
+        .filter(|e| !e.singular.is_empty())
+        .map(|e| e.singular.clone())
+        .unwrap_or_else(|| unit_tag.as_str().trim().to_owned())
+}
+
+fn fill_m3_alive_monsters(sim: &M3Sim, out: &mut HashMap<i16, TrackedUnit<(FourCC, FourCC)>>) {
+    for (mi, m) in sim.monsters.iter().enumerate() {
+        if !is_tracked_m3_sim_monster(sim, m) {
+            continue;
+        }
+        let world_pos = sim.objects.get(m.object_index).map_or([0.0; 3], |o| {
+            [o.x as f32 / 512.0, o.z as f32 / 512.0, o.y as f32 / 512.0]
+        });
+        out.insert(
+            m.identifier,
+            TrackedUnit {
+                def_key: (m.monster_tag, m.unit_tag),
+                extra_index: mi as u32,
+                team: m.team,
+                color: m3_team_color_rgb8(sim, m.team),
+                world_pos,
+            },
+        );
+    }
 }
 
 pub(super) fn build_m3_stats_snapshot(
@@ -200,422 +206,113 @@ pub(super) fn build_m3_stats_snapshot(
     }
 }
 
-impl M3WindowApp {
-    pub(super) fn replay_theater_visible(&self) -> bool {
-        self.is_replay
-            && self.net.is_none()
-            && self
-                .replay_theater
-                .as_ref()
-                .is_some_and(|t| t.state.visible)
+impl ReplayTheaterHost for M3WindowApp {
+    type Checkpoint = M3SimCheckpoint;
+    type SeekGuard = ();
+
+    fn hud_log_label(&self) -> &'static str {
+        "Myth III film theater HUD"
     }
 
-    pub(super) fn is_replay_seeking(&self) -> bool {
-        self.is_replay
-            && self.net.is_none()
-            && self
-                .replay_theater
-                .as_ref()
-                .is_some_and(|t| t.pending_seek_target.is_some())
+    fn replay_active(&self) -> bool {
+        self.is_replay && self.net.is_none()
     }
 
-    pub(super) fn sync_replay_theater_playback(&mut self) {
-        if !self.is_replay || self.net.is_some() {
-            return;
-        }
-        let tick = self.sim.as_ref().map_or(self.sim_tick, |s| s.tick);
-        let paused = self.hud_state.paused || self.speed_index == 0;
-        let speed_index = self.speed_index as i16;
-        if let Some(theater) = self.replay_theater.as_mut() {
-            theater.sync_playback(tick, paused, speed_index);
+    fn theater(&self) -> Option<&ReplayTheater<M3SimCheckpoint>> {
+        self.replay_theater.as_ref()
+    }
+
+    fn theater_mut(&mut self) -> Option<&mut ReplayTheater<M3SimCheckpoint>> {
+        self.replay_theater.as_mut()
+    }
+
+    fn current_tick(&self) -> Option<u32> {
+        self.sim.as_ref().map(|s| s.tick)
+    }
+
+    fn is_paused(&self) -> bool {
+        self.hud_state.paused
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        self.hud_state.paused = paused;
+        if paused {
+            self.hud_state.hints_open = false;
         }
     }
 
-    pub(super) fn toggle_replay_hud(&mut self) {
-        if !self.is_replay || self.net.is_some() {
-            return;
-        }
-        let Some(theater) = self.replay_theater.as_mut() else {
-            return;
-        };
-        theater.state.toggle_visible();
-        let visible = theater.state.visible;
-        info!(
-            "Myth III film theater HUD {}",
-            if visible { "shown" } else { "hidden" }
+    fn speed_index(&self) -> i16 {
+        self.speed_index as i16
+    }
+
+    fn set_speed_index(&mut self, index: i16) {
+        let clamped = (index as usize).clamp(
+            MIN_REPLAY_SPEED_INDEX,
+            MAX_REPLAY_SPEED_INDEX.min(GAME_SPEEDS.len().saturating_sub(1)),
         );
-        if visible {
-            self.sync_replay_theater_playback();
-            if self
-                .replay_theater
-                .as_ref()
-                .is_some_and(|t| t.state.stats_open)
-                && let Some(sim) = self.sim.as_ref()
-            {
-                let snapshot = build_m3_stats_snapshot(sim, self.latest_snapshot.as_ref());
-                if let Some(theater) = self.replay_theater.as_mut() {
-                    theater.stats = snapshot;
-                }
-            }
-        }
+        self.speed_index = clamped;
+        self.speed_accum = 0;
     }
 
-    pub(super) fn handle_replay_hud_action(&mut self, action: ReplayHudAction) {
-        if !self.is_replay || self.net.is_some() || self.replay_theater.is_none() {
-            return;
-        }
-        match action {
-            ReplayHudAction::TogglePause => {
-                self.hud_state.paused = !self.hud_state.paused;
-                if self.hud_state.paused {
-                    self.hud_state.hints_open = false;
-                }
-                crate::crash_report::set_pause_and_speed(
-                    self.hud_state.paused,
-                    Some(f32::from(GAME_SPEEDS[self.speed_index]) / 256.0),
-                );
-                self.sync_replay_theater_playback();
-            }
-            ReplayHudAction::SetSpeedIndex(idx) => {
-                let clamped = (idx as usize).clamp(
-                    MIN_REPLAY_SPEED_INDEX,
-                    MAX_REPLAY_SPEED_INDEX.min(GAME_SPEEDS.len().saturating_sub(1)),
-                );
-                self.speed_index = clamped;
-                self.speed_accum = 0;
-                crate::crash_report::set_pause_and_speed(
-                    self.hud_state.paused,
-                    Some(f32::from(GAME_SPEEDS[self.speed_index]) / 256.0),
-                );
-                self.sync_replay_theater_playback();
-            }
-            ReplayHudAction::SeekToTick(target) => {
-                if let Some(theater) = self.replay_theater.as_mut() {
-                    theater.request_seek(target);
-                }
-            }
-            ReplayHudAction::ToggleStatsPanel => {
-                if self
-                    .replay_theater
-                    .as_ref()
-                    .is_some_and(|t| t.state.stats_open)
-                    && let Some(sim) = self.sim.as_ref()
-                {
-                    let snapshot = build_m3_stats_snapshot(sim, self.latest_snapshot.as_ref());
-                    if let Some(theater) = self.replay_theater.as_mut() {
-                        theater.stats = snapshot;
-                    }
-                }
-            }
-            ReplayHudAction::Hide => {}
-        }
+    fn speed_scale(&self) -> f32 {
+        f32::from(GAME_SPEEDS[self.speed_index]) / 256.0
     }
 
-    pub(super) fn replay_hud_on_move(&mut self, x: f32, y: f32, size: (u32, u32)) -> bool {
-        if !self.replay_theater_visible() {
-            return false;
-        }
-        let ui = self.ui_for_size(size);
-        let (lx, ly) = ui.to_logical(x, y);
-        let (vw, vh) = (ui.logical.0 as i32, ui.logical.1 as i32);
-        let (action, consumed) = {
-            let Some(theater) = self.replay_theater.as_mut() else {
-                return false;
-            };
-            let action = theater.state.on_pointer_move(lx as f32, ly as f32, vw, vh);
-            let consumed = theater.state.dragging_scrub
-                || theater.state.contains_point(lx as f32, ly as f32, vw, vh);
-            (action, consumed)
-        };
-        if let Some(action) = action {
-            self.handle_replay_hud_action(action);
-        }
-        consumed
-    }
-
-    pub(super) fn replay_hud_on_left_down(&mut self, x: f32, y: f32, size: (u32, u32)) -> bool {
-        if !self.replay_theater_visible() {
-            return false;
-        }
-        let ui = self.ui_for_size(size);
-        let (lx, ly) = ui.to_logical(x, y);
-        let (vw, vh) = (ui.logical.0 as i32, ui.logical.1 as i32);
-        let (consumed, action) = {
-            let Some(theater) = self.replay_theater.as_mut() else {
-                return false;
-            };
-            theater.state.on_pointer_down(lx as f32, ly as f32, vw, vh)
-        };
-        if let Some(action) = action {
-            self.handle_replay_hud_action(action);
-        }
-        consumed
-    }
-
-    pub(super) fn replay_hud_on_left_up(&mut self) -> bool {
-        if !self.is_replay || self.net.is_some() {
-            return false;
-        }
-        self.replay_theater
-            .as_mut()
-            .is_some_and(|theater| theater.state.on_pointer_up())
-    }
-
-    pub(super) fn replay_hud_contains(&self, x: f32, y: f32, size: (u32, u32)) -> bool {
-        if !self.replay_theater_visible() {
-            return false;
-        }
-        let ui = self.ui_for_size(size);
-        let (lx, ly) = ui.to_logical(x, y);
-        let (vw, vh) = (ui.logical.0 as i32, ui.logical.1 as i32);
-        self.replay_theater
+    fn build_stats(&self) -> Option<ReplayStatsSnapshot> {
+        self.sim
             .as_ref()
-            .is_some_and(|t| t.state.contains_point(lx as f32, ly as f32, vw, vh))
+            .map(|sim| build_m3_stats_snapshot(sim, self.latest_snapshot.as_ref()))
     }
 
-    pub(super) fn sync_replay_theater_for_render(&mut self) {
-        if !self.is_replay || self.net.is_some() {
-            return;
-        }
-        let Some((visible, stats_open, stats_tick, stats_empty)) =
-            self.replay_theater.as_ref().map(|t| {
-                (
-                    t.state.visible,
-                    t.state.stats_open,
-                    t.stats.current_tick,
-                    t.stats.teams.is_empty(),
-                )
-            })
-        else {
-            return;
-        };
-        if !visible {
-            return;
-        }
-        self.sync_replay_theater_playback();
-        let cur_tick = self.sim.as_ref().map_or(self.sim_tick, |s| s.tick);
-        if stats_open
-            && (stats_tick != cur_tick || stats_empty)
-            && let Some(sim) = self.sim.as_ref()
-        {
-            let snapshot = build_m3_stats_snapshot(sim, self.latest_snapshot.as_ref());
-            if let Some(theater) = self.replay_theater.as_mut() {
-                theater.stats = snapshot;
-            }
-        }
+    fn capture_checkpoint(&self) -> Option<M3SimCheckpoint> {
+        self.sim.as_ref().map(M3Sim::checkpoint)
     }
 
-    pub(super) fn maybe_capture_m3_checkpoint(&mut self) {
-        if !self.is_replay || self.net.is_some() || self.replay_theater.is_none() {
-            return;
+    fn restore_checkpoint_and_resync(&mut self, checkpoint: &M3SimCheckpoint, rewound: bool) {
+        self.audio.stop_all();
+        if let Some(sim) = self.sim.as_mut() {
+            sim.restore_checkpoint(checkpoint);
+            let _ = sim.drain_sound_events();
+            let _ = sim.drain_narration_events();
+            let _ = sim.drain_blood_marks();
+            let _ = sim.drain_ground_stains();
+            let _ = sim.drain_death_events();
+            let _ = sim.drain_explosion_events();
         }
-        let Some(sim) = self.sim.as_ref() else {
-            return;
-        };
-        let tick = sim.tick;
-        let should_capture = self
-            .replay_theater
+        self.resync_after_jump(rewound);
+    }
+
+    fn begin_seek_slice(&mut self) {}
+
+    fn is_seek_stopped(&self) -> bool {
+        self.sim
             .as_ref()
-            .is_some_and(|t| t.checkpoints.should_capture(tick));
-        if should_capture {
-            let cp = sim.checkpoint();
-            if let Some(theater) = self.replay_theater.as_mut() {
-                theater.checkpoints.insert(tick, cp);
-            }
-        }
-        self.sync_replay_theater_playback();
+            .is_none_or(|s| s.tick >= m3_recording_total_ticks(s))
     }
 
-    fn snapshot_m3_alive_monsters(&self) -> HashMap<i16, M3AliveMonsterInfo> {
-        let Some(sim) = self.sim.as_ref() else {
-            return HashMap::new();
+    fn step_seek_tick(&mut self) -> bool {
+        let deaths = match self.sim.as_mut() {
+            Some(sim) => match sim.step() {
+                Ok(()) => {
+                    let _ = sim.drain_sound_events();
+                    let _ = sim.drain_narration_events();
+                    self.pending_blood_marks.extend(sim.drain_blood_marks());
+                    self.pending_ground_stains.extend(sim.drain_ground_stains());
+                    let deaths = sim.drain_death_events();
+                    let _ = sim.drain_explosion_events();
+                    self.sim_tick = sim.tick;
+                    deaths
+                }
+                Err(_) => return false,
+            },
+            None => return false,
         };
-        let mut out = HashMap::new();
-        for (mi, m) in sim.monsters.iter().enumerate() {
-            if !is_tracked_m3_sim_monster(sim, m) {
-                continue;
-            }
-            let name = self
-                .unit_names
-                .get(&m.monster_tag)
-                .filter(|e| !e.singular.is_empty())
-                .map(|e| e.singular.clone())
-                .unwrap_or_else(|| m.unit_tag.as_str().trim().to_owned());
-            let color = m3_team_color_rgb8(sim, m.team);
-            let world_pos = sim.objects.get(m.object_index).map_or([0.0; 3], |o| {
-                [o.x as f32 / 512.0, o.z as f32 / 512.0, o.y as f32 / 512.0]
-            });
-            out.insert(
-                m.identifier,
-                M3AliveMonsterInfo {
-                    monster_index: mi,
-                    name,
-                    team: m.team,
-                    color,
-                    world_pos,
-                },
-            );
-        }
-        out
+        self.record_m3_kills(&deaths);
+        self.maybe_capture_m3_checkpoint();
+        true
     }
 
-    pub(super) fn reseed_m3_alive_monsters(&mut self) {
-        if !self.is_replay || self.net.is_some() || self.replay_theater.is_none() {
-            return;
-        }
-        self.replay_tracker.alive_monsters = self.snapshot_m3_alive_monsters();
-    }
-
-    pub(super) fn record_m3_kills(&mut self, deaths: &[M3DeathVisualEvent]) {
-        if !self.is_replay || self.net.is_some() || self.replay_theater.is_none() {
-            return;
-        }
-        let curr_alive = self.snapshot_m3_alive_monsters();
-        let prev_alive = std::mem::replace(&mut self.replay_tracker.alive_monsters, curr_alive);
-        let curr_alive = &self.replay_tracker.alive_monsters;
-        let current_tick = self.sim.as_ref().map_or(self.sim_tick, |s| s.tick);
-
-        let mut recorded_victims: HashSet<i16> = HashSet::new();
-        let mut new_entries: Vec<KillFeedEntry> = Vec::new();
-
-        for ev in deaths {
-            let Some((&victim_id, info)) = prev_alive
-                .iter()
-                .find(|(_, info)| info.monster_index == ev.monster_index)
-                .or_else(|| {
-                    curr_alive
-                        .iter()
-                        .find(|(_, info)| info.monster_index == ev.monster_index)
-                })
-            else {
-                continue;
-            };
-            recorded_victims.insert(victim_id);
-            new_entries.push(KillFeedEntry {
-                tick: ev.tick,
-                victim_id: victim_id as u16 as u32,
-                victim_name: info.name.clone(),
-                victim_team: info.team,
-                victim_color: info.color,
-                killer_name: None,
-                killer_team: None,
-                killer_color: None,
-                world_pos: Some(info.world_pos),
-            });
-        }
-
-        let mut disappeared: Vec<(i16, &M3AliveMonsterInfo)> = prev_alive
-            .iter()
-            .filter(|&(&id, _)| !curr_alive.contains_key(&id) && !recorded_victims.contains(&id))
-            .map(|(&id, info)| (id, info))
-            .collect();
-        disappeared.sort_unstable_by_key(|&(id, _)| id);
-
-        for (victim_id, info) in disappeared {
-            new_entries.push(KillFeedEntry {
-                tick: current_tick,
-                victim_id: victim_id as u16 as u32,
-                victim_name: info.name.clone(),
-                victim_team: info.team,
-                victim_color: info.color,
-                killer_name: None,
-                killer_team: None,
-                killer_color: None,
-                world_pos: Some(info.world_pos),
-            });
-        }
-
-        if let Some(theater) = self.replay_theater.as_mut() {
-            for entry in new_entries {
-                theater.kill_feed.record(entry);
-            }
-        }
-    }
-
-    pub(super) fn step_replay_seek(&mut self, budget: Duration) -> bool {
-        if !self.is_replay || self.net.is_some() {
-            return true;
-        }
-        let Some(target_tick) = self
-            .replay_theater
-            .as_ref()
-            .and_then(|t| t.pending_seek_target)
-        else {
-            return true;
-        };
-        let started = Instant::now();
-        let Some(current_tick) = self.sim.as_ref().map(|s| s.tick) else {
-            if let Some(theater) = self.replay_theater.as_mut() {
-                theater.clear_seek();
-            }
-            return true;
-        };
-
-        if current_tick == target_tick {
-            if let Some(theater) = self.replay_theater.as_mut() {
-                theater.clear_seek();
-            }
-            self.sync_replay_theater_playback();
-            return true;
-        }
-
-        let restore_choice = self.replay_theater.as_ref().and_then(|t| {
-            let (cp_tick, cp) = t.checkpoints.nearest_at_or_before(target_tick)?;
-            let need_restore = target_tick < current_tick || cp_tick > current_tick;
-            need_restore.then(|| (cp_tick, cp.clone()))
-        });
-
-        let mut jumped = false;
-        if let Some((cp_tick, cp)) = restore_choice {
-            let rewound = cp_tick < current_tick;
-            self.audio.stop_all();
-            if let Some(sim) = self.sim.as_mut() {
-                sim.restore_checkpoint(&cp);
-                let _ = sim.drain_sound_events();
-                let _ = sim.drain_narration_events();
-                let _ = sim.drain_blood_marks();
-                let _ = sim.drain_ground_stains();
-                let _ = sim.drain_death_events();
-                let _ = sim.drain_explosion_events();
-            }
-            self.resync_after_jump(rewound);
-            jumped = true;
-        }
-
-        let mut stepped: u32 = 0;
-        let mut stopped = false;
-        while let Some(s) = self.sim.as_ref() {
-            let (cur, end_tick) = (s.tick, s.data.film.header.end_tick);
-            if cur >= target_tick || cur >= end_tick {
-                break;
-            }
-            if stepped > 0 && started.elapsed() >= budget {
-                break;
-            }
-            let deaths = match self.sim.as_mut() {
-                Some(sim) => match sim.step() {
-                    Ok(()) => {
-                        let _ = sim.drain_sound_events();
-                        let _ = sim.drain_narration_events();
-                        self.pending_blood_marks.extend(sim.drain_blood_marks());
-                        self.pending_ground_stains.extend(sim.drain_ground_stains());
-                        let deaths = sim.drain_death_events();
-                        let _ = sim.drain_explosion_events();
-                        self.sim_tick = sim.tick;
-                        deaths
-                    }
-                    Err(_) => {
-                        stopped = true;
-                        break;
-                    }
-                },
-                None => break,
-            };
-            self.record_m3_kills(&deaths);
-            self.maybe_capture_m3_checkpoint();
-            stepped += 1;
-        }
-
+    fn finish_seek_slice(&mut self, _guard: (), _jumped: bool, stepped: u32) {
         if stepped > 0
             && let Some(sim) = self.sim.as_ref()
         {
@@ -626,37 +323,141 @@ impl M3WindowApp {
             self.latest_snapshot = Some(snap);
             self.snapshot_rev = self.snapshot_rev.wrapping_add(1).max(1);
         }
+    }
 
-        let (cur, end_tick) = self.sim.as_ref().map_or((target_tick, target_tick), |s| {
-            (s.tick, s.data.film.header.end_tick)
-        });
-        let done = cur >= target_tick || cur >= end_tick || stopped;
-        if done {
-            if let Some(theater) = self.replay_theater.as_mut() {
-                theater.clear_seek();
-            }
-            self.speed_accum = 0;
-            if jumped || stepped > 0 {
-                self.sync_hud_from_snapshot();
-            }
-            if self
-                .replay_theater
-                .as_ref()
-                .is_some_and(|t| t.state.stats_open)
-                && let Some(sim) = self.sim.as_ref()
-            {
-                let snapshot = build_m3_stats_snapshot(sim, self.latest_snapshot.as_ref());
-                if let Some(theater) = self.replay_theater.as_mut() {
-                    theater.stats = snapshot;
-                }
-            }
+    fn on_seek_finished(&mut self, jumped: bool, stepped: u32) {
+        self.speed_accum = 0;
+        if jumped || stepped > 0 {
+            self.sync_hud_from_snapshot();
         }
-        self.sync_replay_theater_playback();
-        done
+    }
+}
+
+impl M3WindowApp {
+    pub(super) fn is_replay_seeking(&self) -> bool {
+        host::is_seeking(self)
+    }
+
+    pub(super) fn sync_replay_theater_playback(&mut self) {
+        host::sync_playback(self);
+    }
+
+    pub(super) fn toggle_replay_hud(&mut self) {
+        host::toggle_hud(self);
+    }
+
+    pub(super) fn replay_hud_on_move(&mut self, x: f32, y: f32, size: (u32, u32)) -> bool {
+        let ui = self.ui_for_size(size);
+        let (lx, ly) = ui.to_logical(x, y);
+        host::on_pointer_move(
+            self,
+            lx as f32,
+            ly as f32,
+            ui.logical.0 as i32,
+            ui.logical.1 as i32,
+        )
+    }
+
+    pub(super) fn replay_hud_on_left_down(&mut self, x: f32, y: f32, size: (u32, u32)) -> bool {
+        let ui = self.ui_for_size(size);
+        let (lx, ly) = ui.to_logical(x, y);
+        host::on_pointer_down(
+            self,
+            lx as f32,
+            ly as f32,
+            ui.logical.0 as i32,
+            ui.logical.1 as i32,
+        )
+    }
+
+    pub(super) fn replay_hud_on_left_up(&mut self) -> bool {
+        host::on_pointer_up(self)
+    }
+
+    pub(super) fn replay_hud_contains(&self, x: f32, y: f32, size: (u32, u32)) -> bool {
+        let ui = self.ui_for_size(size);
+        let (lx, ly) = ui.to_logical(x, y);
+        host::contains_point(
+            self,
+            lx as f32,
+            ly as f32,
+            ui.logical.0 as i32,
+            ui.logical.1 as i32,
+        )
+    }
+
+    pub(super) fn sync_replay_theater_for_render(&mut self) {
+        host::sync_for_render(self);
+    }
+
+    pub(super) fn maybe_capture_m3_checkpoint(&mut self) {
+        host::maybe_capture_checkpoint(self);
+    }
+
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(super) fn step_replay_seek(&mut self, budget: Duration) -> bool {
+        host::step_seek(self, budget)
     }
 
     pub(super) fn step_replay_seek_budgeted(&mut self) -> bool {
-        self.step_replay_seek(SEEK_FRAME_BUDGET)
+        host::step_seek_budgeted(self)
+    }
+
+    pub(super) fn reseed_m3_alive_monsters(&mut self) {
+        if !self.is_replay || self.net.is_some() || self.replay_theater.is_none() {
+            return;
+        }
+        let Some(sim) = self.sim.as_ref() else {
+            self.replay_tracker.alive.reseed(|_| {});
+            return;
+        };
+        self.replay_tracker
+            .alive
+            .reseed(|out| fill_m3_alive_monsters(sim, out));
+    }
+
+    pub(super) fn record_m3_kills(&mut self, deaths: &[M3DeathVisualEvent]) {
+        if !self.is_replay || self.net.is_some() {
+            return;
+        }
+        let Some(theater) = self.replay_theater.as_mut() else {
+            return;
+        };
+        let Some(sim) = self.sim.as_ref() else {
+            return;
+        };
+        let unit_names = &self.unit_names;
+        let tracker = &mut self.replay_tracker.alive;
+        tracker.begin_tick(|out| fill_m3_alive_monsters(sim, out));
+
+        for ev in deaths {
+            let Some((victim_id, info)) = tracker.lookup_by_extra_index(ev.monster_index as u32)
+            else {
+                continue;
+            };
+            tracker.mark_recorded(victim_id);
+            let victim_name =
+                tracker.resolve_name(info.def_key, |key| resolve_m3_monster_name(unit_names, key));
+            theater.kill_feed.record(KillFeedEntry {
+                tick: ev.tick,
+                victim_id: victim_id as u16 as u32,
+                victim_name,
+                victim_team: info.team,
+                victim_color: info.color,
+                killer_name: None,
+                killer_team: None,
+                killer_color: None,
+                world_pos: Some(info.world_pos),
+            });
+        }
+
+        tracker.record_disappeared(
+            sim.tick,
+            &mut theater.kill_feed,
+            |_| false,
+            |id| id as u16 as u32,
+            |key| resolve_m3_monster_name(unit_names, key),
+        );
     }
 
     fn resync_after_jump(&mut self, rewound: bool) {
@@ -682,9 +483,14 @@ impl M3WindowApp {
             self.latest_snapshot = Some(snap);
             self.snapshot_rev = self.snapshot_rev.wrapping_add(1).max(1);
         }
-        if rewound {
-            self.pending_scene_rewind_reset = true;
-        }
+        self.pending_scene_jump_reset = Some(if rewound {
+            M3SceneJumpReset::RewindAll
+        } else {
+            match self.pending_scene_jump_reset {
+                Some(M3SceneJumpReset::RewindAll) => M3SceneJumpReset::RewindAll,
+                _ => M3SceneJumpReset::ForwardVfx,
+            }
+        });
         self.reseed_m3_alive_monsters();
     }
 }

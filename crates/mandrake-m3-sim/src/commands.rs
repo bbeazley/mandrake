@@ -612,6 +612,14 @@ impl M3Sim {
         {
             return;
         }
+        let planning_time = self.data.film.header.planning_time;
+        let within_deadline = self.mp_state.planning_ticks_remaining > 0
+            || (planning_time > 0
+                && self.tick
+                    <= planning_time.saturating_add(crate::scoring::UNIT_TRADE_GRACE_TICKS));
+        if !within_deadline {
+            return;
+        }
         let Some((sender_slot, team, is_captain)) =
             self.resolve_active_command_player(player_index)
         else {
@@ -654,17 +662,11 @@ impl M3Sim {
 
         self.mp_state.teams[ti].unit_trading_applied = true;
 
-        let difficulty = self.data.film.header.difficulty;
-        let unit_palettes: Vec<(usize, mandrake_tag::mesh::MarkerPaletteEntry)> = self
-            .data
-            .mesh
-            .mesh
-            .palettes
-            .iter()
-            .filter(|p| p.marker_type == 3)
-            .cloned()
-            .enumerate()
-            .collect();
+        let unit_palettes: Vec<(usize, mandrake_tag::mesh::MarkerPaletteEntry)> =
+            crate::scoring::unit_trading::indexed_unit_palettes(&self.data)
+                .into_iter()
+                .map(|(idx, p)| (idx, p.clone()))
+                .collect();
 
         for (row_idx, row) in rows.iter().enumerate() {
             let desired = desired_counts[row_idx].max(0) as usize;
@@ -673,57 +675,16 @@ impl M3Sim {
                 continue;
             }
 
-            let fixed_pal_indices: Vec<usize> = unit_palettes
-                .iter()
-                .filter(|(_, p)| {
-                    (p.flags & 0x38) == 0
-                        && (p.flags & 0x2) == 0
-                        && p.team_index() == team
-                        && p.tag_id == row.unit_tag
-                        && ((p.flags & 1) != 0) == row.uncontrollable
-                })
-                .map(|&(pal_idx, _)| pal_idx)
-                .collect();
-
-            let fixed_active = self
-                .data
-                .mesh
-                .mesh
-                .markers
-                .iter()
-                .filter(|marker| {
-                    marker.marker_type == 3
-                        && difficulty >= marker.difficulty_flags
-                        && (marker.flags & 1) == 0
-                        && fixed_pal_indices.contains(&(marker.palette_index as usize))
-                })
-                .count();
-
-            let tradable_pals: Vec<(usize, mandrake_tag::mesh::MarkerPaletteEntry)> = unit_palettes
-                .iter()
-                .filter(|(_, p)| {
-                    (p.flags & 0x38) == 0
-                        && (p.flags & 0x2) != 0
-                        && p.team_index() == team
-                        && p.tag_id == row.unit_tag
-                        && ((p.flags & 1) != 0) == row.uncontrollable
-                })
-                .cloned()
-                .collect();
-
-            let mut marker_indices: Vec<(usize, usize)> = Vec::new();
-            for (marker_idx, marker) in self.data.mesh.mesh.markers.iter().enumerate() {
-                if marker.marker_type != 3 || difficulty < marker.difficulty_flags {
-                    continue;
-                }
-                if let Some((pos, _)) = tradable_pals
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (pal_idx, _))| marker.palette_index as usize == *pal_idx)
-                {
-                    marker_indices.push((marker_idx, pos));
-                }
-            }
+            let crate::scoring::unit_trading::RowTradeMarkers {
+                fixed_active,
+                tradable_pals,
+                marker_indices,
+            } = crate::scoring::unit_trading::collect_row_trade_markers(
+                &self.data,
+                &unit_palettes,
+                team,
+                row,
+            );
 
             let mut deleted_slots = Vec::new();
             for (mi, m) in self.monsters.iter_mut().enumerate() {

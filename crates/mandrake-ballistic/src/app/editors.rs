@@ -134,6 +134,11 @@ impl BallisticApp {
                     if key.group == FourCC(*b"txst") {
                         self.invalidate_colormap_caches_for_txst(key.id);
                     }
+                    if matches!(&key.group.0, b"glli" | b"loli" | b"scen" | b"skmd") {
+                        for session in self.mesh_sessions.values_mut() {
+                            session.invalidate_baked_lightmap();
+                        }
+                    }
                     let project = &self.project;
                     let catalog = self.catalog.as_ref();
                     let _ = self.viewport.sync_live_tag_edit(
@@ -344,7 +349,10 @@ impl BallisticApp {
             return;
         }
         if let Some(session) = self.mesh_sessions.get_mut(&key) {
-            session.lint_dirty = true;
+            session.mark_lint_dirty();
+            if scope.terrain || scope.markers || scope.lightmap {
+                session.invalidate_baked_lightmap();
+            }
             let project = &self.project;
             let catalog = self.catalog.as_ref();
             self.viewport.sync_editable_mesh(
@@ -385,7 +393,7 @@ impl BallisticApp {
 
     pub(super) fn mark_all_mesh_lints_dirty(&mut self) {
         for session in self.mesh_sessions.values_mut() {
-            session.lint_dirty = true;
+            session.mark_lint_dirty();
         }
     }
 
@@ -443,6 +451,35 @@ impl BallisticApp {
         }
     }
 
+    pub(super) fn sync_open_txst_editor_after_external_write(
+        &mut self,
+        txst_key: TagKey,
+        byte_len: usize,
+        source_label: &str,
+    ) -> Option<String> {
+        if let Some(tab_idx) = self.open_tabs.iter().position(|t| t.key == txst_key)
+            && let Some(tag) = self.project.get_tag(txst_key)
+        {
+            self.open_tabs[tab_idx].byte_len = byte_len;
+            self.open_tabs[tab_idx].inspection = inspect_tag(txst_key.group, &tag.data);
+        }
+        if self
+            .tag_editors
+            .get(&txst_key)
+            .is_some_and(TagEditorSession::is_dirty)
+        {
+            return Some(format!(
+                "Open {txst_key} editor has unsaved changes; kept open tab edits instead of reloading from {source_label}."
+            ));
+        }
+        if self.tag_editors.remove(&txst_key).is_some()
+            && self.open_tabs.iter().any(|t| t.key == txst_key)
+        {
+            self.ensure_tag_editor(txst_key);
+        }
+        None
+    }
+
     pub fn commit_colormap_tiles(
         &mut self,
         ctx: &egui::Context,
@@ -477,17 +514,19 @@ impl BallisticApp {
             msg
         })?;
         let committed = {
-            let Some(session) = self.mesh_sessions.get_mut(&mesh_key) else {
+            let Some(session) = self.mesh_sessions.get(&mesh_key) else {
                 return Err("Mesh session not open".to_owned());
             };
-            let Some(canvas) = session.colormap_canvas.as_mut() else {
+            let Some(canvas) = session.colormap_canvas.as_ref() else {
                 return Err("Colormap canvas not loaded".to_owned());
             };
-            canvas.commit_dirty_tiles(&mut txst, quality).map_err(|e| {
-                let msg = format!("Failed to re-encode dirty colormap tiles: {e}");
-                self.error_banner = Some(msg.clone());
-                msg
-            })?
+            canvas
+                .apply_dirty_tiles_to_txst(&mut txst, quality)
+                .map_err(|e| {
+                    let msg = format!("Failed to re-encode dirty colormap tiles: {e}");
+                    self.error_banner = Some(msg.clone());
+                    msg
+                })?
         };
         let encoded = txst.to_bytes().map_err(|e| {
             let msg = format!("Failed to serialize {txst_key}: {e}");
@@ -500,20 +539,33 @@ impl BallisticApp {
             self.error_banner = Some(msg.clone());
             return Err(msg);
         }
-        self.tag_editors.remove(&txst_key);
-        if let Some(tab_idx) = self.open_tabs.iter().position(|t| t.key == txst_key)
-            && let Some(tag) = self.project.get_tag(txst_key)
+        if let Some(canvas) = self
+            .mesh_sessions
+            .get_mut(&mesh_key)
+            .and_then(|s| s.colormap_canvas.as_mut())
         {
-            self.open_tabs[tab_idx].byte_len = byte_len;
-            self.open_tabs[tab_idx].inspection = inspect_tag(txst_key.group, &tag.data);
+            canvas.clear_dirty_tiles();
         }
-        self.error_banner = None;
+        for (&other_key, session) in &mut self.mesh_sessions {
+            if other_key != mesh_key && session.editable.header.terrain_txst == Some(txst_id) {
+                session.invalidate_colormap_cache();
+            }
+        }
+        self.bump_scene_revision();
+        self.viewport
+            .mark_active_revision(mesh_key, self.catalog_revision);
+        let tab_warning =
+            self.sync_open_txst_editor_after_external_write(txst_key, byte_len, "colormap paint");
+        self.error_banner = tab_warning;
         self.status_message = status;
         ctx.request_repaint();
         Ok(committed)
     }
 
     pub fn undo_mesh(&mut self, ctx: &egui::Context, mesh_key: TagKey) -> bool {
+        if let Some(s) = self.mesh_sessions.get_mut(&mesh_key) {
+            s.flush_pending_map_actions_edit_to_undo();
+        }
         if self
             .mesh_sessions
             .get(&mesh_key)
@@ -536,6 +588,9 @@ impl BallisticApp {
     }
 
     pub fn redo_mesh(&mut self, ctx: &egui::Context, mesh_key: TagKey) -> bool {
+        if let Some(s) = self.mesh_sessions.get_mut(&mesh_key) {
+            s.flush_pending_map_actions_edit_to_undo();
+        }
         if self
             .mesh_sessions
             .get(&mesh_key)
@@ -563,6 +618,340 @@ impl BallisticApp {
                 mesh_key,
                 error: None,
             });
+        }
+    }
+
+    pub fn is_lightmap_bake_running(&self) -> bool {
+        self.lightmap_bake.is_some()
+    }
+
+    pub(super) fn lightmap_bake_status_for(&self, mesh_key: TagKey) -> Option<&'static str> {
+        self.lightmap_bake
+            .as_ref()
+            .filter(|job| job.mesh_key == mesh_key)
+            .map(|job| job.label)
+    }
+
+    fn prepare_lightmap_bake_job_inputs(
+        &self,
+        mesh_key: TagKey,
+    ) -> Result<LightmapBakeJobInputs, String> {
+        let Some(session) = self.mesh_sessions.get(&mesh_key) else {
+            return Err("Mesh session not open".to_owned());
+        };
+        let glli = session.editable.header.global_lighting_tag.and_then(|id| {
+            let key = TagKey::new(FourCC(*b"glli"), id);
+            let (_, _, raw) = self.project.resolve_tag(self.catalog.as_ref(), key).ok()?;
+            GlliTag::from_bytes(&raw).ok()
+        });
+        let archive = self.project.effective_archive(self.catalog.as_ref()).ok();
+        let options = session.lightmap_options;
+        let (light, local_lights, scenery_casters) = GlliLightmapBaker::prepare_inputs_with_archive(
+            &session.editable.mesh,
+            glli.as_ref(),
+            archive.as_ref(),
+            &options,
+        );
+        Ok(LightmapBakeJobInputs {
+            mesh: session.editable.mesh.clone(),
+            light,
+            options,
+            local_lights,
+            scenery_casters,
+        })
+    }
+
+    pub fn start_preview_baked_lightmap_async(
+        &mut self,
+        ctx: &egui::Context,
+        mesh_key: TagKey,
+    ) -> Result<(), String> {
+        if self.lightmap_bake.is_some() {
+            return Err("A lightmap bake is already running".to_owned());
+        }
+        if !self.ensure_mesh_session(mesh_key) {
+            return Err("Mesh session not open".to_owned());
+        }
+        let inputs = self.prepare_lightmap_bake_job_inputs(mesh_key)?;
+        let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
+        self.lightmap_bake = Some(RunningLightmapBake {
+            mesh_key,
+            label: "Baking lightmap preview...",
+            rx,
+        });
+        self.status_message = "Baking lightmap preview...".to_owned();
+        std::thread::spawn(move || {
+            let baked = GlliLightmapBaker::bake(
+                &inputs.mesh,
+                &inputs.light,
+                &inputs.options,
+                &inputs.local_lights,
+                &inputs.scenery_casters,
+            );
+            let _ = tx.send(LightmapBakeJobOutcome::Preview {
+                mesh_key,
+                options: inputs.options,
+                baked,
+            });
+            repaint_ctx.request_repaint();
+        });
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    pub fn start_bake_lightmap_to_colormap_async(
+        &mut self,
+        ctx: &egui::Context,
+        mesh_key: TagKey,
+    ) -> Result<(), String> {
+        if self.lightmap_bake.is_some() {
+            return Err("A lightmap bake is already running".to_owned());
+        }
+        if !self.ensure_mesh_session(mesh_key) {
+            return Err("Mesh session not open".to_owned());
+        }
+        if !self.project.contains(mesh_key) {
+            return Err("Mesh is read-only. Copy it to the active plugin first.".to_owned());
+        }
+        let txst_key = match self.colormap_access_for_mesh(mesh_key) {
+            ColormapAccess::Editable(key) => key,
+            _ => {
+                return Err(
+                    "Terrain colormap (terrain_txst) is missing or read-only. Copy it to the active plugin first."
+                        .to_owned(),
+                );
+            }
+        };
+        if !self.ensure_colormap_canvas(mesh_key) {
+            let err = self
+                .mesh_sessions
+                .get(&mesh_key)
+                .and_then(|s| s.colormap_error.clone())
+                .unwrap_or_else(|| "Failed to load colormap canvas".to_owned());
+            return Err(err);
+        }
+        let raw_txst = self
+            .project
+            .get_tag(txst_key)
+            .map(|tag| tag.data.clone())
+            .ok_or_else(|| {
+                format!(
+                    "Terrain colormap {txst_key} is not in the active plugin. Copy it to the active plugin first."
+                )
+            })?;
+        let inputs = self.prepare_lightmap_bake_job_inputs(mesh_key)?;
+        let (mut canvas, quality) = {
+            let Some(session) = self.mesh_sessions.get_mut(&mesh_key) else {
+                return Err("Mesh session not open".to_owned());
+            };
+            let Some(canvas) = session.colormap_canvas.take() else {
+                return Err("Colormap canvas not loaded".to_owned());
+            };
+            (canvas, session.colormap_quality)
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
+        self.lightmap_bake = Some(RunningLightmapBake {
+            mesh_key,
+            label: "Baking lightmap & encoding colormap tiles...",
+            rx,
+        });
+        self.status_message = "Baking lightmap & encoding colormap tiles...".to_owned();
+        std::thread::spawn(move || {
+            let baked = GlliLightmapBaker::bake(
+                &inputs.mesh,
+                &inputs.light,
+                &inputs.options,
+                &inputs.local_lights,
+                &inputs.scenery_casters,
+            );
+            let patches =
+                baked.bake_onto_colormap(&mut canvas, inputs.options.bake_to_colormap_blend);
+            if patches.is_empty() {
+                let _ = tx.send(LightmapBakeJobOutcome::BakeToColormap {
+                    mesh_key,
+                    txst_key,
+                    options: inputs.options,
+                    baked,
+                    patches,
+                    canvas,
+                    encoded_txst: None,
+                });
+                repaint_ctx.request_repaint();
+                return;
+            }
+            let encoded = (|| -> Result<Vec<u8>, String> {
+                let mut txst = TxstTag::from_bytes(&raw_txst)
+                    .map_err(|e| format!("Failed to parse terrain {txst_key}: {e}"))?;
+                canvas
+                    .apply_dirty_tiles_to_txst(&mut txst, quality)
+                    .map_err(|e| format!("Failed to re-encode dirty colormap tiles: {e}"))?;
+                let bytes = txst
+                    .to_bytes()
+                    .map_err(|e| format!("Failed to serialize {txst_key}: {e}"))?;
+                Ok(bytes)
+            })();
+            match encoded {
+                Ok(bytes) => {
+                    canvas.clear_dirty_tiles();
+                    let _ = tx.send(LightmapBakeJobOutcome::BakeToColormap {
+                        mesh_key,
+                        txst_key,
+                        options: inputs.options,
+                        baked,
+                        patches,
+                        canvas,
+                        encoded_txst: Some(bytes),
+                    });
+                }
+                Err(message) => {
+                    let _ = tx.send(LightmapBakeJobOutcome::Error {
+                        mesh_key,
+                        canvas: Some(canvas),
+                        message,
+                    });
+                }
+            }
+            repaint_ctx.request_repaint();
+        });
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    pub(super) fn apply_lightmap_bake_outcome(
+        &mut self,
+        ctx: &egui::Context,
+        outcome: LightmapBakeJobOutcome,
+    ) {
+        match outcome {
+            LightmapBakeJobOutcome::Preview {
+                mesh_key,
+                options,
+                baked,
+            } => {
+                let (w, h) = (baked.width, baked.height);
+                self.viewport
+                    .set_custom_lightmap(baked.width, baked.height, &baked.rgba);
+                if let Some(session) = self.mesh_sessions.get_mut(&mesh_key) {
+                    session.last_baked_lightmap = Some(baked);
+                    session.last_baked_lightmap_options = Some(options);
+                    session.lightmap_preview_active = true;
+                }
+                if let Some(ModalDialog::BakeLightmap {
+                    mesh_key: modal_key,
+                    error,
+                }) = self.modal.as_mut()
+                    && *modal_key == mesh_key
+                {
+                    *error = None;
+                }
+                self.error_banner = None;
+                self.status_message = format!("Previewing baked {w}x{h} lightmap");
+                ctx.request_repaint();
+            }
+            LightmapBakeJobOutcome::BakeToColormap {
+                mesh_key,
+                txst_key,
+                options,
+                baked,
+                patches,
+                canvas,
+                encoded_txst,
+            } => {
+                let patches_count = patches.len();
+                let viewport = &mut self.viewport;
+                if let Some(session) = self.mesh_sessions.get_mut(&mesh_key) {
+                    if !patches.is_empty() {
+                        session.undo.push(MeshEditCommand::ColormapTiles {
+                            label: "Bake Lightmap to Colormap".to_owned(),
+                            tiles: patches,
+                        });
+                    }
+                    session.last_baked_lightmap = Some(baked);
+                    session.last_baked_lightmap_options = Some(options);
+                    session.lightmap_preview_active = false;
+                    if patches_count > 0 {
+                        viewport.replace_landscape_rgba(
+                            canvas.width(),
+                            canvas.height(),
+                            canvas.rgba(),
+                        );
+                        viewport.restore_glli_lightmap();
+                    }
+                    session.colormap_canvas = Some(canvas);
+                }
+                if patches_count == 0 {
+                    self.status_message = "Bake to Colormap produced no pixel changes".to_owned();
+                    ctx.request_repaint();
+                    return;
+                }
+                if let Some(encoded) = encoded_txst {
+                    let byte_len = encoded.len();
+                    if self.project.replace_tag_data(txst_key, encoded) {
+                        for (&other_key, session) in &mut self.mesh_sessions {
+                            if other_key != mesh_key
+                                && session.editable.header.terrain_txst == Some(txst_key.id)
+                            {
+                                session.invalidate_colormap_cache();
+                            }
+                        }
+                        self.bump_scene_revision();
+                        self.viewport
+                            .mark_active_revision(mesh_key, self.catalog_revision);
+                        let tab_warning = self.sync_open_txst_editor_after_external_write(
+                            txst_key,
+                            byte_len,
+                            "colormap paint",
+                        );
+                        self.error_banner = tab_warning;
+                        self.status_message =
+                            format!("Baked lightmap onto colormap ({patches_count} tile(s))");
+                        if let Some(ModalDialog::BakeLightmap {
+                            mesh_key: modal_key,
+                            error,
+                        }) = self.modal.as_mut()
+                            && *modal_key == mesh_key
+                        {
+                            *error = None;
+                        }
+                    } else {
+                        let msg = format!("Failed to update {txst_key} in active plugin");
+                        self.error_banner = Some(msg.clone());
+                        if let Some(ModalDialog::BakeLightmap {
+                            mesh_key: modal_key,
+                            error,
+                        }) = self.modal.as_mut()
+                            && *modal_key == mesh_key
+                        {
+                            *error = Some(msg);
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
+            LightmapBakeJobOutcome::Error {
+                mesh_key,
+                canvas,
+                message,
+            } => {
+                if let Some(canvas) = canvas
+                    && let Some(session) = self.mesh_sessions.get_mut(&mesh_key)
+                {
+                    session.colormap_canvas = Some(canvas);
+                }
+                self.error_banner = Some(message.clone());
+                if let Some(ModalDialog::BakeLightmap {
+                    mesh_key: modal_key,
+                    error,
+                }) = self.modal.as_mut()
+                    && *modal_key == mesh_key
+                {
+                    *error = Some(message);
+                }
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -601,6 +990,7 @@ impl BallisticApp {
         let (w, h) = (baked.width, baked.height);
         if let Some(session) = self.mesh_sessions.get_mut(&mesh_key) {
             session.last_baked_lightmap = Some(baked);
+            session.last_baked_lightmap_options = Some(session.lightmap_options);
             session.lightmap_preview_active = true;
         }
         self.error_banner = None;
@@ -647,7 +1037,8 @@ impl BallisticApp {
             return Err(err);
         }
         let baked = self.compute_baked_lightmap(mesh_key)?;
-        let (patches_count, canvas_dims_rgba) = {
+        let patches_count = {
+            let viewport = &mut self.viewport;
             let Some(session) = self.mesh_sessions.get_mut(&mesh_key) else {
                 return Err("Mesh session not open".to_owned());
             };
@@ -664,22 +1055,18 @@ impl BallisticApp {
                 });
             }
             session.last_baked_lightmap = Some(baked);
+            session.last_baked_lightmap_options = Some(session.lightmap_options);
             session.lightmap_preview_active = false;
-            (
-                count,
-                (canvas.width(), canvas.height(), canvas.rgba().to_vec()),
-            )
+            if count > 0 {
+                viewport.replace_landscape_rgba(canvas.width(), canvas.height(), canvas.rgba());
+                viewport.restore_glli_lightmap();
+            }
+            count
         };
         if patches_count == 0 {
             self.status_message = "Bake to Colormap produced no pixel changes".to_owned();
             return Ok(0);
         }
-        self.viewport.replace_landscape_rgba(
-            canvas_dims_rgba.0,
-            canvas_dims_rgba.1,
-            &canvas_dims_rgba.2,
-        );
-        self.viewport.restore_glli_lightmap();
         let status = format!("Baked lightmap onto colormap ({patches_count} tile(s))");
         self.commit_colormap_tiles(ctx, mesh_key, status)?;
         Ok(patches_count)
@@ -720,6 +1107,7 @@ impl BallisticApp {
         let session = self.mesh_sessions.get_mut(&mesh_key)?;
         session.lint_report = Some(report);
         session.lint_dirty = false;
+        session.lint_dirty_since = None;
         session.lint_report.as_ref()
     }
 
@@ -864,14 +1252,22 @@ impl BallisticApp {
                         .and_then(|s| s.colormap_canvas.as_ref())
                     {
                         let sub_rgba = canvas.extract_region_rgba(rect);
-                        if !sub_rgba.is_empty() {
-                            self.viewport.write_landscape_region(rect, &sub_rgba);
+                        if !sub_rgba.is_empty()
+                            && !self.viewport.write_landscape_region(rect, &sub_rgba)
+                        {
+                            self.viewport.replace_landscape_rgba(
+                                canvas.width(),
+                                canvas.height(),
+                                canvas.rgba(),
+                            );
                         }
                     }
                     ctx.request_repaint();
                 }
                 MeshUiAction::CommitColormapTiles { status } => {
-                    let _ = self.commit_colormap_tiles(ctx, key, status);
+                    if let Err(err) = self.commit_colormap_tiles(ctx, key, status) {
+                        tracing::warn!("Colormap commit failed for {key}: {err}");
+                    }
                 }
                 MeshUiAction::SyncColormapFromUndo { rects, status } => {
                     if let Some(canvas) = self
@@ -886,15 +1282,28 @@ impl BallisticApp {
                                 canvas.rgba(),
                             );
                         } else {
+                            let mut any_failed = false;
                             for rect in rects {
                                 let sub_rgba = canvas.extract_region_rgba(rect);
-                                if !sub_rgba.is_empty() {
-                                    self.viewport.write_landscape_region(rect, &sub_rgba);
+                                if !sub_rgba.is_empty()
+                                    && !self.viewport.write_landscape_region(rect, &sub_rgba)
+                                {
+                                    any_failed = true;
+                                    break;
                                 }
+                            }
+                            if any_failed {
+                                self.viewport.replace_landscape_rgba(
+                                    canvas.width(),
+                                    canvas.height(),
+                                    canvas.rgba(),
+                                );
                             }
                         }
                     }
-                    let _ = self.commit_colormap_tiles(ctx, key, status);
+                    if let Err(err) = self.commit_colormap_tiles(ctx, key, status) {
+                        tracing::warn!("Colormap undo/redo commit failed for {key}: {err}");
+                    }
                 }
                 MeshUiAction::OpenBakeLightmapModal => {
                     self.open_bake_lightmap_modal(key);
@@ -917,6 +1326,12 @@ impl BallisticApp {
                 }
                 MeshUiAction::ExportMapActions => {
                     self.trigger_export_map_actions(ctx, key);
+                }
+                MeshUiAction::Undo => {
+                    self.undo_mesh(ctx, key);
+                }
+                MeshUiAction::Redo => {
+                    self.redo_mesh(ctx, key);
                 }
                 MeshUiAction::StatusMessage(msg) => {
                     self.status_message = msg;

@@ -855,9 +855,8 @@ impl M3NetWindow {
         }
         let tick = sim.tick;
         self.tick = tick;
-        if self.play.net.out_of_sync.len() > self.oos_reported {
-            let new_oos = self.play.net.out_of_sync[self.oos_reported..].to_vec();
-            self.oos_reported = self.play.net.out_of_sync.len();
+        let new_oos = self.collect_new_oos();
+        if !new_oos.is_empty() {
             crate::crash_report::record_sim_stop(
                 "m3_out_of_sync",
                 &format!(
@@ -962,6 +961,27 @@ impl M3NetWindow {
         self.play.leave();
     }
 
+    fn collect_new_oos(&mut self) -> Vec<OutOfSync> {
+        if self.play.net.out_of_sync.len() > self.oos_reported {
+            let new_oos = self.play.net.out_of_sync[self.oos_reported..].to_vec();
+            self.oos_reported = self.play.net.out_of_sync.len();
+            new_oos
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn reset_per_map_state(&mut self) {
+        self.film_written = false;
+        self.oos_reported = 0;
+        self.loaded = false;
+        self.stopped = None;
+        self.leave_after = None;
+        self.reported = false;
+        self.tick = 0;
+        self.next_order = self.script_every;
+    }
+
     pub(crate) fn next_map(&mut self, game_dir: &Path) -> anyhow::Result<(M3Map, M3Sim)> {
         self.play.next_map()?;
         self.names = self
@@ -971,14 +991,91 @@ impl M3NetWindow {
             .iter()
             .map(|p| p.name.clone())
             .collect();
-        self.film_written = false;
-        self.loaded = false;
-        self.stopped = None;
-        self.leave_after = None;
-        self.reported = false;
-        self.tick = 0;
-        self.next_order = self.script_every;
+        self.reset_per_map_state();
         self.load(game_dir)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod oos_reset_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn next_map_resets_oos_reported_counter() {
+        let desc_bytes = vec![0u8; mandrake_net::game_description::FIXED_SIZE + 2];
+        let options = mandrake_net::endpoint::HostOptions {
+            player: mandrake_net::player_data::JoinRequest {
+                name: b"Host".to_vec(),
+                password: Vec::new(),
+                player: mandrake_net::player_data::PlayerData::new(b"Host", b"", [0; 8]),
+            },
+            password: Vec::new(),
+            description: mandrake_net::game_description::GameDescription::read(&desc_bytes)
+                .unwrap(),
+        };
+        let endpoint = mandrake_net::endpoint::Endpoint::host(0, options, 0).unwrap();
+        let clock = Instant::now();
+        let core = NetLoop::new(endpoint, Box::new(move || clock.elapsed()), "m3-test");
+        let play = M3NetPlay {
+            core,
+            net: NetGame::new(0, 0),
+            header: M3RecordingHeader {
+                name: String::new(),
+                tag_type: M3RecordingHeader::TAG_TYPE,
+                tag_id: FourCC(*b"test"),
+                version: 0,
+                sub_version: 0,
+                commands_offset: 0,
+                end_tick: 0,
+                mode: 1,
+                game_type: 0,
+                game_options_flags: 0,
+                time_limit: 0,
+                mesh_tag_id: FourCC(*b"test"),
+                difficulty: 0,
+                max_players: 2,
+                team_size: 1,
+                initial_seed: 1,
+                planning_time: 0,
+                local_player: 0,
+                timestamp: String::new(),
+                active_plugins: Vec::new(),
+                players: Vec::new(),
+                thumbnail: None,
+                monster_initializers: Vec::new(),
+            },
+            local_id: 0,
+            dropped: Vec::new(),
+            forward: false,
+            session_events: Vec::new(),
+            survivors: Vec::new(),
+            barrier_waiting: None,
+        };
+        let args = Args::try_parse_from(["mandrake"]).unwrap();
+        let mut window = M3NetWindow::new(&args, play, clock);
+
+        window.play.net.out_of_sync.push(OutOfSync {
+            file: "commands.c",
+            line: 100,
+            tick: 128,
+        });
+        assert_eq!(window.collect_new_oos().len(), 1);
+        assert_eq!(window.oos_reported, 1);
+        assert!(window.collect_new_oos().is_empty());
+
+        window.play.net.out_of_sync.clear();
+        window.reset_per_map_state();
+        assert_eq!(window.oos_reported, 0);
+
+        window.play.net.out_of_sync.push(OutOfSync {
+            file: "commands.c",
+            line: 200,
+            tick: 128,
+        });
+        assert_eq!(window.collect_new_oos().len(), 1);
+        assert_eq!(window.oos_reported, 1);
+        window.play.leave();
     }
 }
 

@@ -351,6 +351,7 @@ fn valid_dedicated_command(
             14 => p.len() >= 8,
             15 => skip_counted_array(p, 2, 2).is_some(),
             16 => valid_sync_formation(p),
+            17 | 18 => skip_counted_array(p, 4, 2).is_some(),
             _ => false,
         },
         GameKind::Tfl => match c.kind {
@@ -1618,5 +1619,102 @@ impl Host {
         let lowered = boot_unready(&players, u16::from(HOST_NET_ID), i32::from(id));
         self.local.topology.lower_ready(&lowered);
         self.kick(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inventory_payload(projectile_def: i16, slot: i16, count: i16, units: &[u16]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(6 + units.len() * 2);
+        out.extend_from_slice(&projectile_def.to_be_bytes());
+        out.extend_from_slice(&slot.to_be_bytes());
+        out.extend_from_slice(&count.to_be_bytes());
+        for &u in units {
+            out.extend_from_slice(&u.to_be_bytes());
+        }
+        out
+    }
+
+    fn cmd(kind: u8, payload: Vec<u8>) -> Command {
+        Command {
+            tick: 0,
+            kind,
+            player: 1,
+            payload,
+        }
+    }
+
+    #[test]
+    fn myth2_dedicated_allows_valid_inventory_and_inventory_drop() {
+        for kind in [17u8, 18u8] {
+            let empty = cmd(kind, inventory_payload(3, 0, 0, &[]));
+            assert!(
+                valid_dedicated_command(GameKind::Myth2, &empty, false, false, 2),
+                "kind {kind} with 0 units should be valid"
+            );
+            let with_units = cmd(kind, inventory_payload(3, 1, 2, &[10, 20]));
+            assert!(
+                valid_dedicated_command(GameKind::Myth2, &with_units, false, false, 2),
+                "kind {kind} with 2 units should be valid"
+            );
+        }
+    }
+
+    #[test]
+    fn myth2_dedicated_rejects_truncated_or_negative_inventory_commands() {
+        for kind in [17u8, 18u8] {
+            for short in [vec![], vec![0, 1, 0, 2], vec![0, 1, 0, 2, 0]] {
+                let c = cmd(kind, short);
+                assert!(
+                    !valid_dedicated_command(GameKind::Myth2, &c, false, false, 2),
+                    "truncated header for kind {kind} must fail"
+                );
+            }
+            let truncated_units = cmd(kind, inventory_payload(3, 1, 2, &[10]));
+            assert!(
+                !valid_dedicated_command(GameKind::Myth2, &truncated_units, false, false, 2),
+                "truncated unit list for kind {kind} must fail"
+            );
+            let mut one_byte_short = inventory_payload(3, 1, 2, &[10, 20]);
+            one_byte_short.pop();
+            assert!(
+                !valid_dedicated_command(
+                    GameKind::Myth2,
+                    &cmd(kind, one_byte_short),
+                    false,
+                    false,
+                    2
+                ),
+                "odd-byte truncated unit list for kind {kind} must fail"
+            );
+            let negative_count = cmd(kind, inventory_payload(3, 1, -1, &[]));
+            assert!(
+                !valid_dedicated_command(GameKind::Myth2, &negative_count, false, false, 2),
+                "negative unit count for kind {kind} must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn non_myth2_dedicated_does_not_accept_myth2_inventory_payloads() {
+        let valid_m2 = inventory_payload(3, 1, 1, &[42]);
+        for kind in [17u8, 18u8] {
+            assert!(!valid_dedicated_command(
+                GameKind::Tfl,
+                &cmd(kind, valid_m2.clone()),
+                false,
+                false,
+                2
+            ));
+        }
+        assert!(!valid_dedicated_command(
+            GameKind::Myth3,
+            &cmd(18, valid_m2),
+            false,
+            false,
+            2
+        ));
     }
 }

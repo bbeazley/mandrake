@@ -68,6 +68,9 @@ fn point_light_shadow_visibility(
     let z_far = sl.far_bias_strength.x;
     let bias_base = sl.far_bias_strength.y;
     let strength = sl.far_bias_strength.z;
+    if (strength <= 0.0) {
+        return 1.0;
+    }
 
     let sample_pos = world_pos + receiver_offset;
     let d = sample_pos - origin;

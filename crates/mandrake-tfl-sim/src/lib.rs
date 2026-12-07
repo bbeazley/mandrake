@@ -111,6 +111,57 @@ pub fn film_game_options(film: &[u8]) -> Result<u32, Stop> {
         .ok_or_else(|| Stop::new(draw_site::FILM_HEADER_SHORT, "film header too short"))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct SharedVec<T>(std::sync::Arc<Vec<T>>);
+
+impl<T> Default for SharedVec<T> {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(Vec::new()))
+    }
+}
+
+impl<T> SharedVec<T> {
+    pub fn new(data: Vec<T>) -> Self {
+        Self(std::sync::Arc::new(data))
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T> Clone for SharedVec<T> {
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl<T> From<Vec<T>> for SharedVec<T> {
+    fn from(data: Vec<T>) -> Self {
+        Self::new(data)
+    }
+}
+
+impl<T> std::ops::Deref for SharedVec<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for SharedVec<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<T> AsRef<[T]> for SharedVec<T> {
+    fn as_ref(&self) -> &[T] {
+        &self.0
+    }
+}
+
 pub struct TflSim {
     pub data: TflData,
     pub rng: TflRng,
@@ -132,8 +183,8 @@ pub struct TflSim {
     pub legions: HashMap<usize, legion::LegionState>,
     pub suicides: HashMap<usize, suicide::SuicideState>,
     pub game_mode: i16,
-    pub cells: Vec<mandrake_tag::tfl::TflCell>,
-    pub cell_heads: Vec<i16>,
+    pub cells: SharedVec<mandrake_tag::tfl::TflCell>,
+    pub cell_heads: SharedVec<i16>,
     pub game_options: u32,
     pub obstacles: Vec<obstacles::Obstacle>,
     pub paths: paths::PathPool,
@@ -382,8 +433,8 @@ pub struct TflSimCheckpoint {
     legions: HashMap<usize, legion::LegionState>,
     suicides: HashMap<usize, suicide::SuicideState>,
     game_mode: i16,
-    cells: Vec<mandrake_tag::tfl::TflCell>,
-    cell_heads: Vec<i16>,
+    cells: SharedVec<mandrake_tag::tfl::TflCell>,
+    cell_heads: SharedVec<i16>,
     game_options: u32,
     obstacles: Vec<obstacles::Obstacle>,
     paths: paths::PathPool,
@@ -419,6 +470,7 @@ pub struct TflSimCheckpoint {
     player_table: Option<net_commands::PlayerTable>,
     interface_commands: Vec<net_commands::InterfaceCommand>,
     markers: Vec<mandrake_tag::mesh::MarkerEntry>,
+    defs: data::DefsSnapshot,
 }
 
 impl TflSimCheckpoint {
@@ -486,6 +538,7 @@ impl TflSim {
             player_table: self.player_table.clone(),
             interface_commands: self.interface_commands.clone(),
             markers: self.data.mesh.markers.clone(),
+            defs: self.data.defs_snapshot(),
         }
     }
 
@@ -546,5 +599,6 @@ impl TflSim {
         self.player_table = cp.player_table.clone();
         self.interface_commands = cp.interface_commands.clone();
         self.data.mesh.markers = cp.markers.clone();
+        self.data.restore_defs(&cp.defs);
     }
 }

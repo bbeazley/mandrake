@@ -91,18 +91,28 @@ pub mod kind {
     pub const RECORDING_STREAM_END: u16 = 0x00ce;
 }
 
+pub const PLAYER_FLAG_ADMIN: u16 = 0x0001;
+pub const PLAYER_FLAG_GUEST: u16 = 0x0002;
+pub const PLAYER_FLAG_SPECIAL_RANK: u16 = 0x0004;
+
+pub const CHAT_FLAG_WHISPER: u16 = 0x0001;
+pub const CHAT_FLAG_LOCAL_ECHO: u16 = 0x0002;
+
 pub mod message_code {
-    pub const BAD_LOGIN: u32 = 1;
-    pub const BAD_PASSWORD: u32 = 2;
-    pub const ROOM_FULL: u32 = 3;
-    pub const LOGIN_DENIED: u32 = 6;
+    pub const SERVER_DOWN: u32 = 1;
+    pub const OLD_VERSION: u32 = 2;
+    pub const BAD_AUTH: u32 = 3;
+    pub const BAD_PASSWORD: u32 = BAD_AUTH;
+    pub const INVALID_TOKEN: u32 = 6;
+    pub const ALREADY_LOGGED_IN_LOGIN: u32 = 6;
     pub const ROOM_LOGIN_OK: u32 = 8;
     pub const ALREADY_LOGGED_IN: u32 = 12;
-    pub const DISCONNECTED: u32 = 13;
-    pub const GUEST_NOT_ALLOWED: u32 = 14;
-    pub const INVALID_VERSION: u32 = 15;
-    pub const SERVER_NOTICE: u32 = 16;
-    pub const DUPLICATE_LOGIN: u32 = 17;
+    pub const DUPLICATE_LOGIN: u32 = ALREADY_LOGGED_IN;
+    pub const ROOM_FULL: u32 = 13;
+    pub const ACCOUNT_LOCKED: u32 = 14;
+    pub const UNSUPPORTED_SERVER: u32 = 15;
+    pub const GUEST_NOT_ALLOWED: u32 = 16;
+    pub const GUEST_NAME_TAKEN: u32 = 17;
 }
 
 pub mod verb {
@@ -318,7 +328,7 @@ impl RoomInfo {
     }
 
     pub fn resolve_host(&self, login_host: &str) -> String {
-        if (self.host_ip as i32) > 0 {
+        if self.host_ip != 0 && self.host_ip != u32::MAX {
             let [a, b, c, d] = self.host_ip.to_be_bytes();
             format!("{a}.{b}.{c}.{d}")
         } else {

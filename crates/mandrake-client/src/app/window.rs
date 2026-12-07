@@ -305,11 +305,15 @@ impl ClientApp {
         if run != MapRun::Rebuild {
             play_debug_sound(&app, args);
         }
-        let telemetry_mode = if app.replay.is_some() {
+        app
+    }
+
+    pub(crate) fn report_enter_map(&self, args: &Args, active_plugins: &[String]) {
+        let telemetry_mode = if self.replay.is_some() {
             "film_replay"
         } else if args.net_host.is_some() {
             "multiplayer_host"
-        } else if app.sim.is_network_game() || args.net_join.is_some() {
+        } else if self.sim.is_network_game() || args.net_join.is_some() {
             "multiplayer_join"
         } else {
             "solo"
@@ -317,14 +321,13 @@ impl ClientApp {
         crate::crash_report::enter_map(
             "myth2",
             telemetry_mode,
-            &app.mesh_name,
-            app.mesh_tag.mesh_id.as_str(),
-            Some(app.sim.engine.difficulty),
-            Some(f32::from(app.game_speed.speed()) / 256.0),
-            app.sim_paused,
-            &film_plugin_names,
+            &self.mesh_name,
+            self.mesh_tag.mesh_id.as_str(),
+            Some(self.sim.engine.difficulty),
+            Some(f32::from(self.game_speed.speed()) / 256.0),
+            self.sim_paused,
+            active_plugins,
         );
-        app
     }
 
     pub(crate) fn begin_play(&mut self) {

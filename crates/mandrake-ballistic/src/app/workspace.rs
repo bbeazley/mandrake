@@ -94,12 +94,16 @@ impl BallisticApp {
             let has_session = self.ensure_mesh_session(tab.key);
             let is_read_only = tab.origin.is_read_only();
             if has_session
-                && self
+                && let Some(wait) = self
                     .mesh_sessions
                     .get(&tab.key)
-                    .is_some_and(|s| s.lint_report.is_none() || s.lint_dirty)
+                    .and_then(|s| s.debounced_lint_wait(Instant::now()))
             {
-                let _ = self.refresh_mesh_lint(tab.key);
+                if wait.is_zero() {
+                    let _ = self.refresh_mesh_lint(tab.key);
+                } else {
+                    ctx.request_repaint_after(wait);
+                }
             }
             let colormap_access = self.colormap_access_for_mesh(tab.key);
 
@@ -216,12 +220,14 @@ impl BallisticApp {
                         .lint_report
                         .as_ref()
                         .map_or((0, 0), |r| (r.error_count(), r.warning_count()));
+                    let mut request_immediate_lint = false;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         if ui.selectable_label(problems_open, "Problems").clicked() {
                             session.bottom_drawer = if problems_open {
                                 MeshBottomDrawer::None
                             } else {
+                                request_immediate_lint = true;
                                 MeshBottomDrawer::Problems
                             };
                         }
@@ -245,6 +251,9 @@ impl BallisticApp {
                             badge(ui, "0", palette.badge_valid_bg, palette.badge_text);
                         }
                     });
+                    if request_immediate_lint {
+                        session.lint_dirty_since = None;
+                    }
                 }
                 if ui
                     .add_enabled(

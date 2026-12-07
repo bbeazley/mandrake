@@ -446,11 +446,14 @@ impl MeshViewport {
         synced
     }
 
-    pub fn write_landscape_region(&mut self, rect: PixelRect, rgba: &[u8]) {
-        if let (Some(state), Some(scene)) = (self.wgpu_state.as_ref(), self.scene.as_ref()) {
-            scene.write_landscape_region(&state.queue, rect, rgba);
+    pub fn write_landscape_region(&mut self, rect: PixelRect, rgba: &[u8]) -> bool {
+        if let (Some(state), Some(scene)) = (self.wgpu_state.as_ref(), self.scene.as_ref())
+            && scene.write_landscape_region(&state.queue, rect, rgba)
+        {
             self.viewport_dirty = true;
+            return true;
         }
+        false
     }
 
     pub fn replace_landscape_rgba(&mut self, width: u32, height: u32, rgba: &[u8]) {

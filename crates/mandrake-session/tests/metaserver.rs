@@ -1138,3 +1138,80 @@ fn lobby_userid_command_formats_lan_and_metaserver_games() {
         ]
     );
 }
+
+#[test]
+fn wire_message_codes_room_full_stays_in_room_and_whisper_echo_not_duplicated() {
+    let mut session = new_myth2_session(0x5555, Vec::new());
+    login_to_room(&mut session, 101, 0, 1, 7);
+
+    session.metaserver_wire_event(MetaserverEvent::PlayerList(vec![
+        make_player_entry(101, b"Alric", 7, 0, verb::ADD),
+        make_player_entry(202, b"Balin", 12, 0, verb::ADD),
+    ]));
+
+    session.metaserver_wire_event(MetaserverEvent::ServerMessage {
+        code: message_code::ROOM_FULL,
+        text: Vec::new(),
+    });
+    assert!(matches!(
+        session.metaserver_screen(),
+        Some(MetaserverScreen::Error(Some(_), e))
+            if e.code == Some(13) && e.return_to == ErrorReturn::Room && e.message.0 == b"The room is full."
+    ));
+    session.metaserver_action(MetaserverAction::DismissError);
+    assert!(matches!(
+        session.metaserver_screen(),
+        Some(MetaserverScreen::Room(_))
+    ));
+
+    session.metaserver_action(MetaserverAction::SendWhisper {
+        target_id: 202,
+        text: Text(b"Attack now".to_vec()),
+    });
+    let _ = session.drain_metaserver_requests();
+    let Some(MetaserverScreen::Room(room)) = session.metaserver_screen() else {
+        panic!("expected room");
+    };
+    assert!(
+        room.chat.is_empty(),
+        "outgoing whisper must wait for server echo instead of pushing locally"
+    );
+
+    session.metaserver_wire_event(MetaserverEvent::Whisper {
+        sender_id: 101,
+        target_id: 202,
+        chat: ChatPacket::new(
+            [1, 2, 3, 0],
+            3,
+            101,
+            202,
+            b"Alric".to_vec(),
+            b"Attack now".to_vec(),
+        ),
+    });
+    let Some(MetaserverScreen::Room(room)) = session.metaserver_screen() else {
+        panic!("expected room");
+    };
+    assert_eq!(room.chat.len(), 1);
+    assert_eq!(room.chat[0].kind, RoomChatKind::WhisperTo);
+    assert_eq!(room.chat[0].sender_id, Some(202));
+    assert_eq!(room.chat[0].sender_name.0, b"Balin");
+    assert_eq!(room.chat[0].text.0, b"Attack now");
+
+    for i in 0..600u32 {
+        session.metaserver_wire_event(MetaserverEvent::RoomChat(ChatPacket::new(
+            [0; 4],
+            0,
+            202,
+            0,
+            b"Balin".to_vec(),
+            format!("line-{i}").into_bytes(),
+        )));
+    }
+    let Some(MetaserverScreen::Room(room)) = session.metaserver_screen() else {
+        panic!("expected room");
+    };
+    assert_eq!(room.chat.len(), 512);
+    assert_eq!(room.chat_seq, 601);
+    assert_eq!(room.chat.back().unwrap().text.0, b"line-599");
+}

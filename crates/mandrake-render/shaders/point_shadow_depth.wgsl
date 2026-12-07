@@ -30,9 +30,19 @@ struct ModelDepthInput {
     @location(0) position: vec3<f32>,
 };
 
+const MODEL_SELF_EMITTER_CULL_RADIUS: f32 = 0.45;
+const MODEL_SELF_EMITTER_CULL_MAX_DY: f32 = 2.5;
+
 @vertex
 fn vs_model(in: ModelDepthInput) -> @builtin(position) vec4<f32> {
     if (model.tint.a < 0.5) {
+        return vec4<f32>(0.0, 0.0, -1.0, 1.0);
+    }
+    let delta = model.model_matrix[3].xyz - face.light_origin_radius.xyz;
+    let horiz_sq = delta.x * delta.x + delta.z * delta.z;
+    if (horiz_sq < MODEL_SELF_EMITTER_CULL_RADIUS * MODEL_SELF_EMITTER_CULL_RADIUS
+        && abs(delta.y) < MODEL_SELF_EMITTER_CULL_MAX_DY)
+    {
         return vec4<f32>(0.0, 0.0, -1.0, 1.0);
     }
     let world_pos = model.model_matrix * vec4<f32>(in.position, 1.0);

@@ -1,14 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription, Plugin};
 use mandrake_net::game_kind::GameKind;
 pub use mandrake_net::metaserver::client::{LoginConfig, MetaserverEvent, RoomTarget};
 use mandrake_net::metaserver::crypto::{decode_saved_password, encode_saved_password};
 pub use mandrake_net::metaserver::wire::{
-    BUDDY_LIST_SLOTS, BuddyEntry, ChatPacket, DEFAULT_LOGIN_PORT, GameListEntry, GamePlayerTeams,
-    GameScorePacket, HostProxyConnect, MetaserverGameBlob, MetaserverPlayerData, OrderMember,
-    PlayerAuxData, PlayerInfoReply, PlayerListEntry, PlayerSearchEntry, RoomInfo,
-    SCORE_DATUM_COUNT, message_code, player_mode, verb,
+    BUDDY_LIST_SLOTS, BuddyEntry, CHAT_FLAG_LOCAL_ECHO, CHAT_FLAG_WHISPER, ChatPacket,
+    DEFAULT_LOGIN_PORT, GameListEntry, GamePlayerTeams, GameScorePacket, HostProxyConnect,
+    MetaserverGameBlob, MetaserverPlayerData, OrderMember, PLAYER_FLAG_ADMIN, PLAYER_FLAG_GUEST,
+    PLAYER_FLAG_SPECIAL_RANK, PlayerAuxData, PlayerInfoReply, PlayerListEntry, PlayerSearchEntry,
+    RoomInfo, SCORE_DATUM_COUNT, message_code, player_mode, verb,
 };
 use mandrake_net::player_data::{Appearance, until_nul};
 
@@ -20,9 +21,6 @@ pub const DEFAULT_METASERVER_PLUGIN: &str = "bagrada metaserver";
 pub const DEFAULT_SERVER_LABEL: &str = "Default";
 pub const BUDDY_ORDER_REFRESH_INTERVAL_MS: u64 = 60_000;
 
-pub const PLAYER_FLAG_ADMIN: u16 = 0x0001;
-pub const PLAYER_FLAG_GUEST: u16 = 0x0002;
-pub const PLAYER_FLAG_SPECIAL_RANK: u16 = 0x0004;
 pub const SPECIAL_MAX_RANK: u16 = 800;
 
 pub const ROOM_TYPE_UNRANKED: i16 = 0;
@@ -339,19 +337,26 @@ pub struct MetaserverRoom {
     pub active_room_id: Option<i16>,
     pub max_players_per_room: u16,
     pub rooms: Vec<RoomEntry>,
+    pub rooms_rev: u64,
     pub players: Vec<RoomPlayer>,
+    pub players_rev: u64,
     pub selected_player: Option<u32>,
     pub games: Vec<RoomGame>,
+    pub games_rev: u64,
     pub selected_game: Option<u32>,
-    pub chat: Vec<RoomChatLine>,
+    pub chat: VecDeque<RoomChatLine>,
+    pub chat_seq: u64,
+    pub chat_clear_rev: u64,
     pub motd: Option<Text>,
     pub active_tab: RoomTab,
     pub buddies_tab_enabled: bool,
     pub order_tab_enabled: bool,
     pub buddies: Vec<BuddyEntry>,
     pub buddy_results: Vec<SearchPlayerResult>,
+    pub buddies_rev: u64,
     pub order_members: Vec<OrderMember>,
     pub order_results: Vec<SearchPlayerResult>,
+    pub order_rev: u64,
     pub gagged_players: BTreeSet<u32>,
     pub autohost_armed: bool,
 }
@@ -382,11 +387,17 @@ impl MetaserverRoom {
         self.gagged_players.contains(&player_id)
     }
 
-    fn push_chat(&mut self, line: RoomChatLine) {
+    pub fn push_chat(&mut self, line: RoomChatLine) {
         if self.chat.len() >= ROOM_CHAT_CAPACITY {
-            self.chat.remove(0);
+            self.chat.pop_front();
         }
-        self.chat.push(line);
+        self.chat.push_back(line);
+        self.chat_seq = self.chat_seq.wrapping_add(1);
+    }
+
+    pub fn clear_chat(&mut self) {
+        self.chat.clear();
+        self.chat_clear_rev = self.chat_clear_rev.wrapping_add(1);
     }
 
     fn refresh_player_flags(&mut self) {
@@ -396,6 +407,7 @@ impl MetaserverRoom {
             player.is_buddy = buddies.iter().any(|b| b.player_id == player.player_id);
             player.is_gagged = gagged.contains(&player.player_id);
         }
+        self.players_rev = self.players_rev.wrapping_add(1);
     }
 }
 
@@ -905,6 +917,8 @@ impl MetaserverSession {
                         self.room.gagged_players.insert(player_id);
                     }
                     self.room.refresh_player_flags();
+                    self.room.buddies_rev = self.room.buddies_rev.wrapping_add(1);
+                    self.room.order_rev = self.room.order_rev.wrapping_add(1);
                 }
                 SessionBridge::None
             }
@@ -1571,8 +1585,11 @@ impl MetaserverSession {
         self.connection_lost_in_game = false;
         self.room.connected = false;
         self.room.active_room_id = None;
+        self.room.rooms_rev = self.room.rooms_rev.wrapping_add(1);
         self.room.players.clear();
+        self.room.players_rev = self.room.players_rev.wrapping_add(1);
         self.room.games.clear();
+        self.room.games_rev = self.room.games_rev.wrapping_add(1);
         self.ui = MetaserverUi::Hidden;
         self.requests.push(MetaserverRequest::Disconnect);
         SessionBridge::ReturnToMainMenu
@@ -1622,7 +1639,9 @@ impl MetaserverSession {
             room_flags: entry.info.room_flags,
         };
         self.room.players.clear();
+        self.room.players_rev = self.room.players_rev.wrapping_add(1);
         self.room.games.clear();
+        self.room.games_rev = self.room.games_rev.wrapping_add(1);
         self.room.selected_player = None;
         self.room.selected_game = None;
         self.room.motd = None;
@@ -1679,7 +1698,7 @@ impl MetaserverSession {
             return;
         }
         if text.0 == b".clear" {
-            self.room.chat.clear();
+            self.room.clear_chat();
             return;
         }
         if text.0 == b".version" {
@@ -1725,26 +1744,14 @@ impl MetaserverSession {
         let color = self.own_primary_color(appearance);
         let chat = ChatPacket::new(
             color,
-            1,
+            CHAT_FLAG_WHISPER,
             self.room.user_id,
             target_id,
-            sender_name.clone(),
-            text.0.clone(),
+            sender_name,
+            text.0,
         );
         self.requests
             .push(MetaserverRequest::SendWhisper { target_id, chat });
-        let target_name = self
-            .room
-            .player(target_id)
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| Text(format!("Player {target_id}").into_bytes()));
-        self.room.push_chat(RoomChatLine {
-            kind: RoomChatKind::WhisperTo,
-            sender_id: Some(target_id),
-            sender_name: target_name,
-            color,
-            text,
-        });
     }
 
     fn begin_host(
@@ -1959,6 +1966,7 @@ impl MetaserverSession {
                     self.config.settings.clone(),
                 ));
                 self.refresh_room_full_flags();
+                self.room.rooms_rev = self.room.rooms_rev.wrapping_add(1);
                 self.ui = MetaserverUi::Room;
                 if let Some(pending) = self.pending_join.take()
                     && pending.target_room_id == room_id
@@ -2009,9 +2017,31 @@ impl MetaserverSession {
                 }
             }
             MetaserverEvent::Whisper {
-                sender_id, chat, ..
+                sender_id,
+                target_id,
+                chat,
             } => {
-                if !self.room.is_gagged(sender_id) {
+                let is_outgoing = (self.room.user_id != 0 && sender_id == self.room.user_id)
+                    || (chat.flags & CHAT_FLAG_LOCAL_ECHO) != 0;
+                if is_outgoing {
+                    let effective_target = if target_id != 0 {
+                        target_id
+                    } else {
+                        chat.target_id
+                    };
+                    let target_name = self
+                        .room
+                        .player(effective_target)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| Text(format!("Player {effective_target}").into_bytes()));
+                    self.room.push_chat(RoomChatLine {
+                        kind: RoomChatKind::WhisperTo,
+                        sender_id: Some(effective_target),
+                        sender_name: target_name,
+                        color: chat.color,
+                        text: Text(chat.message),
+                    });
+                } else if !self.room.is_gagged(sender_id) {
                     self.room.push_chat(RoomChatLine {
                         kind: RoomChatKind::WhisperFrom,
                         sender_id: Some(sender_id),
@@ -2042,6 +2072,8 @@ impl MetaserverSession {
                     self.room.active_tab = RoomTab::Players;
                 }
                 self.room.refresh_player_flags();
+                self.room.buddies_rev = self.room.buddies_rev.wrapping_add(1);
+                self.room.order_rev = self.room.order_rev.wrapping_add(1);
             }
             MetaserverEvent::OrderMemberList(members) => {
                 self.room.order_members = members;
@@ -2050,6 +2082,7 @@ impl MetaserverSession {
                 if !self.room.order_tab_enabled && self.room.active_tab == RoomTab::Order {
                     self.room.active_tab = RoomTab::Players;
                 }
+                self.room.order_rev = self.room.order_rev.wrapping_add(1);
             }
             MetaserverEvent::PlayerSearchReply(entries) => {
                 let results = self.decode_search_entries(&entries);
@@ -2061,9 +2094,11 @@ impl MetaserverSession {
             }
             MetaserverEvent::BuddyQueryReply(entries) => {
                 self.room.buddy_results = self.decode_search_entries(&entries);
+                self.room.buddies_rev = self.room.buddies_rev.wrapping_add(1);
             }
             MetaserverEvent::OrderQueryReply(entries) => {
                 self.room.order_results = self.decode_search_entries(&entries);
+                self.room.order_rev = self.room.order_rev.wrapping_add(1);
             }
             MetaserverEvent::PlayerInfoReply(info) => {
                 if let MetaserverUi::PlayerInfo(modal) = &mut self.ui
@@ -2143,13 +2178,15 @@ impl MetaserverSession {
             Text(text)
         };
         match code {
-            message_code::BAD_LOGIN
-            | message_code::BAD_PASSWORD
-            | message_code::LOGIN_DENIED
+            message_code::SERVER_DOWN
+            | message_code::OLD_VERSION
+            | message_code::BAD_AUTH
+            | message_code::INVALID_TOKEN
             | message_code::ALREADY_LOGGED_IN
+            | message_code::ACCOUNT_LOCKED
+            | message_code::UNSUPPORTED_SERVER
             | message_code::GUEST_NOT_ALLOWED
-            | message_code::INVALID_VERSION
-            | message_code::DUPLICATE_LOGIN => {
+            | message_code::GUEST_NAME_TAKEN => {
                 self.pending_join = None;
                 self.room.connected = false;
                 self.requests.push(MetaserverRequest::Disconnect);
@@ -2171,20 +2208,6 @@ impl MetaserverSession {
                     message,
                     code: Some(code),
                     return_to,
-                });
-            }
-            message_code::DISCONNECTED => {
-                self.pending_join = None;
-                self.room.connected = false;
-                if self.active_game.is_some() {
-                    self.connection_lost_in_game = true;
-                    return SessionBridge::NotifyLobbyDisconnected;
-                }
-                self.requests.push(MetaserverRequest::Disconnect);
-                self.ui = MetaserverUi::Error(MetaserverError {
-                    message,
-                    code: Some(code),
-                    return_to: ErrorReturn::MainMenu,
                 });
             }
             _ => {
@@ -2223,12 +2246,14 @@ impl MetaserverSession {
                 is_locked: info.room_flags & ROOM_FLAG_LOCKED != 0,
             })
             .collect();
+        self.room.rooms_rev = self.room.rooms_rev.wrapping_add(1);
     }
 
     fn refresh_room_names(&mut self) {
         for room in &mut self.room.rooms {
             room.name = self.config.room_name(room.info.room_id);
         }
+        self.room.rooms_rev = self.room.rooms_rev.wrapping_add(1);
     }
 
     fn refresh_room_full_flags(&mut self) {
@@ -2239,6 +2264,7 @@ impl MetaserverSession {
         for room in &mut self.room.rooms {
             room.is_full = i32::from(room.info.player_count) >= max_players;
         }
+        self.room.rooms_rev = self.room.rooms_rev.wrapping_add(1);
     }
 
     fn pick_initial_room(&self, rooms: &[RoomInfo]) -> Option<RoomTarget> {
@@ -2317,6 +2343,7 @@ impl MetaserverSession {
             self.room.selected_player = Some(target_id);
             self.pending_select_player = None;
         }
+        self.room.players_rev = self.room.players_rev.wrapping_add(1);
     }
 
     fn apply_game_list(
@@ -2398,6 +2425,7 @@ impl MetaserverSession {
                 _ => {}
             }
         }
+        self.room.games_rev = self.room.games_rev.wrapping_add(1);
     }
 
     fn decode_search_entries(&self, entries: &[PlayerSearchEntry]) -> Vec<SearchPlayerResult> {
@@ -2499,15 +2527,17 @@ pub fn check_game_compatibility(
 
 fn default_message_for_code(code: u32) -> &'static [u8] {
     match code {
-        message_code::BAD_LOGIN => b"Invalid login name.",
-        message_code::BAD_PASSWORD => b"Incorrect password.",
+        message_code::SERVER_DOWN => b"The metaserver is temporarily down.",
+        message_code::OLD_VERSION => b"Your game version is too old for this metaserver.",
+        message_code::BAD_AUTH => b"Incorrect login or password.",
+        message_code::INVALID_TOKEN | message_code::ALREADY_LOGGED_IN => {
+            b"Account is already logged in."
+        }
         message_code::ROOM_FULL => b"The room is full.",
-        message_code::LOGIN_DENIED => b"Login denied.",
-        message_code::ALREADY_LOGGED_IN => b"Account is already logged in.",
-        message_code::DISCONNECTED => DISCONNECTED_NOTICE,
+        message_code::ACCOUNT_LOCKED => b"This account is locked.",
+        message_code::UNSUPPORTED_SERVER => b"Unsupported metaserver version.",
         message_code::GUEST_NOT_ALLOWED => b"Guest logins are not allowed on this server.",
-        message_code::INVALID_VERSION => b"Incompatible game version.",
-        message_code::DUPLICATE_LOGIN => b"Duplicate login detected.",
+        message_code::GUEST_NAME_TAKEN => b"That guest name is already in use.",
         _ => b"Metaserver error.",
     }
 }

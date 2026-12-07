@@ -1379,3 +1379,59 @@ fn endpoint_join_metaserver_over_loopback() {
     join_ep.leave();
     host_ep.leave();
 }
+
+#[test]
+fn room_info_resolve_host_handles_high_bit_ipv4_and_sentinels() {
+    let fallback = "bagrada.net";
+    let with_ip = |octets: [u8; 4]| RoomInfo {
+        host_ip: u32::from_be_bytes(octets),
+        ..RoomInfo::default()
+    };
+
+    assert_eq!(
+        with_ip([192, 168, 1, 10]).resolve_host(fallback),
+        "192.168.1.10"
+    );
+    assert_eq!(with_ip([128, 0, 0, 1]).resolve_host(fallback), "128.0.0.1");
+    assert_eq!(with_ip([10, 0, 0, 5]).resolve_host(fallback), "10.0.0.5");
+    assert_eq!(with_ip([0, 0, 0, 0]).resolve_host(fallback), fallback);
+    assert_eq!(
+        with_ip([255, 255, 255, 255]).resolve_host(fallback),
+        fallback
+    );
+}
+
+#[test]
+fn message_code_constants_match_wire_protocol() {
+    assert_eq!(message_code::SERVER_DOWN, 1);
+    assert_eq!(message_code::OLD_VERSION, 2);
+    assert_eq!(message_code::BAD_AUTH, 3);
+    assert_eq!(message_code::BAD_PASSWORD, 3);
+    assert_eq!(message_code::INVALID_TOKEN, 6);
+    assert_eq!(message_code::ROOM_LOGIN_OK, 8);
+    assert_eq!(message_code::ALREADY_LOGGED_IN, 12);
+    assert_eq!(message_code::ROOM_FULL, 13);
+    assert_eq!(message_code::ACCOUNT_LOCKED, 14);
+    assert_eq!(message_code::UNSUPPORTED_SERVER, 15);
+    assert_eq!(message_code::GUEST_NOT_ALLOWED, 16);
+    assert_eq!(message_code::GUEST_NAME_TAKEN, 17);
+}
+
+#[test]
+fn os_csprng_random_bytes_and_dh_keypairs_vary() {
+    use mandrake_net::metaserver::crypto::{fill_random_bytes, random_bytes};
+
+    let a: [u8; 32] = random_bytes();
+    let b: [u8; 32] = random_bytes();
+    assert_ne!(a, [0u8; 32]);
+    assert_ne!(b, [0u8; 32]);
+    assert_ne!(a, b);
+
+    let mut buf = [0u8; 64];
+    fill_random_bytes(&mut buf);
+    assert!(buf.iter().any(|&byte| byte != 0));
+
+    let k1 = DhKeyPair::generate();
+    let k2 = DhKeyPair::generate();
+    assert_ne!(k1.private_key, k2.private_key);
+}

@@ -62,12 +62,19 @@ pub struct RoomScreen {
     negi: Option<Arc<InterfaceArt>>,
     game_types: Vec<Vec<u8>>,
     rooms: Vec<RoomPopupEntry>,
+    rooms_rev: Option<u64>,
     active_room_id: Option<i16>,
+    max_players_per_room: u16,
     players: Vec<PlayerRow>,
+    players_rev: Option<u64>,
     buddies: Vec<PlayerRow>,
+    buddies_rev: Option<u64>,
     order_members: Vec<PlayerRow>,
+    order_rev: Option<u64>,
     games: Vec<GameRow>,
-    chat_synced: usize,
+    games_rev: Option<u64>,
+    chat_synced: u64,
+    chat_clear_rev: u64,
     active_tab: RoomTab,
     buddies_enabled: bool,
     order_enabled: bool,
@@ -166,12 +173,19 @@ impl RoomScreen {
             negi: res.art(NEGI),
             game_types: res.string_list(INNN).to_vec(),
             rooms: Vec::new(),
+            rooms_rev: None,
             active_room_id: None,
+            max_players_per_room: 0,
             players: Vec::new(),
+            players_rev: None,
             buddies: Vec::new(),
+            buddies_rev: None,
             order_members: Vec::new(),
+            order_rev: None,
             games: Vec::new(),
+            games_rev: None,
             chat_synced: 0,
+            chat_clear_rev: room.chat_clear_rev,
             active_tab: room.active_tab,
             buddies_enabled: room.buddies_tab_enabled,
             order_enabled: room.order_tab_enabled,
@@ -212,20 +226,27 @@ impl RoomScreen {
         let new_caption: &[u8] = if shift_held { b"Autohost" } else { b"New" };
         dialog.set_button_caption_if_changed(NEW_GAME, new_caption);
 
-        let room_entries: Vec<RoomPopupEntry> = room
-            .rooms
-            .iter()
-            .map(|r| room_popup_entry(r, room.max_players_per_room))
-            .collect();
-        if room_entries != self.rooms || room.active_room_id != self.active_room_id {
-            if let Some((item, popup)) = dialog
-                .control_mut(ROOM_POPUP)
-                .and_then(|c| c.room_popup_mut())
-            {
-                popup.set_rooms(item, room_entries.clone(), room.active_room_id);
+        if self.rooms_rev != Some(room.rooms_rev)
+            || room.active_room_id != self.active_room_id
+            || room.max_players_per_room != self.max_players_per_room
+        {
+            let room_entries: Vec<RoomPopupEntry> = room
+                .rooms
+                .iter()
+                .map(|r| room_popup_entry(r, room.max_players_per_room))
+                .collect();
+            if room_entries != self.rooms || room.active_room_id != self.active_room_id {
+                if let Some((item, popup)) = dialog
+                    .control_mut(ROOM_POPUP)
+                    .and_then(|c| c.room_popup_mut())
+                {
+                    popup.set_rooms(item, room_entries.clone(), room.active_room_id);
+                }
+                self.rooms = room_entries;
+                self.active_room_id = room.active_room_id;
             }
-            self.rooms = room_entries;
-            self.active_room_id = room.active_room_id;
+            self.max_players_per_room = room.max_players_per_room;
+            self.rooms_rev = Some(room.rooms_rev);
         }
 
         if self.buddies_enabled != room.buddies_tab_enabled
@@ -256,79 +277,87 @@ impl RoomScreen {
             self.active_tab = room.active_tab;
         }
 
-        let player_rows: Vec<PlayerRow> = room.players.iter().map(player_row_of).collect();
-        if player_rows != self.players {
-            if let Some(list) = dialog.list_mut(PLAYERS) {
-                list.set_player_rows(player_rows.clone(), self.nepi.clone());
-                if let Some(sel) = room.selected_player {
-                    list.select_value(sel as i32);
+        if self.players_rev != Some(room.players_rev) {
+            let player_rows: Vec<PlayerRow> = room.players.iter().map(player_row_of).collect();
+            if player_rows != self.players {
+                if let Some(list) = dialog.list_mut(PLAYERS) {
+                    list.set_player_rows(player_rows.clone(), self.nepi.clone());
+                    if let Some(sel) = room.selected_player {
+                        list.select_value(sel as i32);
+                    }
                 }
-            }
-            if let Some(c) = dialog.control_mut(PLAYERS) {
-                c.item.dirty = true;
-            }
-            self.players = player_rows;
-        }
-
-        let buddy_rows = search_rows_of(&room.buddy_results, room);
-        if buddy_rows != self.buddies {
-            if let Some(list) = dialog.list_mut(BUDDY_LIST) {
-                list.set_player_rows(buddy_rows.clone(), self.nepi.clone());
-            }
-            if let Some(c) = dialog.control_mut(BUDDY_LIST) {
-                c.item.dirty = true;
-            }
-            self.buddies = buddy_rows;
-        }
-
-        let order_rows = search_rows_of(&room.order_results, room);
-        if order_rows != self.order_members {
-            if let Some(list) = dialog.list_mut(ORDER_LIST) {
-                list.set_player_rows(order_rows.clone(), self.nepi.clone());
-            }
-            if let Some(c) = dialog.control_mut(ORDER_LIST) {
-                c.item.dirty = true;
-            }
-            self.order_members = order_rows;
-        }
-
-        let game_rows: Vec<GameRow> = room
-            .games
-            .iter()
-            .map(|g| game_row_of(g, &self.game_types))
-            .collect();
-        if game_rows != self.games {
-            if let Some(list) = dialog.list_mut(GAMES) {
-                list.set_game_rows(game_rows.clone(), self.negi.clone(), now_tick);
-                if let Some(sel) = room.selected_game {
-                    list.select_value(sel as i32);
+                if let Some(c) = dialog.control_mut(PLAYERS) {
+                    c.item.dirty = true;
                 }
+                self.players = player_rows;
             }
-            if let Some(c) = dialog.control_mut(GAMES) {
-                c.item.dirty = true;
-            }
-            self.games = game_rows;
+            self.players_rev = Some(room.players_rev);
         }
 
-        if room.chat.len() < self.chat_synced {
-            if let Some(list) = dialog.list_mut(CHAT) {
-                list.clear();
-            }
-            if let Some(c) = dialog.control_mut(CHAT) {
-                c.item.dirty = true;
-            }
-            self.chat_synced = 0;
-        }
-        if self.chat_synced < room.chat.len() {
-            if let Some(list) = dialog.list_mut(CHAT) {
-                for line in &room.chat[self.chat_synced..] {
-                    append_chat_line(list, line);
+        if self.buddies_rev != Some(room.buddies_rev) {
+            let buddy_rows = search_rows_of(&room.buddy_results, room);
+            if buddy_rows != self.buddies {
+                if let Some(list) = dialog.list_mut(BUDDY_LIST) {
+                    list.set_player_rows(buddy_rows.clone(), self.nepi.clone());
                 }
+                if let Some(c) = dialog.control_mut(BUDDY_LIST) {
+                    c.item.dirty = true;
+                }
+                self.buddies = buddy_rows;
             }
-            if let Some(c) = dialog.control_mut(CHAT) {
-                c.item.dirty = true;
+            self.buddies_rev = Some(room.buddies_rev);
+        }
+
+        if self.order_rev != Some(room.order_rev) {
+            let order_rows = search_rows_of(&room.order_results, room);
+            if order_rows != self.order_members {
+                if let Some(list) = dialog.list_mut(ORDER_LIST) {
+                    list.set_player_rows(order_rows.clone(), self.nepi.clone());
+                }
+                if let Some(c) = dialog.control_mut(ORDER_LIST) {
+                    c.item.dirty = true;
+                }
+                self.order_members = order_rows;
             }
-            self.chat_synced = room.chat.len();
+            self.order_rev = Some(room.order_rev);
+        }
+
+        if self.games_rev != Some(room.games_rev) {
+            let game_rows: Vec<GameRow> = room
+                .games
+                .iter()
+                .map(|g| game_row_of(g, &self.game_types))
+                .collect();
+            if game_rows != self.games {
+                if let Some(list) = dialog.list_mut(GAMES) {
+                    list.set_game_rows(game_rows.clone(), self.negi.clone(), now_tick);
+                    if let Some(sel) = room.selected_game {
+                        list.select_value(sel as i32);
+                    }
+                }
+                if let Some(c) = dialog.control_mut(GAMES) {
+                    c.item.dirty = true;
+                }
+                self.games = game_rows;
+            }
+            self.games_rev = Some(room.games_rev);
+        }
+
+        let chat_dirty = sync_chat_lines(
+            &mut self.chat_synced,
+            &mut self.chat_clear_rev,
+            room,
+            |op| {
+                if let Some(list) = dialog.list_mut(CHAT) {
+                    match op {
+                        ChatSyncOp::Clear => list.clear(),
+                        ChatSyncOp::Line(line) => append_chat_line(list, line),
+                    }
+                }
+            },
+        );
+        if chat_dirty && let Some(c) = dialog.control_mut(CHAT) {
+            c.item.dirty = true;
         }
 
         self.update_action_buttons(room, dialog);
@@ -740,6 +769,50 @@ fn game_row_of(g: &RoomGame, game_types: &[Vec<u8>]) -> GameRow {
     }
 }
 
+enum ChatSyncOp<'a> {
+    Clear,
+    Line(&'a RoomChatLine),
+}
+
+fn sync_chat_lines(
+    chat_synced: &mut u64,
+    chat_clear_rev: &mut u64,
+    room: &MetaserverRoom,
+    mut on_op: impl FnMut(ChatSyncOp<'_>),
+) -> bool {
+    let effective_seq = room.chat_seq.max(room.chat.len() as u64);
+    let mut dirty = false;
+
+    if room.chat_clear_rev != *chat_clear_rev || effective_seq < *chat_synced {
+        on_op(ChatSyncOp::Clear);
+        *chat_clear_rev = room.chat_clear_rev;
+        *chat_synced = effective_seq.saturating_sub(room.chat.len() as u64);
+        dirty = true;
+    }
+
+    if effective_seq > *chat_synced {
+        let delta = (effective_seq - *chat_synced) as usize;
+        let len = room.chat.len();
+        if delta > len {
+            if *chat_synced > 0 {
+                on_op(ChatSyncOp::Clear);
+            }
+            for line in &room.chat {
+                on_op(ChatSyncOp::Line(line));
+            }
+        } else {
+            let start = len - delta;
+            for line in room.chat.iter().skip(start) {
+                on_op(ChatSyncOp::Line(line));
+            }
+        }
+        *chat_synced = effective_seq;
+        dirty = true;
+    }
+
+    dirty
+}
+
 fn append_chat_line(list: &mut crate::controls::list::List, line: &RoomChatLine) {
     let color = [line.color[0], line.color[1], line.color[2]];
     let kind = match line.kind {
@@ -749,4 +822,77 @@ fn append_chat_line(list: &mut crate::controls::list::List, line: &RoomChatLine)
         RoomChatKind::ServerNotice | RoomChatKind::Motd | RoomChatKind::LocalCommand => 2,
     };
     list.add_chat_of_kind(kind, &line.sender_name.0, color, &line.text.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat_line(i: usize) -> RoomChatLine {
+        RoomChatLine {
+            kind: RoomChatKind::Chat,
+            sender_id: Some(101),
+            sender_name: Text(b"Alric".to_vec()),
+            color: [0; 4],
+            text: Text(format!("msg-{i}").into_bytes()),
+        }
+    }
+
+    #[test]
+    fn chat_sync_streams_past_512_line_ring_buffer_capacity() {
+        let mut room = MetaserverRoom::default();
+        let mut synced = 0u64;
+        let mut clear_rev = 0u64;
+        let mut rendered: Vec<Vec<u8>> = Vec::new();
+        let mut clears = 0usize;
+
+        for i in 0..600 {
+            room.push_chat(chat_line(i));
+            let dirty = sync_chat_lines(&mut synced, &mut clear_rev, &room, |op| match op {
+                ChatSyncOp::Clear => {
+                    clears += 1;
+                    rendered.clear();
+                }
+                ChatSyncOp::Line(line) => rendered.push(line.text.0.clone()),
+            });
+            assert!(dirty, "line {i} must trigger chat sync");
+        }
+
+        assert_eq!(clears, 0);
+        assert_eq!(room.chat.len(), 512);
+        assert_eq!(room.chat_seq, 600);
+        assert_eq!(rendered.len(), 600);
+        assert_eq!(rendered[0], b"msg-0");
+        assert_eq!(rendered[511], b"msg-511");
+        assert_eq!(rendered[512], b"msg-512");
+        assert_eq!(rendered[599], b"msg-599");
+
+        assert!(!sync_chat_lines(
+            &mut synced,
+            &mut clear_rev,
+            &room,
+            |op| match op {
+                ChatSyncOp::Clear => clears += 1,
+                ChatSyncOp::Line(line) => rendered.push(line.text.0.clone()),
+            }
+        ));
+        assert_eq!(rendered.len(), 600);
+
+        room.clear_chat();
+        room.push_chat(chat_line(600));
+        assert!(sync_chat_lines(
+            &mut synced,
+            &mut clear_rev,
+            &room,
+            |op| match op {
+                ChatSyncOp::Clear => {
+                    clears += 1;
+                    rendered.clear();
+                }
+                ChatSyncOp::Line(line) => rendered.push(line.text.0.clone()),
+            }
+        ));
+        assert_eq!(clears, 1);
+        assert_eq!(rendered, vec![b"msg-600".to_vec()]);
+    }
 }

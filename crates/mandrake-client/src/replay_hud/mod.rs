@@ -1,8 +1,13 @@
 pub mod cache;
+pub mod host;
 pub mod render;
 pub mod stats;
 
 pub use cache::{CHECKPOINT_STRIDE_TICKS, MAX_CHECKPOINTS, ReplayCheckpointCache};
+pub use host::{
+    AliveUnitTracker, ENEMY_TEAM_COLOR, FALLBACK_TEAM_COLORS, ReplayTheaterHost, SEEK_FRAME_BUDGET,
+    TrackedUnit, decode_mac_trimmed, fallback_team_color, rgb16_to_rgb8,
+};
 pub use render::ReplayHudRenderer;
 pub use stats::{KillFeedEntry, KillFeedLog, ReplayStatsSnapshot, TeamArmyRow};
 
@@ -431,10 +436,10 @@ mod tests {
         let make = |tick: u32, victim_id: u32, name: &str| KillFeedEntry {
             tick,
             victim_id,
-            victim_name: name.to_string(),
+            victim_name: std::sync::Arc::from(name),
             victim_team: 1,
             victim_color: [200, 40, 40],
-            killer_name: Some("Warrior".to_string()),
+            killer_name: Some(std::sync::Arc::from("Warrior")),
             killer_team: Some(0),
             killer_color: Some([40, 120, 220]),
             world_pos: Some([10.0, 2.0, 20.0]),
@@ -455,14 +460,14 @@ mod tests {
         let recent_at_450: Vec<&str> = log
             .recent_up_to(450, 2)
             .into_iter()
-            .map(|e| e.victim_name.as_str())
+            .map(|e| e.victim_name.as_ref())
             .collect();
         assert_eq!(recent_at_450, vec!["Thrall B", "Ghoul"]);
 
         let recent_after_rewind: Vec<&str> = log
             .recent_up_to(200, 5)
             .into_iter()
-            .map(|e| e.victim_name.as_str())
+            .map(|e| e.victim_name.as_ref())
             .collect();
         assert_eq!(recent_after_rewind, vec!["Thrall A"]);
     }

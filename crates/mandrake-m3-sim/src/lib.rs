@@ -759,7 +759,7 @@ impl M3Sim {
             wind_velocity: self.data.wind_velocity,
             particle_density_current: self.data.particle_density_current,
             alliances: self.data.alliances,
-            mesh_cells: self.data.mesh.mesh.cells.clone(),
+            mesh_cells: self.data.snapshot_mesh_cells(),
             mesh_markers: self.data.mesh.mesh.markers.clone(),
         }
     }
@@ -797,7 +797,7 @@ impl M3Sim {
         self.data.wind_velocity = cp.wind_velocity;
         self.data.particle_density_current = cp.particle_density_current;
         self.data.alliances = cp.alliances;
-        self.data.mesh.mesh.cells = cp.mesh_cells.clone();
+        self.data.restore_mesh_cells(&cp.mesh_cells);
         self.data.mesh.mesh.markers = cp.mesh_markers.clone();
 
         self.scenery_grid.sync(&self.objects, &self.data.skmd_defs);
@@ -841,7 +841,7 @@ pub struct M3SimCheckpoint {
     wind_velocity: [i16; 3],
     particle_density_current: u16,
     alliances: [u16; 16],
-    mesh_cells: Vec<mandrake_tag::Myth2Cell>,
+    mesh_cells: std::sync::Arc<Vec<mandrake_tag::Myth2Cell>>,
     mesh_markers: Vec<mandrake_tag::mesh::MarkerEntry>,
 }
 

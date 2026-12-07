@@ -462,6 +462,7 @@ impl MetaserverRecordingStream {
 mod native {
     use std::io::{self, Read, Write};
     use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
@@ -478,6 +479,8 @@ mod native {
 
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
     const POLL_SLEEP: Duration = Duration::from_millis(10);
+
+    type DialFn = Arc<dyn Fn(&str, u16, &AtomicBool) -> io::Result<TcpStream> + Send + Sync>;
 
     enum WorkerCommand {
         ConnectLogin {
@@ -544,6 +547,7 @@ mod native {
         cmd_tx: mpsc::Sender<WorkerCommand>,
         evt_rx: mpsc::Receiver<MetaserverSessionEvent>,
         waker: Arc<Mutex<Option<Waker>>>,
+        shutdown: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
         active: bool,
     }
@@ -556,18 +560,25 @@ mod native {
 
     impl MetaserverConnection {
         pub fn new() -> Self {
+            Self::with_dialer(Arc::new(connect_tcp))
+        }
+
+        fn with_dialer(dial: DialFn) -> Self {
             let (cmd_tx, cmd_rx) = mpsc::channel();
             let (evt_tx, evt_rx) = mpsc::channel();
             let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
             let worker_waker = waker.clone();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let worker_shutdown = shutdown.clone();
             let handle = thread::Builder::new()
                 .name("m2-metaserver".to_owned())
-                .spawn(move || worker_loop(cmd_rx, evt_tx, worker_waker))
+                .spawn(move || worker_loop(cmd_rx, evt_tx, worker_waker, worker_shutdown, dial))
                 .ok();
             Self {
                 cmd_tx,
                 evt_rx,
                 waker,
+                shutdown,
                 handle,
                 active: false,
             }
@@ -694,6 +705,7 @@ mod native {
 
     impl Drop for MetaserverConnection {
         fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Release);
             let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
@@ -701,11 +713,32 @@ mod native {
         }
     }
 
+    enum PendingConnectKind {
+        Login {
+            host: String,
+            port: u16,
+            config: LoginConfig,
+        },
+        Room {
+            host: String,
+            port: u16,
+        },
+    }
+
+    struct PendingConnect {
+        rx: mpsc::Receiver<io::Result<TcpStream>>,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+        kind: PendingConnectKind,
+    }
+
     struct WorkerState {
         epoch: Instant,
         client: Option<MetaserverClient>,
         stream: Option<TcpStream>,
+        pending_connect: Option<PendingConnect>,
         login_host: String,
+        dial: DialFn,
     }
 
     impl WorkerState {
@@ -746,14 +779,162 @@ mod native {
                 let _ = stream.shutdown(Shutdown::Both);
             }
         }
+
+        fn cancel_pending_connect(&mut self) {
+            if let Some(pending) = self.pending_connect.take() {
+                pending.cancel.store(true, Ordering::Release);
+            }
+        }
+
+        fn start_connect(&mut self, host: String, port: u16, kind: PendingConnectKind) {
+            self.cancel_pending_connect();
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let dial_cancel = cancel.clone();
+            let dial = self.dial.clone();
+            let dial_host = host;
+            let dial_tx = tx.clone();
+            let spawned = thread::Builder::new()
+                .name("m2-meta-dial".to_owned())
+                .spawn(move || {
+                    let result = (dial)(&dial_host, port, &dial_cancel);
+                    if dial_cancel.load(Ordering::Acquire) {
+                        if let Ok(stream) = result {
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
+                        return;
+                    }
+                    let _ = dial_tx.send(result);
+                });
+            if let Err(err) = spawned {
+                let _ = tx.send(Err(err));
+            }
+            self.pending_connect = Some(PendingConnect {
+                rx,
+                cancel,
+                deadline: Instant::now() + CONNECT_TIMEOUT,
+                kind,
+            });
+        }
+
+        fn poll_pending_connect(
+            &mut self,
+            evt_tx: &mpsc::Sender<MetaserverSessionEvent>,
+            waker: &Arc<Mutex<Option<Waker>>>,
+        ) {
+            let Some(pending) = self.pending_connect.as_ref() else {
+                return;
+            };
+            let result = match pending.rx.try_recv() {
+                Ok(res) => res,
+                Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "metaserver connect aborted",
+                )),
+                Err(mpsc::TryRecvError::Empty) => {
+                    if Instant::now() >= pending.deadline {
+                        pending.cancel.store(true, Ordering::Release);
+                        Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out connecting to metaserver",
+                        ))
+                    } else {
+                        return;
+                    }
+                }
+            };
+            let Some(pending) = self.pending_connect.take() else {
+                return;
+            };
+            let now_ms = self.now_ms();
+            match pending.kind {
+                PendingConnectKind::Login { host, port, config } => match result {
+                    Ok(stream) => {
+                        let client = MetaserverClient::new(config, now_ms);
+                        self.stream = Some(stream);
+                        self.client = Some(client);
+                        if let Err(err) = self.flush() {
+                            self.close_stream();
+                            self.client = None;
+                            emit(
+                                evt_tx,
+                                waker,
+                                MetaserverSessionEvent::TransportError {
+                                    message: Text(
+                                        format!("Metaserver send failed: {err}").into_bytes(),
+                                    ),
+                                    fatal: false,
+                                },
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        emit(
+                            evt_tx,
+                            waker,
+                            MetaserverSessionEvent::TransportError {
+                                message: Text(
+                                    format!("Unable to connect to {host}:{port}: {err}")
+                                        .into_bytes(),
+                                ),
+                                fatal: false,
+                            },
+                        );
+                    }
+                },
+                PendingConnectKind::Room { host, port } => match result {
+                    Ok(stream) => {
+                        self.stream = Some(stream);
+                        if let Err(err) = self.flush() {
+                            self.close_stream();
+                            if let Some(client) = self.client.as_mut() {
+                                let ev = client.connection_lost();
+                                emit(evt_tx, waker, MetaserverSessionEvent::Wire(ev));
+                            }
+                            self.client = None;
+                            emit(
+                                evt_tx,
+                                waker,
+                                MetaserverSessionEvent::TransportError {
+                                    message: Text(
+                                        format!("Room handshake failed: {err}").into_bytes(),
+                                    ),
+                                    fatal: false,
+                                },
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.client = None;
+                        emit(
+                            evt_tx,
+                            waker,
+                            MetaserverSessionEvent::TransportError {
+                                message: Text(
+                                    format!("Unable to connect to room {host}:{port}: {err}")
+                                        .into_bytes(),
+                                ),
+                                fatal: false,
+                            },
+                        );
+                    }
+                },
+            }
+        }
     }
 
-    fn connect_tcp(host: &str, port: u16) -> io::Result<TcpStream> {
+    fn connect_tcp(host: &str, port: u16, cancel: &AtomicBool) -> io::Result<TcpStream> {
         let trimmed = host.trim();
         if trimmed.is_empty() || port == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Metaserver address is not configured.",
+            ));
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "metaserver connect cancelled",
             ));
         }
         let addrs: Vec<_> = (trimmed, port).to_socket_addrs()?.collect();
@@ -763,10 +944,32 @@ mod native {
                 format!("Could not resolve metaserver host {trimmed}:{port}"),
             ));
         }
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
         let mut last_err = None;
         for addr in addrs {
-            match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "metaserver connect cancelled",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                last_err = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("Timed out connecting to {trimmed}:{port}"),
+                ));
+                break;
+            }
+            match TcpStream::connect_timeout(&addr, remaining) {
                 Ok(stream) => {
+                    if cancel.load(Ordering::Acquire) {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "metaserver connect cancelled",
+                        ));
+                    }
                     let _ = stream.set_nodelay(true);
                     stream.set_nonblocking(true)?;
                     return Ok(stream);
@@ -804,6 +1007,7 @@ mod native {
         let now_ms = st.now_ms();
         match cmd {
             WorkerCommand::Shutdown => {
+                st.cancel_pending_connect();
                 if let Some(client) = st.client.as_mut() {
                     client.logout(now_ms);
                 }
@@ -813,6 +1017,7 @@ mod native {
                 return false;
             }
             WorkerCommand::Disconnect => {
+                st.cancel_pending_connect();
                 if let Some(client) = st.client.as_mut() {
                     client.logout(now_ms);
                 }
@@ -821,45 +1026,18 @@ mod native {
                 st.client = None;
             }
             WorkerCommand::ConnectLogin { host, port, config } => {
+                st.cancel_pending_connect();
                 st.close_stream();
                 st.client = None;
                 st.login_host = host.clone();
-                match connect_tcp(&host, port) {
-                    Ok(stream) => {
-                        let client = MetaserverClient::new(config, now_ms);
-                        st.stream = Some(stream);
-                        st.client = Some(client);
-                        if let Err(err) = st.flush() {
-                            st.close_stream();
-                            st.client = None;
-                            emit(
-                                evt_tx,
-                                waker,
-                                MetaserverSessionEvent::TransportError {
-                                    message: Text(
-                                        format!("Metaserver send failed: {err}").into_bytes(),
-                                    ),
-                                    fatal: false,
-                                },
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        emit(
-                            evt_tx,
-                            waker,
-                            MetaserverSessionEvent::TransportError {
-                                message: Text(
-                                    format!("Unable to connect to {host}:{port}: {err}")
-                                        .into_bytes(),
-                                ),
-                                fatal: false,
-                            },
-                        );
-                    }
-                }
+                st.start_connect(
+                    host.clone(),
+                    port,
+                    PendingConnectKind::Login { host, port, config },
+                );
             }
             WorkerCommand::ConnectRoom(target) => {
+                st.cancel_pending_connect();
                 st.flush_best_effort();
                 st.close_stream();
                 let host = if target.host.trim().is_empty() {
@@ -885,46 +1063,14 @@ mod native {
                     );
                     return true;
                 }
-                match connect_tcp(&host, target.port) {
-                    Ok(stream) => {
-                        st.stream = Some(stream);
-                        if let Err(err) = st.flush() {
-                            st.close_stream();
-                            if let Some(client) = st.client.as_mut() {
-                                let ev = client.connection_lost();
-                                emit(evt_tx, waker, MetaserverSessionEvent::Wire(ev));
-                            }
-                            st.client = None;
-                            emit(
-                                evt_tx,
-                                waker,
-                                MetaserverSessionEvent::TransportError {
-                                    message: Text(
-                                        format!("Room handshake failed: {err}").into_bytes(),
-                                    ),
-                                    fatal: false,
-                                },
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        st.client = None;
-                        emit(
-                            evt_tx,
-                            waker,
-                            MetaserverSessionEvent::TransportError {
-                                message: Text(
-                                    format!(
-                                        "Unable to connect to room {host}:{}: {err}",
-                                        target.port
-                                    )
-                                    .into_bytes(),
-                                ),
-                                fatal: false,
-                            },
-                        );
-                    }
-                }
+                st.start_connect(
+                    host.clone(),
+                    target.port,
+                    PendingConnectKind::Room {
+                        host,
+                        port: target.port,
+                    },
+                );
             }
             WorkerCommand::SendChangeRoom(room_id) => {
                 if let Some(client) = st.client.as_mut() {
@@ -1071,17 +1217,26 @@ mod native {
         cmd_rx: mpsc::Receiver<WorkerCommand>,
         evt_tx: mpsc::Sender<MetaserverSessionEvent>,
         waker: Arc<Mutex<Option<Waker>>>,
+        shutdown: Arc<AtomicBool>,
+        dial: DialFn,
     ) {
         let mut st = WorkerState {
             epoch: Instant::now(),
             client: None,
             stream: None,
+            pending_connect: None,
             login_host: String::new(),
+            dial,
         };
         let mut read_buf = [0u8; 4096];
 
         loop {
-            if st.stream.is_none() {
+            if shutdown.load(Ordering::Acquire) {
+                st.cancel_pending_connect();
+                st.close_stream();
+                break;
+            }
+            if st.stream.is_none() && st.pending_connect.is_none() {
                 let Ok(cmd) = cmd_rx.recv() else {
                     break;
                 };
@@ -1111,6 +1266,14 @@ mod native {
                     Err(mpsc::TryRecvError::Disconnected) => return,
                 }
             }
+
+            if shutdown.load(Ordering::Acquire) {
+                st.cancel_pending_connect();
+                st.close_stream();
+                break;
+            }
+
+            st.poll_pending_connect(&evt_tx, &waker);
 
             if st.stream.is_none() || st.client.is_none() {
                 continue;
@@ -1189,6 +1352,113 @@ mod native {
                     st.client = None;
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn sample_login_config() -> LoginConfig {
+            LoginConfig {
+                login_host: "192.0.2.1".to_owned(),
+                login_port: 6321,
+                login: b"player".to_vec(),
+                password: b"secret".to_vec(),
+                guest: false,
+                update_appearance: false,
+                player_data: mandrake_net::metaserver::wire::MetaserverPlayerData {
+                    icon_index: 0,
+                    caste_index: 0,
+                    in_game: 0,
+                    colors: [0; 8],
+                    unused_14: 0,
+                    version: 0,
+                    build: 471,
+                    unused_1a: [0; 6],
+                    name: b"player".to_vec(),
+                    team_name: Vec::new(),
+                },
+                language: 0,
+            }
+        }
+
+        #[test]
+        fn drop_aborts_stalled_connect_promptly() {
+            let (started_tx, started_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let saw_cancel = Arc::new(AtomicBool::new(false));
+            let saw_cancel_d = saw_cancel.clone();
+
+            let mut conn = MetaserverConnection::with_dialer(Arc::new(move |_, _, cancel| {
+                let _ = started_tx.send(());
+                let rx = release_rx.lock().unwrap();
+                let _ = rx.recv_timeout(Duration::from_secs(30));
+                saw_cancel_d.store(cancel.load(Ordering::Acquire), Ordering::Release);
+                Err(io::Error::new(io::ErrorKind::TimedOut, "stalled"))
+            }));
+
+            conn.send_request(MetaserverRequest::ConnectLogin {
+                host: "192.0.2.1".to_owned(),
+                port: 6321,
+                config: sample_login_config(),
+            });
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("dialer should start");
+
+            let drop_started = Instant::now();
+            drop(conn);
+            let elapsed = drop_started.elapsed();
+            let _ = release_tx.send(());
+
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "MetaserverConnection::drop blocked for {elapsed:?}"
+            );
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !saw_cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(saw_cancel.load(Ordering::Acquire));
+        }
+
+        #[test]
+        fn disconnect_cancels_in_flight_connect_without_stale_error() {
+            let (started_tx, started_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let saw_cancel = Arc::new(AtomicBool::new(false));
+            let saw_cancel_d = saw_cancel.clone();
+
+            let mut conn = MetaserverConnection::with_dialer(Arc::new(move |_, _, cancel| {
+                let _ = started_tx.send(());
+                let rx = release_rx.lock().unwrap();
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+                saw_cancel_d.store(cancel.load(Ordering::Acquire), Ordering::Release);
+                Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"))
+            }));
+
+            conn.send_request(MetaserverRequest::ConnectLogin {
+                host: "192.0.2.1".to_owned(),
+                port: 6321,
+                config: sample_login_config(),
+            });
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("dialer should start");
+
+            conn.send_request(MetaserverRequest::Disconnect);
+            thread::sleep(Duration::from_millis(40));
+            let _ = release_tx.send(());
+            thread::sleep(Duration::from_millis(40));
+
+            assert!(saw_cancel.load(Ordering::Acquire));
+            assert!(
+                conn.poll().is_empty(),
+                "cancelled connect must not emit stale TransportError"
+            );
         }
     }
 }

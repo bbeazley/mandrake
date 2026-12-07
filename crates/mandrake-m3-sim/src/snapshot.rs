@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -1192,7 +1192,7 @@ impl M3Sim {
         }
     }
 
-    fn is_solo_game(&self) -> bool {
+    pub(crate) fn is_solo_game(&self) -> bool {
         if self.is_network_game() {
             return (self.data.film.header.game_options_flags
                 & mandrake_common::game_options::COOPERATIVE)
@@ -1202,23 +1202,7 @@ impl M3Sim {
             || (self.data.film.header.mode == 0 && self.data.film.header.players.is_empty())
     }
 
-    fn flag_10_unit_tags(&self) -> HashSet<FourCC> {
-        self.data
-            .mesh
-            .mesh
-            .palettes
-            .iter()
-            .filter(|p| p.marker_type == 3 && (p.flags & 0x10) != 0)
-            .map(|p| p.tag_id)
-            .collect()
-    }
-
-    fn monster_player_owned(
-        &self,
-        m: &crate::setup::M3Monster,
-        is_solo: bool,
-        flag_10_units: &HashSet<FourCC>,
-    ) -> bool {
+    pub(crate) fn monster_player_owned(&self, m: &crate::setup::M3Monster, is_solo: bool) -> bool {
         if m.team < 0 {
             return false;
         }
@@ -1243,7 +1227,7 @@ impl M3Sim {
                         (true, all_unco && (p.flags & 0x1) != 0)
                     })
                     == (true, true);
-            if palette_uncontrollable && !flag_10_units.contains(&m.unit_tag) {
+            if palette_uncontrollable && !self.data.flag_10_units.contains(&m.unit_tag) {
                 return false;
             }
         }
@@ -1254,7 +1238,6 @@ impl M3Sim {
         let mut by_team: BTreeMap<i16, M3TeamCarnageRow> = BTreeMap::new();
         let mut units = Vec::with_capacity(self.monsters.len());
         let is_solo = self.is_solo_game();
-        let flag_10_units = self.flag_10_unit_tags();
 
         for (mi, m) in self.monsters.iter().enumerate() {
             if m.identifier == 0 {
@@ -1265,7 +1248,7 @@ impl M3Sim {
             let hidden_in_report = mons_def.is_some_and(|d| {
                 (d.flags & crate::data::MONS_DEF_FLAG_CANNOT_BE_AUTOTARGETED) != 0
             });
-            let player_owned = self.monster_player_owned(m, is_solo, &flag_10_units);
+            let player_owned = self.monster_player_owned(m, is_solo);
             let counted_as_survivor_pool = player_owned && !matches!(monster_class, 5 | 6);
 
             let entry = by_team.entry(m.team).or_insert_with(|| M3TeamCarnageRow {
@@ -1326,14 +1309,13 @@ impl M3Sim {
 
     pub fn non_ambient_survivors(&self, team: i16) -> u32 {
         let is_solo = self.is_solo_game();
-        let flag_10_units = self.flag_10_unit_tags();
         self.monsters
             .iter()
             .filter(|m| {
                 m.identifier != 0
                     && m.alive
                     && m.team == team
-                    && self.monster_player_owned(m, is_solo, &flag_10_units)
+                    && self.monster_player_owned(m, is_solo)
                     && !self
                         .data
                         .monster_defs

@@ -53,8 +53,8 @@ pub use point_shadow::{
     MAX_SHADOWED_POINT_LIGHTS, POINT_SHADOW_ATLAS_HEIGHT, POINT_SHADOW_ATLAS_WIDTH,
     POINT_SHADOW_FACE_SIZE, POINT_SHADOW_FACES, POINT_SHADOW_NO_SLOT, POINT_SHADOW_TAN_HALF_X,
     POINT_SHADOW_TAN_HALF_Y, POINT_SHADOW_Z_NEAR, PointLightShadowAtlas, PointLightShadowUniforms,
-    PointShadowFaceUniforms, PointShadowLight, SelectedPointShadow, SelectedPointShadows,
-    face_view_proj, scene_uniform_bind_group_layout, select_shadowed_lights,
+    PointShadowFaceUniforms, PointShadowLight, PointShadowPipelines, SelectedPointShadow,
+    SelectedPointShadows, face_view_proj, scene_uniform_bind_group_layout, select_shadowed_lights,
 };
 pub use reflection_edge::ReflectionEdge;
 pub use scene_scale::{SceneScaleTarget, is_native_scale, scaled_dimensions};

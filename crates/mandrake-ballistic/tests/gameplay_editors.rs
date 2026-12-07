@@ -486,29 +486,29 @@ fn projectile_group_editor_parts_ops_and_undo_redo() {
         g.parts[1].count_min = 5;
     });
     assert!(ed.move_part_up(1));
-    assert_eq!(ed.group.parts[0].projectile_tag, Some(fc(b"p002")));
-    assert_eq!(ed.group.parts[1].projectile_tag, Some(fc(b"p001")));
+    assert_eq!(ed.value.parts[0].projectile_tag, Some(fc(b"p002")));
+    assert_eq!(ed.value.parts[1].projectile_tag, Some(fc(b"p001")));
 
     assert!(ed.move_part_down(0));
-    assert_eq!(ed.group.parts[0].projectile_tag, Some(fc(b"p001")));
-    assert_eq!(ed.group.parts[1].projectile_tag, Some(fc(b"p002")));
+    assert_eq!(ed.value.parts[0].projectile_tag, Some(fc(b"p001")));
+    assert_eq!(ed.value.parts[1].projectile_tag, Some(fc(b"p002")));
 
     let two_parts_bytes = ed.to_bytes();
     assert_eq!(two_parts_bytes[0x1e], 0x42);
 
     assert!(ed.remove_part(0));
-    assert_eq!(ed.group.parts.len(), 1);
-    assert_eq!(ed.group.parts[0].projectile_tag, Some(fc(b"p002")));
+    assert_eq!(ed.value.parts.len(), 1);
+    assert_eq!(ed.value.parts[0].projectile_tag, Some(fc(b"p002")));
 
     assert!(ed.undo());
     assert_eq!(ed.to_bytes(), two_parts_bytes);
     assert!(ed.redo());
-    assert_eq!(ed.group.parts.len(), 1);
+    assert_eq!(ed.value.parts.len(), 1);
 
-    while ed.group.parts.len() < M3EditableProjectileGroupTag::MAX_PARTS {
+    while ed.value.parts.len() < M3EditableProjectileGroupTag::MAX_PARTS {
         assert!(ed.add_part());
     }
-    assert_eq!(ed.group.parts.len(), 15);
+    assert_eq!(ed.value.parts.len(), 15);
     assert!(!ed.add_part());
     assert!(!ed.duplicate_part(0));
 
@@ -991,4 +991,229 @@ fn capture_gameplay_editor_screenshots_when_requested() {
             );
         }
     }
+}
+
+#[test]
+fn damage_type_options_match_authoritative_m3_ids() {
+    use mandrake_ballistic::tag_editors::gameplay_editors::DAMAGE_TYPE_OPTIONS;
+    use mandrake_tag::m3::M3_DAMAGE_TYPES;
+
+    assert_eq!(DAMAGE_TYPE_OPTIONS, M3_DAMAGE_TYPES);
+    let label_of = |id: i16| {
+        DAMAGE_TYPE_OPTIONS
+            .iter()
+            .find(|&&(k, _)| k == id)
+            .map(|&(_, label)| label)
+    };
+    assert_eq!(label_of(0), Some("Explosion (0)"));
+    assert_eq!(label_of(1), Some("Magic (1)"));
+    assert_eq!(label_of(2), Some("Holding (2)"));
+    assert_eq!(label_of(3), Some("Healing (M3) (3)"));
+    assert_eq!(label_of(6), Some("Stoning (6)"));
+    assert_eq!(label_of(8), Some("Lightning (8)"));
+    assert_eq!(label_of(10), Some("Healing (10)"));
+    assert_eq!(label_of(11), Some("Dream (11)"));
+    assert_eq!(label_of(12), Some("Tain (12)"));
+}
+
+#[test]
+fn tag_editor_undo_coalesces_continuous_edits_and_clears_dirty_on_saved() {
+    use mandrake_ballistic::tag_editors::{GlliEditorState, TextEditorState};
+    use mandrake_tag::m3::M3TextTag;
+
+    let ctx = egui::Context::default();
+    let mut undo = TagEditUndo::<i32>::default();
+    let widget_id = egui::Id::unique("drag_coalesce_test");
+
+    let mut val = 10i32;
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0));
+    let drag_start = Pos2::new(60.0, 40.0);
+
+    let mut run_drag_step = |time: f64, events: Vec<Event>, next_val: i32| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let rect = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(100.0, 40.0));
+                let resp = ui.interact(rect, widget_id, egui::Sense::drag());
+                let before = val;
+                if resp.dragged() {
+                    val = next_val;
+                }
+                undo.record_with_ui(ui.ctx(), before, &val);
+            },
+        );
+        out.textures_delta.clear();
+    };
+
+    run_drag_step(0.0, Vec::new(), 10);
+    run_drag_step(
+        0.02,
+        vec![
+            Event::PointerMoved(drag_start),
+            Event::PointerButton {
+                pos: drag_start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        10,
+    );
+    for step in 1..=20 {
+        run_drag_step(
+            0.02 + step as f64 * 0.016,
+            vec![Event::PointerMoved(Pos2::new(
+                drag_start.x + step as f32 * 2.0,
+                drag_start.y,
+            ))],
+            10 + step,
+        );
+    }
+    run_drag_step(
+        0.5,
+        vec![Event::PointerButton {
+            pos: Pos2::new(drag_start.x + 40.0, drag_start.y),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        30,
+    );
+
+    assert_eq!(val, 30);
+    assert_eq!(
+        undo.undo_len(),
+        1,
+        "20-frame continuous drag must coalesce into a single undo entry"
+    );
+    assert!(undo.undo(&mut val));
+    assert_eq!(val, 10);
+
+    let glli_bytes = default_payload_for_group(fc(b"glli"), "glli").expect("default glli");
+    let mut glli_ed = GlliEditorState::from_bytes(&glli_bytes).expect("glli editor");
+    let orig_glli = glli_ed.value.clone();
+    glli_ed.value.colors[0][0] = 12345;
+    glli_ed.record_discrete(orig_glli);
+    assert!(glli_ed.undo());
+    assert!(
+        !glli_ed.dirty,
+        "undoing back to saved state must clear dirty on GlliEditorState"
+    );
+    assert!(glli_ed.redo());
+    assert!(glli_ed.dirty);
+    glli_ed.mark_clean();
+    assert!(!glli_ed.dirty);
+
+    let text_bytes = M3TextTag {
+        text: "initial".to_owned(),
+    }
+    .to_bytes();
+    let mut text_ed = TextEditorState::from_bytes(&text_bytes, false);
+    let orig_text = text_ed.value.clone();
+    text_ed.value.push_str(" edited");
+    text_ed.record_discrete(orig_text);
+    assert!(text_ed.undo());
+    assert!(
+        !text_ed.dirty,
+        "undoing back to saved state must clear dirty on TextEditorState"
+    );
+}
+
+#[test]
+fn edit_menu_undo_redo_dispatches_to_active_tag_editor() {
+    let ctx = egui::Context::default();
+    BallisticApp::configure_style(&ctx);
+    let mut app = BallisticApp::new_with_wgpu(None, None, None);
+    let keys = populate_sample_project(&mut app);
+    let unit_key = keys[0];
+
+    app.open_tab(&ctx, unit_key);
+    let _ = run_frame(&ctx, &mut app, 0.0, Vec::new());
+    let original_bytes = app.tag_editor(unit_key).unwrap().serialize_bytes().unwrap();
+    if let Some(TagEditorSession::Unit(ed)) = app.tag_editor_mut(unit_key) {
+        ed.apply_edit(|u| u.flags = 0x1234_5678);
+    }
+    let edited_bytes = app.tag_editor(unit_key).unwrap().serialize_bytes().unwrap();
+    assert_ne!(original_bytes, edited_bytes);
+
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<Pos2> {
+        fn visit(shape: &egui::Shape, needle: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| visit(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| visit(&cs.shape, needle))
+    }
+
+    let click_at = |ctx: &egui::Context, app: &mut BallisticApp, t: &mut f64, pos: Pos2| {
+        let _ = run_frame(
+            ctx,
+            app,
+            *t,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        *t += 0.05;
+        let out = run_frame(
+            ctx,
+            app,
+            *t,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        *t += 0.05;
+        out
+    };
+
+    let mut t = 0.1;
+    let base_out = run_frame(&ctx, &mut app, t, Vec::new());
+    t += 0.05;
+    let edit_pos = find_text_center(&base_out.shapes, "Edit").expect("find Edit menu button");
+    let _ = click_at(&ctx, &mut app, &mut t, edit_pos);
+    let menu_out = run_frame(&ctx, &mut app, t, Vec::new());
+    t += 0.05;
+    let undo_pos = find_text_center(&menu_out.shapes, "Undo  (Ctrl+Z)").expect("find Edit -> Undo");
+    let _ = click_at(&ctx, &mut app, &mut t, undo_pos);
+    assert_eq!(
+        app.tag_editor(unit_key).unwrap().serialize_bytes().unwrap(),
+        original_bytes,
+        "Edit -> Undo menu must undo active tag editor"
+    );
+    assert!(!app.tag_editor(unit_key).unwrap().is_dirty());
+
+    let _ = click_at(&ctx, &mut app, &mut t, edit_pos);
+    let menu_out2 = run_frame(&ctx, &mut app, t, Vec::new());
+    t += 0.05;
+    let redo_pos =
+        find_text_center(&menu_out2.shapes, "Redo  (Ctrl+Y)").expect("find Edit -> Redo");
+    let _ = click_at(&ctx, &mut app, &mut t, redo_pos);
+    assert_eq!(
+        app.tag_editor(unit_key).unwrap().serialize_bytes().unwrap(),
+        edited_bytes,
+        "Edit -> Redo menu must redo active tag editor"
+    );
+    assert!(app.tag_editor(unit_key).unwrap().is_dirty());
 }

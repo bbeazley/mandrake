@@ -221,6 +221,12 @@ impl M3FrameBudget {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum M3SceneJumpReset {
+    ForwardVfx,
+    RewindAll,
+}
+
 pub(super) struct M3WindowApp {
     pub(super) args: Args,
     pub(super) map: M3Map,
@@ -233,7 +239,7 @@ pub(super) struct M3WindowApp {
     pub(super) replay_theater:
         Option<crate::replay_hud::ReplayTheater<mandrake_m3_sim::M3SimCheckpoint>>,
     pub(super) replay_tracker: super::replay_theater::M3ReplayTracker,
-    pub(super) pending_scene_rewind_reset: bool,
+    pub(super) pending_scene_jump_reset: Option<M3SceneJumpReset>,
     pub(super) recording: Option<M3LiveRecorder>,
     pub(super) managed_by_menus: bool,
     pub(super) pending_menu_overlay: Option<M3OverlayRequest>,
@@ -457,7 +463,7 @@ impl M3WindowApp {
             is_replay,
             replay_theater,
             replay_tracker: super::replay_theater::M3ReplayTracker::default(),
-            pending_scene_rewind_reset: false,
+            pending_scene_jump_reset: None,
             recording,
             managed_by_menus: false,
             pending_menu_overlay: None,
@@ -661,7 +667,7 @@ impl M3WindowApp {
             is_replay: false,
             replay_theater: None,
             replay_tracker: super::replay_theater::M3ReplayTracker::default(),
-            pending_scene_rewind_reset: false,
+            pending_scene_jump_reset: None,
             recording: None,
             managed_by_menus: false,
             pending_menu_overlay: None,
@@ -2156,8 +2162,10 @@ impl FrameScene for M3WindowApp {
             built
         });
 
-        if std::mem::take(&mut self.pending_scene_rewind_reset) {
-            scene.reset_for_rewind(frame.queue, &self.map);
+        match self.pending_scene_jump_reset.take() {
+            Some(M3SceneJumpReset::RewindAll) => scene.reset_for_rewind(frame.queue, &self.map),
+            Some(M3SceneJumpReset::ForwardVfx) => scene.reset_transient_vfx(),
+            None => {}
         }
         if !self.pending_blood_marks.is_empty() || !self.pending_ground_stains.is_empty() {
             scene.paint_stains(

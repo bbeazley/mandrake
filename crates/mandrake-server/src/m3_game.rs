@@ -6,19 +6,50 @@ use mandrake_common::FourCC;
 use mandrake_common::game_options::{CARRY_VETERANS, COOPERATIVE, VETERANS};
 use mandrake_m3_sim::net_game::NetGame;
 use mandrake_m3_sim::{M3GameOutcomeKind, M3Sim};
-use mandrake_net::endpoint::{Endpoint, Event, HostEvent};
-use mandrake_net::game_description::GameDescription;
+use mandrake_net::endpoint::{Endpoint, Event};
+use mandrake_net::game_description::{GameDescription, Plugin};
 use mandrake_net::game_kind::GameKind;
-use mandrake_net::ours::Ours;
 use mandrake_net::player_data::until_nul;
 use mandrake_rec::m3::{M3Recording, M3RecordingHeader};
 use mandrake_rec::{CommandPacket, TickCommands};
-use mandrake_session::net_game::{NetLoop, NetNews, NetSim, PollClock, log_host_event};
+use mandrake_session::net_game::NetNews;
 use mandrake_tag::TagArchive;
+use mandrake_tag::m3::M3PluginInfo;
 use tracing::{info, warn};
 
-use crate::game::{FRAME, GameResult, Next, Postgame, Server, alone, log_event, run_postgame};
+use crate::game::{GameResult, Next, Server};
+use crate::match_loop::{
+    DedicatedGameDriver, MatchNet, NetQueue, RestartState, SyncSummary, run_match_loop,
+};
 use crate::owner::Owner;
+
+fn validate_m3_plugin_checksums(
+    requested: &[Plugin],
+    names: &[String],
+    installed: &[M3PluginInfo],
+) -> Result<(), String> {
+    let mut missing = Vec::new();
+    let mut mismatched = Vec::new();
+    for (req, name) in requested.iter().zip(names) {
+        let Some(found) = installed.iter().find(|p| p.matches_name(name)) else {
+            missing.push(name.clone());
+            continue;
+        };
+        let actual = u32::from_be_bytes(found.header.checksum);
+        if req.checksum != 0 && actual != req.checksum {
+            mismatched.push(format!("{name} ({:#010x})", req.checksum));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!("the plugins {missing:?} aren't on the server"));
+    }
+    if !mismatched.is_empty() {
+        return Err(format!(
+            "the server's plugins {mismatched:?} have other checksums"
+        ));
+    }
+    Ok(())
+}
 
 pub(crate) fn check_description_with_name(
     game_dir: &Path,
@@ -52,22 +83,7 @@ pub(crate) fn check_description_with_name(
     }
     if !plugins.0.is_empty() {
         let installed = mandrake_tag::m3::m3_installed_plugins(game_dir);
-        let mismatched: Vec<String> = plugins
-            .0
-            .iter()
-            .zip(&names)
-            .filter_map(|(req, name)| {
-                let found = installed.iter().find(|p| p.matches_name(name))?;
-                let actual = u32::from_be_bytes(found.header.checksum);
-                (req.checksum != 0 && actual != req.checksum)
-                    .then(|| format!("{name} ({:#010x})", req.checksum))
-            })
-            .collect();
-        if !mismatched.is_empty() {
-            return Err(format!(
-                "the server's plugins {mismatched:?} have other checksums"
-            ));
-        }
+        validate_m3_plugin_checksums(&plugins.0, &names, &installed)?;
     }
     let archive = mandrake_tag::m3::open_m3_tag_files(game_dir, &files, false)
         .map_err(|e| format!("cannot open Myth III tags: {e}"))?;
@@ -120,87 +136,126 @@ pub fn film(
         .map_err(|e| anyhow!("encode Myth III film: {e}"))
 }
 
-struct Incoming<'a> {
-    net: &'a mut NetGame,
-    tick: u32,
-}
+impl NetQueue for NetGame {
+    fn horizon(&self) -> u32 {
+        self.horizon
+    }
 
-impl NetSim for Incoming<'_> {
-    fn current_tick(&self) -> u32 {
-        self.tick
-    }
-    fn net_horizon(&self) -> Option<u32> {
-        Some(self.net.horizon)
-    }
     fn queue_incoming_command(&mut self, packet: CommandPacket) {
-        self.net.queue_incoming_command(packet);
+        NetGame::queue_incoming_command(self, packet);
     }
+
     fn take_outgoing_commands(&mut self) -> Vec<CommandPacket> {
-        self.net.take_outgoing_commands()
-    }
-    fn update_head(&mut self, _filling: bool) {}
-    fn net_game_speed(&self) -> Option<i16> {
-        None
-    }
-    fn ticks_stopped(&self) -> bool {
-        false
-    }
-    fn net_body_may_run(&mut self) -> bool {
-        true
+        NetGame::take_outgoing_commands(self)
     }
 }
 
-fn poll_into(
-    core: &mut NetLoop,
-    net: &mut NetGame,
-    tick: u32,
-    host_events: &mut Vec<HostEvent>,
-) -> (NetNews, Vec<Event>) {
-    let mut sim = Incoming { net, tick };
-    let (news, events) = core.poll_events(Some(&mut sim), |_| {});
-    if let Some(host) = core.endpoint.as_host_mut() {
-        host_events.extend(host.take_events());
-    }
-    core.end_poll(Some(&mut sim));
-    core.send_outgoing(&mut sim, Vec::new(), |_| {});
-    (news, events)
-}
-
-struct M3Net {
-    core: NetLoop,
+struct M3Driver {
+    sim: M3Sim,
     net: NetGame,
-    host_events: Vec<HostEvent>,
+    archive: TagArchive,
+    game: M3RecordingHeader,
+    names: Vec<String>,
+    next_mesh: Option<(FourCC, Vec<u8>)>,
 }
 
-impl M3Net {
-    fn host(&mut self) -> &mut mandrake_net::endpoint::Host {
-        self.core.endpoint.as_host_mut().expect("a host")
+impl DedicatedGameDriver for M3Driver {
+    fn game_label(&self) -> &'static str {
+        "Myth III"
     }
 
-    fn poll(&mut self, tick: u32) -> NetNews {
-        let (news, events) = poll_into(&mut self.core, &mut self.net, tick, &mut self.host_events);
-        log_events(&events);
-        news
-    }
-}
-
-struct M3Postgame<'a> {
-    play: &'a mut M3Net,
-    tick: u32,
-}
-
-impl Postgame for M3Postgame<'_> {
-    fn poll(&mut self) -> Vec<HostEvent> {
-        self.play.poll(self.tick);
-        std::mem::take(&mut self.play.host_events)
+    fn tick(&self) -> u32 {
+        self.sim.tick
     }
 
-    fn endpoint(&self) -> &Endpoint {
-        &self.play.core.endpoint
+    fn game_over(&self) -> bool {
+        self.sim.game_over()
     }
 
-    fn endpoint_mut(&mut self) -> &mut Endpoint {
-        &mut self.play.core.endpoint
+    fn step_frame(
+        &mut self,
+        net: &mut MatchNet,
+        polls: i16,
+    ) -> Result<Option<(NetNews, Vec<Event>)>, String> {
+        let tick = self.sim.tick;
+        let mut seen = None;
+        self.net
+            .frame(&mut self.sim, polls, false, |q| {
+                seen = Some(net.poll_queue(q, tick));
+            })
+            .map_err(|stop| stop.to_string())?;
+        Ok(seen)
+    }
+
+    fn poll(&mut self, net: &mut MatchNet) -> NetNews {
+        net.poll_and_log(&mut self.net, self.sim.tick)
+    }
+
+    fn on_tick_advanced(&mut self) {
+        for drop in self.sim.take_drop_events() {
+            info!(
+                "game: tick {}: DROP_PLAYER {} ({})",
+                drop.tick,
+                drop.player,
+                self.names
+                    .get(usize::from(drop.player))
+                    .map_or("", String::as_str)
+            );
+        }
+        for chat in self.net.take_chats() {
+            info!("game: tick {}: chat from player {}", chat.tick, chat.player);
+        }
+        let _ = self.net.take_sketches();
+        let _ = self.sim.take_alliance_events();
+        let _ = self.sim.take_owner_changes();
+    }
+
+    fn on_match_end(&mut self, server: &mut Server, game_over: bool) -> Option<PathBuf> {
+        if game_over {
+            let cooperative = (self.game.game_options_flags & COOPERATIVE) != 0;
+            if cooperative {
+                let victory = self
+                    .sim
+                    .map_actions
+                    .game_outcome
+                    .is_some_and(|o| o.kind == M3GameOutcomeKind::Victory);
+                server.m3_veterans = self.sim.map_end_veterans(victory);
+                if victory {
+                    self.next_mesh = next_level_with_name(&self.archive, self.game.mesh_tag_id);
+                }
+            } else {
+                server.m3_veterans = self.sim.build_veterans();
+            }
+            info!("game: {} veterans kept", server.m3_veterans.len());
+        } else {
+            server.m3_veterans.clear();
+        }
+        server.write_m3_film(&self.game, &self.net.recorded, self.sim.tick)
+    }
+
+    fn sync_summary(&self) -> SyncSummary {
+        SyncSummary {
+            syncs_checked: self.net.syncs_checked,
+            out_of_sync: self
+                .net
+                .out_of_sync
+                .iter()
+                .map(|o| (o.tick, o.line_text()))
+                .collect(),
+        }
+    }
+
+    fn save_sync_counter(&self, server: &mut Server) {
+        server.m3_sync_counter = self.net.sync_counter();
+    }
+
+    fn prepare_restart(&mut self, server: &Server) -> RestartState {
+        let table: Vec<mandrake_rec::header::MonsterInitializer> =
+            server.m3_veterans.iter().cloned().map(Into::into).collect();
+        RestartState {
+            next_mesh: self.next_mesh.take().map(|(mesh, name)| (mesh, Some(name))),
+            vets: mandrake_rec::writer::initializer_block(&table),
+        }
     }
 }
 
@@ -212,12 +267,8 @@ impl Server {
         mut game: M3RecordingHeader,
         owner: &mut Owner,
     ) -> anyhow::Result<(GameResult, Next)> {
-        let mut play = M3Net {
-            core: NetLoop::new(endpoint, Box::new(move || clock.elapsed()), "game"),
-            net: NetGame::new(0, self.m3_sync_counter),
-            host_events: Vec::new(),
-        };
-        play.core.begin_map();
+        let mut net = MatchNet::new(endpoint, clock);
+        net.core.begin_map();
         let names: Vec<String> = game.players.iter().map(|p| p.name.clone()).collect();
         info!(
             "game: Myth III, map {}, seed {:#x}, players {names:?}",
@@ -243,16 +294,16 @@ impl Server {
                 Err(e) => {
                     let why = format!("cannot open Myth III tags: {e}");
                     warn!("game: the start is refused, every player is dropped: {why}");
-                    play.core.endpoint.leave();
+                    net.core.endpoint.leave();
                     return Ok((GameResult::refused(why), Next::Leave));
                 }
             };
-        let mut sim = match M3Sim::new_network(&archive, game.clone()) {
+        let sim = match M3Sim::new_network(&archive, game.clone()) {
             Ok(sim) => sim,
             Err(stop) => {
                 let why = format!("the Myth III map doesn't load: {stop}");
                 warn!("game: the start is refused, every player is dropped: {why}");
-                play.core.endpoint.leave();
+                net.core.endpoint.leave();
                 return Ok((GameResult::refused(why), Next::Leave));
             }
         };
@@ -261,204 +312,15 @@ impl Server {
             loading.elapsed().as_millis(),
             game.monster_initializers.len()
         );
-        let mut next_mesh: Option<(FourCC, Vec<u8>)> = None;
-        play.core.map_loaded();
-        let mut polls_clock = PollClock::new(play.core.elapsed());
-        let mut film_path: Option<PathBuf> = None;
-        let mut written = false;
-        let mut stopped: Option<String> = None;
-        let mut owner_left = false;
-        loop {
-            let begun = Instant::now();
-            let polls = if play.core.started && !written && stopped.is_none() {
-                polls_clock.polls(play.core.elapsed())
-            } else {
-                0
-            };
-            let tick = sim.tick;
-            let mut seen = None;
-            let step = if polls > 0 {
-                let (core, events) = (&mut play.core, &mut play.host_events);
-                play.net
-                    .frame(&mut sim, polls.min(i16::MAX as u32) as i16, false, |n| {
-                        seen = Some(poll_into(core, n, tick, events));
-                    })
-            } else {
-                Ok(None)
-            };
-            if let Err(stop) = step {
-                warn!(
-                    "game: the Myth III sim stopped at tick {}: {stop}",
-                    sim.tick
-                );
-                stopped = Some(stop.to_string());
-            }
-            if self.stop_at_tick.is_some_and(|t| sim.tick >= t) && stopped.is_none() {
-                stopped = Some(format!("stopped at tick {}", sim.tick));
-            }
-            let news = match seen {
-                Some((news, events)) => {
-                    log_events(&events);
-                    news
-                }
-                None => play.poll(tick),
-            };
-            if news.started {
-                info!("game: begins");
-                polls_clock = PollClock::new(play.core.elapsed());
-            }
-            for e in std::mem::take(&mut play.host_events) {
-                match e {
-                    HostEvent::PlayerLeft { id, .. } => {
-                        let was_owner = owner.left(id);
-                        log_host_event("", &e, Some(sim.tick));
-                        if was_owner {
-                            owner_left = true;
-                        }
-                    }
-                    HostEvent::Ours {
-                        from,
-                        ours: Ours::ForceEnd { kind },
-                    } => {
-                        warn!("game: player {from}'s forced end, kind {kind}: Myth III has none");
-                        play.host().chat_as_to(
-                            crate::owner::SERVER_NAME,
-                            mandrake_net::lobby::ChatTo::Player(u16::from(from)),
-                            b"A Myth III game has no Rehost or Restart.",
-                        );
-                    }
-                    other => log_host_event("", &other, Some(sim.tick)),
-                }
-            }
-            if sim.tick != tick {
-                for drop in sim.take_drop_events() {
-                    info!(
-                        "game: tick {}: DROP_PLAYER {} ({})",
-                        drop.tick,
-                        drop.player,
-                        names
-                            .get(usize::from(drop.player))
-                            .map_or("", String::as_str)
-                    );
-                }
-                for chat in play.net.take_chats() {
-                    info!("game: tick {}: chat from player {}", chat.tick, chat.player);
-                }
-                let _ = play.net.take_sketches();
-                let _ = sim.take_alliance_events();
-                let _ = sim.take_owner_changes();
-            }
-            let abandon = (stopped.is_some() || owner_left) && !sim.game_over();
-            let deserted = play.core.started && !written && alone(&play.core.endpoint);
-            if (sim.game_over() || abandon || deserted) && !written {
-                written = true;
-                if deserted {
-                    info!(
-                        "game: every player has left at tick {}: the game ends",
-                        sim.tick
-                    );
-                }
-                if sim.game_over() {
-                    let cooperative = (game.game_options_flags & COOPERATIVE) != 0;
-                    if cooperative {
-                        let victory = sim
-                            .map_actions
-                            .game_outcome
-                            .is_some_and(|o| o.kind == M3GameOutcomeKind::Victory);
-                        self.m3_veterans = sim.map_end_veterans(victory);
-                        if victory {
-                            next_mesh = next_level_with_name(&archive, game.mesh_tag_id);
-                        }
-                    } else {
-                        self.m3_veterans = sim.build_veterans();
-                    }
-                    info!("game: {} veterans kept", self.m3_veterans.len());
-                } else {
-                    self.m3_veterans.clear();
-                }
-                film_path = self.write_m3_film(&game, &play.net.recorded, sim.tick);
-                play.core.map_over();
-            }
-            let result = |play: &M3Net, sim: &M3Sim, film: &Option<PathBuf>| GameResult {
-                film: film.clone(),
-                end_tick: sim.tick,
-                out_of_sync: play.net.out_of_sync.len(),
-                owner_left,
-                stopped: stopped.clone(),
-            };
-            if abandon || (written && alone(&play.core.endpoint) && !play.core.ended) {
-                if owner_left {
-                    info!(
-                        "game: the owner left at tick {}: the server leaves and the game ends for everyone",
-                        sim.tick
-                    );
-                } else if stopped.is_some() {
-                    warn!("game: the server leaves: the game ends for everyone");
-                }
-                self.log_m3_done(&play, &sim);
-                let r = result(&play, &sim, &film_path);
-                self.m3_sync_counter = play.net.sync_counter();
-                play.core.endpoint.leave();
-                return Ok((r, Next::Leave));
-            }
-            if play.core.ended || (written && play.core.end_given_up()) {
-                self.log_m3_done(&play, &sim);
-                let r = result(&play, &sim, &film_path);
-                self.m3_sync_counter = play.net.sync_counter();
-                let more = self.max_games.is_none_or(|n| self.games < n);
-                let restart = run_postgame(
-                    &mut M3Postgame {
-                        play: &mut play,
-                        tick: sim.tick,
-                    },
-                    owner,
-                    owner_left,
-                    more,
-                    self.games,
-                    self.autohost_restart,
-                );
-                if restart {
-                    if let Some((mesh, name)) = next_mesh {
-                        let host = play.host();
-                        let mut d = host.lobby().description().clone();
-                        d.parameters.mesh = mesh.0;
-                        d.map_name = name;
-                        info!("game: the next level is {mesh}");
-                        host.set_description(d);
-                    }
-                    let table: Vec<mandrake_rec::header::MonsterInitializer> =
-                        self.m3_veterans.iter().cloned().map(Into::into).collect();
-                    let vets = mandrake_rec::writer::initializer_block(&table);
-                    return Ok((
-                        r,
-                        Next::Lobby {
-                            endpoint: play.core.endpoint,
-                            vets,
-                            start_now: false,
-                        },
-                    ));
-                }
-                play.core.endpoint.leave();
-                return Ok((r, Next::Leave));
-            }
-            if let Some(rest) = FRAME.checked_sub(begun.elapsed()) {
-                play.core.endpoint.wait(rest);
-            }
-        }
-    }
-
-    fn log_m3_done(&self, play: &M3Net, sim: &M3Sim) {
-        info!(
-            "game: done at tick {}: {} commands received, {} sent, {} SYNCs checked, {} out of sync",
-            sim.tick,
-            play.core.received,
-            play.core.sent,
-            play.net.syncs_checked,
-            play.net.out_of_sync.len()
-        );
-        for o in &play.net.out_of_sync {
-            warn!("game: OUT OF SYNC at tick {}: {}", o.tick, o.line_text());
-        }
+        let driver = M3Driver {
+            sim,
+            net: NetGame::new(0, self.m3_sync_counter),
+            archive,
+            game,
+            names,
+            next_mesh: None,
+        };
+        run_match_loop(self, net, driver, owner)
     }
 
     fn write_m3_film(
@@ -483,20 +345,89 @@ impl Server {
     }
 }
 
-fn log_events(events: &[Event]) {
-    for e in events {
-        if !matches!(e, Event::Commands { .. } | Event::AllSynced { .. }) {
-            log_event(e);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use mandrake_net::game_description::PluginList;
     use mandrake_net::m3::M3_HOST_OBSERVER;
     use mandrake_net::player_data::PlayerData;
+    use mandrake_tag::SBMonoHeader;
+
+    fn installed_plugin(file_name: &str, checksum: u32) -> M3PluginInfo {
+        let stem = Path::new(file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(file_name)
+            .to_owned();
+        let header = SBMonoHeader {
+            r#type: 1,
+            version: 2,
+            name: [0; 32],
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 0,
+            checksum: checksum.to_be_bytes(),
+            flags: 0,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_DNG2,
+        };
+        M3PluginInfo {
+            path: PathBuf::from(file_name),
+            file_name: file_name.to_owned(),
+            stem,
+            header,
+            entry_tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn validate_m3_plugin_checksums_fails_closed_when_plugin_missing() {
+        let req = vec![Plugin {
+            checksum: 0x1122_3344,
+            name: b"arena.tag".to_vec(),
+            url: Vec::new(),
+        }];
+        let names = vec!["arena.tag".to_owned()];
+        let err = validate_m3_plugin_checksums(&req, &names, &[]).unwrap_err();
+        assert!(err.contains("arena.tag"), "got: {err}");
+
+        let zero_req = vec![Plugin {
+            checksum: 0,
+            name: b"arena.tag".to_vec(),
+            url: Vec::new(),
+        }];
+        assert!(validate_m3_plugin_checksums(&zero_req, &names, &[]).is_err());
+    }
+
+    #[test]
+    fn validate_m3_plugin_checksums_checks_matching_zero_and_mismatch() {
+        let installed = vec![installed_plugin("arena.tag", 0x1122_3344)];
+        let names = vec!["arena.tag".to_owned()];
+
+        let matching = vec![Plugin {
+            checksum: 0x1122_3344,
+            name: b"arena.tag".to_vec(),
+            url: Vec::new(),
+        }];
+        assert!(validate_m3_plugin_checksums(&matching, &names, &installed).is_ok());
+
+        let zero_checksum = vec![Plugin {
+            checksum: 0,
+            name: b"arena.tag".to_vec(),
+            url: Vec::new(),
+        }];
+        assert!(validate_m3_plugin_checksums(&zero_checksum, &names, &installed).is_ok());
+
+        let mismatched = vec![Plugin {
+            checksum: 0xdead_beef,
+            name: b"arena.tag".to_vec(),
+            url: Vec::new(),
+        }];
+        let err = validate_m3_plugin_checksums(&mismatched, &names, &installed).unwrap_err();
+        assert!(err.contains("0xdeadbeef"), "got: {err}");
+    }
 
     #[test]
     fn film_of_no_commands_round_trips_as_v3_recording() {

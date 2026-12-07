@@ -1,8 +1,4 @@
-use std::collections::hash_map::RandomState;
 use std::fmt;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DH_PRIME: u16 = 32717;
 pub const DH_GENERATOR: u16 = 18334;
@@ -420,13 +416,87 @@ pub fn decode_saved_password(encoded: &[u8]) -> Vec<u8> {
     out
 }
 
-fn random_u64() -> u64 {
+pub fn fill_random_bytes(buf: &mut [u8]) {
+    if buf.is_empty() {
+        return;
+    }
+    fill_os_random(buf);
+}
+
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    fill_random_bytes(&mut out);
+    out
+}
+
+#[cfg(unix)]
+fn fill_os_random(buf: &mut [u8]) {
+    use std::cell::RefCell;
+    use std::fs::File;
+    use std::io::Read;
+
+    thread_local! {
+        static URANDOM: RefCell<Option<File>> = const { RefCell::new(None) };
+    }
+
+    URANDOM.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let file = guard.get_or_insert_with(|| {
+            File::open("/dev/urandom").expect("failed to open /dev/urandom for CSPRNG")
+        });
+        file.read_exact(buf)
+            .expect("failed to read OS random bytes from /dev/urandom");
+    });
+}
+
+#[cfg(windows)]
+fn fill_os_random(buf: &mut [u8]) {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    for chunk in buf.chunks_mut(u32::MAX as usize) {
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        assert!(
+            status >= 0,
+            "BCryptGenRandom failed with NTSTATUS {status:#x}"
+        );
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn fill_os_random(buf: &mut [u8]) {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let mut hasher = RandomState::new().build_hasher();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    hasher.write_u64(nanos);
-    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-    hasher.finish()
+    let mut at = 0;
+    while at < buf.len() {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+        let word = hasher.finish().to_le_bytes();
+        let take = (buf.len() - at).min(8);
+        buf[at..at + take].copy_from_slice(&word[..take]);
+        at += take;
+    }
+}
+
+fn random_u64() -> u64 {
+    u64::from_le_bytes(random_bytes::<8>())
 }

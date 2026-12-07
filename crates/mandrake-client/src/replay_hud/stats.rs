@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TeamArmyRow {
     pub team_index: i16,
@@ -15,10 +17,10 @@ pub struct TeamArmyRow {
 pub struct KillFeedEntry {
     pub tick: u32,
     pub victim_id: u32,
-    pub victim_name: String,
+    pub victim_name: Arc<str>,
     pub victim_team: i16,
     pub victim_color: [u8; 3],
-    pub killer_name: Option<String>,
+    pub killer_name: Option<Arc<str>>,
     pub killer_team: Option<i16>,
     pub killer_color: Option<[u8; 3]>,
     pub world_pos: Option<[f32; 3]>,

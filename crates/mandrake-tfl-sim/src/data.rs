@@ -113,6 +113,8 @@ pub struct Core {
     pub permutations: Vec<i16>,
 }
 
+pub(crate) type DefsSnapshot = FxMap<(FourCC, FourCC), Arc<Def>>;
+
 pub struct TflData {
     pub archive: TagArchive,
     pub film: TflRecording,
@@ -273,6 +275,14 @@ impl TflData {
         }
         self.load_def(b"mons", id)?;
         Ok(self.closed_terrains[&id])
+    }
+
+    pub(crate) fn defs_snapshot(&self) -> DefsSnapshot {
+        self.defs.clone()
+    }
+
+    pub(crate) fn restore_defs(&mut self, defs: &DefsSnapshot) {
+        self.defs = defs.clone();
     }
 
     pub(crate) fn set_def_tag(

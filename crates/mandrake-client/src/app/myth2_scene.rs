@@ -94,6 +94,7 @@ impl Myth2Scene {
         if host.window().is_none() {
             host.fullscreen_setting = start.interface.fullscreen;
         }
+        let film_plugin_names = start.film_plugin_names.clone();
         let mut app = ClientApp::for_map(host, &host.args, start, run);
         if let Some(net) = self.pending_net.take() {
             app.net_strings = crate::net_game::networking_strings(&host.args.archive);
@@ -106,6 +107,7 @@ impl Myth2Scene {
             let game_dir = file.game_dir().to_path_buf();
             app.start_recording(&host.args, &game_dir, Some(file));
         }
+        app.report_enter_map(&host.args, &film_plugin_names);
         self.app = Some(app);
     }
 
@@ -326,8 +328,8 @@ impl GameScene for Myth2Scene {
 
     fn release_gpu(&mut self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.bg_load = None;
+        if let Some(mut bg) = self.bg_load.take() {
+            bg.cancel_and_join();
         }
         if let Some(app) = self.app.as_mut() {
             app.release_window();
@@ -348,5 +350,58 @@ mod tests {
         assert!(scene.release_gpu());
         assert!(scene.menu.is_none());
         assert!(scene.budget_dialog.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn release_gpu_cancels_and_joins_in_flight_background_load() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut scene = Myth2Scene::new();
+        let progress = Arc::new(crate::startup::LoadProgress::default());
+        let worker_progress = progress.clone();
+        let gpu_sentinel = Arc::new(());
+        let worker_gpu = gpu_sentinel.clone();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_w = entered.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _held_gpu = worker_gpu;
+            entered_w.store(true, Ordering::Release);
+            while !worker_progress.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let _ = tx;
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let target = mandrake_session::GameStart {
+            start: mandrake_session::LevelStart::NewGame,
+            mesh: mandrake_common::FourCC(*b"le3e"),
+            difficulty: 2,
+            plugins: Vec::new(),
+            veterans: Vec::new(),
+            reset_rankings: false,
+            film: None,
+            restore: false,
+            net: None,
+        };
+        scene.bg_load = Some(crate::app::shell_game::BackgroundLoad::with_handle(
+            target,
+            true,
+            progress.clone(),
+            rx,
+            Some(handle),
+        ));
+        assert_eq!(Arc::strong_count(&gpu_sentinel), 2);
+        assert!(scene.release_gpu());
+        assert!(progress.is_cancelled());
+        assert!(scene.bg_load.is_none());
+        assert_eq!(
+            Arc::strong_count(&gpu_sentinel),
+            1,
+            "worker holding GPU resources must exit before release_gpu returns"
+        );
     }
 }

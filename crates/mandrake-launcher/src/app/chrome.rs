@@ -288,7 +288,12 @@ impl LauncherApp {
                     }
                 });
             if open_report {
-                self.open_report_modal(banner.pending_report, banner.source_pending_path);
+                let ctx = ui.ctx().clone();
+                self.open_report_modal(
+                    banner.pending_report,
+                    banner.source_pending_path,
+                    Some(ctx),
+                );
             } else if save_bundle {
                 let ctx = ui.ctx().clone();
                 self.trigger_banner_save_bundle(&ctx, banner.pending_report);
@@ -436,7 +441,8 @@ impl LauncherApp {
                     )
                     .clicked()
                 {
-                    self.open_manual_bug_report();
+                    let ctx = ui.ctx().clone();
+                    self.open_manual_bug_report(Some(ctx));
                 }
             });
         });

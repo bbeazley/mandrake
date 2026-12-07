@@ -385,6 +385,29 @@ pub struct Args {
 
     #[arg(
         long,
+        value_name = "OUT.wav",
+        requires = "capture_video",
+        help = "Headless video capture: render deterministic 48 kHz stereo PCM WAV audio to OUT.wav"
+    )]
+    pub(crate) capture_audio: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "OUT.wav",
+        help = "Headless: decode the selected game's menu music track to a 48 kHz stereo PCM WAV and exit"
+    )]
+    pub(crate) export_menu_music: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 0,
+        help = "With --export-menu-music: zero-based index into the game's menu music track list"
+    )]
+    pub(crate) music_index: usize,
+
+    #[arg(
+        long,
         value_name = "FILE",
         help = "Write the sim's draws (`tick site seed`) to FILE and the end of the game to \
                 FILE with the extension .end, to compare two runs. A window \
@@ -1643,6 +1666,7 @@ pub(crate) fn records_direct_game(a: &Args) -> bool {
         && !a.headless
         && a.screenshot.is_none()
         && a.capture_video.is_none()
+        && a.export_menu_music.is_none()
         && a.film_report.is_none()
         && a.frame_budget.is_none()
         && a.fps_report.is_none()
@@ -1660,6 +1684,7 @@ impl Args {
         self.headless
             || self.screenshot.is_some()
             || self.capture_video.is_some()
+            || self.export_menu_music.is_some()
             || self.tfl_sprite_cache_cli_requested()
     }
 
@@ -1668,6 +1693,7 @@ impl Args {
             range: self.capture_range?,
             fps: self.capture_fps,
             output: self.capture_video.clone()?,
+            audio_output: self.capture_audio.clone(),
         })
     }
 
