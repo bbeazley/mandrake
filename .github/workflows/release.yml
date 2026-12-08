@@ -214,9 +214,26 @@ jobs:
           </dict>
           </plist>
           EOF
+          plutil -lint "${APP}/Contents/Info.plist" "${BALLISTIC_APP}/Contents/Info.plist"
+          codesign --force --sign - "${APP}/Contents/MacOS/mandrake"
+          codesign --force --sign - "${APP}"
+          codesign --force --sign - "${BALLISTIC_APP}"
+          codesign --verify --deep --strict --verbose=4 "${APP}" "${BALLISTIC_APP}"
           cp crates/mandrake-client/mandrake.original.toml LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "${STAGE}/"
           sed "s/@VERSION@/${VER}/" scripts/dist/README.txt > "${STAGE}/README.txt"
-          (cd "${STAGE}" && zip -rq "../${NAME}.zip" .)
+          ditto -c -k --sequesterRsrc "${STAGE}" "dist/${NAME}.zip"
+          SMOKE="$(mktemp -d)"
+          trap 'rm -rf "${SMOKE}"' EXIT
+          ditto -x -k "dist/${NAME}.zip" "${SMOKE}"
+          codesign --verify --deep --strict --verbose=4 "${SMOKE}/Mandrake.app" "${SMOKE}/Mandrake Ballistic.app"
+          if [ "${{ matrix.cross }}" != "true" ]; then
+            OUT="$("${SMOKE}/Mandrake.app/Contents/MacOS/mandrake" --help)"
+            grep -q 'Usage: mandrake' <<< "${OUT}"
+            OUT="$("${SMOKE}/Mandrake.app/Contents/MacOS/mandrake-launcher" --help 2>&1 || true)"
+            grep -q 'Usage: mandrake-launcher' <<< "${OUT}"
+            OUT="$("${SMOKE}/Mandrake Ballistic.app/Contents/MacOS/mandrake-ballistic" --help 2>&1 || true)"
+            grep -q 'Usage: mandrake-ballistic' <<< "${OUT}"
+          fi
 
       - name: Package Linux archive
         if: runner.os == 'Linux'

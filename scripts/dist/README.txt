@@ -36,10 +36,14 @@ Quick Start
 First-Launch Warnings (Unsigned Builds)
 ---------------------------------------
 - Windows SmartScreen: click "More info", then "Run anyway".
-- macOS Gatekeeper: right-click Mandrake.app (or Mandrake Ballistic.app) ->
-  Open (or open System Settings -> Privacy & Security -> Open Anyway, or run:
+- macOS Gatekeeper: because releases are ad-hoc signed rather than notarized
+  with an Apple Developer ID, macOS Sequoia (15+) shows an "is damaged and
+  can't be opened" warning on downloaded apps. Open Terminal, type:
+      xattr -dr com.apple.quarantine
+  (with a trailing space), drag Mandrake.app and "Mandrake Ballistic.app"
+  into the Terminal window, and press Return — or run:
       xattr -dr com.apple.quarantine Mandrake.app "Mandrake Ballistic.app"
-  in Terminal).
+  from your Myth II folder.
 
 Portable Settings & Cache
 -------------------------

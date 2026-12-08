@@ -33,13 +33,14 @@ If you extract Mandrake into a separate folder instead, it will open a folder pi
 
 ### First-Launch Security Prompts (Unsigned Builds)
 
-Prebuilt releases are currently unsigned, so your OS may show a one-time warning on first launch:
+Prebuilt releases are not code-signed with a paid developer certificate (macOS bundles are ad-hoc signed), so your OS may show a one-time warning on first launch:
 
 - **Windows (SmartScreen):** Click **More info** → **Run anyway**.
-- **macOS (Gatekeeper):** Right-click `Mandrake.app` (or `Mandrake Ballistic.app`) → **Open** (or open *System Settings → Privacy & Security → Open Anyway*). Alternatively, remove the quarantine attribute in Terminal:
+- **macOS (Gatekeeper):** Because releases are ad-hoc signed rather than notarized with an Apple Developer ID, macOS Sequoia (15+) shows `"Mandrake.app" is damaged and can't be opened` on downloaded apps (and removed the old Right-click → Open bypass). Remove the download quarantine flag in Terminal from your Myth II folder:
   ```bash
   xattr -dr com.apple.quarantine Mandrake.app "Mandrake Ballistic.app"
   ```
+  *(Tip: you can also open Terminal, type `xattr -dr com.apple.quarantine ` with a trailing space, drag `Mandrake.app` and `Mandrake Ballistic.app` from Finder into the Terminal window, and press **Return**.)*
 
 ---
 
