@@ -120,6 +120,8 @@ jobs:
 
       - name: Run self-contained tests (Windows ARM64)
         if: matrix.name == 'windows-arm64'
+        env:
+          RUSTFLAGS: -C link-arg=/STACK:8388608
         run: cargo test --workspace --locked -- --test-threads=1
 
       - name: Build mandrake and mandrake-launcher (Windows / macOS)

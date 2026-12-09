@@ -556,6 +556,7 @@ pub fn is_allowed_macos_bundle(name: &str) -> bool {
     matches!(name, "Mandrake.app" | "Mandrake Ballistic.app")
 }
 
+#[cfg(unix)]
 fn is_executable_release_file(name: &str) -> bool {
     matches!(
         name,
@@ -1540,19 +1541,19 @@ pub fn relaunch_launcher(launcher_exe: &Path, is_macos_bundle: bool) -> Result<(
     let forwarded = forwarded_relaunch_args(std::env::args());
 
     #[cfg(target_os = "macos")]
-    if is_macos_bundle && forwarded.is_empty() {
-        if let Some(app_bundle) = launcher_exe
+    if is_macos_bundle
+        && forwarded.is_empty()
+        && let Some(app_bundle) = launcher_exe
             .parent()
             .and_then(Path::parent)
             .and_then(Path::parent)
-            && Command::new("open")
-                .arg("-n")
-                .arg(app_bundle)
-                .spawn()
-                .is_ok()
-        {
-            return Ok(());
-        }
+        && Command::new("open")
+            .arg("-n")
+            .arg(app_bundle)
+            .spawn()
+            .is_ok()
+    {
+        return Ok(());
     }
     #[cfg(not(target_os = "macos"))]
     let _ = is_macos_bundle;
