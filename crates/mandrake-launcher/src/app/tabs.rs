@@ -495,6 +495,55 @@ impl LauncherApp {
                         }
                         ui.end_row();
 
+                        let night_tip = "Adjust night-map ambient visibility for non-OLED monitors while keeping real-time lights and shadows active (in-game hotkeys: [ and ]).";
+                        ui.label("Night Brightness").on_hover_text(night_tip);
+                        ui.add_enabled_ui(self.prefs.lighting, |ui| {
+                            ui.horizontal(|ui| {
+                                let pct = clamp_night_brightness(self.prefs.night_brightness);
+                                if ui
+                                    .add_enabled(
+                                        pct > NIGHT_BRIGHTNESS_MIN,
+                                        egui::Button::new("- Darken"),
+                                    )
+                                    .on_hover_text(night_tip)
+                                    .clicked()
+                                {
+                                    self.prefs.night_brightness =
+                                        step_night_brightness(pct, -NIGHT_BRIGHTNESS_STEP);
+                                    changed = true;
+                                }
+                                ui.add_sized(
+                                    [92.0, 20.0],
+                                    egui::Label::new(format_night_brightness_label(pct)),
+                                )
+                                .on_hover_text(night_tip);
+                                if ui
+                                    .add_enabled(
+                                        pct < NIGHT_BRIGHTNESS_MAX,
+                                        egui::Button::new("Brighten +"),
+                                    )
+                                    .on_hover_text(night_tip)
+                                    .clicked()
+                                {
+                                    self.prefs.night_brightness =
+                                        step_night_brightness(pct, NIGHT_BRIGHTNESS_STEP);
+                                    changed = true;
+                                }
+                                if ui
+                                    .add_enabled(
+                                        pct != NIGHT_BRIGHTNESS_DEFAULT,
+                                        egui::Button::new("Reset"),
+                                    )
+                                    .on_hover_text("Reset night brightness to 0% (Default)")
+                                    .clicked()
+                                {
+                                    self.prefs.night_brightness = NIGHT_BRIGHTNESS_DEFAULT;
+                                    changed = true;
+                                }
+                            });
+                        });
+                        ui.end_row();
+
                         ui.label("Height Fog");
                         changed |= enum_combo(
                             ui,

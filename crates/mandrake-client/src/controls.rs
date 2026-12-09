@@ -624,6 +624,56 @@ mod tests {
     }
 
     #[test]
+    fn test_night_brightness_keys_are_bound_in_all_presets_and_rebind() {
+        let key = |name| MythKey::from_name(name).unwrap();
+        for c in [
+            Controls::defaults(),
+            Controls::preset("left_handed").unwrap(),
+            Controls::preset("tfl_right_handed").unwrap(),
+            Controls::preset("tfl_left_handed").unwrap(),
+        ] {
+            assert_eq!(
+                c.bindings(ControlAction::DarkenLighting)[0].to_string(),
+                "Left Brace"
+            );
+            assert_eq!(
+                c.bindings(ControlAction::BrightenLighting)[0].to_string(),
+                "Right Brace"
+            );
+            assert_eq!(
+                c.actions_for_press(key("Left Brace"), &held(&["Left Brace"])),
+                vec![ControlAction::DarkenLighting]
+            );
+            assert_eq!(
+                c.actions_for_press(key("Right Brace"), &held(&["Right Brace"])),
+                vec![ControlAction::BrightenLighting]
+            );
+        }
+        assert!(!ControlAction::DarkenLighting.is_held_only());
+        assert!(!ControlAction::BrightenLighting.is_held_only());
+        assert_eq!(ControlAction::DarkenLighting.engine_id(), None);
+        assert_eq!(ControlAction::BrightenLighting.engine_id(), None);
+
+        let (c, diags) = Controls::with_override(
+            "[bindings]\ndarken_lighting = \"Semicolon\"\nbrighten_lighting = \"Quote\"\n",
+            "user.toml",
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(
+            c.actions_for_press(key("Semicolon"), &held(&["Semicolon"])),
+            vec![ControlAction::DarkenLighting]
+        );
+        assert_eq!(
+            c.actions_for_press(key("Quote"), &held(&["Quote"])),
+            vec![ControlAction::BrightenLighting]
+        );
+        assert!(
+            c.actions_for_press(key("Left Brace"), &held(&["Left Brace"]))
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn test_fullscreen_toggle_is_bound_and_rebinds() {
         let key = |name| MythKey::from_name(name).unwrap();
         let alt = Modifiers {

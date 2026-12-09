@@ -453,13 +453,14 @@ pub fn remove_file_keys(path: &Path, table: TablePath, keys: &[&str]) -> Result<
     write_replacing(path, &next)
 }
 
-pub const PRESET_KEYS: [(&str, &str); 18] = [
+pub const PRESET_KEYS: [(&str, &str); 19] = [
     ("ui_filter", "--ui-filter"),
     ("ui_scale", "--ui-scale"),
     ("resolution_scale", "--resolution-scale"),
     ("sprite_filter", "--sprite-filter"),
     ("sampling", "--sampling"),
     ("lighting", "--lighting"),
+    ("night_brightness", "--night-brightness"),
     ("fog", "--fog"),
     ("detail_shadows", "--detail-shadows"),
     ("water", "--water"),
@@ -783,13 +784,17 @@ keep = true
 
     #[test]
     fn preset_flags_includes_fire_resolution_scale_and_sound_keys() {
-        let display = "fire = \"enhanced\"\nresolution_scale = 150\n";
+        let display = "fire = \"enhanced\"\nresolution_scale = 150\nnight_brightness = -30\n";
         let (flags, problems) = preset_flags(display);
         assert!(problems.is_empty());
         assert!(flags.contains(&("fire", ["--fire".to_owned(), "enhanced".to_owned()])));
         assert!(flags.contains(&(
             "resolution_scale",
             ["--resolution-scale".to_owned(), "150".to_owned()]
+        )));
+        assert!(flags.contains(&(
+            "night_brightness",
+            ["--night-brightness".to_owned(), "-30".to_owned()]
         )));
 
         let sound = "sound_3d = false\nreverb = \"on\"\n";

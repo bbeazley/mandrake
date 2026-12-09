@@ -1,11 +1,14 @@
 use std::path::Path;
 
 pub use mandrake_conf::preferences::{
-    FirePref, RESOLUTION_SCALE_DEFAULT, RESOLUTION_SCALE_MAX, RESOLUTION_SCALE_MIN, ReverbPref,
-    SOUND_3D_DEFAULT, compute_configured_water_maps, extract_display_water_maps,
-    extract_water_map_ids, parse_resolution_scale_item, parse_resolution_scale_str,
-    read_preferences, read_resolution_scale, shipped_base_preferences, shipped_water_map_ids,
-    sync_configured_water_maps_after_per_map, write_preferences, write_resolution_scale,
+    FirePref, NIGHT_BRIGHTNESS_DEFAULT, NIGHT_BRIGHTNESS_MAX, NIGHT_BRIGHTNESS_MIN,
+    NIGHT_BRIGHTNESS_STEP, RESOLUTION_SCALE_DEFAULT, RESOLUTION_SCALE_MAX, RESOLUTION_SCALE_MIN,
+    ReverbPref, SOUND_3D_DEFAULT, clamp_night_brightness, compute_configured_water_maps,
+    extract_display_water_maps, extract_water_map_ids, format_night_brightness_label,
+    parse_night_brightness_item, parse_night_brightness_str, parse_resolution_scale_item,
+    parse_resolution_scale_str, read_preferences, read_resolution_scale, shipped_base_preferences,
+    shipped_water_map_ids, step_night_brightness, sync_configured_water_maps_after_per_map,
+    write_preferences, write_resolution_scale,
 };
 pub use mandrake_conf::toml_patch::{
     ConfiguredGamePaths, Header, NEW_FILE_HEADER, TablePath, Value, key_repr, line_number_at,

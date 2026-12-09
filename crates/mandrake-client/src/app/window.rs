@@ -197,6 +197,18 @@ impl ClientApp {
             &app.mesh_tag,
         );
         app.fire_state = crate::fire_fx::FireFxState::default();
+        let plugins_dir = crate::lighting::projectiles::myth2_plugins_dir(&args.archive);
+        let (proj_lighting, _, proj_diags) = crate::lighting::ProjectileLightingConfig::load_native(
+            args.conf.as_deref(),
+            false,
+            plugins_dir.as_deref(),
+            &film_plugin_names,
+        );
+        for d in &proj_diags {
+            eprintln!("projectile_lighting: {d}");
+        }
+        app.fire_state
+            .set_projectile_lighting(std::sync::Arc::new(proj_lighting));
         app.interface.tfl_selection_boxes = args.tfl_selection_boxes;
         let view = &ctx.view;
         app.translucent_bars = view.translucent_bars;

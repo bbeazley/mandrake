@@ -258,6 +258,8 @@ pub(crate) fn generate_unit_billboards_into(
     iface: &interface_state::InterfaceView,
     region: Option<&ViewRegion>,
     fire_enhanced: bool,
+    proj_defs: Option<&HashMap<i32, mandrake_common::FourCC>>,
+    proj_config: Option<&crate::lighting::projectiles::ProjectileLightingConfig>,
     mut shadow_cache: Option<&mut UnitShadowCache>,
     media_revision: u64,
     instances: &mut Vec<BillboardInstance>,
@@ -440,12 +442,21 @@ pub(crate) fn generate_unit_billboards_into(
             instances,
         );
         if fire_enhanced {
-            let fire_flag = crate::fire_fx::classify_drawn_object(
+            let proj_def = if object.kind == ObjectKind::Projectile {
+                proj_defs.and_then(|m| m.get(&object.object).copied())
+            } else {
+                None
+            };
+            let config = proj_config
+                .unwrap_or(&crate::lighting::projectiles::DEFAULT_PROJECTILE_LIGHTING_CONFIG);
+            let fire_flag = crate::fire_fx::classify_drawn_object_with_config(
                 object.collection,
                 object.sequence,
                 object.scale,
                 object.monster.is_some(),
                 is_lighten,
+                proj_def,
+                config,
             )
             .billboard_flag();
             if fire_flag != 0 {

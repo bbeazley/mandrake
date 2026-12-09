@@ -6,6 +6,10 @@ use crate::{DEFAULT_CONF_TOML, MODERNRETRO_TEMPLATE_TOML, ORIGINAL_TEMPLATE_TOML
 pub const RESOLUTION_SCALE_MIN: u16 = 25;
 pub const RESOLUTION_SCALE_MAX: u16 = 200;
 pub const RESOLUTION_SCALE_DEFAULT: u16 = 100;
+pub const NIGHT_BRIGHTNESS_MIN: i16 = -50;
+pub const NIGHT_BRIGHTNESS_MAX: i16 = 100;
+pub const NIGHT_BRIGHTNESS_STEP: i16 = 10;
+pub const NIGHT_BRIGHTNESS_DEFAULT: i16 = 0;
 pub const SOUND_3D_DEFAULT: bool = true;
 
 const CUSTOM_PREFIX: &str = "mandrake.";
@@ -362,6 +366,7 @@ pub struct PreferencesState {
     pub sprite_filter: SpriteFilterPref,
     pub sampling: SamplingPref,
     pub lighting: bool,
+    pub night_brightness: i16,
     pub fog: FogPref,
     pub enhanced_water: EnhancedWaterPref,
     pub fire: FirePref,
@@ -494,6 +499,7 @@ pub fn shipped_base_preferences() -> PreferencesState {
         sprite_filter: SpriteFilterPref::Sharp,
         sampling: SamplingPref::Software,
         lighting: true,
+        night_brightness: NIGHT_BRIGHTNESS_DEFAULT,
         fog: FogPref::On,
         enhanced_water: EnhancedWaterPref::Off,
         fire: FirePref::Off,
@@ -662,6 +668,47 @@ pub fn read_resolution_scale(text: &str) -> u16 {
         .unwrap_or(RESOLUTION_SCALE_DEFAULT)
 }
 
+pub fn clamp_night_brightness(pct: i16) -> i16 {
+    pct.clamp(NIGHT_BRIGHTNESS_MIN, NIGHT_BRIGHTNESS_MAX)
+}
+
+pub fn step_night_brightness(current: i16, delta: i16) -> i16 {
+    clamp_night_brightness(current.saturating_add(delta))
+}
+
+pub fn format_night_brightness_label(pct: i16) -> String {
+    let pct = clamp_night_brightness(pct);
+    if pct == 0 {
+        "Default (0%)".to_owned()
+    } else if pct > 0 {
+        format!("+{pct}%")
+    } else {
+        format!("{pct}%")
+    }
+}
+
+pub fn parse_night_brightness_str(raw: &str) -> Option<i16> {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("default") {
+        return Some(NIGHT_BRIGHTNESS_DEFAULT);
+    }
+    let body = s.strip_suffix('%').unwrap_or(s).trim();
+    let v = body.parse::<i64>().ok()?;
+    (i64::from(NIGHT_BRIGHTNESS_MIN)..=i64::from(NIGHT_BRIGHTNESS_MAX))
+        .contains(&v)
+        .then_some(v as i16)
+}
+
+pub fn parse_night_brightness_item(item: Option<&toml_edit::Item>) -> Option<i16> {
+    let item = item?;
+    if let Some(i) = item.as_integer() {
+        return (i64::from(NIGHT_BRIGHTNESS_MIN)..=i64::from(NIGHT_BRIGHTNESS_MAX))
+            .contains(&i)
+            .then_some(i as i16);
+    }
+    parse_night_brightness_str(item.as_str()?)
+}
+
 pub fn write_resolution_scale(text: &str, pct: u16) -> Result<String, String> {
     let clamped = pct.clamp(RESOLUTION_SCALE_MIN, RESOLUTION_SCALE_MAX);
     with_values(
@@ -716,6 +763,9 @@ pub fn read_preferences(text: &str) -> Result<PreferencesState, String> {
         }
         if let Some(v) = parse_switch(display.get("lighting")) {
             prefs.lighting = v;
+        }
+        if let Some(pct) = parse_night_brightness_item(display.get("night_brightness")) {
+            prefs.night_brightness = pct;
         }
         if let Some(item) = display.get("fog") {
             if let Some(b) = item.as_bool() {
@@ -1030,6 +1080,10 @@ pub fn write_preferences(text: &str, prefs: &PreferencesState) -> Result<String,
             "lighting",
             Value::from(if prefs.lighting { "on" } else { "off" }),
         ),
+        (
+            "night_brightness",
+            Value::Int(i64::from(clamp_night_brightness(prefs.night_brightness))),
+        ),
         ("fog", Value::from(fog_str)),
         ("water", Value::from(water_str)),
         ("water_maps", water_maps_val),
@@ -1315,6 +1369,48 @@ reverb = \"auto\" # inline reverb note
 
         let reloaded = read_preferences(&patched).expect("read back");
         assert_eq!(reloaded, prefs);
+    }
+
+    #[test]
+    fn night_brightness_preferences_round_trip_clamp_and_format() {
+        let initial = "\
+# Display header
+[display]
+lighting = \"on\"
+night_brightness = -20 # OLED night
+";
+        let mut prefs = read_preferences(initial).expect("read initial");
+        assert_eq!(prefs.night_brightness, -20);
+        assert_eq!(format_night_brightness_label(-20), "-20%");
+        assert_eq!(format_night_brightness_label(0), "Default (0%)");
+        assert_eq!(format_night_brightness_label(40), "+40%");
+
+        prefs.night_brightness = step_night_brightness(prefs.night_brightness, 60);
+        assert_eq!(prefs.night_brightness, 40);
+        let patched = write_preferences(initial, &prefs).expect("write");
+        assert!(patched.contains("# Display header"));
+        assert!(patched.contains("night_brightness = 40 # OLED night"));
+        assert_eq!(read_preferences(&patched).unwrap().night_brightness, 40);
+
+        prefs.night_brightness = 999;
+        let hi = write_preferences(&patched, &prefs).expect("write hi");
+        assert_eq!(read_preferences(&hi).unwrap().night_brightness, 100);
+
+        prefs.night_brightness = -999;
+        let lo = write_preferences(&patched, &prefs).expect("write lo");
+        assert_eq!(read_preferences(&lo).unwrap().night_brightness, -50);
+
+        assert_eq!(parse_night_brightness_str("default"), Some(0));
+        assert_eq!(parse_night_brightness_str("+30%"), Some(30));
+        assert_eq!(parse_night_brightness_str("-50"), Some(-50));
+        assert_eq!(parse_night_brightness_str("-51"), None);
+        assert_eq!(parse_night_brightness_str("101"), None);
+        assert_eq!(parse_night_brightness_str("bright"), None);
+
+        for preset in ShippedPreset::ALL {
+            let p = read_preferences(&preset.template_toml()).unwrap();
+            assert_eq!(p.night_brightness, 0);
+        }
     }
 
     #[test]

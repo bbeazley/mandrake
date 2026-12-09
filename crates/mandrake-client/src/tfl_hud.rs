@@ -879,6 +879,10 @@ impl TflHud {
         self.console.cputs(-1, text, self.tick as i32);
     }
 
+    pub(crate) fn print_transient(&mut self, prefix: &[u8], text: &[u8]) {
+        self.console.cputs_transient(prefix, text, self.tick as i32);
+    }
+
     pub(crate) fn console_log(&self) -> &[crate::console::ConsoleLine] {
         self.console.lines()
     }

@@ -167,11 +167,10 @@ impl EngineWorld {
         ])
     }
 
-    pub(crate) fn mark_target_object(&mut self, identifier: u32) {
-        if let Some(m) = self
-            .monsters
-            .iter_mut()
-            .find(|m| m.unit_key() == Some(identifier))
+    pub(crate) fn mark_target_object(&mut self, monster_index: i16) {
+        if let Some(m) = usize::try_from(monster_index)
+            .ok()
+            .and_then(|i| self.monsters.get_mut(i))
         {
             m.object.flags |= 0x200_0000;
         }

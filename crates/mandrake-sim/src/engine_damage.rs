@@ -94,6 +94,33 @@ impl EngineWorld {
         let id = self.monsters[v].identifier;
         self.monsters[v].identifier = fresh;
         self.renamed_monsters.push((id, fresh));
+        let fresh_key = crate::engine_rng::unit_key(fresh);
+        for r in &mut self.projectile_records {
+            if r.target_monster == v as i16 {
+                r.target = fresh_key;
+            }
+        }
+    }
+
+    pub(crate) fn sync_detached_projectile(
+        &self,
+        p: &mut crate::projectiles::FlightProjectile,
+        died_start: usize,
+    ) {
+        for &v in &self.died_monsters_during_reserved[died_start..] {
+            if p.owner_monster == v {
+                p.owner_monster = -1;
+            }
+            if p.target_monster == v {
+                p.target_monster = -1;
+                p.target = None;
+            }
+        }
+        if p.target_monster != -1
+            && let Some(m) = self.monsters.get(p.target_monster as usize)
+        {
+            p.target = m.unit_key();
+        }
     }
 
     pub fn effect_modifiers(&self, i: usize) -> Result<[i16; 9], Unmodelled> {
@@ -2367,14 +2394,21 @@ impl WorldHooks<'_, '_> {
 
     pub(crate) fn call_monster_died_procs(&mut self, flags: u32) -> Result<(), Unmodelled> {
         let v = self.monster;
+        let v_i16 = v as i16;
         let id = self.world.monsters[v].identifier;
         for r in &mut self.world.projectile_records {
-            if r.owner_monster == v as i16 {
+            if r.owner_monster == v_i16 {
                 r.owner_monster = -1;
             }
-            if r.target == crate::engine_rng::unit_key(id) {
+            if r.target_monster == v_i16
+                || (r.target_monster == -1 && r.target == crate::engine_rng::unit_key(id))
+            {
+                r.target_monster = -1;
                 r.target = None;
             }
+        }
+        if !self.world.reserved_records.is_empty() || self.world.updating_record_depth > 0 {
+            self.world.died_monsters_during_reserved.push(v_i16);
         }
         if self.world.formation_globals.gameplay_version > game_options::GAMEPLAY_1_7 {
             self.world.fire.monster_died(v as i16);
@@ -2812,5 +2846,144 @@ mod tests {
         );
         assert_eq!(m.flags_8 & 0x10_0000, 0x10_0000);
         assert_eq!(w.combat(1).target, -1);
+    }
+
+    fn homing_flight_record(
+        id: u32,
+        owner_monster: i16,
+        target_monster: i16,
+        target: Option<u32>,
+    ) -> Box<crate::projectiles::FlightProjectile> {
+        let mut raw = vec![0u8; 256];
+        raw[0x5a..0x5c].copy_from_slice(&16u16.to_be_bytes());
+        let proj = mandrake_tag::ProjectileDefinition::from_bytes(
+            mandrake_common::FourCC::new(*b"maeb"),
+            &raw,
+        )
+        .unwrap();
+        let mut def = crate::projectiles::FlightDefinition::new(
+            &proj,
+            mandrake_tag::object::ObjectPhysics::default(),
+            mandrake_tag::SequenceWorldBounds::default(),
+        );
+        def.flags |= 2;
+        let desc = crate::projectiles::LaunchDescriptor {
+            flags: 0,
+            position: [10_000, 10_000, 500],
+            velocity: [100, 0, 0],
+            facing: 0,
+            elevation: 0,
+            owner_object: -1,
+        };
+        let mut p =
+            crate::projectiles::FlightProjectile::launch(id, &def, 0, target, &desc, 0, &mut |_| 0)
+                .unwrap();
+        p.owner_monster = owner_monster;
+        p.target_monster = target_monster;
+        p.homing_speed = 100;
+        p.engine = true;
+        Box::new(p)
+    }
+
+    #[test]
+    fn homing_projectile_tracks_panicked_target_and_clears_on_death() {
+        let mut w = crate::collide::tests::world((10_000, 20_000), (20_000, 20_000));
+        w.monsters[0].identifier = 10057;
+        w.monsters[1].identifier = 10058;
+        w.projectile_records
+            .push(homing_flight_record(1, 1, 0, Some(10057)));
+        let mut mv = crate::collide::tests::mover((10_000, 20_000), (0, 0));
+        let (mut rng, mut sites) = (mandrake_math::BungieRng::new(7), Default::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        let mut actions = None;
+        let mut h = WorldHooks {
+            world: &mut w,
+            actions: &mut actions,
+            rng: &mut r,
+            monster: 0,
+            time: 0,
+            host: &mut crate::engine_attack::NoHost,
+        };
+        h.panic_monster(Some(&mut mv)).unwrap();
+        let renamed_id = h.world.monsters[0].identifier;
+        assert_eq!(renamed_id, i16::MIN);
+        assert_eq!(h.world.projectile_records[0].target_monster, 0);
+        assert_eq!(
+            h.world.projectile_records[0].target,
+            crate::engine_rng::unit_key(renamed_id)
+        );
+
+        h.call_monster_died_procs(3).unwrap();
+        assert_eq!(h.world.projectile_records[0].target_monster, -1);
+        assert_eq!(h.world.projectile_records[0].target, None);
+    }
+
+    #[test]
+    fn homing_projectile_clears_target_when_owner_changes_with_rename() {
+        let mut w = crate::collide::tests::world((10_000, 20_000), (20_000, 20_000));
+        w.monsters[0].identifier = 10172;
+        w.monsters[0].mode = 11;
+        w.monsters[1].identifier = 10173;
+        w.formation_globals.gameplay_version = mandrake_common::game_options::GAMEPLAY_1_8_5;
+        w.projectile_records
+            .push(homing_flight_record(1, 1, 0, Some(10172)));
+        let mut mv = crate::collide::tests::mover((10_000, 20_000), (0, 0));
+        let (mut rng, mut sites) = (mandrake_math::BungieRng::new(9), Default::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        let mut actions = None;
+        let mut h = WorldHooks {
+            world: &mut w,
+            actions: &mut actions,
+            rng: &mut r,
+            monster: 0,
+            time: 0,
+            host: &mut crate::engine_attack::NoHost,
+        };
+        h.change_monster_owner(Some(&mut mv), -1, true).unwrap();
+        assert_eq!(h.world.monsters[0].identifier, i16::MIN);
+        assert_eq!(h.world.projectile_records[0].target_monster, -1);
+        assert_eq!(h.world.projectile_records[0].target, None);
+    }
+
+    #[test]
+    fn detached_projectile_syncs_target_across_rename_and_death() {
+        let mut w = crate::collide::tests::world((10_000, 20_000), (20_000, 20_000));
+        w.monsters[0].identifier = 10220;
+        w.monsters[1].identifier = 10221;
+        let mut detached = homing_flight_record(2, 0, 0, Some(10220));
+        w.updating_record_depth = 1;
+        let died_start = w.died_monsters_during_reserved.len();
+
+        w.rename_monster(0);
+        w.sync_detached_projectile(&mut detached, died_start);
+        assert_eq!(detached.target_monster, 0);
+        assert_eq!(detached.target, crate::engine_rng::unit_key(i16::MIN));
+        assert_eq!(detached.owner_monster, 0);
+
+        let (mut rng, mut sites) = (mandrake_math::BungieRng::new(11), Default::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        let mut actions = None;
+        let mut h = WorldHooks {
+            world: &mut w,
+            actions: &mut actions,
+            rng: &mut r,
+            monster: 0,
+            time: 0,
+            host: &mut crate::engine_attack::NoHost,
+        };
+        h.call_monster_died_procs(3).unwrap();
+        w.sync_detached_projectile(&mut detached, died_start);
+        assert_eq!(detached.owner_monster, -1);
+        assert_eq!(detached.target_monster, -1);
+        assert_eq!(detached.target, None);
     }
 }

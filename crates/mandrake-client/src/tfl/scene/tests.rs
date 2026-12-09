@@ -643,3 +643,61 @@ fn tfl_look_point_shadows_toggle_policy() {
     assert!(tfl_point_shadows_enabled(&args_on, view_on.extras, true));
     assert!(!tfl_point_shadows_enabled(&args_off, view_off.extras, true));
 }
+
+#[test]
+fn tfl_daytime_bounce_upload_sets_light_params_y_and_preserves_off_zero_lights() {
+    let camera = Camera::default();
+    let blue_bolt = mandrake_render::PointLight {
+        pos: [10.0, 2.0, 10.0, 14.0],
+        color: [0.52, 0.82, 1.0, 1.1],
+    };
+
+    let off = TflLook::tfl_1_5();
+    assert!(!off.daytime_bounce_enabled());
+    let u_off =
+        crate::render_passes::world_uniforms(&camera, (1024, 768), &off.world_look(&[blue_bolt]));
+    assert_eq!(u_off.ambient_tint[3], 0.0);
+    assert_eq!(u_off.light_params, [0, 0, 0, 0]);
+
+    let mut day_on = TflLook::tfl_1_5();
+    day_on.view.extras.lighting = true;
+    assert!(day_on.daytime_bounce_enabled());
+    let u_day_empty =
+        crate::render_passes::world_uniforms(&camera, (1024, 768), &day_on.world_look(&[]));
+    assert_eq!(u_day_empty.ambient_tint[3], 0.0);
+    assert_eq!(u_day_empty.light_params, [0, 0, 0, 0]);
+
+    let u_day_bolt = crate::render_passes::world_uniforms(
+        &camera,
+        (1024, 768),
+        &day_on.world_look(&[blue_bolt]),
+    );
+    assert_eq!(u_day_bolt.ambient_tint[3], 0.0);
+    assert_eq!(u_day_bolt.light_params, [1, 1, 0, 0]);
+    assert_eq!(u_day_bolt.lights[0], blue_bolt);
+
+    let mut day_fire_only = TflLook::tfl_1_5();
+    day_fire_only.view.fire = crate::args::Fire::Enhanced;
+    assert!(day_fire_only.daytime_bounce_enabled());
+    let u_day_fire = crate::render_passes::world_uniforms(
+        &camera,
+        (1024, 768),
+        &day_fire_only.world_look(&[blue_bolt]),
+    );
+    assert_eq!(u_day_fire.ambient_tint[3], 0.0);
+    assert_eq!(u_day_fire.light_params, [1, 1, 0, 0]);
+
+    let mut night = TflLook::tfl_1_5();
+    night.view.extras.lighting = true;
+    night.lighting = Some(crate::lighting::MapLighting {
+        enabled: true,
+        ambient_tint: [0.46, 0.55, 0.72],
+        base_ambient_tint: [0.46, 0.55, 0.72],
+        ..Default::default()
+    });
+    assert!(!night.daytime_bounce_enabled());
+    let u_night =
+        crate::render_passes::world_uniforms(&camera, (1024, 768), &night.world_look(&[blue_bolt]));
+    assert_eq!(u_night.ambient_tint[3], 1.0);
+    assert_eq!(u_night.light_params, [1, 0, 0, 0]);
+}

@@ -464,6 +464,8 @@ pub struct EngineWorld {
     pub fade_records: crate::record_list::RecordList<FadeRecord>,
     pub lightning: crate::lightning::LightningData,
     pub reserved_records: crate::record_list::RecordList<i32>,
+    pub(crate) died_monsters_during_reserved: Vec<i16>,
+    pub(crate) updating_record_depth: u32,
     pub unit_markers: Vec<crate::geometry_filter::UnitMarker>,
     pub sound_sources: Vec<crate::lightning_action::SoundSource>,
     pub launched_groups: Vec<(crate::projectile_groups::GroupDescriptor, i16)>,
@@ -480,6 +482,7 @@ pub struct EngineWorld {
     pub marker_owners: BTreeMap<i16, i16>,
     pub marker_places: BTreeMap<i16, MarkerPlace>,
     pub renamed_monsters: Vec<(i16, i16)>,
+    pub(crate) renames_applied: usize,
     pub ingame_fade: IngameFade,
 }
 
@@ -565,6 +568,8 @@ impl EngineWorld {
             fade_records: self.fade_records.clone(),
             lightning: self.lightning.clone(),
             reserved_records: self.reserved_records.clone(),
+            died_monsters_during_reserved: self.died_monsters_during_reserved.clone(),
+            updating_record_depth: self.updating_record_depth,
             unit_markers: self.unit_markers.clone(),
             sound_sources: self.sound_sources.clone(),
             launched_groups: self.launched_groups.clone(),
@@ -581,6 +586,7 @@ impl EngineWorld {
             marker_owners: self.marker_owners.clone(),
             marker_places: self.marker_places.clone(),
             renamed_monsters: self.renamed_monsters.clone(),
+            renames_applied: self.renames_applied,
             ingame_fade: self.ingame_fade,
         }
     }

@@ -310,7 +310,11 @@ impl EngineWorld {
             let shown_before = self.shown_monsters.len();
             let mut mover = self.movers[i].take();
             let u = self.update_monster(i, mover.as_mut(), rng, terrain, time, &mut actions, host);
-            if self.monsters[i].identifier != 0 && !self.shown_monsters[shown_before..].contains(&i)
+            if self.monsters[i].identifier != 0
+                && !self
+                    .shown_monsters
+                    .get(shown_before..)
+                    .is_some_and(|s| s.contains(&i))
             {
                 self.movers[i] = mover;
             }

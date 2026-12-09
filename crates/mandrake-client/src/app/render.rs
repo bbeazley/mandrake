@@ -143,7 +143,10 @@ impl ClientApp {
             reload.poll(&mut self.fog);
         }
         if let Some(reload) = self.lighting_reload.as_mut() {
-            reload.poll(&mut self.lighting);
+            reload.poll_with_projectiles(
+                &mut self.lighting,
+                self.fire_state.projectile_lighting_mut(),
+            );
         }
         self.fog_seconds = self.fog.seconds_now();
         let local_time = media::local_time(self.sim.current_tick);

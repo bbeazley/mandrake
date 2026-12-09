@@ -301,41 +301,10 @@ pub enum DialogKind {
     Error,
 }
 
-fn sanitize_dialog_text(text: &str) -> String {
+pub(crate) fn sanitize_dialog_text(text: &str) -> String {
     text.replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\0', "")
-}
-
-#[cfg(any(test, target_os = "windows"))]
-fn powershell_string_expr(text: &str) -> String {
-    let clean =
-        sanitize_dialog_text(text).replace(['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'], "'");
-    let parts: Vec<String> = clean
-        .split('\n')
-        .map(|line| format!("'{}'", line.replace('\'', "''")))
-        .collect();
-    if parts.len() == 1 {
-        parts.into_iter().next().unwrap_or_else(|| "''".to_owned())
-    } else {
-        format!("({})", parts.join(" + [char]10 + "))
-    }
-}
-
-#[cfg(any(test, target_os = "windows"))]
-fn powershell_message_box_script(title: &str, message: &str, kind: DialogKind) -> String {
-    let t = powershell_string_expr(title);
-    let m = powershell_string_expr(message);
-    let icon = match kind {
-        DialogKind::Warning => "Warning",
-        DialogKind::Error => "Error",
-    };
-    format!(
-        "Add-Type -AssemblyName System.Windows.Forms; \
-         [System.Windows.Forms.MessageBox]::Show({m}, {t}, \
-         [System.Windows.Forms.MessageBoxButtons]::OK, \
-         [System.Windows.Forms.MessageBoxIcon]::{icon}) | Out-Null"
-    )
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -374,25 +343,7 @@ pub fn pick_folder(prompt: &str, start_dir: Option<&Path>) -> Option<PathBuf> {
 
     #[cfg(target_os = "windows")]
     {
-        let escaped = powershell_string_expr(prompt);
-        let init_dir = start_dir
-            .filter(|p| p.is_dir())
-            .map(|p| {
-                let s = powershell_string_expr(&p.to_string_lossy());
-                format!("$d.SelectedPath = {s}; ")
-            })
-            .unwrap_or_default();
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-             $d.Description = {escaped}; \
-             $d.UseDescriptionForTitle = $true; \
-             {init_dir}\
-             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
-                 [Console]::Out.Write($d.SelectedPath) \
-             }}"
-        );
-        run_powershell_dialog(&script)
+        crate::desktop_win::pick_folder(prompt, start_dir)
     }
 
     #[cfg(target_os = "macos")]
@@ -444,28 +395,7 @@ pub fn pick_open_file(
 
     #[cfg(target_os = "windows")]
     {
-        let title = powershell_string_expr(prompt);
-        let filter = powershell_string_expr(&format!(
-            "{filter_name} (*.{ext})|*.{ext}|All Files (*.*)|*.*"
-        ));
-        let init_dir = start_dir
-            .filter(|p| p.is_dir())
-            .map(|p| {
-                let s = powershell_string_expr(&p.to_string_lossy());
-                format!("$d.InitialDirectory = {s}; ")
-            })
-            .unwrap_or_default();
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $d = New-Object System.Windows.Forms.OpenFileDialog; \
-             $d.Title = {title}; \
-             $d.Filter = {filter}; \
-             {init_dir}\
-             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
-                 [Console]::Out.Write($d.FileName) \
-             }}"
-        );
-        run_powershell_dialog(&script)
+        crate::desktop_win::pick_open_file_multi_ext(prompt, start_dir, filter_name, &[ext])
     }
 
     #[cfg(target_os = "macos")]
@@ -521,26 +451,12 @@ pub fn pick_open_image_file(prompt: &str, start_dir: Option<&Path>) -> Option<Pa
 
     #[cfg(target_os = "windows")]
     {
-        let title = powershell_string_expr(prompt);
-        let filter = "'Images (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg|All Files (*.*)|*.*'";
-        let init_dir = start_dir
-            .filter(|p| p.is_dir())
-            .map(|p| {
-                let s = powershell_string_expr(&p.to_string_lossy());
-                format!("$d.InitialDirectory = {s}; ")
-            })
-            .unwrap_or_default();
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $d = New-Object System.Windows.Forms.OpenFileDialog; \
-             $d.Title = {title}; \
-             $d.Filter = {filter}; \
-             {init_dir}\
-             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
-                 [Console]::Out.Write($d.FileName) \
-             }}"
-        );
-        run_powershell_dialog(&script)
+        crate::desktop_win::pick_open_file_multi_ext(
+            prompt,
+            start_dir,
+            "Images",
+            &["png", "jpg", "jpeg"],
+        )
     }
 
     #[cfg(target_os = "macos")]
@@ -590,7 +506,7 @@ pub fn pick_open_image_file(prompt: &str, start_dir: Option<&Path>) -> Option<Pa
 }
 
 #[cfg(any(test, not(target_os = "macos")))]
-fn clean_extensions(exts: &[&str]) -> Vec<String> {
+pub(crate) fn clean_extensions(exts: &[&str]) -> Vec<String> {
     let mut cleaned = Vec::new();
     for ext in exts {
         let trimmed = ext.trim().trim_start_matches('.').to_ascii_lowercase();
@@ -631,57 +547,6 @@ fn kdialog_file_filter(filter_name: &str, exts: &[&str]) -> String {
     }
 }
 
-#[cfg(any(test, target_os = "windows"))]
-fn powershell_file_filter(filter_name: &str, exts: &[&str]) -> String {
-    let cleaned = clean_extensions(exts);
-    if cleaned.is_empty() {
-        "All Files (*.*)|*.*".to_owned()
-    } else {
-        let patterns: Vec<String> = cleaned.iter().map(|ext| format!("*.{ext}")).collect();
-        let joined = patterns.join(";");
-        format!("{filter_name} ({joined})|{joined}|All Files (*.*)|*.*")
-    }
-}
-
-#[cfg(any(test, target_os = "windows"))]
-fn powershell_open_files_script(
-    prompt: &str,
-    start_dir: Option<&Path>,
-    filter_name: &str,
-    exts: &[&str],
-    multiple: bool,
-) -> String {
-    let title = powershell_string_expr(prompt);
-    let filter = powershell_string_expr(&powershell_file_filter(filter_name, exts));
-    let init_dir = start_dir
-        .filter(|p| p.is_dir())
-        .map(|p| {
-            let s = powershell_string_expr(&p.to_string_lossy());
-            format!("$d.InitialDirectory = {s}; ")
-        })
-        .unwrap_or_default();
-    let multi = if multiple {
-        "$d.Multiselect = $true; "
-    } else {
-        ""
-    };
-    let output = if multiple {
-        "[Console]::Out.Write(($d.FileNames -join [char]10))"
-    } else {
-        "[Console]::Out.Write($d.FileName)"
-    };
-    format!(
-        "Add-Type -AssemblyName System.Windows.Forms; \
-         $d = New-Object System.Windows.Forms.OpenFileDialog; \
-         $d.Title = {title}; \
-         $d.Filter = {filter}; \
-         {multi}{init_dir}\
-         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
-             {output} \
-         }}"
-    )
-}
-
 #[cfg(any(test, target_os = "macos"))]
 fn applescript_open_files_script(prompt: &str, multiple: bool) -> String {
     let escaped = escape_applescript_string(prompt);
@@ -711,8 +576,7 @@ pub fn pick_open_file_multi_ext(
 
     #[cfg(target_os = "windows")]
     {
-        let script = powershell_open_files_script(prompt, start_dir, filter_name, exts, false);
-        run_powershell_dialog(&script)
+        crate::desktop_win::pick_open_file_multi_ext(prompt, start_dir, filter_name, exts)
     }
 
     #[cfg(target_os = "macos")]
@@ -767,8 +631,7 @@ pub fn pick_open_files(
 
     #[cfg(target_os = "windows")]
     {
-        let script = powershell_open_files_script(prompt, start_dir, filter_name, exts, true);
-        run_powershell_dialog_multi(&script)
+        crate::desktop_win::pick_open_files(prompt, start_dir, filter_name, exts)
     }
 
     #[cfg(target_os = "macos")]
@@ -831,32 +694,7 @@ pub fn pick_save_file(
 
     #[cfg(target_os = "windows")]
     {
-        let title = powershell_string_expr(prompt);
-        let default_escaped = powershell_string_expr(default_name);
-        let ext_escaped = powershell_string_expr(ext);
-        let filter = powershell_string_expr(&format!(
-            "{filter_name} (*.{ext})|*.{ext}|All Files (*.*)|*.*"
-        ));
-        let init_dir = start_dir
-            .filter(|p| p.is_dir())
-            .map(|p| {
-                let s = powershell_string_expr(&p.to_string_lossy());
-                format!("$d.InitialDirectory = {s}; ")
-            })
-            .unwrap_or_default();
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $d = New-Object System.Windows.Forms.SaveFileDialog; \
-             $d.Title = {title}; \
-             $d.FileName = {default_escaped}; \
-             $d.DefaultExt = {ext_escaped}; \
-             $d.Filter = {filter}; \
-             {init_dir}\
-             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
-                 [Console]::Out.Write($d.FileName) \
-             }}"
-        );
-        run_powershell_dialog(&script)
+        crate::desktop_win::pick_save_file(prompt, start_dir, default_name, filter_name, ext)
     }
 
     #[cfg(target_os = "macos")]
@@ -913,17 +751,7 @@ pub fn show_message_dialog(title: &str, message: &str, kind: DialogKind) {
 
     #[cfg(target_os = "windows")]
     {
-        let script = powershell_message_box_script(title, message, kind);
-        let _ = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-STA",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &script,
-            ])
-            .status();
+        crate::desktop_win::show_message_dialog(title, message, kind);
     }
 
     #[cfg(target_os = "macos")]
@@ -969,12 +797,7 @@ pub fn open_in_os(path: &Path) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Cannot open {}: {e}", path.display()))
+        crate::desktop_win::open_in_os(path)
     }
 
     #[cfg(target_os = "macos")]
@@ -996,6 +819,7 @@ pub fn open_in_os(path: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(any(test, unix))]
 fn parse_stdout_paths_str(stdout: &str) -> Vec<PathBuf> {
     stdout
         .lines()
@@ -1029,47 +853,6 @@ fn ensure_extension(path: PathBuf, ext: &str) -> PathBuf {
     } else {
         path
     }
-}
-
-#[cfg(target_os = "windows")]
-fn run_powershell_dialog(script: &str) -> Option<PathBuf> {
-    let out = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-STA",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            script,
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    (!s.is_empty()).then(|| PathBuf::from(s))
-}
-
-#[cfg(target_os = "windows")]
-fn run_powershell_dialog_multi(script: &str) -> Vec<PathBuf> {
-    let Ok(out) = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-STA",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            script,
-        ])
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    parse_stdout_paths_str(&String::from_utf8_lossy(&out.stdout))
 }
 
 #[cfg(target_os = "macos")]
@@ -1293,27 +1076,6 @@ mod tests {
     }
 
     #[test]
-    fn powershell_escapes_quotes_newlines_and_special_chars() {
-        assert_eq!(
-            powershell_string_expr("it's $(not-eval) \\path"),
-            "'it''s $(not-eval) \\path'"
-        );
-        assert_eq!(
-            powershell_string_expr("line 1\r\nline '2'\0"),
-            "('line 1' + [char]10 + 'line ''2''')"
-        );
-
-        let script = powershell_message_box_script(
-            "Failed to load level",
-            "can't open tag\nC:\\Myth II\\tags",
-            DialogKind::Error,
-        );
-        assert!(script.contains("('can''t open tag' + [char]10 + 'C:\\Myth II\\tags')"));
-        assert!(script.contains("'Failed to load level'"));
-        assert!(script.contains("[System.Windows.Forms.MessageBoxIcon]::Error"));
-    }
-
-    #[test]
     fn resolve_mandrake_binary_finds_sibling_app_bundle_and_portable_fallback() {
         let root = unique_temp_dir("resolve-bundle");
         let name = binary_name();
@@ -1425,36 +1187,6 @@ mod tests {
             "*.zip *.tag *.gor|Mod Archives\n*|All Files"
         );
         assert_eq!(kdialog_file_filter("Mod Archives", &[]), "All Files (*)");
-
-        assert_eq!(
-            powershell_file_filter("Mod Archives", &["zip", "tag", "gor"]),
-            "Mod Archives (*.zip;*.tag;*.gor)|*.zip;*.tag;*.gor|All Files (*.*)|*.*"
-        );
-        assert_eq!(
-            powershell_file_filter("Mod Archives", &[]),
-            "All Files (*.*)|*.*"
-        );
-
-        let ps_single = powershell_open_files_script(
-            "Select Mod",
-            None,
-            "Mod Archives",
-            &["zip", "tag"],
-            false,
-        );
-        assert!(!ps_single.contains("Multiselect"));
-        assert!(ps_single.contains("$d.FileName)"));
-        assert!(ps_single.contains("Mod Archives (*.zip;*.tag)|*.zip;*.tag|All Files (*.*)|*.*"));
-
-        let ps_multi = powershell_open_files_script(
-            "Select Mods",
-            None,
-            "Mod Archives",
-            &["zip", "tag"],
-            true,
-        );
-        assert!(ps_multi.contains("$d.Multiselect = $true;"));
-        assert!(ps_multi.contains("$d.FileNames -join [char]10"));
 
         let as_single = applescript_open_files_script("Choose \"Mod\"", false);
         assert_eq!(

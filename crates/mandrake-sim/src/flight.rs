@@ -321,6 +321,7 @@ impl Simulation {
                 CollisionObject {
                     object: o.index,
                     unit: None,
+                    monster_index: None,
                     kind: kind::SCENERY,
                     x: m.x,
                     y: m.y,
@@ -385,6 +386,10 @@ impl Simulation {
         Some(CollisionObject {
             object,
             unit: Some(id),
+            monster_index: self
+                .engine
+                .monster_index_by_identifier(id as u16)
+                .map(|i| i as i16),
             kind: kind::MONSTER,
             x: pos[0],
             y: pos[1],
@@ -693,7 +698,15 @@ impl Simulation {
         v.record = p.index;
         v.definition = p.definition;
         v.owner = p.owner;
-        v.target = p.target;
+        v.target = if p.target_monster != -1 {
+            self.engine
+                .monsters
+                .get(p.target_monster as usize)
+                .and_then(|m| m.unit_key())
+                .or(p.target)
+        } else {
+            p.target
+        };
         v.launched_tick = p.launched_tick;
         v
     }
@@ -848,6 +861,7 @@ impl Simulation {
             Some(CollisionObject {
                 object,
                 unit: Some(id),
+                monster_index: slot.map(|i| i as i16),
                 kind: kind::MONSTER,
                 x,
                 y,
@@ -869,6 +883,7 @@ impl Simulation {
                 Some(CollisionObject {
                     object: o.index,
                     unit: None,
+                    monster_index: None,
                     kind: o.kind,
                     x: r.position.0,
                     y: r.position.1,
@@ -895,6 +910,7 @@ impl Simulation {
                     out.push(CollisionObject {
                         object: o.index,
                         unit: None,
+                        monster_index: None,
                         kind: kind::PROJECTILE,
                         x: p.object.x,
                         y: p.object.y,
@@ -922,6 +938,7 @@ impl Simulation {
                     out.push(CollisionObject {
                         object: o.index,
                         unit: None,
+                        monster_index: None,
                         kind: o.kind,
                         x: d.position[0],
                         y: d.position[1],
@@ -944,6 +961,7 @@ impl Simulation {
                 out.push(CollisionObject {
                     object: o.index,
                     unit: None,
+                    monster_index: None,
                     kind: o.kind,
                     x: pr.position.0,
                     y: pr.position.1,
@@ -1185,8 +1203,10 @@ impl Simulation {
                         && def.proj.as_ref().is_some_and(|pr| {
                             p_ref.trail_count < pr.word(0x1a) && p_ref.trail_counter > pr.word(0x18)
                         });
-                    let may_homing =
-                        tick & 7 == 7 && !at_rest && def.flags & 2 != 0 && p_ref.target.is_some();
+                    let may_homing = tick & 7 == 7
+                        && !at_rest
+                        && def.flags & 2 != 0
+                        && (p_ref.target_monster != -1 || p_ref.target.is_some());
                     let may_media = !at_rest
                         && (p_ref.object.shape_flags & 0x40 != 0
                             || terrain.0.move_may_touch_media(
@@ -1422,6 +1442,11 @@ impl Simulation {
             } else {
                 (crate::projectiles::CollisionObjects::NONE, Some(&mut list))
             };
+            let died_start = {
+                let w = &mut self.engine;
+                w.updating_record_depth += 1;
+                w.died_monsters_during_reserved.len()
+            };
             let step = p.update(
                 &def,
                 &headers,
@@ -1435,6 +1460,14 @@ impl Simulation {
                     any_solid,
                 },
             );
+            {
+                let w = &mut self.engine;
+                w.sync_detached_projectile(&mut p, died_start);
+                w.updating_record_depth -= 1;
+                if w.reserved_records.is_empty() && w.updating_record_depth == 0 {
+                    w.died_monsters_during_reserved.clear();
+                }
+            }
             let refresh = matches!(
                 step,
                 Ok(FlightStep::Detonated { .. } | FlightStep::Replaced { .. })
@@ -1740,25 +1773,31 @@ impl Simulation {
         hit_other: Option<(u8, i32)>,
         tick: u32,
     ) -> Result<bool, Unmodelled> {
-        {
+        let died_start = {
             let w = &mut self.engine;
             w.reserved_records.push(p.index);
-        }
+            w.died_monsters_during_reserved.len()
+        };
         let held = crate::explosions::ExplosionSource::of(p);
         if let Some(s) = held {
             self.combat.flight.detonating_records.push(s);
         }
-        let r = self.detonate_record_reserved(p, keep, hit, hit_unit, hit_other, tick);
+        let r = self.detonate_record_reserved(p, keep, hit, hit_unit, hit_other, tick, died_start);
         if held.is_some() {
             self.combat.flight.detonating_records.pop();
         }
         {
             let w = &mut self.engine;
+            w.sync_detached_projectile(p, died_start);
             w.reserved_records.pop();
+            if w.reserved_records.is_empty() && w.updating_record_depth == 0 {
+                w.died_monsters_during_reserved.clear();
+            }
         }
         r
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn detonate_record_reserved(
         &mut self,
         p: &mut crate::projectiles::FlightProjectile,
@@ -1767,6 +1806,7 @@ impl Simulation {
         mut hit_unit: Option<u32>,
         hit_other: Option<(u8, i32)>,
         tick: u32,
+        died_start: usize,
     ) -> Result<bool, Unmodelled> {
         let at = self.combat.flight.detonate_at.take();
         let Some(proj) = self
@@ -1853,10 +1893,11 @@ impl Simulation {
                 && let Some(u) = hit_unit
                 && (self.engine.monster_index_by_identifier(u as u16).is_some())
             {
+                let renames_before = self.engine.renamed_monsters.len();
                 let r = self.engine_cause_damage(tick, p, proj, &damage, u, mana)?;
                 {
                     let w = &self.engine;
-                    hit_unit = Some(w.renamed_unit(u));
+                    hit_unit = Some(w.renamed_unit_since(renames_before, u));
                 }
                 r
             } else {
@@ -1881,6 +1922,7 @@ impl Simulation {
         } else {
             None
         };
+        self.engine.sync_detached_projectile(p, died_start);
         let victim = impact.and(hit_unit);
         let group = match impact {
             Some(g) => g,
@@ -2086,12 +2128,15 @@ impl Simulation {
         &mut self,
         p: &mut crate::projectiles::FlightProjectile,
         proj: DetonateProjectile,
-        started: Option<FourCC>,
+        started: Option<Option<FourCC>>,
         keep: bool,
         tick: u32,
     ) -> Result<bool, Unmodelled> {
         let point = [p.object.x, p.object.y, p.object.z];
-        let group = started.or(proj.detonation_group);
+        let group = match started {
+            Some(g) => g,
+            None => proj.detonation_group,
+        };
         if let Some(group) = group {
             let record_src = crate::projectile_groups::record_object(p).ok_or_else(|| {
                 Unmodelled::new(
@@ -2235,7 +2280,7 @@ impl Simulation {
         definition: FourCC,
         damage: &mandrake_tag::projectile::DamageDefinition,
         mut hit: crate::engine_damage::DamageInfo,
-    ) -> Result<Option<FourCC>, Unmodelled> {
+    ) -> Result<Option<Option<FourCC>>, Unmodelled> {
         let Some(v) = self.engine.monster_index_by_identifier(unit as u16) else {
             return Ok(None);
         };
@@ -2255,7 +2300,7 @@ impl Simulation {
                 &hit,
                 None,
             )?;
-            Ok((hit.flags & 1 != 0).then_some(hit.group).flatten())
+            Ok((hit.flags & 1 != 0).then_some(hit.group))
         })();
         self.engine.map_actions = actions;
         r
@@ -2275,7 +2320,9 @@ impl Simulation {
         let unit = self.engine.monsters[v].unit_key().unwrap_or(unit);
         let hp_after = self.engine.monsters[v].object.vitality;
         let flinch = self.engine.monsters[v].mode == 15;
-        if let Some(u) = self.units.get_mut(&unit) {
+        if (info.killed.is_some() || hp_after > 0)
+            && let Some(u) = self.units.get_mut(&unit)
+        {
             u.health = Fixed16::from_i32(hp_after);
         }
         self.combat.events.push(CombatEvent::UnitDamaged {
@@ -2342,7 +2389,7 @@ impl Simulation {
         self.in_engine_stage(time, actions, v, |h, _| h.kill_monster())
     }
 
-    fn in_engine_stage<R>(
+    pub(crate) fn in_engine_stage<R>(
         &mut self,
         time: i32,
         actions: &mut Option<crate::map_actions::MapActions>,
@@ -2380,7 +2427,10 @@ impl Simulation {
         };
         if let Some(slot) = world.movers.get_mut(v)
             && world.monsters[v].identifier != 0
-            && !world.shown_monsters[shown_before..].contains(&v)
+            && !world
+                .shown_monsters
+                .get(shown_before..)
+                .is_some_and(|s| s.contains(&v))
         {
             *slot = mv;
         }
@@ -2495,10 +2545,13 @@ impl Simulation {
             )?;
         }
         if let Some(next) = projectile_5c {
-            let target = p
-                .target
-                .and_then(|t| self.engine.monster_index_by_identifier(t as u16))
-                .map_or(-1, |i| i as i16);
+            let target = if p.target_monster != -1 {
+                p.target_monster
+            } else {
+                p.target
+                    .and_then(|t| self.engine.monster_index_by_identifier(t as u16))
+                    .map_or(-1, |i| i as i16)
+            };
             let desc = crate::projectile_groups::ProjectileDescriptor {
                 definition: next,
                 flags: 0,
@@ -2622,6 +2675,9 @@ impl crate::projectiles::UpdateWorld for FastSimUpdate<'_> {
     fn target_monster_position(&self, _target: u32) -> Option<(i32, i32)> {
         unreachable!("homing guarded out of fast path")
     }
+    fn target_monster_index_position(&self, _index: i16) -> Option<(i32, i32)> {
+        unreachable!("homing guarded out of fast path")
+    }
     fn lightning(&self, _link: (i16, i16)) -> Option<crate::projectiles::LightningView> {
         unreachable!("lightning guarded out of fast path")
     }
@@ -2694,6 +2750,11 @@ impl crate::projectiles::UpdateWorld for SimUpdate<'_> {
             .units
             .get(&target)
             .map(|u| self.sim.world_to_command_point(u.position))
+    }
+    fn target_monster_index_position(&self, index: i16) -> Option<(i32, i32)> {
+        let idx = usize::try_from(index).ok()?;
+        let m = self.sim.engine.monsters.get(idx)?;
+        (m.identifier != 0).then_some(m.position)
     }
     fn lightning(&self, link: (i16, i16)) -> Option<crate::projectiles::LightningView> {
         let w = &self.sim.engine;
@@ -2990,6 +3051,120 @@ mod history_map_tests {
     }
 
     #[test]
+    fn homing_target_index_position_tracks_renamed_monster_and_rejects_deleted() {
+        use super::SimUpdate;
+        use crate::Simulation;
+        use crate::projectiles::UpdateWorld;
+        let mut sim = Simulation::new(1);
+        let mut w = crate::collide::tests::world((5_000, 6_000), (9_000, 9_000));
+        w.monsters[0].identifier = 10057;
+        w.rename_monster(0);
+        assert_eq!(w.monsters[0].identifier, i16::MIN);
+        sim.set_engine_world(w);
+        {
+            let u = SimUpdate {
+                sim: &mut sim,
+                tick: 0,
+                pending: None,
+                any_solid: false,
+            };
+            assert_eq!(u.target_monster_index_position(0), Some((5_000, 6_000)));
+            assert_eq!(u.target_monster_index_position(-1), None);
+            assert_eq!(u.target_monster_index_position(99), None);
+        }
+        sim.engine.monsters[0].identifier = 0;
+        let u = SimUpdate {
+            sim: &mut sim,
+            tick: 0,
+            pending: None,
+            any_solid: false,
+        };
+        assert_eq!(u.target_monster_index_position(0), None);
+    }
+
+    #[test]
+    fn homing_projectile_steers_toward_panicked_target_and_flies_unguided_after_death() {
+        use crate::Simulation;
+        use crate::projectiles::{
+            FlightDefinition, FlightProjectile, FlightTerrain, LaunchDescriptor,
+        };
+        let mut sim = Simulation::new(1);
+        let mut w = crate::collide::tests::world((10_000, 20_000), (20_000, 20_000));
+        w.monsters[0].identifier = 10057;
+        w.monsters[1].identifier = 10058;
+        let mut raw = vec![0u8; 256];
+        raw[0x5a..0x5c].copy_from_slice(&64u16.to_be_bytes());
+        let proj =
+            mandrake_tag::ProjectileDefinition::from_bytes(FourCC::new(*b"maeb"), &raw).unwrap();
+        let mut def = FlightDefinition::new(
+            &proj,
+            mandrake_tag::object::ObjectPhysics::default(),
+            mandrake_tag::SequenceWorldBounds::default(),
+        );
+        def.flags |= 2;
+        def.speed = 0x100;
+        def.proj = Some(std::sync::Arc::new(proj));
+        sim.set_engine_world(w);
+        sim.combat.flight.terrain = Some(FlightTerrain::flat(64, 64, 0));
+        sim.combat
+            .definitions
+            .flights
+            .insert(FourCC::new(*b"maeb"), std::sync::Arc::new(def.clone()));
+
+        let desc = LaunchDescriptor {
+            flags: 0,
+            position: [10_000, 10_000, 500],
+            velocity: [100, 0, 0],
+            facing: 0,
+            elevation: 0,
+            owner_object: -1,
+        };
+        let mut p =
+            FlightProjectile::launch(1, &def, 0, Some(10057), &desc, 0, &mut |_| 0).unwrap();
+        p.owner_monster = 1;
+        p.target_monster = 0;
+        p.homing_speed = 100;
+        p.engine = true;
+        sim.combat.flight.flights.push(Box::new(p));
+
+        let mut actions = None;
+        sim.in_engine_stage(0, &mut actions, 0, |h, _| {
+            h.world.rename_monster(0);
+            Ok(())
+        })
+        .unwrap();
+        let renamed_key = crate::engine_rng::unit_key(sim.engine.monsters[0].identifier);
+        assert_eq!(sim.combat.flight.flights[0].target_monster, 0);
+        assert_eq!(sim.combat.flight.flights[0].target, renamed_key);
+        assert_eq!(sim.projectiles_in_flight()[0].target, renamed_key);
+
+        sim.update_projectile_flight(7);
+        assert!(sim.engine_stop.is_none(), "{:?}", sim.engine_stop);
+        let vy_after_homing = sim.combat.flight.flights[0].object.vy;
+        assert!(
+            vy_after_homing > 0,
+            "projectile should turn toward renamed monster"
+        );
+
+        sim.in_engine_stage(8, &mut actions, 0, |h, _| h.delete_monster())
+            .unwrap();
+        assert_eq!(sim.combat.flight.flights[0].target_monster, -1);
+        assert_eq!(sim.combat.flight.flights[0].target, None);
+        let vx_before = sim.combat.flight.flights[0].object.vx;
+        let vy_before = sim.combat.flight.flights[0].object.vy;
+
+        sim.update_projectile_flight(15);
+        assert!(sim.engine_stop.is_none(), "{:?}", sim.engine_stop);
+        assert_eq!(
+            (
+                sim.combat.flight.flights[0].object.vx,
+                sim.combat.flight.flights[0].object.vy
+            ),
+            (vx_before, vy_before)
+        );
+    }
+
+    #[test]
     fn dropped_flight_record_frees_its_object_index() {
         use crate::Simulation;
         use crate::projectiles::{
@@ -3036,6 +3211,7 @@ mod history_map_tests {
         let sc_obj = |obj: i32, x: i32| CollisionObject {
             object: obj,
             unit: None,
+            monster_index: None,
             kind: kind::SCENERY,
             x,
             y: 2_000,
@@ -3081,5 +3257,70 @@ mod history_map_tests {
         sim.combat.flight.scenery.retain(|c| c.object != 101);
         sim.refresh_collision_objects(&mut cached);
         assert_eq!(cached.sorted, sim.collision_objects());
+    }
+
+    #[test]
+    fn renamed_unit_since_ignores_historical_renames_on_reused_identifier() {
+        let mut w = crate::collide::tests::world((5_000, 6_000), (9_000, 9_000));
+        w.monsters[0].identifier = 100;
+        w.monsters[1].identifier = 200;
+        w.rename_monster(0);
+        w.rename_monster(0);
+        w.monsters[0].identifier = 0;
+        w.rename_monster(1);
+        assert_eq!(w.monsters[1].identifier, i16::MIN);
+
+        let before = w.renamed_monsters.len();
+        assert_eq!(w.renamed_unit_since(before, 0x8000), 0x8000);
+
+        w.rename_monster(1);
+        assert_eq!(w.monsters[1].identifier, i16::MIN + 1);
+        assert_eq!(w.renamed_unit_since(before, 0x8000), 0x8001);
+    }
+
+    #[test]
+    fn non_lethal_hit_on_zero_vitality_living_monster_keeps_unit_health_positive() {
+        use crate::Simulation;
+        use crate::engine_damage::DamageInfo;
+        use mandrake_math::{Fixed16, Vec3Fixed};
+
+        let mut sim = Simulation::new(1);
+        let mut w = crate::collide::tests::world((10_000, 10_000), (20_000, 10_000));
+        w.monsters[0].identifier = i16::MIN;
+        w.monsters[0].mode = 15;
+        w.monsters[0].object.vitality = -1;
+        w.monsters[0].object.max_vitality = 0x100;
+        let mut u = crate::entities::UnitEntity::spawn_archetype(
+            0x8000,
+            FourCC::new(*b"warr"),
+            0,
+            Vec3Fixed::new(Fixed16::ZERO, Fixed16::ZERO, Fixed16::ZERO),
+        );
+        u.health = Fixed16::from_i32(1);
+        u.max_health = Fixed16::from_i32(0x100);
+        let mut mv = crate::collide::tests::mover((10_000, 10_000), (0, 0));
+        mv.monster_index = Some(0);
+        u.engine = Some(mv);
+        sim.units.insert(0x8000, u);
+        sim.set_engine_world(w);
+
+        let damage = mandrake_tag::projectile::DamageDefinition::from_bytes(&[0u8; 16]).unwrap();
+        let info = DamageInfo::new(crate::statistics::UnitRef(-1), -1, 0);
+        let mut actions = None;
+        sim.record_engine_hit_result(
+            (1, 1),
+            &mut actions,
+            (0, 0x8000, -1),
+            (0, FourCC::new(*b"test")),
+            &damage,
+            &info,
+            None,
+        )
+        .unwrap();
+
+        assert!(sim.units[&0x8000].health > Fixed16::ZERO);
+        sim.lend_movers();
+        assert!(sim.engine.movers[0].is_some());
+        sim.return_movers();
     }
 }

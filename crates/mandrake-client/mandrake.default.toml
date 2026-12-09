@@ -14,8 +14,8 @@
 # control bar ([interface] control_bar), Ctrl +/- ([display] ui_zoom) and the multiplayer name,
 # team and colours ([net]).
 #
-# The [fog] and [lighting] tables are read again when the file changes, with the game running;
-# the other tables are read at the start (or, [water], at a map's load).
+# The [fog], [lighting] and [projectile_lighting] tables are read again when the file changes,
+# with the game running; the other tables are read at the start (or, [water], at a map's load).
 
 # ---------------------------------------------------------------------------------------------
 # [game]: which game a run plays and where the games' data is (read at the start, before the data
@@ -65,6 +65,8 @@
 #                           # Lords on (engine is TFL 1.5's: no fog)
 # lighting = "on"           # --lighting: on or off. On by default in both games (maps without a
 #                           # [lighting] table stay unlit)
+# night_brightness = 0      # --night-brightness: -50..=100 (step 10). Adjusts night-map ambient
+#                           # brightness while keeping real-time lights and shadows active
 # detail_shadows = true     # --detail-shadows: The Fallen Lords only: Myth II 1.8.5's detail
 #                           # shadows under its objects (on by default), or false for TFL 1.5's
 #                           # shadow bitmaps. Myth II always draws its detail shadows, as 1.8.5 does
@@ -328,6 +330,10 @@ show_key_bindings = "F8"  # held
 # Opt-in Film Theater overlay during replays (hidden by default).
 toggle_replay_hud = "F10"
 
+# Adjust night-map ambient brightness in steps of 10% (-50%..=+100%).
+darken_lighting = "Left Brace"
+brighten_lighting = "Right Brace"
+
 [controls.options]
 right_click = "gesture_move"        # ignored | gesture_move | attack_ground | deselect_units
 mouse_wheel = "zoom"                # ignored | move | zoom | cycle_presets | cycle_inventory
@@ -525,6 +531,448 @@ light_intensity = 0.55
 darkness = 0.8
 ambient_color = [0.76, 0.75, 0.77]
 light_intensity = 0.55
+
+# ---------------------------------------------------------------------------------------------
+# [projectile_lighting]: per-projectile and per-lightning dynamic point lights (--lighting on).
+# Read again when the file changes, with the game running.
+#
+# Keyed by 4-character `proj` or `ligh` tag ID, with separate tables for Myth II and TFL
+# (`[projectile_lighting.tfl.proj.<tag>]`, `[projectile_lighting.tfl.ligh.<tag>]`) and optional
+# per-plugin scoping (`[projectile_lighting.plugin."Plugin Name".proj.<tag>]`). Standalone
+# sidecar files are also discovered in `plugins/<plugin>.lighting.toml`, `plugins/lighting/*.toml`
+# and `<config_dir>/lighting/*.toml`.
+#
+# Precedence (lowest to highest): built-in heuristics, shipped base, active plugin sidecars,
+# shipped plugin overrides, user base, user plugin overrides. Set `enabled = false` to suppress
+# lighting and HDR glow (including heuristics) for a tag. Optional `daytime_intensity` (>= 0)
+# overrides the daytime bounce intensity (defaults to `intensity * 0.55`). Optional `glow`
+# ("none", "fire", "magic", or "lightning") selects the color-preserving HDR bloom mode under
+# `--fire enhanced` (auto-inferred from `ligh` / light color when omitted). Optional `spark_style`
+# and `blast_spark_style` ("none", "fire", "electric", or "arcane") control flight/lightning and
+# detonation particle styles; `blast_shockwave = true` enables a subtle radial refractive ripple
+# (`shockwave_radius` in cells, `shockwave_strength` in px).
+# ---------------------------------------------------------------------------------------------
+[projectile_lighting]
+
+# Myth II Dwarf molotov bottles (lit; bottle sprite stays lit normally while its fire contrail glows)
+[projectile_lighting.proj.dwbl]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 2.2
+flicker = 0.12
+glow = "none"
+
+[projectile_lighting.proj.dwbm]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 2.2
+flicker = 0.12
+glow = "none"
+
+[projectile_lighting.proj.dwpb]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 2.2
+flicker = 0.12
+glow = "none"
+
+[projectile_lighting.proj.16dg]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 2.2
+flicker = 0.12
+glow = "none"
+
+# Myth II Dwarf burning satchel charges
+[projectile_lighting.proj.dw02]
+color = [1.0, 0.52, 0.14]
+radius = 12.0
+intensity = 1.65
+flicker = 0.16
+glow = "none"
+
+[projectile_lighting.proj.dwst]
+color = [1.0, 0.52, 0.14]
+radius = 12.0
+intensity = 1.65
+flicker = 0.16
+glow = "none"
+
+# Myth II Bowman flaming arrow
+[projectile_lighting.proj.araf]
+color = [1.0, 0.52, 0.14]
+radius = 9.0
+intensity = 1.5
+flicker = 0.15
+glow = "fire"
+
+# Myth II Warlock fireballs (solo, multiplayer, and artifact)
+[projectile_lighting.proj.maeb]
+color = [1.0, 0.48, 0.12]
+radius = 14.0
+intensity = 2.5
+flicker = 0.18
+glow = "fire"
+spark_style = "fire"
+blast_color = [1.0, 0.54, 0.14]
+blast_radius = 14.0
+blast_intensity = 4.2
+blast_lifetime = 0.60
+blast_sparks = true
+blast_spark_style = "fire"
+blast_shockwave = true
+
+[projectile_lighting.proj.wafn]
+color = [1.0, 0.48, 0.12]
+radius = 14.0
+intensity = 2.5
+flicker = 0.18
+glow = "fire"
+spark_style = "fire"
+blast_color = [1.0, 0.54, 0.14]
+blast_radius = 14.0
+blast_intensity = 4.2
+blast_lifetime = 0.60
+blast_sparks = true
+blast_spark_style = "fire"
+blast_shockwave = true
+
+# Explosion debris pieces are lit by their parent blast and ground fires
+[projectile_lighting.proj.mabe]
+radius = 0.0
+intensity = 0.0
+glow = "fire"
+
+[projectile_lighting.proj.dwbp]
+enabled = false
+
+[projectile_lighting.proj.feep]
+color = [0.52, 0.82, 1.0]
+radius = 3.5
+intensity = 0.35
+flicker = 0.30
+glow = "lightning"
+
+[projectile_lighting.proj.23am]
+color = [1.0, 0.48, 0.12]
+radius = 12.0
+intensity = 2.1
+flicker = 0.18
+glow = "fire"
+spark_style = "fire"
+blast_color = [1.0, 0.54, 0.14]
+blast_radius = 12.0
+blast_intensity = 4.4
+blast_lifetime = 0.58
+blast_sparks = true
+blast_spark_style = "fire"
+blast_shockwave = true
+
+# Myth II Warlock ring of fire
+[projectile_lighting.proj.waro]
+glow = "fire"
+spark_style = "fire"
+blast_color = [1.0, 0.46, 0.10]
+blast_radius = 13.5
+blast_intensity = 4.8
+blast_lifetime = 0.65
+blast_sparks = true
+blast_spark_style = "fire"
+blast_shockwave = true
+
+# Myth II Alric Dispersal Dream (electric blue-white flash, arcane motes & shockwave)
+[projectile_lighting.proj.alma]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+
+[projectile_lighting.proj.al2m]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+
+[projectile_lighting.proj.aldm]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+
+[projectile_lighting.proj.alec]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+
+# Myth II Shade Dispersal Dream
+[projectile_lighting.proj.shma]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+
+[projectile_lighting.proj.sh2m]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+
+[projectile_lighting.proj.shdm]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+
+[projectile_lighting.proj.shec]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+
+# Myth II Soulblighter defense fire & Shiver magic ring
+[projectile_lighting.proj.24sd]
+color = [1.0, 0.44, 0.10]
+radius = 12.0
+intensity = 2.0
+flicker = 0.18
+glow = "fire"
+
+[projectile_lighting.proj.shmc]
+color = [0.65, 0.55, 1.0]
+radius = 12.5
+intensity = 2.0
+flicker = 0.18
+glow = "magic"
+spark_style = "arcane"
+blast_color = [0.70, 0.60, 1.0]
+blast_radius = 13.5
+blast_intensity = 4.2
+blast_lifetime = 0.55
+blast_sparks = true
+blast_spark_style = "arcane"
+blast_shockwave = true
+
+# Myth II lightning beams (`ligh` tags)
+[projectile_lighting.ligh.feli]
+color = [0.52, 0.82, 1.0]
+radius = 14.0
+intensity = 2.0
+flicker = 0.35
+glow = "lightning"
+spark_style = "electric"
+
+[projectile_lighting.ligh.fe2l]
+color = [0.52, 0.82, 1.0]
+radius = 11.5
+intensity = 1.55
+flicker = 0.35
+glow = "lightning"
+spark_style = "electric"
+
+[projectile_lighting.ligh.20dl]
+color = [0.68, 0.62, 1.0]
+radius = 14.0
+intensity = 2.0
+flicker = 0.35
+glow = "lightning"
+spark_style = "electric"
+
+[projectile_lighting.ligh.13mw]
+color = [0.55, 0.84, 1.0]
+radius = 13.5
+intensity = 1.85
+flicker = 0.35
+glow = "lightning"
+spark_style = "electric"
+
+[projectile_lighting.ligh.13mx]
+color = [0.55, 0.84, 1.0]
+radius = 11.0
+intensity = 1.45
+flicker = 0.35
+glow = "lightning"
+spark_style = "electric"
+
+[projectile_lighting.ligh.toli]
+color = [0.55, 0.84, 1.0]
+radius = 15.0
+intensity = 2.1
+flicker = 0.35
+glow = "lightning"
+spark_style = "electric"
+
+[projectile_lighting.ligh.tol2]
+color = [0.55, 0.84, 1.0]
+radius = 15.0
+intensity = 2.1
+flicker = 0.35
+glow = "lightning"
+spark_style = "electric"
+
+# TFL projectiles (`proj` tags)
+[projectile_lighting.tfl.proj.dwbo]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 1.85
+flicker = 0.12
+
+[projectile_lighting.tfl.proj.dwbd]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 1.85
+flicker = 0.12
+
+[projectile_lighting.tfl.proj.dw05]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 1.85
+flicker = 0.12
+
+[projectile_lighting.tfl.proj.dwlb]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 1.85
+flicker = 0.12
+
+[projectile_lighting.tfl.proj.dwsc]
+color = [1.0, 0.52, 0.14]
+radius = 12.0
+intensity = 1.55
+flicker = 0.16
+
+[projectile_lighting.tfl.proj.dwbe]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 1.15
+flicker = 0.18
+
+[projectile_lighting.tfl.proj.dwbc]
+color = [1.0, 0.55, 0.15]
+radius = 12.5
+intensity = 1.15
+flicker = 0.18
+
+[projectile_lighting.tfl.proj.sofs]
+color = [1.0, 0.50, 0.12]
+radius = 11.0
+intensity = 1.65
+flicker = 0.15
+
+[projectile_lighting.tfl.proj."en#1"]
+color = [1.0, 0.42, 0.08]
+radius = 13.5
+intensity = 2.0
+flicker = 0.18
+
+[projectile_lighting.tfl.proj.engl]
+color = [1.0, 0.42, 0.08]
+radius = 13.5
+intensity = 2.0
+flicker = 0.18
+
+# TFL lightning beams (`ligh` tags)
+[projectile_lighting.tfl.ligh.weba]
+color = [0.52, 0.82, 1.0]
+radius = 14.0
+intensity = 2.0
+flicker = 0.35
+
+[projectile_lighting.tfl.ligh.wewb]
+color = [0.52, 0.82, 1.0]
+radius = 11.5
+intensity = 1.55
+flicker = 0.35
+
+[projectile_lighting.tfl.ligh.bali]
+color = [0.78, 0.52, 1.0]
+radius = 15.0
+intensity = 2.2
+flicker = 0.35
+
+[projectile_lighting.tfl.ligh.toli]
+color = [0.55, 0.84, 1.0]
+radius = 14.5
+intensity = 2.0
+flicker = 0.35
+
+[projectile_lighting.tfl.ligh.mabl]
+color = [0.55, 0.84, 1.0]
+radius = 13.0
+intensity = 1.8
+flicker = 0.35
 
 # ---------------------------------------------------------------------------------------------
 # [water]: the enhanced water (--water enhanced), off by default (read at each map's load). An
@@ -859,6 +1307,8 @@ show_scores = "F7"        # held
 toggle_scores = "Shift+F7"
 show_key_bindings = "F8"  # held
 toggle_replay_hud = "F10"
+darken_lighting = "Left Brace"
+brighten_lighting = "Right Brace"
 display_chat = "Up Arrow" # held: the chat back log, as Myth II's
 
 [tfl.controls.options]

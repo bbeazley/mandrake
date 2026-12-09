@@ -31,6 +31,8 @@ fn client_label(action: ControlAction) -> &'static str {
         A::ToggleScores => "Toggle Scores",
         A::ShowKeyBindings => "Show Key Bindings",
         A::ToggleReplayHud => "Replay HUD",
+        A::DarkenLighting => "Darken Lighting",
+        A::BrightenLighting => "Brighten Lighting",
         other => other.config_name(),
     }
 }

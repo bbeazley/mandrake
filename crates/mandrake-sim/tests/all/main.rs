@@ -1,3 +1,4 @@
+mod area_damage_group;
 mod monster_ambient_lpgr;
 mod support;
 

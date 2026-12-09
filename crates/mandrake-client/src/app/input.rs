@@ -651,7 +651,10 @@ impl ClientApp {
         for action in actions {
             if matches!(
                 action,
-                ControlAction::GameSpeedDown | ControlAction::GameSpeedUp
+                ControlAction::GameSpeedDown
+                    | ControlAction::GameSpeedUp
+                    | ControlAction::DarkenLighting
+                    | ControlAction::BrightenLighting
             ) {
                 self.dispatch_press(action, shift);
             }
@@ -763,6 +766,26 @@ impl ClientApp {
         }
     }
 
+    fn adjust_night_brightness(&mut self, delta: i16) {
+        let next = self.lighting.step_night_brightness(delta);
+        self.night_brightness_override = Some(next);
+        let msg = crate::lighting::night_brightness_hud_message(next, self.lighting.enabled);
+        info!("{msg}");
+        if let Some(hud) = self.hud.as_mut() {
+            let now = media::local_time(self.sim.current_tick);
+            hud.console_lines.cputs_transient(
+                crate::lighting::NIGHT_BRIGHTNESS_HUD_PREFIX,
+                msg.as_bytes(),
+                now,
+            );
+        }
+        if let Some(path) = self.settings_path.as_deref()
+            && let Err(e) = crate::settings::save_night_brightness(path, next)
+        {
+            tracing::warn!("night_brightness: failed saving to {}: {e}", path.display());
+        }
+    }
+
     pub(crate) fn dispatch_press(&mut self, action: ControlAction, shift: bool) {
         if self.preset_mode_skips_keys()
             && matches!(
@@ -810,6 +833,12 @@ impl ClientApp {
             ControlAction::ToggleControlBar => self.toggle_control_bar(),
             ControlAction::ToggleScores => self.scores.toggle(),
             ControlAction::ToggleReplayHud => self.toggle_replay_hud(),
+            ControlAction::DarkenLighting => {
+                self.adjust_night_brightness(-crate::lighting::NIGHT_BRIGHTNESS_STEP);
+            }
+            ControlAction::BrightenLighting => {
+                self.adjust_night_brightness(crate::lighting::NIGHT_BRIGHTNESS_STEP);
+            }
             ControlAction::GameSpeedDown => self.adjust_game_speed(false, shift),
             ControlAction::GameSpeedUp => self.adjust_game_speed(true, shift),
             ControlAction::PauseGame if self.session_map => {

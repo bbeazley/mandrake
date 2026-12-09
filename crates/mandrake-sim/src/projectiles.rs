@@ -316,6 +316,7 @@ pub mod kind {
 pub struct CollisionObject {
     pub object: i32,
     pub unit: Option<u32>,
+    pub monster_index: Option<i16>,
     pub kind: u8,
     pub x: i32,
     pub y: i32,
@@ -820,12 +821,18 @@ pub fn move_object(
     })
 }
 
+fn no_monster() -> i16 {
+    -1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FlightProjectile {
     pub id: u32,
     pub definition: FourCC,
     pub owner: u32,
     pub target: Option<u32>,
+    #[serde(default = "no_monster")]
+    pub target_monster: i16,
     pub object: FlightObject,
     pub record_flags: u16,
     pub lifetime: u16,
@@ -927,6 +934,10 @@ pub trait UpdateWorld {
     }
     fn target_monster_position(&self, target: u32) -> Option<(i32, i32)> {
         let _ = target;
+        None
+    }
+    fn target_monster_index_position(&self, index: i16) -> Option<(i32, i32)> {
+        let _ = index;
         None
     }
     fn lightning(&self, link: (i16, i16)) -> Option<LightningView> {
@@ -1033,6 +1044,7 @@ impl FlightProjectile {
             definition: def.tag,
             owner,
             target,
+            target_monster: -1,
             object: FlightObject {
                 x: desc.position[0],
                 y: desc.position[1],
@@ -1138,9 +1150,14 @@ impl FlightProjectile {
         if tick & 7 == 7
             && !at_rest
             && f & 2 != 0
-            && let Some(target) = self.target
+            && (self.target_monster != -1 || self.target.is_some())
         {
-            if let Some((target_x, target_y)) = world.target_monster_position(target) {
+            let target_pos = if self.target_monster != -1 {
+                world.target_monster_index_position(self.target_monster)
+            } else {
+                self.target.and_then(|t| world.target_monster_position(t))
+            };
+            if let Some((target_x, target_y)) = target_pos {
                 let current_angle =
                     arctangent(i32::from(self.object.vx), i32::from(self.object.vy));
                 let target_angle = arctangent(target_x - self.object.x, target_y - self.object.y);
@@ -1161,11 +1178,16 @@ impl FlightProjectile {
                     self.object.vy = ((i32::from(t.sine[idx]) * self.homing_speed) >> 14) as i16;
                 }
             } else {
+                let target_desc = if self.target_monster != -1 {
+                    format!("monster {}", self.target_monster)
+                } else {
+                    format!("{}", self.target.unwrap_or(0))
+                };
                 return Err(Unmodelled::new(
                     draw_site::HOMING_TARGET_MISSING,
                     format!(
                         "proj {}: homing target {} position not found",
-                        def.tag, target
+                        def.tag, target_desc
                     ),
                 ));
             }
@@ -1334,9 +1356,11 @@ impl FlightProjectile {
                         == 0
                     && def.byte_df != 1;
                 if (!slow_type_4 || action == 1)
-                    && let Some(u) = r.hit.and_then(|i| objects[i].unit)
+                    && let Some(o) = r.hit.map(|i| &objects[i])
+                    && (o.monster_index.is_some() || o.unit.is_some())
                 {
-                    self.target = Some(u);
+                    self.target = o.unit;
+                    self.target_monster = o.monster_index.unwrap_or(-1);
                 }
                 if !slow_type_4 {
                     action = 1;
@@ -1466,6 +1490,7 @@ impl FlightProjectile {
                 && objects[i].kind == 2
             {
                 self.target = objects[i].unit;
+                self.target_monster = objects[i].monster_index.unwrap_or(-1);
                 world.lightning_object_hit(link.0, objects[i].object);
                 return self.detonated(def, Some(i), r.flags);
             }
@@ -1923,6 +1948,7 @@ mod tests {
         let target = CollisionObject {
             object: 5,
             unit: Some(42),
+            monster_index: None,
             kind: kind::MONSTER,
             x: 10_300,
             y: 10_000,

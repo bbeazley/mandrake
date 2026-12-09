@@ -1215,3 +1215,65 @@ fn wire_message_codes_room_full_stays_in_room_and_whisper_echo_not_duplicated() 
     assert_eq!(room.chat_seq, 601);
     assert_eq!(room.chat.back().unwrap().text.0, b"line-599");
 }
+
+#[test]
+fn choose_metaserver_returns_from_protocol_and_keeps_appearance() {
+    let mut session = new_myth2_session(0x1234, Vec::new());
+    session.act(Action::Multiplayer);
+    assert!(matches!(
+        session.screen(),
+        Screen::Net(NetScreen::Player(p)) if p.metaserver
+    ));
+
+    session.act(Action::ChooseOther);
+    assert!(matches!(
+        session.screen(),
+        Screen::Net(NetScreen::Protocol(_))
+    ));
+
+    let colors = [1, 2, 3, 4, 5, 6, 7, 8];
+    session.act(Action::SetNetPlayer {
+        name: Text(b"Soulblighter".to_vec()),
+        team: Text(b"Fallen".to_vec()),
+        icon: 9,
+        colors,
+    });
+
+    session.act(Action::ChooseMetaserver);
+    let Screen::Net(NetScreen::Player(player)) = session.screen() else {
+        panic!("expected NetScreen::Player after ChooseMetaserver");
+    };
+    assert!(player.metaserver);
+    assert_eq!(player.name.0, b"Soulblighter");
+    assert_eq!(player.team.0, b"Fallen");
+    assert_eq!(player.icon, 9);
+    assert_eq!(player.colors, colors);
+
+    let mut unconfigured = Session::new(Catalog::default(), Progress::default());
+    unconfigured.game_event(GameEvent::Net(NetEvent::Available(Box::new(Networking {
+        settings: NetSettings::default(),
+        plugins: Vec::new(),
+        foundation_checksum: 0,
+        allow_downloads: false,
+        server: None,
+    }))));
+    unconfigured.act(Action::Multiplayer);
+    unconfigured.act(Action::ChooseOther);
+    assert!(matches!(
+        unconfigured.screen(),
+        Screen::Net(NetScreen::Protocol(_))
+    ));
+
+    unconfigured.act(Action::ChooseMetaserver);
+    assert!(
+        matches!(unconfigured.screen(), Screen::Net(NetScreen::Protocol(_))),
+        "ChooseMetaserver must be ignored when metaserver is disabled"
+    );
+
+    unconfigured.set_metaserver_config(sample_config());
+    unconfigured.act(Action::ChooseMetaserver);
+    assert!(
+        matches!(unconfigured.screen(), Screen::Net(NetScreen::Player(p)) if p.metaserver),
+        "set_metaserver_config while on Protocol must enable switching back"
+    );
+}

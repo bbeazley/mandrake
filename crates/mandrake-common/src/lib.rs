@@ -13,6 +13,8 @@ use thiserror::Error;
 pub mod data_dirs;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod desktop;
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "windows")))]
+mod desktop_win;
 pub mod game_options;
 pub mod legacy_config;
 pub mod mac_roman;

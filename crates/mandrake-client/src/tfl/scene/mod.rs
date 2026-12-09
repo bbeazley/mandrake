@@ -469,6 +469,18 @@ impl TflScene {
         self.water_followed = false;
     }
 
+    pub(crate) fn night_brightness(&self) -> Option<i16> {
+        self.look.night_brightness()
+    }
+
+    pub(crate) fn set_night_brightness(&mut self, pct: i16) -> bool {
+        let lit = self.look.set_night_brightness(pct);
+        if lit {
+            self.prepared = None;
+        }
+        lit
+    }
+
     pub(crate) fn set_capture_clock(
         &mut self,
         fog_seconds: f32,

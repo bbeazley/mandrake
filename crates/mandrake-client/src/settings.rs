@@ -2,6 +2,7 @@ use std::path::{Component, Path, PathBuf};
 
 const UI_ZOOM_KEY: &str = "ui_zoom";
 const UI_SCALE_KEY: &str = "ui_scale";
+const NIGHT_BRIGHTNESS_KEY: &str = "night_brightness";
 const TFL_SMOOTHING_KEY: &str = "smoothing";
 const TFL_HOVER_FRAMES_KEY: &str = "hover_frames";
 const TFL_SPRITE_INTERPOLATION_KEY: &str = "sprite_interpolation";
@@ -75,6 +76,39 @@ fn load_with<T>(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
+}
+
+pub fn parse_night_brightness(text: &str) -> Result<Option<i16>, String> {
+    let doc = parsed(text)?;
+    let Some(item) = display_value(&doc, NIGHT_BRIGHTNESS_KEY) else {
+        return Ok(None);
+    };
+    mandrake_conf::parse_night_brightness_item(Some(item))
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "{NIGHT_BRIGHTNESS_KEY} must be an integer percent from {} to {}",
+                mandrake_conf::NIGHT_BRIGHTNESS_MIN,
+                mandrake_conf::NIGHT_BRIGHTNESS_MAX
+            )
+        })
+}
+
+pub fn load_night_brightness(path: &Path) -> Result<Option<i16>, String> {
+    load_with(path, parse_night_brightness)
+}
+
+pub fn with_night_brightness(text: &str, pct: i16) -> Result<String, String> {
+    let clamped = mandrake_conf::clamp_night_brightness(pct);
+    crate::conf::with_values(
+        text,
+        &[DISPLAY_TABLE],
+        &[(NIGHT_BRIGHTNESS_KEY, i64::from(clamped).into())],
+    )
+}
+
+pub fn save_night_brightness(path: &Path, pct: i16) -> Result<(), String> {
+    crate::conf::patch_file(path, |text| with_night_brightness(text, pct))
 }
 
 pub fn load_ui_zoom(path: &Path) -> Result<Option<u16>, String> {
@@ -1027,5 +1061,48 @@ mod tests {
             load_progress(&dir.join("progress.txt"), &dir.join("no game")),
             Ok(SavedProgress::None)
         );
+    }
+
+    #[test]
+    fn night_brightness_reads_writes_and_preserves_comments() {
+        let initial = "# Top note\n[display]\nui_zoom = 150 # zoom\nnight_brightness = 20 # boost\n\n[sound]\nvolume = 0.8\n";
+        assert_eq!(parse_night_brightness(initial), Ok(Some(20)));
+        assert_eq!(parse_night_brightness("[display]\n"), Ok(None));
+        assert_eq!(
+            parse_night_brightness("[display]\nnight_brightness = -50\n"),
+            Ok(Some(-50))
+        );
+        assert!(parse_night_brightness("[display]\nnight_brightness = -60\n").is_err());
+        assert!(parse_night_brightness("[display]\nnight_brightness = 110\n").is_err());
+        assert!(parse_night_brightness("[display]\nnight_brightness = \"bright\"\n").is_err());
+
+        let updated = with_night_brightness(initial, -30).unwrap();
+        assert!(updated.contains("# Top note"));
+        assert!(updated.contains("ui_zoom = 150 # zoom"));
+        assert!(updated.contains("night_brightness = -30 # boost"));
+        assert!(updated.contains("volume = 0.8"));
+        assert_eq!(parse_night_brightness(&updated), Ok(Some(-30)));
+
+        let dir = std::env::temp_dir().join(format!(
+            "m2-settings-nb-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mandrake.toml");
+        std::fs::write(&path, initial).unwrap();
+        save_night_brightness(&path, 40).unwrap();
+        assert_eq!(load_night_brightness(&path), Ok(Some(40)));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("night_brightness = 40 # boost"));
+        assert!(text.contains("# Top note"));
+
+        let shipped = include_str!("../mandrake.default.toml");
+        assert_eq!(parse_night_brightness(shipped), Ok(None));
+        assert!(shipped.contains("# night_brightness = 0"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

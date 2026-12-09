@@ -167,8 +167,7 @@ fn shade_model(in: VertexOutput) -> vec4<f32> {
     let l = dot(vec3<f32>(0.4, 0.6, 0.2), c);
     var s = c * model.shade_kpqr.x + alpha * model.shade_kpqr.yzw + l * model.shade_xyz.xyz;
     if (scene.ambient_tint.a > 0.0) {
-        let base_ambient = s * scene.ambient_tint.rgb;
-        var lit_color = base_ambient;
+        var light_sum = vec3<f32>(0.0);
         let count = min(scene.light_params.x, 16u);
         if (count > 0u) {
             let n_len = length(in.normal);
@@ -189,18 +188,20 @@ fn shade_model(in: VertexOutput) -> vec4<f32> {
                     let diff = max(dot(N, L), 0.0);
                     if (diff > 0.0) {
                         let norm_d = 1.0 - d / radius;
-                        let atten = (norm_d * norm_d) / (1.0 + 0.1 * d2);
+                        let d2_eff = d2 + 0.15;
+                        let atten = (norm_d * norm_d) / (1.0 + 0.045 * d2_eff);
                         let weight = light.color.w * atten;
                         var shadow = 1.0;
                         if (weight * diff > 0.004) {
                             shadow = point_light_shadow_visibility(in.world_pos, i, N * 0.08);
                         }
-                        lit_color += light.color.rgb * (weight * diff * shadow) * s;
+                        light_sum += light.color.rgb * (weight * diff * shadow);
                     }
                 }
             }
         }
-        s = lit_color;
+        let compressed = light_sum / (vec3<f32>(1.0) + light_sum * 0.22);
+        s = s * (scene.ambient_tint.rgb + compressed);
     } else if (scene.light_params.y != 0u) {
         let count = min(scene.light_params.x, 16u);
         var bounce = vec3<f32>(0.0);

@@ -368,6 +368,7 @@ impl M3GpuScene {
                     pose_ref: PoseBufferRef::Cached(key),
                     alpha_tested: part.gpu.alpha_tested,
                     uniforms: M3ModelUniforms::from_matrix(model_matrix),
+                    shadow_anchor: None,
                 };
                 if in_camera {
                     visible_scenery.push(entry);
@@ -415,6 +416,7 @@ impl M3GpuScene {
                 0,
                 in_camera.then_some(&mut *visible_scenery),
                 in_shadow.then_some(&mut *shadow_static),
+                None,
                 dynamic_lpgrs,
             );
         }
@@ -974,6 +976,7 @@ impl M3GpuScene {
             pose_ref,
             alpha_tested,
             uniforms: model_u,
+            shadow_anchor: None,
         };
         let is_dynamic_scenery = s.sway || (s.animating && s.anim_index.is_some());
         let (att_main, att_shadow) = if is_dynamic_scenery {
@@ -1037,6 +1040,7 @@ impl M3GpuScene {
             0,
             att_main,
             att_shadow,
+            None,
             dynamic_lpgrs,
         )
     }
@@ -1250,6 +1254,10 @@ impl M3GpuScene {
                     frame_id,
                 ))
             };
+            let monster_shadow_anchor = Some(ShadowPerturbAnchor {
+                eval_pos: world_pos,
+                ground_y: world_pos[1],
+            });
             if let Some(alpha_tested) = self.skmd_cache[skmd_idx]
                 .parts
                 .get(part_idx)
@@ -1261,6 +1269,7 @@ impl M3GpuScene {
                     pose_ref,
                     alpha_tested,
                     uniforms: model_u,
+                    shadow_anchor: monster_shadow_anchor,
                 };
                 if in_camera {
                     visible_dynamic.push(entry);
@@ -1331,6 +1340,7 @@ impl M3GpuScene {
                     0,
                     in_camera.then_some(&mut *visible_dynamic),
                     in_shadow.then_some(&mut *shadow_dynamic),
+                    monster_shadow_anchor,
                     dynamic_lpgrs,
                 );
             }
@@ -1780,6 +1790,18 @@ impl M3GpuScene {
                     frame_id,
                 ))
             };
+            let proj_ground_y = map
+                .mesh
+                .mesh
+                .terrain_height_at(
+                    f32::from(map.mesh.mesh.cell_width) * 0.5 - world_pos[0],
+                    world_pos[2] + f32::from(map.mesh.mesh.cell_height) * 0.5,
+                )
+                .min(world_pos[1]);
+            let proj_shadow_anchor = Some(ShadowPerturbAnchor {
+                eval_pos: world_pos,
+                ground_y: proj_ground_y,
+            });
             if let Some(alpha_tested) = alpha_tested_opt {
                 let entry = VisibleModelEntry {
                     skmd_idx,
@@ -1787,6 +1809,7 @@ impl M3GpuScene {
                     pose_ref,
                     alpha_tested,
                     uniforms: model_u,
+                    shadow_anchor: proj_shadow_anchor,
                 };
                 if fade_alpha < 0.999 {
                     if in_camera {
@@ -1846,6 +1869,7 @@ impl M3GpuScene {
                     0,
                     in_camera.then_some(&mut *visible_dynamic),
                     in_shadow.then_some(&mut *shadow_dynamic),
+                    proj_shadow_anchor,
                     dynamic_lpgrs,
                 );
             }
@@ -1934,12 +1958,24 @@ impl M3GpuScene {
                     frame_id,
                 ));
                 if let Some(alpha_tested) = alpha_tested {
+                    let vp_ground_y = map
+                        .mesh
+                        .mesh
+                        .terrain_height_at(
+                            f32::from(map.mesh.mesh.cell_width) * 0.5 - vp.world_pos[0],
+                            vp.world_pos[2] + f32::from(map.mesh.mesh.cell_height) * 0.5,
+                        )
+                        .min(vp.world_pos[1]);
                     let entry = VisibleModelEntry {
                         skmd_idx,
                         part_idx,
                         pose_ref,
                         alpha_tested,
                         uniforms: M3ModelUniforms::from_matrix(vp.world_matrix),
+                        shadow_anchor: Some(ShadowPerturbAnchor {
+                            eval_pos: vp.world_pos,
+                            ground_y: vp_ground_y,
+                        }),
                     };
                     if in_camera {
                         visible_dynamic.push(entry);

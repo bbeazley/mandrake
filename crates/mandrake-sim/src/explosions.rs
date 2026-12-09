@@ -1182,7 +1182,7 @@ impl Simulation {
         damage: DamageDefinition,
         owner: u32,
         point: [i32; 3],
-    ) -> Result<Option<FourCC>, Unmodelled> {
+    ) -> Result<Option<Option<FourCC>>, Unmodelled> {
         let info = self.combat.flight.detonating.take();
         let source = info.and_then(|n| n.source);
         let mut r = i32::from(damage.radius_lower_bound as u16);
@@ -1238,7 +1238,7 @@ impl Simulation {
             Option<ExplosionInfo>,
         ),
         (radius, mask): (i32, u32),
-        started: &mut Option<FourCC>,
+        started: &mut Option<Option<FourCC>>,
         objects: &mut AreaObjects,
     ) -> Result<(), Unmodelled> {
         let damage = *damage;
@@ -1585,11 +1585,13 @@ impl Simulation {
         amount: i32,
         magnitude: i32,
         point: [i32; 3],
-    ) -> Result<Option<FourCC>, Unmodelled> {
+    ) -> Result<Option<Option<FourCC>>, Unmodelled> {
         let object = VictimObject::Scenery(i);
         let kind = self.engine.scenery[i].object.kind;
         match kind {
-            1 => self.accelerate_scenery(tick, i, damage, amount, magnitude, point),
+            1 => Ok(self
+                .accelerate_scenery(tick, i, damage, amount, magnitude, point)?
+                .map(Some)),
             4 => {
                 self.accelerate_projectile(tick, object, damage, info, amount, magnitude, point)?;
                 Ok(None)
@@ -1691,7 +1693,7 @@ impl Simulation {
         tick: u32,
         object: VictimObject,
         hit: &ObjectHit,
-    ) -> Result<Option<FourCC>, Unmodelled> {
+    ) -> Result<Option<Option<FourCC>>, Unmodelled> {
         let damage = hit.damage;
         let mut amount = i32::from(damage.damage_lower_bound as u16);
         if damage.damage_delta > 0 {
@@ -1902,6 +1904,7 @@ impl Simulation {
                     .is_some_and(|f| f.flags & 0x2_0000 != 0);
                 if indestructible {
                     if let Some(p) = self.combat.flight.flights.iter_mut().find(|p| p.id == id) {
+                        p.target_monster = -1;
                         p.target = None;
                     }
                     return Ok(false);

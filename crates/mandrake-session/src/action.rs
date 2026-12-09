@@ -75,6 +75,7 @@ pub enum Action {
         colors: [u16; 8],
     },
     ChooseOther,
+    ChooseMetaserver,
     HostGame {
         name: Text,
         password: Text,

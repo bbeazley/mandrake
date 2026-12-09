@@ -479,6 +479,8 @@ control_actions! {
     ToggleScores => ("toggle_scores", None, "Toggle Scores", GameAndClient);
     ShowKeyBindings => ("show_key_bindings", None, "Show Key Bindings (Held)", GameAndClient);
     ToggleReplayHud => ("toggle_replay_hud", None, "Toggle Replay HUD", GameAndClient);
+    DarkenLighting => ("darken_lighting", None, "Darken Night Lighting", GameAndClient);
+    BrightenLighting => ("brighten_lighting", None, "Brighten Night Lighting", GameAndClient);
 }
 
 pub const LEFT_HANDED_CAMERA_BINDINGS: [(ControlAction, &str); 10] = [

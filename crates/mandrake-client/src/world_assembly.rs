@@ -47,7 +47,7 @@ use mandrake_view::{
     camera::Camera,
     selection,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 struct Myth2Frame<'a> {
     v: &'a Myth2View<'a>,
@@ -58,6 +58,8 @@ struct Myth2Frame<'a> {
     local_sprites: &'a [LocalSurface],
     local_non_mirror_len: usize,
     models: &'a [ModelInstance],
+    proj_config: &'a crate::lighting::projectiles::ProjectileLightingConfig,
+    proj_defs: &'a HashMap<i32, mandrake_common::FourCC>,
 }
 
 #[derive(Default)]
@@ -116,6 +118,8 @@ fn myth2_sprites(
         f.v.interface,
         view_region,
         f.v.fire_enhanced,
+        Some(f.proj_defs),
+        Some(f.proj_config),
         Some(&mut caches.unit_shadows),
         media_revision,
         &mut objects,
@@ -178,6 +182,8 @@ fn myth2_sprites(
             f.v.camera,
             f.v.mesh_tag,
             aspect,
+            f.v.fire_enhanced,
+            f.proj_config,
         ),
         mesh_effects: crate::mesh_effect_sprites::mesh_effect_billboards(
             f.sprite_mgr,
@@ -472,6 +478,62 @@ fn build_local_projectile_billboards(
     out
 }
 
+const DAYTIME_AMBIENT_DEDUP_RADIUS_SQ: f32 = 3.0 * 3.0;
+
+fn light_dist_sq(light: &mandrake_render::PointLight, focus: [f32; 3]) -> f32 {
+    let dx = light.pos[0] - focus[0];
+    let dy = light.pos[1] - focus[1];
+    let dz = light.pos[2] - focus[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+fn sort_lights_by_focus(lights: &mut [mandrake_render::PointLight], focus: [f32; 3]) {
+    lights.sort_by(|a, b| {
+        light_dist_sq(a, focus)
+            .partial_cmp(&light_dist_sq(b, focus))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
+pub(crate) fn merge_daytime_bounce_lights(
+    mut lightning: Vec<mandrake_render::PointLight>,
+    mut blasts: Vec<mandrake_render::PointLight>,
+    mut projectiles: Vec<mandrake_render::PointLight>,
+    ambient: Vec<mandrake_render::PointLight>,
+    camera_focus: [f32; 3],
+) -> Vec<mandrake_render::PointLight> {
+    sort_lights_by_focus(&mut lightning, camera_focus);
+    sort_lights_by_focus(&mut blasts, camera_focus);
+    sort_lights_by_focus(&mut projectiles, camera_focus);
+
+    let mut out = Vec::with_capacity(crate::lighting::MAX_ACTIVE_LIGHTS);
+    for tier in [lightning, blasts, projectiles] {
+        for light in tier {
+            if out.len() >= crate::lighting::MAX_ACTIVE_LIGHTS {
+                return out;
+            }
+            out.push(light);
+        }
+    }
+
+    let active_count = out.len();
+    for light in ambient {
+        if out.len() >= crate::lighting::MAX_ACTIVE_LIGHTS {
+            break;
+        }
+        let overlapped = out[..active_count].iter().any(|active| {
+            let dx = light.pos[0] - active.pos[0];
+            let dy = light.pos[1] - active.pos[1];
+            let dz = light.pos[2] - active.pos[2];
+            dx * dx + dy * dy + dz * dz <= DAYTIME_AMBIENT_DEDUP_RADIUS_SQ
+        });
+        if !overlapped {
+            out.push(light);
+        }
+    }
+    out
+}
+
 fn combined_scenery_lights(
     static_lights: &[mandrake_render::PointLight],
     scenery_shadows: &[ObjectShadow],
@@ -688,6 +750,7 @@ pub(crate) struct Myth2FrameCaches {
     mirror_billboards_velocity_aligned: bool,
     mirror_billboards: Vec<BillboardInstance>,
     unit_shadows: UnitShadowCache,
+    proj_defs_scratch: HashMap<i32, mandrake_common::FourCC>,
     pub(crate) media_revision: u64,
 }
 
@@ -938,6 +1001,14 @@ impl<'a> Myth2World<'a> {
         } else {
             Vec::new()
         };
+        let proj_config = gpu.fire_state.as_deref().map_or_else(
+            || {
+                std::sync::Arc::clone(
+                    &crate::lighting::projectiles::DEFAULT_PROJECTILE_LIGHTING_CONFIG,
+                )
+            },
+            |s| std::sync::Arc::clone(s.projectile_lighting()),
+        );
         let mut fallback_fire_state = crate::fire_fx::FireFxState::default();
         let (fire_lights, fire_embers, fire_distortions) = if v.fire_enhanced {
             let state = gpu
@@ -961,30 +1032,128 @@ impl<'a> Myth2World<'a> {
                 v.fire_paused,
                 light_env,
             );
-            (fx.lights, fx.embers, fx.distortions)
+            let day_lights = if v.lighting.is_none_or(|l| !l.enabled) {
+                let frame = mandrake_view::model_surfaces::WorldFrame::new(
+                    v.mesh_tag.cell_width,
+                    v.mesh_tag.cell_height,
+                );
+                let lightning_lights = crate::lighting::collect_lightning_lights(
+                    v.sim,
+                    frame,
+                    crate::lighting::LightScaleMode::Daytime,
+                    v.fire_time,
+                    &proj_config,
+                );
+                let projectile_lights = crate::lighting::collect_configured_projectile_lights(
+                    v.sim,
+                    &v.world.objects,
+                    frame,
+                    crate::lighting::LightScaleMode::Daytime,
+                    v.fire_time,
+                    &proj_config,
+                );
+                merge_daytime_bounce_lights(
+                    lightning_lights,
+                    fx.blast_lights,
+                    projectile_lights,
+                    fx.ambient_lights,
+                    v.camera.target,
+                )
+            } else {
+                fx.lights
+            };
+            (day_lights, fx.embers, fx.distortions)
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
         let lights = match v.lighting {
-            Some(l) if l.enabled && v.fire_enhanced => {
-                let legacy = crate::lighting::collect_scene_lights(
-                    &local_sprites,
-                    sprite_mgr,
-                    v.mesh_tag,
-                    v.camera.target,
-                    &[],
-                    l.intensity,
+            Some(l) if l.enabled => {
+                let frame = mandrake_view::model_surfaces::WorldFrame::new(
+                    v.mesh_tag.cell_width,
+                    v.mesh_tag.cell_height,
                 );
-                crate::fire_fx::deduplicate_legacy_scene_lights(legacy, &fire_lights)
+                let scale = crate::lighting::LightScaleMode::Night(l.intensity);
+                let mut priority_lights = crate::lighting::collect_lightning_lights(
+                    v.sim,
+                    frame,
+                    scale,
+                    v.fire_time,
+                    &proj_config,
+                );
+                if !v.fire_enhanced {
+                    let state = gpu
+                        .fire_state
+                        .as_deref_mut()
+                        .unwrap_or(&mut fallback_fire_state);
+                    let light_env = crate::fire_fx::FireLightEnvironment::from_scene(
+                        Some((l.ambient_tint, l.enabled, l.intensity)),
+                        &v.mesh_tag.landscape_shading,
+                    );
+                    priority_lights.extend(crate::fire_fx::collect_blast_lights(
+                        state,
+                        v.sim,
+                        (v.mesh_tag.cell_width, v.mesh_tag.cell_height),
+                        v.camera.target,
+                        v.fire_time,
+                        v.animator.fraction(),
+                        light_env,
+                    ));
+                }
+                priority_lights.extend(crate::lighting::collect_configured_projectile_lights(
+                    v.sim,
+                    &v.world.objects,
+                    frame,
+                    scale,
+                    v.fire_time,
+                    &proj_config,
+                ));
+                let focus = v.camera.target;
+                priority_lights.sort_by(|a, b| {
+                    let da = (a.pos[0] - focus[0]).powi(2)
+                        + (a.pos[1] - focus[1]).powi(2)
+                        + (a.pos[2] - focus[2]).powi(2);
+                    let db = (b.pos[0] - focus[0]).powi(2)
+                        + (b.pos[1] - focus[1]).powi(2)
+                        + (b.pos[2] - focus[2]).powi(2);
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                priority_lights.truncate(crate::lighting::MAX_ACTIVE_LIGHTS);
+
+                if v.fire_enhanced {
+                    let local_only = crate::lighting::collect_scene_lights(
+                        &local_sprites,
+                        sprite_mgr,
+                        v.mesh_tag,
+                        v.camera.target,
+                        &[],
+                        l.intensity,
+                        Some(&proj_config),
+                    );
+                    let dedup_local =
+                        crate::fire_fx::deduplicate_legacy_scene_lights(local_only, &fire_lights);
+                    let extra_budget = crate::lighting::MAX_ACTIVE_LIGHTS
+                        .saturating_sub(fire_lights.len())
+                        .saturating_sub(priority_lights.len());
+                    priority_lights.extend(dedup_local.into_iter().take(extra_budget));
+                    priority_lights
+                } else {
+                    let remaining =
+                        crate::lighting::MAX_ACTIVE_LIGHTS.saturating_sub(priority_lights.len());
+                    if remaining > 0 {
+                        let rest = crate::lighting::collect_scene_lights(
+                            &local_sprites,
+                            sprite_mgr,
+                            v.mesh_tag,
+                            v.camera.target,
+                            &scenery_lights,
+                            l.intensity,
+                            Some(&proj_config),
+                        );
+                        priority_lights.extend(rest.into_iter().take(remaining));
+                    }
+                    priority_lights
+                }
             }
-            Some(l) if l.enabled => crate::lighting::collect_scene_lights(
-                &local_sprites,
-                sprite_mgr,
-                v.mesh_tag,
-                v.camera.target,
-                &scenery_lights,
-                l.intensity,
-            ),
             _ => Vec::new(),
         };
         let look = WorldLook {
@@ -1001,6 +1170,13 @@ impl<'a> Myth2World<'a> {
             fire_lights: &fire_lights,
             point_shadows_enabled: v.lighting.is_some_and(|l| l.point_shadows),
         };
+        let mut proj_defs = std::mem::take(&mut caches.proj_defs_scratch);
+        proj_defs.clear();
+        if v.fire_enhanced {
+            for p in v.sim.projectiles_in_flight() {
+                proj_defs.insert(p.object, p.definition);
+            }
+        }
         let (lists, shadows) = myth2_sprites(
             &Myth2Frame {
                 v,
@@ -1011,12 +1187,16 @@ impl<'a> Myth2World<'a> {
                 local_sprites: &local_sprites,
                 local_non_mirror_len,
                 models: gpu.model_instances,
+                proj_config: &proj_config,
+                proj_defs: &proj_defs,
             },
             scenery_billboards,
             scenery_prefiltered_len,
             scenery_shadows,
             caches,
         );
+        proj_defs.clear();
+        caches.proj_defs_scratch = proj_defs;
         local_sprites.clear();
         caches.local_surfaces_scratch = local_sprites;
         local_overlays_buf.clear();
@@ -1494,5 +1674,89 @@ mod tests {
             base,
             ViewRegionCacheKey::of(&cam, &mesh, 100, 1, (1280, 720), (32, 32), 10, 5)
         );
+    }
+
+    #[test]
+    fn merge_daytime_bounce_lights_prioritizes_active_events_and_dedups_in_3d() {
+        use mandrake_render::PointLight;
+
+        let focus = [0.0, 0.0, 0.0];
+        let make = |pos: [f32; 3], color: [f32; 3], intensity: f32| PointLight {
+            pos: [pos[0], pos[1], pos[2], 12.0],
+            color: [color[0], color[1], color[2], intensity],
+        };
+
+        let bolt_far = make([30.0, 1.0, 0.0], [0.52, 0.82, 1.0], 1.1);
+        let bolt_near = make([5.0, 1.0, 0.0], [0.52, 0.82, 1.0], 1.1);
+        let blast = make([10.0, 0.9, 10.0], [0.48, 0.82, 1.0], 1.6);
+        let airborne_fireball = make([20.0, 4.8, 0.0], [1.0, 0.48, 0.12], 1.4);
+
+        let overlapping_ground_fire = make([10.5, 0.7, 10.2], [1.0, 0.48, 0.10], 0.35);
+        let ground_fire_under_airborne = make([20.0, 0.7, 0.0], [1.0, 0.48, 0.10], 0.35);
+        let mut ambient = vec![overlapping_ground_fire, ground_fire_under_airborne];
+        for i in 0..20 {
+            ambient.push(make(
+                [50.0 + i as f32 * 4.0, 1.0, 0.0],
+                [1.0, 0.54, 0.14],
+                0.34,
+            ));
+        }
+
+        let merged = merge_daytime_bounce_lights(
+            vec![bolt_far, bolt_near],
+            vec![blast],
+            vec![airborne_fireball],
+            ambient,
+            focus,
+        );
+
+        assert_eq!(merged.len(), crate::lighting::MAX_ACTIVE_LIGHTS);
+        assert_eq!(merged[0], bolt_near);
+        assert_eq!(merged[1], bolt_far);
+        assert_eq!(merged[2], blast);
+        assert_eq!(merged[3], airborne_fireball);
+        assert!(
+            !merged.contains(&overlapping_ground_fire),
+            "ground fire coincident with active blast should be deduplicated"
+        );
+        assert!(
+            merged.contains(&ground_fire_under_airborne),
+            "ground fire below airborne projectile (dy > 3.0) must remain"
+        );
+
+        let empty =
+            merge_daytime_bounce_lights(Vec::new(), Vec::new(), Vec::new(), Vec::new(), focus);
+        assert!(empty.is_empty());
+
+        let camera = Camera::default();
+        let look_off = WorldLook {
+            filtering: WorldFiltering::Myth2 {
+                sampling: Sampling::Software,
+                sprite_filter: None,
+            },
+            fog: None,
+            lighting: Some(SceneLighting {
+                ambient_tint: [1.0, 1.0, 1.0],
+                enabled: false,
+                lights: &[],
+            }),
+            fire_lights: &empty,
+            point_shadows_enabled: false,
+        };
+        let u_off = world_uniforms(&camera, (1024, 768), &look_off);
+        assert_eq!(u_off.ambient_tint[3], 0.0);
+        assert_eq!(u_off.light_params, [0, 0, 0, 0]);
+
+        let look_day = WorldLook {
+            fire_lights: &merged,
+            ..look_off
+        };
+        let u_day = world_uniforms(&camera, (1024, 768), &look_day);
+        assert_eq!(u_day.ambient_tint[3], 0.0);
+        assert_eq!(
+            u_day.light_params[0],
+            crate::lighting::MAX_ACTIVE_LIGHTS as u32
+        );
+        assert_eq!(u_day.light_params[1], 1);
     }
 }

@@ -147,6 +147,9 @@ impl Myth2Scene {
             return;
         };
         host.ui_mode = app.ui_mode;
+        if let Some(pct) = app.night_brightness_override.take() {
+            host.args.night_brightness = Some(pct);
+        }
         let granted = app.granted_window_size.take();
         let quit = std::mem::take(&mut app.quit_requested);
         let map_over = app.map_over.take();

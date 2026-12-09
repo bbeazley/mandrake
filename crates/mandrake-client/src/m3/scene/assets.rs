@@ -850,6 +850,7 @@ impl M3GpuScene {
         depth: usize,
         mut main_target: Option<&mut Vec<VisibleModelEntry>>,
         mut shadow_target: Option<&mut Vec<VisibleModelEntry>>,
+        shadow_anchor: Option<ShadowPerturbAnchor>,
         dynamic_lpgrs: &mut Vec<DynamicBoneEffect>,
     ) -> bool {
         if depth >= 4 {
@@ -1008,6 +1009,7 @@ impl M3GpuScene {
                     pose_ref: child_pose_ref,
                     alpha_tested,
                     uniforms: M3ModelUniforms::from_matrix(child_world),
+                    shadow_anchor,
                 };
                 if let Some(target) = main_target.as_deref_mut() {
                     target.push(entry);
@@ -1053,6 +1055,7 @@ impl M3GpuScene {
                 depth + 1,
                 main_target.as_deref_mut(),
                 shadow_target.as_deref_mut(),
+                shadow_anchor,
                 dynamic_lpgrs,
             );
         }

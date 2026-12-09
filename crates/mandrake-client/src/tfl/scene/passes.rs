@@ -1107,29 +1107,72 @@ impl TflScene {
         camera: &Camera,
     ) {
         self.lights.clear();
-        let Some(lighting) = self.look.lit().copied() else {
-            return;
+        let (scale, local_light_intensity) = match self.look.lit().copied() {
+            Some(lighting) => (
+                crate::lighting::LightScaleMode::Night(lighting.light_intensity),
+                lighting.light_intensity,
+            ),
+            None if self.look.daytime_bounce_enabled() => (
+                crate::lighting::LightScaleMode::Daytime,
+                crate::lighting::DAYTIME_BOUNCE_SCALE,
+            ),
+            None => return,
         };
         let frame = world_frame(self.cells);
+        let proj_config = &self.look.projectile_lighting;
         let fires = self
             .fires
             .get_or_insert_with(|| crate::lighting::tfl::TflFires::of(&map.archive));
         let live_ver = replay.map(|_| self.caches.live.version());
-        if self.caches.lit_projectiles_version != live_ver {
+        let cache_key = (live_ver, self.look.projectile_lighting_gen);
+        if self.caches.lit_projectiles_version != Some(cache_key) {
             self.caches.lit_projectiles.clear();
             if let Some(sim) = replay.and_then(TflReplay::sim) {
-                self.caches.lit_projectiles.extend(
-                    sim.projectiles
-                        .iter()
-                        .filter(|(_, p)| p.definition.is_some_and(|d| fires.lights(d)))
-                        .map(|(_, p)| p.object),
-                );
+                for (_, p) in sim.projectiles.iter() {
+                    let Some(def) = p.definition else {
+                        continue;
+                    };
+                    let emits = match proj_config
+                        .resolve_projectile(mandrake_tag::tfl::Game::Tfl, def)
+                    {
+                        crate::lighting::ProjectileLightResolution::Configured(Some(_)) => true,
+                        crate::lighting::ProjectileLightResolution::Heuristic => fires.lights(def),
+                        crate::lighting::ProjectileLightResolution::Disabled
+                        | crate::lighting::ProjectileLightResolution::Configured(None) => false,
+                    };
+                    if emits {
+                        self.caches.lit_projectiles.push((p.object, def));
+                    }
+                }
             }
-            self.caches.lit_projectiles_version = live_ver;
+            self.caches.lit_projectiles_version = Some(cache_key);
         }
+
+        let time_seconds =
+            self.water_time.live as f32 / 30.0 + (self.water_time.fraction as f32 / 65536.0) / 30.0;
+
+        let mut lightning_lights = Vec::new();
+        if let Some(sim) = replay.and_then(TflReplay::sim) {
+            lightning_lights = crate::lighting::tfl_lightning_lights_from(
+                sim.lightning.iter().map(|(_, b)| b),
+                |tag| {
+                    map.tag(b"ligh", tag)
+                        .and_then(|d| {
+                            d.get(0x0c..0x10)
+                                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as i32)
+                        })
+                        .unwrap_or(8)
+                },
+                frame,
+                scale,
+                time_seconds,
+                proj_config,
+            );
+        }
+
         self.scratch.fire_lights.clear();
         if !self.caches.lit_projectiles.is_empty() {
-            for &obj_idx in &self.caches.lit_projectiles {
+            for &(obj_idx, def) in &self.caches.lit_projectiles {
                 let target = obj_idx as i32;
                 let found = self
                     .scratch
@@ -1156,27 +1199,81 @@ impl TflScene {
                     && !o.hidden
                     && o.sequence != 0xff
                 {
-                    self.scratch.fire_lights.push(crate::lighting::fire_light(
-                        frame,
-                        o.world,
-                        lighting.light_intensity,
-                    ));
+                    match proj_config.resolve_projectile(mandrake_tag::tfl::Game::Tfl, def) {
+                        crate::lighting::ProjectileLightResolution::Configured(Some(spec)) => {
+                            let base_intensity = scale.projectile_intensity(&spec);
+                            if base_intensity > 0.0 {
+                                let world_pos = frame.from_engine(o.world.map(|c| c as f32));
+                                let flick = if spec.flicker > 0.0 {
+                                    let phase = crate::fire_fx::hash_f32(obj_idx as u32)
+                                        * core::f32::consts::TAU;
+                                    crate::fire_fx::flicker_factor(
+                                        time_seconds,
+                                        phase,
+                                        spec.flicker,
+                                    )
+                                    .max(0.25)
+                                } else {
+                                    1.0
+                                };
+                                self.scratch.fire_lights.push(mandrake_render::PointLight {
+                                    pos: [world_pos[0], world_pos[1], world_pos[2], spec.radius],
+                                    color: [
+                                        spec.color[0],
+                                        spec.color[1],
+                                        spec.color[2],
+                                        base_intensity * flick,
+                                    ],
+                                });
+                            }
+                        }
+                        crate::lighting::ProjectileLightResolution::Heuristic => {
+                            let base = if o.velocity != [0, 0, 0] { 1.85 } else { 1.0 };
+                            let intensity = scale.heuristic_intensity(base);
+                            if intensity > 0.0 {
+                                self.scratch
+                                    .fire_lights
+                                    .push(crate::lighting::fire_light(frame, o.world, intensity));
+                            }
+                        }
+                        crate::lighting::ProjectileLightResolution::Disabled
+                        | crate::lighting::ProjectileLightResolution::Configured(None) => {}
+                    }
                 }
             }
         }
-        let (surfaces, sprites) = match self.local.as_ref() {
-            Some(l) => (l.surfaces.as_slice(), l.sprites.as_ref()),
-            None => (&[][..], None),
-        };
-        let none = crate::projectile_local::LocalSprites::default();
-        self.lights = crate::lighting::scene_lights(
-            surfaces,
-            sprites.unwrap_or(&none),
-            frame,
-            camera.eye_position(),
-            &self.scratch.fire_lights,
-            lighting.light_intensity,
-        );
+        let focus = camera.target;
+        lightning_lights.sort_by(|a, b| {
+            let da = (a.pos[0] - focus[0]).powi(2)
+                + (a.pos[1] - focus[1]).powi(2)
+                + (a.pos[2] - focus[2]).powi(2);
+            let db = (b.pos[0] - focus[0]).powi(2)
+                + (b.pos[1] - focus[1]).powi(2)
+                + (b.pos[2] - focus[2]).powi(2);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        lightning_lights.truncate(crate::lighting::MAX_ACTIVE_LIGHTS);
+
+        let remaining = crate::lighting::MAX_ACTIVE_LIGHTS.saturating_sub(lightning_lights.len());
+        if remaining > 0 {
+            let (surfaces, sprites) = match self.local.as_ref() {
+                Some(l) => (l.surfaces.as_slice(), l.sprites.as_ref()),
+                None => (&[][..], None),
+            };
+            let none = crate::projectile_local::LocalSprites::default();
+            let rest = crate::lighting::scene_lights_with_config(
+                surfaces,
+                sprites.unwrap_or(&none),
+                frame,
+                focus,
+                &self.scratch.fire_lights,
+                local_light_intensity,
+                mandrake_tag::tfl::Game::Tfl,
+                Some(proj_config),
+            );
+            lightning_lights.extend(rest.into_iter().take(remaining));
+        }
+        self.lights = lightning_lights;
     }
 
     pub(super) fn follow_effects(

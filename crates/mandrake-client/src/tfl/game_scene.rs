@@ -101,6 +101,7 @@ pub(super) struct GameView {
     pub(super) hover_frames: bool,
     pub(super) hover: HoverTracker,
     pub(super) look: Option<super::scene::TflLook>,
+    pub(super) settings_path: Option<std::path::PathBuf>,
     pub(super) snapshots: tfl_menu::TflSnapshots,
     pub(super) snapshot_copy: Option<Option<crate::screenshot::Readback>>,
     pub(super) restoring: Option<u32>,
@@ -614,6 +615,13 @@ impl GameView {
             hover_frames: view.hover_frames,
             hover: HoverTracker::default(),
             look: Some(look),
+            settings_path: if cfg!(test) {
+                args.conf.clone()
+            } else {
+                args.conf
+                    .clone()
+                    .or_else(crate::settings::user_settings_path)
+            },
             snapshots: tfl_menu::TflSnapshots::default(),
             snapshot_copy: None,
             restoring: None,
@@ -655,6 +663,26 @@ impl GameView {
         };
         view.reseed_tfl_alive_monsters();
         view
+    }
+
+    pub(super) fn current_night_brightness(&self) -> Option<i16> {
+        if let Some(scene) = self.scene.as_ref() {
+            scene.night_brightness()
+        } else if let Some(look) = self.look.as_ref() {
+            look.night_brightness()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn apply_night_brightness(&mut self, pct: i16) -> bool {
+        if let Some(scene) = self.scene.as_mut() {
+            scene.set_night_brightness(pct)
+        } else if let Some(look) = self.look.as_mut() {
+            look.set_night_brightness(pct)
+        } else {
+            false
+        }
     }
 
     pub(super) fn camera_frame(&self) -> mandrake_view::model_surfaces::WorldFrame {
@@ -1723,9 +1751,24 @@ impl FrameScene for TflApp {
                         }
                         ElementState::Pressed => {
                             self.keys.press(key);
+                            let actions = self.controls.actions_for_press(key, &self.keys);
                             if self.game.as_ref().is_some_and(|g| g.live.is_some()) {
-                                let actions = self.controls.actions_for_press(key, &self.keys);
                                 self.double_tap_event(key, &actions, true);
+                            }
+                            let mut delta = 0i16;
+                            for action in actions {
+                                match action {
+                                    ControlAction::DarkenLighting => {
+                                        delta -= crate::lighting::NIGHT_BRIGHTNESS_STEP;
+                                    }
+                                    ControlAction::BrightenLighting => {
+                                        delta += crate::lighting::NIGHT_BRIGHTNESS_STEP;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if delta != 0 {
+                                self.adjust_night_brightness(delta);
                             }
                         }
                         ElementState::Released => self.keys.release(key),

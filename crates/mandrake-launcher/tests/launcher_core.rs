@@ -228,6 +228,7 @@ fullscreen = true
         sprite_filter: SpriteFilterPref::Lanczos2,
         sampling: SamplingPref::Bicubic,
         lighting: false,
+        night_brightness: 30,
         fog: FogPref::Engine,
         enhanced_water: EnhancedWaterPref::AllMaps,
         fire: FirePref::Enhanced,

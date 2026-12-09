@@ -425,7 +425,7 @@ impl ClientApp {
                 local.start_for_event(event);
             }
         }
-        if self.fire_enhanced {
+        if self.fire_enhanced || self.lighting.enabled {
             self.fire_state.observe_tick(
                 &self.sim,
                 &events,

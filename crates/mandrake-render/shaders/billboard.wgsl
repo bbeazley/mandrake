@@ -707,8 +707,7 @@ fn shade_sprite(in: VertexOutput) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     if (scene.ambient_tint.a > 0.0) {
-        let base_ambient = color.rgb * scene.ambient_tint.rgb;
-        var lit_color = base_ambient;
+        var light_sum = vec3<f32>(0.0);
         let count = min(scene.light_params.x, 16u);
         if (count > 0u) {
             for (var i = 0u; i < count; i = i + 1u) {
@@ -721,17 +720,20 @@ fn shade_sprite(in: VertexOutput) -> vec4<f32> {
                 if (d2 < r2 && radius > 0.0) {
                     let d = sqrt(d2);
                     let norm_d = 1.0 - d / radius;
-                    let atten = (norm_d * norm_d) / (1.0 + 0.1 * d2);
+                    let d2_eff = d2 + 0.35;
+                    let atten = (norm_d * norm_d) / (1.0 + 0.045 * d2_eff);
                     let weight = light.color.w * atten;
                     var shadow = 1.0;
                     if (weight > 0.004) {
                         let dir_to_light = delta / max(d, 0.0001);
                         shadow = billboard_shadow_visibility(in, light_pos, i, dir_to_light);
                     }
-                    lit_color += light.color.rgb * (weight * shadow) * color.rgb;
+                    light_sum += light.color.rgb * (weight * shadow);
                 }
             }
         }
+        let compressed = light_sum / (vec3<f32>(1.0) + light_sum * 0.78);
+        let lit_color = color.rgb * (scene.ambient_tint.rgb + compressed);
         color = vec4<f32>(lit_color, color.a);
     } else if (scene.light_params.y != 0u && (in.flags & 192u) == 0u) {
         let count = min(scene.light_params.x, 16u);
@@ -756,14 +758,14 @@ fn shade_sprite(in: VertexOutput) -> vec4<f32> {
             }
         }
         let straight = color.rgb / max(color.a, 1.0e-4);
-        if ((in.flags & 2u) != 0u) {
+        if ((in.flags & 2u) != 0u && (in.flags & 192u) == 0u) {
             let v_bottom = select(
                 clamp(in.uv.y, 0.0, 1.0),
                 1.0 - clamp(in.uv.y, 0.0, 1.0),
                 (in.flags & 65536u) != 0u,
             );
             let under_weight = smoothstep(0.15, 0.90, v_bottom);
-            let under_glow = bounce * vec3<f32>(1.0, 0.74, 0.42) * (0.16 + 0.84 * under_weight) * 1.10;
+            let under_glow = bounce * (0.16 + 0.84 * under_weight) * 1.05;
             let lit_straight = clamp(
                 straight + under_glow / (vec3<f32>(1.0) + under_glow * 0.58),
                 vec3<f32>(0.0),

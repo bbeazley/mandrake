@@ -925,6 +925,15 @@ pub struct Args {
 
     #[arg(
         long,
+        allow_hyphen_values = true,
+        value_name = "PCT",
+        value_parser = parse_night_brightness,
+        help = "With --lighting on: night-map ambient brightness adjustment in percent (-50..=100, default 0)"
+    )]
+    pub(crate) night_brightness: Option<i16>,
+
+    #[arg(
+        long,
         value_enum,
         help = "Fade a reflection over a few pixels where the dry shore is drawn over it (not \
                 parity): on or off. Without this option it follows --sampling: off with linear, \
@@ -1587,6 +1596,16 @@ fn parse_fog_softness(text: &str) -> Result<f32, String> {
     }
 }
 
+pub(crate) fn parse_night_brightness(text: &str) -> Result<i16, String> {
+    mandrake_conf::parse_night_brightness_str(text).ok_or_else(|| {
+        format!(
+            "invalid night brightness '{text}': expected integer percent from {} to {}",
+            mandrake_conf::NIGHT_BRIGHTNESS_MIN,
+            mandrake_conf::NIGHT_BRIGHTNESS_MAX
+        )
+    })
+}
+
 pub(crate) fn parse_ambient_color(text: &str) -> Result<[f32; 3], String> {
     let parts = text
         .split(',')
@@ -2190,6 +2209,26 @@ mod fog_tests {
         assert_eq!(a.lighting_darkness, Some(0.2));
         assert_eq!(a.lighting_ambient_color, Some([0.25, 0.32, 0.45]));
         assert_eq!(a.lighting_light_intensity, Some(0.85));
+        assert_eq!(a.night_brightness, None);
+
+        for (raw, expected) in [
+            ("-50", -50),
+            ("-30", -30),
+            ("0", 0),
+            ("40", 40),
+            ("+50%", 50),
+            ("100", 100),
+            ("default", 0),
+        ] {
+            let parsed = Args::try_parse_from(["mandrake", "--night-brightness", raw]).unwrap();
+            assert_eq!(parsed.night_brightness, Some(expected), "{raw}");
+        }
+        for bad in ["-51", "101", "bright"] {
+            assert!(
+                Args::try_parse_from(["mandrake", "--night-brightness", bad]).is_err(),
+                "{bad}"
+            );
+        }
     }
 }
 

@@ -91,6 +91,8 @@ pub(crate) struct TflLook {
     pub(super) view: ViewSettings,
     pub(super) fog: Option<crate::fog::MapFog>,
     pub(super) lighting: Option<crate::lighting::MapLighting>,
+    pub(super) projectile_lighting: std::sync::Arc<crate::lighting::ProjectileLightingConfig>,
+    pub(super) projectile_lighting_gen: u64,
     pub(super) fog_reload: Option<crate::fog::FogReload>,
     pub(super) lighting_reload: Option<crate::lighting::LightingReload>,
     pub(super) detail: Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>>,
@@ -143,13 +145,16 @@ impl TflLook {
                 }
                 config
             };
-            crate::lighting::resolve_lighting_in(
+            let mut resolved = crate::lighting::resolve_lighting_in(
                 mandrake_tag::tfl::Game::Tfl,
                 crate::args::Lighting::On,
                 &config,
                 &crate::lighting::flag_layer(args),
                 map.mesh.mesh_id.as_str(),
-            )
+            );
+            resolved
+                .set_night_brightness(crate::lighting::initial_night_brightness(args, headless));
+            resolved
         });
         info!(
             "TFL look: detail shadows {}, fog {}, lighting {:?}, reflections' soft edge {}",
@@ -173,11 +178,31 @@ impl TflLook {
         let water = view
             .water_on(mesh_id)
             .then(|| crate::water_config::load(args.conf.as_deref(), headless, mesh_id));
+        let projectile_lighting = if extras.lighting
+            || view.fire == crate::args::Fire::Enhanced
+            || args.conf.is_some()
+        {
+            let plugins_dir = crate::lighting::projectiles::tfl_plugins_dir(args);
+            let (cfg, _, diags) = crate::lighting::ProjectileLightingConfig::load_native(
+                args.conf.as_deref(),
+                headless,
+                Some(&plugins_dir),
+                &args.plugin,
+            );
+            for d in &diags {
+                eprintln!("projectile_lighting: {d}");
+            }
+            std::sync::Arc::new(cfg)
+        } else {
+            std::sync::Arc::clone(&crate::lighting::projectiles::DEFAULT_PROJECTILE_LIGHTING_CONFIG)
+        };
         let point_shadows = tfl_point_shadows_enabled(args, extras, headless);
         Self {
             view: view.clone(),
             fog,
             lighting,
+            projectile_lighting,
+            projectile_lighting_gen: 0,
             fog_reload,
             lighting_reload,
             detail,
@@ -193,13 +218,32 @@ impl TflLook {
         }
         if let (Some(reload), Some(lighting)) =
             (self.lighting_reload.as_mut(), self.lighting.as_mut())
+            && reload.poll_with_projectiles(lighting, &mut self.projectile_lighting)
         {
-            reload.poll(lighting);
+            self.projectile_lighting_gen = self.projectile_lighting_gen.wrapping_add(1);
         }
     }
 
     pub(super) fn lit(&self) -> Option<&crate::lighting::MapLighting> {
         self.lighting.as_ref().filter(|l| l.enabled)
+    }
+
+    pub(super) fn daytime_bounce_enabled(&self) -> bool {
+        self.lit().is_none()
+            && (self.view.extras.lighting || self.view.fire == crate::args::Fire::Enhanced)
+    }
+
+    pub(crate) fn night_brightness(&self) -> Option<i16> {
+        self.lighting.as_ref().map(|l| l.night_brightness)
+    }
+
+    pub(crate) fn set_night_brightness(&mut self, pct: i16) -> bool {
+        if let Some(lighting) = self.lighting.as_mut() {
+            lighting.set_night_brightness(pct);
+            lighting.enabled
+        } else {
+            false
+        }
     }
 
     pub(crate) fn tfl_1_5() -> Self {
@@ -214,6 +258,10 @@ impl TflLook {
             view,
             fog: None,
             lighting: None,
+            projectile_lighting: std::sync::Arc::clone(
+                &crate::lighting::projectiles::DEFAULT_PROJECTILE_LIGHTING_CONFIG,
+            ),
+            projectile_lighting_gen: 0,
             fog_reload: None,
             lighting_reload: None,
             detail: None,
@@ -236,6 +284,18 @@ impl TflLook {
         &'a self,
         lights: &'a [mandrake_render::PointLight],
     ) -> WorldLook<'a> {
+        let (lighting, fire_lights) = match self.lit() {
+            Some(l) => (
+                Some(SceneLighting {
+                    ambient_tint: l.ambient_tint,
+                    enabled: true,
+                    lights,
+                }),
+                &[][..],
+            ),
+            None if self.daytime_bounce_enabled() => (None, lights),
+            None => (None, &[][..]),
+        };
         WorldLook {
             filtering: WorldFiltering::tfl(self.view.sampling, self.view.sprite_filter),
             fog: self.fog.as_ref().map(|f| {
@@ -244,12 +304,8 @@ impl TflLook {
                     self.fog_seconds_override.unwrap_or_else(|| f.seconds_now()),
                 )
             }),
-            lighting: self.lit().map(|l| SceneLighting {
-                ambient_tint: l.ambient_tint,
-                enabled: true,
-                lights,
-            }),
-            fire_lights: &[],
+            lighting,
+            fire_lights,
             point_shadows_enabled: self.point_shadows,
         }
     }

@@ -1,5 +1,10 @@
 use crate::*;
 
+pub(crate) struct MonsterIdSnapshot {
+    ids: Vec<i16>,
+    renames_start: usize,
+}
+
 pub(crate) fn no_engine_map() -> engine_rng::Unmodelled {
     engine_rng::Unmodelled::new(draw_site::NO_ENGINE_MAP, "no engine map load")
 }
@@ -658,20 +663,26 @@ impl Simulation {
         self.return_movers_to(None);
     }
 
-    pub(crate) fn return_movers_and_publish(&mut self) {
-        let running = self.engine_stop.is_none();
-        let (half_w, half_d, cell_size) = self.client_frame();
-        let grid = self.mesh_grid.as_ref();
+    fn apply_monster_renames(&mut self) {
         let world = &mut self.engine;
-        for &(old, new) in &world.renamed_monsters {
+        let start = world.renames_applied.min(world.renamed_monsters.len());
+        for &(old, new) in &world.renamed_monsters[start..] {
             if let (Some(old), Some(new)) = (engine_rng::unit_key(old), engine_rng::unit_key(new))
-                && !self.units.contains_key(&new)
                 && let Some(mut u) = self.units.remove(&old)
             {
                 u.id = new;
                 self.units.insert(new, u);
             }
         }
+        world.renames_applied = world.renamed_monsters.len();
+    }
+
+    pub(crate) fn return_movers_and_publish(&mut self) {
+        let running = self.engine_stop.is_none();
+        let (half_w, half_d, cell_size) = self.client_frame();
+        self.apply_monster_renames();
+        let grid = self.mesh_grid.as_ref();
+        let world = &mut self.engine;
         let mut movers = std::mem::take(&mut world.movers);
         for (m, mover) in world.monsters.iter().zip(movers.drain(..)) {
             if let (Some(id), Some(mover)) = (m.unit_key(), mover)
@@ -730,16 +741,8 @@ impl Simulation {
     }
 
     pub(crate) fn return_movers_to(&mut self, mut ids: Option<&mut Vec<u32>>) {
+        self.apply_monster_renames();
         let world = &mut self.engine;
-        for &(old, new) in &world.renamed_monsters {
-            if let (Some(old), Some(new)) = (engine_rng::unit_key(old), engine_rng::unit_key(new))
-                && !self.units.contains_key(&new)
-                && let Some(mut u) = self.units.remove(&old)
-            {
-                u.id = new;
-                self.units.insert(new, u);
-            }
-        }
         let mut movers = std::mem::take(&mut world.movers);
         for (m, mover) in world.monsters.iter().zip(movers.drain(..)) {
             if let (Some(id), Some(mover)) = (m.unit_key(), mover)
@@ -755,12 +758,18 @@ impl Simulation {
         self.attach_shown_monsters();
     }
 
-    pub(crate) fn snapshot_live_monster_ids(&self) -> Vec<i16> {
-        self.engine.monsters.iter().map(|m| m.identifier).collect()
+    pub(crate) fn snapshot_live_monster_ids(&self) -> MonsterIdSnapshot {
+        MonsterIdSnapshot {
+            ids: self.engine.monsters.iter().map(|m| m.identifier).collect(),
+            renames_start: self
+                .engine
+                .renames_applied
+                .min(self.engine.renamed_monsters.len()),
+        }
     }
 
-    pub(crate) fn prune_deleted_units(&mut self, before_ids: &[i16]) {
-        for (i, &old_id) in before_ids.iter().enumerate() {
+    pub(crate) fn prune_deleted_units(&mut self, before: &MonsterIdSnapshot) {
+        for (i, &old_id) in before.ids.iter().enumerate() {
             if old_id == 0
                 || self
                     .engine
@@ -770,23 +779,27 @@ impl Simulation {
             {
                 continue;
             }
-            if let Some(old_key) = engine_rng::unit_key(old_id) {
-                let current_key = self.engine.renamed_unit(old_key);
-                if self
+            if let Some(old_key) = engine_rng::unit_key(old_id)
+                && self
                     .engine
-                    .monster_index_by_identifier(current_key as u16)
+                    .monster_index_by_identifier(old_key as u16)
                     .is_none()
-                {
-                    self.units.remove(&current_key);
-                }
-                if current_key != old_key
-                    && self
-                        .engine
-                        .monster_index_by_identifier(old_key as u16)
-                        .is_none()
-                {
-                    self.units.remove(&old_key);
-                }
+            {
+                self.units.remove(&old_key);
+            }
+        }
+        let start = before.renames_start.min(self.engine.renamed_monsters.len());
+        let renamed_keys: Vec<u32> = self.engine.renamed_monsters[start..]
+            .iter()
+            .filter_map(|&(_, new_id)| engine_rng::unit_key(new_id))
+            .collect();
+        for key in renamed_keys {
+            if self
+                .engine
+                .monster_index_by_identifier(key as u16)
+                .is_none()
+            {
+                self.units.remove(&key);
             }
         }
     }
@@ -1004,5 +1017,197 @@ impl Simulation {
             spawned.push(uid);
         }
         spawned
+    }
+}
+
+#[cfg(test)]
+mod rename_mover_tests {
+    use super::*;
+    use crate::engine_move::{ModeState, MoveMode};
+
+    fn sim_with_monsters(ids: &[i16]) -> Simulation {
+        let mut sim = Simulation::new(1);
+        let mut w = crate::collide::tests::world((10_000, 10_000), (20_000, 10_000));
+        while w.monsters.len() < ids.len() {
+            let mut extra = w.monsters[0].clone();
+            extra.index = w.monsters.len();
+            extra.object.index = 20 + w.monsters.len() as i32;
+            extra.position = (10_000 + w.monsters.len() as i32 * 5_000, 10_000);
+            w.monsters.push(extra);
+        }
+        w.monsters.truncate(ids.len());
+        w.combat.clear();
+        for (i, &id) in ids.iter().enumerate() {
+            w.monsters[i].index = i;
+            w.monsters[i].identifier = id;
+            w.monsters[i].mode = 1;
+            w.monsters[i].object.vitality = 0x100;
+            w.monsters[i].object.max_vitality = 0x100;
+            let key = engine_rng::unit_key(id).unwrap();
+            let mut u = UnitEntity::spawn_archetype(
+                key,
+                FourCC::new(*b"warr"),
+                0,
+                Vec3Fixed::new(Fixed16::ZERO, Fixed16::ZERO, Fixed16::ZERO),
+            );
+            u.health = Fixed16::from_i32(0x100);
+            u.max_health = Fixed16::from_i32(0x100);
+            let mut mv = crate::collide::tests::mover(w.monsters[i].position, (0, 0));
+            mv.monster_index = Some(i);
+            u.engine = Some(mv);
+            sim.units.insert(key, u);
+        }
+        sim.set_engine_world(w);
+        sim
+    }
+
+    #[test]
+    fn reused_min_identifier_in_mode_15_keeps_mover_after_prior_double_rename() {
+        let mut sim = sim_with_monsters(&[100, 200]);
+
+        let mut actions = None;
+        sim.in_engine_stage(0, &mut actions, 0, |h, _| {
+            h.world.rename_monster(0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sim.engine.monsters[0].identifier, i16::MIN);
+
+        sim.in_engine_stage(1, &mut actions, 0, |h, _| {
+            h.world.rename_monster(0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sim.engine.monsters[0].identifier, i16::MIN + 1);
+
+        let before_kill = sim.snapshot_live_monster_ids();
+        sim.in_engine_stage(2, &mut actions, 0, |h, _| h.delete_monster())
+            .unwrap();
+        sim.prune_deleted_units(&before_kill);
+        assert!(!sim.units.contains_key(&0x8000));
+        assert!(!sim.units.contains_key(&0x8001));
+
+        sim.in_engine_stage(3, &mut actions, 1, |h, mv| {
+            h.world.rename_monster(1);
+            mv.unwrap()
+                .set_mode(MoveMode::Flinching, ModeState::Value(0), h)
+        })
+        .unwrap();
+        assert_eq!(sim.engine.monsters[1].identifier, i16::MIN);
+        assert_eq!(sim.engine.monsters[1].mode, 15);
+        assert!(sim.units.contains_key(&0x8000));
+        assert!(sim.units[&0x8000].engine.is_some());
+
+        sim.lend_movers();
+        sim.return_movers();
+        assert!(sim.units.contains_key(&0x8000));
+        assert!(!sim.units.contains_key(&0x8001));
+        assert!(sim.units[&0x8000].engine.is_some());
+
+        sim.step_with_commands();
+        assert!(sim.engine_stop.is_none(), "{:?}", sim.engine_stop);
+        assert!(sim.units.contains_key(&0x8000));
+        assert!(sim.units[&0x8000].engine.is_some());
+    }
+
+    #[test]
+    fn reused_min_identifier_replaces_stale_deleted_unit_in_same_stage() {
+        let mut sim = sim_with_monsters(&[i16::MIN, 200]);
+        sim.units.get_mut(&0x8000).unwrap().health = Fixed16::ZERO;
+
+        let before = sim.snapshot_live_monster_ids();
+        sim.lend_movers();
+        sim.engine.monsters[0].identifier = 0;
+        sim.engine.movers[0] = None;
+        sim.engine.rename_monster(1);
+        assert_eq!(sim.engine.monsters[1].identifier, i16::MIN);
+        sim.engine.monsters[1].mode = 15;
+        sim.return_movers_and_publish();
+        sim.prune_deleted_units(&before);
+
+        assert!(!sim.units.contains_key(&200));
+        let unit = sim.units.get(&0x8000).expect("reused -32768 unit");
+        assert!(unit.health > Fixed16::ZERO);
+        assert_eq!(unit.engine.as_ref().and_then(|m| m.monster_index), Some(1));
+
+        sim.step_with_commands();
+        assert!(sim.engine_stop.is_none(), "{:?}", sim.engine_stop);
+    }
+
+    #[test]
+    fn same_stage_rename_and_death_prunes_renamed_key_despite_prior_history() {
+        let mut sim = sim_with_monsters(&[100, 200, 300]);
+        let mut actions = None;
+
+        sim.in_engine_stage(0, &mut actions, 0, |h, _| {
+            h.world.rename_monster(0);
+            h.world.rename_monster(0);
+            Ok(())
+        })
+        .unwrap();
+        let before_kill = sim.snapshot_live_monster_ids();
+        sim.in_engine_stage(1, &mut actions, 0, |h, _| h.delete_monster())
+            .unwrap();
+        sim.prune_deleted_units(&before_kill);
+
+        sim.in_engine_stage(2, &mut actions, 1, |h, _| {
+            h.world.rename_monster(1);
+            Ok(())
+        })
+        .unwrap();
+        sim.in_engine_stage(2, &mut actions, 2, |h, _| {
+            h.world.rename_monster(2);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sim.engine.monsters[1].identifier, i16::MIN);
+        assert_eq!(sim.engine.monsters[2].identifier, i16::MIN + 1);
+
+        let before_stage = sim.snapshot_live_monster_ids();
+        sim.lend_movers();
+        sim.engine.rename_monster(1);
+        assert_eq!(sim.engine.monsters[1].identifier, i16::MIN + 2);
+        sim.engine.monsters[1].identifier = 0;
+        sim.engine.movers[1] = None;
+        sim.return_movers();
+        sim.prune_deleted_units(&before_stage);
+
+        assert!(!sim.units.contains_key(&0x8000));
+        assert!(!sim.units.contains_key(&0x8002));
+        assert!(sim.units.contains_key(&0x8001));
+        assert!(sim.units[&0x8001].engine.is_some());
+    }
+
+    #[test]
+    fn checkpoint_restore_preserves_renames_applied_cursor() {
+        let mut sim = sim_with_monsters(&[100, 200]);
+        let mut actions = None;
+
+        sim.in_engine_stage(0, &mut actions, 0, |h, _| {
+            h.world.rename_monster(0);
+            h.world.rename_monster(0);
+            Ok(())
+        })
+        .unwrap();
+        let before_kill = sim.snapshot_live_monster_ids();
+        sim.in_engine_stage(1, &mut actions, 0, |h, _| h.delete_monster())
+            .unwrap();
+        sim.prune_deleted_units(&before_kill);
+
+        sim.in_engine_stage(2, &mut actions, 1, |h, mv| {
+            h.world.rename_monster(1);
+            mv.unwrap()
+                .set_mode(MoveMode::Flinching, ModeState::Value(0), h)
+        })
+        .unwrap();
+
+        let cp = sim.checkpoint();
+        sim.restore_checkpoint(&cp);
+
+        sim.step_with_commands();
+        assert!(sim.engine_stop.is_none(), "{:?}", sim.engine_stop);
+        assert!(sim.units.contains_key(&0x8000));
+        assert!(!sim.units.contains_key(&0x8001));
+        assert!(sim.units[&0x8000].engine.is_some());
     }
 }

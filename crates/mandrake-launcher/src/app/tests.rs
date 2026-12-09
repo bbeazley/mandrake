@@ -160,3 +160,58 @@ fn can_play_blocks_only_tfl_while_tfl_sprite_cache_job_is_active() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn night_brightness_launcher_controls_step_clamp_reset_and_persist() {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-night-brightness-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut app = LauncherApp::new(dir.clone(), None, None);
+    assert_eq!(app.prefs.night_brightness, NIGHT_BRIGHTNESS_DEFAULT);
+    assert!(!app.shipped_modified);
+
+    assert!(app.adjust_night_brightness(NIGHT_BRIGHTNESS_STEP));
+    assert_eq!(app.prefs.night_brightness, 10);
+    assert!(app.shipped_modified);
+
+    assert!(app.adjust_night_brightness(200));
+    assert_eq!(app.prefs.night_brightness, NIGHT_BRIGHTNESS_MAX);
+    assert!(!app.adjust_night_brightness(NIGHT_BRIGHTNESS_STEP));
+
+    assert!(app.adjust_night_brightness(-300));
+    assert_eq!(app.prefs.night_brightness, NIGHT_BRIGHTNESS_MIN);
+    assert!(!app.adjust_night_brightness(-NIGHT_BRIGHTNESS_STEP));
+
+    assert!(app.reset_night_brightness());
+    assert_eq!(app.prefs.night_brightness, NIGHT_BRIGHTNESS_DEFAULT);
+    assert!(!app.reset_night_brightness());
+
+    app.store
+        .clone_preset(
+            &PresetId::Shipped(ShippedPreset::ModernRetro),
+            "NightTest",
+            None,
+            None,
+            None,
+        )
+        .expect("clone preset");
+    app.select_preset(PresetId::Custom("NightTest".to_owned()));
+    assert_eq!(app.prefs.night_brightness, 0);
+
+    assert!(app.adjust_night_brightness(30));
+    assert_eq!(app.prefs.night_brightness, 30);
+    let reloaded = app
+        .store
+        .load(&PresetId::Custom("NightTest".to_owned()))
+        .expect("reload custom");
+    assert_eq!(reloaded.preferences.night_brightness, 30);
+
+    app.select_preset(PresetId::Shipped(ShippedPreset::Original));
+    assert_eq!(app.prefs.night_brightness, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

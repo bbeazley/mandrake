@@ -51,6 +51,7 @@ pub struct RecordSnapshot {
     pub word_36: i16,
     pub flags: u16,
     pub target: Option<u32>,
+    pub target_monster: i16,
 }
 
 impl RecordSnapshot {
@@ -62,6 +63,7 @@ impl RecordSnapshot {
             word_36: p.record_36,
             flags: p.record_flags,
             target: p.target,
+            target_monster: p.target_monster,
         }
     }
 }
@@ -405,7 +407,7 @@ pub trait ProjectileWorld {
     fn object(&self, index: i32) -> Option<ObjectSnapshot>;
     fn monster(&self, index: i16) -> Option<MonsterSnapshot>;
     fn monster_middle(&self, index: i16) -> Option<[i32; 3]>;
-    fn mark_target_object(&mut self, identifier: u32);
+    fn mark_target_object(&mut self, monster_index: i16);
     fn cell_monsters(&self, x: i32, y: i32) -> Vec<CellMonster>;
     fn mesh_size(&self) -> (i32, i32);
     fn record(&self, index: i16) -> Option<RecordSnapshot>;
@@ -864,15 +866,13 @@ pub fn new_projectile(
         if t == -1 {
             return Ok(None);
         }
-        let m = w.monster(t).ok_or_else(|| {
+        let _m = w.monster(t).ok_or_else(|| {
             Unmodelled::new(
                 draw_site::NEW_PROJECTILE_TARGET_MISSING,
                 format!("target monster {t} not modelled"),
             )
         })?;
-        if let Some(id) = crate::engine_rng::unit_key(m.identifier as i16) {
-            w.mark_target_object(id);
-        }
+        w.mark_target_object(t);
         searched.target = t;
     }
     let desc = &searched;
@@ -1075,6 +1075,7 @@ pub fn new_projectile(
             obj.view = o.view;
         }
     }
+    let mut target_monster = desc.target;
     let mut target = if desc.target == -1 {
         None
     } else {
@@ -1101,13 +1102,12 @@ pub fn new_projectile(
         record_36 = r.word_36;
         record_flags |= r.flags & 0xe0;
         if desc.target == -1 {
+            target_monster = r.target_monster;
             target = r.target;
         }
     }
-    if flags & 0x4000_0000 != 0
-        && let Some(id) = target
-    {
-        w.mark_target_object(id);
+    if flags & 0x4000_0000 != 0 && target_monster != -1 {
+        w.mark_target_object(target_monster);
     }
     if desc.flags & 4 != 0 {
         obj.shading_slot = 1;
@@ -1126,20 +1126,16 @@ pub fn new_projectile(
         } else {
             w.monster(owner_monster).map_or(-1, |m| m.object as i16)
         };
-        let target_object = match target {
-            Some(u) => {
-                let m = w
-                    .monster_index(u)
-                    .and_then(|i| w.monster(i))
-                    .ok_or_else(|| {
-                        Unmodelled::new(
-                            draw_site::LIGHTNING_TARGET_MISSING,
-                            format!("lightning target {u} not modelled"),
-                        )
-                    })?;
-                Some(m.object as i16)
-            }
-            None => None,
+        let target_object = if target_monster != -1 {
+            let m = w.monster(target_monster).ok_or_else(|| {
+                Unmodelled::new(
+                    draw_site::LIGHTNING_TARGET_MISSING,
+                    format!("lightning target monster {target_monster} not modelled"),
+                )
+            })?;
+            Some(m.object as i16)
+        } else {
+            None
         };
         let end = match target_object {
             Some(_) => Some(desc_point),
@@ -1195,6 +1191,7 @@ pub fn new_projectile(
         definition: tag,
         owner: 0,
         target,
+        target_monster,
         object,
         record_flags,
         lifetime: lifetime as u16,
@@ -1231,7 +1228,7 @@ pub fn new_projectile(
         return Ok(None);
     }
     if flags & 0x2000 != 0 || flags & 0x8000_0000 != 0 {
-        if flags & 0x8000_0000 != 0 || target.is_some() {
+        if flags & 0x8000_0000 != 0 || target_monster != -1 || target.is_some() {
             w.detonate_at_creation(index)?;
         }
         w.delete_record(index);
@@ -1443,8 +1440,8 @@ impl ProjectileWorld for EngineSpawn<'_, '_> {
     fn monster_middle(&self, index: i16) -> Option<[i32; 3]> {
         self.world.monster_middle(index)
     }
-    fn mark_target_object(&mut self, identifier: u32) {
-        self.world.mark_target_object(identifier);
+    fn mark_target_object(&mut self, monster_index: i16) {
+        self.world.mark_target_object(monster_index);
     }
     fn cell_monsters(&self, x: i32, y: i32) -> Vec<CellMonster> {
         self.world.cell_monster_objects(x, y)
@@ -1863,8 +1860,8 @@ impl ProjectileWorld for SimSpawn<'_> {
     fn monster_middle(&self, index: i16) -> Option<[i32; 3]> {
         self.sim.engine.monster_middle(index)
     }
-    fn mark_target_object(&mut self, identifier: u32) {
-        self.sim.engine.mark_target_object(identifier);
+    fn mark_target_object(&mut self, monster_index: i16) {
+        self.sim.engine.mark_target_object(monster_index);
     }
     fn cell_monsters(&self, x: i32, y: i32) -> Vec<CellMonster> {
         self.sim.engine.cell_monster_objects(x, y)
@@ -2028,7 +2025,16 @@ impl ProjectileWorld for SimSpawn<'_> {
         if was_solid {
             self.sim.sync_solid_objects();
         }
-        let target = p.target;
+        let target = if p.target_monster != -1 {
+            self.sim
+                .engine
+                .monsters
+                .get(p.target_monster as usize)
+                .and_then(|m| m.unit_key())
+                .or(p.target)
+        } else {
+            p.target
+        };
         if self
             .sim
             .detonate_record(&mut p, false, target.is_some(), target, self.tick)?
@@ -2211,5 +2217,33 @@ mod tests {
             [0, -6, -8]
         );
         assert_eq!(line_segment_to_vector([5, 5, 5], [5, 5, 5], 7), [0, 0, 0]);
+    }
+
+    #[test]
+    fn record_snapshot_preserves_target_monster_index() {
+        let proj =
+            mandrake_tag::ProjectileDefinition::from_bytes(FourCC::new(*b"maeb"), &vec![0u8; 256])
+                .unwrap();
+        let def = FlightDefinition::new(
+            &proj,
+            mandrake_tag::object::ObjectPhysics::default(),
+            mandrake_tag::SequenceWorldBounds::default(),
+        );
+        let desc = crate::projectiles::LaunchDescriptor {
+            flags: 0,
+            position: [0, 0, 0],
+            velocity: [0, 0, 0],
+            facing: 0,
+            elevation: 0,
+            owner_object: -1,
+        };
+        let mut p =
+            FlightProjectile::launch(1, &def, 0, Some(32768), &desc, 0, &mut |_| 0).unwrap();
+        p.owner_monster = 3;
+        p.target_monster = 7;
+        let snap = RecordSnapshot::of(&p);
+        assert_eq!(snap.owner_monster, 3);
+        assert_eq!(snap.target_monster, 7);
+        assert_eq!(snap.target, Some(32768));
     }
 }

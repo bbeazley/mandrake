@@ -100,6 +100,27 @@ impl LauncherApp {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn adjust_night_brightness(&mut self, delta: i16) -> bool {
+        let next = step_night_brightness(self.prefs.night_brightness, delta);
+        if next == self.prefs.night_brightness {
+            return false;
+        }
+        self.prefs.night_brightness = next;
+        self.on_preferences_edited();
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset_night_brightness(&mut self) -> bool {
+        if self.prefs.night_brightness == NIGHT_BRIGHTNESS_DEFAULT {
+            return false;
+        }
+        self.prefs.night_brightness = NIGHT_BRIGHTNESS_DEFAULT;
+        self.on_preferences_edited();
+        true
+    }
+
     pub(super) fn on_preferences_edited(&mut self) {
         self.status_notice = None;
         self.error_notice = None;

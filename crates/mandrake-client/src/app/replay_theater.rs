@@ -581,7 +581,7 @@ impl ClientApp {
 
         if rewound {
             self.landscape_edits.clear();
-            self.fire_state = crate::fire_fx::FireFxState::default();
+            self.fire_state.reset_for_rewind();
         }
 
         if let Some(gpu) = self.gpu_state.as_mut() {

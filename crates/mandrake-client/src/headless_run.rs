@@ -276,6 +276,19 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
     let view = crate::app::view_settings::ViewSettings::of(&args);
     let fire_enhanced = view.fire == args::Fire::Enhanced;
     let mut fire_state = crate::fire_fx::FireFxState::default();
+    if lighting.enabled || fire_enhanced || args.conf.is_some() {
+        let plugins_dir = crate::lighting::projectiles::myth2_plugins_dir(&args.archive);
+        let (proj_lighting, _, proj_diags) = crate::lighting::ProjectileLightingConfig::load_native(
+            args.conf.as_deref(),
+            true,
+            plugins_dir.as_deref(),
+            &film_plugin_names,
+        );
+        for d in &proj_diags {
+            eprintln!("projectile_lighting: {d}");
+        }
+        fire_state.set_projectile_lighting(std::sync::Arc::new(proj_lighting));
+    }
     let mut mesh_ripple = crate::mesh_ripple::MeshRipple::new(
         scenery_objects
             .media
@@ -309,7 +322,7 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
                     local.start_for_event(event);
                 }
             }
-            if fire_enhanced {
+            if fire_enhanced || lighting.enabled {
                 fire_state.observe_tick(
                     &sim,
                     &combat_events,

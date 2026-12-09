@@ -981,6 +981,7 @@ impl M3GpuScene {
                         pose_ref: PoseBufferRef::Cached(pose_key),
                         alpha_tested: c.alpha_tested,
                         uniforms: c.uniforms,
+                        shadow_anchor: None,
                     });
                 }
             } else {
@@ -1037,6 +1038,7 @@ impl M3GpuScene {
                             pose_ref: PoseBufferRef::Cached(pose_key),
                             alpha_tested: part.gpu.alpha_tested,
                             uniforms: M3ModelUniforms::from_matrix(model_matrix),
+                            shadow_anchor: None,
                         });
                     }
                 }
@@ -1843,9 +1845,10 @@ impl M3GpuScene {
             &mut dynamic_uniforms,
             &mut dynamic_specs,
         );
-        pack_instanced_batches(
+        pack_shadow_instanced_batches(
             &mut shadow_dynamic,
-            true,
+            &map.light,
+            &self.scratch_active_lights,
             &mut dynamic_uniforms,
             &mut shadow_dynamic_specs,
         );

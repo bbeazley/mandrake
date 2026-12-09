@@ -254,8 +254,8 @@ pub(super) struct TflSceneCaches {
     pub(super) glow_version: u64,
     pub(super) glow_scratch: Vec<ObjectShadow>,
     pub(super) sight_cache: Option<(u32, bool, Option<crate::world_view::ViewSight>)>,
-    pub(super) lit_projectiles: std::collections::HashSet<usize>,
-    pub(super) lit_projectiles_version: Option<u64>,
+    pub(super) lit_projectiles: Vec<(usize, mandrake_common::FourCC)>,
+    pub(super) lit_projectiles_version: Option<(Option<u64>, u64)>,
     pub(super) view_region: TflViewRegionCache,
     pub(super) live: crate::world_view::tfl::TflLiveCache,
     pub(super) tick: TflTickCache,
@@ -301,8 +301,9 @@ impl TflSceneCaches {
         self.applied_dynamic_version = Some((1, 2, 3));
         self.pending_static_shadows = Some(Vec::new());
         self.pending_dynamic_shadows = Some(Vec::new());
-        self.lit_projectiles_version = Some(9);
-        self.lit_projectiles.insert(42);
+        self.lit_projectiles_version = Some((Some(9), 0));
+        self.lit_projectiles
+            .push((42, mandrake_common::FourCC(*b"dwbo")));
         self.sight_cache = Some((7, false, None));
         self.tick.version = 5;
         self.shadow.static_version = 3;

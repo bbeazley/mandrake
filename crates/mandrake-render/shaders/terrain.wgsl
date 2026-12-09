@@ -157,8 +157,7 @@ fn lit_and_fogged_at(
 ) -> vec4<f32> {
     var color = color_in;
     if (scene.ambient_tint.a > 0.0) {
-        let base_ambient = color * scene.ambient_tint.rgb;
-        var lit_color = base_ambient;
+        var light_sum = vec3<f32>(0.0);
         let count = min(scene.light_params.x, 16u);
         if (count > 0u) {
             for (var i = 0u; i < count; i = i + 1u) {
@@ -171,17 +170,19 @@ fn lit_and_fogged_at(
                 if (d2 < r2 && radius > 0.0) {
                     let d = sqrt(d2);
                     let norm_d = 1.0 - d / radius;
-                    let atten = (norm_d * norm_d) / (1.0 + 0.1 * d2);
+                    let d2_eff = d2 + 0.15;
+                    let atten = (norm_d * norm_d) / (1.0 + 0.045 * d2_eff);
                     let weight = light.color.w * atten;
                     var shadow = 1.0;
                     if (weight > 0.004) {
                         shadow = point_light_shadow_visibility(world_pos, i, vec3<f32>(0.0, 0.05, 0.0));
                     }
-                    lit_color += light.color.rgb * (weight * shadow) * color;
+                    light_sum += light.color.rgb * (weight * shadow);
                 }
             }
         }
-        color = lit_color;
+        let compressed = light_sum / (vec3<f32>(1.0) + light_sum * 0.22);
+        color = color * (scene.ambient_tint.rgb + compressed);
     } else if (scene.light_params.y != 0u) {
         let count = min(scene.light_params.x, 16u);
         var bounce = vec3<f32>(0.0);

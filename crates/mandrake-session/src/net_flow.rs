@@ -230,7 +230,7 @@ impl Session {
             self.metaserver = Some(MetaserverSession::new(config));
         }
         let available = self.metaserver_available();
-        if let State::Net(NetState::Player(p)) = &mut self.state {
+        if let State::Net(NetState::Player(p) | NetState::Protocol(_, p)) = &mut self.state {
             p.metaserver = available;
         }
     }
@@ -708,7 +708,7 @@ impl Session {
         };
         match (state, action) {
             (
-                NetState::Player(p),
+                NetState::Player(p) | NetState::Protocol(_, p),
                 Action::SetNetPlayer {
                     name,
                     team,
@@ -730,6 +730,10 @@ impl Session {
                     },
                     player,
                 ));
+            }
+            (NetState::Protocol(_, p), Action::ChooseMetaserver) if p.metaserver => {
+                let player = p.clone();
+                self.state = State::Net(NetState::Player(player));
             }
             (NetState::Player(_), Action::Cancel) => self.state = State::MainMenu,
             (NetState::Player(p), Action::Ok) if tfl => {

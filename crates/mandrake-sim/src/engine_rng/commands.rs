@@ -108,13 +108,20 @@ impl EngineWorld {
     }
 
     pub fn renamed_unit(&self, unit: u32) -> u32 {
-        self.renamed_monsters.iter().fold(unit, |u, &(old, new)| {
-            if unit_key(old) == Some(u) {
-                unit_key(new).unwrap_or(u)
-            } else {
-                u
-            }
-        })
+        self.renamed_unit_since(0, unit)
+    }
+
+    pub fn renamed_unit_since(&self, start: usize, unit: u32) -> u32 {
+        let start = start.min(self.renamed_monsters.len());
+        self.renamed_monsters[start..]
+            .iter()
+            .fold(unit, |u, &(old, new)| {
+                if unit_key(old) == Some(u) {
+                    unit_key(new).unwrap_or(u)
+                } else {
+                    u
+                }
+            })
     }
 
     pub fn monster_index_by_identifier(&self, id: u16) -> Option<usize> {

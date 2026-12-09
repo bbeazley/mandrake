@@ -2036,4 +2036,14 @@ mod tests {
             "near model should cast shadow: wall={behind_wall} lit={lit_open}"
         );
     }
+
+    #[test]
+    fn magic_and_lightning_glow_billboards_skip_point_shadow_casting() {
+        use mandrake_view::billboard::{BILLBOARD_FLAG_LIGHTNING_GLOW, BILLBOARD_FLAG_MAGIC_GLOW};
+        assert_ne!(BILLBOARD_FLAG_MAGIC_GLOW & BILLBOARD_SHADOW_SKIP_MASK, 0);
+        assert_ne!(
+            BILLBOARD_FLAG_LIGHTNING_GLOW & BILLBOARD_SHADOW_SKIP_MASK,
+            0
+        );
+    }
 }

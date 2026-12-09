@@ -17,9 +17,10 @@ use egui::{CornerRadius, Margin, RichText, Stroke, Vec2};
 use mandrake_common::report::{PendingCrashReport, RedactionContext};
 use mandrake_conf::{
     CutsceneFilterPref, EnhancedWaterPref, FirePref, FogPref, FpsCapPref, HdrPref, MenuArtPref,
+    NIGHT_BRIGHTNESS_DEFAULT, NIGHT_BRIGHTNESS_MAX, NIGHT_BRIGHTNESS_MIN, NIGHT_BRIGHTNESS_STEP,
     PreferencesState, RESOLUTION_SCALE_MAX, RESOLUTION_SCALE_MIN, ReverbPref, SamplingPref,
     SpriteFilterPref, TflSelectionPref, TflSoundRulesPref, TflStatusBarPref, UiFilterPref,
-    UiScalePref,
+    UiScalePref, clamp_night_brightness, format_night_brightness_label, step_night_brightness,
 };
 use mandrake_tag::tfl::Game;
 
