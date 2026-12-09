@@ -271,13 +271,19 @@ pub(crate) fn run_myth2_video_capture(
     } = start;
 
     let film_plugins: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
+    let plugins_dir = crate::lighting::projectiles::myth2_plugins_dir(&args.archive);
     let map_fog = crate::fog::MapFog::at_map_load_headless(&args, &mesh_tag);
-    let lighting = crate::lighting::MapLighting::at_map_load_headless(&args, &mesh_tag, &mesh_name);
+    let lighting = crate::lighting::MapLighting::at_map_load_headless_with_plugins(
+        &args,
+        &mesh_tag,
+        &mesh_name,
+        plugins_dir.as_deref(),
+        &film_plugin_names,
+    );
     let view = crate::app::view_settings::ViewSettings::of(&args);
     let fire_enhanced = view.fire == args::Fire::Enhanced;
     let mut fire_state = crate::fire_fx::FireFxState::default();
-    if lighting.enabled || fire_enhanced || args.conf.is_some() {
-        let plugins_dir = crate::lighting::projectiles::myth2_plugins_dir(&args.archive);
+    if lighting.tracks_blast_pulses() || fire_enhanced || args.conf.is_some() {
         let (proj_lighting, _, proj_diags) = crate::lighting::ProjectileLightingConfig::load_native(
             args.conf.as_deref(),
             true,
@@ -537,7 +543,7 @@ pub(crate) fn run_myth2_video_capture(
                         local.start_for_event(event);
                     }
                 }
-                if fire_enhanced || lighting.enabled {
+                if fire_enhanced || lighting.tracks_blast_pulses() {
                     fire_state.observe_tick(
                         &sim,
                         &combat_events,

@@ -345,14 +345,17 @@ impl Simulation {
             }
             match Self::movement_definition(mesh, m, tags, postprocess.gameplay_version) {
                 Ok(def) => {
-                    let mut mover = engine_move::EngineMover::new(def, m.x, m.y, m.yaw as u16);
-                    mover.place(&cells);
-                    if let Some(em) = self
+                    let em = self
                         .engine
                         .monsters
                         .iter()
-                        .find(|em| em.identifier == m.marker_id)
-                    {
+                        .find(|em| em.identifier == m.marker_id);
+                    let (x, y, facing) = em.map_or((m.x, m.y, m.yaw as u16), |em| {
+                        (em.position.0, em.position.1, em.facing)
+                    });
+                    let mut mover = engine_move::EngineMover::new(def, x, y, facing);
+                    mover.place(&cells);
+                    if let Some(em) = em {
                         mover.speed = em.speed;
                         mover.monster_index = Some(em.index);
                         mover.set_object_scale(em.object.scale);
@@ -425,38 +428,38 @@ impl Simulation {
                 }
                 continue;
             };
-            if !self.units.contains_key(&id) {
-                let Some(placement) = creation
-                    .mesh
-                    .unit_placements(1.0)
-                    .into_iter()
-                    .find(|p| p.marker_id == m.identifier)
-                else {
-                    continue;
-                };
+            let unit = self.units.entry(id).or_insert_with(|| {
+                let mut place = marker.clone();
+                (place.x, place.y, place.z) = (m.position.0, m.position.1, m.object.z);
+                let (px, py, pz) = creation.mesh.marker_world_position(&place, 1.0);
                 let position = Vec3Fixed::new(
-                    Fixed16::from_f32(placement.position.0),
-                    Fixed16::from_f32(placement.position.1),
-                    Fixed16::from_f32(placement.position.2),
+                    Fixed16::from_f32(px),
+                    Fixed16::from_f32(py),
+                    Fixed16::from_f32(pz),
                 );
                 let unit_tag = {
                     let u = world.combat(i).unit.0;
                     if u != 0 {
                         FourCC(u.to_be_bytes())
                     } else {
-                        placement.unit_tag
+                        creation
+                            .mesh
+                            .palettes
+                            .get(marker.palette_index as usize)
+                            .map_or(FourCC([0; 4]), |p| p.tag_id)
                     }
                 };
                 let mut unit =
                     UnitEntity::spawn_archetype(id, unit_tag, m.team.max(0) as u8, position);
-                if let Some(grid) = self.mesh_grid.as_ref() {
-                    unit.position.y = unit.ground_height(grid);
-                }
-                self.units.insert(id, unit);
-            }
-            let Some(unit) = self.units.get_mut(&id) else {
-                continue;
-            };
+                unit.position.y = Fixed16::from_raw(
+                    m.object
+                        .z
+                        .wrapping_mul(65536 / mandrake_rec::WORLD_UNITS_PER_CELL),
+                );
+                let myth = (m.facing >> 7) as i32;
+                unit.facing = Angle::from_raw((256 - myth).rem_euclid(512) as u16);
+                unit
+            });
             let object = EngineUnitObject {
                 scale: m.object.scale.clamp(0, i32::from(u16::MAX)) as u16,
                 vitality: m.object.vitality.clamp(0, i32::from(i16::MAX)) as i16,
@@ -480,7 +483,7 @@ impl Simulation {
             ) {
                 Ok(def) => {
                     let mut mover =
-                        engine_move::EngineMover::new(def, marker.x, marker.y, marker.yaw as u16);
+                        engine_move::EngineMover::new(def, m.position.0, m.position.1, m.facing);
                     mover.place(&world.cells);
                     mover.speed = m.speed;
                     mover.monster_index = Some(i);

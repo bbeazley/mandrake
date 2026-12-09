@@ -425,7 +425,7 @@ impl ClientApp {
                 local.start_for_event(event);
             }
         }
-        if self.fire_enhanced || self.lighting.enabled {
+        if self.fire_enhanced || self.lighting.tracks_blast_pulses() {
             self.fire_state.observe_tick(
                 &self.sim,
                 &events,

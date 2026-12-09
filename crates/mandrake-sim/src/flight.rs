@@ -9,9 +9,21 @@ use crate::draw_site;
 use crate::engine_move::arctangent;
 use crate::engine_rng::Unmodelled;
 use crate::projectiles::{
-    COLLISION_CHANCE_VERSION_CUT, CollisionObject, FREQUENCY_DRAW_SITE, FlightProjectile,
-    FlightStep, FlightTerrain, kind,
+    COLLISION_CHANCE_VERSION_CUT, CollisionObject, FREQUENCY_DRAW_SITE, FlightDefinition,
+    FlightProjectile, FlightStep, FlightTerrain, kind,
 };
+
+fn flight_definition<'a>(
+    engine: &'a crate::engine_rng::EngineWorld,
+    definitions: &'a crate::combat::CombatDefinitions,
+    tag: FourCC,
+) -> Option<&'a std::sync::Arc<FlightDefinition>> {
+    engine
+        .catalog
+        .flights
+        .get(&tag)
+        .or_else(|| definitions.flights.get(&tag))
+}
 
 #[derive(Clone, Copy)]
 struct DetonateProjectile {
@@ -787,6 +799,15 @@ impl Simulation {
     }
 
     pub(crate) fn unit_cylinder(&self, id: u32) -> Option<(i16, i16, i16)> {
+        if let Some(i) = u16::try_from(id)
+            .ok()
+            .and_then(|ident| self.engine.monster_index_by_identifier(ident))
+            && let Some(m) = self.engine.monsters.get(i)
+            && let Some(headers) = self.engine.collections.get(&m.object.collection)
+            && let Some(bounds) = m.object.bounds(headers)
+        {
+            return Some(bounds);
+        }
         let u = self.units.get(&id)?;
         let bounds: SequenceWorldBounds =
             *self.combat.definitions.monster_bounds.get(&u.archetype)?;
@@ -1163,8 +1184,8 @@ impl Simulation {
                 continue;
             }
             let def_tag = p_ref.definition;
-            let has_def = self.combat.definitions.flights.contains_key(&def_tag)
-                || self.engine.catalog.flights.contains_key(&def_tag);
+            let has_def =
+                flight_definition(&self.engine, &self.combat.definitions, def_tag).is_some();
             if !has_def {
                 let p = self.combat.flight.flights.remove(at);
                 if let Some(s) = p.shape.as_ref() {
@@ -1174,25 +1195,15 @@ impl Simulation {
                 continue;
             }
             let can_fast_path = !was_solid && {
-                let def = self
-                    .combat
-                    .definitions
-                    .flights
-                    .get(&def_tag)
-                    .or_else(|| self.engine.catalog.flights.get(&def_tag))
-                    .unwrap();
+                let def =
+                    flight_definition(&self.engine, &self.combat.definitions, def_tag).unwrap();
                 let reads = p_ref.update_reads_objects(def);
                 if reads && std::mem::take(&mut list.pending) {
                     self.refresh_collision_objects_with(&mut list, any_solid);
                 }
                 let p_ref = &self.combat.flight.flights[at];
-                let def = self
-                    .combat
-                    .definitions
-                    .flights
-                    .get(&def_tag)
-                    .or_else(|| self.engine.catalog.flights.get(&def_tag))
-                    .unwrap();
+                let def =
+                    flight_definition(&self.engine, &self.combat.definitions, def_tag).unwrap();
                 if p_ref.countdown != 0 {
                     true
                 } else {
@@ -1228,13 +1239,8 @@ impl Simulation {
                 let cell = (p_ref.object.x >> 9, p_ref.object.y >> 9);
                 let before = [p_ref.object.x, p_ref.object.y, p_ref.object.z];
                 let velocity_before = [p_ref.object.vx, p_ref.object.vy, p_ref.object.vz];
-                let def = self
-                    .combat
-                    .definitions
-                    .flights
-                    .get(&def_tag)
-                    .or_else(|| self.engine.catalog.flights.get(&def_tag))
-                    .unwrap();
+                let def =
+                    flight_definition(&self.engine, &self.combat.definitions, def_tag).unwrap();
                 let headers: &[SequenceHeader] = p_ref
                     .shape
                     .as_ref()
@@ -1404,12 +1410,7 @@ impl Simulation {
             let dormant_before = self.combat.flight.dormant.len();
             let next_id_before = self.combat.next_projectile_id;
             let mut p = self.combat.flight.flights.remove(at);
-            let def = self
-                .combat
-                .definitions
-                .flights
-                .get(&p.definition)
-                .or_else(|| self.engine.catalog.flights.get(&p.definition))
+            let def = flight_definition(&self.engine, &self.combat.definitions, p.definition)
                 .cloned()
                 .unwrap();
             let headers = p
@@ -3322,5 +3323,91 @@ mod history_map_tests {
         sim.lend_movers();
         assert!(sim.engine.movers[0].is_some());
         sim.return_movers();
+    }
+
+    #[test]
+    fn engine_catalog_flight_definition_overrides_combat_definitions() {
+        use crate::Simulation;
+        use crate::projectiles::{
+            FlightDefinition, FlightProjectile, FlightTerrain, LaunchDescriptor,
+        };
+
+        let tag = FourCC::new(*b"ovrd");
+        let fallback_tag = FourCC::new(*b"flbk");
+        let mut raw = vec![0u8; 256];
+        raw[0x5a..0x5c].copy_from_slice(&64u16.to_be_bytes());
+        let proj = mandrake_tag::ProjectileDefinition::from_bytes(tag, &raw).unwrap();
+        let fallback_proj =
+            mandrake_tag::ProjectileDefinition::from_bytes(fallback_tag, &raw).unwrap();
+
+        let make_def = |t: FourCC, p: &mandrake_tag::ProjectileDefinition, gravity: i16, flags| {
+            let physics = mandrake_tag::object::ObjectPhysics {
+                gravity,
+                terminal_velocity: -1000,
+                ..Default::default()
+            };
+            let mut def =
+                FlightDefinition::new(p, physics, mandrake_tag::SequenceWorldBounds::default());
+            def.flags = flags;
+            def.speed = 0x100;
+            def.proj = Some(std::sync::Arc::new(p.clone()));
+            def.tag = t;
+            def
+        };
+
+        let engine_def = make_def(tag, &proj, -5, 2);
+        let legacy_def = make_def(tag, &proj, -50, 0);
+        let fallback_def = make_def(fallback_tag, &fallback_proj, -7, 0);
+
+        let mut sim = Simulation::new(1);
+        let mut w = crate::collide::tests::world((10_000, 20_000), (20_000, 20_000));
+        w.monsters[0].identifier = 10057;
+        w.monsters[1].identifier = 10058;
+        w.catalog
+            .flights
+            .insert(tag, std::sync::Arc::new(engine_def.clone()));
+        sim.set_engine_world(w);
+        sim.combat.flight.terrain = Some(FlightTerrain::flat(64, 64, 0));
+        sim.combat
+            .definitions
+            .flights
+            .insert(tag, std::sync::Arc::new(legacy_def));
+        sim.combat
+            .definitions
+            .flights
+            .insert(fallback_tag, std::sync::Arc::new(fallback_def.clone()));
+
+        let desc = LaunchDescriptor {
+            flags: 0,
+            position: [10_000, 10_000, 2000],
+            velocity: [100, 0, 0],
+            facing: 0,
+            elevation: 0,
+            owner_object: -1,
+        };
+        let mut p =
+            FlightProjectile::launch(1, &engine_def, 0, Some(10057), &desc, 0, &mut |_| 0).unwrap();
+        p.owner_monster = 1;
+        p.target_monster = 0;
+        p.homing_speed = 100;
+        p.engine = true;
+        sim.combat.flight.flights.push(Box::new(p));
+
+        let mut fb =
+            FlightProjectile::launch(2, &fallback_def, 0, None, &desc, 0, &mut |_| 0).unwrap();
+        fb.index = 1;
+        fb.engine = true;
+        sim.combat.flight.flights.push(Box::new(fb));
+
+        sim.update_projectile_flight(1);
+        assert!(sim.engine_stop.is_none(), "{:?}", sim.engine_stop);
+        assert_eq!(sim.combat.flight.flights[0].object.vz, -5);
+        assert_eq!(sim.combat.flight.flights[1].object.vz, -7);
+
+        sim.update_projectile_flight(7);
+        assert!(sim.engine_stop.is_none(), "{:?}", sim.engine_stop);
+        assert_eq!(sim.combat.flight.flights[0].object.vz, -10);
+        assert!(sim.combat.flight.flights[0].object.vy > 0);
+        assert_eq!(sim.combat.flight.flights[1].object.vz, -14);
     }
 }

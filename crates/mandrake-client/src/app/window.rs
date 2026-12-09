@@ -217,11 +217,21 @@ impl ClientApp {
         app.ui_filter = view.ui_filter;
         app.sampling = view.sampling;
         app.fog = crate::fog::MapFog::at_map_load(args, &app.mesh_tag);
-        app.lighting =
-            crate::lighting::MapLighting::at_map_load(args, &app.mesh_tag, &app.mesh_name);
+        app.lighting = crate::lighting::MapLighting::at_map_load_with_plugins(
+            args,
+            &app.mesh_tag,
+            &app.mesh_name,
+            plugins_dir.as_deref(),
+            &film_plugin_names,
+        );
         app.fog_reload = crate::fog::FogReload::at_map_load(args, &app.mesh_tag, &app.fog);
-        app.lighting_reload =
-            crate::lighting::LightingReload::at_map_load(args, &app.mesh_tag, &app.mesh_name);
+        app.lighting_reload = crate::lighting::LightingReload::at_map_load_with_plugins(
+            args,
+            &app.mesh_tag,
+            &app.mesh_name,
+            plugins_dir,
+            film_plugin_names.clone(),
+        );
         app.reflection_soft_edge = view.reflection_soft_edge;
         app.water = view.water_on(app.mesh_tag.mesh_id.as_str()).then(|| {
             crate::water_config::load(args.conf.as_deref(), false, app.mesh_tag.mesh_id.as_str())

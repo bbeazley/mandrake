@@ -122,6 +122,8 @@ impl MeshEditorSession {
                                 ))
                                 .selected_text(&current_type_str)
                                 .width(156.0)
+                                .height(280.0)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                 .show_ui(ui, |ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(
@@ -154,6 +156,7 @@ impl MeshEditorSession {
                                                     act.tag = item.tag;
                                                     edit_label =
                                                         Some("Change Action Type".to_owned());
+                                                    ui.close();
                                                 }
                                             }
                                         });

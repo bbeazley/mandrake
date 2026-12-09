@@ -27,6 +27,132 @@ use super::{
     observer_view, reflection_ripple, shared_random, world_frame,
 };
 
+pub(super) const TFL_DAYTIME_LOCAL_LIGHT_INTENSITY: f32 = 0.20;
+const TFL_DAYTIME_DEDUP_RADIUS_SQ: f32 = 4.0 * 4.0;
+
+pub(super) fn tfl_projectile_light(
+    scale: crate::lighting::LightScaleMode,
+    resolution: crate::lighting::ProjectileLightResolution,
+    world_pos: [f32; 3],
+    is_moving: bool,
+    obj_idx: u32,
+    time_seconds: f32,
+) -> Option<mandrake_render::PointLight> {
+    match resolution {
+        crate::lighting::ProjectileLightResolution::Configured(Some(spec)) => {
+            let base_intensity = scale.projectile_intensity(&spec);
+            if base_intensity == 0.0 {
+                return None;
+            }
+            let flick = if spec.flicker > 0.0 {
+                let phase = crate::fire_fx::hash_f32(obj_idx) * core::f32::consts::TAU;
+                crate::fire_fx::flicker_factor(time_seconds, phase, spec.flicker).max(0.25)
+            } else {
+                1.0
+            };
+            Some(mandrake_render::PointLight {
+                pos: [
+                    world_pos[0],
+                    world_pos[1],
+                    world_pos[2],
+                    scale.radius(spec.radius),
+                ],
+                color: [
+                    spec.color[0],
+                    spec.color[1],
+                    spec.color[2],
+                    base_intensity * flick,
+                ],
+            })
+        }
+        crate::lighting::ProjectileLightResolution::Heuristic => match scale {
+            crate::lighting::LightScaleMode::Night(_) => {
+                let base = if is_moving { 1.85 } else { 1.0 };
+                let intensity = scale.heuristic_intensity(base);
+                (intensity > 0.0).then(|| crate::lighting::fire_light_at(world_pos, intensity))
+            }
+            crate::lighting::LightScaleMode::Daytime
+            | crate::lighting::LightScaleMode::Blended { .. } => None,
+        },
+        crate::lighting::ProjectileLightResolution::Disabled
+        | crate::lighting::ProjectileLightResolution::Configured(None) => None,
+    }
+}
+
+pub(super) fn push_tfl_daytime_deduped(
+    lights: &mut Vec<mandrake_render::PointLight>,
+    candidate: mandrake_render::PointLight,
+) {
+    if let Some(existing) = lights.iter_mut().find(|other| {
+        let dx = other.pos[0] - candidate.pos[0];
+        let dy = other.pos[1] - candidate.pos[1];
+        let dz = other.pos[2] - candidate.pos[2];
+        dx * dx + dy * dy + dz * dz <= TFL_DAYTIME_DEDUP_RADIUS_SQ
+            && other.color[3] * candidate.color[3] > 0.0
+    }) {
+        if candidate.color[3].abs() > existing.color[3].abs() {
+            *existing = candidate;
+        }
+    } else {
+        lights.push(candidate);
+    }
+}
+
+pub(super) fn merge_tfl_daytime_lights(
+    mut lightning: Vec<mandrake_render::PointLight>,
+    fire_lights: &mut [mandrake_render::PointLight],
+    local_lights: Vec<mandrake_render::PointLight>,
+    focus: [f32; 3],
+) -> Vec<mandrake_render::PointLight> {
+    let dist_sq = |l: &mandrake_render::PointLight| {
+        (l.pos[0] - focus[0]).powi(2)
+            + (l.pos[1] - focus[1]).powi(2)
+            + (l.pos[2] - focus[2]).powi(2)
+    };
+    lightning.sort_by(|a, b| {
+        dist_sq(a)
+            .partial_cmp(&dist_sq(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    fire_lights.sort_by(|a, b| {
+        dist_sq(a)
+            .partial_cmp(&dist_sq(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut out = Vec::with_capacity(crate::lighting::MAX_ACTIVE_LIGHTS);
+    for light in lightning {
+        if out.len() >= crate::lighting::MAX_ACTIVE_LIGHTS {
+            return out;
+        }
+        out.push(light);
+    }
+    for &light in fire_lights.iter() {
+        if out.len() >= crate::lighting::MAX_ACTIVE_LIGHTS {
+            return out;
+        }
+        out.push(light);
+    }
+    let scale = crate::lighting::LightScaleMode::Daytime;
+    for mut light in local_lights {
+        if out.len() >= crate::lighting::MAX_ACTIVE_LIGHTS {
+            break;
+        }
+        light.pos[3] = scale.radius(light.pos[3]);
+        let overlapped = out.iter().any(|existing| {
+            let dx = existing.pos[0] - light.pos[0];
+            let dy = existing.pos[1] - light.pos[1];
+            let dz = existing.pos[2] - light.pos[2];
+            dx * dx + dy * dy + dz * dz <= TFL_DAYTIME_DEDUP_RADIUS_SQ
+                && existing.color[3] * light.color[3] > 0.0
+        });
+        if !overlapped {
+            out.push(light);
+        }
+    }
+    out
+}
+
 fn merge_sorted_shadows(
     a: &[(i32, ObjectShadow)],
     b: &[(i32, ObjectShadow)],
@@ -489,10 +615,7 @@ impl TflScene {
                 let flags = base.flags;
                 let [x, y, _] = base.world;
                 let seen = match sight {
-                    Some(s) => {
-                        let cell = (x >> 10, y >> 10);
-                        RULES.sight.rule(flags, s.bits_at((x, y)), s.explored(cell))
-                    }
+                    Some(s) => RULES.sight.rule(flags, s.bits_at((x, y))),
                     None => Some(true),
                 };
                 let (c, row_i) = (x >> 10, y >> 10);
@@ -589,10 +712,7 @@ impl TflScene {
             let [x, y, _] = drawn.world;
             let obj_index = drawn.object as usize;
             let seen = match sight {
-                Some(s) => {
-                    let cell = (x >> 10, y >> 10);
-                    RULES.sight.rule(flags, s.bits_at((x, y)), s.explored(cell))
-                }
+                Some(s) => RULES.sight.rule(flags, s.bits_at((x, y))),
                 None => Some(true),
             };
             let (c, row_i) = (x >> 10, y >> 10);
@@ -1107,15 +1227,35 @@ impl TflScene {
         camera: &Camera,
     ) {
         self.lights.clear();
+        self.look
+            .update_ambient_pulse(replay, self.water_time.fraction);
         let (scale, local_light_intensity) = match self.look.lit().copied() {
             Some(lighting) => (
                 crate::lighting::LightScaleMode::Night(lighting.light_intensity),
                 lighting.light_intensity,
             ),
-            None if self.look.daytime_bounce_enabled() => (
-                crate::lighting::LightScaleMode::Daytime,
-                crate::lighting::DAYTIME_BOUNCE_SCALE,
-            ),
+            None if self.look.daytime_bounce_enabled() => match self.look.active_ambient_pulse() {
+                Some(pulse) => {
+                    let resolved =
+                        crate::lighting::apply_ambient_pulse([1.0, 1.0, 1.0], false, Some(pulse));
+                    let map_intensity = crate::lighting::DEFAULT_LIGHT_INTENSITY;
+                    (
+                        crate::lighting::LightScaleMode::Blended {
+                            blend: resolved.ambient_blend,
+                            map_intensity,
+                        },
+                        crate::fire_fx::lerp_f32(
+                            TFL_DAYTIME_LOCAL_LIGHT_INTENSITY,
+                            map_intensity,
+                            resolved.ambient_blend,
+                        ),
+                    )
+                }
+                None => (
+                    crate::lighting::LightScaleMode::Daytime,
+                    TFL_DAYTIME_LOCAL_LIGHT_INTENSITY,
+                ),
+            },
             None => return,
         };
         let frame = world_frame(self.cells);
@@ -1199,50 +1339,58 @@ impl TflScene {
                     && !o.hidden
                     && o.sequence != 0xff
                 {
-                    match proj_config.resolve_projectile(mandrake_tag::tfl::Game::Tfl, def) {
-                        crate::lighting::ProjectileLightResolution::Configured(Some(spec)) => {
-                            let base_intensity = scale.projectile_intensity(&spec);
-                            if base_intensity > 0.0 {
-                                let world_pos = frame.from_engine(o.world.map(|c| c as f32));
-                                let flick = if spec.flicker > 0.0 {
-                                    let phase = crate::fire_fx::hash_f32(obj_idx as u32)
-                                        * core::f32::consts::TAU;
-                                    crate::fire_fx::flicker_factor(
-                                        time_seconds,
-                                        phase,
-                                        spec.flicker,
-                                    )
-                                    .max(0.25)
-                                } else {
-                                    1.0
-                                };
-                                self.scratch.fire_lights.push(mandrake_render::PointLight {
-                                    pos: [world_pos[0], world_pos[1], world_pos[2], spec.radius],
-                                    color: [
-                                        spec.color[0],
-                                        spec.color[1],
-                                        spec.color[2],
-                                        base_intensity * flick,
-                                    ],
-                                });
+                    let world_pos = frame.from_engine(o.world.map(|c| c as f32));
+                    let res = proj_config.resolve_projectile(mandrake_tag::tfl::Game::Tfl, def);
+                    if let Some(light) = tfl_projectile_light(
+                        scale,
+                        res,
+                        world_pos,
+                        o.velocity != [0, 0, 0],
+                        obj_idx as u32,
+                        time_seconds,
+                    ) {
+                        match scale {
+                            crate::lighting::LightScaleMode::Daytime
+                            | crate::lighting::LightScaleMode::Blended { .. } => {
+                                push_tfl_daytime_deduped(&mut self.scratch.fire_lights, light);
+                            }
+                            crate::lighting::LightScaleMode::Night(_) => {
+                                self.scratch.fire_lights.push(light);
                             }
                         }
-                        crate::lighting::ProjectileLightResolution::Heuristic => {
-                            let base = if o.velocity != [0, 0, 0] { 1.85 } else { 1.0 };
-                            let intensity = scale.heuristic_intensity(base);
-                            if intensity > 0.0 {
-                                self.scratch
-                                    .fire_lights
-                                    .push(crate::lighting::fire_light(frame, o.world, intensity));
-                            }
-                        }
-                        crate::lighting::ProjectileLightResolution::Disabled
-                        | crate::lighting::ProjectileLightResolution::Configured(None) => {}
                     }
                 }
             }
         }
         let focus = camera.target;
+        let (surfaces, sprites) = match self.local.as_ref() {
+            Some(l) => (l.surfaces.as_slice(), l.sprites.as_ref()),
+            None => (&[][..], None),
+        };
+        let none = crate::projectile_local::LocalSprites::default();
+        if matches!(
+            scale,
+            crate::lighting::LightScaleMode::Daytime
+                | crate::lighting::LightScaleMode::Blended { .. }
+        ) {
+            let local_lights = crate::lighting::scene_lights_with_config(
+                surfaces,
+                sprites.unwrap_or(&none),
+                frame,
+                focus,
+                &[],
+                local_light_intensity,
+                mandrake_tag::tfl::Game::Tfl,
+                Some(proj_config),
+            );
+            self.lights = merge_tfl_daytime_lights(
+                lightning_lights,
+                &mut self.scratch.fire_lights,
+                local_lights,
+                focus,
+            );
+            return;
+        }
         lightning_lights.sort_by(|a, b| {
             let da = (a.pos[0] - focus[0]).powi(2)
                 + (a.pos[1] - focus[1]).powi(2)
@@ -1256,11 +1404,6 @@ impl TflScene {
 
         let remaining = crate::lighting::MAX_ACTIVE_LIGHTS.saturating_sub(lightning_lights.len());
         if remaining > 0 {
-            let (surfaces, sprites) = match self.local.as_ref() {
-                Some(l) => (l.surfaces.as_slice(), l.sprites.as_ref()),
-                None => (&[][..], None),
-            };
-            let none = crate::projectile_local::LocalSprites::default();
             let rest = crate::lighting::scene_lights_with_config(
                 surfaces,
                 sprites.unwrap_or(&none),
@@ -1461,5 +1604,98 @@ impl TflScene {
             }
         }
         lists
+    }
+}
+
+#[cfg(test)]
+mod negative_light_tests {
+    use super::*;
+    use crate::lighting::projectiles::SparkStyle;
+    use crate::lighting::{DAYTIME_BOUNCE_SCALE, LightScaleMode, ProjectileLightResolution};
+
+    #[test]
+    fn tfl_negative_projectile_lights_emit_and_preserve_polarity() {
+        let spec = crate::lighting::ProjectileLightSpec {
+            color: [1.0, 1.0, 1.0],
+            radius: 12.0,
+            intensity: -2.0,
+            daytime_intensity: None,
+            flicker: 0.0,
+            glow: None,
+            spark_style: SparkStyle::None,
+        };
+        let res = ProjectileLightResolution::Configured(Some(spec));
+        let night = tfl_projectile_light(
+            LightScaleMode::Night(1.0),
+            res,
+            [5.0, 1.0, 5.0],
+            true,
+            1,
+            0.0,
+        )
+        .expect("night negative light");
+        assert!((night.color[3] - (-2.0)).abs() < 1e-6);
+
+        let day = tfl_projectile_light(LightScaleMode::Daytime, res, [5.0, 1.0, 5.0], true, 1, 0.0)
+            .expect("daytime negative light");
+        assert!((day.color[3] - (-2.0 * DAYTIME_BOUNCE_SCALE)).abs() < 1e-6);
+
+        let zero_spec = crate::lighting::ProjectileLightSpec {
+            intensity: 0.0,
+            daytime_intensity: Some(-1.2),
+            ..spec
+        };
+        assert!(
+            tfl_projectile_light(
+                LightScaleMode::Night(1.0),
+                ProjectileLightResolution::Configured(Some(zero_spec)),
+                [5.0, 1.0, 5.0],
+                false,
+                2,
+                0.0,
+            )
+            .is_none()
+        );
+        let day_only = tfl_projectile_light(
+            LightScaleMode::Daytime,
+            ProjectileLightResolution::Configured(Some(zero_spec)),
+            [5.0, 1.0, 5.0],
+            false,
+            2,
+            0.0,
+        )
+        .expect("daytime-only negative light");
+        assert!((day_only.color[3] - (-1.2)).abs() < 1e-6);
+
+        let mut fire_lights = Vec::new();
+        let neg_weak = mandrake_render::PointLight {
+            pos: [5.0, 1.0, 5.0, 8.0],
+            color: [1.0, 1.0, 1.0, -0.8],
+        };
+        let neg_strong = mandrake_render::PointLight {
+            pos: [5.5, 1.0, 5.0, 10.0],
+            color: [1.0, 1.0, 0.2, -2.2],
+        };
+        let pos_overlap = mandrake_render::PointLight {
+            pos: [5.2, 1.0, 5.0, 8.0],
+            color: [1.0, 0.55, 0.15, 0.9],
+        };
+        push_tfl_daytime_deduped(&mut fire_lights, neg_weak);
+        push_tfl_daytime_deduped(&mut fire_lights, neg_strong);
+        push_tfl_daytime_deduped(&mut fire_lights, pos_overlap);
+        assert_eq!(fire_lights.len(), 2);
+        assert!(fire_lights.contains(&neg_strong));
+        assert!(fire_lights.contains(&pos_overlap));
+
+        let local_pos = mandrake_render::PointLight {
+            pos: [5.1, 1.0, 5.0, 8.0],
+            color: [1.0, 0.55, 0.15, 0.2],
+        };
+        let mut neg_only = vec![neg_strong];
+        let merged =
+            merge_tfl_daytime_lights(Vec::new(), &mut neg_only, vec![local_pos], [5.0, 0.0, 5.0]);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|l| l.color[3] < 0.0));
+        assert!(merged.iter().any(|l| l.color[3] > 0.0));
     }
 }

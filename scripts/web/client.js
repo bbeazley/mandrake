@@ -595,10 +595,27 @@ function readChoices(c) {
   return c;
 }
 
+const coarsePointer = () => Boolean(globalThis.matchMedia?.('(pointer: coarse)').matches);
+const clientCaps = () => ({
+  gpu: navigator.gpu ? '1' : '0',
+  opfs: navigator.storage?.getDirectory ? '1' : '0',
+  touch: coarsePointer() ? '1' : '0',
+});
+
 function showError(e) {
   const msg = e && e.message ? e.message : String(e);
   status('error: ' + msg);
   console.error(e);
+  if (!autoplay && !devGame) {
+    const cleanErr = msg.replace(/[^\x20-\x7e]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const q = new URLSearchParams({
+      stage: engineStarted ? 'start' : 'load',
+      game: tfl ? 'tfl' : 'myth2',
+      ...clientCaps(),
+      err: cleanErr,
+    });
+    fetch('/launch-error?' + q, { method: 'POST', keepalive: true }).catch(() => {});
+  }
   $('landing').hidden = false;
   reporter.syncUi();
   $('error').hidden = false;
@@ -613,6 +630,7 @@ function showError(e) {
 function missingNeeds() {
   if (!window.isSecureContext) {
     return {
+      reason: 'insecure',
       title: 'Open this page over https',
       text: `This page was opened over plain http (${location.origin}). Browsers give the game its `
         + 'storage and WebGPU only on a secure page, so it cannot run from here. Open the site\'s '
@@ -621,6 +639,7 @@ function missingNeeds() {
   }
   if (!navigator.gpu) {
     return {
+      reason: 'no-webgpu',
       title: 'This browser has no WebGPU',
       text: 'The game draws with WebGPU, which this browser does not offer (or has turned off). '
         + 'Use a recent Chrome, Edge or Chromium on a computer; Firefox and Safari do not run '
@@ -629,6 +648,7 @@ function missingNeeds() {
   }
   if (!navigator.storage?.getDirectory) {
     return {
+      reason: 'no-opfs',
       title: 'This browser has no file storage',
       text: 'The game keeps its data in the browser\'s storage (OPFS), which this browser does '
         + 'not offer. Use a recent Chrome, Edge or Chromium.',
@@ -639,6 +659,10 @@ function missingNeeds() {
 
 function showNeeds(need) {
   status('cannot run: ' + need.title);
+  if (!autoplay && !devGame) {
+    const q = new URLSearchParams({ reason: need.reason ?? 'unknown', ...clientCaps() });
+    fetch('/needs?' + q, { method: 'POST', keepalive: true }).catch(() => {});
+  }
   $('needs-title').textContent = need.title;
   $('needs-text').textContent = need.text;
   $('needs').hidden = false;
@@ -719,7 +743,12 @@ try {
       try {
         readChoices(choices);
         saveChoices(choices);
-        const launch = new URLSearchParams({ preset: choices.preset, name: choices.name });
+        const launch = new URLSearchParams({
+          preset: choices.preset,
+          name: choices.name,
+          game: tfl ? 'tfl' : 'myth2',
+          ...clientCaps(),
+        });
         fetch('/launch?' + launch, { method: 'POST', keepalive: true }).catch(() => {});
         const presetWords = await installPreset(choices.preset);
         netPlayer.set(choices.name, [...choices.primary, 0, ...choices.secondary, 0],

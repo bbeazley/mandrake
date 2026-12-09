@@ -470,6 +470,12 @@ softness = 0.5
 # games' mesh tags overlap (both have 00tm). A TFL map is lit only when one names it, or a flag is
 # given. A lit TFL map has Myth II's point lights too: its flaming projectiles (the dwarves'
 # bottles, their bursts and flames) light the ground around them.
+#
+# Plugin sidecar files (`plugins/<plugin>.lighting.toml`, `plugins/lighting/*.toml` and
+# `<config_dir>/lighting/*.toml`) can also define per-map ambient lighting with `[map.<mesh tag>]`
+# (scoped by optional top-level `game = "myth2" | "tfl"`, default `"myth2"`) and
+# `[tfl.map.<mesh tag>]`, layered between these shipped defaults and your `mandrake.toml` (CLI
+# flags still win over all layers), and re-applied live when `mandrake.toml` reloads.
 # ---------------------------------------------------------------------------------------------
 [lighting]
 
@@ -540,17 +546,26 @@ light_intensity = 0.55
 # (`[projectile_lighting.tfl.proj.<tag>]`, `[projectile_lighting.tfl.ligh.<tag>]`) and optional
 # per-plugin scoping (`[projectile_lighting.plugin."Plugin Name".proj.<tag>]`). Standalone
 # sidecar files are also discovered in `plugins/<plugin>.lighting.toml`, `plugins/lighting/*.toml`
-# and `<config_dir>/lighting/*.toml`.
+# and `<config_dir>/lighting/*.toml`, and may combine `[map.<mesh tag>]` / `[tfl.map.<mesh tag>]`
+# map ambient lighting with `[proj.<tag>]` / `[ligh.<tag>]` / `[tfl.proj.<tag>]` /
+# `[tfl.ligh.<tag>]` rules in a single file.
 #
 # Precedence (lowest to highest): built-in heuristics, shipped base, active plugin sidecars,
 # shipped plugin overrides, user base, user plugin overrides. Set `enabled = false` to suppress
-# lighting and HDR glow (including heuristics) for a tag. Optional `daytime_intensity` (>= 0)
-# overrides the daytime bounce intensity (defaults to `intensity * 0.55`). Optional `glow`
-# ("none", "fire", "magic", or "lightning") selects the color-preserving HDR bloom mode under
-# `--fire enhanced` (auto-inferred from `ligh` / light color when omitted). Optional `spark_style`
-# and `blast_spark_style` ("none", "fire", "electric", or "arcane") control flight/lightning and
-# detonation particle styles; `blast_shockwave = true` enables a subtle radial refractive ripple
-# (`shockwave_radius` in cells, `shockwave_strength` in px).
+# lighting and HDR glow (including heuristics) for a tag. Optional `daytime_intensity` overrides
+# the daytime bounce intensity (defaults to `intensity * 0.25`). `intensity`, `daytime_intensity`,
+# and `blast_intensity` accept any finite number: positive values emit light, `0` disables the
+# light, and negative values create subtractive darkness/void lights that drain light in their
+# `color` channels (`color = [1.0, 1.0, 1.0]` drains all channels toward pitch black; tinted
+# colors selectively drain their channels). Optional `glow` ("none", "fire", "magic", or
+# "lightning") selects the color-preserving HDR bloom mode under `--fire enhanced` (auto-inferred
+# from `ligh` / light color when omitted). Optional `spark_style` and `blast_spark_style` ("none",
+# "fire", "electric", or "arcane") control flight/lightning and detonation particle styles;
+# `blast_shockwave = true` enables a subtle radial refractive ripple (`shockwave_radius` in cells,
+# `shockwave_strength` in px). Optional `blast_ambient_darkness` (`0.0..=1.0`, `0` disables),
+# `blast_ambient_color` (`[r, g, b]` in `0.0..=1.0`, defaults to `[0.42, 0.50, 0.78]`), and
+# `blast_ambient_lifetime` (`> 0` seconds, defaults to `1.6`) trigger a transient global ambient
+# darkening/tinting pulse when the projectile detonates.
 # ---------------------------------------------------------------------------------------------
 [projectile_lighting]
 
@@ -559,6 +574,7 @@ light_intensity = 0.55
 color = [1.0, 0.55, 0.15]
 radius = 12.5
 intensity = 2.2
+daytime_intensity = 0.35
 flicker = 0.12
 glow = "none"
 
@@ -566,6 +582,7 @@ glow = "none"
 color = [1.0, 0.55, 0.15]
 radius = 12.5
 intensity = 2.2
+daytime_intensity = 0.35
 flicker = 0.12
 glow = "none"
 
@@ -573,6 +590,7 @@ glow = "none"
 color = [1.0, 0.55, 0.15]
 radius = 12.5
 intensity = 2.2
+daytime_intensity = 0.35
 flicker = 0.12
 glow = "none"
 
@@ -580,6 +598,7 @@ glow = "none"
 color = [1.0, 0.55, 0.15]
 radius = 12.5
 intensity = 2.2
+daytime_intensity = 0.35
 flicker = 0.12
 glow = "none"
 
@@ -588,6 +607,7 @@ glow = "none"
 color = [1.0, 0.52, 0.14]
 radius = 12.0
 intensity = 1.65
+daytime_intensity = 0.30
 flicker = 0.16
 glow = "none"
 
@@ -595,6 +615,7 @@ glow = "none"
 color = [1.0, 0.52, 0.14]
 radius = 12.0
 intensity = 1.65
+daytime_intensity = 0.30
 flicker = 0.16
 glow = "none"
 
@@ -680,7 +701,7 @@ blast_sparks = true
 blast_spark_style = "fire"
 blast_shockwave = true
 
-# Myth II Alric Dispersal Dream (electric blue-white flash, arcane motes & shockwave)
+# Myth II Alric Dispersal Dream (electric blue-white flash, arcane motes, shockwave & storm twilight pulse)
 [projectile_lighting.proj.alma]
 color = [0.45, 0.78, 1.0]
 radius = 12.5
@@ -695,6 +716,9 @@ blast_lifetime = 0.55
 blast_sparks = true
 blast_spark_style = "arcane"
 blast_shockwave = true
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
 
 [projectile_lighting.proj.al2m]
 color = [0.45, 0.78, 1.0]
@@ -710,6 +734,9 @@ blast_lifetime = 0.55
 blast_sparks = true
 blast_spark_style = "arcane"
 blast_shockwave = true
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
 
 [projectile_lighting.proj.aldm]
 color = [0.45, 0.78, 1.0]
@@ -725,6 +752,9 @@ blast_lifetime = 0.55
 blast_sparks = true
 blast_spark_style = "arcane"
 blast_shockwave = true
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
 
 [projectile_lighting.proj.alec]
 color = [0.45, 0.78, 1.0]
@@ -740,6 +770,9 @@ blast_lifetime = 0.55
 blast_sparks = true
 blast_spark_style = "arcane"
 blast_shockwave = true
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
 
 # Myth II Shade Dispersal Dream
 [projectile_lighting.proj.shma]
@@ -756,6 +789,9 @@ blast_lifetime = 0.55
 blast_sparks = true
 blast_spark_style = "arcane"
 blast_shockwave = true
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
 
 [projectile_lighting.proj.sh2m]
 color = [0.45, 0.78, 1.0]
@@ -771,6 +807,9 @@ blast_lifetime = 0.55
 blast_sparks = true
 blast_spark_style = "arcane"
 blast_shockwave = true
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
 
 [projectile_lighting.proj.shdm]
 color = [0.45, 0.78, 1.0]
@@ -786,6 +825,9 @@ blast_lifetime = 0.55
 blast_sparks = true
 blast_spark_style = "arcane"
 blast_shockwave = true
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
 
 [projectile_lighting.proj.shec]
 color = [0.45, 0.78, 1.0]
@@ -801,6 +843,9 @@ blast_lifetime = 0.55
 blast_sparks = true
 blast_spark_style = "arcane"
 blast_shockwave = true
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
 
 # Myth II Soulblighter defense fire & Shiver magic ring
 [projectile_lighting.proj.24sd]
@@ -887,36 +932,42 @@ spark_style = "electric"
 color = [1.0, 0.55, 0.15]
 radius = 12.5
 intensity = 1.85
+daytime_intensity = 0.35
 flicker = 0.12
 
 [projectile_lighting.tfl.proj.dwbd]
 color = [1.0, 0.55, 0.15]
 radius = 12.5
 intensity = 1.85
+daytime_intensity = 0.35
 flicker = 0.12
 
 [projectile_lighting.tfl.proj.dw05]
 color = [1.0, 0.55, 0.15]
 radius = 12.5
 intensity = 1.85
+daytime_intensity = 0.35
 flicker = 0.12
 
 [projectile_lighting.tfl.proj.dwlb]
 color = [1.0, 0.55, 0.15]
 radius = 12.5
 intensity = 1.85
+daytime_intensity = 0.35
 flicker = 0.12
 
 [projectile_lighting.tfl.proj.dwsc]
 color = [1.0, 0.52, 0.14]
 radius = 12.0
 intensity = 1.55
+daytime_intensity = 0.30
 flicker = 0.16
 
 [projectile_lighting.tfl.proj.dwbe]
 color = [1.0, 0.55, 0.15]
 radius = 12.5
 intensity = 1.15
+daytime_intensity = 0.65
 flicker = 0.18
 
 [projectile_lighting.tfl.proj.dwbc]
@@ -942,6 +993,111 @@ color = [1.0, 0.42, 0.08]
 radius = 13.5
 intensity = 2.0
 flicker = 0.18
+
+# TFL Avatara & Shade Dispersal Dream
+[projectile_lighting.tfl.proj.av2m]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.tfl.proj.avma]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.tfl.proj.avdl]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.tfl.proj.avec]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.tfl.proj.shma]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.tfl.proj.sh2m]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.tfl.proj.shdm]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
+
+[projectile_lighting.tfl.proj.shec]
+color = [0.45, 0.78, 1.0]
+radius = 12.5
+intensity = 1.9
+flicker = 0.20
+blast_color = [0.48, 0.82, 1.0]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.55
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.65
 
 # TFL lightning beams (`ligh` tags)
 [projectile_lighting.tfl.ligh.weba]

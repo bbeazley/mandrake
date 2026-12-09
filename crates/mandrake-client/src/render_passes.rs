@@ -929,7 +929,7 @@ impl WorldFiltering {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SceneLighting<'a> {
     pub(crate) ambient_tint: [f32; 3],
-    pub(crate) enabled: bool,
+    pub(crate) ambient_blend: f32,
     pub(crate) lights: &'a [mandrake_render::PointLight],
 }
 
@@ -980,7 +980,7 @@ pub(crate) fn world_uniforms(
         None => uniforms,
     };
     let uniforms = match look.lighting {
-        Some(l) => uniforms.with_lighting(l.ambient_tint, l.enabled, l.lights),
+        Some(l) => uniforms.with_blended_lighting(l.ambient_tint, l.ambient_blend, l.lights),
         None => uniforms,
     };
     uniforms.with_fire_bounce_lights(look.fire_lights)
@@ -1101,7 +1101,7 @@ mod team_cache_tests {
             fog: None,
             lighting: Some(SceneLighting {
                 ambient_tint: [0.3, 0.35, 0.45],
-                enabled: true,
+                ambient_blend: 1.0,
                 lights: &[torch],
             }),
             fire_lights: &[fire_bounce],
@@ -1141,7 +1141,7 @@ mod team_cache_tests {
             fog: None,
             lighting: Some(SceneLighting {
                 ambient_tint: [1.0, 1.0, 1.0],
-                enabled: false,
+                ambient_blend: 0.0,
                 lights: &[],
             }),
             fire_lights: &[fire_bounce],

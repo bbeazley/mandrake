@@ -1,5 +1,5 @@
 use crate::args::Lighting;
-use crate::conf::layered::{Field, Layer, Layered};
+use crate::conf::layered::{Field, Layer, Layered, LayeredFile};
 use crate::controls::Diagnostic;
 use crate::fog_config::Game;
 use crate::scenery_billboards::ObjectShadow;
@@ -22,10 +22,14 @@ pub(crate) use projectiles::{
     ProjectileLightingConfig,
 };
 
+pub(crate) const DAYTIME_RADIUS_SCALE: f32 = 0.60;
+pub(crate) const DAYTIME_RADIUS_MIN: f32 = 3.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum LightScaleMode {
     Night(f32),
     Daytime,
+    Blended { blend: f32, map_intensity: f32 },
 }
 
 impl LightScaleMode {
@@ -33,6 +37,14 @@ impl LightScaleMode {
         match self {
             Self::Night(map_intensity) => spec.intensity * map_intensity,
             Self::Daytime => spec.effective_daytime_intensity(),
+            Self::Blended {
+                blend,
+                map_intensity,
+            } => crate::fire_fx::lerp_f32(
+                spec.effective_daytime_intensity(),
+                spec.intensity * map_intensity,
+                blend.clamp(0.0, 1.0),
+            ),
         }
     }
 
@@ -40,6 +52,14 @@ impl LightScaleMode {
         match self {
             Self::Night(map_intensity) => spec.intensity * map_intensity,
             Self::Daytime => spec.effective_daytime_intensity(),
+            Self::Blended {
+                blend,
+                map_intensity,
+            } => crate::fire_fx::lerp_f32(
+                spec.effective_daytime_intensity(),
+                spec.intensity * map_intensity,
+                blend.clamp(0.0, 1.0),
+            ),
         }
     }
 
@@ -47,7 +67,96 @@ impl LightScaleMode {
         match self {
             Self::Night(map_intensity) => base * map_intensity,
             Self::Daytime => base * DAYTIME_BOUNCE_SCALE,
+            Self::Blended {
+                blend,
+                map_intensity,
+            } => crate::fire_fx::lerp_f32(
+                base * DAYTIME_BOUNCE_SCALE,
+                base * map_intensity,
+                blend.clamp(0.0, 1.0),
+            ),
         }
+    }
+
+    pub(crate) fn radius(self, night_radius: f32) -> f32 {
+        let day_radius = (night_radius * DAYTIME_RADIUS_SCALE)
+            .max(DAYTIME_RADIUS_MIN)
+            .min(night_radius);
+        match self {
+            Self::Night(_) => night_radius,
+            Self::Daytime => day_radius,
+            Self::Blended { blend, .. } => {
+                crate::fire_fx::lerp_f32(day_radius, night_radius, blend.clamp(0.0, 1.0))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ResolvedSceneAmbient {
+    pub(crate) ambient_tint: [f32; 3],
+    pub(crate) ambient_blend: f32,
+}
+
+pub(crate) fn apply_ambient_pulse(
+    base_ambient_tint: [f32; 3],
+    base_enabled: bool,
+    pulse: Option<crate::fire_fx::AmbientPulse>,
+) -> ResolvedSceneAmbient {
+    let Some(pulse) = pulse else {
+        return ResolvedSceneAmbient {
+            ambient_tint: base_ambient_tint,
+            ambient_blend: if base_enabled { 1.0 } else { 0.0 },
+        };
+    };
+    let d = pulse.darkness.clamp(0.0, 1.0);
+    if d <= 0.0 {
+        return ResolvedSceneAmbient {
+            ambient_tint: base_ambient_tint,
+            ambient_blend: if base_enabled { 1.0 } else { 0.0 },
+        };
+    }
+    let blend = (d * (2.0 - d)).clamp(0.0, 1.0);
+    let night_scale = 1.0 - 0.75 * d;
+    let pulse_night_tint = [
+        (pulse.color[0] * night_scale).clamp(0.0, 1.0),
+        (pulse.color[1] * night_scale).clamp(0.0, 1.0),
+        (pulse.color[2] * night_scale).clamp(0.0, 1.0),
+    ];
+    if !base_enabled {
+        return ResolvedSceneAmbient {
+            ambient_tint: pulse_night_tint,
+            ambient_blend: blend,
+        };
+    }
+    let pulse_unlit = [
+        1.0 + (pulse_night_tint[0] - 1.0) * blend,
+        1.0 + (pulse_night_tint[1] - 1.0) * blend,
+        1.0 + (pulse_night_tint[2] - 1.0) * blend,
+    ];
+    let peak = pulse.color[0].max(pulse.color[1]).max(pulse.color[2]);
+    let tint_norm = if peak > 1.0e-4 {
+        [
+            pulse.color[0] / peak,
+            pulse.color[1] / peak,
+            pulse.color[2] / peak,
+        ]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    let deepen_scale = 1.0 - 0.35 * d;
+    let factor_mix = d * 0.65;
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        let factor = 1.0 + (tint_norm[c] * deepen_scale - 1.0) * factor_mix;
+        out[c] = (base_ambient_tint[c] * factor)
+            .min(pulse_unlit[c])
+            .min(base_ambient_tint[c])
+            .clamp(0.0, 1.0);
+    }
+    ResolvedSceneAmbient {
+        ambient_tint: out,
+        ambient_blend: 1.0,
     }
 }
 
@@ -130,7 +239,11 @@ impl Layer for LightingLayer {
     const LOWERCASE_TAGS: bool = true;
 }
 
-pub type LightingConfig = Layered<LightingLayer>;
+#[derive(Clone, Debug, PartialEq)]
+pub struct LightingConfig {
+    layered: Layered<LightingLayer>,
+    sidecars: LayeredFile<LightingLayer>,
+}
 
 impl Default for LightingConfig {
     fn default() -> Self {
@@ -140,15 +253,53 @@ impl Default for LightingConfig {
 
 impl LightingConfig {
     pub fn defaults() -> Self {
-        Self::of_shipped(&DEFAULT_LIGHTING_TOML, "lighting")
+        Self {
+            layered: Layered::of_shipped(&DEFAULT_LIGHTING_TOML, "lighting"),
+            sidecars: LayeredFile::default(),
+        }
     }
 
     pub fn with_override(text: &str, source: &str) -> (Self, Vec<Diagnostic>) {
-        Self::defaults().with_user(text, source)
+        let (layered, diags) =
+            Layered::of_shipped(&DEFAULT_LIGHTING_TOML, "lighting").with_user(text, source);
+        (
+            Self {
+                layered,
+                sidecars: LayeredFile::default(),
+            },
+            diags,
+        )
+    }
+
+    pub(crate) fn with_sidecars(self, sidecars: LayeredFile<LightingLayer>) -> Self {
+        Self { sidecars, ..self }
     }
 
     pub fn has_map(&self, mesh_tag: &str) -> bool {
         self.has_map_in(Game::Myth2, mesh_tag)
+    }
+
+    pub fn has_map_in(&self, game: Game, mesh_tag: &str) -> bool {
+        let key = Layered::<LightingLayer>::key(game, mesh_tag);
+        self.layered.has_map_in(game, mesh_tag) || self.sidecars.maps.contains_key(&key)
+    }
+
+    pub(crate) fn resolve_layer_in(
+        &self,
+        game: Game,
+        mesh_tag: &str,
+        flags: &LightingLayer,
+    ) -> LightingLayer {
+        let key = Layered::<LightingLayer>::key(game, mesh_tag);
+        let mut layer = LightingLayer::default();
+        for file in [&self.layered.shipped, &self.sidecars, &self.layered.user] {
+            layer.apply(&file.default);
+            if let Some(map_layer) = file.maps.get(&key) {
+                layer.apply(map_layer);
+            }
+        }
+        layer.apply(flags);
+        layer
     }
 }
 
@@ -176,6 +327,10 @@ impl Default for MapLighting {
 }
 
 impl MapLighting {
+    pub(crate) fn tracks_blast_pulses(&self) -> bool {
+        self.enabled || self.point_shadows
+    }
+
     pub fn set_night_brightness(&mut self, pct: i16) {
         let clamped = mandrake_conf::clamp_night_brightness(pct);
         self.night_brightness = clamped;
@@ -192,12 +347,31 @@ impl MapLighting {
         next
     }
 
+    #[cfg(test)]
     pub(crate) fn at_map_load(
         args: &crate::args::Args,
         mesh_tag: &MeshTag,
         mesh_name: &str,
     ) -> Self {
-        let (config, path, diagnostics) = load_native(args.conf.as_deref());
+        let plugins_dir = projectiles::myth2_plugins_dir(&args.archive);
+        Self::at_map_load_with_plugins(
+            args,
+            mesh_tag,
+            mesh_name,
+            plugins_dir.as_deref(),
+            &args.plugin,
+        )
+    }
+
+    pub(crate) fn at_map_load_with_plugins(
+        args: &crate::args::Args,
+        mesh_tag: &MeshTag,
+        mesh_name: &str,
+        plugins_dir: Option<&std::path::Path>,
+        active_plugins: &[String],
+    ) -> Self {
+        let (config, path, diagnostics) =
+            load_native_with_plugins(args.conf.as_deref(), false, plugins_dir, active_plugins);
         for d in &diagnostics {
             eprintln!("lighting: {d}");
         }
@@ -219,20 +393,34 @@ impl MapLighting {
         resolved
     }
 
+    #[cfg(test)]
     pub(crate) fn at_map_load_headless(
         args: &crate::args::Args,
         mesh_tag: &MeshTag,
         mesh_name: &str,
     ) -> Self {
-        let config = if let Some(path) = args.conf.as_deref() {
-            let (config, _, diagnostics) = load_native(Some(path));
-            for d in &diagnostics {
-                eprintln!("lighting: {d}");
-            }
-            config
-        } else {
-            LightingConfig::defaults()
-        };
+        let plugins_dir = projectiles::myth2_plugins_dir(&args.archive);
+        Self::at_map_load_headless_with_plugins(
+            args,
+            mesh_tag,
+            mesh_name,
+            plugins_dir.as_deref(),
+            &args.plugin,
+        )
+    }
+
+    pub(crate) fn at_map_load_headless_with_plugins(
+        args: &crate::args::Args,
+        mesh_tag: &MeshTag,
+        mesh_name: &str,
+        plugins_dir: Option<&std::path::Path>,
+        active_plugins: &[String],
+    ) -> Self {
+        let (config, _, diagnostics) =
+            load_native_with_plugins(args.conf.as_deref(), true, plugins_dir, active_plugins);
+        for d in &diagnostics {
+            eprintln!("lighting: {d}");
+        }
         let tag = map_table(&config, mesh_tag.mesh_id.as_str(), mesh_name);
         let mut resolved = resolve_lighting(
             args.lighting.unwrap_or_default(),
@@ -256,28 +444,17 @@ pub(crate) struct LightingReload {
     mesh_name: String,
     plugins_dir: Option<std::path::PathBuf>,
     config_dir: Option<std::path::PathBuf>,
+    active_plugins: Vec<String>,
     last_file_night_brightness: Option<i16>,
 }
 
 impl LightingReload {
-    pub(crate) fn at_map_load(
-        args: &crate::args::Args,
-        mesh_tag: &MeshTag,
-        mesh_name: &str,
-    ) -> Option<Self> {
-        Self::at_map_load_with_plugins(
-            args,
-            mesh_tag,
-            mesh_name,
-            projectiles::myth2_plugins_dir(&args.archive),
-        )
-    }
-
     pub(crate) fn at_map_load_with_plugins(
         args: &crate::args::Args,
         mesh_tag: &MeshTag,
         mesh_name: &str,
         plugins_dir: Option<std::path::PathBuf>,
+        active_plugins: Vec<String>,
     ) -> Option<Self> {
         if args.lighting.unwrap_or_default() == Lighting::Off {
             return None;
@@ -298,6 +475,7 @@ impl LightingReload {
             mesh_name: mesh_name.to_owned(),
             plugins_dir,
             config_dir,
+            active_plugins,
             last_file_night_brightness,
         })
     }
@@ -319,6 +497,7 @@ impl LightingReload {
             mesh_name: mesh_id.to_owned(),
             plugins_dir: Some(projectiles::tfl_plugins_dir(args)),
             config_dir,
+            active_plugins: args.plugin.clone(),
             last_file_night_brightness,
         })
     }
@@ -354,14 +533,21 @@ impl LightingReload {
         } else {
             lighting.night_brightness
         };
+        let (sidecars, sidecar_diags) = projectiles::discover_sidecars(
+            self.plugins_dir.as_deref(),
+            self.config_dir.as_deref(),
+            &self.active_plugins,
+        );
         let lighting_text = crate::conf::table_text(&text, &["lighting"]);
-        let (config, diagnostics) = LightingConfig::with_override(&lighting_text, &source);
+        let (config, mut diagnostics) = LightingConfig::with_override(&lighting_text, &source);
+        diagnostics.extend(sidecar_diags.for_maps());
         if !diagnostics.is_empty() {
             for d in &diagnostics {
                 eprintln!("lighting: {d}");
             }
             eprintln!("lighting: {source} not applied; keeping the last good values");
         } else {
+            let config = config.with_sidecars(projectiles::merge_sidecar_maps(&sidecars));
             let table = match self.game {
                 Game::Myth2 => map_table(&config, &self.mesh_id, &self.mesh_name),
                 Game::Tfl | Game::Myth3 => self.mesh_id.as_str(),
@@ -395,12 +581,22 @@ impl LightingReload {
             *lighting = new;
         }
 
-        let (new_proj, proj_diags) = projectile_lighting.reload_from_user_toml(
-            &text,
-            &source,
-            self.plugins_dir.as_deref(),
-            self.config_dir.as_deref(),
-        );
+        let (new_proj, proj_diags) = if self.active_plugins == projectile_lighting.active_plugins()
+        {
+            projectile_lighting.reload_from_user_toml_with_sidecars(
+                &text,
+                &source,
+                sidecars,
+                sidecar_diags.for_projectiles(),
+            )
+        } else {
+            projectile_lighting.reload_from_user_toml(
+                &text,
+                &source,
+                self.plugins_dir.as_deref(),
+                self.config_dir.as_deref(),
+            )
+        };
         if !proj_diags.is_empty() {
             for d in &proj_diags {
                 eprintln!("projectile_lighting: {d}");
@@ -516,20 +712,38 @@ pub(crate) fn resolve_ambient_with_config(
 }
 
 mod native {
-    use super::{Diagnostic, LightingConfig};
+    use super::{Diagnostic, LightingConfig, projectiles};
     use std::path::{Path, PathBuf};
 
+    #[cfg(test)]
     pub fn load_native(conf: Option<&Path>) -> (LightingConfig, Option<PathBuf>, Vec<Diagnostic>) {
-        crate::conf::load_table(
-            crate::conf::to_read(conf, false),
+        load_native_with_plugins(conf, false, None, &[])
+    }
+
+    pub fn load_native_with_plugins(
+        conf: Option<&Path>,
+        headless: bool,
+        plugins_dir: Option<&Path>,
+        active_plugins: &[String],
+    ) -> (LightingConfig, Option<PathBuf>, Vec<Diagnostic>) {
+        let (config, used_path, mut diags) = crate::conf::load_table(
+            crate::conf::to_read(conf, headless),
             &["lighting"],
             LightingConfig::defaults,
             LightingConfig::with_override,
-        )
+        );
+        let config_dir = projectiles::sidecar_config_dir(conf, used_path.as_deref(), headless);
+        let (sidecars, sidecar_diags) =
+            projectiles::discover_sidecars(plugins_dir, config_dir.as_deref(), active_plugins);
+        diags.extend(sidecar_diags.for_maps());
+        let sidecar_maps = projectiles::merge_sidecar_maps(&sidecars);
+        (config.with_sidecars(sidecar_maps), used_path, diags)
     }
 }
 
+#[cfg(test)]
 pub use native::load_native;
+pub use native::load_native_with_plugins;
 
 pub(crate) fn extract_torch_lights_into(
     shadows: &[ObjectShadow],
@@ -639,7 +853,7 @@ pub(crate) fn configured_projectile_lights_from(
             }
             ProjectileLightResolution::Configured(Some(spec)) => {
                 let base_intensity = scale.projectile_intensity(&spec);
-                if base_intensity <= 0.0 {
+                if base_intensity == 0.0 {
                     None
                 } else {
                     let flick = if spec.flicker > 0.0 {
@@ -649,7 +863,7 @@ pub(crate) fn configured_projectile_lights_from(
                         1.0
                     };
                     Some(PointLight {
-                        pos: [pos[0], pos[1], pos[2], spec.radius],
+                        pos: [pos[0], pos[1], pos[2], scale.radius(spec.radius)],
                         color: [
                             spec.color[0],
                             spec.color[1],
@@ -659,19 +873,24 @@ pub(crate) fn configured_projectile_lights_from(
                     })
                 }
             }
-            ProjectileLightResolution::Heuristic => is_flaming(p.definition).then(|| {
-                let intensity = scale.heuristic_intensity(AIRBORNE_FIRE_INTENSITY_MULT);
-                fire_light_at(pos, intensity)
-            }),
+            ProjectileLightResolution::Heuristic => match scale {
+                LightScaleMode::Night(_) if is_flaming(p.definition) => {
+                    let intensity = scale.heuristic_intensity(AIRBORNE_FIRE_INTENSITY_MULT);
+                    Some(fire_light_at(pos, intensity))
+                }
+                LightScaleMode::Night(_)
+                | LightScaleMode::Daytime
+                | LightScaleMode::Blended { .. } => None,
+            },
         };
         if let Some(light) = emitted {
             if let Some(existing) = lights.iter_mut().find(|other| {
                 let dx = other.pos[0] - light.pos[0];
                 let dy = other.pos[1] - light.pos[1];
                 let dz = other.pos[2] - light.pos[2];
-                dx * dx + dy * dy + dz * dz <= 3.0 * 3.0
+                dx * dx + dy * dy + dz * dz <= 3.0 * 3.0 && other.color[3] * light.color[3] > 0.0
             }) {
-                if light.color[3] > existing.color[3] {
+                if light.color[3].abs() > existing.color[3].abs() {
                     *existing = light;
                 }
             } else {
@@ -734,12 +953,12 @@ fn emit_lightning_bolt_lights(
         1.0
     };
     let intensity = scale.lightning_intensity(&spec) * fade * flick;
-    if intensity <= 0.0 {
+    if intensity == 0.0 {
         return;
     }
     let tip = frame.from_engine(bolt.tip.map(|c| c as f32));
     out.push(PointLight {
-        pos: [tip[0], tip[1], tip[2], spec.radius],
+        pos: [tip[0], tip[1], tip[2], scale.radius(spec.radius)],
         color: [spec.color[0], spec.color[1], spec.color[2], intensity],
     });
     let mid_engine = if bolt.state == 0 {
@@ -759,7 +978,7 @@ fn emit_lightning_bolt_lights(
     let dz = tip[2] - mid[2];
     if dx * dx + dy * dy + dz * dz >= 1.5 * 1.5 {
         out.push(PointLight {
-            pos: [mid[0], mid[1], mid[2], spec.radius * 0.90],
+            pos: [mid[0], mid[1], mid[2], scale.radius(spec.radius * 0.90)],
             color: [
                 spec.color[0],
                 spec.color[1],
@@ -1844,5 +2063,357 @@ flicker = 0.0
         let wewb_day =
             tfl_lightning_lights_from([&wewb], |_| 8, frame, LightScaleMode::Daytime, 0.0, &cfg);
         assert!(wewb_day.is_empty());
+
+        assert!((maeb_day[0].pos[3] - 14.0 * DAYTIME_RADIUS_SCALE).abs() < 1e-5);
+        assert!((feli_day[0].pos[3] - 14.0 * DAYTIME_RADIUS_SCALE).abs() < 1e-5);
+        assert!((feli_day[1].pos[3] - 14.0 * 0.90 * DAYTIME_RADIUS_SCALE).abs() < 1e-5);
+        assert!((weba_day[0].pos[3] - 14.0 * DAYTIME_RADIUS_SCALE).abs() < 1e-5);
+        assert!((nody_night[0].pos[3] - 12.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn daytime_skips_heuristic_flaming_debris_and_clamps_tightened_radii() {
+        use mandrake_common::FourCC;
+
+        let frame = WorldFrame::new(64, 64);
+        let cfg = ProjectileLightingConfig::defaults();
+
+        let debris = mandrake_sim::ProjectileView {
+            kind: crate::object_sprites::ObjectKind::Projectile,
+            id: 42,
+            record: 42,
+            object: 42,
+            definition: FourCC(*b"shrp"),
+            owner: 0,
+            target: None,
+            world: [4096, 4096, 512],
+            position: mandrake_math::Vec3Fixed::ZERO,
+            velocity: [128, 0, 0],
+            facing: 0,
+            elevation: 0,
+            heading: 0,
+            pitch: 0,
+            launched_tick: 0,
+            collection: FourCC(*b"dwm2"),
+            sequence: 24,
+            frame: 0,
+            view: 0,
+            scale: 256,
+            flags: 0,
+            hidden: false,
+            mirror_x: false,
+            mirror_y: false,
+            permutation: 0,
+            shading_slot: 0,
+            core: None,
+            transfer: (0, 0, 0),
+        };
+
+        let day_debris = configured_projectile_lights_from(
+            std::slice::from_ref(&debris),
+            |_| true,
+            &[],
+            frame,
+            LightScaleMode::Daytime,
+            0.0,
+            &cfg,
+        );
+        assert!(day_debris.is_empty());
+
+        let night_debris = configured_projectile_lights_from(
+            std::slice::from_ref(&debris),
+            |_| true,
+            &[],
+            frame,
+            LightScaleMode::Night(1.0),
+            0.0,
+            &cfg,
+        );
+        assert_eq!(night_debris.len(), 1);
+        assert!((night_debris[0].pos[3] - FIRE_LIGHT_RADIUS).abs() < 1e-5);
+        assert!((night_debris[0].color[3] - AIRBORNE_FIRE_INTENSITY_MULT).abs() < 1e-5);
+
+        assert!((LightScaleMode::Daytime.radius(12.5) - 7.5).abs() < 1e-5);
+        assert!((LightScaleMode::Daytime.radius(3.5) - DAYTIME_RADIUS_MIN).abs() < 1e-5);
+        assert!((LightScaleMode::Daytime.radius(2.0) - 2.0).abs() < 1e-5);
+        assert!((LightScaleMode::Night(1.0).radius(12.5) - 12.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn negative_projectile_and_lightning_lights_emit_and_preserve_polarity() {
+        let toml = r#"
+[proj.void]
+color = [1.0, 1.0, 1.0]
+radius = 12.0
+intensity = -2.0
+
+[proj.vbig]
+color = [1.0, 1.0, 0.2]
+radius = 14.0
+intensity = -4.5
+
+[proj.fire]
+color = [1.0, 0.55, 0.15]
+radius = 12.0
+intensity = 2.5
+
+[ligh.dlgh]
+color = [1.0, 1.0, 1.0]
+radius = 13.0
+intensity = -3.0
+
+[tfl.ligh.tdlg]
+color = [1.0, 1.0, 0.4]
+radius = 11.0
+intensity = -2.4
+"#;
+        let (cfg, diags) = ProjectileLightingConfig::with_override(toml, "neg.toml");
+        assert_eq!(diags, []);
+
+        let frame = WorldFrame::new(64, 64);
+        let mk_proj = |id: u32, tag: &[u8; 4], world: [i32; 3]| mandrake_sim::ProjectileView {
+            kind: crate::object_sprites::ObjectKind::Projectile,
+            id,
+            record: id as i32,
+            object: id as i32,
+            definition: mandrake_common::FourCC(*tag),
+            owner: 0,
+            target: None,
+            world,
+            position: mandrake_math::Vec3Fixed::ZERO,
+            velocity: [0, 0, 0],
+            facing: 0,
+            elevation: 0,
+            heading: 0,
+            pitch: 0,
+            launched_tick: 0,
+            collection: mandrake_common::FourCC(*b"dwm2"),
+            sequence: 22,
+            frame: 0,
+            view: 0,
+            scale: 256,
+            flags: 0,
+            hidden: false,
+            mirror_x: false,
+            mirror_y: false,
+            permutation: 0,
+            shading_slot: 0,
+            core: None,
+            transfer: (0, 0, 0),
+        };
+        let projs = [
+            mk_proj(1, b"void", [5120, 5120, 1024]),
+            mk_proj(2, b"vbig", [5300, 5120, 1024]),
+            mk_proj(3, b"fire", [5200, 5120, 1024]),
+        ];
+
+        let night = configured_projectile_lights_from(
+            &projs,
+            |_| false,
+            &[],
+            frame,
+            LightScaleMode::Night(1.0),
+            0.0,
+            &cfg,
+        );
+        assert_eq!(
+            night.len(),
+            2,
+            "same-polarity negative lights dedup while opposite polarity stays separate: {night:?}"
+        );
+        let neg = night
+            .iter()
+            .find(|l| l.color[3] < 0.0)
+            .expect("negative light");
+        let pos = night
+            .iter()
+            .find(|l| l.color[3] > 0.0)
+            .expect("positive light");
+        assert!((neg.color[3] - (-4.5)).abs() < 1e-5, "got {}", neg.color[3]);
+        assert!((pos.color[3] - 2.5).abs() < 1e-5, "got {}", pos.color[3]);
+
+        let day = configured_projectile_lights_from(
+            &projs,
+            |_| false,
+            &[],
+            frame,
+            LightScaleMode::Daytime,
+            0.0,
+            &cfg,
+        );
+        assert_eq!(day.len(), 2);
+        let day_neg = day.iter().find(|l| l.color[3] < 0.0).expect("day negative");
+        assert!((day_neg.color[3] - (-4.5 * DAYTIME_BOUNCE_SCALE)).abs() < 1e-5);
+
+        let record = mandrake_sim::lightning::LightningRecord {
+            index: 1,
+            identifier: 7,
+            system: mandrake_common::FourCC(*b"dlgh"),
+            source: (0, 0),
+            target: (1, 1),
+            origin: [4096, 4096, 1024],
+            mid1: [4608, 4608, 1280],
+            mid2: [5632, 5632, 1280],
+            end: [6144, 6144, 1024],
+            head: [6144, 6144, 1024],
+            last: [6144, 6144, 1024],
+            segments: 8,
+            state: 1,
+            state_ticks: 0,
+            travel_ticks: 6,
+            ticks: 4,
+        };
+        let night_bolt = lightning_lights_from(
+            &[record],
+            |_| 8,
+            frame,
+            LightScaleMode::Night(1.0),
+            0.0,
+            &cfg,
+        );
+        assert_eq!(night_bolt.len(), 2);
+        assert!(night_bolt.iter().all(|l| l.color[3] < 0.0));
+
+        let day_bolt =
+            lightning_lights_from(&[record], |_| 8, frame, LightScaleMode::Daytime, 0.0, &cfg);
+        assert_eq!(day_bolt.len(), 2);
+        assert!(day_bolt.iter().all(|l| l.color[3] < 0.0));
+
+        let tfl_bolt = mandrake_tfl_sim::lightning::TflLightning {
+            identifier: 3,
+            definition: mandrake_common::FourCC(*b"tdlg"),
+            source: 0,
+            source_id: 1,
+            target: 2,
+            target_id: 3,
+            start: [4096, 4096, 1024],
+            control: [[4608, 4608, 1280], [5632, 5632, 1280]],
+            end: [6144, 6144, 1024],
+            last: [6144, 6144, 1024],
+            tip: [6144, 6144, 1024],
+            age: 4,
+            duration: 6,
+            length: 4,
+            state: 1,
+            state_ticks: 0,
+        };
+        let tfl_day = tfl_lightning_lights_from(
+            [&tfl_bolt],
+            |_| 8,
+            frame,
+            LightScaleMode::Daytime,
+            0.0,
+            &cfg,
+        );
+        assert_eq!(tfl_day.len(), 2);
+        assert!(tfl_day.iter().all(|l| l.color[3] < 0.0));
+    }
+
+    #[test]
+    fn apply_ambient_pulse_daytime_and_night_never_brightens() {
+        let pulse_color = [0.40, 0.48, 0.78];
+
+        let day_none = apply_ambient_pulse([1.0, 1.0, 1.0], false, None);
+        assert_eq!(day_none.ambient_blend, 0.0);
+        assert_eq!(day_none.ambient_tint, [1.0, 1.0, 1.0]);
+
+        let day_low = apply_ambient_pulse(
+            [1.0, 1.0, 1.0],
+            false,
+            Some(crate::fire_fx::AmbientPulse {
+                darkness: 0.25,
+                color: pulse_color,
+            }),
+        );
+        let day_mid = apply_ambient_pulse(
+            [1.0, 1.0, 1.0],
+            false,
+            Some(crate::fire_fx::AmbientPulse {
+                darkness: 0.60,
+                color: pulse_color,
+            }),
+        );
+        let day_max = apply_ambient_pulse(
+            [1.0, 1.0, 1.0],
+            false,
+            Some(crate::fire_fx::AmbientPulse {
+                darkness: 1.0,
+                color: pulse_color,
+            }),
+        );
+        assert!(day_low.ambient_blend > 0.0 && day_low.ambient_blend < day_mid.ambient_blend);
+        assert!(day_mid.ambient_blend < day_max.ambient_blend && day_max.ambient_blend == 1.0);
+        let eff_unlit = |r: ResolvedSceneAmbient| {
+            [
+                1.0 + (r.ambient_tint[0] - 1.0) * r.ambient_blend,
+                1.0 + (r.ambient_tint[1] - 1.0) * r.ambient_blend,
+                1.0 + (r.ambient_tint[2] - 1.0) * r.ambient_blend,
+            ]
+        };
+        let u_low = eff_unlit(day_low);
+        let u_mid = eff_unlit(day_mid);
+        let u_max = eff_unlit(day_max);
+        for c in 0..3 {
+            assert!(1.0 > u_low[c] && u_low[c] > u_mid[c] && u_mid[c] > u_max[c]);
+        }
+        assert!(u_mid[2] > u_mid[0] && u_mid[2] > u_mid[1]);
+
+        for base in [
+            [0.325, 0.377, 0.481],
+            [0.12, 0.14, 0.18],
+            [0.85, 0.663, 0.527],
+        ] {
+            let night_pulsed = apply_ambient_pulse(
+                base,
+                true,
+                Some(crate::fire_fx::AmbientPulse {
+                    darkness: 0.60,
+                    color: pulse_color,
+                }),
+            );
+            assert_eq!(night_pulsed.ambient_blend, 1.0);
+            for c in 0..3 {
+                assert!(
+                    night_pulsed.ambient_tint[c] <= base[c] + 1e-6,
+                    "night map must never brighten on channel {c}: base={base:?} pulsed={:?}",
+                    night_pulsed.ambient_tint
+                );
+            }
+        }
+
+        let spec = ProjectileLightSpec {
+            color: [0.45, 0.78, 1.0],
+            radius: 12.0,
+            intensity: 2.0,
+            daytime_intensity: None,
+            flicker: 0.0,
+            glow: None,
+            spark_style: projectiles::SparkStyle::None,
+        };
+        let b0 = LightScaleMode::Blended {
+            blend: 0.0,
+            map_intensity: 1.0,
+        };
+        let b5 = LightScaleMode::Blended {
+            blend: 0.5,
+            map_intensity: 1.0,
+        };
+        let b1 = LightScaleMode::Blended {
+            blend: 1.0,
+            map_intensity: 1.0,
+        };
+        assert_eq!(
+            b0.projectile_intensity(&spec),
+            LightScaleMode::Daytime.projectile_intensity(&spec)
+        );
+        assert_eq!(
+            b1.projectile_intensity(&spec),
+            LightScaleMode::Night(1.0).projectile_intensity(&spec)
+        );
+        assert!(
+            b5.projectile_intensity(&spec) > b0.projectile_intensity(&spec)
+                && b5.projectile_intensity(&spec) < b1.projectile_intensity(&spec)
+        );
+        assert!(b5.radius(12.0) > b0.radius(12.0) && b5.radius(12.0) < b1.radius(12.0));
     }
 }

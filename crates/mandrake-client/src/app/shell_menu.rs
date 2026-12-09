@@ -513,6 +513,8 @@ pub(crate) struct Menu {
     front_end_dirty: bool,
     tags: Option<CampaignTags>,
     on_menu: bool,
+    front_end_on_briefing: bool,
+    briefing_drawn: bool,
     cutscene: Option<Cutscene>,
     audio: Option<AudioLink>,
     menu_filter: InterfaceFilter,
@@ -565,7 +567,8 @@ impl Menu {
             config.menu_art.plugin_name().map(str::to_owned),
             resolved_metaserver.clone(),
             seed,
-        );
+        )
+        .into_async();
         menu.audio = audio;
         menu.menu_filter = ui_filter.unwrap_or_else(|| config.menu_filter.into());
         menu.config = config
@@ -634,6 +637,8 @@ impl Menu {
             front_end_dirty: false,
             tags: None,
             on_menu: false,
+            front_end_on_briefing: false,
+            briefing_drawn: false,
             cutscene: None,
             audio: None,
             menu_filter: InterfaceFilter::default(),
@@ -728,7 +733,8 @@ impl Menu {
             interface.map(str::to_owned),
             plugin.clone(),
             self.seed,
-        );
+        )
+        .into_async();
         self.metaserver_plugin = plugin;
         self.front_end_dirty = true;
         Ok(())
@@ -998,6 +1004,11 @@ impl Menu {
             .flatten()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn awaiting_first_briefing_frame(&self) -> bool {
+        matches!(self.session.screen(), Screen::Briefing(_)) && !self.briefing_drawn
+    }
+
     pub(super) fn save_progress(&self, progress: &Progress) {
         let Some(path) = &self.progress_path else {
             return;
@@ -1060,6 +1071,11 @@ impl Menu {
             shift_held,
             ctrl_held,
         };
+        let on_briefing = matches!(self.session.screen(), Screen::Briefing(_));
+        if !on_briefing {
+            self.briefing_drawn = false;
+        }
+        self.front_end_on_briefing = on_briefing;
         match self.session.screen() {
             Screen::Briefing(briefing) => self.sound.set_plugins(&briefing.art_plugins),
             Screen::Postgame(postgame) => self.sound.set_plugins(&postgame.art_plugins),
@@ -1111,6 +1127,9 @@ impl Menu {
             self.front_end_dirty = true;
         }
         self.after_session();
+        if !matches!(self.session.screen(), Screen::Briefing(_)) {
+            self.briefing_drawn = false;
+        }
         film_requests.extend(self.session.take_requests());
         film_requests
     }
@@ -1237,12 +1256,18 @@ impl Menu {
         let now_ms = self.clock.elapsed().as_millis() as u64;
         self.run_front_end(size, now_ms, self.shift_held, self.ctrl_held);
     }
+    fn mark_frame_drawn(&mut self) {
+        if self.front_end_on_briefing && self.cutscene.is_none() {
+            self.briefing_drawn = true;
+        }
+    }
 }
 
 impl DrawInterface for Menu {
     fn draw(&mut self, frame: &mut InterfaceFrame<'_>) {
         self.sync_front_end(frame.size);
         self.front_end.draw(frame);
+        self.mark_frame_drawn();
     }
 }
 
@@ -2073,5 +2098,66 @@ pub(crate) mod tests {
         assert!(dir.join("plugins/Hidden Campaign").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn awaiting_first_briefing_frame_clears_only_after_first_briefing_draw() {
+        use mandrake_session::catalog::{Campaign, Level, ListEntry};
+        use mandrake_session::rules::{ENTRY_LISTED, ENTRY_SOLO};
+        use mandrake_session::text::Text;
+
+        let mesh = FourCC(*b"01wc");
+        let catalog = Catalog {
+            campaigns: vec![Campaign {
+                entries: vec![ListEntry {
+                    mesh,
+                    name: Text::default(),
+                    flags: ENTRY_SOLO | ENTRY_LISTED,
+                    order: 1,
+                    extra_flags: 0,
+                    plugin_checksum: -1,
+                }],
+                checksum: -1,
+                ..Campaign::default()
+            }],
+            levels: vec![Level {
+                mesh,
+                pre_art: Some(FourCC(*b"01pr")),
+                briefing_text: Some(Text(b"Willow Creek".to_vec())),
+                ..Level::new(mesh)
+            }],
+            difficulties: vec![mandrake_session::Difficulty::default()],
+            ..Catalog::default()
+        };
+
+        let seen = Rc::new(RefCell::new(Seen::default()));
+        let mut menu = Menu::with(Box::new(Fake(seen.clone())), catalog, Progress::default());
+        menu.session.act(Action::NewGame {
+            all_levels: true,
+            include_secret: false,
+        });
+        assert!(!menu.awaiting_first_briefing_frame());
+
+        seen.borrow_mut().answers.push(Action::StartLevel);
+        let _ = menu.step((800, 600), false, false, None);
+        assert!(matches!(menu.session.screen(), Screen::Briefing(_)));
+        assert!(menu.awaiting_first_briefing_frame());
+
+        menu.mark_frame_drawn();
+        assert!(
+            menu.awaiting_first_briefing_frame(),
+            "drawing the NewGame click frame does not count as drawing Briefing"
+        );
+
+        let _ = menu.step((800, 600), false, false, None);
+        assert!(menu.awaiting_first_briefing_frame());
+
+        menu.mark_frame_drawn();
+        assert!(!menu.awaiting_first_briefing_frame());
+
+        menu.session.act(Action::BriefingDone);
+        let _ = menu.step((800, 600), false, false, None);
+        assert!(!menu.awaiting_first_briefing_frame());
     }
 }

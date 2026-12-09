@@ -356,6 +356,24 @@ impl LauncherApp {
         ui.add_space(12.0);
         Self::section_frame(
             ui,
+            "Updates",
+            Some("Check GitHub Releases silently in the background when the launcher opens."),
+            |ui| {
+                if ui
+                    .checkbox(
+                        &mut self.state.check_updates_on_startup,
+                        "Check for updates on startup",
+                    )
+                    .changed()
+                {
+                    self.save_launcher_state();
+                }
+            },
+        );
+
+        ui.add_space(12.0);
+        Self::section_frame(
+            ui,
             "Files & Maintenance",
             Some("Inspect or edit TOML files directly in your OS file manager or text editor."),
             |ui| {

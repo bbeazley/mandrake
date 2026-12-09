@@ -32,46 +32,44 @@ impl MapRenderers {
     }
 }
 
+pub(crate) type SharedMapRenderers = Arc<std::sync::OnceLock<MapRenderers>>;
+
+pub(crate) fn new_shared_renderers() -> SharedMapRenderers {
+    #[allow(clippy::arc_with_non_send_sync)]
+    Arc::new(std::sync::OnceLock::new())
+}
+
 pub(crate) struct GpuAttachContext {
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
     pub(crate) surface_config: wgpu::SurfaceConfiguration,
     pub(crate) budget_surface: String,
-    pub(crate) renderers: Arc<MapRenderers>,
+    pub(crate) renderers: SharedMapRenderers,
 }
 
 impl GpuAttachContext {
     pub(crate) fn from_shell(shell: &ShellGpu) -> Self {
-        let device = shell.device.clone();
-        let queue = shell.queue.clone();
-        let surface_config = shell.surface_config.clone();
-        let (width, height) = (surface_config.width, surface_config.height);
-        let formats = crate::window_surface::SurfaceFormats::of(&surface_config);
-        let render_config = RenderPipelineConfig {
-            width,
-            height,
-            target_format: formats.scene,
-            depth_format: Some(wgpu::TextureFormat::Depth32Float),
-        };
-        #[allow(clippy::arc_with_non_send_sync)]
-        let renderers = shell
-            .renderers
-            .get_or_init(|| {
-                Arc::new(MapRenderers::new(
-                    &device,
-                    &queue,
-                    &render_config,
-                    formats.interface,
-                ))
-            })
-            .clone();
         Self {
-            device,
-            queue,
-            surface_config,
+            device: shell.device.clone(),
+            queue: shell.queue.clone(),
+            surface_config: shell.surface_config.clone(),
             budget_surface: shell.budget_surface.clone(),
-            renderers,
+            renderers: shell.renderers.clone(),
         }
+    }
+
+    pub(crate) fn get_or_init_renderers(&self) -> &MapRenderers {
+        self.renderers.get_or_init(|| {
+            let (width, height) = (self.surface_config.width, self.surface_config.height);
+            let formats = crate::window_surface::SurfaceFormats::of(&self.surface_config);
+            let render_config = RenderPipelineConfig {
+                width,
+                height,
+                target_format: formats.scene,
+                depth_format: Some(wgpu::TextureFormat::Depth32Float),
+            };
+            MapRenderers::new(&self.device, &self.queue, &render_config, formats.interface)
+        })
     }
 }
 
@@ -123,7 +121,13 @@ impl ClientApp {
 
         let formats = crate::window_surface::SurfaceFormats::of(&surface_config);
         let interface_format = formats.interface;
-        let shared = ctx.renderers.as_ref();
+        if progress.is_some_and(crate::startup::LoadProgress::is_cancelled) {
+            return;
+        }
+        let shared = ctx.get_or_init_renderers();
+        if progress.is_some_and(crate::startup::LoadProgress::is_cancelled) {
+            return;
+        }
 
         let interface_collection = self.interface_collection.take();
         let hd_sprite_packs = std::mem::take(&mut self.hd_sprite_packs);
@@ -194,5 +198,62 @@ impl ClientApp {
         if let Some(progress) = progress {
             progress.set_fraction(256);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_map_renderers_starts_uninitialized_until_background_attach() {
+        let shared = new_shared_renderers();
+        let cloned = shared.clone();
+        assert!(shared.get().is_none());
+        assert!(cloned.get().is_none());
+        assert!(Arc::ptr_eq(&shared, &cloned));
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "slow-tests"))]
+    #[test]
+    fn gpu_attach_context_initializes_renderers_on_worker_thread_and_caches() {
+        let Some((device, queue)) = crate::tests::test_gpu() else {
+            return;
+        };
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            width: 1280,
+            height: 720,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![wgpu::TextureFormat::Bgra8Unorm],
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        let shared = new_shared_renderers();
+        let ctx = GpuAttachContext {
+            device,
+            queue,
+            surface_config,
+            budget_surface: String::new(),
+            renderers: shared.clone(),
+        };
+        assert!(shared.get().is_none());
+
+        let first_ptr = std::thread::spawn(move || {
+            let ptr = ctx.get_or_init_renderers() as *const MapRenderers as usize;
+            let second_ptr = ctx.get_or_init_renderers() as *const MapRenderers as usize;
+            assert_eq!(ptr, second_ptr);
+            ptr
+        })
+        .join()
+        .expect("worker thread must initialize MapRenderers cleanly");
+
+        let cached_ptr = shared
+            .get()
+            .expect("shared OnceLock must hold renderers initialized on worker")
+            as *const MapRenderers as usize;
+        assert_eq!(first_ptr, cached_ptr);
     }
 }

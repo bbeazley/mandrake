@@ -479,6 +479,7 @@ fn build_local_projectile_billboards(
 }
 
 const DAYTIME_AMBIENT_DEDUP_RADIUS_SQ: f32 = 3.0 * 3.0;
+const DAYTIME_BLAST_PROJ_DEDUP_RADIUS_SQ: f32 = 4.5 * 4.5;
 
 fn light_dist_sq(light: &mandrake_render::PointLight, focus: [f32; 3]) -> f32 {
     let dx = light.pos[0] - focus[0];
@@ -507,11 +508,32 @@ pub(crate) fn merge_daytime_bounce_lights(
     sort_lights_by_focus(&mut projectiles, camera_focus);
 
     let mut out = Vec::with_capacity(crate::lighting::MAX_ACTIVE_LIGHTS);
-    for tier in [lightning, blasts, projectiles] {
-        for light in tier {
-            if out.len() >= crate::lighting::MAX_ACTIVE_LIGHTS {
-                return out;
-            }
+    for light in lightning {
+        if out.len() >= crate::lighting::MAX_ACTIVE_LIGHTS {
+            return out;
+        }
+        out.push(light);
+    }
+    let blasts_start = out.len();
+    for light in blasts {
+        if out.len() >= crate::lighting::MAX_ACTIVE_LIGHTS {
+            return out;
+        }
+        out.push(light);
+    }
+    let blasts_end = out.len();
+    for light in projectiles {
+        if out.len() >= crate::lighting::MAX_ACTIVE_LIGHTS {
+            return out;
+        }
+        let covered_by_blast = out[blasts_start..blasts_end].iter().any(|blast| {
+            let dx = light.pos[0] - blast.pos[0];
+            let dy = light.pos[1] - blast.pos[1];
+            let dz = light.pos[2] - blast.pos[2];
+            dx * dx + dy * dy + dz * dz <= DAYTIME_BLAST_PROJ_DEDUP_RADIUS_SQ
+                && light.color[3] * blast.color[3] > 0.0
+        });
+        if !covered_by_blast {
             out.push(light);
         }
     }
@@ -526,6 +548,7 @@ pub(crate) fn merge_daytime_bounce_lights(
             let dy = light.pos[1] - active.pos[1];
             let dz = light.pos[2] - active.pos[2];
             dx * dx + dy * dy + dz * dz <= DAYTIME_AMBIENT_DEDUP_RADIUS_SQ
+                && light.color[3] * active.color[3] > 0.0
         });
         if !overlapped {
             out.push(light);
@@ -1009,16 +1032,42 @@ impl<'a> Myth2World<'a> {
             },
             |s| std::sync::Arc::clone(s.projectile_lighting()),
         );
+        let pulse_enabled =
+            v.fire_enhanced || v.lighting.is_some_and(|l| l.enabled || l.point_shadows);
         let mut fallback_fire_state = crate::fire_fx::FireFxState::default();
+        let ambient_pulse = if pulse_enabled {
+            let state = gpu
+                .fire_state
+                .as_deref_mut()
+                .unwrap_or(&mut fallback_fire_state);
+            state.sync_and_sample_ambient_pulse(
+                v.sim,
+                (v.mesh_tag.cell_width, v.mesh_tag.cell_height),
+                v.animator.fraction(),
+            )
+        } else {
+            None
+        };
+        let base_enabled = v.lighting.is_some_and(|l| l.enabled);
+        let base_ambient = v.lighting.map_or([1.0, 1.0, 1.0], |l| l.ambient_tint);
+        let base_intensity = v
+            .lighting
+            .map_or(crate::lighting::DEFAULT_LIGHT_INTENSITY, |l| l.intensity);
+        let resolved_ambient =
+            crate::lighting::apply_ambient_pulse(base_ambient, base_enabled, ambient_pulse);
+        let effective_light_env = crate::fire_fx::FireLightEnvironment::from_scene_blended(
+            (resolved_ambient.ambient_blend > 0.0).then_some((
+                resolved_ambient.ambient_tint,
+                resolved_ambient.ambient_blend,
+                base_intensity,
+            )),
+            &v.mesh_tag.landscape_shading,
+        );
         let (fire_lights, fire_embers, fire_distortions) = if v.fire_enhanced {
             let state = gpu
                 .fire_state
                 .as_deref_mut()
                 .unwrap_or(&mut fallback_fire_state);
-            let light_env = crate::fire_fx::FireLightEnvironment::from_scene(
-                v.lighting.map(|l| (l.ambient_tint, l.enabled, l.intensity)),
-                &v.mesh_tag.landscape_shading,
-            );
             let fx = crate::fire_fx::collect_fire_effects(
                 state,
                 &local_sprites,
@@ -1030,17 +1079,25 @@ impl<'a> Myth2World<'a> {
                 v.fire_time,
                 v.animator.fraction(),
                 v.fire_paused,
-                light_env,
+                effective_light_env,
             );
-            let day_lights = if v.lighting.is_none_or(|l| !l.enabled) {
+            let day_lights = if !base_enabled {
                 let frame = mandrake_view::model_surfaces::WorldFrame::new(
                     v.mesh_tag.cell_width,
                     v.mesh_tag.cell_height,
                 );
+                let scale = if resolved_ambient.ambient_blend > 0.0 {
+                    crate::lighting::LightScaleMode::Blended {
+                        blend: resolved_ambient.ambient_blend,
+                        map_intensity: base_intensity,
+                    }
+                } else {
+                    crate::lighting::LightScaleMode::Daytime
+                };
                 let lightning_lights = crate::lighting::collect_lightning_lights(
                     v.sim,
                     frame,
-                    crate::lighting::LightScaleMode::Daytime,
+                    scale,
                     v.fire_time,
                     &proj_config,
                 );
@@ -1048,7 +1105,7 @@ impl<'a> Myth2World<'a> {
                     v.sim,
                     &v.world.objects,
                     frame,
-                    crate::lighting::LightScaleMode::Daytime,
+                    scale,
                     v.fire_time,
                     &proj_config,
                 );
@@ -1085,10 +1142,6 @@ impl<'a> Myth2World<'a> {
                         .fire_state
                         .as_deref_mut()
                         .unwrap_or(&mut fallback_fire_state);
-                    let light_env = crate::fire_fx::FireLightEnvironment::from_scene(
-                        Some((l.ambient_tint, l.enabled, l.intensity)),
-                        &v.mesh_tag.landscape_shading,
-                    );
                     priority_lights.extend(crate::fire_fx::collect_blast_lights(
                         state,
                         v.sim,
@@ -1096,7 +1149,7 @@ impl<'a> Myth2World<'a> {
                         v.camera.target,
                         v.fire_time,
                         v.animator.fraction(),
-                        light_env,
+                        effective_light_env,
                     ));
                 }
                 priority_lights.extend(crate::lighting::collect_configured_projectile_lights(
@@ -1154,7 +1207,61 @@ impl<'a> Myth2World<'a> {
                     priority_lights
                 }
             }
+            _ if !v.fire_enhanced && resolved_ambient.ambient_blend > 0.0 => {
+                let frame = mandrake_view::model_surfaces::WorldFrame::new(
+                    v.mesh_tag.cell_width,
+                    v.mesh_tag.cell_height,
+                );
+                let scale = crate::lighting::LightScaleMode::Blended {
+                    blend: resolved_ambient.ambient_blend,
+                    map_intensity: base_intensity,
+                };
+                let state = gpu
+                    .fire_state
+                    .as_deref_mut()
+                    .unwrap_or(&mut fallback_fire_state);
+                let lightning_lights = crate::lighting::collect_lightning_lights(
+                    v.sim,
+                    frame,
+                    scale,
+                    v.fire_time,
+                    &proj_config,
+                );
+                let blast_lights = crate::fire_fx::collect_blast_lights(
+                    state,
+                    v.sim,
+                    (v.mesh_tag.cell_width, v.mesh_tag.cell_height),
+                    v.camera.target,
+                    v.fire_time,
+                    v.animator.fraction(),
+                    effective_light_env,
+                );
+                let projectile_lights = crate::lighting::collect_configured_projectile_lights(
+                    v.sim,
+                    &v.world.objects,
+                    frame,
+                    scale,
+                    v.fire_time,
+                    &proj_config,
+                );
+                merge_daytime_bounce_lights(
+                    lightning_lights,
+                    blast_lights,
+                    projectile_lights,
+                    Vec::new(),
+                    v.camera.target,
+                )
+            }
             _ => Vec::new(),
+        };
+        let scene_lighting = if v.lighting.is_some() || resolved_ambient.ambient_blend > 0.0 {
+            Some(SceneLighting {
+                ambient_tint: resolved_ambient.ambient_tint,
+                ambient_blend: resolved_ambient.ambient_blend,
+                lights: &lights,
+            })
+        } else {
+            None
         };
         let look = WorldLook {
             filtering: WorldFiltering::Myth2 {
@@ -1162,11 +1269,7 @@ impl<'a> Myth2World<'a> {
                 sprite_filter: v.sprite_filter,
             },
             fog: Some(v.fog),
-            lighting: v.lighting.map(|l| SceneLighting {
-                ambient_tint: l.ambient_tint,
-                enabled: l.enabled,
-                lights: &lights,
-            }),
+            lighting: scene_lighting,
             fire_lights: &fire_lights,
             point_shadows_enabled: v.lighting.is_some_and(|l| l.point_shadows),
         };
@@ -1737,7 +1840,7 @@ mod tests {
             fog: None,
             lighting: Some(SceneLighting {
                 ambient_tint: [1.0, 1.0, 1.0],
-                enabled: false,
+                ambient_blend: 0.0,
                 lights: &[],
             }),
             fire_lights: &empty,
@@ -1758,5 +1861,77 @@ mod tests {
             crate::lighting::MAX_ACTIVE_LIGHTS as u32
         );
         assert_eq!(u_day.light_params[1], 1);
+    }
+
+    #[test]
+    fn merge_daytime_bounce_lights_deduplicates_projectiles_overlapping_blasts() {
+        use mandrake_render::PointLight;
+
+        let make = |pos: [f32; 3], intensity: f32| PointLight {
+            pos: [pos[0], pos[1], pos[2], 7.5],
+            color: [1.0, 0.55, 0.15, intensity],
+        };
+        let blast = make([10.0, 1.0, 10.0], 0.72);
+        let overlapping_bottle = make([13.0, 1.5, 12.0], 0.35);
+        let distant_bottle = make([16.0, 1.0, 10.0], 0.35);
+        let high_above_bottle = make([10.0, 6.0, 10.0], 0.35);
+
+        let merged = merge_daytime_bounce_lights(
+            Vec::new(),
+            vec![blast],
+            vec![overlapping_bottle, distant_bottle, high_above_bottle],
+            Vec::new(),
+            [10.0, 0.0, 10.0],
+        );
+
+        assert!(merged.contains(&blast));
+        assert!(!merged.contains(&overlapping_bottle));
+        assert!(merged.contains(&distant_bottle));
+        assert!(merged.contains(&high_above_bottle));
+    }
+
+    #[test]
+    fn merge_daytime_bounce_lights_does_not_dedup_opposite_polarity() {
+        use mandrake_render::PointLight;
+
+        let make = |pos: [f32; 3], intensity: f32| PointLight {
+            pos: [pos[0], pos[1], pos[2], 10.0],
+            color: [1.0, 1.0, 1.0, intensity],
+        };
+        let neg_blast = make([10.0, 1.0, 10.0], -1.6);
+        let pos_proj_same_spot = make([10.5, 1.0, 10.5], 0.8);
+        let neg_proj_same_spot = make([10.5, 1.0, 10.5], -0.6);
+        let pos_ambient_same_spot = make([10.2, 1.0, 10.2], 0.4);
+
+        let merged_proj = merge_daytime_bounce_lights(
+            Vec::new(),
+            vec![neg_blast],
+            vec![pos_proj_same_spot, neg_proj_same_spot],
+            Vec::new(),
+            [10.0, 0.0, 10.0],
+        );
+
+        assert!(merged_proj.contains(&neg_blast));
+        assert!(
+            merged_proj.contains(&pos_proj_same_spot),
+            "positive projectile overlapping negative blast must remain"
+        );
+        assert!(
+            !merged_proj.contains(&neg_proj_same_spot),
+            "same-polarity negative projectile overlapping negative blast should deduplicate"
+        );
+
+        let merged_ambient = merge_daytime_bounce_lights(
+            Vec::new(),
+            vec![neg_blast],
+            Vec::new(),
+            vec![pos_ambient_same_spot],
+            [10.0, 0.0, 10.0],
+        );
+        assert!(merged_ambient.contains(&neg_blast));
+        assert!(
+            merged_ambient.contains(&pos_ambient_same_spot),
+            "positive ambient firelight overlapping negative blast must remain"
+        );
     }
 }

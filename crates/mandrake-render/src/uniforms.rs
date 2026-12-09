@@ -130,17 +130,26 @@ impl SceneUniforms {
     }
 
     pub fn with_lighting(
-        mut self,
+        self,
         ambient_tint: [f32; 3],
         enabled: bool,
         lights: &[PointLight],
     ) -> Self {
-        self.ambient_tint = [
-            ambient_tint[0],
-            ambient_tint[1],
-            ambient_tint[2],
-            if enabled { 1.0 } else { 0.0 },
-        ];
+        self.with_blended_lighting(ambient_tint, if enabled { 1.0 } else { 0.0 }, lights)
+    }
+
+    pub fn with_blended_lighting(
+        mut self,
+        ambient_tint: [f32; 3],
+        ambient_blend: f32,
+        lights: &[PointLight],
+    ) -> Self {
+        let blend = if ambient_blend.is_finite() {
+            ambient_blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.ambient_tint = [ambient_tint[0], ambient_tint[1], ambient_tint[2], blend];
         let count = lights.len().min(MAX_LIGHTS);
         self.light_params = [count as u32, 0, 0, 0];
         for (dst, src) in self.lights[..count].iter_mut().zip(lights) {
@@ -166,6 +175,9 @@ impl SceneUniforms {
                 count += 1;
             }
             self.light_params[0] = count as u32;
+            if self.ambient_tint[3] < 1.0 && count > 0 {
+                self.light_params[1] = 1;
+            }
             return self;
         }
         let count = lights.len().min(MAX_LIGHTS);
@@ -288,6 +300,51 @@ mod tests {
         assert_eq!(lit_fire_only.light_params[1], 0);
         assert_eq!(lit_fire_only.lights[0], many[0]);
         assert_eq!(lit_fire_only.lights[MAX_LIGHTS - 1], many[MAX_LIGHTS - 1]);
+    }
+
+    #[test]
+    fn blended_lighting_clamps_and_interoperates_with_fire_bounce() {
+        let l1 = PointLight {
+            pos: [2.0, 1.0, 3.0, 10.0],
+            color: [0.48, 0.82, 1.0, 3.5],
+        };
+        let l2 = PointLight {
+            pos: [6.0, 1.0, 4.0, 8.0],
+            color: [1.0, 0.55, 0.15, 1.2],
+        };
+
+        let off = SceneUniforms::default().with_blended_lighting([0.3, 0.4, 0.7], 0.0, &[]);
+        assert_eq!(off.ambient_tint, [0.3, 0.4, 0.7, 0.0]);
+        assert_eq!(off.light_params, [0, 0, 0, 0]);
+
+        let nan_blend =
+            SceneUniforms::default().with_blended_lighting([0.3, 0.4, 0.7], f32::NAN, &[]);
+        assert_eq!(nan_blend.ambient_tint[3], 0.0);
+
+        let clamped_hi =
+            SceneUniforms::default().with_blended_lighting([0.3, 0.4, 0.7], 1.75, &[l1]);
+        assert_eq!(clamped_hi.ambient_tint[3], 1.0);
+        assert_eq!(clamped_hi.light_params, [1, 0, 0, 0]);
+
+        let pulse_no_fire =
+            SceneUniforms::default().with_blended_lighting([0.22, 0.26, 0.43], 0.65, &[l1]);
+        assert_eq!(pulse_no_fire.ambient_tint, [0.22, 0.26, 0.43, 0.65]);
+        assert_eq!(pulse_no_fire.light_params, [1, 0, 0, 0]);
+        assert_eq!(pulse_no_fire.lights[0], l1);
+
+        let pulse_with_fire = SceneUniforms::default()
+            .with_blended_lighting([0.22, 0.26, 0.43], 0.65, &[])
+            .with_fire_bounce_lights(&[l1, l2]);
+        assert_eq!(pulse_with_fire.ambient_tint, [0.22, 0.26, 0.43, 0.65]);
+        assert_eq!(pulse_with_fire.light_params, [2, 1, 0, 0]);
+        assert_eq!(pulse_with_fire.lights[0], l1);
+        assert_eq!(pulse_with_fire.lights[1], l2);
+
+        let night_with_fire = SceneUniforms::default()
+            .with_blended_lighting([0.22, 0.26, 0.43], 1.0, &[l1])
+            .with_fire_bounce_lights(&[l2]);
+        assert_eq!(night_with_fire.ambient_tint[3], 1.0);
+        assert_eq!(night_with_fire.light_params, [2, 0, 0, 0]);
     }
 
     #[test]

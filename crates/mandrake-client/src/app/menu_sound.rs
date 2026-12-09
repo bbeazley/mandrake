@@ -9,13 +9,17 @@ use mandrake_tag::{AmbientSoundTag, SoundTag, TagArchive, TagLookup};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::{self, Receiver, Sender};
 use tracing::{debug, warn};
 
 const STEREO_CHANNEL: usize = 7;
 const MS_PER_TICK: u64 = 1000 / 30;
 pub(crate) const NO_MENU_MUSIC: u16 = 8;
 
-trait SoundSource {
+trait SoundSource: Send {
     fn sound(&mut self, plugins: &[String], id: FourCC, rate: u32) -> Reading;
     fn ambient(&mut self, plugins: &[String], id: FourCC) -> Option<FourCC>;
 }
@@ -63,15 +67,146 @@ impl Fade {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct AsyncSoundRequest {
+    generation: u64,
+    plugins: Vec<String>,
+    tag: FourCC,
+    rate: u32,
+    looping: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct AsyncSoundResponse {
+    generation: u64,
+    plugins: Vec<String>,
+    tag: FourCC,
+    looping: bool,
+    reading: Reading,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct AsyncSoundLoader {
+    req_tx: Sender<AsyncSoundRequest>,
+    resp_rx: Receiver<AsyncSoundResponse>,
+    latest_generation: Arc<AtomicU64>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AsyncSoundLoader {
+    fn spawn(mut source: Box<dyn SoundSource>) -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<AsyncSoundRequest>();
+        let (resp_tx, resp_rx) = mpsc::channel::<AsyncSoundResponse>();
+        let latest_generation = Arc::new(AtomicU64::new(0));
+        let worker_generation = Arc::clone(&latest_generation);
+        let spawned = std::thread::Builder::new()
+            .name("menu-sound".to_owned())
+            .spawn(move || {
+                while let Ok(req) = req_rx.recv() {
+                    if worker_generation.load(Ordering::Acquire) != req.generation {
+                        continue;
+                    }
+                    let started = crate::clock::Instant::now();
+                    let reading = if req.looping {
+                        match source.ambient(&req.plugins, req.tag) {
+                            Some(continuous) => {
+                                if worker_generation.load(Ordering::Acquire) != req.generation {
+                                    continue;
+                                }
+                                source.sound(&req.plugins, continuous, req.rate)
+                            }
+                            None => Reading::Failed,
+                        }
+                    } else {
+                        source.sound(&req.plugins, req.tag, req.rate)
+                    };
+                    debug!(
+                        "menu sound: {} read in {} ms (async)",
+                        req.tag.as_str(),
+                        started.elapsed().as_millis()
+                    );
+                    if worker_generation.load(Ordering::Acquire) != req.generation {
+                        continue;
+                    }
+                    if resp_tx
+                        .send(AsyncSoundResponse {
+                            generation: req.generation,
+                            plugins: req.plugins,
+                            tag: req.tag,
+                            looping: req.looping,
+                            reading,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            warn!("menu sound: failed to spawn worker thread: {e}");
+        }
+        Self {
+            req_tx,
+            resp_rx,
+            latest_generation,
+        }
+    }
+
+    fn cancel(&self, generation: u64) {
+        self.latest_generation.store(generation, Ordering::Release);
+    }
+
+    fn request(&self, req: AsyncSoundRequest) -> bool {
+        self.latest_generation
+            .store(req.generation, Ordering::Release);
+        self.req_tx.send(req).is_ok()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for AsyncSoundLoader {
+    fn drop(&mut self) {
+        self.latest_generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+enum SoundLoader {
+    Sync(Box<dyn SoundSource>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Async(AsyncSoundLoader),
+}
+
+impl SoundLoader {
+    fn sync_mut(&mut self) -> Option<&mut dyn SoundSource> {
+        match self {
+            Self::Sync(source) => Some(source.as_mut()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Async(_) => None,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PendingSound {
+    plugins: Vec<String>,
+    tag: FourCC,
+    looping: bool,
+    fade: Option<Fade>,
+}
+
 pub(crate) struct MenuSound {
     link: Option<AudioLink>,
-    source: Box<dyn SoundSource>,
+    loader: SoundLoader,
     plugins: Vec<String>,
     failed: HashSet<(Vec<String>, FourCC)>,
     playing: Option<FourCC>,
     gain: f32,
     looping: Option<Arc<SoundBuffer>>,
     fade: Option<Fade>,
+    #[cfg(not(target_arch = "wasm32"))]
+    generation: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending: Option<PendingSound>,
 }
 
 impl MenuSound {
@@ -116,14 +251,45 @@ impl MenuSound {
     fn with_source(link: Option<AudioLink>, source: Box<dyn SoundSource>) -> Self {
         Self {
             link,
-            source,
+            loader: SoundLoader::Sync(source),
             plugins: Vec::new(),
             failed: HashSet::new(),
             playing: None,
             gain: 0.0,
             looping: None,
             fade: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            generation: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending: None,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn into_async(mut self) -> Self {
+        if self.link.is_some()
+            && let SoundLoader::Sync(_) = self.loader
+        {
+            let prev = std::mem::replace(
+                &mut self.loader,
+                SoundLoader::Sync(Box::new(GameSounds {
+                    game_dir: PathBuf::new(),
+                    interface_plugin: None,
+                    metaserver_plugin: None,
+                    lookup: None,
+                    draw: Draw::new(0),
+                })),
+            );
+            if let SoundLoader::Sync(source) = prev {
+                self.loader = SoundLoader::Async(AsyncSoundLoader::spawn(source));
+            }
+        }
+        self
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn into_async(self) -> Self {
+        self
     }
 
     pub(crate) fn set_plugins(&mut self, plugins: &[String]) {
@@ -133,6 +299,10 @@ impl MenuSound {
     }
 
     pub(crate) fn busy(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.pending.is_some() {
+            return true;
+        }
         self.link
             .as_ref()
             .is_some_and(|link| link.audio.sounding_channel_count() > 0)
@@ -151,11 +321,69 @@ impl MenuSound {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_async(&mut self, now_ms: u64) {
+        let mut ready = Vec::new();
+        if let SoundLoader::Async(loader) = &self.loader {
+            while let Ok(resp) = loader.resp_rx.try_recv() {
+                ready.push(resp);
+            }
+        }
+        for resp in ready {
+            if resp.generation != self.generation {
+                continue;
+            }
+            let pending_fade = self.pending.take().and_then(|p| p.fade);
+            match resp.reading {
+                Reading::Sound(sound) => match pending_fade {
+                    Some(fade) => {
+                        if let Some(gain) = fade.gain_at(sound.gain, now_ms) {
+                            self.start_with_fade(resp.tag, sound, resp.looping, gain, Some(fade));
+                        } else {
+                            self.stop_playing();
+                        }
+                    }
+                    None => self.start(resp.tag, sound, resp.looping),
+                },
+                Reading::NotThisTime => {
+                    if resp.looping {
+                        warn!("menu sound: no ambient {}", resp.tag.as_str());
+                    }
+                }
+                Reading::Failed => {
+                    if resp.looping {
+                        warn!("menu sound: no ambient {}", resp.tag.as_str());
+                    } else {
+                        warn!("menu sound: sound {} won't read", resp.tag.as_str());
+                        self.failed.insert((resp.plugins, resp.tag));
+                    }
+                }
+            }
+        }
+        if let Some(pending) = &self.pending
+            && let Some(fade) = pending.fade
+            && fade.gain_at(1.0, now_ms).is_none()
+        {
+            self.cancel_pending();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cancel_pending(&mut self) {
+        self.pending = None;
+        self.generation = self.generation.wrapping_add(1);
+        if let SoundLoader::Async(loader) = &self.loader {
+            loader.cancel(self.generation);
+        }
+    }
+
     pub(crate) fn update(&mut self, now_ms: u64) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_async(now_ms);
         let Some(link) = &self.link else { return };
         if let Some(fade) = self.fade {
             let Some(gain) = fade.gain_at(self.gain, now_ms) else {
-                self.stop();
+                self.stop_playing();
                 return;
             };
             link.audio.channel_set_gains(STEREO_CHANNEL, gain, gain);
@@ -176,13 +404,17 @@ impl MenuSound {
     }
 
     fn fade_out(&mut self, ticks: u16, now_ms: u64) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pending) = &mut self.pending {
+            pending.fade = Some(Fade::merge(pending.fade, ticks, now_ms));
+        }
         if self.playing.is_none() {
             return;
         }
         self.fade = Some(Fade::merge(self.fade, ticks, now_ms));
     }
 
-    pub(crate) fn stop(&mut self) {
+    fn stop_playing(&mut self) {
         self.fade = None;
         self.looping = None;
         if self.playing.take().is_some()
@@ -192,14 +424,35 @@ impl MenuSound {
         }
     }
 
+    pub(crate) fn stop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.cancel_pending();
+        self.stop_playing();
+    }
+
     pub(crate) fn end_ambient(&mut self) {
-        if self.looping.is_some() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let pending_ambient = self.pending.as_ref().is_some_and(|p| p.looping);
+        #[cfg(target_arch = "wasm32")]
+        let pending_ambient = false;
+        if self.looping.is_some() || pending_ambient {
             self.stop();
         }
     }
 
     fn play(&mut self, tag: FourCC) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.pending.as_ref().is_some_and(|p| {
+            !p.looping && p.tag == tag && p.plugins == self.plugins && p.fade.is_none()
+        }) {
+            return;
+        }
         if self.playing == Some(tag) && self.fade.is_none() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(self.loader, SoundLoader::Async(_)) {
+            self.queue_async(tag, false);
             return;
         }
         let Some(sound) = self.load(tag) else {
@@ -209,7 +462,20 @@ impl MenuSound {
     }
 
     fn play_ambient(&mut self, tag: FourCC) {
-        let continuous = self.source.ambient(&self.plugins, tag);
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(self.loader, SoundLoader::Async(_)) {
+            if self.pending.as_ref().is_some_and(|p| {
+                p.looping && p.tag == tag && p.plugins == self.plugins && p.fade.is_none()
+            }) {
+                return;
+            }
+            self.queue_async(tag, true);
+            return;
+        }
+        let Some(source) = self.loader.sync_mut() else {
+            return;
+        };
+        let continuous = source.ambient(&self.plugins, tag);
         let Some(sound) = continuous.and_then(|id| self.load(id)) else {
             warn!("menu sound: no ambient {}", tag.as_str());
             return;
@@ -217,16 +483,61 @@ impl MenuSound {
         self.start(tag, sound, true);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn queue_async(&mut self, tag: FourCC, looping: bool) {
+        if !looping && self.failed.contains(&(self.plugins.clone(), tag)) {
+            return;
+        }
+        let Some(rate) = self.link.as_ref().map(|link| link.audio.device_rate()) else {
+            return;
+        };
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let plugins = self.plugins.clone();
+        let SoundLoader::Async(loader) = &self.loader else {
+            return;
+        };
+        let sent = loader.request(AsyncSoundRequest {
+            generation,
+            plugins: plugins.clone(),
+            tag,
+            rate,
+            looping,
+        });
+        if sent {
+            self.pending = Some(PendingSound {
+                plugins,
+                tag,
+                looping,
+                fade: None,
+            });
+        } else {
+            self.pending = None;
+        }
+    }
+
     fn start(&mut self, tag: FourCC, sound: Loaded, looping: bool) {
+        let gain = sound.gain;
+        self.start_with_fade(tag, sound, looping, gain, None);
+    }
+
+    fn start_with_fade(
+        &mut self,
+        tag: FourCC,
+        sound: Loaded,
+        looping: bool,
+        initial_gain: f32,
+        fade: Option<Fade>,
+    ) {
         let Some(link) = &self.link else { return };
         link.audio.channel_stop(STEREO_CHANNEL);
         link.audio
-            .channel_set_gains(STEREO_CHANNEL, sound.gain, sound.gain);
+            .channel_set_gains(STEREO_CHANNEL, initial_gain, initial_gain);
         link.audio
             .channel_queue_resampled(STEREO_CHANNEL, sound.buffer.clone());
         self.playing = Some(tag);
         self.gain = sound.gain;
-        self.fade = None;
+        self.fade = fade;
         self.looping = looping.then_some(sound.buffer);
     }
 
@@ -236,8 +547,9 @@ impl MenuSound {
             return None;
         }
         let rate = self.link.as_ref()?.audio.device_rate();
+        let source = self.loader.sync_mut()?;
         let started = crate::clock::Instant::now();
-        let reading = self.source.sound(&self.plugins, id, rate);
+        let reading = source.sound(&self.plugins, id, rate);
         debug!(
             "menu sound: {} read in {} ms",
             id.as_str(),
@@ -695,5 +1007,253 @@ mod tests {
         sound.stop();
         sound.cue(SoundCue::Music(TRACK), 2);
         assert_eq!(sound.gain, device_gain(iface_vol));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn async_cue_does_not_block_ui_thread_and_plays_on_update() {
+        struct Gated {
+            entered_tx: Sender<FourCC>,
+            release_rx: Receiver<()>,
+            frames: usize,
+        }
+
+        impl SoundSource for Gated {
+            fn sound(&mut self, _: &[String], id: FourCC, _: u32) -> Reading {
+                let _ = self.entered_tx.send(id);
+                let _ = self.release_rx.recv();
+                if id == FourCC(*b"none") {
+                    return Reading::Failed;
+                }
+                Reading::Sound(Loaded {
+                    buffer: Arc::new(SoundBuffer::from_f32_stereo(
+                        vec![0.25; self.frames * 2],
+                        RATE,
+                    )),
+                    gain: 1.0,
+                })
+            }
+
+            fn ambient(&mut self, _: &[String], _: FourCC) -> Option<FourCC> {
+                Some(FourCC(*b"loop"))
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let audio = SharedAudio::new(RATE, 1.0);
+        let link = AudioLink {
+            audio: audio.clone(),
+            stats: Arc::new(CallbackStats::default()),
+        };
+        let mut sound = MenuSound::with_source(
+            Some(link),
+            Box::new(Gated {
+                entered_tx,
+                release_rx,
+                frames: RATE as usize / 10,
+            }),
+        )
+        .into_async();
+
+        let narration = FourCC(*b"na01");
+        sound.cue(SoundCue::Narration(narration), 0);
+        assert!(sound.busy(), "pending async decode counts as busy");
+        assert_eq!(
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("worker started decoding"),
+            narration
+        );
+        assert_eq!(
+            audio.channel_status(STEREO_CHANNEL),
+            mandrake_audio::EngineChannelStatus::Idle,
+            "not queued before worker finishes"
+        );
+
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while sound.playing != Some(narration) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "async sound never arrived"
+            );
+            sound.update(10);
+            std::thread::yield_now();
+        }
+        assert!(sound.busy());
+        assert!(mix(&audio, 100) > 0.0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn async_stop_and_supersede_discard_stale_loads() {
+        struct Gated {
+            entered_tx: Sender<FourCC>,
+            release_rx: Receiver<()>,
+        }
+
+        impl SoundSource for Gated {
+            fn sound(&mut self, _: &[String], id: FourCC, _: u32) -> Reading {
+                let _ = self.entered_tx.send(id);
+                let _ = self.release_rx.recv();
+                Reading::Sound(Loaded {
+                    buffer: Arc::new(SoundBuffer::from_f32_stereo(vec![0.25; 9600], RATE)),
+                    gain: 1.0,
+                })
+            }
+
+            fn ambient(&mut self, _: &[String], _: FourCC) -> Option<FourCC> {
+                None
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let audio = SharedAudio::new(RATE, 1.0);
+        let link = AudioLink {
+            audio: audio.clone(),
+            stats: Arc::new(CallbackStats::default()),
+        };
+        let mut sound = MenuSound::with_source(
+            Some(link),
+            Box::new(Gated {
+                entered_tx,
+                release_rx,
+            }),
+        )
+        .into_async();
+
+        let first = FourCC(*b"na01");
+        let second = FourCC(*b"na02");
+        sound.cue(SoundCue::Narration(first), 0);
+        assert_eq!(
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            first
+        );
+        sound.stop();
+        assert!(!sound.busy());
+        release_tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        sound.update(20);
+        assert_eq!(sound.playing, None);
+        assert_eq!(
+            audio.channel_status(STEREO_CHANNEL),
+            mandrake_audio::EngineChannelStatus::Idle,
+            "stopped load must never play"
+        );
+
+        sound.cue(SoundCue::Narration(first), 30);
+        assert_eq!(
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            first
+        );
+        sound.cue(SoundCue::Narration(second), 35);
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            second
+        );
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while sound.playing != Some(second) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "superseding sound never arrived"
+            );
+            sound.update(40);
+            std::thread::yield_now();
+        }
+        assert_eq!(sound.playing, Some(second));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn async_fade_out_while_pending_applies_and_missing_tag_clears_busy() {
+        struct Gated {
+            entered_tx: Sender<FourCC>,
+            release_rx: Receiver<()>,
+        }
+
+        impl SoundSource for Gated {
+            fn sound(&mut self, _: &[String], id: FourCC, _: u32) -> Reading {
+                let _ = self.entered_tx.send(id);
+                let _ = self.release_rx.recv();
+                if id == FourCC(*b"none") {
+                    return Reading::Failed;
+                }
+                Reading::Sound(Loaded {
+                    buffer: Arc::new(SoundBuffer::from_f32_stereo(
+                        vec![0.5; RATE as usize * 2],
+                        RATE,
+                    )),
+                    gain: 1.0,
+                })
+            }
+
+            fn ambient(&mut self, _: &[String], _: FourCC) -> Option<FourCC> {
+                None
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let audio = SharedAudio::new(RATE, 1.0);
+        let link = AudioLink {
+            audio: audio.clone(),
+            stats: Arc::new(CallbackStats::default()),
+        };
+        let mut sound = MenuSound::with_source(
+            Some(link),
+            Box::new(Gated {
+                entered_tx,
+                release_rx,
+            }),
+        )
+        .into_async();
+
+        let track = FourCC(*b"na01");
+        sound.cue(SoundCue::Narration(track), 0);
+        assert_eq!(
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            track
+        );
+        sound.cue(SoundCue::FadeOut { ticks: 15 }, 100);
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while sound.playing != Some(track) {
+            assert!(std::time::Instant::now() < deadline);
+            sound.update(100 + 250);
+            std::thread::yield_now();
+        }
+        assert!(sound.fade.is_some());
+        sound.update(100 + 15 * MS_PER_TICK);
+        assert!(!sound.busy());
+
+        let missing = FourCC(*b"none");
+        sound.cue(SoundCue::Narration(missing), 1000);
+        assert!(sound.busy());
+        assert_eq!(
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            missing
+        );
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while sound.busy() {
+            assert!(std::time::Instant::now() < deadline);
+            sound.update(1010);
+            std::thread::yield_now();
+        }
+        assert_eq!(sound.failed.len(), 1);
     }
 }

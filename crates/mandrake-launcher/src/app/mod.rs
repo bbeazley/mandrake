@@ -36,7 +36,7 @@ use crate::launch::{
     run_mandrake_from_launcher, split_extra_args,
 };
 use crate::launcher_state::LauncherState;
-use crate::os_integration::{open_in_os, pick_folder};
+use crate::os_integration::{open_in_os, open_url, pick_folder};
 use crate::per_map::{
     AppendBlockResult, MapCatalogCache, MapEntry, PerMapBlockKind, PerMapError, PerMapGame,
     append_map_block, shipped_per_map_defaults, validate_per_map_toml,
@@ -48,6 +48,11 @@ use crate::tfl_sprite_cache::{
     TflCacheJobKind, TflCacheNotice, TflCacheState, TflSpriteCacheManager, format_status_summary,
 };
 use crate::theme::{LauncherPalette, LauncherTheme, dark_visuals, light_visuals};
+use crate::updater::{
+    CURRENT_VERSION, GITHUB_RELEASES_PAGE_URL, InstallLocation, InstallOutcome, ReleaseInfo,
+    ReleaseTarget, check_can_self_update_current, download_verify_and_install,
+    fetch_latest_release, is_newer_version, relaunch_launcher,
+};
 
 const ALL_GAMES: [Game; 3] = [Game::Myth2, Game::Tfl, Game::Myth3];
 
@@ -125,6 +130,81 @@ enum ModalDialog {
     ShippedPerMapDefaults,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct UpdateCheckOutcome {
+    pub(super) release: ReleaseInfo,
+    pub(super) is_newer: bool,
+    pub(super) install_check: Result<InstallLocation, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum UpdatePhase {
+    Checking,
+    UpToDate {
+        release: ReleaseInfo,
+    },
+    Available {
+        release: ReleaseInfo,
+        install_check: Result<InstallLocation, String>,
+    },
+    Downloading {
+        release: ReleaseInfo,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying {
+        release: ReleaseInfo,
+    },
+    Installing {
+        release: ReleaseInfo,
+    },
+    Installed {
+        release: ReleaseInfo,
+        outcome: InstallOutcome,
+    },
+    Error {
+        message: String,
+        release: Option<ReleaseInfo>,
+    },
+}
+
+impl UpdatePhase {
+    pub(super) fn release(&self) -> Option<&ReleaseInfo> {
+        match self {
+            Self::Checking => None,
+            Self::UpToDate { release }
+            | Self::Available { release, .. }
+            | Self::Downloading { release, .. }
+            | Self::Verifying { release }
+            | Self::Installing { release }
+            | Self::Installed { release, .. } => Some(release),
+            Self::Error { release, .. } => release.as_ref(),
+        }
+    }
+
+    pub(super) fn is_in_flight_install(&self) -> bool {
+        matches!(
+            self,
+            Self::Downloading { .. } | Self::Verifying { .. } | Self::Installing { .. }
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum UpdateWorkerEvent {
+    CheckCompleted(Result<Box<UpdateCheckOutcome>, String>),
+    DownloadProgress { downloaded: u64, total: Option<u64> },
+    Verifying,
+    Installing,
+    InstallCompleted(Result<InstallOutcome, String>),
+}
+
+pub(super) struct UpdateModalState {
+    pub(super) phase: UpdatePhase,
+    pub(super) target: ReleaseTarget,
+    pub(super) open: bool,
+}
+
 type CaptureSlot = Arc<Mutex<Option<Result<(), String>>>>;
 
 #[derive(Clone, Debug)]
@@ -192,6 +272,8 @@ pub struct LauncherApp {
 
     modal: Option<ModalDialog>,
     report_modal: Option<report_modal::ReportModalState>,
+    update_modal: Option<UpdateModalState>,
+    available_update: Option<UpdateCheckOutcome>,
     status_notice: Option<String>,
     error_notice: Option<String>,
     launch_error: Option<LaunchErrorBanner>,
@@ -200,6 +282,7 @@ pub struct LauncherApp {
     running_rx: Option<Receiver<LaunchOutcome>>,
     picker_rx: Option<Receiver<(Game, Option<PathBuf>)>>,
     banner_save_rx: Option<Receiver<Option<Result<PathBuf, String>>>>,
+    update_rx: Option<Receiver<UpdateWorkerEvent>>,
 
     capture: Option<CaptureScript>,
 }
@@ -287,6 +370,8 @@ impl LauncherApp {
             shipped_per_map_reference: shipped_per_map_defaults(),
             modal: None,
             report_modal: None,
+            update_modal: None,
+            available_update: None,
             status_notice: None,
             error_notice: plugins_load_err,
             launch_error: None,
@@ -294,6 +379,7 @@ impl LauncherApp {
             running_rx: None,
             picker_rx: None,
             banner_save_rx: None,
+            update_rx: None,
             capture: capture_dir.map(CaptureScript::new),
         }
     }
@@ -414,6 +500,7 @@ impl eframe::App for LauncherApp {
         let modal_notice = self.plugins_tab.render_modals(&ctx, &self.config_dir);
         self.apply_plugins_notice(modal_notice);
         self.render_modals(&ctx);
+        self.render_update_modal(&ctx);
         self.render_report_modal(&ctx);
         self.step_capture_script(&ctx);
     }

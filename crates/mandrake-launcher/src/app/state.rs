@@ -213,6 +213,9 @@ impl LauncherApp {
         if self.running_rx.is_some() {
             return Err("Mandrake is already running".to_owned());
         }
+        if self.is_update_installing() {
+            return Err("Wait for the Mandrake update to finish before launching.".to_owned());
+        }
         if self.state.game == Game::Tfl && self.tfl_sprite_cache.is_busy() {
             return Err(
                 "Wait for the TFL sprite cache operation to finish or cancel it first.".to_owned(),
@@ -498,6 +501,321 @@ impl LauncherApp {
         }
     }
 
+    pub fn check_updates_on_startup(&self) -> bool {
+        self.state.check_updates_on_startup
+    }
+
+    pub fn start_silent_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_rx.is_some() || self.update_modal.is_some() {
+            return;
+        }
+        self.spawn_update_check_worker(ReleaseTarget::current(), Some(ctx));
+    }
+
+    pub(super) fn is_update_installing(&self) -> bool {
+        self.update_modal
+            .as_ref()
+            .is_some_and(|m| m.phase.is_in_flight_install())
+    }
+
+    pub(super) fn is_update_installed(&self) -> bool {
+        self.update_modal
+            .as_ref()
+            .is_some_and(|m| matches!(m.phase, UpdatePhase::Installed { .. }))
+    }
+
+    pub(super) fn dismiss_update_banner(&mut self) {
+        if let Some(outcome) = &self.available_update {
+            self.state.dismissed_update_tag = Some(outcome.release.tag_name.clone());
+            self.save_launcher_state();
+        }
+    }
+
+    pub(super) fn visible_update_banner_release(&self) -> Option<&ReleaseInfo> {
+        let outcome = self.available_update.as_ref()?;
+        if !outcome.is_newer || self.is_update_installing() || self.is_update_installed() {
+            return None;
+        }
+        if self.state.dismissed_update_tag.as_deref() == Some(outcome.release.tag_name.as_str()) {
+            return None;
+        }
+        Some(&outcome.release)
+    }
+
+    pub(super) fn open_update_modal(&mut self, ctx: Option<&egui::Context>) {
+        if let Some(modal) = self.update_modal.as_mut()
+            && (modal.phase.is_in_flight_install()
+                || matches!(modal.phase, UpdatePhase::Installed { .. })
+                || (matches!(modal.phase, UpdatePhase::Checking) && self.update_rx.is_some()))
+        {
+            modal.open = true;
+            return;
+        }
+        if self.update_rx.is_some() && self.update_modal.is_none() {
+            self.update_modal = Some(UpdateModalState {
+                phase: UpdatePhase::Checking,
+                target: ReleaseTarget::current(),
+                open: true,
+            });
+            return;
+        }
+        if let Some(outcome) = self
+            .available_update
+            .as_ref()
+            .filter(|o| o.is_newer)
+            .cloned()
+        {
+            self.update_modal = Some(UpdateModalState {
+                phase: UpdatePhase::Available {
+                    release: outcome.release,
+                    install_check: outcome.install_check,
+                },
+                target: ReleaseTarget::current(),
+                open: true,
+            });
+            return;
+        }
+        self.start_update_check(ctx);
+    }
+
+    pub(super) fn start_update_check(&mut self, ctx: Option<&egui::Context>) {
+        let target = ReleaseTarget::current();
+        self.update_modal = Some(UpdateModalState {
+            phase: UpdatePhase::Checking,
+            target,
+            open: true,
+        });
+        self.spawn_update_check_worker(target, ctx);
+    }
+
+    fn spawn_update_check_worker(&mut self, target: ReleaseTarget, ctx: Option<&egui::Context>) {
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        let repaint_ctx = ctx.cloned();
+        std::thread::spawn(move || {
+            let result = fetch_latest_release(target).map(|release| {
+                let is_newer =
+                    is_newer_version(CURRENT_VERSION, &release.tag_name).unwrap_or(false);
+                let install_check = check_can_self_update_current();
+                Box::new(UpdateCheckOutcome {
+                    release,
+                    is_newer,
+                    install_check,
+                })
+            });
+            let _ = tx.send(UpdateWorkerEvent::CheckCompleted(result));
+            if let Some(c) = repaint_ctx {
+                c.request_repaint();
+            }
+        });
+    }
+
+    pub(super) fn start_update_install(&mut self, ctx: Option<&egui::Context>) {
+        if self.running_rx.is_some() {
+            return;
+        }
+        let Some(modal) = self.update_modal.as_mut() else {
+            return;
+        };
+        let target = modal.target;
+        let (release, location) = match &modal.phase {
+            UpdatePhase::Available {
+                release,
+                install_check: Ok(loc),
+            } if release.asset.is_some() => (release.clone(), loc.clone()),
+            _ => return,
+        };
+        let total = release
+            .asset
+            .as_ref()
+            .and_then(|a| (a.size > 0).then_some(a.size));
+        modal.phase = UpdatePhase::Downloading {
+            release: release.clone(),
+            downloaded: 0,
+            total,
+        };
+
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        let repaint_ctx = ctx.cloned();
+        std::thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let ctx_prog = repaint_ctx.clone();
+            let tx_stage = tx.clone();
+            let ctx_stage = repaint_ctx.clone();
+            let res = download_verify_and_install(
+                &release,
+                &location,
+                target,
+                move |downloaded, total| {
+                    let _ = tx_prog.send(UpdateWorkerEvent::DownloadProgress { downloaded, total });
+                    if let Some(c) = &ctx_prog {
+                        c.request_repaint();
+                    }
+                },
+                move |stage| {
+                    let ev = match stage {
+                        "verifying" => Some(UpdateWorkerEvent::Verifying),
+                        "installing" => Some(UpdateWorkerEvent::Installing),
+                        _ => None,
+                    };
+                    if let Some(ev) = ev {
+                        let _ = tx_stage.send(ev);
+                        if let Some(c) = &ctx_stage {
+                            c.request_repaint();
+                        }
+                    }
+                },
+            );
+            let _ = tx.send(UpdateWorkerEvent::InstallCompleted(res));
+            if let Some(c) = repaint_ctx {
+                c.request_repaint();
+            }
+        });
+    }
+
+    pub(super) fn trigger_relaunch_after_update(&mut self, ctx: &egui::Context) {
+        let Some((launcher_exe, is_macos_bundle)) = self.update_modal.as_ref().and_then(|m| {
+            if let UpdatePhase::Installed { outcome, .. } = &m.phase {
+                Some((outcome.launcher_exe.clone(), outcome.is_macos_bundle))
+            } else {
+                None
+            }
+        }) else {
+            return;
+        };
+
+        match relaunch_launcher(&launcher_exe, is_macos_bundle) {
+            Ok(()) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(err) => {
+                self.error_notice = Some(err);
+            }
+        }
+    }
+
+    pub(super) fn apply_update_event(&mut self, event: UpdateWorkerEvent) {
+        let Some(modal) = self.update_modal.as_mut() else {
+            match event {
+                UpdateWorkerEvent::CheckCompleted(Ok(outcome)) => {
+                    self.available_update = if outcome.is_newer {
+                        Some(*outcome)
+                    } else {
+                        None
+                    };
+                    self.update_rx = None;
+                }
+                UpdateWorkerEvent::CheckCompleted(Err(_))
+                | UpdateWorkerEvent::InstallCompleted(_) => {
+                    self.update_rx = None;
+                }
+                UpdateWorkerEvent::DownloadProgress { .. }
+                | UpdateWorkerEvent::Verifying
+                | UpdateWorkerEvent::Installing => {}
+            }
+            return;
+        };
+
+        match event {
+            UpdateWorkerEvent::CheckCompleted(Ok(outcome)) => {
+                if outcome.is_newer {
+                    self.available_update = Some((*outcome).clone());
+                    modal.phase = UpdatePhase::Available {
+                        release: outcome.release,
+                        install_check: outcome.install_check,
+                    };
+                } else {
+                    self.available_update = None;
+                    modal.phase = UpdatePhase::UpToDate {
+                        release: outcome.release,
+                    };
+                }
+                self.update_rx = None;
+            }
+            UpdateWorkerEvent::CheckCompleted(Err(message)) => {
+                modal.phase = UpdatePhase::Error {
+                    message,
+                    release: None,
+                };
+                self.update_rx = None;
+            }
+            UpdateWorkerEvent::DownloadProgress { downloaded, total } => {
+                if let Some(release) = modal.phase.release().cloned() {
+                    modal.phase = UpdatePhase::Downloading {
+                        release,
+                        downloaded,
+                        total,
+                    };
+                }
+            }
+            UpdateWorkerEvent::Verifying => {
+                if let Some(release) = modal.phase.release().cloned() {
+                    modal.phase = UpdatePhase::Verifying { release };
+                }
+            }
+            UpdateWorkerEvent::Installing => {
+                if let Some(release) = modal.phase.release().cloned() {
+                    modal.phase = UpdatePhase::Installing { release };
+                }
+            }
+            UpdateWorkerEvent::InstallCompleted(Ok(outcome)) => {
+                self.available_update = None;
+                if let Some(release) = modal.phase.release().cloned() {
+                    self.status_notice = Some(format!(
+                        "Updated Mandrake to {} — restart launcher to finish.",
+                        release.tag_name
+                    ));
+                    modal.phase = UpdatePhase::Installed { release, outcome };
+                }
+                self.update_rx = None;
+            }
+            UpdateWorkerEvent::InstallCompleted(Err(message)) => {
+                let release = modal.phase.release().cloned();
+                modal.phase = UpdatePhase::Error { message, release };
+                self.update_rx = None;
+            }
+        }
+    }
+
+    pub(super) fn poll_update_events(&mut self) {
+        let mut drained = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.update_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => drained.push(ev),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for ev in drained {
+            self.apply_update_event(ev);
+        }
+        if disconnected && self.update_rx.is_some() {
+            self.update_rx = None;
+            if let Some(modal) = self.update_modal.as_mut()
+                && matches!(
+                    modal.phase,
+                    UpdatePhase::Checking
+                        | UpdatePhase::Downloading { .. }
+                        | UpdatePhase::Verifying { .. }
+                        | UpdatePhase::Installing { .. }
+                )
+            {
+                let release = modal.phase.release().cloned();
+                modal.phase = UpdatePhase::Error {
+                    message: "Update worker stopped unexpectedly.".to_owned(),
+                    release,
+                };
+            }
+        }
+    }
+
     pub(super) fn poll_background_tasks(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.running_rx
             && let Ok(outcome) = rx.try_recv()
@@ -616,6 +934,7 @@ impl LauncherApp {
             self.tfl_sprite_cache
                 .poll(&self.mandrake_bin, tfl_dir.as_deref(), Some(ctx));
         self.apply_tfl_cache_notice(cache_notice);
+        self.poll_update_events();
         self.poll_report_modal_tasks(ctx);
     }
 

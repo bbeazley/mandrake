@@ -3,15 +3,27 @@ use super::*;
 impl LauncherApp {
     pub(super) fn render_header(&mut self, ui: &mut egui::Ui) {
         let palette = LauncherPalette::for_ui(ui);
+        let compact_header = ui.available_width() < 830.0;
         ui.add_space(4.0);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = if compact_header { 4.0 } else { 5.0 };
+            ui.spacing_mut().button_padding = if compact_header {
+                Vec2::new(6.0, 3.0)
+            } else {
+                Vec2::new(7.0, 4.0)
+            };
             ui.label(
                 RichText::new("Mandrake Launcher")
-                    .size(19.0)
+                    .size(if compact_header { 17.0 } else { 19.0 })
                     .strong()
                     .color(palette.title_text),
             );
-            ui.add_space(16.0);
+            ui.label(
+                RichText::new(format!("v{CURRENT_VERSION}"))
+                    .small()
+                    .color(palette.muted_text),
+            );
+            ui.add_space(if compact_header { 3.0 } else { 6.0 });
             ui.label(
                 RichText::new("Game:")
                     .strong()
@@ -37,7 +49,7 @@ impl LauncherApp {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.spacing_mut().button_padding = Vec2::new(7.0, 4.0);
+                ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
                 let mut picked_theme = None;
                 for theme in LauncherTheme::ALL.into_iter().rev() {
                     let selected = self.active_theme == theme;
@@ -49,16 +61,63 @@ impl LauncherApp {
                         picked_theme = Some(theme);
                     }
                 }
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("Theme:")
-                        .small()
-                        .strong()
-                        .color(palette.secondary_text),
-                );
+                if !compact_header {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Theme:")
+                            .small()
+                            .strong()
+                            .color(palette.secondary_text),
+                    );
+                }
                 if let Some(theme) = picked_theme {
                     let ctx = ui.ctx().clone();
                     self.select_theme(&ctx, theme);
+                }
+
+                ui.add_space(2.0);
+                ui.separator();
+                ui.add_space(2.0);
+                let update_phase = self.update_modal.as_ref().map(|m| &m.phase);
+                let update_resp = if matches!(update_phase, Some(UpdatePhase::Installed { .. })) {
+                    ui.add(
+                        egui::Button::new(
+                            RichText::new("Restart...")
+                                .small()
+                                .strong()
+                                .color(palette.play_enabled_text),
+                        )
+                        .fill(palette.play_enabled_bg)
+                        .corner_radius(CornerRadius::same(10)),
+                    )
+                    .on_hover_text("Update installed — click to restart Mandrake Launcher")
+                } else if update_phase.is_some_and(UpdatePhase::is_in_flight_install) {
+                    ui.button(RichText::new("Updating...").small())
+                        .on_hover_text("Mandrake update is in progress")
+                } else if let Some(avail) = self.available_update.as_ref().filter(|o| o.is_newer) {
+                    let tip = format!(
+                        "Mandrake {} is available (installed: v{CURRENT_VERSION}). Click to view release notes and update.",
+                        avail.release.tag_name
+                    );
+                    ui.add(
+                        egui::Button::new(
+                            RichText::new(format!("Update {}", avail.release.tag_name))
+                                .small()
+                                .strong()
+                                .color(palette.selected_badge_text),
+                        )
+                        .fill(palette.selected_badge_bg)
+                        .stroke(Stroke::new(1.0, palette.selected_badge_border))
+                        .corner_radius(CornerRadius::same(10)),
+                    )
+                    .on_hover_text(tip)
+                } else {
+                    ui.button(RichText::new("Update").small())
+                        .on_hover_text("Check GitHub Releases for Mandrake updates")
+                };
+                if update_resp.clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.open_update_modal(Some(&ctx));
                 }
             });
         });
@@ -323,6 +382,56 @@ impl LauncherApp {
                 });
             if dismiss {
                 self.error_notice = None;
+            }
+            ui.add_space(6.0);
+        }
+
+        if let Some(release_tag) = self
+            .visible_update_banner_release()
+            .map(|r| r.tag_name.clone())
+        {
+            let mut dismiss = false;
+            let mut open_update = false;
+            egui::Frame::group(ui.style())
+                .fill(palette.info_banner_bg)
+                .stroke(Stroke::new(1.0, palette.info_banner_border))
+                .inner_margin(Margin::same(8))
+                .corner_radius(CornerRadius::same(6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Mandrake {release_tag} is available (installed: v{CURRENT_VERSION})."
+                            ))
+                            .strong()
+                            .color(palette.info_banner_text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Update...")
+                                            .strong()
+                                            .color(palette.play_enabled_text),
+                                    )
+                                    .fill(palette.play_enabled_bg),
+                                )
+                                .clicked()
+                            {
+                                open_update = true;
+                            }
+                            if ui.button("Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                });
+            if open_update {
+                let ctx = ui.ctx().clone();
+                self.open_update_modal(Some(&ctx));
+            } else if dismiss {
+                self.dismiss_update_banner();
             }
             ui.add_space(6.0);
         }

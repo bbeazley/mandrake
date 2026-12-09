@@ -2,9 +2,9 @@
 
 use crate::fog_config::Game;
 use crate::lighting::projectiles::{
-    BlastLightResolution, DEFAULT_BLAST_COLOR, DEFAULT_PROJECTILE_LIGHTING_CONFIG,
-    DEFAULT_SHOCKWAVE_RADIUS_SCALE, DEFAULT_SHOCKWAVE_STRENGTH, GlowMode, ProjectileLightingConfig,
-    ResolvedBlastLight, SparkStyle,
+    BlastLightResolution, DEFAULT_BLAST_AMBIENT_COLOR, DEFAULT_BLAST_AMBIENT_LIFETIME,
+    DEFAULT_BLAST_COLOR, DEFAULT_PROJECTILE_LIGHTING_CONFIG, DEFAULT_SHOCKWAVE_RADIUS_SCALE,
+    DEFAULT_SHOCKWAVE_STRENGTH, GlowMode, ProjectileLightingConfig, ResolvedBlastLight, SparkStyle,
 };
 use crate::object_sprites::DrawnObject;
 use crate::projectile_local::LocalSurface;
@@ -28,6 +28,7 @@ const BLAST_SPARK_LIFETIME_MIN: f32 = 0.55;
 const BLAST_SPARK_LIFETIME_MAX: f32 = 0.75;
 const BLAST_SPARK_DRAG: f32 = 1.1;
 const BLAST_MAX_LIFETIME: f32 = 0.76;
+pub(crate) const BLAST_AMBIENT_ATTACK_SECONDS: f32 = 0.12;
 const SHOCKWAVE_LIFETIME: f32 = 0.44;
 const ELECTRIC_SPARK_LIFETIME_MIN: f32 = 0.12;
 const ELECTRIC_SPARK_LIFETIME_MAX: f32 = 0.28;
@@ -85,7 +86,19 @@ pub(crate) fn is_fiery_explosion(definition: FourCC, damage_type: i16) -> bool {
         9 => true,
         0 => !matches!(
             &definition.0,
-            b"wiex" | b"wipp" | b"deex" | b"10dd" | b"10wd" | b"10ww"
+            b"wiex"
+                | b"wipp"
+                | b"deex"
+                | b"10dd"
+                | b"10wd"
+                | b"10ww"
+                | b"25st"
+                | b"23st"
+                | b"shrv"
+                | b"shdu"
+                | b"shdr"
+                | b"mylf"
+                | b"mysv"
         ),
         _ => false,
     }
@@ -222,6 +235,9 @@ struct BlastParams {
     shockwave: bool,
     shockwave_radius: Option<f32>,
     shockwave_strength: f32,
+    ambient_darkness: f32,
+    ambient_color: [f32; 3],
+    ambient_lifetime: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -238,7 +254,68 @@ struct TrackedBlast {
     shockwave: bool,
     shockwave_radius: Option<f32>,
     shockwave_strength: f32,
+    ambient_darkness: f32,
+    ambient_color: [f32; 3],
+    ambient_lifetime: f32,
     sparks_spawned: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AmbientPulse {
+    pub(crate) darkness: f32,
+    pub(crate) color: [f32; 3],
+}
+
+pub(crate) fn blast_ambient_envelope(age_seconds: f32, lifetime_seconds: f32) -> f32 {
+    if !age_seconds.is_finite()
+        || !lifetime_seconds.is_finite()
+        || age_seconds <= 0.0
+        || lifetime_seconds <= 0.0
+        || age_seconds >= lifetime_seconds
+    {
+        return 0.0;
+    }
+    let attack_end = BLAST_AMBIENT_ATTACK_SECONDS.min(lifetime_seconds * 0.35);
+    if age_seconds < attack_end {
+        smoothstep_f32(0.0, attack_end, age_seconds)
+    } else {
+        let decay_t = ((age_seconds - attack_end) / (lifetime_seconds - attack_end).max(1.0e-4))
+            .clamp(0.0, 1.0);
+        1.0 - smoothstep_f32(0.0, 1.0, decay_t)
+    }
+}
+
+pub(crate) fn combine_ambient_pulses(
+    pulses: impl IntoIterator<Item = (f32, [f32; 3])>,
+) -> Option<AmbientPulse> {
+    let mut max_darkness = 0.0f32;
+    let mut color_sum = [0.0f32; 3];
+    let mut weight_sum = 0.0f32;
+    for (darkness, color) in pulses {
+        if !darkness.is_finite() || darkness <= 0.0 {
+            continue;
+        }
+        let d = darkness.clamp(0.0, 1.0);
+        if d > max_darkness {
+            max_darkness = d;
+        }
+        let w = d * d;
+        color_sum[0] += color[0] * w;
+        color_sum[1] += color[1] * w;
+        color_sum[2] += color[2] * w;
+        weight_sum += w;
+    }
+    if max_darkness <= 1.0e-4 || weight_sum <= 0.0 {
+        return None;
+    }
+    Some(AmbientPulse {
+        darkness: max_darkness,
+        color: [
+            (color_sum[0] / weight_sum).clamp(0.0, 1.0),
+            (color_sum[1] / weight_sum).clamp(0.0, 1.0),
+            (color_sum[2] / weight_sum).clamp(0.0, 1.0),
+        ],
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,22 +520,38 @@ pub(crate) fn baked_map_darkness(shading: &LandscapeShading) -> f32 {
 }
 
 impl FireLightEnvironment {
+    #[cfg(test)]
     pub(crate) fn from_scene(
         lighting: Option<([f32; 3], bool, f32)>,
         landscape_shading: &LandscapeShading,
     ) -> Self {
+        Self::from_scene_blended(
+            lighting.map(|(tint, enabled, intensity)| {
+                (tint, if enabled { 1.0 } else { 0.0 }, intensity)
+            }),
+            landscape_shading,
+        )
+    }
+
+    pub(crate) fn from_scene_blended(
+        lighting: Option<([f32; 3], f32, f32)>,
+        landscape_shading: &LandscapeShading,
+    ) -> Self {
         let (lighting_darkness, intensity_scale) = match lighting {
-            Some((ambient_tint, true, light_intensity)) => {
+            Some((ambient_tint, blend, light_intensity)) if blend > 0.0 => {
+                let blend = blend.clamp(0.0, 1.0);
+                let eff_ambient = lerp3([1.0, 1.0, 1.0], ambient_tint, blend);
                 let amb_luma =
-                    (ambient_tint[0] * 0.299 + ambient_tint[1] * 0.587 + ambient_tint[2] * 0.114)
+                    (eff_ambient[0] * 0.299 + eff_ambient[1] * 0.587 + eff_ambient[2] * 0.114)
                         .clamp(0.0, 1.0);
                 let l_dark = ((0.96 - amb_luma) / 0.60).clamp(0.0, 1.0);
-                let i_scale = if light_intensity <= 0.0 {
+                let night_i_scale = if light_intensity <= 0.0 {
                     0.0
                 } else {
                     let norm = (light_intensity / 0.70).clamp(0.0, 2.0);
                     (0.45 + 0.55 * norm).clamp(0.70, 1.60)
                 };
+                let i_scale = lerp_f32(1.0, night_i_scale, blend);
                 (l_dark, i_scale)
             }
             _ => (0.0, 1.0),
@@ -543,6 +636,9 @@ fn blast_params_from_spec(
         shockwave: spec.shockwave,
         shockwave_radius: spec.shockwave_radius,
         shockwave_strength: spec.shockwave_strength,
+        ambient_darkness: spec.ambient_darkness,
+        ambient_color: spec.ambient_color,
+        ambient_lifetime: spec.ambient_lifetime,
     }
 }
 
@@ -621,7 +717,10 @@ impl FireFxState {
             if b.shockwave {
                 max_life = max_life.max(SHOCKWAVE_LIFETIME);
             }
-            (0.0..max_life).contains(&age)
+            if b.ambient_darkness > 0.0 {
+                max_life = max_life.max(b.ambient_lifetime);
+            }
+            (-0.04..max_life).contains(&age)
         });
         self.seen_blasts
             .retain(|&(_, tick)| current_tick.saturating_sub(tick) <= SEEN_BLAST_RETENTION_TICKS);
@@ -649,6 +748,9 @@ impl FireFxState {
                     shockwave: false,
                     shockwave_radius: None,
                     shockwave_strength: DEFAULT_SHOCKWAVE_STRENGTH,
+                    ambient_darkness: 0.0,
+                    ambient_color: DEFAULT_BLAST_AMBIENT_COLOR,
+                    ambient_lifetime: DEFAULT_BLAST_AMBIENT_LIFETIME,
                 }),
         }
     }
@@ -681,6 +783,9 @@ impl FireFxState {
             shockwave: params.shockwave,
             shockwave_radius: params.shockwave_radius,
             shockwave_strength: params.shockwave_strength,
+            ambient_darkness: params.ambient_darkness,
+            ambient_color: params.ambient_color,
+            ambient_lifetime: params.ambient_lifetime,
             sparks_spawned: false,
         });
     }
@@ -1406,6 +1511,9 @@ impl FireFxState {
                             shockwave: false,
                             shockwave_radius: None,
                             shockwave_strength: DEFAULT_SHOCKWAVE_STRENGTH,
+                            ambient_darkness: 0.0,
+                            ambient_color: DEFAULT_BLAST_AMBIENT_COLOR,
+                            ambient_lifetime: DEFAULT_BLAST_AMBIENT_LIFETIME,
                         },
                         proj.damage.radius_lower_bound,
                     )
@@ -1433,6 +1541,41 @@ impl FireFxState {
         }
         self.prune(sim.current_tick as f32, sim.current_tick);
     }
+
+    pub(crate) fn sync_and_sample_ambient_pulse(
+        &mut self,
+        sim: &Simulation,
+        mesh_cells: (u16, u16),
+        tick_fraction: i32,
+    ) -> Option<AmbientPulse> {
+        let frac = (tick_fraction as f32 / 65536.0).clamp(0.0, 1.0);
+        let sim_tick_f = if sim.current_tick == 0 {
+            0.0
+        } else {
+            (sim.current_tick - 1) as f32 + frac
+        };
+        if self
+            .last_sim_tick_f
+            .is_some_and(|prev_tick| sim_tick_f + 1.0 < prev_tick)
+        {
+            self.clear_all();
+        }
+        self.sync_active_explosions(sim, mesh_cells);
+        self.prune(sim_tick_f, sim.current_tick);
+        self.last_sim_tick_f = Some(sim_tick_f);
+        self.sample_ambient_pulse_at(sim_tick_f)
+    }
+
+    pub(crate) fn sample_ambient_pulse_at(&self, sim_tick_f: f32) -> Option<AmbientPulse> {
+        combine_ambient_pulses(self.blasts.iter().filter_map(|b| {
+            if b.ambient_darkness <= 0.0 {
+                return None;
+            }
+            let age = (sim_tick_f - b.birth_tick) / 30.0;
+            let env = blast_ambient_envelope(age, b.ambient_lifetime);
+            (env > 0.0).then_some((b.ambient_darkness * env, b.ambient_color))
+        }))
+    }
 }
 
 fn append_blast_lights(
@@ -1445,6 +1588,9 @@ fn append_blast_lights(
     scored_lights: &mut Vec<(f32, PointLight)>,
 ) {
     for blast in blasts {
+        if blast.radius_override == Some(0.0) || blast.intensity_override == Some(0.0) {
+            continue;
+        }
         let age = (sim_tick_f - blast.birth_tick) / 30.0;
         if !(0.0..blast.lifetime).contains(&age) {
             continue;
@@ -1460,10 +1606,10 @@ fn append_blast_lights(
             }
         };
         let base_intensity = match blast.intensity_override {
-            Some(i) => lerp_f32(i * 0.35, i, darkness) * intensity_scale * flash_decay,
+            Some(i) => lerp_f32(i * 0.22, i, darkness) * intensity_scale * flash_decay,
             None => {
                 let day_intensity =
-                    (1.19 + (blast.radius_cells - 2.0).max(0.0) * 0.24).clamp(1.19, 1.85);
+                    (0.65 + (blast.radius_cells - 2.0).max(0.0) * 0.14).clamp(0.65, 1.05);
                 let night_intensity =
                     (4.50 + (blast.radius_cells - 2.0).max(0.0) * 0.80).clamp(4.50, 6.80);
                 lerp_f32(day_intensity, night_intensity, darkness) * intensity_scale * flash_decay
@@ -1484,7 +1630,7 @@ fn append_blast_lights(
         let dx = light.pos[0] - camera_focus[0];
         let dz = light.pos[2] - camera_focus[2];
         let dist = (dx * dx + dz * dz).sqrt();
-        let score = (2.8 * light.color[3] * radius) / (1.0 + dist * 0.07);
+        let score = (2.8 * light.color[3].abs() * radius) / (1.0 + dist * 0.07);
         scored_lights.push((score, light));
     }
 }
@@ -1642,7 +1788,7 @@ pub(crate) fn collect_fire_effects(
         let dx = light.pos[0] - camera_focus[0];
         let dz = light.pos[2] - camera_focus[2];
         let dist = (dx * dx + dz * dz).sqrt();
-        let score = (light.color[3] * radius) / (1.0 + dist * 0.07);
+        let score = (light.color[3].abs() * radius) / (1.0 + dist * 0.07);
         ambient_scored.push((score, light));
     }
 
@@ -1656,7 +1802,7 @@ pub(crate) fn collect_fire_effects(
         let dx = light.pos[0] - camera_focus[0];
         let dz = light.pos[2] - camera_focus[2];
         let dist = (dx * dx + dz * dz).sqrt();
-        let score = (0.95 * light.color[3] * torch_radius) / (1.0 + dist * 0.07);
+        let score = (0.95 * light.color[3].abs() * torch_radius) / (1.0 + dist * 0.07);
         ambient_scored.push((score, light));
     }
 
@@ -2250,6 +2396,7 @@ pub(crate) fn deduplicate_legacy_scene_lights(
                 let dy = legacy.pos[1] - fire.pos[1];
                 let dz = legacy.pos[2] - fire.pos[2];
                 dx * dx + dy * dy + dz * dz <= LEGACY_LIGHT_DEDUP_RADIUS_SQ
+                    && legacy.color[3] * fire.color[3] > 0.0
             })
         })
         .take(remaining_slots)
@@ -3124,6 +3271,99 @@ mod tests {
     }
 
     #[test]
+    fn daytime_blast_intensities_are_toned_down_while_night_is_unchanged() {
+        let mut sim = Simulation::new(0);
+        sim.current_tick = 200;
+        let mesh_cells = (128, 128);
+        sim.combat.explosions.push(dummy_explosion(
+            FourCC(*b"dwbl"),
+            0,
+            199,
+            0,
+            [5120, 5120, 0],
+            1152,
+        ));
+        sim.combat.explosions.push(dummy_explosion(
+            FourCC(*b"alma"),
+            0,
+            199,
+            1,
+            [15360, 5120, 0],
+            1536,
+        ));
+
+        let day_env = FireLightEnvironment {
+            darkness: 0.0,
+            intensity_scale: 1.0,
+        };
+        let night_env = FireLightEnvironment {
+            darkness: 1.0,
+            intensity_scale: 1.0,
+        };
+
+        let mut day_state = FireFxState::default();
+        let day_blasts = collect_blast_lights(
+            &mut day_state,
+            &sim,
+            mesh_cells,
+            [0.0, 0.0, 0.0],
+            0.0,
+            0,
+            day_env,
+        );
+        let mut night_state = FireFxState::default();
+        let night_blasts = collect_blast_lights(
+            &mut night_state,
+            &sim,
+            mesh_cells,
+            [0.0, 0.0, 0.0],
+            0.0,
+            0,
+            night_env,
+        );
+
+        let dwbl_x = 64.0 - (5120.0 / 512.0);
+        let alma_x = 64.0 - (15360.0 / 512.0);
+        let near = |lights: &[PointLight], x: f32| -> PointLight {
+            *lights
+                .iter()
+                .min_by(|a, b| {
+                    (a.pos[0] - x)
+                        .abs()
+                        .partial_cmp(&(b.pos[0] - x).abs())
+                        .unwrap()
+                })
+                .unwrap()
+        };
+
+        let dwbl_day = near(&day_blasts, dwbl_x);
+        let dwbl_night = near(&night_blasts, dwbl_x);
+        assert!(
+            (0.55..=0.90).contains(&dwbl_day.color[3]),
+            "daytime heuristic dwbl blast intensity {}",
+            dwbl_day.color[3]
+        );
+        assert!(
+            dwbl_night.color[3] >= 4.0,
+            "night heuristic dwbl blast intensity {}",
+            dwbl_night.color[3]
+        );
+
+        let alma_day = near(&day_blasts, alma_x);
+        let alma_night = near(&night_blasts, alma_x);
+        assert!(
+            (0.85..=1.20).contains(&alma_day.color[3]),
+            "daytime configured alma blast intensity {}",
+            alma_day.color[3]
+        );
+        assert!(
+            alma_night.color[3] >= 4.0,
+            "night configured alma blast intensity {}",
+            alma_night.color[3]
+        );
+    }
+
+    #[test]
     fn baked_dark_landscape_shading_boosts_darkness_without_lighting_table() {
         let willow = LandscapeShading {
             dark_weight: 229,
@@ -3624,5 +3864,419 @@ mod tests {
         assert_eq!(state.embers.len(), 2);
         assert_eq!(state.embers[1].kind, EmberKind::ArcaneMote);
         assert!(state.embers[1].color[2] > state.embers[1].color[0]);
+    }
+
+    #[test]
+    fn negative_blast_lights_rank_by_abs_magnitude_and_preserve_polarity_on_dedup() {
+        let toml = r#"
+[proj.void]
+color = [1.0, 1.0, 1.0]
+blast_color = [1.0, 1.0, 0.25]
+blast_radius = 15.0
+blast_intensity = -6.0
+blast_lifetime = 0.60
+"#;
+        let (cfg, diags) = ProjectileLightingConfig::with_override(toml, "void_blast.toml");
+        assert_eq!(diags, []);
+
+        let mut sim = Simulation::new(0);
+        sim.current_tick = 102;
+        sim.combat.explosions.push(dummy_explosion(
+            FourCC(*b"void"),
+            0,
+            100,
+            0,
+            [5120, 5120, 0],
+            1536,
+        ));
+
+        let mut state = FireFxState::default();
+        state.set_projectile_lighting(Arc::new(cfg));
+
+        let dim_torches: Vec<PointLight> = (0..20)
+            .map(|i| PointLight {
+                pos: [i as f32 * 3.0, 1.0, 0.0, 8.0],
+                color: [1.0, 0.54, 0.14, 0.35],
+            })
+            .collect();
+
+        let day_fx = collect_fire_effects(
+            &mut state,
+            &[],
+            &[],
+            &sim,
+            (64, 64),
+            &dim_torches,
+            [0.0, 0.0, 0.0],
+            102.0 / 30.0,
+            65536,
+            false,
+            FireLightEnvironment {
+                darkness: 0.0,
+                intensity_scale: 1.0,
+            },
+        );
+        assert_eq!(day_fx.lights.len(), MAX_FIRE_LIGHTS);
+        assert!(
+            day_fx.lights[0].color[3] < -0.5,
+            "strong negative blast must outrank dim torches and keep slot 0: {:?}",
+            day_fx.lights[0]
+        );
+        assert_eq!(day_fx.blast_lights.len(), 1);
+        assert!(day_fx.blast_lights[0].color[3] < -0.5);
+
+        let night_blasts = collect_blast_lights(
+            &mut state,
+            &sim,
+            (64, 64),
+            [0.0, 0.0, 0.0],
+            102.0 / 30.0,
+            65536,
+            FireLightEnvironment {
+                darkness: 1.0,
+                intensity_scale: 1.0,
+            },
+        );
+        assert_eq!(night_blasts.len(), 1);
+        assert!(
+            night_blasts[0].color[3] < -4.0,
+            "night void blast intensity should scale cleanly: {:?}",
+            night_blasts[0]
+        );
+
+        let neg_blast = PointLight {
+            pos: [10.0, 1.0, 10.0, 14.0],
+            color: [1.0, 1.0, 1.0, -5.0],
+        };
+        let pos_overlap = PointLight {
+            pos: [10.5, 1.0, 10.2, 10.0],
+            color: [1.0, 0.55, 0.15, 1.2],
+        };
+        let neg_overlap = PointLight {
+            pos: [10.5, 1.0, 10.2, 10.0],
+            color: [1.0, 1.0, 1.0, -1.2],
+        };
+        let kept = deduplicate_legacy_scene_lights(vec![pos_overlap, neg_overlap], &[neg_blast]);
+        assert_eq!(
+            kept,
+            vec![pos_overlap],
+            "opposite-polarity legacy light must not be deduplicated into negative blast"
+        );
+    }
+
+    #[test]
+    fn blast_ambient_pulse_envelope_overlap_retention_pause_and_rewind() {
+        assert_eq!(blast_ambient_envelope(0.0, 1.6), 0.0);
+        assert_eq!(blast_ambient_envelope(-0.1, 1.6), 0.0);
+        assert_eq!(blast_ambient_envelope(1.6, 1.6), 0.0);
+        assert_eq!(blast_ambient_envelope(2.0, 1.6), 0.0);
+
+        let ramp_mid = blast_ambient_envelope(0.06, 1.6);
+        let peak = blast_ambient_envelope(BLAST_AMBIENT_ATTACK_SECONDS, 1.6);
+        let decay_mid = blast_ambient_envelope(0.86, 1.6);
+        let decay_late = blast_ambient_envelope(1.40, 1.6);
+        assert!(ramp_mid > 0.3 && ramp_mid < 0.7, "ramp_mid={ramp_mid}");
+        assert!((peak - 1.0).abs() < 1e-5, "peak={peak}");
+        assert!(decay_mid > decay_late && decay_late > 0.0);
+
+        let toml = r#"
+[proj.amb1]
+blast_radius = 15.0
+blast_intensity = 4.6
+blast_lifetime = 0.40
+blast_sparks = false
+blast_ambient_darkness = 0.60
+blast_ambient_color = [0.40, 0.48, 0.78]
+blast_ambient_lifetime = 1.60
+
+[proj.amb2]
+blast_radius = 0.0
+blast_ambient_darkness = 0.50
+blast_ambient_color = [0.75, 0.25, 0.30]
+blast_ambient_lifetime = 1.20
+"#;
+        let (cfg, diags) = ProjectileLightingConfig::with_override(toml, "pulse.toml");
+        assert_eq!(diags, []);
+
+        let mut sim = mandrake_sim::Simulation::new(0);
+        sim.current_tick = 100;
+        sim.combat.explosions.push(dummy_explosion(
+            FourCC(*b"amb1"),
+            0,
+            100,
+            0,
+            [5120, 5120, 0],
+            1536,
+        ));
+        let mut state = FireFxState::default();
+        state.set_projectile_lighting(Arc::new(cfg));
+
+        let p0 = state.sync_and_sample_ambient_pulse(&sim, (64, 64), 65536);
+        assert!(p0.is_none(), "at age 0 pulse starts cleanly at 0");
+
+        sim.current_tick = 104;
+        sim.combat.explosions.clear();
+        let p_peak = state
+            .sync_and_sample_ambient_pulse(&sim, (64, 64), 65536)
+            .expect("peak pulse at 0.133s");
+        assert!(p_peak.darkness > 0.55 && p_peak.darkness <= 0.60);
+        assert!((p_peak.color[2] - 0.78).abs() < 1e-4);
+
+        let paused_again = state
+            .sync_and_sample_ambient_pulse(&sim, (64, 64), 65536)
+            .expect("paused pulse stays frozen");
+        assert_eq!(p_peak, paused_again);
+
+        sim.current_tick = 118;
+        let p_mid = state
+            .sync_and_sample_ambient_pulse(&sim, (64, 64), 65536)
+            .expect("blast stays alive past blast_lifetime=0.40s for ambient_lifetime=1.60s");
+        assert!(p_mid.darkness > 0.35);
+        let mid_lights = collect_blast_lights(
+            &mut state,
+            &sim,
+            (64, 64),
+            [0.0, 0.0, 0.0],
+            118.0 / 30.0,
+            65536,
+            FireLightEnvironment {
+                darkness: 0.8,
+                intensity_scale: 1.0,
+            },
+        );
+        assert!(
+            mid_lights.is_empty(),
+            "point flash must expire after blast_lifetime while ambient pulse continues"
+        );
+
+        sim.combat.explosions.push(dummy_explosion(
+            FourCC(*b"amb1"),
+            0,
+            118,
+            1,
+            [5600, 5120, 0],
+            1536,
+        ));
+        sim.current_tick = 122;
+        let p_chain = state
+            .sync_and_sample_ambient_pulse(&sim, (64, 64), 65536)
+            .expect("chain detonation sustains twilight");
+        sim.combat.explosions.clear();
+        assert!(
+            p_chain.darkness > p_mid.darkness && p_chain.darkness <= 0.60,
+            "overlapping chain blast must sustain without exceeding max darkness: {p_chain:?}"
+        );
+
+        sim.combat.explosions.push(dummy_explosion(
+            FourCC(*b"amb2"),
+            0,
+            122,
+            2,
+            [6000, 5120, 0],
+            1536,
+        ));
+        sim.current_tick = 126;
+        let p_blend = state
+            .sync_and_sample_ambient_pulse(&sim, (64, 64), 65536)
+            .expect("mixed-color overlap blends smoothly");
+        sim.combat.explosions.clear();
+        assert!(
+            p_blend.color[0] > 0.40 && p_blend.color[2] < 0.78,
+            "overlapping pulse colors should blend smoothly: {p_blend:?}"
+        );
+        let amb2_only_lights = collect_blast_lights(
+            &mut state,
+            &sim,
+            (64, 64),
+            [0.0, 0.0, 0.0],
+            126.0 / 30.0,
+            65536,
+            FireLightEnvironment {
+                darkness: 0.8,
+                intensity_scale: 1.0,
+            },
+        );
+        assert!(
+            amb2_only_lights.len() == 1,
+            "amb2 with blast_radius=0 must not emit a point light (only amb1 at tick 118 does)"
+        );
+
+        sim.current_tick = 180;
+        assert!(
+            state
+                .sync_and_sample_ambient_pulse(&sim, (64, 64), 65536)
+                .is_none(),
+            "pulse must expire cleanly past ambient_lifetime"
+        );
+
+        sim.current_tick = 122;
+        assert!(
+            state
+                .sync_and_sample_ambient_pulse(&sim, (64, 64), 65536)
+                .is_none(),
+            "rewind must clear tracked blasts and reset pulse"
+        );
+    }
+
+    #[test]
+    fn non_fiery_area_tags_excluded_from_fiery_explosion_heuristic_and_sparks() {
+        let excluded = [
+            b"25st", b"23st", b"shrv", b"shdu", b"shdr", b"mylf", b"mysv", b"wiex", b"wipp",
+            b"deex", b"10dd", b"10wd", b"10ww",
+        ];
+        for tag in excluded {
+            assert!(
+                !is_fiery_explosion(FourCC(*tag), 0),
+                "non-fiery tag {} must be excluded from is_fiery_explosion",
+                FourCC(*tag)
+            );
+        }
+
+        let fiery = [
+            b"dwbl", b"dw02", b"dwsc", b"dwmr", b"maeb", b"wafn", b"24sd", b"25sf", b"25sg",
+            b"25be", b"25aa", b"21he", b"21sp", b"myls", b"myss",
+        ];
+        for tag in fiery {
+            assert!(
+                is_fiery_explosion(FourCC(*tag), 0),
+                "fiery tag {} must match is_fiery_explosion",
+                FourCC(*tag)
+            );
+        }
+        assert!(is_fiery_explosion(FourCC(*b"waro"), 9));
+
+        let mut sim = Simulation::new(0);
+        sim.current_tick = 150;
+        let mut events = Vec::new();
+        for (i, tag) in [
+            b"25st", b"23st", b"shrv", b"shdu", b"shdr", b"mylf", b"mysv",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fourcc = FourCC(*tag);
+            sim.combat.explosions.push(dummy_explosion(
+                fourcc,
+                0,
+                149,
+                i as i16,
+                [5120 + i as i32 * 512, 5120, 0],
+                2560,
+            ));
+            sim.combat.definitions.projectiles.insert(
+                fourcc,
+                mandrake_tag::projectile::ProjectileDefinition {
+                    tag_id: fourcc,
+                    flags: 0,
+                    collection: None,
+                    sequences: [-1; 3],
+                    detonation_group: None,
+                    projectile_14: None,
+                    object: None,
+                    impact_frequency: 0,
+                    flight_sound: None,
+                    rebound_sound: None,
+                    projectile_5c: None,
+                    groups: [None; 3],
+                    damage: mandrake_tag::projectile::DamageDefinition {
+                        damage_type: 0,
+                        flags: DAMAGE_FLAG_AREA | DAMAGE_FLAG_DELAYED_EXPLOSION,
+                        damage_lower_bound: 102,
+                        damage_delta: 0,
+                        radius_lower_bound: 2560,
+                        radius_delta: 0,
+                        word_0c: 0,
+                        word_0e: 0,
+                    },
+                    speed: 0,
+                    speed_delta: 0,
+                    velocity_error: 0,
+                    collision_chance: 0,
+                    lifetime: 0,
+                    lifetime_delta: 0,
+                    countdown: 0,
+                    countdown_delta: 0,
+                    byte_df: 0,
+                    raw: Vec::new(),
+                },
+            );
+            events.push(CombatEvent::ProjectileDetonated {
+                tick: 150,
+                projectile_id: 100 + i as u32,
+                definition: fourcc,
+                owner: 0,
+                hit_unit: None,
+                position: mandrake_math::Vec3Fixed::new(
+                    mandrake_math::Fixed16::from_i32(10 + i as i32),
+                    mandrake_math::Fixed16::from_i32(10),
+                    mandrake_math::Fixed16::from_i32(0),
+                ),
+                group: None,
+            });
+        }
+
+        let mut state = FireFxState::default();
+        state.observe_tick(&sim, &events, (128, 128));
+        let fx = collect_fire_effects(
+            &mut state,
+            &[],
+            &[],
+            &sim,
+            (128, 128),
+            &[],
+            [10.0, 0.0, 10.0],
+            150.0 / 30.0,
+            65536,
+            false,
+            FireLightEnvironment::default(),
+        );
+        assert!(
+            fx.lights.is_empty(),
+            "non-fiery area tags must not emit blast lights: {:?}",
+            fx.lights
+        );
+        assert!(
+            fx.blast_lights.is_empty(),
+            "non-fiery area tags must not emit blast flash lights: {:?}",
+            fx.blast_lights
+        );
+        assert!(
+            fx.embers.is_empty(),
+            "non-fiery area tags must not emit blast sparks: {:?}",
+            fx.embers
+        );
+        assert!(
+            !state.embers.iter().any(|e| e.kind == EmberKind::BlastSpark),
+            "non-fiery area tags must not spawn BlastSpark particles"
+        );
+
+        sim.combat.explosions.clear();
+        sim.current_tick = 152;
+        sim.combat.explosions.push(dummy_explosion(
+            FourCC(*b"25sf"),
+            0,
+            151,
+            0,
+            [5120, 5120, 0],
+            3584,
+        ));
+        let fiery_fx = collect_fire_effects(
+            &mut state,
+            &[],
+            &[],
+            &sim,
+            (128, 128),
+            &[],
+            [10.0, 0.0, 10.0],
+            152.0 / 30.0,
+            65536,
+            false,
+            FireLightEnvironment::default(),
+        );
+        assert_eq!(fiery_fx.lights.len(), 1);
+        assert!(
+            state.embers.iter().any(|e| e.kind == EmberKind::BlastSpark),
+            "genuine fiery explosion 25sf must still spawn BlastSpark particles"
+        );
     }
 }

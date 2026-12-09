@@ -41,7 +41,7 @@ pub(crate) struct ShellGpu {
     pub(crate) device_type: wgpu::DeviceType,
     pub(super) instance: wgpu::Instance,
     pub(super) budget_surface: String,
-    pub(super) renderers: std::cell::OnceCell<Arc<crate::app::gpu::MapRenderers>>,
+    pub(super) renderers: crate::app::gpu::SharedMapRenderers,
     bar_reservation: Option<std::cell::RefCell<BarReservation>>,
 }
 
@@ -240,7 +240,7 @@ impl ShellGpu {
             device_type: info.device_type,
             instance,
             budget_surface,
-            renderers: std::cell::OnceCell::new(),
+            renderers: crate::app::gpu::new_shared_renderers(),
             bar_reservation: bar_reservation.map(std::cell::RefCell::new),
         })
     }

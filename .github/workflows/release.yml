@@ -59,6 +59,42 @@ jobs:
           fi
           echo "ver=${VER}" >> "$GITHUB_OUTPUT"
 
+      - name: Verify Cargo.toml version matches release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          EXPECTED="${{ steps.version.outputs.ver }}"
+          EXPECTED="${EXPECTED#v}"
+          ACTUAL="$(awk '
+            /^[[:space:]]*\[/ {
+              sec = $0
+              gsub(/\r/, "", sec)
+              sub(/^[[:space:]]+/, "", sec)
+              sub(/[[:space:]]*(#.*)?$/, "", sec)
+              in_pkg = (sec == "[workspace.package]")
+              next
+            }
+            in_pkg && /^[[:space:]]*version[[:space:]]*=/ {
+              line = $0
+              gsub(/\r/, "", line)
+              sub(/^[^=]*=[[:space:]]*/, "", line)
+              sub(/[[:space:]]*(#.*)?$/, "", line)
+              sub(/^["\047]/, "", line)
+              sub(/["\047]$/, "", line)
+              print line
+              exit
+            }
+          ' Cargo.toml)"
+          if [[ -z "${ACTUAL}" ]]; then
+            echo "::error::Could not extract [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+          if [[ "${ACTUAL}" != "${EXPECTED}" ]]; then
+            echo "::error::Cargo.toml [workspace.package] version (${ACTUAL}) does not match release tag v${EXPECTED}. Update [workspace.package] version in Cargo.toml and refresh Cargo.lock before tagging."
+            exit 1
+          fi
+          echo "Verified Cargo.toml version matches release tag: ${ACTUAL} == v${EXPECTED}"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

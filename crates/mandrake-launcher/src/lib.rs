@@ -13,6 +13,7 @@ pub mod presets;
 pub mod tfl_sprite_cache;
 pub mod theme;
 pub mod toml_patch;
+pub mod updater;
 pub mod user_dirs;
 pub mod zip_extract;
 
@@ -91,6 +92,7 @@ pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<LauncherCli, 
 }
 
 pub fn run() -> Result<(), String> {
+    updater::cleanup_stale_backups_for_current_exe();
     let cli = parse_cli(std::env::args())?;
     let config_dir = cli
         .config_dir
@@ -113,10 +115,14 @@ pub fn run() -> Result<(), String> {
         options,
         Box::new(move |cc| {
             LauncherApp::configure_style(&cc.egui_ctx);
+            let is_capture = capture_dir.is_some();
             let mut app = LauncherApp::new(config_dir, capture_dir, theme_override);
             app.apply_active_theme(&cc.egui_ctx);
             if let Some(pending_path) = report_crash {
                 app.open_pending_crash_report(&pending_path);
+            }
+            if !is_capture && app.check_updates_on_startup() {
+                app.start_silent_update_check(&cc.egui_ctx);
             }
             Ok(Box::new(app))
         }),

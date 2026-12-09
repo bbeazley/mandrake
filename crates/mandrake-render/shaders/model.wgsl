@@ -146,6 +146,26 @@ fn filtered_model_texel(mode: u32, uv: vec2<f32>, linear: vec4<f32>) -> vec4<f32
     return mix(filtered, linear, clamp((rho - 1.0) / (FILTER_FADE_END - 1.0), 0.0, 1.0));
 }
 
+fn model_apply_night(base: vec3<f32>, light_sum: vec3<f32>, neg_sum: vec3<f32>) -> vec3<f32> {
+    let compressed = light_sum / (vec3<f32>(1.0) + light_sum * 0.22);
+    var out = base * (scene.ambient_tint.rgb + compressed);
+    if (any(neg_sum > vec3<f32>(0.0))) {
+        out = out * exp(-neg_sum * 1.2);
+    }
+    return out;
+}
+
+fn model_apply_day(base: vec3<f32>, bounce: vec3<f32>, neg_sum: vec3<f32>) -> vec3<f32> {
+    let luma = dot(base, vec3<f32>(0.299, 0.587, 0.114));
+    let albedo_response = base * 0.85 + vec3<f32>(luma * 0.15);
+    let added = bounce * albedo_response;
+    var out = base + added / (vec3<f32>(1.0) + added * 0.65);
+    if (any(neg_sum > vec3<f32>(0.0))) {
+        out = out * exp(-neg_sum * 2.4);
+    }
+    return out;
+}
+
 fn shade_model(in: VertexOutput) -> vec4<f32> {
     let sampling = u32(scene.render_params.x);
     var tex_color: vec4<f32>;
@@ -166,8 +186,10 @@ fn shade_model(in: VertexOutput) -> vec4<f32> {
     let c = albedo * model.tint.rgb;
     let l = dot(vec3<f32>(0.4, 0.6, 0.2), c);
     var s = c * model.shade_kpqr.x + alpha * model.shade_kpqr.yzw + l * model.shade_xyz.xyz;
-    if (scene.ambient_tint.a > 0.0) {
+    let ambient_blend = clamp(scene.ambient_tint.a, 0.0, 1.0);
+    if (ambient_blend >= 1.0) {
         var light_sum = vec3<f32>(0.0);
+        var neg_sum = vec3<f32>(0.0);
         let count = min(scene.light_params.x, 16u);
         if (count > 0u) {
             let n_len = length(in.normal);
@@ -192,19 +214,77 @@ fn shade_model(in: VertexOutput) -> vec4<f32> {
                         let atten = (norm_d * norm_d) / (1.0 + 0.045 * d2_eff);
                         let weight = light.color.w * atten;
                         var shadow = 1.0;
-                        if (weight * diff > 0.004) {
+                        if (abs(weight * diff) > 0.004) {
                             shadow = point_light_shadow_visibility(in.world_pos, i, N * 0.08);
                         }
-                        light_sum += light.color.rgb * (weight * diff * shadow);
+                        if (weight >= 0.0) {
+                            light_sum += light.color.rgb * (weight * diff * shadow);
+                        } else {
+                            neg_sum += light.color.rgb * (-weight * diff * shadow);
+                        }
                     }
                 }
             }
         }
-        let compressed = light_sum / (vec3<f32>(1.0) + light_sum * 0.22);
-        s = s * (scene.ambient_tint.rgb + compressed);
+        s = model_apply_night(s, light_sum, neg_sum);
+    } else if (ambient_blend > 0.0) {
+        let count = min(scene.light_params.x, 16u);
+        let day_bounce_enabled = scene.light_params.y != 0u;
+        var light_sum = vec3<f32>(0.0);
+        var night_neg = vec3<f32>(0.0);
+        var bounce = vec3<f32>(0.0);
+        var day_neg = vec3<f32>(0.0);
+        if (count > 0u) {
+            let n_len = length(in.normal);
+            let N = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(n_len, 1.0e-5), n_len > 1.0e-5);
+            for (var i = 0u; i < count; i = i + 1u) {
+                let light = scene.lights[i];
+                let radius = light.pos.w;
+                let to_light = light.pos.xyz - in.world_pos;
+                let d2 = dot(to_light, to_light);
+                let r2 = radius * radius;
+                if (d2 < r2 && radius > 0.0) {
+                    let d = max(sqrt(d2), 0.0001);
+                    let L = to_light / d;
+                    let diff = max(dot(N, L), 0.0);
+                    let norm_d = 1.0 - d / radius;
+                    let norm_d2 = norm_d * norm_d;
+                    let night_weight = light.color.w * (norm_d2 / (1.0 + 0.045 * (d2 + 0.15)));
+                    let day_weight = select(0.0, light.color.w * (norm_d2 / (1.0 + 0.09 * d2)), day_bounce_enabled);
+                    let needs_shadow = (diff > 0.0 && abs(night_weight * diff) > 0.004)
+                        || (day_bounce_enabled && abs(day_weight) > 0.004);
+                    var shadow = 1.0;
+                    if (needs_shadow) {
+                        shadow = point_light_shadow_visibility(in.world_pos, i, N * 0.08);
+                    }
+                    if (diff > 0.0) {
+                        if (night_weight >= 0.0) {
+                            light_sum += light.color.rgb * (night_weight * diff * shadow);
+                        } else {
+                            night_neg += light.color.rgb * (-night_weight * diff * shadow);
+                        }
+                    }
+                    if (day_bounce_enabled) {
+                        let wrap_diff = 0.42 + 0.58 * diff;
+                        if (day_weight >= 0.0) {
+                            bounce += light.color.rgb * (day_weight * wrap_diff * shadow);
+                        } else {
+                            day_neg += light.color.rgb * (-day_weight * wrap_diff * shadow);
+                        }
+                    }
+                }
+            }
+        }
+        let night_lit = model_apply_night(s, light_sum, night_neg);
+        var day_lit = s;
+        if (day_bounce_enabled) {
+            day_lit = model_apply_day(s, bounce, day_neg);
+        }
+        s = mix(day_lit, night_lit, ambient_blend);
     } else if (scene.light_params.y != 0u) {
         let count = min(scene.light_params.x, 16u);
         var bounce = vec3<f32>(0.0);
+        var neg_sum = vec3<f32>(0.0);
         let n_len = length(in.normal);
         let N = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(n_len, 1.0e-5), n_len > 1.0e-5);
         for (var i = 0u; i < count; i = i + 1u) {
@@ -221,16 +301,17 @@ fn shade_model(in: VertexOutput) -> vec4<f32> {
                 let atten = (norm_d * norm_d) / (1.0 + 0.09 * d2);
                 let weight = light.color.w * atten;
                 var shadow = 1.0;
-                if (weight > 0.004) {
+                if (abs(weight) > 0.004) {
                     shadow = point_light_shadow_visibility(in.world_pos, i, N * 0.08);
                 }
-                bounce += light.color.rgb * (weight * wrap_diff * shadow);
+                if (weight >= 0.0) {
+                    bounce += light.color.rgb * (weight * wrap_diff * shadow);
+                } else {
+                    neg_sum += light.color.rgb * (-weight * wrap_diff * shadow);
+                }
             }
         }
-        let luma = dot(s, vec3<f32>(0.299, 0.587, 0.114));
-        let albedo_response = s * 0.85 + vec3<f32>(luma * 0.15);
-        let added = bounce * albedo_response;
-        s = s + added / (vec3<f32>(1.0) + added * 0.65);
+        s = model_apply_day(s, bounce, neg_sum);
     }
     if (scene.fog.a != 0.0 || scene.fog_height.x != 0.0) {
         s = mix(scene.fog.rgb, s, height_fog_factor(in.clip_position, in.world_pos));

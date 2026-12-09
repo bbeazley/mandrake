@@ -87,6 +87,135 @@ pub(super) fn tfl_landscape_detail(
     crate::map_load::load_landscape_detail(&search, &map.mesh)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TflActivePulse {
+    birth_tick: f32,
+    darkness: f32,
+    color: [f32; 3],
+    lifetime: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct TflAmbientPulseState {
+    tracked_projectiles: Vec<(usize, i16, mandrake_common::FourCC)>,
+    detonating_seen: Vec<(usize, i16)>,
+    pulses: Vec<TflActivePulse>,
+    last_tick: Option<u32>,
+    current: Option<crate::fire_fx::AmbientPulse>,
+}
+
+impl TflAmbientPulseState {
+    pub(super) fn clear(&mut self) {
+        self.tracked_projectiles.clear();
+        self.detonating_seen.clear();
+        self.pulses.clear();
+        self.last_tick = None;
+        self.current = None;
+    }
+
+    pub(super) fn update_from_sim(
+        &mut self,
+        sim: &mandrake_tfl_sim::TflSim,
+        tick: u32,
+        fraction: i32,
+        config: &crate::lighting::ProjectileLightingConfig,
+    ) {
+        self.update_from_projectiles(
+            sim.projectiles
+                .iter()
+                .map(|(slot, p)| (slot, p.identifier, p.definition, p.flags)),
+            tick,
+            fraction,
+            config,
+        );
+    }
+
+    pub(super) fn update_from_projectiles(
+        &mut self,
+        projectiles: impl Iterator<Item = (usize, i16, Option<mandrake_common::FourCC>, u16)>,
+        tick: u32,
+        fraction: i32,
+        config: &crate::lighting::ProjectileLightingConfig,
+    ) {
+        if self.last_tick.is_some_and(|prev| tick < prev) {
+            self.clear();
+        }
+        let mut live: Vec<(usize, i16, mandrake_common::FourCC, bool)> = Vec::new();
+        for (slot, id, definition, flags) in projectiles {
+            let Some(def) = definition else {
+                continue;
+            };
+            if let crate::lighting::projectiles::BlastLightResolution::Configured(spec) =
+                config.resolve_blast(mandrake_tag::tfl::Game::Tfl, def)
+                && spec.ambient_darkness > 0.0
+            {
+                live.push((slot, id, def, flags & 1 != 0));
+            }
+        }
+        if self.last_tick.is_some_and(|prev| tick > prev) {
+            for &(slot, id, def) in &self.tracked_projectiles {
+                let still_live = live.iter().any(|&(s, i, _, _)| s == slot && i == id);
+                if !still_live
+                    && let crate::lighting::projectiles::BlastLightResolution::Configured(spec) =
+                        config.resolve_blast(mandrake_tag::tfl::Game::Tfl, def)
+                    && spec.ambient_darkness > 0.0
+                {
+                    self.pulses.push(TflActivePulse {
+                        birth_tick: tick as f32,
+                        darkness: spec.ambient_darkness,
+                        color: spec.ambient_color,
+                        lifetime: spec.ambient_lifetime,
+                    });
+                }
+            }
+        }
+        for &(slot, id, def, detonating) in &live {
+            if detonating
+                && !self.detonating_seen.contains(&(slot, id))
+                && let crate::lighting::projectiles::BlastLightResolution::Configured(spec) =
+                    config.resolve_blast(mandrake_tag::tfl::Game::Tfl, def)
+                && spec.ambient_darkness > 0.0
+            {
+                self.detonating_seen.push((slot, id));
+                self.pulses.push(TflActivePulse {
+                    birth_tick: tick as f32,
+                    darkness: spec.ambient_darkness,
+                    color: spec.ambient_color,
+                    lifetime: spec.ambient_lifetime,
+                });
+            }
+        }
+        self.detonating_seen
+            .retain(|&(slot, id)| live.iter().any(|&(s, i, _, _)| s == slot && i == id));
+        self.tracked_projectiles.clear();
+        for &(slot, id, def, detonating) in &live {
+            if !detonating {
+                self.tracked_projectiles.push((slot, id, def));
+            }
+        }
+        let frac = (fraction as f32 / 65536.0).clamp(0.0, 1.0);
+        let sim_tick_f = if tick == 0 {
+            0.0
+        } else {
+            (tick - 1) as f32 + frac
+        };
+        self.pulses.retain(|p| {
+            let age = (sim_tick_f - p.birth_tick) / 30.0;
+            (-0.04..p.lifetime).contains(&age)
+        });
+        self.current = crate::fire_fx::combine_ambient_pulses(self.pulses.iter().filter_map(|p| {
+            let age = (sim_tick_f - p.birth_tick) / 30.0;
+            let env = crate::fire_fx::blast_ambient_envelope(age, p.lifetime);
+            (env > 0.0).then_some((p.darkness * env, p.color))
+        }));
+        self.last_tick = Some(tick);
+    }
+
+    pub(super) fn active_pulse(&self) -> Option<crate::fire_fx::AmbientPulse> {
+        self.current
+    }
+}
+
 pub(crate) struct TflLook {
     pub(super) view: ViewSettings,
     pub(super) fog: Option<crate::fog::MapFog>,
@@ -99,6 +228,7 @@ pub(crate) struct TflLook {
     pub(super) water: Option<mandrake_view::water::WaterSettings>,
     pub(super) fog_seconds_override: Option<f32>,
     pub(super) point_shadows: bool,
+    pub(super) ambient_pulse: TflAmbientPulseState,
 }
 
 pub(super) fn tfl_fire_enhanced_warning(fire: crate::args::Fire) -> Option<&'static str> {
@@ -135,16 +265,17 @@ impl TflLook {
                 }
             })
             .filter(crate::fog::MapFog::has_height_fog);
+        let plugins_dir = crate::lighting::projectiles::tfl_plugins_dir(args);
         let lighting = extras.lighting.then(|| {
-            let config = if headless && args.conf.is_none() {
-                crate::lighting::LightingConfig::defaults()
-            } else {
-                let (config, _, diagnostics) = crate::lighting::load_native(args.conf.as_deref());
-                for d in &diagnostics {
-                    eprintln!("lighting: {d}");
-                }
-                config
-            };
+            let (config, _, diagnostics) = crate::lighting::load_native_with_plugins(
+                args.conf.as_deref(),
+                headless,
+                Some(&plugins_dir),
+                &args.plugin,
+            );
+            for d in &diagnostics {
+                eprintln!("lighting: {d}");
+            }
             let mut resolved = crate::lighting::resolve_lighting_in(
                 mandrake_tag::tfl::Game::Tfl,
                 crate::args::Lighting::On,
@@ -182,7 +313,6 @@ impl TflLook {
             || view.fire == crate::args::Fire::Enhanced
             || args.conf.is_some()
         {
-            let plugins_dir = crate::lighting::projectiles::tfl_plugins_dir(args);
             let (cfg, _, diags) = crate::lighting::ProjectileLightingConfig::load_native(
                 args.conf.as_deref(),
                 headless,
@@ -209,6 +339,7 @@ impl TflLook {
             water,
             fog_seconds_override: None,
             point_shadows,
+            ambient_pulse: TflAmbientPulseState::default(),
         }
     }
 
@@ -231,6 +362,30 @@ impl TflLook {
     pub(super) fn daytime_bounce_enabled(&self) -> bool {
         self.lit().is_none()
             && (self.view.extras.lighting || self.view.fire == crate::args::Fire::Enhanced)
+    }
+
+    pub(super) fn update_ambient_pulse(
+        &mut self,
+        replay: Option<&crate::tfl_game::TflReplay>,
+        fraction: i32,
+    ) {
+        if self.lit().is_none() && !self.daytime_bounce_enabled() {
+            self.ambient_pulse.clear();
+            return;
+        }
+        let Some(r) = replay else {
+            self.ambient_pulse.clear();
+            return;
+        };
+        let Some(sim) = r.sim() else {
+            return;
+        };
+        self.ambient_pulse
+            .update_from_sim(sim, r.tick(), fraction, &self.projectile_lighting);
+    }
+
+    pub(super) fn active_ambient_pulse(&self) -> Option<crate::fire_fx::AmbientPulse> {
+        self.ambient_pulse.active_pulse()
     }
 
     pub(crate) fn night_brightness(&self) -> Option<i16> {
@@ -268,6 +423,7 @@ impl TflLook {
             water: None,
             fog_seconds_override: None,
             point_shadows: false,
+            ambient_pulse: TflAmbientPulseState::default(),
         }
     }
 
@@ -284,16 +440,34 @@ impl TflLook {
         &'a self,
         lights: &'a [mandrake_render::PointLight],
     ) -> WorldLook<'a> {
+        let pulse = self.ambient_pulse.active_pulse();
         let (lighting, fire_lights) = match self.lit() {
-            Some(l) => (
-                Some(SceneLighting {
-                    ambient_tint: l.ambient_tint,
-                    enabled: true,
-                    lights,
-                }),
-                &[][..],
-            ),
-            None if self.daytime_bounce_enabled() => (None, lights),
+            Some(l) => {
+                let resolved = crate::lighting::apply_ambient_pulse(l.ambient_tint, true, pulse);
+                (
+                    Some(SceneLighting {
+                        ambient_tint: resolved.ambient_tint,
+                        ambient_blend: resolved.ambient_blend,
+                        lights,
+                    }),
+                    &[][..],
+                )
+            }
+            None if self.daytime_bounce_enabled() => match pulse {
+                Some(p) => {
+                    let resolved =
+                        crate::lighting::apply_ambient_pulse([1.0, 1.0, 1.0], false, Some(p));
+                    (
+                        Some(SceneLighting {
+                            ambient_tint: resolved.ambient_tint,
+                            ambient_blend: resolved.ambient_blend,
+                            lights: &[][..],
+                        }),
+                        lights,
+                    )
+                }
+                None => (None, lights),
+            },
             None => (None, &[][..]),
         };
         WorldLook {

@@ -809,6 +809,37 @@ impl Drop for OwnedSlot {
     }
 }
 
+const MAX_UA_LOG_CHARS: usize = 200;
+
+fn sanitize_user_agent(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return "-".to_string();
+    };
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if c == '"' { '\'' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated: String = collapsed.chars().take(MAX_UA_LOG_CHARS).collect();
+    if truncated.is_empty() {
+        "-".to_string()
+    } else {
+        truncated
+    }
+}
+
+fn user_agent_log_suffix(req: &Request) -> String {
+    let base_path = req.path.split('?').next().unwrap_or("");
+    if !matches!(
+        base_path,
+        "/" | "/index.html" | "/launch" | "/needs" | "/launch-error"
+    ) {
+        return String::new();
+    }
+    format!(" ua=\"{}\"", sanitize_user_agent(req.header("user-agent")))
+}
+
 fn serve(config: &ProxyConfig, mut s: TcpStream, limits: &Limits, id: u64) {
     let peer = s.peer_addr().ok();
     let _ = s.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
@@ -824,13 +855,14 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, limits: &Limits, id: u64) {
         }
     };
     let forwarded = req.header("x-forwarded-for").unwrap_or("-").to_string();
+    let ua = user_agent_log_suffix(&req);
     let (target, response) = match answer(config, &req, limits.sessions.load(Ordering::SeqCst)) {
         Answer::Plain(r) => {
             let _ = s.write_all(&r);
             let status = String::from_utf8_lossy(&r[9..r.len().min(12)]).into_owned();
             if req.path != "/healthz" {
                 info!(
-                    "proxy #{id} {peer:?} ({forwarded}): {} {} -> {status}",
+                    "proxy #{id} {peer:?} ({forwarded}): {} {} -> {status}{ua}",
                     req.method, req.path
                 );
             }
@@ -907,11 +939,11 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, limits: &Limits, id: u64) {
             let _ = s.shutdown(Shutdown::Write);
             match sent {
                 Ok(()) => info!(
-                    "site #{id} {peer:?} ({forwarded}): {} {} -> {status}",
+                    "site #{id} {peer:?} ({forwarded}): {} {} -> {status}{ua}",
                     req.method, req.path
                 ),
                 Err(e) => info!(
-                    "site #{id} {peer:?} ({forwarded}): {} {} -> {status}, cut: {e}",
+                    "site #{id} {peer:?} ({forwarded}): {} {} -> {status}{ua}, cut: {e}",
                     req.method, req.path
                 ),
             }
@@ -1700,5 +1732,75 @@ mod tests {
         }
         assert!(got_200, "Reply::File slot must release once transfer ends");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn user_agent_log_suffix_only_on_landing_and_beacon_paths() {
+        let make_req = |method: &str, path: &str, ua: Option<&str>| Request {
+            method: method.to_string(),
+            path: path.to_string(),
+            headers: ua
+                .map(|v| vec![("user-agent".to_string(), v.to_string())])
+                .unwrap_or_default(),
+        };
+
+        let sample = "Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0.0.0";
+        for path in [
+            "/",
+            "/?game=tfl",
+            "/index.html",
+            "/launch?preset=retro-modern&name=Alric",
+            "/needs?reason=no-webgpu",
+            "/launch-error?stage=start",
+        ] {
+            let suffix = user_agent_log_suffix(&make_req("GET", path, Some(sample)));
+            assert_eq!(suffix, format!(" ua=\"{sample}\""), "path={path}");
+        }
+
+        for path in [
+            "/client.js",
+            "/game/tags/small%20install",
+            "/favicon.ico",
+            "/healthz",
+        ] {
+            let suffix = user_agent_log_suffix(&make_req("GET", path, Some(sample)));
+            assert_eq!(suffix, "", "path={path}");
+        }
+    }
+
+    #[test]
+    fn user_agent_log_suffix_sanitizes_and_truncates() {
+        let make_req = |ua: Option<&str>| Request {
+            method: "POST".to_string(),
+            path: "/launch?preset=modernretro&name=Alric".to_string(),
+            headers: ua
+                .map(|v| vec![("user-agent".to_string(), v.to_string())])
+                .unwrap_or_default(),
+        };
+
+        assert_eq!(user_agent_log_suffix(&make_req(None)), " ua=\"-\"");
+        assert_eq!(user_agent_log_suffix(&make_req(Some(""))), " ua=\"-\"");
+        assert_eq!(
+            user_agent_log_suffix(&make_req(Some("  \r\n\t\x1b  "))),
+            " ua=\"-\""
+        );
+
+        let dirty = "Mozilla/5.0\r\nInjected\x1b[31m\x00  \"Quoted\"   Browser\u{0085}End";
+        assert_eq!(
+            user_agent_log_suffix(&make_req(Some(dirty))),
+            " ua=\"Mozilla/5.0Injected[31m 'Quoted' BrowserEnd\""
+        );
+
+        let long_ascii = "a".repeat(250);
+        assert_eq!(
+            user_agent_log_suffix(&make_req(Some(&long_ascii))),
+            format!(" ua=\"{}\"", "a".repeat(200))
+        );
+
+        let long_unicode = "é".repeat(205);
+        assert_eq!(
+            user_agent_log_suffix(&make_req(Some(&long_unicode))),
+            format!(" ua=\"{}\"", "é".repeat(200))
+        );
     }
 }

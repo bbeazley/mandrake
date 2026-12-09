@@ -670,11 +670,35 @@ fn start_level_of(
     );
     check_cancelled(progress)?;
     {
-        let archives: Vec<&TagArchive> = large_archive
-            .iter()
-            .chain(std::iter::once(&archive))
-            .collect();
-        let archetypes: Vec<FourCC> = game.sim.units.values().map(|u| u.archetype).collect();
+        let opened = scenery::open_engine_tag_files(&args.archive, &film_plugins, metaserver);
+        let archives: Vec<&TagArchive> = if opened.is_empty() {
+            large_archive
+                .iter()
+                .chain(std::iter::once(&archive))
+                .collect()
+        } else {
+            opened.iter().collect()
+        };
+        let mut archetypes: Vec<FourCC> = Vec::new();
+        let mut push_archetype = |tag: FourCC| {
+            if !archetypes.contains(&tag) {
+                archetypes.push(tag);
+            }
+        };
+        for u in game.sim.units.values() {
+            push_archetype(u.archetype);
+        }
+        if let Some(monsters) = game.monsters.as_deref() {
+            for m in monsters {
+                let unit = game.sim.engine.combat(m.index).unit.0;
+                if unit != 0 {
+                    push_archetype(FourCC::new(unit.to_be_bytes()));
+                }
+            }
+        }
+        for palette in mesh_tag.palettes.iter().filter(|p| p.marker_type == 3) {
+            push_archetype(palette.tag_id);
+        }
         let defs = mandrake_sim::CombatDefinitions::load(&archives, archetypes);
         info!(
             "Combat definitions: {} unit archetype(s), {} projectile(s), {} projectile group(s)",

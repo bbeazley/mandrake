@@ -57,11 +57,11 @@ pub enum ObjectSight {
 }
 
 impl ObjectSight {
-    pub(crate) fn rule(self, flags: u32, bits: u8, explored: bool) -> Option<bool> {
+    pub(crate) fn rule(self, flags: u32, bits: u8) -> Option<bool> {
         match self {
             Self::All => Some(true),
             Self::Tfl => {
-                if flags & 0x200 != 0 || !explored {
+                if flags & 0x200 != 0 {
                     return None;
                 }
                 if flags & 0x100 != 0 && flags & 0x400_0000 == 0 {

@@ -153,7 +153,7 @@ impl<L: Layer> Layered<L> {
         (Self { user, ..self }, diags)
     }
 
-    fn key(game: Game, mesh_tag: &str) -> String {
+    pub(crate) fn key(game: Game, mesh_tag: &str) -> String {
         if L::LOWERCASE_TAGS {
             map_key(game, &mesh_tag.to_ascii_lowercase())
         } else {
@@ -279,14 +279,14 @@ pub(crate) fn parse<L: Layer>(text: &str, source: &str) -> (LayeredFile<L>, Vec<
     (file, diags)
 }
 
-fn parse_maps<L: Layer>(
+pub(crate) fn parse_map_tables<L: Layer>(
     maps: &dyn toml_edit::TableLike,
+    section: &str,
     game: Game,
-    file: &mut LayeredFile<L>,
+    out: &mut BTreeMap<String, L>,
     line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
     report: &mut dyn FnMut(Option<usize>, String),
 ) {
-    let section = section(game);
     for (tag, item) in maps.iter() {
         let at = line(maps, tag);
         let Some(table) = item.as_table_like() else {
@@ -301,6 +301,18 @@ fn parse_maps<L: Layer>(
             continue;
         }
         let layer = parse_layer(table, &format!("[{section}.{tag}]"), line, report);
-        file.maps.insert(Layered::<L>::key(game, tag), layer);
+        out.entry(Layered::<L>::key(game, tag))
+            .or_default()
+            .apply(&layer);
     }
+}
+
+fn parse_maps<L: Layer>(
+    maps: &dyn toml_edit::TableLike,
+    game: Game,
+    file: &mut LayeredFile<L>,
+    line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
+    report: &mut dyn FnMut(Option<usize>, String),
+) {
+    parse_map_tables(maps, section(game), game, &mut file.maps, line, report);
 }

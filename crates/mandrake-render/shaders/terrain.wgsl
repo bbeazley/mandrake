@@ -149,6 +149,26 @@ fn lit_and_fogged(color_in: vec3<f32>, clip_position: vec4<f32>, world_pos: vec3
     return lit_and_fogged_at(color_in, clip_position, world_pos, world_pos);
 }
 
+fn terrain_apply_night(base: vec3<f32>, light_sum: vec3<f32>, neg_sum: vec3<f32>) -> vec3<f32> {
+    let compressed = light_sum / (vec3<f32>(1.0) + light_sum * 0.22);
+    var out = base * (scene.ambient_tint.rgb + compressed);
+    if (any(neg_sum > vec3<f32>(0.0))) {
+        out = out * exp(-neg_sum * 1.2);
+    }
+    return out;
+}
+
+fn terrain_apply_day(base: vec3<f32>, bounce: vec3<f32>, neg_sum: vec3<f32>) -> vec3<f32> {
+    let luma = dot(base, vec3<f32>(0.299, 0.587, 0.114));
+    let albedo_response = base * 0.85 + vec3<f32>(luma * 0.15);
+    let added = bounce * albedo_response;
+    var out = clamp(base + added / (vec3<f32>(1.0) + added * 0.65), vec3<f32>(0.0), vec3<f32>(1.0));
+    if (any(neg_sum > vec3<f32>(0.0))) {
+        out = out * exp(-neg_sum * 2.4);
+    }
+    return out;
+}
+
 fn lit_and_fogged_at(
     color_in: vec3<f32>,
     clip_position: vec4<f32>,
@@ -156,8 +176,10 @@ fn lit_and_fogged_at(
     fog_pos: vec3<f32>,
 ) -> vec4<f32> {
     var color = color_in;
-    if (scene.ambient_tint.a > 0.0) {
+    let ambient_blend = clamp(scene.ambient_tint.a, 0.0, 1.0);
+    if (ambient_blend >= 1.0) {
         var light_sum = vec3<f32>(0.0);
+        var neg_sum = vec3<f32>(0.0);
         let count = min(scene.light_params.x, 16u);
         if (count > 0u) {
             for (var i = 0u; i < count; i = i + 1u) {
@@ -174,18 +196,68 @@ fn lit_and_fogged_at(
                     let atten = (norm_d * norm_d) / (1.0 + 0.045 * d2_eff);
                     let weight = light.color.w * atten;
                     var shadow = 1.0;
-                    if (weight > 0.004) {
+                    if (abs(weight) > 0.004) {
                         shadow = point_light_shadow_visibility(world_pos, i, vec3<f32>(0.0, 0.05, 0.0));
                     }
-                    light_sum += light.color.rgb * (weight * shadow);
+                    if (weight >= 0.0) {
+                        light_sum += light.color.rgb * (weight * shadow);
+                    } else {
+                        neg_sum += light.color.rgb * (-weight * shadow);
+                    }
                 }
             }
         }
-        let compressed = light_sum / (vec3<f32>(1.0) + light_sum * 0.22);
-        color = color * (scene.ambient_tint.rgb + compressed);
+        color = terrain_apply_night(color, light_sum, neg_sum);
+    } else if (ambient_blend > 0.0) {
+        let count = min(scene.light_params.x, 16u);
+        let day_bounce_enabled = scene.light_params.y != 0u;
+        var light_sum = vec3<f32>(0.0);
+        var night_neg = vec3<f32>(0.0);
+        var bounce = vec3<f32>(0.0);
+        var day_neg = vec3<f32>(0.0);
+        if (count > 0u) {
+            for (var i = 0u; i < count; i = i + 1u) {
+                let light = scene.lights[i];
+                let light_pos = light.pos.xyz;
+                let radius = light.pos.w;
+                let delta = light_pos - world_pos;
+                let d2 = dot(delta, delta);
+                let r2 = radius * radius;
+                if (d2 < r2 && radius > 0.0) {
+                    let d = sqrt(d2);
+                    let norm_d = 1.0 - d / radius;
+                    let norm_d2 = norm_d * norm_d;
+                    let night_weight = light.color.w * (norm_d2 / (1.0 + 0.045 * (d2 + 0.15)));
+                    let day_weight = select(0.0, light.color.w * (norm_d2 / (1.0 + 0.09 * d2)), day_bounce_enabled);
+                    var shadow = 1.0;
+                    if (max(abs(night_weight), abs(day_weight)) > 0.004) {
+                        shadow = point_light_shadow_visibility(world_pos, i, vec3<f32>(0.0, 0.05, 0.0));
+                    }
+                    if (night_weight >= 0.0) {
+                        light_sum += light.color.rgb * (night_weight * shadow);
+                    } else {
+                        night_neg += light.color.rgb * (-night_weight * shadow);
+                    }
+                    if (day_bounce_enabled) {
+                        if (day_weight >= 0.0) {
+                            bounce += light.color.rgb * (day_weight * shadow);
+                        } else {
+                            day_neg += light.color.rgb * (-day_weight * shadow);
+                        }
+                    }
+                }
+            }
+        }
+        let night_lit = terrain_apply_night(color, light_sum, night_neg);
+        var day_lit = color;
+        if (day_bounce_enabled) {
+            day_lit = terrain_apply_day(color, bounce, day_neg);
+        }
+        color = mix(day_lit, night_lit, ambient_blend);
     } else if (scene.light_params.y != 0u) {
         let count = min(scene.light_params.x, 16u);
         var bounce = vec3<f32>(0.0);
+        var neg_sum = vec3<f32>(0.0);
         for (var i = 0u; i < count; i = i + 1u) {
             let light = scene.lights[i];
             let radius = light.pos.w;
@@ -198,21 +270,22 @@ fn lit_and_fogged_at(
                 let atten = (norm_d * norm_d) / (1.0 + 0.09 * d2);
                 let weight = light.color.w * atten;
                 var shadow = 1.0;
-                if (weight > 0.004) {
+                if (abs(weight) > 0.004) {
                     shadow = point_light_shadow_visibility(world_pos, i, vec3<f32>(0.0, 0.05, 0.0));
                 }
-                bounce += light.color.rgb * (weight * shadow);
+                if (weight >= 0.0) {
+                    bounce += light.color.rgb * (weight * shadow);
+                } else {
+                    neg_sum += light.color.rgb * (-weight * shadow);
+                }
             }
         }
-        let luma = dot(color, vec3<f32>(0.299, 0.587, 0.114));
-        let albedo_response = color * 0.85 + vec3<f32>(luma * 0.15);
-        let added = bounce * albedo_response;
-        color = clamp(color + added / (vec3<f32>(1.0) + added * 0.65), vec3<f32>(0.0), vec3<f32>(1.0));
+        color = terrain_apply_day(color, bounce, neg_sum);
     }
     if (scene.fog.a != 0.0 || scene.fog_height.x != 0.0) {
         color = mix(scene.fog.rgb, color, height_fog_factor(clip_position, fog_pos));
     }
-    return vec4<f32>(srgb_to_linear(color), 1.0);
+    return vec4<f32>(srgb_to_linear(max(color, vec3<f32>(0.0))), 1.0);
 }
 
 @group(2) @binding(0)

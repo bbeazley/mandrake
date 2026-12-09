@@ -184,7 +184,7 @@ fn log_movement(sim: &Simulation, load: &mandrake_sim::MovementLoad) {
     }
 }
 
-fn open_engine_tag_files(
+pub(crate) fn open_engine_tag_files(
     archive_path: &Path,
     plugins: &[&str],
     metaserver: Option<&str>,

@@ -701,3 +701,89 @@ fn tfl_daytime_bounce_upload_sets_light_params_y_and_preserves_off_zero_lights()
     assert_eq!(u_night.ambient_tint[3], 1.0);
     assert_eq!(u_night.light_params, [1, 0, 0, 0]);
 }
+
+#[test]
+fn tfl_ambient_pulse_blends_daytime_deepens_night_and_ignores_lighting_off() {
+    let camera = Camera::default();
+    let blast_light = mandrake_render::PointLight {
+        pos: [10.0, 1.0, 10.0, 15.0],
+        color: [0.48, 0.82, 1.0, 3.8],
+    };
+    let avma = [(0usize, 7i16, Some(mandrake_common::FourCC(*b"avma")), 0u16)];
+
+    let mut day_look = TflLook::tfl_1_5();
+    day_look.view.extras.lighting = true;
+    day_look.ambient_pulse.update_from_projectiles(
+        avma.into_iter(),
+        10,
+        65536,
+        &day_look.projectile_lighting,
+    );
+    assert!(day_look.active_ambient_pulse().is_none());
+
+    day_look.ambient_pulse.update_from_projectiles(
+        std::iter::empty(),
+        11,
+        65536,
+        &day_look.projectile_lighting,
+    );
+    day_look.ambient_pulse.update_from_projectiles(
+        std::iter::empty(),
+        15,
+        65536,
+        &day_look.projectile_lighting,
+    );
+    let pulse = day_look
+        .active_ambient_pulse()
+        .expect("TFL avma detonation must trigger ambient pulse");
+    assert!(pulse.darkness > 0.5);
+
+    let u_day_pulse = crate::render_passes::world_uniforms(
+        &camera,
+        (1024, 768),
+        &day_look.world_look(&[blast_light]),
+    );
+    assert!(u_day_pulse.ambient_tint[3] > 0.5 && u_day_pulse.ambient_tint[3] < 1.0);
+    assert_eq!(u_day_pulse.light_params, [1, 1, 0, 0]);
+
+    let mut off_look = TflLook::tfl_1_5();
+    off_look.ambient_pulse = day_look.ambient_pulse.clone();
+    let u_off = crate::render_passes::world_uniforms(
+        &camera,
+        (1024, 768),
+        &off_look.world_look(&[blast_light]),
+    );
+    assert_eq!(u_off.ambient_tint[3], 0.0);
+    assert_eq!(u_off.light_params, [0, 0, 0, 0]);
+
+    let mut night_look = TflLook::tfl_1_5();
+    night_look.view.extras.lighting = true;
+    let base_night = [0.46, 0.55, 0.72];
+    night_look.lighting = Some(crate::lighting::MapLighting {
+        enabled: true,
+        ambient_tint: base_night,
+        base_ambient_tint: base_night,
+        ..Default::default()
+    });
+    night_look.ambient_pulse = day_look.ambient_pulse.clone();
+    let u_night = crate::render_passes::world_uniforms(
+        &camera,
+        (1024, 768),
+        &night_look.world_look(&[blast_light]),
+    );
+    assert_eq!(u_night.ambient_tint[3], 1.0);
+    for c in 0..3 {
+        assert!(u_night.ambient_tint[c] <= base_night[c]);
+    }
+
+    day_look.ambient_pulse.update_from_projectiles(
+        std::iter::empty(),
+        5,
+        65536,
+        &day_look.projectile_lighting,
+    );
+    assert!(
+        day_look.active_ambient_pulse().is_none(),
+        "rewind must reset TFL ambient pulse"
+    );
+}

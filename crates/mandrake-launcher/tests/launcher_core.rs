@@ -425,6 +425,8 @@ fn launcher_state_and_binary_resolution_and_user_dirs() {
         extra_args: "--mesh 03di".to_owned(),
         theme: LauncherTheme::Light,
         report_url: None,
+        check_updates_on_startup: true,
+        dismissed_update_tag: None,
     };
     state.save(&dir).expect("save launcher.toml");
     let loaded = LauncherState::load(&dir);
@@ -1318,6 +1320,54 @@ fn launcher_state_theme_parse_save_round_trip_and_fallback() {
         let loaded = LauncherState::load(&dir);
         assert_eq!(loaded.theme, theme);
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn launcher_state_update_check_and_dismissed_tag_round_trip() {
+    let dir = temp_dir("update-prefs-state");
+
+    let defaults = LauncherState::default();
+    assert!(defaults.check_updates_on_startup);
+    assert_eq!(defaults.dismissed_update_tag, None);
+
+    let legacy = LauncherState::parse(
+        "[launcher]\ngame = \"soulblighter\"\npreset = \"shipped:modern-retro\"\n",
+    );
+    assert!(legacy.check_updates_on_startup);
+    assert_eq!(legacy.dismissed_update_tag, None);
+
+    let parsed = LauncherState::parse(
+        "[launcher]\ncheck_updates_on_startup = false\ndismissed_update_tag = \"  v0.2.0  \"\n",
+    );
+    assert!(!parsed.check_updates_on_startup);
+    assert_eq!(parsed.dismissed_update_tag.as_deref(), Some("v0.2.0"));
+
+    let blank_tag = LauncherState::parse("[launcher]\ndismissed_update_tag = \"   \"\n");
+    assert!(blank_tag.check_updates_on_startup);
+    assert_eq!(blank_tag.dismissed_update_tag, None);
+
+    let saved = LauncherState {
+        check_updates_on_startup: false,
+        dismissed_update_tag: Some("v0.2.0".to_owned()),
+        ..LauncherState::default()
+    };
+    saved.save(&dir).expect("save update state");
+    let loaded = LauncherState::load(&dir);
+    assert_eq!(loaded, saved);
+
+    let cleared = LauncherState {
+        check_updates_on_startup: true,
+        dismissed_update_tag: None,
+        ..saved
+    };
+    cleared.save(&dir).expect("save cleared update state");
+    let reloaded = LauncherState::load(&dir);
+    assert_eq!(reloaded, cleared);
+    let raw = std::fs::read_to_string(dir.join("launcher.toml")).expect("read launcher.toml");
+    assert!(raw.contains("check_updates_on_startup = true"));
+    assert!(!raw.contains("dismissed_update_tag"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

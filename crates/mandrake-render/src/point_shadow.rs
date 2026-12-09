@@ -410,7 +410,7 @@ pub fn select_shadowed_lights(
                 || !light.pos[1].is_finite()
                 || !light.pos[2].is_finite()
                 || radius <= POINT_SHADOW_Z_NEAR + 0.08
-                || intensity <= 0.0
+                || intensity == 0.0
                 || max_rgb <= 0.0
             {
                 return None;
@@ -419,7 +419,7 @@ pub fn select_shadowed_lights(
             let dy = light.pos[1] - camera_target[1];
             let dz = light.pos[2] - camera_target[2];
             let dist_sq = dx * dx + dy * dy + dz * dz;
-            let score = (intensity * radius) / (1.0 + 0.015 * dist_sq);
+            let score = (intensity.abs() * radius) / (1.0 + 0.015 * dist_sq);
             Some((idx, score))
         })
         .collect();
@@ -2045,5 +2045,39 @@ mod tests {
             BILLBOARD_FLAG_LIGHTNING_GLOW & BILLBOARD_SHADOW_SKIP_MASK,
             0
         );
+    }
+
+    #[test]
+    fn select_shadowed_lights_includes_negative_lights_ranked_by_abs_intensity() {
+        let target = [0.0, 0.0, 0.0];
+        let lights = [
+            PointLight {
+                pos: [2.0, 1.5, 0.0, 10.0],
+                color: [1.0, 0.6, 0.2, 1.0],
+            },
+            PointLight {
+                pos: [2.0, 1.5, 5.0, 12.0],
+                color: [1.0, 1.0, 1.0, -5.0],
+            },
+            PointLight {
+                pos: [1.0, 1.5, 0.0, 12.0],
+                color: [1.0, 1.0, 1.0, 0.0],
+            },
+            PointLight {
+                pos: [1.0, 1.5, 2.0, 12.0],
+                color: [1.0, 1.0, 1.0, f32::NEG_INFINITY],
+            },
+        ];
+        let res = select_shadowed_lights(&lights, target, MAX_SHADOWED_POINT_LIGHTS, |_, _| 0.0);
+        assert_eq!(res.count, 2);
+        assert_eq!(
+            res.selected[0].light_index, 1,
+            "strong negative light must outrank weaker positive light"
+        );
+        assert_eq!(res.selected[1].light_index, 0);
+        assert_eq!(res.uniforms.slot_for_light(1), Some(0));
+        assert_eq!(res.uniforms.slot_for_light(0), Some(1));
+        assert_eq!(res.uniforms.slot_for_light(2), None);
+        assert_eq!(res.uniforms.slot_for_light(3), None);
     }
 }

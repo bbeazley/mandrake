@@ -27,7 +27,9 @@ Quick Start
      arguments; passing any CLI flags launches ./mandrake directly)
 
    The launcher lets you pick your Myth II / TFL / Myth III data folders,
-   choose or customize visual and control presets, and click Play.
+   choose or customize visual and control presets, and click Play. It can also
+   check for and install new Mandrake releases automatically via the Update
+   button or startup notification.
 
    To open the Myth III map and tag editor (Mandrake Ballistic), launch
    mandrake-ballistic.exe (Windows), Mandrake Ballistic.app (macOS), or

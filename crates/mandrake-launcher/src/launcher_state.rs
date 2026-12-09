@@ -18,6 +18,8 @@ pub struct LauncherState {
     pub extra_args: String,
     pub theme: LauncherTheme,
     pub report_url: Option<String>,
+    pub check_updates_on_startup: bool,
+    pub dismissed_update_tag: Option<String>,
 }
 
 impl Default for LauncherState {
@@ -31,6 +33,8 @@ impl Default for LauncherState {
             extra_args: String::new(),
             theme: LauncherTheme::default(),
             report_url: None,
+            check_updates_on_startup: true,
+            dismissed_update_tag: None,
         }
     }
 }
@@ -86,6 +90,18 @@ impl LauncherState {
             let trimmed = url.trim();
             if !trimmed.is_empty() {
                 state.report_url = Some(trimmed.to_owned());
+            }
+        }
+        if let Some(check) = table
+            .get("check_updates_on_startup")
+            .and_then(|i| i.as_bool())
+        {
+            state.check_updates_on_startup = check;
+        }
+        if let Some(tag) = table.get("dismissed_update_tag").and_then(|i| i.as_str()) {
+            let trimmed = tag.trim();
+            if !trimmed.is_empty() {
+                state.dismissed_update_tag = Some(trimmed.to_owned());
             }
         }
         state
@@ -163,11 +179,25 @@ impl LauncherState {
             ("preset", Value::from(preset_key)),
             ("extra_args", Value::from(self.extra_args.as_str())),
             ("theme", Value::from(self.theme.config_value())),
+            (
+                "check_updates_on_startup",
+                Value::from(self.check_updates_on_startup),
+            ),
         ];
         if let Some(url) = &self.report_url {
             set_pairs.push(("report_url", Value::from(url.as_str())));
         }
         let mut remove_keys: Vec<&str> = Vec::new();
+        if let Some(tag) = self
+            .dismissed_update_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            set_pairs.push(("dismissed_update_tag", Value::from(tag)));
+        } else {
+            remove_keys.push("dismissed_update_tag");
+        }
         for (key, slot) in [
             ("myth2_preset", &self.myth2_preset),
             ("tfl_preset", &self.tfl_preset),

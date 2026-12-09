@@ -297,6 +297,7 @@ enum PreloadSync {
 fn reconcile_speculative_preload<T>(
     slot: &mut Option<BackgroundLoad<T>>,
     target: Option<&GameStart>,
+    defer_spawn: bool,
 ) -> PreloadSync {
     match target {
         Some(game) => {
@@ -307,7 +308,11 @@ fn reconcile_speculative_preload<T>(
                 return PreloadSync::Keep;
             }
             cancel_background_slot(slot);
-            PreloadSync::Spawn
+            if defer_spawn {
+                PreloadSync::Keep
+            } else {
+                PreloadSync::Spawn
+            }
         }
         None => {
             if slot.as_ref().is_some_and(|bg| bg.speculative) {
@@ -956,8 +961,12 @@ impl Myth2Scene {
                             .and_then(|menu| menu.briefing_preload_game())
                     })
                     .flatten();
+                let defer_spawn = self
+                    .menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.awaiting_first_briefing_frame());
                 if matches!(
-                    reconcile_speculative_preload(&mut self.bg_load, target.as_ref()),
+                    reconcile_speculative_preload(&mut self.bg_load, target.as_ref(), defer_spawn),
                     PreloadSync::Spawn
                 ) && let Some(game) = target
                 {
