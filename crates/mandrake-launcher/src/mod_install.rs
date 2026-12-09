@@ -101,6 +101,7 @@ impl StagingGuard {
             let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
             let nonce = staging_nonce(pid, seq);
             let dir = base.join(format!("mandrake-mod-stage-{pid}-{seq}-{nonce:016x}"));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = DirBuilder::new();
             #[cfg(unix)]
             {
