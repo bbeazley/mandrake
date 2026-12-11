@@ -317,6 +317,25 @@ pub(crate) fn myth_key_with_layout(
     }
 }
 
+/// Where to put a cursor that left the window: its last position, moved onto the nearest edge
+/// (`[controls.options] confine_cursor`).
+pub(crate) fn confined_cursor_target(pos: (f32, f32), size: (u32, u32)) -> Option<(f64, f64)> {
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    if w < 1.0 || h < 1.0 {
+        return None;
+    }
+    let (x, y) = (pos.0.clamp(0.0, w - 1.0), pos.1.clamp(0.0, h - 1.0));
+    let edges = [x, w - 1.0 - x, y, h - 1.0 - y];
+    let nearest = (0..4).min_by(|&a, &b| edges[a].total_cmp(&edges[b]))?;
+    let (x, y) = match nearest {
+        0 => (0.0, y),
+        1 => (w - 1.0, y),
+        2 => (x, 0.0),
+        _ => (x, h - 1.0),
+    };
+    Some((f64::from(x), f64::from(y)))
+}
+
 pub(crate) fn myth_key_for_event(
     event: &KeyEvent,
     system_keyboard_layout: bool,
@@ -339,6 +358,34 @@ pub(crate) fn myth_key_for_event(
 }
 
 impl ClientApp {
+    /// In fullscreen, put a cursor that left the window back on the edge it crossed, so a
+    /// neighbouring monitor doesn't take it and the edge keeps scrolling.
+    fn keep_cursor_in_window(&mut self) -> bool {
+        if !self.controls.options.confine_cursor || !self.focused {
+            return false;
+        }
+        let Some(window) = self.window.clone() else {
+            return false;
+        };
+        if !crate::app::shell::is_window_fullscreen(&window) {
+            return false;
+        }
+        let Some((x, y)) =
+            confined_cursor_target(self.current_cursor_pos, (self.width, self.height))
+        else {
+            return false;
+        };
+        if window
+            .set_cursor_position(winit::dpi::PhysicalPosition::new(x, y))
+            .is_err()
+        {
+            return false;
+        }
+        self.current_cursor_pos = (x as f32, y as f32);
+        self.cursor_in_window = true;
+        true
+    }
+
     pub(crate) fn cursor_ground_point(&self) -> Option<[f32; 3]> {
         let (cx, cy) = self.current_cursor_pos;
         let media = self
@@ -1799,6 +1846,9 @@ impl ClientApp {
             }
             WindowEvent::CursorEntered { .. } => self.cursor_in_window = true,
             WindowEvent::CursorLeft { .. } => {
+                if self.keep_cursor_in_window() {
+                    return;
+                }
                 self.cursor_in_window = false;
                 if let Some(theater) = self.replay_theater.as_mut() {
                     theater.state.hovered_tick = None;
@@ -2137,6 +2187,32 @@ pub(crate) fn modeless_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cursor_leaving_the_window_goes_back_on_the_nearest_edge() {
+        let size = (1920, 1080);
+        assert_eq!(
+            confined_cursor_target((3.0, 500.0), size),
+            Some((0.0, 500.0))
+        );
+        assert_eq!(
+            confined_cursor_target((-40.0, 500.0), size),
+            Some((0.0, 500.0))
+        );
+        assert_eq!(
+            confined_cursor_target((1917.0, 20.0), size),
+            Some((1919.0, 20.0))
+        );
+        assert_eq!(
+            confined_cursor_target((900.0, 1.0), size),
+            Some((900.0, 0.0))
+        );
+        assert_eq!(
+            confined_cursor_target((900.0, 1200.0), size),
+            Some((900.0, 1079.0))
+        );
+        assert_eq!(confined_cursor_target((10.0, 10.0), (0, 0)), None);
+    }
 
     #[test]
     fn system_keyboard_layout_switches_between_logical_and_physical_keys() {
