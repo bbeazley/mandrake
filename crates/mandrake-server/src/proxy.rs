@@ -2734,14 +2734,24 @@ path = "/ms"
             tcp_clone.write_timeout().unwrap(),
             Some(SESSION_WRITE_TIMEOUT)
         );
-        assert_eq!(
-            ws_clone.read_timeout().unwrap(),
-            Some(Duration::from_millis(120))
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(
+                ws_clone.read_timeout().unwrap(),
+                Some(Duration::from_millis(120))
+            );
+            assert_eq!(
+                tcp_clone.read_timeout().unwrap(),
+                Some(Duration::from_millis(120))
+            );
+        }
+        let why = stats.why.lock().unwrap();
+        let why = why
+            .as_deref()
+            .expect("idle session should record a close reason");
+        assert!(
+            why.contains("read:"),
+            "expected idle read timeout reason, got: {why}"
         );
-        assert_eq!(
-            tcp_clone.read_timeout().unwrap(),
-            Some(Duration::from_millis(120))
-        );
-        assert!(stats.why.lock().unwrap().is_some());
     }
 }

@@ -29,9 +29,15 @@ fn make_temp_file_name(file_name: &OsStr, pid: u32, seq: u64, nonce: u64) -> OsS
 #[cfg(target_os = "windows")]
 fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
+    use std::thread;
+    use std::time::Duration;
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    const MAX_REPLACE_ATTEMPTS: u64 = 25;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -56,18 +62,31 @@ fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
 
     let src = to_wide_nul(temp)?;
     let dst = to_wide_nul(target)?;
-    // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 paths alive for the duration of the call.
-    let ok = unsafe {
-        MoveFileExW(
-            src.as_ptr(),
-            dst.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok != 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+    // NTFS can transiently fail concurrent MoveFileExW replacements on the same target with
+    // access, sharing, or lock errors while another writer or scanner holds the file.
+    let mut attempt = 0u64;
+    loop {
+        // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 paths alive for the duration of the call.
+        let ok = unsafe {
+            MoveFileExW(
+                src.as_ptr(),
+                dst.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        let transient = matches!(
+            err.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        );
+        attempt += 1;
+        if !transient || attempt >= MAX_REPLACE_ATTEMPTS {
+            return Err(err);
+        }
+        thread::sleep(Duration::from_millis(attempt.min(8)));
     }
 }
 
