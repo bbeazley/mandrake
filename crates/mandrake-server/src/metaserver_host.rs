@@ -1449,7 +1449,8 @@ mod tests {
         let live = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let live_addr = live.local_addr().unwrap();
 
-        let stream = connect_tcp_addrs(&[dead_addr, live_addr], Duration::from_secs(2)).unwrap();
+        // Windows Winsock retries SYN to a closed loopback port for ~2-2.5 s before returning WSAECONNREFUSED.
+        let stream = connect_tcp_addrs(&[dead_addr, live_addr], Duration::from_secs(10)).unwrap();
         assert_eq!(stream.peer_addr().unwrap(), live_addr);
     }
 

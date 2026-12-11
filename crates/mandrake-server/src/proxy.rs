@@ -1054,6 +1054,20 @@ pub fn run_session(ws: TcpStream, tcp: TcpStream, side: Side, early: Vec<u8>) ->
     run_session_with_timeouts(ws, tcp, side, early, read_timeout, SESSION_WRITE_TIMEOUT)
 }
 
+fn configure_session_sockets(
+    ws: &TcpStream,
+    tcp: &TcpStream,
+    read_timeout: Option<Duration>,
+    write_timeout: Duration,
+) {
+    let _ = ws.set_read_timeout(read_timeout);
+    let _ = tcp.set_read_timeout(read_timeout);
+    let _ = ws.set_write_timeout(Some(write_timeout));
+    let _ = tcp.set_write_timeout(Some(write_timeout));
+    let _ = ws.set_nodelay(true);
+    let _ = tcp.set_nodelay(true);
+}
+
 fn run_session_with_timeouts(
     ws: TcpStream,
     tcp: TcpStream,
@@ -1063,12 +1077,7 @@ fn run_session_with_timeouts(
     write_timeout: Duration,
 ) -> Arc<Stats> {
     let stats = Arc::new(Stats::default());
-    let _ = ws.set_read_timeout(read_timeout);
-    let _ = tcp.set_read_timeout(read_timeout);
-    let _ = ws.set_write_timeout(Some(write_timeout));
-    let _ = tcp.set_write_timeout(Some(write_timeout));
-    let _ = ws.set_nodelay(true);
-    let _ = tcp.set_nodelay(true);
+    configure_session_sockets(&ws, &tcp, read_timeout, write_timeout);
     let session = Arc::new(Session {
         ws,
         tcp,
@@ -2700,7 +2709,7 @@ path = "/ms"
         let live = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let live_addr = live.local_addr().unwrap();
 
-        let stream = connect_addrs(&[dead_addr, live_addr], Duration::from_secs(2)).unwrap();
+        let stream = connect_addrs(&[dead_addr, live_addr], Duration::from_secs(10)).unwrap();
         assert_eq!(stream.peer_addr().unwrap(), live_addr);
     }
 
@@ -2714,8 +2723,30 @@ path = "/ms"
         let _tcp_peer = TcpStream::connect(tcp_l.local_addr().unwrap()).unwrap();
         let (tcp_srv, _) = tcp_l.accept().unwrap();
 
-        let ws_clone = ws_srv.try_clone().unwrap();
-        let tcp_clone = tcp_srv.try_clone().unwrap();
+        configure_session_sockets(
+            &ws_srv,
+            &tcp_srv,
+            Some(Duration::from_millis(120)),
+            SESSION_WRITE_TIMEOUT,
+        );
+        assert_eq!(ws_srv.write_timeout().unwrap(), Some(SESSION_WRITE_TIMEOUT));
+        assert_eq!(
+            tcp_srv.write_timeout().unwrap(),
+            Some(SESSION_WRITE_TIMEOUT)
+        );
+        assert_eq!(
+            ws_srv.read_timeout().unwrap(),
+            Some(Duration::from_millis(120))
+        );
+        assert_eq!(
+            tcp_srv.read_timeout().unwrap(),
+            Some(Duration::from_millis(120))
+        );
+        ws_srv.set_read_timeout(None).unwrap();
+        ws_srv.set_write_timeout(None).unwrap();
+        tcp_srv.set_read_timeout(None).unwrap();
+        tcp_srv.set_write_timeout(None).unwrap();
+
         let t0 = Instant::now();
         let stats = run_session_with_timeouts(
             ws_srv,
@@ -2726,25 +2757,6 @@ path = "/ms"
             SESSION_WRITE_TIMEOUT,
         );
         assert!(t0.elapsed() < Duration::from_secs(3));
-        assert_eq!(
-            ws_clone.write_timeout().unwrap(),
-            Some(SESSION_WRITE_TIMEOUT)
-        );
-        assert_eq!(
-            tcp_clone.write_timeout().unwrap(),
-            Some(SESSION_WRITE_TIMEOUT)
-        );
-        #[cfg(not(target_os = "macos"))]
-        {
-            assert_eq!(
-                ws_clone.read_timeout().unwrap(),
-                Some(Duration::from_millis(120))
-            );
-            assert_eq!(
-                tcp_clone.read_timeout().unwrap(),
-                Some(Duration::from_millis(120))
-            );
-        }
         let why = stats.why.lock().unwrap();
         let why = why
             .as_deref()
