@@ -460,6 +460,12 @@ in the module map; `map_attacks` is their attack AI. Their orders run at once th
 executors as player commands (with a negative source instead of a player). The `obmo` action's
 camera moves are recorded in `MapActions::camera_actions` for the client.
 
+Some procs are TFL procs that Myth II 1.8.5 keeps registered and that Project Magma's TFL ports
+(Myth: The Fallen Lords Deluxe) use: `grou`, `spup` and `guar` (`map_actions/groups.rs`) and
+`lock` (`map_actions/lock.rs`) are ports of `mandrake-tfl-sim`'s `group_actions.rs` and
+`lock_action`, read with Myth II's parameter types (a point is type 13, 12 in TFL). `knot` and
+`invi` are still unported and stop the game.
+
 ### Projectiles, explosions, lightning, fire, particles, effects
 
 - `flight` / `projectiles` / `projectile_groups`: projectile records are created by attacks,

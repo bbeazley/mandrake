@@ -10,6 +10,8 @@ use crate::engine_rng::{
 
 mod ambient;
 mod effects;
+mod groups;
+mod lock;
 mod orders;
 mod platoon;
 mod test_units;
@@ -191,6 +193,7 @@ pub struct MapActions {
         std::collections::HashMap<usize, crate::assassin_action::AssassinState>,
     pub(crate) surround_cst:
         std::collections::HashMap<usize, crate::surround_action::SurroundState>,
+    pub(crate) lock_glo: std::collections::HashMap<usize, lock::LockState>,
     pub sniffer: Option<Sniffer>,
     pub overhead_map_state: i16,
     pub triggers: std::collections::BTreeMap<String, u64>,
@@ -450,6 +453,7 @@ impl MapActions {
         self.follow_glo.remove(&slot);
         self.assassin_glo.remove(&slot);
         self.surround_cst.remove(&slot);
+        self.lock_glo.remove(&slot);
     }
 
     pub fn adopt_monster_actions(&mut self, ctx: &mut MapActionContext) -> Result<(), Unmodelled> {
@@ -914,6 +918,10 @@ impl MapActions {
                 self.sound_action(i, ctx);
                 Ok(sound_action_result())
             }
+            b"grou" => self.group_action(i, ctx),
+            b"spup" => self.split_up_group_action(i, ctx),
+            b"guar" => self.guard_group_action(i, ctx),
+            b"lock" => self.lock_action(i, ctx),
             b"lpgr" => {
                 self.local_group_action(i, ctx);
                 Ok(2)
@@ -1165,6 +1173,10 @@ mod clos_tests;
 mod end_game_tests;
 #[cfg(test)]
 mod fade_tests;
+#[cfg(test)]
+mod groups_tests;
+#[cfg(test)]
+mod lock_tests;
 #[cfg(test)]
 mod meander_tests;
 #[cfg(test)]

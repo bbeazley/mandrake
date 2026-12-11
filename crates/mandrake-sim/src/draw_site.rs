@@ -477,3 +477,5 @@ pub const WIND_TARGET_X: u32 = 476;
 pub const WIND_TARGET_Y: u32 = 477;
 pub const WIND_TARGET_Z: u32 = 478;
 pub const WIND_TOO_SHORT: u32 = 479;
+pub const BUILD_SUBGROUP_EMPTY: u32 = 480;
+pub const GUARD_RADIUS_CHANCE: u32 = 481;
