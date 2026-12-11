@@ -341,6 +341,7 @@ mouse_wheel = "zoom"                # ignored | move | zoom | cycle_presets | cy
 caps_lock = "selection_boxes"       # ignored | selection_boxes | health_bars | player_stats | chat_backlog
 horiz_mouse_movement = "move"       # ignored | move | rotate | orbit
 enable_mouse_movement = true        # edge scrolling
+confine_cursor = true               # fullscreen: keep the mouse on the game's screen
 top_corners_rotate_camera = false
 bottom_corners_orbit_camera = false
 reverse_axis = false

@@ -157,6 +157,7 @@ These are the dialog's pop-ups and check boxes (`ControlOptions`).
 | `caps_lock` | `"selection_boxes"` | `ignored`, `selection_boxes` (every unit's frame and bar), `health_bars`, `player_stats` (score table), `chat_backlog` |
 | `horiz_mouse_movement` | `"move"` | what the left and right screen edges do: `ignored`, `move`, `rotate`, `orbit` |
 | `enable_mouse_movement` | `true` | edge scrolling |
+| `confine_cursor` | `true` | in fullscreen, a mouse that leaves the game's window is put back on the edge it crossed, so the edge keeps scrolling beside another monitor (not part of the original dialog; Myth II only) |
 | `top_corners_rotate_camera` | `false` | the top corners rotate the camera |
 | `bottom_corners_orbit_camera` | `false` | the bottom corners orbit the camera |
 | `left_click_doesnt_gesture` | `false` | a left drag never becomes a facing gesture |
@@ -178,7 +179,7 @@ Module `interface_config.rs`, type `InterfaceConfig`.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `fullscreen` | `true` | Open borderless fullscreen on the current monitor. The display mode doesn't change. `false` opens a `--width` x `--height` window. `Alt+F11` toggles for one run. Headless runs, `--screenshot` and `--frame-budget` always use a window. |
+| `fullscreen` | `true` | Open borderless fullscreen on the current monitor (on macOS, simple fullscreen with the Dock and the menu bar hidden, not auto-hidden, so the screen edges scroll). The display mode doesn't change. `false` opens a `--width` x `--height` window. `Alt+F11` toggles for one run. Headless runs, `--screenshot` and `--frame-budget` always use a window. |
 | `control_bar` | `true` | Show the control bar at the bottom. With `false` the 3D view takes the strip and the bar's keys still work. `Shift+F6` toggles it. At quit the client writes this key back to the settings file in use (`interface_config::save_at_exit`) and keeps the file's other lines. A headless run writes nothing. |
 | `menu_filter` | `"sharp"` | How the menus and pregame screens are scaled up to the window: `"sharp"` or `"lanczos2"`. `--ui-filter` wins. |
 | `lanczos_sharpen` | `0.4` | Sharpening of the `lanczos2` filter, 0 (none) to 1. |

@@ -333,6 +333,15 @@ impl LauncherApp {
                             .on_hover_text("alternate_unit_selection")
                             .changed();
                         ui.end_row();
+
+                        changed |= ui
+                            .checkbox(&mut opts.confine_cursor, "Keep the mouse in the game")
+                            .on_hover_text(
+                                "confine_cursor: in fullscreen, the mouse stays on the game's \
+                                 screen, so edge scrolling works next to another monitor",
+                            )
+                            .changed();
+                        ui.end_row();
                     });
             },
         );
