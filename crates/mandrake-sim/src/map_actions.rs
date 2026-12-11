@@ -10,6 +10,7 @@ use crate::engine_rng::{
 
 mod ambient;
 mod effects;
+mod groups;
 mod orders;
 mod platoon;
 mod test_units;
@@ -914,6 +915,9 @@ impl MapActions {
                 self.sound_action(i, ctx);
                 Ok(sound_action_result())
             }
+            b"grou" => self.group_action(i, ctx),
+            b"spup" => self.split_up_group_action(i, ctx),
+            b"guar" => self.guard_group_action(i, ctx),
             b"lpgr" => {
                 self.local_group_action(i, ctx);
                 Ok(2)
@@ -1165,6 +1169,8 @@ mod clos_tests;
 mod end_game_tests;
 #[cfg(test)]
 mod fade_tests;
+#[cfg(test)]
+mod groups_tests;
 #[cfg(test)]
 mod meander_tests;
 #[cfg(test)]
