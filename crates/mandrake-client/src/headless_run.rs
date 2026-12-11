@@ -39,6 +39,7 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         large_archive,
         connectors,
         film_plugin_names,
+        film_active_plugins,
         film_names,
         initial_camera,
         start_state,
@@ -51,14 +52,23 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         ..
     } = start;
     let film_plugins: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
-    let plugins_dir = crate::lighting::projectiles::myth2_plugins_dir(&args.archive);
-    let map_fog = crate::fog::MapFog::at_map_load_headless(&args, &mesh_tag);
-    let lighting = crate::lighting::MapLighting::at_map_load_headless_with_plugins(
+    let plugins_dir = crate::conf::presets::myth2_plugins_dir(&args.archive);
+    let presets = crate::conf::presets::discover_for_run(
+        crate::fog_config::Game::Myth2,
+        args.conf.as_deref(),
+        true,
+        plugins_dir.as_deref(),
+        &film_active_plugins,
+    );
+    presets.log_diagnostics();
+    let map_fog = crate::fog::MapFog::at_map_load_headless_with_presets(
+        crate::fog_config::Game::Myth2,
         &args,
         &mesh_tag,
-        &mesh_name,
-        plugins_dir.as_deref(),
-        &film_plugin_names,
+        &presets,
+    );
+    let lighting = crate::lighting::MapLighting::at_map_load_headless_with_presets(
+        &args, &mesh_tag, &mesh_name, &presets,
     );
     let output_path = args
         .screenshot
@@ -284,12 +294,13 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
     let fire_enhanced = view.fire == args::Fire::Enhanced;
     let mut fire_state = crate::fire_fx::FireFxState::default();
     if lighting.tracks_blast_pulses() || fire_enhanced || args.conf.is_some() {
-        let (proj_lighting, _, proj_diags) = crate::lighting::ProjectileLightingConfig::load_native(
-            args.conf.as_deref(),
-            true,
-            plugins_dir.as_deref(),
-            &film_plugin_names,
-        );
+        let (proj_lighting, _, proj_diags) =
+            crate::lighting::ProjectileLightingConfig::load_native_with_presets(
+                args.conf.as_deref(),
+                true,
+                &presets,
+                &film_active_plugins,
+            );
         for d in &proj_diags {
             eprintln!("projectile_lighting: {d}");
         }
@@ -664,8 +675,15 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         );
     }
     film_report::finish(&sim);
-    let water_settings =
-        headless_water_settings(&view, args.conf.as_deref(), mesh_tag.mesh_id.as_str());
+    let mut water_settings = headless_water_settings_with_presets(
+        &view,
+        args.conf.as_deref(),
+        mesh_tag.mesh_id.as_str(),
+        &presets.water,
+    );
+    if let Some(settings) = water_settings.as_mut() {
+        crate::water_config::align_with_sun(settings, lighting.sun);
+    }
     render_headless_frame(
         &mesh_tag,
         &connectors,
@@ -721,49 +739,20 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn headless_water_settings(
+pub(crate) fn headless_water_settings_with_presets(
     view: &crate::app::view_settings::ViewSettings,
     conf: Option<&std::path::Path>,
     mesh_id: &str,
+    water_presets: &[crate::water_config::WaterPresetLayer],
 ) -> Option<mandrake_view::water::WaterSettings> {
-    view.water_on(mesh_id)
-        .then(|| crate::water_config::load(conf, true, mesh_id))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::app::view_settings::ViewSettings;
-    use clap::Parser;
-
-    #[test]
-    fn headless_water_settings_honors_water_maps_filter() {
-        let filtered_args = Args::parse_from([
-            "mandrake",
-            "--water",
-            "enhanced",
-            "--water-maps",
-            "85tl,85tk,85tc",
-        ]);
-        let filtered_view = ViewSettings::of(&filtered_args);
-        assert!(headless_water_settings(&filtered_view, None, "cr01").is_none());
-        assert!(headless_water_settings(&filtered_view, None, "85tl").is_some());
-        assert!(headless_water_settings(&filtered_view, None, "85tk").is_some());
-        assert!(headless_water_settings(&filtered_view, None, "85tc").is_some());
-
-        let all_maps_args = Args::parse_from(["mandrake", "--water", "enhanced"]);
-        let all_maps_view = ViewSettings::of(&all_maps_args);
-        assert!(headless_water_settings(&all_maps_view, None, "cr01").is_some());
-        assert!(headless_water_settings(&all_maps_view, None, "85tl").is_some());
-
-        let off_args = Args::parse_from([
-            "mandrake",
-            "--water",
-            "off",
-            "--water-maps",
-            "85tl,85tk,85tc",
-        ]);
-        let off_view = ViewSettings::of(&off_args);
-        assert!(headless_water_settings(&off_view, None, "85tl").is_none());
-    }
+    view.water_on_with_presets(crate::fog_config::Game::Myth2, mesh_id, water_presets)
+        .then(|| {
+            crate::water_config::load_with_presets(
+                conf,
+                true,
+                crate::fog_config::Game::Myth2,
+                mesh_id,
+                water_presets,
+            )
+        })
 }

@@ -88,7 +88,7 @@ fn sample_rooms() -> Vec<RoomInfo> {
     ]
 }
 
-fn login_to_room(session: &mut Session, user_id: u32, order_id: u16, room_id: i16, rank_icon: u16) {
+fn login_to_room(session: &mut Session, user_id: u32, order_id: u16, room_id: i16, rank_icon: i16) {
     session.act(Action::Multiplayer);
     session.metaserver_action(MetaserverAction::Connect {
         login: Text(b"alric".to_vec()),
@@ -108,7 +108,7 @@ fn login_to_room(session: &mut Session, user_id: u32, order_id: u16, room_id: i1
     session.metaserver_wire_event(MetaserverEvent::CanonicalPlayerData {
         aux: PlayerAuxData {
             player_id: user_id,
-            caste_icon: rank_icon,
+            caste_icon: rank_icon as u16,
             order_id,
             ..PlayerAuxData::default()
         },
@@ -127,7 +127,7 @@ fn login_to_room(session: &mut Session, user_id: u32, order_id: u16, room_id: i1
 fn make_player_entry(
     player_id: u32,
     name: &[u8],
-    rank_icon: u16,
+    rank_icon: i16,
     flags: u16,
     verb_code: u16,
 ) -> PlayerListEntry {
@@ -144,7 +144,7 @@ fn make_player_entry(
             flags,
             player_id,
             room_id: 1,
-            caste_icon: rank_icon,
+            caste_icon: rank_icon as u16,
             player_data_length: raw_data.len() as u16,
             order_id: 0,
             ..PlayerAuxData::default()
@@ -249,10 +249,28 @@ fn server_select_switches_plugin_and_reopens_net_player() {
         server: None,
     }))));
     tfl.set_metaserver_config(sample_config());
+    assert!(tfl.metaserver_available());
     tfl.act(Action::Multiplayer);
     assert!(
-        matches!(tfl.screen(), Screen::Net(NetScreen::Player(p)) if !p.metaserver),
-        "TFL keeps metaserver disabled"
+        matches!(tfl.screen(), Screen::Net(NetScreen::Player(p)) if p.metaserver),
+        "TFL enables metaserver when configured"
+    );
+
+    let mut m3 = Session::new(Catalog::default(), Progress::default());
+    m3.set_m3_net(0x5555);
+    m3.game_event(GameEvent::Net(NetEvent::Available(Box::new(Networking {
+        settings: NetSettings::default(),
+        plugins: Vec::new(),
+        foundation_checksum: 0,
+        allow_downloads: false,
+        server: None,
+    }))));
+    m3.set_metaserver_config(sample_config());
+    assert!(!m3.metaserver_available());
+    m3.act(Action::Multiplayer);
+    assert!(
+        matches!(m3.screen(), Screen::Net(NetScreen::Player(p)) if !p.metaserver),
+        "Myth III keeps metaserver disabled"
     );
 }
 
@@ -1276,4 +1294,427 @@ fn choose_metaserver_returns_from_protocol_and_keeps_appearance() {
         matches!(unconfigured.screen(), Screen::Net(NetScreen::Player(p)) if p.metaserver),
         "set_metaserver_config while on Protocol must enable switching back"
     );
+}
+
+#[test]
+fn tfl_metaserver_login_host_compatibility_and_no_recording_stream() {
+    use mandrake_net::game_kind::{GameKind, TFL_GAMEPLAY_VERSION};
+    use mandrake_net::player_data::TFL_PLAYER_VERSION;
+    use mandrake_net::tfl::{self, TflWireMode};
+    use mandrake_session::metaserver::{
+        check_game_compatibility, check_game_compatibility_with_tfl,
+    };
+    use mandrake_session::net::{TflExternalPlugin, tfl_host_description};
+    use std::path::PathBuf;
+
+    let tfl_data = [0x1841_8fcf, 0x22cb_50e1];
+    let ext_plugin = TflExternalPlugin {
+        checksum: 0xabcd_ef01,
+        name: "TFL Plugin".to_string(),
+        path: PathBuf::from("plugins/tfl_plugin"),
+        tag_count: 1,
+    };
+
+    let mut session = Session::new(Catalog::default(), Progress::default());
+    session.set_tfl(tfl_data);
+    session.set_tfl_external_plugins(vec![ext_plugin.clone()]);
+    session.game_event(GameEvent::Net(NetEvent::Available(Box::new(Networking {
+        settings: NetSettings::default(),
+        plugins: Vec::new(),
+        foundation_checksum: 0,
+        allow_downloads: false,
+        server: None,
+    }))));
+    session.set_metaserver_config(sample_config());
+    assert!(session.metaserver_available());
+
+    session.act(Action::Multiplayer);
+    session.metaserver_action(MetaserverAction::Connect {
+        login: Text(b"alric".to_vec()),
+        password: Text(b"sword".to_vec()),
+        guest: false,
+        save_password: false,
+        update_appearance: false,
+    });
+    let reqs = session.drain_metaserver_requests();
+    let login_cfg = reqs
+        .iter()
+        .find_map(|r| match r {
+            MetaserverRequest::ConnectLogin { config, .. } => Some(config),
+            _ => None,
+        })
+        .expect("ConnectLogin emitted");
+    assert_eq!(login_cfg.game_kind, GameKind::Tfl);
+    assert_eq!(login_cfg.player_data.version, TFL_PLAYER_VERSION);
+    assert_eq!(login_cfg.player_data.build, 0);
+
+    session.metaserver_wire_event(MetaserverEvent::LoggedIn {
+        user_id: 50,
+        order_id: 0,
+    });
+    session.metaserver_wire_event(MetaserverEvent::RoomList(vec![RoomInfo {
+        room_id: 0,
+        player_count: 2,
+        host_ip: u32::from_be_bytes([127, 0, 0, 1]),
+        port: 6335,
+        game_count: 0,
+        room_type: 1,
+        room_flags: 3,
+        unused: [0; 4],
+    }]));
+    let _ = session.drain_metaserver_requests();
+    session.metaserver_wire_event(MetaserverEvent::RoomEntered {
+        room_id: 0,
+        user_id: 50,
+        max_players_per_room: 100,
+    });
+    let _ = session.drain_metaserver_requests();
+
+    let mandrake_tfl =
+        tfl_host_description(&Text(b"Mandrake TFL".to_vec()), &Text::default(), tfl_data);
+    let mut stock_tfl = tfl::description_with_mode(
+        &mandrake_tfl.parameters,
+        tfl_data,
+        b"Stock TFL",
+        b"For Carnage Apply Within",
+        false,
+        TflWireMode::Stock15,
+    );
+    stock_tfl.parameters.version = u32::from(TFL_PLAYER_VERSION);
+    let mut stock_tfl_hi = stock_tfl.clone();
+    stock_tfl_hi.parameters.version = 0x487;
+    let ext_tfl = tfl_host_description(
+        &Text(b"Ext Plugin TFL".to_vec()),
+        &Text::default(),
+        [tfl_data[0], ext_plugin.checksum],
+    );
+    let bad_archive_tfl = tfl_host_description(
+        &Text(b"Bad Archive".to_vec()),
+        &Text::default(),
+        [0x9999_9999, tfl_data[1]],
+    );
+    let bad_plugin_tfl = tfl_host_description(
+        &Text(b"Bad Plugin".to_vec()),
+        &Text::default(),
+        [tfl_data[0], 0x7777_7777],
+    );
+    let myth2_game = host_description(&Text(b"Myth II Game".to_vec()), &Text::default(), 0x1234);
+
+    assert_eq!(
+        check_game_compatibility_with_tfl(
+            &mandrake_tfl,
+            GameKind::Tfl,
+            &[],
+            0,
+            tfl_data,
+            std::slice::from_ref(&ext_plugin),
+        ),
+        None
+    );
+    assert_eq!(
+        check_game_compatibility_with_tfl(
+            &stock_tfl,
+            GameKind::Tfl,
+            &[],
+            0,
+            tfl_data,
+            std::slice::from_ref(&ext_plugin),
+        ),
+        None
+    );
+    assert_eq!(
+        check_game_compatibility_with_tfl(
+            &stock_tfl_hi,
+            GameKind::Tfl,
+            &[],
+            0,
+            tfl_data,
+            std::slice::from_ref(&ext_plugin),
+        ),
+        None
+    );
+    assert_eq!(
+        check_game_compatibility_with_tfl(
+            &ext_tfl,
+            GameKind::Tfl,
+            &[],
+            0,
+            tfl_data,
+            std::slice::from_ref(&ext_plugin),
+        ),
+        None
+    );
+    assert_eq!(
+        check_game_compatibility_with_tfl(
+            &bad_archive_tfl,
+            GameKind::Tfl,
+            &[],
+            0,
+            tfl_data,
+            std::slice::from_ref(&ext_plugin),
+        ),
+        Some(GameIncompatibility::FoundationChecksumMismatch {
+            expected: tfl_data[0],
+            actual: 0x9999_9999,
+        })
+    );
+    assert_eq!(
+        check_game_compatibility_with_tfl(
+            &bad_archive_tfl,
+            GameKind::Tfl,
+            &[],
+            0,
+            [0, tfl_data[1]],
+            std::slice::from_ref(&ext_plugin),
+        ),
+        None
+    );
+    assert_eq!(
+        check_game_compatibility_with_tfl(
+            &bad_plugin_tfl,
+            GameKind::Tfl,
+            &[],
+            0,
+            tfl_data,
+            std::slice::from_ref(&ext_plugin),
+        ),
+        Some(GameIncompatibility::TflPluginMismatch {
+            host: 0x7777_7777,
+            ours: tfl_data[1],
+        })
+    );
+    assert_eq!(
+        check_game_compatibility_with_tfl(
+            &myth2_game,
+            GameKind::Tfl,
+            &[],
+            0,
+            tfl_data,
+            std::slice::from_ref(&ext_plugin),
+        ),
+        Some(GameIncompatibility::OtherGame(GameKind::Myth2))
+    );
+    assert_eq!(
+        check_game_compatibility(&stock_tfl, GameKind::Myth2, &[], 0),
+        Some(GameIncompatibility::OtherGame(GameKind::Tfl))
+    );
+
+    session.metaserver_wire_event(MetaserverEvent::GameList(vec![
+        make_game_entry(1, [127, 0, 0, 1], 3453, 0, &mandrake_tfl, verb::ADD as u8),
+        make_game_entry(2, [127, 0, 0, 1], 3454, 0, &stock_tfl, verb::ADD as u8),
+        make_game_entry(3, [127, 0, 0, 1], 3455, 0, &ext_tfl, verb::ADD as u8),
+        make_game_entry(
+            4,
+            [127, 0, 0, 1],
+            3456,
+            0,
+            &bad_archive_tfl,
+            verb::ADD as u8,
+        ),
+        make_game_entry(5, [127, 0, 0, 1], 3457, 0, &bad_plugin_tfl, verb::ADD as u8),
+        make_game_entry(6, [127, 0, 0, 1], 3458, 0, &myth2_game, verb::ADD as u8),
+    ]));
+    let Some(MetaserverScreen::Room(room)) = session.metaserver_screen() else {
+        panic!("expected room screen");
+    };
+    assert_eq!(room.game(1).unwrap().incompatible, None);
+    assert_eq!(room.game(2).unwrap().incompatible, None);
+    assert_eq!(room.game(3).unwrap().incompatible, None);
+    assert!(matches!(
+        room.game(4).unwrap().incompatible,
+        Some(GameIncompatibility::FoundationChecksumMismatch { .. })
+    ));
+    assert!(matches!(
+        room.game(5).unwrap().incompatible,
+        Some(GameIncompatibility::TflPluginMismatch { .. })
+    ));
+    assert_eq!(
+        room.game(6).unwrap().incompatible,
+        Some(GameIncompatibility::OtherGame(GameKind::Myth2))
+    );
+
+    session.metaserver_action(MetaserverAction::HostGame {
+        name: Text(b"TFL Room Host".to_vec()),
+        password: Text::default(),
+        port: 3453,
+        autohost: false,
+    });
+    let host_req = session
+        .take_requests()
+        .into_iter()
+        .find_map(|r| match r {
+            Request::Net(NetRequest::Host {
+                player,
+                description,
+                ..
+            }) => Some((player, description)),
+            _ => None,
+        })
+        .expect("NetRequest::Host emitted");
+    assert_eq!(host_req.0.version, TFL_PLAYER_VERSION);
+    assert_eq!(host_req.0.metaserver, 1);
+    assert_eq!(host_req.0.metaserver_id, 50);
+    assert_eq!(host_req.1.parameters.version, TFL_GAMEPLAY_VERSION);
+    assert_eq!(host_req.1.parameters.field_28, 0);
+    assert_eq!(tfl::archive_checksum(&host_req.1), tfl_data[0]);
+    assert_eq!(host_req.1.field_230, tfl_data[1]);
+    let _ = session.drain_metaserver_requests();
+
+    session.game_event(GameEvent::Net(NetEvent::Listening));
+    let mreqs = session.drain_metaserver_requests();
+    let blob = mreqs
+        .iter()
+        .find_map(|r| match r {
+            MetaserverRequest::SyncGameAdd { blob, .. } => Some(blob),
+            _ => None,
+        })
+        .expect("SyncGameAdd emitted");
+    assert_eq!(blob.game_kind(), GameKind::Tfl);
+    assert_eq!(blob.parameters.version, TFL_GAMEPLAY_VERSION);
+    assert_eq!(!blob.foundation_checksum, tfl_data[0]);
+    assert_eq!(blob.private_checksum, tfl_data[1]);
+
+    session.act(Action::StartNetGame);
+    let start_mreqs = session.drain_metaserver_requests();
+    assert!(
+        !start_mreqs
+            .iter()
+            .any(|r| matches!(r, MetaserverRequest::SetRecordingStream(true))),
+        "TFL must not enable recording streaming even in rooms with stream flags"
+    );
+
+    session.act(Action::Leave);
+    assert!(matches!(
+        session.metaserver_screen(),
+        Some(MetaserverScreen::Room(_))
+    ));
+}
+
+#[test]
+fn parse_host_port_supports_bracketed_ipv6_and_preserves_defaults() {
+    use mandrake_session::metaserver::parse_host_port;
+
+    assert_eq!(
+        parse_host_port("[::1]:6321", 6000),
+        ("::1".to_string(), 6321)
+    );
+    assert_eq!(
+        parse_host_port("  [2001:db8::1]:6322  ", 6321),
+        ("2001:db8::1".to_string(), 6322)
+    );
+    assert_eq!(parse_host_port("[::1]", 6321), ("::1".to_string(), 6321));
+    assert_eq!(parse_host_port("::1", 6321), ("::1".to_string(), 6321));
+    assert_eq!(
+        parse_host_port("127.0.0.1:6325", 6321),
+        ("127.0.0.1".to_string(), 6325)
+    );
+    assert_eq!(
+        parse_host_port("meta.example.com", 6321),
+        ("meta.example.com".to_string(), 6321)
+    );
+    assert_eq!(
+        parse_host_port("[::1]:0", 6321),
+        ("[::1]:0".to_string(), 6321)
+    );
+    assert_eq!(
+        parse_host_port("[]:6321", 6321),
+        ("[]:6321".to_string(), 6321)
+    );
+    assert_eq!(
+        parse_host_port("wss://play.example.com/metaserver-ws", 6321),
+        ("wss://play.example.com/metaserver-ws".to_string(), 6321)
+    );
+}
+
+#[test]
+fn unranked_caste_icon_decodes_negative_one_and_sorts_below_ranked_players() {
+    use mandrake_session::metaserver::MetaserverSession;
+
+    let fresh = MetaserverSession::new(sample_config());
+    assert_eq!(fresh.rank_icon(), -1);
+    assert!(fresh.canonical_appearance().is_none());
+
+    let mut session = new_myth2_session(0x5555, Vec::new());
+    login_to_room(&mut session, 101, 0, 1, -1);
+
+    session.metaserver_wire_event(MetaserverEvent::PlayerList(vec![
+        make_player_entry(101, b"UnrankedAccount", -1, 0, verb::ADD),
+        make_player_entry(102, b"UnrankedGuest", -1, PLAYER_FLAG_GUEST, verb::ADD),
+        make_player_entry(103, b"Dagger", 0, 0, verb::ADD),
+        make_player_entry(104, b"Balin", 12, 0, verb::ADD),
+        make_player_entry(105, b"Comet", 3, PLAYER_FLAG_SPECIAL_RANK, verb::ADD),
+    ]));
+
+    let Some(MetaserverScreen::Room(room)) = session.metaserver_screen() else {
+        panic!("expected room");
+    };
+    let ordered: Vec<(u32, i16)> = room
+        .players
+        .iter()
+        .map(|p| (p.player_id, p.rank_icon))
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            (105, SPECIAL_MAX_RANK),
+            (104, 12),
+            (103, 0),
+            (101, -1),
+            (102, -1),
+        ]
+    );
+
+    session.metaserver_action(MetaserverAction::OpenFindPlayer);
+    session.metaserver_wire_event(MetaserverEvent::PlayerSearchReply(vec![
+        PlayerSearchEntry {
+            room_id: 1,
+            aux: PlayerAuxData {
+                player_id: 101,
+                caste_icon: 0xffff,
+                flags: 0,
+                ..PlayerAuxData::default()
+            },
+            raw_data: MetaserverPlayerData {
+                name: b"UnrankedAccount".to_vec(),
+                ..MetaserverPlayerData::default()
+            }
+            .to_bytes(),
+        },
+        PlayerSearchEntry {
+            room_id: 1,
+            aux: PlayerAuxData {
+                player_id: 105,
+                caste_icon: 0xffff,
+                flags: PLAYER_FLAG_SPECIAL_RANK,
+                ..PlayerAuxData::default()
+            },
+            raw_data: MetaserverPlayerData {
+                name: b"Comet".to_vec(),
+                ..MetaserverPlayerData::default()
+            }
+            .to_bytes(),
+        },
+    ]));
+    let Some(MetaserverScreen::FindPlayer(_, modal)) = session.metaserver_screen() else {
+        panic!("expected FindPlayer modal");
+    };
+    assert_eq!(modal.results[0].rank_icon, -1);
+    assert_eq!(modal.results[1].rank_icon, SPECIAL_MAX_RANK);
+
+    session.metaserver_action(MetaserverAction::Cancel);
+    session.metaserver_action(MetaserverAction::HostGame {
+        name: Text(b"Unranked Host".to_vec()),
+        password: Text::default(),
+        port: 3453,
+        autohost: false,
+    });
+    let host_req = session
+        .take_requests()
+        .into_iter()
+        .find_map(|r| match r {
+            Request::Net(NetRequest::Host { player, .. }) => Some(player),
+            _ => None,
+        })
+        .expect("NetRequest::Host emitted");
+    assert_eq!(host_req.appearance.rank, -1);
 }

@@ -35,6 +35,9 @@ const film = params.get('film') ?? 'salvation_vic_new';
 const play = params.get('play');
 const mesh = params.get('mesh');
 let menu = params.has('menu');
+const metaserver = params.has('metaserver')
+  ? (params.get('metaserver').trim() || '/metaserver-ws')
+  : null;
 const extra = (params.get('args') ?? '').split(' ').filter(Boolean);
 const devGame = params.has('dev-game');
 const SERVED = tfl
@@ -492,6 +495,10 @@ async function run(files, picked, words0) {
   } else if (play) words.push('--play', play);
   else if (mesh) words.push('--mesh', mesh);
   else if (!menu) words.push('--replay', '/game/recordings/' + film + '.m2rec');
+  const hasMetaserverArg = extra.some(
+    (w) => w === '--metaserver-host' || w.startsWith('--metaserver-host='),
+  );
+  if (metaserver && !hasMetaserverArg) words.push('--metaserver-host', metaserver);
   words.push(...words0, ...extra);
   status('start: ' + words.join(' '));
   progress('Starting the game', 1, 1, '');

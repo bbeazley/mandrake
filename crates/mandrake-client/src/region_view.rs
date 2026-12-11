@@ -321,14 +321,31 @@ pub(crate) fn retain_region_objects(
     region: Option<&mandrake_view::view_region::ViewRegion>,
     mesh_tag: &MeshTag,
 ) {
-    retain_region_objects_from(billboards, 0, region, mesh_tag);
+    retain_region_objects_with_sun_casters_from(billboards, 0, region, mesh_tag, None);
 }
 
-pub(crate) fn retain_region_objects_from(
+pub(crate) struct SunCasterSink<'a> {
+    pub(crate) out: &'a mut Vec<BillboardInstance>,
+    pub(crate) min_xz: [f32; 2],
+    pub(crate) max_xz: [f32; 2],
+}
+
+impl SunCasterSink<'_> {
+    #[inline]
+    pub(crate) fn contains_xz(&self, pos: [f32; 3]) -> bool {
+        pos[0] >= self.min_xz[0]
+            && pos[0] <= self.max_xz[0]
+            && pos[2] >= self.min_xz[1]
+            && pos[2] <= self.max_xz[1]
+    }
+}
+
+pub(crate) fn retain_region_objects_with_sun_casters_from(
     billboards: &mut Vec<BillboardInstance>,
     start: usize,
     region: Option<&mandrake_view::view_region::ViewRegion>,
     mesh_tag: &MeshTag,
+    mut sun_casters: Option<SunCasterSink<'_>>,
 ) {
     let Some(region) = region else {
         return;
@@ -343,6 +360,11 @@ pub(crate) fn retain_region_objects_from(
                 billboards[write] = b;
             }
             write += 1;
+        } else if let Some(sink) = sun_casters.as_mut()
+            && mandrake_render::is_sun_shadow_caster_billboard(&b)
+            && sink.contains_xz(b.position)
+        {
+            sink.out.push(b);
         }
     }
     billboards.truncate(write);

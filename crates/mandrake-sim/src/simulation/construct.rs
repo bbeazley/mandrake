@@ -402,32 +402,72 @@ impl Simulation {
     }
 
     pub(crate) fn attach_shown_monsters(&mut self) {
+        self.attach_shown_monsters_with(Vec::new(), false, None);
+    }
+
+    fn attach_shown_monsters_with(
+        &mut self,
+        mut prebuilt: Vec<(usize, engine_move::EngineMover)>,
+        publish: bool,
+        mut returned_ids: Option<&mut Vec<u32>>,
+    ) {
+        let running = self.engine_stop.is_none();
+        let (half_w, half_d, cell_size) = self.client_frame();
         let world = &mut self.engine;
         let Some(creation) = world.marker_creation.clone() else {
+            world.recreated_monsters.clear();
             return;
         };
-        for i in std::mem::take(&mut world.shown_monsters) {
+        let mut recreated = std::mem::take(&mut world.recreated_monsters);
+        let shown = std::mem::take(&mut world.shown_monsters);
+        if shown.is_empty() {
+            return;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(shown.len());
+        for i in shown {
+            if !seen.insert(i) {
+                continue;
+            }
             let m = &world.monsters[i];
             let Some(id) = m.unit_key() else {
                 continue;
             };
+            let is_recreated = if let Some(pos) = recreated.iter().position(|&idx| idx == i) {
+                recreated.swap_remove(pos);
+                true
+            } else {
+                false
+            };
+            let prebuilt_mover = prebuilt
+                .iter()
+                .position(|(idx, _)| *idx == i)
+                .map(|pos| prebuilt.swap_remove(pos).1);
             let Some(marker) = creation
                 .mesh
                 .markers
                 .iter()
                 .find(|k| k.marker_type == 3 && k.marker_id == m.identifier)
             else {
+                if is_recreated {
+                    self.units.remove(&id);
+                }
                 if let Err(e) = Self::attach_located_monster(
                     &mut self.units,
                     self.mesh_grid.as_ref(),
                     world,
                     &creation,
                     i,
+                    prebuilt_mover,
                 ) {
                     self.engine_stop.get_or_insert(e);
+                } else if let Some(ids) = returned_ids.as_deref_mut() {
+                    ids.push(id);
                 }
                 continue;
             };
+            if is_recreated {
+                self.units.remove(&id);
+            }
             let unit = self.units.entry(id).or_insert_with(|| {
                 let mut place = marker.clone();
                 (place.x, place.y, place.z) = (m.position.0, m.position.1, m.object.z);
@@ -468,6 +508,43 @@ impl Simulation {
             unit.engine_object = Some(object);
             unit.health = Fixed16::from_i32(i32::from(object.vitality));
             unit.max_health = engine_max_health(&m.object);
+            if unit.state == UnitState::Dead && object.vitality > 0 {
+                unit.state = UnitState::Idle;
+            }
+            if let Some(mover) = prebuilt_mover {
+                if publish {
+                    let (x, y, facing) = (mover.x, mover.y, mover.facing);
+                    let moving = mover.is_moving(m.flags);
+                    let col = Fixed16::from_raw(
+                        x.wrapping_mul(65536 / mandrake_rec::WORLD_UNITS_PER_CELL),
+                    );
+                    let row = Fixed16::from_raw(
+                        y.wrapping_mul(65536 / mandrake_rec::WORLD_UNITS_PER_CELL),
+                    );
+                    unit.position.x = half_w - col * cell_size;
+                    unit.position.z = row * cell_size - half_d;
+                    let z = if running {
+                        m.object.z
+                    } else {
+                        world.monster_location_height(i, (x, y))
+                    };
+                    unit.position.y = Fixed16::from_raw(
+                        z.wrapping_mul(65536 / mandrake_rec::WORLD_UNITS_PER_CELL),
+                    );
+                    let myth = i32::from(facing >> 7);
+                    unit.facing = Angle::from_raw((256 - myth).rem_euclid(512) as u16);
+                    unit.state = if moving {
+                        UnitState::Moving
+                    } else {
+                        UnitState::Idle
+                    };
+                }
+                unit.engine = Some(mover);
+                if let Some(ids) = returned_ids.as_deref_mut() {
+                    ids.push(id);
+                }
+                continue;
+            }
             if unit
                 .engine
                 .as_ref()
@@ -516,6 +593,7 @@ impl Simulation {
         world: &engine_rng::EngineWorld,
         creation: &engine_rng::MarkerCreation,
         i: usize,
+        prebuilt_mover: Option<engine_move::EngineMover>,
     ) -> Result<(), engine_rng::Unmodelled> {
         let m = &world.monsters[i];
         let Some(id) = m.unit_key() else {
@@ -560,31 +638,39 @@ impl Simulation {
         unit.engine_object = Some(object);
         unit.health = Fixed16::from_i32(i32::from(object.vitality));
         unit.max_health = engine_max_health(&m.object);
-        let def = Self::unit_movement_definition_with_world(
-            &creation.mesh,
-            unit_tag,
-            creation,
-            Some(world),
-            world.formation_globals.gameplay_version,
-        )
-        .map_err(|e| {
-            engine_rng::Unmodelled::new(
-                draw_site::NEW_MONSTER_AT_LOCATION_NO_TAGS,
-                format!("new_monster_at_location: monster {id} has no movement model: {e}"),
-            )
-        })?;
-        let mut mover = engine_move::EngineMover::new(def, m.position.0, m.position.1, m.facing);
-        mover.place(&world.cells);
-        mover.speed = m.speed;
-        mover.monster_index = Some(i);
-        mover.set_object_scale(m.object.scale);
-        mover.passability.neighbours = m.neighbours;
-        if mover.block.as_ref().is_some_and(|b| {
-            b.site == draw_site::MOVE_CREATION_SPEED || b.site == draw_site::MOVE_DEFINITION_198
-        }) {
-            mover.block = None;
-        }
-        world.changed_movement(i, &mut mover)?;
+        let mover = match prebuilt_mover {
+            Some(mover) => mover,
+            None => {
+                let def = Self::unit_movement_definition_with_world(
+                    &creation.mesh,
+                    unit_tag,
+                    creation,
+                    Some(world),
+                    world.formation_globals.gameplay_version,
+                )
+                .map_err(|e| {
+                    engine_rng::Unmodelled::new(
+                        draw_site::NEW_MONSTER_AT_LOCATION_NO_TAGS,
+                        format!("new_monster_at_location: monster {id} has no movement model: {e}"),
+                    )
+                })?;
+                let mut mover =
+                    engine_move::EngineMover::new(def, m.position.0, m.position.1, m.facing);
+                mover.place(&world.cells);
+                mover.speed = m.speed;
+                mover.monster_index = Some(i);
+                mover.set_object_scale(m.object.scale);
+                mover.passability.neighbours = m.neighbours;
+                if mover.block.as_ref().is_some_and(|b| {
+                    b.site == draw_site::MOVE_CREATION_SPEED
+                        || b.site == draw_site::MOVE_DEFINITION_198
+                }) {
+                    mover.block = None;
+                }
+                world.changed_movement(i, &mut mover)?;
+                mover
+            }
+        };
         unit.engine = Some(mover);
         units.insert(id, unit);
         Ok(())
@@ -654,12 +740,17 @@ impl Simulation {
     pub(crate) fn lend_movers(&mut self) {
         let world = &mut self.engine;
         world.movers.clear();
-        world.movers.extend(world.monsters.iter().map(|m| {
-            m.unit_key()
-                .and_then(|id| self.units.get_mut(&id))
-                .filter(|u| u.health > Fixed16::ZERO && u.state != UnitState::Dead)
-                .and_then(|u| u.engine.take())
-        }));
+        world
+            .movers
+            .extend(world.monsters.iter().enumerate().map(|(i, m)| {
+                if world.recreated_monsters.contains(&i) {
+                    return None;
+                }
+                m.unit_key()
+                    .and_then(|id| self.units.get_mut(&id))
+                    .filter(|u| u.health > Fixed16::ZERO && u.state != UnitState::Dead)
+                    .and_then(|u| u.engine.take())
+            }));
     }
 
     pub(crate) fn return_movers(&mut self) {
@@ -687,7 +778,14 @@ impl Simulation {
         let grid = self.mesh_grid.as_ref();
         let world = &mut self.engine;
         let mut movers = std::mem::take(&mut world.movers);
-        for (m, mover) in world.monsters.iter().zip(movers.drain(..)) {
+        let mut prebuilt = Vec::new();
+        for (i, (m, mover)) in world.monsters.iter().zip(movers.drain(..)).enumerate() {
+            if world.recreated_monsters.contains(&i) {
+                if let Some(mover) = mover {
+                    prebuilt.push((i, mover));
+                }
+                continue;
+            }
             if let (Some(id), Some(mover)) = (m.unit_key(), mover)
                 && let Some(u) = self.units.get_mut(&id)
             {
@@ -740,14 +838,21 @@ impl Simulation {
             }
         }
         world.movers = movers;
-        self.attach_shown_monsters();
+        self.attach_shown_monsters_with(prebuilt, true, None);
     }
 
     pub(crate) fn return_movers_to(&mut self, mut ids: Option<&mut Vec<u32>>) {
         self.apply_monster_renames();
         let world = &mut self.engine;
         let mut movers = std::mem::take(&mut world.movers);
-        for (m, mover) in world.monsters.iter().zip(movers.drain(..)) {
+        let mut prebuilt = Vec::new();
+        for (i, (m, mover)) in world.monsters.iter().zip(movers.drain(..)).enumerate() {
+            if world.recreated_monsters.contains(&i) {
+                if let Some(mover) = mover {
+                    prebuilt.push((i, mover));
+                }
+                continue;
+            }
             if let (Some(id), Some(mover)) = (m.unit_key(), mover)
                 && let Some(u) = self.units.get_mut(&id)
             {
@@ -758,7 +863,7 @@ impl Simulation {
             }
         }
         world.movers = movers;
-        self.attach_shown_monsters();
+        self.attach_shown_monsters_with(prebuilt, false, ids);
     }
 
     pub(crate) fn snapshot_live_monster_ids(&self) -> MonsterIdSnapshot {
@@ -837,7 +942,7 @@ impl Simulation {
         (be16(0x0e)? <= 0).then_some(base)
     }
 
-    fn movement_definition(
+    pub(crate) fn movement_definition(
         mesh: &MeshTag,
         marker: &mandrake_tag::MarkerEntry,
         tags: &dyn engine_rng::TagSource,
@@ -858,7 +963,7 @@ impl Simulation {
         Self::unit_movement_definition_with_world(mesh, unit_tag, tags, None, gameplay_version)
     }
 
-    fn unit_movement_definition_with_world(
+    pub(crate) fn unit_movement_definition_with_world(
         mesh: &MeshTag,
         unit_tag: FourCC,
         tags: &dyn engine_rng::TagSource,
@@ -1212,5 +1317,14 @@ mod rename_mover_tests {
         assert!(sim.units.contains_key(&0x8000));
         assert!(!sim.units.contains_key(&0x8001));
         assert!(sim.units[&0x8000].engine.is_some());
+    }
+
+    #[test]
+    fn recreated_monsters_cleared_without_marker_creation() {
+        let mut sim = sim_with_monsters(&[100]);
+        sim.lend_movers();
+        sim.engine.recreated_monsters.push(0);
+        sim.return_movers_and_publish();
+        assert!(sim.engine.recreated_monsters.is_empty());
     }
 }

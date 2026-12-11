@@ -247,6 +247,8 @@ pub struct TerrainSpatialChunk {
     pub index_count: u32,
     pub min_x: f32,
     pub max_x: f32,
+    pub min_y: f32,
+    pub max_y: f32,
     pub min_z: f32,
     pub max_z: f32,
 }
@@ -328,6 +330,8 @@ pub fn partition_terrain_spatial_chunks(
     let tris = indices.as_chunks::<3>().0;
     let mut mesh_min_x = f32::INFINITY;
     let mut mesh_max_x = f32::NEG_INFINITY;
+    let mut mesh_min_y = f32::INFINITY;
+    let mut mesh_max_y = f32::NEG_INFINITY;
     let mut mesh_min_z = f32::INFINITY;
     let mut mesh_max_z = f32::NEG_INFINITY;
     let vlen = vertices.len();
@@ -337,12 +341,14 @@ pub fn partition_terrain_spatial_chunks(
                 let p = vertices[i].position;
                 mesh_min_x = mesh_min_x.min(p[0]);
                 mesh_max_x = mesh_max_x.max(p[0]);
+                mesh_min_y = mesh_min_y.min(p[1]);
+                mesh_max_y = mesh_max_y.max(p[1]);
                 mesh_min_z = mesh_min_z.min(p[2]);
                 mesh_max_z = mesh_max_z.max(p[2]);
             }
         }
     }
-    if !mesh_min_x.is_finite() || !mesh_min_z.is_finite() {
+    if !mesh_min_x.is_finite() || !mesh_min_y.is_finite() || !mesh_min_z.is_finite() {
         return (Vec::new(), Vec::new());
     }
     let base_step = chunk_size.max(1.0);
@@ -361,6 +367,8 @@ pub fn partition_terrain_spatial_chunks(
             index_count: out_indices.len() as u32,
             min_x: mesh_min_x - pad_xz[0],
             max_x: mesh_max_x + pad_xz[0],
+            min_y: mesh_min_y - 1.0,
+            max_y: mesh_max_y + 1.0,
             min_z: mesh_min_z - pad_xz[1],
             max_z: mesh_max_z + pad_xz[1],
         };
@@ -375,7 +383,9 @@ pub fn partition_terrain_spatial_chunks(
             f32::INFINITY,
             f32::NEG_INFINITY,
             f32::INFINITY,
-            f32::NEG_INFINITY
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
         ];
         cell_count
     ];
@@ -399,6 +409,8 @@ pub fn partition_terrain_spatial_chunks(
         b[1] = b[1].max(p0[0]).max(p1[0]).max(p2[0]);
         b[2] = b[2].min(p0[2]).min(p1[2]).min(p2[2]);
         b[3] = b[3].max(p0[2]).max(p1[2]).max(p2[2]);
+        b[4] = b[4].min(p0[1]).min(p1[1]).min(p2[1]);
+        b[5] = b[5].max(p0[1]).max(p1[1]).max(p2[1]);
     }
 
     let mut offsets = vec![0usize; cell_count];
@@ -417,6 +429,8 @@ pub fn partition_terrain_spatial_chunks(
             index_count: idx_count,
             min_x: b[0] - pad_xz[0],
             max_x: b[1] + pad_xz[0],
+            min_y: b[4] - 1.0,
+            max_y: b[5] + 1.0,
             min_z: b[2] - pad_xz[1],
             max_z: b[3] + pad_xz[1],
         });
@@ -1000,6 +1014,47 @@ impl TerrainMesh {
         &self.shadow_chunks
     }
 
+    pub fn height_range_in_xz(
+        &self,
+        min_x: f32,
+        max_x: f32,
+        min_z: f32,
+        max_z: f32,
+    ) -> Option<(f32, f32)> {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for chunk in &self.shadow_chunks {
+            if chunk.index_count > 0 && chunk.intersects_xz_box(min_x, max_x, min_z, max_z) {
+                lo = lo.min(chunk.min_y);
+                hi = hi.max(chunk.max_y);
+            }
+        }
+        (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
+    }
+
+    pub(crate) fn expand_shadow_chunks_for_vertices(&mut self, vertex_indices: &[u32]) {
+        if self.shadow_chunks.is_empty() || vertex_indices.is_empty() {
+            return;
+        }
+        for &vi in vertex_indices {
+            let Some(v) = self.vertices.get(vi as usize) else {
+                continue;
+            };
+            let [x, y, z] = v.position;
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                continue;
+            }
+            let lo = y - 1.0;
+            let hi = y + 1.0;
+            for chunk in &mut self.shadow_chunks {
+                if x >= chunk.min_x && x <= chunk.max_x && z >= chunk.min_z && z <= chunk.max_z {
+                    chunk.min_y = chunk.min_y.min(lo);
+                    chunk.max_y = chunk.max_y.max(hi);
+                }
+            }
+        }
+    }
+
     fn shadow_chunk_size(&self) -> f32 {
         TERRAIN_SHADOW_CHUNK_CELLS * self.cell_size.max(1.0)
     }
@@ -1118,6 +1173,38 @@ impl TerrainMesh {
     pub fn move_ground_vertices(&mut self, queue: &wgpu::Queue, moved: &[(u32, [f32; 3])]) {
         if moved.is_empty() {
             return;
+        }
+        if !self.shadow_chunks.is_empty() {
+            for &(i, p) in moved {
+                let Some(old) = self.vertices.get(i as usize).map(|v| v.position) else {
+                    continue;
+                };
+                if !p.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                let lo = p[1] - 1.0;
+                let hi = p[1] + 1.0;
+                for chunk in &mut self.shadow_chunks {
+                    let hit_old = old[0] >= chunk.min_x
+                        && old[0] <= chunk.max_x
+                        && old[2] >= chunk.min_z
+                        && old[2] <= chunk.max_z;
+                    let hit_new = p[0] >= chunk.min_x
+                        && p[0] <= chunk.max_x
+                        && p[2] >= chunk.min_z
+                        && p[2] <= chunk.max_z;
+                    if hit_old || hit_new {
+                        chunk.min_y = chunk.min_y.min(lo);
+                        chunk.max_y = chunk.max_y.max(hi);
+                        if hit_old {
+                            chunk.min_x = chunk.min_x.min(p[0]);
+                            chunk.max_x = chunk.max_x.max(p[0]);
+                            chunk.min_z = chunk.min_z.min(p[2]);
+                            chunk.max_z = chunk.max_z.max(p[2]);
+                        }
+                    }
+                }
+            }
         }
         self.move_vertices(queue, moved);
         let mut changed: Vec<u32> = moved.iter().map(|&(i, _)| i).collect();
@@ -3187,5 +3274,75 @@ mod tests {
             total_face_hits += face_hits;
         }
         assert!(total_face_hits < chunks.len() * 4);
+    }
+
+    #[test]
+    fn shadow_chunks_update_y_bounds_on_move_ground_vertices_and_apply_cell_heights() {
+        let Some((device, queue)) = test_gpu() else {
+            return;
+        };
+        let mut grid = TerrainMesh::create_grid(&device, 48, 48, 1.0, |_, _| 0.0);
+        assert!(grid.shadow_chunks().len() >= 9);
+        let initial_chunks = grid.shadow_chunks().to_vec();
+
+        let target_idx = 5u32 * 49 + 5;
+        let orig_pos = grid.vertices[target_idx as usize].position;
+        grid.move_ground_vertices(&queue, &[(target_idx, [orig_pos[0], 22.0, orig_pos[2]])]);
+        let raised_chunk = grid
+            .shadow_chunks()
+            .iter()
+            .find(|c| {
+                orig_pos[0] >= c.min_x
+                    && orig_pos[0] <= c.max_x
+                    && orig_pos[2] >= c.min_z
+                    && orig_pos[2] <= c.max_z
+            })
+            .expect("chunk containing moved vertex");
+        assert!(raised_chunk.max_y >= 22.0, "max_y={}", raised_chunk.max_y);
+
+        grid.move_ground_vertices(&queue, &[(target_idx, [orig_pos[0], -14.0, orig_pos[2]])]);
+        let lowered_chunk = grid
+            .shadow_chunks()
+            .iter()
+            .find(|c| {
+                orig_pos[0] >= c.min_x
+                    && orig_pos[0] <= c.max_x
+                    && orig_pos[2] >= c.min_z
+                    && orig_pos[2] <= c.max_z
+            })
+            .expect("chunk containing lowered vertex");
+        assert!(
+            lowered_chunk.min_y <= -14.0,
+            "min_y={}",
+            lowered_chunk.min_y
+        );
+        assert_eq!(
+            grid.shadow_chunks().last().unwrap().max_y,
+            initial_chunks.last().unwrap().max_y
+        );
+
+        let w = 48usize;
+        let mesh = mandrake_view::water::synthetic_mesh(w as u16, w as u16, |_, _| 0);
+        let mut terrain = TerrainMesh::from_mesh_tag(&device, &mesh, 1.0, None, None);
+        assert!(terrain.shadow_chunks().len() >= 9);
+        let sine = [0i16; 1024];
+        let raise_cell = 6 * w + 6;
+        let drop_cell = 40 * w + 40;
+        let upload = terrain.apply_cell_heights(
+            &queue,
+            &[(raise_cell, 18 * 512, 0), (drop_cell, -12 * 512, 0)],
+            &sine,
+        );
+        assert_eq!(upload.indices, 0, "indices_changed must be false");
+        let raised_v = terrain.vertices[6 * (w + 1) + 6].position;
+        let dropped_v = terrain.vertices[40 * (w + 1) + 40].position;
+        let (r_lo, r_hi) = terrain
+            .height_range_in_xz(raised_v[0], raised_v[0], raised_v[2], raised_v[2])
+            .expect("raised range");
+        assert!(r_hi >= 18.0 && r_lo <= 0.0, "r_lo={r_lo} r_hi={r_hi}");
+        let (d_lo, _) = terrain
+            .height_range_in_xz(dropped_v[0], dropped_v[0], dropped_v[2], dropped_v[2])
+            .expect("dropped range");
+        assert!(d_lo <= -12.0, "d_lo={d_lo}");
     }
 }

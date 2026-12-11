@@ -863,9 +863,22 @@ fn per_map_block_generation_shipped_vs_generic_and_duplicate_guard() {
     assert!(generic_light.contains("darkness = "));
     assert!(generic_light.contains("ambient_color = "));
     assert!(generic_light.contains("light_intensity = "));
+    assert!(generic_light.contains("# sun_elevation = "));
+    assert!(generic_light.contains("# sun_azimuth = "));
+    assert!(generic_light.contains("# sun_color = "));
+    assert!(generic_light.contains("# sun_intensity = "));
+    assert!(generic_light.contains("# sun_shadow_strength = "));
+    assert!(validate_per_map_toml(&generic_light).is_ok());
+
+    let generic_m2_water =
+        generate_map_block(PerMapGame::Myth2, PerMapBlockKind::Water, &custom_map);
+    assert!(generic_m2_water.starts_with("# Myth II: Custom Arena\n[water.map.xy99]\n"));
+    assert!(validate_per_map_toml(&generic_m2_water).is_ok());
+
     let generic_water = generate_map_block(PerMapGame::Tfl, PerMapBlockKind::Water, &custom_map);
-    assert!(generic_water.starts_with("# TFL: Custom Arena\n[water.map.xy99]\n"));
+    assert!(generic_water.starts_with("# TFL: Custom Arena\n[water.tfl.map.xy99]\n"));
     assert!(generic_water.contains("color_mode = \"map\""));
+    assert!(validate_per_map_toml(&generic_water).is_ok());
 
     let spaced = MapEntry {
         mesh_id: "2 ml".to_owned(),

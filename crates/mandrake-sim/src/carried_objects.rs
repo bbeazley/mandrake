@@ -2023,6 +2023,129 @@ impl EngineWorld {
         }
         self.calculate_monster_speed(m)
     }
+
+    pub fn execute_inventory_prev_command(
+        &mut self,
+        unit_ids: &[u16],
+        player: i16,
+        rng: &mut EngineRng,
+        time: i32,
+    ) -> Result<(), Unmodelled> {
+        self.execute_inventory_cycle_command(unit_ids, false, player, rng, time)
+    }
+
+    pub fn execute_inventory_next_command(
+        &mut self,
+        unit_ids: &[u16],
+        player: i16,
+        rng: &mut EngineRng,
+        time: i32,
+    ) -> Result<(), Unmodelled> {
+        self.execute_inventory_cycle_command(unit_ids, true, player, rng, time)
+    }
+
+    fn execute_inventory_cycle_command(
+        &mut self,
+        unit_ids: &[u16],
+        forward: bool,
+        player: i16,
+        rng: &mut EngineRng,
+        time: i32,
+    ) -> Result<(), Unmodelled> {
+        let max = if self.formation_globals.gameplay_version > game_options::GAMEPLAY_1_3 {
+            0x7e
+        } else {
+            0x1e
+        };
+        let monsters: Vec<usize> = unit_ids
+            .iter()
+            .take(max)
+            .filter_map(|&id| self.monster_index_by_identifier(id))
+            .collect();
+        let filtered = self.filter_command_monsters(&monsters, -1, player);
+        for m in filtered {
+            self.cycle_inventory_slot(m, forward, rng, time)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cycle_inventory_slot(
+        &mut self,
+        m: usize,
+        forward: bool,
+        rng: &mut EngineRng,
+        time: i32,
+    ) -> Result<(), Unmodelled> {
+        let len = self.combat(m).inventory.len.clamp(0, 9) as usize;
+        if len == 0 {
+            return Ok(());
+        }
+        if self.monsters[m].anim_state != 0xff && self.monsters[m].mode == 8 {
+            self.set_monster_action_holding_for_attack(m, rng, time)?;
+        }
+        let len = self.combat(m).inventory.len.clamp(0, 9) as usize;
+        if len == 0 {
+            return Ok(());
+        }
+        let slots = self.combat(m).inventory.slots;
+        let carried = self.combat(m).carried;
+        if carried == -1 {
+            let next_obj = if forward { slots[0] } else { slots[len - 1] };
+            self.combat_mut(m).carried = next_obj;
+            let held_pos = if next_obj == -1 {
+                None
+            } else {
+                self.projectiles
+                    .iter()
+                    .position(|p| p.object.index == i32::from(next_obj))
+            };
+            self.switch_monster_artifact(m, held_pos, rng)?;
+            self.combat_mut(m).byte_8d |= 8;
+            return Ok(());
+        }
+        let Some(cur_slot) = slots[..len].iter().position(|&o| o == carried) else {
+            return Ok(());
+        };
+        let mut duplicate = [false; 9];
+        for i in 0..len {
+            if duplicate[i] {
+                continue;
+            }
+            let Some(def_i) = self.held_definition(slots[i]) else {
+                continue;
+            };
+            for j in (i + 1)..len {
+                if self.held_definition(slots[j]) == Some(def_i) {
+                    duplicate[j] = true;
+                }
+            }
+        }
+        let next_slot = if forward {
+            ((cur_slot + 1)..len).find(|&k| !duplicate[k])
+        } else {
+            (0..cur_slot).rev().find(|&k| !duplicate[k])
+        };
+        if let Some(k) = next_slot {
+            let next_obj = slots[k];
+            self.combat_mut(m).carried = next_obj;
+            let held_pos = if next_obj == -1 {
+                None
+            } else {
+                self.projectiles
+                    .iter()
+                    .position(|p| p.object.index == i32::from(next_obj))
+            };
+            self.switch_monster_artifact(m, held_pos, rng)?;
+            self.combat_mut(m).byte_8d |= 8;
+        } else {
+            self.combat_mut(m).carried = -1;
+            if self.combat(m).special != -1 {
+                self.switch_monster_artifact(m, None, rng)?;
+            }
+            self.combat_mut(m).byte_8d |= 8;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

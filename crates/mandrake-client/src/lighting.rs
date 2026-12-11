@@ -1,5 +1,10 @@
 use crate::args::Lighting;
 use crate::conf::layered::{Field, Layer, Layered, LayeredFile};
+use crate::conf::presets::{ActivePlugin, PluginPresets, discover_presets};
+#[cfg(test)]
+use crate::conf::presets::{
+    myth2_plugins_dir, resolve_active_plugins, sidecar_config_dir, tfl_plugins_dir,
+};
 use crate::controls::Diagnostic;
 use crate::fog_config::Game;
 use crate::scenery_billboards::ObjectShadow;
@@ -9,6 +14,7 @@ use mandrake_sim::Simulation;
 use mandrake_tag::MeshTag;
 use mandrake_view::landscape::OverlayMode;
 use mandrake_view::model_surfaces::WorldFrame;
+use std::path::{Path, PathBuf};
 use tracing::info;
 
 pub(crate) mod projectiles;
@@ -205,13 +211,53 @@ pub static DEFAULT_LIGHTING_TOML: std::sync::LazyLock<String> =
 
 pub const DEFAULT_LIGHT_INTENSITY: f32 = 1.125;
 
+pub const DEFAULT_SUN_ELEVATION: f32 = 25.0;
+pub const DEFAULT_SUN_AZIMUTH: f32 = -134.3;
+pub const DEFAULT_SUN_COLOR: [f32; 3] = [1.0, 0.85, 0.65];
+
 pub const MAX_ACTIVE_LIGHTS: usize = mandrake_render::MAX_LIGHTS;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectionalSun {
+    pub elevation: f32,
+    pub azimuth: f32,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub shadow_strength: f32,
+}
+
+impl DirectionalSun {
+    pub fn direction(self) -> [f32; 3] {
+        mandrake_view::water::light_from_angles(self.elevation, self.azimuth)
+    }
+
+    pub fn to_sun_shadow_config_from_bounds(
+        self,
+        bounds: mandrake_render::SunShadowBounds,
+    ) -> mandrake_render::SunShadowConfig {
+        mandrake_render::SunShadowConfig {
+            sun_dir: self.direction(),
+            sun_color: self.color,
+            sun_intensity: self.intensity,
+            sun_shadow_strength: self.shadow_strength,
+            focus: bounds.focus,
+            half_x: bounds.half_x,
+            half_y: bounds.half_y,
+            cam_right_xz: bounds.cam_right_xz,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LightingLayer {
     pub darkness: Option<f32>,
     pub ambient_color: Option<[f32; 3]>,
     pub light_intensity: Option<f32>,
+    pub sun_elevation: Option<f32>,
+    pub sun_azimuth: Option<f32>,
+    pub sun_color: Option<[f32; 3]>,
+    pub sun_intensity: Option<f32>,
+    pub sun_shadow_strength: Option<f32>,
 }
 
 impl Layer for LightingLayer {
@@ -225,8 +271,8 @@ impl Layer for LightingLayer {
         Field::Number {
             key: "light_intensity",
             slot: |l| &mut l.light_intensity,
-            allowed: |v| v >= 0.0,
-            range: "above or equal to 0",
+            allowed: |v| (0.0..=20.0).contains(&v),
+            range: "from 0 to 20",
         },
         Field::Color {
             key: "ambient_color",
@@ -234,15 +280,46 @@ impl Layer for LightingLayer {
             example: "[0.25, 0.32, 0.45]",
             maps_only: false,
         },
+        Field::Number {
+            key: "sun_elevation",
+            slot: |l| &mut l.sun_elevation,
+            allowed: |v| (3.0..=89.0).contains(&v),
+            range: "from 3 to 89",
+        },
+        Field::Number {
+            key: "sun_azimuth",
+            slot: |l| &mut l.sun_azimuth,
+            allowed: |v| (-360.0..=360.0).contains(&v),
+            range: "from -360 to 360",
+        },
+        Field::Color {
+            key: "sun_color",
+            slot: |l| &mut l.sun_color,
+            example: "[1.0, 0.56, 0.24]",
+            maps_only: false,
+        },
+        Field::Number {
+            key: "sun_intensity",
+            slot: |l| &mut l.sun_intensity,
+            allowed: |v| (0.0..=3.0).contains(&v),
+            range: "from 0 to 3",
+        },
+        Field::Number {
+            key: "sun_shadow_strength",
+            slot: |l| &mut l.sun_shadow_strength,
+            allowed: |v| (0.0..=1.0).contains(&v),
+            range: "from 0 to 1",
+        },
     ];
-    const EXPECTED: [&'static str; 2] = ["darkness, ambient_color, or light_intensity"; 2];
+    const EXPECTED: [&'static str; 2] = ["darkness, ambient_color, light_intensity, sun_elevation, sun_azimuth, sun_color, sun_intensity, or sun_shadow_strength";
+        2];
     const LOWERCASE_TAGS: bool = true;
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LightingConfig {
     layered: Layered<LightingLayer>,
-    sidecars: LayeredFile<LightingLayer>,
+    sidecars: Vec<LayeredFile<LightingLayer>>,
 }
 
 impl Default for LightingConfig {
@@ -255,7 +332,7 @@ impl LightingConfig {
     pub fn defaults() -> Self {
         Self {
             layered: Layered::of_shipped(&DEFAULT_LIGHTING_TOML, "lighting"),
-            sidecars: LayeredFile::default(),
+            sidecars: Vec::new(),
         }
     }
 
@@ -265,13 +342,13 @@ impl LightingConfig {
         (
             Self {
                 layered,
-                sidecars: LayeredFile::default(),
+                sidecars: Vec::new(),
             },
             diags,
         )
     }
 
-    pub(crate) fn with_sidecars(self, sidecars: LayeredFile<LightingLayer>) -> Self {
+    pub(crate) fn with_sidecars(self, sidecars: Vec<LayeredFile<LightingLayer>>) -> Self {
         Self { sidecars, ..self }
     }
 
@@ -281,7 +358,8 @@ impl LightingConfig {
 
     pub fn has_map_in(&self, game: Game, mesh_tag: &str) -> bool {
         let key = Layered::<LightingLayer>::key(game, mesh_tag);
-        self.layered.has_map_in(game, mesh_tag) || self.sidecars.maps.contains_key(&key)
+        self.layered.has_map_in(game, mesh_tag)
+            || self.sidecars.iter().any(|s| s.maps.contains_key(&key))
     }
 
     pub(crate) fn resolve_layer_in(
@@ -290,16 +368,8 @@ impl LightingConfig {
         mesh_tag: &str,
         flags: &LightingLayer,
     ) -> LightingLayer {
-        let key = Layered::<LightingLayer>::key(game, mesh_tag);
-        let mut layer = LightingLayer::default();
-        for file in [&self.layered.shipped, &self.sidecars, &self.layered.user] {
-            layer.apply(&file.default);
-            if let Some(map_layer) = file.maps.get(&key) {
-                layer.apply(map_layer);
-            }
-        }
-        layer.apply(flags);
-        layer
+        self.layered
+            .resolve_layer_with_sidecars(&self.sidecars, game, mesh_tag, flags)
     }
 }
 
@@ -311,6 +381,7 @@ pub struct MapLighting {
     pub night_brightness: i16,
     pub light_intensity: f32,
     pub point_shadows: bool,
+    pub sun: Option<DirectionalSun>,
 }
 
 impl Default for MapLighting {
@@ -322,6 +393,7 @@ impl Default for MapLighting {
             night_brightness: NIGHT_BRIGHTNESS_DEFAULT,
             light_intensity: DEFAULT_LIGHT_INTENSITY,
             point_shadows: false,
+            sun: None,
         }
     }
 }
@@ -353,25 +425,27 @@ impl MapLighting {
         mesh_tag: &MeshTag,
         mesh_name: &str,
     ) -> Self {
-        let plugins_dir = projectiles::myth2_plugins_dir(&args.archive);
-        Self::at_map_load_with_plugins(
-            args,
-            mesh_tag,
-            mesh_name,
+        let plugins_dir = myth2_plugins_dir(&args.archive);
+        let active = resolve_active_plugins(&args.plugin, plugins_dir.as_deref());
+        let conf_path = crate::conf::to_read(args.conf.as_deref(), false);
+        let config_dir = sidecar_config_dir(args.conf.as_deref(), conf_path.as_deref(), false);
+        let presets = discover_presets(
+            Game::Myth2,
             plugins_dir.as_deref(),
-            &args.plugin,
-        )
+            config_dir.as_deref(),
+            &active,
+        );
+        Self::at_map_load_with_presets(args, mesh_tag, mesh_name, &presets)
     }
 
-    pub(crate) fn at_map_load_with_plugins(
+    pub(crate) fn at_map_load_with_presets(
         args: &crate::args::Args,
         mesh_tag: &MeshTag,
         mesh_name: &str,
-        plugins_dir: Option<&std::path::Path>,
-        active_plugins: &[String],
+        presets: &PluginPresets,
     ) -> Self {
         let (config, path, diagnostics) =
-            load_native_with_plugins(args.conf.as_deref(), false, plugins_dir, active_plugins);
+            load_native_with_presets(args.conf.as_deref(), false, presets);
         for d in &diagnostics {
             eprintln!("lighting: {d}");
         }
@@ -399,25 +473,27 @@ impl MapLighting {
         mesh_tag: &MeshTag,
         mesh_name: &str,
     ) -> Self {
-        let plugins_dir = projectiles::myth2_plugins_dir(&args.archive);
-        Self::at_map_load_headless_with_plugins(
-            args,
-            mesh_tag,
-            mesh_name,
+        let plugins_dir = myth2_plugins_dir(&args.archive);
+        let active = resolve_active_plugins(&args.plugin, plugins_dir.as_deref());
+        let conf_path = crate::conf::to_read(args.conf.as_deref(), true);
+        let config_dir = sidecar_config_dir(args.conf.as_deref(), conf_path.as_deref(), true);
+        let presets = discover_presets(
+            Game::Myth2,
             plugins_dir.as_deref(),
-            &args.plugin,
-        )
+            config_dir.as_deref(),
+            &active,
+        );
+        Self::at_map_load_headless_with_presets(args, mesh_tag, mesh_name, &presets)
     }
 
-    pub(crate) fn at_map_load_headless_with_plugins(
+    pub(crate) fn at_map_load_headless_with_presets(
         args: &crate::args::Args,
         mesh_tag: &MeshTag,
         mesh_name: &str,
-        plugins_dir: Option<&std::path::Path>,
-        active_plugins: &[String],
+        presets: &PluginPresets,
     ) -> Self {
         let (config, _, diagnostics) =
-            load_native_with_plugins(args.conf.as_deref(), true, plugins_dir, active_plugins);
+            load_native_with_presets(args.conf.as_deref(), true, presets);
         for d in &diagnostics {
             eprintln!("lighting: {d}");
         }
@@ -444,17 +520,17 @@ pub(crate) struct LightingReload {
     mesh_name: String,
     plugins_dir: Option<std::path::PathBuf>,
     config_dir: Option<std::path::PathBuf>,
-    active_plugins: Vec<String>,
+    active_plugins: Vec<ActivePlugin>,
     last_file_night_brightness: Option<i16>,
 }
 
 impl LightingReload {
-    pub(crate) fn at_map_load_with_plugins(
+    pub(crate) fn at_map_load_with_active_plugins(
         args: &crate::args::Args,
         mesh_tag: &MeshTag,
         mesh_name: &str,
         plugins_dir: Option<std::path::PathBuf>,
-        active_plugins: Vec<String>,
+        active_plugins: Vec<ActivePlugin>,
     ) -> Option<Self> {
         if args.lighting.unwrap_or_default() == Lighting::Off {
             return None;
@@ -480,7 +556,19 @@ impl LightingReload {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn for_tfl(args: &crate::args::Args, mesh_id: &str) -> Option<Self> {
+        let plugins_dir = tfl_plugins_dir(args);
+        let active_plugins = resolve_active_plugins(&args.plugin, Some(&plugins_dir));
+        Self::for_tfl_with_active_plugins(args, mesh_id, plugins_dir, active_plugins)
+    }
+
+    pub(crate) fn for_tfl_with_active_plugins(
+        args: &crate::args::Args,
+        mesh_id: &str,
+        plugins_dir: std::path::PathBuf,
+        active_plugins: Vec<ActivePlugin>,
+    ) -> Option<Self> {
         let path = args.conf.clone().or_else(crate::conf::default_path)?;
         let config_dir = path
             .parent()
@@ -495,9 +583,9 @@ impl LightingReload {
             flags: flag_layer(args),
             mesh_id: mesh_id.to_owned(),
             mesh_name: mesh_id.to_owned(),
-            plugins_dir: Some(projectiles::tfl_plugins_dir(args)),
+            plugins_dir: Some(plugins_dir),
             config_dir,
-            active_plugins: args.plugin.clone(),
+            active_plugins,
             last_file_night_brightness,
         })
     }
@@ -533,21 +621,24 @@ impl LightingReload {
         } else {
             lighting.night_brightness
         };
-        let (sidecars, sidecar_diags) = projectiles::discover_sidecars(
+        let presets = discover_presets(
+            self.game,
             self.plugins_dir.as_deref(),
             self.config_dir.as_deref(),
             &self.active_plugins,
         );
+        for d in presets.diagnostics.for_lighting() {
+            eprintln!("lighting: {d}");
+        }
         let lighting_text = crate::conf::table_text(&text, &["lighting"]);
-        let (config, mut diagnostics) = LightingConfig::with_override(&lighting_text, &source);
-        diagnostics.extend(sidecar_diags.for_maps());
+        let (config, diagnostics) = LightingConfig::with_override(&lighting_text, &source);
         if !diagnostics.is_empty() {
             for d in &diagnostics {
                 eprintln!("lighting: {d}");
             }
             eprintln!("lighting: {source} not applied; keeping the last good values");
         } else {
-            let config = config.with_sidecars(projectiles::merge_sidecar_maps(&sidecars));
+            let config = config.with_sidecars(presets.lighting);
             let table = match self.game {
                 Game::Myth2 => map_table(&config, &self.mesh_id, &self.mesh_name),
                 Game::Tfl | Game::Myth3 => self.mesh_id.as_str(),
@@ -555,15 +646,25 @@ impl LightingReload {
             let mut new = resolve_lighting_in(self.game, self.mode, &config, &self.flags, table);
             new.point_shadows = lighting.point_shadows;
             new.set_night_brightness(night_brightness);
-            let describe = |l: &MapLighting| {
-                if l.enabled {
-                    format!(
-                        "ambient {:?}, light intensity {}",
-                        l.ambient_tint, l.light_intensity
-                    )
-                } else {
-                    "unlit".to_owned()
-                }
+            let describe = |l: &MapLighting| match (l.enabled, l.sun) {
+                (true, Some(s)) => format!(
+                    "ambient {:?}, light intensity {}, sun elev {:.1} az {:.1} int {:.2} shadow {:.2}",
+                    l.ambient_tint,
+                    l.light_intensity,
+                    s.elevation,
+                    s.azimuth,
+                    s.intensity,
+                    s.shadow_strength
+                ),
+                (true, None) => format!(
+                    "ambient {:?}, light intensity {}",
+                    l.ambient_tint, l.light_intensity
+                ),
+                (false, Some(s)) => format!(
+                    "daytime sun elev {:.1} az {:.1} int {:.2} shadow {:.2}",
+                    s.elevation, s.azimuth, s.intensity, s.shadow_strength
+                ),
+                (false, None) => "unlit".to_owned(),
             };
             if new == *lighting {
                 eprintln!(
@@ -583,18 +684,30 @@ impl LightingReload {
 
         let (new_proj, proj_diags) = if self.active_plugins == projectile_lighting.active_plugins()
         {
+            for d in presets.diagnostics.for_projectiles() {
+                eprintln!("projectile_lighting: {d}");
+            }
             projectile_lighting.reload_from_user_toml_with_sidecars(
                 &text,
                 &source,
-                sidecars,
-                sidecar_diags.for_projectiles(),
+                presets.projectile_lighting,
+                Vec::new(),
             )
         } else {
-            projectile_lighting.reload_from_user_toml(
-                &text,
-                &source,
+            let proj_presets = discover_presets(
+                self.game,
                 self.plugins_dir.as_deref(),
                 self.config_dir.as_deref(),
+                projectile_lighting.active_plugins(),
+            );
+            for d in proj_presets.diagnostics.for_projectiles() {
+                eprintln!("projectile_lighting: {d}");
+            }
+            projectile_lighting.reload_from_user_toml_with_sidecars(
+                &text,
+                &source,
+                proj_presets.projectile_lighting,
+                Vec::new(),
             )
         };
         if !proj_diags.is_empty() {
@@ -618,6 +731,7 @@ pub(crate) fn flag_layer(args: &crate::args::Args) -> LightingLayer {
         darkness: args.lighting_darkness,
         ambient_color: args.lighting_ambient_color,
         light_intensity: args.lighting_light_intensity,
+        ..Default::default()
     }
 }
 
@@ -651,12 +765,35 @@ pub(crate) fn resolve_lighting_in(
 
     let has_config = config.has_map_in(game, mesh_name);
     let has_cli_override = flags.darkness.is_some() || flags.ambient_color.is_some();
+    let layer = config.resolve_layer_in(game, mesh_name, flags);
+    let sun_intensity = layer.sun_intensity.unwrap_or(0.0);
+    let sun_shadow_strength = layer.sun_shadow_strength.unwrap_or(0.0);
+    let sun = (sun_intensity > 0.0 || sun_shadow_strength > 0.0).then(|| DirectionalSun {
+        elevation: layer.sun_elevation.unwrap_or(DEFAULT_SUN_ELEVATION),
+        azimuth: layer.sun_azimuth.unwrap_or(DEFAULT_SUN_AZIMUTH),
+        color: layer.sun_color.unwrap_or(DEFAULT_SUN_COLOR),
+        intensity: sun_intensity,
+        shadow_strength: sun_shadow_strength,
+    });
 
     if !has_config && !has_cli_override {
-        return MapLighting::default();
+        return MapLighting {
+            sun,
+            ..MapLighting::default()
+        };
     }
 
-    let layer = config.resolve_layer_in(game, mesh_name, flags);
+    let daytime_sun_only = sun.is_some()
+        && (layer.darkness == Some(0.0)
+            || (layer.darkness.is_none() && layer.ambient_color.is_none()));
+    if daytime_sun_only {
+        return MapLighting {
+            light_intensity: layer.light_intensity.unwrap_or(DEFAULT_LIGHT_INTENSITY),
+            sun,
+            ..MapLighting::default()
+        };
+    }
+
     let darkness = layer.darkness.unwrap_or(0.4);
     let ambient_color = layer.ambient_color.unwrap_or([1.0, 1.0, 1.0]);
     let light_intensity = layer.light_intensity.unwrap_or(DEFAULT_LIGHT_INTENSITY);
@@ -674,6 +811,7 @@ pub(crate) fn resolve_lighting_in(
         night_brightness: NIGHT_BRIGHTNESS_DEFAULT,
         light_intensity,
         point_shadows: false,
+        sun,
     }
 }
 
@@ -688,7 +826,7 @@ pub(crate) fn resolve_ambient(
     let flags = LightingLayer {
         darkness,
         ambient_color,
-        light_intensity: None,
+        ..Default::default()
     };
     let resolved = resolve_lighting(lighting, &config, &flags, mesh_name);
     (resolved.ambient_tint, resolved.enabled)
@@ -705,45 +843,29 @@ pub(crate) fn resolve_ambient_with_config(
     let flags = LightingLayer {
         darkness,
         ambient_color,
-        light_intensity: None,
+        ..Default::default()
     };
     let resolved = resolve_lighting(lighting, config, &flags, mesh_name);
     (resolved.ambient_tint, resolved.enabled)
 }
 
-mod native {
-    use super::{Diagnostic, LightingConfig, projectiles};
-    use std::path::{Path, PathBuf};
-
-    #[cfg(test)]
-    pub fn load_native(conf: Option<&Path>) -> (LightingConfig, Option<PathBuf>, Vec<Diagnostic>) {
-        load_native_with_plugins(conf, false, None, &[])
-    }
-
-    pub fn load_native_with_plugins(
-        conf: Option<&Path>,
-        headless: bool,
-        plugins_dir: Option<&Path>,
-        active_plugins: &[String],
-    ) -> (LightingConfig, Option<PathBuf>, Vec<Diagnostic>) {
-        let (config, used_path, mut diags) = crate::conf::load_table(
-            crate::conf::to_read(conf, headless),
-            &["lighting"],
-            LightingConfig::defaults,
-            LightingConfig::with_override,
-        );
-        let config_dir = projectiles::sidecar_config_dir(conf, used_path.as_deref(), headless);
-        let (sidecars, sidecar_diags) =
-            projectiles::discover_sidecars(plugins_dir, config_dir.as_deref(), active_plugins);
-        diags.extend(sidecar_diags.for_maps());
-        let sidecar_maps = projectiles::merge_sidecar_maps(&sidecars);
-        (config.with_sidecars(sidecar_maps), used_path, diags)
-    }
+pub(crate) fn load_native_with_presets(
+    conf: Option<&Path>,
+    headless: bool,
+    presets: &PluginPresets,
+) -> (LightingConfig, Option<PathBuf>, Vec<Diagnostic>) {
+    let (config, used_path, diags) = crate::conf::load_table(
+        crate::conf::to_read(conf, headless),
+        &["lighting"],
+        LightingConfig::defaults,
+        LightingConfig::with_override,
+    );
+    (
+        config.with_sidecars(presets.lighting.clone()),
+        used_path,
+        diags,
+    )
 }
-
-#[cfg(test)]
-pub use native::load_native;
-pub use native::load_native_with_plugins;
 
 pub(crate) fn extract_torch_lights_into(
     shadows: &[ObjectShadow],
@@ -836,15 +958,25 @@ pub(crate) fn configured_projectile_lights_from(
     config: &ProjectileLightingConfig,
 ) -> Vec<PointLight> {
     let mut lights: Vec<PointLight> = Vec::new();
+    if projectiles.is_empty() {
+        return lights;
+    }
+    let mut proj_objects: std::collections::HashMap<i32, (bool, [f32; 3])> =
+        std::collections::HashMap::new();
+    for o in objects {
+        if o.kind == crate::object_sprites::ObjectKind::Projectile {
+            proj_objects
+                .entry(o.object)
+                .or_insert((o.hidden, o.position));
+        }
+    }
     for p in projectiles {
         if p.hidden {
             continue;
         }
-        let pos = match objects.iter().find(|o| {
-            o.kind == crate::object_sprites::ObjectKind::Projectile && o.object == p.object
-        }) {
-            Some(o) if o.hidden => continue,
-            Some(o) => o.position,
+        let pos = match proj_objects.get(&p.object) {
+            Some(&(true, _)) => continue,
+            Some(&(false, pos)) => pos,
             None => frame.from_engine(p.world.map(|c| c as f32)),
         };
         let emitted = match config.resolve_projectile(Game::Myth2, p.definition) {
@@ -1354,18 +1486,6 @@ light_intensity = 2.0
         );
         assert_eq!(lights[0].pos[3], 10.5);
         assert_eq!(lights[0].color[3], 1.35);
-    }
-
-    #[test]
-    fn load_native_error() {
-        let (config, used, diags) =
-            load_native(Some(std::path::Path::new("/nonexistent/lighting.toml")));
-        assert_eq!(config, LightingConfig::defaults());
-        assert_eq!(used, None);
-        assert!(
-            diags[0].message.contains("cannot read settings file"),
-            "{diags:?}"
-        );
     }
 
     #[test]
@@ -2415,5 +2535,91 @@ intensity = -2.4
                 && b5.projectile_intensity(&spec) < b1.projectile_intensity(&spec)
         );
         assert!(b5.radius(12.0) > b0.radius(12.0) && b5.radius(12.0) < b1.radius(12.0));
+    }
+
+    #[test]
+    fn directional_sun_keys_parse_validate_and_resolve() {
+        let toml = r#"
+[map.lots]
+darkness = 0.58
+ambient_color = [0.72, 0.46, 0.42]
+light_intensity = 0.85
+sun_elevation = 14.0
+sun_azimuth = -134.3
+sun_color = [1.0, 0.56, 0.24]
+sun_intensity = 0.65
+sun_shadow_strength = 0.60
+
+[map.days]
+darkness = 0.0
+sun_elevation = 45.0
+sun_shadow_strength = 0.50
+
+[map.idle]
+darkness = 0.65
+sun_elevation = 14.0
+sun_intensity = 0.0
+sun_shadow_strength = 0.0
+"#;
+        let (cfg, diags) = LightingConfig::with_override(toml, "sun.toml");
+        assert_eq!(diags, []);
+
+        let lots = resolve_lighting(Lighting::On, &cfg, &LightingLayer::default(), "lots");
+        assert!(lots.enabled);
+        let sun = lots.sun.expect("lots must activate directional sun");
+        assert_eq!(sun.elevation, 14.0);
+        assert_eq!(sun.azimuth, -134.3);
+        assert_eq!(sun.color, [1.0, 0.56, 0.24]);
+        assert_eq!(sun.intensity, 0.65);
+        assert_eq!(sun.shadow_strength, 0.60);
+        assert_eq!(
+            sun.direction(),
+            mandrake_view::water::light_from_angles(14.0, -134.3)
+        );
+
+        let lots_off = resolve_lighting(Lighting::Off, &cfg, &LightingLayer::default(), "lots");
+        assert!(!lots_off.enabled);
+        assert!(lots_off.sun.is_none());
+
+        let days = resolve_lighting(Lighting::On, &cfg, &LightingLayer::default(), "days");
+        assert!(
+            !days.enabled,
+            "darkness = 0.0 with sun stays on daytime path"
+        );
+        assert_eq!(days.ambient_tint, [1.0, 1.0, 1.0]);
+        let day_sun = days.sun.expect("days must activate directional sun");
+        assert_eq!(day_sun.elevation, 45.0);
+        assert_eq!(day_sun.azimuth, DEFAULT_SUN_AZIMUTH);
+        assert_eq!(day_sun.color, DEFAULT_SUN_COLOR);
+        assert_eq!(day_sun.intensity, 0.0);
+        assert_eq!(day_sun.shadow_strength, 0.50);
+
+        let idle = resolve_lighting(Lighting::On, &cfg, &LightingLayer::default(), "idle");
+        assert!(idle.enabled);
+        assert!(idle.sun.is_none());
+
+        let bad_toml = r#"
+[map.bad1]
+sun_elevation = 1.0
+sun_azimuth = 400.0
+sun_color = [1.5, 0.0, 0.0]
+sun_intensity = 4.0
+sun_shadow_strength = 1.2
+"#;
+        let (_, bad_diags) = LightingConfig::with_override(bad_toml, "bad_sun.toml");
+        assert_eq!(bad_diags.len(), 5, "got {bad_diags:?}");
+    }
+
+    #[test]
+    fn light_intensity_upper_bound_and_non_ascii_map_tag_are_rejected() {
+        let ok = "[map.ok01]\nlight_intensity = 20.0\n";
+        let (_, ok_diags) = LightingConfig::with_override(ok, "ok.toml");
+        assert!(ok_diags.is_empty(), "{ok_diags:?}");
+
+        let bad = "[map.bad1]\nlight_intensity = 20.1\n[map.\"éab\"]\ndarkness = 0.5\n";
+        let (_, bad_diags) = LightingConfig::with_override(bad, "bad.toml");
+        assert_eq!(bad_diags.len(), 2, "{bad_diags:?}");
+        assert!(bad_diags.iter().any(|d| d.message.contains("from 0 to 20")));
+        assert!(bad_diags.iter().any(|d| d.message.contains("ASCII")));
     }
 }

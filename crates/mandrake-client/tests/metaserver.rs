@@ -743,6 +743,7 @@ fn native_tcp_metaserver_connection_lifecycle_scoring_and_recording_stream() {
         update_appearance: false,
         player_data: pd,
         language: 0,
+        game_kind: mandrake_net::game_kind::GameKind::Myth2,
     };
 
     assert!(

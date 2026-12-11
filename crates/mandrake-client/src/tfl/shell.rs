@@ -132,6 +132,14 @@ pub(super) struct Menus {
     pub(super) on_black: bool,
     pub(super) pending: Option<TflLaunch>,
     pub(super) net: crate::tfl_net::menu::TflMenuNet,
+    pub(super) metaserver: crate::metaserver::MetaserverConnection,
+    pub(super) metaserver_waker_set: bool,
+    pub(super) active_metaserver_game_id: u32,
+    pub(super) metaserver_user_id: u32,
+    pub(super) metaserver_settings: mandrake_session::MetaserverSettings,
+    pub(super) disk_metaserver_host_override: Option<String>,
+    pub(super) cli_metaserver_host: Option<String>,
+    pub(super) settings_path: Option<std::path::PathBuf>,
 }
 
 pub(super) struct MoviePlaying {
@@ -191,7 +199,26 @@ impl Menus {
         }
         tfl_menu::list_saves(&mut session, tfl_live::save::saves_dir().as_deref());
         let pending = tfl_menu::take_launch(&mut session, progress.as_ref());
-        let dialogs = TflDialogs::with_shared_archive(std::sync::Arc::clone(&archive));
+        let settings_path = crate::settings::user_settings_path();
+        let saved_metaserver = settings_path
+            .as_deref()
+            .and_then(|p| crate::settings::load_tfl_metaserver_settings(p).ok())
+            .unwrap_or_default();
+        let disk_metaserver_host_override = saved_metaserver.host_override.clone();
+        let ms_config = super::metaserver::discover_tfl_metaserver_config(
+            &archive,
+            saved_metaserver,
+            args.metaserver_host.as_deref(),
+        );
+        session.enable_metaserver(ms_config);
+        let metaserver_settings = session.metaserver_settings().cloned().unwrap_or_default();
+        let net_settings = settings_path
+            .as_deref()
+            .and_then(|p| crate::settings::load_tfl_net_settings(p).ok())
+            .unwrap_or_else(crate::settings::net_defaults);
+        let mut dialogs = TflDialogs::with_shared_archive(std::sync::Arc::clone(&archive));
+        dialogs.set_metaserver_settings(Some(metaserver_settings.clone()));
+        dialogs.set_metaserver_host_port(net_settings.port);
         let wire_mode = if args.tfl_15_wire {
             mandrake_net::tfl::TflWireMode::Stock15
         } else {
@@ -200,9 +227,10 @@ impl Menus {
         let net = crate::tfl_net::menu::TflMenuNet::new_with_options(
             std::sync::Arc::clone(&archive),
             true,
-            crate::settings::user_settings_path(),
+            settings_path.clone(),
             Some(game_dir.to_path_buf()),
             wire_mode,
+            args.metaserver_host.clone(),
         );
         Ok(Self {
             session,
@@ -226,13 +254,156 @@ impl Menus {
             on_black: false,
             pending,
             net,
+            metaserver: crate::metaserver::MetaserverConnection::new(),
+            metaserver_waker_set: false,
+            active_metaserver_game_id: 0,
+            metaserver_user_id: 0,
+            metaserver_settings,
+            disk_metaserver_host_override,
+            cli_metaserver_host: args.metaserver_host.clone(),
+            settings_path,
         })
+    }
+
+    pub(super) fn ensure_waker(&mut self, waker: mandrake_net::transport::Waker) {
+        if !self.metaserver_waker_set {
+            self.metaserver.set_waker(Some(waker.clone()));
+            self.net.set_waker(Some(waker));
+            self.metaserver_waker_set = true;
+        }
+    }
+
+    pub(super) fn metaserver_step(
+        &mut self,
+        mut game: Option<&mut crate::tfl_net::TflNetWindow>,
+    ) -> Option<TflLaunch> {
+        let mut launch = None;
+        let incoming = self.metaserver.poll();
+        for event in incoming {
+            match &event {
+                mandrake_session::MetaserverSessionEvent::Wire(
+                    mandrake_net::metaserver::client::MetaserverEvent::LoggedIn { user_id, .. }
+                    | mandrake_net::metaserver::client::MetaserverEvent::RoomEntered {
+                        user_id, ..
+                    },
+                ) if *user_id != 0 => {
+                    self.metaserver_user_id = *user_id;
+                }
+                _ => {}
+            }
+            self.session.metaserver_event(event);
+            launch = self.pump(game.as_deref_mut()).or(launch);
+        }
+        let now_ms = self.now_ms();
+        self.session
+            .metaserver_action(mandrake_session::MetaserverAction::Tick { now_ms });
+        launch = self.pump(game).or(launch);
+        self.drain_metaserver_requests();
+        launch
+    }
+
+    pub(super) fn drain_metaserver_requests(&mut self) {
+        use mandrake_session::MetaserverRequest;
+        for _ in 0..8 {
+            let requests = self.session.drain_metaserver_requests();
+            if requests.is_empty() {
+                break;
+            }
+            for req in requests {
+                match req {
+                    MetaserverRequest::SwitchPlugin(_) => {}
+                    MetaserverRequest::SaveSettings(mut ms) => {
+                        self.metaserver_settings = ms.clone();
+                        self.dialogs.set_metaserver_settings(Some(ms.clone()));
+                        if self.cli_metaserver_host.is_some() {
+                            ms.host_override = self.disk_metaserver_host_override.clone();
+                        } else {
+                            self.disk_metaserver_host_override = ms.host_override.clone();
+                        }
+                        if let Some(path) = self.settings_path.as_deref()
+                            && let Err(err) =
+                                crate::settings::save_tfl_metaserver_settings(path, &ms)
+                        {
+                            tracing::warn!(
+                                "settings: {}: TFL metaserver settings were not saved: {err}",
+                                path.display()
+                            );
+                        }
+                    }
+                    MetaserverRequest::OpenUrl(url) => {
+                        if let Err(err) = crate::metaserver::open_url(&url) {
+                            tracing::warn!("TFL metaserver: {err}");
+                        }
+                    }
+                    MetaserverRequest::HostProxyConnect(proxy) => {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let host = String::from_utf8_lossy(
+                                mandrake_net::player_data::until_nul(&proxy.host),
+                            )
+                            .trim()
+                            .to_owned();
+                            if !host.is_empty() && proxy.port != 0 {
+                                let allow_private = self.metaserver.allows_private_proxy_connect();
+                                self.net.start_proxy_peer(host, proxy.port, allow_private);
+                            }
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        let _ = proxy;
+                    }
+                    MetaserverRequest::ConfigureGameTransport { .. } => {}
+                    MetaserverRequest::SetRecordingStream(_)
+                    | MetaserverRequest::SendRecordingHeader(_)
+                    | MetaserverRequest::SendRecordingCommand(_)
+                    | MetaserverRequest::SendRecordingEnd { .. } => {}
+                    MetaserverRequest::SendStartGame { game_id } => {
+                        if game_id != 0 {
+                            self.active_metaserver_game_id = game_id;
+                        }
+                        let _ = self
+                            .metaserver
+                            .send_request(MetaserverRequest::SendStartGame { game_id });
+                    }
+                    MetaserverRequest::SendGamePlayerList {
+                        game_id,
+                        player_ids,
+                    } => {
+                        if game_id != 0 {
+                            self.active_metaserver_game_id = game_id;
+                        }
+                        let _ =
+                            self.metaserver
+                                .send_request(MetaserverRequest::SendGamePlayerList {
+                                    game_id,
+                                    player_ids,
+                                });
+                    }
+                    MetaserverRequest::SyncGameRemove => {
+                        self.active_metaserver_game_id = 0;
+                        let _ = self
+                            .metaserver
+                            .send_request(MetaserverRequest::SyncGameRemove);
+                    }
+                    MetaserverRequest::Disconnect => {
+                        self.active_metaserver_game_id = 0;
+                        self.metaserver_user_id = 0;
+                        let _ = self.metaserver.send_request(MetaserverRequest::Disconnect);
+                    }
+                    other => {
+                        let _ = self.metaserver.send_request(other);
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn pump(
         &mut self,
         game: Option<&mut crate::tfl_net::TflNetWindow>,
     ) -> Option<TflLaunch> {
+        #[cfg(target_arch = "wasm32")]
+        self.net
+            .set_bridge_base(self.metaserver.bridge_base().map(str::to_owned));
         crate::tfl_net::menu::pump(
             &mut self.session,
             self.progress.as_ref(),
@@ -319,8 +490,13 @@ impl Menus {
         }
         self.net.step(&mut self.session);
         if let Some(launch) = self.pump(None) {
+            self.drain_metaserver_requests();
             return Some(launch);
         }
+        if let Some(launch) = self.metaserver_step(None) {
+            return Some(launch);
+        }
+        self.dialogs.set_metaserver_host_port(self.net.host_port());
         let now_ms = self.now_ms();
         self.sound.update(now_ms);
         let input = MenuInput {
@@ -336,12 +512,27 @@ impl Menus {
         for cue in out.sounds {
             self.sound.cue(cue, now_ms);
         }
-        for action in out.actions {
-            self.session.act(action);
+        for url in out.clicked_urls {
+            if let Err(err) = crate::metaserver::open_url(&url) {
+                tracing::warn!("TFL metaserver: {err}");
+            }
+        }
+        for action in out.metaserver_actions {
+            self.session.metaserver_action(action);
             if let Some(launch) = self.pump(None) {
+                self.drain_metaserver_requests();
                 return Some(launch);
             }
         }
+        self.drain_metaserver_requests();
+        for action in out.actions {
+            self.session.act(action);
+            if let Some(launch) = self.pump(None) {
+                self.drain_metaserver_requests();
+                return Some(launch);
+            }
+        }
+        self.drain_metaserver_requests();
         None
     }
 }
@@ -679,6 +870,9 @@ impl TflApp {
             menus.events.clear();
             let now_ms = menus.now_ms();
             menus.sound.update(now_ms);
+            if self.game.is_none() {
+                let _ = menus.metaserver_step(None);
+            }
         }
         match self.load.step(now) {
             LoadWork::Start(launch) => {
@@ -962,6 +1156,21 @@ impl TflApp {
                 menus
                     .session
                     .game_event(mandrake_session::GameEvent::Loaded);
+                menus.drain_metaserver_requests();
+                if menus.session.active_game_is_metaserver()
+                    && net.play.endpoint.as_host().is_some()
+                    && let Some(sim) = replay.as_ref().and_then(TflReplay::sim)
+                {
+                    let teams = super::metaserver::tfl_game_player_teams_from_sim(
+                        menus.active_metaserver_game_id,
+                        sim,
+                        Some(&net.play.new_game),
+                    );
+                    menus.session.metaserver_event(
+                        mandrake_session::MetaserverSessionEvent::GamePlayerTeamsReady(teams),
+                    );
+                    menus.drain_metaserver_requests();
+                }
                 self.game = Some(GameView::new_with_tags(
                     &self.args,
                     &self.view,
@@ -1000,6 +1209,25 @@ impl TflApp {
             return;
         };
         let game = self.game.take();
+        if report.is_some()
+            && menus.session.active_game_is_metaserver()
+            && net.play.endpoint.as_host().is_some()
+            && let Some(sim) = game
+                .as_ref()
+                .and_then(|g| g.replay.as_ref())
+                .and_then(TflReplay::sim)
+        {
+            let score = super::metaserver::tfl_game_score_from_sim(
+                menus.active_metaserver_game_id,
+                sim,
+                Some(&net.play.new_game),
+                menus.metaserver_user_id,
+            );
+            menus.session.metaserver_event(
+                mandrake_session::MetaserverSessionEvent::GameScoringReport(Box::new(score)),
+            );
+            menus.drain_metaserver_requests();
+        }
         menus.clear_held_input();
         menus.dialogs.reset();
         menus.net.hold(net);
@@ -1033,6 +1261,7 @@ impl TflApp {
             println!("TFL network game: back to the menus");
         }
         let _ = menus.pump(None);
+        menus.drain_metaserver_requests();
     }
 
     pub(super) fn finish_game(&mut self) {
@@ -1277,16 +1506,22 @@ impl TflApp {
             }
         }
         let launch = match game.live.as_ref().and_then(|l| l.game.solo()) {
-            Some(live) => tfl_menu::take_game_requests(
-                &mut menus.session,
-                menus.progress.as_ref(),
-                live,
-                tfl_live::save::saves_dir,
-                &mut game.snapshots,
-            ),
+            Some(live) => {
+                let _ = menus.metaserver_step(None);
+                tfl_menu::take_game_requests(
+                    &mut menus.session,
+                    menus.progress.as_ref(),
+                    live,
+                    tfl_live::save::saves_dir,
+                    &mut game.snapshots,
+                )
+            }
             None => {
-                let net = game.live.as_mut().and_then(|l| l.game.net_mut());
-                menus.pump(net)
+                let mut net = game.live.as_mut().and_then(|l| l.game.net_mut());
+                let from_meta = menus.metaserver_step(net.as_deref_mut());
+                let from_pump = menus.pump(net);
+                menus.drain_metaserver_requests();
+                from_meta.or(from_pump)
             }
         };
         let is_net = game.live.as_ref().is_some_and(|l| l.game.is_net());

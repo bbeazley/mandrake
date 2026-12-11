@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -23,9 +24,16 @@ const MAX_ARCHIVE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 const TAR_BLOCK_SIZE: usize = 512;
 const MAX_TAR_ENTRIES: usize = 512;
+const MAX_TAR_HEADERS: usize = MAX_TAR_ENTRIES * 2;
 const MAX_TAR_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TAR_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TAR_META_BYTES: u64 = 64 * 1024;
+
+const ALLOWED_GITHUB_DOWNLOAD_HOSTS: [&str; 3] = [
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
 
 const STAGE_DIR_PREFIX: &str = ".mandrake-update-stage-";
 const TEMP_FILE_PREFIX: &str = ".mandrake-update-";
@@ -221,6 +229,58 @@ pub struct ReleaseInfo {
     pub checksums_asset: Option<ReleaseAsset>,
 }
 
+fn parse_clean_uri(raw: &str) -> Option<(String, String)> {
+    if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let uri: ureq::http::Uri = raw.parse().ok()?;
+    let scheme = uri.scheme_str()?.to_ascii_lowercase();
+    let authority = uri.authority()?;
+    if authority.as_str().contains('@') {
+        return None;
+    }
+    let host = authority.host();
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host.to_ascii_lowercase()))
+}
+
+pub(crate) fn is_loopback_http_url(raw: &str) -> bool {
+    let Some((scheme, host)) = parse_clean_uri(raw) else {
+        return false;
+    };
+    scheme == "http" && matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+pub(crate) fn is_allowed_github_html_url(raw: &str) -> bool {
+    let Some((scheme, host)) = parse_clean_uri(raw) else {
+        return false;
+    };
+    if scheme == "https" {
+        return host == "github.com";
+    }
+    #[cfg(test)]
+    if is_loopback_http_url(raw) {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn is_allowed_github_download_url(raw: &str) -> bool {
+    let Some((scheme, host)) = parse_clean_uri(raw) else {
+        return false;
+    };
+    if scheme == "https" {
+        return ALLOWED_GITHUB_DOWNLOAD_HOSTS.contains(&host.as_str());
+    }
+    #[cfg(test)]
+    if is_loopback_http_url(raw) {
+        return true;
+    }
+    false
+}
+
 pub fn parse_github_release(
     json_bytes: &[u8],
     target: ReleaseTarget,
@@ -243,7 +303,7 @@ pub fn parse_github_release(
         .get("html_url")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .filter(|url| url.starts_with("https://"))
+        .filter(|url| is_allowed_github_html_url(url))
         .unwrap_or(GITHUB_RELEASES_PAGE_URL)
         .to_owned();
 
@@ -266,7 +326,8 @@ pub fn parse_github_release(
             let Some(download_url) = item
                 .get("browser_download_url")
                 .and_then(serde_json::Value::as_str)
-                .filter(|url| url.starts_with("https://"))
+                .map(str::trim)
+                .filter(|url| is_allowed_github_download_url(url))
             else {
                 continue;
             };
@@ -328,6 +389,28 @@ pub fn lookup_sha256sum(text: &str, filename: &str) -> Option<String> {
     None
 }
 
+pub(crate) fn is_valid_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn verify_sha256_hex(
+    actual_hex: &str,
+    expected_hex: &str,
+    label: &str,
+) -> Result<(), String> {
+    let actual_norm = actual_hex.trim().to_ascii_lowercase();
+    let expected_norm = expected_hex.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&expected_norm) {
+        return Err(format!("Invalid SHA-256 digest for `{label}`."));
+    }
+    if actual_norm != expected_norm {
+        return Err(format!(
+            "SHA-256 checksum mismatch for `{label}` (expected {expected_norm}, got {actual_norm})."
+        ));
+    }
+    Ok(())
+}
+
 pub fn verify_sha256_digest(
     actual_hex: &str,
     expected_hex: &str,
@@ -335,7 +418,7 @@ pub fn verify_sha256_digest(
 ) -> Result<(), String> {
     let actual_norm = actual_hex.trim().to_ascii_lowercase();
     let expected_norm = expected_hex.trim().to_ascii_lowercase();
-    if expected_norm.len() != 64 || !expected_norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_valid_sha256_hex(&expected_norm) {
         return Err(format!(
             "Invalid SHA-256 digest in SHA256SUMS.txt for `{asset_name}`."
         ));
@@ -620,8 +703,9 @@ pub fn cleanup_stale_backups_for_current_exe() {
     }
 }
 
-fn build_metadata_agent() -> ureq::Agent {
+fn build_metadata_agent(allow_loopback_http: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .https_only(!allow_loopback_http)
         .http_status_as_error(false)
         .max_redirects(10)
         .timeout_connect(Some(Duration::from_secs(10)))
@@ -632,8 +716,9 @@ fn build_metadata_agent() -> ureq::Agent {
         .into()
 }
 
-fn build_download_agent() -> ureq::Agent {
+fn build_download_agent(allow_loopback_http: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .https_only(!allow_loopback_http)
         .http_status_as_error(false)
         .max_redirects(10)
         .timeout_connect(Some(Duration::from_secs(15)))
@@ -644,7 +729,7 @@ fn build_download_agent() -> ureq::Agent {
         .into()
 }
 
-fn read_bounded_response(
+pub(crate) fn read_bounded_response(
     resp: &mut ureq::http::Response<ureq::Body>,
     max_bytes: u64,
 ) -> Result<Vec<u8>, String> {
@@ -700,7 +785,7 @@ fn format_github_http_error(
 }
 
 pub fn fetch_latest_release(target: ReleaseTarget) -> Result<ReleaseInfo, String> {
-    let agent = build_metadata_agent();
+    let agent = build_metadata_agent(false);
     let mut resp = agent
         .get(GITHUB_RELEASES_API_URL)
         .header("Accept", "application/vnd.github+json")
@@ -723,7 +808,13 @@ pub fn fetch_latest_release(target: ReleaseTarget) -> Result<ReleaseInfo, String
 }
 
 pub fn fetch_checksums_text(url: &str) -> Result<String, String> {
-    let agent = build_metadata_agent();
+    if !is_allowed_github_download_url(url) {
+        return Err(format!(
+            "Refused untrusted SHA256SUMS.txt download URL `{url}`."
+        ));
+    }
+    let allow_loopback = cfg!(test) && is_loopback_http_url(url);
+    let agent = build_metadata_agent(allow_loopback);
     let mut resp = agent
         .get(url)
         .call()
@@ -750,7 +841,11 @@ pub fn download_file_with_sha256<F>(
 where
     F: FnMut(u64, Option<u64>),
 {
-    let agent = build_download_agent();
+    if !is_allowed_github_download_url(url) {
+        return Err(format!("Refused untrusted release download URL `{url}`."));
+    }
+    let allow_loopback = cfg!(test) && is_loopback_http_url(url);
+    let agent = build_download_agent(allow_loopback);
     let mut resp = agent
         .get(url)
         .call()
@@ -853,6 +948,19 @@ where
         )
     })?;
 
+    let sums_asset = release.checksums_asset.as_ref().ok_or_else(|| {
+        "Release is missing SHA256SUMS.txt; refusing to install unverified archive. Update aborted."
+            .to_owned()
+    })?;
+
+    let sums_text = fetch_checksums_text(&sums_asset.download_url)?;
+    let expected_hex = lookup_sha256sum(&sums_text, &asset.name).ok_or_else(|| {
+        format!(
+            "SHA256SUMS.txt does not contain a checksum entry for `{}`. Update aborted.",
+            asset.name
+        )
+    })?;
+
     let pid = std::process::id();
     let seq = TEMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let archive_path = location
@@ -866,17 +974,8 @@ where
         })?;
 
     let install_result = (|| -> Result<InstallOutcome, String> {
-        if let Some(sums_asset) = &release.checksums_asset {
-            on_stage("verifying");
-            let sums_text = fetch_checksums_text(&sums_asset.download_url)?;
-            let expected_hex = lookup_sha256sum(&sums_text, &asset.name).ok_or_else(|| {
-                format!(
-                    "SHA256SUMS.txt does not contain a checksum entry for `{}`. Update aborted.",
-                    asset.name
-                )
-            })?;
-            verify_sha256_digest(&actual_sha256, &expected_hex, &asset.name)?;
-        }
+        on_stage("verifying");
+        verify_sha256_digest(&actual_sha256, &expected_hex, &asset.name)?;
 
         on_stage("installing");
         let updated_files = match (target.os, format) {
@@ -1092,6 +1191,9 @@ pub fn extract_tar_reader_to_dir<R: Read>(
         .map_err(|e| format!("Failed to create extraction directory: {e}"))?;
 
     let mut extracted = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut header_count = 0usize;
+    let mut entry_count = 0usize;
     let mut total_bytes = 0u64;
     let mut zero_blocks = 0u8;
     let mut next_long_name: Option<String> = None;
@@ -1117,6 +1219,13 @@ pub fn extract_tar_reader_to_dir<R: Read>(
 
         verify_tar_checksum(&header)?;
 
+        header_count += 1;
+        if header_count > MAX_TAR_HEADERS {
+            return Err(format!(
+                "Tar archive exceeds maximum header limit ({MAX_TAR_HEADERS})."
+            ));
+        }
+
         let typeflag = header[156];
         let mode = parse_tar_octal(&header[100..108])? as u32;
         let header_size = parse_tar_octal(&header[124..136])?;
@@ -1126,6 +1235,14 @@ pub fn extract_tar_reader_to_dir<R: Read>(
         if typeflag == b'L' {
             if size > MAX_TAR_META_BYTES {
                 return Err("Tar GNU long name header exceeds safety limit.".to_owned());
+            }
+            total_bytes = total_bytes
+                .checked_add(size)
+                .ok_or_else(|| "Tar archive total size overflow.".to_owned())?;
+            if total_bytes > MAX_TAR_TOTAL_BYTES {
+                return Err(format!(
+                    "Tar archive uncompressed total exceeds limit ({MAX_TAR_TOTAL_BYTES} bytes)."
+                ));
             }
             let mut raw = vec![0u8; size as usize];
             reader
@@ -1145,6 +1262,14 @@ pub fn extract_tar_reader_to_dir<R: Read>(
         if typeflag == b'x' || typeflag == b'g' {
             if size > MAX_TAR_META_BYTES {
                 return Err("Tar PAX header exceeds safety limit.".to_owned());
+            }
+            total_bytes = total_bytes
+                .checked_add(size)
+                .ok_or_else(|| "Tar archive total size overflow.".to_owned())?;
+            if total_bytes > MAX_TAR_TOTAL_BYTES {
+                return Err(format!(
+                    "Tar archive uncompressed total exceeds limit ({MAX_TAR_TOTAL_BYTES} bytes)."
+                ));
             }
             let mut raw = vec![0u8; size as usize];
             reader
@@ -1183,25 +1308,55 @@ pub fn extract_tar_reader_to_dir<R: Read>(
             }
         };
 
+        entry_count += 1;
+        if entry_count > MAX_TAR_ENTRIES {
+            return Err(format!(
+                "Tar archive exceeds maximum entry limit ({MAX_TAR_ENTRIES})."
+            ));
+        }
+
+        let skip_len = size
+            .checked_add(pad)
+            .ok_or_else(|| "Tar entry size overflow.".to_owned())?;
+
         let Some(rel_path) = sanitize_archive_rel_path(&raw_name, strip_top_dir)? else {
-            skip_exact(reader, size + pad)
+            if typeflag == b'5' && size != 0 {
+                return Err(format!(
+                    "Refused tar directory entry `{raw_name}` with non-zero size ({size} bytes)."
+                ));
+            }
+            if size > MAX_TAR_ENTRY_BYTES {
+                return Err(format!(
+                    "Tar entry `{raw_name}` ({size} bytes) exceeds maximum entry size."
+                ));
+            }
+            total_bytes = total_bytes
+                .checked_add(size)
+                .ok_or_else(|| "Tar archive total size overflow.".to_owned())?;
+            if total_bytes > MAX_TAR_TOTAL_BYTES {
+                return Err(format!(
+                    "Tar archive uncompressed total exceeds limit ({MAX_TAR_TOTAL_BYTES} bytes)."
+                ));
+            }
+            skip_exact(reader, skip_len)
                 .map_err(|e| format!("Failed skipping root tar entry: {e}"))?;
             continue;
         };
 
         match typeflag {
             b'5' => {
+                if size != 0 {
+                    return Err(format!(
+                        "Refused tar directory entry `{rel_path}` with non-zero size ({size} bytes)."
+                    ));
+                }
                 let dir_path = dest_dir.join(&rel_path);
                 fs::create_dir_all(&dir_path)
                     .map_err(|e| format!("Failed creating directory `{rel_path}`: {e}"))?;
-                skip_exact(reader, size + pad)
-                    .map_err(|e| format!("Failed skipping directory entry payload: {e}"))?;
             }
             b'0' | b'\0' => {
-                if extracted.len() >= MAX_TAR_ENTRIES {
-                    return Err(format!(
-                        "Tar archive exceeds maximum entry limit ({MAX_TAR_ENTRIES})."
-                    ));
+                if !seen_paths.insert(rel_path.clone()) {
+                    return Err(format!("Refused duplicate tar entry `{rel_path}`."));
                 }
                 if size > MAX_TAR_ENTRY_BYTES {
                     return Err(format!(
@@ -1344,8 +1499,15 @@ pub fn install_linux_tar_gz(
     let result = (|| -> Result<Vec<String>, String> {
         let entries = extract_tar_gz_to_dir(archive_path, &stage_dir, Some("mandrake"))?;
         let mut to_install: Vec<String> = Vec::new();
+        let mut seen_install: HashSet<String> = HashSet::new();
         for entry in entries {
             if is_allowed_release_file(&entry.rel_path) {
+                if !seen_install.insert(entry.rel_path.clone()) {
+                    return Err(format!(
+                        "Refused duplicate release entry `{}` in archive.",
+                        entry.rel_path
+                    ));
+                }
                 to_install.push(entry.rel_path);
             }
         }
@@ -1386,12 +1548,18 @@ pub fn install_windows_zip(
             .map_err(|e| format!("Failed to open release ZIP archive: {e}"))?;
 
         let mut to_install: Vec<String> = Vec::new();
+        let mut seen_names: HashSet<String> = HashSet::new();
         let entry_count = zip.entries().len();
         for idx in 0..entry_count {
             let norm = zip.entries()[idx].normalized_path.clone();
             let candidate = norm.strip_prefix("mandrake/").unwrap_or(&norm);
             if !is_allowed_release_file(candidate) {
                 continue;
+            }
+            if !seen_names.insert(candidate.to_ascii_lowercase()) {
+                return Err(format!(
+                    "Refused duplicate release entry `{candidate}` in ZIP archive."
+                ));
             }
             let staged_path = stage_dir.join(candidate);
             let mut out = File::create(&staged_path)
@@ -1426,65 +1594,326 @@ pub fn install_windows_zip(
     result
 }
 
+const MAX_MACOS_BUNDLE_WALK_ENTRIES: usize = 4096;
+
+pub(crate) fn validate_macos_zip_archive(archive_path: &Path) -> Result<(), String> {
+    let limits = ZipLimits {
+        max_entries: 1024,
+        max_central_dir_bytes: 16 * 1024 * 1024,
+        max_entry_bytes: 256 * 1024 * 1024,
+        max_total_bytes: 512 * 1024 * 1024,
+        ratio_threshold_bytes: 64 * 1024,
+        max_expansion_ratio: 100,
+    };
+    ZipArchiveReader::open_with_limits(archive_path, limits)
+        .map_err(|e| format!("Failed to validate macOS release ZIP archive: {e}"))?;
+    Ok(())
+}
+
+fn validate_symlink_within_bundle(
+    bundle_root: &Path,
+    canonical_root: &Path,
+    link_path: &Path,
+) -> Result<(), String> {
+    let target = fs::read_link(link_path).map_err(|e| {
+        format!(
+            "Failed reading symlink `{}` inside staged bundle: {e}",
+            link_path.display()
+        )
+    })?;
+    if target.is_absolute() {
+        return Err(format!(
+            "Refused absolute symlink `{}` -> `{}` inside staged macOS bundle.",
+            link_path.display(),
+            target.display()
+        ));
+    }
+    let rel_link = link_path.strip_prefix(bundle_root).map_err(|_| {
+        format!(
+            "Staged symlink `{}` is outside bundle root.",
+            link_path.display()
+        )
+    })?;
+    let mut resolved_parts: Vec<std::ffi::OsString> = rel_link
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_os_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for comp in target.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "Refused symlink `{}` escaping staged macOS bundle root.",
+                    link_path.display()
+                ));
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if resolved_parts.pop().is_none() {
+                    return Err(format!(
+                        "Refused symlink `{}` -> `{}` escaping staged macOS bundle root.",
+                        link_path.display(),
+                        target.display()
+                    ));
+                }
+            }
+            Component::Normal(seg) => resolved_parts.push(seg.to_os_string()),
+        }
+    }
+
+    if let Ok(canon_target) = fs::canonicalize(link_path)
+        && !canon_target.starts_with(canonical_root)
+    {
+        return Err(format!(
+            "Refused symlink `{}` resolving outside staged macOS bundle root.",
+            link_path.display()
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_staged_bundle_tree(bundle_root: &Path) -> Result<(), String> {
+    let root_meta = fs::symlink_metadata(bundle_root).map_err(|e| {
+        format!(
+            "Failed inspecting staged bundle `{}`: {e}",
+            bundle_root.display()
+        )
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(format!(
+            "Refused non-directory or symlink staged bundle `{}`.",
+            bundle_root.display()
+        ));
+    }
+    let canonical_root = fs::canonicalize(bundle_root).map_err(|e| {
+        format!(
+            "Failed canonicalizing staged bundle `{}`: {e}",
+            bundle_root.display()
+        )
+    })?;
+
+    let mut stack = vec![bundle_root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|e| {
+            format!(
+                "Failed reading staged bundle directory `{}`: {e}",
+                dir.display()
+            )
+        })?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| format!("Failed reading entry inside staged bundle: {e}"))?;
+            visited += 1;
+            if visited > MAX_MACOS_BUNDLE_WALK_ENTRIES {
+                return Err(format!(
+                    "Staged macOS bundle exceeds maximum entry limit ({MAX_MACOS_BUNDLE_WALK_ENTRIES})."
+                ));
+            }
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("Failed inspecting entry type in staged bundle: {e}"))?;
+            let path = entry.path();
+            if ft.is_symlink() {
+                validate_symlink_within_bundle(bundle_root, &canonical_root, &path)?;
+            } else if ft.is_dir() {
+                stack.push(path);
+            } else if !ft.is_file() {
+                return Err(format!(
+                    "Refused unsupported special file `{}` in staged macOS bundle.",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+struct SwappedMacosItem {
+    dest: PathBuf,
+    old_backup: PathBuf,
+    had_existing: bool,
+    keep_old_backup: bool,
+}
+
+fn remove_path_no_follow(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+fn rollback_macos_swaps(swapped: &[SwappedMacosItem]) {
+    for item in swapped.iter().rev() {
+        let _ = remove_path_no_follow(&item.dest);
+        if item.had_existing {
+            let _ = fs::rename(&item.old_backup, &item.dest);
+        }
+    }
+}
+
 pub fn install_macos_staged(stage_dir: &Path, install_root: &Path) -> Result<Vec<String>, String> {
-    let launcher_in_stage = stage_dir
-        .join("Mandrake.app")
-        .join("Contents")
-        .join("MacOS")
-        .join("mandrake-launcher");
-    if !launcher_in_stage.is_file() {
-        return Err(
+    let mandrake_app = stage_dir.join("Mandrake.app");
+    let contents_dir = mandrake_app.join("Contents");
+    let macos_dir = contents_dir.join("MacOS");
+    let launcher_in_stage = macos_dir.join("mandrake-launcher");
+
+    for dir_path in [&mandrake_app, &contents_dir, &macos_dir] {
+        let meta = fs::symlink_metadata(dir_path).map_err(|_| {
             "Release archive does not contain `Mandrake.app/Contents/MacOS/mandrake-launcher`. Update aborted."
+                .to_owned()
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!(
+                "Refused symlink or non-directory path `{}` in macOS update archive.",
+                dir_path.display()
+            ));
+        }
+    }
+    let launcher_meta = fs::symlink_metadata(&launcher_in_stage).map_err(|_| {
+        "Release archive does not contain `Mandrake.app/Contents/MacOS/mandrake-launcher`. Update aborted."
+            .to_owned()
+    })?;
+    if launcher_meta.file_type().is_symlink() || !launcher_meta.file_type().is_file() {
+        return Err(
+            "Refused non-regular file or symlink for `Mandrake.app/Contents/MacOS/mandrake-launcher`. Update aborted."
                 .to_owned(),
         );
     }
 
-    let mut installed = Vec::new();
+    let mut staged_files: Vec<(String, PathBuf)> = Vec::new();
+    let read_dir = fs::read_dir(stage_dir)
+        .map_err(|e| format!("Failed reading macOS staging directory: {e}"))?;
+    for entry in read_dir {
+        let entry = entry.map_err(|e| format!("Failed reading staging directory entry: {e}"))?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("Failed inspecting staged entry `{name}`: {e}"))?;
+        if ft.is_symlink() {
+            return Err(format!(
+                "Refused top-level symlink `{name}` in macOS update archive."
+            ));
+        }
+        if ft.is_file() && is_allowed_release_file(&name) {
+            staged_files.push((name, path));
+        }
+    }
+    staged_files.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let mut staged_bundles: Vec<(&'static str, PathBuf)> = Vec::new();
     for bundle_name in ["Mandrake.app", "Mandrake Ballistic.app"] {
         let staged_bundle = stage_dir.join(bundle_name);
-        if !staged_bundle.is_dir() {
-            continue;
+        match fs::symlink_metadata(&staged_bundle) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "Refused non-directory or symlink `{bundle_name}` in macOS update archive."
+                    ));
+                }
+                validate_staged_bundle_tree(&staged_bundle)?;
+                staged_bundles.push((bundle_name, staged_bundle));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed inspecting staged bundle `{bundle_name}`: {e}"
+                ));
+            }
         }
+    }
+
+    let mut installed = Vec::new();
+    let mut swapped: Vec<SwappedMacosItem> = Vec::new();
+
+    for (bundle_name, staged_bundle) in staged_bundles {
         let dest_bundle = install_root.join(bundle_name);
         let old_bundle = install_root.join(format!("{bundle_name}.old"));
 
-        if old_bundle.exists() {
-            fs::remove_dir_all(&old_bundle)
-                .map_err(|e| format!("Failed removing previous backup `{bundle_name}.old`: {e}"))?;
+        if fs::symlink_metadata(&old_bundle).is_ok()
+            && let Err(e) = remove_path_no_follow(&old_bundle)
+        {
+            rollback_macos_swaps(&swapped);
+            return Err(format!(
+                "Failed removing previous backup `{bundle_name}.old`: {e}"
+            ));
         }
-        let moved_existing = if dest_bundle.exists() {
-            fs::rename(&dest_bundle, &old_bundle)
-                .map_err(|e| format!("Failed moving existing `{bundle_name}` aside: {e}"))?;
+        let had_existing = if fs::symlink_metadata(&dest_bundle).is_ok() {
+            if let Err(e) = fs::rename(&dest_bundle, &old_bundle) {
+                rollback_macos_swaps(&swapped);
+                return Err(format!("Failed moving existing `{bundle_name}` aside: {e}"));
+            }
             true
         } else {
             false
         };
         if let Err(err) = fs::rename(&staged_bundle, &dest_bundle) {
-            if moved_existing {
+            if had_existing {
                 let _ = fs::rename(&old_bundle, &dest_bundle);
             }
+            rollback_macos_swaps(&swapped);
             return Err(format!("Failed installing updated `{bundle_name}`: {err}"));
         }
+        swapped.push(SwappedMacosItem {
+            dest: dest_bundle,
+            old_backup: old_bundle,
+            had_existing,
+            keep_old_backup: true,
+        });
         installed.push(bundle_name.to_owned());
     }
 
-    if let Ok(entries) = fs::read_dir(stage_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
+    for (name, path) in staged_files {
+        let dest = install_root.join(&name);
+        let old_file = install_root.join(format!("{name}.old"));
+
+        if fs::symlink_metadata(&old_file).is_ok()
+            && let Err(e) = remove_path_no_follow(&old_file)
+        {
+            rollback_macos_swaps(&swapped);
+            return Err(format!("Failed removing previous backup `{name}.old`: {e}"));
+        }
+        let had_existing = if fs::symlink_metadata(&dest).is_ok() {
+            if let Err(e) = fs::rename(&dest, &old_file) {
+                rollback_macos_swaps(&swapped);
+                return Err(format!("Failed moving existing `{name}` aside: {e}"));
             }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !is_allowed_release_file(name) {
-                continue;
+            true
+        } else {
+            false
+        };
+        if let Err(err) = fs::rename(&path, &dest) {
+            if had_existing {
+                let _ = fs::rename(&old_file, &dest);
             }
-            let dest = install_root.join(name);
-            fs::rename(&path, &dest)
-                .map_err(|e| format!("Failed replacing `{name}` in install folder: {e}"))?;
-            installed.push(name.to_owned());
+            rollback_macos_swaps(&swapped);
+            return Err(format!(
+                "Failed replacing `{name}` in install folder: {err}"
+            ));
+        }
+        swapped.push(SwappedMacosItem {
+            dest,
+            old_backup: old_file,
+            had_existing,
+            keep_old_backup: false,
+        });
+        installed.push(name);
+    }
+
+    for item in &swapped {
+        if item.had_existing && !item.keep_old_backup {
+            let _ = remove_path_no_follow(&item.old_backup);
         }
     }
 
@@ -1492,6 +1921,7 @@ pub fn install_macos_staged(stage_dir: &Path, install_root: &Path) -> Result<Vec
 }
 
 pub fn install_macos_zip(archive_path: &Path, install_root: &Path) -> Result<Vec<String>, String> {
+    validate_macos_zip_archive(archive_path)?;
     let stage_dir = create_staging_dir(install_root)?;
     let result = (|| -> Result<Vec<String>, String> {
         // `ditto -x -k` preserves macOS ad-hoc codesign signatures and bundle metadata.
@@ -2201,6 +2631,70 @@ not-a-valid-hash  ignored.bin
     }
 
     #[test]
+    fn install_location_detection_and_dev_build_and_readonly_guards() {
+        assert!(looks_like_dev_build(Path::new(
+            "/opt/dev/mandrake/target/debug/mandrake-launcher"
+        )));
+        assert!(looks_like_dev_build(Path::new(
+            "/opt/dev/mandrake/target/x86_64-unknown-linux-gnu/release/mandrake-launcher"
+        )));
+        assert!(!looks_like_dev_build(Path::new(
+            "/opt/mandrake/mandrake-launcher"
+        )));
+        assert!(!looks_like_dev_build(Path::new(
+            "/Applications/Mandrake.app/Contents/MacOS/mandrake-launcher"
+        )));
+
+        let mac_loc = detect_install_location(
+            Path::new("/Applications/Mandrake.app/Contents/MacOS/mandrake-launcher"),
+            "macos",
+        )
+        .expect("macos loc");
+        assert!(mac_loc.is_macos_bundle);
+        assert_eq!(mac_loc.install_root, PathBuf::from("/Applications"));
+        assert_eq!(
+            mac_loc.launcher_exe,
+            PathBuf::from("/Applications/Mandrake.app/Contents/MacOS/mandrake-launcher")
+        );
+
+        let linux_loc =
+            detect_install_location(Path::new("/opt/mandrake/mandrake-launcher"), "linux")
+                .expect("linux loc");
+        assert!(!linux_loc.is_macos_bundle);
+        assert_eq!(linux_loc.install_root, PathBuf::from("/opt/mandrake"));
+
+        let dev_err = check_can_self_update(
+            Path::new("/opt/dev/project/target/release/mandrake-launcher"),
+            "linux",
+        )
+        .expect_err("dev build must be refused");
+        assert!(dev_err.contains("target/"));
+
+        let mac_non_bundle =
+            check_can_self_update(Path::new("/usr/local/bin/mandrake-launcher"), "macos")
+                .expect_err("macos non-bundle must be refused");
+        assert!(mac_non_bundle.contains("Mandrake.app"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = fresh_temp_dir("readonly-guard");
+            let ro_dir = dir.join("ro_install");
+            fs::create_dir_all(&ro_dir).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+            let ro_res = check_install_writable(&ro_dir);
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+
+            if std::env::var("USER").as_deref() != Ok("root") {
+                let err = ro_res.expect_err("read-only dir must be refused");
+                assert!(err.contains("not writable"), "unexpected err: {err}");
+            }
+        }
+    }
+
+    #[test]
     fn forwarded_relaunch_args_keeps_config_and_theme_and_drops_oneshot_flags() {
         let args = vec![
             "mandrake-launcher".to_owned(),
@@ -2406,6 +2900,338 @@ not-a-valid-hash  ignored.bin
             fs::read_to_string(install_root.join("mandrake.toml")).unwrap(),
             "user = 1\n"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_checksums_asset_and_missing_entry_abort_before_archive_download() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let target = ReleaseTarget {
+            os: "linux",
+            arch: "x86_64",
+        };
+        let asset_name = "mandrake-v0.2.0-linux-x86_64.tar.gz";
+        let dir = fresh_temp_dir("missing-sums");
+        let install_root = dir.join("install");
+        fs::create_dir_all(&install_root).unwrap();
+        let location = InstallLocation {
+            install_root: install_root.clone(),
+            launcher_exe: install_root.join("mandrake-launcher"),
+            is_macos_bundle: false,
+        };
+
+        let no_sums_release = ReleaseInfo {
+            tag_name: "v0.2.0".to_owned(),
+            version: SemVer::parse("v0.2.0").unwrap(),
+            html_url: GITHUB_RELEASES_PAGE_URL.to_owned(),
+            body: String::new(),
+            asset: Some(ReleaseAsset {
+                name: asset_name.to_owned(),
+                download_url: "https://github.com/bbeazley/mandrake/releases/download/v0.2.0/mandrake-v0.2.0-linux-x86_64.tar.gz".to_owned(),
+                size: 100,
+            }),
+            archive_format: Some(ArchiveFormat::TarGz),
+            checksums_asset: None,
+        };
+        let err =
+            download_verify_and_install(&no_sums_release, &location, target, |_, _| {}, |_| {})
+                .expect_err("missing SHA256SUMS.txt must be rejected");
+        assert!(err.contains("SHA256SUMS.txt"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let archive_hits = Arc::new(AtomicUsize::new(0));
+        let archive_hits_bg = Arc::clone(&archive_hits);
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 2048];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req[..n]);
+                if !req_str.contains("SHA256SUMS.txt") {
+                    archive_hits_bg.fetch_add(1, Ordering::Relaxed);
+                }
+                let body = format!("{}  other-platform.zip\n", "a".repeat(64));
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let missing_entry_release = ReleaseInfo {
+            asset: Some(ReleaseAsset {
+                name: asset_name.to_owned(),
+                download_url: format!("http://{addr}/{asset_name}"),
+                size: 100,
+            }),
+            checksums_asset: Some(ReleaseAsset {
+                name: "SHA256SUMS.txt".to_owned(),
+                download_url: format!("http://{addr}/SHA256SUMS.txt"),
+                size: 100,
+            }),
+            ..no_sums_release
+        };
+        let err = download_verify_and_install(
+            &missing_entry_release,
+            &location,
+            target,
+            |_, _| {},
+            |_| {},
+        )
+        .expect_err("missing asset entry in SHA256SUMS.txt must fail fast");
+        handle.join().unwrap();
+        assert!(err.contains("does not contain a checksum entry"));
+        assert_eq!(
+            archive_hits.load(Ordering::Relaxed),
+            0,
+            "archive must not be downloaded when SHA256SUMS.txt lacks the target entry"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn github_host_allowlist_and_non_loopback_http_rejected() {
+        let spoofed_userinfo_url = format!("https://{}@evil.example/SHA256SUMS.txt", "github.com");
+        let payload = serde_json::json!({
+            "tag_name": "v0.4.0",
+            "html_url": "https://evil.example/releases/v0.4.0",
+            "body": "",
+            "assets": [
+                {
+                    "name": "mandrake-v0.4.0-linux-x86_64.tar.gz",
+                    "browser_download_url": "https://evil.example/mandrake-v0.4.0-linux-x86_64.tar.gz",
+                    "size": 123
+                },
+                {
+                    "name": "mandrake-v0.4.0-windows-x86_64.zip",
+                    "browser_download_url": "https://objects.githubusercontent.com/bucket/mandrake-v0.4.0-windows-x86_64.zip",
+                    "size": 456
+                },
+                {
+                    "name": "mandrake-v0.4.0-macos-arm64.zip",
+                    "browser_download_url": "https://release-assets.githubusercontent.com/item/mandrake-v0.4.0-macos-arm64.zip",
+                    "size": 789
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": spoofed_userinfo_url,
+                    "size": 64
+                }
+            ]
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap();
+
+        let linux_info = parse_github_release(
+            &bytes,
+            ReleaseTarget {
+                os: "linux",
+                arch: "x86_64",
+            },
+        )
+        .expect("parse");
+        assert_eq!(linux_info.html_url, GITHUB_RELEASES_PAGE_URL);
+        assert!(linux_info.asset.is_none());
+        assert!(linux_info.checksums_asset.is_none());
+
+        let win_info = parse_github_release(
+            &bytes,
+            ReleaseTarget {
+                os: "windows",
+                arch: "x86_64",
+            },
+        )
+        .expect("parse win");
+        assert!(win_info.asset.is_some());
+
+        let mac_info = parse_github_release(
+            &bytes,
+            ReleaseTarget {
+                os: "macos",
+                arch: "aarch64",
+            },
+        )
+        .expect("parse mac");
+        assert!(mac_info.asset.is_some());
+
+        for bad_url in [
+            "http://github.com/bbeazley/mandrake/releases/download/v0.4.0/SHA256SUMS.txt",
+            "https://github.com.evil.example/SHA256SUMS.txt",
+            spoofed_userinfo_url.as_str(),
+            "http://192.168.1.50/SHA256SUMS.txt",
+        ] {
+            assert!(
+                !is_allowed_github_download_url(bad_url),
+                "expected rejection for {bad_url}"
+            );
+            assert!(fetch_checksums_text(bad_url).is_err());
+        }
+    }
+
+    #[test]
+    fn tar_hardening_rejects_overflow_dir_payload_dir_cap_and_duplicate_entries() {
+        let dir = fresh_temp_dir("tar-hardening");
+
+        let pax_record = format!("29 size={}\n", u64::MAX);
+        assert_eq!(pax_record.len(), 29);
+        let overflow_gz = gzip_tar_bytes(&[
+            build_tar_entry("PaxHeader", 0o644, b'x', pax_record.as_bytes(), None),
+            build_tar_entry("mandrake/", 0o755, b'5', b"", None),
+        ]);
+        let mut dec = GzDecoder::new(Cursor::new(overflow_gz));
+        let err = extract_tar_reader_to_dir(&mut dec, &dir.join("overflow"), Some("mandrake"))
+            .expect_err("u64::MAX size + pad must fail with overflow");
+        assert!(err.contains("overflow"), "unexpected err: {err}");
+
+        let nonzero_dir_gz = gzip_tar_bytes(&[build_tar_entry(
+            "mandrake/subdir",
+            0o755,
+            b'5',
+            b"bad-dir-payload",
+            None,
+        )]);
+        let mut dec = GzDecoder::new(Cursor::new(nonzero_dir_gz));
+        let err = extract_tar_reader_to_dir(&mut dec, &dir.join("dir_payload"), Some("mandrake"))
+            .expect_err("non-zero size on b'5' dir must fail");
+        assert!(err.contains("non-zero size"), "unexpected err: {err}");
+
+        let many_dirs: Vec<Vec<u8>> = (0..=MAX_TAR_ENTRIES)
+            .map(|i| build_tar_entry(&format!("mandrake/d{i}"), 0o755, b'5', b"", None))
+            .collect();
+        let cap_gz = gzip_tar_bytes(&many_dirs);
+        let mut dec = GzDecoder::new(Cursor::new(cap_gz));
+        let err = extract_tar_reader_to_dir(&mut dec, &dir.join("dir_cap"), Some("mandrake"))
+            .expect_err("excessive b'5' dirs must exceed entry cap");
+        assert!(err.contains("maximum entry limit"), "unexpected err: {err}");
+
+        let dup_tar_gz = gzip_tar_bytes(&[
+            build_tar_entry("mandrake/mandrake-launcher", 0o755, b'0', b"one", None),
+            build_tar_entry("mandrake/./mandrake-launcher", 0o755, b'0', b"two", None),
+        ]);
+        let mut dec = GzDecoder::new(Cursor::new(dup_tar_gz));
+        let err = extract_tar_reader_to_dir(&mut dec, &dir.join("dup_tar"), Some("mandrake"))
+            .expect_err("duplicate normalized tar paths must be rejected");
+        assert!(err.contains("duplicate"), "unexpected err: {err}");
+
+        let dup_zip_bytes = build_stored_zip(&[
+            ("mandrake/mandrake-launcher.exe", b"one"),
+            ("mandrake-launcher.exe", b"two"),
+        ]);
+        let dup_zip_path = dir.join("dup.zip");
+        fs::write(&dup_zip_path, &dup_zip_bytes).unwrap();
+        let win_root = dir.join("win_install");
+        fs::create_dir_all(&win_root).unwrap();
+        let err = install_windows_zip(&dup_zip_path, &win_root)
+            .expect_err("duplicate normalized zip paths must be rejected");
+        assert!(err.contains("duplicate"), "unexpected err: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_zip_prevalidation_symlink_checks_and_rollback() {
+        let dir = fresh_temp_dir("macos-hardening");
+
+        let bad_zip = build_stored_zip(&[("../escape.txt", b"evil")]);
+        let bad_zip_path = dir.join("bad-mac.zip");
+        fs::write(&bad_zip_path, &bad_zip).unwrap();
+        let err = validate_macos_zip_archive(&bad_zip_path)
+            .expect_err("unsafe path in macOS zip must be rejected before ditto");
+        assert!(err.contains("unsafe") || err.contains("Refused"));
+
+        let good_zip = build_stored_zip(&[
+            ("Mandrake.app/Contents/MacOS/mandrake-launcher", b"bin"),
+            ("README.txt", b"readme"),
+        ]);
+        let good_zip_path = dir.join("good-mac.zip");
+        fs::write(&good_zip_path, &good_zip).unwrap();
+        assert!(validate_macos_zip_archive(&good_zip_path).is_ok());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            let install_root = dir.join("apps_sym");
+            fs::create_dir_all(&install_root).unwrap();
+            let stage_top = dir.join("stage_top_sym");
+            let launcher = stage_top.join("Mandrake.app/Contents/MacOS/mandrake-launcher");
+            fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+            fs::write(&launcher, b"bin").unwrap();
+            symlink("/etc/hosts", stage_top.join("README.txt")).unwrap();
+            let err = install_macos_staged(&stage_top, &install_root)
+                .expect_err("top-level symlink must be rejected");
+            assert!(err.contains("symlink"), "unexpected err: {err}");
+
+            let stage_esc = dir.join("stage_esc_sym");
+            let launcher = stage_esc.join("Mandrake.app/Contents/MacOS/mandrake-launcher");
+            fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+            fs::write(&launcher, b"bin").unwrap();
+            symlink(
+                "../../../outside",
+                stage_esc.join("Mandrake.app/Contents/escape"),
+            )
+            .unwrap();
+            let err = install_macos_staged(&stage_esc, &install_root)
+                .expect_err("bundle-escaping symlink must be rejected");
+            assert!(err.contains("escaping"), "unexpected err: {err}");
+
+            let stage_ok = dir.join("stage_ok_sym");
+            let launcher = stage_ok.join("Mandrake.app/Contents/MacOS/mandrake-launcher");
+            fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+            fs::write(&launcher, b"bin-ok").unwrap();
+            let res_dir = stage_ok.join("Mandrake.app/Contents/Resources");
+            fs::create_dir_all(&res_dir).unwrap();
+            symlink("../MacOS/mandrake-launcher", res_dir.join("launcher-link")).unwrap();
+            let ok_install_root = dir.join("apps_ok_sym");
+            fs::create_dir_all(&ok_install_root).unwrap();
+            assert!(install_macos_staged(&stage_ok, &ok_install_root).is_ok());
+
+            if std::env::var("USER").as_deref() != Ok("root") {
+                let rb_root = dir.join("apps_rollback");
+                let old_m = rb_root.join("Mandrake.app/Contents/MacOS/mandrake-launcher");
+                fs::create_dir_all(old_m.parent().unwrap()).unwrap();
+                fs::write(&old_m, b"v1-launcher").unwrap();
+                let old_b =
+                    rb_root.join("Mandrake Ballistic.app/Contents/MacOS/mandrake-ballistic");
+                fs::create_dir_all(old_b.parent().unwrap()).unwrap();
+                fs::write(&old_b, b"v1-ballistic").unwrap();
+
+                let locked_parent = rb_root.join("Mandrake Ballistic.app.old/locked");
+                fs::create_dir_all(&locked_parent).unwrap();
+                fs::write(locked_parent.join("blocker"), b"x").unwrap();
+                fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o555)).unwrap();
+
+                let rb_stage = dir.join("stage_rollback");
+                let new_m = rb_stage.join("Mandrake.app/Contents/MacOS/mandrake-launcher");
+                fs::create_dir_all(new_m.parent().unwrap()).unwrap();
+                fs::write(&new_m, b"v2-launcher").unwrap();
+                let new_b =
+                    rb_stage.join("Mandrake Ballistic.app/Contents/MacOS/mandrake-ballistic");
+                fs::create_dir_all(new_b.parent().unwrap()).unwrap();
+                fs::write(&new_b, b"v2-ballistic").unwrap();
+
+                let err = install_macos_staged(&rb_stage, &rb_root)
+                    .expect_err("blocked second bundle backup removal must trigger rollback");
+                fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o755)).unwrap();
+                assert!(err.contains("Mandrake Ballistic.app.old"), "err: {err}");
+                assert_eq!(
+                    fs::read(rb_root.join("Mandrake.app/Contents/MacOS/mandrake-launcher"))
+                        .unwrap(),
+                    b"v1-launcher",
+                    "Mandrake.app must be rolled back to v1 on partial failure"
+                );
+                assert!(
+                    !rb_root.join("Mandrake.app.old").exists(),
+                    "Mandrake.app.old must be restored during rollback"
+                );
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

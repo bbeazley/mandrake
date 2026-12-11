@@ -585,6 +585,7 @@ fn metaserver_client_full_login_room_chat_game_scoring_and_recording_flow() {
         update_appearance: true,
         player_data: sample_player_data(),
         language: 0,
+        game_kind: mandrake_net::game_kind::GameKind::Myth2,
     };
     let client_dh = DhKeyPair::from_private_lanes([101, 202, 303, 404]);
     let login_srv_dh = DhKeyPair::from_private_lanes([505, 606, 707, 808]);
@@ -1067,6 +1068,7 @@ fn metaserver_client_guest_login_room_switch_and_deltas() {
         update_appearance: false,
         player_data: sample_player_data(),
         language: 0,
+        game_kind: mandrake_net::game_kind::GameKind::Myth2,
     };
     let client_dh = DhKeyPair::from_private_lanes([111, 222, 333, 444]);
     let login_dh = DhKeyPair::from_private_lanes([555, 666, 777, 888]);
@@ -1434,4 +1436,636 @@ fn os_csprng_random_bytes_and_dh_keypairs_vary() {
     let k1 = DhKeyPair::generate();
     let k2 = DhKeyPair::generate();
     assert_ne!(k1.private_key, k2.private_key);
+}
+
+#[test]
+fn tfl_login_packet_version_control_and_player_data_wire_parity() {
+    use mandrake_net::game_kind::GameKind;
+    use mandrake_net::player_data::{
+        Appearance, BUILD_NUMBER, GAMEPLAY_VERSION, TFL_BUILD_NUMBER, TFL_PLAYER_VERSION, until_nul,
+    };
+
+    let mut appearance = Appearance::read(&[0u8; mandrake_net::player_data::APPEARANCE_SIZE]);
+    appearance.field_00 = 3;
+    appearance.rank = 4;
+    appearance.name = fixed(b"Alric");
+    appearance.team_name = fixed(b"Avatara");
+    appearance.colors = [1, 2, 3, 4, 5, 6, 7, 8];
+
+    let tfl_pd = MetaserverPlayerData::from_appearance_for_kind(&appearance, false, GameKind::Tfl);
+    assert_eq!(tfl_pd.version, TFL_PLAYER_VERSION);
+    assert_eq!(tfl_pd.build, 0);
+    let tfl_pd_rt = MetaserverPlayerData::read(&tfl_pd.to_bytes()).unwrap();
+    assert_eq!(tfl_pd_rt, tfl_pd);
+
+    let m2_pd = MetaserverPlayerData::from_appearance_for_kind(&appearance, true, GameKind::Myth2);
+    assert_eq!(m2_pd.version, GAMEPLAY_VERSION);
+    assert_eq!(m2_pd.build, BUILD_NUMBER);
+    assert_eq!(m2_pd.in_game, 1);
+
+    let tfl_login =
+        LoginPacket::new_for_kind(GameKind::Tfl, b"alric", false, true, &tfl_pd.to_bytes());
+    assert_eq!(until_nul(&tfl_login.application_name), b"MYTH1");
+    let mut encoded = Vec::new();
+    tfl_login.write(&mut encoded);
+    let decoded = LoginPacket::read(&encoded).unwrap();
+    assert_eq!(decoded, tfl_login);
+
+    let m2_login =
+        LoginPacket::new_for_kind(GameKind::Myth2, b"alric", false, false, &m2_pd.to_bytes());
+    assert_eq!(until_nul(&m2_login.application_name), b"MYTH2");
+
+    let config = LoginConfig {
+        login_host: "meta.invalid".to_string(),
+        login_port: 6321,
+        login: b"alric".to_vec(),
+        password: b"secret".to_vec(),
+        guest: false,
+        update_appearance: false,
+        player_data: tfl_pd,
+        language: 0,
+        game_kind: GameKind::Tfl,
+    };
+    let client_dh = DhKeyPair::from_private_lanes([11, 22, 33, 44]);
+    let server_dh = DhKeyPair::from_private_lanes([55, 66, 77, 88]);
+    let mut client = MetaserverClient::with_keypair(config, client_dh, 0);
+
+    let mut srv_split = FrameSplitter::new();
+    srv_split.push(&client.take_outgoing());
+    let client_pub =
+        match MetaserverPacket::decode_raw(&srv_split.next_frame().unwrap().unwrap()).unwrap() {
+            MetaserverPacket::SessionKey(k) => k,
+            other => panic!("expected SessionKey, got {other:?}"),
+        };
+    let key = server_dh.derive_session_key(&client_pub);
+    srv_split.set_session_key(Some(key));
+
+    client.receive(
+        &MetaserverPacket::SessionKey(server_dh.public_key)
+            .encode(None)
+            .unwrap(),
+    );
+    client.receive(
+        &MetaserverPacket::VersionCheckRequest
+            .encode(Some(&key))
+            .unwrap(),
+    );
+    let _ = client.poll(10);
+
+    srv_split.push(&client.take_outgoing());
+    let login_pkt =
+        MetaserverPacket::decode_raw(&srv_split.next_frame().unwrap().unwrap()).unwrap();
+    match login_pkt {
+        MetaserverPacket::Login(login) => {
+            assert_eq!(until_nul(&login.application_name), b"MYTH1");
+            assert_eq!(until_nul(&login.login_name), b"alric");
+        }
+        other => panic!("expected Login, got {other:?}"),
+    }
+
+    let ver_pkt = MetaserverPacket::decode_raw(&srv_split.next_frame().unwrap().unwrap()).unwrap();
+    assert_eq!(
+        ver_pkt,
+        MetaserverPacket::VersionControl {
+            protocol_version: PROTOCOL_VERSION,
+            game_version: u32::from(TFL_PLAYER_VERSION),
+            language: 0,
+            build_number: u32::from(TFL_BUILD_NUMBER),
+        }
+    );
+}
+
+#[test]
+fn tfl_game_blob_stock15_normalization_and_kind_recognition() {
+    use mandrake_net::game_kind::{GameKind, TFL_GAMEPLAY_VERSION};
+    use mandrake_net::player_data::TFL_PLAYER_VERSION;
+    use mandrake_net::tfl::{self, TflWireMode};
+
+    let params = sample_game_description().parameters;
+    let checksums = [0x1841_8fcf, 0x22cb_50e1];
+
+    let stock_desc = tfl::description_with_mode(
+        &params,
+        checksums,
+        b"TFL Stock15",
+        b"For Carnage Apply Within",
+        false,
+        TflWireMode::Stock15,
+    );
+    assert_eq!(stock_desc.parameters.version, 0);
+
+    let stock_blob =
+        MetaserverGameBlob::from_game_description_for_kind(&stock_desc, 3, GameKind::Tfl);
+    assert_eq!(stock_blob.parameters.version, u32::from(TFL_PLAYER_VERSION));
+    assert_eq!(stock_blob.room_id(), 3);
+    assert_eq!(stock_blob.game_kind(), GameKind::Tfl);
+
+    let stock_rt = MetaserverGameBlob::read(&stock_blob.to_bytes()).unwrap();
+    assert_eq!(stock_rt.parameters.version, u32::from(TFL_PLAYER_VERSION));
+    assert_eq!(stock_rt.game_kind(), GameKind::Tfl);
+    let (stock_rt_desc, room_id) = stock_rt.to_game_description();
+    assert_eq!(room_id, 3);
+    assert_eq!(GameKind::of(&stock_rt_desc), GameKind::Tfl);
+    assert_eq!(tfl::archive_checksum(&stock_rt_desc), checksums[0]);
+    assert_eq!(stock_rt_desc.field_230, checksums[1]);
+
+    let mandrake_desc = tfl::description_with_mode(
+        &params,
+        checksums,
+        b"TFL Mandrake",
+        b"For Carnage Apply Within",
+        false,
+        TflWireMode::Mandrake,
+    );
+    let mandrake_blob =
+        MetaserverGameBlob::from_game_description_for_kind(&mandrake_desc, 4, GameKind::Tfl);
+    assert_eq!(mandrake_blob.parameters.version, TFL_GAMEPLAY_VERSION);
+    assert_eq!(mandrake_blob.game_kind(), GameKind::Tfl);
+
+    for v in 0x47e..=0x487 {
+        let mut blob = mandrake_blob.clone();
+        blob.parameters.version = v;
+        assert_eq!(blob.game_kind(), GameKind::Tfl, "version 0x{v:x}");
+    }
+    for v in [0x47d, 0x488, 0x889] {
+        let mut blob = mandrake_blob.clone();
+        blob.parameters.version = v;
+        assert_eq!(blob.game_kind(), GameKind::Myth2, "version 0x{v:x}");
+    }
+}
+
+#[test]
+fn tfl_host_mode_and_join_as_with_greeting_roundtrip() {
+    use mandrake_net::endpoint::{Endpoint, Event, HostMode, HostOptions};
+    use mandrake_net::game_kind::{GameKind, TFL_GAMEPLAY_VERSION};
+    use mandrake_net::tfl::{self, TflWireMode};
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    for wire in [TflWireMode::Mandrake, TflWireMode::Stock15] {
+        let mode = HostMode::tfl_metaserver(wire);
+        assert_eq!(
+            mode,
+            HostMode::METASERVER
+                .with_kind(GameKind::Tfl)
+                .with_tfl_wire(wire)
+        );
+        assert!(!mode.use_greeting);
+        assert!(mode.on_metaserver);
+        assert_eq!(mode.kind, Some(GameKind::Tfl));
+        assert_eq!(mode.tfl_wire, wire);
+
+        let params = sample_game_description().parameters;
+        let desc = tfl::description_with_mode(
+            &params,
+            [0x1841_8fcf, tfl::NO_PLUGIN],
+            b"TFL Meta",
+            b"For Carnage Apply Within",
+            false,
+            wire,
+        );
+        let mut host_player = PlayerData::new(b"Host", b"Team", [0; 8]);
+        host_player.metaserver = 1;
+        host_player.metaserver_id = 10;
+        let opts = HostOptions {
+            player: JoinRequest {
+                name: b"Host".to_vec(),
+                password: Vec::new(),
+                player: host_player,
+            },
+            password: Vec::new(),
+            description: desc,
+        };
+        let mut host_ep =
+            Endpoint::host_at_with_mode(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), opts, mode, 0)
+                .unwrap();
+        let addr = host_ep.listen_addr().unwrap();
+
+        let mut join_player = PlayerData::new(b"Joiner", b"Team", [0; 8]);
+        join_player.metaserver = 1;
+        join_player.metaserver_id = 20;
+        let mut join_ep = Endpoint::join_as_with_greeting(
+            GameKind::Tfl,
+            addr,
+            JoinRequest {
+                name: b"Joiner".to_vec(),
+                password: Vec::new(),
+                player: join_player,
+            },
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(!join_ep.joiner().use_greeting());
+
+        let mut joined = false;
+        let mut got_desc = None;
+        for step in 0..100 {
+            let now = step * 10;
+            let _ = host_ep.poll(now);
+            for ev in join_ep.poll(now) {
+                match ev {
+                    Event::Joined { .. } => joined = true,
+                    Event::Description(d) => got_desc = Some(d),
+                    _ => {}
+                }
+            }
+            if joined && got_desc.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(joined, "TFL metaserver joiner should join in mode {wire:?}");
+        let got_desc = got_desc.expect("TFL metaserver joiner should receive description");
+        assert_eq!(got_desc.parameters.version, TFL_GAMEPLAY_VERSION);
+        assert_eq!(join_ep.joiner().description_check(), Some(Ok(())));
+        join_ep.leave();
+        host_ep.leave();
+    }
+}
+
+#[test]
+fn endpoint_join_over_metaserver_sends_no_greeting_and_checks_foundation_checksum() {
+    use mandrake_net::endpoint::{Endpoint, Event, HostMode, HostOptions};
+    use mandrake_net::lobby::InvalidGame;
+    use mandrake_net::transport::ByteStream;
+    use std::io::{self, Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug)]
+    struct SpyTcpStream {
+        stream: TcpStream,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl ByteStream for SpyTcpStream {
+        fn read(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+            let mut buf = [0u8; 4096];
+            loop {
+                match self.stream.read(&mut buf) {
+                    Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let n = self.stream.write(bytes)?;
+            self.written.lock().unwrap().extend_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+
+        fn close(&mut self) {
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    let mut desc = sample_game_description();
+    desc.foundation_checksum = 0xdead_beef;
+    let mut host_player = PlayerData::new(b"Host", b"Team", [0; 8]);
+    host_player.metaserver = 1;
+    host_player.metaserver_id = 1;
+    let opts = HostOptions {
+        player: JoinRequest {
+            name: b"Host".to_vec(),
+            password: Vec::new(),
+            player: host_player,
+        },
+        password: Vec::new(),
+        description: desc,
+    };
+    let mut host_ep = Endpoint::host_at_with_mode(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        opts,
+        HostMode::METASERVER,
+        0,
+    )
+    .unwrap();
+    let addr = host_ep.listen_addr().unwrap();
+
+    let run_join = |host_ep: &mut Endpoint, expected: Option<u32>, name: &[u8]| {
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let spy = SpyTcpStream {
+            stream: tcp,
+            written: written.clone(),
+        };
+        let mut p = PlayerData::new(name, b"Team", [0; 8]);
+        p.metaserver = 1;
+        p.metaserver_id = 2;
+        let mut join_ep = Endpoint::join_over_metaserver(
+            Box::new(spy),
+            JoinRequest {
+                name: name.to_vec(),
+                password: Vec::new(),
+                player: p,
+            },
+            expected,
+            0,
+        );
+        assert!(!join_ep.joiner().use_greeting());
+        assert_eq!(join_ep.joiner().expected_foundation_checksum(), expected);
+
+        let mut joined = false;
+        let mut got_desc = false;
+        for step in 0..100 {
+            let now = step * 10;
+            let _ = host_ep.poll(now);
+            for ev in join_ep.poll(now) {
+                match ev {
+                    Event::Joined { .. } => joined = true,
+                    Event::Description(_) => got_desc = true,
+                    _ => {}
+                }
+            }
+            if joined && got_desc {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let first_bytes = written.lock().unwrap().clone();
+        let check = join_ep.joiner().description_check();
+        join_ep.leave();
+        (joined, got_desc, first_bytes, check)
+    };
+
+    let (joined, got_desc, first_bytes, check) = run_join(&mut host_ep, Some(0xdead_beef), b"Good");
+    assert!(joined && got_desc);
+    assert_eq!(check, Some(Ok(())));
+    assert!(first_bytes.len() >= 2);
+    assert_ne!(
+        &first_bytes[..2],
+        &[0, 0],
+        "no-greeting ByteStream must not prefix a 2-byte zero UDP port greeting"
+    );
+
+    let (joined_bad, got_desc_bad, _, check_bad) =
+        run_join(&mut host_ep, Some(0x1111_2222), b"Wrong");
+    assert!(joined_bad && got_desc_bad);
+    assert_eq!(
+        check_bad,
+        Some(Err(InvalidGame::FoundationChecksum {
+            expected: 0x1111_2222,
+            actual: 0xdead_beef,
+        }))
+    );
+
+    host_ep.leave();
+}
+
+#[test]
+fn is_private_or_special_ip_rejects_non_global_ipv4_and_ipv6_ranges() {
+    use mandrake_net::is_private_or_special_ip;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let blocked = [
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V4(Ipv4Addr::new(0, 1, 2, 3)),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(127, 255, 255, 254)),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(172, 31, 255, 254)),
+        IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254)),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        IpAddr::V4(Ipv4Addr::new(192, 88, 99, 1)),
+        IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(198, 19, 255, 254)),
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+        IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(240, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::BROADCAST),
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        IpAddr::V6("ff02::1".parse().unwrap()),
+        IpAddr::V6("fc00::1".parse().unwrap()),
+        IpAddr::V6("fd12:3456:789a::1".parse().unwrap()),
+        IpAddr::V6("fe80::1".parse().unwrap()),
+        IpAddr::V6("febf::1".parse().unwrap()),
+        IpAddr::V6("fec0::1".parse().unwrap()),
+        IpAddr::V6("feff::1".parse().unwrap()),
+        IpAddr::V6("2001:db8::1".parse().unwrap()),
+        IpAddr::V6("2001::1".parse().unwrap()),
+        IpAddr::V6("2001:0:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap()),
+        IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+        IpAddr::V6("::ffff:10.0.0.1".parse().unwrap()),
+        IpAddr::V6("::ffff:93.184.216.34".parse().unwrap()),
+        IpAddr::V6("::ffff:0:10.0.0.1".parse().unwrap()),
+        IpAddr::V6("::ffff:0:93.184.216.34".parse().unwrap()),
+        IpAddr::V6("::127.0.0.1".parse().unwrap()),
+        IpAddr::V6("::93.184.216.34".parse().unwrap()),
+        IpAddr::V6("64:ff9b::127.0.0.1".parse().unwrap()),
+        IpAddr::V6("64:ff9b::93.184.216.34".parse().unwrap()),
+        IpAddr::V6("64:ff9b:1::10.0.0.1".parse().unwrap()),
+        IpAddr::V6("2002:7f00:0001::1".parse().unwrap()),
+        IpAddr::V6("2002:5db8:d822::1".parse().unwrap()),
+        IpAddr::V6("100::1".parse().unwrap()),
+        IpAddr::V6("2001:2::1".parse().unwrap()),
+    ];
+    for ip in blocked {
+        assert!(
+            is_private_or_special_ip(ip),
+            "expected {ip} to be rejected as private/special"
+        );
+    }
+
+    let allowed = [
+        IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+        IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+        IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+        IpAddr::V4(Ipv4Addr::new(100, 63, 255, 255)),
+        IpAddr::V4(Ipv4Addr::new(100, 128, 0, 0)),
+        IpAddr::V4(Ipv4Addr::new(172, 15, 255, 255)),
+        IpAddr::V4(Ipv4Addr::new(172, 32, 0, 0)),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 1, 1)),
+        IpAddr::V4(Ipv4Addr::new(198, 20, 0, 1)),
+        IpAddr::V6("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()),
+        IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
+        IpAddr::V6("2a00:1450:4001:800::200e".parse().unwrap()),
+    ];
+    for ip in allowed {
+        assert!(
+            !is_private_or_special_ip(ip),
+            "expected global {ip} to be allowed"
+        );
+    }
+}
+
+#[test]
+fn frame_splitter_enforces_max_buffer_size_and_enters_terminal_error() {
+    use mandrake_net::metaserver::wire::{MAX_BUFFER_SIZE, encode_frame};
+
+    let mut splitter = FrameSplitter::new();
+    let keepalive = encode_frame(kind::KEEPALIVE, &[], None).unwrap();
+    for _ in 0..((MAX_BUFFER_SIZE / keepalive.len()) + 10) {
+        assert!(splitter.try_push(&keepalive).is_ok());
+        assert!(splitter.next_frame().unwrap().is_some());
+    }
+    assert_eq!(splitter.pending(), 0);
+
+    let half = vec![0xAAu8; MAX_BUFFER_SIZE / 2];
+    assert!(splitter.try_push(&half).is_ok());
+    assert!(splitter.try_push(&half).is_ok());
+    assert_eq!(splitter.pending(), MAX_BUFFER_SIZE);
+
+    let err = splitter.try_push(&[0xBB]).unwrap_err();
+    assert_eq!(
+        err,
+        MetaserverWireError::BufferOverflow(MAX_BUFFER_SIZE + 1)
+    );
+    assert!(splitter.has_failed());
+    assert_eq!(splitter.pending(), 0);
+    assert_eq!(
+        splitter.next_frame(),
+        Err(MetaserverWireError::BufferOverflow(MAX_BUFFER_SIZE + 1))
+    );
+
+    splitter.push(&[0xCC; 64]);
+    assert_eq!(splitter.pending(), 0);
+    assert_eq!(
+        splitter.next_frame(),
+        Err(MetaserverWireError::BufferOverflow(MAX_BUFFER_SIZE + 1))
+    );
+
+    splitter.reset();
+    assert!(!splitter.has_failed());
+    assert!(splitter.try_push(&keepalive).is_ok());
+    assert!(splitter.next_frame().unwrap().is_some());
+}
+
+#[test]
+fn endpoint_join_over_metaserver_as_tfl_sends_client_mark_without_greeting() {
+    use mandrake_net::endpoint::{Endpoint, Event, HostMode, HostOptions};
+    use mandrake_net::game_kind::{GameKind, TFL_GAMEPLAY_VERSION};
+    use mandrake_net::ours::{CLIENT_MARK, SERVER_MARK};
+    use mandrake_net::transport::ByteStream;
+    use std::io::{self, Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug)]
+    struct SpyTcpStream {
+        stream: TcpStream,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl ByteStream for SpyTcpStream {
+        fn read(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+            let mut buf = [0u8; 4096];
+            loop {
+                match self.stream.read(&mut buf) {
+                    Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let n = self.stream.write(bytes)?;
+            self.written.lock().unwrap().extend_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+
+        fn close(&mut self) {
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    let mut desc = sample_game_description();
+    desc.parameters.version = TFL_GAMEPLAY_VERSION;
+    desc.foundation_checksum = 0x55aa_1234;
+    let mut host_player = PlayerData::new(b"TflHost", b"Team", [0; 8]);
+    host_player.field_22 = SERVER_MARK;
+    host_player.metaserver = 1;
+    host_player.metaserver_id = 1;
+    let opts = HostOptions {
+        player: JoinRequest {
+            name: b"TflHost".to_vec(),
+            password: Vec::new(),
+            player: host_player,
+        },
+        password: Vec::new(),
+        description: desc,
+    };
+    let mut host_ep = Endpoint::host_at_with_mode(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        opts,
+        HostMode::METASERVER,
+        0,
+    )
+    .unwrap();
+    let addr = host_ep.listen_addr().unwrap();
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let spy = SpyTcpStream {
+        stream: tcp,
+        written: written.clone(),
+    };
+    let mut p = PlayerData::new(b"TflWeb", b"Team", [0; 8]);
+    p.metaserver = 1;
+    p.metaserver_id = 42;
+    let mut join_ep = Endpoint::join_over_metaserver_as(
+        GameKind::Tfl,
+        Box::new(spy),
+        JoinRequest {
+            name: b"TflWeb".to_vec(),
+            password: Vec::new(),
+            player: p,
+        },
+        Some(0x55aa_1234),
+        0,
+    );
+    assert!(!join_ep.joiner().use_greeting());
+    assert_eq!(
+        join_ep.joiner().expected_foundation_checksum(),
+        Some(0x55aa_1234)
+    );
+
+    let mut joined = false;
+    let mut got_desc = false;
+    for step in 0..100 {
+        let now = step * 10;
+        let _ = host_ep.poll(now);
+        for ev in join_ep.poll(now) {
+            match ev {
+                Event::Joined { .. } => joined = true,
+                Event::Description(_) => got_desc = true,
+                _ => {}
+            }
+        }
+        if joined && got_desc {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    assert!(joined && got_desc);
+    assert_eq!(join_ep.joiner().description_check(), Some(Ok(())));
+    assert!(join_ep.joiner().server_is_ours());
+    let first_bytes = written.lock().unwrap().clone();
+    assert!(first_bytes.len() >= 2);
+    assert_ne!(&first_bytes[..2], &[0, 0]);
+    let joined_player = host_ep
+        .as_host()
+        .unwrap()
+        .topology()
+        .joined()
+        .find(|p| p.id != 0)
+        .unwrap();
+    assert_eq!(joined_player.data.field_22, CLIENT_MARK);
+
+    join_ep.leave();
+    host_ep.leave();
 }

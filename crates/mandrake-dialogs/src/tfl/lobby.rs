@@ -71,7 +71,8 @@ fn row_of(p: &PlayerData) -> PlayerRow {
         heading: false,
         right: client_label(p.version),
         right_under_bar: true,
-        rank_icon: None,
+        rank_icon: (p.metaserver != 0 && p.appearance.rank >= 0)
+            .then_some(p.appearance.rank as u16),
         is_buddy: false,
         is_gagged: false,
         is_admin_watermark: false,
@@ -87,6 +88,7 @@ pub(crate) fn player_rows(lobby: &LobbyScreen<'_>) -> Vec<PlayerRow> {
                 name: until_nul(&p.appearance.team_name).to_vec(),
                 heading: true,
                 right: Vec::new(),
+                rank_icon: None,
                 ..row_of(&p)
             });
         }

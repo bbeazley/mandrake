@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use mandrake_common::{FourCC, mac_roman};
 use mandrake_session::tfl::TflLevelHeader;
@@ -76,7 +77,8 @@ impl PerMapBlockKind {
             (Self::Fog, PerMapGame::Tfl) => vec!["fog", "tfl", "map", mesh_id],
             (Self::Lighting, PerMapGame::Myth2) => vec!["lighting", "map", mesh_id],
             (Self::Lighting, PerMapGame::Tfl) => vec!["lighting", "tfl", "map", mesh_id],
-            (Self::Water, _) => vec!["water", "map", mesh_id],
+            (Self::Water, PerMapGame::Myth2) => vec!["water", "map", mesh_id],
+            (Self::Water, PerMapGame::Tfl) => vec!["water", "tfl", "map", mesh_id],
         }
     }
 
@@ -121,32 +123,158 @@ pub enum AppendBlockResult {
     Duplicate { header: String },
 }
 
-#[derive(Default)]
+struct PendingMapScan {
+    generation: u64,
+    game_dir: Option<PathBuf>,
+    rx: Receiver<Vec<MapEntry>>,
+}
+
+struct MapCatalogSlot {
+    game: PerMapGame,
+    generation: u64,
+    cached: Option<(Option<PathBuf>, Vec<MapEntry>)>,
+    pending: Option<PendingMapScan>,
+    fallback: Vec<MapEntry>,
+}
+
+impl MapCatalogSlot {
+    fn new(game: PerMapGame) -> Self {
+        Self {
+            game,
+            generation: 0,
+            cached: None,
+            pending: None,
+            fallback: fallback_maps(game),
+        }
+    }
+
+    fn poll(&mut self, ctx: Option<&egui::Context>) -> bool {
+        let Some(pending) = &self.pending else {
+            return false;
+        };
+        match pending.rx.try_recv() {
+            Ok(entries) => {
+                let pending = self.pending.take().expect("pending map scan present");
+                if pending.generation == self.generation {
+                    self.cached = Some((pending.game_dir, entries));
+                }
+                false
+            }
+            Err(TryRecvError::Empty) => {
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+                true
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.pending = None;
+                false
+            }
+        }
+    }
+
+    fn ensure(
+        &mut self,
+        game_dir: Option<&Path>,
+        ctx: Option<&egui::Context>,
+    ) -> (&[MapEntry], bool) {
+        let requested = game_dir.map(Path::to_path_buf);
+        if requested.is_none() {
+            if self
+                .cached
+                .as_ref()
+                .is_none_or(|(cached_dir, _)| cached_dir.is_some())
+            {
+                self.generation = self.generation.wrapping_add(1);
+                self.pending = None;
+                self.cached = Some((None, fallback_maps(self.game)));
+            }
+            return (&self.cached.as_ref().expect("fallback cached").1, false);
+        }
+
+        if let Some((cached_dir, entries)) = &self.cached
+            && cached_dir == &requested
+        {
+            return (entries, false);
+        }
+
+        let already_scanning = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.game_dir == requested && p.generation == self.generation);
+        if !already_scanning {
+            self.generation = self.generation.wrapping_add(1);
+            let generation = self.generation;
+            let game = self.game;
+            let scan_dir = requested.clone();
+            let repaint_ctx = ctx.cloned();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let entries = enumerate_maps(game, scan_dir.as_deref());
+                let _ = tx.send(entries);
+                if let Some(c) = repaint_ctx {
+                    c.request_repaint();
+                }
+            });
+            self.pending = Some(PendingMapScan {
+                generation,
+                game_dir: requested,
+                rx,
+            });
+        }
+        (&self.fallback, true)
+    }
+
+    fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.cached = None;
+        self.pending = None;
+    }
+}
+
 pub struct MapCatalogCache {
-    myth2: Option<(Option<PathBuf>, Vec<MapEntry>)>,
-    tfl: Option<(Option<PathBuf>, Vec<MapEntry>)>,
+    myth2: MapCatalogSlot,
+    tfl: MapCatalogSlot,
+}
+
+impl Default for MapCatalogCache {
+    fn default() -> Self {
+        Self {
+            myth2: MapCatalogSlot::new(PerMapGame::Myth2),
+            tfl: MapCatalogSlot::new(PerMapGame::Tfl),
+        }
+    }
 }
 
 impl MapCatalogCache {
-    pub fn maps(&mut self, game: PerMapGame, game_dir: Option<&Path>) -> &[MapEntry] {
-        let slot = match game {
-            PerMapGame::Myth2 => &mut self.myth2,
-            PerMapGame::Tfl => &mut self.tfl,
-        };
-        let requested = game_dir.map(Path::to_path_buf);
-        let needs_refresh = slot
-            .as_ref()
-            .is_none_or(|(cached_dir, _)| cached_dir != &requested);
-        if needs_refresh {
-            let entries = enumerate_maps(game, game_dir);
-            *slot = Some((requested, entries));
+    pub fn ensure_maps(
+        &mut self,
+        game: PerMapGame,
+        game_dir: Option<&Path>,
+        ctx: Option<&egui::Context>,
+    ) -> (&[MapEntry], bool) {
+        match game {
+            PerMapGame::Myth2 => self.myth2.ensure(game_dir, ctx),
+            PerMapGame::Tfl => self.tfl.ensure(game_dir, ctx),
         }
-        &slot.as_ref().expect("slot just populated").1
+    }
+
+    pub fn poll(&mut self, ctx: Option<&egui::Context>) -> bool {
+        let m2_busy = self.myth2.poll(ctx);
+        let tfl_busy = self.tfl.poll(ctx);
+        m2_busy || tfl_busy
+    }
+
+    pub fn is_scanning(&self, game: PerMapGame) -> bool {
+        match game {
+            PerMapGame::Myth2 => self.myth2.pending.is_some(),
+            PerMapGame::Tfl => self.tfl.pending.is_some(),
+        }
     }
 
     pub fn clear(&mut self) {
-        self.myth2 = None;
-        self.tfl = None;
+        self.myth2.clear();
+        self.tfl.clear();
     }
 }
 
@@ -486,7 +614,13 @@ softness = 0.5"
         PerMapBlockKind::Lighting => "\
 darkness = 0.8
 ambient_color = [0.55, 0.65, 0.80]
-light_intensity = 0.65"
+light_intensity = 0.65
+# Optional directional sun & shadows:
+# sun_elevation = 35.0
+# sun_azimuth = -135.0
+# sun_color = [1.0, 0.92, 0.78]
+# sun_intensity = 0.65
+# sun_shadow_strength = 0.50"
             .to_owned(),
         PerMapBlockKind::Water => "\
 color_mode = \"map\"

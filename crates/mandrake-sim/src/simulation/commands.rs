@@ -256,10 +256,14 @@ impl Simulation {
             CommandPayload::InventoryDrop(drop) => {
                 self.execute_inventory_drop(drop, player);
             }
+            CommandPayload::InventoryPrev(inv) => {
+                self.execute_inventory_cycle(&inv.unit_ids, false, player);
+            }
+            CommandPayload::InventoryNext(inv) => {
+                self.execute_inventory_cycle(&inv.unit_ids, true, player);
+            }
             _ => {
                 let (site, name) = match c.command_type.to_u8() {
-                    19 => (draw_site::COMMAND_TYPE_19, "type 19 (sub_503490)"),
-                    20 => (draw_site::COMMAND_TYPE_20, "type 20 (sub_502ed0)"),
                     21 | 23 | 24 | 0x1c.. => return,
                     _ => (draw_site::COMMAND_UNDECODED, "an undecoded"),
                 };
@@ -320,6 +324,28 @@ impl Simulation {
         });
         self.return_objects();
         self.drain_engine_launched_groups(self.current_tick);
+        self.rng = rng_state;
+        self.engine_sites = sites;
+        self.after_engine_command(r);
+    }
+
+    fn execute_inventory_cycle(&mut self, unit_ids: &[u16], forward: bool, player: i16) {
+        let time = self.current_tick as i32;
+        let mut rng_state = std::mem::take(&mut self.rng);
+        let mut sites = std::mem::take(&mut self.engine_sites);
+        self.lend_objects();
+        let r = self.with_lent_movers(|w| {
+            let mut rng = engine_rng::EngineRng {
+                rng: &mut rng_state,
+                sites: &mut sites,
+            };
+            if forward {
+                w.execute_inventory_next_command(unit_ids, player, &mut rng, time)
+            } else {
+                w.execute_inventory_prev_command(unit_ids, player, &mut rng, time)
+            }
+        });
+        self.return_objects();
         self.rng = rng_state;
         self.engine_sites = sites;
         self.after_engine_command(r);

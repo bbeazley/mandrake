@@ -90,7 +90,14 @@ impl PluginsTabState {
         }
         ui.add_space(8.0);
 
-        self.render_action_bar(ui, Game::Myth3, m3_dir.as_deref(), notice);
+        self.render_action_bar(
+            ui,
+            Game::Myth3,
+            m3_dir.as_deref(),
+            config_dir,
+            folders,
+            notice,
+        );
         ui.add_space(6.0);
 
         let active_profile = self.profiles.active_myth3().cloned().unwrap_or_default();
@@ -204,8 +211,12 @@ impl PluginsTabState {
                                     &next_selected,
                                     Some(SelectedItem::M3Patch(p)) if p == ff_path
                                 );
-                                let resp =
-                                    render_selectable_row_frame(ui, is_selected, &palette, |ui| {
+                                let resp = render_selectable_row_frame(
+                                    ui,
+                                    ("m3_patch_row", ff_path),
+                                    is_selected,
+                                    &palette,
+                                    |ui| {
                                         pill_badge(
                                             ui,
                                             "Locked",
@@ -229,8 +240,9 @@ impl PluginsTabState {
                                                 );
                                             },
                                         );
-                                    });
-                                if resp.interact(egui::Sense::click()).clicked() {
+                                    },
+                                );
+                                if resp.clicked() {
                                     next_selected = Some(SelectedItem::M3Patch(ff_path.clone()));
                                 }
                                 ui.add_space(4.0);
@@ -242,8 +254,12 @@ impl PluginsTabState {
                                     &next_selected,
                                     Some(SelectedItem::M3Plugin(p)) if p == &entry.path
                                 );
-                                let resp =
-                                    render_selectable_row_frame(ui, is_selected, &palette, |ui| {
+                                let resp = render_selectable_row_frame(
+                                    ui,
+                                    ("m3_plugin_row", &entry.path),
+                                    is_selected,
+                                    &palette,
+                                    |ui| {
                                         let mut enabled = pos.is_some();
                                         if ui.checkbox(&mut enabled, "").changed() {
                                             toggle_m3 = Some((entry.file_name.clone(), enabled));
@@ -296,8 +312,9 @@ impl PluginsTabState {
                                                 }
                                             },
                                         );
-                                    });
-                                if resp.interact(egui::Sense::click()).clicked() {
+                                    },
+                                );
+                                if resp.clicked() {
                                     next_selected =
                                         Some(SelectedItem::M3Plugin(entry.path.clone()));
                                 }

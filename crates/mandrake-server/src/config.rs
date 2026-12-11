@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail, ensure};
@@ -6,6 +7,7 @@ use mandrake_common::game_options::{COOPERATIVE, HOST_OBSERVER};
 use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription, PluginList};
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::m3::M3_HOST_OBSERVER;
+use mandrake_net::metaserver::wire::DEFAULT_LOGIN_PORT;
 use mandrake_net::tfl::{DataChecksums, TflWireMode};
 
 pub const DEFAULT_PORT: u16 = 3453;
@@ -60,6 +62,35 @@ pub struct Config {
     pub work_dir: PathBuf,
     pub download_url: Option<String>,
     pub game: GameConfig,
+    pub metaserver: Option<MetaserverHostConfig>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct MetaserverHostConfig {
+    pub host: String,
+    pub port: u16,
+    pub login: String,
+    pub password: String,
+    pub room_id: i16,
+    pub advertised_port: Option<u16>,
+    pub allow_private_proxy_connect: bool,
+}
+
+impl fmt::Debug for MetaserverHostConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetaserverHostConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("login", &self.login)
+            .field("password", &"<redacted>")
+            .field("room_id", &self.room_id)
+            .field("advertised_port", &self.advertised_port)
+            .field(
+                "allow_private_proxy_connect",
+                &self.allow_private_proxy_connect,
+            )
+            .finish()
+    }
 }
 
 pub const DEFAULT_DOWNLOAD_URL: &str = "http://{host}:8080/plugins/";
@@ -196,6 +227,19 @@ impl Config {
         let work_dir = string(root.get("work_dir"), "work_dir")?
             .map(|s| base.join(s))
             .unwrap_or_else(|| base.join("work"));
+        let metaserver = match root.get("metaserver") {
+            None => None,
+            Some(item) => {
+                let t = item
+                    .as_table_like()
+                    .ok_or_else(|| anyhow!("[metaserver] is not a table"))?;
+                Some(MetaserverHostConfig::parse(t)?)
+            }
+        };
+        ensure!(
+            kind == GameKind::Myth2 || metaserver.is_none(),
+            "[metaserver] is only supported for Myth II (game_kind = \"myth2\")"
+        );
         root.finish("")?;
         Ok(Config {
             kind,
@@ -211,6 +255,7 @@ impl Config {
             films_dir,
             work_dir,
             game,
+            metaserver,
         })
     }
 
@@ -345,6 +390,58 @@ impl Config {
         }
         ensure!(d.parameters.mesh != [0; 4], "[game]: no map");
         Ok(d)
+    }
+}
+
+impl MetaserverHostConfig {
+    fn parse(t: &dyn toml_edit::TableLike) -> anyhow::Result<Self> {
+        let mut keys = TableKeys::new(t);
+        let raw_host = string(keys.get("host"), "[metaserver] host")?
+            .ok_or_else(|| anyhow!("[metaserver] host is required"))?;
+        let explicit_port = match integer(keys.get("port"), "[metaserver] port")? {
+            None => None,
+            Some(p) => {
+                let port = u16::try_from(p).map_err(|_| anyhow!("[metaserver] port {p}"))?;
+                ensure!(port > 0, "[metaserver] port must be non-zero");
+                Some(port)
+            }
+        };
+        let default_port = explicit_port.unwrap_or(DEFAULT_LOGIN_PORT);
+        let (host, port) = mandrake_session::metaserver::parse_host_port(&raw_host, default_port);
+        ensure!(!host.trim().is_empty(), "[metaserver] host cannot be empty");
+        ensure!(port > 0, "[metaserver] port must be non-zero");
+        let login = string(keys.get("login"), "[metaserver] login")?.unwrap_or_default();
+        let password = string(keys.get("password"), "[metaserver] password")?.unwrap_or_default();
+        let room_id = match integer(keys.get("room_id"), "[metaserver] room_id")? {
+            None => 0,
+            Some(r) => i16::try_from(r).map_err(|_| anyhow!("[metaserver] room_id {r}"))?,
+        };
+        let advertised_port =
+            match integer(keys.get("advertised_port"), "[metaserver] advertised_port")? {
+                None => None,
+                Some(p) => {
+                    let port = u16::try_from(p)
+                        .map_err(|_| anyhow!("[metaserver] advertised_port {p}"))?;
+                    ensure!(port > 0, "[metaserver] advertised_port must be non-zero");
+                    Some(port)
+                }
+            };
+        let allow_private_proxy_connect = match keys.get("allow_private_proxy_connect") {
+            None => false,
+            Some(item) => item
+                .as_bool()
+                .ok_or_else(|| anyhow!("[metaserver] allow_private_proxy_connect: not a bool"))?,
+        };
+        keys.finish("[metaserver]")?;
+        Ok(Self {
+            host,
+            port,
+            login,
+            password,
+            room_id,
+            advertised_port,
+            allow_private_proxy_connect,
+        })
     }
 }
 

@@ -239,7 +239,7 @@ fn fs_surface(in: WaterVertexOutput) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_wet(in: WaterVertexOutput) -> @location(0) vec4<f32> {
-    let n = normalize(cross(dpdy(in.world_pos), dpdx(in.world_pos)));
+    let n = terrain_surface_normal(dpdx(in.world_pos), dpdy(in.world_pos));
     let footprint = water_footprint(in.world_pos);
     if (under_water(in) || in.level.y <= 0.0) {
         discard;

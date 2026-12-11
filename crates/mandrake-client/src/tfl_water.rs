@@ -149,6 +149,10 @@ impl TflWater {
         &self.shading
     }
 
+    pub(crate) fn set_light_direction(&mut self, queue: &wgpu::Queue, direction: Option<[f32; 3]>) {
+        self.shading.set_light_direction(queue, direction);
+    }
+
     pub(crate) fn follow_ground(
         &mut self,
         device: &wgpu::Device,

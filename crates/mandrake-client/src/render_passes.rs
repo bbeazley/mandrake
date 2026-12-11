@@ -117,6 +117,8 @@ pub(crate) struct WorldDraws<'r> {
     pub(crate) atlases: SpriteAtlases<'r>,
     pub(crate) billboard_buf: &'r wgpu::Buffer,
     pub(crate) billboards: &'r [BillboardInstance],
+    pub(crate) visible_billboard_count: u32,
+    pub(crate) sun_shadow_billboard_range: Range<u32>,
     pub(crate) sprite_order: &'r SpritePassOrder,
     pub(crate) category2: &'r TranslucentBatch,
     pub(crate) category2_draws: &'r [ModelDraw<'r>],
@@ -129,6 +131,10 @@ pub(crate) struct WorldDraws<'r> {
     pub(crate) queue: Option<&'r wgpu::Queue>,
     pub(crate) point_shadow_atlas: Option<&'r mandrake_render::PointLightShadowAtlas>,
     pub(crate) point_shadows: Option<&'r mandrake_render::SelectedPointShadows>,
+    pub(crate) sun_shadow_map: Option<&'r mandrake_render::SunShadowMap>,
+    pub(crate) sun_shadow: Option<mandrake_render::SunShadowConfig>,
+    pub(crate) sun_shadow_models: &'r [ModelDraw<'r>],
+    pub(crate) sun_shadow_model_bounds: Option<&'r [ModelBoundSphere]>,
     pub(crate) shadow_models: &'r [ModelDraw<'r>],
     pub(crate) shadow_model_bounds: Option<&'r [ModelBoundSphere]>,
     pub(crate) opaque_models: &'r [ModelDraw<'r>],
@@ -216,10 +222,35 @@ pub(crate) fn encode_world(
                 TEAM_CACHE_FLAG,
                 draws.billboard_buf,
                 draws.billboards,
-                0..draws.billboards.len() as u32,
+                0..draws.visible_billboard_count,
             );
         } else {
             atlas.upload_disabled(queue);
+        }
+    }
+    if let (Some(sun_map), Some(queue)) = (draws.sun_shadow_map, draws.queue) {
+        if let Some(sun_cfg) = draws
+            .sun_shadow
+            .filter(mandrake_render::SunShadowConfig::is_active)
+        {
+            sun_map.render_myth2_tfl_with_bounds(
+                draws.device,
+                queue,
+                encoder,
+                &sun_cfg,
+                draws.terrain_mesh,
+                draws.sun_shadow_models,
+                draws.sun_shadow_model_bounds,
+                draws.billboard_renderer,
+                draws.atlases.atlas,
+                draws.atlases.team,
+                TEAM_CACHE_FLAG,
+                draws.billboard_buf,
+                draws.billboards,
+                draws.sun_shadow_billboard_range.clone(),
+            );
+        } else {
+            sun_map.upload_disabled(queue);
         }
     }
     {
@@ -940,6 +971,7 @@ pub(crate) struct WorldLook<'a> {
     pub(crate) lighting: Option<SceneLighting<'a>>,
     pub(crate) fire_lights: &'a [mandrake_render::PointLight],
     pub(crate) point_shadows_enabled: bool,
+    pub(crate) sun: Option<crate::lighting::DirectionalSun>,
 }
 
 pub(crate) fn select_world_point_shadows(
@@ -1106,6 +1138,7 @@ mod team_cache_tests {
             }),
             fire_lights: &[fire_bounce],
             point_shadows_enabled: false,
+            sun: None,
         };
         let u_off = world_uniforms(&camera, (1024, 768), &look_off);
         let sel_off = select_world_point_shadows(&u_off, camera.target, false, |_, _| 0.0);
@@ -1146,6 +1179,7 @@ mod team_cache_tests {
             }),
             fire_lights: &[fire_bounce],
             point_shadows_enabled: true,
+            sun: None,
         };
         let u_day_fire = world_uniforms(&camera, (1024, 768), &look_day_fire);
         assert_eq!(u_day_fire.ambient_tint[3], 0.0);

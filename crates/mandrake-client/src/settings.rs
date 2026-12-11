@@ -470,10 +470,12 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
+fn decode_hex(text: &str, prefix: &str) -> Result<Vec<u8>, String> {
     let bytes = text.as_bytes();
     if !bytes.len().is_multiple_of(2) {
-        return Err("net.metaserver.password must have an even number of hex digits".to_owned());
+        return Err(format!(
+            "{prefix}.password must have an even number of hex digits"
+        ));
     }
     let hex_val = |b: u8| -> Option<u8> {
         match b {
@@ -487,77 +489,69 @@ fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
     let (pairs, _) = bytes.as_chunks::<2>();
     for pair in pairs {
         let (Some(hi), Some(lo)) = (hex_val(pair[0]), hex_val(pair[1])) else {
-            return Err("net.metaserver.password contains non-hex characters".to_owned());
+            return Err(format!("{prefix}.password contains non-hex characters"));
         };
         out.push((hi << 4) | lo);
     }
     Ok(out)
 }
 
-pub fn parse_metaserver_settings(
-    text: &str,
+fn parse_metaserver_table(
+    table: &dyn toml_edit::TableLike,
+    prefix: &str,
 ) -> Result<mandrake_session::MetaserverSettings, String> {
     let mut out = mandrake_session::MetaserverSettings::default();
-    let doc = parsed(text)?;
-    let Some(table) = doc
-        .as_table()
-        .get(NET_TABLE)
-        .and_then(|t| t.as_table_like())
-        .and_then(|t| t.get(METASERVER_TABLE))
-        .and_then(|t| t.as_table_like())
-    else {
-        return Ok(out);
-    };
     if let Some(plugin) = table.get("plugin") {
         let s = plugin
             .as_str()
-            .ok_or("net.metaserver.plugin must be a string")?;
+            .ok_or_else(|| format!("{prefix}.plugin must be a string"))?;
         out.plugin = s.to_owned();
     }
     if let Some(login) = table.get("login") {
         let s = login
             .as_str()
-            .ok_or("net.metaserver.login must be a string")?;
+            .ok_or_else(|| format!("{prefix}.login must be a string"))?;
         out.login = mandrake_session::Text(from_latin1(s));
     }
     if let Some(save_password) = table.get("save_password") {
         out.save_password = save_password
             .as_bool()
-            .ok_or("net.metaserver.save_password must be true or false")?;
+            .ok_or_else(|| format!("{prefix}.save_password must be true or false"))?;
     }
     if let Some(password) = table.get("password") {
         let s = password
             .as_str()
-            .ok_or("net.metaserver.password must be a hex string")?;
+            .ok_or_else(|| format!("{prefix}.password must be a hex string"))?;
         let trimmed = s.trim();
         if !trimmed.is_empty() && out.save_password {
-            out.encoded_password = decode_hex(trimmed)?;
+            out.encoded_password = decode_hex(trimmed, prefix)?;
         }
     }
     if let Some(update_appearance) = table.get("update_appearance") {
         out.update_appearance = update_appearance
             .as_bool()
-            .ok_or("net.metaserver.update_appearance must be true or false")?;
+            .ok_or_else(|| format!("{prefix}.update_appearance must be true or false"))?;
     }
     if let Some(last_room) = table.get("last_room") {
         let room = last_room
             .as_integer()
             .and_then(|v| i16::try_from(v).ok())
-            .ok_or("net.metaserver.last_room must be a 16-bit room id")?;
+            .ok_or_else(|| format!("{prefix}.last_room must be a 16-bit room id"))?;
         out.last_room = (room >= 0).then_some(room);
     }
     if let Some(host_override) = table.get("host_override") {
         let s = host_override
             .as_str()
-            .ok_or("net.metaserver.host_override must be a string")?;
+            .ok_or_else(|| format!("{prefix}.host_override must be a string"))?;
         let trimmed = s.trim();
         out.host_override = (!trimmed.is_empty()).then(|| trimmed.to_owned());
     }
     Ok(out)
 }
 
-pub fn with_metaserver_settings(
+fn with_metaserver_settings_at(
     text: &str,
+    table_path: &[&str],
     ms: &mandrake_session::MetaserverSettings,
 ) -> Result<String, String> {
     let password = if ms.save_password && !ms.encoded_password.is_empty() {
@@ -581,7 +575,30 @@ pub fn with_metaserver_settings(
         ("last_room", last_room.into()),
         ("host_override", host_override.into()),
     ];
-    crate::conf::with_values(text, &[NET_TABLE, METASERVER_TABLE], &values)
+    crate::conf::with_values(text, table_path, &values)
+}
+
+pub fn parse_metaserver_settings(
+    text: &str,
+) -> Result<mandrake_session::MetaserverSettings, String> {
+    let doc = parsed(text)?;
+    let Some(table) = doc
+        .as_table()
+        .get(NET_TABLE)
+        .and_then(|t| t.as_table_like())
+        .and_then(|t| t.get(METASERVER_TABLE))
+        .and_then(|t| t.as_table_like())
+    else {
+        return Ok(mandrake_session::MetaserverSettings::default());
+    };
+    parse_metaserver_table(table, "net.metaserver")
+}
+
+pub fn with_metaserver_settings(
+    text: &str,
+    ms: &mandrake_session::MetaserverSettings,
+) -> Result<String, String> {
+    with_metaserver_settings_at(text, &[NET_TABLE, METASERVER_TABLE], ms)
 }
 
 pub fn load_metaserver_settings(
@@ -595,6 +612,45 @@ pub fn save_metaserver_settings(
     ms: &mandrake_session::MetaserverSettings,
 ) -> Result<(), String> {
     crate::conf::patch_file(path, |text| with_metaserver_settings(text, ms))
+}
+
+pub fn parse_tfl_metaserver_settings(
+    text: &str,
+) -> Result<mandrake_session::MetaserverSettings, String> {
+    let doc = parsed(text)?;
+    let Some(table) = doc
+        .as_table()
+        .get(NET_TABLE)
+        .and_then(|t| t.as_table_like())
+        .and_then(|t| t.get(TFL_TABLE))
+        .and_then(|t| t.as_table_like())
+        .and_then(|t| t.get(METASERVER_TABLE))
+        .and_then(|t| t.as_table_like())
+    else {
+        return Ok(mandrake_session::MetaserverSettings::default());
+    };
+    parse_metaserver_table(table, "net.tfl.metaserver")
+}
+
+pub fn with_tfl_metaserver_settings(
+    text: &str,
+    ms: &mandrake_session::MetaserverSettings,
+) -> Result<String, String> {
+    with_metaserver_settings_at(text, &[NET_TABLE, TFL_TABLE, METASERVER_TABLE], ms)
+}
+
+pub fn load_tfl_metaserver_settings(
+    path: &Path,
+) -> Result<mandrake_session::MetaserverSettings, String> {
+    load_with(path, |text| parse_tfl_metaserver_settings(text).map(Some))
+        .map(Option::unwrap_or_default)
+}
+
+pub fn save_tfl_metaserver_settings(
+    path: &Path,
+    ms: &mandrake_session::MetaserverSettings,
+) -> Result<(), String> {
+    crate::conf::patch_file(path, |text| with_tfl_metaserver_settings(text, ms))
 }
 
 pub fn user_progress_path() -> Option<PathBuf> {

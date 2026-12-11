@@ -309,6 +309,7 @@ pub(crate) struct Myth2RenderRig {
     pub(crate) scene_scale: Option<mandrake_render::SceneScaleTarget>,
     pub(crate) reflection_edge: Option<mandrake_render::ReflectionEdge>,
     pub(crate) point_shadow_atlas: mandrake_render::PointLightShadowAtlas,
+    pub(crate) sun_shadow_map: mandrake_render::SunShadowMap,
     pub(crate) water: Option<mandrake_render::water::WaterShading>,
     pub(crate) fire: Option<mandrake_render::fire::FireShading>,
     pub(crate) ripple_sources: crate::water_ripples_input::RippleSources,
@@ -853,6 +854,8 @@ impl Myth2RenderRig {
         let point_shadow_atlas = mandrake_render::PointLightShadowAtlas::new_lazy(
             shared.map(|s| Arc::clone(&s.point_shadow)),
         );
+        let sun_shadow_map =
+            mandrake_render::SunShadowMap::new_lazy(Some(point_shadow_atlas.shared_pipelines()));
 
         let translucent_batch = TranslucentBatch::new(&device);
         let category2_batch = TranslucentBatch::new(&device);
@@ -1103,6 +1106,7 @@ impl Myth2RenderRig {
             scene_scale,
             reflection_edge,
             point_shadow_atlas,
+            sun_shadow_map,
             water,
             fire,
             ripple_sources: Default::default(),
@@ -1498,6 +1502,7 @@ impl Myth2RenderRig {
         let translucent_batch = &mut self.translucent_batch;
         let reflection_edge = self.reflection_edge.as_ref();
         let point_shadow_atlas = &self.point_shadow_atlas;
+        let sun_shadow_map = &self.sun_shadow_map;
         let static_shadows = &self.static_shadows;
         let static_lights = &self.static_lights;
         let landscape = &mut self.landscape;
@@ -1554,6 +1559,7 @@ impl Myth2RenderRig {
                 translucent_batch,
                 reflection_edge,
                 point_shadow_atlas,
+                sun_shadow_map,
                 fire_state: fire_state.as_deref_mut(),
             };
             Myth2World::prepare(
@@ -1582,6 +1588,7 @@ impl Myth2RenderRig {
                         intensity: frame.lighting.light_intensity,
                         static_lights,
                         point_shadows: frame.lighting.point_shadows,
+                        sun: frame.lighting.sun,
                     }),
                     fire_enhanced,
                     fire_time,
@@ -1697,6 +1704,9 @@ impl Myth2RenderRig {
         if !scene.frame.point_shadows.is_empty() && point_shadow_atlas.ensure_allocated(device) {
             terrain_renderer.attach_point_shadow_atlas(device, point_shadow_atlas);
         }
+        if scene.frame.sun_shadow.is_some() && sun_shadow_map.ensure_allocated(device) {
+            terrain_renderer.attach_sun_shadow_map(device, sun_shadow_map);
+        }
 
         let myth2 = Myth2Gpu {
             device,
@@ -1713,6 +1723,7 @@ impl Myth2RenderRig {
             translucent_batch,
             reflection_edge,
             point_shadow_atlas,
+            sun_shadow_map,
             fire_state,
         };
 

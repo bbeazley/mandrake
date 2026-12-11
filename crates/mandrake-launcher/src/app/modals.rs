@@ -403,7 +403,7 @@ impl LauncherApp {
                                     let checksum_note = if release.checksums_asset.is_some() {
                                         "  |  SHA-256 verified"
                                     } else {
-                                        ""
+                                        "  |  SHA256SUMS.txt missing"
                                     };
                                     ui.label(
                                         RichText::new(format!(
@@ -423,6 +423,11 @@ impl LauncherApp {
                                 "No prebuilt archive found for {}. Download manually from GitHub Releases.",
                                 target.display_name()
                             ))
+                        } else if release.checksums_asset.is_none() {
+                            Some(
+                                "Release is missing SHA256SUMS.txt; automatic installation requires SHA-256 verification. Download manually from GitHub Releases."
+                                    .to_owned(),
+                            )
                         } else if let Err(reason) = install_check {
                             Some(reason.clone())
                         } else if game_running {
@@ -470,6 +475,9 @@ impl LauncherApp {
                                 trigger_install = true;
                             }
 
+                            if ui.button("Check Again").clicked() {
+                                trigger_recheck = true;
+                            }
                             if ui.button("Open Release Page").clicked() {
                                 open_external_url = Some(release.html_url.clone());
                             }

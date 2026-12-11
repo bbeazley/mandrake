@@ -1124,6 +1124,8 @@ impl TerrainMesh {
         self.num_occluder_vertices = 3 * (slots.spare_occ + slots.occ_chunks_used * CHUNK);
         if indices_changed {
             self.rebuild_shadow_chunks(device, queue);
+        } else if !writes.vertices.is_empty() {
+            self.expand_shadow_chunks_for_vertices(&writes.vertices);
         }
         stats
     }

@@ -388,6 +388,33 @@ pub(crate) fn opaque_model_draws_with_bounds<'a>(
     (draws, bounds)
 }
 
+pub(crate) fn opaque_shadow_model_draws_with_bounds<'a>(
+    instances: &'a [ModelInstance],
+    meshes: &'a BTreeMap<ModelMeshKey, ModelMesh>,
+    frustum: &mandrake_render::SunShadowFrustum,
+) -> (
+    Vec<crate::render_passes::ModelDraw<'a>>,
+    Vec<crate::render_passes::ModelBoundSphere>,
+) {
+    let mut draws = Vec::new();
+    let mut bounds = Vec::new();
+    for inst in instances.iter().filter(|i| i.present) {
+        let Some(key) = inst.opaque_mesh_key() else {
+            continue;
+        };
+        let Some(mesh) = inst.mesh_for(key, meshes) else {
+            continue;
+        };
+        let bound = mesh.world_bounding_sphere(&inst.model_matrix);
+        if !frustum.intersects_sphere(bound.0, bound.1) {
+            continue;
+        }
+        bounds.push(bound);
+        draws.push((&inst.bind_group, mesh));
+    }
+    (draws, bounds)
+}
+
 pub(crate) fn attach_model_media(
     device: &wgpu::Device,
     renderer: &ModelRenderer,

@@ -17,6 +17,9 @@ export function wsUrl(address, loc = globalThis.location) {
   const a = String(address).trim();
   if (/^wss?:\/\//i.test(a)) return a;
   const scheme = loc && loc.protocol === 'https:' ? 'wss:' : 'ws:';
+  if (a.startsWith('/')) {
+    return scheme + '//' + (loc ? loc.host : '') + a;
+  }
   const host = a || (loc ? loc.host : '');
   return scheme + '//' + (host.includes('/') ? host : host + WS_PATH);
 }

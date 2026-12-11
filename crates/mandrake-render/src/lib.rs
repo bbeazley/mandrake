@@ -19,6 +19,7 @@ pub mod reflection_edge;
 pub mod rife46;
 pub mod scene_scale;
 pub mod screen_fade;
+pub mod sun_shadow;
 #[cfg(test)]
 #[path = "../../mandrake-common/tests/support/require_data.rs"]
 pub(crate) mod test_data;
@@ -59,6 +60,13 @@ pub use point_shadow::{
 pub use reflection_edge::ReflectionEdge;
 pub use scene_scale::{SceneScaleTarget, is_native_scale, scaled_dimensions};
 pub use screen_fade::ScreenFade;
+pub use sun_shadow::{
+    SUN_SHADOW_BASE_BIAS, SUN_SHADOW_HALF_EXTENT, SUN_SHADOW_MAP_SIZE,
+    SUN_SHADOW_PCF_RADIUS_TEXELS, SUN_SHADOW_SLOPE_BIAS, SunShadowBounds, SunShadowConfig,
+    SunShadowFrustum, SunShadowMap, SunShadowUniforms, camera_horizontal_right_xz,
+    clamped_sun_shadow_map_size, is_sun_shadow_caster_billboard, sun_shadow_bounds_for_camera,
+    sun_shadow_bounds_for_camera_with_height, sun_shadow_focus,
+};
 pub use uniforms::{MAX_LIGHTS, PointLight, SceneUniforms, TextureSampling};
 pub use vertex::{OccluderVertex, TerrainVertex};
 

@@ -25,7 +25,11 @@ impl UrlPromptScreen {
     ) -> Option<Self> {
         let def = res.dialog(MEUD)?;
         if stack.is_empty() {
-            main_menu::push_behind(res, stack);
+            if stack.is_tfl() {
+                crate::tfl::push_main_menu_behind(res, stack);
+            } else {
+                main_menu::push_behind(res, stack);
+            }
         }
         let mut dialog = Dialog::new(&def, MEUD, dialog_flags::MODAL, res);
         dialog.set_default_item(YES);

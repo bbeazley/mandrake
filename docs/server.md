@@ -1,11 +1,14 @@
-# Dedicated server (mandrake-server, docker/)
+# Dedicated server, metaserver & WebSocket proxy (mandrake-server, docker/)
 
-The `mandrake-server` crate is a headless dedicated server for Myth II 1.8.5 network games, plus a
-WebSocket proxy and small web site that let browsers play on it, and the `docker/` folder that
-packages all of it as one container. This file covers the server's game loop, its config file,
-who starts a game (the owner, or the autohost rule), the proxy and the site, and how to build and
-run the container. The network protocol itself is in [networking.md](networking.md); the web
-client the site serves is in [web.md](web.md); the client's own settings files are in
+The `mandrake-server` crate provides the headless dedicated server for Myth II 1.8.5, TFL 1.5, and
+Myth III 1.3.1 network games (with optional Myth II metaserver auto-registration), a standalone
+Myth II / TFL metaserver (`mandrake-metaserver`), a WebSocket proxy and web site
+(`mandrake-ws-proxy`, including an allowlist-only WebSocket metaserver bridge), and the `docker/`
+folder that packages the server and web client as one container. This file covers the server's game
+loop, its config file, who starts a game (the owner, or the autohost rule), dedicated-host
+metaserver auto-registration, the standalone metaserver, the proxy and the site, and how to build
+and run the container. The network and metaserver protocols are in [networking.md](networking.md);
+the web client the site serves is in [web.md](web.md); the client's own settings files are in
 [configuration.md](configuration.md).
 
 ## What the server is
@@ -24,21 +27,29 @@ host with **"Server is Observer"** on:
   so (time limit, victory), the SYNC checksums come from it, and it writes **a film per game**;
 - it logs everything to stdout (`tracing`, filtered by `RUST_LOG`, `info` by default).
 
-The binaries: `mandrake-server` (the server), `mandrake-ws-proxy` (the WebSocket proxy and web site),
-`mandrake-ws-tunnel` (a test aid). Module map:
+The binaries: `mandrake-server` (the dedicated game server), `mandrake-metaserver` (the standalone
+Myth II / TFL metaserver), `mandrake-ws-proxy` (the WebSocket proxy, metaserver bridge, and web
+site), and `mandrake-ws-tunnel` (a test aid). Module map:
 
 | Module | What |
 |-|-|
-| `mandrake_server::config` | the server's TOML file (`Config`, `GameConfig`) |
+| `mandrake_server::config` | the server's TOML file (`Config`, `GameConfig`, `MetaserverHostConfig`) |
 | `mandrake_server::game` | one lobby and its games: `Server::host_one`, the tick loop, films |
+| `mandrake_server::tfl_game` | TFL dedicated-server map checks, films, and campaign progression |
+| `mandrake_server::m3_game` | Myth III dedicated-server map checks, films, and `M3Sim` match hosting |
+| `mandrake_server::match_loop` | shared headless lockstep match runner reused across Myth II, TFL, and Myth III |
+| `mandrake_server::metaserver_host` | dedicated-host Myth II metaserver auto-registration (`DedicatedMetaserver`), reverse-connect proxy dialing, scoring, and film uploads |
+| `mandrake_server::metaserver` | standalone metaserver (`MetaserverHandle`, `MetaserverConfig`, `state`, `handlers`, `commands`, `scoring`, `transport`) |
 | `mandrake_server::owner` | the game's owner (our first client) and its requests (`Owner`, `Policy`) |
 | `mandrake_server::autohost` | the original autohost start rule, for a lobby with no owner |
-| `mandrake_server::proxy` | the WebSocket proxy (`ProxyConfig`, `proxy::run`, `proxy::tunnel`) |
+| `mandrake_server::proxy` | the WebSocket proxy and allowlist-only metaserver bridge (`ProxyConfig`, `MetaserverProxyConfig`, `RouteMode`, `proxy::run`, `proxy::tunnel`) |
 | `mandrake_server::ws` | RFC 6455 framing and handshake, std only |
 | `mandrake_server::site` | the web site on the proxy's port (`SiteConfig`, `site::answer`) |
 
-The crate uses `mandrake-net` for the protocol, `mandrake-session` for the shared network-game loop and the
-default description, `mandrake-sim` for the sim, `mandrake-rec` for films and `mandrake-tag` for the game data.
+The crate uses `mandrake-net` for the protocol, `mandrake-session` for the shared network-game loop,
+default descriptions, and shared metaserver scoring builders, `mandrake-sim`, `mandrake-tfl-sim`,
+and `mandrake-m3-sim` for the three authoritative sims, `mandrake-rec` for films, and `mandrake-tag`
+for game data.
 
 ## `mandrake-server` command line
 
@@ -59,7 +70,11 @@ config file's folder.
 
 | Key | Default | Meaning |
 |-|-|-|
-| `data_dir` | required | the Myth II folder (its `tags/`, and `plugins/` unless `plugins_dir`) |
+| `game_kind` | `"myth2"` | `"myth2"`, `"tfl"`, or `"myth3"`: one game per server instance |
+| `data_dir` | required | the game folder (`tags/`, and `plugins/` unless `plugins_dir`; for TFL, `tags/*.gor` and `tags/Local`; for Myth III, `tags/small.tag` and `plugins/ffPatch.tag`) |
+| `tfl_wire` | `"mandrake"` | TFL only: `"mandrake"` or `"1.5"` (`TflWireMode::Stock15` for stock TFL 1.5 peers) |
+| `tfl_plugin` | none | TFL only: optional external `.gor` plugin name, filename/stem, or hex checksum in `tags/plugins/` |
+| `tfl_data_words` | auto / stock 1.5 | TFL only: optional explicit two-word data checksum override |
 | `plugins_dir` | `data_dir/plugins` | the plugins folder, if elsewhere |
 | `port` | 3453 (`config::DEFAULT_PORT`) | the TCP port (and its UDP twin, see networking.md) |
 | `name` | `"Myth II Server"` | the server's player name and the game's name |
@@ -74,6 +89,7 @@ config file's folder.
 | `[game] max_players` | | at most this many players; also the cap on the owner's choice |
 | `[game] cooperative` | | true/false: game option 0x80 |
 | `[game] password` | `""` | the game's password |
+| `[metaserver]` | none | Myth II only (`MetaserverHostConfig`): `host`, `port` (default `6321`), `login`, `password`, `room_id`, `advertised_port`, `allow_private_proxy_connect` (default `false`) |
 
 `Config::description` builds the first lobby's description: the base (the description file's,
 or a new host's from `mandrake_session::net::host_description`), then the `[game]` keys over it, the
@@ -204,6 +220,42 @@ cover joins and leaves, the owner's requests, the autohost's lines, refused reco
 of the hardening, every DROP_PLAYER and CHAT as its tick runs, the lead, the lobby's round trips,
 every out-of-sync report of the server's sim, and each game's summary.
 
+## Dedicated-host metaserver auto-registration (`mandrake_server::metaserver_host`)
+
+When `[metaserver]` is configured on a Myth II `mandrake-server` instance, `DedicatedMetaserver`
+automatically logs into the configured metaserver, joins `room_id`, advertises the live lobby
+(`build_hosted_game_blob`), updates player counts and in-progress flags as matches start and end,
+reports team rosters (`game_player_teams_from_sim`), submits post-game scores
+(`game_score_from_sim`, built on `mandrake_session::metaserver_scoring`), streams recorded films,
+and reconnects with exponential backoff (`INITIAL_RECONNECT_BACKOFF` 2 s up to
+`MAX_RECONNECT_BACKOFF` 60 s, `next_backoff`).
+
+Reverse-connect proxy requests from the metaserver (`HostProxyConnect`) are bounded to
+`MAX_PENDING_PROXY_DIALS` (8) concurrent outbound dials and checked against
+`proxy_target_allowed` (wrapping `mandrake_net::metaserver::is_private_or_special_ip`), rejecting
+private/special IPs unless `allow_private_proxy_connect = true`. Accepted outbound streams attach
+to the host via `Endpoint::accept_outbound_peer`.
+
+## Standalone metaserver (`mandrake-metaserver`, `mandrake_server::metaserver`)
+
+`mandrake-metaserver` runs a self-hosted Myth II / TFL metaserver (login listener on port `6321` by
+default plus one TCP listener per configured room):
+
+```
+mandrake-metaserver [CONFIG.toml] [--bind ADDR] [--login-port PORT] [--advertised-host IP] [--recordings-dir DIR] [--no-guests]
+```
+
+- **`MetaserverConfig` (`metaserver/config.rs`)**: `bind_addr`, `login_port`, `advertised_host`,
+  `allow_guests` (`FIRST_GUEST_USER_ID = 0x8000_0000`), `recordings_dir`, room definitions
+  (`RoomConfig`), static accounts (`AccountConfig`), and DoS bounds (`DEFAULT_MAX_CONNECTIONS = 256`,
+  `DEFAULT_MAX_SEND_QUEUE_BYTES = 4 MiB`, `DEFAULT_MAX_RECORDING_BYTES = 32 MiB`,
+  `DEFAULT_KEEPALIVE_IDLE_SECS = 15`, `DEFAULT_KEEPALIVE_MISSED_LIMIT = 3`,
+  `DEFAULT_DEAF_TIMEOUT_SECS = 420`, `DEFAULT_LOGIN_IDLE_TIMEOUT_SECS = 60`).
+- **`MetaserverHandle` (`metaserver/mod.rs`)**: coordinates `transport.rs` (non-blocking login &
+  room TCP listeners), `state.rs` (accounts, rooms, games, buddies, orders), `handlers.rs` (wire
+  dispatch, reverse-connect coordination, chunked film storage), `commands.rs` (room dot commands),
+  and `scoring.rs` (rankings and score persistence).
+
 ## The WebSocket proxy (`mandrake_server::proxy`, `mandrake_server::ws`)
 
 Browsers can't open raw TCP, so `mandrake-ws-proxy` carries a game's TCP stream over a WebSocket:
@@ -220,13 +272,23 @@ mandrake-ws-proxy CONFIG.toml [--listen ADDR]
 - **Targets come from the config only**: the WebSocket path `path` (default `/myth2-ws`) goes to
   `target`; `<path>/<name>` or `?game=<name>` goes to `[targets].<name>`; anything else is a 404.
   The proxy is never an open relay. `max_sessions` sessions at once, then a 503.
+- **Allowlist-only metaserver bridge (`[metaserver]`, `MetaserverProxyConfig`)**: when configured,
+  WebSocket upgrades under `metaserver.path` (default `DEFAULT_METASERVER_PATH = "/metaserver-ws"`)
+  bridge browser clients to allowlisted metaserver endpoints only:
+  - `/metaserver-ws/login` → `metaserver.login` (`RouteMode::RawTcp`, idle timeout
+    `RAW_TCP_IDLE_TIMEOUT = 600 s`),
+  - `/metaserver-ws/room/<id>` → `metaserver.rooms.<id>` (`RouteMode::RawTcp`),
+  - `/metaserver-ws/game/<id>` → `metaserver.games.<id>` (`RouteMode::GameNoGreeting`: relays the
+    metaserver game stream without a 2-byte UDP greeting while keeping ping answering).
+  Any path or ID not present in the static allowlist returns 404.
 - **Each session** is one TCP connection (`TCP_NODELAY`, connect timeout
-  `proxy::CONNECT_TIMEOUT`, 10 s) to its target. Bytes pass unchanged both ways: each TCP read is
-  one binary message to the browser; each binary frame's payload goes into the TCP stream. Text
-  frames are dropped.
-- **The greeting is rewritten**: the browser's 2-byte greeting (port 0) is replaced by the port of
-  a UDP socket the proxy binds for the session, because the host connects its UDP socket to the
-  joiner's port (nothing is sent on it).
+  `proxy::CONNECT_TIMEOUT`, 10 s, write timeout `SESSION_WRITE_TIMEOUT`, 30 s) to its target. Bytes
+  pass unchanged both ways: each TCP read is one binary message to the browser; each binary frame's
+  payload goes into the TCP stream. Text frames are dropped.
+- **The greeting is rewritten** (for `RouteMode::GameGreeting` LAN/dedicated targets): the
+  browser's 2-byte greeting (port 0) is replaced by the port of a UDP socket the proxy binds for
+  the session, because the host connects its UDP socket to the joiner's port (nothing is sent on
+  it). `RouteMode::GameNoGreeting` and `RouteMode::RawTcp` pass bytes with no greeting rewrite.
 - **The host's pings are answered by the proxy** once the page has sent one pong of its own (which
   gives its player id): each ping is answered at once with the same bytes the page would send, and
   the page's own pong for it is dropped, so the host still sees one pong per ping and a background
@@ -258,12 +320,15 @@ browser would. With `--once` it exits when the first connection ends.
 | `target` | `127.0.0.1:3453` | the default target: the local `mandrake-server` |
 | `max_sessions` | 64 | |
 | `[targets]` | none | `name = "host:port"`, reached at `<path>/<name>` or `?game=<name>` |
+| `[metaserver]` | none | allowlist-only metaserver bridge (`MetaserverProxyConfig`): `path` (default `/metaserver-ws`), `login`, `[metaserver.rooms]`, `[metaserver.games]` |
+| `max_connections` | `max(256, 4 * max_sessions)` | total concurrent HTTP/WS connections (`DEFAULT_MAX_CONNECTIONS`) |
 | `web_root` | none | the web client's files |
 | `game_dir` | none | its `tags/` served under `/game/tags/` |
 | `plugins_dir` | none | served under `/game/plugins/` |
 | `downloads_dir` | none | our clients' plugin downloads, `/plugins/<checksum>` |
 | `offered_plugins` | all | only these file names of `downloads_dir` |
 | `max_downloads` | 4 (`proxy::DEFAULT_MAX_DOWNLOADS`) | plugin downloads at once, then a 503 |
+| `max_file_transfers` | 16 (`proxy::DEFAULT_MAX_FILE_TRANSFERS`) | concurrent static/game file transfers |
 
 ## The web site (`mandrake_server::site`)
 

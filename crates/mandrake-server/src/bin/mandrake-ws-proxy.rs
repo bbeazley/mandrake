@@ -42,5 +42,14 @@ fn main() -> anyhow::Result<()> {
         config.target,
         config.targets.len()
     );
+    if let Some(ms) = &config.metaserver {
+        info!(
+            "proxy: metaserver bridge at {} (login: {}, {} rooms, {} games)",
+            ms.path,
+            ms.login.as_deref().unwrap_or("disabled"),
+            ms.rooms.len(),
+            ms.games.len()
+        );
+    }
     proxy::run(config, listener)
 }

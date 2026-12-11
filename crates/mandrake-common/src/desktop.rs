@@ -1,5 +1,7 @@
+use std::collections::hash_map::RandomState;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
+use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -9,8 +11,70 @@ pub const STDERR_RING_CAPACITY: usize = 16 * 1024;
 pub const ENV_LAUNCHED_BY_LAUNCHER: &str = "MANDRAKE_LAUNCHED_BY_LAUNCHER";
 const MAX_STDERR_TAIL_LINES: usize = 30;
 const MAX_STDERR_TAIL_BYTES: usize = 4096;
+const MAX_TEMP_ATTEMPTS: usize = 64;
 
 static WRITE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_temp_nonce(pid: u32, seq: u64) -> u64 {
+    RandomState::new().hash_one((pid, seq))
+}
+
+fn make_temp_file_name(file_name: &OsStr, pid: u32, seq: u64, nonce: u64) -> OsString {
+    let mut temp_name = OsString::from(".");
+    temp_name.push(file_name);
+    temp_name.push(format!(".{pid}.{seq}.{nonce:016x}.tmp"));
+    temp_name
+}
+
+#[cfg(target_os = "windows")]
+fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    fn to_wide_nul(path: &Path) -> io::Result<Vec<u16>> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains interior NUL",
+            ));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    let src = to_wide_nul(temp)?;
+    let dst = to_wide_nul(target)?;
+    // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 paths alive for the duration of the call.
+    let ok = unsafe {
+        MoveFileExW(
+            src.as_ptr(),
+            dst.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
+    fs::rename(temp, target)
+}
 
 pub fn write_replacing(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
     let file_name = path.file_name().ok_or_else(|| {
@@ -25,11 +89,11 @@ pub fn write_replacing(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
     }
 
     let pid = std::process::id();
+    let mut attempt = 0usize;
     let (temp, mut file) = loop {
         let seq = WRITE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut temp_name = OsString::from(".");
-        temp_name.push(file_name);
-        temp_name.push(format!(".{pid}.{seq}.tmp"));
+        let nonce = next_temp_nonce(pid, seq);
+        let temp_name = make_temp_file_name(file_name, pid, seq, nonce);
         let candidate = match parent {
             Some(dir) => dir.join(temp_name),
             None => PathBuf::from(temp_name),
@@ -40,13 +104,19 @@ pub fn write_replacing(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
             .open(&candidate)
         {
             Ok(f) => break (candidate, f),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists && attempt + 1 < MAX_TEMP_ATTEMPTS =>
+            {
+                attempt += 1;
+                continue;
+            }
             Err(e) => return Err(e),
         }
     };
 
     let write_res = (|| -> io::Result<()> {
         file.write_all(bytes.as_ref())?;
+        file.flush()?;
         file.sync_all()?;
         Ok(())
     })();
@@ -57,7 +127,7 @@ pub fn write_replacing(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
         return Err(e);
     }
 
-    if let Err(e) = fs::rename(&temp, path) {
+    if let Err(e) = replace_file(&temp, path) {
         let _ = fs::remove_file(&temp);
         return Err(e);
     }
@@ -921,9 +991,12 @@ mod tests {
         let dir = unique_temp_dir("write-err");
         let target_is_dir = dir.join("existing_dir");
         fs::create_dir_all(&target_is_dir).unwrap();
+        let sentinel = target_is_dir.join("keep.txt");
+        fs::write(&sentinel, b"must survive").unwrap();
 
         let err = write_replacing(&target_is_dir, b"payload");
         assert!(err.is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"must survive");
 
         let entries: Vec<_> = fs::read_dir(&dir)
             .unwrap()
@@ -932,6 +1005,68 @@ mod tests {
         assert_eq!(entries, vec![OsString::from("existing_dir")]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_replacing_preserves_existing_file_on_failure_and_validates_target() {
+        let dir = unique_temp_dir("write-preserve");
+        let target = dir.join("config.toml");
+        write_replacing(&target, b"original-contents").unwrap();
+
+        assert_eq!(
+            write_replacing(Path::new(""), b"x").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(replace_file(&dir.join("nonexistent.tmp"), &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"original-contents");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let readonly_dir = dir.join("readonly");
+            fs::create_dir_all(&readonly_dir).unwrap();
+            let protected = readonly_dir.join("existing.toml");
+            write_replacing(&protected, b"untouched").unwrap();
+            fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+            let test_create = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(readonly_dir.join(".perm_check"));
+            if test_create.is_err() {
+                assert!(write_replacing(&protected, b"replacement").is_err());
+                assert_eq!(fs::read(&protected).unwrap(), b"untouched");
+                let entries: Vec<_> = fs::read_dir(&readonly_dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                assert_eq!(entries, vec![OsString::from("existing.toml")]);
+            }
+
+            fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        write_replacing(&target, b"").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_replacing_temp_names_include_randomized_nonces() {
+        let pid = std::process::id();
+        let n1 = next_temp_nonce(pid, 1);
+        let n2 = next_temp_nonce(pid, 1);
+        let n3 = next_temp_nonce(pid, 2);
+        assert!(
+            n1 != n2 || n2 != n3,
+            "randomized nonces should vary across calls"
+        );
+        let name = make_temp_file_name(OsStr::new("manifest.json"), pid, 7, 0x0123_4567_89ab_cdef);
+        assert_eq!(
+            name,
+            OsString::from(format!(".manifest.json.{pid}.7.0123456789abcdef.tmp"))
+        );
     }
 
     #[test]

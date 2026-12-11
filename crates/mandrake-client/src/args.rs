@@ -1037,9 +1037,9 @@ pub struct Args {
 
     #[arg(
         long = "metaserver-host",
-        value_name = "HOST[:PORT]",
+        value_name = "HOST[:PORT]|URL",
         value_parser = parse_non_empty_name,
-        help = "Override the metaserver login server address (HOST or HOST:PORT, default port 6321)"
+        help = "Override the metaserver login server address (HOST, HOST:PORT, or WebSocket bridge URL/path)"
     )]
     pub(crate) metaserver_host: Option<String>,
 
@@ -1435,6 +1435,25 @@ pub struct Args {
 
     #[arg(
         long,
+        value_name = "PATH",
+        num_args = 0..,
+        action = clap::ArgAction::Append,
+        help = "Headless: validate one or more plugin preset TOML files and exit"
+    )]
+    pub(crate) check_preset: Option<Vec<PathBuf>>,
+
+    #[arg(value_name = "PATH", requires = "check_preset", hide = true)]
+    pub(crate) check_preset_files: Vec<PathBuf>,
+
+    #[arg(
+        long,
+        requires = "check_preset",
+        help = "With --check-preset: enforce strict mandrake-presets registry rules and fail on warnings"
+    )]
+    pub(crate) strict: bool,
+
+    #[arg(
+        long,
         help = "Headless: draw the HUD bars (status and control bar). The window always draws \
                 them; headless renders leave them out unless asked, like the bar-free visual-gate \
                 reference"
@@ -1622,8 +1641,19 @@ pub(crate) fn water_enhanced_on(a: &Args, mesh: &str) -> bool {
     water_on(a.water, &a.water_maps, mesh)
 }
 
+#[cfg(test)]
 pub(crate) fn water_on(water: Option<Water>, maps: &[String], mesh: &str) -> bool {
-    water == Some(Water::Enhanced) && (maps.is_empty() || maps.iter().any(|m| m == mesh))
+    water_on_with_preset(water, maps, mesh, false)
+}
+
+pub(crate) fn water_on_with_preset(
+    water: Option<Water>,
+    maps: &[String],
+    mesh: &str,
+    preset_has_map: bool,
+) -> bool {
+    water == Some(Water::Enhanced)
+        && (maps.is_empty() || preset_has_map || maps.iter().any(|m| m == mesh))
 }
 
 pub(crate) fn reflection_soft_edge_enabled(
@@ -1699,12 +1729,23 @@ impl Args {
             || self.clear_tfl_sprite_cache
     }
 
+    pub(crate) fn check_preset_requested(&self) -> bool {
+        self.check_preset.is_some()
+    }
+
+    pub(crate) fn check_preset_paths(&self) -> Vec<PathBuf> {
+        let mut paths = self.check_preset.clone().unwrap_or_default();
+        paths.extend(self.check_preset_files.iter().cloned());
+        paths
+    }
+
     pub(crate) fn is_headless(&self) -> bool {
         self.headless
             || self.screenshot.is_some()
             || self.capture_video.is_some()
             || self.export_menu_music.is_some()
             || self.tfl_sprite_cache_cli_requested()
+            || self.check_preset_requested()
     }
 
     pub(crate) fn capture_spec(&self) -> Option<crate::video_capture::CaptureSpec> {
@@ -1726,6 +1767,10 @@ impl Args {
 
     pub fn m3_ragdolls_enabled(&self) -> bool {
         self.m3_ragdolls.unwrap_or_default() == M3Ragdolls::On
+    }
+
+    pub fn metaserver_host(&self) -> Option<&str> {
+        self.metaserver_host.as_deref()
     }
 
     pub(crate) fn fire_enhanced_enabled(&self) -> bool {
@@ -2588,5 +2633,63 @@ mod sound_flag_tests {
 
         assert!(parse(&["--tfl-sprite-cache-status", "--build-tfl-sprite-cache"]).is_err());
         assert!(parse(&["--clear-tfl-sprite-cache", "--rebuild-tfl-sprite-cache"]).is_err());
+    }
+
+    #[test]
+    fn check_preset_cli_flags_parse_all_forms_and_reject_invalid_uses() {
+        let parse_cli = |extra: &[&str]| {
+            let mut words: Vec<std::ffi::OsString> = vec!["mandrake".into()];
+            words.extend(extra.iter().map(std::ffi::OsString::from));
+            crate::parse_command_line(words)
+        };
+
+        let single = parse_cli(&["--check-preset", "a.toml"]).unwrap();
+        assert!(single.check_preset_requested());
+        assert!(!single.strict);
+        assert!(single.is_headless());
+        assert!(!wants_menu(&single));
+        assert_eq!(single.check_preset_paths(), vec![PathBuf::from("a.toml")]);
+
+        let multi_then_strict =
+            parse_cli(&["--check-preset", "a.toml", "b.toml", "--strict"]).unwrap();
+        assert!(multi_then_strict.strict);
+        assert_eq!(
+            multi_then_strict.check_preset_paths(),
+            vec![PathBuf::from("a.toml"), PathBuf::from("b.toml")]
+        );
+
+        let strict_between =
+            parse_cli(&["--check-preset", "--strict", "a.toml", "b.toml"]).unwrap();
+        assert!(strict_between.strict);
+        assert_eq!(
+            strict_between.check_preset_paths(),
+            vec![PathBuf::from("a.toml"), PathBuf::from("b.toml")]
+        );
+
+        let strict_before = parse_cli(&["--strict", "--check-preset", "a.toml", "b.toml"]).unwrap();
+        assert!(strict_before.strict);
+        assert_eq!(
+            strict_before.check_preset_paths(),
+            vec![PathBuf::from("a.toml"), PathBuf::from("b.toml")]
+        );
+
+        let repeated = parse_cli(&[
+            "--check-preset",
+            "a.toml",
+            "--check-preset",
+            "b.toml",
+            "--strict",
+        ])
+        .unwrap();
+        assert!(repeated.strict);
+        assert_eq!(
+            repeated.check_preset_paths(),
+            vec![PathBuf::from("a.toml"), PathBuf::from("b.toml")]
+        );
+
+        assert!(parse_cli(&["--strict"]).is_err());
+        assert!(parse_cli(&["--check-preset"]).is_err());
+        assert!(parse_cli(&["--check-preset", "--strict"]).is_err());
+        assert!(parse_cli(&["stray.toml"]).is_err());
     }
 }

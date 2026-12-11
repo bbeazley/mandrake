@@ -559,16 +559,19 @@ impl LauncherApp {
             });
             return;
         }
-        if let Some(outcome) = self
-            .available_update
-            .as_ref()
-            .filter(|o| o.is_newer)
-            .cloned()
-        {
+        if let Some(outcome) = self.available_update.as_mut().filter(|o| o.is_newer) {
+            let install_check = match &outcome.install_check {
+                Some(Ok(loc)) => Ok(loc.clone()),
+                Some(Err(_)) | None => {
+                    let fresh = check_can_self_update_current();
+                    outcome.install_check = Some(fresh.clone());
+                    fresh
+                }
+            };
             self.update_modal = Some(UpdateModalState {
                 phase: UpdatePhase::Available {
-                    release: outcome.release,
-                    install_check: outcome.install_check,
+                    release: outcome.release.clone(),
+                    install_check,
                 },
                 target: ReleaseTarget::current(),
                 open: true,
@@ -588,20 +591,31 @@ impl LauncherApp {
         self.spawn_update_check_worker(target, ctx);
     }
 
+    pub(super) fn build_update_check_outcome(
+        release: ReleaseInfo,
+        current_version: &str,
+        check_install: impl FnOnce() -> Result<InstallLocation, String>,
+    ) -> UpdateCheckOutcome {
+        let is_newer = is_newer_version(current_version, &release.tag_name).unwrap_or(false);
+        let install_check = is_newer.then(check_install);
+        UpdateCheckOutcome {
+            release,
+            is_newer,
+            install_check,
+        }
+    }
+
     fn spawn_update_check_worker(&mut self, target: ReleaseTarget, ctx: Option<&egui::Context>) {
         let (tx, rx) = mpsc::channel();
         self.update_rx = Some(rx);
         let repaint_ctx = ctx.cloned();
         std::thread::spawn(move || {
             let result = fetch_latest_release(target).map(|release| {
-                let is_newer =
-                    is_newer_version(CURRENT_VERSION, &release.tag_name).unwrap_or(false);
-                let install_check = check_can_self_update_current();
-                Box::new(UpdateCheckOutcome {
+                Box::new(Self::build_update_check_outcome(
                     release,
-                    is_newer,
-                    install_check,
-                })
+                    CURRENT_VERSION,
+                    check_can_self_update_current,
+                ))
             });
             let _ = tx.send(UpdateWorkerEvent::CheckCompleted(result));
             if let Some(c) = repaint_ctx {
@@ -622,7 +636,9 @@ impl LauncherApp {
             UpdatePhase::Available {
                 release,
                 install_check: Ok(loc),
-            } if release.asset.is_some() => (release.clone(), loc.clone()),
+            } if release.asset.is_some() && release.checksums_asset.is_some() => {
+                (release.clone(), loc.clone())
+            }
             _ => return,
         };
         let total = release
@@ -718,12 +734,17 @@ impl LauncherApp {
         };
 
         match event {
-            UpdateWorkerEvent::CheckCompleted(Ok(outcome)) => {
+            UpdateWorkerEvent::CheckCompleted(Ok(mut outcome)) => {
                 if outcome.is_newer {
+                    let install_check = outcome
+                        .install_check
+                        .clone()
+                        .unwrap_or_else(check_can_self_update_current);
+                    outcome.install_check = Some(install_check.clone());
                     self.available_update = Some((*outcome).clone());
                     modal.phase = UpdatePhase::Available {
                         release: outcome.release,
-                        install_check: outcome.install_check,
+                        install_check,
                     };
                 } else {
                     self.available_update = None;
@@ -924,6 +945,7 @@ impl LauncherApp {
             .plugins_tab
             .poll_background(ctx, self.state.game, &self.folders);
         self.apply_plugins_notice(plugins_notice);
+        self.map_catalog.poll(Some(ctx));
         let tfl_dir = self.valid_tfl_dir();
         self.tfl_sprite_cache.ensure_status_checked(
             &self.mandrake_bin,

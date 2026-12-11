@@ -219,6 +219,7 @@ impl Session {
         self.game_kind = crate::net::GameKind::Tfl;
         self.tfl_data = data;
         self.tfl_private_checksum = data[1];
+        self.recompute_metaserver_compatibility();
     }
 
     pub fn set_tfl_external_plugins(&mut self, plugins: Vec<crate::net::TflExternalPlugin>) {
@@ -226,6 +227,7 @@ impl Session {
         if let Some(tfl) = self.tfl.as_mut() {
             tfl.external_plugins = plugins;
         }
+        self.recompute_metaserver_compatibility();
     }
 
     pub fn tfl_external_plugins(&self) -> &[crate::net::TflExternalPlugin] {

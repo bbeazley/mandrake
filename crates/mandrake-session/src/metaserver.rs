@@ -14,14 +14,17 @@ pub use mandrake_net::metaserver::wire::{
 use mandrake_net::player_data::{Appearance, until_nul};
 
 use crate::chat_commands::{VERSION_LINE, format_userid_line};
-use crate::net::{description_valid, invalid_game_text, missing_plugins, other_game_text};
+use crate::net::{
+    DataChecksums, TflExternalPlugin, description_valid, invalid_game_text, missing_plugins,
+    other_game_text, tfl_data_text,
+};
 use crate::text::Text;
 
 pub const DEFAULT_METASERVER_PLUGIN: &str = "bagrada metaserver";
 pub const DEFAULT_SERVER_LABEL: &str = "Default";
 pub const BUDDY_ORDER_REFRESH_INTERVAL_MS: u64 = 60_000;
 
-pub const SPECIAL_MAX_RANK: u16 = 800;
+pub const SPECIAL_MAX_RANK: i16 = 800;
 
 pub const ROOM_TYPE_UNRANKED: i16 = 0;
 pub const ROOM_TYPE_RANKED: i16 = 1;
@@ -101,6 +104,22 @@ impl MetaserverPlugin {
 
 pub fn parse_host_port(spec: &str, default_port: u16) -> (String, u16) {
     let trimmed = spec.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']')
+            && !host.is_empty()
+        {
+            if after.is_empty() {
+                return (host.to_string(), default_port);
+            }
+            if let Some(port_str) = after.strip_prefix(':')
+                && let Ok(port) = port_str.parse::<u16>()
+                && port != 0
+            {
+                return (host.to_string(), port);
+            }
+        }
+        return (trimmed.to_string(), default_port);
+    }
     if let Some((host, port_str)) = trimmed.rsplit_once(':')
         && !host.contains(':')
         && let Ok(port) = port_str.parse::<u16>()
@@ -231,7 +250,7 @@ pub struct RoomPlayer {
     pub team_name: Text,
     pub icon_index: u8,
     pub caste_index: u8,
-    pub rank_icon: u16,
+    pub rank_icon: i16,
     pub ranking: i32,
     pub order_id: u16,
     pub flags: u16,
@@ -251,6 +270,7 @@ pub enum GameIncompatibility {
     VersionMismatch(Text),
     FoundationChecksumMismatch { expected: u32, actual: u32 },
     MissingPlugins(Vec<Plugin>),
+    TflPluginMismatch { host: u32, ours: u32 },
 }
 
 impl GameIncompatibility {
@@ -273,6 +293,12 @@ impl GameIncompatibility {
                     out.extend_from_slice(until_nul(&plugin.name));
                 }
                 Text(out)
+            }
+            GameIncompatibility::TflPluginMismatch { host, ours } => {
+                tfl_data_text(mandrake_net::tfl::DataMismatch::Plugin {
+                    host: *host,
+                    ours: *ours,
+                })
             }
         }
     }
@@ -321,7 +347,7 @@ pub struct SearchPlayerResult {
     pub room_name: Text,
     pub name: Text,
     pub team_name: Text,
-    pub rank_icon: u16,
+    pub rank_icon: i16,
     pub order_id: u16,
     pub flags: u16,
     pub in_game: bool,
@@ -625,6 +651,7 @@ pub enum MetaserverSessionEvent {
 #[derive(Debug, Clone)]
 pub(crate) struct MetaserverGameContext {
     pub is_host: bool,
+    pub game_kind: GameKind,
     pub game_id: u32,
     pub port: u16,
     pub room_id: i16,
@@ -734,14 +761,14 @@ impl MetaserverSession {
         self.room.user_id
     }
 
-    pub fn rank_icon(&self) -> u16 {
-        self.canonical_aux.map_or(0, |a| effective_rank_icon(&a))
+    pub fn rank_icon(&self) -> i16 {
+        self.canonical_aux.map_or(-1, |a| effective_rank_icon(&a))
     }
 
     pub fn canonical_appearance(&self) -> Option<Appearance> {
         let mut appearance = self.canonical_player.as_ref()?.to_appearance();
         if let Some(aux) = self.canonical_aux {
-            appearance.rank = effective_rank_icon(&aux) as i16;
+            appearance.rank = effective_rank_icon(&aux);
         }
         Some(appearance)
     }
@@ -795,6 +822,7 @@ impl MetaserverSession {
     pub(crate) fn handle_action(
         &mut self,
         action: MetaserverAction,
+        game_kind: GameKind,
         appearance: &Appearance,
         on_net_player: bool,
     ) -> SessionBridge {
@@ -858,6 +886,7 @@ impl MetaserverSession {
                 update_appearance,
             } if on_net_player => {
                 self.begin_connect(
+                    game_kind,
                     login,
                     password,
                     guest,
@@ -952,7 +981,7 @@ impl MetaserverSession {
                 if matches!(self.ui, MetaserverUi::Room)
                     && let Some(room_id) = self.room.active_room_id
                 {
-                    return self.begin_host(name, password, port, room_id, autohost);
+                    return self.begin_host(game_kind, name, password, port, room_id, autohost);
                 }
                 SessionBridge::None
             }
@@ -960,14 +989,14 @@ impl MetaserverSession {
                 if matches!(self.ui, MetaserverUi::Room)
                     && let Some(game_id) = self.room.selected_game
                 {
-                    return self.attempt_join_game(game_id);
+                    return self.attempt_join_game(game_kind, game_id);
                 }
                 SessionBridge::None
             }
             MetaserverAction::JoinGame(game_id) => {
                 if matches!(self.ui, MetaserverUi::Room) {
                     self.room.selected_game = Some(game_id);
-                    return self.attempt_join_game(game_id);
+                    return self.attempt_join_game(game_kind, game_id);
                 }
                 SessionBridge::None
             }
@@ -978,6 +1007,7 @@ impl MetaserverSession {
                 };
                 self.ui = MetaserverUi::Room;
                 self.proceed_join(
+                    game_kind,
                     prompt.game_id,
                     prompt.host_address,
                     prompt.port,
@@ -1120,12 +1150,15 @@ impl MetaserverSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_event(
         &mut self,
         event: MetaserverSessionEvent,
         game_kind: GameKind,
         installed_plugins: &[Plugin],
         foundation_checksum: u32,
+        tfl_data: DataChecksums,
+        tfl_external_plugins: &[TflExternalPlugin],
         hosted_game_name: Option<&[u8]>,
     ) -> SessionBridge {
         match event {
@@ -1134,6 +1167,8 @@ impl MetaserverSession {
                 game_kind,
                 installed_plugins,
                 foundation_checksum,
+                tfl_data,
+                tfl_external_plugins,
                 hosted_game_name,
             ),
             MetaserverSessionEvent::TransportError { message, fatal } => {
@@ -1217,13 +1252,17 @@ impl MetaserverSession {
         game_kind: GameKind,
         installed_plugins: &[Plugin],
         foundation_checksum: u32,
+        tfl_data: DataChecksums,
+        tfl_external_plugins: &[TflExternalPlugin],
     ) {
         for game in &mut self.room.games {
-            game.incompatible = check_game_compatibility(
+            game.incompatible = check_game_compatibility_with_tfl(
                 &game.description,
                 game_kind,
                 installed_plugins,
                 foundation_checksum,
+                tfl_data,
+                tfl_external_plugins,
             );
         }
     }
@@ -1237,9 +1276,10 @@ impl MetaserverSession {
         }
         let room_id = ctx.room_id;
         let port = ctx.port;
+        let game_kind = ctx.game_kind;
         ctx.game_advertised = true;
         ctx.in_progress = false;
-        let blob = build_hosted_game_blob(description, room_id, false, false);
+        let blob = build_hosted_game_blob(description, room_id, game_kind, false, false);
         self.requests.push(MetaserverRequest::SetInGame(true));
         self.requests.push(MetaserverRequest::SyncGameAdd {
             port,
@@ -1273,7 +1313,13 @@ impl MetaserverSession {
         if !ctx.is_host || !ctx.game_advertised || !self.room.connected {
             return;
         }
-        let blob = build_hosted_game_blob(description, ctx.room_id, locked, ctx.in_progress);
+        let blob = build_hosted_game_blob(
+            description,
+            ctx.room_id,
+            ctx.game_kind,
+            locked,
+            ctx.in_progress,
+        );
         self.requests.push(MetaserverRequest::SyncGameUpdate {
             port: ctx.port,
             order_index: 0,
@@ -1298,7 +1344,8 @@ impl MetaserverSession {
         if ctx.is_host {
             ctx.in_progress = true;
             if ctx.game_advertised {
-                let blob = build_hosted_game_blob(description, ctx.room_id, locked, true);
+                let blob =
+                    build_hosted_game_blob(description, ctx.room_id, ctx.game_kind, locked, true);
                 self.requests.push(MetaserverRequest::SyncGameUpdate {
                     port: ctx.port,
                     order_index: 0,
@@ -1353,7 +1400,8 @@ impl MetaserverSession {
                     .push(MetaserverRequest::SetRecordingStream(false));
             }
             if ctx.game_advertised {
-                let blob = build_hosted_game_blob(description, ctx.room_id, locked, false);
+                let blob =
+                    build_hosted_game_blob(description, ctx.room_id, ctx.game_kind, locked, false);
                 self.requests.push(MetaserverRequest::SyncGameUpdate {
                     port: ctx.port,
                     order_index: 0,
@@ -1449,8 +1497,10 @@ impl MetaserverSession {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn begin_connect(
         &mut self,
+        game_kind: GameKind,
         login: Text,
         password: Text,
         guest: bool,
@@ -1487,7 +1537,8 @@ impl MetaserverSession {
         self.pending_select_player = None;
         self.connection_lost_in_game = false;
 
-        let player_data = MetaserverPlayerData::from_appearance(appearance, false);
+        let player_data =
+            MetaserverPlayerData::from_appearance_for_kind(appearance, false, game_kind);
         let login_config = LoginConfig {
             login_host: host.clone(),
             login_port: port,
@@ -1501,6 +1552,7 @@ impl MetaserverSession {
             update_appearance,
             player_data,
             language: 0,
+            game_kind,
         };
         self.ui = MetaserverUi::Connecting(MetaserverConnecting {
             stage: ConnectStage::Login,
@@ -1756,17 +1808,20 @@ impl MetaserverSession {
 
     fn begin_host(
         &mut self,
+        game_kind: GameKind,
         name: Text,
         password: Text,
         port: u16,
         room_id: i16,
         autohost: bool,
     ) -> SessionBridge {
-        let recording_stream_allowed = self.room.supports_recording_stream();
+        let recording_stream_allowed =
+            game_kind != GameKind::Tfl && self.room.supports_recording_stream();
         self.room.autohost_armed = autohost;
         self.connection_lost_in_game = false;
         self.active_game = Some(MetaserverGameContext {
             is_host: true,
+            game_kind,
             game_id: 0,
             port,
             room_id,
@@ -1790,7 +1845,7 @@ impl MetaserverSession {
         }
     }
 
-    fn attempt_join_game(&mut self, game_id: u32) -> SessionBridge {
+    fn attempt_join_game(&mut self, game_kind: GameKind, game_id: u32) -> SessionBridge {
         let Some(game) = self.room.game(game_id).cloned() else {
             return SessionBridge::None;
         };
@@ -1830,6 +1885,7 @@ impl MetaserverSession {
             return SessionBridge::None;
         }
         self.proceed_join(
+            game_kind,
             game.game_id,
             game.host_address,
             game.port,
@@ -1840,6 +1896,7 @@ impl MetaserverSession {
 
     fn proceed_join(
         &mut self,
+        game_kind: GameKind,
         game_id: u32,
         host_address: String,
         port: u16,
@@ -1870,6 +1927,7 @@ impl MetaserverSession {
         self.connection_lost_in_game = false;
         self.active_game = Some(MetaserverGameContext {
             is_host: false,
+            game_kind,
             game_id,
             port,
             room_id,
@@ -1890,12 +1948,15 @@ impl MetaserverSession {
         SessionBridge::LaunchJoin { address, password }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_wire_event(
         &mut self,
         event: MetaserverEvent,
         game_kind: GameKind,
         installed_plugins: &[Plugin],
         foundation_checksum: u32,
+        tfl_data: DataChecksums,
+        tfl_external_plugins: &[TflExternalPlugin],
         hosted_game_name: Option<&[u8]>,
     ) -> SessionBridge {
         match event {
@@ -1972,6 +2033,7 @@ impl MetaserverSession {
                     && pending.target_room_id == room_id
                 {
                     return self.proceed_join(
+                        game_kind,
                         pending.game_id,
                         pending.host_address,
                         pending.port,
@@ -2002,6 +2064,8 @@ impl MetaserverSession {
                     game_kind,
                     installed_plugins,
                     foundation_checksum,
+                    tfl_data,
+                    tfl_external_plugins,
                     hosted_game_name,
                 );
             }
@@ -2346,12 +2410,15 @@ impl MetaserverSession {
         self.room.players_rev = self.room.players_rev.wrapping_add(1);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_game_list(
         &mut self,
         entries: &[GameListEntry],
         game_kind: GameKind,
         installed_plugins: &[Plugin],
         foundation_checksum: u32,
+        tfl_data: DataChecksums,
+        tfl_external_plugins: &[TflExternalPlugin],
         hosted_game_name: Option<&[u8]>,
     ) {
         let fallback_host = self
@@ -2393,11 +2460,13 @@ impl MetaserverSession {
                     } else {
                         fallback_host.clone()
                     };
-                    let incompatible = check_game_compatibility(
+                    let incompatible = check_game_compatibility_with_tfl(
                         &description,
                         game_kind,
                         installed_plugins,
                         foundation_checksum,
+                        tfl_data,
+                        tfl_external_plugins,
                     );
                     let game = RoomGame {
                         game_id,
@@ -2468,21 +2537,23 @@ impl MetaserverSession {
     }
 }
 
-fn effective_rank_icon(aux: &PlayerAuxData) -> u16 {
+fn effective_rank_icon(aux: &PlayerAuxData) -> i16 {
     if aux.flags & PLAYER_FLAG_SPECIAL_RANK != 0 {
         SPECIAL_MAX_RANK
     } else {
-        aux.caste_icon
+        aux.caste_icon as i16
     }
 }
 
 fn build_hosted_game_blob(
     description: &GameDescription,
     room_id: i16,
+    game_kind: GameKind,
     locked: bool,
     in_progress: bool,
 ) -> MetaserverGameBlob {
-    let mut blob = MetaserverGameBlob::from_game_description(description, room_id);
+    let mut blob =
+        MetaserverGameBlob::from_game_description_for_kind(description, room_id, game_kind);
     if locked {
         blob.flags |= GAME_FLAG_CLOSED;
     } else {
@@ -2502,27 +2573,79 @@ pub fn check_game_compatibility(
     installed_plugins: &[Plugin],
     foundation_checksum: u32,
 ) -> Option<GameIncompatibility> {
+    check_game_compatibility_with_tfl(
+        description,
+        game_kind,
+        installed_plugins,
+        foundation_checksum,
+        [foundation_checksum, mandrake_net::tfl::NO_PLUGIN],
+        &[],
+    )
+}
+
+pub fn check_game_compatibility_with_tfl(
+    description: &GameDescription,
+    game_kind: GameKind,
+    installed_plugins: &[Plugin],
+    foundation_checksum: u32,
+    tfl_data: DataChecksums,
+    tfl_external_plugins: &[TflExternalPlugin],
+) -> Option<GameIncompatibility> {
     let theirs = GameKind::of(description);
     if theirs != game_kind {
         return Some(GameIncompatibility::OtherGame(theirs));
     }
-    if game_kind == GameKind::Myth2 && !description_valid(description) {
-        return Some(GameIncompatibility::VersionMismatch(invalid_game_text(
-            description,
-            installed_plugins,
-        )));
+    match game_kind {
+        GameKind::Myth2 => {
+            if !description_valid(description) {
+                return Some(GameIncompatibility::VersionMismatch(invalid_game_text(
+                    description,
+                    installed_plugins,
+                )));
+            }
+            if foundation_checksum != 0 && description.foundation_checksum != foundation_checksum {
+                return Some(GameIncompatibility::FoundationChecksumMismatch {
+                    expected: foundation_checksum,
+                    actual: description.foundation_checksum,
+                });
+            }
+            let missing = missing_plugins(description, installed_plugins);
+            if !missing.is_empty() {
+                return Some(GameIncompatibility::MissingPlugins(missing));
+            }
+            None
+        }
+        GameKind::Tfl => {
+            let host_archive = mandrake_net::tfl::archive_checksum(description);
+            if tfl_data[0] != 0 && host_archive != tfl_data[0] {
+                return Some(GameIncompatibility::FoundationChecksumMismatch {
+                    expected: tfl_data[0],
+                    actual: host_archive,
+                });
+            }
+            let host_plugin = description.field_230;
+            let have_plugin = host_plugin == tfl_data[1]
+                || tfl_external_plugins
+                    .iter()
+                    .any(|p| p.checksum == host_plugin);
+            if !have_plugin {
+                return Some(GameIncompatibility::TflPluginMismatch {
+                    host: host_plugin,
+                    ours: tfl_data[1],
+                });
+            }
+            None
+        }
+        GameKind::Myth3 => {
+            if foundation_checksum != 0 && description.foundation_checksum != foundation_checksum {
+                return Some(GameIncompatibility::FoundationChecksumMismatch {
+                    expected: foundation_checksum,
+                    actual: description.foundation_checksum,
+                });
+            }
+            None
+        }
     }
-    if foundation_checksum != 0 && description.foundation_checksum != foundation_checksum {
-        return Some(GameIncompatibility::FoundationChecksumMismatch {
-            expected: foundation_checksum,
-            actual: description.foundation_checksum,
-        });
-    }
-    let missing = missing_plugins(description, installed_plugins);
-    if !missing.is_empty() {
-        return Some(GameIncompatibility::MissingPlugins(missing));
-    }
-    None
 }
 
 fn default_message_for_code(code: u32) -> &'static [u8] {

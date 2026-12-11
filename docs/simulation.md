@@ -363,12 +363,13 @@ tick, in queue order:
 | 9 DROP_PLAYER | `EngineWorld::drop_player` (`drop_player` module): units go to a teammate, or the team is eliminated. |
 | 10 CHAT, 13 SKETCH, 15 PRESET_SELECTION | Nothing in the game: the client's. |
 | 16 SYNC_FORMATION | The player's formation definition. |
+| 17 INVENTORY, 18 INVENTORY_DROP, 19 INVENTORY_PREV, 20 INVENTORY_NEXT | Use, drop, and cycle carried inventory items (`carried_objects`). |
 | ALLY | Toggle an alliance (game option `0x2000` only). |
 | 22 ADD_PLAYER, 25 SAVE_LOADED, 26 REPLACE_PLAYER, 27 SET_TEAM_CAPTAIN | Players joining or replaced, and the end of a saved game's restore (`save_restore`). |
 
-Types 17..20 (inventory commands and two others) are not ported and stop the engine model;
-types 21, 23, 24 and above 27 are skipped here (they are system commands or unused). Attack orders
-are also emitted as `CombatEvent::AttackOrdered` for the client.
+Types 21, 23, 24 and above 27 are skipped here (they are system commands or unused); any other
+undecoded type stops the engine model. Attack orders are also emitted as `CombatEvent::AttackOrdered`
+for the client.
 
 ## Game state and the end of the game
 
@@ -462,10 +463,14 @@ camera moves are recorded in `MapActions::camera_actions` for the client.
 ### Projectiles, explosions, lightning, fire, particles, effects
 
 - `flight` / `projectiles` / `projectile_groups`: projectile records are created by attacks,
-  projectile groups and markers; each tick `update_projectile_flight` moves them (gravity, drag,
-  wind), tests collisions with objects, terrain, media and models, and detonates them (damage,
-  groups, stains, fire, lightning). Objects that come to rest become dormant objects
-  (`flight::DormantObject`) that can be picked up or woken by explosions.
+  projectile groups and markers (including collection-less projectiles whose sequence indices
+  normalize to `[-1, -1, -1]` and take no shape RNG draws or terrain stains); each tick
+  `update_projectile_flight` moves them (gravity, drag, wind), tests collisions with objects,
+  terrain, media and models, and detonates them (damage, groups, stains, fire, lightning). Objects
+  that come to rest become dormant objects (`flight::DormantObject`) that can be picked up or woken
+  by explosions.
+- Respawned or dynamically shown monsters track lifecycle order via monotonic `creation_seq`
+  watermarks and rebuild their unit and movement state cleanly on respawn.
 - `explosions`: area damage with a delay grows an explosion record's radius each tick and damages
   each victim the radius passes.
 - `lightning`: a projectile with a lightning definition makes a lightning record whose head runs

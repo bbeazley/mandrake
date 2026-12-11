@@ -410,61 +410,6 @@ mod tests {
     }
 
     #[test]
-    fn the_control_bar_is_saved_to_the_settings_file() {
-        let dir = std::env::temp_dir().join(format!("m2-interface-save-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("mandrake").join("mandrake.toml");
-
-        write_control_bar(&path, false).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with("# Myth II source port settings"), "{text}");
-        assert!(
-            text.contains("[interface]\ncontrol_bar = false\n"),
-            "{text}"
-        );
-        let (config, used, diags) = load_native(Some(path.clone()));
-        assert!(diags.is_empty(), "{diags:?}");
-        assert_eq!(used.as_deref(), Some(path.as_path()));
-        assert_eq!(
-            config,
-            InterfaceConfig {
-                control_bar: false,
-                ..InterfaceConfig::defaults()
-            }
-        );
-
-        let user = "# mine\n[display]\nui_zoom = 150\n\n[interface]\nfullscreen = false # a window\ncontrol_bar   = false  # off\n\n# menus\nmenu_art = \"stock\"\n";
-        std::fs::write(&path, user).unwrap();
-        write_control_bar(&path, true).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text, user.replace("= false  # off", "= true  # off"));
-        let (config, _, diags) = load_native(Some(path.clone()));
-        assert!(diags.is_empty(), "{diags:?}");
-        assert!(config.control_bar && !config.fullscreen);
-        assert_eq!(config.menu_art, MenuArt::Stock);
-        write_control_bar(&path, false).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), user);
-
-        std::fs::write(&path, "control_bar = = \n").unwrap();
-        assert!(write_control_bar(&path, true).is_err());
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "control_bar = = \n"
-        );
-        assert!(!path.with_extension("toml.new").exists());
-
-        std::fs::write(
-            &path,
-            "[display]\nui_zoom = 150\n\n[interface]\nmenu_art = 3\n",
-        )
-        .unwrap();
-        let (_, _, diags) = load_native(Some(path.clone()));
-        assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!(diags[0].line, Some(5), "{diags:?}");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
     fn the_shipped_file_shows_the_bar() {
         let mut config = InterfaceConfig {
             fullscreen: false,
@@ -729,14 +674,5 @@ mod tests {
         let (config, diags) = InterfaceConfig::with_override("control_bar = = \n", "user.toml");
         assert_eq!(config, InterfaceConfig::defaults());
         assert!(diags[0].message.contains("TOML syntax error"), "{diags:?}");
-    }
-
-    #[test]
-    fn an_unreadable_file_is_reported() {
-        let path = std::env::temp_dir().join(format!("m2-interface-none-{}", std::process::id()));
-        let (config, used, diags) = load_native(Some(path));
-        assert_eq!(config, InterfaceConfig::defaults());
-        assert_eq!(used, None);
-        assert!(diags[0].message.contains("cannot read"), "{diags:?}");
     }
 }

@@ -4,6 +4,7 @@ mod support;
 
 mod bp_thrown;
 mod carried_objects;
+mod collectionless_projectile;
 mod command_units_timing;
 mod ctrl_dele;
 mod film_commands;

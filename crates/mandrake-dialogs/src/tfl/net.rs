@@ -1,6 +1,6 @@
 use mandrake_common::FourCC;
 use mandrake_session::net::{HostOrJoin, JoinFailure, NetPlayer, NetScreen};
-use mandrake_session::{Action, Screen, Text};
+use mandrake_session::{Action, MetaserverAction, MetaserverSettings, Screen, Text};
 use mandrake_tag::font::{STYLE_PLAIN, text_flags};
 
 use crate::core::{Dialog, DialogStack, dialog_flags, format_one};
@@ -28,9 +28,12 @@ pub const SECONDARY: i16 = 7;
 pub const METASERVER: i16 = 8;
 pub const OTHER: i16 = 9;
 const THIRD: i16 = 10;
-const SAVE_PASSWORD: i16 = 11;
+pub const SAVE_PASSWORD: i16 = 11;
 pub const PROTOCOLS: i16 = 12;
-const INFO: i16 = 15;
+pub const NESP_LOGIN: i16 = 13;
+pub const NESP_PASSWORD: i16 = 14;
+pub const INFO: i16 = 15;
+pub const UPDATE_APPEARANCE: i16 = 16;
 const METASERVER_ITEMS: [i16; 6] = [0x12, 0xd, 0x13, 0xe, 0x10, 0xb];
 const PROTOCOL_ITEMS: [i16; 2] = [0xc, 0x11];
 const RIGHT_LABELS: [i16; 5] = [0x19, 0x18, 0x17, 0x12, 0x13];
@@ -38,11 +41,15 @@ const CENTRED_LABELS: [i16; 2] = [0x15, 0x14];
 
 const STRING_NO_PROTOCOLS: usize = 9;
 const STRING_PROTOCOL_INFO: usize = 10;
+const STRING_GUEST: usize = 12;
 const STRING_LOGIN: usize = 13;
 const STRING_OK: usize = 14;
 const STRING_VISIT: usize = 17;
 const STRING_GAME_NAME: usize = 24;
 const STRING_CREATE_FAILED: usize = 26;
+const GUEST_PLACEHOLDER: &[u8] = b"\xdc guest \xdd";
+const LOGIN_LENGTH: usize = 31;
+const PASSWORD_LENGTH: usize = 15;
 const STRING_CANCELLED: usize = 1;
 const STRING_TIMED_OUT: usize = 2;
 const STRING_UNABLE: usize = 3;
@@ -100,24 +107,90 @@ enum Half {
     Protocols,
 }
 
-fn show_half(dialog: &mut Dialog, half: Half, res: &mut Resources) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LoginState {
+    login: Vec<u8>,
+    password: Vec<u8>,
+    save_password: bool,
+    update_appearance: bool,
+}
+
+impl LoginState {
+    fn read(dialog: &Dialog) -> Self {
+        let login = dialog.edit_text_slice(NESP_LOGIN);
+        let password = dialog.edit_text_slice(NESP_PASSWORD);
+        Self {
+            login: login[..login.len().min(LOGIN_LENGTH)].to_vec(),
+            password: password[..password.len().min(PASSWORD_LENGTH)].to_vec(),
+            save_password: dialog.is_checked(SAVE_PASSWORD),
+            update_appearance: dialog.is_checked(UPDATE_APPEARANCE),
+        }
+    }
+}
+
+fn update_metaserver_ok_caption(dialog: &mut Dialog, enabled: bool, res: &mut Resources) {
+    let has_login = !dialog.edit_text_slice(NESP_LOGIN).is_empty();
+    let caption = if has_login {
+        res.string_line(INMN, STRING_LOGIN)
+    } else {
+        res.string_line(INMN, STRING_GUEST)
+    };
+    dialog.set_button_caption_if_changed(NESP_OK, caption);
+    dialog.set_enabled_if(SAVE_PASSWORD, enabled && has_login);
+}
+
+fn apply_settings(dialog: &mut Dialog, settings: &MetaserverSettings) {
+    dialog.set_edit_text(NESP_LOGIN, &settings.login.0);
+    if settings.save_password {
+        dialog.set_edit_text(NESP_PASSWORD, &settings.password_plaintext());
+    } else {
+        dialog.set_edit_text(NESP_PASSWORD, b"");
+    }
+    dialog.set_checked(SAVE_PASSWORD, settings.save_password);
+    dialog.set_checked(UPDATE_APPEARANCE, settings.update_appearance);
+}
+
+fn show_half(
+    dialog: &mut Dialog,
+    half: Half,
+    metaserver_enabled: bool,
+    has_protocols: bool,
+    res: &mut Resources,
+) {
     let chosen = match half {
         Half::Metaserver => {
             dialog.set_static_text(INFO, res.string_line(INMN, STRING_VISIT));
-            dialog.set_button_caption(NESP_OK, res.string_line(INMN, STRING_LOGIN));
-            dialog.set_enabled(NESP_OK, false);
-            dialog.set_enabled(SAVE_PASSWORD, false);
+            for id in [
+                METASERVER,
+                NESP_LOGIN,
+                NESP_PASSWORD,
+                UPDATE_APPEARANCE,
+                NESP_OK,
+            ] {
+                dialog.set_enabled(id, metaserver_enabled);
+            }
+            if metaserver_enabled {
+                update_metaserver_ok_caption(dialog, true, res);
+            } else {
+                dialog.set_enabled(SAVE_PASSWORD, false);
+                dialog.set_button_caption(NESP_OK, res.string_line(INMN, STRING_GUEST));
+            }
             METASERVER
         }
         Half::Protocols => {
-            let info = protocol_info(
-                res.string_line(INMN, STRING_PROTOCOL_INFO),
-                TCP_IP_PLAYERS,
-                TCP_IP_NAME,
-            );
-            dialog.set_static_text(INFO, &info);
+            if has_protocols {
+                let info = protocol_info(
+                    res.string_line(INMN, STRING_PROTOCOL_INFO),
+                    TCP_IP_PLAYERS,
+                    TCP_IP_NAME,
+                );
+                dialog.set_static_text(INFO, &info);
+            } else {
+                dialog.set_static_text(INFO, res.string_line(INMN, STRING_NO_PROTOCOLS));
+            }
             dialog.set_button_caption(NESP_OK, res.string_line(INMN, STRING_OK));
-            dialog.set_enabled(NESP_OK, true);
+            dialog.set_enabled(NESP_OK, has_protocols);
+            dialog.set_enabled(METASERVER, metaserver_enabled);
             OTHER
         }
     };
@@ -132,7 +205,12 @@ fn show_half(dialog: &mut Dialog, half: Half, res: &mut Resources) {
     }
 }
 
-fn nesp(player: &NetPlayer, res: &mut Resources) -> Option<Dialog> {
+fn nesp(
+    player: &NetPlayer,
+    half: Half,
+    settings: Option<&MetaserverSettings>,
+    res: &mut Resources,
+) -> Option<(Dialog, bool)> {
     let def = res.dialog(NESP)?;
     let inmg = res.art(INMG);
     let mut dialog = Dialog::new(&def, NESP, FLAGS, res);
@@ -143,6 +221,13 @@ fn nesp(player: &NetPlayer, res: &mut Resources) -> Option<Dialog> {
             b.set_flags(crate::controls::button::button_flags::STICKS);
             b.set_caption(item, b"");
         }
+    }
+    if let Some((_, e)) = dialog.control_mut(NESP_LOGIN).and_then(|c| c.edit_mut()) {
+        e.set_max_length(LOGIN_LENGTH);
+    }
+    if let Some((item, e)) = dialog.control_mut(NESP_PASSWORD).and_then(|c| c.edit_mut()) {
+        e.set_max_length(PASSWORD_LENGTH);
+        e.set_placeholder(item, GUEST_PLACEHOLDER);
     }
     for (ids, flags) in [
         (&RIGHT_LABELS[..], text_flags::RIGHT | text_flags::SHADOW),
@@ -184,14 +269,16 @@ fn nesp(player: &NetPlayer, res: &mut Resources) -> Option<Dialog> {
         list.select(0);
         protocols = list.row_count();
     }
-    dialog.set_visible(THIRD, false);
-    show_half(&mut dialog, Half::Protocols, res);
-    if protocols == 0 {
-        dialog.set_static_text(INFO, res.string_line(INMN, STRING_NO_PROTOCOLS));
-        dialog.set_enabled(NESP_OK, false);
+    let has_protocols = protocols > 0;
+    if player.metaserver
+        && let Some(settings) = settings
+    {
+        apply_settings(&mut dialog, settings);
     }
+    dialog.set_visible(THIRD, false);
+    show_half(&mut dialog, half, player.metaserver, has_protocols, res);
     dialog.set_focus(NAME);
-    Some(dialog)
+    Some((dialog, has_protocols))
 }
 
 fn create_enabled(dialog: &Dialog) -> bool {
@@ -276,6 +363,7 @@ fn notice_for(screen: &NetScreen<'_>, joining_ms: u64, res: &mut Resources) -> O
 
 pub(super) fn open(
     screen: &NetScreen<'_>,
+    settings: Option<&MetaserverSettings>,
     res: &mut Resources,
     stack: &mut DialogStack,
 ) -> Option<Box<dyn OpenScreen>> {
@@ -283,19 +371,45 @@ pub(super) fn open(
         NetScreen::Player(p) => (*p).clone(),
         _ => NetPlayer::default(),
     };
-    let dialog = nesp(&player, res)?;
+    let half = match screen {
+        NetScreen::Protocol(_) => Half::Protocols,
+        NetScreen::Player(p) if p.metaserver && settings.is_some_and(|s| s.use_metaserver) => {
+            Half::Metaserver
+        }
+        _ => Half::Protocols,
+    };
+    let (dialog, has_protocols) = nesp(&player, half, settings, res)?;
     let original = appearance(&dialog);
+    let last_login = LoginState::read(&dialog);
     stack.push(dialog);
     Some(Box::new(Open {
-        half: Half::Protocols,
+        half,
+        metaserver_enabled: player.metaserver,
+        has_protocols,
+        user_switched_half: false,
+        settings_seeded: player.metaserver && settings.is_some(),
+        original: original.clone(),
         sent: original,
+        appearance_changed: false,
+        last_login,
+        pending_metaserver_actions: Vec::new(),
+        pending_clicked_urls: Vec::new(),
         inet: None,
     }))
 }
 
 struct Open {
     half: Half,
+    metaserver_enabled: bool,
+    has_protocols: bool,
+    user_switched_half: bool,
+    settings_seeded: bool,
+    original: Appearance,
     sent: Appearance,
+    appearance_changed: bool,
+    last_login: LoginState,
+    pending_metaserver_actions: Vec<MetaserverAction>,
+    pending_clicked_urls: Vec<Text>,
     inet: Option<InetOpen>,
 }
 
@@ -308,30 +422,116 @@ struct InetOpen {
 }
 
 impl Open {
-    fn nesp_frame(&mut self, frame: &mut ScreenFrame<'_>) {
+    fn nesp_frame(&mut self, net: &NetScreen<'_>, frame: &mut ScreenFrame<'_>) {
         let Some(dialog) = frame.stack.find_mut(NESP) else {
             return;
         };
+        if let NetScreen::Player(p) = net
+            && p.metaserver != self.metaserver_enabled
+        {
+            self.metaserver_enabled = p.metaserver;
+            if !self.metaserver_enabled && self.half == Half::Metaserver {
+                self.half = Half::Protocols;
+            }
+            show_half(
+                dialog,
+                self.half,
+                self.metaserver_enabled,
+                self.has_protocols,
+                frame.res,
+            );
+        }
+        let mut emitted_appearance = false;
         if !self
             .sent
             .matches_dialog(dialog, NAME, TEAM, ICON, PRIMARY, SECONDARY)
         {
             let now = appearance(dialog);
+            if !self.appearance_changed && now != self.original {
+                dialog.set_checked(UPDATE_APPEARANCE, true);
+                self.appearance_changed = true;
+            }
             if let Some((item, popup)) = dialog.control_mut(ICON).and_then(|c| c.icon_popup_mut()) {
                 popup.set_colors(item, split_colors(now.colors));
             }
             frame.out.actions.push(now.action());
             self.sent = now;
+            emitted_appearance = true;
+        }
+        if self.metaserver_enabled && self.half == Half::Metaserver {
+            update_metaserver_ok_caption(dialog, true, frame.res);
+            let now_login = LoginState::read(dialog);
+            if now_login != self.last_login {
+                self.pending_metaserver_actions
+                    .push(MetaserverAction::UpdateLogin {
+                        login: Text(now_login.login.clone()),
+                        password: Some(Text(now_login.password.clone())),
+                        save_password: now_login.save_password,
+                        update_appearance: now_login.update_appearance,
+                    });
+                self.last_login = now_login;
+            }
         }
         for hit in frame.hits.iter().filter(|h| h.dialog == NESP) {
             match hit.item {
-                METASERVER if self.half != Half::Metaserver => {
+                METASERVER if self.metaserver_enabled && self.half != Half::Metaserver => {
                     self.half = Half::Metaserver;
-                    show_half(dialog, Half::Metaserver, frame.res);
+                    self.user_switched_half = true;
+                    show_half(
+                        dialog,
+                        Half::Metaserver,
+                        self.metaserver_enabled,
+                        self.has_protocols,
+                        frame.res,
+                    );
+                    if matches!(net, NetScreen::Protocol(_)) {
+                        frame.out.actions.push(Action::ChooseMetaserver);
+                    }
                 }
                 OTHER if self.half != Half::Protocols => {
                     self.half = Half::Protocols;
-                    show_half(dialog, Half::Protocols, frame.res);
+                    self.user_switched_half = true;
+                    show_half(
+                        dialog,
+                        Half::Protocols,
+                        self.metaserver_enabled,
+                        self.has_protocols,
+                        frame.res,
+                    );
+                    if matches!(net, NetScreen::Player(_)) {
+                        frame.out.actions.push(Action::ChooseOther);
+                    }
+                }
+                NESP_OK
+                    if self.half == Half::Metaserver
+                        && self.metaserver_enabled
+                        && dialog.is_enabled(NESP_OK) =>
+                {
+                    if !emitted_appearance {
+                        let now = appearance(dialog);
+                        frame.out.actions.push(now.action());
+                        self.sent = now;
+                        emitted_appearance = true;
+                    }
+                    let state = LoginState::read(dialog);
+                    let guest = state.login.is_empty();
+                    self.pending_metaserver_actions
+                        .push(MetaserverAction::Connect {
+                            login: Text(state.login),
+                            password: Text(state.password),
+                            guest,
+                            save_password: state.save_password && !guest,
+                            update_appearance: state.update_appearance,
+                        });
+                }
+                INFO if self.half == Half::Metaserver && self.metaserver_enabled => {
+                    if let Some((_, stat)) =
+                        dialog.control_mut(INFO).and_then(|c| c.static_text_mut())
+                        && let Some(link) = stat.take_clicked_link()
+                    {
+                        let url = crate::screens::metaserver::normalize_url(&link);
+                        self.pending_clicked_urls.push(Text(url));
+                    }
                 }
                 NESP_OK if self.half == Half::Protocols && dialog.is_enabled(NESP_OK) => {
                     frame.out.actions.push(Action::Ok);
@@ -481,6 +681,46 @@ impl InetOpen {
 }
 
 impl OpenScreen for Open {
+    fn sync_metaserver_settings(
+        &mut self,
+        settings: Option<&MetaserverSettings>,
+        stack: &mut DialogStack,
+        res: &mut Resources,
+    ) {
+        if self.settings_seeded || !self.metaserver_enabled {
+            return;
+        }
+        let Some(settings) = settings else {
+            return;
+        };
+        let Some(dialog) = stack.find_mut(NESP) else {
+            return;
+        };
+        apply_settings(dialog, settings);
+        if settings.use_metaserver && !self.user_switched_half && self.half != Half::Metaserver {
+            self.half = Half::Metaserver;
+            show_half(
+                dialog,
+                Half::Metaserver,
+                self.metaserver_enabled,
+                self.has_protocols,
+                res,
+            );
+        } else if self.half == Half::Metaserver {
+            update_metaserver_ok_caption(dialog, true, res);
+        }
+        self.last_login = LoginState::read(dialog);
+        self.settings_seeded = true;
+    }
+
+    fn drain_metaserver_actions(&mut self, out: &mut Vec<MetaserverAction>) {
+        out.append(&mut self.pending_metaserver_actions);
+    }
+
+    fn drain_clicked_urls(&mut self, out: &mut Vec<Text>) {
+        out.append(&mut self.pending_clicked_urls);
+    }
+
     fn frame(&mut self, screen: &Screen<'_>, frame: &mut ScreenFrame<'_>) {
         let Screen::Net(net) = screen else { return };
         let over_nesp = matches!(net, NetScreen::Player(_) | NetScreen::Protocol(_));
@@ -491,7 +731,7 @@ impl OpenScreen for Open {
                 }
                 frame.stack.pop();
             }
-            self.nesp_frame(frame);
+            self.nesp_frame(net, frame);
             return;
         }
         if self.inet.is_none() {

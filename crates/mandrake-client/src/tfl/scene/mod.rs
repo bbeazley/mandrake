@@ -228,6 +228,13 @@ pub(super) fn reflection_ripple(
     }
 }
 
+pub(super) struct PreparedSunBounds {
+    pub(super) camera: Camera,
+    pub(super) size: (u32, u32),
+    pub(super) sun: Option<crate::lighting::DirectionalSun>,
+    pub(super) bounds: mandrake_render::SunShadowBounds,
+}
+
 pub(crate) struct TflScene {
     terrain_renderer: TerrainRenderer,
     model_renderer: ModelRenderer,
@@ -240,6 +247,8 @@ pub(crate) struct TflScene {
     pub(super) atlas: mandrake_render::TextureAtlas,
     atlas_images: usize,
     pub(super) drawn: Vec<(BillboardInstance, Option<BillboardInstance>, ObjectRule)>,
+    pub(super) sun_shadow_casters: Vec<BillboardInstance>,
+    pub(super) prepared_sun_bounds: Option<PreparedSunBounds>,
     pub(super) cell_flags: Vec<mandrake_tag::tfl::TflCell>,
     pub(super) ground_tick: Option<u32>,
     translucent_batch: TranslucentBatch,
@@ -261,6 +270,7 @@ pub(crate) struct TflScene {
     look: TflLook,
     reflection_edge: Option<((u32, u32), mandrake_render::ReflectionEdge)>,
     point_shadow_atlas: mandrake_render::PointLightShadowAtlas,
+    sun_shadow_map: mandrake_render::SunShadowMap,
     detail_applied: bool,
     water: Option<crate::tfl_water::TflWater>,
     water_followed: bool,
@@ -304,6 +314,8 @@ impl TflScene {
         let mut terrain_renderer = TerrainRenderer::new(device, queue, config);
         terrain_renderer.enable_tfl_buckets(device);
         let point_shadow_atlas = mandrake_render::PointLightShadowAtlas::new_lazy(None);
+        let sun_shadow_map =
+            mandrake_render::SunShadowMap::new_lazy(Some(point_shadow_atlas.shared_pipelines()));
         let model_renderer = ModelRenderer::new(device, queue, config);
         let billboard_renderer =
             BillboardRenderer::with_interface_format(device, queue, config, interface_format);
@@ -382,6 +394,8 @@ impl TflScene {
             atlas,
             atlas_images,
             drawn: Vec::new(),
+            sun_shadow_casters: Vec::new(),
+            prepared_sun_bounds: None,
             cell_flags: cells.to_vec(),
             ground_tick: replay.map(TflReplay::tick),
             translucent_batch: TranslucentBatch::new(device),
@@ -403,6 +417,7 @@ impl TflScene {
             look: TflLook::tfl_1_5(),
             reflection_edge: None,
             point_shadow_atlas,
+            sun_shadow_map,
             detail_applied: false,
             water: None,
             water_followed: false,
@@ -435,12 +450,14 @@ impl TflScene {
             g.reset_for_jump(map, rewound);
         }
         self.caches.invalidate_for_jump(rewound);
+        self.look.ambient_pulse.clear();
         self.lights.clear();
         self.glow.clear();
         self.local = None;
         self.local_tried = false;
         self.bolts = TflBolts::new();
         self.prepared = None;
+        self.prepared_sun_bounds = None;
         self.ground_tick = None;
     }
 

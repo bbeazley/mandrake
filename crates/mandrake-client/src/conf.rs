@@ -189,6 +189,15 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
         |message: String| clap::Error::raw(clap::error::ErrorKind::ValueValidation, message + "\n");
     let matches = Args::command().try_get_matches_from(&words)?;
     let mut args = Args::from_arg_matches(&matches)?;
+    if args.check_preset_requested() {
+        if args.check_preset_paths().is_empty() {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "--check-preset requires at least one preset file path\n",
+            ));
+        }
+        return Ok(args);
+    }
     args.conf = args.conf.as_deref().map(resolve);
     if let Some(path) = &args.conf
         && !crate::config_store::is_file(path)
@@ -427,6 +436,7 @@ pub fn write_defaults(path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) mod layered;
+pub(crate) mod presets;
 
 #[cfg(test)]
 mod tests;

@@ -433,6 +433,13 @@ impl Control {
         }
     }
 
+    pub fn bitmap(&self) -> Option<&bitmap::BitmapItem> {
+        match &self.behaviour {
+            Behaviour::Bitmap(b) => Some(b),
+            _ => None,
+        }
+    }
+
     pub fn color_picker_mut(&mut self) -> Option<(&mut ItemState, &mut color_picker::ColorPicker)> {
         match &mut self.behaviour {
             Behaviour::ColorPicker(c) => Some((&mut self.item, c)),

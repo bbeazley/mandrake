@@ -61,12 +61,23 @@ fn bed_color(
     } else {
         color = tuned_bed(scene_encode_srgb(wet_bed_linear), surface_point, path, depth);
     }
-    let under = lit_and_fogged_at(color, in.clip_position, in.world_pos, surface_point).rgb;
+    let lighting = eval_terrain_lighting(in.world_pos, terrain_normal);
+    let under = apply_terrain_lighting_and_fog(
+        color,
+        in.clip_position,
+        surface_point,
+        lighting,
+    ).rgb;
     let water_share = smoothstep(0.0, 0.01, depth);
     if (water_share >= 1.0) {
         return under;
     }
-    let flats = wet_sand_on(in, terrain_normal, lit_and_fogged(bed, in.clip_position, in.world_pos).rgb, wet);
+    let flats = wet_sand_on(
+        in,
+        terrain_normal,
+        apply_terrain_lighting_and_fog(bed, in.clip_position, in.world_pos, lighting).rgb,
+        wet,
+    );
     return mix(flats, under, water_share);
 }
 
@@ -188,6 +199,7 @@ fn water_column(surface_point: vec3<f32>, path: f32, mu: f32) -> array<vec3<f32>
 
 @fragment
 fn fs_bed_media(in: WaterVertexOutput) -> @location(0) vec4<f32> {
+    let normal = terrain_surface_normal(dpdx(in.world_pos), dpdy(in.world_pos));
     let uv_dx = dpdx(in.uv);
     let uv_dy = dpdy(in.uv);
     let affine_uv = in.affine.xy / in.affine.z;
@@ -205,7 +217,7 @@ fn fs_bed_media(in: WaterVertexOutput) -> @location(0) vec4<f32> {
         affine_dx,
         affine_dy,
     );
-    let c = lit_and_fogged(texel, in.clip_position, in.world_pos).rgb;
+    let c = lit_and_fogged_with_normal(texel, in.clip_position, in.world_pos, normal).rgb;
     return scene_out(vec4<f32>(c, 1.0));
 }
 
@@ -237,7 +249,7 @@ fn fs_bed_under(in: WaterVertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
     let footprint = max(length(world_dx), length(world_dy));
-    let terrain_normal = normalize(cross(world_dy, world_dx));
+    let terrain_normal = terrain_surface_normal(world_dx, world_dy);
     let c = bed_color(
         in,
         footprint,

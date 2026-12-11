@@ -3,6 +3,10 @@
 //! Myth II 3D Client, the native binary: the logger and the command line, then [`mandrake_client::run`].
 
 fn main() -> anyhow::Result<()> {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(code) = mandrake_client::try_run_check_preset(&raw_args) {
+        std::process::exit(code);
+    }
     raise_nofile_limit();
     // SAFETY: called at process startup before any worker threads are spawned.
     unsafe { mandrake_client::init_audio_env() };
@@ -13,7 +17,6 @@ fn main() -> anyhow::Result<()> {
         .with_writer(log_writer)
         .init();
     mandrake_client::crash_report::install_panic_hook();
-    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let raw_cli: Vec<String> = raw_args
         .iter()
         .skip(1)

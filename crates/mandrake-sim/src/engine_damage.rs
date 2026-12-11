@@ -2389,6 +2389,8 @@ impl WorldHooks<'_, '_> {
         if let Some(slot) = self.world.movers.get_mut(v) {
             *slot = None;
         }
+        self.world.recreated_monsters.retain(|&idx| idx != v);
+        self.world.shown_monsters.retain(|&idx| idx != v);
         Ok(())
     }
 

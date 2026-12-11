@@ -69,6 +69,17 @@ impl AsyncConnect {
         waker: Option<mandrake_net::transport::Waker>,
         log_prefix: &'static str,
     ) -> Self {
+        Self::start_with_greeting(kind, raw_address, request, waker, log_prefix, true)
+    }
+
+    pub(crate) fn start_with_greeting(
+        kind: GameKind,
+        raw_address: String,
+        request: JoinRequest,
+        waker: Option<mandrake_net::transport::Waker>,
+        log_prefix: &'static str,
+        use_greeting: bool,
+    ) -> Self {
         let (send, result) = std::sync::mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("net-connect".to_owned())
@@ -78,7 +89,8 @@ impl AsyncConnect {
                 let outcome = match crate::net_game::resolve(&normalized) {
                     Ok(host) => {
                         info!("{log_prefix}: connecting to {host}");
-                        Endpoint::join_as(kind, host, request, 0).map_err(ConnectError::Connect)
+                        Endpoint::join_as_with_greeting(kind, host, request, 0, use_greeting)
+                            .map_err(ConnectError::Connect)
                     }
                     Err(e) => Err(ConnectError::Unresolved(e.to_string())),
                 };

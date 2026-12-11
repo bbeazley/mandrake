@@ -245,6 +245,9 @@ fn collect_required_plugins(
             push_unique_ci(&mut required, dep.to_owned());
         }
     }
+    if !required.is_empty() {
+        return required;
+    }
     let header = archive.header();
     if header.version != u16::MAX && (header.version & PLUGIN_FLAG_NAMES_REQUIRED) != 0 {
         let raw_description = crate::parse::until_nul(&header.description);
@@ -1317,5 +1320,51 @@ mod tests {
         assert_eq!(catalog.plugins.len(), 1);
         assert_eq!(catalog.plugins[0].file_size, expected_size);
         assert_eq!(catalog.plugins[0].map_names, vec!["Arena Map"]);
+    }
+
+    #[test]
+    fn required_plugins_override_replaces_header_description() {
+        let tmp = TempDir::new("myth2-required-override");
+        let plugins_dir = tmp.0.join("plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+
+        write_monolith(
+            &plugins_dir.join("JINN Mappack v.1"),
+            &TestMonolith {
+                version: 4,
+                header_name: "JINN Mappack v.1",
+                description: "JINN Tagset",
+                checksum: 0x1111,
+                entries: &[(b"jn01", "01 jinn", "JINN Arena")],
+                tags: &[(b"mesh", b"jn01", b"m")],
+                ..Default::default()
+            },
+        );
+
+        let catalog_missing = scan_myth2_plugins(&tmp.0, None);
+        let jinn_missing = catalog_missing
+            .iter()
+            .find(|p| p.plugin_name == "JINN Mappack v.1")
+            .unwrap();
+        assert_eq!(jinn_missing.required_plugins, vec!["JINN Tagset v.1"]);
+        assert_eq!(jinn_missing.missing_dependencies, vec!["JINN Tagset v.1"]);
+
+        write_monolith(
+            &plugins_dir.join("JINN Tagset v.1"),
+            &TestMonolith {
+                header_name: "JINN Tagset v.1",
+                checksum: 0x2222,
+                tags: &[(b"unit", b"jn01", b"u")],
+                ..Default::default()
+            },
+        );
+
+        let catalog_satisfied = scan_myth2_plugins(&tmp.0, None);
+        let jinn_satisfied = catalog_satisfied
+            .iter()
+            .find(|p| p.plugin_name == "JINN Mappack v.1")
+            .unwrap();
+        assert_eq!(jinn_satisfied.required_plugins, vec!["JINN Tagset v.1"]);
+        assert!(jinn_satisfied.missing_dependencies.is_empty());
     }
 }

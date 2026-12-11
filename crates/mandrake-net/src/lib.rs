@@ -15,6 +15,7 @@ pub mod lan;
 pub mod lobby;
 pub mod m3;
 pub mod metaserver;
+pub use metaserver::is_private_or_special_ip;
 pub mod midgame;
 pub mod netsave;
 pub mod ours;

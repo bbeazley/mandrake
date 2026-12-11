@@ -240,7 +240,7 @@ impl Session {
     }
 
     pub fn metaserver_available(&self) -> bool {
-        self.game_kind == GameKind::Myth2 && self.metaserver.is_some()
+        matches!(self.game_kind, GameKind::Myth2 | GameKind::Tfl) && self.metaserver.is_some()
     }
 
     pub fn metaserver_settings(&self) -> Option<&MetaserverSettings> {
@@ -305,9 +305,10 @@ impl Session {
             }
         }
         let on_net_player = matches!(self.state, State::Net(NetState::Player(_)));
+        let game_kind = self.game_kind;
         let appearance = self.net_settings().player_data().appearance;
         let bridge = match &mut self.metaserver {
-            Some(ms) => ms.handle_action(action, &appearance, on_net_player),
+            Some(ms) => ms.handle_action(action, game_kind, &appearance, on_net_player),
             None => SessionBridge::None,
         };
         self.apply_metaserver_bridge(bridge);
@@ -323,6 +324,8 @@ impl Session {
             .networking
             .as_ref()
             .map_or(0, |n| n.foundation_checksum);
+        let tfl_data = self.tfl_data;
+        let tfl_external_plugins = self.tfl_external_plugins.clone();
         let hosted_name = self
             .net
             .as_ref()
@@ -334,6 +337,8 @@ impl Session {
                 game_kind,
                 &installed,
                 foundation,
+                tfl_data,
+                &tfl_external_plugins,
                 hosted_name.as_deref(),
             ),
             None => SessionBridge::None,
@@ -353,6 +358,9 @@ impl Session {
             }
             SessionBridge::ReturnToMainMenu => {
                 self.state = State::MainMenu;
+                if self.tfl.is_some() {
+                    self.tfl_after_network();
+                }
             }
             SessionBridge::LaunchHost {
                 name,
@@ -399,15 +407,23 @@ impl Session {
         }
     }
 
-    fn recompute_metaserver_compatibility(&mut self) {
+    pub(super) fn recompute_metaserver_compatibility(&mut self) {
         let game_kind = self.game_kind;
         let installed = self.installed_plugins().to_vec();
         let foundation = self
             .networking
             .as_ref()
             .map_or(0, |n| n.foundation_checksum);
+        let tfl_data = self.tfl_data;
+        let tfl_external_plugins = self.tfl_external_plugins.clone();
         if let Some(ms) = &mut self.metaserver {
-            ms.recompute_game_compatibility(game_kind, &installed, foundation);
+            ms.recompute_game_compatibility(
+                game_kind,
+                &installed,
+                foundation,
+                tfl_data,
+                &tfl_external_plugins,
+            );
         }
     }
 
@@ -505,6 +521,7 @@ impl Session {
         if self.tfl_data[1] != checksum {
             self.tfl_data[1] = checksum;
             self.net_push(NetRequest::SwitchTflPlugin(checksum));
+            self.recompute_metaserver_compatibility();
         }
         true
     }
@@ -1095,7 +1112,7 @@ impl Session {
             if let Some(canonical) = ms.canonical_appearance() {
                 p.appearance = canonical;
             }
-            p.appearance.rank = ms.rank_icon() as i16;
+            p.appearance.rank = ms.rank_icon();
         }
         p
     }
@@ -1127,11 +1144,16 @@ impl Session {
             let settings = settings.clone();
             self.requests.push(Request::SaveNetPlayer(settings));
         }
-        let foundation = self
-            .networking
-            .as_ref()
-            .map_or(0, |n| n.foundation_checksum);
-        let mut description = host_description(&name, &password, foundation);
+        let mut description = match self.game_kind {
+            GameKind::Tfl => tfl_host_description(&name, &password, self.tfl_data),
+            GameKind::Myth2 | GameKind::Myth3 => {
+                let foundation = self
+                    .networking
+                    .as_ref()
+                    .map_or(0, |n| n.foundation_checksum);
+                host_description(&name, &password, foundation)
+            }
+        };
         description.parameters.field_28 = room_id as u16;
         let mut me = self.our_player_data();
         me.net_id = crate::net::HOST_ID;

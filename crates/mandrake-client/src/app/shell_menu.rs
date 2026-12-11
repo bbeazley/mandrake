@@ -581,7 +581,6 @@ impl Menu {
         menu.progress_path = path.filter(|_| can_save);
         menu.script = args.session_script.iter().copied().collect();
         menu.tags = Some(tags);
-        #[cfg(not(target_arch = "wasm32"))]
         {
             let ms_config = crate::metaserver::discover_metaserver_config(
                 &menu.game_dir,

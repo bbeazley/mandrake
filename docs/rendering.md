@@ -53,7 +53,9 @@ landscape-coplanar model polygons. Category 4 is reflections of sprites and mode
 | `TerrainMesh` | `mesh.rs` | Landscape mesh from the `mesh` tag (`from_mesh_tag`), LOD blocks, water vertices (`update_media`). `mesh_ripple.rs` rebuilds LOD blocks when cell heights change |
 | `ModelRenderer`, `ModelMesh` | `model.rs` | 3D models from `geom`/`mode`: `render`, `render_depth_only`, `render_category2`, `render_reflection_triangles`, `render_sprite_triangles`, plus translucent batches (`TranslucentBatch`) |
 | `BillboardRenderer`, `TextureAtlas` | `billboard.rs` | Instanced sprite quads from one atlas: `upload_instances`, `render_range`, `render_reflections`, `render_interface_range` |
-| `FireShading`, `FireUniforms`, `FireEmber`, `FireDistortion` | `fire.rs` | Opt-in HDR fire and explosion enhancement pipeline (`--fire enhanced`): `Rgba16Float` fire buffer, soft depth feathering, embers, heat-haze shimmer, 4-level Dual-Kawase bloom, and filmic composite |
+| `FireShading`, `FireUniforms`, `FireEmber`, `FireDistortion` | `fire.rs` | Opt-in HDR fire and explosion enhancement pipeline (`--fire enhanced`): `Rgba16Float` fire buffer, soft depth feathering, embers/colored sparks, heat-haze shimmer, refractive shockwave ripples, 4-level color-preserving Dual-Kawase bloom, and filmic composite |
+| `PointLightShadowAtlas`, `PointShadowPipelines`, `PointLightShadowUniforms` | `point_shadow.rs` | Shared 4-face point-light shadow atlas (`POINT_SHADOW_FACE_SIZE = 256`, up to `MAX_SHADOWED_POINT_LIGHTS = 6` lights) casting real-time shadows from terrain, models, and alpha-tested billboards |
+| `SunShadowMap`, `SunShadowFrustum`, `SunShadowConfig`, `SunShadowBounds`, `SunShadowUniforms` | `sun_shadow.rs` | Camera-fitted orthographic directional sun shadow map (`SUN_SHADOW_MAP_SIZE = 4096` native / `2048` wasm32, clamped to device limits) with 9-tap PCF filtering and off-screen caster stability |
 | `OverlayRenderer` | `overlay.rs` | HUD and dialog bitmaps (`OverlayImage`, `OverlayLayer`) |
 | `InterfaceScaler` | `interface_scale.rs` | Draws the interface into a logical-size layer and scales it to the window (`composite`, `composite_content`, `composite_into`). Holds the FSR1 and Lanczos-2 passes |
 | `InterfacePresenter`, `MenuCanvasGpu` | `interface_present.rs` | Draws an `InterfacePicture` from the dialogs |
@@ -73,7 +75,8 @@ landscape-coplanar model polygons. Category 4 is reflections of sprites and mode
 - `render_params`: `[sampling mode, sprite filter mode, viewport w,
   viewport h]`;
 - `fog`, `fog_height` and `fog_motion` (the height fog);
-- `ambient_tint`, `light_params` and `lights` (prototype point lights; at most 8 are used).
+- `ambient_tint`, `light_params` and `lights` (real-time point lights; up to `MAX_LIGHTS = 16`
+  active lights, supporting positive emitters and negative/subtractive darkness lights).
 
 It is built with `SceneUniforms::from_camera(..)` followed by the `with_*` builders.
 
@@ -98,7 +101,8 @@ The shaders are WGSL. Most of them are concatenated with `fog.wgsl` through
 | `interface_scale.wgsl` | | Sharp, nearest, linear and Lanczos-2 scaling of the interface layer |
 | `fsr1.wgsl` | `fs_easu`, `fs_rcas` | AMD FidelityFX Super Resolution 1 (MIT), for cutscenes |
 | `reflection_edge.wgsl`, `reflection_edge_fade.wgsl` | | Dry-shore mask and edge fade for soft reflection edges |
-| `fire_sprite.wgsl`, `fire_embers.wgsl`, `fire_distort.wgsl`, `fire_post.wgsl` | | Enhanced fire (`--fire enhanced`): HDR fire billboards, velocity-stretched embers, heat-haze distortion, Dual-Kawase bloom and filmic composite |
+| `fire_sprite.wgsl`, `fire_embers.wgsl`, `fire_distort.wgsl`, `fire_post.wgsl` | | Enhanced fire (`--fire enhanced`): HDR fire/magic billboards, velocity-stretched embers and sparks, heat-haze and shockwave distortion, color-preserving Dual-Kawase bloom and filmic composite |
+| `point_shadow_depth.wgsl` | | Depth-only shadow-caster shader shared by `PointLightShadowAtlas` and `SunShadowMap` (terrain, models, and alpha-tested billboards) |
 | `water.wgsl`, `water_waves.wgsl`, `water_bed.wgsl`, `water_surface.wgsl`, `water_billboard.wgsl`, `water_ripples.wgsl` | | Enhanced water |
 | `scene_uniforms.wgsl`, `filter_helpers.wgsl`, `rife46.wgsl` | | Shared uniform/filter includes and RIFE v4.6 sprite interpolation compute shader |
 
@@ -216,18 +220,37 @@ the change persists across restarts).
   given frame is reproducible.
 - `--fog off` draws no fog.
 
-## Lighting
+## Lighting, point-light shadows & directional sun
 
-`lighting.rs`, on by default (`--lighting off` disables it). The original maps are lit in their
-textures, so maps listed in `[lighting]` (or forced with `--lighting-darkness` /
-`--lighting-ambient-color`) get an ambient tint and real-time point lights from:
+`lighting.rs` + `lighting/projectiles.rs`, on by default (`--lighting off` disables it). The
+original maps are lit in their textures, so maps listed in `[lighting]` (shipped, unified plugin
+preset sidecars, or `mandrake.toml`) or forced with `--lighting-darkness` /
+`--lighting-ambient-color` get an ambient tint and real-time lighting:
 
-- fire projectiles and explosions (`lighting::collect_scene_lights`, `fire_light`);
-- static torches and braziers (`lighting::extract_static_torch_lights`);
-- dynamic animating scenery objects with lighten overlays (`lighting::extract_torch_lights_into`).
-
-At most 8 active lights are uploaded per frame (`MAX_ACTIVE_LIGHTS`), prioritized around the camera
-focus.
+- **Dynamic point lights (`MAX_ACTIVE_LIGHTS = 16`):** prioritized around the camera focus from
+  fire/magic projectiles and lightning (`lighting/projectiles.rs`, `ProjectileLightingConfig`),
+  explosions and detonations, static torches and braziers (`lighting::extract_static_torch_lights`),
+  and dynamic animating scenery (`lighting::extract_torch_lights_into`). Supports daytime colored
+  bounce (`DAYTIME_BOUNCE_SCALE`), negative/subtractive darkness lights (void/shadow spells draining
+  light in their RGB channels), and transient global ambient darkening/tinting pulses on major magic
+  blasts (`blast_ambient_darkness`, `blast_ambient_color`, `blast_ambient_lifetime`).
+- **Real-time point-light shadows (`mandrake_render::point_shadow`, `point_shadow_depth.wgsl`):**
+  up to `MAX_SHADOWED_POINT_LIGHTS = 6` lights render 4 horizontal shadow faces
+  (`POINT_SHADOW_FACE_SIZE = 256`) per frame into `PointLightShadowAtlas`, with sphere/frustum
+  culling (`sphere_intersects_point_light`, `sphere_intersects_point_shadow_face`) and self-shadow
+  skip masks (`BILLBOARD_SHADOW_SKIP_MASK`). Myth III shares the same atlas architecture via
+  `mandrake_m3_render::point_shadow::M3PointShadowRenderer`.
+- **Directional sun lighting & cast shadows (`mandrake_render::sun_shadow`, `lighting::DirectionalSun`):**
+  per-map or preset `sun_elevation`, `sun_azimuth`, `sun_color`, `sun_intensity`, and
+  `sun_shadow_strength` activate `SunShadowMap` — a high-resolution orthographic shadow map
+  (`SUN_SHADOW_MAP_SIZE = 4096` native, `2048` wasm32, clamped by `clamped_sun_shadow_map_size`)
+  whose frustum (`SunShadowFrustum`, `SunShadowBounds`) fits the visible camera ground region while
+  extending along the sun direction so off-screen casters remain stable. Terrain, models, and
+  sprites sample it with 9-tap PCF (`SUN_SHADOW_PCF_RADIUS_TEXELS`).
+- **Night Brightness (`lighting::apply_night_brightness`):** live ambient brightness adjustment
+  (`-50%` to `+100%`, `[` / `]` hotkeys, `--night-brightness`, or launcher Display tab controls) that
+  brightens or darkens night-map ambient light while keeping dynamic point lights and cast shadows
+  active.
 
 ## Enhanced fire (`--fire enhanced`)
 
@@ -235,18 +258,20 @@ Opt-in (`--fire enhanced` or `[display] fire = "enhanced"`, default `off`). Appl
 and Myth III:
 
 - **Myth II (`mandrake_render::fire::FireShading` + `crates/mandrake-client/src/fire_fx.rs`):**
-  Classified fire, torch, and explosion `.256` billboards (`fire_fx::FireKind`) render into an
-  `Rgba16Float` HDR buffer with soft depth feathering against terrain/model occluders, selective
-  hot-core HDR lift, bottom-anchored UV heat ripple on persistent flames, velocity-stretched embers
-  and explosion sparks (`FireEmber`), half-resolution screen-space heat-haze distortion
-  (`FireDistortion`), a 4-level Dual-Kawase bloom chain, and a warm filmic composite onto the scene
-  target.
+  Classified fire, torch, magic, lightning, and explosion `.256` billboards (`fire_fx::FireKind`,
+  `GlowMode`) render into an `Rgba16Float` HDR buffer with soft depth feathering against
+  terrain/model occluders, selective hot-core HDR lift, bottom-anchored UV heat ripple on persistent
+  flames, velocity-stretched embers and colored magic/electric/arcane sparks (`FireEmber`,
+  `SparkStyle`), half-resolution screen-space heat-haze and blast shockwave ripples
+  (`FireDistortion`), a 4-level color-preserving Dual-Kawase bloom chain, and a filmic composite
+  onto the scene target.
 - **Darkness-scaled world firelight:** `fire_fx::FireLightEnvironment::from_scene` combines the
   active `[lighting]` ambient darkness with the map's baked landscape darkness
-  (`fire_fx::baked_map_darkness`) so torches, campfires, flames, and explosions cast subtle warm
-  highlights on daylight maps and strong, wide pools of light on dark/night maps, integrated with
-  `--lighting` and deduplicated against legacy scene lights (`deduplicate_legacy_scene_lights`).
-- **Myth III (`mandrake_m3_render::M3EnhancedFireRenderer` + `crates/mandrake-client/src/m3/enhanced_fire.rs`):**
+  (`fire_fx::baked_map_darkness`) so torches, campfires, flames, magic, and explosions cast subtle
+  colored bounce highlights on daylight maps and strong, wide pools of light on dark/night maps,
+  integrated with `--lighting` and deduplicated against legacy scene lights
+  (`deduplicate_legacy_scene_lights`).
+- **Myth III (`mandrake_m3_render::M3EnhancedFireRenderer` + `crates/mandrake-client/src/m3/enhanced_fire/`):**
   Uses the same `--fire enhanced` flag for Myth III's ground fire cells (`M3FireCellSnapshot`),
   volumetric flames/fireballs/explosions/smoke/magic blasts, sparks, and 4-level HDR bloom. See
   [myth3.md](myth3.md).

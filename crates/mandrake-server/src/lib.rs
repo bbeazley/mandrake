@@ -4,6 +4,7 @@ pub mod game;
 pub mod m3_game;
 mod match_loop;
 pub mod metaserver;
+pub mod metaserver_host;
 pub mod owner;
 pub mod proxy;
 pub mod site;

@@ -2,20 +2,19 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use mandrake_common::FourCC;
-use mandrake_net::metaserver::wire::{
-    DEFAULT_LOGIN_PORT, GAME_SCORE_TEAMS, GamePlayerTeamEntry, GamePlayerTeams, GameScorePacket,
-    GameScorePlayer, GameScoreTeam,
-};
-use mandrake_net::player_data::{PLAYER_DATA_SIZE, PlayerData};
-use mandrake_rec::CommandPacket;
-use mandrake_rec::header::MonsterInitializer;
-use mandrake_rec::writer::{
-    BlockSizes, MAX_BLOCK_BYTES, NewGameData, RECORDING_GROUP, RECORDING_VERSION,
-    initializer_block, recording_header, tag_header,
-};
+use mandrake_net::metaserver::wire::{DEFAULT_LOGIN_PORT, GamePlayerTeams, GameScorePacket};
+use mandrake_rec::writer::NewGameData;
 use mandrake_session::Text;
 use mandrake_session::metaserver::{
     DEFAULT_SERVER_LABEL, MetaserverConfig, MetaserverPlugin, MetaserverSettings, parse_host_port,
+};
+use mandrake_session::metaserver_scoring::{
+    GameScoreSnapshot, ScorePlayerSnapshot, ScoreTeamRankingSnapshot, build_game_player_teams,
+    build_game_score_packet,
+};
+pub use mandrake_session::metaserver_scoring::{
+    MetaserverRecordingStream, RECORDING_COMMAND_CHUNK_SIZE, RECORDING_HEADER_CHUNK_SIZE,
+    player_records_from_new_game,
 };
 use mandrake_sim::Simulation;
 use mandrake_tag::TagLookup;
@@ -24,14 +23,210 @@ use mandrake_tag::tag_files::{dialog_tag_files_with_metaserver, metaserver_plugi
 pub const INMS: FourCC = FourCC(*b"inms");
 pub const INMS_HOST_INDEX: usize = 11;
 pub const INMS_ROOM_NAMES_BASE: usize = 39;
-pub const RECORDING_HEADER_CHUNK_SIZE: usize = 1024;
-pub const RECORDING_COMMAND_CHUNK_SIZE: usize = 1024;
+pub const DEFAULT_WEB_METASERVER_PATH: &str = "/metaserver-ws";
+const MAX_HTTP_URL_LEN: usize = 2048;
+const MAX_METASERVER_READ_BYTES_PER_POLL: usize = 128 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebOrigin {
+    pub is_https: bool,
+    pub host: String,
+}
+
+impl WebOrigin {
+    pub fn from_location(protocol: &str, host: &str) -> Self {
+        Self {
+            is_https: protocol.trim().eq_ignore_ascii_case("https:"),
+            host: host.trim().to_owned(),
+        }
+    }
+
+    pub fn ws_scheme(&self) -> &'static str {
+        if self.is_https { "wss" } else { "ws" }
+    }
+}
+
+pub fn web_direct_server(metaserver_host: Option<&str>, site_address: &str) -> Option<Text> {
+    if metaserver_host.is_some_and(|h| !h.trim().is_empty()) {
+        return None;
+    }
+    Some(Text(site_address.as_bytes().to_vec()))
+}
+
+pub fn web_bridge_spec_from_host_port(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.starts_with('/')
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+        || port == 0
+        || port == DEFAULT_LOGIN_PORT
+    {
+        return trimmed.to_owned();
+    }
+    format!("{trimmed}:{port}")
+}
+
+fn has_control_or_whitespace(s: &str) -> bool {
+    s.bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+}
+
+fn is_valid_authority(authority: &str) -> bool {
+    if authority.is_empty()
+        || has_control_or_whitespace(authority)
+        || authority
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@'))
+    {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty() {
+            return false;
+        }
+        if after.is_empty() {
+            return true;
+        }
+        return after
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .is_some_and(|p| p != 0);
+    }
+    if let Some((host, port)) = authority.split_once(':') {
+        return !host.is_empty()
+            && !port.contains(':')
+            && port.parse::<u16>().is_ok_and(|p| p != 0);
+    }
+    true
+}
+
+fn normalize_bridge_path(raw_path: &str) -> Result<String, String> {
+    if has_control_or_whitespace(raw_path)
+        || raw_path.bytes().any(|b| matches!(b, b'?' | b'#' | b'\\'))
+    {
+        return Err(format!("Invalid metaserver bridge path: {raw_path}"));
+    }
+    let trimmed = raw_path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_WEB_METASERVER_PATH.to_owned());
+    }
+    if !trimmed.starts_with('/') {
+        return Err(format!("Invalid metaserver bridge path: {raw_path}"));
+    }
+    if trimmed.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err(format!("Invalid metaserver bridge path: {raw_path}"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn normalize_web_bridge_base(spec: &str, origin: Option<&WebOrigin>) -> Result<String, String> {
+    let raw = spec.trim();
+    if raw.is_empty() {
+        return Err("Metaserver bridge address is not configured.".to_owned());
+    }
+    if has_control_or_whitespace(raw) || raw.contains('?') || raw.contains('#') {
+        return Err(format!("Invalid metaserver bridge address: {raw}"));
+    }
+
+    if let Some((scheme_raw, rest)) = raw.split_once("://") {
+        let scheme = match scheme_raw.to_ascii_lowercase().as_str() {
+            "ws" | "http" => "ws",
+            "wss" | "https" => "wss",
+            _ => {
+                return Err(format!(
+                    "Unsupported metaserver bridge scheme: {scheme_raw}"
+                ));
+            }
+        };
+        let (authority, path_raw) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        if !is_valid_authority(authority) {
+            return Err(format!("Invalid metaserver bridge host: {raw}"));
+        }
+        let path = normalize_bridge_path(path_raw)?;
+        return Ok(format!("{scheme}://{authority}{path}"));
+    }
+
+    if raw.starts_with('/') {
+        if raw.starts_with("//") {
+            return Err(format!("Invalid relative metaserver bridge path: {raw}"));
+        }
+        let origin = origin
+            .filter(|o| !o.host.trim().is_empty())
+            .ok_or_else(|| {
+                format!("Relative metaserver bridge path requires a page origin: {raw}")
+            })?;
+        let host = origin.host.trim();
+        if !is_valid_authority(host) {
+            return Err(format!("Invalid page origin host: {host}"));
+        }
+        let path = normalize_bridge_path(raw)?;
+        return Ok(format!("{}://{host}{path}", origin.ws_scheme()));
+    }
+
+    let (authority, path_raw) = match raw.find('/') {
+        Some(idx) => (&raw[..idx], &raw[idx..]),
+        None => (raw, ""),
+    };
+    if !is_valid_authority(authority) {
+        return Err(format!("Invalid metaserver bridge host: {raw}"));
+    }
+    let path = normalize_bridge_path(path_raw)?;
+    let scheme = origin.map_or("ws", WebOrigin::ws_scheme);
+    Ok(format!("{scheme}://{authority}{path}"))
+}
+
+pub fn web_bridge_login_url(base_spec: &str, origin: Option<&WebOrigin>) -> Result<String, String> {
+    let base = normalize_web_bridge_base(base_spec, origin)?;
+    Ok(format!("{base}/login"))
+}
+
+pub fn web_bridge_room_url(
+    base_spec: &str,
+    origin: Option<&WebOrigin>,
+    room_id: i16,
+) -> Result<String, String> {
+    let base = normalize_web_bridge_base(base_spec, origin)?;
+    Ok(format!("{base}/room/{room_id}"))
+}
+
+fn percent_encode_query_value(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[(b >> 4) as usize]));
+            out.push(char::from(HEX[(b & 0x0f) as usize]));
+        }
+    }
+    out
+}
+
+pub fn web_bridge_game_url(
+    base_spec: &str,
+    origin: Option<&WebOrigin>,
+    target: &str,
+) -> Result<String, String> {
+    let base = normalize_web_bridge_base(base_spec, origin)?;
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("Metaserver game target is empty.".to_owned());
+    }
+    let encoded = percent_encode_query_value(trimmed);
+    Ok(format!("{base}/game?target={encoded}"))
+}
 
 const MAX_INMS_ROOM_NAMES: usize = 128;
-const NEW_GAME_TIME_LIMIT_OFFSET: usize = 0x08;
-const NEW_GAME_PLAYER_COUNT_OFFSET: usize = 0x22c;
-const NEW_GAME_PLAYERS_OFFSET: usize = 0x230;
-const MAX_NEW_GAME_PLAYERS: usize = 16;
 
 pub fn parse_inms_host(lines: &[Vec<u8>]) -> Option<(String, u16)> {
     let raw = lines.get(INMS_HOST_INDEX)?;
@@ -138,10 +333,44 @@ pub fn compute_foundation_checksum(game_dir: &Path, metaserver_plugin: Option<&s
 }
 
 pub fn validate_http_url(raw: &Text) -> Result<String, String> {
+    if raw.0.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return Err("refusing to open URL containing control characters".to_owned());
+    }
     let text = String::from_utf8_lossy(&raw.0);
     let trimmed = text.trim();
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        return Err(format!("refusing to open non-HTTP URL: {trimmed}"));
+    if trimmed.is_empty() {
+        return Err("refusing to open empty URL".to_owned());
+    }
+    if trimmed.len() > MAX_HTTP_URL_LEN {
+        return Err(format!(
+            "refusing to open URL exceeding {MAX_HTTP_URL_LEN} bytes"
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "refusing to open URL containing whitespace or control characters: {trimmed}"
+        ));
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| format!("refusing to open non-HTTP URL: {trimmed}"))?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((addr, after_close)) = after_open.split_once(']') else {
+            return Err(format!("refusing to open URL with invalid host: {trimmed}"));
+        };
+        if !after_close.is_empty() && !after_close.starts_with(':') {
+            return Err(format!("refusing to open URL with invalid host: {trimmed}"));
+        }
+        addr
+    } else {
+        host_port.split_once(':').map_or(host_port, |(h, _)| h)
+    };
+    if host.is_empty() {
+        return Err(format!("refusing to open URL with empty host: {trimmed}"));
     }
     Ok(trimmed.to_owned())
 }
@@ -154,46 +383,12 @@ pub fn open_url(raw: &Text) -> Result<(), String> {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = url;
-        Ok(())
+        let window = web_sys::window().ok_or_else(|| "browser window is unavailable".to_owned())?;
+        window
+            .open_with_url_and_target_and_features(&url, "_blank", "noopener,noreferrer")
+            .map(|_| ())
+            .map_err(|e| format!("failed to open URL: {e:?}"))
     }
-}
-
-pub fn player_records_from_new_game(game: &NewGameData) -> Vec<PlayerData> {
-    let Some(count_bytes) = game
-        .0
-        .get(NEW_GAME_PLAYER_COUNT_OFFSET..NEW_GAME_PLAYER_COUNT_OFFSET + 2)
-    else {
-        return Vec::new();
-    };
-    let count =
-        usize::from(u16::from_be_bytes([count_bytes[0], count_bytes[1]])).min(MAX_NEW_GAME_PLAYERS);
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let start = NEW_GAME_PLAYERS_OFFSET + i * PLAYER_DATA_SIZE;
-        let Some(slice) = game.0.get(start..start + PLAYER_DATA_SIZE) else {
-            break;
-        };
-        if let Ok(pd) = PlayerData::read(slice) {
-            out.push(pd);
-        }
-    }
-    out
-}
-
-fn resolve_player_metaserver_id(sim_index: usize, net_id: i32, records: &[PlayerData]) -> i32 {
-    if let Some(pd) = records
-        .get(sim_index)
-        .filter(|p| p.net_id == net_id && p.metaserver != 0)
-        .or_else(|| {
-            records
-                .iter()
-                .find(|p| p.net_id == net_id && p.metaserver != 0)
-        })
-    {
-        return pd.metaserver_id;
-    }
-    0
 }
 
 pub fn metaserver_game_player_teams_from_sim(
@@ -201,36 +396,29 @@ pub fn metaserver_game_player_teams_from_sim(
     sim: &Simulation,
     game: Option<&NewGameData>,
 ) -> GamePlayerTeams {
-    let records = game.map(player_records_from_new_game).unwrap_or_default();
-    let mut teams = Vec::new();
-    for (idx, pl) in sim.engine.players.players.iter().enumerate() {
-        if pl.field_09 != 0 {
-            continue;
-        }
-        let meta_id = resolve_player_metaserver_id(idx, pl.id, &records);
-        let player_id = if meta_id > 0 {
-            meta_id as u32
-        } else if pl.id >= 0 {
-            pl.id as u32
-        } else {
-            continue;
-        };
-        let team_index = if pl.field_0b >= 0 {
-            i16::from(pl.field_0b)
-        } else {
-            i16::from(pl.team)
-        };
-        teams.push(GamePlayerTeamEntry {
-            player_id,
-            team_index,
-            unused: 0,
-        });
-    }
-    GamePlayerTeams {
-        game_id,
-        flags: 0,
-        teams,
-    }
+    let players: Vec<ScorePlayerSnapshot> = sim
+        .engine
+        .players
+        .players
+        .iter()
+        .enumerate()
+        .map(|(idx, pl)| {
+            let team_index = if pl.field_0b >= 0 {
+                i16::from(pl.field_0b)
+            } else {
+                i16::from(pl.team)
+            };
+            ScorePlayerSnapshot {
+                sim_index: idx,
+                net_id: pl.id,
+                team_index,
+                is_observer: pl.field_09 != 0,
+                dropped: pl.flags & 4 != 0,
+                ..ScorePlayerSnapshot::default()
+            }
+        })
+        .collect();
+    build_game_player_teams(game_id, &players, game)
 }
 
 pub fn metaserver_game_score_from_sim(
@@ -239,233 +427,78 @@ pub fn metaserver_game_score_from_sim(
     game: Option<&NewGameData>,
     host_user_id: u32,
 ) -> GameScorePacket {
-    let records = game.map(player_records_from_new_game).unwrap_or_default();
-    let time_limit = game
-        .and_then(|g| {
-            g.0.get(NEW_GAME_TIME_LIMIT_OFFSET..NEW_GAME_TIME_LIMIT_OFFSET + 4)
-        })
-        .map_or(0, |b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-    let coop_flag =
-        u32::from((sim.engine.game_options & mandrake_common::game_options::COOPERATIVE) != 0);
-    let mut packet = GameScorePacket {
-        game_id,
-        game_type: sim.engine.game_type.max(0) as u16,
-        options_or_flags: (sim.engine.game_options & 0xffff) as u16,
-        coop_flag,
-        time_limit,
+    let mut snapshot = GameScoreSnapshot {
+        game_type: sim.engine.game_type,
+        game_options: sim.engine.game_options,
         elapsed_time: sim.current_tick as i32,
-        host_player_id: if host_user_id > 0 {
-            host_user_id as i32
-        } else {
-            -1
-        },
-        ..GameScorePacket::default()
+        has_statistics: false,
+        team_rankings: Vec::new(),
+        players: Vec::new(),
     };
-
-    let Some(view) = sim.statistics() else {
-        return packet;
-    };
-
-    let mut rank_counts: BTreeMap<i16, usize> = BTreeMap::new();
-    for tr in &view.statistics.team_rankings {
-        if usize::try_from(tr.team).is_ok_and(|t| t < GAME_SCORE_TEAMS) {
-            *rank_counts.entry(tr.rank).or_insert(0) += 1;
-        }
-    }
-
-    let mut team_count = 0u16;
-    for tr in &view.statistics.team_rankings {
-        let Ok(team_idx) = usize::try_from(tr.team) else {
-            continue;
-        };
-        if team_idx >= GAME_SCORE_TEAMS {
-            continue;
-        }
-        let place_tie = i16::from(rank_counts.get(&tr.rank).copied().unwrap_or(0) > 1);
-        let eliminated = u16::from(
-            view.players
-                .teams
-                .get(team_idx)
-                .is_some_and(|t| t.flags & 1 != 0),
-        );
-        packet.teams[team_idx] = GameScoreTeam {
-            place: tr.rank,
-            place_tie,
-            spectators_or_valid: 1,
-            eliminated,
-            team_score: tr.score,
-        };
-        team_count = team_count.saturating_add(1);
-    }
-    packet.team_count = team_count;
-
-    let mut players = Vec::new();
-    for (idx, pl) in view.players.players.iter().enumerate() {
-        if pl.field_09 != 0 {
-            continue;
-        }
-        let metaserver_id = resolve_player_metaserver_id(idx, pl.id, &records);
-        let player_id = if metaserver_id > 0 {
-            metaserver_id as u32
-        } else if pl.id >= 0 {
-            pl.id as u32
-        } else {
-            0
-        };
-        let ranking = view
+    if let Some(view) = sim.statistics() {
+        snapshot.has_statistics = true;
+        snapshot.team_rankings = view
             .statistics
-            .player_rankings
+            .team_rankings
             .iter()
-            .find(|r| r.player == idx as i16)
-            .copied()
-            .unwrap_or_default();
-        let team_index = if pl.field_0b >= 0 {
-            i16::from(pl.field_0b)
-        } else {
-            i16::from(pl.team)
-        };
-        players.push(GameScorePlayer {
-            team_index,
-            dropped: u16::from(pl.flags & 4 != 0),
-            player_id,
-            units_killed: ranking.kills,
-            units_lost: ranking.losses,
-            damage_given: ranking.damage_dealt,
-            damage_taken: ranking.damage_taken,
-            metaserver_id,
-        });
-    }
-    packet.player_count = players.len() as u16;
-    packet.players = players;
-    packet
-}
-
-#[derive(Debug, Default)]
-pub struct MetaserverRecordingStream {
-    active: bool,
-    header_sent: bool,
-    streamed_commands: usize,
-    block_buf: Vec<u8>,
-    block_count: u16,
-}
-
-impl MetaserverRecordingStream {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.active
-    }
-
-    pub fn header_sent(&self) -> bool {
-        self.header_sent
-    }
-
-    pub fn set_active(&mut self, active: bool) {
-        self.active = active;
-        if !active {
-            self.header_sent = false;
-            self.streamed_commands = 0;
-            self.block_buf.clear();
-            self.block_count = 0;
-        }
-    }
-
-    pub fn build_header_chunks(
-        &mut self,
-        game: &NewGameData,
-        initializers: &[MonsterInitializer],
-        name: &[u8],
-    ) -> Vec<Vec<u8>> {
-        if !self.active || self.header_sent {
-            return Vec::new();
-        }
-        let init_block = initializer_block(initializers);
-        let sizes = BlockSizes {
-            initializers: init_block.len(),
-            ..BlockSizes::default()
-        };
-        let tag_hdr = tag_header(name, RECORDING_GROUP, FourCC(*b"film"), RECORDING_VERSION);
-        let rec_hdr = recording_header(0, game, 0, sizes, false);
-        let mut full = Vec::with_capacity(tag_hdr.len() + rec_hdr.len() + init_block.len());
-        full.extend_from_slice(&tag_hdr);
-        full.extend_from_slice(&rec_hdr);
-        full.extend_from_slice(&init_block);
-        self.header_sent = true;
-        self.streamed_commands = 0;
-        self.block_buf.clear();
-        self.block_count = 0;
-        full.chunks(RECORDING_HEADER_CHUNK_SIZE)
-            .map(|c| c.to_vec())
-            .collect()
-    }
-
-    pub fn drain_command_chunks(&mut self, commands: &[CommandPacket]) -> Vec<Vec<u8>> {
-        if !self.active || !self.header_sent {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        if let Some(new_commands) = commands.get(self.streamed_commands..) {
-            for cmd in new_commands {
-                let encoded = cmd.to_bytes();
-                let Some(&kind) = encoded.get(2) else {
-                    continue;
+            .map(|tr| {
+                let eliminated = usize::try_from(tr.team)
+                    .ok()
+                    .and_then(|team_idx| view.players.teams.get(team_idx))
+                    .is_some_and(|t| t.flags & 1 != 0);
+                ScoreTeamRankingSnapshot {
+                    team: tr.team,
+                    rank: tr.rank,
+                    score: tr.score,
+                    eliminated,
+                }
+            })
+            .collect();
+        snapshot.players = view
+            .players
+            .players
+            .iter()
+            .enumerate()
+            .map(|(idx, pl)| {
+                let ranking = view
+                    .statistics
+                    .player_rankings
+                    .iter()
+                    .find(|r| r.player == idx as i16)
+                    .copied()
+                    .unwrap_or_default();
+                let team_index = if pl.field_0b >= 0 {
+                    i16::from(pl.field_0b)
+                } else {
+                    i16::from(pl.team)
                 };
-                if kind == 0 || encoded.len() > MAX_BLOCK_BYTES {
-                    continue;
+                ScorePlayerSnapshot {
+                    sim_index: idx,
+                    net_id: pl.id,
+                    team_index,
+                    is_observer: pl.field_09 != 0,
+                    dropped: pl.flags & 4 != 0,
+                    units_killed: ranking.kills,
+                    units_lost: ranking.losses,
+                    damage_given: ranking.damage_dealt,
+                    damage_taken: ranking.damage_taken,
                 }
-                if self.block_buf.len() + encoded.len() > MAX_BLOCK_BYTES {
-                    self.flush_block(&mut out, false);
-                }
-                self.block_buf.extend_from_slice(&encoded);
-                self.block_count = self.block_count.wrapping_add(1);
-            }
-            self.streamed_commands = commands.len();
-        }
-        out
+            })
+            .collect();
     }
-
-    pub fn finish(
-        &mut self,
-        commands: &[CommandPacket],
-        final_tick: u32,
-    ) -> (Vec<Vec<u8>>, Option<u32>) {
-        if !self.active || !self.header_sent {
-            self.set_active(false);
-            return (Vec::new(), None);
-        }
-        let mut out = self.drain_command_chunks(commands);
-        self.flush_block(&mut out, true);
-        self.set_active(false);
-        (out, Some(final_tick))
-    }
-
-    fn flush_block(&mut self, out: &mut Vec<Vec<u8>>, last: bool) {
-        if self.block_buf.is_empty() && !last {
-            return;
-        }
-        let mut block = Vec::with_capacity(8 + self.block_buf.len());
-        block.extend_from_slice(&u32::from(last).to_be_bytes());
-        block.extend_from_slice(&(self.block_buf.len() as u16).to_be_bytes());
-        block.extend_from_slice(&self.block_count.to_be_bytes());
-        block.extend_from_slice(&self.block_buf);
-        self.block_buf.clear();
-        self.block_count = 0;
-        for chunk in block.chunks(RECORDING_COMMAND_CHUNK_SIZE) {
-            out.push(chunk.to_vec());
-        }
-    }
+    build_game_score_packet(game_id, &snapshot, game, host_user_id)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::io::{self, Read, Write};
     use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
+
+    use super::MAX_METASERVER_READ_BYTES_PER_POLL;
 
     use mandrake_net::metaserver::client::{
         ClientPhase, LoginConfig, MetaserverClient, MetaserverEvent, RoomTarget,
@@ -548,6 +581,8 @@ mod native {
         evt_rx: mpsc::Receiver<MetaserverSessionEvent>,
         waker: Arc<Mutex<Option<Waker>>>,
         shutdown: Arc<AtomicBool>,
+        peer_is_private: Arc<AtomicBool>,
+        active_proxy_dials: Arc<AtomicUsize>,
         handle: Option<JoinHandle<()>>,
         active: bool,
     }
@@ -570,15 +605,28 @@ mod native {
             let worker_waker = waker.clone();
             let shutdown = Arc::new(AtomicBool::new(false));
             let worker_shutdown = shutdown.clone();
+            let peer_is_private = Arc::new(AtomicBool::new(false));
+            let worker_peer_is_private = peer_is_private.clone();
             let handle = thread::Builder::new()
                 .name("m2-metaserver".to_owned())
-                .spawn(move || worker_loop(cmd_rx, evt_tx, worker_waker, worker_shutdown, dial))
+                .spawn(move || {
+                    worker_loop(
+                        cmd_rx,
+                        evt_tx,
+                        worker_waker,
+                        worker_shutdown,
+                        worker_peer_is_private,
+                        dial,
+                    )
+                })
                 .ok();
             Self {
                 cmd_tx,
                 evt_rx,
                 waker,
                 shutdown,
+                peer_is_private,
+                active_proxy_dials: Arc::new(AtomicUsize::new(0)),
                 handle,
                 active: false,
             }
@@ -586,6 +634,14 @@ mod native {
 
         pub fn is_active(&self) -> bool {
             self.active
+        }
+
+        pub(crate) fn allows_private_proxy_connect(&self) -> bool {
+            self.peer_is_private.load(Ordering::Acquire)
+        }
+
+        pub(crate) fn proxy_dial_counter(&self) -> &Arc<AtomicUsize> {
+            &self.active_proxy_dials
         }
 
         pub fn set_waker(&self, waker: Option<Waker>) {
@@ -738,6 +794,7 @@ mod native {
         stream: Option<TcpStream>,
         pending_connect: Option<PendingConnect>,
         login_host: String,
+        peer_is_private: Arc<AtomicBool>,
         dial: DialFn,
     }
 
@@ -850,6 +907,10 @@ mod native {
             match pending.kind {
                 PendingConnectKind::Login { host, port, config } => match result {
                     Ok(stream) => {
+                        let is_private = stream
+                            .peer_addr()
+                            .is_ok_and(|addr| mandrake_net::is_private_or_special_ip(addr.ip()));
+                        self.peer_is_private.store(is_private, Ordering::Release);
                         let client = MetaserverClient::new(config, now_ms);
                         self.stream = Some(stream);
                         self.client = Some(client);
@@ -869,6 +930,7 @@ mod native {
                         }
                     }
                     Err(err) => {
+                        self.peer_is_private.store(false, Ordering::Release);
                         emit(
                             evt_tx,
                             waker,
@@ -884,6 +946,10 @@ mod native {
                 },
                 PendingConnectKind::Room { host, port } => match result {
                     Ok(stream) => {
+                        let is_private = stream
+                            .peer_addr()
+                            .is_ok_and(|addr| mandrake_net::is_private_or_special_ip(addr.ip()));
+                        self.peer_is_private.store(is_private, Ordering::Release);
                         self.stream = Some(stream);
                         if let Err(err) = self.flush() {
                             self.close_stream();
@@ -905,6 +971,7 @@ mod native {
                         }
                     }
                     Err(err) => {
+                        self.peer_is_private.store(false, Ordering::Release);
                         self.client = None;
                         emit(
                             evt_tx,
@@ -1008,6 +1075,7 @@ mod native {
         match cmd {
             WorkerCommand::Shutdown => {
                 st.cancel_pending_connect();
+                st.peer_is_private.store(false, Ordering::Release);
                 if let Some(client) = st.client.as_mut() {
                     client.logout(now_ms);
                 }
@@ -1018,6 +1086,7 @@ mod native {
             }
             WorkerCommand::Disconnect => {
                 st.cancel_pending_connect();
+                st.peer_is_private.store(false, Ordering::Release);
                 if let Some(client) = st.client.as_mut() {
                     client.logout(now_ms);
                 }
@@ -1027,6 +1096,7 @@ mod native {
             }
             WorkerCommand::ConnectLogin { host, port, config } => {
                 st.cancel_pending_connect();
+                st.peer_is_private.store(false, Ordering::Release);
                 st.close_stream();
                 st.client = None;
                 st.login_host = host.clone();
@@ -1038,6 +1108,7 @@ mod native {
             }
             WorkerCommand::ConnectRoom(target) => {
                 st.cancel_pending_connect();
+                st.peer_is_private.store(false, Ordering::Release);
                 st.flush_best_effort();
                 st.close_stream();
                 let host = if target.host.trim().is_empty() {
@@ -1218,6 +1289,7 @@ mod native {
         evt_tx: mpsc::Sender<MetaserverSessionEvent>,
         waker: Arc<Mutex<Option<Waker>>>,
         shutdown: Arc<AtomicBool>,
+        peer_is_private: Arc<AtomicBool>,
         dial: DialFn,
     ) {
         let mut st = WorkerState {
@@ -1226,6 +1298,7 @@ mod native {
             stream: None,
             pending_connect: None,
             login_host: String::new(),
+            peer_is_private,
             dial,
         };
         let mut read_buf = [0u8; 4096];
@@ -1281,21 +1354,34 @@ mod native {
 
             let mut socket_closed = false;
             let mut socket_err: Option<io::Error> = None;
+            let mut protocol_disconnected = false;
+            let mut events = Vec::new();
+            let now_ms = st.now_ms();
 
             if let Err(err) = st.flush() {
                 socket_err = Some(err);
             }
 
+            let mut total_read = 0usize;
             if socket_err.is_none()
                 && let (Some(stream), Some(client)) = (st.stream.as_mut(), st.client.as_mut())
             {
-                loop {
-                    match stream.read(&mut read_buf) {
+                while total_read < MAX_METASERVER_READ_BYTES_PER_POLL {
+                    let cap = (MAX_METASERVER_READ_BYTES_PER_POLL - total_read).min(read_buf.len());
+                    match stream.read(&mut read_buf[..cap]) {
                         Ok(0) => {
                             socket_closed = true;
                             break;
                         }
-                        Ok(n) => client.receive(&read_buf[..n]),
+                        Ok(n) => {
+                            total_read += n;
+                            client.receive(&read_buf[..n]);
+                            events.extend(client.poll(now_ms));
+                            if client.phase() == ClientPhase::Disconnected {
+                                protocol_disconnected = true;
+                                break;
+                            }
+                        }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) => {
@@ -1306,14 +1392,24 @@ mod native {
                 }
             }
 
-            let now_ms = st.now_ms();
-            let events = st
-                .client
-                .as_mut()
-                .map(|c| c.poll(now_ms))
-                .unwrap_or_default();
+            if total_read == 0
+                && !protocol_disconnected
+                && let Some(client) = st.client.as_mut()
+            {
+                events.extend(client.poll(now_ms));
+                if client.phase() == ClientPhase::Disconnected {
+                    protocol_disconnected = true;
+                }
+            }
+
             for ev in events {
                 emit(&evt_tx, &waker, MetaserverSessionEvent::Wire(ev));
+            }
+
+            if protocol_disconnected {
+                st.close_stream();
+                st.client = None;
+                continue;
             }
 
             if socket_err.is_none()
@@ -1380,6 +1476,7 @@ mod native {
                     team_name: Vec::new(),
                 },
                 language: 0,
+                game_kind: mandrake_net::game_kind::GameKind::Myth2,
             }
         }
 
@@ -1460,75 +1557,703 @@ mod native {
                 "cancelled connect must not emit stale TransportError"
             );
         }
+
+        #[test]
+        fn protocol_error_disconnects_and_tracks_private_peer_flag() {
+            use std::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut discard = [0u8; 256];
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.read(&mut discard);
+                let _ = stream.write_all(&[0xde, 0xad, 0x00, 0x10, 0, 0, 0, 0]);
+                thread::sleep(Duration::from_millis(200));
+            });
+
+            let mut conn = MetaserverConnection::new();
+            assert!(!conn.allows_private_proxy_connect());
+            conn.send_request(MetaserverRequest::ConnectLogin {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                config: sample_login_config(),
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut saw_protocol_err = false;
+            let mut saw_disconnected = false;
+            let mut saw_private = false;
+            while Instant::now() < deadline && !(saw_protocol_err && saw_disconnected) {
+                if conn.allows_private_proxy_connect() {
+                    saw_private = true;
+                }
+                for ev in conn.poll() {
+                    match ev {
+                        MetaserverSessionEvent::Wire(MetaserverEvent::ProtocolError(_)) => {
+                            saw_protocol_err = true;
+                        }
+                        MetaserverSessionEvent::Wire(MetaserverEvent::Disconnected) => {
+                            saw_disconnected = true;
+                        }
+                        _ => {}
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(saw_private, "loopback peer should set private flag");
+            assert!(saw_protocol_err, "bad magic should emit ProtocolError");
+            assert!(saw_disconnected, "bad magic should emit Disconnected");
+            assert!(!conn.is_active());
+
+            conn.send_request(MetaserverRequest::Disconnect);
+            let reset_deadline = Instant::now() + Duration::from_secs(1);
+            while conn.allows_private_proxy_connect() && Instant::now() < reset_deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!conn.allows_private_proxy_connect());
+            let _ = server.join();
+        }
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-mod wasm_stub {
-    use mandrake_net::transport::Waker;
+mod wasm {
+    use std::io;
+    use std::time::Duration;
+
+    use mandrake_net::metaserver::client::{
+        ClientPhase, LoginConfig, MetaserverClient, MetaserverEvent,
+    };
+    use mandrake_net::transport::{ByteStream, Waker};
     use mandrake_session::Text;
     use mandrake_session::metaserver::{MetaserverRequest, MetaserverSessionEvent};
 
-    #[derive(Default)]
+    use super::MAX_METASERVER_READ_BYTES_PER_POLL;
+    use crate::clock::Instant;
+    use crate::web::net_ws::{Socket, State as SocketState};
+
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+    enum PendingConnectKind {
+        Login { url: String, config: LoginConfig },
+        Room { url: String, room_id: i16 },
+    }
+
+    struct PendingConnect {
+        socket: Socket,
+        since: Instant,
+        kind: PendingConnectKind,
+    }
+
     pub struct MetaserverConnection {
+        epoch: Instant,
+        client: Option<MetaserverClient>,
+        socket: Option<Socket>,
+        pending_connect: Option<PendingConnect>,
+        bridge_base: Option<String>,
         pending_events: Vec<MetaserverSessionEvent>,
+        read_buf: Vec<u8>,
+        active: bool,
+    }
+
+    impl Default for MetaserverConnection {
+        fn default() -> Self {
+            Self::new()
+        }
     }
 
     impl MetaserverConnection {
         pub fn new() -> Self {
-            Self::default()
+            Self {
+                epoch: Instant::now(),
+                client: None,
+                socket: None,
+                pending_connect: None,
+                bridge_base: None,
+                pending_events: Vec::new(),
+                read_buf: Vec::new(),
+                active: false,
+            }
         }
 
         pub fn is_active(&self) -> bool {
-            false
+            self.active
+        }
+
+        pub fn bridge_base(&self) -> Option<&str> {
+            self.bridge_base.as_deref()
         }
 
         pub fn set_waker(&self, _waker: Option<Waker>) {}
 
-        pub fn send_request(&mut self, request: MetaserverRequest) -> Option<MetaserverRequest> {
-            match request {
-                MetaserverRequest::ConnectLogin { .. } | MetaserverRequest::ConnectRoom(_) => {
-                    self.pending_events
-                        .push(MetaserverSessionEvent::TransportError {
-                            message: Text(
-                                b"Metaserver connections are not available in the browser build."
-                                    .to_vec(),
-                            ),
-                            fatal: false,
-                        });
-                    None
-                }
-                MetaserverRequest::Disconnect
-                | MetaserverRequest::SendChangeRoom(_)
-                | MetaserverRequest::SendRoomChat(_)
-                | MetaserverRequest::SendWhisper { .. }
-                | MetaserverRequest::QueryBuddies
-                | MetaserverRequest::QueryOrder
-                | MetaserverRequest::UpdateBuddy { .. }
-                | MetaserverRequest::SearchPlayers(_)
-                | MetaserverRequest::QueryPlayerInfo(_)
-                | MetaserverRequest::UpdatePlayerInfo { .. }
-                | MetaserverRequest::SetInGame(_)
-                | MetaserverRequest::SetPlayerMode(_)
-                | MetaserverRequest::RequestFullUpdate
-                | MetaserverRequest::SyncGameAdd { .. }
-                | MetaserverRequest::SyncGameUpdate { .. }
-                | MetaserverRequest::SyncGameRemove
-                | MetaserverRequest::ResetScoring
-                | MetaserverRequest::SendGamePlayerList { .. }
-                | MetaserverRequest::SendGamePlayerTeams(_)
-                | MetaserverRequest::SendStartGame { .. }
-                | MetaserverRequest::SendGameScore(_)
-                | MetaserverRequest::SetRecordingStream(_)
-                | MetaserverRequest::SendRecordingHeader(_)
-                | MetaserverRequest::SendRecordingCommand(_)
-                | MetaserverRequest::SendRecordingEnd { .. } => None,
-                other => Some(other),
+        fn now_ms(&self) -> u64 {
+            self.epoch.elapsed().as_millis() as u64
+        }
+
+        fn close_socket(&mut self) {
+            if let Some(mut socket) = self.socket.take() {
+                socket.close();
+            }
+            self.read_buf.clear();
+        }
+
+        fn cancel_pending_connect(&mut self) {
+            if let Some(mut pending) = self.pending_connect.take() {
+                pending.socket.close();
             }
         }
 
+        fn flush(&mut self) -> io::Result<()> {
+            let (Some(client), Some(socket)) = (self.client.as_mut(), self.socket.as_mut()) else {
+                return Ok(());
+            };
+            loop {
+                let pending = client.peek_outgoing();
+                if pending.is_empty() {
+                    return Ok(());
+                }
+                match socket.write(pending) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "metaserver socket closed on write",
+                        ));
+                    }
+                    Ok(n) => client.consume_outgoing(n),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        fn flush_best_effort(&mut self) {
+            let _ = self.flush();
+        }
+
+        fn disconnect_inner(&mut self) {
+            let now_ms = self.now_ms();
+            self.cancel_pending_connect();
+            if let Some(client) = self.client.as_mut() {
+                client.logout(now_ms);
+            }
+            self.flush_best_effort();
+            self.close_socket();
+            self.client = None;
+            self.active = false;
+        }
+
+        fn poll_pending_connect(&mut self) {
+            let state = match self.pending_connect.as_ref() {
+                Some(pending) => pending.socket.state(),
+                None => return,
+            };
+            match state {
+                SocketState::Connecting => {
+                    let timed_out = self
+                        .pending_connect
+                        .as_ref()
+                        .is_some_and(|p| p.since.elapsed() >= CONNECT_TIMEOUT);
+                    if !timed_out {
+                        return;
+                    }
+                    let Some(mut pending) = self.pending_connect.take() else {
+                        return;
+                    };
+                    pending.socket.close();
+                    self.active = false;
+                    let url = match pending.kind {
+                        PendingConnectKind::Login { url, .. } => url,
+                        PendingConnectKind::Room { url, .. } => {
+                            self.client = None;
+                            url
+                        }
+                    };
+                    self.pending_events
+                        .push(MetaserverSessionEvent::TransportError {
+                            message: Text(
+                                format!("Timed out connecting to metaserver ({url})").into_bytes(),
+                            ),
+                            fatal: false,
+                        });
+                }
+                SocketState::Closed => {
+                    let Some(pending) = self.pending_connect.take() else {
+                        return;
+                    };
+                    let why = pending.socket.why();
+                    self.active = false;
+                    let detail = if why.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {why}")
+                    };
+                    let msg = match pending.kind {
+                        PendingConnectKind::Login { url, .. } => {
+                            format!("Unable to connect to {url}{detail}")
+                        }
+                        PendingConnectKind::Room { url, room_id } => {
+                            self.client = None;
+                            format!("Unable to connect to room {room_id} ({url}){detail}")
+                        }
+                    };
+                    self.pending_events
+                        .push(MetaserverSessionEvent::TransportError {
+                            message: Text(msg.into_bytes()),
+                            fatal: false,
+                        });
+                }
+                SocketState::Open => {
+                    let Some(pending) = self.pending_connect.take() else {
+                        return;
+                    };
+                    let now_ms = self.now_ms();
+                    match pending.kind {
+                        PendingConnectKind::Login { url, config } => {
+                            self.socket = Some(pending.socket);
+                            self.client = Some(MetaserverClient::new(config, now_ms));
+                            if let Err(err) = self.flush() {
+                                self.close_socket();
+                                self.client = None;
+                                self.active = false;
+                                self.pending_events
+                                    .push(MetaserverSessionEvent::TransportError {
+                                        message: Text(
+                                            format!("Metaserver send failed ({url}): {err}")
+                                                .into_bytes(),
+                                        ),
+                                        fatal: false,
+                                    });
+                            }
+                        }
+                        PendingConnectKind::Room { url, .. } => {
+                            self.socket = Some(pending.socket);
+                            if let Err(err) = self.flush() {
+                                self.close_socket();
+                                if let Some(client) = self.client.as_mut() {
+                                    let ev = client.connection_lost();
+                                    self.pending_events.push(MetaserverSessionEvent::Wire(ev));
+                                }
+                                self.client = None;
+                                self.active = false;
+                                self.pending_events
+                                    .push(MetaserverSessionEvent::TransportError {
+                                        message: Text(
+                                            format!("Room handshake failed ({url}): {err}")
+                                                .into_bytes(),
+                                        ),
+                                        fatal: false,
+                                    });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        pub fn send_request(&mut self, request: MetaserverRequest) -> Option<MetaserverRequest> {
+            let now_ms = self.now_ms();
+            match request {
+                MetaserverRequest::ConnectLogin { host, port, config } => {
+                    self.cancel_pending_connect();
+                    self.close_socket();
+                    self.client = None;
+                    let spec = super::web_bridge_spec_from_host_port(&host, port);
+                    let origin = crate::web::site_origin();
+                    let base = match super::normalize_web_bridge_base(&spec, origin.as_ref()) {
+                        Ok(base) => base,
+                        Err(msg) => {
+                            self.bridge_base = None;
+                            self.active = false;
+                            self.pending_events
+                                .push(MetaserverSessionEvent::TransportError {
+                                    message: Text(msg.into_bytes()),
+                                    fatal: false,
+                                });
+                            return None;
+                        }
+                    };
+                    let url = format!("{base}/login");
+                    self.bridge_base = Some(base);
+                    match Socket::open(&url) {
+                        Ok(socket) => {
+                            tracing::info!("metaserver: connecting to {}", socket.url());
+                            self.active = true;
+                            self.pending_connect = Some(PendingConnect {
+                                socket,
+                                since: Instant::now(),
+                                kind: PendingConnectKind::Login { url, config },
+                            });
+                        }
+                        Err(err) => {
+                            self.active = false;
+                            self.pending_events
+                                .push(MetaserverSessionEvent::TransportError {
+                                    message: Text(
+                                        format!("Unable to connect to {url}: {err}").into_bytes(),
+                                    ),
+                                    fatal: false,
+                                });
+                        }
+                    }
+                }
+                MetaserverRequest::ConnectRoom(target) => {
+                    self.cancel_pending_connect();
+                    self.flush_best_effort();
+                    self.close_socket();
+                    let prepared = self
+                        .client
+                        .as_mut()
+                        .and_then(|c| c.connect_room(target.room_id, now_ms));
+                    if prepared.is_none() {
+                        self.client = None;
+                        self.active = false;
+                        self.pending_events
+                            .push(MetaserverSessionEvent::TransportError {
+                                message: Text(
+                                    b"Cannot enter room without an active login token.".to_vec(),
+                                ),
+                                fatal: false,
+                            });
+                        return None;
+                    }
+                    let origin = crate::web::site_origin();
+                    let fallback_spec =
+                        super::web_bridge_spec_from_host_port(&target.host, target.port);
+                    let base_spec = self.bridge_base.as_deref().unwrap_or(&fallback_spec);
+                    let url = match super::web_bridge_room_url(
+                        base_spec,
+                        origin.as_ref(),
+                        target.room_id,
+                    ) {
+                        Ok(url) => url,
+                        Err(msg) => {
+                            self.client = None;
+                            self.active = false;
+                            self.pending_events
+                                .push(MetaserverSessionEvent::TransportError {
+                                    message: Text(msg.into_bytes()),
+                                    fatal: false,
+                                });
+                            return None;
+                        }
+                    };
+                    match Socket::open(&url) {
+                        Ok(socket) => {
+                            tracing::info!("metaserver: connecting to room {}", socket.url());
+                            self.active = true;
+                            self.pending_connect = Some(PendingConnect {
+                                socket,
+                                since: Instant::now(),
+                                kind: PendingConnectKind::Room {
+                                    url,
+                                    room_id: target.room_id,
+                                },
+                            });
+                        }
+                        Err(err) => {
+                            self.client = None;
+                            self.active = false;
+                            self.pending_events
+                                .push(MetaserverSessionEvent::TransportError {
+                                    message: Text(
+                                        format!(
+                                            "Unable to connect to room {} ({url}): {err}",
+                                            target.room_id
+                                        )
+                                        .into_bytes(),
+                                    ),
+                                    fatal: false,
+                                });
+                        }
+                    }
+                }
+                MetaserverRequest::SendChangeRoom(room_id) => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.send_change_room(room_id, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::Disconnect => {
+                    self.disconnect_inner();
+                }
+                MetaserverRequest::SendRoomChat(chat) => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.send_room_chat(&chat, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::SendWhisper { target_id, chat } => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.send_whisper(target_id, &chat, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::QueryBuddies => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.query_buddies(now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::QueryOrder => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.query_order(now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::UpdateBuddy { player_id, add } => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.update_buddy(player_id, add, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::SearchPlayers(query) => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.search_players(&query.0, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::QueryPlayerInfo(player_id) => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.query_player_info(player_id, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::UpdatePlayerInfo {
+                    city,
+                    state,
+                    country,
+                    quote,
+                } => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.update_player_info(&city.0, &state.0, &country.0, &quote.0, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::SetInGame(in_game) => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.set_in_game(in_game, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::SetPlayerMode(mode) => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.set_player_mode(mode, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::RequestFullUpdate => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.request_full_update(now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::SyncGameAdd {
+                    port,
+                    order_index,
+                    blob,
+                } => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.add_game(port, order_index, &blob, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::SyncGameUpdate {
+                    port,
+                    order_index,
+                    blob,
+                } => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.update_game(port, order_index, &blob, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::SyncGameRemove => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.remove_game(now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::ResetScoring => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.reset_game_scoring(now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::SendGamePlayerList {
+                    game_id,
+                    player_ids,
+                } => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.send_game_player_list(game_id, &player_ids, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::SendGamePlayerTeams(teams) => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.send_game_player_teams(teams, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::SendStartGame { game_id } => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.send_start_game(game_id, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::SendGameScore(score) => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.send_game_score(*score, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::SetRecordingStream(enabled) => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.set_recording_stream_enabled(enabled);
+                    }
+                }
+                MetaserverRequest::SendRecordingHeader(bytes) => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.send_recording_header(&bytes, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::SendRecordingCommand(bytes) => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.send_recording_command(&bytes, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                MetaserverRequest::SendRecordingEnd { final_tick } => {
+                    if let Some(client) = self.client.as_mut() {
+                        client.send_recording_end(final_tick, now_ms);
+                        self.flush_best_effort();
+                    }
+                }
+                other => return Some(other),
+            }
+            None
+        }
+
         pub fn poll(&mut self) -> Vec<MetaserverSessionEvent> {
+            self.poll_pending_connect();
+
+            if self.socket.is_some() && self.client.is_some() {
+                let mut socket_closed = false;
+                let mut socket_err: Option<io::Error> = None;
+                let mut protocol_disconnected = false;
+
+                if let Err(err) = self.flush() {
+                    socket_err = Some(err);
+                }
+
+                if socket_err.is_none()
+                    && let Some(socket) = self.socket.as_mut()
+                {
+                    match socket.read(&mut self.read_buf) {
+                        Ok(()) => {
+                            if socket.state() == SocketState::Closed {
+                                socket_closed = true;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                            socket_closed = true;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => {
+                            socket_err = Some(e);
+                        }
+                    }
+                }
+
+                let now_ms = self.now_ms();
+                if let Some(client) = self.client.as_mut() {
+                    let mut consumed = 0usize;
+                    let limit = self.read_buf.len().min(MAX_METASERVER_READ_BYTES_PER_POLL);
+                    while consumed < limit {
+                        let end = (consumed + 4096).min(limit);
+                        client.receive(&self.read_buf[consumed..end]);
+                        consumed = end;
+                        for ev in client.poll(now_ms) {
+                            if matches!(ev, MetaserverEvent::Disconnected) {
+                                self.active = false;
+                            }
+                            self.pending_events.push(MetaserverSessionEvent::Wire(ev));
+                        }
+                        if client.phase() == ClientPhase::Disconnected {
+                            protocol_disconnected = true;
+                            break;
+                        }
+                    }
+                    if consumed > 0 {
+                        self.read_buf.drain(..consumed);
+                    } else if !protocol_disconnected {
+                        for ev in client.poll(now_ms) {
+                            if matches!(ev, MetaserverEvent::Disconnected) {
+                                self.active = false;
+                            }
+                            self.pending_events.push(MetaserverSessionEvent::Wire(ev));
+                        }
+                        if client.phase() == ClientPhase::Disconnected {
+                            protocol_disconnected = true;
+                        }
+                    }
+                }
+
+                if protocol_disconnected {
+                    self.close_socket();
+                    self.client = None;
+                    self.active = false;
+                } else {
+                    if socket_err.is_none()
+                        && !socket_closed
+                        && let Err(err) = self.flush()
+                    {
+                        socket_err = Some(err);
+                    }
+
+                    if let Some(err) = socket_err {
+                        self.close_socket();
+                        if let Some(client) = self.client.as_mut() {
+                            let _ = client.connection_lost();
+                        }
+                        self.client = None;
+                        self.active = false;
+                        self.pending_events
+                            .push(MetaserverSessionEvent::TransportError {
+                                message: Text(
+                                    format!("Metaserver connection error: {err}").into_bytes(),
+                                ),
+                                fatal: false,
+                            });
+                    } else if socket_closed && self.read_buf.is_empty() {
+                        // Login servers close the login socket immediately after sending the room list;
+                        // keep the client state alive so the upcoming ConnectRoom can use the token.
+                        let waiting_for_room_connect = self.client.as_ref().is_some_and(|c| {
+                            c.phase() == ClientPhase::LoginReady && c.room_token().is_some()
+                        });
+                        self.close_socket();
+                        if !waiting_for_room_connect {
+                            if let Some(client) = self.client.as_mut() {
+                                let ev = client.connection_lost();
+                                self.pending_events.push(MetaserverSessionEvent::Wire(ev));
+                            }
+                            self.client = None;
+                            self.active = false;
+                        }
+                    }
+                }
+            }
+
             std::mem::take(&mut self.pending_events)
+        }
+    }
+
+    impl Drop for MetaserverConnection {
+        fn drop(&mut self) {
+            self.disconnect_inner();
         }
     }
 }
@@ -1536,4 +2261,4 @@ mod wasm_stub {
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::MetaserverConnection;
 #[cfg(target_arch = "wasm32")]
-pub use wasm_stub::MetaserverConnection;
+pub use wasm::MetaserverConnection;

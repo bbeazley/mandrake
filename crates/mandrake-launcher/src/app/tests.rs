@@ -282,7 +282,7 @@ fn update_modal_state_transitions_and_play_and_running_guards() {
         UpdateCheckOutcome {
             release: release.clone(),
             is_newer: false,
-            install_check: Ok(loc.clone()),
+            install_check: None,
         },
     ))));
     assert!(matches!(
@@ -294,7 +294,7 @@ fn update_modal_state_transitions_and_play_and_running_guards() {
         UpdateCheckOutcome {
             release: release.clone(),
             is_newer: true,
-            install_check: Ok(loc.clone()),
+            install_check: Some(Ok(loc.clone())),
         },
     ))));
     assert!(matches!(
@@ -525,7 +525,7 @@ fn silent_update_check_populates_clears_and_ignores_errors_silently() {
         UpdateCheckOutcome {
             release: release.clone(),
             is_newer: true,
-            install_check: Ok(loc.clone()),
+            install_check: Some(Ok(loc.clone())),
         },
     ))));
     assert!(app.update_rx.is_none());
@@ -550,7 +550,7 @@ fn silent_update_check_populates_clears_and_ignores_errors_silently() {
         UpdateCheckOutcome {
             release,
             is_newer: false,
-            install_check: Ok(loc),
+            install_check: None,
         },
     ))));
     assert!(app.update_rx.is_none());
@@ -591,7 +591,7 @@ fn clicking_update_upgrades_inflight_silent_check_and_reuses_cached_available_ou
         UpdateCheckOutcome {
             release: release.clone(),
             is_newer: true,
-            install_check: Ok(loc.clone()),
+            install_check: Some(Ok(loc.clone())),
         },
     ))))
     .expect("send on existing silent-check channel");
@@ -672,7 +672,7 @@ fn dismissing_update_banner_persists_tag_keeps_header_available_and_reappears_fo
         UpdateCheckOutcome {
             release: sample_release_with_tag("v0.2.0"),
             is_newer: true,
-            install_check: Ok(loc.clone()),
+            install_check: Some(Ok(loc.clone())),
         },
     ))));
     assert_eq!(
@@ -700,7 +700,7 @@ fn dismissing_update_banner_persists_tag_keeps_header_available_and_reappears_fo
         UpdateCheckOutcome {
             release: sample_release_with_tag("v0.2.0"),
             is_newer: true,
-            install_check: Ok(loc.clone()),
+            install_check: Some(Ok(loc.clone())),
         },
     ))));
     assert!(reloaded_app.visible_update_banner_release().is_none());
@@ -710,7 +710,7 @@ fn dismissing_update_banner_persists_tag_keeps_header_available_and_reappears_fo
         UpdateCheckOutcome {
             release: sample_release_with_tag("v0.3.0"),
             is_newer: true,
-            install_check: Ok(loc),
+            install_check: Some(Ok(loc)),
         },
     ))));
     assert_eq!(
@@ -748,7 +748,7 @@ fn update_banner_and_accented_header_button_render_in_dark_and_light_and_min_wid
         app.available_update = Some(UpdateCheckOutcome {
             release: release.clone(),
             is_newer: true,
-            install_check: Ok(loc.clone()),
+            install_check: Some(Ok(loc.clone())),
         });
 
         for width in [980.0_f32, 780.0_f32] {
@@ -801,6 +801,100 @@ fn update_banner_and_accented_header_button_render_in_dark_and_light_and_min_wid
             app.render_banners(ui);
         });
         output.textures_delta.clear();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn update_check_skips_write_check_when_up_to_date_and_rechecks_err_on_reopen_and_blocks_missing_checksums()
+ {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-update-c1-c11-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut checked = false;
+    let up_to_date =
+        LauncherApp::build_update_check_outcome(sample_release_with_tag("v0.2.0"), "0.2.0", || {
+            checked = true;
+            Err("should not be called".to_owned())
+        });
+    assert!(!up_to_date.is_newer);
+    assert!(up_to_date.install_check.is_none());
+    assert!(
+        !checked,
+        "install write check must not run when release is not newer"
+    );
+
+    let newer =
+        LauncherApp::build_update_check_outcome(sample_release_with_tag("v0.3.0"), "0.2.0", || {
+            checked = true;
+            Err("stale permission error".to_owned())
+        });
+    assert!(newer.is_newer);
+    assert!(checked);
+    assert!(matches!(newer.install_check, Some(Err(_))));
+
+    let mut app = LauncherApp::new(dir.clone(), None, None);
+    let mut no_sums_release = sample_release_with_tag("v0.3.0");
+    no_sums_release.checksums_asset = None;
+    let loc = InstallLocation {
+        install_root: dir.join("install"),
+        launcher_exe: dir.join("install/mandrake-launcher"),
+        is_macos_bundle: false,
+    };
+    app.update_modal = Some(UpdateModalState {
+        phase: UpdatePhase::Available {
+            release: no_sums_release,
+            install_check: Ok(loc),
+        },
+        target: ReleaseTarget {
+            os: "linux",
+            arch: "x86_64",
+        },
+        open: true,
+    });
+    app.start_update_install(None);
+    assert!(
+        matches!(
+            app.update_modal.as_ref().map(|m| &m.phase),
+            Some(UpdatePhase::Available { .. })
+        ),
+        "start_update_install must refuse release without SHA256SUMS.txt"
+    );
+
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.render_update_modal(ui.ctx());
+    });
+    output.textures_delta.clear();
+
+    app.update_modal = None;
+    app.available_update = Some(UpdateCheckOutcome {
+        release: sample_release_with_tag("v0.3.0"),
+        is_newer: true,
+        install_check: Some(Err("old error".to_owned())),
+    });
+    app.open_update_modal(None);
+    match app.update_modal.as_ref().map(|m| &m.phase) {
+        Some(UpdatePhase::Available {
+            install_check: Err(msg),
+            ..
+        }) => {
+            assert_ne!(
+                msg, "old error",
+                "reopening Available modal after Err must re-check install permissions"
+            );
+        }
+        Some(UpdatePhase::Available {
+            install_check: Ok(_),
+            ..
+        }) => {}
+        other => panic!("expected Available modal on reopen, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);

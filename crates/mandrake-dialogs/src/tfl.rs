@@ -5,21 +5,24 @@ use crate::core::{CANVAS_BLACK, Dialog, DialogCanvasHost, DialogStack, Hit, TICK
 use crate::resources::Resources;
 use crate::screens::briefing::{self, BriefingStyle};
 use crate::screens::main_menu::{self, Background, Layout};
+use crate::screens::metaserver::{MetaserverFrame, MetaserverFrameOutput};
 use crate::screens::postgame;
 use crate::screens::{OpenScreen, ScreenFrame};
 use crate::{MenuCanvas, controls::prol::PrologueGpuLayer};
 use mandrake_common::FourCC;
-use mandrake_session::net::NetScreen;
+use mandrake_session::net::{DEFAULT_PORT, NetScreen};
 use mandrake_session::tfl::TflGame;
 use mandrake_session::{
-    Action, Briefing, FrameInput, FrameOutput, MainMenu, NewGame, Postgame, Screen, Session,
-    SoundCue, UiEvent,
+    Action, Briefing, FrameInput, FrameOutput, MainMenu, MetaserverAction, MetaserverSettings,
+    NewGame, Postgame, Screen, Session, SoundCue, Text, UiEvent,
 };
 use mandrake_tag::font::Bitmap32;
+use mandrake_tag::tfl::menus::TFL_METASERVER_MUSIC;
 use mandrake_tag::{Rect, TagArchive};
 
 pub mod endi;
 pub mod lobby;
+pub mod metaserver;
 pub mod net;
 pub mod notice;
 pub mod options;
@@ -36,7 +39,12 @@ pub(crate) fn tag_data(archive: &TagArchive, group: &[u8; 4], id: FourCC) -> Opt
     }
     let e = archive.find_tag_by_id(FourCC::new(*group), id)?;
     let data = archive.get_tag_data(e).ok()?;
-    if group == b"stli" && (id == RESTORING_STRINGS || id == TRADE_STRINGS) {
+    if group == b"stli"
+        && (id == RESTORING_STRINGS
+            || id == TRADE_STRINGS
+            || id == METASERVER_STRINGS
+            || id == NET_STRINGS)
+    {
         return Some(mandrake_session::tfl::style_codes(&data));
     }
     if group == b"stli" && id == GAME_OPTION_STRINGS {
@@ -45,7 +53,29 @@ pub(crate) fn tag_data(archive: &TagArchive, group: &[u8; 4], id: FourCC) -> Opt
     if group == b"bina" && id == SERD {
         return Some(with_rename_film(&data));
     }
+    if group == b"bina" && id == net::NESP {
+        return Some(convert_dialog_style_codes(&data));
+    }
     Some(data)
+}
+
+fn convert_dialog_style_codes(data: &[u8]) -> Vec<u8> {
+    use mandrake_tag::dialog::{DIALOG_HEADER_SIZE as HEADER, DIALOG_ITEM_SIZE as ITEM};
+    let Some(count) = data
+        .get(2..4)
+        .map(|b| i16::from_be_bytes([b[0], b[1]]))
+        .and_then(|c| usize::try_from(c).ok())
+    else {
+        return data.to_vec();
+    };
+    let tail = HEADER + ITEM * count;
+    if data.len() <= tail {
+        return data.to_vec();
+    }
+    let mut out = Vec::with_capacity(data.len());
+    out.extend_from_slice(&data[..tail]);
+    out.extend_from_slice(&mandrake_session::tfl::style_codes(&data[tail..]));
+    out
 }
 
 fn with_rename_film(data: &[u8]) -> Vec<u8> {
@@ -133,8 +163,9 @@ fn game_option_strings(data: &[u8]) -> Vec<u8> {
 }
 
 const TRADE_STRINGS: FourCC = FourCC(*b"inut");
-
 const RESTORING_STRINGS: FourCC = FourCC(*b"in05");
+const METASERVER_STRINGS: FourCC = FourCC(*b"inms");
+const NET_STRINGS: FourCC = FourCC(*b"inmn");
 
 pub const MAIN: FourCC = FourCC(*b"main");
 pub const NEGA: FourCC = FourCC(*b"nega");
@@ -197,13 +228,19 @@ pub struct MenuInput<'a> {
 #[derive(Debug, Default)]
 pub struct MenuOutput {
     pub actions: Vec<Action>,
+    pub metaserver_actions: Vec<MetaserverAction>,
     pub sounds: Vec<SoundCue>,
+    pub clicked_urls: Vec<Text>,
 }
 
 pub struct TflDialogs {
     res: Resources,
     stack: DialogStack,
     shown: Option<Shown>,
+    metaserver: metaserver::TflMetaserverController,
+    metaserver_settings: Option<MetaserverSettings>,
+    metaserver_host_port: u16,
+    metaserver_game_name: Text,
     host: DialogCanvasHost,
     prologue_scroll: Option<(Rect, f32, i32, bool)>,
     main: Option<Box<dyn OpenScreen>>,
@@ -225,6 +262,10 @@ impl TflDialogs {
             res,
             stack: DialogStack::tfl(),
             shown: None,
+            metaserver: metaserver::TflMetaserverController::new(),
+            metaserver_settings: None,
+            metaserver_host_port: DEFAULT_PORT,
+            metaserver_game_name: Text::default(),
             host: DialogCanvasHost::new(CANVAS),
             prologue_scroll: None,
             main: None,
@@ -233,6 +274,18 @@ impl TflDialogs {
             epilogue: None,
             shared: None,
         }
+    }
+
+    pub fn set_metaserver_settings(&mut self, settings: Option<MetaserverSettings>) {
+        self.metaserver_settings = settings;
+    }
+
+    pub fn set_metaserver_host_port(&mut self, port: u16) {
+        self.metaserver_host_port = port;
+    }
+
+    pub fn set_metaserver_game_name(&mut self, name: Text) {
+        self.metaserver_game_name = name;
     }
 
     pub fn top(&self) -> Option<&Dialog> {
@@ -268,6 +321,7 @@ impl TflDialogs {
     pub fn reset(&mut self) {
         self.stack.clear();
         self.shown = None;
+        self.metaserver.clear();
         self.prologue_scroll = None;
         self.main = None;
         self.levels.clear();
@@ -282,6 +336,84 @@ impl TflDialogs {
         let Some(tfl) = session.tfl() else {
             return out;
         };
+        if let Some(ms) = session.metaserver_screen() {
+            if self.shown.is_some()
+                || self.main.is_some()
+                || self.epilogue.is_some()
+                || self.shared.is_some()
+                || self.narration.is_some()
+            {
+                self.shown = None;
+                self.main = None;
+                self.epilogue = None;
+                self.shared = None;
+                self.narration = None;
+            }
+            let was_active = self.metaserver.is_active();
+            let behind_layout = layout(tfl);
+            let behind_menu = MainMenu {
+                multiplayer: true,
+                ..behind(tfl)
+            };
+            self.stack.place((CANVAS.0 as i32, CANVAS.1 as i32));
+            if self.metaserver.ensure_open(
+                &ms,
+                Some((&behind_layout, &behind_menu)),
+                &mut self.res,
+                &mut self.stack,
+            ) {
+                self.host.mark_dirty(true, true);
+                self.stack.place((CANVAS.0 as i32, CANVAS.1 as i32));
+            }
+            let mut hits = Vec::new();
+            self.stack.set_shift_held(input.shift);
+            for event in input.events {
+                self.stack.event(event, &mut hits);
+            }
+            let (now_tick, ticks) = self.host.advance_tick(input.now_ms);
+            self.stack.tick(ticks, now_tick, &mut hits);
+            let frame_input = FrameInput {
+                now_ms: input.now_ms,
+                size: CANVAS,
+                events: input.events,
+                sound_busy: input.music_busy,
+                shift_held: input.shift,
+                ctrl_held: input.ctrl,
+            };
+            let mut ms_out = MetaserverFrameOutput::default();
+            self.metaserver.frame(
+                &ms,
+                &mut MetaserverFrame {
+                    stack: &mut self.stack,
+                    res: &mut self.res,
+                    input: &frame_input,
+                    now_tick,
+                    ticks,
+                    hits: &hits,
+                    host_port: self.metaserver_host_port,
+                    host_game_name: &self.metaserver_game_name,
+                    out: &mut ms_out,
+                },
+            );
+            if !was_active || !input.music_busy {
+                out.sounds.push(SoundCue::Music(TFL_METASERVER_MUSIC));
+            }
+            out.actions.extend(ms_out.actions);
+            out.metaserver_actions.extend(ms_out.metaserver_actions);
+            out.sounds.extend(ms_out.sounds);
+            out.clicked_urls.extend(ms_out.clicked_urls);
+            let (any_dirty, static_dirty) = self.stack.redraw_with_static(&self.res, now_tick);
+            self.host.mark_dirty(any_dirty, static_dirty);
+            self.prologue_scroll = DialogCanvasHost::prologue_scroll(&self.stack);
+            return out;
+        }
+        if self.metaserver.is_active() {
+            self.metaserver.clear();
+            self.stack.clear();
+            self.shown = None;
+            self.host.mark_dirty(true, true);
+            out.sounds.push(SoundCue::Stop);
+        }
         let screen = session.screen();
         let want = match screen {
             Screen::MainMenu(_) => Shown::Main,
@@ -299,9 +431,10 @@ impl TflDialogs {
             Screen::Net(n) if net::is_tfl_screen(&n) => Shown::Net,
             _ => return out,
         };
+        let session_settings = session.metaserver_settings();
         self.stack.place((CANVAS.0 as i32, CANVAS.1 as i32));
         if self.shown != Some(want) {
-            self.open(tfl, &screen, &mut out);
+            self.open(tfl, &screen, session_settings, &mut out);
             self.shown = Some(want);
             self.host.mark_dirty(true, true);
             self.stack.place((CANVAS.0 as i32, CANVAS.1 as i32));
@@ -335,7 +468,15 @@ impl TflDialogs {
             | Shown::NetBarrier
             | Shown::NetEnd
             | Shown::NetNotice(_) => {
-                self.shared_frame(&screen, input, now_tick, ticks, &hits, &mut out);
+                self.shared_frame(
+                    &screen,
+                    session_settings,
+                    input,
+                    now_tick,
+                    ticks,
+                    &hits,
+                    &mut out,
+                );
             }
         }
         let (any_dirty, static_dirty) = self.stack.redraw_with_static(&self.res, now_tick);
@@ -344,7 +485,13 @@ impl TflDialogs {
         out
     }
 
-    fn open(&mut self, tfl: &TflGame, screen: &Screen<'_>, out: &mut MenuOutput) {
+    fn open(
+        &mut self,
+        tfl: &TflGame,
+        screen: &Screen<'_>,
+        session_settings: Option<&MetaserverSettings>,
+        out: &mut MenuOutput,
+    ) {
         self.stack.clear();
         self.main = None;
         self.epilogue = None;
@@ -395,7 +542,8 @@ impl TflDialogs {
                 if let Some(d) = main_menu::dialog(&layout(tfl), &menu, &mut self.res) {
                     self.stack.push(d);
                 }
-                self.shared = net::open(&net, &mut self.res, &mut self.stack);
+                let settings = self.metaserver_settings.as_ref().or(session_settings);
+                self.shared = net::open(&net, settings, &mut self.res, &mut self.stack);
             }
             Screen::Restoring(restoring) => {
                 out.sounds.push(SoundCue::Stop);
@@ -483,9 +631,11 @@ impl TflDialogs {
         out.sounds.extend(done.sounds);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn shared_frame(
         &mut self,
         screen: &Screen<'_>,
+        session_settings: Option<&MetaserverSettings>,
         input: &MenuInput<'_>,
         now_tick: u64,
         ticks: i32,
@@ -495,6 +645,8 @@ impl TflDialogs {
         let Some(open) = self.shared.as_mut() else {
             return;
         };
+        let settings = self.metaserver_settings.as_ref().or(session_settings);
+        open.sync_metaserver_settings(settings, &mut self.stack, &mut self.res);
         let frame_input = FrameInput {
             now_ms: input.now_ms,
             size: CANVAS,
@@ -516,6 +668,8 @@ impl TflDialogs {
                 out: &mut done,
             },
         );
+        open.drain_metaserver_actions(&mut out.metaserver_actions);
+        open.drain_clicked_urls(&mut out.clicked_urls);
         out.actions.extend(done.actions);
         out.sounds.extend(done.sounds);
     }
@@ -952,6 +1106,17 @@ impl TflProgressScreen {
             fade_to_black: 0.0,
         }
     }
+}
+
+pub(crate) fn push_main_menu_behind(res: &mut Resources, stack: &mut DialogStack) -> Option<()> {
+    let menu = MainMenu {
+        new_game: true,
+        tutorial: true,
+        multiplayer: true,
+        ..MainMenu::default()
+    };
+    stack.push(main_menu::dialog(&main_layout(false), &menu, res)?);
+    Some(())
 }
 
 const fn layout(tfl: &TflGame) -> Layout {

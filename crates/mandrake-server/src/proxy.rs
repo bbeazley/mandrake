@@ -17,6 +17,8 @@ use crate::ws::{self, Decoder, Frame};
 pub const BUFFER_CAP: usize = 1 << 20;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const SESSION_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const RAW_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const SITE_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HEAD: usize = 8192;
 const READ_SIZE: usize = 16384;
@@ -28,6 +30,7 @@ pub struct ProxyConfig {
     pub path: String,
     pub target: String,
     pub targets: BTreeMap<String, String>,
+    pub metaserver: Option<MetaserverProxyConfig>,
     pub max_sessions: usize,
     pub max_connections: usize,
     pub site: SiteConfig,
@@ -38,6 +41,22 @@ pub struct ProxyConfig {
 pub const DEFAULT_MAX_DOWNLOADS: usize = 4;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 pub const DEFAULT_MAX_FILE_TRANSFERS: usize = 16;
+pub const DEFAULT_METASERVER_PATH: &str = "/metaserver-ws";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaserverProxyConfig {
+    pub path: String,
+    pub login: Option<String>,
+    pub rooms: BTreeMap<String, String>,
+    pub games: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteMode {
+    GameGreeting,
+    GameNoGreeting,
+    RawTcp,
+}
 
 impl ProxyConfig {
     pub fn load(path: &Path) -> anyhow::Result<ProxyConfig> {
@@ -66,6 +85,10 @@ impl ProxyConfig {
                 targets.insert(name.to_string(), v.to_string());
             }
         }
+        let metaserver = match root.get("metaserver") {
+            None => None,
+            Some(item) => Some(parse_metaserver_config(item, &path)?),
+        };
         let max_sessions = match root.get("max_sessions") {
             None => 64,
             Some(i) => usize::try_from(
@@ -124,6 +147,7 @@ impl ProxyConfig {
             path,
             target,
             targets,
+            metaserver,
             max_sessions,
             max_connections,
             site,
@@ -133,7 +157,18 @@ impl ProxyConfig {
     }
 
     pub fn route(&self, path: &str) -> Option<&str> {
+        self.route_with_mode(path).map(|(target, _)| target)
+    }
+
+    pub fn route_with_mode(&self, path: &str) -> Option<(&str, RouteMode)> {
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        if let Some(ms) = &self.metaserver
+            && path
+                .strip_prefix(ms.path.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        {
+            return ms.route(path, query);
+        }
         let game = query
             .split('&')
             .find_map(|kv| kv.strip_prefix("game="))
@@ -151,11 +186,188 @@ impl ProxyConfig {
             }
             Some(rest)
         };
-        match name {
-            None => Some(&self.target),
+        let target = match name {
+            None => Some(self.target.as_str()),
             Some(n) => self.targets.get(n).map(String::as_str),
+        }?;
+        Some((target, RouteMode::GameGreeting))
+    }
+}
+
+impl MetaserverProxyConfig {
+    fn route(&self, path: &str, query: &str) -> Option<(&str, RouteMode)> {
+        let rest = path.strip_prefix(self.path.as_str())?.strip_prefix('/')?;
+        if rest == "login" {
+            if !query.is_empty() {
+                return None;
+            }
+            return self.login.as_deref().map(|t| (t, RouteMode::RawTcp));
+        }
+        if let Some(room_raw) = rest.strip_prefix("room/") {
+            if !query.is_empty() || room_raw.is_empty() || room_raw.contains('/') {
+                return None;
+            }
+            let room_id = percent_decode(room_raw)?;
+            if !is_safe_allowlist_key(&room_id) {
+                return None;
+            }
+            return self
+                .rooms
+                .get(&room_id)
+                .map(|t| (t.as_str(), RouteMode::RawTcp));
+        }
+        if rest == "game" {
+            let key = parse_target_query(query)?;
+            return self
+                .games
+                .get(&key)
+                .map(|t| (t.as_str(), RouteMode::GameNoGreeting));
+        }
+        if let Some(name_raw) = rest.strip_prefix("game/") {
+            if !query.is_empty() || name_raw.is_empty() || name_raw.contains('/') {
+                return None;
+            }
+            let name = percent_decode(name_raw)?;
+            if !is_safe_allowlist_key(&name) {
+                return None;
+            }
+            return self
+                .games
+                .get(&name)
+                .map(|t| (t.as_str(), RouteMode::GameNoGreeting));
+        }
+        None
+    }
+}
+
+fn parse_metaserver_config(
+    item: &toml_edit::Item,
+    game_path: &str,
+) -> anyhow::Result<MetaserverProxyConfig> {
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| anyhow!("[metaserver] is not a table"))?;
+    let mut ms = TableKeys::new(table);
+    let path = opt_str(&mut ms, "path", DEFAULT_METASERVER_PATH)?;
+    ensure!(
+        path.starts_with('/')
+            && !path.ends_with('/')
+            && path != "/"
+            && path != "/healthz"
+            && path != game_path
+            && !path.contains('?')
+            && !path.contains('#')
+            && !path.chars().any(char::is_whitespace)
+            && !path.split('/').any(|seg| seg == "." || seg == ".."),
+        "metaserver.path {path:?}: must be a clean non-root path distinct from {game_path:?}"
+    );
+    let login = match ms.get("login") {
+        None => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| anyhow!("metaserver.login: not a string"))?;
+            ensure!(!s.is_empty(), "metaserver.login: empty target");
+            Some(s.to_string())
+        }
+    };
+    let rooms = parse_allowlist_table(ms.get("rooms"), "metaserver.rooms")?;
+    let games = parse_allowlist_table(ms.get("games"), "metaserver.games")?;
+    ms.finish("metaserver.")?;
+    Ok(MetaserverProxyConfig {
+        path,
+        login,
+        rooms,
+        games,
+    })
+}
+
+fn parse_allowlist_table(
+    item: Option<&toml_edit::Item>,
+    label: &str,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    let Some(item) = item else {
+        return Ok(map);
+    };
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| anyhow!("[{label}] is not a table"))?;
+    for (key, value) in table.iter() {
+        ensure!(
+            is_safe_allowlist_key(key),
+            "{label}.{key:?}: invalid allowlist key"
+        );
+        let target = value
+            .as_str()
+            .ok_or_else(|| anyhow!("{label}.{key}: not a string"))?;
+        ensure!(!target.is_empty(), "{label}.{key}: empty target");
+        map.insert(key.to_string(), target.to_string());
+    }
+    Ok(map)
+}
+
+fn is_safe_allowlist_key(key: &str) -> bool {
+    !key.is_empty()
+        && key != "."
+        && key != ".."
+        && !key
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'&'))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
     }
+    String::from_utf8(out).ok()
+}
+
+fn parse_target_query(query: &str) -> Option<String> {
+    if query.is_empty() {
+        return None;
+    }
+    let mut target: Option<String> = None;
+    for part in query.split('&') {
+        if part.is_empty() {
+            return None;
+        }
+        let (key, val) = part.split_once('=')?;
+        if key.is_empty() {
+            return None;
+        }
+        if key == "target" {
+            if target.is_some() || val.is_empty() {
+                return None;
+            }
+            let decoded = percent_decode(val)?;
+            if !is_safe_allowlist_key(&decoded) {
+                return None;
+            }
+            target = Some(decoded);
+        }
+    }
+    target
 }
 
 fn opt_str(root: &mut TableKeys<'_>, key: &'static str, default: &str) -> anyhow::Result<String> {
@@ -229,20 +441,72 @@ fn read_head_within(s: &mut TcpStream, limit: Duration) -> anyhow::Result<(Vec<u
     }
 }
 
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_http_tchar)
+}
+
 pub fn parse_request(head: &[u8]) -> anyhow::Result<Request> {
+    ensure!(!head.contains(&0), "nul byte in request");
     let text = std::str::from_utf8(head).map_err(|_| anyhow!("not text"))?;
     let mut lines = text.split("\r\n");
     let first = lines.next().unwrap_or("");
+    ensure!(
+        !first.contains(['\r', '\n']) && !first.bytes().any(|b| b < 0x20 || b == 0x7f),
+        "control character in request line"
+    );
     let mut parts = first.split(' ');
-    let (Some(method), Some(path), Some(version)) = (parts.next(), parts.next(), parts.next())
+    let (Some(method), Some(path), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        bail!("request line {first:?}");
+        bail!("invalid request line");
     };
-    ensure!(version.starts_with("HTTP/1."), "version {version:?}");
+    ensure!(is_http_token(method), "invalid request method");
+    ensure!(!path.is_empty(), "empty request path");
+    ensure!(
+        version.starts_with("HTTP/1.")
+            && version.len() == 8
+            && version.as_bytes()[7].is_ascii_digit(),
+        "invalid HTTP version"
+    );
     let mut headers = Vec::new();
-    for l in lines.filter(|l| !l.is_empty()) {
-        let (n, v) = l.split_once(':').ok_or_else(|| anyhow!("header {l:?}"))?;
-        headers.push((n.trim().to_ascii_lowercase(), v.trim().to_string()));
+    let mut ended = false;
+    for l in lines {
+        ensure!(!l.contains(['\r', '\n']), "bare CR or LF in headers");
+        if l.is_empty() {
+            ended = true;
+            continue;
+        }
+        ensure!(!ended, "unexpected line after header terminator");
+        let (n, v) = l
+            .split_once(':')
+            .ok_or_else(|| anyhow!("malformed header"))?;
+        ensure!(is_http_token(n), "invalid header name");
+        ensure!(
+            !v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f),
+            "control character in header value"
+        );
+        headers.push((n.to_ascii_lowercase(), v.trim().to_string()));
     }
     Ok(Request {
         method: method.to_string(),
@@ -253,9 +517,16 @@ pub fn parse_request(head: &[u8]) -> anyhow::Result<Request> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
-    Upgrade { target: String, response: Vec<u8> },
+    Upgrade {
+        target: String,
+        mode: RouteMode,
+        response: Vec<u8>,
+    },
     Plain(Vec<u8>),
-    Site { reply: Reply, head_only: bool },
+    Site {
+        reply: Reply,
+        head_only: bool,
+    },
 }
 
 fn plain_bytes(status: &str, extra: &str, body: &str, kind: &str, head_only: bool) -> Vec<u8> {
@@ -302,7 +573,7 @@ pub fn answer(config: &ProxyConfig, req: &Request, sessions: usize) -> Answer {
         );
         return plain("200 OK", "", &body, "application/json", head_only);
     }
-    let Some(target) = config.route(&req.path) else {
+    let Some((target, mode)) = config.route_with_mode(&req.path) else {
         return plain("404 Not Found", "", "no such game\n", text, head_only);
     };
     if !upgrade || !req.has_token("connection", "upgrade") {
@@ -310,6 +581,15 @@ pub fn answer(config: &ProxyConfig, req: &Request, sessions: usize) -> Answer {
             "426 Upgrade Required",
             "Upgrade: websocket\r\nConnection: Upgrade\r\n",
             "a WebSocket\n",
+            text,
+            head_only,
+        );
+    }
+    if req.method != "GET" {
+        return plain(
+            "405 Method Not Allowed",
+            "Allow: GET\r\n",
+            "GET only\n",
             text,
             head_only,
         );
@@ -335,15 +615,32 @@ pub fn answer(config: &ProxyConfig, req: &Request, sessions: usize) -> Answer {
     if sessions >= config.max_sessions {
         return plain("503 Service Unavailable", "", "full\n", text, head_only);
     }
-    let protocol = req
-        .header("sec-websocket-protocol")
-        .and_then(|p| p.split(',').next())
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(|p| format!("Sec-WebSocket-Protocol: {p}\r\n"))
-        .unwrap_or_default();
+    let protocol = match req.header("sec-websocket-protocol") {
+        Some(raw) => {
+            let mut selected = None;
+            for token in raw.split(',').map(str::trim) {
+                if !is_http_token(token) {
+                    return plain(
+                        "400 Bad Request",
+                        "",
+                        "invalid Sec-WebSocket-Protocol\n",
+                        text,
+                        head_only,
+                    );
+                }
+                if selected.is_none() {
+                    selected = Some(token);
+                }
+            }
+            selected
+                .map(|p| format!("Sec-WebSocket-Protocol: {p}\r\n"))
+                .unwrap_or_default()
+        }
+        None => String::new(),
+    };
     Answer::Upgrade {
         target: target.to_string(),
+        mode,
         response: format!(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n{protocol}\r\n",
             ws::accept_key(key)
@@ -422,8 +719,15 @@ impl Pipe {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerMode {
+    GameGreeting { udp_port: u16 },
+    GameNoGreeting,
+    RawTcp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
-    Server { udp_port: u16 },
+    Server(ServerMode),
     Client,
 }
 
@@ -495,25 +799,36 @@ impl Session {
 
     fn frame(&self, opcode: u8, payload: &[u8]) -> Vec<u8> {
         let mask = match self.side {
-            Side::Server { .. } => None,
+            Side::Server(_) => None,
             Side::Client => Some(self.mask.lock().unwrap().next()),
         };
         ws::encode(opcode, payload, mask)
     }
 
     fn read_ws(&self, early: Vec<u8>) {
-        let mut d = Decoder::new(matches!(self.side, Side::Server { .. }));
+        let mut d = Decoder::new(matches!(self.side, Side::Server(_)));
         d.push(&early);
         let mut greeting = match self.side {
-            Side::Server { udp_port } => udp_port.to_be_bytes().to_vec(),
-            Side::Client => Vec::new(),
+            Side::Server(ServerMode::GameGreeting { udp_port }) => udp_port.to_be_bytes().to_vec(),
+            Side::Server(ServerMode::GameNoGreeting | ServerMode::RawTcp) | Side::Client => {
+                Vec::new()
+            }
         };
-        let mut follow = matches!(self.side, Side::Server { .. }).then(|| Follow {
-            splitter: Splitter::with_greeting(),
-            whole: false,
-            held: Vec::new(),
-            learned: None,
-        });
+        let mut follow = match self.side {
+            Side::Server(ServerMode::GameGreeting { .. }) => Some(Follow {
+                splitter: Splitter::with_greeting(),
+                whole: false,
+                held: Vec::new(),
+                learned: None,
+            }),
+            Side::Server(ServerMode::GameNoGreeting) => Some(Follow {
+                splitter: Splitter::without_greeting(),
+                whole: false,
+                held: Vec::new(),
+                learned: None,
+            }),
+            Side::Server(ServerMode::RawTcp) | Side::Client => None,
+        };
         let mut buf = vec![0u8; READ_SIZE];
         let mut ws = &self.ws;
         loop {
@@ -535,7 +850,7 @@ impl Session {
                     Ok(Some(Frame::Pong)) => {}
                     Ok(Some(Frame::Close(code))) => {
                         let reply = match self.side {
-                            Side::Server { .. } => Some(self.frame(
+                            Side::Server(_) => Some(self.frame(
                                 ws::OP_CLOSE,
                                 &code.map(ws::close_payload).unwrap_or_default(),
                             )),
@@ -665,7 +980,11 @@ impl Session {
     fn read_tcp(&self) {
         let mut buf = vec![0u8; READ_SIZE];
         let mut tcp = &self.tcp;
-        let mut follow = matches!(self.side, Side::Server { .. }).then(Splitter::with_greeting);
+        let mut follow = match self.side {
+            Side::Server(ServerMode::GameGreeting { .. }) => Some(Splitter::with_greeting()),
+            Side::Server(ServerMode::GameNoGreeting) => Some(Splitter::without_greeting()),
+            Side::Server(ServerMode::RawTcp) | Side::Client => None,
+        };
         loop {
             match tcp.read(&mut buf) {
                 Ok(0) => {
@@ -727,8 +1046,27 @@ impl Masks {
 }
 
 pub fn run_session(ws: TcpStream, tcp: TcpStream, side: Side, early: Vec<u8>) -> Arc<Stats> {
+    let read_timeout = match side {
+        Side::Server(ServerMode::RawTcp) => Some(RAW_TCP_IDLE_TIMEOUT),
+        Side::Server(ServerMode::GameGreeting { .. } | ServerMode::GameNoGreeting)
+        | Side::Client => None,
+    };
+    run_session_with_timeouts(ws, tcp, side, early, read_timeout, SESSION_WRITE_TIMEOUT)
+}
+
+fn run_session_with_timeouts(
+    ws: TcpStream,
+    tcp: TcpStream,
+    side: Side,
+    early: Vec<u8>,
+    read_timeout: Option<Duration>,
+    write_timeout: Duration,
+) -> Arc<Stats> {
     let stats = Arc::new(Stats::default());
-    let _ = ws.set_read_timeout(None);
+    let _ = ws.set_read_timeout(read_timeout);
+    let _ = tcp.set_read_timeout(read_timeout);
+    let _ = ws.set_write_timeout(Some(write_timeout));
+    let _ = tcp.set_write_timeout(Some(write_timeout));
     let _ = ws.set_nodelay(true);
     let _ = tcp.set_nodelay(true);
     let session = Arc::new(Session {
@@ -756,11 +1094,35 @@ pub fn run_session(ws: TcpStream, tcp: TcpStream, side: Side, early: Vec<u8>) ->
     stats
 }
 
-fn resolve(target: &str) -> io::Result<SocketAddr> {
-    target
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{target}: no address")))
+fn connect_addrs(addrs: &[SocketAddr], timeout: Duration) -> io::Result<TcpStream> {
+    if addrs.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no address"));
+    }
+    let deadline = Instant::now() + timeout;
+    let mut last_err = None;
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(last_err
+                .unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "connect timed out")));
+        }
+        match TcpStream::connect_timeout(addr, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("connect failed")))
+}
+
+fn connect_target(target: &str, timeout: Duration) -> io::Result<TcpStream> {
+    let addrs: Vec<SocketAddr> = target.to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{target}: no address"),
+        ));
+    }
+    connect_addrs(&addrs, timeout)
 }
 
 #[derive(Default)]
@@ -810,6 +1172,31 @@ impl Drop for OwnedSlot {
 }
 
 const MAX_UA_LOG_CHARS: usize = 200;
+const MAX_FORWARDED_LOG_CHARS: usize = 128;
+const MAX_METHOD_LOG_CHARS: usize = 16;
+const MAX_PATH_LOG_CHARS: usize = 256;
+
+fn sanitize_log_field(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated: String = collapsed.chars().take(max_chars).collect();
+    if truncated.is_empty() {
+        "-".to_string()
+    } else {
+        truncated
+    }
+}
+
+fn sanitize_forwarded_for(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return "-".to_string();
+    };
+    let no_parens: String = raw.chars().filter(|c| !matches!(c, '(' | ')')).collect();
+    sanitize_log_field(&no_parens, MAX_FORWARDED_LOG_CHARS)
+}
 
 fn sanitize_user_agent(raw: Option<&str>) -> String {
     let Some(raw) = raw else {
@@ -854,16 +1241,21 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, limits: &Limits, id: u64) {
             return info!("proxy #{id} {peer:?}: a bad request: {e:#}");
         }
     };
-    let forwarded = req.header("x-forwarded-for").unwrap_or("-").to_string();
+    let forwarded = sanitize_forwarded_for(req.header("x-forwarded-for"));
+    let log_method = sanitize_log_field(&req.method, MAX_METHOD_LOG_CHARS);
+    let log_path = sanitize_log_field(&req.path, MAX_PATH_LOG_CHARS);
     let ua = user_agent_log_suffix(&req);
-    let (target, response) = match answer(config, &req, limits.sessions.load(Ordering::SeqCst)) {
+    let (target, mode, response) = match answer(
+        config,
+        &req,
+        limits.sessions.load(Ordering::SeqCst),
+    ) {
         Answer::Plain(r) => {
             let _ = s.write_all(&r);
             let status = String::from_utf8_lossy(&r[9..r.len().min(12)]).into_owned();
             if req.path != "/healthz" {
                 info!(
-                    "proxy #{id} {peer:?} ({forwarded}): {} {} -> {status}{ua}",
-                    req.method, req.path
+                    "proxy #{id} {peer:?} ({forwarded}): {log_method} {log_path} -> {status}{ua}"
                 );
             }
             return;
@@ -882,8 +1274,8 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, limits: &Limits, id: u64) {
                                 false,
                             ));
                             return info!(
-                                "site #{id} {peer:?} ({forwarded}): {} -> 503, {} downloads at once",
-                                req.path, config.max_downloads
+                                "site #{id} {peer:?} ({forwarded}): {log_path} -> 503, {} downloads at once",
+                                config.max_downloads
                             );
                         }
                     }
@@ -900,8 +1292,8 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, limits: &Limits, id: u64) {
                                 false,
                             ));
                             return info!(
-                                "site #{id} {peer:?} ({forwarded}): {} -> 503, {} file transfers at once",
-                                req.path, config.max_file_transfers
+                                "site #{id} {peer:?} ({forwarded}): {log_path} -> 503, {} file transfers at once",
+                                config.max_file_transfers
                             );
                         }
                     }
@@ -939,17 +1331,19 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, limits: &Limits, id: u64) {
             let _ = s.shutdown(Shutdown::Write);
             match sent {
                 Ok(()) => info!(
-                    "site #{id} {peer:?} ({forwarded}): {} {} -> {status}{ua}",
-                    req.method, req.path
+                    "site #{id} {peer:?} ({forwarded}): {log_method} {log_path} -> {status}{ua}"
                 ),
                 Err(e) => info!(
-                    "site #{id} {peer:?} ({forwarded}): {} {} -> {status}{ua}, cut: {e}",
-                    req.method, req.path
+                    "site #{id} {peer:?} ({forwarded}): {log_method} {log_path} -> {status}{ua}, cut: {e}"
                 ),
             }
             return;
         }
-        Answer::Upgrade { target, response } => (target, response),
+        Answer::Upgrade {
+            target,
+            mode,
+            response,
+        } => (target, mode, response),
     };
     let Some(_session) = Slot::take(&limits.sessions, config.max_sessions) else {
         let _ = s.write_all(&plain_bytes(
@@ -959,40 +1353,55 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, limits: &Limits, id: u64) {
             "text/plain",
             false,
         ));
-        return info!("proxy #{id} {peer:?} ({forwarded}): {} -> 503", req.path);
+        return info!("proxy #{id} {peer:?} ({forwarded}): {log_path} -> 503");
     };
-    let upstream = resolve(&target).and_then(|a| TcpStream::connect_timeout(&a, CONNECT_TIMEOUT));
-    let tcp = match upstream {
+    let tcp = match connect_target(&target, CONNECT_TIMEOUT) {
         Ok(t) => t,
         Err(e) => {
             let _ = s.write_all(&plain_bytes("502 Bad Gateway", "", "", "text/plain", false));
             return warn!("proxy #{id} {peer:?} ({forwarded}): {target}: {e}");
         }
     };
-    let udp = match tcp.local_addr().and_then(|a| UdpSocket::bind((a.ip(), 0))) {
-        Ok(u) => u,
-        Err(e) => {
-            let _ = s.write_all(&plain_bytes(
-                "500 Internal Server Error",
-                "",
-                "",
-                "text/plain",
-                false,
-            ));
-            return warn!("proxy #{id}: a UDP socket: {e}");
+    let (server_mode, udp_guard) = match mode {
+        RouteMode::GameGreeting => {
+            let udp = match tcp.local_addr().and_then(|a| UdpSocket::bind((a.ip(), 0))) {
+                Ok(u) => u,
+                Err(e) => {
+                    let _ = s.write_all(&plain_bytes(
+                        "500 Internal Server Error",
+                        "",
+                        "",
+                        "text/plain",
+                        false,
+                    ));
+                    return warn!("proxy #{id}: a UDP socket: {e}");
+                }
+            };
+            let udp_port = udp.local_addr().map(|a| a.port()).unwrap_or(0);
+            (ServerMode::GameGreeting { udp_port }, Some(udp))
         }
+        RouteMode::GameNoGreeting => (ServerMode::GameNoGreeting, None),
+        RouteMode::RawTcp => (ServerMode::RawTcp, None),
     };
-    let udp_port = udp.local_addr().map(|a| a.port()).unwrap_or(0);
     if let Err(e) = s.write_all(&response) {
         return info!("proxy #{id} {peer:?}: the 101: {e}");
     }
-    info!(
-        "proxy #{id} {peer:?} ({forwarded}): {} to {target} ({:?}), UDP port {udp_port}",
-        req.path,
-        tcp.peer_addr().ok()
-    );
-    let stats = run_session(s, tcp, Side::Server { udp_port }, early);
-    drop(udp);
+    match server_mode {
+        ServerMode::GameGreeting { udp_port } => info!(
+            "proxy #{id} {peer:?} ({forwarded}): {log_path} to {target} ({:?}), UDP port {udp_port}",
+            tcp.peer_addr().ok()
+        ),
+        ServerMode::GameNoGreeting => info!(
+            "proxy #{id} {peer:?} ({forwarded}): {log_path} to {target} ({:?}), no-greeting game",
+            tcp.peer_addr().ok()
+        ),
+        ServerMode::RawTcp => info!(
+            "proxy #{id} {peer:?} ({forwarded}): {log_path} to {target} ({:?}), raw tcp",
+            tcp.peer_addr().ok()
+        ),
+    }
+    let stats = run_session(s, tcp, Side::Server(server_mode), early);
+    drop(udp_guard);
     info!(
         "proxy #{id}: closed, {} bytes up, {} down, pings answered {} (the page's pongs dropped {}): {}",
         stats.ws_to_tcp.load(Ordering::Relaxed),
@@ -1091,8 +1500,7 @@ pub fn tunnel(listener: TcpListener, url: &str, once: bool) -> anyhow::Result<()
 }
 
 pub fn connect_ws(authority: &str, path: &str) -> anyhow::Result<(TcpStream, Vec<u8>)> {
-    let addr = resolve(authority)?;
-    let mut s = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+    let mut s = connect_target(authority, CONNECT_TIMEOUT)?;
     s.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let mut key = [0u8; 16];
     let mut m = Masks::new();
@@ -1206,10 +1614,16 @@ mod tests {
         let c = config("127.0.0.1:3453");
         let head = b"GET /myth2-ws HTTP/1.1\r\nHost: x\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: myth2, other\r\n\r\n";
         let req = parse_request(&head[..head.len() - 4]).unwrap();
-        let Answer::Upgrade { target, response } = answer(&c, &req, 0) else {
+        let Answer::Upgrade {
+            target,
+            mode,
+            response,
+        } = answer(&c, &req, 0)
+        else {
             panic!("no upgrade");
         };
         assert_eq!(target, "127.0.0.1:3453");
+        assert_eq!(mode, RouteMode::GameGreeting);
         let r = String::from_utf8(response).unwrap();
         assert!(r.starts_with("HTTP/1.1 101 "), "{r}");
         assert!(r.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
@@ -1802,5 +2216,532 @@ mod tests {
             user_agent_log_suffix(&make_req(Some(&long_unicode))),
             format!(" ua=\"{}\"", "é".repeat(200))
         );
+    }
+
+    fn ws_upgrade_request(path: &str) -> Request {
+        parse_request(
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13"
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+    }
+
+    fn answer_status(a: Answer) -> String {
+        match a {
+            Answer::Plain(r) => String::from_utf8(r[9..12].to_vec()).unwrap(),
+            Answer::Upgrade { .. } => "101".into(),
+            Answer::Site { reply, .. } => reply.status().to_string(),
+        }
+    }
+
+    #[test]
+    fn metaserver_disabled_by_default_returns_404() {
+        let c = config("127.0.0.1:3453");
+        assert!(c.metaserver.is_none());
+        for path in [
+            "/metaserver-ws",
+            "/metaserver-ws/login",
+            "/metaserver-ws/room/0",
+            "/metaserver-ws/game/default",
+            "/metaserver-ws/game?target=127.0.0.1:3453",
+        ] {
+            assert_eq!(c.route_with_mode(path), None, "{path}");
+            assert_eq!(
+                answer_status(answer(&c, &ws_upgrade_request(path), 0)),
+                "404",
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn metaserver_routes_enforce_allowlist_and_reject_traversal_and_malformed_queries() {
+        let c = ProxyConfig::parse(
+            r#"
+listen = "127.0.0.1:0"
+target = "127.0.0.1:3453"
+
+[metaserver]
+login = "127.0.0.1:6321"
+
+[metaserver.rooms]
+0 = "127.0.0.1:6335"
+1 = "127.0.0.1:6336"
+
+[metaserver.games]
+"127.0.0.1:3453" = "127.0.0.1:3453"
+ffa = "127.0.0.1:3454"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            c.route_with_mode("/myth2-ws"),
+            Some(("127.0.0.1:3453", RouteMode::GameGreeting))
+        );
+        assert_eq!(
+            c.route_with_mode("/metaserver-ws/login"),
+            Some(("127.0.0.1:6321", RouteMode::RawTcp))
+        );
+        assert_eq!(
+            c.route_with_mode("/metaserver-ws/room/0"),
+            Some(("127.0.0.1:6335", RouteMode::RawTcp))
+        );
+        assert_eq!(
+            c.route_with_mode("/metaserver-ws/room/1"),
+            Some(("127.0.0.1:6336", RouteMode::RawTcp))
+        );
+        assert_eq!(
+            c.route_with_mode("/metaserver-ws/game/ffa"),
+            Some(("127.0.0.1:3454", RouteMode::GameNoGreeting))
+        );
+        assert_eq!(
+            c.route_with_mode("/metaserver-ws/game/127.0.0.1:3453"),
+            Some(("127.0.0.1:3453", RouteMode::GameNoGreeting))
+        );
+        assert_eq!(
+            c.route_with_mode("/metaserver-ws/game/127.0.0.1%3A3453"),
+            Some(("127.0.0.1:3453", RouteMode::GameNoGreeting))
+        );
+        assert_eq!(
+            c.route_with_mode("/metaserver-ws/game?target=127.0.0.1:3453"),
+            Some(("127.0.0.1:3453", RouteMode::GameNoGreeting))
+        );
+        assert_eq!(
+            c.route_with_mode("/metaserver-ws/game?target=127.0.0.1%3A3453"),
+            Some(("127.0.0.1:3453", RouteMode::GameNoGreeting))
+        );
+        assert_eq!(
+            c.route_with_mode("/metaserver-ws/game?target=ffa"),
+            Some(("127.0.0.1:3454", RouteMode::GameNoGreeting))
+        );
+
+        let Answer::Upgrade { target, mode, .. } =
+            answer(&c, &ws_upgrade_request("/metaserver-ws/login"), 0)
+        else {
+            panic!("expected upgrade for login");
+        };
+        assert_eq!(target, "127.0.0.1:6321");
+        assert_eq!(mode, RouteMode::RawTcp);
+
+        let Answer::Upgrade { target, mode, .. } = answer(
+            &c,
+            &ws_upgrade_request("/metaserver-ws/game?target=127.0.0.1:3453"),
+            0,
+        ) else {
+            panic!("expected upgrade for metaserver game");
+        };
+        assert_eq!(target, "127.0.0.1:3453");
+        assert_eq!(mode, RouteMode::GameNoGreeting);
+
+        for bad in [
+            "/metaserver-ws",
+            "/metaserver-ws/",
+            "/metaserver-ws/login/",
+            "/metaserver-ws/login/extra",
+            "/metaserver-ws/login?target=127.0.0.1:6321",
+            "/metaserver-ws/room",
+            "/metaserver-ws/room/",
+            "/metaserver-ws/room/99",
+            "/metaserver-ws/room/0/extra",
+            "/metaserver-ws/room/0?x=1",
+            "/metaserver-ws/room/..",
+            "/metaserver-ws/room/%2e%2e",
+            "/metaserver-ws/room/..%2flogin",
+            "/metaserver-ws/room/0/../1",
+            "/metaserver-ws/game",
+            "/metaserver-ws/game/",
+            "/metaserver-ws/game?",
+            "/metaserver-ws/game?target=",
+            "/metaserver-ws/game?target",
+            "/metaserver-ws/game?foo=bar",
+            "/metaserver-ws/game?target=1.2.3.4:5678",
+            "/metaserver-ws/game?target=127.0.0.1:3453&target=1.2.3.4:5678",
+            "/metaserver-ws/game?target=127.0.0.1:3453&",
+            "/metaserver-ws/game?target=127.0.0.1:3453&bare",
+            "/metaserver-ws/game?target=%ZZ",
+            "/metaserver-ws/game?target=%2",
+            "/metaserver-ws/game?target=..",
+            "/metaserver-ws/game?target=..%2Fetc",
+            "/metaserver-ws/game/1.2.3.4:5678",
+            "/metaserver-ws/game/..",
+            "/metaserver-ws/game/%2e%2e",
+            "/metaserver-ws/game/ffa/extra",
+            "/metaserver-ws/game/ffa?target=127.0.0.1:3453",
+            "/metaserver-ws/../myth2-ws",
+            "/metaserver-ws/unknown",
+        ] {
+            assert_eq!(c.route_with_mode(bad), None, "{bad}");
+            assert_eq!(
+                answer_status(answer(&c, &ws_upgrade_request(bad), 0)),
+                "404",
+                "{bad}"
+            );
+        }
+
+        let custom = ProxyConfig::parse(
+            r#"
+path = "/"
+target = "127.0.0.1:3453"
+[targets]
+ms = "10.0.0.1:3453"
+[metaserver]
+path = "/ms"
+[metaserver.rooms]
+0 = "127.0.0.1:6335"
+"#,
+        )
+        .unwrap();
+        assert_eq!(custom.route_with_mode("/ms"), None);
+        assert_eq!(custom.route_with_mode("/ms/login"), None);
+        assert_eq!(
+            custom.route_with_mode("/ms/room/0"),
+            Some(("127.0.0.1:6335", RouteMode::RawTcp))
+        );
+        assert_eq!(custom.route_with_mode("/metaserver-ws/room/0"), None);
+        assert_eq!(
+            custom.route_with_mode("/"),
+            Some(("127.0.0.1:3453", RouteMode::GameGreeting))
+        );
+
+        for invalid_toml in [
+            "metaserver = 42",
+            "[metaserver]\nunknown = \"x\"",
+            "[metaserver]\npath = \"/\"",
+            "[metaserver]\npath = \"/myth2-ws\"",
+            "[metaserver]\npath = \"/healthz\"",
+            "[metaserver]\npath = \"/metaserver-ws/\"",
+            "[metaserver]\npath = \"/metaserver-ws/../x\"",
+            "[metaserver]\nlogin = \"\"",
+            "[metaserver.rooms]\n\"..\" = \"127.0.0.1:6335\"",
+            "[metaserver.rooms]\n\"0/1\" = \"127.0.0.1:6335\"",
+            "[metaserver.rooms]\n0 = \"\"",
+            "[metaserver.games]\n\"..\" = \"127.0.0.1:3453\"",
+            "[metaserver.games]\n\"a/b\" = \"127.0.0.1:3453\"",
+            "[metaserver.games]\n\"a\" = \"\"",
+        ] {
+            assert!(
+                ProxyConfig::parse(invalid_toml).is_err(),
+                "should reject: {invalid_toml}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_tcp_mode_passes_bytes_unchanged_without_greeting_rewrite() {
+        let up = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let up_addr = up.local_addr().unwrap();
+        let cfg = ProxyConfig::parse(&format!(
+            "listen = \"127.0.0.1:0\"\ntarget = \"127.0.0.1:3453\"\n[metaserver]\nlogin = \"{up_addr}\"\n"
+        ))
+        .unwrap();
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let p = l.local_addr().unwrap();
+        std::thread::spawn(move || run(cfg, l));
+
+        let (mut ws, early) = connect_ws(&p.to_string(), "/metaserver-ws/login").unwrap();
+        assert!(early.is_empty());
+        let (mut server, _) = up.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let key = Some([0x55, 0x66, 0x77, 0x88]);
+        let client_payload = [0xDE, 0xAD, 0x00, 0xCB, 0x01, 0x02, 0x03, 0x04];
+        ws.write_all(&ws::encode(ws::OP_BINARY, &client_payload[..1], key))
+            .unwrap();
+        ws.write_all(&ws::encode(ws::OP_BINARY, &client_payload[1..], key))
+            .unwrap();
+        let mut got = [0u8; 8];
+        server.read_exact(&mut got).unwrap();
+        assert_eq!(got, client_payload);
+
+        let server_payload = [0xDE, 0xAD, 0xFF, 0xFF, 0xAA, 0xBB];
+        server.write_all(&server_payload).unwrap();
+        let mut d = Decoder::new(false);
+        assert_eq!(
+            read_frame(&mut ws, &mut d),
+            Frame::Data(server_payload.to_vec())
+        );
+
+        ws.write_all(&ws::encode(ws::OP_CLOSE, &ws::close_payload(1000), key))
+            .unwrap();
+        assert_eq!(read_frame(&mut ws, &mut d), Frame::Close(Some(1000)));
+        let mut rest = Vec::new();
+        server.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn game_no_greeting_mode_answers_pings_without_greeting_rewrite() {
+        let up = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let up_addr = up.local_addr().unwrap();
+        let cfg = ProxyConfig::parse(&format!(
+            "listen = \"127.0.0.1:0\"\ntarget = \"127.0.0.1:3453\"\n[metaserver.games]\n\"meta\" = \"{up_addr}\"\n"
+        ))
+        .unwrap();
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let p = l.local_addr().unwrap();
+        std::thread::spawn(move || run(cfg, l));
+
+        let (mut ws, _) = connect_ws(&p.to_string(), "/metaserver-ws/game?target=meta").unwrap();
+        let (mut host, _) = up.accept().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let key = Some([1, 2, 3, 4]);
+        let enc = |to: u8, from: u8, body: Body| Message::new(to, from, body).encode().unwrap();
+        let ping = |ticks: u32| {
+            enc(
+                0xff,
+                0,
+                Body::Ping {
+                    sdl_ticks: ticks,
+                    latencies: vec![0; 8],
+                },
+            )
+        };
+        let pong = |ticks: u32| enc(TO_HOST, 4, Body::Pong { sdl_ticks: ticks });
+        let cmd = enc(TO_HOST, 4, Body::ServerCommand(11));
+        let mut ws2 = ws.try_clone().unwrap();
+        let mut d = Decoder::new(false);
+
+        let mut to_page = |host: &mut TcpStream, bytes: &[u8]| {
+            host.write_all(bytes).unwrap();
+            let mut got = Vec::new();
+            while got.len() < bytes.len() {
+                match read_frame(&mut ws, &mut d) {
+                    Frame::Data(b) => got.extend(b),
+                    f => panic!("{f:?}"),
+                }
+            }
+            assert_eq!(got, bytes);
+        };
+
+        ws2.write_all(&ws::encode(ws::OP_BINARY, &cmd, key))
+            .unwrap();
+        let mut first = vec![0u8; cmd.len()];
+        host.read_exact(&mut first).unwrap();
+        assert_eq!(first, cmd);
+
+        to_page(&mut host, &ping(100));
+        ws2.write_all(&ws::encode(ws::OP_BINARY, &pong(100), key))
+            .unwrap();
+        let mut got = vec![0u8; pong(100).len()];
+        host.read_exact(&mut got).unwrap();
+        assert_eq!(got, pong(100));
+
+        to_page(&mut host, &ping(200));
+        let mut got = vec![0u8; pong(200).len()];
+        host.read_exact(&mut got).unwrap();
+        assert_eq!(got, pong(200));
+
+        let mut late = pong(200);
+        late.extend_from_slice(&cmd[..3]);
+        ws2.write_all(&ws::encode(ws::OP_BINARY, &late, key))
+            .unwrap();
+        ws2.write_all(&ws::encode(ws::OP_BINARY, &cmd[3..], key))
+            .unwrap();
+        let mut got = vec![0u8; cmd.len()];
+        host.read_exact(&mut got).unwrap();
+        assert_eq!(got, cmd);
+
+        ws2.write_all(&ws::encode(ws::OP_CLOSE, &ws::close_payload(1000), key))
+            .unwrap();
+        let mut rest = Vec::new();
+        host.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty(), "{rest:?}");
+    }
+
+    #[test]
+    fn metaserver_sessions_share_proxy_session_cap() {
+        let up = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = up.local_addr().unwrap();
+        let cfg = ProxyConfig::parse(&format!(
+            "listen = \"127.0.0.1:0\"\ntarget = \"{target}\"\nmax_sessions = 1\n[metaserver]\nlogin = \"{target}\"\n"
+        ))
+        .unwrap();
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || run(cfg, l));
+
+        let (ws1, _) = connect_ws(&addr.to_string(), "/metaserver-ws/login").unwrap();
+        let (host1, _) = up.accept().unwrap();
+
+        let err_meta = connect_ws(&addr.to_string(), "/metaserver-ws/login").unwrap_err();
+        assert!(format!("{err_meta:#}").contains("503"), "{err_meta:#}");
+        let err_game = connect_ws(&addr.to_string(), "/myth2-ws").unwrap_err();
+        assert!(format!("{err_game:#}").contains("503"), "{err_game:#}");
+
+        drop(ws1);
+        drop(host1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match connect_ws(&addr.to_string(), "/metaserver-ws/login") {
+                Ok((ws2, _)) => {
+                    drop(ws2);
+                    break;
+                }
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("slot not released after metaserver close: {e:#}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_request_rejects_bare_cr_lf_nul_and_invalid_request_lines() {
+        let bad_heads: &[&[u8]] = &[
+            b"GET / HTTP/1.1\nHost: x\r\n\r\n",
+            b"GET / HTTP/1.1\r\nX-Forwarded-For: 1.2.3.4\nFAKE LOG\r\n\r\n",
+            b"GET / HTTP/1.1\r\nX-Forwarded-For: 1.2.3.4\rFAKE\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\0b\r\n\r\n",
+            b"GET /a\0b HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET / HTTP/1.1 EXTRA\r\nHost: x\r\n\r\n",
+            b"GET  HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET / HTTP/1.1bad\r\nHost: x\r\n\r\n",
+            b"BAD METHOD / HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET / HTTP/1.1\r\nBad Header: val\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: x\r\n\r\nSmuggled: y\r\n\r\n",
+        ];
+        for raw in bad_heads {
+            assert!(
+                parse_request(raw).is_err(),
+                "expected parse_request error for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        let up = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let p = proxy(up.local_addr().unwrap());
+        let mut s = TcpStream::connect(p).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"GET /healthz HTTP/1.1\r\nX-Forwarded-For: 1.2.3.4\nInjected\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400 "), "{resp:?}");
+    }
+
+    #[test]
+    fn answer_rejects_head_websocket_upgrade_and_invalid_subprotocols() {
+        let c = config("127.0.0.1:3453");
+        let mut head_upgrade = ws_upgrade_request("/myth2-ws");
+        head_upgrade.method = "HEAD".to_string();
+        assert_eq!(answer_status(answer(&c, &head_upgrade, 0)), "405");
+
+        for bad_proto in [
+            "",
+            "   ",
+            "myth2, ",
+            "myth2\r\nSet-Cookie: a=1",
+            "bad proto",
+            "myth2;evil=1",
+            "myth2/1",
+            "myth2:1",
+            "caf\u{00e9}",
+        ] {
+            let mut req = ws_upgrade_request("/myth2-ws");
+            req.headers
+                .push(("sec-websocket-protocol".to_string(), bad_proto.to_string()));
+            assert_eq!(
+                answer_status(answer(&c, &req, 0)),
+                "400",
+                "bad_proto={bad_proto:?}"
+            );
+        }
+
+        let mut good = ws_upgrade_request("/myth2-ws");
+        good.headers.push((
+            "sec-websocket-protocol".to_string(),
+            "myth2-v1.0, binary_proto".to_string(),
+        ));
+        let Answer::Upgrade { response, .. } = answer(&c, &good, 0) else {
+            panic!("expected 101 for valid RFC 7230 tchar protocol");
+        };
+        let text = String::from_utf8(response).unwrap();
+        assert!(text.contains("Sec-WebSocket-Protocol: myth2-v1.0\r\n"));
+    }
+
+    #[test]
+    fn log_sanitization_strips_control_chars_parens_and_caps_length() {
+        assert_eq!(sanitize_forwarded_for(None), "-");
+        assert_eq!(
+            sanitize_forwarded_for(Some("203.0.113.5, 198.51.100.1")),
+            "203.0.113.5, 198.51.100.1"
+        );
+        let spoof = "1.2.3.4): POST /launch?name=evil -> \nINFO mandrake_session::net_game: player 1 \"x\" joined";
+        let cleaned = sanitize_forwarded_for(Some(spoof));
+        assert!(!cleaned.contains('\n'));
+        assert!(!cleaned.contains('\r'));
+        assert!(!cleaned.contains(')'));
+        assert!(!cleaned.contains('('));
+
+        let dirty_path = "/launch?a=1\r\n\x1b[31m\x00\u{2028}injected";
+        let cleaned_path = sanitize_log_field(dirty_path, MAX_PATH_LOG_CHARS);
+        assert!(!cleaned_path.contains(['\r', '\n', '\x1b', '\0', '\u{2028}']));
+
+        let long_path = format!("/{}", "x".repeat(400));
+        assert_eq!(
+            sanitize_log_field(&long_path, MAX_PATH_LOG_CHARS)
+                .chars()
+                .count(),
+            MAX_PATH_LOG_CHARS
+        );
+    }
+
+    #[test]
+    fn connect_addrs_tries_subsequent_addresses_within_shared_deadline() {
+        let dead = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+
+        let live = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let live_addr = live.local_addr().unwrap();
+
+        let stream = connect_addrs(&[dead_addr, live_addr], Duration::from_secs(2)).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), live_addr);
+    }
+
+    #[test]
+    fn raw_tcp_session_sets_timeouts_and_closes_when_idle() {
+        let ws_l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tcp_l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+
+        let _ws_peer = TcpStream::connect(ws_l.local_addr().unwrap()).unwrap();
+        let (ws_srv, _) = ws_l.accept().unwrap();
+        let _tcp_peer = TcpStream::connect(tcp_l.local_addr().unwrap()).unwrap();
+        let (tcp_srv, _) = tcp_l.accept().unwrap();
+
+        let ws_clone = ws_srv.try_clone().unwrap();
+        let tcp_clone = tcp_srv.try_clone().unwrap();
+        let t0 = Instant::now();
+        let stats = run_session_with_timeouts(
+            ws_srv,
+            tcp_srv,
+            Side::Server(ServerMode::RawTcp),
+            Vec::new(),
+            Some(Duration::from_millis(120)),
+            SESSION_WRITE_TIMEOUT,
+        );
+        assert!(t0.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            ws_clone.write_timeout().unwrap(),
+            Some(SESSION_WRITE_TIMEOUT)
+        );
+        assert_eq!(
+            tcp_clone.write_timeout().unwrap(),
+            Some(SESSION_WRITE_TIMEOUT)
+        );
+        assert_eq!(
+            ws_clone.read_timeout().unwrap(),
+            Some(Duration::from_millis(120))
+        );
+        assert_eq!(
+            tcp_clone.read_timeout().unwrap(),
+            Some(Duration::from_millis(120))
+        );
+        assert!(stats.why.lock().unwrap().is_some());
     }
 }

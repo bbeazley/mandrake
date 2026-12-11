@@ -36,6 +36,8 @@ never depend on `mandrake-sim`, `wgpu` or a windowing crate; keep it that way.
 | `mandrake_session::saves` | the saved games folder: `SaveFolder`, `SaveFile`, save naming and writing |
 | `mandrake_session::chat_commands` | the lobby's dot commands (`.version`, `.vets`, ...) |
 | `mandrake_session::net` | multiplayer screen data and rules, `NetRequest`, `NetEvent`, `NetGameStart` |
+| `mandrake_session::metaserver` | metaserver session state machine (`MetaserverSession`, `MetaserverScreen`, `MetaserverAction`, `MetaserverRequest`, `MetaserverSessionEvent`, `MetaserverSettings`, `MetaserverConfig`, `check_game_compatibility_with_tfl`) |
+| `mandrake_session::metaserver_scoring` | shared metaserver scoring and chunked recording-upload builders (`GameScoreSnapshot`, `build_game_player_teams`, `build_game_score_packet`, `MetaserverRecordingStream`) reused across Myth II, TFL, and `mandrake-server` |
 | `session::net_flow` (private, `src/net_flow.rs`) | the multiplayer state transitions, part of `Session` |
 | `mandrake_session::net_game` | `NetLoop`: one network game's loop on an endpoint, shared by client and server |
 | `mandrake_session::solo_flow` | Shared solo campaign, film, and saved-game flow helpers used across Myth II, TFL, and Myth III |
@@ -335,6 +337,30 @@ Net(Lobby): Ready, Options (host: GameOptions), team buttons, Kick, Lock, chat, 
   `DotCommand`). Their output goes only to this machine's chat list; `.savevets` / `.loadvets`
   write and read veterans tables in the `veterans` folder (`chat_commands::save_veterans`,
   `chat_commands::load_veterans`).
+
+### Metaserver session and shared scoring (`metaserver.rs`, `metaserver_scoring.rs`)
+
+`mandrake_session::metaserver::MetaserverSession` models the Myth II and TFL metaserver screens
+with no sockets or GPU:
+
+- **Screens (`MetaserverScreen`)**: server/plugin selector (`ServerSelect`, supporting type-7
+  metaserver plugins such as `DEFAULT_METASERVER_PLUGIN = "bagrada metaserver"` and custom host
+  overrides), connection progress (`MetaserverConnecting`, `ConnectStage`), error notice
+  (`MetaserverError`), main room lobby (`MetaserverRoom` with `RoomTab`, `RoomEntry`, `RoomPlayer`,
+  `RoomGame`, `RoomChatLine`, and game compatibility checks via `check_game_compatibility` /
+  `check_game_compatibility_with_tfl`), plus modal prompts (`GamePasswordPrompt`, `FindPlayerModal`,
+  `PlayerInfoModal`, `UrlPromptModal`).
+- **Requests & events**: the session emits `MetaserverRequest`s (connect login/room, join/host
+  game, send chat, search players, query info, refresh buddies/order every
+  `BUDDY_ORDER_REFRESH_INTERVAL_MS = 60_000`) and consumes `MetaserverSessionEvent`s produced by
+  the client's `mandrake_net::metaserver::client::MetaserverClient`.
+- **Shared scoring core (`metaserver_scoring.rs`)**: turns a game's `NewGameData` and
+  `GameScoreSnapshot` (`ScorePlayerSnapshot`, `ScoreTeamRankingSnapshot`) into wire-ready
+  `GamePlayerTeams` (`build_game_player_teams`) and `GameScorePacket` (`build_game_score_packet`),
+  resolves player metaserver IDs (`player_records_from_new_game`, `resolve_player_metaserver_id`),
+  and chunks finished film bytes (`MetaserverRecordingStream`, `RECORDING_HEADER_CHUNK_SIZE = 1024`,
+  `RECORDING_COMMAND_CHUNK_SIZE = 1024`). Reused by Myth II client, TFL client, and dedicated
+  hosts (`mandrake-server`).
 
 ### The network game loop (`net_game.rs`)
 

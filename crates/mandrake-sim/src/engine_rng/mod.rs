@@ -478,6 +478,9 @@ pub struct EngineWorld {
     pub marker_creation: Option<std::sync::Arc<MarkerCreation>>,
     pub monster_def_index: crate::entities::TagIdMap<usize>,
     pub shown_monsters: Vec<usize>,
+    pub(crate) recreated_monsters: Vec<usize>,
+    pub(crate) next_creation_seq: u64,
+    pub(crate) monster_creation_seq: Vec<u64>,
     pub marker_unplaced: BTreeMap<i16, bool>,
     pub marker_owners: BTreeMap<i16, i16>,
     pub marker_places: BTreeMap<i16, MarkerPlace>,
@@ -582,6 +585,9 @@ impl EngineWorld {
             marker_creation: self.marker_creation.clone(),
             monster_def_index: self.monster_def_index.clone(),
             shown_monsters: self.shown_monsters.clone(),
+            recreated_monsters: self.recreated_monsters.clone(),
+            next_creation_seq: self.next_creation_seq,
+            monster_creation_seq: self.monster_creation_seq.clone(),
             marker_unplaced: self.marker_unplaced.clone(),
             marker_owners: self.marker_owners.clone(),
             marker_places: self.marker_places.clone(),
@@ -589,6 +595,24 @@ impl EngineWorld {
             renames_applied: self.renames_applied,
             ingame_fade: self.ingame_fade,
         }
+    }
+
+    pub fn next_creation_seq(&self) -> u64 {
+        self.next_creation_seq
+    }
+
+    pub fn monster_creation_seq(&self, index: usize) -> u64 {
+        self.monster_creation_seq.get(index).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn bump_monster_creation_seq(&mut self, index: usize) -> u64 {
+        self.next_creation_seq = self.next_creation_seq.wrapping_add(1);
+        let seq = self.next_creation_seq;
+        if self.monster_creation_seq.len() <= index {
+            self.monster_creation_seq.resize(index + 1, 0);
+        }
+        self.monster_creation_seq[index] = seq;
+        seq
     }
 
     pub fn register_projectile_definition(&mut self, tag: FourCC) -> i16 {

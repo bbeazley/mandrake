@@ -1594,6 +1594,16 @@ pub(super) fn lap(parts: &mut Option<tfl_frame_parts::FrameParts>, part: Part) {
     }
 }
 
+impl TflApp {
+    fn wire_net_waker(&mut self, host: &ShellHost) {
+        if let Some(waker) = host.net_waker()
+            && let Some(menus) = self.menus.as_mut()
+        {
+            menus.ensure_waker(waker);
+        }
+    }
+}
+
 impl GameScene for TflApp {
     fn opening_title(&self) -> Option<String> {
         Some(self.title())
@@ -1607,8 +1617,15 @@ impl GameScene for TflApp {
         !self.system_arrow
     }
 
+    fn on_window(&mut self, host: &ShellHost, window: &std::sync::Arc<winit::window::Window>) {
+        if self.hides_system_cursor() {
+            window.set_cursor_visible(false);
+        }
+        self.wire_net_waker(host);
+    }
+
     fn on_gpu(&mut self, host: &ShellHost, _late: bool) {
-        let _ = host;
+        self.wire_net_waker(host);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(overlay) = self.sprite_gen.as_mut() {
             overlay.is_integrated_or_cpu = matches!(
@@ -1628,17 +1645,38 @@ impl GameScene for TflApp {
     }
 
     fn on_wait(&mut self, host: &mut ShellHost, event_loop: &winit::event_loop::ActiveEventLoop) {
+        self.wire_net_waker(host);
         host.scene_wait(self, event_loop);
         let net = self
             .game
             .as_ref()
             .and_then(|g| g.live.as_ref())
             .is_some_and(|l| l.game.is_net());
-        if net && host.hidden() {
-            self.tick();
+        let meta_active = self
+            .menus
+            .as_ref()
+            .is_some_and(|m| m.metaserver.is_active());
+        if (net || meta_active) && host.hidden() {
+            if net {
+                self.tick();
+            } else if let Some(menus) = self.menus.as_mut()
+                && let Some(launch) = menus.metaserver_step(None)
+            {
+                menus.pending = menus.pending.take().or(Some(launch));
+            }
             event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
                 crate::clock::Instant::now() + TICK / 4,
             ));
+        }
+    }
+
+    fn on_wake(&mut self, host: &mut ShellHost) {
+        self.wire_net_waker(host);
+        if self.game.is_none()
+            && let Some(menus) = self.menus.as_mut()
+            && let Some(launch) = menus.metaserver_step(None)
+        {
+            menus.pending = menus.pending.take().or(Some(launch));
         }
     }
 }

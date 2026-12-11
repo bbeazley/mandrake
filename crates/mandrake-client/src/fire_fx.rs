@@ -405,6 +405,7 @@ fn rand_unit(state: &mut u64) -> f32 {
 }
 
 pub(crate) struct FireFrameEffects {
+    #[cfg(test)]
     pub(crate) lights: Vec<PointLight>,
     pub(crate) blast_lights: Vec<PointLight>,
     pub(crate) ambient_lights: Vec<PointLight>,
@@ -1806,16 +1807,19 @@ pub(crate) fn collect_fire_effects(
         ambient_scored.push((score, light));
     }
 
-    let mut scored_lights: Vec<(f32, PointLight)> =
-        Vec::with_capacity(blast_scored.len() + ambient_scored.len());
-    scored_lights.extend_from_slice(&blast_scored);
-    scored_lights.extend_from_slice(&ambient_scored);
-    scored_lights.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let lights: Vec<PointLight> = scored_lights
-        .into_iter()
-        .take(MAX_FIRE_LIGHTS)
-        .map(|(_, l)| l)
-        .collect();
+    #[cfg(test)]
+    let lights: Vec<PointLight> = {
+        let mut scored_lights: Vec<(f32, PointLight)> =
+            Vec::with_capacity(blast_scored.len() + ambient_scored.len());
+        scored_lights.extend_from_slice(&blast_scored);
+        scored_lights.extend_from_slice(&ambient_scored);
+        scored_lights.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored_lights
+            .into_iter()
+            .take(MAX_FIRE_LIGHTS)
+            .map(|(_, l)| l)
+            .collect()
+    };
 
     blast_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     let blast_lights: Vec<PointLight> = blast_scored.into_iter().map(|(_, l)| l).collect();
@@ -1898,7 +1902,19 @@ pub(crate) fn collect_fire_effects(
     }
 
     let mut proj_trail_sources: Vec<ActiveProjectileTrailSource> = Vec::new();
-    for p in sim.projectiles_in_flight() {
+    let in_flight_projectiles = sim.projectiles_in_flight();
+    let mut proj_object_positions: std::collections::HashMap<i32, (bool, [f32; 3])> =
+        std::collections::HashMap::new();
+    if !in_flight_projectiles.is_empty() {
+        for o in objects {
+            if o.kind == crate::object_sprites::ObjectKind::Projectile {
+                proj_object_positions
+                    .entry(o.object)
+                    .or_insert((o.hidden, o.position));
+            }
+        }
+    }
+    for p in in_flight_projectiles {
         if p.hidden {
             continue;
         }
@@ -1908,11 +1924,9 @@ pub(crate) fn collect_fire_effects(
         else {
             continue;
         };
-        let pos = match objects.iter().find(|o| {
-            o.kind == crate::object_sprites::ObjectKind::Projectile && o.object == p.object
-        }) {
-            Some(o) if o.hidden => continue,
-            Some(o) => o.position,
+        let pos = match proj_object_positions.get(&p.object) {
+            Some(&(true, _)) => continue,
+            Some(&(false, pos)) => pos,
             None => frame.from_engine(p.world.map(|c| c as f32)),
         };
         let vel = [
@@ -2369,6 +2383,7 @@ pub(crate) fn collect_fire_effects(
     }
 
     FireFrameEffects {
+        #[cfg(test)]
         lights,
         blast_lights,
         ambient_lights,

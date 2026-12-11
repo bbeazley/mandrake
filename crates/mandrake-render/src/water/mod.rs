@@ -52,6 +52,7 @@ pub struct WaterShading {
     color_mode: WaterColorMode,
     color_radius: f32,
     light_direction: Option<[f32; 3]>,
+    fitted_light: Option<[f32; 3]>,
     specular: f32,
     light_fit_min_r2: f32,
     light_fallback: Option<(f32, f32)>,
@@ -393,6 +394,7 @@ impl WaterShading {
             color_mode: settings.color_mode,
             color_radius: settings.color_radius,
             light_direction: settings.light_direction,
+            fitted_light: None,
             specular: settings.specular,
             light_fit_min_r2: settings.light_fit_min_r2,
             light_fallback: settings.light_fallback,
@@ -673,10 +675,24 @@ impl WaterShading {
                     tracing::info!("--water enhanced: no light fit (too few dry cells): {verdict}")
                 }
             }
-            match usable.map(|f| f.direction).or(fallback) {
+            self.fitted_light = usable.map(|f| f.direction);
+            match self.fitted_light.or(fallback) {
                 Some(d) => self.uniforms.light = [d[0], d[1], d[2], self.specular],
                 None => self.uniforms.light[3] = 0.0,
             }
+        }
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
+    }
+
+    pub fn set_light_direction(&mut self, queue: &wgpu::Queue, direction: Option<[f32; 3]>) {
+        self.light_direction = direction;
+        let resolved = direction.map(normalized).or(self.fitted_light).or_else(|| {
+            self.light_fallback
+                .map(|(elevation, azimuth)| light_from_angles(elevation, azimuth))
+        });
+        match resolved {
+            Some(d) => self.uniforms.light = [d[0], d[1], d[2], self.specular],
+            None => self.uniforms.light[3] = 0.0,
         }
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
     }

@@ -903,6 +903,10 @@ impl DialogStack {
         }
     }
 
+    pub const fn is_tfl(&self) -> bool {
+        self.newest_item_first
+    }
+
     pub fn m3() -> Self {
         Self {
             multi_panel: true,

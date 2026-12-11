@@ -787,3 +787,201 @@ fn tfl_ambient_pulse_blends_daytime_deepens_night_and_ignores_lighting_off() {
         "rewind must reset TFL ambient pulse"
     );
 }
+
+#[test]
+fn tfl_ambient_pulse_ignores_forward_seek_disappearance_and_clears_on_jump() {
+    let avma = [(0usize, 7i16, Some(mandrake_common::FourCC(*b"avma")), 0u16)];
+    let mut look = TflLook::tfl_1_5();
+    look.view.extras.lighting = true;
+
+    look.ambient_pulse.update_from_projectiles(
+        avma.into_iter(),
+        10,
+        65536,
+        &look.projectile_lighting,
+    );
+    assert!(look.active_ambient_pulse().is_none());
+
+    look.ambient_pulse.update_from_projectiles(
+        std::iter::empty(),
+        35,
+        65536,
+        &look.projectile_lighting,
+    );
+    assert!(
+        look.active_ambient_pulse().is_none(),
+        "non-contiguous forward seek must not spawn a phantom ambient pulse"
+    );
+
+    look.ambient_pulse.update_from_projectiles(
+        avma.into_iter(),
+        40,
+        65536,
+        &look.projectile_lighting,
+    );
+    look.ambient_pulse.update_from_projectiles(
+        std::iter::empty(),
+        41,
+        65536,
+        &look.projectile_lighting,
+    );
+    look.ambient_pulse.update_from_projectiles(
+        std::iter::empty(),
+        45,
+        65536,
+        &look.projectile_lighting,
+    );
+    assert!(look.active_ambient_pulse().is_some());
+
+    look.ambient_pulse.clear();
+    assert!(look.active_ambient_pulse().is_none());
+}
+
+#[test]
+fn tfl_static_caster_grid_queries_only_eligible_casters_in_xz_rect() {
+    use super::cache::{StaticTickObject, TflStaticCasterGrid};
+    use crate::object_sprites::DrawnObject;
+    use crate::tfl_objects::world_render_position;
+    use crate::world_assembly::ObjectRule;
+
+    let cells = (64, 64);
+    let make = |id: i32, cell_col: i32, cell_row: i32, rule: ObjectRule| {
+        let world = [cell_col * 1024 + 512, cell_row * 1024 + 512, 0];
+        let drawn = DrawnObject {
+            kind: crate::object_sprites::ObjectKind::Dormant,
+            object: id,
+            world,
+            position: world_render_position(world, cells),
+            velocity: [0; 3],
+            facing: 0,
+            collection: mandrake_common::FourCC(*b"test"),
+            sequence: 0,
+            frame: 0,
+            view: 0,
+            scale: 256,
+            flags: 0,
+            hidden: false,
+            mirror_x: false,
+            mirror_y: false,
+            permutation: 0,
+            player: -1,
+            shading_slot: 0,
+            core: None,
+            transfer: (0, 0, 0),
+            monster: None,
+        };
+        StaticTickObject {
+            drawn,
+            rule,
+            still: true,
+        }
+    };
+
+    let own_rule = ObjectRule::PLAIN;
+    let half_rule = ObjectRule {
+        half: true,
+        ..ObjectRule::PLAIN
+    };
+    let no_own_rule = ObjectRule {
+        own: false,
+        ..ObjectRule::PLAIN
+    };
+
+    let objects = vec![
+        make(1, 20, 20, own_rule),
+        make(2, 21, 20, half_rule),
+        make(3, 20, 21, no_own_rule),
+        make(4, 55, 55, own_rule),
+    ];
+
+    let grid = TflStaticCasterGrid::build(&objects, cells);
+    let p = objects[0].drawn.position;
+    let mut out = Vec::new();
+    grid.collect_xz_indices(
+        cells,
+        [p[0] - 4.0, p[2] - 4.0],
+        [p[0] + 4.0, p[2] + 4.0],
+        &mut out,
+    );
+    assert_eq!(out, vec![0]);
+}
+
+#[test]
+fn tfl_poll_reloads_aligns_water_sun_unless_explicit() {
+    let root = std::env::temp_dir().join(format!(
+        "m2-tfl-sun-water-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let conf_path = root.join("mandrake.toml");
+    std::fs::write(
+        &conf_path,
+        "[lighting.tfl.map.00tm]\ndarkness = 0.0\nsun_elevation = 20.0\nsun_azimuth = -120.0\nsun_intensity = 0.5\nsun_shadow_strength = 0.4\n",
+    )
+    .unwrap();
+    let args = crate::args::Args::parse_from([
+        "mandrake",
+        "--conf",
+        conf_path.to_str().unwrap(),
+        "--lighting",
+        "on",
+    ]);
+
+    let mut look = TflLook::tfl_1_5();
+    look.lighting = Some(crate::lighting::MapLighting::default());
+    look.lighting_reload = crate::lighting::LightingReload::for_tfl_with_active_plugins(
+        &args,
+        "00tm",
+        root.clone(),
+        Vec::new(),
+    );
+    look.water = Some(mandrake_view::water::WaterSettings::default());
+    look.water_explicit_light = false;
+
+    std::fs::write(
+        &conf_path,
+        "[lighting.tfl.map.00tm]\ndarkness = 0.0\nsun_elevation = 35.0\nsun_azimuth = -45.0\nsun_intensity = 0.6\nsun_shadow_strength = 0.5\n",
+    )
+    .unwrap();
+    let mut last_res = Default::default();
+    for _ in 0..3 {
+        std::thread::sleep(crate::config_watch::INTERVAL);
+        let res = look.poll_reloads();
+        if res.any_changed {
+            last_res = res;
+        }
+    }
+    let expected = mandrake_view::water::light_from_angles(35.0, -45.0);
+    assert!(last_res.any_changed);
+    assert_eq!(last_res.water_light_changed, Some(Some(expected)));
+    assert_eq!(look.water.unwrap().light_direction, Some(expected));
+
+    let explicit_dir = [0.0, 1.0, 0.0];
+    look.water = Some(mandrake_view::water::WaterSettings {
+        light_direction: Some(explicit_dir),
+        ..Default::default()
+    });
+    look.water_explicit_light = true;
+    std::fs::write(
+        &conf_path,
+        "[lighting.tfl.map.00tm]\ndarkness = 0.0\nsun_elevation = 50.0\nsun_azimuth = 10.0\nsun_intensity = 0.6\nsun_shadow_strength = 0.5\n",
+    )
+    .unwrap();
+    let mut explicit_res = Default::default();
+    for _ in 0..3 {
+        std::thread::sleep(crate::config_watch::INTERVAL);
+        let res = look.poll_reloads();
+        if res.any_changed {
+            explicit_res = res;
+        }
+    }
+    assert!(explicit_res.any_changed);
+    assert_eq!(explicit_res.water_light_changed, None);
+    assert_eq!(look.water.unwrap().light_direction, Some(explicit_dir));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

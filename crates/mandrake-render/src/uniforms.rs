@@ -30,6 +30,31 @@ impl Default for PointLight {
     }
 }
 
+const MAX_LIGHT_COORD: f32 = 1.0e6;
+const MAX_LIGHT_RADIUS: f32 = 256.0;
+const MAX_LIGHT_COLOR: f32 = 16.0;
+const MAX_LIGHT_INTENSITY: f32 = 50.0;
+
+fn sanitize_point_light(light: PointLight) -> Option<PointLight> {
+    if !light.pos.iter().all(|v| v.is_finite()) || !light.color.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(PointLight {
+        pos: [
+            light.pos[0].clamp(-MAX_LIGHT_COORD, MAX_LIGHT_COORD),
+            light.pos[1].clamp(-MAX_LIGHT_COORD, MAX_LIGHT_COORD),
+            light.pos[2].clamp(-MAX_LIGHT_COORD, MAX_LIGHT_COORD),
+            light.pos[3].clamp(0.0, MAX_LIGHT_RADIUS),
+        ],
+        color: [
+            light.color[0].clamp(0.0, MAX_LIGHT_COLOR),
+            light.color[1].clamp(0.0, MAX_LIGHT_COLOR),
+            light.color[2].clamp(0.0, MAX_LIGHT_COLOR),
+            light.color[3].clamp(-MAX_LIGHT_INTENSITY, MAX_LIGHT_INTENSITY),
+        ],
+    })
+}
+
 pub const MAX_LIGHTS: usize = 16;
 
 #[repr(C)]
@@ -149,15 +174,28 @@ impl SceneUniforms {
         } else {
             0.0
         };
-        self.ambient_tint = [ambient_tint[0], ambient_tint[1], ambient_tint[2], blend];
-        let count = lights.len().min(MAX_LIGHTS);
-        self.light_params = [count as u32, 0, 0, 0];
-        for (dst, src) in self.lights[..count].iter_mut().zip(lights) {
-            *dst = *src;
+        let sanitize_tint = |c: f32| if c.is_finite() { c.max(0.0) } else { 1.0 };
+        self.ambient_tint = [
+            sanitize_tint(ambient_tint[0]),
+            sanitize_tint(ambient_tint[1]),
+            sanitize_tint(ambient_tint[2]),
+            blend,
+        ];
+        let mut count = 0usize;
+        for &src in lights {
+            if count >= MAX_LIGHTS {
+                break;
+            }
+            if let Some(clean) = sanitize_point_light(src) {
+                self.lights[count] = clean;
+                count += 1;
+            }
         }
         for dst in &mut self.lights[count..] {
             *dst = PointLight::default();
         }
+        let day_lights = u32::from(blend > 0.0 && blend < 1.0 && count > 0);
+        self.light_params = [count as u32, day_lights, 0, 0];
         self
     }
 
@@ -167,12 +205,14 @@ impl SceneUniforms {
         }
         if self.ambient_tint[3] > 0.0 {
             let mut count = (self.light_params[0] as usize).min(MAX_LIGHTS);
-            for src in lights {
+            for &src in lights {
                 if count >= MAX_LIGHTS {
                     break;
                 }
-                self.lights[count] = *src;
-                count += 1;
+                if let Some(clean) = sanitize_point_light(src) {
+                    self.lights[count] = clean;
+                    count += 1;
+                }
             }
             self.light_params[0] = count as u32;
             if self.ambient_tint[3] < 1.0 && count > 0 {
@@ -180,11 +220,17 @@ impl SceneUniforms {
             }
             return self;
         }
-        let count = lights.len().min(MAX_LIGHTS);
-        self.light_params = [count as u32, 1, 0, 0];
-        for (dst, src) in self.lights[..count].iter_mut().zip(lights) {
-            *dst = *src;
+        let mut count = 0usize;
+        for &src in lights {
+            if count >= MAX_LIGHTS {
+                break;
+            }
+            if let Some(clean) = sanitize_point_light(src) {
+                self.lights[count] = clean;
+                count += 1;
+            }
         }
+        self.light_params = [count as u32, u32::from(count > 0), 0, 0];
         for dst in &mut self.lights[count..] {
             *dst = PointLight::default();
         }
@@ -329,8 +375,12 @@ mod tests {
         let pulse_no_fire =
             SceneUniforms::default().with_blended_lighting([0.22, 0.26, 0.43], 0.65, &[l1]);
         assert_eq!(pulse_no_fire.ambient_tint, [0.22, 0.26, 0.43, 0.65]);
-        assert_eq!(pulse_no_fire.light_params, [1, 0, 0, 0]);
+        assert_eq!(pulse_no_fire.light_params, [1, 1, 0, 0]);
         assert_eq!(pulse_no_fire.lights[0], l1);
+
+        let pulse_empty =
+            SceneUniforms::default().with_blended_lighting([0.22, 0.26, 0.43], 0.65, &[]);
+        assert_eq!(pulse_empty.light_params, [0, 0, 0, 0]);
 
         let pulse_with_fire = SceneUniforms::default()
             .with_blended_lighting([0.22, 0.26, 0.43], 0.65, &[])
@@ -345,6 +395,66 @@ mod tests {
             .with_fire_bounce_lights(&[l2]);
         assert_eq!(night_with_fire.ambient_tint[3], 1.0);
         assert_eq!(night_with_fire.light_params, [2, 0, 0, 0]);
+    }
+
+    #[test]
+    fn point_lights_sanitize_non_finite_and_clamp_extremes() {
+        let nan_pos = PointLight {
+            pos: [f32::NAN, 1.0, 2.0, 8.0],
+            color: [1.0, 0.5, 0.2, 1.0],
+        };
+        let inf_rad = PointLight {
+            pos: [1.0, 2.0, 3.0, f32::INFINITY],
+            color: [1.0, 0.5, 0.2, 1.0],
+        };
+        let neg_inf_intensity = PointLight {
+            pos: [1.0, 2.0, 3.0, 8.0],
+            color: [1.0, 0.5, 0.2, f32::NEG_INFINITY],
+        };
+        let extreme = PointLight {
+            pos: [1.0e9, -1.0e9, 4.0, 1.0e20],
+            color: [-2.0, 50.0, 0.5, 1.0e12],
+        };
+        let neg_extreme = PointLight {
+            pos: [1.0, 2.0, 3.0, -5.0],
+            color: [0.4, 0.5, 0.6, -999.0],
+        };
+
+        let u = SceneUniforms::default().with_blended_lighting(
+            [f32::NAN, -0.5, 0.4],
+            0.5,
+            &[nan_pos, inf_rad, neg_inf_intensity, extreme, neg_extreme],
+        );
+        assert_eq!(u.ambient_tint, [1.0, 0.0, 0.4, 0.5]);
+        assert_eq!(u.light_params, [2, 1, 0, 0]);
+        assert_eq!(
+            u.lights[0],
+            PointLight {
+                pos: [MAX_LIGHT_COORD, -MAX_LIGHT_COORD, 4.0, MAX_LIGHT_RADIUS],
+                color: [0.0, MAX_LIGHT_COLOR, 0.5, MAX_LIGHT_INTENSITY],
+            }
+        );
+        assert_eq!(
+            u.lights[1],
+            PointLight {
+                pos: [1.0, 2.0, 3.0, 0.0],
+                color: [0.4, 0.5, 0.6, -MAX_LIGHT_INTENSITY],
+            }
+        );
+        assert_eq!(u.lights[2], PointLight::default());
+        assert!((u.lights[0].pos[3] * u.lights[0].pos[3]).is_finite());
+
+        let all_bad =
+            SceneUniforms::default().with_blended_lighting([0.2, 0.3, 0.4], 0.5, &[nan_pos]);
+        assert_eq!(all_bad.light_params, [0, 0, 0, 0]);
+
+        let fire_bad = SceneUniforms::default().with_fire_bounce_lights(&[nan_pos, inf_rad]);
+        assert_eq!(fire_bad.light_params, [0, 0, 0, 0]);
+
+        let fire_mixed = SceneUniforms::default().with_fire_bounce_lights(&[nan_pos, extreme]);
+        assert_eq!(fire_mixed.light_params, [1, 1, 0, 0]);
+        assert_eq!(fire_mixed.lights[0].pos[3], MAX_LIGHT_RADIUS);
+        assert_eq!(fire_mixed.lights[0].color[3], MAX_LIGHT_INTENSITY);
     }
 
     #[test]

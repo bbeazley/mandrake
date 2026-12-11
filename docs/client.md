@@ -19,9 +19,11 @@ settings file's `[display]` keys for the flags it doesn't give (`conf::parse_arg
    `tfl::shell::run_tfl` and its window, `tfl::shell::TflApp`. A Myth III run continues in
    `m3::shell::run_m3` and its window, `m3::game_scene::M3WindowApp` (see [myth3.md](myth3.md)).
    Both share the shell, controls, settings, and audio mixer with Myth II.
-2. **Tool exits.** `--write-default-conf` writes the shipped settings file and exits. (Before
-   it, `conf::migrate` builds `mandrake.toml` from the old per-kind files once, and
-   `conf::set_in_use` records the `--conf` file for what the client writes.)
+2. **Tool exits.** `--write-default-conf` writes the shipped settings file and exits;
+   `--check-preset PATH... [--strict]` validates unified `*.preset.toml` / `.lighting.toml`
+   sidecar files (`conf/presets.rs`) without opening a window and exits. (Before it, `conf::migrate`
+   builds `mandrake.toml` from the old per-kind files once, and `conf::set_in_use` records the
+   `--conf` file for what the client writes.)
 3. **The menus.** `args::wants_menu`: no map, film, network address or tool named, or `--session`.
    This calls `app::shell_menu::run_menu`, the full game: main menu, campaign, saved games, films
    and multiplayer, driven by `mandrake_session::Session` (see [interface.md](interface.md)).
@@ -188,27 +190,58 @@ Then `render_frame` draws the world (see [rendering.md](rendering.md#the-clients
   folder's `recordings/` under the last recording's name, as the original game does. It is written
   again every `CHECKPOINT_TICKS` (30 s of game time) and at the map's end. **Save Film** names a
   copy. The training map is not recorded.
-- **Replay.** `--replay FILM` replays a film. A bare name is looked up in `recordings/`.
+- **Replay.** `--replay FILM` replays a film. A bare name is looked up in `recordings/`. During
+  film playback in Myth II, TFL, or Myth III, pressing **`F10`** toggles the **Film Theater replay
+  HUD** (`replay_hud/{mod,host,cache,render,stats}.rs`, wired by `app/replay_theater.rs`,
+  `tfl/replay_theater.rs`, and `m3/replay_theater.rs`): play/pause, `0.25x`–`16x` speed presets
+  (`SPEED_PRESETS`), timeline scrubbing backed by copy-on-write simulation checkpoints, and a live
+  Army/Kill-Feed overlay (`AliveUnitTracker`).
 - **Saved games** (`app/save_game.rs`). A save is a film plus a snapshot. Loading replays the film
   to the save point, then restores (`ClientApp::restore_step`, `finish_restore`).
 - **Quicksave** (F5 or F12) writes "Quicksave 1" through "Quicksave 5" in turn.
 
 The film format and replay rules are in [films.md](films.md) and [session.md](session.md).
 
-## Network play (`net_game.rs`, `app/shell_net.rs`)
+## Network & metaserver play (`net_game.rs`, `app/shell_net.rs`, `metaserver.rs`)
 
 - **From the menus.** The session's `NetRequest`s go to an `mandrake_net::endpoint::Endpoint`, which is a
-  joiner or a host, polled once per frame.
+  joiner or a host, polled once per frame. Metaserver requests drive
+  `mandrake_net::metaserver::client::MetaserverClient` (for Myth II in `metaserver.rs` and TFL in
+  `tfl/metaserver.rs`), supporting type-7 server plugins (`--metaserver-plugin`), custom login hosts
+  or WebSocket bridge URLs (`--metaserver-host`), reverse-connect proxy peers with
+  `is_private_or_special_ip` SSRF filtering, scoring, and chunked film uploads.
 - **Direct.** `--net-host PORT` with `--net-map`, `--net-game-type`, `--net-time-limit`,
   `--net-players`, `--net-coop` and `--net-password` hosts a game. `--net-join HOST:PORT` joins
   one.
-- **Player identity.** The player's name, team and colours come from the `[net]` table of
+- **Player identity.** The player's name, team and colours come from `[net]` / `[net.tfl]` (and
+  metaserver credentials/room state from `[net.metaserver]` / `[net.tfl.metaserver]`) in
   `mandrake.toml`, or `--net-name`.
 - **Missing plugins.** These can be downloaded from a dedicated server (`net_game_download.rs`,
   native only), within `mandrake.toml`'s `[display]` limits.
 - **During play.** A network game pauses only by a stamped command. A dialog doesn't pause it.
 
 The wire protocol is in [networking.md](networking.md).
+
+## Pre-game launcher (`mandrake-launcher`) & opt-in bug reporting
+
+The companion `eframe`/`egui` binary `crates/mandrake-launcher` configures and launches `mandrake`
+without modifying the original game's files:
+
+- **Self-updater (`updater.rs`):** checks GitHub Releases on startup (`fetch_latest_release`,
+  `parse_github_release`) with a dismissible update banner and modal, verifies downloads against
+  `SHA256SUMS.txt` (`lookup_sha256sum`, `verify_sha256_digest`), installs platform archives in place
+  (`install_linux_tar_gz`, `install_windows_zip`, `install_macos_zip`), and relaunches.
+- **Plugins & Mod Manager (`plugins_tab/`, `mod_install.rs`, `zip_extract.rs`):** manages Myth II,
+  TFL, and Myth III plugins with named profiles and ZIP/file installation.
+- **Community preset sync & inspector (`presets_sync.rs`):** fetches `index.json` and matching
+  `*.preset.toml` sidecars (`sync_plugin_presets`) into `<config_dir>/presets/synced/` and displays
+  active preset sources and overrides (`discover_plugin_preset_info`) in the Plugins tab.
+- **TFL Sprite Cache Manager (`tfl_sprite_cache.rs`):** inspects, pre-builds, rebuilds, or clears
+  the RIFE v4.6 TFL locomotion sprite interpolation cache before launching.
+- **Opt-in bug/crash reporting (`bug_report.rs`, `app/report_modal.rs`, client `crash_report.rs`,
+  `mandrake_common::report`):** captures fatal crashes or manual reports with automatic redaction
+  of usernames, home paths, and IPs, full payload preview, offline bundle export, and optional
+  submission to `mandrake-reports`.
 
 ## Headless runs
 
@@ -249,17 +282,17 @@ kills and losses) on **stdout**. Everything else goes to stderr.
 | Area | Files |
 |---|---|
 | Start | `lib.rs`, `main.rs`, `args.rs`, `startup.rs`, `map_load.rs`, `game_files.rs`, `tfl_game.rs`, `folder_picker.rs` |
-| Window, scenes, menus | `app/shell.rs`, `app/game_scene.rs`, `app/myth2_scene.rs`, `app/shell_menu.rs`, `app/shell_game.rs`, `app/shell_net.rs`, `app/window.rs`, `app/view_settings.rs` |
+| Window, scenes, menus | `app/shell.rs`, `app/game_scene.rs`, `app/myth2_scene.rs`, `app/shell_menu.rs`, `app/shell_game.rs`, `app/shell_net.rs`, `app/replay_theater.rs`, `app/window.rs`, `app/view_settings.rs` |
 | One map | `app/mod.rs` (`ClientApp`), `app/tick.rs`, `app/input.rs`, `app/orders.rs`, `app/camera.rs`, `app/render.rs`, `app/gpu.rs`, `app/recording.rs`, `app/save_game.rs`, `app/detach.rs`, `myth2_rig.rs` (`Myth2RenderRig`) |
 | Input | `controls.rs`, `controls_tfl.rs`, `local_input.rs`, `selection_input.rs`, `selection_rules.rs`, `picking.rs`, `attack_click.rs`, `game_speed.rs`, `key_bindings.rs` |
 | Camera | `camera_control.rs`, `start_camera.rs` |
 | What is drawn | `world_view.rs` (+ `world_view/myth2.rs`, `world_view/tfl.rs`, `world_view/pick.rs`), `world_assembly.rs`, `object_history.rs`, `unit_anim.rs`, `unit_billboards.rs`, `scenery.rs`, `scenery_billboards.rs`, `object_sprites.rs`, `projectile_local.rs`, `particles.rs`, `corpse.rs`, `effects.rs`, `fire_fx.rs`, `model_instances.rs`, `model_effects.rs`, `shadowgen.rs`, `sprite_manager.rs`, `sprite_interp.rs`, `team_colours.rs`, `media.rs` (water drawing, not audio or video) |
-| Passes and looks | `render_passes.rs`, `region_view.rs`, `fog.rs`, `lighting.rs` (+ `lighting/tfl.rs`), `water_bed.rs`, `water_ripples_input.rs`, `ui_scale.rs`, `window_surface.rs`, `win_hdr.rs` |
-| Interface | `hud.rs`, `command_bar.rs`, `console.rs`, `minimap.rs`, `interface_setup.rs`, `interface_state.rs`, `carnage_report.rs`, `scores.rs`, `unit_info.rs` |
+| Passes and looks | `render_passes.rs`, `region_view.rs`, `fog.rs`, `lighting.rs` (+ `lighting/projectiles.rs`, `lighting/tfl.rs`), `water_bed.rs`, `water_ripples_input.rs`, `ui_scale.rs`, `window_surface.rs`, `win_hdr.rs` |
+| Interface & replay HUD | `hud.rs`, `command_bar.rs`, `console.rs`, `minimap.rs`, `interface_setup.rs`, `interface_state.rs`, `carnage_report.rs`, `scores.rs`, `unit_info.rs`, `replay_hud/` (`mod.rs`, `host.rs`, `cache.rs`, `render.rs`, `stats.rs`) |
 | Sound and cutscenes | `audio_out.rs`, `map_sound.rs`, `app/sound.rs`, `app/menu_sound.rs`, `app/cutscene.rs`, `app/cutscene_hd.rs` |
-| Settings | `conf.rs` (+ `conf/layered.rs`), `settings.rs`, `interface_config.rs`, `fog_config.rs`, `water_config.rs`, `config_store.rs`, `config_watch.rs`, `user_dirs.rs` |
-| Network | `net_game.rs`, `net_game_orders.rs`, `net_game_download.rs`, `net_game_save.rs` |
+| Settings & presets | `conf.rs` (+ `conf/layered.rs`, `conf/presets.rs`), `settings.rs`, `interface_config.rs`, `fog_config.rs`, `water_config.rs`, `config_store.rs`, `config_watch.rs`, `user_dirs.rs`, `crash_report.rs` |
+| Network & metaserver | `net_game.rs`, `net_game_orders.rs`, `net_game_download.rs`, `net_game_save.rs`, `net_menu_common.rs`, `metaserver.rs` |
 | Tools | `headless_run.rs`, `headless.rs`, `headless_render.rs`, `headless_video.rs`, `video_capture.rs`, `screenshot.rs`, `film_report.rs`, `app/frame_budget.rs` |
-| The Fallen Lords | `tfl/` (`mod.rs`, `shell.rs`, `game_scene.rs`, `scene.rs`, `input.rs`, `headless.rs`), `tfl_live.rs`, `tfl_input.rs`, `tfl_hud.rs`, `tfl_menu.rs`, `tfl_sound.rs`, `tfl_models.rs`, `tfl_objects.rs`, `tfl_net.rs`, and the other `tfl_*.rs` files (see [tfl.md](tfl.md)) |
-| Myth III | `m3/` (`mod.rs`, `shell.rs`, `game_scene.rs`, `input.rs`, `headless.rs`, `scene.rs`, `scene/*`, `map.rs`, `skmd.rs`, `textures.rs`, `effects.rs`, `effects/*`, `enhanced_fire.rs`, `ragdoll.rs`, `ragdoll/*`, `picking.rs`, `hud_sync.rs`, `recording.rs`), `m3_hud/` (`mod.rs`, `bitmaps.rs`, `gpu.rs`, `minimap.rs`, `strings.rs`), `m3_menu.rs`, `m3_audio.rs` (see [myth3.md](myth3.md)) |
+| The Fallen Lords | `tfl/` (`mod.rs`, `shell.rs`, `game_scene.rs`, `scene/*`, `input.rs`, `headless.rs`, `metaserver.rs`, `replay_theater.rs`), `tfl_live.rs`, `tfl_input.rs`, `tfl_hud.rs`, `tfl_menu.rs`, `tfl_sound.rs`, `tfl_models.rs`, `tfl_objects.rs`, `tfl_net.rs`, `tfl_net_menu.rs`, and the other `tfl_*.rs` files (see [tfl.md](tfl.md)) |
+| Myth III | `m3/` (`mod.rs`, `shell.rs`, `game_scene.rs`, `input.rs`, `headless.rs`, `scene.rs`, `scene/*`, `map.rs`, `skmd.rs`, `textures.rs`, `effects.rs`, `effects/*`, `enhanced_fire/*`, `ragdoll.rs`, `ragdoll/*`, `picking.rs`, `hud_sync.rs`, `recording.rs`, `net.rs`, `replay_theater.rs`), `m3_hud/` (`mod.rs`, `bitmaps.rs`, `gpu.rs`, `minimap.rs`, `strings.rs`), `m3_menu.rs`, `m3_menu_net.rs`, `m3_audio.rs` (see [myth3.md](myth3.md)) |
 | Browser | `web.rs`, `clock.rs` |

@@ -77,7 +77,7 @@ mod sprite_interp_gen;
 mod sprite_manager;
 mod start_camera;
 mod startup;
-mod tfl;
+pub mod tfl;
 mod tfl_frame_parts;
 mod tfl_game;
 mod tfl_hud;
@@ -169,6 +169,23 @@ pub fn parse_command_line(words: Vec<std::ffi::OsString>) -> Result<Args, clap::
     conf::parse_args(words)
 }
 
+pub fn try_run_check_preset(raw_args: &[std::ffi::OsString]) -> Option<i32> {
+    let has_flag = raw_args
+        .iter()
+        .skip(1)
+        .take_while(|a| a.as_os_str() != "--")
+        .any(|a| {
+            let s = a.to_string_lossy();
+            s == "--check-preset" || s.starts_with("--check-preset=")
+        });
+    if !has_flag {
+        return None;
+    }
+    let args = parse_command_line(raw_args.to_vec()).unwrap_or_else(|e| e.exit());
+    let paths = args.check_preset_paths();
+    Some(conf::presets::run_check_preset_cli(&paths, args.strict))
+}
+
 /// Configures host ALSA plugin lookup before any threads are spawned.
 ///
 /// # Safety
@@ -183,6 +200,18 @@ pub unsafe fn init_audio_env() {
 /// Runs the client for parsed command-line arguments ([`parse_command_line`]): everything `main`
 /// does after the logger.
 pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
+    if args.check_preset_requested() {
+        let paths = args.check_preset_paths();
+        if paths.is_empty() {
+            anyhow::bail!("--check-preset requires at least one preset file path");
+        }
+        let code = conf::presets::run_check_preset_cli(&paths, args.strict);
+        if code != 0 {
+            anyhow::bail!("preset validation failed");
+        }
+        return Ok(());
+    }
+
     if let Some(path) = &args.write_default_conf {
         conf::write_defaults(path)
             .map_err(|e| anyhow::anyhow!("Failed to write settings file {:?}: {}", path, e))?;

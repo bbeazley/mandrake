@@ -1,5 +1,7 @@
 use crate::args::{self, Args, TflExtras};
 use crate::ui_scale::{Sampling, UiFilter};
+use crate::water_config::WaterPresetLayer;
+use mandrake_tag::tfl::Game;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ViewSettings {
@@ -78,8 +80,19 @@ impl ViewSettings {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn water_on(&self, mesh: &str) -> bool {
-        args::water_on(self.water, &self.water_maps, mesh)
+        self.water_on_with_presets(Game::Myth2, mesh, &[])
+    }
+
+    pub(crate) fn water_on_with_presets(
+        &self,
+        game: Game,
+        mesh: &str,
+        water_presets: &[WaterPresetLayer],
+    ) -> bool {
+        let preset_has_map = water_presets.iter().any(|layer| layer.has_map(game, mesh));
+        args::water_on_with_preset(self.water, &self.water_maps, mesh, preset_has_map)
     }
 }
 

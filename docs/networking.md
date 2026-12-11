@@ -28,8 +28,10 @@ game is in [tfl.md](tfl.md).
 | `mandrake_net::transport` | `Connection`, `Listener`, `ByteStream`, `Notify` | yes |
 | `mandrake_net::ours` | our extension messages between our client and our server | no |
 | `mandrake_net::lan` | LAN browse queries and answers, `LanList`, `Browser` | `Browser` only |
-| `mandrake_net::game_kind` | `GameKind` (Myth II or TFL) and each kind's command codes | no |
-| `mandrake_net::tfl` | what a TFL game changes on the same wire | no |
+| `mandrake_net::game_kind` | `GameKind` (Myth II, TFL, or Myth III) and each kind's command codes | no |
+| `mandrake_net::tfl` | what a TFL game changes on the same wire (`TflWireMode::Mandrake` / `Stock15`) | no |
+| `mandrake_net::m3` | Myth III game descriptions, data checksums, and new-game headers on the wire | no |
+| `mandrake_net::metaserver` | Myth II 1.8.5 & TFL metaserver wire protocol (`wire`, `crypto`, `client`), plus shared SSRF guard `is_private_or_special_ip` | no |
 
 ### The sans-IO design
 
@@ -496,13 +498,18 @@ description to all, then every Ready cleared), `Host::configure`, `Host::set_pas
 as the autohost's), `Host::restart_game`, `Host::set_vets`, `Host::start_preview` (the new-game
 data a start would give, with nothing sent; our server loads its map from it first).
 
-**`Endpoint`** puts either on sockets: `Endpoint::join` / `Endpoint::join_as` (TCP),
-`Endpoint::join_over` (any `ByteStream`), `Endpoint::host` / `Endpoint::host_at` (listens; port 0
-picks one). `Endpoint::poll(now_ms)` reads every socket, accepts connections, answers LAN queries
-while advertising, and polls the state machine; `Endpoint::flush` sends; `Endpoint::wait(timeout)`
-sleeps until something arrives; `Endpoint::leave` closes. `Endpoint::joiner` / `joiner_mut` give
-our own player (for a host, its local `Joiner`); `Endpoint::as_host` / `as_host_mut` give the
-`Host`.
+**`Endpoint`** puts either on sockets: `Endpoint::join` / `Endpoint::join_as` /
+`Endpoint::join_metaserver` (TCP), `Endpoint::join_over` / `Endpoint::join_over_as` /
+`Endpoint::join_over_metaserver` / `Endpoint::join_over_metaserver_as` (any `ByteStream`, with or
+without the 2-byte UDP greeting and optional metaserver foundation-checksum check),
+`Endpoint::host` / `Endpoint::host_at` / `Endpoint::host_with_mode` / `Endpoint::host_at_with_mode`
+(listens; port 0 picks one). `Endpoint::accept_outbound_peer` attaches an already-connected
+outbound TCP-only `Connection` (opened by a host in answer to a metaserver reverse-connect
+`HostProxyConnect` request) directly into the host's peer table without a UDP greeting.
+`Endpoint::poll(now_ms)` reads every socket, accepts connections, answers LAN queries while
+advertising, and polls the state machine; `Endpoint::flush` sends; `Endpoint::wait(timeout)` sleeps
+until something arrives; `Endpoint::leave` closes. `Endpoint::joiner` / `joiner_mut` give our own
+player (for a host, its local `Joiner`); `Endpoint::as_host` / `as_host_mut` give the `Host`.
 
 ## How the session and the sim drive it
 
@@ -607,26 +614,62 @@ UDP broadcast, as the original game:
   `PENDING_MAX` (10) new answers a poll; a known address refreshes its entry; a game silent for more
   than `FORGET_MS` (2 s) goes. `LanList::update` returns `LanEvent`s and whether to send the query.
 
-## TFL games (`mandrake_net::game_kind`, `mandrake_net::tfl`)
+## Metaserver wire protocol (`mandrake_net::metaserver`)
 
-The same wire carries a Myth: The Fallen Lords game; see [tfl.md](tfl.md). `GameKind::of` tells
-the kind from the description alone: a TFL description's parameters `version` (offset 0x24) is
-`game_kind::TFL_GAMEPLAY_VERSION` (the bytes `"TFL5"`), outside the 1.8.5 range, so an original
-1.8.5 joiner refuses it and our Myth II client refuses it with `InvalidGame::OtherGame` (and the
-reverse). The original TFL engine writes 0 there and a TFL film never keeps those bytes, so the
-marker never reaches a film. What changes for TFL:
+`mandrake-net` implements the Myth II 1.8.5 and TFL metaserver protocol (Bagrada, Gate of Storms,
+and standalone `mandrake-metaserver`) as socket-free state machines:
+
+- **`metaserver::wire`**: big-endian 8-byte header (`PacketHeader`, magic `PACKET_MAGIC = 0xDEAD`,
+  `HEADER_SIZE = 8`, `MAX_PACKET_SIZE = 65536`, `DEFAULT_LOGIN_PORT = 6321`,
+  `PROTOCOL_VERSION = 300`), streaming `FrameSplitter` (capped at `MAX_BUFFER_SIZE`), and typed
+  `MetaserverPacket` variants covering login (`LoginPacket`, `RoomInfo`), room/player/game lists
+  (`PlayerListEntry`, `GameListEntry`, `MetaserverPlayerData`, `MetaserverGameBlob`), chat
+  (`ChatPacket`), buddy and order lists (`BuddyEntry`, `OrderMember`), player search & info
+  (`PlayerSearchEntry`, `PlayerInfoReply`, `PlayerScoreDatum`, `PlayerRankDatum`), reverse-connect
+  proxy requests (`HostProxyConnect`), game team registration (`GamePlayerTeams`), game score
+  reports (`GameScorePacket`), and chunked recording uploads.
+- **`metaserver::crypto`**: Diffie-Hellman key exchange (`DhKeyPair`, `dh_derive_session_key`),
+  payload encryption/decryption (`encode_payload`, `decode_payload`), MD5 password challenge
+  responses (`md5_digest`, `password_challenge_response`), and saved-password encoding
+  (`encode_saved_password`, `decode_saved_password`).
+- **`metaserver::client`**: sans-IO `MetaserverClient` (`ClientPhase`, `LoginConfig`, `RoomTarget`,
+  `MetaserverEvent`, `KEEPALIVE_INTERVAL_MS = 180_000`) handling login, room transitions,
+  keep-alives, chat, hosting/updating/closing games, scoring, and reverse-connect dispatch for both
+  Myth II and TFL.
+- **SSRF / private-IP guard (`metaserver::is_private_or_special_ip`)**: shared validator classifying
+  loopback, RFC 1918, link-local, CGNAT, documentation, multicast, unspecified, and IPv4-mapped
+  IPv6 addresses so metaserver hosts and clients reject untrusted private/special reverse-connect
+  targets unless explicitly allowed.
+- **No-greeting metaserver game joins**: metaserver games connect without the 2-byte LAN UDP
+  greeting (`Splitter::without_greeting`), using `Endpoint::join_metaserver` (native TCP) or
+  `Endpoint::join_over_metaserver_as` (browser `ByteStream` / WebSocket bridge), and hosts accept
+  reverse-connected peers through `Endpoint::accept_outbound_peer`.
+
+## TFL and Myth III games (`mandrake_net::game_kind`, `mandrake_net::tfl`, `mandrake_net::m3`)
+
+The same wire carries Myth: The Fallen Lords and Myth III games; see [tfl.md](tfl.md) and
+[myth3.md](myth3.md). `GameKind::of` tells the kind from the description alone: a TFL description's
+parameters `version` (offset 0x24) is `game_kind::TFL_GAMEPLAY_VERSION` (the bytes `"TFL5"`) in
+default `TflWireMode::Mandrake` mode, or `0` in `TflWireMode::Stock15` (`--tfl-15-wire`) for strict
+wire compatibility with original TFL 1.5 peers. The original TFL engine writes 0 there and a TFL
+film never keeps those bytes, so the marker never reaches a film. What changes for TFL:
 
 - command codes (`game_kind::TFL_COMMANDS` versus `MYTH2_COMMANDS`): DROP_PLAYER 8, CHAT 9,
   UNIT_ADJUSTMENT 11, nothing above 13 (no forced end, pause or speed);
 - the heartbeat: a NULL once the server's tick is more than `server::TFL_HEARTBEAT_TICKS` (3) past
   the last command sent; TFL had no ping, ours still goes (lobby latency only);
 - the description: TFL's parameters, no plugin list, and at body 0x22c the inverted tag-archive
-  checksum and at 0x230 the active plugin's checksum (`tfl::description`, `tfl::check_data`,
-  `tfl::DataChecksums`, `tfl::NO_PLUGIN`);
+  checksum and at 0x230 the active plugin's checksum (`tfl::description`,
+  `tfl::description_with_mode`, `tfl::check_data`, `tfl::DataChecksums`, `tfl::NO_PLUGIN`);
 - the new-game data in TFL's film form (`tfl::new_game`, `Joiner::tfl_new_game`);
 - a received command's player byte mapped from net id to the player's index
   (`tfl::player_order`, `tfl::player_index`) before it is queued and recorded;
 - no VETS message.
+
+Myth III (`mandrake_net::m3`) carries `M3_HOST_OBSERVER` (`0x10000`), archive/plugin checksums
+(`m3::description`, `m3::check_data`), Myth III new-game headers (`m3::new_game`,
+`Joiner::m3_new_game`, `Host::m3_start_preview`), and player-index mapping (`m3::player_order`,
+`m3::player_index`).
 
 ## Test binaries
 

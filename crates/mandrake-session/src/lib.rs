@@ -5,6 +5,7 @@ pub mod films;
 pub mod front_end;
 pub mod m3;
 pub mod metaserver;
+pub mod metaserver_scoring;
 pub mod net;
 pub mod net_game;
 pub mod progress;

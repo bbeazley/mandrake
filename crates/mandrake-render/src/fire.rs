@@ -160,6 +160,7 @@ struct FireTargets {
     scene_copy_format: wgpu::TextureFormat,
     _hdr_texture: wgpu::Texture,
     hdr_view: wgpu::TextureView,
+    _empty_hdr_texture: wgpu::Texture,
     _distort_texture: wgpu::Texture,
     distort_view: wgpu::TextureView,
     scene_copy_texture: wgpu::Texture,
@@ -169,6 +170,7 @@ struct FireTargets {
     down_bgs: [wgpu::BindGroup; BLOOM_LEVELS - 1],
     up_bgs: [wgpu::BindGroup; BLOOM_LEVELS - 1],
     composite_bg_with_distort: wgpu::BindGroup,
+    composite_bg_distort_only: wgpu::BindGroup,
     composite_bg_with_copy: wgpu::BindGroup,
     composite_bg_no_copy: wgpu::BindGroup,
     fire_depth_bg: Mutex<Option<(wgpu::TextureView, wgpu::BindGroup)>>,
@@ -797,6 +799,40 @@ impl FireShading {
         };
 
         let (hdr_texture, hdr_view) = make_tex("Fire HDR Color", size);
+        let empty_hdr_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Fire Empty HDR 1x1"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &empty_hdr_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0u8; 8],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let empty_hdr_view = empty_hdr_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let half_size = ((size.0 / 2).max(1), (size.1 / 2).max(1));
         let (distort_texture, distort_view) = make_tex("Fire Distortion Half-Res", half_size);
 
@@ -875,10 +911,15 @@ impl FireShading {
             })
         };
 
-        let make_composite_bg = |label: &str, has_scene_copy: f32, has_distort: f32| {
+        let make_composite_bg = |label: &str,
+                                 has_scene_copy: f32,
+                                 bloom_strength: f32,
+                                 has_distort: f32,
+                                 src_view: &wgpu::TextureView,
+                                 bloom_view: &wgpu::TextureView| {
             let params = BloomPassParams {
                 texel: [1.0 / size.0 as f32, 1.0 / size.1 as f32, 1.0, 1.0],
-                extra: [has_scene_copy, 0.40, has_distort, 0.0],
+                extra: [has_scene_copy, bloom_strength, has_distort, 0.0],
             };
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -897,7 +938,7 @@ impl FireShading {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&hdr_view),
+                        resource: wgpu::BindingResource::TextureView(src_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -905,7 +946,7 @@ impl FireShading {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&bloom_views[0]),
+                        resource: wgpu::BindingResource::TextureView(bloom_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
@@ -1019,15 +1060,45 @@ impl FireShading {
             ),
         ];
 
-        let composite_bg_with_distort = make_composite_bg("Fire Composite BG (Distort)", 1.0, 1.0);
-        let composite_bg_with_copy = make_composite_bg("Fire Composite BG (Copy)", 1.0, 0.0);
-        let composite_bg_no_copy = make_composite_bg("Fire Composite BG", 0.0, 0.0);
+        let composite_bg_with_distort = make_composite_bg(
+            "Fire Composite BG (Distort)",
+            1.0,
+            0.40,
+            1.0,
+            &hdr_view,
+            &bloom_views[0],
+        );
+        let composite_bg_distort_only = make_composite_bg(
+            "Fire Composite BG (Distort Only)",
+            1.0,
+            0.0,
+            1.0,
+            &empty_hdr_view,
+            &empty_hdr_view,
+        );
+        let composite_bg_with_copy = make_composite_bg(
+            "Fire Composite BG (Copy)",
+            1.0,
+            0.40,
+            0.0,
+            &hdr_view,
+            &bloom_views[0],
+        );
+        let composite_bg_no_copy = make_composite_bg(
+            "Fire Composite BG",
+            0.0,
+            0.40,
+            0.0,
+            &hdr_view,
+            &bloom_views[0],
+        );
 
         self.targets = Some(FireTargets {
             size,
             scene_copy_format,
             _hdr_texture: hdr_texture,
             hdr_view,
+            _empty_hdr_texture: empty_hdr_texture,
             _distort_texture: distort_texture,
             distort_view,
             scene_copy_texture,
@@ -1037,6 +1108,7 @@ impl FireShading {
             down_bgs,
             up_bgs,
             composite_bg_with_distort,
+            composite_bg_distort_only,
             composite_bg_with_copy,
             composite_bg_no_copy,
             fire_depth_bg: Mutex::new(None),
@@ -1185,7 +1257,18 @@ impl FireShading {
             }
         }
         let has_fire_sprites = fire_first < fire_last;
-        if !has_fire_sprites && self.ember_count == 0 && self.distort_count == 0 {
+        let has_hdr_energy = has_fire_sprites || self.ember_count > 0;
+        let need_copy = needs_scene_copy(self.distort_count, self.encode_srgb);
+        let copy_src = color_texture.filter(|tex| {
+            need_copy
+                && tex.usage().contains(wgpu::TextureUsages::COPY_SRC)
+                && tex.format() == targets.scene_copy_format
+                && tex.width() == targets.size.0
+                && tex.height() == targets.size.1
+        });
+        let has_scene_copy = copy_src.is_some();
+        let use_distortion = has_scene_copy && self.distort_count > 0;
+        if !has_hdr_energy && !use_distortion {
             return;
         }
 
@@ -1247,7 +1330,7 @@ impl FireShading {
 
         let fire_depth_bg = self.fire_depth_bind_group(device, targets, depth_target);
 
-        {
+        if has_hdr_energy {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Fire HDR Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1324,16 +1407,6 @@ impl FireShading {
             }
         }
 
-        let need_copy = needs_scene_copy(self.distort_count, self.encode_srgb);
-        let copy_src = color_texture.filter(|tex| {
-            need_copy
-                && tex.usage().contains(wgpu::TextureUsages::COPY_SRC)
-                && tex.format() == targets.scene_copy_format
-                && tex.width() == targets.size.0
-                && tex.height() == targets.size.1
-        });
-        let has_scene_copy = copy_src.is_some();
-        let use_distortion = has_scene_copy && self.distort_count > 0;
         if let Some(src_tex) = copy_src {
             encoder.copy_texture_to_texture(
                 src_tex.as_image_copy(),
@@ -1396,40 +1469,43 @@ impl FireShading {
             pass.draw(0..3, 0..1);
         };
 
-        let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
-        run_post(
-            encoder,
-            "Fire Bloom Prefilter",
-            &self.prefilter_pipeline,
-            &targets.prefilter_bg,
-            &targets.bloom_views[0],
-            clear,
-        );
-        for level in 0..(BLOOM_LEVELS - 1) {
+        if has_hdr_energy {
+            let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
             run_post(
                 encoder,
-                "Fire Bloom Downsample",
-                &self.down_pipeline,
-                &targets.down_bgs[level],
-                &targets.bloom_views[level + 1],
+                "Fire Bloom Prefilter",
+                &self.prefilter_pipeline,
+                &targets.prefilter_bg,
+                &targets.bloom_views[0],
                 clear,
             );
-        }
-        for level in (0..(BLOOM_LEVELS - 1)).rev() {
-            run_post(
-                encoder,
-                "Fire Bloom Upsample",
-                &self.up_pipeline,
-                &targets.up_bgs[BLOOM_LEVELS - 2 - level],
-                &targets.bloom_views[level],
-                wgpu::LoadOp::Load,
-            );
+            for level in 0..(BLOOM_LEVELS - 1) {
+                run_post(
+                    encoder,
+                    "Fire Bloom Downsample",
+                    &self.down_pipeline,
+                    &targets.down_bgs[level],
+                    &targets.bloom_views[level + 1],
+                    clear,
+                );
+            }
+            for level in (0..(BLOOM_LEVELS - 1)).rev() {
+                run_post(
+                    encoder,
+                    "Fire Bloom Upsample",
+                    &self.up_pipeline,
+                    &targets.up_bgs[BLOOM_LEVELS - 2 - level],
+                    &targets.bloom_views[level],
+                    wgpu::LoadOp::Load,
+                );
+            }
         }
 
-        let composite_bg = match (has_scene_copy, use_distortion) {
-            (true, true) => &targets.composite_bg_with_distort,
-            (true, false) => &targets.composite_bg_with_copy,
-            (false, _) => &targets.composite_bg_no_copy,
+        let composite_bg = match (has_hdr_energy, has_scene_copy, use_distortion) {
+            (false, _, true) => &targets.composite_bg_distort_only,
+            (true, true, true) => &targets.composite_bg_with_distort,
+            (true, true, false) => &targets.composite_bg_with_copy,
+            _ => &targets.composite_bg_no_copy,
         };
         run_post(
             encoder,
@@ -2588,6 +2664,390 @@ mod tests {
         assert!(
             upper_energy > 5.0 && lower_energy < 1.0e-3,
             "params.w == 0.0 must preserve rising heat-haze plume above anchor (upper={upper_energy}, lower={lower_energy})"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ember_over_faint_fire_sprite_fringe_does_not_crush_to_dark_halo() {
+        use mandrake_view::billboard::{BILLBOARD_FLAG_FIRE_FLAME, BILLBOARD_FLAG_SCREEN_ALIGNED};
+
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let size = (64u32, 64u32);
+        let config = RenderPipelineConfig {
+            width: size.0,
+            height: size.1,
+            target_format: wgpu::TextureFormat::Rgba16Float,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+        let terrain = crate::TerrainRenderer::new(&device, &queue, &config);
+        let camera = mandrake_view::camera::Camera::default();
+        let scene = crate::SceneUniforms::from_camera(&camera, 1.0);
+        let center = camera.target;
+        terrain.update_uniforms(&queue, &scene);
+        let billboards = BillboardRenderer::new(&device, &queue, &config);
+        let faint_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 160, 40, 255]));
+        let atlas = crate::create_atlas_from_images(
+            &device,
+            &queue,
+            &billboards.texture_bind_group_layout,
+            &[faint_img],
+        );
+
+        let render_center = |with_faint_sprite: bool| -> [f32; 3] {
+            let mut fire = FireShading::new(&device, &config, &billboards);
+            fire.ensure_targets(&device, &queue, size, Some(config.target_format));
+            let embers = [FireEmber {
+                pos_size: [center[0], center[1], center[2], 1.8],
+                color_alpha: [2.6, 0.95, 0.16, 0.95],
+                velocity: [0.0, 0.0, 0.0, 1.0],
+            }];
+            fire.update(
+                &queue,
+                FireUniforms::new(1.0, camera.near, camera.far),
+                &embers,
+                &[],
+            );
+            let mut instances = Vec::new();
+            if with_faint_sprite {
+                let mut sprite = atlas
+                    .create_instance_with_world_size(0, center, [3.0, 3.0], false)
+                    .expect("frame 0");
+                sprite.flags |= BILLBOARD_FLAG_SCREEN_ALIGNED | BILLBOARD_FLAG_FIRE_FLAME;
+                sprite.anchor = [0.5, 0.5];
+                sprite.tint = [1.0, 1.0, 1.0, 0.03];
+                instances.push(sprite);
+            }
+            let inst_buf = if instances.is_empty() {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Empty Billboards"),
+                    size: core::mem::size_of::<BillboardInstance>() as u64,
+                    usage: wgpu::BufferUsages::VERTEX,
+                    mapped_at_creation: false,
+                })
+            } else {
+                BillboardRenderer::create_instance_buffer(&device, &instances)
+            };
+            let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Fringe Test Depth"),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let depth_view = depth_tex.create_view(&Default::default());
+            let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Fringe Test Color"),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: config.target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let color_view = color_tex.create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Fringe Test Clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        depth_slice: None,
+                        view: &color_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+            }
+            let order = SpritePassOrder {
+                reflections: 0..0,
+                sorted: 0..instances.len() as u32,
+                overlay: 0..0,
+                interface: Vec::new(),
+                keys: vec![0.0; instances.len()],
+                reflection_keys: Vec::new(),
+            };
+            fire.encode(
+                &device,
+                &mut encoder,
+                &color_view,
+                Some(&color_tex),
+                &depth_view,
+                &terrain.uniform_bind_group,
+                &inst_buf,
+                &instances,
+                &order,
+                |range, draw| draw(&atlas.bind_group, range),
+            );
+            queue.submit(std::iter::once(encoder.finish()));
+
+            let raw = read_texture_bytes(&device, &queue, &color_tex);
+            let idx = (((size.1 / 2) * size.0 + (size.0 / 2)) * 8) as usize;
+            [
+                f16_to_f32(u16::from_le_bytes([raw[idx], raw[idx + 1]])),
+                f16_to_f32(u16::from_le_bytes([raw[idx + 2], raw[idx + 3]])),
+                f16_to_f32(u16::from_le_bytes([raw[idx + 4], raw[idx + 5]])),
+            ]
+        };
+
+        let ember_only = render_center(false);
+        let ember_over_fringe = render_center(true);
+        assert!(
+            ember_over_fringe[0] > ember_only[0] * 0.85,
+            "ember over faint sprite fringe must stay bright (no dark cutout): fringe={ember_over_fringe:?} alone={ember_only:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn distortion_only_frame_skips_bloom_and_avoids_stale_fire_leak() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let size = (64u32, 64u32);
+        let config = RenderPipelineConfig {
+            width: size.0,
+            height: size.1,
+            target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+        let terrain = crate::TerrainRenderer::new(&device, &queue, &config);
+        let camera = mandrake_view::camera::Camera::default();
+        let scene = crate::SceneUniforms::from_camera(&camera, 1.0);
+        let center = camera.target;
+        terrain.update_uniforms(&queue, &scene);
+        let billboards = BillboardRenderer::new(&device, &queue, &config);
+        let mut fire = FireShading::new(&device, &config, &billboards);
+        fire.ensure_targets(&device, &queue, size, Some(config.target_format));
+
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Distort Skip Depth"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&Default::default());
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Distort Skip Color"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: config.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+        let dummy_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Distort Skip Empty Billboards"),
+            size: core::mem::size_of::<BillboardInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        });
+        let order = SpritePassOrder {
+            reflections: 0..0,
+            sorted: 0..0,
+            overlay: 0..0,
+            interface: Vec::new(),
+            keys: Vec::new(),
+            reflection_keys: Vec::new(),
+        };
+
+        let embers = [FireEmber {
+            pos_size: [center[0], center[1], center[2], 2.0],
+            color_alpha: [3.2, 1.2, 0.2, 0.95],
+            velocity: [0.0, 0.0, 0.0, 1.0],
+        }];
+        fire.update(
+            &queue,
+            FireUniforms::new(1.0, camera.near, camera.far),
+            &embers,
+            &[],
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Frame 1 Clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    depth_slice: None,
+                    view: &color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+        }
+        fire.encode(
+            &device,
+            &mut encoder,
+            &color_view,
+            Some(&color_tex),
+            &depth_view,
+            &terrain.uniform_bind_group,
+            &dummy_buf,
+            &[],
+            &order,
+            |_range, _draw| {},
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let bloom_after_frame1 = read_texture_bytes(
+            &device,
+            &queue,
+            &fire.targets.as_ref().unwrap()._bloom_textures[0],
+        );
+        assert!(
+            bloom_after_frame1.iter().any(|&b| b != 0),
+            "frame 1 ember must populate bloom mip 0"
+        );
+
+        let shockwave = [FireDistortion {
+            pos_radius: [center[0], center[1], center[2], 6.0],
+            params: [6.0, 5.0, 1.0, 0.45],
+        }];
+        fire.update(
+            &queue,
+            FireUniforms::new(1.2, camera.near, camera.far),
+            &[],
+            &shockwave,
+        );
+
+        let mut stripes = vec![0u8; (size.0 * size.1 * 4) as usize];
+        for y in 0..size.1 {
+            for x in 0..size.0 {
+                let idx = ((y * size.0 + x) * 4) as usize;
+                let v = if ((x / 4) + (y / 4)) % 2 == 0 {
+                    40u8
+                } else {
+                    140u8
+                };
+                stripes[idx] = v;
+                stripes[idx + 1] = v;
+                stripes[idx + 2] = v;
+                stripes[idx + 3] = 255;
+            }
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &color_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &stripes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size.0 * 4),
+                rows_per_image: Some(size.1),
+            },
+            wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        fire.encode(
+            &device,
+            &mut encoder,
+            &color_view,
+            Some(&color_tex),
+            &depth_view,
+            &terrain.uniform_bind_group,
+            &dummy_buf,
+            &[],
+            &order,
+            |_range, _draw| {},
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let bloom_after_frame2 = read_texture_bytes(
+            &device,
+            &queue,
+            &fire.targets.as_ref().unwrap()._bloom_textures[0],
+        );
+        assert_eq!(
+            bloom_after_frame1, bloom_after_frame2,
+            "distortion-only frame must skip Dual-Kawase bloom passes"
+        );
+
+        let warped = read_texture_bytes(&device, &queue, &color_tex);
+        let changed_pixels = warped
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(stripes.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a[0].abs_diff(b[0]) > 10)
+            .count();
+        assert!(
+            changed_pixels > 20,
+            "distortion-only frame must still warp background pixels (changed={changed_pixels})"
+        );
+        let max_channel = warped
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[0].max(px[1]).max(px[2]))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_channel <= 145,
+            "stale fire/bloom from frame 1 leaked into distortion-only frame 2 (max_channel={max_channel})"
         );
     }
 }

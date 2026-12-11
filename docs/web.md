@@ -42,8 +42,13 @@ cp scripts/web/client.html OUT/index.html && cp scripts/web/client.js OUT/
   - `start_game(words)` calls `mandrake_client::web::start`, which installs a panic hook and parses the
     words as the command line, then calls `crate::run`.
   - `set_audio_rate(rate)` and `mix_audio(out) -> bool` are the audio pump (see below).
-  - `net_player_name()`, `net_player_colors()` and `set_net_player(name, colors)` read and write the
-    `[net]` table of `mandrake.toml`, so the landing page and the game's player dialog share them.
+  - `net_player_name()`, `net_player_colors()` and `set_net_player(name, colors)` (plus
+    `tfl_net_player` / `set_tfl_net_player` in `mandrake_client::web`) read and write the `[net]`
+    and `[net.tfl]` tables of `mandrake.toml`, so the landing page and the game's player dialog
+    share them.
+  - `report.rs` and `mandrake_client::web::{report_context_json, last_recording_bytes,
+    notify_sim_stop}` expose opt-in redacted bug/crash report context and last-recording snapshots
+    to the page's `globalThis.m2Report` hook.
   - `client_version()`.
 - `film_replay.rs` and `film_bench.rs` hold a headless film replay (`film_replay::replay`,
   `film_plugins`, `order_tag_files`) shared by the native example and a wasm `FilmBench`. Use them
@@ -55,8 +60,10 @@ cp scripts/web/client.html OUT/index.html && cp scripts/web/client.js OUT/
 
 `crates/mandrake-client/src/web.rs` is the client's browser module (`#[cfg(target_arch = "wasm32")]`):
 `start`, `console` (the client's `println!`/`eprintln!` are redefined in `lib.rs` to log to the
-console), `net_player`, `set_net_player`, `Connecting` (a WebSocket join), and the return to the
-landing page when the game quits. Other `cfg(target_arch = "wasm32")` branches in the client:
+console), `net_player`, `set_net_player`, `tfl_net_player`, `set_tfl_net_player`, `site_origin`,
+`Connecting` (standard and metaserver WebSocket joins for Myth II and TFL), `net_ws::Socket`
+(chunking WebSocket writes at `MAX_WS_WRITE_CHUNK = 16_384` bytes), and the return to the landing
+page when the game quits. Other `cfg(target_arch = "wasm32")` branches in the client:
 
 - `clock.rs` uses `web-time`'s `Instant`, because `std::time` panics on wasm32.
 - `config_store.rs` stores each settings file as a `localStorage` entry named by its path under
@@ -95,18 +102,32 @@ The presets are plain client options:
 Both add `--water enhanced --water-maps 85tl`. The query string can override the defaults:
 `?play=MESH`, `?film=NAME`, `?menu`, `?args=...` (extra command-line words), `?mute`, `?own`.
 
-## Networking in the browser
+## Networking and metaserver in the browser
 
-A browser can't open TCP sockets. Instead:
+A browser can't open raw TCP sockets. Instead:
 
-- `mandrake_client::web::Connecting::start` wraps `m2Net` as an `mandrake_net::transport::ByteStream`, polled
-  once a frame. It then hands it to `mandrake_net::endpoint::Endpoint::join_over`, so from there the
-  protocol code is the native code.
-- The default address is the page's own host. Browsers join the dedicated server that serves the
-  page and do not host games.
+- **Direct dedicated-server games:** `mandrake_client::web::Connecting::start` / `start_as` wraps
+  `m2Net` (`net_ws::Socket`, which caps each WebSocket send frame to `MAX_WS_WRITE_CHUNK = 16_384`
+  bytes so large transfers stay well under proxy frame limits) as a
+  `mandrake_net::transport::ByteStream`, polled once a frame, and hands it to
+  `mandrake_net::endpoint::Endpoint::join_over_as`. From there the protocol code is identical to
+  native for both Myth II and TFL.
+- **Myth II and TFL metaserver client:** browsers connect to a metaserver through
+  `mandrake-ws-proxy`'s allowlist-only metaserver bridge (`[metaserver]` in `proxy.toml`, default
+  path `DEFAULT_WEB_METASERVER_PATH = "/metaserver-ws"`). `crates/mandrake-client/src/metaserver.rs`
+  maps login, room, and game targets from `WebOrigin` (`web::site_origin`) into WebSocket URLs:
+  - `web_bridge_login_url` → `<ws-origin>/metaserver-ws/login`
+  - `web_bridge_room_url` → `<ws-origin>/metaserver-ws/room/<id>`
+  - `web_bridge_game_url` → `<ws-origin>/metaserver-ws/game/<id>`
+
+  `Connecting::start_metaserver` / `start_metaserver_as` joins allowlisted metaserver games over
+  the bridge via `Endpoint::join_over_metaserver_as` (no 2-byte UDP greeting, preserving the
+  metaserver foundation-checksum check).
+- The default address is the page's own host. Browsers join games via the dedicated server or
+  metaserver bridge and do not host games directly.
 - `mandrake-ws-proxy` (in `mandrake-server`, see [server.md](server.md)) turns each WebSocket into a TCP
-  connection to `mandrake-server`. It answers keep-alive pings for the browser, so a background tab is
-  not dropped, and caps each direction's buffer.
+  connection to `mandrake-server` or an allowlisted metaserver endpoint. It answers keep-alive pings
+  for the browser, so a background tab is not dropped, and caps each direction's buffer.
 
 ## Serving
 

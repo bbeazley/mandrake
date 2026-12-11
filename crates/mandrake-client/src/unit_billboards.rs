@@ -9,7 +9,7 @@ use crate::object_sprites::{
 use crate::overlays::{
     object_overlay, object_selection_overlays, unit_overlay, unit_selection_overlays,
 };
-use crate::region_view::point_in_region;
+use crate::region_view::{SunCasterSink, point_in_region};
 use crate::scenery_billboards::{ObjectShadow, placed_shadow};
 use crate::shadowgen;
 use crate::sprite_manager::ClientSpriteManager;
@@ -262,6 +262,7 @@ pub(crate) fn generate_unit_billboards_into(
     proj_config: Option<&crate::lighting::projectiles::ProjectileLightingConfig>,
     mut shadow_cache: Option<&mut UnitShadowCache>,
     media_revision: u64,
+    mut sun_shadow_casters: Option<SunCasterSink<'_>>,
     instances: &mut Vec<BillboardInstance>,
     shadows: &mut Vec<ObjectShadow>,
 ) {
@@ -322,6 +323,18 @@ pub(crate) fn generate_unit_billboards_into(
                         m.definition_199,
                     );
                     tracked.insert(m.id, now);
+                }
+            }
+            if let Some(sink) = sun_shadow_casters.as_mut()
+                && sink.contains_xz(o.position)
+                && let Some(draw) = object_draw(o, &object_frame, &view_rows)
+                && let Some(mut own) = draw.own
+            {
+                if m.outer_ring && !draw.whole {
+                    own.tint[3] *= OUTER_RING_OPACITY;
+                }
+                if mandrake_render::is_sun_shadow_caster_billboard(&own) {
+                    sink.out.push(own);
                 }
             }
             continue;
@@ -432,6 +445,30 @@ pub(crate) fn generate_unit_billboards_into(
                 .sequence_has_velocity_aligned(object.collection, object.sequence)
                 || drawn_at_point(object, &object_frame))
         {
+            if let Some(sink) = sun_shadow_casters.as_mut()
+                && object.flags & media::OBJECT_FLAG_MEDIA_SURFACE == 0
+                && !seen.is_some_and(|v| !v.full)
+                && sink.contains_xz(object.position)
+            {
+                let start = sink.out.len();
+                crate::object_sprites::push_object_instances_with_rows(
+                    object,
+                    &object_frame,
+                    &view_rows,
+                    sink.out,
+                );
+                let mut write = start;
+                for read in start..sink.out.len() {
+                    let b = sink.out[read];
+                    if mandrake_render::is_sun_shadow_caster_billboard(&b) {
+                        if write != read {
+                            sink.out[write] = b;
+                        }
+                        write += 1;
+                    }
+                }
+                sink.out.truncate(write);
+            }
             continue;
         }
         let start = instances.len();

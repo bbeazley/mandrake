@@ -70,6 +70,17 @@ fn clip_to(r: Rect, clip: Rect) -> Rect {
     )
 }
 
+fn rank_badge_frame(rank: u16, count: i32) -> Option<i32> {
+    if (rank as i16) < 0 || count <= 0 {
+        return None;
+    }
+    if rank == SPECIAL_MAX_RANK {
+        Some(count - 1)
+    } else {
+        Some(i32::from(rank) % count)
+    }
+}
+
 pub fn draw_player(
     row: &PlayerRow,
     rect: Rect,
@@ -197,26 +208,21 @@ pub fn draw_player(
     let mut name_right = bar.right;
     if let (Some(rank), Some(nepi)) = (row.rank_icon, art.nepi) {
         let count = nepi.frames(RANK_SEQUENCE) * nepi.views(RANK_SEQUENCE).max(1);
-        if count > 0 {
-            let frame = if rank == SPECIAL_MAX_RANK {
-                count - 1
-            } else {
-                i32::from(rank).min(count - 1)
-            };
-            if let Some((badge, _)) = nepi.bitmap(RANK_SEQUENCE, -1, frame) {
-                let bx = bar.left + 2;
-                let by = bar.top + (bar.height() - badge.height) / 2;
-                copy_bitmap(
-                    bitmap,
-                    badge,
-                    nepi.palette(),
-                    bx,
-                    by,
-                    clip_to(bar, clip),
-                    text_transparency,
-                );
-                name_left = bar.left + badge.width + 4;
-            }
+        if let Some(frame) = rank_badge_frame(rank, count)
+            && let Some((badge, _)) = nepi.bitmap(RANK_SEQUENCE, -1, frame)
+        {
+            let bx = bar.left + 2;
+            let by = bar.top + (bar.height() - badge.height) / 2;
+            copy_bitmap(
+                bitmap,
+                badge,
+                nepi.palette(),
+                bx,
+                by,
+                clip_to(bar, clip),
+                text_transparency,
+            );
+            name_left = bar.left + badge.width + 4;
         }
     }
     if let (Some(nepi), Some(palette)) = (art.nepi, &palette) {
@@ -412,4 +418,22 @@ pub fn wrap_chat(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rank_badge_frame_handles_unranked_special_and_wrapping() {
+        assert_eq!(rank_badge_frame(0xffff, 16), None);
+        assert_eq!(rank_badge_frame(0x8000, 16), None);
+        assert_eq!(rank_badge_frame(0, 0), None);
+        assert_eq!(rank_badge_frame(0, 16), Some(0));
+        assert_eq!(rank_badge_frame(5, 16), Some(5));
+        assert_eq!(rank_badge_frame(SPECIAL_MAX_RANK, 16), Some(15));
+        assert_eq!(rank_badge_frame(16, 16), Some(0));
+        assert_eq!(rank_badge_frame(19, 16), Some(3));
+        assert_eq!(rank_badge_frame(799, 16), Some(799 % 16));
+    }
 }

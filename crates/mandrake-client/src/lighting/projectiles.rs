@@ -1,9 +1,10 @@
-use crate::conf::layered::{Layer, LayeredFile, parse_map_tables};
+#[cfg(test)]
+use crate::conf::presets::parse_preset_file;
+use crate::conf::presets::{ActivePlugin, PluginPresets, plugin_name_matches};
 use crate::controls::{Diagnostic, line_of};
 use crate::fog_config::Game;
-use crate::lighting::LightingLayer;
 use mandrake_common::FourCC;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -259,13 +260,17 @@ pub enum BlastLightResolution {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-struct RuleSet {
-    proj: BTreeMap<FourCC, ProjectileLightPatch>,
-    ligh: BTreeMap<FourCC, ProjectileLightPatch>,
+pub(crate) struct RuleSet {
+    pub(crate) proj: BTreeMap<FourCC, ProjectileLightPatch>,
+    pub(crate) ligh: BTreeMap<FourCC, ProjectileLightPatch>,
 }
 
 impl RuleSet {
-    fn apply_from(&mut self, other: &Self) {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.proj.is_empty() && self.ligh.is_empty()
+    }
+
+    pub(crate) fn apply_from(&mut self, other: &Self) {
         for (&tag, patch) in &other.proj {
             self.proj.entry(tag).or_default().apply(patch);
         }
@@ -276,27 +281,31 @@ impl RuleSet {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-struct GameRules {
-    myth2: RuleSet,
-    tfl: RuleSet,
+pub(crate) struct GameRules {
+    pub(crate) myth2: RuleSet,
+    pub(crate) tfl: RuleSet,
 }
 
 impl GameRules {
-    fn for_game(&self, game: Game) -> &RuleSet {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.myth2.is_empty() && self.tfl.is_empty()
+    }
+
+    pub(crate) fn for_game(&self, game: Game) -> &RuleSet {
         match game {
             Game::Tfl => &self.tfl,
             Game::Myth2 | Game::Myth3 => &self.myth2,
         }
     }
 
-    fn for_game_mut(&mut self, game: Game) -> &mut RuleSet {
+    pub(crate) fn for_game_mut(&mut self, game: Game) -> &mut RuleSet {
         match game {
             Game::Tfl => &mut self.tfl,
             Game::Myth2 | Game::Myth3 => &mut self.myth2,
         }
     }
 
-    fn apply_from(&mut self, other: &Self) {
+    pub(crate) fn apply_from(&mut self, other: &Self) {
         self.myth2.apply_from(&other.myth2);
         self.tfl.apply_from(&other.tfl);
     }
@@ -309,77 +318,11 @@ struct ParsedConfigFile {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SidecarRules {
-    plugins: Option<Vec<String>>,
-    rules: GameRules,
-    maps: BTreeMap<String, LightingLayer>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SidecarDiagnostics {
-    pub(crate) common: Vec<Diagnostic>,
-    pub(crate) map: Vec<Diagnostic>,
-    pub(crate) proj: Vec<Diagnostic>,
-}
-
-impl SidecarDiagnostics {
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.common.is_empty() && self.map.is_empty() && self.proj.is_empty()
-    }
-
-    pub(crate) fn for_maps(&self) -> Vec<Diagnostic> {
-        let mut out = Vec::with_capacity(self.common.len() + self.map.len());
-        out.extend(self.common.iter().cloned());
-        out.extend(self.map.iter().cloned());
-        out
-    }
-
-    pub(crate) fn for_projectiles(&self) -> Vec<Diagnostic> {
-        let mut out = Vec::with_capacity(self.common.len() + self.proj.len());
-        out.extend(self.common.iter().cloned());
-        out.extend(self.proj.iter().cloned());
-        out
-    }
-
-    fn extend(&mut self, other: Self) {
-        self.common.extend(other.common);
-        self.map.extend(other.map);
-        self.proj.extend(other.proj);
-    }
-}
-
-pub(crate) fn merge_sidecar_maps(sidecars: &[SidecarRules]) -> LayeredFile<LightingLayer> {
-    let mut merged = LayeredFile::<LightingLayer>::default();
-    for sidecar in sidecars {
-        for (key, layer) in &sidecar.maps {
-            merged.maps.entry(key.clone()).or_default().apply(layer);
-        }
-    }
-    merged
-}
-
-pub(crate) fn sidecar_config_dir(
-    conf: Option<&Path>,
-    used_path: Option<&Path>,
-    headless: bool,
-) -> Option<PathBuf> {
-    if headless {
-        conf.and_then(Path::parent).map(Path::to_path_buf)
-    } else {
-        used_path
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .or_else(crate::user_dirs::config_dir)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub struct ProjectileLightingConfig {
     shipped: ParsedConfigFile,
-    sidecars: Vec<SidecarRules>,
+    sidecars: Vec<GameRules>,
     user: ParsedConfigFile,
-    active_plugins: Vec<String>,
+    active_plugins: Vec<ActivePlugin>,
     baked: GameRules,
 }
 
@@ -421,16 +364,19 @@ impl ProjectileLightingConfig {
         let (user, diags) = parse_config_table(text, source);
         let mut cfg = Self::defaults();
         cfg.user = user;
-        cfg.active_plugins = active_plugins.to_vec();
+        cfg.active_plugins = active_plugins
+            .iter()
+            .map(|n| ActivePlugin::from_name(n.clone()))
+            .collect();
         cfg.rebake();
         (cfg, diags)
     }
 
-    pub fn load_native(
+    pub(crate) fn load_native_with_presets(
         conf: Option<&Path>,
         headless: bool,
-        plugins_dir: Option<&Path>,
-        active_plugins: &[String],
+        presets: &PluginPresets,
+        active_plugins: &[ActivePlugin],
     ) -> (Self, Option<PathBuf>, Vec<Diagnostic>) {
         let mut diags = Vec::new();
         let conf_path = crate::conf::to_read(conf, headless);
@@ -453,45 +399,23 @@ impl ProjectileLightingConfig {
             None => (ParsedConfigFile::default(), None),
         };
 
-        let config_dir = sidecar_config_dir(conf, used_path.as_deref(), headless);
-        let (sidecars, sidecar_diags) =
-            discover_sidecars(plugins_dir, config_dir.as_deref(), active_plugins);
-        diags.extend(sidecar_diags.for_projectiles());
-
         let mut cfg = Self::defaults();
-        cfg.sidecars = sidecars;
+        cfg.sidecars = presets.projectile_lighting.clone();
         cfg.user = user;
         cfg.active_plugins = active_plugins.to_vec();
         cfg.rebake();
         (cfg, used_path, diags)
     }
 
-    pub(crate) fn active_plugins(&self) -> &[String] {
+    pub(crate) fn active_plugins(&self) -> &[ActivePlugin] {
         &self.active_plugins
-    }
-
-    pub fn reload_from_user_toml(
-        &self,
-        full_toml: &str,
-        source: &str,
-        plugins_dir: Option<&Path>,
-        config_dir: Option<&Path>,
-    ) -> (Self, Vec<Diagnostic>) {
-        let (sidecars, sidecar_diags) =
-            discover_sidecars(plugins_dir, config_dir, &self.active_plugins);
-        self.reload_from_user_toml_with_sidecars(
-            full_toml,
-            source,
-            sidecars,
-            sidecar_diags.for_projectiles(),
-        )
     }
 
     pub(crate) fn reload_from_user_toml_with_sidecars(
         &self,
         full_toml: &str,
         source: &str,
-        sidecars: Vec<SidecarRules>,
+        sidecars: Vec<GameRules>,
         sidecar_diags: Vec<Diagnostic>,
     ) -> (Self, Vec<Diagnostic>) {
         let table_text = crate::conf::table_text(full_toml, &["projectile_lighting"]);
@@ -514,7 +438,7 @@ impl ProjectileLightingConfig {
         baked.apply_from(&self.shipped.base);
 
         for sidecar in &self.sidecars {
-            baked.apply_from(&sidecar.rules);
+            baked.apply_from(sidecar);
         }
 
         apply_active_plugins(&mut baked, &self.shipped.plugins, &self.active_plugins);
@@ -716,197 +640,17 @@ impl ProjectileLightingConfig {
     }
 }
 
-pub(crate) fn myth2_plugins_dir(archive: &Path) -> Option<PathBuf> {
-    archive
-        .parent()
-        .and_then(Path::parent)
-        .map(|g| g.join("plugins"))
-}
-
-pub(crate) fn tfl_plugins_dir(args: &crate::args::Args) -> PathBuf {
-    args.tfl_data
-        .clone()
-        .unwrap_or_else(crate::tfl_map::default_tfl_dir)
-        .join("plugins")
-}
-
-fn non_numeric_stem(name: &str) -> Option<&str> {
-    let trimmed = name.trim();
-    let (stem, ext) = trimmed.rsplit_once('.')?;
-    if stem.is_empty() || ext.is_empty() {
-        return None;
-    }
-    ext.chars().any(|c| c.is_ascii_alphabetic()).then_some(stem)
-}
-
-pub(crate) fn plugin_name_matches(rule_name: &str, active_name: &str) -> bool {
-    let rule = rule_name.trim();
-    let active = active_name.trim();
-    if rule.is_empty() || active.is_empty() {
-        return false;
-    }
-    if rule.eq_ignore_ascii_case(active) {
-        return true;
-    }
-    let rule_stem = non_numeric_stem(rule);
-    let active_stem = non_numeric_stem(active);
-    if let Some(rs) = rule_stem
-        && rs.eq_ignore_ascii_case(active)
-    {
-        return true;
-    }
-    if let Some(as_) = active_stem
-        && rule.eq_ignore_ascii_case(as_)
-    {
-        return true;
-    }
-    if let (Some(rs), Some(as_)) = (rule_stem, active_stem)
-        && rs.eq_ignore_ascii_case(as_)
-    {
-        return true;
-    }
-    false
-}
-
-fn sidecar_matches_active(sidecar: &SidecarRules, active_plugins: &[String]) -> bool {
-    match &sidecar.plugins {
-        None => true,
-        Some(list) => list
-            .iter()
-            .any(|rule| active_plugins.iter().any(|a| plugin_name_matches(rule, a))),
-    }
-}
-
 fn apply_active_plugins(
     target: &mut GameRules,
     plugins: &BTreeMap<String, GameRules>,
-    active_plugins: &[String],
+    active_plugins: &[ActivePlugin],
 ) {
     for active in active_plugins {
         for (rule_name, rules) in plugins {
-            if plugin_name_matches(rule_name, active) {
+            if plugin_name_matches(rule_name, &active.name) {
                 target.apply_from(rules);
             }
         }
-    }
-}
-
-pub(crate) fn discover_sidecars(
-    plugins_dir: Option<&Path>,
-    config_dir: Option<&Path>,
-    active_plugins: &[String],
-) -> (Vec<SidecarRules>, SidecarDiagnostics) {
-    let mut sidecars = Vec::new();
-    let mut diags = SidecarDiagnostics::default();
-    let mut loaded_paths: BTreeSet<PathBuf> = BTreeSet::new();
-
-    if let Some(dir) = plugins_dir {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            let mut files: Vec<(String, PathBuf)> = entries
-                .filter_map(Result::ok)
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-                .filter_map(|e| {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    let lower = name.to_ascii_lowercase();
-                    lower
-                        .ends_with(".lighting.toml")
-                        .then_some((lower, e.path()))
-                })
-                .collect();
-            files.sort_by(|a, b| a.0.cmp(&b.0));
-
-            for active in active_plugins {
-                let mut candidates = vec![format!(
-                    "{}.lighting.toml",
-                    active.trim().to_ascii_lowercase()
-                )];
-                if let Some(stem) = non_numeric_stem(active) {
-                    let stem_cand = format!("{}.lighting.toml", stem.to_ascii_lowercase());
-                    if !candidates.contains(&stem_cand) {
-                        candidates.push(stem_cand);
-                    }
-                }
-                for cand in candidates {
-                    for (lower, path) in &files {
-                        if *lower == cand && loaded_paths.insert(path.clone()) {
-                            load_sidecar_path(path, active_plugins, &mut sidecars, &mut diags);
-                        }
-                    }
-                }
-            }
-        }
-
-        scan_lighting_subdir(
-            &dir.join("lighting"),
-            active_plugins,
-            &mut loaded_paths,
-            &mut sidecars,
-            &mut diags,
-        );
-    }
-
-    if let Some(dir) = config_dir {
-        scan_lighting_subdir(
-            &dir.join("lighting"),
-            active_plugins,
-            &mut loaded_paths,
-            &mut sidecars,
-            &mut diags,
-        );
-    }
-
-    (sidecars, diags)
-}
-
-fn scan_lighting_subdir(
-    dir: &Path,
-    active_plugins: &[String],
-    loaded_paths: &mut BTreeSet<PathBuf>,
-    sidecars: &mut Vec<SidecarRules>,
-    diags: &mut SidecarDiagnostics,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<(String, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let lower = name.to_ascii_lowercase();
-            lower.ends_with(".toml").then_some((lower, e.path()))
-        })
-        .collect();
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    for (_, path) in files {
-        if loaded_paths.insert(path.clone()) {
-            load_sidecar_path(&path, active_plugins, sidecars, diags);
-        }
-    }
-}
-
-fn load_sidecar_path(
-    path: &Path,
-    active_plugins: &[String],
-    sidecars: &mut Vec<SidecarRules>,
-    diags: &mut SidecarDiagnostics,
-) {
-    let source = path.display().to_string();
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) => {
-            diags.common.push(Diagnostic {
-                source,
-                line: None,
-                message: format!("cannot read lighting sidecar: {e}"),
-            });
-            return;
-        }
-    };
-    let (sidecar, file_diags) = parse_sidecar_file(&text, &source);
-    diags.extend(file_diags);
-    if sidecar_matches_active(&sidecar, active_plugins) {
-        sidecars.push(sidecar);
     }
 }
 
@@ -987,214 +731,7 @@ fn parse_config_table(text: &str, source: &str) -> (ParsedConfigFile, Vec<Diagno
     (out, diags)
 }
 
-pub(crate) fn parse_sidecar_file(text: &str, source: &str) -> (SidecarRules, SidecarDiagnostics) {
-    let mut diags = SidecarDiagnostics::default();
-    let mut out = SidecarRules {
-        plugins: None,
-        rules: GameRules::default(),
-        maps: BTreeMap::new(),
-    };
-    let diag = |line: Option<usize>, message: String| Diagnostic {
-        source: source.to_owned(),
-        line,
-        message,
-    };
-    let doc = match toml_edit::Document::parse(text.to_owned()) {
-        Ok(doc) => doc,
-        Err(e) => {
-            diags.common.push(diag(
-                e.span().map(|r| line_of(text, r.start)),
-                format!("TOML syntax error: {}", e.message().trim()),
-            ));
-            return (out, diags);
-        }
-    };
-    let line = |table: &dyn toml_edit::TableLike, key: &str| {
-        table
-            .get_key_value(key)
-            .and_then(|(k, _)| k.span())
-            .map(|r| line_of(text, r.start))
-    };
-
-    let root = doc.as_table();
-    let mut default_game = Game::Myth2;
-    if let Some(game_item) = root.get("game") {
-        let at = line(root, "game");
-        match game_item.as_str().map(str::trim) {
-            Some(s)
-                if s.eq_ignore_ascii_case("myth2") || s.eq_ignore_ascii_case("soulblighter") =>
-            {
-                default_game = Game::Myth2;
-            }
-            Some(s) if s.eq_ignore_ascii_case("tfl") => {
-                default_game = Game::Tfl;
-            }
-            _ => diags
-                .common
-                .push(diag(at, "`game` must be \"myth2\" or \"tfl\"".to_owned())),
-        }
-    }
-
-    let mut plugin_list: Vec<String> = Vec::new();
-    let mut has_plugin_scope = false;
-    if let Some(item) = root.get("plugin") {
-        let at = line(root, "plugin");
-        match item.as_str().map(str::trim) {
-            Some(s) if !s.is_empty() => {
-                has_plugin_scope = true;
-                plugin_list.push(s.to_owned());
-            }
-            _ => diags
-                .common
-                .push(diag(at, "`plugin` must be a non-empty string".to_owned())),
-        }
-    }
-    if let Some(item) = root.get("plugins") {
-        let at = line(root, "plugins");
-        if let Some(arr) = item.as_array() {
-            has_plugin_scope = true;
-            for v in arr.iter() {
-                match v.as_str().map(str::trim) {
-                    Some(s) if !s.is_empty() => plugin_list.push(s.to_owned()),
-                    _ => diags.common.push(diag(
-                        at,
-                        "`plugins` entries must be non-empty strings".to_owned(),
-                    )),
-                }
-            }
-        } else {
-            diags
-                .common
-                .push(diag(at, "`plugins` must be an array of strings".to_owned()));
-        }
-    }
-    if has_plugin_scope {
-        out.plugins = Some(plugin_list);
-    }
-
-    let mut report_common = |at: Option<usize>, message: String| {
-        diags.common.push(diag(at, message));
-    };
-    let mut report_map = |at: Option<usize>, message: String| {
-        diags.map.push(diag(at, message));
-    };
-    let mut report_proj = |at: Option<usize>, message: String| {
-        diags.proj.push(diag(at, message));
-    };
-
-    for (key, item) in root.iter() {
-        if matches!(key, "game" | "plugin" | "plugins") {
-            continue;
-        }
-        let at = line(root, key);
-        match (key, item.as_table_like()) {
-            ("map", Some(tbl)) => {
-                parse_map_tables::<LightingLayer>(
-                    tbl,
-                    "map",
-                    default_game,
-                    &mut out.maps,
-                    &line,
-                    &mut report_map,
-                );
-            }
-            ("proj", Some(tbl)) => {
-                parse_tag_table(
-                    tbl,
-                    "[proj]",
-                    &mut out.rules.for_game_mut(default_game).proj,
-                    &line,
-                    &mut report_proj,
-                );
-            }
-            ("ligh", Some(tbl)) => {
-                parse_tag_table(
-                    tbl,
-                    "[ligh]",
-                    &mut out.rules.for_game_mut(default_game).ligh,
-                    &line,
-                    &mut report_proj,
-                );
-            }
-            ("tfl", Some(tbl)) => {
-                parse_sidecar_tfl_subtable(
-                    tbl,
-                    &mut out.rules.tfl,
-                    &mut out.maps,
-                    &line,
-                    &mut report_common,
-                    &mut report_map,
-                    &mut report_proj,
-                );
-            }
-            ("map", None) => {
-                report_map(at, "`map` must be a table".to_owned());
-            }
-            ("proj" | "ligh", None) => {
-                report_proj(at, format!("`{key}` must be a table"));
-            }
-            ("tfl", None) => {
-                report_common(at, "`tfl` must be a table".to_owned());
-            }
-            _ => report_common(
-                at,
-                format!(
-                    "unknown key `{key}` (expected plugin, plugins, game, [map.<tag>], \
-                     [tfl.map.<tag>], [proj.<tag>], [ligh.<tag>], [tfl.proj.<tag>] or \
-                     [tfl.ligh.<tag>])"
-                ),
-            ),
-        }
-    }
-    (out, diags)
-}
-
-fn parse_sidecar_tfl_subtable(
-    table: &dyn toml_edit::TableLike,
-    out_rules: &mut RuleSet,
-    out_maps: &mut BTreeMap<String, LightingLayer>,
-    line: &dyn Fn(&dyn toml_edit::TableLike, &str) -> Option<usize>,
-    report_common: &mut dyn FnMut(Option<usize>, String),
-    report_map: &mut dyn FnMut(Option<usize>, String),
-    report_proj: &mut dyn FnMut(Option<usize>, String),
-) {
-    for (key, item) in table.iter() {
-        let at = line(table, key);
-        match (key, item.as_table_like()) {
-            ("map", Some(tbl)) => {
-                parse_map_tables::<LightingLayer>(
-                    tbl,
-                    "tfl.map",
-                    Game::Tfl,
-                    out_maps,
-                    line,
-                    report_map,
-                );
-            }
-            ("proj", Some(tbl)) => {
-                parse_tag_table(tbl, "[tfl.proj]", &mut out_rules.proj, line, report_proj);
-            }
-            ("ligh", Some(tbl)) => {
-                parse_tag_table(tbl, "[tfl.ligh]", &mut out_rules.ligh, line, report_proj);
-            }
-            ("map", None) => {
-                report_map(at, "`tfl.map` must be a table".to_owned());
-            }
-            ("proj" | "ligh", None) => {
-                report_proj(at, format!("`tfl.{key}` must be a table"));
-            }
-            _ => report_common(
-                at,
-                format!(
-                    "unknown key `tfl.{key}` (expected [tfl.map.<tag>], [tfl.proj.<tag>] or \
-                     [tfl.ligh.<tag>])"
-                ),
-            ),
-        }
-    }
-}
-
-fn parse_game_rules_table(
+pub(crate) fn parse_game_rules_table(
     table: &dyn toml_edit::TableLike,
     prefix: &str,
     default_game: Game,
@@ -1287,7 +824,7 @@ fn parse_fourcc(tag: &str) -> Option<FourCC> {
     }
 }
 
-fn parse_tag_table(
+pub(crate) fn parse_tag_table(
     table: &dyn toml_edit::TableLike,
     section: &str,
     out: &mut BTreeMap<FourCC, ProjectileLightPatch>,
@@ -1369,16 +906,20 @@ fn parse_patch(
                 Ok(c) => patch.color = Some(c),
                 Err(msg) => report(at, format!("{title}: {msg}")),
             },
-            "radius" => match parse_number(item, key, |v| v >= 0.0, "above or equal to 0") {
-                Ok(v) => patch.radius = Some(v),
-                Err(msg) => report(at, format!("{title}: {msg}")),
-            },
-            "intensity" => match parse_number(item, key, f64::is_finite, "a finite number") {
-                Ok(v) => patch.intensity = Some(v),
-                Err(msg) => report(at, format!("{title}: {msg}")),
-            },
+            "radius" => {
+                match parse_number(item, key, |v| (0.0..=256.0).contains(&v), "from 0 to 256") {
+                    Ok(v) => patch.radius = Some(v),
+                    Err(msg) => report(at, format!("{title}: {msg}")),
+                }
+            }
+            "intensity" => {
+                match parse_number(item, key, |v| (-50.0..=50.0).contains(&v), "from -50 to 50") {
+                    Ok(v) => patch.intensity = Some(v),
+                    Err(msg) => report(at, format!("{title}: {msg}")),
+                }
+            }
             "daytime_intensity" => {
-                match parse_number(item, key, f64::is_finite, "a finite number") {
+                match parse_number(item, key, |v| (-50.0..=50.0).contains(&v), "from -50 to 50") {
                     Ok(v) => patch.daytime_intensity = Some(v),
                     Err(msg) => report(at, format!("{title}: {msg}")),
                 }
@@ -1410,14 +951,18 @@ fn parse_patch(
                 Ok(c) => patch.blast_color = Some(c),
                 Err(msg) => report(at, format!("{title}: {msg}")),
             },
-            "blast_radius" => match parse_number(item, key, |v| v >= 0.0, "above or equal to 0") {
-                Ok(v) => patch.blast_radius = Some(v),
-                Err(msg) => report(at, format!("{title}: {msg}")),
-            },
-            "blast_intensity" => match parse_number(item, key, f64::is_finite, "a finite number") {
-                Ok(v) => patch.blast_intensity = Some(v),
-                Err(msg) => report(at, format!("{title}: {msg}")),
-            },
+            "blast_radius" => {
+                match parse_number(item, key, |v| (0.0..=256.0).contains(&v), "from 0 to 256") {
+                    Ok(v) => patch.blast_radius = Some(v),
+                    Err(msg) => report(at, format!("{title}: {msg}")),
+                }
+            }
+            "blast_intensity" => {
+                match parse_number(item, key, |v| (-50.0..=50.0).contains(&v), "from -50 to 50") {
+                    Ok(v) => patch.blast_intensity = Some(v),
+                    Err(msg) => report(at, format!("{title}: {msg}")),
+                }
+            }
             "blast_lifetime" => match parse_number(item, key, |v| v > 0.0, "above 0") {
                 Ok(v) => patch.blast_lifetime = Some(v),
                 Err(msg) => report(at, format!("{title}: {msg}")),
@@ -1440,7 +985,7 @@ fn parse_patch(
                 None => report(at, format!("{title}: `blast_shockwave` must be a boolean")),
             },
             "shockwave_radius" => {
-                match parse_number(item, key, |v| v >= 0.0, "above or equal to 0") {
+                match parse_number(item, key, |v| (0.0..=256.0).contains(&v), "from 0 to 256") {
                     Ok(v) => patch.shockwave_radius = Some(v),
                     Err(msg) => report(at, format!("{title}: {msg}")),
                 }
@@ -1519,32 +1064,55 @@ color = [0.45, 0.85, 1.0]
 radius = 14.0
 intensity = 1.7
 "#;
-        let (parsed, diags) = parse_sidecar_file(combined, "combined.lighting.toml");
+        let (parsed, diags) = parse_preset_file(combined, "combined.lighting.toml");
         assert!(diags.is_empty(), "expected zero diagnostics, got {diags:?}");
+        assert_eq!(parsed.plugin_names, vec!["Combined Mod".to_owned()]);
         assert_eq!(
-            parsed.plugins.as_deref(),
-            Some(&["Combined Mod".to_owned()][..])
-        );
-        assert_eq!(
-            parsed.maps.get("mymp"),
-            Some(&LightingLayer {
+            parsed.lighting.maps.get("mymp"),
+            Some(&crate::lighting::LightingLayer {
                 darkness: Some(0.75),
                 ambient_color: Some([0.40, 0.50, 0.70]),
                 light_intensity: Some(0.85),
+                ..Default::default()
             })
         );
         assert_eq!(
-            parsed.maps.get("tfl.03di"),
-            Some(&LightingLayer {
+            parsed.lighting.maps.get("tfl.03di"),
+            Some(&crate::lighting::LightingLayer {
                 darkness: Some(0.60),
                 ambient_color: Some([0.50, 0.60, 0.80]),
                 light_intensity: Some(0.90),
+                ..Default::default()
             })
         );
-        assert!(parsed.rules.myth2.proj.contains_key(&FourCC(*b"cmpr")));
-        assert!(parsed.rules.myth2.ligh.contains_key(&FourCC(*b"cmlg")));
-        assert!(parsed.rules.tfl.proj.contains_key(&FourCC(*b"tcpr")));
-        assert!(parsed.rules.tfl.ligh.contains_key(&FourCC(*b"tclg")));
+        assert!(
+            parsed
+                .projectile_lighting
+                .myth2
+                .proj
+                .contains_key(&FourCC(*b"cmpr"))
+        );
+        assert!(
+            parsed
+                .projectile_lighting
+                .myth2
+                .ligh
+                .contains_key(&FourCC(*b"cmlg"))
+        );
+        assert!(
+            parsed
+                .projectile_lighting
+                .tfl
+                .proj
+                .contains_key(&FourCC(*b"tcpr"))
+        );
+        assert!(
+            parsed
+                .projectile_lighting
+                .tfl
+                .ligh
+                .contains_key(&FourCC(*b"tclg"))
+        );
 
         let tfl_default = r#"
 game = "tfl"
@@ -1552,10 +1120,10 @@ game = "tfl"
 darkness = 0.70
 ambient_color = [0.45, 0.55, 0.75]
 "#;
-        let (tfl_parsed, tfl_diags) = parse_sidecar_file(tfl_default, "tfl.lighting.toml");
+        let (tfl_parsed, tfl_diags) = parse_preset_file(tfl_default, "tfl.lighting.toml");
         assert!(tfl_diags.is_empty(), "{tfl_diags:?}");
-        assert!(tfl_parsed.maps.contains_key("tfl.ab12"));
-        assert!(!tfl_parsed.maps.contains_key("ab12"));
+        assert!(tfl_parsed.lighting.maps.contains_key("tfl.ab12"));
+        assert!(!tfl_parsed.lighting.maps.contains_key("ab12"));
 
         let invalid = r#"
 game = "myth3"
@@ -1583,7 +1151,7 @@ x = 1
 [proj.badp]
 radius = -2.0
 "#;
-        let (bad_parsed, bad_diags) = parse_sidecar_file(invalid, "bad.lighting.toml");
+        let (bad_parsed, bad_diags) = parse_preset_file(invalid, "bad.lighting.toml");
         assert!(
             bad_diags
                 .common
@@ -1604,74 +1172,76 @@ radius = -2.0
         );
         assert!(
             bad_diags
-                .map
+                .lighting
                 .iter()
                 .any(|d| d.message.contains("[map.toolong]"))
         );
         assert!(
             bad_diags
-                .map
+                .lighting
                 .iter()
                 .any(|d| d.message.contains("`ambient_color`"))
         );
         assert!(
             bad_diags
-                .map
+                .lighting
                 .iter()
                 .any(|d| d.message.contains("`light_intensity`"))
         );
         assert!(
             bad_diags
-                .map
+                .lighting
                 .iter()
                 .any(|d| d.message.contains("unknown key `bogus`"))
         );
         assert!(
             bad_diags
-                .map
+                .lighting
                 .iter()
                 .any(|d| d.message.contains("[tfl.map.ab]"))
         );
         assert!(
             bad_diags
-                .map
+                .lighting
                 .iter()
                 .any(|d| d.message.contains("[tfl.map.ok01]") && d.message.contains("`darkness`"))
         );
         assert!(
             bad_diags
-                .proj
+                .projectile_lighting
                 .iter()
                 .any(|d| d.message.contains("[proj.badp]"))
         );
         assert_eq!(
-            bad_parsed.maps.get("good"),
-            Some(&LightingLayer {
+            bad_parsed.lighting.maps.get("good"),
+            Some(&crate::lighting::LightingLayer {
                 darkness: Some(0.65),
                 ambient_color: None,
                 light_intensity: None,
+                ..Default::default()
             })
         );
         assert_eq!(
-            bad_parsed.maps.get("tfl.ok01"),
-            Some(&LightingLayer {
+            bad_parsed.lighting.maps.get("tfl.ok01"),
+            Some(&crate::lighting::LightingLayer {
                 darkness: None,
                 ambient_color: None,
                 light_intensity: Some(0.8),
+                ..Default::default()
             })
         );
 
         let non_table = "map = 42\n[tfl]\nmap = \"nope\"\n";
-        let (_, nt_diags) = parse_sidecar_file(non_table, "nt.lighting.toml");
+        let (_, nt_diags) = parse_preset_file(non_table, "nt.lighting.toml");
         assert!(
             nt_diags
-                .map
+                .lighting
                 .iter()
                 .any(|d| d.message.contains("`map` must be a table"))
         );
         assert!(
             nt_diags
-                .map
+                .lighting
                 .iter()
                 .any(|d| d.message.contains("`tfl.map` must be a table"))
         );
@@ -1685,5 +1255,32 @@ radius = -2.0
             2,
             "expected [projectile_lighting] to still reject map tables: {conf_diags:?}"
         );
+    }
+
+    #[test]
+    fn projectile_bounds_reject_out_of_range_and_accept_boundaries() {
+        let valid = r#"
+[proj.ok01]
+radius = 256.0
+intensity = 50.0
+daytime_intensity = -50.0
+blast_radius = 256.0
+blast_intensity = -50.0
+shockwave_radius = 256.0
+"#;
+        let (_, ok_diags) = parse_config_table(valid, "ok.toml");
+        assert!(ok_diags.is_empty(), "{ok_diags:?}");
+
+        let invalid = r#"
+[proj.bad1]
+radius = 256.1
+intensity = 50.1
+daytime_intensity = -50.1
+blast_radius = 300.0
+blast_intensity = 55.0
+shockwave_radius = 257.0
+"#;
+        let (_, bad_diags) = parse_config_table(invalid, "bad.toml");
+        assert_eq!(bad_diags.len(), 6, "{bad_diags:?}");
     }
 }

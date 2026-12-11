@@ -369,6 +369,13 @@ alternate_unit_selection = false
 # mesh tags overlap (both have 00tm). [fog.default] is both games'. TFL's meshes have no fog
 # density, so a TFL map is fogged only when a [fog.tfl.map.<mesh tag>] table names it or a --fog-*
 # flag is given.
+#
+# Plugin preset sidecar files (`plugins/<plugin>.preset.toml`, `plugins/<plugin>.lighting.toml`,
+# `plugins/presets/*.toml`, `plugins/lighting/*.toml`, `<config_dir>/presets/synced/*.toml`,
+# `<config_dir>/presets/*.toml`, and `<config_dir>/lighting/*.toml`) can also define `[fog]`,
+# `[fog.default]`, `[fog.map.<mesh tag>]`, and `[fog.tfl.map.<mesh tag>]`, layered between these
+# shipped defaults and your `mandrake.toml` (CLI flags still win over all layers), and re-applied
+# live when `mandrake.toml` reloads.
 # ---------------------------------------------------------------------------------------------
 [fog]
 
@@ -471,11 +478,22 @@ softness = 0.5
 # given. A lit TFL map has Myth II's point lights too: its flaming projectiles (the dwarves'
 # bottles, their bursts and flames) light the ground around them.
 #
-# Plugin sidecar files (`plugins/<plugin>.lighting.toml`, `plugins/lighting/*.toml` and
-# `<config_dir>/lighting/*.toml`) can also define per-map ambient lighting with `[map.<mesh tag>]`
-# (scoped by optional top-level `game = "myth2" | "tfl"`, default `"myth2"`) and
-# `[tfl.map.<mesh tag>]`, layered between these shipped defaults and your `mandrake.toml` (CLI
-# flags still win over all layers), and re-applied live when `mandrake.toml` reloads.
+# Plugin preset sidecar files (`plugins/<plugin>.preset.toml`, `plugins/<plugin>.lighting.toml`,
+# `plugins/presets/*.toml`, `plugins/lighting/*.toml`, `<config_dir>/presets/synced/*.toml`,
+# `<config_dir>/presets/*.toml`, and `<config_dir>/lighting/*.toml`) can define per-map ambient
+# lighting with `[lighting]`, `[lighting.default]`, `[lighting.map.<mesh tag>]`, and
+# `[lighting.tfl.map.<mesh tag>]` (plus legacy `[map.<mesh tag>]` / `[tfl.map.<mesh tag>]`
+# shorthand, scoped by optional top-level `game = "myth2" | "tfl"`, default `"myth2"`), layered
+# between these shipped defaults and your `mandrake.toml` (CLI flags still win over all layers),
+# and re-applied live when `mandrake.toml` reloads.
+#
+# Optional directional sun & cast shadows (in [lighting.default], [lighting.map.<mesh tag>], or
+# [lighting.tfl.map.<mesh tag>]; inactive unless sun_intensity > 0 or sun_shadow_strength > 0):
+#   sun_elevation = 25.0              # degrees above horizon, 3.0..=89.0 (lower = longer shadows)
+#   sun_azimuth = -134.3              # compass degrees, -360.0..=360.0 (same frame as water light)
+#   sun_color = [1.0, 0.85, 0.65]     # RGB [0.0..=1.0] directional sunlight tint
+#   sun_intensity = 0.0               # directional sunlight boost on lit surfaces, 0.0..=3.0
+#   sun_shadow_strength = 0.0         # cast shadow darkening factor, 0.0..=1.0
 # ---------------------------------------------------------------------------------------------
 [lighting]
 
@@ -545,13 +563,16 @@ light_intensity = 0.55
 # Keyed by 4-character `proj` or `ligh` tag ID, with separate tables for Myth II and TFL
 # (`[projectile_lighting.tfl.proj.<tag>]`, `[projectile_lighting.tfl.ligh.<tag>]`) and optional
 # per-plugin scoping (`[projectile_lighting.plugin."Plugin Name".proj.<tag>]`). Standalone
-# sidecar files are also discovered in `plugins/<plugin>.lighting.toml`, `plugins/lighting/*.toml`
-# and `<config_dir>/lighting/*.toml`, and may combine `[map.<mesh tag>]` / `[tfl.map.<mesh tag>]`
-# map ambient lighting with `[proj.<tag>]` / `[ligh.<tag>]` / `[tfl.proj.<tag>]` /
-# `[tfl.ligh.<tag>]` rules in a single file.
+# preset sidecar files are also discovered in `plugins/<plugin>.preset.toml`,
+# `plugins/<plugin>.lighting.toml`, `plugins/presets/*.toml`, `plugins/lighting/*.toml`,
+# `<config_dir>/presets/synced/*.toml`, `<config_dir>/presets/*.toml`, and
+# `<config_dir>/lighting/*.toml`, and may combine `[lighting]`, `[fog]`, `[water]`, and
+# `[projectile_lighting]` (or legacy `[map.*]` / `[proj.*]` / `[ligh.*]` / `[tfl.*]` shorthand)
+# in a single file.
 #
-# Precedence (lowest to highest): built-in heuristics, shipped base, active plugin sidecars,
-# shipped plugin overrides, user base, user plugin overrides. Set `enabled = false` to suppress
+# Precedence (lowest to highest): built-in heuristics, shipped base, synced presets
+# (`<config_dir>/presets/synced/`), plugin-bundled sidecars, user local sidecars, shipped plugin
+# overrides, user base, user plugin overrides. Set `enabled = false` to suppress
 # lighting and HDR glow (including heuristics) for a tag. Optional `daytime_intensity` overrides
 # the daytime bounce intensity (defaults to `intensity * 0.25`). `intensity`, `daytime_intensity`,
 # and `blast_intensity` accept any finite number: positive values emit light, `0` disables the
@@ -1138,6 +1159,13 @@ flicker = 0.35
 # transparent surface at the game's water height and wobble. It is drawn from the map's own data
 # (its colours, its heights, its water's wobble, its light colour) and these settings, except for
 # the generated wave pattern (wind waves, gusts, swash, glint points).
+#
+# Per-map tables use `[water.map.<mesh tag>]` for Myth II and `[water.tfl.map.<mesh tag>]` for
+# TFL. Plugin preset sidecar files (`plugins/<plugin>.preset.toml`, `plugins/<plugin>.lighting.toml`,
+# `plugins/presets/*.toml`, `plugins/lighting/*.toml`, `<config_dir>/presets/synced/*.toml`,
+# `<config_dir>/presets/*.toml`, and `<config_dir>/lighting/*.toml`) can also define `[water]`,
+# `[water.map.<mesh tag>]`, and `[water.tfl.map.<mesh tag>]`, layered between these shipped
+# defaults and your `mandrake.toml`.
 # ---------------------------------------------------------------------------------------------
 [water]
 

@@ -826,7 +826,11 @@ impl NewProjectileDef {
             countdown: p.countdown,
             countdown_delta: p.countdown_delta,
             shape_speed: p.shape_speed(),
-            sequence_0: p.sequences[0],
+            sequence_0: if p.collection.is_some() {
+                p.sequences[0]
+            } else {
+                -1
+            },
             class: p.class(),
             lightning: lightning_tag(p),
             word_54: p.word_54(),
@@ -897,12 +901,7 @@ pub fn new_projectile(
             format!("obje {obje_tag} not loaded"),
         )
     })?;
-    let collection = proj.collection.ok_or_else(|| {
-        Unmodelled::new(
-            draw_site::NEW_PROJECTILE_NO_COLLECTION,
-            format!("proj {tag} has no collection"),
-        )
-    })?;
+    let collection = proj.collection.unwrap_or(FourCC::new([0xff; 4]));
     let mut scale = i32::from(obje.scale);
     if obje.scale_delta > 0 {
         scale += (i32::from(w.rng().draw(draw_site::NEW_PROJECTILE_SCALE))
@@ -1275,7 +1274,11 @@ pub(crate) fn detonate_engine_record(
             proj.groups[0].is_some(),
             raw_at(0x5c) != [0; 4] && proj.projectile_5c.is_some(),
             raw_at(0x90),
-            proj.sequences[1],
+            if proj.collection.is_some() {
+                proj.sequences[1]
+            } else {
+                -1
+            },
             proj.collection,
             proj.damage.deals_damage(),
             proj.detonation_group,

@@ -240,8 +240,11 @@ impl PlayerInfoScreen {
             bmp.set_drawing_flags(item, 0, 0);
         }
         if let Some((item, bmp)) = dialog.control_mut(RANK_BADGE).and_then(|c| c.bitmap_mut()) {
-            let frame = rank_frame(self.nepi.as_ref(), info.caste_icon);
-            bmp.set_art(item, self.nepi.clone(), RANK_SEQUENCE, frame);
+            if let Some(frame) = rank_frame(self.nepi.as_ref(), info.caste_icon) {
+                bmp.set_art(item, self.nepi.clone(), RANK_SEQUENCE, frame);
+            } else {
+                bmp.set_art(item, None, RANK_SEQUENCE, 0);
+            }
             bmp.set_replacement_colors(item, None);
             bmp.set_drawing_flags(item, 0, 0);
         }
@@ -407,18 +410,21 @@ impl PlayerInfoScreen {
     }
 }
 
-fn rank_frame(nepi: Option<&Arc<InterfaceArt>>, caste_icon: u16) -> i32 {
+fn rank_frame(nepi: Option<&Arc<InterfaceArt>>, caste_icon: u16) -> Option<i32> {
+    if (caste_icon as i16) < 0 {
+        return None;
+    }
     let Some(art) = nepi else {
-        return i32::from(caste_icon);
+        return Some(i32::from(caste_icon));
     };
     let count = art.frames(RANK_SEQUENCE) * art.views(RANK_SEQUENCE).max(1);
     if count <= 0 {
-        return 0;
+        return None;
     }
     if caste_icon == SPECIAL_MAX_RANK {
-        count - 1
+        Some(count - 1)
     } else {
-        i32::from(caste_icon).min(count - 1)
+        Some(i32::from(caste_icon) % count)
     }
 }
 
@@ -449,5 +455,13 @@ mod tests {
         assert_eq!(bar_metrics(50, 100, 25), (128, 64));
         assert_eq!(bar_metrics(500, 100, 50), (256, 128));
         assert_eq!(bar_metrics(-10, 0, -5), (0, 0));
+    }
+
+    #[test]
+    fn rank_frame_rejects_negative_caste_icon() {
+        assert_eq!(rank_frame(None, 0xffff), None);
+        assert_eq!(rank_frame(None, 0x8000), None);
+        assert_eq!(rank_frame(None, 0), Some(0));
+        assert_eq!(rank_frame(None, SPECIAL_MAX_RANK), Some(800));
     }
 }

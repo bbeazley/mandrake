@@ -42,7 +42,11 @@ impl DetonateProjectile {
         Self {
             flags: p.flags,
             impact_frequency: p.impact_frequency,
-            stain_sequence: p.sequences[1],
+            stain_sequence: if p.collection.is_some() {
+                p.sequences[1]
+            } else {
+                -1
+            },
             collection: p.collection,
             damage: p.effective_damage(),
             raw_damage_flags: p.damage.flags,
@@ -2409,7 +2413,7 @@ impl Simulation {
         solid.clear();
         solid.extend(world.solid_views(std::iter::empty(), &self.combat.flight.dormant));
         world.solid_elsewhere = solid;
-        let shown_before = world.shown_monsters.len();
+        let seq_before = world.monster_creation_seq(v);
         let mut mv = world.movers.get_mut(v).and_then(Option::take);
         let r = {
             let mut rng = crate::engine_rng::EngineRng {
@@ -2426,12 +2430,9 @@ impl Simulation {
             };
             f(&mut hooks, mv.as_mut())
         };
-        if let Some(slot) = world.movers.get_mut(v)
-            && world.monsters[v].identifier != 0
-            && !world
-                .shown_monsters
-                .get(shown_before..)
-                .is_some_and(|s| s.contains(&v))
+        if world.monsters.get(v).is_some_and(|m| m.identifier != 0)
+            && world.monster_creation_seq(v) == seq_before
+            && let Some(slot) = world.movers.get_mut(v)
         {
             *slot = mv;
         }

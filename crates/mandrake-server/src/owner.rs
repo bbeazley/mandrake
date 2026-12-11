@@ -91,10 +91,10 @@ impl Owner {
         policy: &Policy,
         from: u8,
         ours: Ours,
-    ) {
+    ) -> bool {
         if !self.is(from) {
             warn!("lobby: player {from} isn't the owner: {ours:?} ignored");
-            return;
+            return false;
         }
         match ours {
             Ours::Description(raw) => match GameDescription::read(&raw)
@@ -114,7 +114,13 @@ impl Owner {
                         Ok(d)
                     }
                     PolicyKind::Myth2 => {
-                        check_description(game_dir, &d)?;
+                        let name = check_description_with_name(game_dir, &d)?;
+                        if !name.is_empty() {
+                            d.map_name = name;
+                        }
+                        if d.foundation_checksum == 0 {
+                            d.foundation_checksum = host.lobby().description().foundation_checksum;
+                        }
                         d.parameters.options |= HOST_OBSERVER;
                         Ok(d)
                     }
@@ -149,25 +155,31 @@ impl Owner {
                         d.parameters.max_players
                     );
                     host.set_options(d);
+                    true
                 }
                 Err(e) => {
                     warn!("lobby: the owner's description refused: {e}");
                     host.send_description_to(from);
+                    false
                 }
             },
-            Ours::Boot { id } => match u8::try_from(id) {
-                Ok(id) if id != 0 && id != from && host.topology().player(id).is_some() => {
-                    info!("lobby: the owner boots player {id}");
-                    host.boot(id);
+            Ours::Boot { id } => {
+                match u8::try_from(id) {
+                    Ok(id) if id != 0 && id != from && host.topology().player(id).is_some() => {
+                        info!("lobby: the owner boots player {id}");
+                        host.boot(id);
+                    }
+                    _ => warn!("lobby: the owner can't boot player {id}"),
                 }
-                _ => warn!("lobby: the owner can't boot player {id}"),
-            },
+                false
+            }
             Ours::Lock { locked } => {
                 info!(
                     "lobby: the owner {} the game",
                     if locked { "closes" } else { "opens" }
                 );
                 host.set_accepting(!locked);
+                true
             }
             Ours::Password(p) => {
                 let p = if p.is_empty() {
@@ -185,9 +197,17 @@ impl Owner {
                 );
                 self.password = Some(p.clone());
                 host.set_password(p);
+                true
             }
-            other => warn!("lobby: the owner's {other:?} ignored"),
+            other => {
+                warn!("lobby: the owner's {other:?} ignored");
+                false
+            }
         }
+    }
+
+    pub(crate) fn has_password(&self, policy: &Policy) -> bool {
+        !self.password(policy).is_empty()
     }
 
     fn password<'a>(&'a self, policy: &'a Policy) -> &'a [u8] {
@@ -195,7 +215,10 @@ impl Owner {
     }
 }
 
-pub fn check_description(game_dir: &Path, d: &GameDescription) -> Result<(), String> {
+pub(crate) fn check_description_with_name(
+    game_dir: &Path,
+    d: &GameDescription,
+) -> Result<Vec<u8>, String> {
     mandrake_net::lobby::check(d).map_err(|e| format!("{e:?}"))?;
     let mut plugins = d.plugins.clone();
     plugins.remove_gameplay_versions();
@@ -237,15 +260,48 @@ pub fn check_description(game_dir: &Path, d: &GameDescription) -> Result<(), Str
         ));
     }
     let mesh = FourCC::new(d.parameters.mesh);
-    let found = archives
-        .iter()
-        .flatten()
-        .any(|a| a.find_tag_by_id(FourCC::new(*b"mesh"), mesh).is_some());
-    if found {
-        Ok(())
+    let mut found_entry_name: Option<Vec<u8>> = None;
+    let mut found_tag_name: Option<Vec<u8>> = None;
+    for archive in archives.iter().rev().flatten() {
+        if found_entry_name.is_none()
+            && let Some(entry) = archive.entry_tags().iter().find(|e| e.tag_id == mesh)
+        {
+            let name = entry_display_name(entry);
+            if !name.is_empty() {
+                found_entry_name = Some(name);
+            }
+        }
+        if found_tag_name.is_none()
+            && let Some(tag) = archive.find_tag_by_id(FourCC::new(*b"mesh"), mesh)
+        {
+            found_tag_name = Some(until_nul_capped(tag.name.as_bytes(), 63));
+        }
+    }
+    if found_tag_name.is_some() {
+        Ok(found_entry_name.or(found_tag_name).unwrap_or_default())
     } else {
         Err(format!("the map {mesh} isn't on the server"))
     }
+}
+
+pub fn check_description(game_dir: &Path, d: &GameDescription) -> Result<(), String> {
+    check_description_with_name(game_dir, d).map(|_| ())
+}
+
+fn entry_display_name(entry: &mandrake_tag::SBEntryTag) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(&entry.display_name);
+    buf.extend_from_slice(&entry.description);
+    until_nul_capped(&buf, 63)
+}
+
+fn until_nul_capped(bytes: &[u8], max_len: usize) -> Vec<u8> {
+    let end = bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(bytes.len())
+        .min(max_len);
+    bytes[..end].to_vec()
 }
 
 #[cfg(test)]

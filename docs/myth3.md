@@ -201,6 +201,9 @@ Each 1/30 s tick runs these stages in fixed order:
 | `combat/` | `attacks`, `ballistics`, `damage`, `targeting`, `M3Explosion`, `TeamCombatStats` |
 | `fire` | `FireState`, `update_fire` |
 | `map_actions/` | `MapActionRuntime` split across `ambient` (`chic`, `deer`, `soar`), `behaviors`, `control`, `lifecycle`, `params`, `queries`, `tactics`, `world` |
+| `net_game` | Deterministic lockstep network game state (`NetGame`, `NetGate`, `CommandQueue`, `OutOfSync`, `M3ChatEvent`, `M3SketchEvent`) |
+| `scoring/` | All 14 Myth III multiplayer scoring modes (`modes.rs`), team setup (`team_setup.rs`), live rankings (`ranking.rs`), and pre-game unit trading (`unit_trading.rs`) |
+| `sniffing`, `statistics` | Tutorial input sniffing and per-player/team statistics |
 | `snapshot` | `M3SimSnapshot`, per-entity snapshots (including `M3FireCellSnapshot`), `M3CarnageReport`, `M3GameOutcome`, `M3SoundEvent`, `M3NarrationEvent`, `M3FadeState`, `M3CameraHint` |
 
 ## Rendering: `mandrake-view::m3` and `mandrake-m3-render`
@@ -227,6 +230,7 @@ and `mandrake-ballistic`) while reusing `mandrake-render`'s `TerrainRenderer`, `
 |---|---|---|
 | `M3ModelRenderer`, `M3GpuStaticPart`, `M3ModelUniforms`, `M3LightUniforms` | `m3_model.wgsl` | Skinned and static 3D `skmd` models with global directional + local point lighting |
 | `M3ShadowMapRenderer`, `M3ShadowMapUniforms` | `m3_shadow_map.wgsl`, `m3_shadow_recv.wgsl` | Directional sun shadow map pass (`vs_opaque`/`vs_main`) and terrain shadow receiver pass |
+| `M3PointShadowRenderer`, `M3PointShadowSlotDraws` | `m3_point_shadow_depth.wgsl` | 4-face local point-light shadow atlas for Myth III dynamic point lights (`--lighting on`) |
 | `M3DetailRenderer`, `M3DetailTextures`, `M3DetailUniforms` | `m3_detail.wgsl` | Multi-layer terrain detail texture splatting (`fs_m3_detail`) |
 | `M3WaterRenderer`, `M3WaterUniforms`, `M3WaterVertex` | `m3_water.wgsl` | Multi-layer scrolling/wobbling water surface |
 | `M3EnhancedFireRenderer`, `EnhancedFireKind`, `GroundFireCardInstance`, `FireVolumeInstance`, `FireSparkInstance` | `m3_fire_ground.wgsl`, `m3_fire_volume.wgsl`, `m3_fire_sparks.wgsl`, `m3_fire_post.wgsl` | Opt-in `--fire enhanced` HDR fire and explosions: ground fire cards from `M3FireCellSnapshot`, volumetric flames/fireballs/explosions/smoke/magic blasts, sparks, and 4-level bloom composite |
@@ -249,25 +253,35 @@ and `mandrake-ballistic`) while reusing `mandrake-render`'s `TerrainRenderer`, `
 - **Dialogs (`mandrake_dialogs::m3::M3Dialogs`):** Implements `mandrake_session::FrontEnd` on a
   `1600x1200` canvas (`CANVAS`), rendering Myth III's `diba`/`bina`/`ditl` dialogs and `jpeg`
   backdrops across `main_menu`, `new_game`, `briefing`, `postgame`, `films`, `saved_games`,
-  `overlays`, and `modals`. Shift+Ctrl+click on New Game unlocks all and secret missions.
+  `overlays`, `modals`, and multiplayer (`net`, `lobby`, `options`, `unit_trading`). Shift+Ctrl+click
+  on New Game unlocks all and secret missions.
+- **Multiplayer & dedicated server:** Myth III deterministic lockstep multiplayer runs over
+  `mandrake_net::m3` + `mandrake_m3_sim::{net_game, scoring}` across all 14 scoring modes with
+  pre-game unit trading (`scoring/unit_trading.rs`), driven in the client by `m3/net.rs` and
+  `m3_menu_net.rs`, and hosted headlessly by `mandrake-server` (`game_kind = "myth3"`,
+  `mandrake_server::m3_game`).
 - **Client game switch (`tfl_game::chosen_game`, `lib.rs`):** `--game myth3` (or `[game] game =
   "myth3"`), `--m3-data <dir>`, or `--archive .../tags/small.tag` routes startup directly into
   `m3::shell::run_m3` (`crates/mandrake-client/src/m3/shell.rs`).
 - **Client Myth III modules (`crates/mandrake-client/src/`):**
   - `m3/shell.rs` (`run_m3`, `run_m3_menu_window`, `run_m3_window`),
   - `m3/game_scene.rs` (`M3WindowApp`, implements `GameScene` inside the shared `Shell`),
-  - `m3/input.rs` (keyboard/mouse routing) and `m3/headless.rs` (headless screenshots & video capture),
+  - `m3/input.rs` (keyboard/mouse routing), `m3/net.rs` (multiplayer endpoint & lockstep),
+    `m3/replay_theater.rs` (`F10` Film Theater replay HUD), and `m3/headless.rs` (headless
+    screenshots & video capture),
   - `m3/scene.rs` (+ `scene/{assets,collect,passes,types}.rs`: map load, tick/interpolation loop,
     camera, render pass orchestration),
   - `m3/map.rs` (`M3Map`), `m3/skmd.rs` (skeletal mesh cache), `m3/textures.rs` (`txst`/`spri` GPU
     textures), `m3/effects.rs` (+ `effects/{dynamic,grsp,markers,projectiles,weather}.rs`),
-    `m3/enhanced_fire.rs` (`--fire enhanced` collection from `M3FireCellSnapshot`, LPGR, and
-    contrails), `m3/ragdoll.rs` (+ `ragdoll/{gibs,terrain}.rs`), `m3/picking.rs` (3D unit/ground
+    `m3/enhanced_fire/` (`mod.rs`, `contrail.rs`, `ground_fire.rs`, `lpgr.rs`, `warlock.rs`:
+    `--fire enhanced` collection from `M3FireCellSnapshot`, LPGR, and contrails),
+    `m3/ragdoll.rs` (+ `ragdoll/{gibs,terrain}.rs`), `m3/picking.rs` (3D unit/ground
     picking), `m3/hud_sync.rs`, `m3/recording.rs` (live film recording & saved-game restore),
   - `m3_hud/` (`mod.rs`, `bitmaps.rs`, `gpu.rs`, `minimap.rs`, `strings.rs`: in-game bars, overhead
     map with drawing pen/eraser, unit sets, event banners, subtitles, screen fades),
-  - `m3_menu.rs` (menu bridge between `Session`, `M3Dialogs`, `InterfacePresenter`, `M3MenuSound`,
-    and pure-Rust QuickTime `.mov` cutscenes via `mandrake-mov`),
+  - `m3_menu.rs` and `m3_menu_net.rs` (menu bridge between `Session`, `M3Dialogs`,
+    `InterfacePresenter`, `M3MenuSound`, multiplayer lobby/unit trading, and pure-Rust QuickTime
+    `.mov` cutscenes via `mandrake-mov`),
   - `m3_audio.rs` (3D/ambient level audio over `SharedAudio` with `resolve_reverb_preset` auto EAX
     reverb, plus `M3MenuSound` and MP3 decoding of `movies/*.mp3` via
     `mandrake_audio::decode_mp3_file`).
@@ -280,11 +294,19 @@ editor (`mandrake-ballistic [--m3-data DIR] [--plugin FILE.tag]`):
 - **Shared 3D renderer:** reuses `mandrake-m3-render` (`M3ModelRenderer`, `M3DetailRenderer`,
   `M3WaterRenderer`, `M3ShadowMapRenderer`, `skmd_assets`, `textures`) inside `viewport.rs` and
   `scene.rs` with live `GLLI` global lighting preview and 3D picking (`picking.rs`, `camera.rs`).
-- **Workspace & editors:** `app/` (`mod.rs`, `chrome.rs`, `workspace.rs`, `editors.rs`, `modals.rs`,
-  `mesh_modals.rs`, `project_ops.rs`), interactive terrain height/passability/texture painting
-  (`mesh_edit.rs`, `mesh_editor.rs`, `mesh_header_editor.rs`), marker & map-action editing
-  (`map_script.rs`, `overlays.rs`), tag/asset & `txst` texture-stack editors (`tag_editors.rs`,
-  `txst_editor.rs`), map image importers (`importers.rs`), and undo/redo (`undo.rs`).
+- **Terrain, Colormap Painting & Lightmap Baking:** interactive terrain height, passability, and
+  texture editing (`mesh_edit.rs`, `mesh_editor.rs`, `mesh_header_editor.rs`), direct tile-based
+  **Colormap Painting** (`colormap_paint.rs`: `ColormapCanvas`, `ColormapBrushSettings`,
+  `ColormapBrushMode`, `DirtyTilePatch`), and **GLLI Lightmap Baking** (`lightmap_bake.rs`:
+  `GlliLightmapBaker`, `LightmapBakeOptions`, `BakedLightmap`, `collect_scenery_shadow_casters`,
+  `collect_baked_local_lights`).
+- **Gameplay Tag Editors, Map Linter & Scripting:** dedicated **Gameplay Tag Editors**
+  (`gameplay_editors.rs`: `UnitEditorState`, `MonsterEditorState`, `ProjectileEditorState`,
+  `ProjectileGroupEditorState`, `LpgrEditorState`, `SceneryEditorState` with coalesced
+  `TagEditUndo`), **Map Linter** (`map_linter.rs`: `lint_mesh`, `LintReport`, `LintSeverity`,
+  `LintCategory`, `render_linter_panel`), marker & map-action editing (`map_script.rs`,
+  `overlays.rs`), asset & `txst` texture-stack editors (`tag_editors.rs`, `txst_editor.rs`), map
+  image importers (`importers.rs`), and undo/redo (`undo.rs`).
 - **Packaging & playtesting:** writes loose tags and builds distributable `.tag` plugins via
   `mandrake_tag::m3::writer` (`project.rs`), and launches `mandrake --game myth3` directly for
   playtesting (`launch.rs`, using `mandrake_common::desktop`).
@@ -304,7 +326,7 @@ cargo test -p mandrake-session m3::
 cargo test -p mandrake-dialogs m3::
 ```
 
-- `mandrake-m3-render`'s tests validate all twelve `m3_*.wgsl` shaders with `naga` (no GPU needed).
+- `mandrake-m3-render`'s tests validate all thirteen `m3_*.wgsl` shaders with `naga` (no GPU needed).
 - `mandrake-m3-sim`'s integration tests are one binary, `crates/mandrake-m3-sim/tests/all/main.rs`;
   any new file in `tests/all/` runs only when listed there with a `mod` line.
 

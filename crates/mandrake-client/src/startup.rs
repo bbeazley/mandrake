@@ -107,6 +107,7 @@ pub(crate) struct Startup {
     pub(crate) replay_recording: Option<Recording>,
     pub(crate) restore: Option<SavedGameStart>,
     pub(crate) film_plugin_names: Vec<String>,
+    pub(crate) film_active_plugins: Vec<crate::conf::presets::ActivePlugin>,
     pub(crate) film_names: Vec<(mandrake_session::Text, mandrake_session::Text)>,
     pub(crate) initial_camera: Camera,
     pub(crate) start_state: Option<camera_control::ObserverState>,
@@ -462,6 +463,27 @@ fn start_level_of(
         &enhancement_selection,
         want_detail || want_hd_sprites,
     );
+    let plugins_dir = crate::conf::presets::myth2_plugins_dir(&args.archive);
+    let film_plugin_hints: Vec<crate::conf::presets::ActivePlugin> = replay_recording
+        .as_ref()
+        .map(|r| {
+            r.header
+                .active_plugins
+                .iter()
+                .map(|p| {
+                    crate::conf::presets::ActivePlugin::new(
+                        p.name.clone(),
+                        (p.checksum != u32::MAX).then_some(p.checksum),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let film_active_plugins = crate::conf::presets::resolve_active_plugins_with_hints(
+        &film_plugin_names,
+        plugins_dir.as_deref(),
+        &film_plugin_hints,
+    );
     let film_plugins: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
     let mesh_query = match &replay_recording {
         Some(r) => {
@@ -670,7 +692,7 @@ fn start_level_of(
     );
     check_cancelled(progress)?;
     {
-        let opened = scenery::open_engine_tag_files(&args.archive, &film_plugins, metaserver);
+        let opened = std::mem::take(&mut game.opened_archives);
         let archives: Vec<&TagArchive> = if opened.is_empty() {
             large_archive
                 .iter()
@@ -765,6 +787,7 @@ fn start_level_of(
         replay_recording,
         restore,
         film_plugin_names,
+        film_active_plugins,
         film_names,
         initial_camera,
         start_state,

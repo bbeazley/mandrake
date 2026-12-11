@@ -152,7 +152,7 @@ impl TflAmbientPulseState {
                 live.push((slot, id, def, flags & 1 != 0));
             }
         }
-        if self.last_tick.is_some_and(|prev| tick > prev) {
+        if self.last_tick.is_some_and(|prev| tick == prev + 1) {
             for &(slot, id, def) in &self.tracked_projectiles {
                 let still_live = live.iter().any(|&(s, i, _, _)| s == slot && i == id);
                 if !still_live
@@ -216,6 +216,12 @@ impl TflAmbientPulseState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct TflReloadResult {
+    pub(super) any_changed: bool,
+    pub(super) water_light_changed: Option<Option<[f32; 3]>>,
+}
+
 pub(crate) struct TflLook {
     pub(super) view: ViewSettings,
     pub(super) fog: Option<crate::fog::MapFog>,
@@ -226,6 +232,7 @@ pub(crate) struct TflLook {
     pub(super) lighting_reload: Option<crate::lighting::LightingReload>,
     pub(super) detail: Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>>,
     pub(super) water: Option<mandrake_view::water::WaterSettings>,
+    pub(super) water_explicit_light: bool,
     pub(super) fog_seconds_override: Option<f32>,
     pub(super) point_shadows: bool,
     pub(super) ambient_pulse: TflAmbientPulseState,
@@ -255,24 +262,49 @@ impl TflLook {
             eprintln!("tfl: {warning}");
         }
         let extras = view.extras;
+        let plugins_dir = crate::conf::presets::tfl_plugins_dir(args);
+        let mut active_plugins =
+            crate::conf::presets::resolve_active_plugins(&args.plugin, Some(&plugins_dir));
+        if let Some(loaded) = &map.active_plugin {
+            let already_listed = active_plugins.iter().any(|existing| {
+                (loaded.checksum.is_some() && existing.checksum == loaded.checksum)
+                    || crate::conf::presets::plugin_name_matches(&existing.name, &loaded.name)
+            });
+            if !already_listed {
+                active_plugins.push(loaded.clone());
+            }
+        }
+        let presets = crate::conf::presets::discover_for_run(
+            mandrake_tag::tfl::Game::Tfl,
+            args.conf.as_deref(),
+            headless,
+            Some(&plugins_dir),
+            &active_plugins,
+        );
+        presets.log_diagnostics();
         let fog = extras
             .fog
             .then(|| {
                 if headless {
-                    crate::fog::MapFog::at_map_load_headless(args, &map.mesh)
+                    crate::fog::MapFog::at_map_load_headless_with_presets(
+                        mandrake_tag::tfl::Game::Tfl,
+                        args,
+                        &map.mesh,
+                        &presets,
+                    )
                 } else {
-                    crate::fog::MapFog::at_map_load(args, &map.mesh)
+                    crate::fog::MapFog::at_map_load_with_presets(
+                        mandrake_tag::tfl::Game::Tfl,
+                        args,
+                        &map.mesh,
+                        &presets,
+                    )
                 }
             })
             .filter(crate::fog::MapFog::has_height_fog);
-        let plugins_dir = crate::lighting::projectiles::tfl_plugins_dir(args);
         let lighting = extras.lighting.then(|| {
-            let (config, _, diagnostics) = crate::lighting::load_native_with_plugins(
-                args.conf.as_deref(),
-                headless,
-                Some(&plugins_dir),
-                &args.plugin,
-            );
+            let (config, _, diagnostics) =
+                crate::lighting::load_native_with_presets(args.conf.as_deref(), headless, &presets);
             for d in &diagnostics {
                 eprintln!("lighting: {d}");
             }
@@ -295,30 +327,57 @@ impl TflLook {
             view.reflection_soft_edge,
         );
         let lighting_reload = lighting.filter(|_| !headless).and_then(|_| {
-            crate::lighting::LightingReload::for_tfl(args, map.mesh.mesh_id.as_str())
+            crate::lighting::LightingReload::for_tfl_with_active_plugins(
+                args,
+                map.mesh.mesh_id.as_str(),
+                plugins_dir.clone(),
+                active_plugins.clone(),
+            )
         });
-        let fog_reload = fog
-            .as_ref()
-            .filter(|_| !headless)
-            .and_then(|f| crate::fog::FogReload::at_map_load(args, &map.mesh, f));
+        let fog_reload = fog.as_ref().filter(|_| !headless).and_then(|f| {
+            crate::fog::FogReload::at_map_load_with_active_plugins(
+                mandrake_tag::tfl::Game::Tfl,
+                args,
+                &map.mesh,
+                f,
+                Some(plugins_dir),
+                active_plugins.clone(),
+            )
+        });
         let detail = view
             .detail_textures
             .then(|| tfl_landscape_detail(args, map))
             .flatten();
         let mesh_id = map.mesh.mesh_id.as_str();
+        let mut water_explicit_light = false;
         let water = view
-            .water_on(mesh_id)
-            .then(|| crate::water_config::load(args.conf.as_deref(), headless, mesh_id));
+            .water_on_with_presets(mandrake_tag::tfl::Game::Tfl, mesh_id, &presets.water)
+            .then(|| {
+                let mut settings = crate::water_config::load_with_presets(
+                    args.conf.as_deref(),
+                    headless,
+                    mandrake_tag::tfl::Game::Tfl,
+                    mesh_id,
+                    &presets.water,
+                );
+                water_explicit_light = settings.light_direction.is_some();
+                crate::water_config::align_with_sun(
+                    &mut settings,
+                    lighting.as_ref().and_then(|l| l.sun),
+                );
+                settings
+            });
         let projectile_lighting = if extras.lighting
             || view.fire == crate::args::Fire::Enhanced
             || args.conf.is_some()
         {
-            let (cfg, _, diags) = crate::lighting::ProjectileLightingConfig::load_native(
-                args.conf.as_deref(),
-                headless,
-                Some(&plugins_dir),
-                &args.plugin,
-            );
+            let (cfg, _, diags) =
+                crate::lighting::ProjectileLightingConfig::load_native_with_presets(
+                    args.conf.as_deref(),
+                    headless,
+                    &presets,
+                    &active_plugins,
+                );
             for d in &diags {
                 eprintln!("projectile_lighting: {d}");
             }
@@ -337,22 +396,43 @@ impl TflLook {
             lighting_reload,
             detail,
             water,
+            water_explicit_light,
             fog_seconds_override: None,
             point_shadows,
             ambient_pulse: TflAmbientPulseState::default(),
         }
     }
 
-    pub(super) fn poll_reloads(&mut self) {
-        if let (Some(reload), Some(fog)) = (self.fog_reload.as_mut(), self.fog.as_mut()) {
-            reload.poll(fog);
+    pub(super) fn poll_reloads(&mut self) -> TflReloadResult {
+        let mut out = TflReloadResult::default();
+        if let (Some(reload), Some(fog)) = (self.fog_reload.as_mut(), self.fog.as_mut())
+            && reload.poll(fog)
+        {
+            out.any_changed = true;
         }
         if let (Some(reload), Some(lighting)) =
             (self.lighting_reload.as_mut(), self.lighting.as_mut())
-            && reload.poll_with_projectiles(lighting, &mut self.projectile_lighting)
         {
-            self.projectile_lighting_gen = self.projectile_lighting_gen.wrapping_add(1);
+            let prev_lighting = *lighting;
+            let proj_changed =
+                reload.poll_with_projectiles(lighting, &mut self.projectile_lighting);
+            if proj_changed {
+                self.projectile_lighting_gen = self.projectile_lighting_gen.wrapping_add(1);
+                out.any_changed = true;
+            }
+            if *lighting != prev_lighting {
+                out.any_changed = true;
+                if lighting.sun != prev_lighting.sun
+                    && !self.water_explicit_light
+                    && let Some(settings) = self.water.as_mut()
+                {
+                    settings.light_direction = None;
+                    crate::water_config::align_with_sun(settings, lighting.sun);
+                    out.water_light_changed = Some(settings.light_direction);
+                }
+            }
         }
+        out
     }
 
     pub(super) fn lit(&self) -> Option<&crate::lighting::MapLighting> {
@@ -421,6 +501,7 @@ impl TflLook {
             lighting_reload: None,
             detail: None,
             water: None,
+            water_explicit_light: false,
             fog_seconds_override: None,
             point_shadows: false,
             ambient_pulse: TflAmbientPulseState::default(),
@@ -481,6 +562,7 @@ impl TflLook {
             lighting,
             fire_lights,
             point_shadows_enabled: self.point_shadows,
+            sun: self.lighting.as_ref().and_then(|l| l.sun),
         }
     }
 }

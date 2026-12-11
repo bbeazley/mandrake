@@ -106,6 +106,7 @@ impl ClientApp {
             replay_recording,
             restore,
             film_plugin_names,
+            film_active_plugins,
             film_names,
             initial_camera,
             start_state,
@@ -197,13 +198,22 @@ impl ClientApp {
             &app.mesh_tag,
         );
         app.fire_state = crate::fire_fx::FireFxState::default();
-        let plugins_dir = crate::lighting::projectiles::myth2_plugins_dir(&args.archive);
-        let (proj_lighting, _, proj_diags) = crate::lighting::ProjectileLightingConfig::load_native(
+        let plugins_dir = crate::conf::presets::myth2_plugins_dir(&args.archive);
+        let presets = crate::conf::presets::discover_for_run(
+            crate::fog_config::Game::Myth2,
             args.conf.as_deref(),
             false,
             plugins_dir.as_deref(),
-            &film_plugin_names,
+            &film_active_plugins,
         );
+        presets.log_diagnostics();
+        let (proj_lighting, _, proj_diags) =
+            crate::lighting::ProjectileLightingConfig::load_native_with_presets(
+                args.conf.as_deref(),
+                false,
+                &presets,
+                &film_active_plugins,
+            );
         for d in &proj_diags {
             eprintln!("projectile_lighting: {d}");
         }
@@ -216,26 +226,53 @@ impl ClientApp {
         app.ui_mode = ctx.ui_mode;
         app.ui_filter = view.ui_filter;
         app.sampling = view.sampling;
-        app.fog = crate::fog::MapFog::at_map_load(args, &app.mesh_tag);
-        app.lighting = crate::lighting::MapLighting::at_map_load_with_plugins(
+        app.fog = crate::fog::MapFog::at_map_load_with_presets(
+            crate::fog_config::Game::Myth2,
+            args,
+            &app.mesh_tag,
+            &presets,
+        );
+        app.lighting = crate::lighting::MapLighting::at_map_load_with_presets(
             args,
             &app.mesh_tag,
             &app.mesh_name,
-            plugins_dir.as_deref(),
-            &film_plugin_names,
+            &presets,
         );
-        app.fog_reload = crate::fog::FogReload::at_map_load(args, &app.mesh_tag, &app.fog);
-        app.lighting_reload = crate::lighting::LightingReload::at_map_load_with_plugins(
+        app.fog_reload = crate::fog::FogReload::at_map_load_with_active_plugins(
+            crate::fog_config::Game::Myth2,
+            args,
+            &app.mesh_tag,
+            &app.fog,
+            plugins_dir.clone(),
+            film_active_plugins.clone(),
+        );
+        app.lighting_reload = crate::lighting::LightingReload::at_map_load_with_active_plugins(
             args,
             &app.mesh_tag,
             &app.mesh_name,
             plugins_dir,
-            film_plugin_names.clone(),
+            film_active_plugins,
         );
         app.reflection_soft_edge = view.reflection_soft_edge;
-        app.water = view.water_on(app.mesh_tag.mesh_id.as_str()).then(|| {
-            crate::water_config::load(args.conf.as_deref(), false, app.mesh_tag.mesh_id.as_str())
-        });
+        app.water_explicit_light = false;
+        app.water = view
+            .water_on_with_presets(
+                crate::fog_config::Game::Myth2,
+                app.mesh_tag.mesh_id.as_str(),
+                &presets.water,
+            )
+            .then(|| {
+                let mut settings = crate::water_config::load_with_presets(
+                    args.conf.as_deref(),
+                    false,
+                    crate::fog_config::Game::Myth2,
+                    app.mesh_tag.mesh_id.as_str(),
+                    &presets.water,
+                );
+                app.water_explicit_light = settings.light_direction.is_some();
+                crate::water_config::align_with_sun(&mut settings, app.lighting.sun);
+                settings
+            });
         app.fire_enhanced = view.fire == crate::args::Fire::Enhanced;
         app.sprite_filter = view.sprite_filter;
         app.resolution_scale = view.resolution_scale;

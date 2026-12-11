@@ -298,7 +298,11 @@ impl FlightDefinition {
             countdown: proj.countdown,
             countdown_delta: proj.countdown_delta,
             trail: proj.projectile_14.is_some(),
-            stain_sequence: proj.sequences[2],
+            stain_sequence: if proj.collection.is_some() {
+                proj.sequences[2]
+            } else {
+                -1
+            },
             damage_type: proj.damage.damage_type,
             byte_df: proj.byte_df,
             proj: Some(std::sync::Arc::new(proj.clone())),

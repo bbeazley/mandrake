@@ -8,8 +8,9 @@ use mandrake_tag::plugin_catalog::{
 use mandrake_tag::tfl::Game;
 
 use super::widgets::{
-    find_ci_index, meta_row, pill_badge, render_empty_inspector, render_reorder_controls,
-    render_scanning_placeholder, render_selectable_row_frame, split_list_and_inspector,
+    find_ci_index, meta_row, pill_badge, render_empty_inspector, render_preset_badge,
+    render_preset_inspector_section, render_reorder_controls, render_scanning_placeholder,
+    render_selectable_row_frame, split_list_and_inspector,
 };
 use super::{
     PluginsTabNotice, PluginsTabState, SelectedItem, TflCategoryFilter, move_ordered_list_item,
@@ -18,6 +19,7 @@ use super::{
 use crate::folders::GlobalGameFolders;
 use crate::format_bytes;
 use crate::os_integration::open_in_os;
+use crate::presets_sync::PresetIndex;
 use crate::theme::LauncherPalette;
 
 impl PluginsTabState {
@@ -33,6 +35,7 @@ impl PluginsTabState {
         let m2_dir = folders.effective_dir(Game::Myth2).map(Path::to_path_buf);
         let (catalog_arc, scanning) =
             self.ensure_tfl_catalog(tfl_dir.as_deref(), m2_dir.as_deref(), ui.ctx());
+        let preset_index = self.ensure_preset_index(config_dir, folders, ui.ctx());
         let empty_catalog = TflPluginCatalog::default();
         let catalog = catalog_arc.as_deref().unwrap_or(&empty_catalog);
 
@@ -84,7 +87,14 @@ impl PluginsTabState {
         }
         ui.add_space(8.0);
 
-        self.render_action_bar(ui, Game::Tfl, tfl_dir.as_deref(), notice);
+        self.render_action_bar(
+            ui,
+            Game::Tfl,
+            tfl_dir.as_deref(),
+            config_dir,
+            folders,
+            notice,
+        );
         ui.add_space(6.0);
 
         ui.horizontal_wrapped(|ui| {
@@ -203,8 +213,12 @@ impl PluginsTabState {
                                     &next_selected,
                                     Some(SelectedItem::TflEnhancement(p)) if p == &pack.path
                                 );
-                                let resp =
-                                    render_selectable_row_frame(ui, is_selected, &palette, |ui| {
+                                let resp = render_selectable_row_frame(
+                                    ui,
+                                    ("tfl_enh_row", &pack.path),
+                                    is_selected,
+                                    &palette,
+                                    |ui| {
                                         match active_profile.enhancement_mode {
                                             EnhancementMode::Custom => {
                                                 let pos = find_ci_index(
@@ -272,6 +286,14 @@ impl PluginsTabState {
                                             palette.card_border,
                                             palette.secondary_text,
                                         );
+                                        if let Some(preset_info) = preset_index.lookup(
+                                            Game::Tfl,
+                                            &pack.plugin_name,
+                                            Some(&pack.file_name),
+                                            Some(pack.checksum),
+                                        ) {
+                                            render_preset_badge(ui, &preset_info, &palette);
+                                        }
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -287,8 +309,9 @@ impl PluginsTabState {
                                                 );
                                             },
                                         );
-                                    });
-                                if resp.interact(egui::Sense::click()).clicked() {
+                                    },
+                                );
+                                if resp.clicked() {
                                     next_selected =
                                         Some(SelectedItem::TflEnhancement(pack.path.clone()));
                                 }
@@ -300,8 +323,12 @@ impl PluginsTabState {
                                     &next_selected,
                                     Some(SelectedItem::TflGor(p)) if p == &gor.path
                                 );
-                                let resp =
-                                    render_selectable_row_frame(ui, is_selected, &palette, |ui| {
+                                let resp = render_selectable_row_frame(
+                                    ui,
+                                    ("tfl_gor_row", &gor.path),
+                                    is_selected,
+                                    &palette,
+                                    |ui| {
                                         if gor.is_stock {
                                             pill_badge(
                                                 ui,
@@ -332,6 +359,19 @@ impl PluginsTabState {
                                             next_selected =
                                                 Some(SelectedItem::TflGor(gor.path.clone()));
                                         }
+                                        let gor_name = if gor.archive_name.trim().is_empty() {
+                                            gor.file_name.as_str()
+                                        } else {
+                                            gor.archive_name.as_str()
+                                        };
+                                        if let Some(preset_info) = preset_index.lookup(
+                                            Game::Tfl,
+                                            gor_name,
+                                            Some(&gor.file_name),
+                                            None,
+                                        ) {
+                                            render_preset_badge(ui, &preset_info, &palette);
+                                        }
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -350,8 +390,9 @@ impl PluginsTabState {
                                                 );
                                             },
                                         );
-                                    });
-                                if resp.interact(egui::Sense::click()).clicked() {
+                                    },
+                                );
+                                if resp.clicked() {
                                     next_selected = Some(SelectedItem::TflGor(gor.path.clone()));
                                 }
                                 ui.add_space(4.0);
@@ -360,7 +401,14 @@ impl PluginsTabState {
                 }
             },
             |ui, inner_h| {
-                render_tfl_inspector(ui, inner_h, &selected_snapshot, catalog, notice);
+                render_tfl_inspector(
+                    ui,
+                    inner_h,
+                    &selected_snapshot,
+                    catalog,
+                    &preset_index,
+                    notice,
+                );
             },
         );
         self.selected = next_selected;
@@ -387,6 +435,7 @@ fn render_tfl_inspector(
     height: f32,
     selected: &Option<SelectedItem>,
     catalog: &TflPluginCatalog,
+    preset_index: &PresetIndex,
     notice: &mut PluginsTabNotice,
 ) {
     let palette = LauncherPalette::for_ui(ui);
@@ -439,6 +488,13 @@ fn render_tfl_inspector(
                         );
                         meta_row(ui, "Size", &format_bytes(pack.file_size), &palette);
                     });
+                let preset_info = preset_index.lookup(
+                    Game::Tfl,
+                    &pack.plugin_name,
+                    Some(&pack.file_name),
+                    Some(pack.checksum),
+                );
+                render_preset_inspector_section(ui, preset_info.as_ref(), &palette);
                 if let Some(parent) = pack.path.parent() {
                     ui.add_space(10.0);
                     if ui.button("Open Folder").clicked()
@@ -487,6 +543,14 @@ fn render_tfl_inspector(
                         meta_row(ui, "Tags", &gor.tag_count.to_string(), &palette);
                         meta_row(ui, "Size", &format_bytes(gor.file_size), &palette);
                     });
+                let gor_name = if gor.archive_name.trim().is_empty() {
+                    gor.file_name.as_str()
+                } else {
+                    gor.archive_name.as_str()
+                };
+                let preset_info =
+                    preset_index.lookup(Game::Tfl, gor_name, Some(&gor.file_name), None);
+                render_preset_inspector_section(ui, preset_info.as_ref(), &palette);
                 if let Some(parent) = gor.path.parent() {
                     ui.add_space(10.0);
                     if ui.button("Open Folder").clicked()

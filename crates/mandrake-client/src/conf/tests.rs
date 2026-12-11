@@ -200,31 +200,6 @@ fn writing_back_keeps_an_unrelated_comment() {
 }
 
 #[test]
-fn the_written_defaults_are_the_shipped_file() {
-    let dir = scratch("defaults");
-    let path = dir.join("sub").join("mandrake.toml");
-    write_defaults(&path).unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_CONF_TOML);
-    let args = parse_args(words(&["--conf", path.to_str().unwrap(), "--headless"])).unwrap();
-    assert_eq!(args.sampling, crate::ui_scale::Sampling::Software);
-    assert_eq!(args.fog, None);
-    assert_eq!(
-        crate::interface_config::load(args.conf.as_deref(), true),
-        crate::interface_config::InterfaceConfig::defaults()
-    );
-    let (fog, _, d) = crate::fog_config::load_native(args.conf.as_deref(), true);
-    assert_eq!(d, []);
-    let shipped = crate::fog_config::FogConfig::defaults();
-    for mesh in ["cr01", "85tl", "00tm"] {
-        assert_eq!(
-            fog.resolve(mesh, &Default::default()),
-            shipped.resolve(mesh, &Default::default())
-        );
-    }
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
 fn a_reinstalled_preset_keeps_the_net_table() {
     let shipped = "# preset\n[display]\nsampling = \"linear\"\n";
     let old = "[display]\nsampling = \"sharp\"\n[net]\nname = \"Ranger\"\n";

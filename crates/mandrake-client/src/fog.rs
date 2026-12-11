@@ -1,8 +1,14 @@
 use crate::args::{self, Args, Fog};
 use crate::clock::Instant;
+use crate::conf::presets::{ActivePlugin, PluginPresets, discover_presets};
+#[cfg(test)]
+use crate::conf::presets::{
+    myth2_plugins_dir, resolve_active_plugins, sidecar_config_dir, tfl_plugins_dir,
+};
 use crate::fog_config::{self, FogConfig, FogLayer, FogSettings};
 use mandrake_render::SceneUniforms;
 use mandrake_tag::{MeshFog, MeshTag};
+use std::path::PathBuf;
 use tracing::info;
 
 pub const FALLBACK_FOG_COLOR: [f32; 3] = [0.6, 0.65, 0.7];
@@ -77,26 +83,66 @@ impl Default for MapFog {
 }
 
 impl MapFog {
+    #[cfg(test)]
     pub(crate) fn at_map_load(args: &Args, mesh: &MeshTag) -> Self {
+        let game = crate::tfl_game::chosen_game(args).0;
+        let plugins_dir = plugins_dir_for_game(args, game);
+        let active = resolve_active_plugins(&args.plugin, plugins_dir.as_deref());
+        let conf_path = crate::conf::to_read(args.conf.as_deref(), false);
+        let config_dir = sidecar_config_dir(args.conf.as_deref(), conf_path.as_deref(), false);
+        let presets =
+            discover_presets(game, plugins_dir.as_deref(), config_dir.as_deref(), &active);
+        Self::at_map_load_with_presets(game, args, mesh, &presets)
+    }
+
+    pub(crate) fn at_map_load_with_presets(
+        game: fog_config::Game,
+        args: &Args,
+        mesh: &MeshTag,
+        presets: &PluginPresets,
+    ) -> Self {
         let clock = Clock::Running {
             at: args.fog_time.unwrap_or(0.0),
             since: Instant::now(),
         };
-        Self::new(args, mesh, clock, false)
+        Self::new_with_presets(game, args, mesh, clock, false, presets)
     }
 
+    #[cfg(all(test, feature = "slow-tests"))]
     pub(crate) fn at_map_load_headless(args: &Args, mesh: &MeshTag) -> Self {
-        let seconds = args.fog_time.unwrap_or(args.ticks as f32 / 30.0);
-        Self::new(args, mesh, Clock::Stopped(seconds), true)
+        let game = crate::tfl_game::chosen_game(args).0;
+        let plugins_dir = plugins_dir_for_game(args, game);
+        let active = resolve_active_plugins(&args.plugin, plugins_dir.as_deref());
+        let conf_path = crate::conf::to_read(args.conf.as_deref(), true);
+        let config_dir = sidecar_config_dir(args.conf.as_deref(), conf_path.as_deref(), true);
+        let presets =
+            discover_presets(game, plugins_dir.as_deref(), config_dir.as_deref(), &active);
+        Self::at_map_load_headless_with_presets(game, args, mesh, &presets)
     }
 
-    fn new(args: &Args, mesh: &MeshTag, clock: Clock, headless: bool) -> Self {
+    pub(crate) fn at_map_load_headless_with_presets(
+        game: fog_config::Game,
+        args: &Args,
+        mesh: &MeshTag,
+        presets: &PluginPresets,
+    ) -> Self {
+        let seconds = args.fog_time.unwrap_or(args.ticks as f32 / 30.0);
+        Self::new_with_presets(game, args, mesh, Clock::Stopped(seconds), true, presets)
+    }
+
+    fn new_with_presets(
+        game: fog_config::Game,
+        args: &Args,
+        mesh: &MeshTag,
+        clock: Clock,
+        headless: bool,
+        presets: &PluginPresets,
+    ) -> Self {
         let config = if args::fog_mode(args.fog, args.sampling) == Fog::On {
-            load_config(args, headless)
+            load_config_with_presets(args, headless, presets)
         } else {
             FogConfig::defaults()
         };
-        let game = crate::tfl_game::chosen_game(args).0;
         Self::with_config_in(game, args, mesh, clock, &config)
     }
 
@@ -173,17 +219,38 @@ pub(crate) struct FogReload {
     game: fog_config::Game,
     flags: FogLayer,
     map: MapInfo,
+    plugins_dir: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
+    active_plugins: Vec<ActivePlugin>,
     clock: Clock,
     settings: Option<FogSettings>,
 }
 
 impl FogReload {
+    #[cfg(test)]
     pub(crate) fn at_map_load(args: &Args, mesh: &MeshTag, fog: &MapFog) -> Option<Self> {
+        let game = crate::tfl_game::chosen_game(args).0;
+        let plugins_dir = plugins_dir_for_game(args, game);
+        let active_plugins = resolve_active_plugins(&args.plugin, plugins_dir.as_deref());
+        Self::at_map_load_with_active_plugins(game, args, mesh, fog, plugins_dir, active_plugins)
+    }
+
+    pub(crate) fn at_map_load_with_active_plugins(
+        game: fog_config::Game,
+        args: &Args,
+        mesh: &MeshTag,
+        fog: &MapFog,
+        plugins_dir: Option<PathBuf>,
+        active_plugins: Vec<ActivePlugin>,
+    ) -> Option<Self> {
         if fog.mode != Fog::On {
             return None;
         }
         let path = args.conf.clone().or_else(crate::conf::default_path)?;
-        let game = crate::tfl_game::chosen_game(args).0;
+        let config_dir = path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .or_else(crate::user_dirs::config_dir);
         let flags = flag_layer(args);
         let map = MapInfo::of(mesh);
         let clock = fog.height.map_or(
@@ -193,30 +260,48 @@ impl FogReload {
             },
             |h| h.clock,
         );
-        let (config, _, _) = fog_config::load_native(args.conf.as_deref(), false);
+        let (config, _, _) = fog_config::load_native_with_active_plugins(
+            game,
+            args.conf.as_deref(),
+            false,
+            plugins_dir.as_deref(),
+            &active_plugins,
+        );
         let settings = resolve_height(game, Fog::On, &config, &flags, &map, clock).map(|(_, s)| s);
         Some(Self {
             watch: crate::config_watch::FileWatch::new(path)?,
             game,
             flags,
             map,
+            plugins_dir,
+            config_dir,
+            active_plugins,
             clock,
             settings,
         })
     }
 
-    pub(crate) fn poll(&mut self, fog: &mut MapFog) {
+    pub(crate) fn poll(&mut self, fog: &mut MapFog) -> bool {
         let Some(read) = self.watch.poll() else {
-            return;
+            return false;
         };
         let source = self.watch.path().display().to_string();
         let text = match read {
             Ok(text) => text,
             Err(e) => {
                 eprintln!("fog: {source}: {e}; keeping the last values");
-                return;
+                return false;
             }
         };
+        let presets = discover_presets(
+            self.game,
+            self.plugins_dir.as_deref(),
+            self.config_dir.as_deref(),
+            &self.active_plugins,
+        );
+        for d in presets.diagnostics.for_fog() {
+            eprintln!("fog: {d}");
+        }
         let text = crate::conf::table_text(&text, &["fog"]);
         let (config, diagnostics) = FogConfig::with_override(&text, &source);
         if !diagnostics.is_empty() {
@@ -224,11 +309,13 @@ impl FogReload {
                 eprintln!("fog: {d}");
             }
             eprintln!("fog: {source} not applied; keeping the last good values");
-            return;
+            return false;
         }
+        let config = config.with_sidecars(presets.fog);
         let clock = fog.height.map_or(self.clock, |h| h.clock);
         let resolved = resolve_height(self.game, fog.mode, &config, &self.flags, &self.map, clock);
         let settings = resolved.map(|(_, s)| s);
+        let changed = self.settings != settings;
         eprintln!(
             "fog: {source} reloaded for {}: {}",
             self.map.id,
@@ -236,6 +323,7 @@ impl FogReload {
         );
         fog.height = resolved.map(|(h, _)| h);
         self.settings = settings;
+        changed
     }
 }
 
@@ -297,8 +385,17 @@ fn drawn_mesh_fog(mode: Fog, map: MeshFog) -> MeshFog {
     }
 }
 
-fn load_config(args: &Args, headless: bool) -> FogConfig {
-    let (config, path, diagnostics) = fog_config::load_native(args.conf.as_deref(), headless);
+#[cfg(test)]
+fn plugins_dir_for_game(args: &Args, game: fog_config::Game) -> Option<PathBuf> {
+    match game {
+        fog_config::Game::Tfl => Some(tfl_plugins_dir(args)),
+        fog_config::Game::Myth2 | fog_config::Game::Myth3 => myth2_plugins_dir(&args.archive),
+    }
+}
+
+fn load_config_with_presets(args: &Args, headless: bool, presets: &PluginPresets) -> FogConfig {
+    let (config, path, diagnostics) =
+        fog_config::load_native_with_presets(args.conf.as_deref(), headless, presets);
     for d in &diagnostics {
         eprintln!("fog: {d}");
     }

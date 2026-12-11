@@ -258,6 +258,7 @@ pub(crate) fn run_myth2_video_capture(
         connectors,
         ambient_tag,
         film_plugin_names,
+        film_active_plugins,
         film_names,
         initial_camera,
         start_state,
@@ -271,35 +272,49 @@ pub(crate) fn run_myth2_video_capture(
     } = start;
 
     let film_plugins: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
-    let plugins_dir = crate::lighting::projectiles::myth2_plugins_dir(&args.archive);
-    let map_fog = crate::fog::MapFog::at_map_load_headless(&args, &mesh_tag);
-    let lighting = crate::lighting::MapLighting::at_map_load_headless_with_plugins(
+    let plugins_dir = crate::conf::presets::myth2_plugins_dir(&args.archive);
+    let presets = crate::conf::presets::discover_for_run(
+        crate::fog_config::Game::Myth2,
+        args.conf.as_deref(),
+        true,
+        plugins_dir.as_deref(),
+        &film_active_plugins,
+    );
+    presets.log_diagnostics();
+    let map_fog = crate::fog::MapFog::at_map_load_headless_with_presets(
+        crate::fog_config::Game::Myth2,
         &args,
         &mesh_tag,
-        &mesh_name,
-        plugins_dir.as_deref(),
-        &film_plugin_names,
+        &presets,
+    );
+    let lighting = crate::lighting::MapLighting::at_map_load_headless_with_presets(
+        &args, &mesh_tag, &mesh_name, &presets,
     );
     let view = crate::app::view_settings::ViewSettings::of(&args);
     let fire_enhanced = view.fire == args::Fire::Enhanced;
     let mut fire_state = crate::fire_fx::FireFxState::default();
     if lighting.tracks_blast_pulses() || fire_enhanced || args.conf.is_some() {
-        let (proj_lighting, _, proj_diags) = crate::lighting::ProjectileLightingConfig::load_native(
-            args.conf.as_deref(),
-            true,
-            plugins_dir.as_deref(),
-            &film_plugin_names,
-        );
+        let (proj_lighting, _, proj_diags) =
+            crate::lighting::ProjectileLightingConfig::load_native_with_presets(
+                args.conf.as_deref(),
+                true,
+                &presets,
+                &film_active_plugins,
+            );
         for d in &proj_diags {
             eprintln!("projectile_lighting: {d}");
         }
         fire_state.set_projectile_lighting(std::sync::Arc::new(proj_lighting));
     }
-    let water_settings = crate::headless_run::headless_water_settings(
+    let mut water_settings = crate::headless_run::headless_water_settings_with_presets(
         &view,
         args.conf.as_deref(),
         mesh_tag.mesh_id.as_str(),
+        &presets.water,
     );
+    if let Some(settings) = water_settings.as_mut() {
+        crate::water_config::align_with_sun(settings, lighting.sun);
+    }
 
     if let Some(team) = args.select_team {
         for unit in sim.units.values_mut() {

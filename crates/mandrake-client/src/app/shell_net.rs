@@ -1,5 +1,6 @@
 use crate::clock::Instant;
 
+#[cfg(not(target_arch = "wasm32"))]
 use mandrake_net::endpoint::{Endpoint, HostMode};
 use mandrake_net::metaserver::client::MetaserverEvent;
 #[cfg(not(target_arch = "wasm32"))]
@@ -142,8 +143,29 @@ impl Myth2Scene {
                     }
                 };
                 #[cfg(target_arch = "wasm32")]
-                let connecting = crate::web::Connecting::start(&text, *request)
-                    .map_err(|e| anyhow::anyhow!("{text}: {e}"));
+                let connecting = {
+                    let on_metaserver = self
+                        .menu
+                        .as_ref()
+                        .is_some_and(|m| m.active_game_is_metaserver());
+                    if on_metaserver {
+                        let origin = crate::web::site_origin();
+                        let base = self
+                            .metaserver
+                            .bridge_base()
+                            .or(shell.args.metaserver_host.as_deref())
+                            .unwrap_or(crate::metaserver::DEFAULT_WEB_METASERVER_PATH);
+                        crate::metaserver::web_bridge_game_url(base, origin.as_ref(), &text)
+                            .map_err(anyhow::Error::msg)
+                            .and_then(|url| {
+                                crate::web::Connecting::start_metaserver(&url, *request, None)
+                                    .map_err(|e| anyhow::anyhow!("{url}: {e}"))
+                            })
+                    } else {
+                        crate::web::Connecting::start(&text, *request)
+                            .map_err(|e| anyhow::anyhow!("{text}: {e}"))
+                    }
+                };
                 match connecting {
                     Ok(c) => {
                         self.net_clock = Instant::now();
@@ -212,6 +234,19 @@ impl Myth2Scene {
                     net.leave();
                 }
             }
+            #[cfg(target_arch = "wasm32")]
+            Request::Net(NetRequest::Host { .. }) => {
+                self.connecting = None;
+                if let Some(old) = self.pending_net.take() {
+                    old.leave();
+                }
+                let reason = Text(
+                    b"Hosting directly is not supported in the browser; join a dedicated server."
+                        .to_vec(),
+                );
+                self.net_events(shell, vec![NetEvent::HostFailed(reason)], event_loop);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             Request::Net(NetRequest::Host {
                 port,
                 password,
@@ -219,7 +254,6 @@ impl Myth2Scene {
                 description,
             }) => {
                 self.connecting = None;
-                #[cfg(not(target_arch = "wasm32"))]
                 self.pending_proxy_peers.clear();
                 if let Some(old) = self.pending_net.take() {
                     old.leave();
@@ -503,7 +537,10 @@ impl Myth2Scene {
                 foundation_checksum: self.foundation_checksum,
                 allow_downloads: downloads.allow,
                 #[cfg(target_arch = "wasm32")]
-                server: Some(Text(crate::web::site_address().into_bytes())),
+                server: crate::metaserver::web_direct_server(
+                    shell.args.metaserver_host.as_deref(),
+                    &crate::web::site_address(),
+                ),
                 #[cfg(not(target_arch = "wasm32"))]
                 server: None,
             };
@@ -649,14 +686,24 @@ impl Myth2Scene {
                             let host = String::from_utf8_lossy(until_nul(&proxy.host))
                                 .trim()
                                 .to_owned();
-                            if !host.is_empty() && proxy.port != 0 {
-                                self.pending_proxy_peers.push(
-                                    crate::net_game::PendingProxyPeer::start(
-                                        host,
-                                        proxy.port,
-                                        shell.net_waker.clone(),
-                                    ),
+                            if !self.can_accept_proxy_peer() {
+                                warn!(
+                                    "net: ignoring reverse-connect to {host}:{}: host lobby not accepting",
+                                    proxy.port
                                 );
+                            } else if !host.is_empty() && proxy.port != 0 {
+                                let allow_private = self.metaserver.allows_private_proxy_connect();
+                                match crate::net_game::PendingProxyPeer::start(
+                                    host,
+                                    proxy.port,
+                                    allow_private,
+                                    self.metaserver.proxy_dial_counter(),
+                                    crate::net_game::MAX_PENDING_PROXY_PEERS,
+                                    shell.net_waker.clone(),
+                                ) {
+                                    Ok(peer) => self.pending_proxy_peers.push(peer),
+                                    Err(err) => warn!("net: reverse-connect rejected: {err}"),
+                                }
                             }
                         }
                         #[cfg(target_arch = "wasm32")]
@@ -741,7 +788,10 @@ impl Myth2Scene {
             foundation_checksum: self.foundation_checksum,
             allow_downloads: downloads.allow,
             #[cfg(target_arch = "wasm32")]
-            server: Some(Text(crate::web::site_address().into_bytes())),
+            server: crate::metaserver::web_direct_server(
+                shell.args.metaserver_host.as_deref(),
+                &crate::web::site_address(),
+            ),
             #[cfg(not(target_arch = "wasm32"))]
             server: None,
         };
@@ -763,9 +813,22 @@ impl Myth2Scene {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn can_accept_proxy_peer(&self) -> bool {
+        self.app.is_none()
+            && self
+                .pending_net
+                .as_ref()
+                .is_some_and(NetPlay::is_host_accepting)
+    }
+
     fn poll_proxy_peers(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if !self.can_accept_proxy_peer() {
+                self.pending_proxy_peers.clear();
+                return;
+            }
             if self.pending_proxy_peers.is_empty() {
                 return;
             }
@@ -782,7 +845,10 @@ impl Myth2Scene {
             }
             self.pending_proxy_peers = still_pending;
             for (target, conn) in ready {
-                if let Some(net) = self.net_play() {
+                if self.app.is_none()
+                    && let Some(net) = self.pending_net.as_mut()
+                    && net.is_host_accepting()
+                {
                     if let Some(id) = net.accept_outbound_peer(conn) {
                         info!("net: accepted reverse-connect peer {target} as id {id}");
                     } else {

@@ -10,6 +10,7 @@ pub mod per_map;
 pub mod plugins_tab;
 pub mod png_out;
 pub mod presets;
+pub mod presets_sync;
 pub mod tfl_sprite_cache;
 pub mod theme;
 pub mod toml_patch;

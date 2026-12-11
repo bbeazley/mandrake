@@ -7,7 +7,7 @@ impl LauncherApp {
 
         ui.label(
             RichText::new(
-                "Edit only this preset's [fog], [lighting], and [water] tables (including [fog.map.*], [fog.tfl.map.*], [lighting.map.*], [lighting.tfl.map.*], and [water.map.*]). Other tables are left untouched.",
+                "Edit only this preset's [fog], [lighting], and [water] tables (including [fog.map.*], [fog.tfl.map.*], [lighting.map.*], [lighting.tfl.map.*], [water.map.*], and [water.tfl.map.*]). Other tables are left untouched.",
             )
             .color(palette.secondary_text),
         );
@@ -42,10 +42,10 @@ impl LauncherApp {
             .folders
             .effective_dir(self.per_map_game.game())
             .map(Path::to_path_buf);
-        let maps: Vec<MapEntry> = self
-            .map_catalog
-            .maps(self.per_map_game, game_dir.as_deref())
-            .to_vec();
+        let (maps_slice, maps_scanning) =
+            self.map_catalog
+                .ensure_maps(self.per_map_game, game_dir.as_deref(), Some(ui.ctx()));
+        let maps: Vec<MapEntry> = maps_slice.to_vec();
         let selected_map = self
             .per_map_selected_id
             .as_deref()
@@ -144,6 +144,9 @@ impl LauncherApp {
                     if let Some(id) = newly_selected {
                         self.per_map_selected_id = Some(id);
                         self.per_map_add_notice = None;
+                    }
+                    if maps_scanning {
+                        ui.spinner();
                     }
 
                     ui.label(RichText::new("Type:").color(palette.secondary_text));

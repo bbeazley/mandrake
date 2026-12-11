@@ -7,8 +7,9 @@ use mandrake_tag::tfl::Game;
 
 use super::widgets::{
     addon_choice_combo, contains_ci, find_ci_index, meta_row, pill_badge, render_addon_row_pill,
-    render_empty_inspector, render_reorder_controls, render_scanning_placeholder,
-    render_selectable_row_frame, split_list_and_inspector,
+    render_empty_inspector, render_preset_badge, render_preset_inspector_section,
+    render_reorder_controls, render_scanning_placeholder, render_selectable_row_frame,
+    split_list_and_inspector,
 };
 use super::{
     Myth2CategoryFilter, PluginsTabNotice, PluginsTabState, SelectedItem, move_ordered_list_item,
@@ -17,6 +18,7 @@ use super::{
 use crate::folders::GlobalGameFolders;
 use crate::format_bytes;
 use crate::os_integration::open_in_os;
+use crate::presets_sync::LocalPresetInfo;
 use crate::theme::LauncherPalette;
 
 enum Myth2QuickAssign {
@@ -38,13 +40,21 @@ impl PluginsTabState {
         let m2_dir = folders.effective_dir(Game::Myth2).map(Path::to_path_buf);
         let (plugins_arc, scanning) =
             self.ensure_myth2_catalog(m2_dir.as_deref(), config_dir, ui.ctx());
+        let preset_index = self.ensure_preset_index(config_dir, folders, ui.ctx());
         let plugins: &[Myth2PluginInfo] = plugins_arc.as_deref().unwrap_or(&[]);
 
         let mut profile_dirty = false;
         self.render_myth2_quick_selectors(ui, plugins, &mut profile_dirty);
         ui.add_space(8.0);
 
-        self.render_action_bar(ui, Game::Myth2, m2_dir.as_deref(), notice);
+        self.render_action_bar(
+            ui,
+            Game::Myth2,
+            m2_dir.as_deref(),
+            config_dir,
+            folders,
+            notice,
+        );
         ui.add_space(6.0);
 
         ui.horizontal_wrapped(|ui| {
@@ -150,8 +160,12 @@ impl PluginsTabState {
                                     &next_selected,
                                     Some(SelectedItem::Myth2(p)) if p == &info.path
                                 );
-                                let resp =
-                                    render_selectable_row_frame(ui, is_selected, &palette, |ui| {
+                                let resp = render_selectable_row_frame(
+                                    ui,
+                                    ("myth2_row", &info.path),
+                                    is_selected,
+                                    &palette,
+                                    |ui| {
                                         match info.kind {
                                             Myth2PluginKind::RequiredPatch => {
                                                 pill_badge(
@@ -357,6 +371,14 @@ impl PluginsTabState {
                                             )
                                             .on_hover_text("Downloaded plugin");
                                         }
+                                        if let Some(preset_info) = preset_index.lookup(
+                                            Game::Myth2,
+                                            &info.plugin_name,
+                                            Some(&info.file_name),
+                                            Some(info.checksum),
+                                        ) {
+                                            render_preset_badge(ui, &preset_info, &palette);
+                                        }
 
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
@@ -375,7 +397,7 @@ impl PluginsTabState {
                                         );
                                     });
 
-                                if resp.interact(egui::Sense::click()).clicked() {
+                                if resp.clicked() {
                                     next_selected = Some(SelectedItem::Myth2(info.path.clone()));
                                 }
                                 ui.add_space(4.0);
@@ -388,7 +410,22 @@ impl PluginsTabState {
                     Some(SelectedItem::Myth2(path)) => plugins.iter().find(|p| &p.path == path),
                     _ => None,
                 };
-                render_myth2_inspector(ui, inner_h, selected_info, &mut quick_assign, notice);
+                let preset_info = selected_info.and_then(|info| {
+                    preset_index.lookup(
+                        Game::Myth2,
+                        &info.plugin_name,
+                        Some(&info.file_name),
+                        Some(info.checksum),
+                    )
+                });
+                render_myth2_inspector(
+                    ui,
+                    inner_h,
+                    selected_info,
+                    preset_info.as_ref(),
+                    &mut quick_assign,
+                    notice,
+                );
             },
         );
         self.selected = next_selected;
@@ -632,6 +669,7 @@ fn render_myth2_inspector(
     ui: &mut egui::Ui,
     height: f32,
     selected: Option<&Myth2PluginInfo>,
+    preset_info: Option<&LocalPresetInfo>,
     quick_assign: &mut Option<Myth2QuickAssign>,
     notice: &mut PluginsTabNotice,
 ) {
@@ -726,6 +764,8 @@ fn render_myth2_inspector(
                         &palette,
                     );
                 });
+
+            render_preset_inspector_section(ui, preset_info, &palette);
 
             if !info.required_plugins.is_empty() {
                 ui.add_space(8.0);

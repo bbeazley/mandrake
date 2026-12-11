@@ -1551,7 +1551,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "m2-rec-dump"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "m2-tag-dump"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1583,7 +1583,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "mandrake-audio"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "mandrake-common",
  "mandrake-math",
@@ -1593,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-ballistic"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-client"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1654,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-common"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1663,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-conf"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "mandrake-common",
  "mandrake-tag",
@@ -1672,7 +1672,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-dialogs"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "image",
  "mandrake-common",
@@ -1686,7 +1686,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-launcher"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "eframe",
  "egui",
@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-m3-render"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "image",
@@ -1718,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-m3-sim"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "mandrake-common",
  "mandrake-math",
@@ -1728,21 +1728,21 @@ dependencies = [
 
 [[package]]
 name = "mandrake-math"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "mandrake-mov"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "mandrake-common",
 ]
 
 [[package]]
 name = "mandrake-net"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "mandrake-common",
  "mandrake-rec",
@@ -1750,7 +1750,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-rec"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "byteorder",
  "mandrake-common",
@@ -1759,7 +1759,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-render"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "image",
@@ -1773,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-reports"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "flate2",
  "mandrake-common",
@@ -1784,7 +1784,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-server"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "mandrake-common",
@@ -1802,7 +1802,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-session"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "mandrake-common",
  "mandrake-net",
@@ -1813,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-sim"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "mandrake-common",
  "mandrake-math",
@@ -1825,14 +1825,14 @@ dependencies = [
 
 [[package]]
 name = "mandrake-smacker"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "mandrake-common",
 ]
 
 [[package]]
 name = "mandrake-tag"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "byteorder",
  "jpeg-encoder",
@@ -1844,7 +1844,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-tfl-sim"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "mandrake-common",
  "mandrake-math",
@@ -1855,7 +1855,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-view"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "mandrake-common",
@@ -1865,7 +1865,7 @@ dependencies = [
 
 [[package]]
 name = "mandrake-web"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "mandrake-client",
  "mandrake-common",

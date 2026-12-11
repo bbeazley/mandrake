@@ -13,13 +13,14 @@ bad value or an unknown key is logged as a warning and skipped. It is never fata
 |---|---|---|---|
 | `[game]` | default game (`soulblighter`/`tfl`/`myth3`) and data folders (`myth2_data`, `tfl_data`, `myth3_data`) | `conf::parse_game` (`GameTable`) | at the start |
 | `[display]` (+ `[display.tfl]`, `[display.m3]`) | loose settings and the command-line settings of a setup | `settings`, `conf::parse_args` (`mandrake_conf::preset_flags`, `m3_display_preset_flags`) | at the start |
-| `[net]` | the multiplayer player | `settings::load_net_settings` | at the start |
+| `[net]` (+ `[net.metaserver]`, `[net.tfl]`, `[net.tfl.metaserver]`) | multiplayer player identity and Myth II / TFL metaserver settings | `settings::load_net_settings`, `load_metaserver_settings`, `load_tfl_metaserver_settings` | at the start |
 | `[sound]` | master volume, 3D spatial sound, and EAX reverb mode | `settings`, `conf::parse_args` (`mandrake_conf::sound_preset_flags`) | at the start |
 | `[interface]` | windows, menus, cutscenes, TFL status bar and selection | `interface_config::load` | at the start |
 | `[controls]` (+ `controls.left_handed.toml`) | Myth II's key bindings and mouse options (`mandrake_conf::controls`) | `controls::load` | at the start |
 | `[fog]` | the height fog | `fog_config::load_native` | live |
-| `[lighting]` | real-time lighting per map | `lighting::load_native` | live |
-| `[water]` | the enhanced water | `water_config::load` | at a map's load |
+| `[lighting]` | real-time lighting, point-light shadows, and directional sun per map | `lighting::load_native` | live |
+| `[projectile_lighting]` | per-projectile, per-lightning, and per-plugin dynamic light, bloom, spark, shockwave, and ambient-pulse rules | `lighting::projectiles` | live |
+| `[water]` | the enhanced water (Myth II `[water.map.*]` and TFL `[water.tfl.map.*]`) | `water_config::load` | at a map's load |
 | `[tfl.controls]` | TFL's key bindings (built-in presets in `mandrake_conf::controls_tfl`) | `controls::tfl::load` | at the start |
 
 A table's text is cut out of the file line by line (`conf::table_text`, `mandrake_conf::slice_table`),
@@ -40,11 +41,31 @@ as templates: `mandrake.original.toml` and `mandrake.modernretro.toml`.
 **What the client writes** goes to the file in use (`conf::set_values`), each value replaced where
 it stands, so the player's comments and order survive: `[interface]` `control_bar` at quit,
 `[display]` `ui_zoom` (Ctrl +/-, also keeping an existing `[display]` `ui_scale` value in sync so it
-does not override the new zoom on the next launch, without inserting `ui_scale` if absent), and the
-`[net]` table (the network dialogs).
+does not override the new zoom on the next launch, without inserting `ui_scale` if absent),
+`[display]` `night_brightness` (`[` / `]` hotkeys), and the `[net]` / `[net.metaserver]` /
+`[net.tfl]` / `[net.tfl.metaserver]` tables (the network and metaserver dialogs).
 
-**Writing a starting file.** `--write-default-conf PATH` writes the shipped file, every table with
-its comments, and exits.
+**Writing a starting file & validating presets.** `--write-default-conf PATH` writes the shipped
+file, every table with its comments, and exits. `--check-preset PATH... [--strict]` validates
+unified `*.preset.toml` and legacy `*.lighting.toml` plugin sidecars headlessly (`conf/presets.rs`),
+reporting unknown keys, invalid ranges, and (with `--strict`) strict community-registry checks and
+warning-as-error exit codes.
+
+**Unified plugin preset sidecars (`conf/presets.rs`).** Plugins can ship or sync unified
+`*.preset.toml` sidecars (schema version 1, `SCHEMA_VERSION = 1`, max `256 KiB`) combining
+`[lighting]` (including directional sun keys), `[fog]`, `[water]`, and `[projectile_lighting]` in
+one file (legacy `*.lighting.toml` and shorthand `[map.*]` / `[proj.*]` / `[ligh.*]` / `[tfl.*]`
+tables remain supported). Sidecars are discovered from:
+
+1. `<config_dir>/presets/synced/*.toml` (community presets synced by `mandrake-launcher`),
+2. plugin-bundled sidecars (`plugins/<plugin>.preset.toml`, `plugins/<plugin>.lighting.toml`,
+   `plugins/presets/*.toml`, `plugins/lighting/*.toml`), and
+3. user local sidecars (`<config_dir>/presets/*.toml`, `<config_dir>/lighting/*.toml`),
+
+layered between shipped defaults and the user's `mandrake.toml` (with CLI flags winning over all
+layers). Presets scope to active plugins by plugin name and/or archive checksum (`ActivePlugin`),
+and maps configured under `[water.map.*]` / `[water.tfl.map.*]` in an active preset automatically
+opt into configured-maps enhanced water mode.
 
 **The old files.** Before the single settings file each table was a file of its own (`controls.toml`,
 `interface.toml`, `fog.toml`, `lighting.toml`, `water.toml`, `settings.toml`, `tfl/controls.toml`).
@@ -119,6 +140,8 @@ key bound twice.
 | `show_scores` | `F7` (held) | the score table while held |
 | `toggle_scores` | `Shift+F7` | keep the score table on or off |
 | `show_key_bindings` | `F8` (held) | every key binding while held (TFL 1.5's F8 list) |
+| `toggle_replay_hud` | `F10` | toggle the Film Theater replay HUD during film playback |
+| `darken_lighting` / `brighten_lighting` | `Left Brace` (`[`) / `Right Brace` (`]`) | adjust `[display] night_brightness` in 10% steps (`-50%` to `+100%`) |
 
 The fixed keys at the end of the table are hard-wired in the original game. Here they can be
 rebound like any other action.
@@ -202,9 +225,10 @@ sets the patch clock, so a headless frame is reproducible.
 
 ## Lighting (`[lighting]`)
 
-Module `lighting.rs` (`LightingConfig`, `LightingLayer`, `MapLighting`). Real-time lighting is on
-by default in both games (`--lighting off` disables it). The original maps are lit in their
-textures, so a map without a `[map.<mesh>]` table stays unlit unless `--lighting-darkness` or
+Module `lighting.rs` (`LightingConfig`, `LightingLayer`, `MapLighting`, `DirectionalSun`). Real-time
+lighting is on by default in both games (`--lighting off` disables it). The original maps are lit in
+their textures, so a map without a `[map.<mesh>]` table (in shipped defaults, an active plugin
+preset sidecar, or `mandrake.toml`) stays unlit unless `--lighting-darkness` or
 `--lighting-ambient-color` is given. TFL maps use `[tfl.map.<mesh>]`.
 
 | Key | Meaning | Flag |
@@ -212,13 +236,52 @@ textures, so a map without a `[map.<mesh>]` table stays unlit unless `--lighting
 | `darkness` | Ambient darkness factor, 0 to 1. Lower is darker | `--lighting-darkness` |
 | `ambient_color` | `[r, g, b]` ambient tint, each 0 to 1 | `--lighting-ambient-color R,G,B` |
 | `light_intensity` | Point-light intensity of projectiles and fire (>= 0) | `--lighting-light-intensity` |
+| `sun_elevation` | Directional sun elevation in degrees (`3.0..=89.0`, default `25.0`; lower casts longer shadows) | — |
+| `sun_azimuth` | Directional sun compass azimuth in degrees (`-360.0..=360.0`, default `-134.3`; same frame as water light) | — |
+| `sun_color` | `[r, g, b]` directional sunlight tint (`0.0..=1.0`, default `[1.0, 0.85, 0.65]`) | — |
+| `sun_intensity` | Directional sunlight boost on lit surfaces (`0.0..=3.0`, default `0.0`) | — |
+| `sun_shadow_strength` | Cast orthographic sun shadow darkening (`0.0..=1.0`, default `0.0`; sun pass stays inactive unless `sun_intensity > 0` or `sun_shadow_strength > 0`) | — |
 
 Shipped per-map tables: Myth II `cr01` (Salvation), `19it` (The Summoner), `20sc` (A Murder of
 Crows), `11an` (Through the Ermine), `85tl`/`85tn` (Tarn), and `sg10` (Culture Shock); TFL `03di`
 (The Siege of Madrigal), `2mll` (Across the Gjol), and `3mll` (The Road North). On lit maps, point
-lights come from fire projectiles, explosions, static torches/braziers, and dynamic animating
-scenery (`lighting::extract_torch_lights_into`); with `--fire enhanced`, dynamic firelight also
-scales by map darkness (from `[lighting]` and the map's baked landscape shading).
+lights (up to `MAX_ACTIVE_LIGHTS = 16`, with up to 6 casting 4-face shadows) come from fire and
+magic projectiles, explosions, lightning, static torches/braziers, and dynamic animating scenery
+(`lighting::extract_torch_lights_into`); with `--fire enhanced`, dynamic firelight also scales by
+map darkness (from `[lighting]` and the map's baked landscape shading).
+
+---
+
+## Projectile & magic lighting (`[projectile_lighting]`)
+
+Module `lighting/projectiles.rs` (`ProjectileLightingConfig`, `ProjectileLightPatch`,
+`ProjectileLightSpec`, `LightningLightSpec`, `GlowMode`, `SparkStyle`). Live-reloaded with
+`mandrake.toml` and unified plugin preset sidecars.
+
+Tables are keyed by 4-character `proj` or `ligh` tag ID:
+
+- Myth II: `[projectile_lighting.proj.<tag>]`, `[projectile_lighting.ligh.<tag>]`, and optional
+  plugin scoping `[projectile_lighting.plugin."Plugin Name".proj.<tag>]` / `.ligh.<tag>`.
+- TFL: `[projectile_lighting.tfl.proj.<tag>]`, `[projectile_lighting.tfl.ligh.<tag>]`, and
+  `[projectile_lighting.tfl.plugin."Plugin Name".*]`.
+
+Key fields per rule:
+
+- `enabled` (`bool`): set `false` to suppress lighting and HDR glow (including built-in heuristics).
+- `color` (`[r, g, b]`), `radius` (cells), `intensity`, `daytime_intensity` (defaults to
+  `intensity * 0.25`), `flicker`, `blast_color`, `blast_radius`, `blast_intensity`,
+  `blast_lifetime`. Negative `intensity` / `daytime_intensity` / `blast_intensity` values produce
+  **subtractive darkness/void lights** that drain light in their `color` channels.
+- `glow` (`"none"`, `"fire"`, `"magic"`, `"lightning"`): selects color-preserving HDR bloom under
+  `--fire enhanced`.
+- `spark_style`, `blast_spark_style` (`"none"`, `"fire"`, `"electric"`, `"arcane"`),
+  `blast_shockwave` (`bool`), `shockwave_radius`, `shockwave_strength`.
+- `blast_ambient_darkness` (`0.0..=1.0`), `blast_ambient_color` (`[r, g, b]`, default
+  `[0.42, 0.50, 0.78]`), `blast_ambient_lifetime` (`> 0` s, default `1.6`): transient global
+  ambient darkening/tinting pulse on detonation (e.g. Dispersal Dreams).
+
+Precedence (lowest to highest): built-in heuristics, shipped base, synced presets, plugin-bundled
+sidecars, user local sidecars, shipped plugin overrides, user base, user plugin overrides.
 
 ---
 
@@ -226,7 +289,8 @@ scales by map darkness (from `[lighting]` and the map's baked landscape shading)
 
 Module `water_config.rs` merges the table into `mandrake_render::water::WaterSettings`. It applies only
 with `--water enhanced` (or `[display]` `water = "enhanced"`), and `--water-maps 85tl,...` limits
-that to the listed meshes; `[water.map.<mesh>]` tables set keys for one map. See [rendering.md](rendering.md#enhanced-water) for
+that to the listed meshes; `[water.map.<mesh>]` (Myth II) and `[water.tfl.map.<mesh>]` (TFL) tables
+set keys for one map (in `mandrake.toml` or unified plugin preset sidecars). See [rendering.md](rendering.md#enhanced-water) for
 what each stage draws. All lengths are in cells (512 world units) unless they say metres.
 
 **Colour**
@@ -355,6 +419,7 @@ write inside the game directory.
 | `hdr` | `"auto"` (default), `"on"`, or `"off"`: scRGB HDR surface output (`Rgba16Float`) on Windows HDR displays | `--hdr` |
 | `fps_cap` | `"auto"` (default: monitor refresh minus 1, or 240 if unknown), a number, or `"off"` | `--fps-cap` |
 | `fog`, `lighting` | Both games' look switches, as `--fog` (`on`, `off`, `engine`; `true`/`false`) and `--lighting`. Left out, each game keeps its default: Myth II fog by `--sampling` (on, `engine` with `linear`), TFL fog on (`engine` in TFL is TFL 1.5's fog: none), and lighting on in both games (maps without a `[lighting]` table remain unlit) | `--fog`, `--lighting` |
+| `night_brightness` | Live night-map ambient brightness adjustment (`-50..=100`, step `10`, default `0`) while keeping real-time lights and cast shadows active. Persisted by `[` / `]` hotkeys and launcher Display controls | `--night-brightness` |
 | `detail_shadows` | TFL only: `false` draws TFL 1.5's shadow bitmaps instead of Myth II 1.8.5's detail shadows (default on). Myth II always draws its detail shadows, as 1.8.5 does | `--detail-shadows` |
 | `[display.tfl]` `smoothing` | `false` draws TFL tick by tick, as TFL 1.5 does. The default interpolates as Myth II does | none |
 | `[display.tfl]` `sprite_interpolation` | `false` steps TFL locomotion frames as TFL 1.5 does. The default draws cached RIFE in-between frames (`F9` toggles in game; `M2_SPRITE_INTERP=0|1` overrides) | none |
@@ -363,8 +428,9 @@ write inside the game directory.
 | `[display.m3]` `ragdolls` | Myth III only: `true` (or `"on"`) enables opt-in client-side 6-DOF ragdoll death physics, detached tumbling weapons and shields, and blast physics on corpses (default `false`; off in Original, on in Modern-Retro). Does not affect simulation state, RNG, replays, or multiplayer | `--m3-ragdolls` (`on`/`off`, `true`/`false`, or bare `--m3-ragdolls`) |
 | `allow_downloads` | `false` never downloads a game's missing plugins from a dedicated server (default `true`) | none |
 | `plugin_download_max_mb` | Largest plugin download, MB (default 512) | none |
-| `mandrake_conf::PRESET_KEYS` | All 18 `[display]` preset keys mapped to CLI flags (`ui_filter`, `ui_scale`, `resolution_scale`, `sprite_filter`, `sampling`, `lighting`, `fog`, `detail_shadows`, `water`, `water_maps`, `fire`, `detail_textures`, `hd_sprites`, `enhancement_packs`, `vsync`, `ten_bit`, `hdr`, `fps_cap`), plus `SOUND_PRESET_KEYS` and `M3_DISPLAY_PRESET_KEYS` | the flag of that name |
-| `[net]` `name`, `team`, `address`, `port`, `icon`, `colors` | The player's network identity: name and team (Latin-1, up to 31 bytes), last address and port, icon number, eight colour numbers. Written by the network dialogs (`settings::save_net_settings`) | `--net-name` |
+| `mandrake_conf::PRESET_KEYS` | All 19 `[display]` preset keys mapped to CLI flags (`ui_filter`, `ui_scale`, `resolution_scale`, `sprite_filter`, `sampling`, `lighting`, `night_brightness`, `fog`, `detail_shadows`, `water`, `water_maps`, `fire`, `detail_textures`, `hd_sprites`, `enhancement_packs`, `vsync`, `ten_bit`, `hdr`, `fps_cap`), plus `SOUND_PRESET_KEYS` and `M3_DISPLAY_PRESET_KEYS` | the flag of that name |
+| `[net]` `name`, `team`, `address`, `port`, `icon`, `colors` | The player's network identity (and `[net.tfl]` for TFL): name and team (Latin-1, up to 31 bytes), last address and port, icon number, eight colour numbers. Written by the network dialogs (`settings::save_net_settings`) | `--net-name` |
+| `[net.metaserver]` / `[net.tfl.metaserver]` | Myth II and TFL metaserver settings (`settings::load_metaserver_settings` / `load_tfl_metaserver_settings`): `plugin` (type-7 metaserver plugin name), `login`, `save_password`, `password` (hex-encoded saved password when `save_password = true`), `update_appearance`, `last_room`, `host_override` | `--metaserver-plugin`, `--metaserver-host` |
 
 In the config folder, `progress.txt` holds the Myth II campaign progress
 (`mandrake_session::Progress::to_text`), `m3-progress.txt` (`mandrake_session::m3::M3_PROGRESS_FILE`)

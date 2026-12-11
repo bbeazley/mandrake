@@ -125,6 +125,8 @@ pub struct TerrainRenderer {
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
     pub default_texture_bind_group: wgpu::BindGroup,
     default_point_shadows: crate::point_shadow::DefaultPointShadowBindings,
+    attached_point_shadows: Option<(wgpu::Buffer, wgpu::TextureView, wgpu::Sampler)>,
+    attached_sun_shadow: Option<(wgpu::Buffer, wgpu::TextureView)>,
     pub config: RenderPipelineConfig,
     detail_pipeline: SharedDetailPipeline,
     pub detail_textures: Option<crate::detail::DetailTextures>,
@@ -543,6 +545,8 @@ impl TerrainRenderer {
             &default_point_shadows.uniform_buffer,
             &default_point_shadows.depth_view,
             &default_point_shadows.comparison_sampler,
+            &default_point_shadows.sun_uniform_buffer,
+            &default_point_shadows.depth_view,
         );
 
         let renderer = Self {
@@ -555,6 +559,8 @@ impl TerrainRenderer {
             texture_bind_group_layout,
             default_texture_bind_group,
             default_point_shadows,
+            attached_point_shadows: None,
+            attached_sun_shadow: None,
             config: config.clone(),
             detail_pipeline,
             detail_textures: None,
@@ -570,31 +576,69 @@ impl TerrainRenderer {
         renderer
     }
 
+    fn rebuild_uniform_bind_group(&mut self, device: &wgpu::Device) {
+        let (pt_buf, pt_view, pt_cmp) = match &self.attached_point_shadows {
+            Some((buf, view, cmp)) => (buf, view, cmp),
+            None => (
+                &self.default_point_shadows.uniform_buffer,
+                &self.default_point_shadows.depth_view,
+                &self.default_point_shadows.comparison_sampler,
+            ),
+        };
+        let (sun_buf, sun_view) = match &self.attached_sun_shadow {
+            Some((buf, view)) => (buf, view),
+            None => (
+                &self.default_point_shadows.sun_uniform_buffer,
+                &self.default_point_shadows.depth_view,
+            ),
+        };
+        self.uniform_bind_group = crate::point_shadow::create_scene_uniform_bind_group(
+            device,
+            &self.uniform_bind_group_layout,
+            &self.uniform_buffer,
+            pt_buf,
+            pt_view,
+            pt_cmp,
+            sun_buf,
+            sun_view,
+        );
+    }
+
     pub fn attach_point_shadow_atlas(
         &mut self,
         device: &wgpu::Device,
         atlas: &crate::point_shadow::PointLightShadowAtlas,
     ) {
         atlas.ensure_allocated(device);
-        self.uniform_bind_group = crate::point_shadow::create_scene_uniform_bind_group(
-            device,
-            &self.uniform_bind_group_layout,
-            &self.uniform_buffer,
-            atlas.uniform_buffer(),
-            atlas.depth_view(),
-            atlas.comparison_sampler(),
-        );
+        self.attached_point_shadows = Some((
+            atlas.uniform_buffer().clone(),
+            atlas.depth_view().clone(),
+            atlas.comparison_sampler().clone(),
+        ));
+        self.rebuild_uniform_bind_group(device);
     }
 
     pub fn detach_point_shadow_atlas(&mut self, device: &wgpu::Device) {
-        self.uniform_bind_group = crate::point_shadow::create_scene_uniform_bind_group(
-            device,
-            &self.uniform_bind_group_layout,
-            &self.uniform_buffer,
-            &self.default_point_shadows.uniform_buffer,
-            &self.default_point_shadows.depth_view,
-            &self.default_point_shadows.comparison_sampler,
-        );
+        self.attached_point_shadows = None;
+        self.rebuild_uniform_bind_group(device);
+    }
+
+    pub fn attach_sun_shadow_map(
+        &mut self,
+        device: &wgpu::Device,
+        sun_map: &crate::sun_shadow::SunShadowMap,
+    ) {
+        sun_map.ensure_allocated(device);
+        self.attached_sun_shadow = Some((
+            sun_map.uniform_buffer().clone(),
+            sun_map.depth_view().clone(),
+        ));
+        self.rebuild_uniform_bind_group(device);
+    }
+
+    pub fn detach_sun_shadow_map(&mut self, device: &wgpu::Device) {
+        self.attached_sun_shadow = None;
+        self.rebuild_uniform_bind_group(device);
     }
 
     pub fn create_texture_bind_group(

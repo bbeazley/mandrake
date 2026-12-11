@@ -134,7 +134,7 @@ enum ModalDialog {
 pub(super) struct UpdateCheckOutcome {
     pub(super) release: ReleaseInfo,
     pub(super) is_newer: bool,
-    pub(super) install_check: Result<InstallLocation, String>,
+    pub(super) install_check: Option<Result<InstallLocation, String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -113,8 +113,8 @@ of that budget and measure it with `mandrake --replay FILM --frame-budget 10` (s
   `mandrake-m3-render`.
 - **`mandrake-audio` has no audio device.** It owns the software mixer and `SoundManager`; `mandrake-client`
   opens the OS audio output.
-- **Keep pure decoders and config crates focused.** `mandrake-smacker` and `mandrake-mov` have zero
-  workspace dependencies. `mandrake-conf` owns shared TOML settings/controls/preferences parsing and
+- **Keep pure decoders and config crates focused.** `mandrake-smacker` and `mandrake-mov` depend only
+  on `mandrake-common`. `mandrake-conf` owns shared TOML settings/controls/preferences parsing and
   format-preserving patching for both `mandrake-client` and `mandrake-launcher`. Shared native desktop
   helpers (file dialogs, process launching, atomic file writes) live in `mandrake-common::desktop`.
 - **Shared code comes before copies.** The Fallen Lords and Myth III reuse Myth II's shell, dialogs,

@@ -4,14 +4,18 @@ use crate::game_description::{
     GAME_NAME_MAX, GameDescription, GameParameters, MAP_NAME_MAX, PARAMETERS_SIZE,
     PLUGIN_LIST_SIZE, PluginList,
 };
+use crate::game_kind::GameKind;
 use crate::metaserver::crypto::{
     CHALLENGE_SALT_LEN, CryptoError, SESSION_KEY_LEN, decode_payload, encode_payload,
 };
-use crate::player_data::{Appearance, BUILD_NUMBER, GAMEPLAY_VERSION, fixed, until_nul};
+use crate::player_data::{
+    Appearance, BUILD_NUMBER, GAMEPLAY_VERSION, TFL_PLAYER_VERSION, fixed, until_nul,
+};
 
 pub const PACKET_MAGIC: u16 = 0xDEAD;
 pub const HEADER_SIZE: usize = 8;
 pub const MAX_PACKET_SIZE: usize = 65536;
+pub const MAX_BUFFER_SIZE: usize = 2 * MAX_PACKET_SIZE;
 pub const DEFAULT_LOGIN_PORT: u16 = 6321;
 
 pub const ROOM_TOKEN_LEN: usize = 32;
@@ -131,6 +135,7 @@ pub enum MetaserverWireError {
     BadMagic(u16),
     BadLength(u32),
     TooLong(usize),
+    BufferOverflow(usize),
     Crypto(CryptoError),
     UnknownPacketType(u16),
     BadBody { kind: u16, reason: &'static str },
@@ -148,6 +153,9 @@ impl fmt::Display for MetaserverWireError {
             }
             MetaserverWireError::TooLong(n) => {
                 write!(f, "encoded packet length {n} exceeds {MAX_PACKET_SIZE}")
+            }
+            MetaserverWireError::BufferOverflow(n) => {
+                write!(f, "receive buffer length {n} exceeds {MAX_BUFFER_SIZE}")
             }
             MetaserverWireError::Crypto(e) => write!(f, "packet crypto error: {e}"),
             MetaserverWireError::UnknownPacketType(k) => {
@@ -255,11 +263,33 @@ impl FrameSplitter {
         if self.failed.is_some() {
             return;
         }
-        if self.at > 0 && self.at * 2 >= self.buf.len() {
+        if self.at > 0
+            && (self.at * 2 >= self.buf.len()
+                || self.buf.len().saturating_add(bytes.len()) > MAX_BUFFER_SIZE)
+        {
             self.buf.drain(..self.at);
             self.at = 0;
         }
+        let new_len = (self.buf.len() - self.at).saturating_add(bytes.len());
+        if new_len > MAX_BUFFER_SIZE {
+            self.buf.clear();
+            self.at = 0;
+            self.failed = Some(MetaserverWireError::BufferOverflow(new_len));
+            return;
+        }
         self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn try_push(&mut self, bytes: &[u8]) -> Result<(), MetaserverWireError> {
+        self.push(bytes);
+        if let Some(err) = &self.failed {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.failed.is_some()
     }
 
     pub fn pending(&self) -> usize {
@@ -443,14 +473,26 @@ impl Default for MetaserverPlayerData {
 
 impl MetaserverPlayerData {
     pub fn from_appearance(appearance: &Appearance, in_game: bool) -> Self {
+        Self::from_appearance_for_kind(appearance, in_game, GameKind::Myth2)
+    }
+
+    pub fn from_appearance_for_kind(
+        appearance: &Appearance,
+        in_game: bool,
+        game_kind: GameKind,
+    ) -> Self {
+        let (version, build) = match game_kind {
+            GameKind::Tfl => (TFL_PLAYER_VERSION, 0),
+            GameKind::Myth2 | GameKind::Myth3 => (GAMEPLAY_VERSION, BUILD_NUMBER),
+        };
         Self {
             icon_index: appearance.field_00 as u8,
             caste_index: appearance.rank as u8,
             in_game: u16::from(in_game),
             colors: appearance.colors,
             unused_14: 0,
-            version: GAMEPLAY_VERSION,
-            build: BUILD_NUMBER,
+            version,
+            build,
             unused_1a: [0; 6],
             name: until_nul(&appearance.name).to_vec(),
             team_name: until_nul(&appearance.team_name).to_vec(),
@@ -608,8 +650,19 @@ pub struct MetaserverGameBlob {
 
 impl MetaserverGameBlob {
     pub fn from_game_description(desc: &GameDescription, room_id: i16) -> Self {
+        Self::from_game_description_for_kind(desc, room_id, GameKind::of(desc))
+    }
+
+    pub fn from_game_description_for_kind(
+        desc: &GameDescription,
+        room_id: i16,
+        game_kind: GameKind,
+    ) -> Self {
         let mut parameters = desc.parameters.clone();
         parameters.field_28 = room_id as u16;
+        if game_kind == GameKind::Tfl && parameters.version == 0 {
+            parameters.version = u32::from(TFL_PLAYER_VERSION);
+        }
         Self {
             parameters,
             plugins: desc.plugins.clone(),
@@ -621,6 +674,10 @@ impl MetaserverGameBlob {
             game_name: desc.game_name.clone(),
             map_name: desc.map_name.clone(),
         }
+    }
+
+    pub fn game_kind(&self) -> GameKind {
+        GameKind::of_version(self.parameters.version)
     }
 
     pub fn to_game_description(&self) -> (GameDescription, i16) {
@@ -1065,9 +1122,29 @@ impl LoginPacket {
         update_appearance: bool,
         player_data_bytes: &[u8],
     ) -> Self {
+        Self::new_for_kind(
+            GameKind::Myth2,
+            login_name,
+            guest,
+            update_appearance,
+            player_data_bytes,
+        )
+    }
+
+    pub fn new_for_kind(
+        game_kind: GameKind,
+        login_name: &[u8],
+        guest: bool,
+        update_appearance: bool,
+        player_data_bytes: &[u8],
+    ) -> Self {
         let mut player_data = [0u8; 128];
         let copy_len = player_data_bytes.len().min(player_data.len());
         player_data[..copy_len].copy_from_slice(&player_data_bytes[..copy_len]);
+        let app_name: &[u8] = match game_kind {
+            GameKind::Tfl => b"MYTH1",
+            GameKind::Myth2 | GameKind::Myth3 => b"MYTH2",
+        };
         Self {
             platform_type: 0,
             application_version: PROTOCOL_VERSION as u16,
@@ -1075,7 +1152,7 @@ impl LoginPacket {
             user_id: if guest { -1 } else { 0 },
             max_authentication_type: 2,
             player_data_length: copy_len as u16,
-            application_name: fixed(b"MYTH2"),
+            application_name: fixed(app_name),
             build_date: fixed(b"Apr 29 2025"),
             build_time: fixed(b"14:57:16"),
             login_name: fixed(login_name),

@@ -61,6 +61,19 @@ fn main() -> anyhow::Result<()> {
         server.game_dir.display(),
         server.config.films_dir.display()
     );
+    if let Some(meta) = &server.config.metaserver {
+        info!(
+            "mandrake-server: metaserver {}:{} room {} (login: {})",
+            meta.host,
+            meta.port,
+            meta.room_id,
+            if meta.login.is_empty() {
+                "<guest>"
+            } else {
+                &meta.login
+            }
+        );
+    }
     let mut hosted = 0;
     let mut out_of_sync = 0;
     let mut stopped = 0;

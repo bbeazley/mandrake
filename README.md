@@ -10,9 +10,9 @@ Play the full solo campaigns, load your plugins and third-party maps, play onlin
 
 ### Highlights
 - **Full Myth II (1.8.5), TFL (1.5) & Myth III (1.3.1) playability:** Solo campaigns with veterans, saved games, pure-Rust `.smk` and QuickTime `.mov` cutscenes, plugins/third-party maps (including Myth III runtime plugins and `local/` tag overrides), and complete original UI/menus across all three games.
-- **Multiplayer & 1.8.5 compatibility:** Myth II 1.8.5 metaserver support (Bagrada, Gate of Storms, type-7 server plugins, plus a standalone `mandrake-metaserver`), TCP/IP and LAN multiplayer that interoperates with original 1.8.5 peers, Myth III deterministic lockstep multiplayer (all 14 scoring modes, unit trading, and dedicated server), TFL external `.gor` plugins and `--tfl-15-wire` compatibility mode, plus deterministic film recording and tick-for-tick replay of original films.
-- **Modern graphics & retro authenticity:** Hardware-accelerated `wgpu` rendering (Vulkan, DirectX 12, Metal) with Modern-Retro defaults — sharp sprites, Lanczos-2 UI scaling, height fog, enhanced water, real-time dynamic lighting and point-light shadows across all three games (`--lighting on` with animating scenery, darkness-scaled firelight, magic & projectile lights like Fetch lightning, Warlock fireballs, and Dispersal Dreams with daytime colored bounce, negative/subtractive darkness lights, transient global ambient lighting pulses on major magic blasts such as Dispersal Dreams, plus TOML per-projectile, per-plugin, and per-map mesh ambient lighting via `[projectile_lighting]` in `mandrake.toml` and standalone `.lighting.toml` plugin sidecars for Myth II and TFL), live **Night Brightness** brighten/darken controls (`[` / `]` hotkeys and launcher Display tab controls) for non-OLED monitors, opt-in `--fire enhanced` FX (HDR fire, explosions, color-preserving HDR bloom, colored particle accents, and shockwave ripples for Myth II and Myth III), automatic TFL locomotion sprite interpolation, detail texture pack auto-resolution, Myth III skeletal models with shadow mapping and opt-in ragdolls, fast parallel mission loading with background briefing preload, and the `F10` Film Theater replay HUD (`0.25x`–`16x`, timeline scrubbing, Army/Kill-Feed) — or switch to the authentic original 1.8.5 / TFL 1.5 / 1.3.1 look with one flag.
-- **Tools & portability:** Native builds for Windows (x86_64 & ARM64), macOS (Apple Silicon & Intel), and Linux (x86_64, ARM64, and Steam Deck), a pre-game launcher (`mandrake-launcher`) with a built-in GitHub Releases self-updater (automatic startup update notifications with SHA-256 verified in-place updates), a Plugins & Mod Manager (named profiles, ZIP/file installer), and TFL Sprite Cache Manager, **Mandrake Ballistic** (`mandrake-ballistic`, a standalone Myth III map and tag editor featuring a Map Linter, Gameplay Tag Editors, and Colormap Painting / Lightmap Baking), plus a self-hosted dedicated server and WebGPU browser client with Myth II and TFL support.
+- **Multiplayer, Metaserver v2 & 1.8.5 compatibility:** Full Myth II 1.8.5 and TFL metaserver support (Bagrada, Gate of Storms, type-7 server plugins, TFL native & browser dialogs, reverse-connect, and scoring, plus a standalone `mandrake-metaserver`), WebGPU browser metaserver client & game join over an allowlist-only WebSocket bridge in `mandrake-ws-proxy`, dedicated-host Myth II metaserver auto-registration, TCP/IP and LAN multiplayer that interoperates with original 1.8.5 peers, Myth III deterministic lockstep multiplayer (all 14 scoring modes, unit trading, and dedicated server), TFL external `.gor` plugins and `--tfl-15-wire` compatibility mode, plus deterministic film recording and tick-for-tick replay of original films.
+- **Modern graphics, directional sun & unified presets:** Hardware-accelerated `wgpu` rendering (Vulkan, DirectX 12, Metal) with Modern-Retro defaults — sharp sprites, Lanczos-2 UI scaling, height fog, enhanced water (with per-map Myth II and TFL tuning), real-time dynamic lighting and point-light shadows across all three games (`--lighting on` with animating scenery, darkness-scaled firelight, magic & projectile lights with daytime colored bounce, subtractive darkness lights, and transient global ambient pulses), per-map/preset **directional sun lighting and high-resolution camera-fitted orthographic cast shadows (9-tap PCF)**, live **Night Brightness** brighten/darken controls (`[` / `]` hotkeys and launcher Display tab controls), opt-in `--fire enhanced` FX (HDR fire, explosions, color-preserving HDR bloom, colored particle accents, and shockwave ripples for Myth II and Myth III), unified `*.preset.toml` plugin sidecars (combining lighting, fog, water, projectile lighting, and directional sun) with a non-graphical `mandrake --check-preset [--strict]` validator CLI, automatic TFL locomotion sprite interpolation, detail texture pack auto-resolution, Myth III skeletal models with shadow mapping and opt-in ragdolls, fast parallel mission loading with background briefing preload, and the `F10` Film Theater replay HUD (`0.25x`–`16x`, timeline scrubbing, Army/Kill-Feed) — or switch to the authentic original 1.8.5 / TFL 1.5 / 1.3.1 look with one flag.
+- **Tools & portability:** Native builds for Windows (x86_64 & ARM64), macOS (Apple Silicon & Intel), and Linux (x86_64, ARM64, and Steam Deck), a pre-game launcher (`mandrake-launcher`) with a built-in GitHub Releases self-updater (automatic startup update notifications with SHA-256 verified in-place updates), a Plugins & Mod Manager (named profiles, ZIP/file installer, community preset sync & preset inspector UI), and TFL Sprite Cache Manager, **Mandrake Ballistic** (`mandrake-ballistic`, a standalone Myth III map and tag editor featuring a Map Linter, Gameplay Tag Editors, and Colormap Painting / Lightmap Baking), plus a self-hosted dedicated server and WebGPU browser client with Myth II and TFL multiplayer & metaserver support.
 
 **[Download the latest release](https://github.com/bbeazley/mandrake/releases/latest)** — prebuilt portable archives for **Windows (x86_64 & ARM64)**, **macOS (Apple Silicon & Intel)**, and **Linux (x86_64 & ARM64 / Steam Deck)**.
 
@@ -53,6 +53,7 @@ Mandrake is **fully portable**: its settings file (`mandrake.toml`) and caches (
   ```
   --conf mandrake.original.toml
   ```
+- **Unified Plugin Presets:** Third-party plugins can carry `*.preset.toml` sidecars (combining `[lighting]`, directional sun & cast shadows, `[fog]`, `[water]`, and `[projectile_lighting]`). Sync community presets and inspect active sidecars from `mandrake-launcher`'s Plugins tab, or validate preset files headlessly with `mandrake --check-preset FILE... [--strict]`.
 
 ---
 
@@ -163,6 +164,7 @@ Run `mandrake --help` for the full list. Common flags:
 | `--m3-local` | With `--game myth3`, overlay loose tag files from `local/` |
 | `--conf FILE` | Use an alternate config file (e.g. `mandrake.original.toml`) |
 | `--write-default-conf FILE` | Write all shipped settings with comments, then exit |
+| `--check-preset PATH... [--strict]` | Validate unified `*.preset.toml` / `.lighting.toml` sidecars without opening a window, then exit |
 | `--fire enhanced\|off` | Enable HDR fire, explosions, magic/lightning bloom, colored sparks, shockwave ripples, and dynamic light bounce (Myth II & Myth III) |
 | `--night-brightness PCT` | Adjust night-map ambient brightness (`-50` to `+100`) while keeping dynamic lighting and shadows active |
 | `--enhancement-packs PACK,...` | Override type-6 enhancement pack precedence (e.g. detail texture packs) |
@@ -170,6 +172,7 @@ Run `mandrake --help` for the full list. Common flags:
 | `--play MESH --difficulty 0..4` | Jump straight into a solo level (e.g. `cr01`) |
 | `--replay NAME` | Replay a film from `recordings/` |
 | `--net-host PORT` / `--net-join HOST:PORT` | Host or join a TCP/IP game (default port `3453`) |
+| `--metaserver-plugin NAME` / `--metaserver-host ADDR` | Select a type-7 metaserver plugin or override the metaserver login host / WebSocket bridge URL |
 | `--width W --height H` | Window size when not fullscreen |
 | `--headless --screenshot out.png --ticks N` | Render a frame headless |
 
@@ -188,8 +191,8 @@ MYTH2_DATA="/path/to/Myth II" docker compose -f docker/compose.yaml up -d
 curl -s http://127.0.0.1:8080/healthz                # ok
 ```
 
-- **Port `3453/tcp`** accepts native Mandrake and original 1.8.5 clients.
-- **Port `8080`** (bound to `127.0.0.1` by default) serves the WebGPU web client and `/myth2-ws` WebSocket proxy; place behind HTTPS for remote players.
+- **Port `3453/tcp`** accepts native Mandrake and original 1.8.5 clients (dedicated hosts can also auto-register Myth II lobbies with a metaserver via `[metaserver]` in `server.toml`).
+- **Port `8080`** (bound to `127.0.0.1` by default) serves the WebGPU web client, `/myth2-ws` game proxy, and optional allowlist-only `/metaserver-ws` metaserver bridge; place behind HTTPS for remote players.
 - Set **`M2_SITE_DATA=1`** only with data you are permitted to distribute (such as the Myth II demo).
 
 ### Building the Web Client Manually

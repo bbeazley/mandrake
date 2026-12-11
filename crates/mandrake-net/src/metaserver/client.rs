@@ -1,16 +1,17 @@
 use std::collections::BTreeMap;
 
+use crate::game_kind::GameKind;
 use crate::metaserver::crypto::{
     AuthType, DhKeyPair, SESSION_KEY_LEN, password_challenge_response,
 };
 use crate::metaserver::wire::{
-    BUDDY_LIST_SLOTS, BuddyEntry, ChatPacket, FrameSplitter, GameListEntry, GamePlayerTeams,
-    GameScorePacket, HostProxyConnect, LoginPacket, MetaserverGameBlob, MetaserverPacket,
-    MetaserverPlayerData, MetaserverWireError, OrderMember, PROTOCOL_VERSION, PlayerAuxData,
-    PlayerInfoReply, PlayerListEntry, PlayerSearchEntry, ROOM_TOKEN_LEN, RoomInfo, message_code,
-    verb,
+    BUDDY_LIST_SLOTS, BuddyEntry, ChatPacket, DEFAULT_LOGIN_PORT, FrameSplitter, GameListEntry,
+    GamePlayerTeams, GameScorePacket, HostProxyConnect, LoginPacket, MetaserverGameBlob,
+    MetaserverPacket, MetaserverPlayerData, MetaserverWireError, OrderMember, PROTOCOL_VERSION,
+    PlayerAuxData, PlayerInfoReply, PlayerListEntry, PlayerSearchEntry, ROOM_TOKEN_LEN, RoomInfo,
+    message_code, verb,
 };
-use crate::player_data::{BUILD_NUMBER, GAMEPLAY_VERSION};
+use crate::player_data::{BUILD_NUMBER, GAMEPLAY_VERSION, TFL_BUILD_NUMBER, TFL_PLAYER_VERSION};
 
 pub const KEEPALIVE_INTERVAL_MS: u64 = 180_000;
 
@@ -24,6 +25,30 @@ pub struct LoginConfig {
     pub update_appearance: bool,
     pub player_data: MetaserverPlayerData,
     pub language: u32,
+    pub game_kind: GameKind,
+}
+
+impl Default for LoginConfig {
+    fn default() -> Self {
+        Self {
+            login_host: String::new(),
+            login_port: DEFAULT_LOGIN_PORT,
+            login: Vec::new(),
+            password: Vec::new(),
+            guest: false,
+            update_appearance: false,
+            player_data: MetaserverPlayerData::default(),
+            language: 0,
+            game_kind: GameKind::Myth2,
+        }
+    }
+}
+
+impl LoginConfig {
+    pub fn with_game_kind(mut self, game_kind: GameKind) -> Self {
+        self.game_kind = game_kind;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -669,7 +694,8 @@ impl MetaserverClient {
                 match self.phase {
                     ClientPhase::LoginDhWait => {
                         self.phase = ClientPhase::LoginAuthWait;
-                        let login = LoginPacket::new(
+                        let login = LoginPacket::new_for_kind(
+                            self.config.game_kind,
                             &self.config.login,
                             self.config.guest,
                             self.config.update_appearance,
@@ -710,12 +736,18 @@ impl MetaserverClient {
                 }
             }
             MetaserverPacket::VersionCheckRequest => {
+                let (game_version, build_number) = match self.config.game_kind {
+                    GameKind::Tfl => (u32::from(TFL_PLAYER_VERSION), u32::from(TFL_BUILD_NUMBER)),
+                    GameKind::Myth2 | GameKind::Myth3 => {
+                        (u32::from(GAMEPLAY_VERSION), u32::from(BUILD_NUMBER))
+                    }
+                };
                 self.queue_packet(
                     &MetaserverPacket::VersionControl {
                         protocol_version: PROTOCOL_VERSION,
-                        game_version: u32::from(GAMEPLAY_VERSION),
+                        game_version,
                         language: self.config.language,
-                        build_number: u32::from(BUILD_NUMBER),
+                        build_number,
                     },
                     now_ms,
                 );

@@ -18,7 +18,9 @@ use crate::tfl_map::TflMap;
 use crate::tfl_objects::{TflObjectSprites, TflSprites, WORLD_PER_RENDER_UNIT};
 use crate::world_assembly::{ObjectRule, WorldFeed, WorldFrame, WorldGpu, WorldLists, WorldModels};
 
-use super::cache::{DynamicTickEntry, StaticTickObject, TflShadowCache, TflTickCacheKey};
+use super::cache::{
+    DynamicTickEntry, StaticTickObject, TflShadowCache, TflStaticCasterGrid, TflTickCacheKey,
+};
 use super::cull::{TflViewFrustum, object_in_view};
 use super::ground::{OBJECT_NO_SHADOW, shadow_shape_of, tfl_ground_height_at};
 use super::weather::TflWeather;
@@ -231,6 +233,19 @@ impl TflScene {
         }
     }
 
+    fn poll_reloads_and_apply(&mut self, queue: &wgpu::Queue) {
+        let reloaded = self.look.poll_reloads();
+        if reloaded.any_changed {
+            self.prepared = None;
+            self.prepared_sun_bounds = None;
+        }
+        if let Some(dir) = reloaded.water_light_changed
+            && let Some(water) = self.water.as_mut()
+        {
+            water.set_light_direction(queue, dir);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_changed(
         &mut self,
@@ -242,6 +257,7 @@ impl TflScene {
         world: u64,
         fraction: i32,
     ) {
+        self.poll_reloads_and_apply(queue);
         if self
             .prepared
             .as_ref()
@@ -400,6 +416,33 @@ impl TflScene {
             (0, None)
         };
 
+        let cells = self.cells;
+        let cell_flags = &self.cell_flags;
+        let sun = self.look.lighting.as_ref().and_then(|l| l.sun);
+        let sun_shadow_info = sun.map(|sun| {
+            let aspect = if self.render_size.1 > 0 {
+                self.render_size.0 as f32 / self.render_size.1 as f32
+            } else {
+                4.0 / 3.0
+            };
+            let sun_dir = sun.direction();
+            let bounds = crate::world_assembly::compute_sun_shadow_bounds(
+                camera,
+                aspect,
+                sun_dir,
+                &self.terrain_mesh,
+                |x, z| tfl_ground_height_at(cells, cell_flags, x, z),
+            );
+            (bounds, bounds.caster_xz_bounds(sun_dir))
+        });
+        self.prepared_sun_bounds = sun_shadow_info.map(|(bounds, _)| super::PreparedSunBounds {
+            camera: camera.clone(),
+            size: self.render_size,
+            sun,
+            bounds,
+        });
+        let sun_caster_xz = sun_shadow_info.map(|(_, xz)| xz);
+
         self.framed.clear();
         self.scratch.dynamic_objects.clear();
         self.scratch.dynamic_scenery_shadows.clear();
@@ -407,7 +450,14 @@ impl TflScene {
         self.scratch.local_ground.clear();
 
         if let Some(r) = replay {
-            self.prepare_replay_objects(map, r, fraction, cull_region_ver, cull_frustum);
+            self.prepare_replay_objects(
+                map,
+                r,
+                fraction,
+                cull_region_ver,
+                cull_frustum,
+                sun_caster_xz,
+            );
         } else {
             let (cols, rows) = self.cells;
             let cells = &self.cell_flags;
@@ -521,6 +571,7 @@ impl TflScene {
             frame_time,
             cull_region_ver,
             cull_frustum,
+            sun_caster_xz,
         );
     }
 
@@ -531,6 +582,7 @@ impl TflScene {
         fraction: i32,
         cull_region_ver: u64,
         cull_frustum: Option<TflViewFrustum>,
+        sun_caster_xz: Option<([f32; 2], [f32; 2])>,
     ) {
         let tick = r.tick();
         let observer = r.observer();
@@ -571,6 +623,8 @@ impl TflScene {
             self.caches.tick.static_unit_shadows.clear();
             self.caches.tick.dynamic_entries.clear();
             self.caches.tick.visible_static_key = None;
+            self.caches.tick.offscreen_sun_rect_key = None;
+            self.caches.tick.offscreen_sun_static_key = None;
 
             let mut static_shadow_slot = 0usize;
             let mut static_shadows_changed = false;
@@ -681,6 +735,8 @@ impl TflScene {
                     .shadow
                     .finish_static(static_shadow_slot, static_shadows_changed);
             }
+            self.caches.tick.static_caster_grid =
+                TflStaticCasterGrid::build(&self.caches.tick.static_objects, self.cells);
             self.caches.tick.key = Some(tick_key);
             self.caches.tick.version = self.caches.tick.version.wrapping_add(1);
         }
@@ -761,14 +817,23 @@ impl TflScene {
                 && drawn.flags & OBJECT_NO_SHADOW == 0;
             let is_framed = !self.markers.framed.is_empty()
                 && self.markers.framed.iter().any(|f| f.object == obj_index);
+            let is_offscreen_sun_caster = !visible
+                && rule.own
+                && !rule.half
+                && sun_caster_xz.is_some_and(|(cmin, cmax)| {
+                    drawn.position[0] >= cmin[0]
+                        && drawn.position[0] <= cmax[0]
+                        && drawn.position[2] >= cmin[1]
+                        && drawn.position[2] <= cmax[1]
+                });
 
-            if !visible && !shadow_eligible && !is_framed {
+            if !visible && !shadow_eligible && !is_framed && !is_offscreen_sun_caster {
                 let still = live_obj.is_none_or(|l| l.velocity == [0; 3]);
                 self.scratch.dynamic_objects.push((drawn, rule, still));
                 continue;
             }
 
-            if visible || is_framed {
+            if visible || is_framed || is_offscreen_sun_caster {
                 if !self.sprites.decode(map, &drawn) {
                     continue;
                 }
@@ -886,6 +951,7 @@ impl TflScene {
         frame_time: FrameTime,
         cull_region_ver: u64,
         cull_frustum: Option<TflViewFrustum>,
+        sun_caster_xz: Option<([f32; 2], [f32; 2])>,
     ) {
         let cull_region = cull_frustum
             .and_then(|_| self.caches.view_region.get_by_version(cull_region_ver))
@@ -933,6 +999,29 @@ impl TflScene {
             Some((o.object, own, reflection, rule))
         };
 
+        let draw_shadow_only = |sprites: &TflSprites,
+                                atlas: &mandrake_render::TextureAtlas,
+                                o: &DrawnObject|
+         -> Option<BillboardInstance> {
+            let frame = ObjectFrame {
+                sprites: &TflObjectSprites {
+                    sprites,
+                    atlas,
+                    reflection: None,
+                },
+                camera_ground: eye,
+                axes,
+                tick: time as i32,
+                local_time: 0,
+                stopped: false,
+            };
+            let ObjectDraw { own: Some(own), .. } = object_draw(o, &frame, rows)? else {
+                return None;
+            };
+            mandrake_render::is_sun_shadow_caster_billboard(&own).then_some(own)
+        };
+
+        self.sun_shadow_casters.clear();
         self.scratch.dynamic_drawn.clear();
         for (o, rule, still) in &self.scratch.dynamic_objects {
             if let (Some(reg), Some(frustum)) = (cull_region, cull_frustum)
@@ -945,6 +1034,17 @@ impl TflScene {
                     0.0,
                 )
             {
+                if let Some((cmin, cmax)) = sun_caster_xz
+                    && rule.own
+                    && !rule.half
+                    && o.position[0] >= cmin[0]
+                    && o.position[0] <= cmax[0]
+                    && o.position[2] >= cmin[1]
+                    && o.position[2] <= cmax[1]
+                    && let Some(own) = draw_shadow_only(&self.sprites, &self.atlas, o)
+                {
+                    self.sun_shadow_casters.push(own);
+                }
                 continue;
             }
             if let Some(item) = draw_one(
@@ -998,6 +1098,59 @@ impl TflScene {
                     }
                 }
                 self.caches.tick.visible_static_key = Some(static_key);
+            }
+
+            if let (Some(xz), Some(reg), Some(frustum)) = (sun_caster_xz, cull_region, cull_frustum)
+            {
+                let (quant_key, (qmin, qmax)) = crate::world_assembly::quantize_caster_xz(xz);
+                let rect_key = (self.caches.tick.version, quant_key);
+                if self.caches.tick.offscreen_sun_rect_key != Some(rect_key) {
+                    self.caches.tick.static_caster_grid.collect_xz_indices(
+                        self.cells,
+                        qmin,
+                        qmax,
+                        &mut self.caches.tick.offscreen_sun_rect_indices,
+                    );
+                    self.caches.tick.offscreen_sun_rect_key = Some(rect_key);
+                }
+                let off_key = (
+                    self.caches.tick.version,
+                    cull_region_ver,
+                    self.atlas_images,
+                    quant_key,
+                );
+                if self.caches.tick.offscreen_sun_static_key != Some(off_key) {
+                    self.caches.tick.offscreen_sun_static_drawn.clear();
+                    for &idx in &self.caches.tick.offscreen_sun_rect_indices {
+                        let s = &self.caches.tick.static_objects[idx as usize];
+                        if !s.rule.own
+                            || s.rule.half
+                            || s.drawn.position[0] < qmin[0]
+                            || s.drawn.position[0] > qmax[0]
+                            || s.drawn.position[2] < qmin[1]
+                            || s.drawn.position[2] > qmax[1]
+                        {
+                            continue;
+                        }
+                        if object_in_view(
+                            reg,
+                            &frustum,
+                            &s.drawn,
+                            s.rule.reflected,
+                            self.sprites
+                                .cull_bounds(s.drawn.collection, s.drawn.sequence),
+                            0.0,
+                        ) {
+                            continue;
+                        }
+                        if let Some(own) = draw_shadow_only(&self.sprites, &self.atlas, &s.drawn) {
+                            self.caches.tick.offscreen_sun_static_drawn.push(own);
+                        }
+                    }
+                    self.caches.tick.offscreen_sun_static_key = Some(off_key);
+                }
+                self.sun_shadow_casters
+                    .extend_from_slice(&self.caches.tick.offscreen_sun_static_drawn);
             }
 
             self.scratch.rippling_drawn.clear();
@@ -1091,6 +1244,7 @@ impl TflScene {
         size: (u32, u32),
         camera: &Camera,
     ) {
+        self.poll_reloads_and_apply(queue);
         let lists = self.lists(camera, size);
         self.follow_soft_edge(device, size);
         if let Some(w) = self.water.as_mut() {
@@ -1103,7 +1257,6 @@ impl TflScene {
                 self.water_clock_override,
             );
         }
-        self.look.poll_reloads();
         if !std::mem::replace(&mut self.detail_applied, true) {
             self.terrain_renderer
                 .set_detail(device, queue, self.look.detail.as_deref());
@@ -1113,6 +1266,12 @@ impl TflScene {
         let models = &self.models;
         let cells = self.cells;
         let cell_flags = &self.cell_flags;
+        let sun = self.look.lighting.as_ref().and_then(|l| l.sun);
+        let precomputed_sun_bounds = self
+            .prepared_sun_bounds
+            .as_ref()
+            .filter(|p| p.camera == *camera && p.size == size && p.sun == sun)
+            .map(|p| p.bounds);
         let frame = WorldFrame::prepare(
             device,
             queue,
@@ -1125,6 +1284,7 @@ impl TflScene {
                 look: self.look.world_look(&self.lights),
                 lists,
                 shadows: Vec::new(),
+                sun_shadow_bounds: precomputed_sun_bounds,
             },
             &mut None,
             |x, z| tfl_ground_height_at(cells, cell_flags, x, z),
@@ -1155,6 +1315,10 @@ impl TflScene {
             self.terrain_renderer
                 .attach_point_shadow_atlas(device, &self.point_shadow_atlas);
         }
+        if frame.sun_shadow.is_some() && self.sun_shadow_map.ensure_allocated(device) {
+            self.terrain_renderer
+                .attach_sun_shadow_map(device, &self.sun_shadow_map);
+        }
         frame.encode(
             &WorldGpu {
                 terrain_renderer: &self.terrain_renderer,
@@ -1172,6 +1336,7 @@ impl TflScene {
                 device: Some(device),
                 queue: Some(queue),
                 point_shadow_atlas: Some(&self.point_shadow_atlas),
+                sun_shadow_map: Some(&self.sun_shadow_map),
             },
             encoder,
             targets,
@@ -1540,6 +1705,11 @@ impl TflScene {
         };
         for &(b, reflection, rule) in &self.drawn {
             rule.billboards(RULES, b, reflection, &mut lists.objects);
+        }
+        if !self.sun_shadow_casters.is_empty() {
+            lists
+                .sun_shadow_casters
+                .extend_from_slice(&self.sun_shadow_casters);
         }
         self.view_size = size;
         self.render_size = size;

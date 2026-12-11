@@ -257,7 +257,7 @@ pub fn start(words: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-mod net_ws {
+pub(crate) mod net_ws {
     use std::io;
 
     use web_sys::wasm_bindgen::{JsCast, JsValue};
@@ -281,7 +281,7 @@ mod net_ws {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum State {
+    pub(crate) enum State {
         Connecting,
         Open,
         Closed,
@@ -293,21 +293,21 @@ mod net_ws {
     }
 
     impl Socket {
-        pub(super) fn open(address: &str) -> io::Result<Socket> {
+        pub(crate) fn open(address: &str) -> io::Result<Socket> {
             let id = call("open", &[JsValue::from_str(address)])?
                 .as_f64()
                 .ok_or_else(|| io::Error::other("m2Net.open: no id"))?;
             Ok(Socket { id })
         }
 
-        pub(super) fn url(&self) -> String {
+        pub(crate) fn url(&self) -> String {
             call("url", &[JsValue::from_f64(self.id)])
                 .ok()
                 .and_then(|v| v.as_string())
                 .unwrap_or_default()
         }
 
-        pub(super) fn state(&self) -> State {
+        pub(crate) fn state(&self) -> State {
             match call("state", &[JsValue::from_f64(self.id)])
                 .ok()
                 .and_then(|v| v.as_f64())
@@ -318,7 +318,7 @@ mod net_ws {
             }
         }
 
-        pub(super) fn why(&self) -> String {
+        pub(crate) fn why(&self) -> String {
             call("why", &[JsValue::from_f64(self.id)])
                 .ok()
                 .and_then(|v| v.as_string())
@@ -341,14 +341,22 @@ mod net_ws {
         }
 
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            const MAX_WS_WRITE_CHUNK: usize = 16_384;
             match self.state() {
                 State::Open => {}
                 State::Connecting => return Err(io::ErrorKind::WouldBlock.into()),
                 State::Closed => return Err(io::Error::new(io::ErrorKind::BrokenPipe, self.why())),
             }
-            let array = js_sys::Uint8Array::from(bytes);
-            call("send", &[JsValue::from_f64(self.id), array.into()])?;
-            Ok(bytes.len())
+            if bytes.is_empty() {
+                return Ok(0);
+            }
+            let chunk = &bytes[..bytes.len().min(MAX_WS_WRITE_CHUNK)];
+            let array = js_sys::Uint8Array::from(chunk);
+            let sent = call("send", &[JsValue::from_f64(self.id), array.into()])?;
+            if sent.as_bool() == Some(false) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, self.why()));
+            }
+            Ok(chunk.len())
         }
 
         fn close(&mut self) {
@@ -363,11 +371,19 @@ mod net_ws {
     }
 }
 
+enum JoinTransport {
+    Standard(mandrake_net::game_kind::GameKind),
+    Metaserver {
+        kind: mandrake_net::game_kind::GameKind,
+        expected_foundation_checksum: Option<u32>,
+    },
+}
+
 pub(crate) struct Connecting {
     socket: Option<net_ws::Socket>,
     request: Option<mandrake_net::player_data::JoinRequest>,
     since: crate::clock::Instant,
-    kind: mandrake_net::game_kind::GameKind,
+    transport: JoinTransport,
 }
 
 impl Connecting {
@@ -389,7 +405,39 @@ impl Connecting {
             socket: Some(socket),
             request: Some(request),
             since: crate::clock::Instant::now(),
-            kind,
+            transport: JoinTransport::Standard(kind),
+        })
+    }
+
+    pub(crate) fn start_metaserver(
+        url: &str,
+        request: mandrake_net::player_data::JoinRequest,
+        expected_foundation_checksum: Option<u32>,
+    ) -> std::io::Result<Self> {
+        Self::start_metaserver_as(
+            mandrake_net::game_kind::GameKind::Myth2,
+            url,
+            request,
+            expected_foundation_checksum,
+        )
+    }
+
+    pub(crate) fn start_metaserver_as(
+        kind: mandrake_net::game_kind::GameKind,
+        url: &str,
+        request: mandrake_net::player_data::JoinRequest,
+        expected_foundation_checksum: Option<u32>,
+    ) -> std::io::Result<Self> {
+        let socket = net_ws::Socket::open(url)?;
+        tracing::info!("net: connecting (metaserver) to {}", socket.url());
+        Ok(Self {
+            socket: Some(socket),
+            request: Some(request),
+            since: crate::clock::Instant::now(),
+            transport: JoinTransport::Metaserver {
+                kind,
+                expected_foundation_checksum,
+            },
         })
     }
 
@@ -415,15 +463,49 @@ impl Connecting {
             net_ws::State::Open => {
                 let socket = self.socket.take()?;
                 let request = self.request.take()?;
-                Some(Ok(mandrake_net::endpoint::Endpoint::join_over_as(
-                    self.kind,
-                    Box::new(socket),
-                    request,
-                    0,
-                )))
+                let endpoint = match self.transport {
+                    JoinTransport::Standard(kind) => {
+                        mandrake_net::endpoint::Endpoint::join_over_as(
+                            kind,
+                            Box::new(socket),
+                            request,
+                            0,
+                        )
+                    }
+                    JoinTransport::Metaserver {
+                        kind,
+                        expected_foundation_checksum,
+                    } => mandrake_net::endpoint::Endpoint::join_over_metaserver_as(
+                        kind,
+                        Box::new(socket),
+                        request,
+                        expected_foundation_checksum,
+                        0,
+                    ),
+                };
+                Some(Ok(endpoint))
             }
         }
     }
+}
+
+pub(crate) fn site_origin() -> Option<crate::metaserver::WebOrigin> {
+    use web_sys::wasm_bindgen::JsValue;
+    let loc = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("location")).ok()?;
+    let protocol = js_sys::Reflect::get(&loc, &JsValue::from_str("protocol"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    let host = js_sys::Reflect::get(&loc, &JsValue::from_str("host"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    if host.is_empty() {
+        return None;
+    }
+    Some(crate::metaserver::WebOrigin::from_location(
+        &protocol, &host,
+    ))
 }
 
 pub(crate) fn site_address() -> String {

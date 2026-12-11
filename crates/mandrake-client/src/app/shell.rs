@@ -1298,6 +1298,10 @@ impl ShellHost {
         self.window_facts.occluded
     }
 
+    pub(crate) fn net_waker(&self) -> Option<mandrake_net::transport::Waker> {
+        self.net_waker.clone()
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn wake_on_net(&mut self, event_loop: &winit::event_loop::EventLoop<()>) {
         use std::sync::atomic::Ordering;

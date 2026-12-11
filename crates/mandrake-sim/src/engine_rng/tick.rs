@@ -307,15 +307,22 @@ impl EngineWorld {
                 r = Err((i, e));
                 break;
             }
-            let shown_before = self.shown_monsters.len();
-            let mut mover = self.movers[i].take();
+            let seq_before = self.monster_creation_seq(i);
+            let mut mover = match self.movers[i].take() {
+                Some(mv) => Some(mv),
+                None if self.recreated_monsters.contains(&i) => {
+                    match self.build_mover_for_monster(i) {
+                        Ok(mv) => mv,
+                        Err(e) => {
+                            r = Err((i, e));
+                            break;
+                        }
+                    }
+                }
+                None => None,
+            };
             let u = self.update_monster(i, mover.as_mut(), rng, terrain, time, &mut actions, host);
-            if self.monsters[i].identifier != 0
-                && !self
-                    .shown_monsters
-                    .get(shown_before..)
-                    .is_some_and(|s| s.contains(&i))
-            {
+            if self.monsters[i].identifier != 0 && self.monster_creation_seq(i) == seq_before {
                 self.movers[i] = mover;
             }
             let n = rng.sites.total() - before;
@@ -330,6 +337,58 @@ impl EngineWorld {
         self.deactivate_monster_index();
         self.map_actions = actions;
         r
+    }
+
+    fn build_mover_for_monster(&self, i: usize) -> Result<Option<EngineMover>, Unmodelled> {
+        let Some(creation) = self.marker_creation.as_ref() else {
+            return Ok(None);
+        };
+        let m = &self.monsters[i];
+        let Some(id) = m.unit_key() else {
+            return Ok(None);
+        };
+        let def = if let Some(marker) = creation.unit_marker(m.identifier) {
+            crate::Simulation::movement_definition(
+                &creation.mesh,
+                marker,
+                creation.as_ref(),
+                self.formation_globals.gameplay_version,
+            )
+            .map_err(|e| {
+                Unmodelled::new(
+                    draw_site::SHOWN_MONSTER_NO_MOVER,
+                    format!("make_monster_visible: monster {id} has no movement model: {e}"),
+                )
+            })?
+        } else {
+            let unit_tag = FourCC(self.combat(i).unit.0.to_be_bytes());
+            crate::Simulation::unit_movement_definition_with_world(
+                &creation.mesh,
+                unit_tag,
+                creation.as_ref(),
+                Some(self),
+                self.formation_globals.gameplay_version,
+            )
+            .map_err(|e| {
+                Unmodelled::new(
+                    draw_site::NEW_MONSTER_AT_LOCATION_NO_TAGS,
+                    format!("new_monster_at_location: monster {id} has no movement model: {e}"),
+                )
+            })?
+        };
+        let mut mover = EngineMover::new(def, m.position.0, m.position.1, m.facing);
+        mover.place(&self.cells);
+        mover.speed = m.speed;
+        mover.monster_index = Some(i);
+        mover.set_object_scale(m.object.scale);
+        mover.passability.neighbours = m.neighbours;
+        if mover.block.as_ref().is_some_and(|b| {
+            b.site == draw_site::MOVE_CREATION_SPEED || b.site == draw_site::MOVE_DEFINITION_198
+        }) {
+            mover.block = None;
+        }
+        self.changed_movement(i, &mut mover)?;
+        Ok(Some(mover))
     }
 
     pub(super) fn visible_group(
@@ -379,6 +438,7 @@ impl EngineWorld {
         actions: &mut Option<MapActions>,
         host: &mut dyn crate::engine_attack::CombatHost,
     ) -> Result<(), Unmodelled> {
+        let seq_before = self.monster_creation_seq(i);
         let m = &self.monsters[i];
         if let Some(r) = &m.unmodelled {
             return Err(Unmodelled::new(
@@ -444,7 +504,7 @@ impl EngineWorld {
             let m = &mut monsters[i];
             animate_object(&mut m.object, headers);
             idle_handler(m, idle, headers, rng)?;
-            if self.monsters[i].identifier != 0 {
+            if self.monsters[i].identifier != 0 && self.monster_creation_seq(i) == seq_before {
                 self.recharge_mana(i);
             }
             return Ok(());
@@ -549,7 +609,7 @@ impl EngineWorld {
                 mv.handler(terrain, &mut hooks)?;
             }
         }
-        if self.monsters[i].identifier == 0 {
+        if self.monsters[i].identifier == 0 || self.monster_creation_seq(i) != seq_before {
             return Ok(());
         }
         self.move_monster(i, (mv.x, mv.y));

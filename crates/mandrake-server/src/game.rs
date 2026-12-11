@@ -6,7 +6,7 @@ use anyhow::{Context, anyhow, bail};
 use mandrake_common::game_options::COOPERATIVE;
 use mandrake_common::{FourCC, NativeVfs};
 use mandrake_net::endpoint::{Endpoint, Event, HostEvent, HostMode, HostOptions};
-use mandrake_net::game_description::GameDescription;
+use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription};
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::lobby::code;
 use mandrake_net::ours::Ours;
@@ -23,7 +23,10 @@ use tracing::{info, warn};
 
 use crate::autohost::{self, Action, Autohost, Seat};
 use crate::config::Config;
+use crate::metaserver_host::DedicatedMetaserver;
 use crate::owner::{Owner, Policy, PolicyKind};
+
+const INITIAL_METASERVER_LOGIN_WAIT: Duration = Duration::from_secs(2);
 
 const COLORS: [u16; 8] = [0; 8];
 const POSTGAME: Duration = Duration::from_secs(2);
@@ -57,6 +60,7 @@ pub struct Server {
     pub(crate) m3_foundation_checksum: u32,
     pub(crate) m3_sync_counter: i32,
     pub(crate) m3_veterans: Vec<mandrake_rec::m3::M3MonsterInitializer>,
+    pub metaserver: Option<DedicatedMetaserver>,
 }
 
 pub(crate) enum Next {
@@ -123,8 +127,21 @@ impl Server {
                 description.map_name = name;
             }
             GameKind::Myth2 => {
-                crate::owner::check_description(&game_dir, &description)
+                let checksum =
+                    mandrake_tag::tagset::foundation_checksum_with_metaserver(&game_dir, None)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0);
+                if config.game.description_file.is_none() || description.foundation_checksum == 0 {
+                    description.foundation_checksum = checksum;
+                }
+                let name = crate::owner::check_description_with_name(&game_dir, &description)
                     .map_err(|e| anyhow!("[game]: {e} ({})", game_dir.display()))?;
+                if !name.is_empty()
+                    && (config.game.map.is_some() || description.map_name.is_empty())
+                {
+                    description.map_name = name;
+                }
             }
             GameKind::Myth3 => {
                 let checksum = mandrake_session::m3::m3_dir_foundation_checksum(&game_dir);
@@ -140,6 +157,10 @@ impl Server {
         }
         std::fs::create_dir_all(&config.films_dir)
             .with_context(|| format!("films_dir {}", config.films_dir.display()))?;
+        let metaserver = config
+            .metaserver
+            .clone()
+            .map(|meta_cfg| DedicatedMetaserver::new(meta_cfg, &config.name));
         Ok(Server {
             config,
             game_dir,
@@ -156,6 +177,7 @@ impl Server {
             m3_foundation_checksum,
             m3_sync_counter: 0,
             m3_veterans: Vec::new(),
+            metaserver,
         })
     }
 
@@ -178,6 +200,10 @@ impl Server {
         if self.config.kind == GameKind::Tfl {
             player.version = mandrake_net::player_data::TFL_PLAYER_VERSION;
         }
+        if let Some(meta) = &self.metaserver {
+            player.metaserver = 1;
+            player.metaserver_id = meta.user_id().unwrap_or(0) as i32;
+        }
         HostOptions {
             player: JoinRequest {
                 name: name.to_vec(),
@@ -195,8 +221,13 @@ impl Server {
         lobby_timeout: Option<Duration>,
     ) -> anyhow::Result<Hosted> {
         let clock = Instant::now();
+        if let Some(meta) = &mut self.metaserver {
+            meta.wait_initial_login(INITIAL_METASERVER_LOGIN_WAIT);
+        }
         let mode = if self.config.kind == GameKind::Tfl {
             HostMode::tfl(self.config.tfl_wire)
+        } else if self.metaserver.is_some() {
+            HostMode::METASERVER
         } else {
             HostMode::LAN
         };
@@ -222,6 +253,14 @@ impl Server {
         let mut owner = Owner::default();
         let mut hosted = Hosted::default();
         let mut carry = LobbyCarry::default();
+        let bound_port = endpoint.listen_addr().map_or(addr.port(), |a| a.port());
+        let init_policy = self.policy();
+        if let Some(meta) = &mut self.metaserver {
+            let port = meta.advertised_port(bound_port);
+            let (desc, locked) =
+                metaserver_game_snapshot(endpoint.as_host().expect("a host"), &owner, &init_policy);
+            meta.on_lobby_open(port, desc, locked);
+        }
         loop {
             let end = self.lobby(
                 &mut endpoint,
@@ -272,20 +311,36 @@ impl Server {
                 LobbyEnd::TimedOut => {
                     info!("lobby: no start in {lobby_timeout:?}");
                     hosted.timed_out = true;
+                    if let Some(meta) = &mut self.metaserver {
+                        meta.on_lobby_close();
+                    }
                     endpoint.leave();
                     return Ok(hosted);
                 }
                 LobbyEnd::OwnerLeft => {
                     info!("lobby: the owner left: the game ends for everyone");
+                    if let Some(meta) = &mut self.metaserver {
+                        meta.on_lobby_close();
+                    }
                     endpoint.leave();
                     return Ok(hosted);
                 }
                 LobbyEnd::Refused(why) => {
+                    if let Some(meta) = &mut self.metaserver {
+                        meta.on_lobby_close();
+                    }
                     endpoint.leave();
                     hosted.games.push(GameResult::refused(why));
                     return Ok(hosted);
                 }
             };
+            let start_policy = self.policy();
+            if let Some(meta) = &mut self.metaserver {
+                let host = endpoint.as_host().expect("a host");
+                let (desc, locked) = metaserver_game_snapshot(host, &owner, &start_policy);
+                let player_ids = metaserver_player_ids(host);
+                meta.on_game_start(desc, locked, player_ids);
+            }
             self.games += 1;
             let (result, next) = self.play(endpoint, clock, game, preloaded, &mut owner)?;
             hosted.games.push(result);
@@ -295,13 +350,27 @@ impl Server {
                     vets: v,
                     start_now: now,
                 } => {
+                    let lobby_policy = self.policy();
+                    if let Some(meta) = &mut self.metaserver {
+                        let (desc, locked) = metaserver_game_snapshot(
+                            e.as_host().expect("a host"),
+                            &owner,
+                            &lobby_policy,
+                        );
+                        meta.on_return_to_lobby(desc, locked);
+                    }
                     endpoint = e;
                     carry = LobbyCarry {
                         vets: Some(v),
                         start_now: now,
                     };
                 }
-                Next::Leave => return Ok(hosted),
+                Next::Leave => {
+                    if let Some(meta) = &mut self.metaserver {
+                        meta.on_lobby_close();
+                    }
+                    return Ok(hosted);
+                }
             }
         }
     }
@@ -423,6 +492,7 @@ impl Server {
                     other => log_event(&other),
                 }
             }
+            let mut meta_dirty = false;
             let host = endpoint.as_host_mut().expect("a host");
             for e in host.take_events() {
                 match e {
@@ -447,7 +517,9 @@ impl Server {
                         }
                     }
                     HostEvent::Ours { from, ours } => {
-                        owner.request(host, &self.game_dir, &policy, from, ours)
+                        if owner.request(host, &self.game_dir, &policy, from, ours) {
+                            meta_dirty = true;
+                        }
                     }
                     HostEvent::ConfigurationRequest {
                         from,
@@ -482,11 +554,18 @@ impl Server {
                             warn!("lobby: the owner's Start refused: {unready:?} aren't ready");
                         }
                     }
-                    HostEvent::PlayerLeft { id, .. } => {
+                    HostEvent::Joined { .. } => {
+                        meta_dirty = true;
+                        log_host_event("", &e, None);
+                    }
+                    HostEvent::PlayerLeft { id, joined, .. } => {
                         let was_owner = owner.left(id);
                         log_host_event("", &e, None);
                         if was_owner {
                             return Ok(LobbyEnd::OwnerLeft);
+                        }
+                        if joined {
+                            meta_dirty = true;
                         }
                     }
                     other => log_host_event("", &other, None),
@@ -533,6 +612,18 @@ impl Server {
                     }
                 }
             }
+            if let Some(meta) = &mut self.metaserver {
+                let (accepting, update) = {
+                    let host = endpoint.as_host().expect("a host");
+                    let accepting = !started && host.topology().accepting();
+                    let update = meta_dirty.then(|| metaserver_game_snapshot(host, owner, &policy));
+                    (accepting, update)
+                };
+                if let Some((desc, locked)) = update {
+                    meta.update_game(desc, locked);
+                }
+                meta.poll(Some(endpoint), accepting);
+            }
             endpoint.flush();
             if latencies_logged.elapsed() >= LATENCY_LOG {
                 latencies_logged = Instant::now();
@@ -573,6 +664,10 @@ impl Server {
             }
         };
         sim.recorded_commands = Some(Vec::new());
+        let recording_name = format!("Server Game {}", self.games);
+        if let Some(meta) = &mut self.metaserver {
+            meta.on_sim_loaded(&sim, &game, &self.table, recording_name.as_bytes());
+        }
         let mut net = Net::new(endpoint, clock);
         net.core.map_loaded();
         let mut speed = GameSpeed::new(GameMode::Network, false, NORMAL_INDEX);
@@ -619,6 +714,12 @@ impl Server {
             }
             let step = frame.step;
             net.after_batch(&mut sim, step);
+            if let Some(meta) = &mut self.metaserver {
+                if let Some(cmds) = sim.recorded_commands.as_deref() {
+                    meta.on_sim_commands(cmds);
+                }
+                meta.poll(None, false);
+            }
             if self.stop_at_tick.is_some_and(|t| sim.current_tick >= t) && sim.engine_stop.is_none()
             {
                 sim.engine_stop = Some(mandrake_sim::engine_rng::Unmodelled::new(
@@ -644,6 +745,9 @@ impl Server {
                     warn!("game: no forced end can be sent: every player is dropped");
                     let end = sim.current_tick;
                     film = self.write_film(&game, &mut sim, end);
+                    if let Some(meta) = &mut self.metaserver {
+                        meta.on_game_end(&sim, &game, end);
+                    }
                     log_out_of_sync(&sim);
                     net.core.endpoint.leave();
                     return Ok((make_result(&sim, film, false, stop.why), Next::Leave));
@@ -657,6 +761,9 @@ impl Server {
                     .forced_end_tick
                     .map_or(sim.current_tick, |t| t.max(sim.current_tick));
                 film = self.write_film(&game, &mut sim, end);
+                if let Some(meta) = &mut self.metaserver {
+                    meta.on_game_end(&sim, &game, end);
+                }
                 net.core.map_over();
                 phase = PlayPhase::Barrier { deserted: false };
             }
@@ -678,6 +785,9 @@ impl Server {
             if owner_notified && !game_over && phase == PlayPhase::Active {
                 let end = sim.current_tick;
                 film = self.write_film(&game, &mut sim, end);
+                if let Some(meta) = &mut self.metaserver {
+                    meta.on_game_end(&sim, &game, end);
+                }
                 log_out_of_sync(&sim);
                 net.core.endpoint.leave();
                 return Ok((make_result(&sim, film, true, stop.why), Next::Leave));
@@ -694,6 +804,9 @@ impl Server {
                     }
                     let end = sim.current_tick;
                     film = self.write_film(&game, &mut sim, end);
+                    if let Some(meta) = &mut self.metaserver {
+                        meta.on_game_end(&sim, &game, end);
+                    }
                     net.core.map_over();
                     phase = PlayPhase::Barrier { deserted };
                 }
@@ -725,9 +838,13 @@ impl Server {
                     info!("game: Restart: no endi, the next game starts at once");
                     (true, true)
                 } else {
+                    let mut post = Myth2Postgame {
+                        net: &mut net,
+                        metaserver: self.metaserver.as_mut(),
+                    };
                     (
                         run_postgame(
-                            &mut net,
+                            &mut post,
                             owner,
                             owner_left,
                             more,
@@ -1075,6 +1192,54 @@ impl Postgame for Net {
     fn endpoint_mut(&mut self) -> &mut Endpoint {
         &mut self.core.endpoint
     }
+}
+
+struct Myth2Postgame<'a> {
+    net: &'a mut Net,
+    metaserver: Option<&'a mut DedicatedMetaserver>,
+}
+
+impl Postgame for Myth2Postgame<'_> {
+    fn poll(&mut self) -> Vec<HostEvent> {
+        let events = <Net as Postgame>::poll(self.net);
+        if let Some(meta) = self.metaserver.as_deref_mut() {
+            meta.poll(None, false);
+        }
+        events
+    }
+
+    fn endpoint(&self) -> &Endpoint {
+        self.net.endpoint()
+    }
+
+    fn endpoint_mut(&mut self) -> &mut Endpoint {
+        self.net.endpoint_mut()
+    }
+}
+
+fn metaserver_game_snapshot(
+    host: &mandrake_net::endpoint::Host,
+    owner: &Owner,
+    policy: &Policy,
+) -> (GameDescription, bool) {
+    let mut desc = host.lobby().description().clone();
+    let count = host.topology().joined().count().max(1);
+    desc.player_count = count.min(u8::MAX as usize) as u8;
+    if owner.has_password(policy) {
+        desc.flags |= FLAG_PASSWORD;
+    } else {
+        desc.flags &= !FLAG_PASSWORD;
+    }
+    let locked = !host.topology().accepting();
+    (desc, locked)
+}
+
+fn metaserver_player_ids(host: &mandrake_net::endpoint::Host) -> Vec<u32> {
+    host.topology()
+        .joined()
+        .filter(|p| p.data.metaserver != 0 && p.data.metaserver_id > 0)
+        .map(|p| p.data.metaserver_id as u32)
+        .collect()
 }
 
 pub(crate) trait Postgame {

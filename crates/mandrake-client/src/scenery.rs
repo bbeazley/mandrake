@@ -148,6 +148,7 @@ pub struct ClientGame {
     pub monsters: Option<Vec<engine_rng::EngineMonster>>,
     pub movement: Option<mandrake_sim::MovementLoad>,
     pub rng_at_start: Option<mandrake_math::BungieRng>,
+    pub(crate) opened_archives: Vec<TagArchive>,
 }
 
 impl std::fmt::Debug for ClientGame {
@@ -275,109 +276,114 @@ pub fn client_game_on_with_metaserver(
     spawn_units: bool,
 ) -> ClientGame {
     let opened = open_engine_tag_files(archive_path, plugins, metaserver);
-    let archives: Vec<&TagArchive> = if opened.is_empty() {
-        fallback.to_vec()
-    } else {
-        opened.iter().collect()
-    };
-    let tags = tag_lookup(&archives);
-    let mesh_data = tags(*b"mesh", mesh_id);
-    let mesh = mesh_data
-        .as_deref()
-        .and_then(|d| MeshTag::from_bytes(d).ok())
-        .unwrap_or_else(|| client_mesh.clone());
-    let role = SetupRole::Game { live: false };
-    let map = MapSource {
-        mesh_data: mesh_data.as_deref().unwrap_or_default(),
-        mesh: &mesh,
-        tags: &tags,
-        params,
-    };
-    let rng_at_start = sim.rng;
     let mut engine_load_seed = None;
     let mut scenery = SceneryObjects::default();
     let mut monsters = None;
-    match mesh_data.as_deref() {
-        None => {
-            sim.command_lead = mandrake_sim::LOCAL_COMMAND_LEAD;
-            sim.load_mesh(&mesh);
-            warn!(
-                "Map load: mesh '{mesh_id}' not found; scenery uses frame 0 and the base scale, \
+    let mut movement = None;
+    {
+        let archives: Vec<&TagArchive> = if opened.is_empty() {
+            fallback.to_vec()
+        } else {
+            opened.iter().collect()
+        };
+        let tags = tag_lookup(&archives);
+        let mesh_data = tags(*b"mesh", mesh_id);
+        let mesh = mesh_data
+            .as_deref()
+            .and_then(|d| MeshTag::from_bytes(d).ok())
+            .unwrap_or_else(|| client_mesh.clone());
+        let role = SetupRole::Game { live: false };
+        let map = MapSource {
+            mesh_data: mesh_data.as_deref().unwrap_or_default(),
+            mesh: &mesh,
+            tags: &tags,
+            params,
+        };
+        let rng_at_start = sim.rng;
+        match mesh_data.as_deref() {
+            None => {
+                sim.command_lead = mandrake_sim::LOCAL_COMMAND_LEAD;
+                sim.load_mesh(&mesh);
+                warn!(
+                    "Map load: mesh '{mesh_id}' not found; scenery uses frame 0 and the base scale, \
                  units the obje lower bounds"
-            )
-        }
-        Some(data) => {
-            match crate::team_colours::with_custom_core_draws(|| sim.load_map(&map, role)) {
-                (Ok(draws), custom_core_draws) => {
-                    let world = &sim.engine;
-                    info!(
-                        "Engine map load: seed state {}, {} scenery objects, {} monsters, {} draws \
+                )
+            }
+            Some(data) => {
+                match crate::team_colours::with_custom_core_draws(|| sim.load_map(&map, role)) {
+                    (Ok(draws), custom_core_draws) => {
+                        let world = &sim.engine;
+                        info!(
+                            "Engine map load: seed state {}, {} scenery objects, {} monsters, {} draws \
                      (scenery {}, monsters {}, map actions {})",
-                        rng_at_start.state,
-                        world.scenery.len(),
-                        world.monsters.len(),
-                        draws.total(),
-                        draws.scenery,
-                        draws.monsters,
-                        draws.map_actions
-                    );
-                    if let Some(e) = &sim.engine_stop {
-                        warn!("Engine model stopped in the map load's update_map_actions: {e}");
-                    }
-                    scenery = scenery_objects(&world.scenery, &world.flag_data);
-                    scenery.team_colours =
-                        std::sync::Arc::new(crate::team_colours::TeamColours::of_load(
-                            world,
-                            &mesh,
-                            &custom_core_draws,
-                            &|unit| crate::team_colours::core_permutations(&tags, unit),
-                        ));
-                    monsters = Some(world.monsters.clone());
-                    engine_load_seed = Some(rng_at_start);
-                }
-                (Err(e), _) => {
-                    warn!("Engine map load stopped ({e}): the game does not run");
-                    sim.rng = rng_at_start;
-
-                    match engine_rng::monster_load(&mut { rng_at_start }, data, &tags, params) {
-                        Ok(load) => {
-                            scenery = scenery_objects(&load.world.scenery, &load.world.flag_data);
-                            monsters = Some(load.world.monsters);
+                            rng_at_start.state,
+                            world.scenery.len(),
+                            world.monsters.len(),
+                            draws.total(),
+                            draws.scenery,
+                            draws.monsters,
+                            draws.map_actions
+                        );
+                        if let Some(e) = &sim.engine_stop {
+                            warn!("Engine model stopped in the map load's update_map_actions: {e}");
                         }
-                        Err(e) => {
-                            warn!(
-                                "Map load up to the monsters stopped ({e}); units use the obje lower bounds"
-                            );
-                            match engine_rng::scenery_load(
-                                &mut { rng_at_start },
-                                data,
-                                &tags,
-                                params,
-                            ) {
-                                Ok(load) => {
-                                    scenery =
-                                        scenery_objects(&load.world.scenery, &load.world.flag_data)
+                        scenery = scenery_objects(&world.scenery, &world.flag_data);
+                        scenery.team_colours =
+                            std::sync::Arc::new(crate::team_colours::TeamColours::of_load(
+                                world,
+                                &mesh,
+                                &custom_core_draws,
+                                &|unit| crate::team_colours::core_permutations(&tags, unit),
+                            ));
+                        monsters = Some(world.monsters.clone());
+                        engine_load_seed = Some(rng_at_start);
+                    }
+                    (Err(e), _) => {
+                        warn!("Engine map load stopped ({e}): the game does not run");
+                        sim.rng = rng_at_start;
+
+                        match engine_rng::monster_load(&mut { rng_at_start }, data, &tags, params) {
+                            Ok(load) => {
+                                scenery =
+                                    scenery_objects(&load.world.scenery, &load.world.flag_data);
+                                monsters = Some(load.world.monsters);
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "Map load up to the monsters stopped ({e}); units use the obje lower bounds"
+                                );
+                                match engine_rng::scenery_load(
+                                    &mut { rng_at_start },
+                                    data,
+                                    &tags,
+                                    params,
+                                ) {
+                                    Ok(load) => {
+                                        scenery = scenery_objects(
+                                            &load.world.scenery,
+                                            &load.world.flag_data,
+                                        )
+                                    }
+                                    Err(e) => warn!(
+                                        "Scenery load stopped ({e}); scenery uses frame 0 and the base scale"
+                                    ),
                                 }
-                                Err(e) => warn!(
-                                    "Scenery load stopped ({e}); scenery uses frame 0 and the base scale"
-                                ),
                             }
                         }
                     }
                 }
             }
         }
-    }
-    let mut movement = None;
-    if spawn_units {
-        let population = sim.populate_map(&map, role, monsters.as_deref());
-        info!(
-            "Units: {} spawned ({} unit markers on the mesh)",
-            population.spawned.len(),
-            mesh.unit_markers().count()
-        );
-        log_movement(&sim, &population.movement);
-        movement = Some(population.movement);
+        if spawn_units {
+            let population = sim.populate_map(&map, role, monsters.as_deref());
+            info!(
+                "Units: {} spawned ({} unit markers on the mesh)",
+                population.spawned.len(),
+                mesh.unit_markers().count()
+            );
+            log_movement(&sim, &population.movement);
+            movement = Some(population.movement);
+        }
     }
     ClientGame {
         sim,
@@ -385,6 +391,7 @@ pub fn client_game_on_with_metaserver(
         monsters,
         movement,
         rng_at_start: engine_load_seed,
+        opened_archives: opened,
     }
 }
 

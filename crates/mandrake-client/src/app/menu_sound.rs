@@ -199,6 +199,7 @@ pub(crate) struct MenuSound {
     loader: SoundLoader,
     plugins: Vec<String>,
     failed: HashSet<(Vec<String>, FourCC)>,
+    failed_ambients: HashSet<(Vec<String>, FourCC)>,
     playing: Option<FourCC>,
     gain: f32,
     looping: Option<Arc<SoundBuffer>>,
@@ -254,6 +255,7 @@ impl MenuSound {
             loader: SoundLoader::Sync(source),
             plugins: Vec::new(),
             failed: HashSet::new(),
+            failed_ambients: HashSet::new(),
             playing: None,
             gain: 0.0,
             looping: None,
@@ -349,13 +351,20 @@ impl MenuSound {
                     if resp.looping {
                         warn!("menu sound: no ambient {}", resp.tag.as_str());
                     }
+                    if self.playing != Some(resp.tag) || self.looping.is_some() != resp.looping {
+                        self.stop_playing();
+                    }
                 }
                 Reading::Failed => {
                     if resp.looping {
                         warn!("menu sound: no ambient {}", resp.tag.as_str());
+                        self.failed_ambients.insert((resp.plugins, resp.tag));
                     } else {
                         warn!("menu sound: sound {} won't read", resp.tag.as_str());
                         self.failed.insert((resp.plugins, resp.tag));
+                    }
+                    if self.playing != Some(resp.tag) || self.looping.is_some() != resp.looping {
+                        self.stop_playing();
                     }
                 }
             }
@@ -447,7 +456,11 @@ impl MenuSound {
         }) {
             return;
         }
-        if self.playing == Some(tag) && self.fade.is_none() {
+        if self.playing == Some(tag) && self.looping.is_none() && self.fade.is_none() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.pending.is_some() {
+                self.cancel_pending();
+            }
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -456,12 +469,22 @@ impl MenuSound {
             return;
         }
         let Some(sound) = self.load(tag) else {
+            if self.playing != Some(tag) || self.looping.is_some() {
+                self.stop_playing();
+            }
             return;
         };
         self.start(tag, sound, false);
     }
 
     fn play_ambient(&mut self, tag: FourCC) {
+        if self.playing == Some(tag) && self.looping.is_some() && self.fade.is_none() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.pending.is_some() {
+                self.cancel_pending();
+            }
+            return;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(self.loader, SoundLoader::Async(_)) {
             if self.pending.as_ref().is_some_and(|p| {
@@ -472,20 +495,53 @@ impl MenuSound {
             self.queue_async(tag, true);
             return;
         }
+        let key = (self.plugins.clone(), tag);
+        if self.failed_ambients.contains(&key) {
+            if self.playing != Some(tag) || self.looping.is_none() {
+                self.stop_playing();
+            }
+            return;
+        }
+        let Some(rate) = self.link.as_ref().map(|link| link.audio.device_rate()) else {
+            return;
+        };
         let Some(source) = self.loader.sync_mut() else {
             return;
         };
-        let continuous = source.ambient(&self.plugins, tag);
-        let Some(sound) = continuous.and_then(|id| self.load(id)) else {
-            warn!("menu sound: no ambient {}", tag.as_str());
-            return;
+        let reading = match source.ambient(&self.plugins, tag) {
+            Some(continuous) => source.sound(&self.plugins, continuous, rate),
+            None => Reading::Failed,
         };
-        self.start(tag, sound, true);
+        match reading {
+            Reading::Sound(sound) => self.start(tag, sound, true),
+            Reading::NotThisTime => {
+                warn!("menu sound: no ambient {}", tag.as_str());
+                if self.playing != Some(tag) || self.looping.is_none() {
+                    self.stop_playing();
+                }
+            }
+            Reading::Failed => {
+                warn!("menu sound: no ambient {}", tag.as_str());
+                self.failed_ambients.insert(key);
+                if self.playing != Some(tag) || self.looping.is_none() {
+                    self.stop_playing();
+                }
+            }
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn queue_async(&mut self, tag: FourCC, looping: bool) {
-        if !looping && self.failed.contains(&(self.plugins.clone(), tag)) {
+        let already_failed = if looping {
+            self.failed_ambients.contains(&(self.plugins.clone(), tag))
+        } else {
+            self.failed.contains(&(self.plugins.clone(), tag))
+        };
+        if already_failed {
+            self.cancel_pending();
+            if self.playing != Some(tag) || self.looping.is_some() != looping {
+                self.stop_playing();
+            }
             return;
         }
         let Some(rate) = self.link.as_ref().map(|link| link.audio.device_rate()) else {
@@ -513,6 +569,9 @@ impl MenuSound {
             });
         } else {
             self.pending = None;
+            if self.playing != Some(tag) || self.looping.is_some() != looping {
+                self.stop_playing();
+            }
         }
     }
 
@@ -1255,5 +1314,263 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(sound.failed.len(), 1);
+    }
+
+    #[test]
+    fn sync_ambient_idempotency_failed_cache_and_failed_replacement_stop_previous() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counting {
+            sound_calls: Arc<AtomicUsize>,
+            ambient_calls: Arc<AtomicUsize>,
+        }
+
+        impl SoundSource for Counting {
+            fn sound(&mut self, _: &[String], id: FourCC, _: u32) -> Reading {
+                self.sound_calls.fetch_add(1, Ordering::AcqRel);
+                if id == FourCC(*b"none") {
+                    return Reading::Failed;
+                }
+                Reading::Sound(Loaded {
+                    buffer: Arc::new(SoundBuffer::from_f32_stereo(vec![0.25; 4800], RATE)),
+                    gain: 1.0,
+                })
+            }
+
+            fn ambient(&mut self, _: &[String], id: FourCC) -> Option<FourCC> {
+                self.ambient_calls.fetch_add(1, Ordering::AcqRel);
+                if id == FourCC(*b"wisc") {
+                    Some(FourCC(*b"loop"))
+                } else {
+                    None
+                }
+            }
+        }
+
+        let sound_calls = Arc::new(AtomicUsize::new(0));
+        let ambient_calls = Arc::new(AtomicUsize::new(0));
+        let audio = SharedAudio::new(RATE, 1.0);
+        let link = AudioLink {
+            audio: audio.clone(),
+            stats: Arc::new(CallbackStats::default()),
+        };
+        let mut sound = MenuSound::with_source(
+            Some(link),
+            Box::new(Counting {
+                sound_calls: Arc::clone(&sound_calls),
+                ambient_calls: Arc::clone(&ambient_calls),
+            }),
+        );
+
+        let ambient = FourCC(*b"wisc");
+        sound.cue(SoundCue::Ambient(ambient), 0);
+        sound.cue(SoundCue::Ambient(ambient), 1);
+        sound.cue(SoundCue::Ambient(ambient), 2);
+        assert_eq!(ambient_calls.load(Ordering::Acquire), 1);
+        assert_eq!(sound_calls.load(Ordering::Acquire), 1);
+        assert_eq!(sound.playing, Some(ambient));
+
+        let shared_tag = FourCC(*b"same");
+        sound.cue(SoundCue::Ambient(shared_tag), 3);
+        assert!(
+            !sound.busy(),
+            "failed ambient replacement must stop previous"
+        );
+        assert_eq!(sound.playing, None);
+        assert_eq!(sound.failed_ambients.len(), 1);
+        assert!(sound.failed.is_empty());
+        let calls_after_first = ambient_calls.load(Ordering::Acquire);
+        sound.cue(SoundCue::Ambient(shared_tag), 4);
+        assert_eq!(
+            ambient_calls.load(Ordering::Acquire),
+            calls_after_first,
+            "cached failed ambient must not re-query source"
+        );
+
+        sound.cue(SoundCue::Music(shared_tag), 5);
+        assert!(
+            sound.busy(),
+            "failed ambient cache must not block soun with identical FourCC"
+        );
+        assert_eq!(sound.playing, Some(shared_tag));
+
+        let missing = FourCC(*b"none");
+        sound.cue(SoundCue::Narration(missing), 6);
+        assert!(!sound.busy(), "failed replacement must stop previous track");
+        assert_eq!(sound.playing, None);
+
+        sound.cue(SoundCue::Music(TRACK), 7);
+        assert!(sound.busy());
+        sound.cue(SoundCue::Narration(missing), 8);
+        assert!(
+            !sound.busy(),
+            "cached failed replacement must also stop previous track"
+        );
+        assert_eq!(sound.playing, None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn async_ambient_idempotency_failed_cache_and_failed_replacement_behavior() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct GatedCounting {
+            entered_tx: Sender<(bool, FourCC)>,
+            release_rx: Receiver<()>,
+            sound_calls: Arc<AtomicUsize>,
+            ambient_calls: Arc<AtomicUsize>,
+        }
+
+        impl SoundSource for GatedCounting {
+            fn sound(&mut self, _: &[String], id: FourCC, _: u32) -> Reading {
+                self.sound_calls.fetch_add(1, Ordering::AcqRel);
+                let _ = self.entered_tx.send((false, id));
+                let _ = self.release_rx.recv();
+                if id == FourCC(*b"none") {
+                    return Reading::Failed;
+                }
+                Reading::Sound(Loaded {
+                    buffer: Arc::new(SoundBuffer::from_f32_stereo(vec![0.25; 9600], RATE)),
+                    gain: 1.0,
+                })
+            }
+
+            fn ambient(&mut self, _: &[String], id: FourCC) -> Option<FourCC> {
+                self.ambient_calls.fetch_add(1, Ordering::AcqRel);
+                let _ = self.entered_tx.send((true, id));
+                let _ = self.release_rx.recv();
+                if id == FourCC(*b"wisc") {
+                    Some(FourCC(*b"loop"))
+                } else {
+                    None
+                }
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let sound_calls = Arc::new(AtomicUsize::new(0));
+        let ambient_calls = Arc::new(AtomicUsize::new(0));
+        let audio = SharedAudio::new(RATE, 1.0);
+        let link = AudioLink {
+            audio: audio.clone(),
+            stats: Arc::new(CallbackStats::default()),
+        };
+        let mut sound = MenuSound::with_source(
+            Some(link),
+            Box::new(GatedCounting {
+                entered_tx,
+                release_rx,
+                sound_calls: Arc::clone(&sound_calls),
+                ambient_calls: Arc::clone(&ambient_calls),
+            }),
+        )
+        .into_async();
+
+        let ambient = FourCC(*b"wisc");
+        sound.cue(SoundCue::Ambient(ambient), 0);
+        assert_eq!(
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            (true, ambient)
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            (false, FourCC(*b"loop"))
+        );
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while sound.playing != Some(ambient) {
+            assert!(std::time::Instant::now() < deadline);
+            sound.update(10);
+            std::thread::yield_now();
+        }
+        sound.cue(SoundCue::Ambient(ambient), 11);
+        sound.cue(SoundCue::Ambient(ambient), 12);
+        assert_eq!(ambient_calls.load(Ordering::Acquire), 1);
+        assert_eq!(sound_calls.load(Ordering::Acquire), 1);
+
+        let missing_ambient = FourCC(*b"bad1");
+        sound.cue(SoundCue::Ambient(missing_ambient), 20);
+        assert_eq!(
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            (true, missing_ambient)
+        );
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while sound.busy() {
+            assert!(std::time::Instant::now() < deadline);
+            sound.update(25);
+            std::thread::yield_now();
+        }
+        assert_eq!(sound.playing, None);
+        assert_eq!(sound.failed_ambients.len(), 1);
+        assert!(sound.failed.is_empty());
+        let calls_before = ambient_calls.load(Ordering::Acquire);
+        sound.cue(SoundCue::Ambient(missing_ambient), 30);
+        assert!(!sound.busy());
+        assert_eq!(ambient_calls.load(Ordering::Acquire), calls_before);
+
+        let missing_soun = FourCC(*b"none");
+        sound.cue(SoundCue::Music(TRACK), 40);
+        assert_eq!(
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            (false, TRACK)
+        );
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while sound.playing != Some(TRACK) {
+            assert!(std::time::Instant::now() < deadline);
+            sound.update(45);
+            std::thread::yield_now();
+        }
+        sound.cue(SoundCue::Narration(missing_soun), 50);
+        assert_eq!(
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            (false, missing_soun)
+        );
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while sound.busy() {
+            assert!(std::time::Instant::now() < deadline);
+            sound.update(55);
+            std::thread::yield_now();
+        }
+        assert_eq!(sound.playing, None);
+        assert_eq!(sound.failed.len(), 1);
+
+        sound.cue(SoundCue::Music(TRACK), 60);
+        assert_eq!(
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            (false, TRACK)
+        );
+        sound.cue(SoundCue::Narration(missing_soun), 65);
+        assert!(
+            !sound.busy(),
+            "cached failed replacement must cancel pending track immediately"
+        );
+        release_tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        sound.update(70);
+        assert_eq!(
+            sound.playing, None,
+            "cancelled pending track must not start after cached failure"
+        );
+        assert_eq!(
+            audio.channel_status(STEREO_CHANNEL),
+            mandrake_audio::EngineChannelStatus::Idle
+        );
     }
 }

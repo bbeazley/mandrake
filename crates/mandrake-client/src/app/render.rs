@@ -143,10 +143,21 @@ impl ClientApp {
             reload.poll(&mut self.fog);
         }
         if let Some(reload) = self.lighting_reload.as_mut() {
+            let prev_sun = self.lighting.sun;
             reload.poll_with_projectiles(
                 &mut self.lighting,
                 self.fire_state.projectile_lighting_mut(),
             );
+            if self.lighting.sun != prev_sun
+                && !self.water_explicit_light
+                && let Some(settings) = self.water.as_mut()
+            {
+                settings.light_direction = None;
+                crate::water_config::align_with_sun(settings, self.lighting.sun);
+                if let Some(water) = gpu.rig.water.as_mut() {
+                    water.set_light_direction(&gpu.rig.queue, settings.light_direction);
+                }
+            }
         }
         self.fog_seconds = self.fog.seconds_now();
         let local_time = media::local_time(self.sim.current_tick);

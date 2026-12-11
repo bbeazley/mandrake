@@ -46,7 +46,17 @@ impl Endpoint {
         request: JoinRequest,
         now_ms: u64,
     ) -> io::Result<Endpoint> {
-        Endpoint::join_with_greeting(kind, host, request, now_ms, true)
+        Endpoint::join_as_with_greeting(kind, host, request, now_ms, true)
+    }
+
+    pub fn join_as_with_greeting(
+        kind: GameKind,
+        host: SocketAddr,
+        request: JoinRequest,
+        now_ms: u64,
+        use_greeting: bool,
+    ) -> io::Result<Endpoint> {
+        Endpoint::join_with_greeting(kind, host, request, now_ms, use_greeting)
     }
 
     pub fn join_with_greeting(
@@ -103,6 +113,43 @@ impl Endpoint {
     ) -> Endpoint {
         let connection = Connection::over(stream);
         let joiner = Box::new(Joiner::new_as(kind, request, connection.udp_port(), now_ms));
+        let mut e = Endpoint {
+            role: Role::Join {
+                connection,
+                joiner,
+                host_lost: false,
+            },
+            notify: Arc::new(Notify::default()),
+        };
+        e.flush();
+        e
+    }
+
+    pub fn join_over_metaserver(
+        stream: Box<dyn ByteStream>,
+        request: JoinRequest,
+        expected_foundation_checksum: Option<u32>,
+        now_ms: u64,
+    ) -> Endpoint {
+        Endpoint::join_over_metaserver_as(
+            GameKind::Myth2,
+            stream,
+            request,
+            expected_foundation_checksum,
+            now_ms,
+        )
+    }
+
+    pub fn join_over_metaserver_as(
+        kind: GameKind,
+        stream: Box<dyn ByteStream>,
+        request: JoinRequest,
+        expected_foundation_checksum: Option<u32>,
+        now_ms: u64,
+    ) -> Endpoint {
+        let connection = Connection::over(stream);
+        let mut joiner = Box::new(Joiner::new_with_greeting(kind, request, 0, now_ms, false));
+        joiner.set_expected_foundation_checksum(expected_foundation_checksum);
         let mut e = Endpoint {
             role: Role::Join {
                 connection,

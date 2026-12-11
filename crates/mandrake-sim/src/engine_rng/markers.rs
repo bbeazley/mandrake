@@ -161,7 +161,15 @@ impl EngineWorld {
         if let Some(stop) = ctx.stops.into_iter().next() {
             return Err(stop);
         }
-        Ok(self.monster_index_by_identifier(marker.marker_id as u16))
+        let made = self.monster_index_by_identifier(marker.marker_id as u16);
+        if let Some(i) = made {
+            self.bump_monster_creation_seq(i);
+            if let Some(slot) = self.movers.get_mut(i) {
+                *slot = None;
+            }
+            self.recreated_monsters.push(i);
+        }
+        Ok(made)
     }
 
     pub(crate) fn new_monster_at_location(
@@ -193,6 +201,11 @@ impl EngineWorld {
             return Err(stop);
         }
         if let Some(i) = made {
+            self.bump_monster_creation_seq(i);
+            if let Some(slot) = self.movers.get_mut(i) {
+                *slot = None;
+            }
+            self.recreated_monsters.push(i);
             self.shown_monsters.push(i);
         }
         Ok(made)
@@ -550,8 +563,13 @@ impl EngineWorld {
                     .then(|| self.monster_index_by_identifier(m.marker_id as u16))
                     .flatten()
                 {
+                    self.bump_monster_creation_seq(i);
                     let mon = &self.monsters[i];
                     if mon.flags & 0x4000_0000 == 0 && !mon.object.no_shape && m.flags & 4 == 0 {
+                        if let Some(slot) = self.movers.get_mut(i) {
+                            *slot = None;
+                        }
+                        self.recreated_monsters.push(i);
                         self.shown_monsters.push(i);
                     }
                 }

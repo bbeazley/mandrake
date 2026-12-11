@@ -11,6 +11,22 @@ fn water_shader_parses_and_validates() {
     )
     .validate(&module)
     .expect("water.wgsl validates");
+
+    let bed_src = include_str!("../../shaders/water_bed.wgsl");
+    let surface_src = include_str!("../../shaders/water_surface.wgsl");
+    assert!(
+        !bed_src.contains("normalize(cross("),
+        "water_bed.wgsl must use guarded terrain_surface_normal"
+    );
+    assert!(
+        !surface_src.contains("normalize(cross("),
+        "water_surface.wgsl must use guarded terrain_surface_normal"
+    );
+    assert_eq!(
+        bed_src.matches("eval_terrain_lighting(").count(),
+        1,
+        "bed_color must evaluate terrain lighting once and reuse across shore blend"
+    );
 }
 
 #[test]
