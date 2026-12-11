@@ -1146,7 +1146,10 @@ const TEST_UNITS_PARAMETERS: &[&[u8; 4]] = &[
     b"name", b"subj", b"enem", b"___<", b"___=", b"___>", b"poly", b"clpo", b"radi", b"crad",
     b"clos", b"<vit", b">vit", b"devi", b"=dif", b"<dif", b">dif", b"repo", b"igin", b"_map",
     b"team", b"insi", b"hold", b"holi", b"_all", b"sele", b"taun", b"ammo", b"mana", b"exp>",
-    b"chr>", b"hei>", b"clmp", b"near", b"obje", b"terr", b"same",
+    b"chr>", b"hei>", b"clmp", b"near", b"obje", b"terr", b"same", b">pow", b"<pow", b"por<",
+    b"por>", b"_tfl", b"user", b"diff", b"debg",
+    // Not in 1.8.5's Test Unit template, so the engine never reads it (TFL Deluxe has some).
+    b"acti",
 ];
 
 const UNIT_CONTROL_PARAMETERS: &[&[u8; 4]] = &[
@@ -1155,6 +1158,8 @@ const UNIT_CONTROL_PARAMETERS: &[&[u8; 4]] = &[
     b"nena", b"majk", b"hefr", b"remo", b"deta", b"plyr", b"kill", b"swit", b"expe", b"amm+",
     b"tran", b"debg", b"_all", b"_map", b"team", b"insi", b"onii", b"unco", b"heig", b"smht",
     b"exp+", b"lhfr", b"rhfr", b"otxt", b"otcl", b"otim", b"otsi", b"mana",
+    // Not in 1.8.5's Unit Control template, so the engine never reads it (TFL Deluxe has one).
+    b"obje",
 ];
 
 #[cfg(test)]

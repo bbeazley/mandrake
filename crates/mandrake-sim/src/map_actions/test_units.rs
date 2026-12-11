@@ -207,6 +207,9 @@ impl MapActions {
         {
             ok = false;
         }
+        if self.flag(i, b"_tfl") && w.game_options & mandrake_common::game_options::TFL == 0 {
+            ok = false;
+        }
         if self.flag(i, b"same") {
             let enemies: Vec<usize> = self
                 .combined(i, b"enem", TYPE_MONSTERS, 0x190)
@@ -214,6 +217,16 @@ impl MapActions {
                 .filter_map(|id| w.monster_index_by_identifier(id as u16))
                 .collect();
             if subjects.len() != enemies.len() || !subjects.iter().all(|s| enemies.contains(s)) {
+                ok = false;
+            }
+        }
+        if self.flag(i, b"diff") {
+            let enemies: Vec<usize> = self
+                .combined(i, b"enem", TYPE_MONSTERS, 0x190)
+                .into_iter()
+                .filter_map(|id| w.monster_index_by_identifier(id as u16))
+                .collect();
+            if subjects.iter().any(|s| enemies.contains(s)) {
                 ok = false;
             }
         }
@@ -273,6 +286,29 @@ impl MapActions {
             && count != v
         {
             ok = false;
+        }
+        let por_lt = self.indexed(i, b"por<", TYPE_FIXED, 0);
+        let por_gt = self.indexed(i, b"por>", TYPE_FIXED, 0);
+        if por_lt.is_some() || por_gt.is_some() {
+            let mut cost = [0i32; 2];
+            for &m in &subjects {
+                let o = mon(m);
+                if (0..2).contains(&o.team) {
+                    cost[o.team as usize] +=
+                        i32::from(w.monster_definitions[o.definition].spatial_group_strength);
+                }
+            }
+            let ratio = if count < 1 || cost[1] == 0 {
+                i32::MAX
+            } else {
+                (cost[0] << 16) / cost[1]
+            };
+            if por_lt.is_some_and(|v| v < ratio) {
+                ok = false;
+            }
+            if por_gt.is_some_and(|v| ratio < v) {
+                ok = false;
+            }
         }
         let thresholds = SubjectThresholds::read(
             w.mode,
@@ -338,6 +374,26 @@ impl MapActions {
                 }
             }
         }
+        let pow_gt = self.indexed(i, b">pow", TYPE_FIXED, 0);
+        let pow_lt = self.indexed(i, b"<pow", TYPE_FIXED, 0);
+        if pow_gt.is_some() || pow_lt.is_some() {
+            let sum = subjects.iter().fold(0i32, |sum, &m| {
+                sum.wrapping_add(i32::from(
+                    w.monster_definitions[mon(m).definition].spatial_group_strength,
+                ))
+            });
+            let pow = if glo == 0 {
+                0
+            } else {
+                ((sum << 16) as u32 / (glo as i32 as u32)) as i32
+            };
+            if pow_gt.is_some_and(|v| v >= pow) {
+                ok = false;
+            }
+            if pow_lt.is_some_and(|v| pow >= v) {
+                ok = false;
+            }
+        }
         let hold = self.long(i, b"hold", TAG_NAME);
         let holi = self.long(i, b"holi", TAG_NAME);
         if let Some(first) = hold.or(holi) {
@@ -389,6 +445,10 @@ impl MapActions {
             if carrying == 0 || (self.flag(i, b"_all") && carrying != subjects.len()) {
                 ok = false;
             }
+        }
+        // 1.8.5 "Received User Command": some subject is under the player's orders.
+        if self.flag(i, b"user") && !subjects.iter().any(|&m| mon(m).flags & 0x0800_0000 != 0) {
+            ok = false;
         }
         let d = i32::from(ctx.world.difficulty);
         if self

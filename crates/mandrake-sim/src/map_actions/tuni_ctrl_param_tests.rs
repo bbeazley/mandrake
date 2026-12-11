@@ -692,3 +692,150 @@ fn tuni_same_compares_subject_and_enemy_monster_sets() {
     );
     assert_eq!(r.unwrap(), 3);
 }
+
+fn tuni(id: u16, w: &mut EngineWorld, params: Vec<MapActionParameter>) -> u32 {
+    let (r, unchanged) = run_action(action(id, b"tuni", params), w);
+    assert!(unchanged, "tuni must not draw");
+    r.unwrap()
+}
+
+#[test]
+fn tuni_user_needs_a_subject_under_the_players_orders() {
+    let mut w = world(vec![monster(0, 10, (0, 0)), monster(1, 11, (100, 0))]);
+    let user = || parameter(b"user", TYPE_FLAG, &[]);
+    assert_eq!(
+        tuni(
+            1,
+            &mut w,
+            vec![parameter(b"subj", TYPE_MONSTERS, &[10, 11]), user()]
+        ),
+        1
+    );
+    w.monsters[1].flags |= 0x0800_0000;
+    assert_eq!(
+        tuni(
+            2,
+            &mut w,
+            vec![parameter(b"subj", TYPE_MONSTERS, &[10, 11]), user()]
+        ),
+        3
+    );
+    assert_eq!(
+        tuni(
+            3,
+            &mut w,
+            vec![parameter(b"subj", TYPE_MONSTERS, &[10]), user()]
+        ),
+        1
+    );
+}
+
+#[test]
+fn tuni_tfl_flag_follows_the_tfl_game_option() {
+    let mut w = world(vec![monster(0, 10, (0, 0))]);
+    let params = || {
+        vec![
+            parameter(b"subj", TYPE_MONSTERS, &[10]),
+            parameter(b"_tfl", TYPE_FLAG, &[]),
+        ]
+    };
+    assert_eq!(tuni(1, &mut w, params()), 1);
+    w.game_options |= game_options::TFL;
+    assert_eq!(tuni(2, &mut w, params()), 3);
+}
+
+#[test]
+fn tuni_diff_flag_needs_disjoint_lists_and_ignores_an_integer_diff() {
+    let mut w = world(vec![
+        monster(0, 10, (0, 0)),
+        monster(1, 11, (100, 0)),
+        monster(2, 12, (200, 0)),
+    ]);
+    let lists = |enem: &[i32]| {
+        vec![
+            parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+            parameter(b"enem", TYPE_MONSTERS, enem),
+        ]
+    };
+    let mut p = lists(&[12]);
+    p.push(parameter(b"diff", TYPE_FLAG, &[]));
+    assert_eq!(tuni(1, &mut w, p), 3);
+    let mut p = lists(&[11, 12]);
+    p.push(parameter(b"diff", TYPE_FLAG, &[]));
+    assert_eq!(tuni(2, &mut w, p), 1);
+    // TFL's integer `diff` (a difficulty) is not the 1.8.5 flag, so it is not read.
+    let mut p = lists(&[11, 12]);
+    p.push(parameter(b"diff", TYPE_INTEGER, &[4]));
+    assert_eq!(tuni(3, &mut w, p), 3);
+}
+
+#[test]
+fn tuni_power_compares_the_mean_strength_per_most_subjects() {
+    let mut w = world(vec![monster(0, 10, (0, 0)), monster(1, 11, (100, 0))]);
+    w.monster_definitions[0].spatial_group_strength = 2;
+    let pow = |name: &[u8; 4], v: i32| {
+        vec![
+            parameter(b"subj", TYPE_MONSTERS, &[10, 11]),
+            parameter(name, TYPE_FIXED, &[v]),
+        ]
+    };
+    // Two subjects of strength 2: a mean power of 2.0.
+    assert_eq!(tuni(1, &mut w, pow(b">pow", 0x1_8000)), 3);
+    assert_eq!(tuni(2, &mut w, pow(b">pow", 0x2_0000)), 1);
+    assert_eq!(tuni(3, &mut w, pow(b"<pow", 0x2_8000)), 3);
+    assert_eq!(tuni(4, &mut w, pow(b"<pow", 0x2_0000)), 1);
+}
+
+#[test]
+fn tuni_power_ratio_compares_team_zero_against_team_one() {
+    let mut w = world(vec![
+        monster(0, 10, (0, 0)),
+        monster(1, 11, (100, 0)),
+        monster(2, 12, (200, 0)),
+    ]);
+    w.monster_definitions[0].spatial_group_strength = 3;
+    w.monsters[2].team = 1;
+    let ratio = |name: &[u8; 4], v: i32| {
+        vec![
+            parameter(b"subj", TYPE_MONSTERS, &[10, 11, 12]),
+            parameter(name, TYPE_FIXED, &[v]),
+        ]
+    };
+    // Team 0 has twice team 1's strength: a ratio of 2.0.
+    assert_eq!(tuni(1, &mut w, ratio(b"por<", 0x2_8000)), 3);
+    assert_eq!(tuni(2, &mut w, ratio(b"por<", 0x1_8000)), 1);
+    assert_eq!(tuni(3, &mut w, ratio(b"por>", 0x1_8000)), 3);
+    assert_eq!(tuni(4, &mut w, ratio(b"por>", 0x2_8000)), 1);
+    // No team 1 strength: the ratio is as large as it gets.
+    w.monsters[2].team = 0;
+    assert_eq!(tuni(5, &mut w, ratio(b"por>", 0x7fff_0000)), 3);
+}
+
+#[test]
+fn template_less_tfl_deluxe_parameters_are_accepted() {
+    let mut w = world(vec![monster(0, 10, (0, 0))]);
+    assert_eq!(
+        tuni(
+            1,
+            &mut w,
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10]),
+                parameter(b"acti", TYPE_ACTIONS, &[]),
+                parameter(b"debg", TYPE_FLAG, &[1]),
+            ]
+        ),
+        3
+    );
+    let (r, unchanged) = run_action(
+        action(
+            2,
+            b"ctrl",
+            vec![
+                parameter(b"subj", TYPE_MONSTERS, &[10]),
+                parameter(b"obje", TYPE_MONSTERS, &[10]),
+            ],
+        ),
+        &mut w,
+    );
+    assert!(r.is_ok() && unchanged);
+}
