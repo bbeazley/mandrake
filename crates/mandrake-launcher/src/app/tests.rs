@@ -1056,7 +1056,12 @@ fn import_myth2_controls_auto_detects_preselects_active_imports_persists_and_pre
             selected_set,
         }) => {
             assert_eq!(*target_profile, ControlsProfile::Myth2);
-            assert_eq!(source_path.as_deref(), Some(input_path.as_path()));
+            let detected_path = source_path.as_deref().expect("detected input prefs path");
+            assert_eq!(detected_path, input_path.as_path());
+            assert_eq!(
+                std::fs::canonicalize(detected_path).expect("canonicalize detected path"),
+                std::fs::canonicalize(&input_path).expect("canonicalize expected path"),
+            );
             assert_eq!(prefs.sets.len(), 5);
             assert_eq!(prefs.active_set, 2);
             assert_eq!(*selected_set, 2);

@@ -17,21 +17,27 @@ pub use mandrake_conf::myth2_input_prefs::{
 };
 
 fn find_child_case_insensitive(dir: &Path, wanted: &str, want_dir: bool) -> Option<PathBuf> {
-    let direct = dir.join(wanted);
-    if (want_dir && direct.is_dir()) || (!want_dir && direct.is_file()) {
-        return Some(direct);
-    }
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().eq_ignore_ascii_case(wanted) {
-            let path = entry.path();
-            if (want_dir && path.is_dir()) || (!want_dir && path.is_file()) {
-                return Some(path);
+    let matches_kind = |path: &Path| (want_dir && path.is_dir()) || (!want_dir && path.is_file());
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut fallback = None;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().eq_ignore_ascii_case(wanted) {
+                let path = entry.path();
+                if matches_kind(&path) {
+                    if name == wanted {
+                        return Some(path);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(path);
+                    }
+                }
             }
         }
+        return fallback;
     }
-    None
+    let direct = dir.join(wanted);
+    matches_kind(&direct).then_some(direct)
 }
 
 pub fn find_myth2_preferences_dir(myth2_dir: Option<&Path>) -> Option<PathBuf> {
@@ -45,7 +51,13 @@ pub fn find_myth2_input_prefs_path(myth2_dir: Option<&Path>) -> Option<PathBuf> 
 }
 
 pub fn load_myth2_input_prefs_file(path: &Path) -> Result<Myth2InputPrefs, String> {
-    let file = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    let file = File::open(path).map_err(|e| {
+        if path.is_dir() {
+            format!("{} is not a regular file", path.display())
+        } else {
+            format!("Failed to open {}: {e}", path.display())
+        }
+    })?;
     let meta = file
         .metadata()
         .map_err(|e| format!("Failed to inspect {}: {e}", path.display()))?;
@@ -238,6 +250,19 @@ mod tests {
             err.contains("too large") || err.contains("limit"),
             "unexpected error: {err}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_myth2_input_prefs_path_preserves_on_disk_casing() {
+        let dir = temp_dir("casing");
+        let prefs_dir = dir.join("Preferences");
+        std::fs::create_dir_all(&prefs_dir).unwrap();
+        let input_path = prefs_dir.join("Input");
+        std::fs::write(&input_path, b"test").unwrap();
+
+        let found = find_myth2_input_prefs_path(Some(&dir)).expect("find Preferences/Input");
+        assert_eq!(found, input_path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
