@@ -298,7 +298,7 @@ impl M3Menus {
             our_films,
             our_saves,
             progress_path,
-            crate::settings::user_settings_path(),
+            crate::settings::user_net_profile_path(),
         )
     }
 

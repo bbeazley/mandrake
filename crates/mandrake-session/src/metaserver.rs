@@ -39,7 +39,7 @@ pub const GAME_FLAG_MIDGAME_ALLOWED: u16 = 0x0008;
 const ROOM_CHAT_CAPACITY: usize = 512;
 const DISCONNECTED_NOTICE: &[u8] = b"Connection to metaserver lost.";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MetaserverSettings {
     pub plugin: String,
     pub login: Text,
@@ -49,6 +49,21 @@ pub struct MetaserverSettings {
     pub last_room: Option<i16>,
     pub host_override: Option<String>,
     pub use_metaserver: bool,
+}
+
+impl std::fmt::Debug for MetaserverSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetaserverSettings")
+            .field("plugin", &self.plugin)
+            .field("login", &self.login)
+            .field("encoded_password", &"<REDACTED>")
+            .field("save_password", &self.save_password)
+            .field("update_appearance", &self.update_appearance)
+            .field("last_room", &self.last_room)
+            .field("host_override", &self.host_override)
+            .field("use_metaserver", &self.use_metaserver)
+            .finish()
+    }
 }
 
 impl Default for MetaserverSettings {
@@ -437,7 +452,7 @@ impl MetaserverRoom {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GamePasswordPrompt {
     pub game_id: u32,
     pub game_name: Text,
@@ -445,6 +460,19 @@ pub struct GamePasswordPrompt {
     pub port: u16,
     pub target_room_id: i16,
     pub password: Text,
+}
+
+impl std::fmt::Debug for GamePasswordPrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GamePasswordPrompt")
+            .field("game_id", &self.game_id)
+            .field("game_name", &self.game_name)
+            .field("host_address", &self.host_address)
+            .field("port", &self.port)
+            .field("target_room_id", &self.target_room_id)
+            .field("password", &"<REDACTED>")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -488,7 +516,7 @@ pub enum MetaserverScreen<'a> {
     UrlPrompt(Option<&'a MetaserverRoom>, &'a UrlPromptModal),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum MetaserverAction {
     OpenServerSelect,
     SelectServer(usize),
@@ -557,7 +585,135 @@ pub enum MetaserverAction {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl std::fmt::Debug for MetaserverAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OpenServerSelect => f.write_str("OpenServerSelect"),
+            Self::SelectServer(index) => f.debug_tuple("SelectServer").field(index).finish(),
+            Self::ConfirmServerSelect => f.write_str("ConfirmServerSelect"),
+            Self::UpdateLogin {
+                login,
+                password: _,
+                save_password,
+                update_appearance,
+            } => f
+                .debug_struct("UpdateLogin")
+                .field("login", login)
+                .field("password", &"<REDACTED>")
+                .field("save_password", save_password)
+                .field("update_appearance", update_appearance)
+                .finish(),
+            Self::Connect {
+                login,
+                password: _,
+                guest,
+                save_password,
+                update_appearance,
+            } => f
+                .debug_struct("Connect")
+                .field("login", login)
+                .field("password", &"<REDACTED>")
+                .field("guest", guest)
+                .field("save_password", save_password)
+                .field("update_appearance", update_appearance)
+                .finish(),
+            Self::Cancel => f.write_str("Cancel"),
+            Self::DismissError => f.write_str("DismissError"),
+            Self::Disconnect => f.write_str("Disconnect"),
+            Self::SwitchRoom(room_id) => f.debug_tuple("SwitchRoom").field(room_id).finish(),
+            Self::SelectPlayer(player_id) => {
+                f.debug_tuple("SelectPlayer").field(player_id).finish()
+            }
+            Self::SelectGame(game_id) => f.debug_tuple("SelectGame").field(game_id).finish(),
+            Self::SelectTab(tab) => f.debug_tuple("SelectTab").field(tab).finish(),
+            Self::RefreshTab { now_ms } => f
+                .debug_struct("RefreshTab")
+                .field("now_ms", now_ms)
+                .finish(),
+            Self::SendChat(text) => f.debug_tuple("SendChat").field(text).finish(),
+            Self::SendWhisper { target_id, text } => f
+                .debug_struct("SendWhisper")
+                .field("target_id", target_id)
+                .field("text", text)
+                .finish(),
+            Self::ToggleGag(player_id) => f.debug_tuple("ToggleGag").field(player_id).finish(),
+            Self::AddBuddy(player_id) => f.debug_tuple("AddBuddy").field(player_id).finish(),
+            Self::RemoveBuddy(player_id) => f.debug_tuple("RemoveBuddy").field(player_id).finish(),
+            Self::HostGame {
+                name,
+                password: _,
+                port,
+                autohost,
+            } => f
+                .debug_struct("HostGame")
+                .field("name", name)
+                .field("password", &"<REDACTED>")
+                .field("port", port)
+                .field("autohost", autohost)
+                .finish(),
+            Self::JoinSelectedGame => f.write_str("JoinSelectedGame"),
+            Self::JoinGame(game_id) => f.debug_tuple("JoinGame").field(game_id).finish(),
+            Self::SubmitGamePassword(_) => f
+                .debug_tuple("SubmitGamePassword")
+                .field(&"<REDACTED>")
+                .finish(),
+            Self::OpenFindPlayer => f.write_str("OpenFindPlayer"),
+            Self::SearchPlayers(query) => f.debug_tuple("SearchPlayers").field(query).finish(),
+            Self::SelectSearchResult(index) => {
+                f.debug_tuple("SelectSearchResult").field(index).finish()
+            }
+            Self::GoToPlayer { player_id, room_id } => f
+                .debug_struct("GoToPlayer")
+                .field("player_id", player_id)
+                .field("room_id", room_id)
+                .finish(),
+            Self::OpenPlayerInfo(player_id) => {
+                f.debug_tuple("OpenPlayerInfo").field(player_id).finish()
+            }
+            Self::ToggleOrderScores => f.write_str("ToggleOrderScores"),
+            Self::SelectScoreCategory(cat) => {
+                f.debug_tuple("SelectScoreCategory").field(cat).finish()
+            }
+            Self::EditProfile {
+                city,
+                state,
+                country,
+                quote,
+            } => f
+                .debug_struct("EditProfile")
+                .field("city", city)
+                .field("state", state)
+                .field("country", country)
+                .field("quote", quote)
+                .finish(),
+            Self::SaveProfile => f.write_str("SaveProfile"),
+            Self::ConfirmUrl => f.write_str("ConfirmUrl"),
+            Self::DeclineUrl => f.write_str("DeclineUrl"),
+            Self::Tick { now_ms } => f.debug_struct("Tick").field("now_ms", now_ms).finish(),
+        }
+    }
+}
+
+struct RedactedLoginConfig<'a>(&'a LoginConfig);
+
+impl std::fmt::Debug for RedactedLoginConfig<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cfg = self.0;
+        f.debug_struct("LoginConfig")
+            .field("login_host", &cfg.login_host)
+            .field("login_port", &cfg.login_port)
+            .field("login", &cfg.login)
+            .field("password", &"<REDACTED>")
+            .field("guest", &cfg.guest)
+            .field("update_appearance", &cfg.update_appearance)
+            .field("player_data", &cfg.player_data)
+            .field("language", &cfg.language)
+            .field("game_kind", &cfg.game_kind)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum MetaserverRequest {
     SwitchPlugin(Option<String>),
     SaveSettings(MetaserverSettings),
@@ -627,6 +783,123 @@ pub enum MetaserverRequest {
     },
 }
 
+impl std::fmt::Debug for MetaserverRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SwitchPlugin(plugin) => f.debug_tuple("SwitchPlugin").field(plugin).finish(),
+            Self::SaveSettings(settings) => f.debug_tuple("SaveSettings").field(settings).finish(),
+            Self::ConnectLogin { host, port, config } => f
+                .debug_struct("ConnectLogin")
+                .field("host", host)
+                .field("port", port)
+                .field("config", &RedactedLoginConfig(config))
+                .finish(),
+            Self::ConnectRoom(target) => f.debug_tuple("ConnectRoom").field(target).finish(),
+            Self::SendChangeRoom(room_id) => {
+                f.debug_tuple("SendChangeRoom").field(room_id).finish()
+            }
+            Self::Disconnect => f.write_str("Disconnect"),
+            Self::SendRoomChat(chat) => f.debug_tuple("SendRoomChat").field(chat).finish(),
+            Self::SendWhisper { target_id, chat } => f
+                .debug_struct("SendWhisper")
+                .field("target_id", target_id)
+                .field("chat", chat)
+                .finish(),
+            Self::QueryBuddies => f.write_str("QueryBuddies"),
+            Self::QueryOrder => f.write_str("QueryOrder"),
+            Self::UpdateBuddy { player_id, add } => f
+                .debug_struct("UpdateBuddy")
+                .field("player_id", player_id)
+                .field("add", add)
+                .finish(),
+            Self::SearchPlayers(query) => f.debug_tuple("SearchPlayers").field(query).finish(),
+            Self::QueryPlayerInfo(player_id) => {
+                f.debug_tuple("QueryPlayerInfo").field(player_id).finish()
+            }
+            Self::UpdatePlayerInfo {
+                city,
+                state,
+                country,
+                quote,
+            } => f
+                .debug_struct("UpdatePlayerInfo")
+                .field("city", city)
+                .field("state", state)
+                .field("country", country)
+                .field("quote", quote)
+                .finish(),
+            Self::OpenUrl(url) => f.debug_tuple("OpenUrl").field(url).finish(),
+            Self::SetInGame(in_game) => f.debug_tuple("SetInGame").field(in_game).finish(),
+            Self::SetPlayerMode(mode) => f.debug_tuple("SetPlayerMode").field(mode).finish(),
+            Self::RequestFullUpdate => f.write_str("RequestFullUpdate"),
+            Self::SyncGameAdd {
+                port,
+                order_index,
+                blob,
+            } => f
+                .debug_struct("SyncGameAdd")
+                .field("port", port)
+                .field("order_index", order_index)
+                .field("blob", blob)
+                .finish(),
+            Self::SyncGameUpdate {
+                port,
+                order_index,
+                blob,
+            } => f
+                .debug_struct("SyncGameUpdate")
+                .field("port", port)
+                .field("order_index", order_index)
+                .field("blob", blob)
+                .finish(),
+            Self::SyncGameRemove => f.write_str("SyncGameRemove"),
+            Self::ConfigureGameTransport {
+                on_metaserver,
+                use_greeting,
+                autohost,
+            } => f
+                .debug_struct("ConfigureGameTransport")
+                .field("on_metaserver", on_metaserver)
+                .field("use_greeting", use_greeting)
+                .field("autohost", autohost)
+                .finish(),
+            Self::HostProxyConnect(proxy) => {
+                f.debug_tuple("HostProxyConnect").field(proxy).finish()
+            }
+            Self::ResetScoring => f.write_str("ResetScoring"),
+            Self::SendGamePlayerList {
+                game_id,
+                player_ids,
+            } => f
+                .debug_struct("SendGamePlayerList")
+                .field("game_id", game_id)
+                .field("player_ids", player_ids)
+                .finish(),
+            Self::SendGamePlayerTeams(teams) => {
+                f.debug_tuple("SendGamePlayerTeams").field(teams).finish()
+            }
+            Self::SendStartGame { game_id } => f
+                .debug_struct("SendStartGame")
+                .field("game_id", game_id)
+                .finish(),
+            Self::SendGameScore(score) => f.debug_tuple("SendGameScore").field(score).finish(),
+            Self::SetRecordingStream(enabled) => {
+                f.debug_tuple("SetRecordingStream").field(enabled).finish()
+            }
+            Self::SendRecordingHeader(bytes) => {
+                f.debug_tuple("SendRecordingHeader").field(bytes).finish()
+            }
+            Self::SendRecordingCommand(bytes) => {
+                f.debug_tuple("SendRecordingCommand").field(bytes).finish()
+            }
+            Self::SendRecordingEnd { final_tick } => f
+                .debug_struct("SendRecordingEnd")
+                .field("final_tick", final_tick)
+                .finish(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetaserverSessionEvent {
     Wire(MetaserverEvent),
@@ -662,13 +935,25 @@ pub(crate) struct MetaserverGameContext {
     pub recording_stream_active: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct PendingMetaserverJoin {
     pub game_id: u32,
     pub host_address: String,
     pub port: u16,
     pub password: Text,
     pub target_room_id: i16,
+}
+
+impl std::fmt::Debug for PendingMetaserverJoin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingMetaserverJoin")
+            .field("game_id", &self.game_id)
+            .field("host_address", &self.host_address)
+            .field("port", &self.port)
+            .field("password", &"<REDACTED>")
+            .field("target_room_id", &self.target_room_id)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -684,7 +969,7 @@ enum MetaserverUi {
     UrlPrompt(UrlPromptModal),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum SessionBridge {
     None,
     ReturnToNetPlayer,
@@ -700,6 +985,37 @@ pub(crate) enum SessionBridge {
         password: Text,
     },
     NotifyLobbyDisconnected,
+}
+
+impl std::fmt::Debug for SessionBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::ReturnToNetPlayer => f.write_str("ReturnToNetPlayer"),
+            Self::ReturnToMainMenu => f.write_str("ReturnToMainMenu"),
+            Self::LaunchHost {
+                name,
+                password: _,
+                port,
+                room_id,
+            } => f
+                .debug_struct("LaunchHost")
+                .field("name", name)
+                .field("password", &"<REDACTED>")
+                .field("port", port)
+                .field("room_id", room_id)
+                .finish(),
+            Self::LaunchJoin {
+                address,
+                password: _,
+            } => f
+                .debug_struct("LaunchJoin")
+                .field("address", address)
+                .field("password", &"<REDACTED>")
+                .finish(),
+            Self::NotifyLobbyDisconnected => f.write_str("NotifyLobbyDisconnected"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2662,5 +2978,80 @@ fn default_message_for_code(code: u32) -> &'static [u8] {
         message_code::GUEST_NOT_ALLOWED => b"Guest logins are not allowed on this server.",
         message_code::GUEST_NAME_TAKEN => b"That guest name is already in use.",
         _ => b"Metaserver error.",
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    fn assert_redacted(rendered: &str, raw_bytes: &[u8], plaintext: &str) {
+        assert!(rendered.contains("<REDACTED>"), "{rendered}");
+        assert!(!rendered.contains(plaintext), "{rendered}");
+        assert!(!rendered.contains(&format!("{raw_bytes:?}")), "{rendered}");
+    }
+
+    #[test]
+    fn metaserver_types_redact_passwords_in_debug() {
+        let secret = "hunter2secret";
+        let secret_bytes = secret.as_bytes();
+
+        let mut settings = MetaserverSettings {
+            login: Text(b"Alric".to_vec()),
+            save_password: true,
+            ..MetaserverSettings::default()
+        };
+        settings.set_password_plaintext(secret_bytes);
+        let encoded = settings.encoded_password.clone();
+        assert_redacted(&format!("{settings:?}"), &encoded, secret);
+
+        let update_login = MetaserverAction::UpdateLogin {
+            login: Text(b"Alric".to_vec()),
+            password: Some(Text(secret_bytes.to_vec())),
+            save_password: true,
+            update_appearance: false,
+        };
+        assert_redacted(&format!("{update_login:?}"), secret_bytes, secret);
+
+        let connect = MetaserverAction::Connect {
+            login: Text(b"Alric".to_vec()),
+            password: Text(secret_bytes.to_vec()),
+            guest: false,
+            save_password: true,
+            update_appearance: false,
+        };
+        assert_redacted(&format!("{connect:?}"), secret_bytes, secret);
+
+        let host_game = MetaserverAction::HostGame {
+            name: Text(b"Game".to_vec()),
+            password: Text(secret_bytes.to_vec()),
+            port: 3453,
+            autohost: false,
+        };
+        assert_redacted(&format!("{host_game:?}"), secret_bytes, secret);
+
+        let submit_pw = MetaserverAction::SubmitGamePassword(Text(secret_bytes.to_vec()));
+        assert_redacted(&format!("{submit_pw:?}"), secret_bytes, secret);
+
+        let prompt = GamePasswordPrompt {
+            game_id: 1,
+            game_name: Text(b"Game".to_vec()),
+            host_address: "127.0.0.1".to_owned(),
+            port: 3453,
+            target_room_id: 0,
+            password: Text(secret_bytes.to_vec()),
+        };
+        assert_redacted(&format!("{prompt:?}"), secret_bytes, secret);
+
+        let connect_req = MetaserverRequest::ConnectLogin {
+            host: "example.invalid".to_owned(),
+            port: DEFAULT_LOGIN_PORT,
+            config: LoginConfig {
+                login: b"Alric".to_vec(),
+                password: secret_bytes.to_vec(),
+                ..LoginConfig::default()
+            },
+        };
+        assert_redacted(&format!("{connect_req:?}"), secret_bytes, secret);
     }
 }

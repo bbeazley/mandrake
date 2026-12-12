@@ -525,44 +525,61 @@ fn conf_path(conf: Option<&str>) -> Option<std::path::PathBuf> {
 }
 
 pub fn net_player(conf: Option<&str>) -> (String, [u16; 8]) {
-    let net = conf_path(conf)
-        .and_then(|path| crate::settings::load_net_settings(&path).ok())
-        .unwrap_or_else(crate::settings::net_defaults);
+    let conf_file = conf_path(conf);
+    let profile = crate::settings::net_profile_path_for_conf(conf_file.as_deref());
+    let net = crate::settings::load_net_settings_from_profile(
+        profile.as_deref(),
+        conf_file.as_deref(),
+        None,
+    )
+    .unwrap_or_else(|_| crate::settings::net_defaults());
     let name = net.name.0.iter().map(|&b| char::from(b)).collect();
     (name, net.colors)
 }
 
 pub fn set_net_player(name: &str, colors: [u16; 8], conf: Option<&str>) -> Result<(), String> {
-    let path = conf_path(conf).ok_or("no settings file")?;
-    let mut net = crate::settings::load_net_settings(&path)?;
+    let conf_file = conf_path(conf);
+    let profile = crate::settings::net_profile_path_for_conf(conf_file.as_deref())
+        .ok_or("no settings file")?;
+    let mut net = crate::settings::load_net_settings_from_profile(
+        Some(&profile),
+        conf_file.as_deref(),
+        None,
+    )?;
     net.name = mandrake_session::Text(crate::settings::typed_net_name(name));
     net.colors = colors;
-    crate::settings::save_net_settings(&path, &net)
+    crate::settings::save_net_settings_to_profile(&profile, &net, None)
 }
 
 pub fn tfl_net_player(conf: Option<&str>) -> (String, [u16; 8]) {
-    let net = conf_path(conf)
-        .and_then(|path| crate::settings::load_tfl_net_settings(&path).ok())
-        .unwrap_or_else(crate::settings::net_defaults);
+    let conf_file = conf_path(conf);
+    let profile = crate::settings::net_profile_path_for_conf(conf_file.as_deref());
+    let net = crate::settings::load_tfl_net_settings_from_profile(
+        profile.as_deref(),
+        conf_file.as_deref(),
+    )
+    .unwrap_or_else(|_| crate::settings::net_defaults());
     let name = net.name.0.iter().map(|&b| char::from(b)).collect();
     (name, net.colors)
 }
 
 pub fn set_tfl_net_player(name: &str, colors: [u16; 8], conf: Option<&str>) -> Result<(), String> {
-    let path = conf_path(conf).ok_or("no settings file")?;
-    let mut net = crate::settings::load_tfl_net_settings(&path)?;
+    let conf_file = conf_path(conf);
+    let profile = crate::settings::net_profile_path_for_conf(conf_file.as_deref())
+        .ok_or("no settings file")?;
+    let mut net =
+        crate::settings::load_tfl_net_settings_from_profile(Some(&profile), conf_file.as_deref())?;
     net.name = mandrake_session::Text(crate::settings::typed_net_name(name));
     net.colors = colors;
-    crate::settings::save_tfl_net_settings(&path, &net)
+    crate::settings::save_tfl_net_settings_to_profile(&profile, &net, None)
 }
 
 pub fn install_conf(name: &str, shipped: &str) -> Result<(), String> {
     let path = conf_path(Some(name)).ok_or("no settings file")?;
-    let text = match crate::config_store::read_to_string(&path) {
-        Ok(old) => crate::conf::with_table_of(shipped, &old, "net")?,
-        Err(_) => shipped.to_owned(),
-    };
-    crate::config_store::write(&path, &text).map_err(|e| e.to_string())
+    if let Some(profile) = crate::settings::net_profile_path_for_conf(Some(&path)) {
+        crate::settings::migrate_legacy_net_profile_files(&path, &profile)?;
+    }
+    crate::config_store::write(&path, shipped).map_err(|e| e.to_string())
 }
 
 pub(crate) fn quit_to_page() {

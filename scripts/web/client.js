@@ -23,7 +23,7 @@ const {
 const { M2WebAudio } = await import(codeUrl('./js/mandrake-web-audio.js'));
 const { installNet } = await import(codeUrl('./js/mandrake-net-ws.js'));
 
-const DIRS = ['tags', 'plugins', 'recordings', 'preferences'];
+const DIRS = ['tags', 'plugins', 'recordings', 'preferences', 'm3_maps'];
 const OS_JUNK_FILES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
 const isOsJunkFile = (name) => {
   const lower = name.toLowerCase();
@@ -435,7 +435,8 @@ async function needed(files) {
   const order = engine_tag_set(names('tags'), plugins, heads, filmPlugins, metaserver);
   const unity = plugins.filter((n) => /^Patch 1\.[45] Unity$/.test(n)).map((n) => 'plugins/' + n);
   const want = new Set([...order, ...unity, ...names('tags').map((n) => 'tags/' + n),
-    ...names('preferences').map((n) => 'preferences/' + n)]);
+    ...names('preferences').map((n) => 'preferences/' + n),
+    ...names('m3_maps').map((n) => 'm3_maps/' + n)]);
   if (!play && !mesh) want.add(filmPath);
   return [...want].filter((p) => files.has(p));
 }
@@ -499,6 +500,9 @@ async function run(files, picked, words0) {
     (w) => w === '--metaserver-host' || w.startsWith('--metaserver-host='),
   );
   if (metaserver && !hasMetaserverArg) words.push('--metaserver-host', metaserver);
+  if (!tfl && paths.some((p) => p.startsWith('m3_maps/')) && !extra.includes('--experimental-m3-maps')) {
+    words.push('--experimental-m3-maps');
+  }
   words.push(...words0, ...extra);
   status('start: ' + words.join(' '));
   progress('Starting the game', 1, 1, '');
@@ -702,6 +706,11 @@ try {
     $('own-folder-label').innerHTML = 'Myth: The Fallen Lords folder (the one with <code>tags</code>)';
   }
   const list = devGame || params.has('own') ? null : await servedList();
+  const m3MapsServed = !tfl && Array.isArray(list) && list.some((e) => e.path.startsWith('m3_maps/'));
+  if (m3MapsServed) {
+    $('m3-demo-note').hidden = false;
+    $('game-fieldset').hidden = true;
+  }
   const stored = devGame || list ? null : await fromOpfs();
   const source = devGame ? fromDevServer
     : list ? () => fromServer(list)
@@ -736,7 +745,9 @@ try {
       choices.secondary = gameColours.slice(4, 7);
     }
     showChoices(choices);
-    showGames(choices, tfl ? !!list : !!(await servedList('/game/tfl/list')));
+    if (!m3MapsServed) {
+      showGames(choices, tfl ? !!list : !!(await servedList('/game/tfl/list')));
+    }
     const playButton = $('play');
     playButton.disabled = false;
     playButton.textContent = 'Play';

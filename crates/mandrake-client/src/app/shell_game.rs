@@ -381,6 +381,8 @@ impl LoadTimes {
 fn level_args(base: &Args, game: &GameStart) -> Args {
     let mut args = base.clone();
     args.mesh = None;
+    args.m3_map = None;
+    args.m3_balance = None;
     match &game.film {
         Some(film) => {
             args.play = None;

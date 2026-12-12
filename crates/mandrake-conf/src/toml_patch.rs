@@ -261,6 +261,114 @@ pub fn split_table(text: &str, table: &str) -> Option<(String, String)> {
     Some((ours, rest))
 }
 
+fn table_like_at<'a>(
+    doc: &'a toml_edit::Document<String>,
+    path: TablePath,
+) -> Option<&'a dyn toml_edit::TableLike> {
+    let mut at: &dyn toml_edit::TableLike = doc.as_table();
+    for seg in path {
+        at = at.get(seg)?.as_table_like()?;
+    }
+    Some(at)
+}
+
+fn table_has_direct_values(table: &dyn toml_edit::TableLike) -> bool {
+    table.iter().any(|(_, item)| !item.is_table_like())
+}
+
+fn path_matches(header_path: &[String], target: TablePath) -> bool {
+    header_path.len() == target.len() && header_path.iter().zip(target).all(|(a, b)| a == b)
+}
+
+fn extract_table_section(
+    text: &str,
+    doc: &toml_edit::Document<String>,
+    headers: &[Header],
+    path: TablePath,
+) -> Option<String> {
+    let mut out = String::new();
+    for (line, header, _) in lines_by_header(text, headers) {
+        if header.is_some_and(|h| !h.array && path_matches(&h.path, path)) {
+            out.push_str(line);
+            if !line.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    }
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
+    if !out.trim().is_empty() {
+        return Some(out);
+    }
+    let table = table_like_at(doc, path)?;
+    let header_path: Vec<String> = path.iter().map(|k| (*k).to_owned()).collect();
+    let mut synthesized = format!("{}\n", header_line(&header_path, false));
+    let mut wrote = false;
+    for (key, item) in table.iter() {
+        if let toml_edit::Item::Value(val) = item
+            && let Some(span) = val.span()
+            && let Some(raw) = text.get(span)
+        {
+            synthesized.push_str(&format!("{} = {}\n", key_repr(key), raw.trim()));
+            wrote = true;
+        }
+    }
+    wrote.then_some(synthesized)
+}
+
+pub fn merge_missing_tables(existing: &str, from: &str, tables: &[TablePath]) -> Option<String> {
+    let from_doc = toml_edit::Document::parse(from.to_owned()).ok()?;
+    let existing_doc = toml_edit::Document::parse(existing.to_owned()).ok()?;
+    let from_headers = sorted_headers(from_doc.as_table());
+
+    let mut sections: Vec<(TablePath, String)> = Vec::new();
+    for &path in tables {
+        let Some(from_table) = table_like_at(&from_doc, path) else {
+            continue;
+        };
+        if !table_has_direct_values(from_table) {
+            continue;
+        }
+        if written_inline(existing_doc.as_table(), path) {
+            continue;
+        }
+        if table_like_at(&existing_doc, path).is_some_and(table_has_direct_values) {
+            continue;
+        }
+        if let Some(section) = extract_table_section(from, &from_doc, &from_headers, path) {
+            sections.push((path, section));
+        }
+    }
+    if sections.is_empty() {
+        return None;
+    }
+
+    let existing_headers = sorted_headers(existing_doc.as_table());
+    let mut out = String::with_capacity(existing.len() + 256);
+    for (line, header, _) in lines_by_header(existing, &existing_headers) {
+        let replacing_empty = header.is_some_and(|h| {
+            !h.array && sections.iter().any(|(path, _)| path_matches(&h.path, path))
+        });
+        if !replacing_empty {
+            out.push_str(line);
+        }
+    }
+    for (_, section) in sections {
+        let gap = if out.is_empty() || out.ends_with("\n\n") {
+            ""
+        } else if out.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        out.push_str(gap);
+        out.push_str(&section);
+    }
+    toml_edit::Document::parse(out.clone()).ok()?;
+    Some(out)
+}
+
 pub fn with_table_of(text: &str, from: &str, table: &str) -> Result<String, String> {
     let Some((theirs, _)) = split_table(from, table).filter(|(t, _)| !t.is_empty()) else {
         return Ok(text.to_owned());
@@ -683,6 +791,62 @@ pub fn with_new_look_keys(text: &str) -> Result<Option<(String, Vec<Moved>)>, St
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExperimentalConfig {
+    pub m3_maps_in_myth2: bool,
+}
+
+pub fn parse_experimental_table(text: &str) -> (ExperimentalConfig, Vec<String>) {
+    let mut cfg = ExperimentalConfig::default();
+    let mut problems = Vec::new();
+    let doc = match toml_edit::Document::parse(text.to_owned()) {
+        Ok(doc) => doc,
+        Err(e) => {
+            problems.push(format!("not TOML: {}", e.message().trim()));
+            return (cfg, problems);
+        }
+    };
+    for (key, item) in doc.as_table().iter() {
+        match key {
+            "m3_maps_in_myth2" => match item.as_bool() {
+                Some(v) => cfg.m3_maps_in_myth2 = v,
+                None => problems.push("`m3_maps_in_myth2` must be true or false".to_owned()),
+            },
+            _ => problems.push(format!("unknown key `{key}` (expected m3_maps_in_myth2)")),
+        }
+    }
+    (cfg, problems)
+}
+
+pub fn read_experimental_config(text: &str) -> ExperimentalConfig {
+    let section = table_text(text, &["experimental"]);
+    parse_experimental_table(&section).0
+}
+
+pub fn write_experimental_config(text: &str, cfg: &ExperimentalConfig) -> Result<String, String> {
+    with_values(
+        text,
+        &["experimental"],
+        &[("m3_maps_in_myth2", Value::Bool(cfg.m3_maps_in_myth2))],
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_experimental_config_file(path: &Path) -> ExperimentalConfig {
+    std::fs::read_to_string(path)
+        .map(|text| read_experimental_config(&text))
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_experimental_config_file(path: &Path, cfg: &ExperimentalConfig) -> Result<(), String> {
+    set_file_values(
+        path,
+        &["experimental"],
+        &[("m3_maps_in_myth2", Value::Bool(cfg.m3_maps_in_myth2))],
+    )
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConfiguredGamePaths {
     pub myth2_data: Option<PathBuf>,
@@ -802,5 +966,138 @@ keep = true
         assert!(sproblems.is_empty());
         assert!(sflags.contains(&("sound_3d", ["--3d-sound".to_owned(), "off".to_owned()])));
         assert!(sflags.contains(&("reverb", ["--reverb".to_owned(), "on".to_owned()])));
+    }
+
+    #[test]
+    fn experimental_config_defaults_false_and_parses_bool() {
+        assert!(!read_experimental_config("").m3_maps_in_myth2);
+        assert!(!read_experimental_config(DEFAULT_CONF_TOML).m3_maps_in_myth2);
+        assert!(
+            read_experimental_config("[experimental]\nm3_maps_in_myth2 = true\n").m3_maps_in_myth2
+        );
+        assert!(
+            !read_experimental_config("[experimental]\nm3_maps_in_myth2 = false\n")
+                .m3_maps_in_myth2
+        );
+        let (bad, problems) = parse_experimental_table("m3_maps_in_myth2 = \"yes\"\nextra = 1\n");
+        assert!(!bad.m3_maps_in_myth2);
+        assert_eq!(problems.len(), 2);
+    }
+
+    #[test]
+    fn experimental_config_write_and_file_round_trip_preserve_comments() {
+        let initial = "\
+# Global settings
+[game]
+myth2_data = \"/games/myth2\"
+
+[experimental]
+# Keep experimental note
+m3_maps_in_myth2 = false # inline note
+";
+        let enabled = write_experimental_config(
+            initial,
+            &ExperimentalConfig {
+                m3_maps_in_myth2: true,
+            },
+        )
+        .expect("enable experimental");
+        assert!(enabled.contains("# Global settings"));
+        assert!(enabled.contains("# Keep experimental note"));
+        assert!(enabled.contains("m3_maps_in_myth2 = true # inline note"));
+        assert!(read_experimental_config(&enabled).m3_maps_in_myth2);
+
+        let disabled = write_experimental_config(
+            &enabled,
+            &ExperimentalConfig {
+                m3_maps_in_myth2: false,
+            },
+        )
+        .expect("disable experimental");
+        assert!(disabled.contains("m3_maps_in_myth2 = false # inline note"));
+        assert!(!read_experimental_config(&disabled).m3_maps_in_myth2);
+
+        let created = write_experimental_config(
+            "[game]\nmyth2_data = \"/games/myth2\"\n",
+            &ExperimentalConfig {
+                m3_maps_in_myth2: true,
+            },
+        )
+        .expect("create [experimental] table");
+        assert!(created.contains("[experimental]"));
+        assert!(read_experimental_config(&created).m3_maps_in_myth2);
+
+        let tmp =
+            std::env::temp_dir().join(format!("mandrake-conf-exp-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        assert!(!read_experimental_config_file(&tmp).m3_maps_in_myth2);
+        write_experimental_config_file(
+            &tmp,
+            &ExperimentalConfig {
+                m3_maps_in_myth2: true,
+            },
+        )
+        .expect("write file true");
+        assert!(read_experimental_config_file(&tmp).m3_maps_in_myth2);
+        write_experimental_config_file(
+            &tmp,
+            &ExperimentalConfig {
+                m3_maps_in_myth2: false,
+            },
+        )
+        .expect("write file false");
+        assert!(!read_experimental_config_file(&tmp).m3_maps_in_myth2);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn merge_missing_tables_preserves_existing_and_handles_malformed() {
+        let tables: &[TablePath] = &[
+            &["net"],
+            &["net", "metaserver"],
+            &["net", "tfl"],
+            &["net", "tfl", "metaserver"],
+            &["net", "m3"],
+        ];
+        let legacy = "\
+[display]
+vsync = true
+
+[net]
+name = \"OldM2\"
+
+[net.metaserver]
+login = \"OldMeta\"
+
+[net.tfl]
+name = \"OldTfl\"
+
+[net.tfl.metaserver]
+login = \"OldTflMeta\"
+
+[net.m3]
+name = \"OldM3\"
+";
+        let existing = "[net.tfl]\nname = \"NewTfl\"\n";
+        let merged = merge_missing_tables(existing, legacy, tables).expect("merged");
+        let doc = toml_edit::Document::parse(merged.clone()).expect("valid toml");
+        assert!(doc.get("display").is_none(), "{merged}");
+        assert_eq!(doc["net"]["name"].as_str(), Some("OldM2"));
+        assert_eq!(doc["net"]["metaserver"]["login"].as_str(), Some("OldMeta"));
+        assert_eq!(doc["net"]["tfl"]["name"].as_str(), Some("NewTfl"));
+        assert_eq!(
+            doc["net"]["tfl"]["metaserver"]["login"].as_str(),
+            Some("OldTflMeta")
+        );
+        assert_eq!(doc["net"]["m3"]["name"].as_str(), Some("OldM3"));
+
+        assert_eq!(merge_missing_tables(&merged, legacy, tables), None);
+        assert_eq!(merge_missing_tables(existing, "[net\nbroken", tables), None);
+        assert_eq!(
+            merge_missing_tables("[net]\n", "[net]\nname = \"Filled\"\n", tables)
+                .and_then(|s| toml_edit::Document::parse(s).ok())
+                .and_then(|d| d["net"]["name"].as_str().map(str::to_owned)),
+            Some("Filled".to_owned())
+        );
     }
 }

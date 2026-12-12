@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 
 pub(crate) fn chosen_game(args: &Args) -> (Game, Option<PathBuf>) {
+    if args.m3_map.is_some() || args.m3_balance.is_some() {
+        return (Game::Myth2, None);
+    }
     let tfl_dir = args.tfl_data.clone().unwrap_or_else(default_tfl_dir);
     let m3_dir = args
         .m3_data

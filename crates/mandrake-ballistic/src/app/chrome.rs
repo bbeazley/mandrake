@@ -44,6 +44,47 @@ impl BallisticApp {
                     ui.close();
                     self.trigger_pick_folder(&ctx);
                 }
+                if ui.button("Select Myth II Folder...").clicked() {
+                    ui.close();
+                    self.trigger_pick_myth2_folder(&ctx);
+                }
+                ui.separator();
+                ui.menu_button("Export for Myth II", |ui| {
+                    let has_tags = !self.project.tags.is_empty();
+                    if ui
+                        .add_enabled(
+                            has_tags,
+                            egui::Button::new("M3-Dependent Plugin (.tag)..."),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.trigger_export_m2_dependent_plugin(&ctx);
+                    }
+                    if ui
+                        .add_enabled(
+                            has_tags,
+                            egui::Button::new("Self-Contained Pack (.tag)..."),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.trigger_export_m2_self_contained_pack(&ctx);
+                    }
+                    let active_mesh = self.active_mesh_tab_info().map(|(k, _)| k);
+                    if ui
+                        .add_enabled(
+                            active_mesh.is_some() && self.m2_context.is_some(),
+                            egui::Button::new("Balance Overlay (.m3m2.toml)..."),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        if let Some(key) = active_mesh {
+                            self.trigger_export_m2_balance_overlay(&ctx, key);
+                        }
+                    }
+                });
                 if ui.button("Reload Catalog  (Ctrl+R)").clicked() {
                     ui.close();
                     self.reload_catalog(&ctx);
@@ -576,12 +617,52 @@ impl BallisticApp {
                     ui.close();
                     self.launch_test_in_mandrake(&ctx, mesh_id);
                 }
+                ui.separator();
+                let can_run_m2 = self.running.is_none()
+                    && mesh_id.is_some()
+                    && self.m2_context.is_some();
+                let m2_label = match mesh_id {
+                    Some(id) => format!("Test '{id}' in Myth II"),
+                    None => "Test in Myth II".to_owned(),
+                };
+                if ui
+                    .add_enabled(can_run_m2, egui::Button::new(m2_label))
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some(id) = mesh_id {
+                        self.launch_test_in_myth2(&ctx, id, false);
+                    }
+                }
+                let active_mesh = self.active_mesh_tab_info().map(|(k, _)| k);
+                if ui
+                    .add_enabled(
+                        can_run_m2 && active_mesh.is_some() && self.catalog.is_some(),
+                        egui::Button::new("Test Balance Overlay in Myth II"),
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some(id) = mesh_id {
+                        self.launch_test_in_myth2(&ctx, id, true);
+                    }
+                }
             });
 
             ui.menu_button("View", |ui| {
                 let palette = BallisticPalette::for_ui(ui);
                 ui.checkbox(&mut self.show_all_tags_panel, "All Tags Panel");
                 ui.checkbox(&mut self.show_active_plugin_panel, "Active Plugin Panel");
+                let mut m2_mode = self.m2_target_mode;
+                if ui
+                    .checkbox(&mut m2_mode, "Myth II Target Mode")
+                    .on_hover_text(
+                        "Preview Myth II 2D unit sprites, Myth II unit trading point budgets, M3-in-M2 linter rules, and Myth II pack/balance export",
+                    )
+                    .changed()
+                {
+                    self.set_m2_target_mode(m2_mode);
+                }
                 ui.separator();
                 ui.label(
                     RichText::new("Theme")
@@ -717,9 +798,118 @@ impl BallisticApp {
             ui.toggle_value(&mut self.show_all_tags_panel, "All Tags");
             ui.toggle_value(&mut self.show_active_plugin_panel, "Active Plugin");
 
+            ui.separator();
+            let mut m2_toggle = self.m2_target_mode;
+            let m2_btn = if m2_toggle {
+                egui::Button::new(
+                    RichText::new("Myth II Target")
+                        .strong()
+                        .color(palette.primary_btn_text),
+                )
+                .fill(palette.primary_btn_bg)
+            } else {
+                egui::Button::new("Myth II Target")
+            };
+            if ui
+                .add(m2_btn)
+                .on_hover_text(
+                    "Toggle Myth II Target Mode (Myth II unit picker, team point budgets, 2D sprites on 3D terrain, M3-in-M2 linter & export)",
+                )
+                .clicked()
+            {
+                m2_toggle = !m2_toggle;
+                self.set_m2_target_mode(m2_toggle);
+            }
+
+            if self.m2_target_mode {
+                let can_test_m2 = self.running.is_none()
+                    && mesh_id.is_some()
+                    && self.m2_context.is_some();
+                let m2_test_lbl = match mesh_id {
+                    Some(id) => format!("Test '{id}' in Myth II"),
+                    None => "Test in Myth II".to_owned(),
+                };
+                let (m2_fill, m2_fg) = if can_test_m2 {
+                    (palette.run_btn_bg, palette.run_btn_text)
+                } else {
+                    (palette.run_btn_disabled_bg, palette.run_btn_disabled_text)
+                };
+                if ui
+                    .add_enabled(
+                        can_test_m2,
+                        egui::Button::new(RichText::new(m2_test_lbl).strong().color(m2_fg))
+                            .fill(m2_fill),
+                    )
+                    .on_hover_text(
+                        "Stage pack/overlay into <mandrake_dir>/m3_maps/ and launch mandrake --m3-map",
+                    )
+                    .clicked()
+                    && let Some(id) = mesh_id
+                {
+                    self.launch_test_in_myth2(&ctx, id, false);
+                }
+
+                ui.menu_button("Export M2", |ui| {
+                    let has_tags = !self.project.tags.is_empty();
+                    if ui
+                        .add_enabled(
+                            has_tags,
+                            egui::Button::new("M3-Dependent Plugin (.tag)..."),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.trigger_export_m2_dependent_plugin(&ctx);
+                    }
+                    if ui
+                        .add_enabled(
+                            has_tags,
+                            egui::Button::new("Self-Contained Pack (.tag)..."),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.trigger_export_m2_self_contained_pack(&ctx);
+                    }
+                    let active_mesh = self.active_mesh_tab_info().map(|(k, _)| k);
+                    if ui
+                        .add_enabled(
+                            active_mesh.is_some() && self.m2_context.is_some(),
+                            egui::Button::new("Balance Overlay (.m3m2.toml)..."),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        if let Some(key) = active_mesh {
+                            self.trigger_export_m2_balance_overlay(&ctx, key);
+                        }
+                    }
+                });
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Browse Folder...").clicked() {
                     self.trigger_pick_folder(&ctx);
+                }
+                if self.m2_target_mode {
+                    if let Some(m2_ctx) = &self.m2_context {
+                        badge(
+                            ui,
+                            &format!("Myth II ({} units)", m2_ctx.units().len()),
+                            palette.badge_valid_bg,
+                            palette.badge_text,
+                        );
+                    } else {
+                        if ui.small_button("Myth II Folder...").clicked() {
+                            self.trigger_pick_myth2_folder(&ctx);
+                        }
+                        badge(
+                            ui,
+                            "No Myth II Folder",
+                            palette.badge_unconfigured_bg,
+                            palette.badge_text,
+                        );
+                    }
                 }
                 match &self.validation {
                     DataDirValidation::Valid {

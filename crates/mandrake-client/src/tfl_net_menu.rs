@@ -270,11 +270,14 @@ impl TflMenuNet {
         let mut events = Vec::new();
         if !self.announced && self.offered {
             self.announced = true;
-            let settings = self
-                .settings_path
-                .as_deref()
-                .and_then(|p| crate::settings::load_tfl_net_settings(p).ok())
-                .unwrap_or_else(crate::settings::net_defaults);
+            let settings = match self.settings_path.as_deref() {
+                Some(p) if crate::settings::user_net_profile_path().as_deref() == Some(p) => {
+                    crate::settings::load_user_tfl_net_settings().ok()
+                }
+                Some(p) => crate::settings::load_tfl_net_settings(p).ok(),
+                None => None,
+            }
+            .unwrap_or_else(crate::settings::net_defaults);
             self.host_port = settings.port;
             info!(
                 "TFL net: networking offered, the player {:?} from [net.tfl]",
@@ -366,13 +369,29 @@ impl TflMenuNet {
         let request = match request {
             Request::SaveNetPlayer(settings) => {
                 self.host_port = settings.port;
-                if let Some(path) = &self.settings_path
-                    && let Err(e) = crate::settings::save_tfl_net_settings(path, &settings)
-                {
-                    warn!(
-                        "settings: {}: the TFL player wasn't saved: {e}",
-                        path.display()
-                    );
+                if let Some(path) = &self.settings_path {
+                    let result = if crate::settings::user_net_profile_path().as_deref()
+                        == Some(path.as_path())
+                    {
+                        crate::settings::save_user_tfl_net_settings(
+                            &settings,
+                            self.game_dir.as_deref(),
+                        )
+                    } else if crate::settings::is_net_profile_path(path) {
+                        crate::settings::save_tfl_net_settings_to_profile(
+                            path,
+                            &settings,
+                            self.game_dir.as_deref(),
+                        )
+                    } else {
+                        crate::settings::save_tfl_net_settings(path, &settings)
+                    };
+                    if let Err(e) = result {
+                        warn!(
+                            "settings: {}: the TFL player wasn't saved: {e}",
+                            path.display()
+                        );
+                    }
                 }
                 return out;
             }

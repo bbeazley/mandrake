@@ -420,6 +420,7 @@ pub struct EngineWorld {
     pub map_actions: Option<MapActions>,
     pub monster_map_actions: BTreeMap<usize, usize>,
     pub pending_map_actions: Vec<crate::map_actions::PendingMonsterAction>,
+    pub pending_deleted_map_actions: Vec<usize>,
     pub pending_orders: Vec<MovementOrder>,
     pub attack_queue: crate::map_attacks::AttackQueue,
     pub pending_attacks: Vec<crate::map_attacks::AttackOrder>,
@@ -460,6 +461,13 @@ pub struct EngineWorld {
     pub projectile_records:
         crate::record_list::RecordList<Box<crate::projectiles::FlightProjectile>>,
     pub dormant_objects: Vec<crate::flight::DormantObject>,
+    pub explosions: Vec<crate::explosions::Explosion>,
+    pub scenery_damage: BTreeMap<i32, crate::explosions::SceneryDamage>,
+    pub(crate) detonate_depth: u32,
+    pub(crate) detonate_overflow: bool,
+    pub(crate) area_scans: u32,
+    pub(crate) relinked: Vec<(i32, u64)>,
+    pub(crate) current_time: i32,
     pub(crate) solid_elsewhere: Vec<(u64, crate::pathfinding::ObjectView)>,
     pub fade_records: crate::record_list::RecordList<FadeRecord>,
     pub lightning: crate::lightning::LightningData,
@@ -470,6 +478,7 @@ pub struct EngineWorld {
     pub sound_sources: Vec<crate::lightning_action::SoundSource>,
     pub launched_groups: Vec<(crate::projectile_groups::GroupDescriptor, i16)>,
     pub scenery_taken: Vec<i32>,
+    pub scenery_moved: Vec<(i32, i32, i32, i32)>,
     pub group_events: Vec<crate::CombatEvent>,
     pub free_objects: std::collections::BTreeSet<i32>,
     pub object_history: crate::flight::ObjectHistoryMap,
@@ -528,6 +537,7 @@ impl EngineWorld {
             map_actions: self.map_actions.clone(),
             monster_map_actions: self.monster_map_actions.clone(),
             pending_map_actions: self.pending_map_actions.clone(),
+            pending_deleted_map_actions: self.pending_deleted_map_actions.clone(),
             pending_orders: self.pending_orders.clone(),
             attack_queue: self.attack_queue.clone(),
             pending_attacks: self.pending_attacks.clone(),
@@ -567,6 +577,13 @@ impl EngineWorld {
             mesh_effects: self.mesh_effects.clone(),
             projectile_records: self.projectile_records.clone(),
             dormant_objects: self.dormant_objects.clone(),
+            explosions: self.explosions.clone(),
+            scenery_damage: self.scenery_damage.clone(),
+            detonate_depth: self.detonate_depth,
+            detonate_overflow: self.detonate_overflow,
+            area_scans: self.area_scans,
+            relinked: self.relinked.clone(),
+            current_time: self.current_time,
             solid_elsewhere: self.solid_elsewhere.clone(),
             fade_records: self.fade_records.clone(),
             lightning: self.lightning.clone(),
@@ -577,6 +594,7 @@ impl EngineWorld {
             sound_sources: self.sound_sources.clone(),
             launched_groups: self.launched_groups.clone(),
             scenery_taken: self.scenery_taken.clone(),
+            scenery_moved: self.scenery_moved.clone(),
             group_events: self.group_events.clone(),
             free_objects: self.free_objects.clone(),
             object_history: self.object_history.clone(),
@@ -599,6 +617,15 @@ impl EngineWorld {
 
     pub fn next_creation_seq(&self) -> u64 {
         self.next_creation_seq
+    }
+
+    pub(crate) fn restore_map_actions(&mut self, actions: Option<MapActions>) {
+        if let Some(mut a) = actions {
+            a.drain_pending_deletions(&mut self.pending_deleted_map_actions);
+            self.map_actions = Some(a);
+        } else if let Some(a) = self.map_actions.as_mut() {
+            a.drain_pending_deletions(&mut self.pending_deleted_map_actions);
+        }
     }
 
     pub fn monster_creation_seq(&self, index: usize) -> u64 {

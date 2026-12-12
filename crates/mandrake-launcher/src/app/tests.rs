@@ -899,3 +899,325 @@ fn update_check_skips_write_check_when_up_to_date_and_rechecks_err_on_reopen_and
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn collect_shape_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+    match shape {
+        egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+        egui::epaint::Shape::Vec(shapes) => {
+            for child in shapes {
+                collect_shape_texts(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_synthetic_myth2_input_prefs(active_set: i16) -> Vec<u8> {
+    let mut buf = vec![0u8; 0x0afc];
+    buf[0x24..0x28].copy_from_slice(b"pref");
+    buf[0x28..0x2c].copy_from_slice(b"inpu");
+    buf[0x2c..0x30].copy_from_slice(&0x40u32.to_be_bytes());
+    buf[0x38..0x3a].copy_from_slice(&3u16.to_be_bytes());
+    buf[0x3c..0x40].copy_from_slice(b"mth2");
+
+    let p = 0x40usize;
+    buf[p..p + 2].copy_from_slice(&active_set.to_be_bytes());
+    buf[p + 4..p + 6].copy_from_slice(&0x1000u16.to_be_bytes());
+
+    let names = ["Right Handed", "Left Handed", "User 1", "User 2", "User 3"];
+    for (i, name) in names.iter().enumerate() {
+        let sb = p + 0x08 + i * 0x210;
+        buf[sb..sb + name.len()].copy_from_slice(name.as_bytes());
+        buf[sb + 0x5e..sb + 0x60].copy_from_slice(&(i as i16).to_be_bytes());
+        let mb = p + 0xa58 + i * 0x14;
+        buf[mb..mb + 4].copy_from_slice(&0x0201u32.to_be_bytes());
+        buf[mb + 8..mb + 10].copy_from_slice(&0x0006u16.to_be_bytes());
+    }
+
+    let write_entry = |buf: &mut [u8], set_idx: usize, slot: usize, key: u16, aid: u16, af: u16| {
+        let off = p + 0x08 + set_idx * 0x210 + 0x60 + slot * 8;
+        buf[off..off + 2].copy_from_slice(&1u16.to_be_bytes());
+        buf[off + 2..off + 4].copy_from_slice(&key.to_be_bytes());
+        buf[off + 4..off + 6].copy_from_slice(&aid.to_be_bytes());
+        buf[off + 6..off + 8].copy_from_slice(&af.to_be_bytes());
+    };
+
+    for (slot, &(action, key_name)) in crate::controls::RIGHT_HANDED_CAMERA_BINDINGS
+        .iter()
+        .enumerate()
+    {
+        let key = MythKey::from_name(key_name).unwrap().0 as u16;
+        write_entry(&mut buf, 0, slot, key, action.engine_id().unwrap(), 0);
+    }
+    for (slot, &(action, key_name)) in crate::controls::LEFT_HANDED_CAMERA_BINDINGS
+        .iter()
+        .enumerate()
+    {
+        let key = MythKey::from_name(key_name).unwrap().0 as u16;
+        write_entry(&mut buf, 1, slot, key, action.engine_id().unwrap(), 0);
+    }
+
+    let u1 = p + 0x08 + 2 * 0x210;
+    buf[u1 + 0x40..u1 + 0x44].copy_from_slice(&0x0040u32.to_be_bytes());
+    buf[u1 + 0x5d] = 2;
+    let m1 = p + 0xa58 + 2 * 0x14;
+    buf[m1..m1 + 4].copy_from_slice(&(0x0001u32 | 0x0040u32 | 0x0400u32).to_be_bytes());
+    buf[m1 + 8..m1 + 10].copy_from_slice(&0x0004u16.to_be_bytes());
+
+    let user1_bindings: [(ControlAction, Option<&str>); 12] = [
+        (ControlAction::MoveForward, Some("I")),
+        (ControlAction::MoveBackward, Some("K")),
+        (ControlAction::MoveLeft, Some("J")),
+        (ControlAction::MoveRight, Some("L")),
+        (ControlAction::TurnLeft, Some("U")),
+        (ControlAction::TurnRight, Some("O")),
+        (ControlAction::OrbitLeft, Some("Y")),
+        (ControlAction::OrbitRight, Some("P")),
+        (ControlAction::ZoomIn, Some("N")),
+        (ControlAction::ZoomOut, Some("M")),
+        (ControlAction::StopUnits, Some("Space")),
+        (ControlAction::Taunt, None),
+    ];
+    for (slot, (action, key_name)) in user1_bindings.into_iter().enumerate() {
+        let key_code = key_name.map_or(0xFFFFu16, |n| MythKey::from_name(n).unwrap().0 as u16);
+        write_entry(&mut buf, 2, slot, key_code, action.engine_id().unwrap(), 0);
+    }
+    write_entry(
+        &mut buf,
+        2,
+        12,
+        MythKey::from_name("1").unwrap().0 as u16,
+        25,
+        0x20,
+    );
+
+    buf
+}
+
+#[test]
+fn import_myth2_controls_auto_detects_preselects_active_imports_persists_and_preserves_client_keys()
+{
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-myth2-import-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let m2_dir = dir.join("myth2");
+    let mut dng2 = vec![0u8; 128];
+    dng2[0..2].copy_from_slice(&2u16.to_be_bytes());
+    dng2[124..128].copy_from_slice(b"dng2");
+    std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
+    std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+
+    let prefs_dir = m2_dir.join("Preferences");
+    std::fs::create_dir_all(&prefs_dir).expect("create Preferences dir");
+    let input_path = prefs_dir.join("Input");
+    std::fs::write(&input_path, build_synthetic_myth2_input_prefs(2))
+        .expect("write synthetic preferences/input");
+
+    let mut app = LauncherApp::new(dir.clone(), None, None);
+    app.folders
+        .set_dir(&dir, Game::Myth2, &m2_dir)
+        .expect("set m2 dir");
+
+    app.store
+        .clone_preset(
+            &PresetId::Shipped(ShippedPreset::ModernRetro),
+            "MyMyth2Keys",
+            None,
+            None,
+            None,
+        )
+        .expect("clone custom preset");
+    app.select_preset(PresetId::Custom("MyMyth2Keys".to_owned()));
+
+    let custom_quit = vec![KeyBinding::parse("Ctrl+Shift+Q").unwrap()];
+    let custom_shot = vec![KeyBinding::parse("F12").unwrap()];
+    let custom_speed = vec![KeyBinding::parse("Page Up").unwrap()];
+    app.controls
+        .profile_mut(ControlsProfile::Myth2)
+        .set_bindings(ControlAction::Quit, custom_quit.clone());
+    app.controls
+        .profile_mut(ControlsProfile::Myth2)
+        .set_bindings(ControlAction::Screenshot, custom_shot.clone());
+    app.controls
+        .profile_mut(ControlsProfile::Myth2)
+        .set_bindings(ControlAction::GameSpeedUp, custom_speed.clone());
+    app.on_controls_edited(ControlsProfile::Myth2);
+
+    app.active_tab = LauncherTab::Controls;
+    app.open_import_myth2_controls_modal();
+
+    let chosen_set = match &app.modal {
+        Some(ModalDialog::ImportMyth2Controls {
+            target_profile,
+            source_path,
+            parsed: Ok(prefs),
+            selected_set,
+        }) => {
+            assert_eq!(*target_profile, ControlsProfile::Myth2);
+            assert_eq!(source_path.as_deref(), Some(input_path.as_path()));
+            assert_eq!(prefs.sets.len(), 5);
+            assert_eq!(prefs.active_set, 2);
+            assert_eq!(*selected_set, 2);
+            prefs.sets[*selected_set].clone()
+        }
+        other => panic!("expected parsed ImportMyth2Controls modal, got {other:?}"),
+    };
+
+    for theme in [LauncherTheme::Dark, LauncherTheme::Light] {
+        let ctx = egui::Context::default();
+        LauncherApp::configure_style(&ctx);
+        app.active_theme = theme;
+        app.apply_active_theme(&ctx);
+        for (width, height) in [(980.0_f32, 720.0_f32), (780.0_f32, 560.0_f32)] {
+            let screen =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(width, height));
+            let mut last_output = None;
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        app.render_controls_tab(ui);
+                    });
+                    app.render_modals(ui.ctx());
+                });
+                output.textures_delta.clear();
+                last_output = Some(output);
+            }
+            let output = last_output.expect("rendered frame");
+            let mut texts = Vec::new();
+            let mut modal_bounds = egui::Rect::NOTHING;
+            for clipped in &output.shapes {
+                collect_shape_texts(&clipped.shape, &mut texts);
+                let rect = clipped.shape.visual_bounding_rect();
+                if rect.is_finite()
+                    && clipped.clip_rect.width() <= 600.0
+                    && clipped.clip_rect.width() >= 400.0
+                {
+                    modal_bounds = modal_bounds.union(rect);
+                }
+            }
+            assert!(
+                texts.iter().any(|t| t.contains("Import from Myth II")),
+                "Controls tab must show Import from Myth II button"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains("Import Controls from Myth II")),
+                "Import modal title must render"
+            );
+            for expected in [
+                "Right Handed",
+                "Left Handed",
+                "User 1",
+                "User 2",
+                "User 3",
+                "Active in Myth II",
+                "Preview: User 1",
+                "Browse",
+                "Import",
+                "Cancel",
+            ] {
+                assert!(
+                    texts.iter().any(|t| t.contains(expected)),
+                    "Import modal must render `{expected}` at {width}x{height} ({theme:?})"
+                );
+            }
+            assert!(
+                modal_bounds.is_finite() && modal_bounds.width() > 400.0,
+                "Modal bounds should be valid at {width}x{height} ({theme:?}): {modal_bounds:?}"
+            );
+            assert!(
+                modal_bounds.min.x >= -1.0
+                    && modal_bounds.min.y >= -1.0
+                    && modal_bounds.max.x <= width + 1.0
+                    && modal_bounds.max.y <= height + 1.0,
+                "Import modal must fit inside {width}x{height} viewport ({theme:?}), got {modal_bounds:?}"
+            );
+        }
+    }
+
+    app.apply_myth2_controls_import(ControlsProfile::Myth2, &chosen_set);
+    assert!(app.modal.is_none());
+    assert!(app.error_notice.is_none());
+    assert!(
+        app.status_notice
+            .as_deref()
+            .is_some_and(|s| s.contains("User 1") && s.contains("[controls]"))
+    );
+
+    let m2_cfg = app.controls.profile(ControlsProfile::Myth2);
+    assert_eq!(
+        m2_cfg.bindings(ControlAction::MoveForward),
+        &[KeyBinding::parse("I").unwrap()]
+    );
+    assert_eq!(
+        m2_cfg.bindings(ControlAction::StopUnits),
+        &[KeyBinding::parse("Space").unwrap()]
+    );
+    assert_eq!(
+        m2_cfg.bindings(ControlAction::PresetSelection1),
+        &[KeyBinding::parse("1").unwrap()]
+    );
+    assert!(m2_cfg.bindings(ControlAction::Taunt).is_empty());
+    assert_eq!(m2_cfg.options.right_click, RightClickOption::AttackGround);
+    assert_eq!(m2_cfg.options.mouse_wheel, MouseWheelOption::CyclePresets);
+    assert_eq!(m2_cfg.options.caps_lock, CapsLockOption::HealthBars);
+    assert_eq!(
+        m2_cfg.options.horiz_mouse_movement,
+        HorizMouseMovementOption::Rotate
+    );
+    assert!(m2_cfg.options.right_click_through_ui);
+    assert!(!m2_cfg.options.system_keyboard_layout);
+    assert_eq!(m2_cfg.bindings(ControlAction::Quit), custom_quit.as_slice());
+    assert_eq!(
+        m2_cfg.bindings(ControlAction::Screenshot),
+        custom_shot.as_slice()
+    );
+    assert_eq!(
+        m2_cfg.bindings(ControlAction::GameSpeedUp),
+        custom_speed.as_slice()
+    );
+
+    let reloaded = app
+        .store
+        .load(&PresetId::Custom("MyMyth2Keys".to_owned()))
+        .expect("reload persisted custom preset");
+    assert_eq!(reloaded.controls.myth2, *m2_cfg);
+
+    let bad_file = dir.join("bad_input");
+    std::fs::write(&bad_file, b"not a myth2 prefs file").expect("write bad file");
+    app.open_import_myth2_controls_modal();
+    app.load_myth2_controls_import_file(bad_file.clone());
+    assert!(matches!(
+        &app.modal,
+        Some(ModalDialog::ImportMyth2Controls {
+            source_path: Some(p),
+            parsed: Err(_),
+            ..
+        }) if p == &bad_file
+    ));
+
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.render_modals(ui.ctx());
+    });
+    output.textures_delta.clear();
+
+    app.select_preset(PresetId::Shipped(ShippedPreset::ModernRetro));
+    app.apply_myth2_controls_import(ControlsProfile::Tfl, &chosen_set);
+    assert!(app.shipped_modified);
+    assert!(
+        app.status_notice
+            .as_deref()
+            .is_some_and(|s| s.contains("User 1") && s.contains("[tfl.controls]"))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

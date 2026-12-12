@@ -762,3 +762,54 @@ fn save_ui_zoom_persists_across_restarts_with_ui_scale_and_cli_still_wins() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn experimental_m3_maps_defaults_false_and_cli_overrides_conf() {
+    let dir = scratch("exp-m3-maps");
+    let path = dir.join("mandrake.toml");
+    let conf = path.to_str().unwrap();
+
+    assert!(DEFAULT_CONF_TOML.contains("[experimental]"));
+    assert!(DEFAULT_CONF_TOML.contains("# m3_maps_in_myth2 = false"));
+
+    let bare = parse_args(words(&["--headless"])).unwrap();
+    assert!(!bare.experimental_m3_maps);
+    assert!(!bare.experimental_m3_maps_enabled());
+    assert!(bare.m3_map.is_none());
+
+    std::fs::write(&path, DEFAULT_CONF_TOML).unwrap();
+    let shipped = parse_args(words(&["--conf", conf, "--headless"])).unwrap();
+    assert!(!shipped.experimental_m3_maps);
+    assert!(!shipped.experimental_m3_maps_enabled());
+
+    std::fs::write(&path, "[experimental]\nm3_maps_in_myth2 = true\n").unwrap();
+    let from_conf = parse_args(words(&["--conf", conf, "--headless"])).unwrap();
+    assert!(from_conf.experimental_m3_maps);
+    assert!(from_conf.experimental_m3_maps_enabled());
+
+    std::fs::write(&path, "[experimental]\nm3_maps_in_myth2 = false\n").unwrap();
+    let cli_override = parse_args(words(&[
+        "--conf",
+        conf,
+        "--headless",
+        "--experimental-m3-maps",
+    ]))
+    .unwrap();
+    assert!(cli_override.experimental_m3_maps);
+    assert!(cli_override.experimental_m3_maps_enabled());
+
+    let direct_map = parse_args(words(&["--conf", conf, "--m3-map", "10ph"])).unwrap();
+    assert_eq!(direct_map.m3_map.as_deref(), Some("10ph"));
+    assert!(direct_map.experimental_m3_maps_enabled());
+    assert!(!crate::args::wants_menu(&direct_map));
+    assert!(crate::args::records_direct_game(&direct_map));
+
+    let import_cli = parse_args(words(&["--import-m3-mp-assets", "/tmp/m3"])).unwrap();
+    assert!(import_cli.is_headless());
+    assert_eq!(
+        import_cli.import_m3_mp_assets.as_deref(),
+        Some(Path::new("/tmp/m3"))
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

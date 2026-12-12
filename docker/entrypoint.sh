@@ -11,6 +11,21 @@ if ! [ -d /data/myth2/tags ]; then
   echo "myth2-entrypoint: no /data/myth2/tags: mount the Myth II folder there (MYTH2_DATA)" >&2
   exit 2
 fi
+if [ "${M2_SITE_M3_MAPS:-0}" = 1 ]; then
+  if [ ! -d /data/m3_maps ] || ! find -L /data/m3_maps -maxdepth 1 -type f -iname '*.tag' | grep -q .; then
+    echo "myth2-entrypoint: M2_SITE_M3_MAPS=1 but no .tag files in /data/m3_maps (mount M3_MAPS_DATA)" >&2
+    exit 2
+  fi
+  if ! [ -f /config/server.toml ]; then
+    {
+      echo 'experimental_m3_maps = true'
+      echo 'm3_maps_dir = "/data/m3_maps"'
+      sed 's/^map = "85gi"/map = "10ph"/' "$SERVER_CONF"
+    } >/tmp/server.toml
+    SERVER_CONF=/tmp/server.toml
+  fi
+  echo "myth2-entrypoint: M2_SITE_M3_MAPS=1: Myth III maps in Myth II enabled from /data/m3_maps (default map 10ph)"
+fi
 if ! [ -w /films ]; then
   echo "myth2-entrypoint: /films is not writable by uid $(id -u) (mkdir it on the host, owned by that uid)" >&2
   exit 2
@@ -21,7 +36,6 @@ if ! [ -w "$LOGS" ]; then
   LOGS=""
 fi
 log() { if [ -n "$LOGS" ]; then tee -a "$LOGS/$1.log"; else cat; fi; }
-echo "myth2-entrypoint: mandrake-server $SERVER_CONF ${M2_SERVER_ARGS:-}; mandrake-ws-proxy $PROXY_CONF"
 TFL_CONF=""
 if [ -d /data/tfl/tags ]; then
   TFL_CONF=$(conf tfl-server.toml)
@@ -30,18 +44,29 @@ else
   echo "myth2-entrypoint: no /data/tfl/tags: no TFL instance (mount TFL's folder there, TFL_DATA)"
 fi
 
-if [ -n "$TFL_CONF" ] && ! [ -f /config/proxy.toml ]; then
+if ! [ -f /config/proxy.toml ] && { [ -n "$TFL_CONF" ] || [ "${M2_SITE_M3_MAPS:-0}" = 1 ]; }; then
   {
     cat "$PROXY_CONF"
-    if [ "${M2_SITE_TFL:-0}" = 1 ]; then
+    if [ "${M2_SITE_M3_MAPS:-0}" = 1 ]; then
+      echo 'experimental_m3_maps = true'
+      echo 'm3_maps_dir = "/data/m3_maps"'
+      echo 'serve_m3_maps = true'
+      echo "myth2-entrypoint: M2_SITE_M3_MAPS=1: /data/m3_maps is served to browsers under /game/m3_maps/" >&2
+    fi
+    if [ -n "$TFL_CONF" ] && [ "${M2_SITE_TFL:-0}" = 1 ]; then
       echo 'tfl_dir = "/data/tfl"'
       echo "myth2-entrypoint: M2_SITE_TFL=1: /data/tfl/tags is served to browsers" >&2
     fi
-    printf '[targets]\ntfl = "127.0.0.1:3454"\n'
+    if [ -n "$TFL_CONF" ]; then
+      printf '[targets]\ntfl = "127.0.0.1:3454"\n'
+    fi
   } >/tmp/proxy.toml
   PROXY_CONF=/tmp/proxy.toml
-  echo "myth2-entrypoint: TFL: the proxy's /myth2-ws/tfl reaches the TFL instance"
+  if [ -n "$TFL_CONF" ]; then
+    echo "myth2-entrypoint: TFL: the proxy's /myth2-ws/tfl reaches the TFL instance"
+  fi
 fi
+echo "myth2-entrypoint: mandrake-server $SERVER_CONF ${M2_SERVER_ARGS:-}; mandrake-ws-proxy $PROXY_CONF"
 
 /usr/local/bin/mandrake-server "$SERVER_CONF" ${M2_SERVER_ARGS:-} > >(log server) 2>&1 &
 SERVER=$!

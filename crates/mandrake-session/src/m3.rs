@@ -954,6 +954,7 @@ fn game_from_m3_header(archive: &TagArchive, header: &M3RecordingHeader) -> Film
             .iter()
             .map(|p| FilmPlugin {
                 name: p.name.clone(),
+                url: p.url.clone(),
                 checksum: p.checksum as i32,
             })
             .collect(),

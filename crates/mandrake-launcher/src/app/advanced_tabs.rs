@@ -429,6 +429,8 @@ impl LauncherApp {
                         for g in ALL_GAMES {
                             self.sync_folder_input(g);
                         }
+                        self.experimental_m3_maps = read_experimental_m3_maps(&self.config_dir);
+                        self.refresh_m3_in_m2_status();
                         if !self.store.exists(&self.state.preset) {
                             self.select_preset(PresetId::default());
                         } else if !self.shipped_modified {

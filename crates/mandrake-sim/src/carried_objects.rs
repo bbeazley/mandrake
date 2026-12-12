@@ -96,6 +96,34 @@ impl EngineWorld {
             })
     }
 
+    pub(crate) fn unit_control_add_charges(
+        &mut self,
+        m: usize,
+        delta: i16,
+    ) -> Result<(), Unmodelled> {
+        let c = self.combat(m);
+        if c.carried == -1 || c.special == -1 {
+            return Ok(());
+        }
+        let carried = i32::from(c.carried);
+        let Some(p) = self
+            .projectiles
+            .iter_mut()
+            .find(|p| p.object.index == carried && p.object.kind == 4)
+        else {
+            return Err(Unmodelled::new(
+                draw_site::ARTIFACT_CHARGES_NOT_PROJECTILE,
+                format!(
+                    "unit_control 'chr+': monster {}: the carried object {carried} isn't a projectile's",
+                    self.monsters[m].identifier
+                ),
+            ));
+        };
+        p.object.charges = p.object.charges.wrapping_add(delta).max(0);
+        self.combat_mut(m).byte_8d |= 8;
+        Ok(())
+    }
+
     pub(crate) fn artifact_flags(&self, projectile: FourCC) -> Result<Option<u32>, Unmodelled> {
         Ok(self.artifact_of(projectile)?.map(|(_, a)| a.flags()))
     }
@@ -654,7 +682,7 @@ impl EngineWorld {
             };
             mv.set_mode(move_mode, crate::engine_move::ModeState::Zero, &mut hooks)
         };
-        self.map_actions = actions;
+        self.restore_map_actions(actions);
         if lent {
             self.movers[m] = Some(mv);
         }

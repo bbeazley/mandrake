@@ -26,9 +26,10 @@ use mandrake_tag::tfl::Game;
 
 use crate::controls::{
     ActionGroup, CapsLockOption, ControlAction, ControlsProfile, ControlsSet,
-    HorizMouseMovementOption, KeyBinding, KeyModifiers, LayoutPreset, MouseWheelOption, MythKey,
-    RightClickOption, binding_from_egui_key, egui_key_to_myth_key, format_binding_list,
-    is_egui_modifier_key,
+    HorizMouseMovementOption, KeyBinding, KeyModifiers, LayoutPreset, MouseWheelOption,
+    Myth2InputPrefs, Myth2InputSet, MythKey, RightClickOption, binding_from_egui_key,
+    egui_key_to_myth_key, find_myth2_input_prefs_path, find_myth2_preferences_dir,
+    format_binding_list, is_egui_modifier_key, load_myth2_input_prefs_file,
 };
 use crate::folders::{FolderValidation, GlobalGameFolders, game_label, game_short_label};
 use crate::launch::{
@@ -36,7 +37,11 @@ use crate::launch::{
     run_mandrake_from_launcher, split_extra_args,
 };
 use crate::launcher_state::LauncherState;
-use crate::os_integration::{open_in_os, open_url, pick_folder};
+use crate::m3_in_m2::{
+    M3InM2AssetStatus, M3InM2StatusSeverity, import_m3_mp_assets_to_dir, read_experimental_m3_maps,
+    write_experimental_m3_maps,
+};
+use crate::os_integration::{open_in_os, open_url, pick_folder, pick_open_files};
 use crate::per_map::{
     AppendBlockResult, MapCatalogCache, MapEntry, PerMapBlockKind, PerMapError, PerMapGame,
     append_map_block, shipped_per_map_defaults, validate_per_map_toml,
@@ -128,6 +133,12 @@ enum ModalDialog {
         name: String,
     },
     ShippedPerMapDefaults,
+    ImportMyth2Controls {
+        target_profile: ControlsProfile,
+        source_path: Option<PathBuf>,
+        parsed: Result<Myth2InputPrefs, String>,
+        selected_set: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -267,6 +278,8 @@ pub struct LauncherApp {
 
     plugins_tab: PluginsTabState,
     tfl_sprite_cache: TflSpriteCacheManager,
+    experimental_m3_maps: bool,
+    m3_in_m2_status: M3InM2AssetStatus,
 
     shipped_per_map_reference: String,
 
@@ -281,6 +294,9 @@ pub struct LauncherApp {
     active_launch: Option<ActiveLaunchContext>,
     running_rx: Option<Receiver<LaunchOutcome>>,
     picker_rx: Option<Receiver<(Game, Option<PathBuf>)>>,
+    controls_import_picker_rx: Option<Receiver<Option<PathBuf>>>,
+    m3_import_picker_rx: Option<Receiver<Option<PathBuf>>>,
+    m3_import_rx: Option<Receiver<Result<mandrake_m3_in_m2::ImportReport, String>>>,
     banner_save_rx: Option<Receiver<Option<Result<PathBuf, String>>>>,
     update_rx: Option<Receiver<UpdateWorkerEvent>>,
 
@@ -339,6 +355,9 @@ impl LauncherApp {
         let controls_profile = ControlsProfile::for_game(state.game);
         let per_map_game = PerMapGame::for_game(state.game);
         let (plugins_tab, plugins_load_err) = PluginsTabState::load(&config_dir);
+        let experimental_m3_maps = read_experimental_m3_maps(&config_dir);
+        let m3_in_m2_status =
+            M3InM2AssetStatus::inspect(&config_dir, folders.effective_dir(Game::Myth3));
 
         Self {
             config_dir,
@@ -367,6 +386,8 @@ impl LauncherApp {
             per_map_add_notice: None,
             plugins_tab,
             tfl_sprite_cache: TflSpriteCacheManager::new(),
+            experimental_m3_maps,
+            m3_in_m2_status,
             shipped_per_map_reference: shipped_per_map_defaults(),
             modal: None,
             report_modal: None,
@@ -378,6 +399,9 @@ impl LauncherApp {
             active_launch: None,
             running_rx: None,
             picker_rx: None,
+            controls_import_picker_rx: None,
+            m3_import_picker_rx: None,
+            m3_import_rx: None,
             banner_save_rx: None,
             update_rx: None,
             capture: capture_dir.map(CaptureScript::new),

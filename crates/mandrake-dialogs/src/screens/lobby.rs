@@ -72,16 +72,27 @@ pub(crate) fn show_game_details(
     details: Option<mandrake_session::FilmDetails>,
     res: &mut Resources,
 ) {
-    let art = details.as_ref().and_then(|d| {
-        d.game
-            .art
-            .and_then(|art_id| res.art_of_plugins(&d.game.art_plugins, art_id))
-            .filter(|art| {
-                art.bitmap(crate::controls::game::ART_SEQUENCE, -1, 0)
-                    .is_some()
-            })
-    });
-    let fallback = res.art(crate::controls::game::NO_ART);
+    let has_rgba = details
+        .as_ref()
+        .is_some_and(|d| d.game.preview_rgba.is_some());
+    let art = if has_rgba {
+        None
+    } else {
+        details.as_ref().and_then(|d| {
+            d.game
+                .art
+                .and_then(|art_id| res.art_of_plugins(&d.game.art_plugins, art_id))
+                .filter(|art| {
+                    art.bitmap(crate::controls::game::ART_SEQUENCE, -1, 0)
+                        .is_some()
+                })
+        })
+    };
+    let fallback = if has_rgba {
+        None
+    } else {
+        res.art(crate::controls::game::NO_ART)
+    };
     if let Some((item, game)) = dialog.control_mut(id).and_then(|c| c.game_mut()) {
         game.set_description(item, details, art.or(fallback));
     }

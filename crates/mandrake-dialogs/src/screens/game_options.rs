@@ -192,18 +192,47 @@ pub fn game_type_mask(map_flags: u32) -> u32 {
     mask
 }
 
+fn is_m3_virtual_mapset(mapset: &NetMapset) -> bool {
+    mapset
+        .plugins
+        .iter()
+        .any(mandrake_session::m3_in_m2::is_m3_virtual_net_plugin)
+}
+
 pub fn mapset_of(mapsets: &[NetMapset], description: &GameDescription) -> usize {
     let mesh = FourCC(description.parameters.mesh);
     let has = |m: &NetMapset| m.maps.iter().any(|map| map.mesh == mesh);
-    let listed = |m: &NetMapset| {
-        m.plugins
+    if let Some(m3_plugin) = description
+        .plugins
+        .0
+        .iter()
+        .find(|p| mandrake_session::m3_in_m2::is_m3_virtual_net_plugin(p))
+    {
+        let matches_virtual = |m: &NetMapset| {
+            m.plugins
+                .iter()
+                .any(|p| p.checksum == m3_plugin.checksum && p.url == m3_plugin.url)
+        };
+        return mapsets
             .iter()
-            .all(|p| description.plugins.0.iter().any(|d| d.name == p.name))
+            .position(|m| matches_virtual(m) && has(m))
+            .or_else(|| mapsets.iter().position(matches_virtual))
+            .unwrap_or(0);
+    }
+    let listed = |m: &NetMapset| {
+        !is_m3_virtual_mapset(m)
+            && m.plugins
+                .iter()
+                .all(|p| description.plugins.0.iter().any(|d| d.name == p.name))
     };
     mapsets
         .iter()
         .position(|m| has(m) && listed(m))
-        .or_else(|| mapsets.iter().position(has))
+        .or_else(|| {
+            mapsets
+                .iter()
+                .position(|m| !is_m3_virtual_mapset(m) && has(m))
+        })
         .unwrap_or(0)
 }
 
@@ -467,14 +496,28 @@ impl Open {
             }
             list.show_selected();
         }
-        for (id, tag) in [(SPLASH, SPLASH_ART), (PREVIEW, PREVIEW_ART)] {
-            let art = res.art_of_plugins(&mapset.plugin_names, tag);
-            let visible = art.is_some();
-            if let Some((item, bitmap)) = dialog.control_mut(id).and_then(|c| c.bitmap_mut()) {
-                bitmap.set_drawing_flags(item, 0, 0);
-                bitmap.set_art(item, art, 0, 0);
+        if is_m3_virtual_mapset(mapset) {
+            set_enabled(dialog, TAGSETS, false);
+            if let Some(list) = list_of(dialog, ACTIVE_TAGSETS) {
+                list.clear();
             }
-            dialog.set_visible(id, visible);
+            for id in [SPLASH, PREVIEW] {
+                if let Some((item, bitmap)) = dialog.control_mut(id).and_then(|c| c.bitmap_mut()) {
+                    bitmap.set_drawing_flags(item, 0, 0);
+                    bitmap.set_art(item, None, 0, 0);
+                }
+                dialog.set_visible(id, false);
+            }
+        } else {
+            for (id, tag) in [(SPLASH, SPLASH_ART), (PREVIEW, PREVIEW_ART)] {
+                let art = res.art_of_plugins(&mapset.plugin_names, tag);
+                let visible = art.is_some();
+                if let Some((item, bitmap)) = dialog.control_mut(id).and_then(|c| c.bitmap_mut()) {
+                    bitmap.set_drawing_flags(item, 0, 0);
+                    bitmap.set_art(item, art, 0, 0);
+                }
+                dialog.set_visible(id, visible);
+            }
         }
     }
 

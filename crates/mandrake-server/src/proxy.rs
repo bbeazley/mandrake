@@ -133,6 +133,18 @@ impl ProxyConfig {
         };
         let listen = opt_str(&mut root, "listen", "0.0.0.0:8080")?;
         let target = opt_str(&mut root, "target", "127.0.0.1:3453")?;
+        let experimental_m3_maps = match root.get("experimental_m3_maps") {
+            None => false,
+            Some(item) => item
+                .as_bool()
+                .ok_or_else(|| anyhow!("experimental_m3_maps: not true or false"))?,
+        };
+        let serve_m3_maps = match root.get("serve_m3_maps") {
+            None => false,
+            Some(item) => item
+                .as_bool()
+                .ok_or_else(|| anyhow!("serve_m3_maps: not true or false"))?,
+        };
         let site = SiteConfig {
             web_root: opt_dir(&mut root, "web_root")?,
             game_dir: opt_dir(&mut root, "game_dir")?,
@@ -140,6 +152,11 @@ impl ProxyConfig {
             downloads_dir: opt_dir(&mut root, "downloads_dir")?,
             offered_plugins,
             tfl_dir: opt_dir(&mut root, "tfl_dir")?,
+            experimental_m3_maps,
+            serve_m3_maps,
+            m3_maps_dir: opt_dir(&mut root, "m3_maps_dir")?,
+            m3_assets_dir: opt_dir(&mut root, "m3_assets_dir")?,
+            myth3_data: opt_dir(&mut root, "myth3_data")?,
         };
         root.finish("")?;
         Ok(ProxyConfig {
@@ -2765,5 +2782,24 @@ path = "/ms"
             why.contains("read:"),
             "expected idle read timeout reason, got: {why}"
         );
+    }
+
+    #[test]
+    fn proxy_config_serve_m3_maps_defaults_false_and_parses_bool() {
+        let def = ProxyConfig::parse("").expect("default proxy config");
+        assert!(!def.site.serve_m3_maps);
+
+        let on = ProxyConfig::parse(
+            "experimental_m3_maps = true\nm3_maps_dir = \"/data/m3_maps\"\nserve_m3_maps = true\n",
+        )
+        .expect("opt-in proxy config");
+        assert!(on.site.experimental_m3_maps);
+        assert!(on.site.serve_m3_maps);
+        assert_eq!(
+            on.site.m3_maps_dir.as_deref(),
+            Some(Path::new("/data/m3_maps"))
+        );
+
+        assert!(ProxyConfig::parse("serve_m3_maps = \"yes\"\n").is_err());
     }
 }

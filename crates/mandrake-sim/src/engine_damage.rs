@@ -1010,6 +1010,226 @@ fn class_1_flees_flag_8(dist: i32, vision: i32, options: u32, damage_type: u16) 
 }
 
 impl EngineWorld {
+    pub(crate) fn take_detonation_mana(
+        &mut self,
+        owner_monster: i16,
+        raw_damage_flags: u16,
+        proj_flags: u32,
+    ) -> (i16, f32) {
+        if raw_damage_flags & 0x400 == 0 {
+            return (0, 0.0);
+        }
+        let Some(a) = usize::try_from(owner_monster)
+            .ok()
+            .filter(|&a| a < self.monsters.len())
+        else {
+            return (0, 0.0);
+        };
+        let mana = self.combat(a).mana;
+        let max = self.monster_definitions[self.monsters[a].definition]
+            .ai
+            .word(0x214);
+        let factor = if mana != 0 && proj_flags & 0x40_0000 != 0 {
+            f32::from(mana) / f32::from(max)
+        } else {
+            0.0
+        };
+        self.combat_mut(a).mana = 0;
+        (mana, factor)
+    }
+
+    pub(crate) fn release_owner_monster(&mut self, owner_monster: i16) {
+        let Ok(i) = usize::try_from(owner_monster) else {
+            return;
+        };
+        if i >= self.monsters.len() {
+            return;
+        }
+        let gameplay = self.formation_globals.gameplay_version;
+        let m = &mut self.monsters[i];
+        m.flags &= 0xbdff_ffff;
+        m.object.no_shape = false;
+        if gameplay > 0x6ad {
+            let z = self.monster_location_height(i, self.monsters[i].position);
+            self.monsters[i].object.z = z;
+        }
+    }
+
+    pub(crate) fn engine_cause_single_damage(
+        &mut self,
+        rng: &mut EngineRng,
+        v: usize,
+        definition: FourCC,
+        owner: u32,
+        damage: &DamageDefinition,
+        mut info: DamageInfo,
+    ) -> Result<Option<Option<FourCC>>, Unmodelled> {
+        if v >= self.monsters.len()
+            || self.monsters[v].identifier == 0
+            || self.monsters[v].object.no_shape
+        {
+            return Ok(None);
+        }
+        let hp_before = self.monsters[v].object.vitality;
+        let unit_before = self.monsters[v].unit_key().unwrap_or(0);
+        let seq_before = self.monster_creation_seq(v);
+        let mut mv = self.movers.get_mut(v).and_then(Option::take);
+        let mut actions = self.map_actions.take();
+        let time = self.current_time;
+        let r = {
+            let mut host = crate::engine_attack::NoHost;
+            let mut hooks = WorldHooks {
+                world: self,
+                actions: &mut actions,
+                rng,
+                monster: v,
+                time,
+                host: &mut host,
+            };
+            hooks.cause_damage(mv.as_mut(), damage, &mut info)
+        };
+        if r.is_ok() {
+            let r_kill = self.finish_engine_monster_hit(
+                rng,
+                &mut actions,
+                time,
+                (v, unit_before, hp_before, seq_before),
+                (owner, definition),
+                damage,
+                &info,
+                mv,
+            );
+            self.restore_map_actions(actions);
+            r_kill?;
+            return Ok((info.flags & 1 != 0).then_some(info.group));
+        }
+        if self.monsters.get(v).is_some_and(|m| m.identifier != 0)
+            && self.monster_creation_seq(v) == seq_before
+            && let Some(slot) = self.movers.get_mut(v)
+        {
+            *slot = mv;
+        }
+        self.restore_map_actions(actions);
+        r.map(|()| None)
+    }
+
+    pub(crate) fn engine_hit_monster(
+        &mut self,
+        rng: &mut EngineRng,
+        v: usize,
+        definition: FourCC,
+        owner: u32,
+        damage: &DamageDefinition,
+        mut info: DamageInfo,
+    ) -> Result<Option<Option<FourCC>>, Unmodelled> {
+        if v >= self.monsters.len() || self.monsters[v].identifier == 0 {
+            return Ok(None);
+        }
+        let hp_before = self.monsters[v].object.vitality;
+        let unit_before = self.monsters[v].unit_key().unwrap_or(0);
+        let seq_before = self.monster_creation_seq(v);
+        let mut mv = self.movers.get_mut(v).and_then(Option::take);
+        let mut actions = self.map_actions.take();
+        let time = self.current_time;
+        let r = {
+            let mut host = crate::engine_attack::NoHost;
+            let mut hooks = WorldHooks {
+                world: self,
+                actions: &mut actions,
+                rng,
+                monster: v,
+                time,
+                host: &mut host,
+            };
+            hooks.accelerate_monster(mv.as_mut(), damage, &mut info)
+        };
+        if r.is_ok() {
+            let r_kill = self.finish_engine_monster_hit(
+                rng,
+                &mut actions,
+                time,
+                (v, unit_before, hp_before, seq_before),
+                (owner, definition),
+                damage,
+                &info,
+                mv,
+            );
+            self.restore_map_actions(actions);
+            r_kill?;
+            return Ok((info.flags & 1 != 0).then_some(info.group));
+        }
+        if self.monsters.get(v).is_some_and(|m| m.identifier != 0)
+            && self.monster_creation_seq(v) == seq_before
+            && let Some(slot) = self.movers.get_mut(v)
+        {
+            *slot = mv;
+        }
+        self.restore_map_actions(actions);
+        r.map(|()| None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_engine_monster_hit(
+        &mut self,
+        rng: &mut EngineRng,
+        actions: &mut Option<crate::map_actions::MapActions>,
+        time: i32,
+        (v, unit_before, hp_before, seq_before): (usize, u32, i32, u64),
+        (owner, definition): (u32, FourCC),
+        damage: &DamageDefinition,
+        info: &DamageInfo,
+        mv: Option<EngineMover>,
+    ) -> Result<(), Unmodelled> {
+        let unit = self.monsters[v].unit_key().unwrap_or(unit_before);
+        let hp_after = self.monsters[v].object.vitality;
+        let flinch = self.monsters[v].mode == 15;
+        if info.killed.is_none()
+            && self.monsters.get(v).is_some_and(|m| m.identifier != 0)
+            && self.monster_creation_seq(v) == seq_before
+            && let Some(slot) = self.movers.get_mut(v)
+        {
+            *slot = mv;
+        }
+        self.group_events.push(crate::CombatEvent::UnitDamaged {
+            tick: 0,
+            unit_id: unit,
+            attacker: owner,
+            definition,
+            damage_type: damage.damage_type,
+            amount: hp_before - hp_after,
+            hp_before,
+            hp_after,
+            lethal: info.killed.is_some(),
+        });
+        if let Some(code) = info.killed {
+            if actions.is_some() {
+                self.restore_map_actions(actions.take());
+            }
+            let mut host = crate::engine_attack::NoHost;
+            let mut hooks = WorldHooks {
+                world: self,
+                actions,
+                rng,
+                monster: v,
+                time,
+                host: &mut host,
+            };
+            hooks.kill_monster_with_damage(code, damage, i32::from(info.amount), info.point)?;
+            self.group_events.push(crate::CombatEvent::UnitKilled {
+                tick: 0,
+                unit_id: unit,
+                killer: owner,
+                animation_code: code,
+            });
+        } else if flinch {
+            self.group_events.push(crate::CombatEvent::HitReaction {
+                tick: 0,
+                unit_id: unit,
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn kill_monster_born_dead(
         &mut self,
         v: usize,
@@ -2045,6 +2265,49 @@ impl WorldHooks<'_, '_> {
     ) -> Result<(), Unmodelled> {
         let v = self.monster;
         let m = &self.world.monsters[v];
+        let mode_flags = kill_descriptor_mode_flags(m.flags_8, m.mode);
+        let desc = GroupDescriptor {
+            flags: mode_flags,
+            group: FourCC::new([0xff; 4]),
+            shading_object: m.object.index,
+            object: m.object.index,
+            owner: -1,
+            point,
+            magnitude,
+            velocity: [0; 3],
+        };
+        self.kill_monster_with_descriptor(code, desc)
+    }
+
+    pub(crate) fn kill_monster_with_damage(
+        &mut self,
+        code: u8,
+        damage: &DamageDefinition,
+        amount: i32,
+        point: [i32; 3],
+    ) -> Result<(), Unmodelled> {
+        let v = self.monster;
+        let m = &self.world.monsters[v];
+        let mode_flags = kill_descriptor_mode_flags(m.flags_8, m.mode);
+        let mut desc = crate::combat::kill_descriptor(
+            FourCC::new([0xff; 4]),
+            m.object.index,
+            code,
+            damage,
+            amount,
+            point,
+        );
+        desc.flags |= mode_flags;
+        self.kill_monster_with_descriptor(code, desc)
+    }
+
+    fn kill_monster_with_descriptor(
+        &mut self,
+        code: u8,
+        mut desc: GroupDescriptor,
+    ) -> Result<(), Unmodelled> {
+        let v = self.monster;
+        let m = &self.world.monsters[v];
         let raw = &self.world.monster_definitions[self.world.kill_definition(v)]
             .ai
             .raw;
@@ -2053,7 +2316,6 @@ impl WorldHooks<'_, '_> {
             group_at(raw, 0x194),
             group_at(raw, 0x3c),
         ];
-        let mode_flags = kill_descriptor_mode_flags(m.flags_8, m.mode);
         let body = kill_body_in_mode_13(m.flags_8, m.mode);
         let mons_flags = mons_flags(raw);
         let projectile = group_at(raw, 0x1ec);
@@ -2064,16 +2326,6 @@ impl WorldHooks<'_, '_> {
         let source = crate::projectile_groups::EngineSpawn::monster_object(
             self.world, v, m.position, m.facing,
         );
-        let mut desc = GroupDescriptor {
-            flags: mode_flags,
-            group: FourCC::new([0xff; 4]),
-            shading_object: source.index,
-            object: source.index,
-            owner: -1,
-            point,
-            magnitude,
-            velocity: [0; 3],
-        };
         let mut spawn = crate::projectile_groups::EngineSpawn {
             world: &mut *self.world,
             rng: &mut *self.rng,
@@ -2362,7 +2614,6 @@ impl WorldHooks<'_, '_> {
 
     pub(crate) fn delete_monster(&mut self) -> Result<(), Unmodelled> {
         let v = self.monster;
-        let id = self.world.monsters[v].identifier;
         self.call_monster_died_procs(3)?;
         self.world.delete_parasite(v);
         if self.world.formation_globals.gameplay_version > game_options::GAMEPLAY_1_7_2 {
@@ -2371,13 +2622,11 @@ impl WorldHooks<'_, '_> {
         if self.world.formation_globals.gameplay_version > game_options::GAMEPLAY_1_7_2
             && let Some(action) = self.world.monster_map_actions.remove(&v)
         {
-            let Some(actions) = self.actions.as_mut().or(self.world.map_actions.as_mut()) else {
-                return Err(Unmodelled::new(
-                    draw_site::DELETE_MONSTER_NO_ACTIONS,
-                    format!("delete_monster: {id} has a map action, but the stage has none"),
-                ));
-            };
-            actions.actions[action].identifier = 0;
+            if let Some(actions) = self.actions.as_mut().or(self.world.map_actions.as_mut()) {
+                actions.delete_slot(action);
+            } else {
+                self.world.pending_deleted_map_actions.push(action);
+            }
         }
         self.world.turn_off_monster_local_group(v);
         self.world.unlink_monster_from_index(v);

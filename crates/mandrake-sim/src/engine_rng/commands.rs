@@ -607,7 +607,7 @@ impl EngineWorld {
                 host: &mut host,
             };
             let done = mv.set_mode(MoveMode::Taunting, ModeState::Value(state), &mut hooks);
-            self.map_actions = actions;
+            self.restore_map_actions(actions);
             self.movers[i] = Some(mv);
             done?;
         }
@@ -651,7 +651,7 @@ impl EngineWorld {
             ModeState::Value(state as _),
             &mut hooks,
         );
-        self.map_actions = actions;
+        self.restore_map_actions(actions);
         self.movers[i] = Some(mv);
         done
     }
@@ -677,7 +677,7 @@ impl EngineWorld {
             host: &mut host,
         };
         let done = mv.set_mode(MoveMode::Holding, ModeState::Value(0), &mut hooks);
-        self.map_actions = actions;
+        self.restore_map_actions(actions);
         self.movers[i] = Some(mv);
         done
     }

@@ -707,6 +707,7 @@ impl Simulation {
             &mut world.projectile_records,
         );
         std::mem::swap(&mut self.combat.flight.dormant, &mut world.dormant_objects);
+        std::mem::swap(&mut self.combat.explosions, &mut world.explosions);
         self.engine = std::mem::take(world);
         self.sync_solid_objects();
         self.return_movers();
@@ -725,6 +726,7 @@ impl Simulation {
             &mut world.projectile_records,
         );
         std::mem::swap(&mut self.combat.flight.dormant, &mut world.dormant_objects);
+        std::mem::swap(&mut self.combat.explosions, &mut world.explosions);
         world.solid_elsewhere.clear();
         std::mem::swap(&mut self.rng, rng.rng);
         std::mem::swap(&mut self.engine_sites, rng.sites);

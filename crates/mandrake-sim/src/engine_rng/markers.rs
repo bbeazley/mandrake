@@ -78,6 +78,24 @@ impl MarkerCreation {
         for p in ctx.mesh.palettes.iter().filter(|p| p.marker_type == 3) {
             keep_unit(&mut keep, p.tag_id);
         }
+        for p in ctx.mesh.palettes.iter().filter(|p| p.marker_type == 1) {
+            let Some(scen) = ctx.tags.tag(*b"scen", p.tag_id).filter(|s| s.len() >= 0x2a) else {
+                continue;
+            };
+            if be_i32(&scen, 0) as u32 & 8 == 0 {
+                continue;
+            }
+            keep(*b"scen", p.tag_id);
+            if let Some(core) = keep(*b"core", fourcc(&scen, 4))
+                && let Ok(c) = CollectionReference::from_bytes(&core)
+            {
+                keep(*b".256", c.collection_tag);
+            }
+            keep(*b"obje", fourcc(&scen, 8));
+            if let Some(proj) = tag_ref(&scen, 0x0c) {
+                keep(*b"proj", proj);
+            }
+        }
         for p in catalog.projectiles.values() {
             if p.raw.len() >= 0x94
                 && let Some(unit_id) = tag_ref(&p.raw, 0x90)
@@ -255,6 +273,23 @@ impl EngineWorld {
             self.monsters[n].object.permutation = o.permutation;
         }
         Ok(Some(n))
+    }
+
+    pub(crate) fn new_scenery_from_marker(
+        &mut self,
+        marker: usize,
+        rng: &mut EngineRng,
+    ) -> Result<(), Unmodelled> {
+        let Some(creation) = self.marker_creation.clone() else {
+            return Ok(());
+        };
+        let Some(m) = creation.mesh.markers.get(marker) else {
+            return Ok(());
+        };
+        let mut ctx = self.marker_context(&creation);
+        let r = ctx.new_scenery(self, marker, m, rng);
+        self.monster_def_index = ctx.monster_def_index;
+        r
     }
 
     pub(super) fn marker_context<'a>(&mut self, creation: &'a MarkerCreation) -> MarkerContext<'a> {
@@ -514,7 +549,7 @@ impl EngineWorld {
                         host: &mut crate::engine_attack::NoHost,
                     }
                     .delete_monster();
-                    self.map_actions = actions;
+                    self.restore_map_actions(actions);
                     done?;
                     self.set_marker_created(m, false);
                     deleted.push(m.marker_id);

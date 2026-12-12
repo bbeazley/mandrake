@@ -160,6 +160,7 @@ impl ClientApp {
                 camera_eye: self.render_camera.eye_position(),
                 mode: RigBuildMode::Incremental,
                 progress,
+                m3_map: self.m3_map.as_ref(),
             },
             Some(&shared.world),
         );

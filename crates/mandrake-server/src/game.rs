@@ -1,10 +1,12 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use mandrake_common::game_options::COOPERATIVE;
 use mandrake_common::{FourCC, NativeVfs};
+use mandrake_m3_in_m2::M3MapsetCatalog;
 use mandrake_net::endpoint::{Endpoint, Event, HostEvent, HostMode, HostOptions};
 use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription};
 use mandrake_net::game_kind::GameKind;
@@ -60,6 +62,7 @@ pub struct Server {
     pub(crate) m3_foundation_checksum: u32,
     pub(crate) m3_sync_counter: i32,
     pub(crate) m3_veterans: Vec<mandrake_rec::m3::M3MonsterInitializer>,
+    pub m3_in_m2_catalog: Option<Arc<M3MapsetCatalog>>,
     pub metaserver: Option<DedicatedMetaserver>,
 }
 
@@ -115,6 +118,7 @@ impl Server {
         let game_dir = config.game_dir()?;
         let mut description = config.description()?;
         let mut m3_foundation_checksum = 0;
+        let mut m3_in_m2_catalog: Option<Arc<M3MapsetCatalog>> = None;
         match config.kind {
             GameKind::Tfl => {
                 config.tfl_data_words = mandrake_net::tfl::film_checksums(&description);
@@ -127,6 +131,60 @@ impl Server {
                 description.map_name = name;
             }
             GameKind::Myth2 => {
+                if config.experimental_m3_maps {
+                    let mut sources = mandrake_m3_in_m2::discover_m3_assets_with_dirs(
+                        Some(&config.m3_assets_dir),
+                        Some(&config.m3_maps_dir),
+                        config.myth3_data.as_deref(),
+                    );
+                    if config.myth3_data.is_none()
+                        && sources.base.is_none()
+                        && let Some(env_dir) = std::env::var_os("MYTH3_DATA_DIR")
+                        && !env_dir.is_empty()
+                    {
+                        let env_path = PathBuf::from(env_dir);
+                        sources = mandrake_m3_in_m2::discover_m3_assets_with_dirs(
+                            Some(&config.m3_assets_dir),
+                            Some(&config.m3_maps_dir),
+                            Some(&env_path),
+                        );
+                    }
+                    let catalog = M3MapsetCatalog::build(sources)
+                        .map_err(|e| anyhow!("Myth III map catalog: {e}"))?;
+                    info!(
+                        "server: experimental Myth III maps enabled ({} mapset(s) indexed)",
+                        catalog.mapsets.len()
+                    );
+                    if config.game.description_file.is_none()
+                        && config.game.map.is_some()
+                        && !description
+                            .plugins
+                            .0
+                            .iter()
+                            .any(mandrake_session::m3_in_m2::is_m3_virtual_net_plugin)
+                        && crate::owner::check_description_with_name(&game_dir, &description)
+                            .is_err()
+                    {
+                        let mesh = FourCC::new(description.parameters.mesh);
+                        if let Some((mapset, map_entry)) = catalog
+                            .mapsets
+                            .iter()
+                            .find_map(|ms| ms.maps.iter().find(|m| m.id == mesh).map(|m| (ms, m)))
+                        {
+                            description.map_name = mandrake_rec::mac_roman::encode(&map_entry.name);
+                            let virtual_plugin =
+                                mandrake_session::m3_in_m2::virtual_plugin_for_mapset(mapset);
+                            description.plugins =
+                                mandrake_net::game_description::PluginList::for_entry_point(
+                                    Some(mandrake_common::game_options::GAMEPLAY_1_8_5 as i16),
+                                    &[virtual_plugin],
+                                );
+                            description.parameters.plugin_count =
+                                description.plugins.0.len() as u16;
+                        }
+                    }
+                    m3_in_m2_catalog = Some(Arc::new(catalog));
+                }
                 let checksum =
                     mandrake_tag::tagset::foundation_checksum_with_metaserver(&game_dir, None)
                         .ok()
@@ -135,8 +193,12 @@ impl Server {
                 if config.game.description_file.is_none() || description.foundation_checksum == 0 {
                     description.foundation_checksum = checksum;
                 }
-                let name = crate::owner::check_description_with_name(&game_dir, &description)
-                    .map_err(|e| anyhow!("[game]: {e} ({})", game_dir.display()))?;
+                let name = crate::owner::check_description_with_name_and_m3(
+                    &game_dir,
+                    &description,
+                    m3_in_m2_catalog.as_deref(),
+                )
+                .map_err(|e| anyhow!("[game]: {e} ({})", game_dir.display()))?;
                 if !name.is_empty()
                     && (config.game.map.is_some() || description.map_name.is_empty())
                 {
@@ -177,6 +239,7 @@ impl Server {
             m3_foundation_checksum,
             m3_sync_counter: 0,
             m3_veterans: Vec::new(),
+            m3_in_m2_catalog,
             metaserver,
         })
     }
@@ -190,6 +253,7 @@ impl Server {
                 GameKind::Tfl => PolicyKind::Tfl(self.config.tfl_data_words),
                 GameKind::Myth3 => PolicyKind::Myth3(self.m3_foundation_checksum),
             },
+            m3_in_m2_catalog: self.m3_in_m2_catalog.clone(),
         }
     }
 
@@ -646,7 +710,12 @@ impl Server {
             None => {
                 let header = mandrake_net::client::film(game.clone(), &[], 0, b"Network Game");
                 let loading = Instant::now();
-                match start_sim_with(&header, &self.game_dir, &self.table) {
+                match start_sim_with_m3(
+                    &header,
+                    &self.game_dir,
+                    &self.table,
+                    self.m3_in_m2_catalog.as_deref(),
+                ) {
                     Ok(sim) => {
                         info!(
                             "game: the map is loaded in {} ms",
@@ -937,8 +1006,13 @@ impl Server {
         };
         let header = mandrake_net::client::film(game.clone(), &[], 0, b"Network Game");
         let loading = Instant::now();
-        let sim =
-            start_sim_with(&header, &self.game_dir, &self.table).map_err(|e| format!("{e:#}"))?;
+        let sim = start_sim_with_m3(
+            &header,
+            &self.game_dir,
+            &self.table,
+            self.m3_in_m2_catalog.as_deref(),
+        )
+        .map_err(|e| format!("{e:#}"))?;
         info!(
             "lobby: the map is loaded in {} ms, before the Start",
             loading.elapsed().as_millis()
@@ -1375,7 +1449,16 @@ pub fn start_sim_with(
     game_dir: &Path,
     carried: &[mandrake_rec::header::MonsterInitializer],
 ) -> anyhow::Result<Simulation> {
-    start_sim_as(film, game_dir, carried, NetRole::Host)
+    start_sim_as_with_m3(film, game_dir, carried, NetRole::Host, None)
+}
+
+pub fn start_sim_with_m3(
+    film: &[u8],
+    game_dir: &Path,
+    carried: &[mandrake_rec::header::MonsterInitializer],
+    m3_catalog: Option<&M3MapsetCatalog>,
+) -> anyhow::Result<Simulation> {
+    start_sim_as_with_m3(film, game_dir, carried, NetRole::Host, m3_catalog)
 }
 
 pub fn start_sim_as(
@@ -1384,11 +1467,28 @@ pub fn start_sim_as(
     carried: &[mandrake_rec::header::MonsterInitializer],
     role: NetRole,
 ) -> anyhow::Result<Simulation> {
+    start_sim_as_with_m3(film, game_dir, carried, role, None)
+}
+
+pub fn start_sim_as_with_m3(
+    film: &[u8],
+    game_dir: &Path,
+    carried: &[mandrake_rec::header::MonsterInitializer],
+    role: NetRole,
+    m3_catalog: Option<&M3MapsetCatalog>,
+) -> anyhow::Result<Simulation> {
     let rec = Recording::from_bytes(film).map_err(|e| anyhow!("the film header: {e}"))?;
+    let m3_match = mandrake_session::m3_in_m2::check_m3_rec_plugins(
+        &rec.header.active_plugins,
+        m3_catalog.is_some(),
+        m3_catalog,
+    )
+    .map_err(|refusal| anyhow!("{}", refusal.join_notice_str()))?;
     let plugins: Vec<&str> = rec
         .header
         .active_plugins
         .iter()
+        .filter(|p| !mandrake_m3_in_m2::is_m3_virtual_url(&p.url))
         .map(|p| p.name.as_str())
         .collect();
     let files = engine_tag_files(game_dir, &plugins);
@@ -1412,16 +1512,52 @@ pub fn start_sim_as(
         .filter_map(|p| TagArchive::open(&vfs, &p.to_string_lossy()).ok())
         .collect();
     let refs: Vec<&TagArchive> = archives.iter().collect();
+    let mesh_id = rec.header.mesh_tag_id;
+    let (mesh_data, mesh, mesh_override) = match m3_match {
+        mandrake_session::m3_in_m2::M3PluginMatch::Matched(mapset) => {
+            let catalog = m3_catalog.expect("Matched implies catalog");
+            let base_path = files
+                .paths
+                .first()
+                .ok_or_else(|| anyhow!("no Myth II base archive in {}", game_dir.display()))?;
+            let overrides: Vec<TagArchive> = files.paths[1..]
+                .iter()
+                .filter_map(|p| TagArchive::open(&vfs, &p.to_string_lossy()).ok())
+                .collect();
+            let m2_layered = TagArchive::open(&vfs, &base_path.to_string_lossy())
+                .map_err(|e| anyhow!("Myth II archive {}: {e}", base_path.display()))?
+                .with_overrides(overrides);
+            let m3_map = mandrake_m3_in_m2::load_m3_in_m2_map_from_catalog(
+                catalog,
+                mapset,
+                mesh_id,
+                &m2_layered,
+            )
+            .map_err(|e| anyhow!("Myth III map {mesh_id}: {e}"))?;
+            (m3_map.patched_m2_bytes, m3_map.patched_m2_mesh, true)
+        }
+        mandrake_session::m3_in_m2::M3PluginMatch::NotM3 => {
+            let data = refs
+                .iter()
+                .rev()
+                .find_map(|a| {
+                    a.find_tag_by_id(FourCC::new(*b"mesh"), mesh_id)
+                        .and_then(|e| a.get_tag_data(e).ok())
+                })
+                .ok_or_else(|| anyhow!("mesh {mesh_id} isn't in {}", game_dir.display()))?;
+            let mesh = MeshTag::from_bytes(&data).map_err(|e| anyhow!("mesh {mesh_id}: {e}"))?;
+            (data, mesh, false)
+        }
+    };
     let tags = |g: [u8; 4], id: FourCC| {
+        if mesh_override && g == *b"mesh" && id == mesh_id {
+            return Some(mesh_data.clone());
+        }
         refs.iter().rev().find_map(|a| {
             a.find_tag_by_id(FourCC::new(g), id)
                 .and_then(|e| a.get_tag_data(e).ok())
         })
     };
-    let mesh_id = rec.header.mesh_tag_id;
-    let mesh_data = tags(*b"mesh", mesh_id)
-        .ok_or_else(|| anyhow!("mesh {mesh_id} isn't in {}", game_dir.display()))?;
-    let mesh = MeshTag::from_bytes(&mesh_data).map_err(|e| anyhow!("mesh {mesh_id}: {e}"))?;
     let params = GameParameters::from_film(film).unwrap_or(GameParameters::COMMAND_LINE);
     let map = MapSource {
         mesh_data: &mesh_data,

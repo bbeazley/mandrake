@@ -29,6 +29,7 @@ pub struct GameInstallDirs<'a> {
     pub myth2: Option<&'a Path>,
     pub tfl: Option<&'a Path>,
     pub myth3: Option<&'a Path>,
+    pub mandrake_config: Option<&'a Path>,
 }
 
 impl<'a> GameInstallDirs<'a> {
@@ -47,6 +48,7 @@ pub enum ModInstallKind {
     TflEnhancement(Myth2PluginKind),
     TflGorArchive,
     Myth3Plugin,
+    Myth2M3MapPack,
     ProtectedPatch,
 }
 
@@ -56,6 +58,7 @@ impl ModInstallKind {
             Self::Myth2(kind) | Self::TflEnhancement(kind) => kind.label(),
             Self::TflGorArchive => "TFL .gor Archive",
             Self::Myth3Plugin => "Myth III Plugin (.tag)",
+            Self::Myth2M3MapPack => "M3-in-M2 Map Pack (.tag)",
             Self::ProtectedPatch => "Protected Patch",
         }
     }
@@ -479,8 +482,71 @@ fn inspect_single_file(
     let is_tag_ext = Path::new(file_name)
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("tag"));
+    let has_valid_sig =
+        header.signature == SBMonoHeader::SIG_DNG2 || header.signature == SBMonoHeader::SIG_MTH2;
+
+    if is_tag_ext
+        && has_valid_sig
+        && (header.r#type == 0 || header.r#type == TYPE_PLUGIN)
+        && normalized_file_name.eq_ignore_ascii_case(mandrake_m3_in_m2::COMPACT_BASE_ARCHIVE_NAME)
+    {
+        let target_dir = dirs
+            .mandrake_config
+            .map(|d| d.join(mandrake_m3_in_m2::M3_MAPS_SUBDIR));
+        let (target_path, status) = resolve_target_status_with_missing_msg(
+            Game::Myth2,
+            target_dir.as_deref(),
+            file_name,
+            seen_targets,
+            "Mandrake user folder is unavailable.",
+        );
+        let selected = status.is_installable();
+        return Ok(Some(StagedInstallItem {
+            file_name: file_name.to_owned(),
+            display_name,
+            source_label,
+            staged_path: file_path.to_path_buf(),
+            file_size,
+            target_game: Game::Myth2,
+            kind: ModInstallKind::Myth2M3MapPack,
+            target_path,
+            status,
+            selected,
+        }));
+    }
 
     if is_tag_ext && header.r#type == TYPE_PLUGIN {
+        let m3m2_manifest = mandrake_m3_in_m2::M3M2Manifest::from_archive(&archive)
+            .ok()
+            .flatten();
+        let route_to_m3_maps = m3m2_manifest
+            .as_ref()
+            .is_some_and(|m| m.native_m2_units || !m.requires_m3_base);
+        if route_to_m3_maps {
+            let target_dir = dirs
+                .mandrake_config
+                .map(|d| d.join(mandrake_m3_in_m2::M3_MAPS_SUBDIR));
+            let (target_path, status) = resolve_target_status_with_missing_msg(
+                Game::Myth2,
+                target_dir.as_deref(),
+                file_name,
+                seen_targets,
+                "Mandrake user folder is unavailable.",
+            );
+            let selected = status.is_installable();
+            return Ok(Some(StagedInstallItem {
+                file_name: file_name.to_owned(),
+                display_name,
+                source_label,
+                staged_path: file_path.to_path_buf(),
+                file_size,
+                target_game: Game::Myth2,
+                kind: ModInstallKind::Myth2M3MapPack,
+                target_path,
+                status,
+                selected,
+            }));
+        }
         let target_dir = dirs.myth3.map(|d| d.join("plugins"));
         let (target_path, status) =
             resolve_target_status(Game::Myth3, target_dir.as_deref(), file_name, seen_targets);
@@ -534,6 +600,20 @@ fn resolve_target_status(
     file_name: &str,
     seen_targets: &mut HashSet<(Game, String)>,
 ) -> (Option<PathBuf>, InstallItemStatus) {
+    let missing_msg = format!(
+        "Configure your {} data folder in Games & Folders first.",
+        game_short_label(game)
+    );
+    resolve_target_status_with_missing_msg(game, target_dir, file_name, seen_targets, &missing_msg)
+}
+
+fn resolve_target_status_with_missing_msg(
+    game: Game,
+    target_dir: Option<&Path>,
+    file_name: &str,
+    seen_targets: &mut HashSet<(Game, String)>,
+    missing_dir_msg: &str,
+) -> (Option<PathBuf>, InstallItemStatus) {
     if is_unsafe_target_file_name(file_name) {
         return (
             None,
@@ -544,13 +624,7 @@ fn resolve_target_status(
     }
 
     let Some(dir) = target_dir else {
-        return (
-            None,
-            InstallItemStatus::Blocked(format!(
-                "Configure your {} data folder in Games & Folders first.",
-                game_short_label(game)
-            )),
-        );
+        return (None, InstallItemStatus::Blocked(missing_dir_msg.to_owned()));
     };
 
     let key = (game, normalize_windows_name(file_name).to_ascii_lowercase());
@@ -947,6 +1021,7 @@ mod tests {
             myth2: Some(&m2_dir),
             tfl: None,
             myth3: Some(&m3_dir),
+            mandrake_config: None,
         };
         let modal = InstallPreviewModal::inspect_sources(&[p15, disguised, ff], Game::Myth2, dirs);
         assert_eq!(modal.items.len(), 3);
@@ -1001,6 +1076,7 @@ mod tests {
             myth2: Some(&m2_dir),
             tfl: Some(&tfl_dir),
             myth3: Some(&m3_dir),
+            mandrake_config: None,
         };
         let modal = InstallPreviewModal::inspect_sources(&[zip_path], Game::Myth2, dirs);
         assert!(modal.errors.is_empty(), "errors: {:?}", modal.errors);
@@ -1071,6 +1147,7 @@ mod tests {
             myth2: Some(&m2_dir),
             tfl: Some(&tfl_dir),
             myth3: None,
+            mandrake_config: None,
         };
         let modal = InstallPreviewModal::inspect_sources(&[pack_path], Game::Tfl, dirs);
         assert_eq!(modal.items.len(), 1);
@@ -1101,6 +1178,7 @@ mod tests {
             myth2: Some(&m2_dir),
             tfl: None,
             myth3: None,
+            mandrake_config: None,
         };
         let modal = InstallPreviewModal::inspect_sources(&[incoming], Game::Myth2, dirs);
         assert_eq!(modal.items.len(), 1);
@@ -1181,11 +1259,219 @@ mod tests {
             myth2: Some(&m2_dir),
             tfl: None,
             myth3: None,
+            mandrake_config: None,
         };
         let modal = InstallPreviewModal::inspect_sources(&[zip_path], Game::Myth2, dirs);
         assert!(modal.errors.is_empty(), "errors: {:?}", modal.errors);
         assert_eq!(modal.items.len(), 1);
         assert_eq!(modal.items[0].file_name, "RealMod");
         assert_eq!(modal.skipped_files.len(), 2);
+    }
+
+    #[test]
+    fn m3_tag_with_m3m2_manifest_routes_to_mandrake_m3_maps_while_plain_m3_routes_to_myth3() {
+        use mandrake_common::FourCC;
+        use mandrake_m3_in_m2::{M3M2_MANIFEST_TAG_GROUP, M3M2_MANIFEST_TAG_ID, M3M2Manifest};
+        use mandrake_tag::m3::M3TextTag;
+        use mandrake_tag::{MonolithTag, SBTagHeader, encode_c_string, write_monolith};
+
+        let tmp = TempDir::new("m3m2-routing");
+        let mandrake_dir = tmp.0.join("mandrake");
+        let m2_dir = tmp.0.join("myth2");
+        let m3_dir = tmp.0.join("myth3");
+        fs::create_dir_all(&mandrake_dir).unwrap();
+        fs::create_dir_all(m2_dir.join("plugins")).unwrap();
+        fs::create_dir_all(m3_dir.join("plugins")).unwrap();
+
+        let write_tag_file = |path: &Path, name: &str, manifest: Option<M3M2Manifest>| {
+            let mut tags = Vec::new();
+            if let Some(m) = manifest {
+                let mut raw = M3TextTag { text: m.to_toml() }.to_bytes();
+                if raw.is_empty() {
+                    raw.push(0);
+                }
+                tags.push(MonolithTag {
+                    header: SBTagHeader {
+                        identifier: 0,
+                        flags: 0,
+                        tag_type_idx: 0,
+                        name: encode_c_string("m3m2"),
+                        tag_type: M3M2_MANIFEST_TAG_GROUP,
+                        tag_id: M3M2_MANIFEST_TAG_ID,
+                        tag_data_offset: 0,
+                        tag_data_size: raw.len() as i32,
+                        user_data: 0,
+                        version: 1,
+                        destination: 0,
+                        owner_index: 0,
+                        signature: SBTagHeader::SIGNATURE,
+                    },
+                    data: raw,
+                });
+            }
+            let header = SBMonoHeader {
+                r#type: TYPE_PLUGIN,
+                version: 0,
+                name: encode_c_string(name),
+                description: [0; 64],
+                entry_tag_count: 0,
+                tag_list_count: 0,
+                checksum: [1, 2, 3, 4],
+                flags: 0,
+                size: 0,
+                header_checksum: [0; 4],
+                padding: [0; 4],
+                signature: SBMonoHeader::SIG_DNG2,
+            };
+            let _ = FourCC(*b"mesh");
+            fs::write(path, write_monolith(&header, &[], &tags).unwrap()).unwrap();
+        };
+
+        let self_contained = tmp.0.join("self_contained.tag");
+        write_tag_file(
+            &self_contained,
+            "Self Contained",
+            Some(M3M2Manifest {
+                native_m2_units: false,
+                requires_m3_base: false,
+                redistributable: true,
+                ..M3M2Manifest::default()
+            }),
+        );
+
+        let native_units = tmp.0.join("m2_targeted.tag");
+        write_tag_file(
+            &native_units,
+            "M2 Targeted",
+            Some(M3M2Manifest {
+                native_m2_units: true,
+                requires_m3_base: true,
+                redistributable: true,
+                ..M3M2Manifest::default()
+            }),
+        );
+
+        let plain_m3 = tmp.0.join("plain_wolf.tag");
+        write_tag_file(&plain_m3, "Plain Wolf", None);
+
+        let dirs = GameInstallDirs {
+            myth2: Some(&m2_dir),
+            tfl: None,
+            myth3: Some(&m3_dir),
+            mandrake_config: Some(&mandrake_dir),
+        };
+        let modal = InstallPreviewModal::inspect_sources(
+            &[self_contained, native_units, plain_m3],
+            Game::Myth2,
+            dirs,
+        );
+        assert!(modal.errors.is_empty(), "errors: {:?}", modal.errors);
+        assert_eq!(modal.items.len(), 3);
+
+        assert_eq!(modal.items[0].target_game, Game::Myth2);
+        assert_eq!(modal.items[0].kind, ModInstallKind::Myth2M3MapPack);
+        assert_eq!(
+            modal.items[0].target_path,
+            Some(mandrake_dir.join("m3_maps").join("self_contained.tag"))
+        );
+
+        assert_eq!(modal.items[1].target_game, Game::Myth2);
+        assert_eq!(modal.items[1].kind, ModInstallKind::Myth2M3MapPack);
+        assert_eq!(
+            modal.items[1].target_path,
+            Some(mandrake_dir.join("m3_maps").join("m2_targeted.tag"))
+        );
+
+        assert_eq!(modal.items[2].target_game, Game::Myth3);
+        assert_eq!(modal.items[2].kind, ModInstallKind::Myth3Plugin);
+        assert_eq!(
+            modal.items[2].target_path,
+            Some(m3_dir.join("plugins").join("plain_wolf.tag"))
+        );
+
+        let outcome = modal.execute_install();
+        assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
+        assert!(
+            mandrake_dir
+                .join("m3_maps")
+                .join("self_contained.tag")
+                .is_file()
+        );
+        assert!(
+            mandrake_dir
+                .join("m3_maps")
+                .join("m2_targeted.tag")
+                .is_file()
+        );
+        assert!(m3_dir.join("plugins").join("plain_wolf.tag").is_file());
+        assert!(!m2_dir.join("m3_maps").exists());
+        assert!(!m2_dir.join("plugins").join("self_contained.tag").exists());
+        assert!(!m2_dir.join("plugins").join("m2_targeted.tag").exists());
+    }
+
+    #[test]
+    fn myth3_mp_base_type_zero_routes_to_mandrake_m3_maps() {
+        use mandrake_m3_in_m2::{COMPACT_BASE_ARCHIVE_NAME, M3_MAPS_SUBDIR};
+        use mandrake_tag::{encode_c_string, write_monolith};
+
+        let tmp = TempDir::new("compact-base-routing");
+        let mandrake_dir = tmp.0.join("mandrake");
+        let m2_dir = tmp.0.join("myth2");
+        let m3_dir = tmp.0.join("myth3");
+        fs::create_dir_all(&mandrake_dir).unwrap();
+        fs::create_dir_all(m2_dir.join("plugins")).unwrap();
+        fs::create_dir_all(m3_dir.join("plugins")).unwrap();
+
+        let src_path = tmp.0.join(COMPACT_BASE_ARCHIVE_NAME);
+        let header = SBMonoHeader {
+            r#type: 0,
+            version: 1,
+            name: encode_c_string("Myth III Stock MP Maps"),
+            description: encode_c_string("local Myth III MP base"),
+            entry_tag_count: 0,
+            tag_list_count: 0,
+            checksum: [9, 8, 7, 6],
+            flags: 0,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_DNG2,
+        };
+        let archive_bytes = write_monolith(&header, &[], &[]).unwrap();
+        fs::write(&src_path, &archive_bytes).unwrap();
+
+        let dirs = GameInstallDirs {
+            myth2: Some(&m2_dir),
+            tfl: None,
+            myth3: Some(&m3_dir),
+            mandrake_config: Some(&mandrake_dir),
+        };
+        let modal = InstallPreviewModal::inspect_sources(&[src_path], Game::Myth2, dirs);
+        assert!(modal.errors.is_empty(), "errors: {:?}", modal.errors);
+        assert_eq!(modal.items.len(), 1);
+        assert_eq!(modal.items[0].target_game, Game::Myth2);
+        assert_eq!(modal.items[0].kind, ModInstallKind::Myth2M3MapPack);
+        assert_eq!(modal.items[0].status, InstallItemStatus::Ready);
+        let expected_dst = mandrake_dir
+            .join(M3_MAPS_SUBDIR)
+            .join(COMPACT_BASE_ARCHIVE_NAME);
+        assert_eq!(modal.items[0].target_path, Some(expected_dst.clone()));
+
+        let outcome = modal.execute_install();
+        assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
+        assert_eq!(outcome.installed.len(), 1);
+        assert_eq!(fs::read(&expected_dst).unwrap(), archive_bytes);
+        assert!(
+            !m2_dir
+                .join("plugins")
+                .join(COMPACT_BASE_ARCHIVE_NAME)
+                .exists()
+        );
+        assert!(
+            !m3_dir
+                .join("plugins")
+                .join(COMPACT_BASE_ARCHIVE_NAME)
+                .exists()
+        );
     }
 }

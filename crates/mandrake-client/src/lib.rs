@@ -56,6 +56,7 @@ mod lightning_draw;
 pub mod m3;
 mod m3_audio;
 pub mod m3_hud;
+mod m3_in_m2_adapter;
 pub mod m3_menu;
 pub mod m3_menu_net;
 mod map_load;
@@ -221,6 +222,10 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
 
     conf::migrate(args.conf.as_deref());
     conf::set_in_use(args.conf.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(source) = args.import_m3_mp_assets.as_deref() {
+        return m3_in_m2_adapter::run_import_m3_mp_assets_cli(source, args.conf.as_deref());
+    }
     if let Some(output) = args.export_menu_music.as_deref() {
         return video_capture::export_menu_music(&args, output);
     }

@@ -152,6 +152,16 @@ impl LauncherApp {
                                 .reset_to_defaults();
                             changed = true;
                         }
+                        if ui
+                            .button("Import from Myth II…")
+                            .on_hover_text(
+                                "Import keybindings and control options from a Myth II preferences/input file",
+                            )
+                            .clicked()
+                        {
+                            self.key_capture = None;
+                            self.open_import_myth2_controls_modal();
+                        }
                     });
                 });
                 ui.add_space(4.0);

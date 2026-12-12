@@ -1248,31 +1248,44 @@ pub(crate) fn detonate_engine_record(
     rng: &mut EngineRng,
     index: i32,
 ) -> Result<(), Unmodelled> {
+    detonate_engine_record_at(world, rng, index, None)
+}
+
+pub(crate) fn detonate_engine_record_at(
+    world: &mut crate::engine_rng::EngineWorld,
+    rng: &mut EngineRng,
+    index: i32,
+    at: Option<([i32; 3], i32)>,
+) -> Result<(), Unmodelled> {
     let Some(p) = world.projectile_records.iter().find(|p| p.index == index) else {
         return Ok(());
     };
+    let definition = p.definition;
     let Some((
         proj_flags,
         impact_frequency,
-        has_group_0,
-        has_proj_5c,
+        group_0,
+        projectile_5c,
         raw_90,
         stain_sequence,
         collection,
-        deals_damage,
+        damage,
         detonation_group,
         group_scale,
-    )) = world.catalog.projectiles.get(&p.definition).map(|proj| {
+    )) = world.catalog.projectiles.get(&definition).map(|proj| {
         let raw_at = |at: usize| {
             proj.raw
                 .get(at..at + 4)
                 .map_or([0; 4], |b| [b[0], b[1], b[2], b[3]])
         };
+        let next_5c = (raw_at(0x5c) != [0; 4])
+            .then_some(proj.projectile_5c)
+            .flatten();
         (
             proj.flags,
             proj.impact_frequency,
-            proj.groups[0].is_some(),
-            raw_at(0x5c) != [0; 4] && proj.projectile_5c.is_some(),
+            proj.groups[0],
+            next_5c,
             raw_at(0x90),
             if proj.collection.is_some() {
                 proj.sequences[1]
@@ -1280,7 +1293,7 @@ pub(crate) fn detonate_engine_record(
                 -1
             },
             proj.collection,
-            proj.damage.deals_damage(),
+            proj.damage,
             proj.detonation_group,
             proj.group_scale(),
         )
@@ -1288,7 +1301,7 @@ pub(crate) fn detonate_engine_record(
     else {
         return Err(Unmodelled::new(
             draw_site::DETONATE_PROJECTILE_MISSING,
-            format!("proj {} not loaded", p.definition),
+            format!("proj {} not loaded", definition),
         ));
     };
     if p.record_flags & 2 != 0 && proj_flags & 0xa000 == 0 {
@@ -1302,20 +1315,20 @@ pub(crate) fn detonate_engine_record(
         r < threshold || (crate::combat::MINIMUM_GAMEPLAY_VERSION > 0x70d && threshold > 0xfffe)
     };
     if replaced {
-        if has_group_0 || has_proj_5c {
-            return Err(Unmodelled::new(
-                draw_site::ENGINE_RECORD_REPLACEMENT,
-                "the replacement of an engine-model record without a simulation",
-            ));
-        }
-        let p = p.clone();
-        world.replacement_monster(raw_90, &p, rng)?;
+        replace_engine_record(world, rng, index, group_0, projectile_5c, raw_90)?;
+        delete_engine_record(world, index);
         return Ok(());
     }
     let record_flags = p.record_flags;
     let point = [p.object.x, p.object.y, p.object.z];
+    let velocity = [p.object.vx, p.object.vy, p.object.vz];
     let above_ground = p.object.above_ground;
-    let owner = p.owner_monster;
+    let owner_monster = p.owner_monster;
+    let owner_unit = p.owner;
+    let record_0a = p.record_0a;
+    let record_0e = p.record_0e;
+    let target_monster = if at.is_some() { -1 } else { p.target_monster };
+    let source = crate::explosions::ExplosionSource::of(p);
     if let Some(p) = world
         .projectile_records
         .iter_mut()
@@ -1335,65 +1348,255 @@ pub(crate) fn detonate_engine_record(
             .group_events
             .push(crate::CombatEvent::StainMesh { tick: 0, stain });
     }
-    if record_flags & 2 == 0 && deals_damage {
-        return Err(Unmodelled::new(
-            draw_site::ENGINE_RECORD_DAMAGE,
-            "cause_damage of an engine-model record without a simulation",
-        ));
-    }
-    if let Some(group) = detonation_group {
+    let impact = if record_flags & 2 == 0 && damage.deals_damage() {
+        let mana = world.take_detonation_mana(owner_monster, damage.flags, proj_flags);
+        let attacker_id = usize::try_from(owner_monster)
+            .ok()
+            .and_then(|a| world.monsters.get(a))
+            .map_or(0, |m| m.identifier);
+        let info = crate::explosions::ExplosionInfo {
+            unit: record_0a,
+            attacker: owner_monster,
+            attacker_id,
+            velocity,
+            flags: if proj_flags & 0x400_0000 != 0 { 2 } else { 0 },
+            mana: mana.0,
+            factor_bits: mana.1.to_bits(),
+            source,
+        };
+        world.cause_damage_engine(
+            rng,
+            definition,
+            &damage,
+            owner_unit,
+            point,
+            target_monster,
+            record_0e,
+            info,
+        )?
+    } else {
+        None
+    };
+    let group = match impact {
+        Some(g) => g,
+        None => detonation_group,
+    };
+    if let Some(group) = group {
         let Some(p) = world.projectile_records.iter().find(|p| p.index == index) else {
             return Ok(());
         };
-        let src = record_object(p).ok_or_else(|| {
+        let record_src = record_object(p).ok_or_else(|| {
             Unmodelled::new(
                 draw_site::ENGINE_RECORD_GROUP_NO_OBJECT,
                 "detonation group without an object",
             )
         })?;
+        let owner = p.owner_monster;
+        let victim_src = if impact.is_some() && target_monster != -1 {
+            usize::try_from(target_monster)
+                .ok()
+                .filter(|&v| world.monsters.get(v).is_some_and(|m| m.identifier != 0))
+                .map(|v| {
+                    let (pos, facing) = world.movers.get(v).and_then(|mv| mv.as_ref()).map_or_else(
+                        || (world.monsters[v].position, world.monsters[v].facing),
+                        |mv| ((mv.x, mv.y), mv.facing),
+                    );
+                    EngineSpawn::monster_object(world, v, pos, facing)
+                })
+        } else {
+            None
+        };
+        let src = victim_src.unwrap_or(record_src);
+        let scale = at.map_or(0, |a| a.1);
         let (flags, magnitude) = if record_flags & 2 != 0 {
-            (if record_flags & 4 != 0 { 0x14 } else { 0x10 }, 0)
+            (if record_flags & 4 != 0 { 0x14 } else { 0x10 }, scale)
         } else {
             (
                 if record_flags & 4 != 0 { 4 } else { 0 },
-                i32::from(group_scale.max(0)),
+                i32::from(group_scale.max(scale as i16)),
+            )
+        };
+        let group_point = if victim_src.is_some() {
+            [
+                src.position[0],
+                src.position[1],
+                src.position[2] + ((i32::from(src.bottom) + i32::from(src.top)) >> 1),
+            ]
+        } else {
+            at.map_or(
+                [
+                    src.position[0],
+                    src.position[1],
+                    src.position[2] + ((i32::from(src.bottom) + i32::from(src.top)) >> 1),
+                ],
+                |a| a.0,
             )
         };
         let desc = GroupDescriptor {
             flags,
             group,
             shading_object: src.index,
-            object: src.index,
+            object: record_src.index,
             owner,
-            point: [
-                src.position[0],
-                src.position[1],
-                src.position[2] + ((i32::from(src.bottom) + i32::from(src.top)) >> 1),
-            ],
+            point: group_point,
             magnitude,
             velocity: [0; 3],
         };
-        let mut w = EngineSpawn {
-            world: &mut *world,
-            rng: &mut *rng,
-            source: Some(src),
-            host: None,
-        };
-        new_projectile_group(&mut w, &desc)?;
+        let depth = world.detonate_depth;
+        let run = depth < 0x100 && !world.detonate_overflow;
+        if depth >= 0x100 {
+            world.detonate_overflow = true;
+        }
+        if run {
+            world.detonate_depth = depth + 1;
+            let mut w = EngineSpawn {
+                world: &mut *world,
+                rng: &mut *rng,
+                source: Some(record_src),
+                host: None,
+            };
+            let res = new_projectile_group(&mut w, &desc);
+            world.detonate_depth = depth;
+            if depth == 0 {
+                world.detonate_overflow = false;
+            }
+            res?;
+        } else if depth == 0 {
+            world.detonate_overflow = false;
+        }
     }
-    if proj_flags & 0x1000_0000 != 0 && world.fire_timer.is_some() {
-        return Err(Unmodelled::new(
-            draw_site::ENGINE_RECORD_FIRE,
-            "try_to_start_fire of an engine-model record without a simulation",
-        ));
+    if proj_flags & 0x1000_0000 != 0
+        && world.fire_timer.is_some()
+        && let Some((record_0a, owner, x, y)) = world
+            .projectile_records
+            .iter()
+            .find(|p| p.index == index)
+            .map(|p| (p.record_0a, p.owner_monster, p.object.x, p.object.y))
+    {
+        let owner_id = usize::try_from(owner)
+            .ok()
+            .and_then(|m| world.monsters.get(m))
+            .map_or(-1, |m| m.identifier);
+        world.try_to_start_fire(rng, (record_0a, owner, owner_id), x >> 9, y >> 9)?;
     }
-    if proj_flags & 0x800_0000 != 0 && owner != -1 {
-        return Err(Unmodelled::new(
-            draw_site::ENGINE_RECORD_SHOWS_OWNER,
-            "an engine-model record without a simulation shows its owner again",
-        ));
+    if proj_flags & 0x0800_0000 != 0 {
+        let owner = world
+            .projectile_records
+            .iter()
+            .find(|p| p.index == index)
+            .map_or(-1, |p| p.owner_monster);
+        world.release_owner_monster(owner);
+    }
+    delete_engine_record(world, index);
+    Ok(())
+}
+
+fn replace_engine_record(
+    world: &mut crate::engine_rng::EngineWorld,
+    rng: &mut EngineRng,
+    index: i32,
+    group_0: Option<FourCC>,
+    projectile_5c: Option<FourCC>,
+    raw_90: [u8; 4],
+) -> Result<(), Unmodelled> {
+    let depth = world.detonate_depth;
+    let run = depth < 0x100 && !world.detonate_overflow;
+    if depth >= 0x100 {
+        world.detonate_overflow = true;
+    }
+    if run {
+        world.detonate_depth = depth + 1;
+        let res = (|| -> Result<(), Unmodelled> {
+            let Some(p) = world
+                .projectile_records
+                .iter()
+                .find(|p| p.index == index)
+                .cloned()
+            else {
+                return Ok(());
+            };
+            let src = record_object(&p);
+            let pos = [p.object.x, p.object.y, p.object.z];
+            let v = [p.object.vx, p.object.vy, p.object.vz];
+            let object = src.map_or(-1, |s| s.index);
+            if let Some(group) = group_0 {
+                let speed = crate::projectiles::isqrt(v.iter().fold(0u32, |s, &c| {
+                    s.wrapping_add((i32::from(c) * i32::from(c)) as u32)
+                }));
+                let desc = GroupDescriptor {
+                    flags: 1,
+                    group,
+                    shading_object: object,
+                    object,
+                    owner: p.owner_monster,
+                    point: pos,
+                    magnitude: i32::from(speed as i16),
+                    velocity: v,
+                };
+                let mut w = EngineSpawn {
+                    world: &mut *world,
+                    rng: &mut *rng,
+                    source: src,
+                    host: None,
+                };
+                new_projectile_group(&mut w, &desc)?;
+            }
+            if let Some(next) = projectile_5c {
+                let target = world
+                    .projectile_records
+                    .iter()
+                    .find(|q| q.index == index)
+                    .map_or(p.target_monster, |q| q.target_monster);
+                let desc = ProjectileDescriptor {
+                    definition: next,
+                    flags: 0,
+                    position: pos,
+                    velocity: v,
+                    facing: p.facing,
+                    elevation: p.elevation,
+                    word_1c: 0x100,
+                    owner_monster: -1,
+                    parent: p.index as i16,
+                    owner_object: object,
+                    target,
+                    target_point: [0; 3],
+                };
+                let mut w = EngineSpawn {
+                    world: &mut *world,
+                    rng: &mut *rng,
+                    source: src,
+                    host: None,
+                };
+                new_projectile(&mut w, &desc)?;
+            }
+            let current = world
+                .projectile_records
+                .iter()
+                .find(|q| q.index == index)
+                .cloned()
+                .unwrap_or(p);
+            world.replacement_monster(raw_90, &current, rng)?;
+            Ok(())
+        })();
+        world.detonate_depth = depth;
+        if depth == 0 {
+            world.detonate_overflow = false;
+        }
+        res?;
+    } else if depth == 0 {
+        world.detonate_overflow = false;
     }
     Ok(())
+}
+
+fn delete_engine_record(world: &mut crate::engine_rng::EngineWorld, index: i32) {
+    let records = &mut world.projectile_records;
+    if let Some(at) = records.iter().position(|p| p.index == index) {
+        let p = records.remove(at);
+        if let Some(s) = p.shape {
+            world.free_objects.insert(s.index);
+        }
+    }
 }
 
 pub struct StageHost<'a> {

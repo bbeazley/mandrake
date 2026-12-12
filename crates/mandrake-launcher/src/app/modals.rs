@@ -259,6 +259,267 @@ impl LauncherApp {
                     self.modal = None;
                 }
             }
+            ModalDialog::ImportMyth2Controls {
+                target_profile,
+                source_path,
+                parsed,
+                mut selected_set,
+            } => {
+                let mut open = true;
+                let mut browse_clicked = false;
+                let mut import_clicked = false;
+                let picker_busy = self.controls_import_picker_rx.is_some();
+
+                egui::Window::new("Import Controls from Myth II")
+                    .collapsible(false)
+                    .resizable(false)
+                    .min_width(560.0)
+                    .max_width(560.0)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        let palette = LauncherPalette::for_ui(ui);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Target profile:")
+                                    .strong()
+                                    .color(palette.secondary_text),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} ({})",
+                                    target_profile.label(),
+                                    target_profile.table_name()
+                                ))
+                                .strong()
+                                .color(palette.body_text),
+                            );
+                        });
+
+                        ui.add_space(4.0);
+                        egui::Frame::group(ui.style())
+                            .fill(palette.card_bg)
+                            .stroke(Stroke::new(1.0, palette.card_border))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .corner_radius(CornerRadius::same(6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Myth II preferences/input file:")
+                                            .strong()
+                                            .color(palette.secondary_text),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !picker_busy,
+                                                    egui::Button::new("Browse…"),
+                                                )
+                                                .clicked()
+                                            {
+                                                browse_clicked = true;
+                                            }
+                                        },
+                                    );
+                                });
+                                match &source_path {
+                                    Some(path) => {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(path.display().to_string())
+                                                    .small()
+                                                    .monospace()
+                                                    .color(palette.body_text),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    None => {
+                                        ui.label(
+                                            RichText::new("Not auto-detected")
+                                                .small()
+                                                .italics()
+                                                .color(palette.muted_text),
+                                        );
+                                    }
+                                }
+                            });
+
+                        ui.add_space(6.0);
+                        match &parsed {
+                            Err(err) => {
+                                let (bg, border, text_col) = if source_path.is_some() {
+                                    (
+                                        palette.error_banner_bg,
+                                        palette.error_banner_border,
+                                        palette.error_banner_text,
+                                    )
+                                } else {
+                                    (
+                                        palette.warn_banner_bg,
+                                        palette.warn_banner_border,
+                                        palette.warn_banner_text,
+                                    )
+                                };
+                                egui::Frame::group(ui.style())
+                                    .fill(bg)
+                                    .stroke(Stroke::new(1.0, border))
+                                    .inner_margin(Margin::same(10))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(err).small().color(text_col),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            }
+                            Ok(prefs) => {
+                                if selected_set >= prefs.sets.len() {
+                                    selected_set = prefs.active_set;
+                                }
+                                ui.label(
+                                    RichText::new("Choose a Myth II control set to import:")
+                                        .strong()
+                                        .color(palette.secondary_text),
+                                );
+                                ui.add_space(2.0);
+                                egui::Frame::group(ui.style())
+                                    .fill(palette.card_bg)
+                                    .stroke(Stroke::new(1.0, palette.card_border))
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.spacing_mut().item_spacing.y = 3.0;
+                                        ui.spacing_mut().interact_size.y = 20.0;
+                                        for set in &prefs.sets {
+                                            ui.horizontal(|ui| {
+                                                let layout_tag = match set.preset {
+                                                    LayoutPreset::RightHanded => "Right Handed",
+                                                    LayoutPreset::LeftHanded => "Left Handed",
+                                                };
+                                                let label = RichText::new(&set.name)
+                                                    .strong()
+                                                    .color(palette.body_text);
+                                                ui.radio_value(
+                                                    &mut selected_set,
+                                                    set.index,
+                                                    label,
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!("({layout_tag})"))
+                                                        .small()
+                                                        .color(palette.muted_text),
+                                                );
+                                                if set.index == prefs.active_set {
+                                                    egui::Frame::new()
+                                                        .fill(palette.selected_badge_bg)
+                                                        .stroke(Stroke::new(
+                                                            1.0,
+                                                            palette.selected_badge_border,
+                                                        ))
+                                                        .inner_margin(Margin::symmetric(6, 1))
+                                                        .corner_radius(CornerRadius::same(8))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new("Active in Myth II")
+                                                                    .small()
+                                                                    .strong()
+                                                                    .color(
+                                                                        palette.selected_badge_text,
+                                                                    ),
+                                                            );
+                                                        });
+                                                }
+                                            });
+                                        }
+                                    });
+
+                                if let Some(chosen) = prefs.sets.get(selected_set) {
+                                    ui.add_space(6.0);
+                                    render_myth2_import_preview(ui, chosen, &palette);
+                                }
+
+                                ui.add_space(6.0);
+                                egui::Frame::group(ui.style())
+                                    .fill(palette.info_banner_bg)
+                                    .stroke(Stroke::new(1.0, palette.info_banner_border))
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "Mandrake client-only bindings (Quit, Screenshot, Game Speed, Fullscreen, Quicksave, etc.) will be preserved.",
+                                                )
+                                                .small()
+                                                .color(palette.info_banner_text),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            }
+                        }
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let can_import = parsed.is_ok();
+                            let (fill, text_color) = if can_import {
+                                (palette.play_enabled_bg, palette.play_enabled_text)
+                            } else {
+                                (palette.play_disabled_bg, palette.play_disabled_text)
+                            };
+                            if ui
+                                .add_enabled(
+                                    can_import,
+                                    egui::Button::new(
+                                        RichText::new("Import").strong().color(text_color),
+                                    )
+                                    .fill(fill),
+                                )
+                                .clicked()
+                            {
+                                import_clicked = true;
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Cancel").clicked() {
+                                        open = false;
+                                    }
+                                },
+                            );
+                        });
+                    });
+
+                if import_clicked {
+                    if let Ok(prefs) = &parsed
+                        && let Some(chosen) = prefs.sets.get(selected_set)
+                    {
+                        self.apply_myth2_controls_import(target_profile, chosen);
+                    }
+                } else if !open {
+                    self.modal = None;
+                } else {
+                    if browse_clicked {
+                        self.trigger_myth2_controls_import_browse(ctx, source_path.as_deref());
+                    }
+                    self.modal = Some(ModalDialog::ImportMyth2Controls {
+                        target_profile,
+                        source_path,
+                        parsed,
+                        selected_set,
+                    });
+                }
+            }
         }
     }
 
@@ -679,6 +940,155 @@ impl LauncherApp {
             self.update_rx = None;
         }
     }
+}
+
+fn format_action_key(set: &Myth2InputSet, action: ControlAction) -> String {
+    set.bindings
+        .get(&action)
+        .filter(|keys| !keys.is_empty())
+        .map_or_else(|| "–".to_owned(), |keys| format_binding_list(keys))
+}
+
+fn summarize_extra_options(opts: &crate::controls::ControlOptions) -> String {
+    let mut flags = Vec::new();
+    if opts.top_corners_rotate_camera {
+        flags.push("Top corners rotate");
+    }
+    if opts.bottom_corners_orbit_camera {
+        flags.push("Bottom corners orbit");
+    }
+    if opts.reverse_axis {
+        flags.push("Reverse axis");
+    }
+    if opts.left_click_doesnt_gesture {
+        flags.push("Left click no gesture");
+    }
+    if opts.tfl_mouse_actions {
+        flags.push("TFL mouse");
+    }
+    if opts.use_control_bar_inventory {
+        flags.push("Control bar inventory");
+    }
+    if opts.alternate_preset_recall {
+        flags.push("Alt preset recall");
+    }
+    if opts.right_click_through_ui {
+        flags.push("Right click through UI");
+    }
+    if opts.tilde_ignores_inventory {
+        flags.push("Tilde ignores inventory");
+    }
+    if opts.alternate_unit_selection {
+        flags.push("Alt unit selection");
+    }
+    if !opts.system_keyboard_layout {
+        flags.push("Non-system keyboard layout");
+    }
+    if flags.is_empty() {
+        "None".to_owned()
+    } else {
+        flags.join(", ")
+    }
+}
+
+fn render_myth2_import_preview(ui: &mut egui::Ui, set: &Myth2InputSet, palette: &LauncherPalette) {
+    let move_keys = format!(
+        "{} / {} / {} / {}",
+        format_action_key(set, ControlAction::MoveForward),
+        format_action_key(set, ControlAction::MoveBackward),
+        format_action_key(set, ControlAction::MoveLeft),
+        format_action_key(set, ControlAction::MoveRight),
+    );
+    let turn_orbit_keys = format!(
+        "Turn {} / {}   •   Orbit {} / {}   •   Zoom {} / {}",
+        format_action_key(set, ControlAction::TurnLeft),
+        format_action_key(set, ControlAction::TurnRight),
+        format_action_key(set, ControlAction::OrbitLeft),
+        format_action_key(set, ControlAction::OrbitRight),
+        format_action_key(set, ControlAction::ZoomIn),
+        format_action_key(set, ControlAction::ZoomOut),
+    );
+    let edge_scroll = if set.options.enable_mouse_movement {
+        format!("On ({})", set.options.horiz_mouse_movement.label())
+    } else {
+        format!("Off ({})", set.options.horiz_mouse_movement.label())
+    };
+    let extras = summarize_extra_options(&set.options);
+
+    egui::Frame::group(ui.style())
+        .fill(palette.card_bg)
+        .stroke(Stroke::new(1.0, palette.card_border))
+        .inner_margin(Margin::symmetric(10, 6))
+        .corner_radius(CornerRadius::same(6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 16.0;
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(
+                RichText::new(format!("Preview: {}", set.name))
+                    .strong()
+                    .color(palette.accent_text),
+            );
+            egui::Grid::new("myth2_import_preview_grid")
+                .num_columns(2)
+                .spacing([10.0, 2.0])
+                .min_row_height(15.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Camera:")
+                            .small()
+                            .strong()
+                            .color(palette.secondary_text),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Move {move_keys}   •   {turn_orbit_keys}"))
+                                .small()
+                                .monospace()
+                                .color(palette.body_text),
+                        )
+                        .wrap(),
+                    );
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new("Mouse & Keys:")
+                            .small()
+                            .strong()
+                            .color(palette.secondary_text),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Right Click: {}   •   Wheel: {}   •   Caps Lock: {}",
+                                set.options.right_click.label(),
+                                set.options.mouse_wheel.label(),
+                                set.options.caps_lock.label(),
+                            ))
+                            .small()
+                            .color(palette.body_text),
+                        )
+                        .wrap(),
+                    );
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new("Edge Scrolling:")
+                            .small()
+                            .strong()
+                            .color(palette.secondary_text),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{edge_scroll}   •   Other: {extras}"))
+                                .small()
+                                .color(palette.body_text),
+                        )
+                        .wrap(),
+                    );
+                    ui.end_row();
+                });
+        });
 }
 
 fn render_release_notes_box(ui: &mut egui::Ui, body: &str, palette: &LauncherPalette) {

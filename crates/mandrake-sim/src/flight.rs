@@ -1617,18 +1617,7 @@ impl Simulation {
     }
 
     fn release_owner_monster(&mut self, p: &crate::projectiles::FlightProjectile) {
-        let w = &mut self.engine;
-        let Ok(i) = usize::try_from(p.owner_monster) else {
-            return;
-        };
-        let gameplay = w.formation_globals.gameplay_version;
-        let m = &mut w.monsters[i];
-        m.flags &= 0xbdff_ffff;
-        m.object.no_shape = false;
-        if gameplay > 0x6ad {
-            let z = w.monster_location_height(i, w.monsters[i].position);
-            w.monsters[i].object.z = z;
-        }
+        self.engine.release_owner_monster(p.owner_monster);
     }
 
     pub(crate) fn update_fade_turn(&mut self, r: i32, tick: u32) -> Result<bool, Unmodelled> {
@@ -2010,27 +1999,8 @@ impl Simulation {
         p: &crate::projectiles::FlightProjectile,
         proj: DetonateProjectile,
     ) -> (i16, f32) {
-        if proj.raw_damage_flags & 0x400 == 0 {
-            return (0, 0.0);
-        }
-        let w = &mut self.engine;
-        let Some(a) = usize::try_from(p.owner_monster)
-            .ok()
-            .filter(|&a| a < w.monsters.len())
-        else {
-            return (0, 0.0);
-        };
-        let mana = w.combat(a).mana;
-        let max = w.monster_definitions[w.monsters[a].definition]
-            .ai
-            .word(0x214);
-        let factor = if mana != 0 && proj.flags & 0x40_0000 != 0 {
-            f32::from(mana) / f32::from(max)
-        } else {
-            0.0
-        };
-        w.combat_mut(a).mana = 0;
-        (mana, factor)
+        self.engine
+            .take_detonation_mana(p.owner_monster, proj.raw_damage_flags, proj.flags)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2223,9 +2193,12 @@ impl Simulation {
             &mut actions,
         );
         if in_stage {
+            if let Some(a) = actions.as_mut() {
+                a.drain_pending_deletions(&mut self.engine.pending_deleted_map_actions);
+            }
             self.engine_hit = Some((time, actions));
         } else {
-            self.engine.map_actions = actions;
+            self.engine.restore_map_actions(actions);
         }
         r
     }
@@ -2307,7 +2280,7 @@ impl Simulation {
             )?;
             Ok((hit.flags & 1 != 0).then_some(hit.group))
         })();
-        self.engine.map_actions = actions;
+        self.engine.restore_map_actions(actions);
         r
     }
 
@@ -2404,15 +2377,16 @@ impl Simulation {
             Option<&mut crate::engine_move::EngineMover>,
         ) -> Result<R, Unmodelled>,
     ) -> Result<R, Unmodelled> {
+        let before_ids = self.snapshot_live_monster_ids();
         self.lend_movers();
         let mut world = std::mem::take(&mut self.engine);
         let mut rng_state = std::mem::take(&mut self.rng);
         let mut sites = std::mem::take(&mut self.engine_sites);
         world.projectile_records = std::mem::take(&mut self.combat.flight.flights);
-        let mut solid = std::mem::take(&mut world.solid_elsewhere);
-        solid.clear();
-        solid.extend(world.solid_views(std::iter::empty(), &self.combat.flight.dormant));
-        world.solid_elsewhere = solid;
+        world.dormant_objects = std::mem::take(&mut self.combat.flight.dormant);
+        world.explosions = std::mem::take(&mut self.combat.explosions);
+        world.current_time = time;
+        world.solid_elsewhere.clear();
         let seq_before = world.monster_creation_seq(v);
         let mut mv = world.movers.get_mut(v).and_then(Option::take);
         let r = {
@@ -2437,12 +2411,17 @@ impl Simulation {
             *slot = mv;
         }
         self.combat.flight.flights = std::mem::take(&mut world.projectile_records);
+        self.combat.flight.dormant = std::mem::take(&mut world.dormant_objects);
+        self.combat.explosions = std::mem::take(&mut world.explosions);
         self.rng = rng_state;
         self.engine_sites = sites;
         self.engine = world;
+        self.sync_scenery_changes();
+        self.take_cells_change(None);
         self.drain_engine_launched_groups(time as u32);
         self.sync_solid_objects();
         self.return_movers();
+        self.prune_deleted_units(&before_ids);
         r
     }
 
@@ -3410,5 +3389,103 @@ mod history_map_tests {
         assert_eq!(sim.combat.flight.flights[0].object.vz, -10);
         assert!(sim.combat.flight.flights[0].object.vy > 0);
         assert_eq!(sim.combat.flight.flights[1].object.vz, -14);
+    }
+
+    #[test]
+    fn in_engine_stage_syncs_dormant_scenery_cells_and_prunes_deleted_units() {
+        let mut sim = crate::Simulation::new(1);
+        let mut w = crate::collide::tests::world((10_000, 20_000), (20_000, 20_000));
+        w.monsters[0].identifier = 1001;
+        w.monsters[1].identifier = 1002;
+        sim.set_engine_world(w);
+        for &(id, pos) in &[(1001u32, (10_000, 20_000)), (1002u32, (20_000, 20_000))] {
+            sim.units.insert(
+                id,
+                crate::UnitEntity::new(
+                    id,
+                    FourCC::new(*b"test"),
+                    0,
+                    mandrake_math::Vec3Fixed::new(
+                        mandrake_math::Fixed16::from_i32(pos.0 >> 9),
+                        mandrake_math::Fixed16::ZERO,
+                        mandrake_math::Fixed16::from_i32(pos.1 >> 9),
+                    ),
+                    mandrake_math::Fixed16::from_i32(10),
+                    mandrake_math::Fixed16::from_i32(10),
+                ),
+            );
+        }
+        let mut dorm_obj = crate::engine_rng::EngineObject::new(500, FourCC::new(*b"test"));
+        dorm_obj.identifier = 500;
+        sim.combat.flight.dormant.push(super::DormantObject {
+            definition: FourCC::new(*b"proj"),
+            object: dorm_obj,
+            position: [10_000, 20_000, 0],
+            facing: 0,
+            record_36: 0,
+            flags_3d: 0,
+            elevation: 0,
+            cell_link: 1,
+        });
+        sim.combat
+            .flight
+            .scenery
+            .push(crate::projectiles::CollisionObject {
+                object: 600,
+                unit: None,
+                monster_index: None,
+                kind: 1,
+                x: 100,
+                y: 200,
+                z: 300,
+                radius: 32,
+                bottom: 0,
+                top: 64,
+                flag_2000: false,
+            });
+        sim.combat
+            .flight
+            .scenery
+            .push(crate::projectiles::CollisionObject {
+                object: 601,
+                unit: None,
+                monster_index: None,
+                kind: 1,
+                x: 10,
+                y: 20,
+                z: 30,
+                radius: 32,
+                bottom: 0,
+                top: 64,
+                flag_2000: false,
+            });
+
+        let mut actions = None;
+        sim.in_engine_stage(5, &mut actions, 0, |h, _| {
+            assert_eq!(h.world.dormant_objects.len(), 1);
+            assert!(h.world.solid_elsewhere.is_empty());
+            h.world.dormant_objects.clear();
+            h.world.scenery_taken.push(600);
+            h.world.scenery_moved.push((601, 111, 222, 333));
+            h.world.cells_changed = true;
+            h.monster = 1;
+            h.delete_monster()
+        })
+        .unwrap();
+
+        assert!(sim.combat.flight.dormant.is_empty());
+        assert!(sim.combat.flight.scenery.iter().all(|c| c.object != 600));
+        let moved = sim
+            .combat
+            .flight
+            .scenery
+            .iter()
+            .find(|c| c.object == 601)
+            .unwrap();
+        assert_eq!((moved.x, moved.y, moved.z), (111, 222, 333));
+        assert!(!sim.engine.cells_changed);
+        assert!(sim.engine_terrain.is_some());
+        assert!(sim.units.contains_key(&1001));
+        assert!(!sim.units.contains_key(&1002));
     }
 }

@@ -113,9 +113,15 @@ impl Myth2Scene {
 
     pub(crate) fn start_menu(&mut self, host: &mut ShellHost) -> anyhow::Result<()> {
         let link = host.audio.as_ref().map(AudioOutput::link);
-        self.disk_host_override = crate::settings::user_settings_path()
-            .and_then(|p| crate::settings::load_metaserver_settings(&p).ok())
-            .and_then(|s| s.host_override);
+        let game_dir = host.args.archive.parent().and_then(std::path::Path::parent);
+        let persist = crate::conf::persist_imported_profile(
+            host.args.conf.as_deref(),
+            host.args.is_headless(),
+        );
+        self.disk_host_override =
+            crate::settings::load_user_metaserver_settings_with_persist(game_dir, persist)
+                .ok()
+                .and_then(|s| s.host_override);
         let menu = Menu::new(&host.args, link)?;
         if host.args.metaserver_plugin.is_none()
             && let Some(plugin) = menu.metaserver_plugin()

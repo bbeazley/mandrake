@@ -10,7 +10,10 @@ use crate::headless::{
     parse_move_click, parse_point, record_unit_tick,
 };
 use crate::headless_render::render_headless_frame;
-use crate::interface_setup::{load_hud_with_metaserver, load_minimap_with_metaserver, world_frame};
+use crate::interface_setup::{
+    load_hud_with_metaserver_and_title, load_minimap_for_m3, load_minimap_with_metaserver,
+    world_frame,
+};
 use crate::region_view::view_bars;
 use crate::startup::Startup;
 use crate::{
@@ -49,6 +52,7 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         engine_idle,
         map_load_seed,
         mut sim,
+        m3_map,
         ..
     } = start;
     let film_plugins: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
@@ -194,16 +198,20 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
     let (logical_w, logical_h) = ui.logical;
     let metaserver = args.metaserver_plugin.as_deref();
     let mut headless_minimap = if args.hud {
-        load_minimap_with_metaserver(
-            &args.archive,
-            &film_plugins,
-            interface.menu_art.plugin_name(),
-            metaserver,
-            Some(&mesh_data),
-            &mesh_tag,
-            &sim,
-            (logical_w, logical_h),
-        )
+        if let Some(m3) = m3_map.as_ref() {
+            load_minimap_for_m3(m3, Some(&mesh_data), &sim, (logical_w, logical_h))
+        } else {
+            load_minimap_with_metaserver(
+                &args.archive,
+                &film_plugins,
+                interface.menu_art.plugin_name(),
+                metaserver,
+                Some(&mesh_data),
+                &mesh_tag,
+                &sim,
+                (logical_w, logical_h),
+            )
+        }
     } else {
         None
     };
@@ -220,12 +228,13 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         .map(|c| parse_hud_click(c))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let mut headless_hud = if args.hud {
-        load_hud_with_metaserver(
+        load_hud_with_metaserver_and_title(
             &args.archive,
             &film_plugins,
             metaserver,
             Some(&mesh_data),
             &mesh_tag,
+            m3_map.as_ref().map(|m| m.map.mesh_name.as_str()),
             &sim,
             map_load_seed,
             ((logical_w, logical_h), interface),
@@ -675,12 +684,16 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         );
     }
     film_report::finish(&sim);
-    let mut water_settings = headless_water_settings_with_presets(
-        &view,
-        args.conf.as_deref(),
-        mesh_tag.mesh_id.as_str(),
-        &presets.water,
-    );
+    let mut water_settings = if m3_map.is_some() {
+        None
+    } else {
+        headless_water_settings_with_presets(
+            &view,
+            args.conf.as_deref(),
+            mesh_tag.mesh_id.as_str(),
+            &presets.water,
+        )
+    };
     if let Some(settings) = water_settings.as_mut() {
         crate::water_config::align_with_sun(settings, lighting.sun);
     }
@@ -734,6 +747,7 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
             view.resolution_scale,
         ),
         (view.hd_sprites, &hd_sprite_packs),
+        m3_map.as_ref(),
     )?;
     info!("SUCCESS: Rendered frame saved to {:?}", output_path);
     Ok(())

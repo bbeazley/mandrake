@@ -63,6 +63,55 @@ impl<'a> SpriteAtlases<'a> {
         }
         f(bind_group_of(run_key), run_start..range.end);
     }
+
+    pub(crate) fn for_each_run_excluding(
+        self,
+        instances: &[BillboardInstance],
+        range: Range<u32>,
+        exclude_flags: u32,
+        mut f: impl FnMut(&'a wgpu::BindGroup, Range<u32>),
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        let has_team = self.team.is_some();
+        let bind_group_of = |(is_team, shard): (bool, u32)| -> &'a wgpu::BindGroup {
+            match (is_team, self.team) {
+                (true, Some(team)) => team.shard_bind_group(shard),
+                _ => self.atlas.shard_bind_group(shard),
+            }
+        };
+        let mut run_start: Option<u32> = None;
+        let mut run_key: (bool, u32) = (false, 0);
+        for i in range.clone() {
+            let b = instances.get(i as usize);
+            let skip = b.is_some_and(|b| (b.flags & exclude_flags) != 0);
+            if skip {
+                if let Some(start) = run_start.take() {
+                    f(bind_group_of(run_key), start..i);
+                }
+                continue;
+            }
+            let key = b.map_or((false, 0), |b| {
+                (has_team && b.flags & TEAM_CACHE_FLAG != 0, b.atlas_shard())
+            });
+            match run_start {
+                Some(start) if key != run_key => {
+                    f(bind_group_of(run_key), start..i);
+                    run_start = Some(i);
+                    run_key = key;
+                }
+                None => {
+                    run_start = Some(i);
+                    run_key = key;
+                }
+                _ => {}
+            }
+        }
+        if let Some(start) = run_start {
+            f(bind_group_of(run_key), start..range.end);
+        }
+    }
 }
 
 #[cfg(test)]

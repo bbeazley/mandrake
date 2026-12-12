@@ -4,6 +4,7 @@ pub mod chat_commands;
 pub mod films;
 pub mod front_end;
 pub mod m3;
+pub mod m3_in_m2;
 pub mod metaserver;
 pub mod metaserver_scoring;
 pub mod net;
@@ -22,7 +23,7 @@ pub mod tfl;
 
 pub use action::{Action, GameEvent, GameStart, LevelStart, Request};
 pub use catalog::Catalog;
-pub use films::{FilmFile, FilmFolder, FilmGame};
+pub use films::{FilmFile, FilmFolder, FilmGame, PreviewImage};
 pub use front_end::{FrameInput, FrameOutput, FrontEnd, SoundCue, UiEvent, UiKey};
 pub use mandrake_rec::saved_game::Snapshot;
 pub use metaserver::{

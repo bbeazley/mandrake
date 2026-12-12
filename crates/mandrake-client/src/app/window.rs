@@ -11,7 +11,8 @@ use crate::clock::Instant;
 use crate::effects::{load_local_projectiles, load_particle_field};
 use crate::game_speed::{GameMode, GameSpeed};
 use crate::interface_setup::{
-    layout_interface, load_hud_with_metaserver, load_minimap_with_metaserver,
+    layout_interface, load_hud_with_metaserver_and_title, load_minimap_for_m3,
+    load_minimap_with_metaserver,
 };
 use crate::render_passes::create_depth_view;
 use crate::start_camera::load_observer_physics_constants_with_addons;
@@ -116,6 +117,7 @@ impl ClientApp {
             engine_idle,
             map_load_seed,
             sim,
+            m3_map,
         } = start;
         let film_plugins: Vec<&str> = film_plugin_names.iter().map(String::as_str).collect();
         let explicit_pack_names = args.explicit_enhancement_pack_names();
@@ -155,6 +157,7 @@ impl ClientApp {
             app.seed_observer(state);
         }
         app.film_names = film_names;
+        app.m3_map = m3_map;
         app.landscape_detail = landscape_detail;
         app.hd_sprites = ctx.view.hd_sprites;
         app.hd_sprite_packs = hd_sprite_packs;
@@ -255,24 +258,24 @@ impl ClientApp {
         );
         app.reflection_soft_edge = view.reflection_soft_edge;
         app.water_explicit_light = false;
-        app.water = view
-            .water_on_with_presets(
+        app.water = (app.m3_map.is_none()
+            && view.water_on_with_presets(
                 crate::fog_config::Game::Myth2,
                 app.mesh_tag.mesh_id.as_str(),
                 &presets.water,
-            )
-            .then(|| {
-                let mut settings = crate::water_config::load_with_presets(
-                    args.conf.as_deref(),
-                    false,
-                    crate::fog_config::Game::Myth2,
-                    app.mesh_tag.mesh_id.as_str(),
-                    &presets.water,
-                );
-                app.water_explicit_light = settings.light_direction.is_some();
-                crate::water_config::align_with_sun(&mut settings, app.lighting.sun);
-                settings
-            });
+            ))
+        .then(|| {
+            let mut settings = crate::water_config::load_with_presets(
+                args.conf.as_deref(),
+                false,
+                crate::fog_config::Game::Myth2,
+                app.mesh_tag.mesh_id.as_str(),
+                &presets.water,
+            );
+            app.water_explicit_light = settings.light_direction.is_some();
+            crate::water_config::align_with_sun(&mut settings, app.lighting.sun);
+            settings
+        });
         app.fire_enhanced = view.fire == crate::args::Fire::Enhanced;
         app.sprite_filter = view.sprite_filter;
         app.resolution_scale = view.resolution_scale;
@@ -287,12 +290,13 @@ impl ClientApp {
         let (logical_w, logical_h) = app.ui.logical;
         let interface_plugin = interface.menu_art.plugin_name().map(str::to_owned);
         let metaserver = args.metaserver_plugin.as_deref();
-        app.hud = load_hud_with_metaserver(
+        app.hud = load_hud_with_metaserver_and_title(
             &args.archive,
             &film_plugins,
             metaserver,
             Some(&mesh_data),
             &app.mesh_tag,
+            app.m3_map.as_ref().map(|m| m.map.mesh_name.as_str()),
             &app.sim,
             map_load_seed,
             ((logical_w, logical_h), interface),
@@ -301,16 +305,20 @@ impl ClientApp {
             &mesh_data,
             (app.mesh_tag.cell_width, app.mesh_tag.cell_height),
         );
-        app.minimap = load_minimap_with_metaserver(
-            &args.archive,
-            &film_plugins,
-            interface_plugin.as_deref(),
-            metaserver,
-            Some(&mesh_data),
-            &app.mesh_tag,
-            &app.sim,
-            (logical_w, logical_h),
-        );
+        app.minimap = if let Some(m3) = app.m3_map.as_ref() {
+            load_minimap_for_m3(m3, Some(&mesh_data), &app.sim, (logical_w, logical_h))
+        } else {
+            load_minimap_with_metaserver(
+                &args.archive,
+                &film_plugins,
+                interface_plugin.as_deref(),
+                metaserver,
+                Some(&mesh_data),
+                &app.mesh_tag,
+                &app.sim,
+                (logical_w, logical_h),
+            )
+        };
         app.frame_budget = args
             .frame_budget
             .filter(|_| run != MapRun::Rebuild)

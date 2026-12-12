@@ -108,7 +108,7 @@ impl EngineWorld {
             ModeState::Value(state as _),
             &mut hooks,
         );
-        self.map_actions = actions;
+        self.restore_map_actions(actions);
         done
     }
 
@@ -234,7 +234,7 @@ impl EngineWorld {
             time,
         });
         self.deactivate_monster_index();
-        self.map_actions = Some(actions);
+        self.restore_map_actions(Some(actions));
         r
     }
 
@@ -335,7 +335,7 @@ impl EngineWorld {
             }
         }
         self.deactivate_monster_index();
-        self.map_actions = actions;
+        self.restore_map_actions(actions);
         r
     }
 

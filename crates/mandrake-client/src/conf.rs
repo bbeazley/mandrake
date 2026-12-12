@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(unused_imports))]
+#[cfg(test)]
 pub use mandrake_conf::with_table_of;
 pub use mandrake_conf::{
     DEFAULT_CONF_TOML, MODERNRETRO_TEMPLATE_TOML as MODERNRETRO_CONF_TOML, Moved, TablePath, Value,
@@ -12,17 +12,6 @@ pub use mandrake_conf::{
 };
 
 pub const DEFAULT_NAME: &str = "mandrake.toml";
-
-#[cfg(not(target_arch = "wasm32"))]
-fn dir_is_writable(dir: &Path) -> bool {
-    let check_file = dir.join(format!(".mandrake-write-check-{}", std::process::id()));
-    if std::fs::write(&check_file, b"").is_ok() {
-        let _ = std::fs::remove_file(&check_file);
-        true
-    } else {
-        false
-    }
-}
 
 pub fn portable_config_dir() -> Option<PathBuf> {
     if cfg!(test) || cfg!(target_arch = "wasm32") {
@@ -33,13 +22,17 @@ pub fn portable_config_dir() -> Option<PathBuf> {
 
 pub fn default_path() -> Option<PathBuf> {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(dir) = portable_config_dir() {
-        let portable = dir.join(DEFAULT_NAME);
-        if portable.is_file() || dir_is_writable(&dir) {
-            return Some(portable);
-        }
+    {
+        mandrake_common::user_dirs::resolve_portable_or_os_config_dir(
+            crate::user_dirs::config_dir(),
+            !cfg!(test),
+        )
+        .map(|dir| dir.join(DEFAULT_NAME))
     }
-    crate::user_dirs::config_file(DEFAULT_NAME)
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::user_dirs::config_file(DEFAULT_NAME)
+    }
 }
 
 pub fn resolve_in(conf: &Path, folder: Option<&Path>) -> PathBuf {
@@ -89,11 +82,28 @@ pub fn to_read(conf: Option<&Path>, headless: bool) -> Option<PathBuf> {
 }
 
 static IN_USE: RwLock<Option<PathBuf>> = RwLock::new(None);
+static HEADLESS_NO_CONF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_in_use(conf: Option<PathBuf>) {
+    if conf.is_some() {
+        set_headless_no_conf(false);
+    }
     if let Ok(mut in_use) = IN_USE.write() {
         *in_use = conf;
     }
+}
+
+pub fn set_headless_no_conf(headless_no_conf: bool) {
+    HEADLESS_NO_CONF.store(headless_no_conf, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn persist_imported_profile(conf: Option<&Path>, headless: bool) -> bool {
+    !(headless && conf.is_none())
+}
+
+pub fn allows_profile_import_persistence() -> bool {
+    !HEADLESS_NO_CONF.load(std::sync::atomic::Ordering::Relaxed)
+        || IN_USE.read().ok().is_some_and(|c| c.is_some())
 }
 
 pub fn in_use() -> Option<PathBuf> {
@@ -102,6 +112,39 @@ pub fn in_use() -> Option<PathBuf> {
         .ok()
         .and_then(|c| c.clone())
         .or_else(default_path)
+}
+
+#[cfg(test)]
+pub(crate) struct TestInUseGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev: Option<PathBuf>,
+    prev_headless_no_conf: bool,
+}
+
+#[cfg(test)]
+impl TestInUseGuard {
+    pub(crate) fn set(path: Option<PathBuf>) -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = IN_USE.read().ok().and_then(|c| c.clone());
+        let prev_headless_no_conf = HEADLESS_NO_CONF.load(std::sync::atomic::Ordering::Relaxed);
+        set_in_use(path);
+        Self {
+            _lock: lock,
+            prev,
+            prev_headless_no_conf,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestInUseGuard {
+    fn drop(&mut self) {
+        if let Ok(mut in_use) = IN_USE.write() {
+            *in_use = self.prev.take();
+        }
+        set_headless_no_conf(self.prev_headless_no_conf);
+    }
 }
 
 pub fn table_text(text: &str, table: TablePath) -> String {
@@ -205,6 +248,7 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
         return Err(fail(format!("--conf: {}: no such file", path.display())));
     }
     let headless = args.is_headless();
+    set_headless_no_conf(headless && args.conf.is_none());
     ensure_default_conf(args.conf.as_deref(), headless);
     let Some(path) = to_read(args.conf.as_deref(), headless) else {
         mandrake_common::data_dirs::set_from_settings(None, None);
@@ -230,6 +274,11 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
     let (game, problems) = parse_game(&table_text(&text, &["game"]), path.parent());
     for p in problems {
         eprintln!("game: {}: {p}; left out", path.display());
+    }
+    let (experimental, exp_problems) =
+        mandrake_conf::parse_experimental_table(&table_text(&text, &["experimental"]));
+    for p in exp_problems {
+        eprintln!("experimental: {}: {p}; left out", path.display());
     }
     mandrake_common::data_dirs::set_from_settings(game.myth2_data.clone(), game.tfl_data.clone());
     mandrake_common::data_dirs::set_myth3_from_settings(game.myth3_data.clone());
@@ -288,6 +337,9 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
         args.from_conf = from_conf;
     }
     let given = |id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+    if !given("experimental_m3_maps") && experimental.m3_maps_in_myth2 {
+        args.experimental_m3_maps = true;
+    }
     if !given("game") && game.game.is_some() {
         args.game = game.game;
     }

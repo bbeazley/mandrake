@@ -45,7 +45,7 @@ Client:
 
 ## Crates
 
-Twenty-three crates in `crates/`, two tools in `tools/`. All are in one Cargo workspace, edition 2024,
+Twenty-five crates in `crates/`, two tools in `tools/`. All are in one Cargo workspace, edition 2024,
 licensed MIT OR Apache-2.0.
 
 ### Dependency graph
@@ -53,33 +53,35 @@ licensed MIT OR Apache-2.0.
 Only dependencies inside the workspace are shown. An arrow means "depends on".
 
 ```
-mandrake-common     (none)
-mandrake-math       (none)
-mandrake-tag        -> mandrake-common, mandrake-math
-mandrake-conf       -> mandrake-common, mandrake-tag
-mandrake-rec        -> mandrake-common
-mandrake-smacker    -> mandrake-common
-mandrake-mov        -> mandrake-common
-mandrake-audio      -> mandrake-common, mandrake-math, mandrake-tag
-mandrake-view       -> mandrake-common, mandrake-math, mandrake-tag
-mandrake-net        -> mandrake-common, mandrake-rec
-mandrake-sim        -> mandrake-common, mandrake-math, mandrake-tag, mandrake-rec
-mandrake-tfl-sim    -> mandrake-common, mandrake-math, mandrake-tag, mandrake-rec
-mandrake-m3-sim     -> mandrake-common, mandrake-math, mandrake-tag, mandrake-rec
-mandrake-session    -> mandrake-common, mandrake-tag, mandrake-rec, mandrake-net
-mandrake-render     -> mandrake-common, mandrake-tag, mandrake-view
-mandrake-m3-render  -> mandrake-common, mandrake-render, mandrake-tag, mandrake-view
-mandrake-dialogs    -> mandrake-common, mandrake-math, mandrake-tag, mandrake-view, mandrake-session, mandrake-net
-mandrake-launcher   -> mandrake-common, mandrake-conf, mandrake-session, mandrake-tag
-mandrake-ballistic  -> mandrake-common, mandrake-m3-render, mandrake-render, mandrake-tag, mandrake-view
-mandrake-server     -> mandrake-common, mandrake-tag, mandrake-rec, mandrake-sim, mandrake-tfl-sim, mandrake-m3-sim, mandrake-net, mandrake-session
-mandrake-reports    -> mandrake-common
-mandrake-client     -> mandrake-common, mandrake-conf, mandrake-math, mandrake-tag, mandrake-rec, mandrake-session, mandrake-net,
-                       mandrake-sim, mandrake-tfl-sim, mandrake-m3-sim, mandrake-render, mandrake-m3-render,
-                       mandrake-view, mandrake-audio, mandrake-dialogs, mandrake-smacker, mandrake-mov
-mandrake-web        -> mandrake-common, mandrake-tag, mandrake-rec, mandrake-sim, mandrake-tfl-sim (+ mandrake-client on wasm32)
-m2-tag-dump         -> mandrake-common, mandrake-tag, mandrake-sim, mandrake-rec
-m2-rec-dump         -> mandrake-rec
+mandrake-common           (none)
+mandrake-math             (none)
+mandrake-tag              -> mandrake-common, mandrake-math
+mandrake-conf             -> mandrake-common, mandrake-tag
+mandrake-rec              -> mandrake-common
+mandrake-smacker          -> mandrake-common
+mandrake-mov              -> mandrake-common
+mandrake-audio            -> mandrake-common, mandrake-math, mandrake-tag
+mandrake-view             -> mandrake-common, mandrake-math, mandrake-tag
+mandrake-net              -> mandrake-common, mandrake-rec
+mandrake-sim              -> mandrake-common, mandrake-math, mandrake-tag, mandrake-rec
+mandrake-tfl-sim          -> mandrake-common, mandrake-math, mandrake-tag, mandrake-rec
+mandrake-m3-sim           -> mandrake-common, mandrake-math, mandrake-tag, mandrake-rec
+mandrake-m3-in-m2         -> mandrake-common, mandrake-tag
+mandrake-session          -> mandrake-common, mandrake-tag, mandrake-rec, mandrake-net, mandrake-m3-in-m2
+mandrake-render           -> mandrake-common, mandrake-tag, mandrake-view
+mandrake-m3-render        -> mandrake-common, mandrake-render, mandrake-tag, mandrake-view
+mandrake-m3-in-m2-render  -> mandrake-common, mandrake-m3-in-m2, mandrake-m3-render, mandrake-render, mandrake-tag, mandrake-view
+mandrake-dialogs          -> mandrake-common, mandrake-math, mandrake-tag, mandrake-view, mandrake-session, mandrake-net
+mandrake-launcher         -> mandrake-common, mandrake-conf, mandrake-session, mandrake-tag, mandrake-m3-in-m2
+mandrake-ballistic        -> mandrake-common, mandrake-m3-in-m2, mandrake-m3-render, mandrake-render, mandrake-tag, mandrake-view
+mandrake-server           -> mandrake-common, mandrake-tag, mandrake-rec, mandrake-sim, mandrake-tfl-sim, mandrake-m3-sim, mandrake-m3-in-m2, mandrake-net, mandrake-session
+mandrake-reports          -> mandrake-common
+mandrake-client           -> mandrake-common, mandrake-conf, mandrake-math, mandrake-tag, mandrake-rec, mandrake-session, mandrake-net,
+                             mandrake-sim, mandrake-tfl-sim, mandrake-m3-sim, mandrake-m3-in-m2, mandrake-render, mandrake-m3-render,
+                             mandrake-m3-in-m2-render, mandrake-view, mandrake-audio, mandrake-dialogs, mandrake-smacker, mandrake-mov
+mandrake-web              -> mandrake-common, mandrake-tag, mandrake-rec, mandrake-sim, mandrake-tfl-sim (+ mandrake-client on wasm32)
+m2-tag-dump               -> mandrake-common, mandrake-tag, mandrake-sim, mandrake-rec
+m2-rec-dump               -> mandrake-rec
 ```
 
 The graph keeps some boundaries, so keep them when you change code:
@@ -126,9 +128,12 @@ and lighting tags (`glli`/`loli`/`meef`).
 **mandrake-conf**: pure-Rust shared configuration crate used by `mandrake-client` and
 `mandrake-launcher`. Holds the compiled-in shipped templates (`DEFAULT_CONF_TOML`,
 `ORIGINAL_TEMPLATE_TOML`, `MODERNRETRO_TEMPLATE_TOML`, `LEFT_HANDED_TOML`), key bindings and mouse
-options (`controls`, `controls_tfl`), typed preset/preference state (`preferences`), and
-format-preserving TOML slicing and patching (`toml_patch`: `PRESET_KEYS`, `SOUND_PRESET_KEYS`,
-`M3_DISPLAY_PRESET_KEYS`, `with_values`, `with_new_look_keys`). See [configuration.md](configuration.md).
+options (`controls`, `controls_tfl`), read-only Myth II binary preference parsers
+(`myth2_input_prefs` for `preferences/input`, `myth2_net_prefs` for `preferences/networking` and
+metaserver preferences with redacted credential `Debug` output), typed preset/preference state
+(`preferences`), and format-preserving TOML slicing and patching (`toml_patch`: `PRESET_KEYS`,
+`SOUND_PRESET_KEYS`, `M3_DISPLAY_PRESET_KEYS`, `ExperimentalConfig`, `with_values`,
+`with_new_look_keys`). See [configuration.md](configuration.md).
 
 **mandrake-rec**: films (`.m2rec`/recordings) and saved games.
 - `Recording` holds a `RecordingHeader` (map, seed, plugins, players, teams, game options) and the
@@ -140,7 +145,8 @@ format-preserving TOML slicing and patching (`toml_patch`: `PRESET_KEYS`, `SOUND
   initializers, and Myth III command decoding).
 
 **mandrake-sim**: the deterministic Myth II simulation, a port of the original engine's rules: movement
-and pathfinding, combat, projectiles, AI, formations, map actions, statistics, the game's end, saves.
+and pathfinding, combat, projectiles, explosions, AI, formations, all 62/62 Myth II 1.8.5 registered
+map-action procedures and `tuni`/`ctrl` parameters, scoring, statistics, the game's end, saves.
 - `Simulation` is the whole game state. It is built with `from_film`, `from_recording`,
   `solo_game` or `command_line_game`.
 - `Simulation::step_with_commands` runs one tick and returns a `TickStateHash`.
@@ -156,6 +162,12 @@ instead of guessing. See [tfl.md](tfl.md).
 `mandrake-sim` and `mandrake-tfl-sim` (`M3Sim`, `M3Rng`). It handles skeletal animation stepping,
 movement, pathfinding, formations, combat, projectiles, fire, map actions, and SYNC verification,
 and exports frame snapshots (`M3SimSnapshot`) to the client. See [myth3.md](myth3.md).
+
+**mandrake-m3-in-m2**: pure-headless support crate for the opt-in experimental
+`[experimental] m3_maps_in_myth2 = false` option (`discovery`, `catalog`, `patch`, `balance`,
+`virtual_plugin`, `importer`, `authoring`). Translates Myth III multiplayer map tags into
+deterministic Myth II mesh/marker state without touching `mandrake-sim`; inactive unless explicitly
+enabled.
 
 **mandrake-session**: the menus and pregame screens as a state machine with no window, GPU or sim.
 - `Session::act(Action)`, `game_event(GameEvent)`, `take_requests()` and `screen()`.
@@ -210,6 +222,10 @@ built on `mandrake-common`, `mandrake-render`, `mandrake-tag`, and `mandrake-vie
 
 See [myth3.md](myth3.md).
 
+**mandrake-m3-in-m2-render**: GPU rendering bridge (`gpu`, `visuals`) for the off-by-default
+experimental `[experimental] m3_maps_in_myth2 = false` option, compositing Myth III terrain,
+skeletal scenery, and water passes inside the Myth II render pipeline when enabled.
+
 **mandrake-audio**: the software mixer and original sound manager.
 - `SharedAudio` is the mixer handle; eight engine channels match the original's channel model.
 - `SoundManager` (`sound_manager`, `SoundChannelBackend`, `SoundRules`) implements the original
@@ -242,13 +258,15 @@ See [interface.md](interface.md).
 
 **mandrake-client**: the game: window, input, camera, the per-frame build of what is drawn (unified
 around `Myth2RenderRig` for Myth II), HUD, `F10` Film Theater replay HUD (`replay_hud`), sound,
-cutscenes, films, saves, unified plugin preset sidecars and `--check-preset` validation
+cutscenes, films, saves, persistent multiplayer profile (`net_profile.toml` with first-run Myth II
+`preferences/` import), unified plugin preset sidecars and `--check-preset` validation
 (`conf/presets.rs`), and network/metaserver play, around one simulation. It is a library
 (`mandrake_client::run`) with a native binary, `mandrake`. See [client.md](client.md).
 
 **mandrake-launcher**: the native `eframe`/`egui` pre-game launcher (`mandrake-launcher` binary) for
 choosing the game (Myth II, TFL, Myth III), configuring data folders, switching visual/audio presets
-(including Night Brightness) and per-map overrides, editing controls (`mandrake-conf`), managing
+(including Night Brightness) and per-map overrides, editing controls (`mandrake-conf`) including
+import of Myth II keybindings and control options from `preferences/input`, managing
 plugins/profiles/installers (`plugins_tab/`, `mod_install`), syncing community plugin presets and
 inspecting active sidecars (`presets_sync`), managing the TFL sprite interpolation cache
 (`tfl_sprite_cache`), checking and installing SHA-256 verified GitHub Releases updates (`updater`),
