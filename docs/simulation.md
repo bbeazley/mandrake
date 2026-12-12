@@ -460,6 +460,12 @@ in the module map; `map_attacks` is their attack AI. Their orders run at once th
 executors as player commands (with a negative source instead of a player). The `obmo` action's
 camera moves are recorded in `MapActions::camera_actions` for the client.
 
+`knot` (World Knot, `map_actions/knot.rs`) and `invi` (`map_actions/invisible.rs`) are TFL procs
+that Myth II 1.8.5 keeps registered; Myth: The Fallen Lords Deluxe uses them. They are ports of
+`mandrake-tfl-sim`'s `world_knot_action` and `invisible_action`, read with Myth II's parameter
+types (a model is type 16, a point 13). Unlike TFL's, the knot leaves out a `mode` that is not a
+model instead of refusing to start.
+
 ### Projectiles, explosions, lightning, fire, particles, effects
 
 - `flight` / `projectiles` / `projectile_groups`: projectile records are created by attacks,
