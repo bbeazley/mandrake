@@ -10,6 +10,8 @@ use crate::engine_rng::{
 
 mod ambient;
 mod effects;
+mod invisible;
+mod knot;
 mod orders;
 mod platoon;
 mod test_units;
@@ -38,6 +40,7 @@ pub const TYPE_INTEGER: i16 = 5;
 pub const TYPE_DISTANCE: i16 = 6;
 pub const TYPE_POINT: i16 = 13;
 pub const TYPE_POINT3D: i16 = 0x12;
+pub const TYPE_MODEL: i16 = 0x10;
 pub const TYPE_MODEL_ANIMATION: i16 = 0x14;
 pub const TYPE_TAG: i16 = 11;
 pub const TYPE_FIXED: i16 = 8;
@@ -191,6 +194,8 @@ pub struct MapActions {
         std::collections::HashMap<usize, crate::assassin_action::AssassinState>,
     pub(crate) surround_cst:
         std::collections::HashMap<usize, crate::surround_action::SurroundState>,
+    knot_glo: std::collections::HashMap<usize, knot::KnotState>,
+    invisible_glo: std::collections::HashMap<usize, invisible::InvisibleState>,
     pub sniffer: Option<Sniffer>,
     pub overhead_map_state: i16,
     pub triggers: std::collections::BTreeMap<String, u64>,
@@ -450,6 +455,8 @@ impl MapActions {
         self.follow_glo.remove(&slot);
         self.assassin_glo.remove(&slot);
         self.surround_cst.remove(&slot);
+        self.knot_glo.remove(&slot);
+        self.invisible_glo.remove(&slot);
     }
 
     pub fn adopt_monster_actions(&mut self, ctx: &mut MapActionContext) -> Result<(), Unmodelled> {
@@ -901,6 +908,8 @@ impl MapActions {
             b"sham" => self.shaman_action(i, ctx),
             b"obco" => self.object_control_action(i, ctx),
             b"legi" => self.legion_action(i, ctx),
+            b"knot" => self.world_knot(i, ctx),
+            b"invi" => self.invisible_action(i, ctx),
             b"girl" => self.harass_action(i, ctx),
             b"suic" => self.suicide_action(i, ctx),
             b"plmo" | b"plsc" => self.platoon_movement(i, ctx),
@@ -1165,6 +1174,10 @@ mod clos_tests;
 mod end_game_tests;
 #[cfg(test)]
 mod fade_tests;
+#[cfg(test)]
+mod invisible_tests;
+#[cfg(test)]
+mod knot_tests;
 #[cfg(test)]
 mod meander_tests;
 #[cfg(test)]
