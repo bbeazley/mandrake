@@ -312,9 +312,34 @@ pub(crate) fn myth_key_with_layout(
     }
     match logical {
         Key::Named(named) => named_myth_key(*named).or_else(|| physical.and_then(myth_key)),
-        Key::Character(s) => char_myth_key(s.as_str()).or_else(|| physical.and_then(myth_key)),
+        Key::Character(s) => number_row_key(s.as_str(), physical)
+            .or_else(|| char_myth_key(s.as_str()))
+            .or_else(|| physical.and_then(myth_key)),
         _ => physical.and_then(myth_key),
     }
+}
+
+/// The number row stays the number row: on layouts such as AZERTY its keys type symbols
+/// (`&é"'(-è_çà`) unless shifted, and `"`, `'`, `-` and `_` would otherwise read as Quote or Minus,
+/// taking keys 3, 4, 6 and 8 away from the preset groups.
+fn number_row_key(s: &str, physical: Option<KeyCode>) -> Option<MythKey> {
+    let digit = match physical? {
+        KeyCode::Digit1 => "1",
+        KeyCode::Digit2 => "2",
+        KeyCode::Digit3 => "3",
+        KeyCode::Digit4 => "4",
+        KeyCode::Digit5 => "5",
+        KeyCode::Digit6 => "6",
+        KeyCode::Digit7 => "7",
+        KeyCode::Digit8 => "8",
+        KeyCode::Digit9 => "9",
+        KeyCode::Digit0 => "0",
+        _ => return None,
+    };
+    if s.chars().any(|c| c.is_alphabetic()) {
+        return None;
+    }
+    MythKey::from_name(digit)
 }
 
 pub(crate) fn myth_key_for_event(
@@ -2170,6 +2195,13 @@ mod tests {
 
         assert_eq!(key_of("é", KeyCode::Digit2, true), named("2"));
         assert_eq!(key_of("!", KeyCode::Digit1, true), named("1"));
+        // AZERTY's number row: `"`, `'`, `-` and `_` are its 3, 4, 6 and 8, not Quote or Minus.
+        assert_eq!(key_of("\"", KeyCode::Digit3, true), named("3"));
+        assert_eq!(key_of("'", KeyCode::Digit4, true), named("4"));
+        assert_eq!(key_of("-", KeyCode::Digit6, true), named("6"));
+        assert_eq!(key_of("_", KeyCode::Digit8, true), named("8"));
+        assert_eq!(key_of("'", KeyCode::Quote, true), named("Quote"));
+        assert_eq!(key_of("-", KeyCode::Minus, true), named("Minus"));
 
         assert_eq!(
             myth_key_with_layout(
