@@ -571,7 +571,17 @@ impl EngineWorld {
             mv.pose_timer -= 1;
         }
         let prev_def = hooks.world.monsters[i].definition;
-        hooks.world.tick_artifact_timer(i, count_down, hooks.rng)?;
+        let expiring = {
+            let c = hooks.world.combat(i);
+            c.special != -1
+                && c.carried != -1
+                && (c.artifact_timer == 0 || (count_down && c.artifact_timer == 1))
+        };
+        if expiring {
+            hooks.with_mover_in_world(mv, |w, rng| w.tick_artifact_timer(i, count_down, rng))?;
+        } else {
+            hooks.world.tick_artifact_timer(i, count_down, hooks.rng)?;
+        }
         if hooks.world.monsters[i].definition != prev_def {
             hooks.world.changed_movement(i, mv)?;
             let m = &hooks.world.monsters[i];

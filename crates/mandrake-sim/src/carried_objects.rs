@@ -545,37 +545,40 @@ impl EngineWorld {
         } else {
             self.monsters[m].object.collection
         };
-        let lent = m < self.movers.len();
-        if !lent && self.monsters[m].mode != 1 {
+        let existing = self.movers.get_mut(m).and_then(Option::take);
+        let has_mover = existing.is_some();
+        let mode = self.monsters[m].mode;
+        let skip_set_mode = (11..=14).contains(&mode) && gameplay > game_options::GAMEPLAY_1_5_1;
+        if !has_mover && mode != 1 && !skip_set_mode {
             return stop(
                 draw_site::CHANGE_DEFINITION_NO_MOVER,
-                &format!(
-                    "of a monster without its movement model in mode {}",
-                    self.monsters[m].mode
-                ),
+                &format!("of a monster without its movement model in mode {mode}"),
             );
         }
         let new_tag = self.monster_definitions[d].tag;
         let movement = match self.movement_of_collection(d, effective_collection) {
             Ok(v) => v,
             Err(e) => {
+                if let Some(mv) = existing {
+                    self.movers[m] = Some(mv);
+                }
                 return stop(
                     draw_site::CHANGE_DEFINITION_COLLECTION,
                     &format!("to {new_tag}: {e}"),
                 );
             }
         };
-        let mut mv = if lent {
-            let Some(mv) = self.movers[m].take() else {
-                return stop(
-                    draw_site::CHANGE_DEFINITION_NO_MOVER,
-                    "of a monster without its movement model",
-                );
-            };
-            mv
-        } else {
-            let (x, y) = self.monsters[m].position;
-            crate::engine_move::EngineMover::new(movement.clone(), x, y, self.monsters[m].facing)
+        let mut mv = match existing {
+            Some(mv) => mv,
+            None => {
+                let (x, y) = self.monsters[m].position;
+                crate::engine_move::EngineMover::new(
+                    movement.clone(),
+                    x,
+                    y,
+                    self.monsters[m].facing,
+                )
+            }
         };
         let new = &self.monster_definitions[d];
         let (speed, mana_max, mons_flags, field_199) =
@@ -640,7 +643,7 @@ impl EngineWorld {
         self.turn_off_monster_local_group(m);
         self.start_monster_ambient_local_group(m);
         crate::engine_move::set_movement(&mut mv, movement);
-        let own_mover = if lent {
+        let own_mover = if has_mover {
             self.movers[m] = Some(mv);
             None
         } else {
@@ -683,7 +686,7 @@ impl EngineWorld {
             mv.set_mode(move_mode, crate::engine_move::ModeState::Zero, &mut hooks)
         };
         self.restore_map_actions(actions);
-        if lent {
+        if has_mover {
             self.movers[m] = Some(mv);
         }
         r
@@ -2696,5 +2699,268 @@ mod tests {
         w.heights[0].0 = w.heights[0].0.wrapping_add(17);
         assert!(!w.heights.ptr_eq(&cp.heights));
         assert_ne!(w.heights[0].0, cp.heights[0].0);
+    }
+
+    fn push_alt_monster_definition(w: &mut EngineWorld, tag: FourCC, speed: i16) -> usize {
+        let mut alt_def = w.monster_definitions[0].clone();
+        alt_def.tag = tag;
+        alt_def.speed = speed;
+        alt_def.ai.raw[0x56..0x58].copy_from_slice(&speed.to_be_bytes());
+        let idx = w.monster_definitions.len();
+        w.monster_definitions.push(alt_def);
+        idx
+    }
+
+    #[test]
+    fn change_definition_succeeds_on_recycled_slot_without_mover_in_mode_1() {
+        let mut w = setup_inventory_world();
+        w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+        let alt_idx = push_alt_monster_definition(&mut w, FourCC(*b"altm"), 25);
+        w.monsters[0].mode = 1;
+        w.movers[0] = None;
+        assert!(!w.movers.is_empty());
+
+        let (mut rng, mut sites) = (BungieRng::new(13), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        w.change_monster_definition(0, alt_idx, &mut r).unwrap();
+        assert_eq!(w.monsters[0].definition, alt_idx);
+        assert_eq!(w.monsters[0].speed, 25);
+        assert!(w.movers[0].is_none());
+    }
+
+    #[test]
+    fn change_definition_succeeds_without_mover_in_modes_11_to_14_above_1_5_1() {
+        let (mut rng, mut sites) = (BungieRng::new(14), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        for mode in 11..=14u8 {
+            let mut w = setup_inventory_world();
+            w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+            let alt_idx = push_alt_monster_definition(&mut w, FourCC(*b"altm"), 25);
+            w.monsters[0].mode = mode;
+            w.movers[0] = None;
+
+            w.change_monster_definition(0, alt_idx, &mut r).unwrap();
+            assert_eq!(w.monsters[0].definition, alt_idx, "mode {mode}");
+            assert!(w.movers[0].is_none(), "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn change_definition_rejects_missing_mover_in_active_mode() {
+        let mut w = setup_inventory_world();
+        w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+        let alt_idx = push_alt_monster_definition(&mut w, FourCC(*b"altm"), 25);
+        w.monsters[0].mode = 4;
+        w.movers[0] = None;
+
+        let (mut rng, mut sites) = (BungieRng::new(15), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        let err = w.change_monster_definition(0, alt_idx, &mut r).unwrap_err();
+        assert_eq!(err.site, draw_site::CHANGE_DEFINITION_NO_MOVER);
+    }
+
+    #[test]
+    fn change_definition_restores_mover_on_collection_error() {
+        let mut w = setup_inventory_world();
+        w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+        let alt_idx = push_alt_monster_definition(&mut w, FourCC(*b"altm"), 25);
+        w.monsters[0].object.collection = FourCC(*b"miss");
+        assert!(w.movers[0].is_some());
+
+        let (mut rng, mut sites) = (BungieRng::new(16), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        let err = w.change_monster_definition(0, alt_idx, &mut r).unwrap_err();
+        assert_eq!(err.site, draw_site::CHANGE_DEFINITION_COLLECTION);
+        assert!(w.movers[0].is_some());
+    }
+
+    #[test]
+    fn update_monsters_artifact_timer_expiry_updates_inflight_mover_in_walking_mode() {
+        let mut w = setup_inventory_world();
+        w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+        w.monsters[1].identifier = 0;
+        let own_tag = w.monster_definitions[0].tag;
+        let own_speed = w.monster_definitions[0].speed;
+        let alt_tag = FourCC(*b"altm");
+        let alt_idx = push_alt_monster_definition(&mut w, alt_tag, 25);
+
+        let p_morph = FourCC(*b"mrph");
+        let a_morph = FourCC(*b"amrp");
+        let mut raw = make_arti(0x0084, 1, [None; 4], 0);
+        raw[0x32..0x34].copy_from_slice(&1i16.to_be_bytes());
+        raw[0x98..0x9c].copy_from_slice(&alt_tag.0);
+        w.catalog.artifacts.push((a_morph, raw));
+        register_projectile(&mut w, p_morph, Some(a_morph));
+        add_held_object(&mut w, 100, p_morph, 1);
+
+        let c = w.combat_mut(0);
+        c.carried = 100;
+        let (mut rng, mut sites) = (BungieRng::new(17), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+
+        w.switch_monster_artifact(0, Some(0), &mut r).unwrap();
+        assert_eq!(w.monsters[0].definition, alt_idx);
+        assert_eq!(w.movers[0].as_ref().unwrap().definition.tag, alt_tag);
+        assert_eq!(w.movers[0].as_ref().unwrap().speed, 25);
+
+        w.monsters[0].mode = 4;
+        w.monsters[0].flags = 0;
+        w.combat_mut(0).artifact_timer = 1;
+        let mut host = crate::engine_attack::NoHost;
+        w.update_monsters(&mut r, None, 0, &mut host).unwrap();
+
+        assert_eq!(w.monsters[0].definition, 0);
+        let mv = w.movers[0].as_ref().expect("mover returned to world");
+        assert_eq!(mv.definition.tag, own_tag);
+        assert_eq!(mv.speed, own_speed);
+    }
+
+    #[test]
+    fn pick_up_handler_updates_inflight_mover_on_definition_change() {
+        let mut w = setup_inventory_world();
+        w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+        let alt_tag = FourCC(*b"altm");
+        let alt_idx = push_alt_monster_definition(&mut w, alt_tag, 25);
+
+        let p_morph = FourCC(*b"mrph");
+        let a_morph = FourCC(*b"amrp");
+        let mut raw = make_arti(0x2004, 1, [None; 4], 0);
+        raw[0x98..0x9c].copy_from_slice(&alt_tag.0);
+        w.catalog.artifacts.push((a_morph, raw));
+        register_projectile(&mut w, p_morph, Some(a_morph));
+        add_held_object(&mut w, 105, p_morph, -1);
+        w.projectiles[0].position = (10_000, 10_000);
+        w.projectiles[0].facing = 0x1234;
+        w.projectiles[0].object.flags = 0;
+
+        w.monsters[0].mode = 10;
+        w.monsters[0].object.anim_flags = 2;
+        w.combat_mut(0).pick_up = (105, w.projectiles[0].identifier);
+
+        let mut mv = w.movers[0].take().unwrap();
+        mv.mode = crate::engine_move::MoveMode::PickingUp;
+
+        let (mut rng, mut sites) = (BungieRng::new(18), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        let mut actions = None;
+        let mut host = crate::engine_attack::NoHost;
+        let mut hooks = crate::engine_rng::WorldHooks {
+            world: &mut w,
+            actions: &mut actions,
+            rng: &mut r,
+            monster: 0,
+            time: 0,
+            host: &mut host,
+        };
+        hooks.pick_up_handler(&mut mv).unwrap();
+
+        assert_eq!(w.monsters[0].definition, alt_idx);
+        assert_eq!(mv.definition.tag, alt_tag);
+        assert_eq!(mv.speed, 25);
+        assert_eq!(mv.facing, 0x1234);
+        assert!(w.movers[0].is_none());
+    }
+
+    #[test]
+    fn carried_launched_finish_via_with_mover_in_world_updates_inflight_mover_in_holding_mode() {
+        let mut w = setup_inventory_world();
+        w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+        let own_tag = w.monster_definitions[0].tag;
+        let own_speed = w.monster_definitions[0].speed;
+        let alt_tag = FourCC(*b"altm");
+        let alt_idx = push_alt_monster_definition(&mut w, alt_tag, 25);
+
+        let p_morph = FourCC(*b"mrph");
+        let a_morph = FourCC(*b"amrp");
+        let mut raw = make_arti(0x0007, 1, [None; 4], 0);
+        raw[0x98..0x9c].copy_from_slice(&alt_tag.0);
+        w.catalog.artifacts.push((a_morph, raw));
+        register_projectile(&mut w, p_morph, Some(a_morph));
+        add_held_object(&mut w, 110, p_morph, 1);
+
+        let c = w.combat_mut(0);
+        c.inventory.push(110);
+        c.carried = 110;
+        let (mut rng, mut sites) = (BungieRng::new(19), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        w.switch_monster_artifact(0, Some(0), &mut r).unwrap();
+        assert_eq!(w.monsters[0].definition, alt_idx);
+
+        w.projectiles[0].object.charges = 0;
+        w.monsters[0].mode = 6;
+        w.carried_launched_prepare(0, None).unwrap();
+
+        let mut mv = w.movers[0].take().unwrap();
+        mv.mode = crate::engine_move::MoveMode::Holding;
+
+        let mut actions = None;
+        let mut host = crate::engine_attack::NoHost;
+        let mut hooks = crate::engine_rng::WorldHooks {
+            world: &mut w,
+            actions: &mut actions,
+            rng: &mut r,
+            monster: 0,
+            time: 0,
+            host: &mut host,
+        };
+        hooks
+            .with_mover_in_world(&mut mv, |world, rng| world.carried_launched_finish(0, rng))
+            .unwrap();
+
+        assert_eq!(w.monsters[0].definition, 0);
+        assert_eq!(mv.definition.tag, own_tag);
+        assert_eq!(mv.speed, own_speed);
+        assert!(w.movers[0].is_none());
+    }
+
+    #[test]
+    fn with_mover_in_world_does_not_clobber_mover_when_creation_seq_changes() {
+        let mut w = setup_inventory_world();
+        let mut mv = w.movers[0].take().unwrap();
+        mv.x = 12_345;
+
+        let (mut rng, mut sites) = (BungieRng::new(20), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        let mut actions = None;
+        let mut host = crate::engine_attack::NoHost;
+        let mut hooks = crate::engine_rng::WorldHooks {
+            world: &mut w,
+            actions: &mut actions,
+            rng: &mut r,
+            monster: 0,
+            time: 0,
+            host: &mut host,
+        };
+        hooks.with_mover_in_world(&mut mv, |world, _| {
+            world.movers[0].as_mut().unwrap().x = 99_999;
+            world.bump_monster_creation_seq(0);
+        });
+
+        assert_eq!(mv.x, 12_345);
+        assert_eq!(w.movers[0].as_ref().unwrap().x, 99_999);
     }
 }
