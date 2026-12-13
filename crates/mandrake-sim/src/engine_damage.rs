@@ -347,7 +347,47 @@ impl WorldHooks<'_, '_> {
         }
     }
 
+    fn with_ensured_mover<R>(
+        &mut self,
+        mv: Option<&mut EngineMover>,
+        f: impl FnOnce(&mut Self, Option<&mut EngineMover>) -> Result<R, Unmodelled>,
+    ) -> Result<R, Unmodelled> {
+        if mv.is_some() {
+            return f(self, mv);
+        }
+        let v = self.monster;
+        let mut owned =
+            if self.world.active_mover_monster != Some(v) && self.world.ensure_mover(v)? {
+                self.world.movers.get_mut(v).and_then(Option::take)
+            } else {
+                None
+            };
+        let seq_before = self.world.monster_creation_seq(v);
+        let prev_active = self.world.active_mover_monster;
+        if owned.is_some() {
+            self.world.active_mover_monster = Some(v);
+        }
+        let r = f(self, owned.as_mut());
+        self.world.active_mover_monster = prev_active;
+        if let Some(omv) = owned
+            && self
+                .world
+                .monsters
+                .get(v)
+                .is_some_and(|m| m.identifier != 0)
+            && self.world.monster_creation_seq(v) == seq_before
+            && let Some(slot) = self.world.movers.get_mut(v)
+        {
+            *slot = Some(omv);
+        }
+        r
+    }
+
     pub(crate) fn panic_monster(&mut self, mv: Option<&mut EngineMover>) -> Result<(), Unmodelled> {
+        self.with_ensured_mover(mv, Self::panic_monster_inner)
+    }
+
+    fn panic_monster_inner(&mut self, mv: Option<&mut EngineMover>) -> Result<(), Unmodelled> {
         let v = self.monster;
         let gameplay = self.world.formation_globals.gameplay_version;
         let id = self.world.monsters[v].identifier;
@@ -386,7 +426,11 @@ impl WorldHooks<'_, '_> {
         Ok(())
     }
 
-    fn killer_taunt(&mut self, a: usize) -> Result<(), Unmodelled> {
+    fn killer_taunt(
+        &mut self,
+        a: usize,
+        killer_mv: Option<&mut EngineMover>,
+    ) -> Result<(), Unmodelled> {
         let gameplay = self.world.formation_globals.gameplay_version;
         let m = &self.world.monsters[a];
         if gameplay > game_options::GAMEPLAY_1_5
@@ -399,18 +443,38 @@ impl WorldHooks<'_, '_> {
         if !(11..=14).contains(&self.world.monsters[a].mode) {
             let r = u32::from(self.rng.draw(draw_site::PANIC));
             let state = 3 + ((r * 3) >> 16) as i8;
-            let Some(mut mv) = self.world.movers.get_mut(a).and_then(Option::take) else {
-                return Err(Unmodelled::new(
-                    draw_site::PANIC_NO_MOVER,
-                    format!("monster {id}: the killer's taunt without its mover"),
-                ));
-            };
-            let done = {
+            if let Some(mv) = killer_mv {
                 let mut h = self.for_monster(a);
-                mv.set_mode(MoveMode::Taunting, ModeState::Value(state), &mut h)
-            };
-            self.world.movers[a] = Some(mv);
-            done?;
+                mv.set_mode(MoveMode::Taunting, ModeState::Value(state), &mut h)?;
+            } else {
+                if self.world.movers.get(a).is_none_or(Option::is_none) {
+                    self.world.ensure_mover(a)?;
+                }
+                let seq_before = self.world.monster_creation_seq(a);
+                let Some(mut mv) = self.world.movers.get_mut(a).and_then(Option::take) else {
+                    return Err(Unmodelled::new(
+                        draw_site::PANIC_NO_MOVER,
+                        format!("monster {id}: the killer's taunt without its mover"),
+                    ));
+                };
+                let prev_active = self.world.active_mover_monster;
+                self.world.active_mover_monster = Some(a);
+                let done = {
+                    let mut h = self.for_monster(a);
+                    mv.set_mode(MoveMode::Taunting, ModeState::Value(state), &mut h)
+                };
+                self.world.active_mover_monster = prev_active;
+                if self
+                    .world
+                    .monsters
+                    .get(a)
+                    .is_some_and(|m| m.identifier != 0)
+                    && self.world.monster_creation_seq(a) == seq_before
+                {
+                    self.world.movers[a] = Some(mv);
+                }
+                done?;
+            }
         }
         let winner = self.world.game.winner;
         let m = &mut self.world.monsters[a];
@@ -498,6 +562,15 @@ impl WorldHooks<'_, '_> {
         player: i16,
         rename: bool,
     ) -> Result<(), Unmodelled> {
+        self.with_ensured_mover(mv, |h, mv| h.change_monster_owner_inner(mv, player, rename))
+    }
+
+    fn change_monster_owner_inner(
+        &mut self,
+        mv: Option<&mut EngineMover>,
+        player: i16,
+        rename: bool,
+    ) -> Result<(), Unmodelled> {
         let v = self.monster;
         let id = self.world.monsters[v].identifier;
         if rename {
@@ -562,6 +635,15 @@ impl WorldHooks<'_, '_> {
     }
 
     pub(crate) fn accelerate_monster(
+        &mut self,
+        mv: Option<&mut EngineMover>,
+        damage: &DamageDefinition,
+        info: &mut DamageInfo,
+    ) -> Result<(), Unmodelled> {
+        self.with_ensured_mover(mv, |h, mv| h.accelerate_monster_inner(mv, damage, info))
+    }
+
+    fn accelerate_monster_inner(
         &mut self,
         mut mv: Option<&mut EngineMover>,
         damage: &DamageDefinition,
@@ -853,7 +935,7 @@ impl WorldHooks<'_, '_> {
                     && self.world.monsters[a].flags_8 & 0x4000 != 0
                     && self.rng.draw(draw_site::HIT_VOICE_CHANCE) & 3 != 0
                 {
-                    self.killer_taunt(a)?;
+                    self.killer_taunt(a, if a == v { mv.as_deref_mut() } else { None })?;
                 }
                 if def.flags & 0x8_0000 == 0 {
                     let kind = if def.flags & 0x400 != 0 { 15 } else { 13 };
@@ -1174,7 +1256,14 @@ impl EngineWorld {
         let hp_before = self.monsters[v].object.vitality;
         let unit_before = self.monsters[v].unit_key().unwrap_or(0);
         let seq_before = self.monster_creation_seq(v);
+        if self.movers.get(v).is_none_or(Option::is_none) {
+            self.ensure_mover(v)?;
+        }
         let mut mv = self.movers.get_mut(v).and_then(Option::take);
+        let prev_active = self.active_mover_monster;
+        if mv.is_some() {
+            self.active_mover_monster = Some(v);
+        }
         let mut actions = self.map_actions.take();
         let time = self.current_time;
         let r = {
@@ -1189,6 +1278,7 @@ impl EngineWorld {
             };
             hooks.cause_damage(mv.as_mut(), damage, &mut info)
         };
+        self.active_mover_monster = prev_active;
         if r.is_ok() {
             let r_kill = self.finish_engine_monster_hit(
                 rng,
@@ -1229,7 +1319,14 @@ impl EngineWorld {
         let hp_before = self.monsters[v].object.vitality;
         let unit_before = self.monsters[v].unit_key().unwrap_or(0);
         let seq_before = self.monster_creation_seq(v);
+        if self.movers.get(v).is_none_or(Option::is_none) {
+            self.ensure_mover(v)?;
+        }
         let mut mv = self.movers.get_mut(v).and_then(Option::take);
+        let prev_active = self.active_mover_monster;
+        if mv.is_some() {
+            self.active_mover_monster = Some(v);
+        }
         let mut actions = self.map_actions.take();
         let time = self.current_time;
         let r = {
@@ -1244,6 +1341,7 @@ impl EngineWorld {
             };
             hooks.accelerate_monster(mv.as_mut(), damage, &mut info)
         };
+        self.active_mover_monster = prev_active;
         if r.is_ok() {
             let r_kill = self.finish_engine_monster_hit(
                 rng,
@@ -2769,6 +2867,9 @@ impl WorldHooks<'_, '_> {
         if let Some(slot) = self.world.movers.get_mut(v) {
             *slot = None;
         }
+        if self.world.active_mover_monster == Some(v) {
+            self.world.active_mover_monster = None;
+        }
         self.world.recreated_monsters.retain(|&idx| idx != v);
         self.world.shown_monsters.retain(|&idx| idx != v);
         Ok(())
@@ -2879,6 +2980,9 @@ impl WorldHooks<'_, '_> {
     }
 
     fn retarget(&mut self, j: usize) -> Result<(), Unmodelled> {
+        if self.world.movers.get(j).is_none_or(Option::is_none) {
+            self.world.ensure_mover(j)?;
+        }
         let own = match self.world.movers.get(j).and_then(Option::as_ref) {
             Some(mv) => crate::attack_ai::Own::of(mv),
             None => {
@@ -2934,16 +3038,30 @@ impl WorldHooks<'_, '_> {
         }
         let mode = self.world.monsters[j].mode;
         if mode > 16 || (1u32 << mode) & 0x1_fd00 == 0 {
+            let seq_before = self.world.monster_creation_seq(j);
             let (mut mv, was_lent) = match self.world.movers.get_mut(j).and_then(Option::take) {
                 Some(mv) => (mv, true),
                 None => (self.temp_mover(j), false),
             };
+            let prev_active = self.world.active_mover_monster;
+            if was_lent {
+                self.world.active_mover_monster = Some(j);
+            }
             let r = {
                 let mut h = self.for_monster(j);
                 mv.set_mode(MoveMode::Idle, ModeState::Zero, &mut h)
             };
+            self.world.active_mover_monster = prev_active;
             if was_lent {
-                self.world.movers[j] = Some(mv);
+                if self
+                    .world
+                    .monsters
+                    .get(j)
+                    .is_some_and(|m| m.identifier != 0)
+                    && self.world.monster_creation_seq(j) == seq_before
+                {
+                    self.world.movers[j] = Some(mv);
+                }
             } else if r.is_ok() {
                 let m = &mut self.world.monsters[j];
                 m.mode = mv.mode.byte();
@@ -3695,5 +3813,30 @@ mod tests {
         .0
         .unwrap();
         assert_eq!(w.monsters[0].owner, 1);
+    }
+
+    #[test]
+    fn killer_taunt_self_kill_uses_in_flight_mover_without_no_mover() {
+        let (mut w, mut mv) = hit_world();
+        w.game_type = 12;
+        w.monster_definitions[0].object_modifiers = [0x100; 9];
+        w.monsters[0].flags_8 |= 0x6000;
+        w.monsters[0].mode = 1;
+        w.monsters[0].object.vitality = 0x10;
+        w.monsters[0].object.max_vitality = 0x100;
+        w.movers = vec![None, None];
+        w.active_mover_monster = Some(0);
+        let mut i = info(0x200);
+        i.attacker = 0;
+        i.attacker_id = w.monsters[0].identifier;
+        let dmg = damage(0);
+        with_hooks(&mut w, |h| {
+            h.accelerate_monster(Some(&mut mv), &dmg, &mut i)
+        })
+        .0
+        .unwrap();
+        assert!(i.killed.is_some());
+        assert_eq!(mv.mode, MoveMode::Taunting);
+        assert_eq!(w.monsters[0].mode, MoveMode::Taunting.byte());
     }
 }

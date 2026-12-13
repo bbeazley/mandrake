@@ -186,6 +186,9 @@ impl EngineWorld {
                 *slot = None;
             }
             self.recreated_monsters.push(i);
+            if !self.movers.is_empty() {
+                self.ensure_mover(i)?;
+            }
         }
         Ok(made)
     }
@@ -225,6 +228,9 @@ impl EngineWorld {
             }
             self.recreated_monsters.push(i);
             self.shown_monsters.push(i);
+            if !self.movers.is_empty() {
+                self.ensure_mover(i)?;
+            }
         }
         Ok(made)
     }
@@ -606,6 +612,9 @@ impl EngineWorld {
                         }
                         self.recreated_monsters.push(i);
                         self.shown_monsters.push(i);
+                        if !self.movers.is_empty() {
+                            self.ensure_mover(i)?;
+                        }
                     }
                 }
             }

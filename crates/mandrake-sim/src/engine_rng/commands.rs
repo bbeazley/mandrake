@@ -590,12 +590,18 @@ impl EngineWorld {
         if !(11..=14).contains(&self.monsters[i].mode) {
             let r = u32::from(rng.draw(draw_site::PANIC));
             let state = 3 + ((r * 3) >> 16) as i8;
+            if self.movers.get(i).is_none_or(Option::is_none) {
+                self.ensure_mover(i)?;
+            }
+            let seq_before = self.monster_creation_seq(i);
             let Some(mut mv) = self.movers.get_mut(i).and_then(Option::take) else {
                 return Err(Unmodelled::new(
                     draw_site::PANIC_NO_MOVER,
                     format!("monster {id} taunts without a movement model"),
                 ));
             };
+            let prev_active = self.active_mover_monster;
+            self.active_mover_monster = Some(i);
             let mut actions = self.map_actions.take();
             let mut host = crate::engine_attack::NoHost;
             let mut hooks = WorldHooks {
@@ -607,8 +613,13 @@ impl EngineWorld {
                 host: &mut host,
             };
             let done = mv.set_mode(MoveMode::Taunting, ModeState::Value(state), &mut hooks);
+            self.active_mover_monster = prev_active;
             self.restore_map_actions(actions);
-            self.movers[i] = Some(mv);
+            if self.monsters.get(i).is_some_and(|m| m.identifier != 0)
+                && self.monster_creation_seq(i) == seq_before
+            {
+                self.movers[i] = Some(mv);
+            }
             done?;
         }
         let m = &mut self.monsters[i];
@@ -630,12 +641,18 @@ impl EngineWorld {
         let id = self.monsters[i].identifier;
         let r = rng.draw(draw_site::CELEBRATE);
         let state = celebration_runs(r);
+        if self.movers.get(i).is_none_or(Option::is_none) {
+            self.ensure_mover(i)?;
+        }
+        let seq_before = self.monster_creation_seq(i);
         let Some(mut mv) = self.movers.get_mut(i).and_then(Option::take) else {
             return Err(Unmodelled::new(
                 draw_site::CELEBRATE_NO_MOVER,
                 format!("monster {id} celebrates without a movement model"),
             ));
         };
+        let prev_active = self.active_mover_monster;
+        self.active_mover_monster = Some(i);
         let mut actions = self.map_actions.take();
         let mut host = crate::engine_attack::NoHost;
         let mut hooks = WorldHooks {
@@ -651,8 +668,13 @@ impl EngineWorld {
             ModeState::Value(state as _),
             &mut hooks,
         );
+        self.active_mover_monster = prev_active;
         self.restore_map_actions(actions);
-        self.movers[i] = Some(mv);
+        if self.monsters.get(i).is_some_and(|m| m.identifier != 0)
+            && self.monster_creation_seq(i) == seq_before
+        {
+            self.movers[i] = Some(mv);
+        }
         done
     }
 

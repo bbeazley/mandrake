@@ -484,6 +484,7 @@ pub struct EngineWorld {
     pub object_history: crate::flight::ObjectHistoryMap,
     pub combat: Vec<crate::attack_ai::MonsterCombat>,
     pub movers: Vec<Option<EngineMover>>,
+    pub(crate) active_mover_monster: Option<usize>,
     pub marker_creation: Option<std::sync::Arc<MarkerCreation>>,
     pub monster_def_index: crate::entities::TagIdMap<usize>,
     pub shown_monsters: Vec<usize>,
@@ -600,6 +601,7 @@ impl EngineWorld {
             object_history: self.object_history.clone(),
             combat: self.combat.clone(),
             movers: self.movers.clone(),
+            active_mover_monster: None,
             marker_creation: self.marker_creation.clone(),
             monster_def_index: self.monster_def_index.clone(),
             shown_monsters: self.shown_monsters.clone(),
@@ -639,6 +641,9 @@ impl EngineWorld {
             self.monster_creation_seq.resize(index + 1, 0);
         }
         self.monster_creation_seq[index] = seq;
+        if self.active_mover_monster == Some(index) {
+            self.active_mover_monster = None;
+        }
         seq
     }
 

@@ -445,7 +445,10 @@ impl Simulation {
             return;
         };
         let mut recreated = std::mem::take(&mut world.recreated_monsters);
-        let shown = std::mem::take(&mut world.shown_monsters);
+        let mut shown = std::mem::take(&mut world.shown_monsters);
+        for &(i, _) in &prebuilt {
+            shown.push(i);
+        }
         if shown.is_empty() {
             return;
         }
@@ -774,7 +777,6 @@ impl Simulation {
                 }
                 m.unit_key()
                     .and_then(|id| self.units.get_mut(&id))
-                    .filter(|u| u.health > Fixed16::ZERO && u.state != UnitState::Dead)
                     .and_then(|u| u.engine.take())
             }));
     }
@@ -812,55 +814,59 @@ impl Simulation {
                 }
                 continue;
             }
-            if let (Some(id), Some(mover)) = (m.unit_key(), mover)
-                && let Some(u) = self.units.get_mut(&id)
-            {
-                let (x, y, facing) = (mover.x, mover.y, mover.facing);
-                let monster_idx = mover.monster_index.filter(|&i| {
-                    world
-                        .monsters
-                        .get(i)
-                        .is_some_and(|mon| mon.identifier != 0 && mon.unit_key() == Some(id))
-                });
-                let flags = monster_idx.map_or(0, |i| world.monsters[i].flags);
-                let moving = mover.is_moving(flags);
-                u.engine = Some(mover);
-                let col =
-                    Fixed16::from_raw(x.wrapping_mul(65536 / mandrake_rec::WORLD_UNITS_PER_CELL));
-                let row =
-                    Fixed16::from_raw(y.wrapping_mul(65536 / mandrake_rec::WORLD_UNITS_PER_CELL));
-                u.position.x = half_w - col * cell_size;
-                u.position.z = row * cell_size - half_d;
-                if let Some(i) = monster_idx {
-                    let z = if running {
-                        world.monsters[i].object.z
-                    } else {
-                        world.monster_location_height(i, (x, y))
-                    };
-                    u.position.y = Fixed16::from_raw(
-                        z.wrapping_mul(65536 / mandrake_rec::WORLD_UNITS_PER_CELL),
+            if let (Some(id), Some(mover)) = (m.unit_key(), mover) {
+                if let Some(u) = self.units.get_mut(&id) {
+                    let (x, y, facing) = (mover.x, mover.y, mover.facing);
+                    let monster_idx = mover.monster_index.filter(|&i| {
+                        world
+                            .monsters
+                            .get(i)
+                            .is_some_and(|mon| mon.identifier != 0 && mon.unit_key() == Some(id))
+                    });
+                    let flags = monster_idx.map_or(0, |i| world.monsters[i].flags);
+                    let moving = mover.is_moving(flags);
+                    u.engine = Some(mover);
+                    let col = Fixed16::from_raw(
+                        x.wrapping_mul(65536 / mandrake_rec::WORLD_UNITS_PER_CELL),
                     );
-                    let unit_tag = world
-                        .morphed_units
-                        .get(&i)
-                        .map(|s| s.unit)
-                        .unwrap_or_else(|| FourCC(world.combat(i).unit.0.to_be_bytes()));
-                    if unit_tag.0 != [0; 4] {
-                        u.archetype = unit_tag;
+                    let row = Fixed16::from_raw(
+                        y.wrapping_mul(65536 / mandrake_rec::WORLD_UNITS_PER_CELL),
+                    );
+                    u.position.x = half_w - col * cell_size;
+                    u.position.z = row * cell_size - half_d;
+                    if let Some(i) = monster_idx {
+                        let z = if running {
+                            world.monsters[i].object.z
+                        } else {
+                            world.monster_location_height(i, (x, y))
+                        };
+                        u.position.y = Fixed16::from_raw(
+                            z.wrapping_mul(65536 / mandrake_rec::WORLD_UNITS_PER_CELL),
+                        );
+                        let unit_tag = world
+                            .morphed_units
+                            .get(&i)
+                            .map(|s| s.unit)
+                            .unwrap_or_else(|| FourCC(world.combat(i).unit.0.to_be_bytes()));
+                        if unit_tag.0 != [0; 4] {
+                            u.archetype = unit_tag;
+                        }
+                        if let Some(o) = u.engine_object.as_mut() {
+                            o.permutation = world.monsters[i].object.permutation;
+                        }
+                    } else if let Some(g) = grid {
+                        u.position.y = u.ground_height(g);
                     }
-                    if let Some(o) = u.engine_object.as_mut() {
-                        o.permutation = world.monsters[i].object.permutation;
-                    }
-                } else if let Some(g) = grid {
-                    u.position.y = u.ground_height(g);
+                    let myth = i32::from(facing >> 7);
+                    u.facing = Angle::from_raw((256 - myth).rem_euclid(512) as u16);
+                    u.state = match (moving, u.state) {
+                        (true, UnitState::Idle) => UnitState::Moving,
+                        (false, UnitState::Moving) => UnitState::Idle,
+                        (_, s) => s,
+                    };
+                } else if world.shown_monsters.contains(&i) {
+                    prebuilt.push((i, mover));
                 }
-                let myth = i32::from(facing >> 7);
-                u.facing = Angle::from_raw((256 - myth).rem_euclid(512) as u16);
-                u.state = match (moving, u.state) {
-                    (true, UnitState::Idle) => UnitState::Moving,
-                    (false, UnitState::Moving) => UnitState::Idle,
-                    (_, s) => s,
-                };
             }
         }
         world.movers = movers;
@@ -879,12 +885,14 @@ impl Simulation {
                 }
                 continue;
             }
-            if let (Some(id), Some(mover)) = (m.unit_key(), mover)
-                && let Some(u) = self.units.get_mut(&id)
-            {
-                u.engine = Some(mover);
-                if let Some(ids) = ids.as_deref_mut() {
-                    ids.push(id);
+            if let (Some(id), Some(mover)) = (m.unit_key(), mover) {
+                if let Some(u) = self.units.get_mut(&id) {
+                    u.engine = Some(mover);
+                    if let Some(ids) = ids.as_deref_mut() {
+                        ids.push(id);
+                    }
+                } else if world.shown_monsters.contains(&i) {
+                    prebuilt.push((i, mover));
                 }
             }
         }
@@ -1352,5 +1360,306 @@ mod rename_mover_tests {
         sim.engine.recreated_monsters.push(0);
         sim.return_movers_and_publish();
         assert!(sim.engine.recreated_monsters.is_empty());
+    }
+
+    #[test]
+    fn petrified_living_monster_with_non_positive_vitality_keeps_mover_across_lend_and_return() {
+        let mut sim = sim_with_monsters(&[100]);
+        sim.engine.monsters[0].mode = 11;
+        sim.engine.monsters[0].object.vitality = -1;
+        let u = sim.units.get_mut(&100).unwrap();
+        u.health = Fixed16::ZERO;
+        u.engine.as_mut().unwrap().mode = MoveMode::Held;
+        u.engine.as_mut().unwrap().pose_timer = 5;
+
+        sim.lend_movers();
+        assert!(sim.engine.movers[0].is_some());
+
+        sim.return_movers_and_publish();
+        assert!(sim.units[&100].engine.is_some());
+
+        sim.step_with_commands();
+        assert!(sim.engine_stop.is_none(), "{:?}", sim.engine_stop);
+        assert!(sim.units[&100].engine.is_some());
+    }
+
+    struct MemoryTags(std::collections::HashMap<([u8; 4], FourCC), Vec<u8>>);
+
+    impl engine_rng::TagSource for MemoryTags {
+        fn tag(&self, group: [u8; 4], id: FourCC) -> Option<Vec<u8>> {
+            self.0.get(&(group, id)).cloned()
+        }
+    }
+
+    fn synthetic_collection_bytes() -> Vec<u8> {
+        let header_size = 320usize;
+        let seq_ref_size = 128usize;
+        let seq_hdr_size = 64usize;
+        let mut data = vec![0u8; header_size + seq_ref_size + seq_hdr_size];
+        data[0x80..0x84].copy_from_slice(&1i32.to_be_bytes());
+        data[0x84..0x88].copy_from_slice(&0i32.to_be_bytes());
+        let sref = header_size;
+        data[sref + 64..sref + 68].copy_from_slice(&(seq_ref_size as i32).to_be_bytes());
+        let sh = header_size + seq_ref_size;
+        data[sh + 0x08..sh + 0x0a].copy_from_slice(&1i16.to_be_bytes());
+        data[sh + 0x0a..sh + 0x0c].copy_from_slice(&4i16.to_be_bytes());
+        data[sh + 0x0c..sh + 0x0e].copy_from_slice(&1i16.to_be_bytes());
+        data[sh + 0x0e..sh + 0x10].copy_from_slice(&1i16.to_be_bytes());
+        data
+    }
+
+    fn synthetic_loaded_sim() -> (Simulation, FourCC, i16, i16) {
+        let unit_tag = FourCC::new(*b"utst");
+        let mons_tag = FourCC::new(*b"mtst");
+        let core_tag = FourCC::new(*b"ctst");
+        let coll_tag = FourCC::new(*b"2tst");
+        let obje_tag = FourCC::new(*b"otst");
+        let visible_id = 10001i16;
+        let hidden_id = 10002i16;
+
+        let cells_bytes = 32 * 32 * 12;
+        let pal_offset = cells_bytes;
+        let pal_bytes = 32;
+        let mkr_offset = pal_offset + pal_bytes;
+        let mkr_bytes = 64 * 2;
+        let mut mesh_bytes = vec![0u8; 1024 + mkr_offset + mkr_bytes];
+        mesh_bytes[0..4].copy_from_slice(b"00tm");
+        mesh_bytes[4..8].copy_from_slice(b"wate");
+        mesh_bytes[8..10].copy_from_slice(&1u16.to_be_bytes());
+        mesh_bytes[10..12].copy_from_slice(&1u16.to_be_bytes());
+        mesh_bytes[16..20].copy_from_slice(&(cells_bytes as u32).to_be_bytes());
+        mesh_bytes[36..40].copy_from_slice(&1u32.to_be_bytes());
+        mesh_bytes[40..44].copy_from_slice(&(pal_offset as u32).to_be_bytes());
+        mesh_bytes[52..56].copy_from_slice(&2u32.to_be_bytes());
+        mesh_bytes[56..60].copy_from_slice(&(mkr_offset as u32).to_be_bytes());
+
+        let pal = 1024 + pal_offset;
+        mesh_bytes[pal..pal + 2].copy_from_slice(&3i16.to_be_bytes());
+        mesh_bytes[pal + 2..pal + 4].copy_from_slice(&0x10u16.to_be_bytes());
+        mesh_bytes[pal + 4..pal + 8].copy_from_slice(&unit_tag.0);
+
+        let write_marker = |buf: &mut [u8], slot: usize, flags: u32, id: i16, x: i32| {
+            let mkr = 1024 + mkr_offset + slot * 64;
+            buf[mkr..mkr + 4].copy_from_slice(&flags.to_be_bytes());
+            buf[mkr + 4..mkr + 6].copy_from_slice(&3i16.to_be_bytes());
+            buf[mkr + 8..mkr + 10].copy_from_slice(&id.to_be_bytes());
+            buf[mkr + 12..mkr + 16].copy_from_slice(&x.to_be_bytes());
+            buf[mkr + 16..mkr + 20].copy_from_slice(&8192i32.to_be_bytes());
+        };
+        write_marker(&mut mesh_bytes, 0, 0, visible_id, 8192);
+        write_marker(&mut mesh_bytes, 1, 1, hidden_id, 12288);
+
+        let mut tags_map = std::collections::HashMap::new();
+        let mut unit = vec![0u8; 16];
+        unit[0..4].copy_from_slice(&mons_tag.0);
+        unit[4..8].copy_from_slice(&core_tag.0);
+        tags_map.insert((*b"unit", unit_tag), unit);
+
+        let mut core = vec![0u8; 8];
+        core[0..4].copy_from_slice(&coll_tag.0);
+        core[4..6].copy_from_slice(&1i16.to_be_bytes());
+        tags_map.insert((*b"core", core_tag), core);
+        tags_map.insert((*b".256", coll_tag), synthetic_collection_bytes());
+
+        let mut obje = vec![0u8; 64];
+        obje[0x08..0x0a].copy_from_slice(&100i16.to_be_bytes());
+        obje[0x0c..0x0e].copy_from_slice(&0x0100u16.to_be_bytes());
+        for off in (0x10..0x22).step_by(2) {
+            obje[off..off + 2].copy_from_slice(&0x0100i16.to_be_bytes());
+        }
+        tags_map.insert((*b"obje", obje_tag), obje);
+
+        let mut mons = vec![0u8; 0x224];
+        mons[0x04..0x08].copy_from_slice(&coll_tag.0);
+        mons[0x0e..0x10].copy_from_slice(&(-1i16).to_be_bytes());
+        mons[0x1c..0x1e].copy_from_slice(&(-1i16).to_be_bytes());
+        mons[0x1e..0x20].copy_from_slice(&(-1i16).to_be_bytes());
+        mons[0x20..0x22].copy_from_slice(&(-1i16).to_be_bytes());
+        mons[0x22..0x24].copy_from_slice(&(-1i16).to_be_bytes());
+        mons[0x2a..0x2c].copy_from_slice(&(-1i16).to_be_bytes());
+        mons[0x48..0x58].fill(1);
+        mons[0x5a..0x5c].copy_from_slice(&0x80i16.to_be_bytes());
+        mons[0x5c..0x6c].fill(0x80);
+        mons[0x7e..0x80].copy_from_slice(&0x40i16.to_be_bytes());
+        mons[0x84..0x88].copy_from_slice(&obje_tag.0);
+        for off in [
+            0x3c, 0x18c, 0x194, 0x1a0, 0x1a4, 0x1ac, 0x1e4, 0x1e8, 0x1ec, 0x208, 0x220,
+        ] {
+            mons[off..off + 4].fill(0xff);
+        }
+        tags_map.insert((*b"mons", mons_tag), mons);
+
+        let tags = MemoryTags(tags_map);
+        let mesh = MeshTag::from_bytes(&mesh_bytes).unwrap();
+        let mut sim = Simulation::command_line_game(1);
+        let setup = sim.set_up_map(
+            &crate::setup::MapSource {
+                mesh_data: &mesh_bytes,
+                mesh: &mesh,
+                tags: &tags,
+                params: engine_rng::GameParameters::COMMAND_LINE,
+            },
+            crate::setup::SetupRole::Game { live: false },
+        );
+        assert!(setup.load.is_ok(), "{:?}", setup.load);
+        assert!(sim.engine_stop.is_none(), "{:?}", sim.engine_stop);
+        (sim, unit_tag, visible_id, hidden_id)
+    }
+
+    #[test]
+    fn ensure_mover_builds_on_demand_without_rng_and_respects_guards() {
+        let (mut sim, _, _, _) = synthetic_loaded_sim();
+        sim.lend_movers();
+        let rng_before = sim.rng.state;
+        sim.engine.movers[0] = None;
+
+        sim.engine.active_mover_monster = Some(0);
+        assert!(!sim.engine.ensure_mover(0).unwrap());
+        assert!(sim.engine.movers[0].is_none());
+        sim.engine.active_mover_monster = None;
+
+        assert!(sim.engine.ensure_mover(0).unwrap());
+        assert!(sim.engine.movers[0].is_some());
+        assert_eq!(sim.rng.state, rng_before);
+
+        sim.engine.movers[0] = None;
+        sim.engine.monsters[0].identifier = 0;
+        assert!(!sim.engine.ensure_mover(0).unwrap());
+        assert!(sim.engine.movers[0].is_none());
+    }
+
+    #[test]
+    fn mid_game_spawn_and_visibility_eagerly_build_movers_for_same_stage_damage_panic_and_owner_change()
+     {
+        let (mut sim, unit_tag, _, hidden_id) = synthetic_loaded_sim();
+        sim.lend_movers();
+
+        let (mut rng_state, mut sites) = (BungieRng::new(7), engine_rng::SiteCounts::default());
+        let mut rng = engine_rng::EngineRng {
+            rng: &mut rng_state,
+            sites: &mut sites,
+        };
+
+        let shown_idx = sim
+            .engine
+            .make_monster_visible(hidden_id, -1, &mut rng, 0)
+            .unwrap()
+            .expect("hidden marker spawned");
+        assert!(sim.engine.movers[shown_idx].is_some());
+
+        let dmg = mandrake_tag::projectile::DamageDefinition {
+            damage_type: 0,
+            flags: 0,
+            damage_lower_bound: 10,
+            damage_delta: 0,
+            radius_lower_bound: 0,
+            radius_delta: 0,
+            word_0c: 0,
+            word_0e: 0,
+        };
+        let mut hit =
+            crate::engine_damage::DamageInfo::new(crate::statistics::UnitRef::NONE, -1, 0);
+        hit.amount = 10;
+        sim.engine
+            .engine_hit_monster(&mut rng, shown_idx, FourCC::new(*b"test"), 0, &dmg, hit)
+            .unwrap();
+        assert_eq!(sim.engine.monsters[shown_idx].mode, 15);
+
+        {
+            let mut actions = None;
+            let mut host = crate::engine_attack::NoHost;
+            let mut hooks = engine_rng::WorldHooks {
+                world: &mut sim.engine,
+                actions: &mut actions,
+                rng: &mut rng,
+                monster: shown_idx,
+                time: 0,
+                host: &mut host,
+            };
+            hooks.panic_monster(None).unwrap();
+            assert_eq!(
+                hooks.world.monsters[shown_idx].mode,
+                MoveMode::Taunting.byte()
+            );
+            hooks.change_monster_owner(None, -1, false).unwrap();
+        }
+
+        let player = sim.engine.monsters[0].owner;
+        let located_idx = sim
+            .engine
+            .new_monster_at_location(
+                unit_tag,
+                player,
+                (0, 0),
+                engine_rng::MonsterLocation {
+                    x: 10240,
+                    y: 8192,
+                    z: 0,
+                    facing: 0,
+                },
+                &mut rng,
+            )
+            .unwrap()
+            .expect("located monster spawned");
+        assert!(sim.engine.movers[located_idx].is_some());
+        let mut hit2 =
+            crate::engine_damage::DamageInfo::new(crate::statistics::UnitRef::NONE, -1, 0);
+        hit2.amount = 10;
+        sim.engine
+            .engine_hit_monster(&mut rng, located_idx, FourCC::new(*b"test"), 0, &dmg, hit2)
+            .unwrap();
+        assert_eq!(sim.engine.monsters[located_idx].mode, 15);
+
+        let shown_key = sim.engine.monsters[shown_idx].unit_key().unwrap();
+        let located_key = sim.engine.monsters[located_idx].unit_key().unwrap();
+        sim.return_movers_and_publish();
+        assert!(
+            sim.units
+                .get(&shown_key)
+                .and_then(|u| u.engine.as_ref())
+                .is_some()
+        );
+        assert!(
+            sim.units
+                .get(&located_key)
+                .and_then(|u| u.engine.as_ref())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn prebuilt_mover_preserved_when_recreated_non_empty_and_shown_empty() {
+        let (mut sim, _, _, hidden_id) = synthetic_loaded_sim();
+        sim.lend_movers();
+
+        let creation = sim.engine.marker_creation.clone().unwrap();
+        let mut marker = creation.unit_marker(hidden_id).unwrap().clone();
+        marker.flags &= !1;
+        let (mut rng_state, mut sites) = (BungieRng::new(9), engine_rng::SiteCounts::default());
+        let mut rng = engine_rng::EngineRng {
+            rng: &mut rng_state,
+            sites: &mut sites,
+        };
+
+        let i = sim
+            .engine
+            .new_monster_from_marker(&creation, &marker, &mut rng)
+            .unwrap()
+            .expect("monster created from marker");
+        assert!(sim.engine.shown_monsters.is_empty());
+        assert!(sim.engine.recreated_monsters.contains(&i));
+        let mv = sim.engine.movers[i].as_mut().expect("eager mover built");
+        mv.pose_timer = 17;
+
+        let key = sim.engine.monsters[i].unit_key().unwrap();
+        sim.return_movers();
+        assert!(sim.engine.recreated_monsters.is_empty());
+        assert_eq!(
+            sim.units
+                .get(&key)
+                .and_then(|u| u.engine.as_ref())
+                .map(|m| m.pose_timer),
+            Some(17),
+        );
     }
 }
