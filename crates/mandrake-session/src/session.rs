@@ -289,6 +289,7 @@ impl Session {
     pub fn set_m3_net(&mut self, foundation_checksum: u32) {
         self.game_kind = crate::net::GameKind::Myth3;
         self.m3_foundation_checksum = Some(foundation_checksum);
+        self.recompute_metaserver_compatibility();
     }
 
     pub fn set_m3_net_catalog(
