@@ -227,8 +227,9 @@ impl RoomScreen {
         let new_caption: &[u8] = if shift_held { b"Autohost" } else { b"New" };
         dialog.set_button_caption_if_changed(NEW_GAME, new_caption);
 
+        let display_room_id = room.display_room_id();
         if self.rooms_rev != Some(room.rooms_rev)
-            || room.active_room_id != self.active_room_id
+            || display_room_id != self.active_room_id
             || room.max_players_per_room != self.max_players_per_room
         {
             let room_entries: Vec<RoomPopupEntry> = room
@@ -236,16 +237,14 @@ impl RoomScreen {
                 .iter()
                 .map(|r| room_popup_entry(r, room.max_players_per_room))
                 .collect();
-            if room_entries != self.rooms || room.active_room_id != self.active_room_id {
-                if let Some((item, popup)) = dialog
-                    .control_mut(ROOM_POPUP)
-                    .and_then(|c| c.room_popup_mut())
-                {
-                    popup.set_rooms(item, room_entries.clone(), room.active_room_id);
-                }
-                self.rooms = room_entries;
-                self.active_room_id = room.active_room_id;
+            if let Some((item, popup)) = dialog
+                .control_mut(ROOM_POPUP)
+                .and_then(|c| c.room_popup_mut())
+            {
+                popup.set_rooms(item, room_entries.clone(), display_room_id);
             }
+            self.rooms = room_entries;
+            self.active_room_id = display_room_id;
             self.max_players_per_room = room.max_players_per_room;
             self.rooms_rev = Some(room.rooms_rev);
         }
@@ -416,7 +415,7 @@ impl RoomScreen {
             g.incompatible.is_none() && !g.is_closed && (!g.in_progress || g.allows_midgame)
         });
         dialog.set_enabled_if(JOIN, can_join);
-        dialog.set_enabled_if(NEW_GAME, room.connected);
+        dialog.set_enabled_if(NEW_GAME, room.connected && room.pending_room_id.is_none());
     }
 
     pub fn frame(&mut self, room: &MetaserverRoom, frame: &mut MetaserverFrame<'_>) {
@@ -503,7 +502,7 @@ impl RoomScreen {
                         .control(ROOM_POPUP)
                         .and_then(|c| c.room_popup())
                         .and_then(|p| p.selected_room_id())
-                        && Some(target) != room.active_room_id
+                        && Some(target) != room.display_room_id()
                     {
                         frame
                             .out
@@ -696,16 +695,13 @@ pub(crate) fn player_row_of(p: &RoomPlayer) -> PlayerRow {
         host: false,
         in_team: false,
         heading: false,
-        right: if p.in_game {
-            b"In Game".to_vec()
-        } else {
-            Vec::new()
-        },
+        right: Vec::new(),
         right_under_bar: false,
         rank_icon: (p.rank_icon >= 0).then_some(p.rank_icon as u16),
         is_buddy: p.is_buddy,
         is_gagged: p.is_gagged,
         is_admin_watermark: p.flags & PLAYER_FLAG_ADMIN != 0,
+        dimmed: p.in_game,
     }
 }
 
@@ -727,6 +723,7 @@ fn search_rows_of(entries: &[SearchPlayerResult], room: &MetaserverRoom) -> Vec<
             is_buddy: room.is_buddy(e.player_id),
             is_gagged: room.is_gagged(e.player_id),
             is_admin_watermark: e.flags & PLAYER_FLAG_ADMIN != 0,
+            dimmed: e.in_game,
         })
         .collect()
 }
@@ -932,6 +929,12 @@ mod tests {
             player_row_of(&make_room_player(3, 800)).rank_icon,
             Some(800)
         );
+        let mut in_game_player = make_room_player(4, 0);
+        in_game_player.in_game = true;
+        let in_game_row = player_row_of(&in_game_player);
+        assert!(in_game_row.dimmed);
+        assert!(in_game_row.right.is_empty());
+        assert_eq!(in_game_row.rank_icon, Some(0));
 
         let room = MetaserverRoom::default();
         let entries = vec![

@@ -134,8 +134,9 @@ impl TflRoomScreen {
     }
 
     fn sync(&mut self, room: &MetaserverRoom, dialog: &mut Dialog, now_tick: u64) {
+        let display_room_id = room.display_room_id();
         if self.rooms_rev != Some(room.rooms_rev)
-            || room.active_room_id != self.active_room_id
+            || display_room_id != self.active_room_id
             || room.max_players_per_room != self.max_players_per_room
         {
             let room_entries: Vec<RoomPopupEntry> = room
@@ -143,16 +144,14 @@ impl TflRoomScreen {
                 .iter()
                 .map(|r| room_popup_entry(r, room.max_players_per_room))
                 .collect();
-            if room_entries != self.rooms || room.active_room_id != self.active_room_id {
-                if let Some((item, popup)) = dialog
-                    .control_mut(ROOM_POPUP)
-                    .and_then(|c| c.room_popup_mut())
-                {
-                    popup.set_rooms(item, room_entries.clone(), room.active_room_id);
-                }
-                self.rooms = room_entries;
-                self.active_room_id = room.active_room_id;
+            if let Some((item, popup)) = dialog
+                .control_mut(ROOM_POPUP)
+                .and_then(|c| c.room_popup_mut())
+            {
+                popup.set_rooms(item, room_entries.clone(), display_room_id);
             }
+            self.rooms = room_entries;
+            self.active_room_id = display_room_id;
             self.max_players_per_room = room.max_players_per_room;
             self.rooms_rev = Some(room.rooms_rev);
         }
@@ -242,7 +241,7 @@ impl TflRoomScreen {
             g.incompatible.is_none() && !g.is_closed && (!g.in_progress || g.allows_midgame)
         });
         dialog.set_enabled_if(JOIN, can_join);
-        dialog.set_enabled_if(NEW_GAME, room.connected);
+        dialog.set_enabled_if(NEW_GAME, room.connected && room.pending_room_id.is_none());
     }
 
     pub fn frame(&mut self, room: &MetaserverRoom, frame: &mut MetaserverFrame<'_>) {
@@ -285,7 +284,7 @@ impl TflRoomScreen {
                         .control(ROOM_POPUP)
                         .and_then(|c| c.room_popup())
                         .and_then(|p| p.selected_room_id())
-                        && Some(target) != room.active_room_id
+                        && Some(target) != room.display_room_id()
                     {
                         frame
                             .out

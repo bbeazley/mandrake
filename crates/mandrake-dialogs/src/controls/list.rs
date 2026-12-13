@@ -348,7 +348,7 @@ impl List {
         let (first, within) = (self.first, self.within);
         self.rows.clear();
         for row in &rows {
-            self.add_row(&row.name, row.id, true);
+            self.add_row(&row.name, row.id, !row.dimmed);
         }
         self.players = rows;
         self.nepi = nepi;
