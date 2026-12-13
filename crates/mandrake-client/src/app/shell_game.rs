@@ -3,7 +3,7 @@ use crate::app::input::{DialogAsk, ModelessRoute, modeless_route};
 use crate::app::myth2_scene::Myth2Scene;
 use crate::app::recording::FilmFile;
 use crate::app::save_game::SnapshotTaken;
-use crate::app::shell::{Shell, ShellHost};
+use crate::app::shell::{Shell, ShellHost, idle_control_flow};
 use crate::app::shell_menu::MENU_TITLE;
 use crate::args::{self, Args};
 use crate::clock::Instant;
@@ -17,7 +17,7 @@ use std::time::Duration;
 use tracing::{error, info, warn};
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
 
 pub(crate) const FADE_OUT_SECONDS: f64 =
     mandrake_dialogs::fade::MYTH_II.load_fade_out_ms as f64 / 1000.0;
@@ -1571,7 +1571,7 @@ fn malloc_in_use() -> String {
 
 pub(crate) fn run_rebuilds(args: Args) -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(idle_control_flow());
     let rebuilds = Rebuilds {
         meshes: args.rebuild_first.clone(),
         count: args.rebuild_count,

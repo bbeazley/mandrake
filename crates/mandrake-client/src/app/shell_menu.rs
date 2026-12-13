@@ -2,7 +2,9 @@ use crate::app::cutscene::{self, Cutscene};
 use crate::app::input::WheelNotches;
 use crate::app::menu_sound::{MenuSound, NO_MENU_MUSIC};
 use crate::app::myth2_scene::Myth2Scene;
-use crate::app::shell::{Shell, ShellGpu, ShellHost, acquire_surface, clear_target};
+use crate::app::shell::{
+    Shell, ShellGpu, ShellHost, acquire_surface, clear_target, idle_control_flow,
+};
 use crate::app::sound::sound_preference_flags;
 use crate::args::{Args, BudgetOverlay, ScriptStep};
 use crate::audio_out::AudioLink;
@@ -29,14 +31,14 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 use winit::event::{ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ControlFlow, EventLoop};
+use winit::event_loop::EventLoop;
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 
 pub(super) const MENU_TITLE: &str = "Myth II: Soulblighter";
 
 pub(crate) fn run_menu(args: Args) -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(idle_control_flow());
     let mut host = ShellHost::new(args);
     let mut game = Myth2Scene::new();
     game.start_menu(&mut host)?;

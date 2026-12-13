@@ -25,9 +25,22 @@ use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowId};
 
 pub(super) const MENU_HIDDEN_WAKE: Duration = Duration::from_millis(100);
+#[cfg(not(target_arch = "wasm32"))]
 const MONITOR_CHECK: Duration = Duration::from_secs(1);
 
 const FPS_REPORT_WARM_UP: u64 = 2;
+
+pub(crate) const fn idle_control_flow() -> ControlFlow {
+    idle_control_flow_on(cfg!(target_arch = "wasm32"))
+}
+
+const fn idle_control_flow_on(web: bool) -> ControlFlow {
+    if web {
+        ControlFlow::Wait
+    } else {
+        ControlFlow::Poll
+    }
+}
 
 pub(crate) struct ShellGpu {
     pub(super) surface: wgpu::Surface<'static>,
@@ -419,6 +432,7 @@ pub(crate) struct ShellHost {
     pacer: Pacer,
     scene_timeouts: window_surface::SurfaceTimeoutLog,
     cap_monitor: Option<(Option<MonitorHandle>, Option<u32>)>,
+    #[cfg(not(target_arch = "wasm32"))]
     monitor_checked: Option<Instant>,
     cap_line: String,
     scene_title: String,
@@ -619,6 +633,7 @@ impl ShellHost {
             pacer: Pacer::default(),
             scene_timeouts: window_surface::SurfaceTimeoutLog::default(),
             cap_monitor: None,
+            #[cfg(not(target_arch = "wasm32"))]
             monitor_checked: None,
             cap_line: String::new(),
             scene_title: String::new(),
@@ -667,7 +682,7 @@ impl ShellHost {
         make: impl FnOnce(&Args, SceneSetup) -> anyhow::Result<Box<dyn GameScene>>,
     ) -> anyhow::Result<()> {
         let event_loop = winit::event_loop::EventLoop::new()?;
-        event_loop.set_control_flow(ControlFlow::Poll);
+        event_loop.set_control_flow(idle_control_flow());
         let scene = self.make_scene(make, controls)?;
         let shell = run_event_loop(event_loop, Shell::new(self, scene))?;
         match shell.and_then(|mut s| s.take_failure()) {
@@ -828,7 +843,9 @@ impl ShellHost {
                 if self.gpu.is_some() {
                     self.apply_pending_size(scene);
                 }
-                self.pacer.frame_drawn(Instant::now());
+                if self.gpu.is_some() {
+                    self.frame_drawn();
+                }
                 self.scene_frame(scene);
             }
             event => {
@@ -1027,7 +1044,10 @@ impl ShellHost {
         let (Some(window), Some(gpu)) = (&self.window, &self.gpu) else {
             return;
         };
-        self.monitor_checked = Some(Instant::now());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.monitor_checked = Some(Instant::now());
+        }
         let monitor = window.current_monitor();
         let refresh = monitor
             .as_ref()
@@ -1106,10 +1126,13 @@ impl ShellHost {
     }
 
     pub(super) fn frame_drawn(&mut self) {
-        self.pacer.frame_drawn(Instant::now());
+        let now = Instant::now();
+        self.pacer.frame_drawn(now);
+        crate::crash_report::record_frame_present(now);
     }
 
     pub(super) fn pace_frame(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(not(target_arch = "wasm32"))]
         if self
             .monitor_checked
             .is_some_and(|at| at.elapsed() >= MONITOR_CHECK)
@@ -1131,7 +1154,7 @@ impl ShellHost {
         }
         event_loop.set_control_flow(match next {
             Some(deadline) => ControlFlow::WaitUntil(Pacer::wake_at(deadline)),
-            None => ControlFlow::Poll,
+            None => idle_control_flow(),
         });
     }
 
@@ -1605,5 +1628,19 @@ mod tests {
             assert!(!is_fullscreen_shortcut(&controls, KeyCode::Enter, alt, os));
             assert!(is_fullscreen_shortcut(&controls, KeyCode::F11, alt, os));
         }
+    }
+
+    #[test]
+    fn idle_control_flow_waits_on_web_and_polls_on_native() {
+        assert_eq!(idle_control_flow_on(true), ControlFlow::Wait);
+        assert_eq!(idle_control_flow_on(false), ControlFlow::Poll);
+        assert_eq!(
+            idle_control_flow(),
+            if cfg!(target_arch = "wasm32") {
+                ControlFlow::Wait
+            } else {
+                ControlFlow::Poll
+            }
+        );
     }
 }
