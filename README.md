@@ -16,6 +16,8 @@ Play the full solo campaigns, load your plugins and third-party maps, play onlin
 
 **[Download the latest release](https://github.com/bbeazley/mandrake/releases/latest)** — prebuilt portable archives for **Windows (x86_64 & ARM64)**, **macOS (Apple Silicon & Intel)**, and **Linux (x86_64 & ARM64 / Steam Deck)**.
 
+**[Nightly prerelease](https://github.com/bbeazley/mandrake/releases/tag/nightly)** — automated daily development builds from `main` for testing upcoming changes (not offered by `mandrake-launcher`'s stable auto-updater).
+
 > **Game data is not included.** You need your own legal copy of **Myth II: Soulblighter patched to 1.8.5**, **Myth: The Fallen Lords 1.5** (to play TFL), or **Myth III: The Wolf Age patched to 1.3.1** (FlyingFlip patch, to play Myth III). You can update an existing Myth II or TFL installation using the official patches from [Project Magma](https://projectmagma.net/).
 
 ---
