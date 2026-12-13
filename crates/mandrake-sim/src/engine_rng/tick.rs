@@ -606,6 +606,7 @@ impl EngineWorld {
             }
             MoveMode::Attacking => hooks.attack_handler(mv)?,
             MoveMode::Flinching => hooks.flinch_handler(mv)?,
+            MoveMode::Knockback => hooks.knockback_handler(mv, terrain)?,
             MoveMode::Blocking => hooks.block_handler(mv)?,
             MoveMode::PickingUp => hooks.pick_up_handler(mv)?,
             MoveMode::Paralyzed => hooks.paralysis_handler(mv)?,
