@@ -1408,6 +1408,15 @@ impl ApplicationHandler for Shell {
         self.drop_ended_scene();
     }
 
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        self.scene.on_device_event(&mut self.host, event);
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Self { host, scene } = self;
         let scene = scene.as_mut();

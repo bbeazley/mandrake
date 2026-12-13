@@ -601,6 +601,9 @@ impl Myth2Scene {
 
     fn follow_input_owner(&mut self, host: &ShellHost) {
         let has_input = self.menu.as_ref().is_some_and(|menu| menu.has_input());
+        if let Some(app) = self.app.as_mut() {
+            app.set_dialog_has_input(has_input);
+        }
         if has_input == self.front_end_had_input {
             return;
         }

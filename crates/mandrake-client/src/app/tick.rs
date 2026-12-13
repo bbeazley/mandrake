@@ -573,6 +573,7 @@ impl ClientApp {
         let mut polls: u32 = 0;
         while self.physics_accumulator >= tick_interval {
             self.prev_camera_state = self.camera.current_state();
+            self.freecam.prev_eye = self.observer.origin;
 
             let polled = self.poll_action();
             let presses = std::mem::take(&mut self.pending_presses);
@@ -705,7 +706,7 @@ impl ClientApp {
         }
     }
 
-    fn update_render_camera(&mut self, tick_interval: f32) {
+    pub(super) fn update_render_camera(&mut self, tick_interval: f32) {
         let now_ms = self.machine_clock.elapsed().as_millis() as u32;
         let late_ms = (self.physics_accumulator * 1000.0) as u32;
         let fraction = self.camera_control.motion_fraction_from_due(
@@ -734,6 +735,18 @@ impl ClientApp {
             }
             self.prev_camera_state = self.camera.current_state();
             self.render_camera = self.camera.clone();
+        } else if self.freecam.active {
+            let alpha = (self.physics_accumulator / tick_interval).clamp(0.0, 1.0);
+            let prev = self.freecam.prev_eye;
+            let curr = self.observer.origin;
+            let eye = [
+                prev[0] + (curr[0] - prev[0]) * alpha,
+                prev[1] + (curr[1] - prev[1]) * alpha,
+                prev[2] + (curr[2] - prev[2]) * alpha,
+            ];
+            self.render_camera = self.camera.clone();
+            self.render_camera
+                .place_free_eye(eye, self.observer.yaw, self.observer.base_elevation);
         } else {
             let alpha = (self.physics_accumulator / tick_interval).clamp(0.0, 1.0);
             self.render_camera = self.camera.interpolate(&self.prev_camera_state, alpha);

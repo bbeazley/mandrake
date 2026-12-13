@@ -414,6 +414,7 @@ impl ClientApp {
     pub(crate) fn set_paused(&mut self, paused: bool) {
         let changed = self.sim_paused != paused;
         self.sim_paused = paused;
+        self.sync_freecam_cursor();
         if changed && self.net.is_some() && self.net_coop_host() {
             self.queue_system_command(mandrake_sim::net_game::PAUSE, i16::from(paused));
         }
@@ -521,6 +522,7 @@ impl ClientApp {
     }
 
     pub(crate) fn release_window(&mut self) {
+        self.release_freecam_cursor();
         self.gpu_state = None;
         self.own_pause.clear();
         self.window = None;

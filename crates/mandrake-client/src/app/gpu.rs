@@ -82,6 +82,7 @@ impl ClientApp {
         self.cursor_in_window = facts.cursor_in_window;
         self.current_cursor_pos = facts.cursor;
         self.sync_min_window();
+        self.sync_freecam_cursor();
         let width = size.width.max(1);
         let height = size.height.max(1);
         if (width, height) != (self.width, self.height) {

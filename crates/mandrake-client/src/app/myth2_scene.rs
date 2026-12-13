@@ -286,6 +286,15 @@ impl GameScene for Myth2Scene {
         }
     }
 
+    fn on_device_event(&mut self, _host: &mut ShellHost, event: winit::event::DeviceEvent) {
+        if let winit::event::DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && (self.menu.is_none() || !self.front_end_had_input)
+            && let Some(app) = self.app.as_mut()
+        {
+            app.on_mouse_motion(dx as f32, dy as f32);
+        }
+    }
+
     fn on_wait(&mut self, host: &mut ShellHost, event_loop: &ActiveEventLoop) {
         self.wire_net_waker(host);
         if self.rebuilds.is_some() {

@@ -455,6 +455,7 @@ pub(crate) fn stop_line(
 
 impl Drop for ClientApp {
     fn drop(&mut self) {
+        self.release_freecam_cursor();
         if self.recording.is_some() {
             warn!("recording: the map went without its end: the film is written now");
             self.finish_recording();

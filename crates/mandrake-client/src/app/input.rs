@@ -386,7 +386,7 @@ impl ClientApp {
     /// In fullscreen, put a cursor that left the window back on the edge it crossed, so a
     /// neighbouring monitor doesn't take it and the edge keeps scrolling.
     fn keep_cursor_in_window(&mut self) -> bool {
-        if !self.controls.options.confine_cursor || !self.focused {
+        if !self.controls.options.confine_cursor || !self.focused || self.freecam_mouse_captured() {
             return false;
         }
         let Some(window) = self.window.clone() else {
@@ -472,7 +472,8 @@ impl ClientApp {
 
     pub(crate) fn step_selection(&mut self, action: selection_input::InputAction) {
         let now_ms = self.machine_clock.elapsed().as_millis() as u32;
-        let pointer_active = self.cursor_in_window && self.focused;
+        let pointer_active =
+            self.cursor_in_window && self.focused && !self.freecam_mouse_captured();
         let sprites = self
             .gpu_state
             .as_ref()
@@ -881,7 +882,7 @@ impl ClientApp {
         }
         match action {
             ControlAction::ZoomIn | ControlAction::ZoomOut
-                if shift && !self.camera_control.user_camera_locked() =>
+                if shift && !self.freecam.active && !self.camera_control.user_camera_locked() =>
             {
                 self.observer
                     .cycle_zoom_preset(action == ControlAction::ZoomIn);
@@ -919,6 +920,7 @@ impl ClientApp {
             ControlAction::PauseGame if self.own_pause.is_some() => self.open_own_pause(),
             ControlAction::PauseGame => {
                 self.sim_paused = !self.sim_paused;
+                self.sync_freecam_cursor();
                 crate::crash_report::set_pause_and_speed(
                     self.sim_paused,
                     Some(f32::from(self.game_speed.speed()) / 256.0),
@@ -1417,6 +1419,7 @@ impl ClientApp {
         }
         self.local_sprites
             .remove_local_sprites(move_marker::RemoveMode::ClearUnlessTimed, now);
+        self.sync_freecam_cursor();
     }
 
     fn bar_action(&mut self, action: command_bar::BarAction, shift: bool) {
@@ -1468,6 +1471,7 @@ impl ClientApp {
             }
             outcome => info!("{action:?} for {} unit(s): {outcome:?}", selection.len()),
         }
+        self.sync_freecam_cursor();
     }
 
     pub(super) fn set_selection(&mut self, mut ids: Vec<u32>) {
@@ -1515,7 +1519,7 @@ impl ClientApp {
     }
 
     fn center_selection(&mut self, in_view_test: bool) {
-        if self.camera_control.user_camera_locked() {
+        if self.freecam.active || self.camera_control.user_camera_locked() {
             return;
         }
         let frame = self.camera_frame();
@@ -1581,6 +1585,7 @@ impl ClientApp {
                 self.render_frame(surface, front_end);
             }
         }
+        self.sync_freecam_cursor();
         let frame = self.camera_frame();
         self.camera_control.view_built(&self.observer, frame);
     }
@@ -1707,6 +1712,12 @@ impl ClientApp {
                     }
                     return;
                 }
+                if key == BACKQUOTE_KEY && held.ctrl && held.alt && self.freecam_allowed() {
+                    if !repeat {
+                        self.toggle_freecam_mode();
+                    }
+                    return;
+                }
                 self.held_keys.press(key);
                 if key == audio_out::VOLUME_DOWN_KEY || key == audio_out::VOLUME_UP_KEY {
                     if !repeat {
@@ -1756,11 +1767,13 @@ impl ClientApp {
             WindowEvent::Focused(true) => {
                 debug!("window focused at tick {}", self.sim.current_tick);
                 self.focused = true;
+                self.sync_freecam_cursor();
             }
             WindowEvent::Focused(false) => {
                 debug!("window unfocused at tick {}", self.sim.current_tick);
                 self.focused = false;
                 self.clear_held_input();
+                self.sync_freecam_cursor();
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let key = myth_key_for_event(&event, self.controls.options.system_keyboard_layout);
@@ -1775,6 +1788,9 @@ impl ClientApp {
                 self.update_display_chat(key.filter(|_| pressed));
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if self.freecam_mouse_captured() {
+                    return;
+                }
                 let pressed = state == ElementState::Pressed;
                 match button {
                     MouseButton::Left => {
@@ -1881,6 +1897,9 @@ impl ClientApp {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if self.freecam_mouse_captured() {
+                    return;
+                }
                 self.cursor_in_window = true;
                 self.current_cursor_pos = (position.x as f32, position.y as f32);
                 let (ix, iy) = self.ui.to_logical(position.x as f32, position.y as f32);
@@ -1906,6 +1925,9 @@ impl ClientApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.freecam.active {
+                    return;
+                }
                 let notches = self.wheel_notches.push(delta);
                 if notches != 0 {
                     let up = notches > 0;
@@ -1956,6 +1978,7 @@ impl ClientApp {
         self.wheel.clear();
         self.wheel_notches.clear();
         self.observer.stop();
+        self.freecam.velocities = [0.0; 3];
         self.mouse_left_down = false;
         self.mouse_right_down = false;
         self.pressed_since_poll = (false, false);
@@ -1978,6 +2001,7 @@ impl ClientApp {
         self.clear_held_input();
         self.cursor_in_window = false;
         self.pending_presses.clear();
+        self.sync_freecam_cursor();
     }
 
     pub(crate) fn take_dialog_ask(&mut self) -> Option<DialogAsk> {
@@ -2118,6 +2142,7 @@ impl ClientApp {
     pub(crate) fn input_given(&mut self, facts: WindowFacts) {
         self.cursor_in_window = facts.cursor_in_window;
         self.current_cursor_pos = facts.cursor;
+        self.sync_freecam_cursor();
     }
 
     pub(crate) fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) -> bool {
@@ -2325,5 +2350,309 @@ mod tests {
     fn binding_modifiers_maps_super_to_alt() {
         let mods = binding_modifiers(ModifiersState::SUPER);
         assert!(mods.alt && !mods.ctrl && !mods.shift);
+    }
+
+    fn test_client_app() -> ClientApp {
+        let cell_width: u16 = 16;
+        let cell_height: u16 = 16;
+        let total_cells = u32::from(cell_width) * u32::from(cell_height);
+        let mesh_tag = mandrake_tag::MeshTag {
+            mesh_id: mandrake_common::FourCC::new(*b"test"),
+            landscape_tag: mandrake_common::FourCC::new(*b"lnds"),
+            media_tag: mandrake_common::FourCC::new(*b"medi"),
+            submesh_w: 1,
+            submesh_h: 1,
+            cell_width,
+            cell_height,
+            total_cells,
+            mesh_offset: 0,
+            mesh_size: 0,
+            cells: vec![
+                mandrake_tag::Myth2Cell {
+                    physical_height: 0,
+                    normal: 0,
+                    flags: 0,
+                    first_object_index: -1,
+                    media_height: 0,
+                    model_index: -1,
+                };
+                total_cells as usize
+            ],
+            palette_count: 0,
+            palette_offset: 0,
+            marker_count: 0,
+            marker_offset: 0,
+            palettes: Vec::new(),
+            markers: Vec::new(),
+            string_list_tag: None,
+            overhead_tag: None,
+            pregame_story_tag: None,
+            postgame_tag: None,
+            next_mesh_id: None,
+            landscape_shading: mandrake_tag::LandscapeShading::default(),
+            reverb: None,
+        };
+        let archive = mandrake_tag::TagArchive::from_monolith_tags("test", Vec::new()).unwrap();
+        let sim = mandrake_sim::Simulation::new(0);
+        let camera = mandrake_view::camera::Camera::default();
+        let controls = crate::controls::Controls::default();
+        let observer_constants =
+            mandrake_view::camera::myth_observer::ObserverPhysicsConstants::default();
+        ClientApp::new(
+            mesh_tag,
+            mandrake_tag::MeshConnectorList::default(),
+            "test".to_string(),
+            None,
+            archive,
+            None,
+            sim,
+            None,
+            1280,
+            720,
+            camera,
+            None,
+            crate::scenery::SceneryObjects::default(),
+            controls,
+            observer_constants,
+            None,
+        )
+    }
+
+    fn key_event(app: &mut ClientApp, code: KeyCode, state: ElementState, repeat: bool) {
+        let key = myth_key(code).expect("test keycode maps to MythKey");
+        app.key_event_myth(key, state, repeat);
+    }
+
+    fn press_freecam_shortcut(app: &mut ClientApp, with_shift: bool) {
+        key_event(app, KeyCode::ControlLeft, ElementState::Pressed, false);
+        key_event(app, KeyCode::AltLeft, ElementState::Pressed, false);
+        if with_shift {
+            key_event(app, KeyCode::ShiftLeft, ElementState::Pressed, false);
+        }
+        key_event(app, KeyCode::Backquote, ElementState::Pressed, false);
+        key_event(app, KeyCode::Backquote, ElementState::Released, false);
+        if with_shift {
+            key_event(app, KeyCode::ShiftLeft, ElementState::Released, false);
+        }
+        key_event(app, KeyCode::AltLeft, ElementState::Released, false);
+        key_event(app, KeyCode::ControlLeft, ElementState::Released, false);
+    }
+
+    #[test]
+    fn freecam_toggle_shortcuts_preserve_selection() {
+        let mut app = test_client_app();
+        app.set_selection(vec![42]);
+        assert!(!app.freecam.active);
+
+        key_event(&mut app, KeyCode::ControlLeft, ElementState::Pressed, false);
+        key_event(&mut app, KeyCode::AltLeft, ElementState::Pressed, false);
+        key_event(&mut app, KeyCode::Backquote, ElementState::Pressed, false);
+        assert!(app.freecam.active);
+        key_event(&mut app, KeyCode::Backquote, ElementState::Pressed, true);
+        assert!(app.freecam.active, "key repeat must not toggle back off");
+        key_event(&mut app, KeyCode::Backquote, ElementState::Released, false);
+        key_event(&mut app, KeyCode::AltLeft, ElementState::Released, false);
+        key_event(
+            &mut app,
+            KeyCode::ControlLeft,
+            ElementState::Released,
+            false,
+        );
+        assert_eq!(
+            app.selected_unit_ids,
+            vec![42],
+            "freecam shortcut must not clear unit selection"
+        );
+
+        press_freecam_shortcut(&mut app, true);
+        assert!(!app.freecam.active);
+        assert_eq!(app.selected_unit_ids, vec![42]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn freecam_allowed_in_solo_replay_coop_and_blocked_in_competitive_net() {
+        let mut app = test_client_app();
+        assert!(app.freecam_allowed());
+
+        app.sim.engine.mode = 0;
+        app.sim.engine.game_options &= !mandrake_common::game_options::COOPERATIVE;
+        assert!(app.freecam_allowed(), "replays allow freecam");
+
+        let player = mandrake_net::player_data::JoinRequest {
+            name: b"Tester".to_vec(),
+            password: Vec::new(),
+            player: mandrake_net::player_data::PlayerData::new(b"Tester", b"Team", [0; 8]),
+        };
+        let description = mandrake_session::net::host_description(
+            &mandrake_session::Text(b"Test".to_vec()),
+            &mandrake_session::Text(Vec::new()),
+            0,
+        );
+        let options = mandrake_net::endpoint::HostOptions {
+            player,
+            password: Vec::new(),
+            description,
+        };
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        let endpoint = mandrake_net::endpoint::Endpoint::host_at(addr, options, 0).unwrap();
+        app.net = Some(crate::net_game::NetPlay::new(
+            endpoint,
+            std::time::Instant::now(),
+            false,
+        ));
+        app.sim.engine.game_options &= !mandrake_common::game_options::COOPERATIVE;
+        assert!(!app.freecam_allowed());
+        press_freecam_shortcut(&mut app, false);
+        assert!(
+            !app.freecam.active,
+            "competitive network games must block freecam"
+        );
+
+        app.sim.engine.game_options |= mandrake_common::game_options::COOPERATIVE;
+        assert!(app.freecam_allowed());
+        press_freecam_shortcut(&mut app, false);
+        assert!(app.freecam.active, "coop network games allow freecam");
+    }
+
+    #[test]
+    fn freecam_saves_and_restores_normal_and_freecam_positions() {
+        let mut app = test_client_app();
+        app.observer.set_zoom(-1.0);
+        app.place_camera_at_observer();
+        let normal_observer = app.observer.clone();
+        let eye_before = app.camera.eye_position();
+        let yaw_before = app.camera.yaw;
+        let pitch_before = app.camera.pitch;
+
+        press_freecam_shortcut(&mut app, false);
+        assert!(app.freecam.active);
+        let eye_after = app.camera.eye_position();
+        for i in 0..3 {
+            assert!((eye_after[i] - eye_before[i]).abs() < 1e-4);
+        }
+        assert!((app.camera.yaw - yaw_before).abs() < 1e-5);
+        assert!((app.camera.pitch - pitch_before).abs() < 1e-5);
+
+        app.on_mouse_motion(1.0, 1.0);
+        app.on_mouse_motion(20.0, -30.0);
+        key_event(&mut app, KeyCode::KeyW, ElementState::Pressed, false);
+        key_event(&mut app, KeyCode::KeyE, ElementState::Pressed, false);
+        for _ in 0..10 {
+            app.step_observer(true);
+        }
+        key_event(&mut app, KeyCode::KeyW, ElementState::Released, false);
+        key_event(&mut app, KeyCode::KeyE, ElementState::Released, false);
+        let freecam_observer = app.observer.clone();
+        assert_ne!(freecam_observer.origin, normal_observer.origin);
+
+        app.set_observer_location((1024, 1024));
+        assert_eq!(app.observer.origin, freecam_observer.origin);
+        app.set_selection(vec![42]);
+        app.center_selection(false);
+        assert_eq!(app.observer.origin, freecam_observer.origin);
+        app.dispatch_press(ControlAction::ZoomOut, true);
+        assert_eq!(app.observer.zoom, freecam_observer.zoom);
+
+        press_freecam_shortcut(&mut app, false);
+        assert!(!app.freecam.active);
+        assert_eq!(app.observer, normal_observer);
+
+        press_freecam_shortcut(&mut app, false);
+        assert!(app.freecam.active);
+        assert_eq!(app.observer, freecam_observer);
+    }
+
+    #[test]
+    fn freecam_mouse_motion_discards_first_delta_and_respects_capture_guards() {
+        let mut app = test_client_app();
+        app.controls.options.confine_cursor = true;
+        press_freecam_shortcut(&mut app, false);
+        assert!(app.freecam_mouse_captured());
+        assert!(app.freecam.cursor_captured);
+        assert!(
+            !app.keep_cursor_in_window(),
+            "cursor confinement must bail out while freecam captures the mouse"
+        );
+
+        let yaw0 = app.observer.yaw;
+        let elev0 = app.observer.base_elevation;
+        app.on_mouse_motion(50.0, 25.0);
+        assert_eq!(app.observer.yaw, yaw0, "first delta after capture ignored");
+        assert_eq!(app.observer.base_elevation, elev0);
+
+        app.on_mouse_motion(10.0, -5.0);
+        assert!(
+            (app.observer.yaw
+                - (yaw0 - 10.0 * mandrake_view::camera::FREECAM_MOUSE_SENSITIVITY)
+                    .rem_euclid(core::f32::consts::TAU))
+            .abs()
+                < 1e-5
+        );
+        assert!(
+            (app.observer.base_elevation
+                - (elev0 - 5.0 * mandrake_view::camera::FREECAM_MOUSE_SENSITIVITY))
+                .abs()
+                < 1e-5
+        );
+
+        let yaw1 = app.observer.yaw;
+        app.set_paused(true);
+        assert!(!app.freecam.cursor_captured);
+        app.on_mouse_motion(30.0, 10.0);
+        assert_eq!(app.observer.yaw, yaw1, "paused blocks mouse look");
+        app.set_paused(false);
+        assert!(app.freecam.cursor_captured);
+        app.on_mouse_motion(99.0, 99.0);
+        assert_eq!(app.observer.yaw, yaw1, "first delta after resume ignored");
+
+        app.window_event(WindowEvent::Focused(false));
+        assert!(!app.freecam.cursor_captured);
+        app.on_mouse_motion(20.0, 0.0);
+        assert_eq!(app.observer.yaw, yaw1, "unfocused blocks mouse look");
+        app.window_event(WindowEvent::Focused(true));
+        assert!(app.freecam.cursor_captured);
+
+        app.set_dialog_has_input(true);
+        assert!(!app.freecam.cursor_captured);
+        app.on_mouse_motion(20.0, 0.0);
+        assert_eq!(app.observer.yaw, yaw1, "dialog blocks mouse look");
+        app.set_dialog_has_input(false);
+        assert!(app.freecam.cursor_captured);
+    }
+
+    #[test]
+    fn freecam_flight_and_render_camera_interpolation() {
+        let mut app = test_client_app();
+        press_freecam_shortcut(&mut app, false);
+        app.observer.yaw = 0.0;
+        app.observer.base_elevation = 0.0;
+        app.observer.origin = [0.0, 10.0, 0.0];
+        app.freecam.prev_eye = app.observer.origin;
+
+        key_event(&mut app, KeyCode::KeyW, ElementState::Pressed, false);
+        key_event(&mut app, KeyCode::KeyE, ElementState::Pressed, false);
+        key_event(&mut app, KeyCode::ShiftLeft, ElementState::Pressed, false);
+        for _ in 0..5 {
+            app.freecam.prev_eye = app.observer.origin;
+            app.step_observer(true);
+        }
+        let prev = app.freecam.prev_eye;
+        let curr = app.observer.origin;
+        assert!(curr[2] < prev[2], "W moves forward along -Z at yaw 0");
+        assert!(curr[1] > prev[1], "E moves upward along +Y");
+
+        let tick_interval = 1.0 / 30.0;
+        app.physics_accumulator = tick_interval * 0.5;
+        app.update_render_camera(tick_interval);
+        let rendered_eye = app.render_camera.eye_position();
+        for i in 0..3 {
+            let expected = (prev[i] + curr[i]) * 0.5;
+            assert!(
+                (rendered_eye[i] - expected).abs() < 1e-4,
+                "axis {i}: got {} != {expected}",
+                rendered_eye[i]
+            );
+        }
     }
 }

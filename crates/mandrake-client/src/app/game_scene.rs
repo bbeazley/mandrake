@@ -3,7 +3,7 @@ use crate::audio_out::AudioLink;
 use crate::window_surface::SurfaceFormats;
 use std::sync::Arc;
 use winit::dpi::PhysicalSize;
-use winit::event::WindowEvent;
+use winit::event::{DeviceEvent, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
@@ -40,6 +40,8 @@ pub(crate) trait GameScene {
     }
 
     fn on_event(&mut self, host: &mut ShellHost, event_loop: &ActiveEventLoop, event: WindowEvent);
+
+    fn on_device_event(&mut self, _host: &mut ShellHost, _event: DeviceEvent) {}
 
     fn on_wait(&mut self, host: &mut ShellHost, event_loop: &ActiveEventLoop);
 
