@@ -511,6 +511,49 @@ impl LauncherApp {
         }
     }
 
+    pub(super) fn reload_metaserver_host_overrides(&mut self) {
+        self.metaserver_host_saved = read_metaserver_host_overrides_from_dir(&self.config_dir);
+        self.metaserver_host_myth2_input =
+            self.metaserver_host_saved.myth2.clone().unwrap_or_default();
+        self.metaserver_host_tfl_input = self.metaserver_host_saved.tfl.clone().unwrap_or_default();
+    }
+
+    pub(super) fn on_metaserver_host_edited(&mut self, game: Game) {
+        let raw = match game {
+            Game::Myth2 => self.metaserver_host_myth2_input.as_str(),
+            Game::Tfl => self.metaserver_host_tfl_input.as_str(),
+            Game::Myth3 => return,
+        };
+        let Ok(parsed) = validate_metaserver_host_override(raw) else {
+            return;
+        };
+        let mut next = self.metaserver_host_saved.clone();
+        match game {
+            Game::Myth2 => next.myth2 = parsed,
+            Game::Tfl => next.tfl = parsed,
+            Game::Myth3 => return,
+        }
+        let path = self.config_dir.join(NET_PROFILE_NAME);
+        match write_metaserver_host_overrides_file(&path, &next) {
+            Ok(()) => {
+                self.metaserver_host_saved = next;
+                self.error_notice = None;
+            }
+            Err(e) => {
+                self.error_notice = Some(format!("Failed to save {NET_PROFILE_NAME}: {e}"));
+            }
+        }
+    }
+
+    pub(super) fn clear_metaserver_host_override(&mut self, game: Game) {
+        match game {
+            Game::Myth2 => self.metaserver_host_myth2_input.clear(),
+            Game::Tfl => self.metaserver_host_tfl_input.clear(),
+            Game::Myth3 => return,
+        }
+        self.on_metaserver_host_edited(game);
+    }
+
     pub(super) fn trigger_m3_mp_asset_import(&mut self, ctx: &egui::Context) {
         if self.m3_import_picker_rx.is_some() || self.m3_import_rx.is_some() {
             return;

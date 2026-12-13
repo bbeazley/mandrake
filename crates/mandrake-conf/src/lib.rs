@@ -44,17 +44,20 @@ pub use preferences::{
     write_resolution_scale,
 };
 pub use toml_patch::{
-    ConfiguredGamePaths, ExperimentalConfig, Header, M3_DISPLAY_PRESET_KEYS, Moved,
-    NEW_FILE_HEADER, OLD_LOOK_KEYS, PRESET_KEYS, SOUND_PRESET_KEYS, TablePath, TableSlice, Value,
-    header_line, key_repr, line_number_at, lines_by_header, m3_display_preset_flags,
-    merge_missing_tables, nested, parse_experimental_table, preset_flags, read_experimental_config,
-    read_game_paths, remove_keys, shipped_table, slice_table, sorted_headers, sound_preset_flags,
-    split_table, table_at, table_text, toml_string, with_new_look_keys, with_table_of, with_values,
-    write_experimental_config, written_inline,
+    ConfiguredGamePaths, ExperimentalConfig, Header, M3_DISPLAY_PRESET_KEYS,
+    MetaserverHostOverrides, Moved, NET_PROFILE_HEADER, NET_PROFILE_NAME, NEW_FILE_HEADER,
+    OLD_LOOK_KEYS, PRESET_KEYS, SOUND_PRESET_KEYS, TablePath, TableSlice, Value, header_line,
+    key_repr, line_number_at, lines_by_header, m3_display_preset_flags, merge_missing_tables,
+    nested, parse_experimental_table, preset_flags, read_experimental_config, read_game_paths,
+    read_metaserver_host_overrides, remove_keys, shipped_table, slice_table, sorted_headers,
+    sound_preset_flags, split_table, table_at, table_text, toml_string,
+    validate_metaserver_host_override, with_new_look_keys, with_table_of, with_values,
+    write_experimental_config, write_metaserver_host_overrides, written_inline,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use toml_patch::{
-    read_experimental_config_file, remove_file_keys, set_file_values,
-    write_experimental_config_file, write_replacing,
+    read_experimental_config_file, read_metaserver_host_overrides_from_dir, remove_file_keys,
+    set_file_values, write_experimental_config_file, write_metaserver_host_overrides_file,
+    write_replacing, write_replacing_private,
 };

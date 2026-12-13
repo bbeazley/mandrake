@@ -95,7 +95,7 @@ fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
     fs::rename(temp, target)
 }
 
-pub fn write_replacing(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+fn write_replacing_impl(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
     let file_name = path.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -117,11 +117,16 @@ pub fn write_replacing(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
             Some(dir) => dir.join(temp_name),
             None => PathBuf::from(temp_name),
         };
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        match opts.open(&candidate) {
             Ok(f) => break (candidate, f),
             Err(e)
                 if e.kind() == io::ErrorKind::AlreadyExists && attempt + 1 < MAX_TEMP_ATTEMPTS =>
@@ -134,7 +139,12 @@ pub fn write_replacing(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
     };
 
     let write_res = (|| -> io::Result<()> {
-        file.write_all(bytes.as_ref())?;
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
         file.flush()?;
         file.sync_all()?;
         Ok(())
@@ -152,6 +162,14 @@ pub fn write_replacing(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+pub fn write_replacing(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+    write_replacing_impl(path, bytes.as_ref(), false)
+}
+
+pub fn write_replacing_private(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+    write_replacing_impl(path, bytes.as_ref(), true)
 }
 
 pub use crate::report::BoundedTailBuffer;
@@ -1001,6 +1019,46 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![OsString::from("plugin.tag")]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_replacing_private_sets_0600_on_unix_and_replaces_atomically() {
+        let dir = unique_temp_dir("write-replacing-private");
+        let target = dir.join("nested").join("net_profile.toml");
+
+        write_replacing_private(&target, b"secret = 1\n").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"secret = 1\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
+
+        write_replacing_private(&target, b"secret = 2\n").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"secret = 2\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let entries: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![OsString::from("net_profile.toml")]);
 
         let _ = fs::remove_dir_all(&dir);
     }

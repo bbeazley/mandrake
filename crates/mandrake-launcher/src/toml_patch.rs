@@ -11,10 +11,13 @@ pub use mandrake_conf::preferences::{
     write_preferences, write_resolution_scale,
 };
 pub use mandrake_conf::toml_patch::{
-    ConfiguredGamePaths, ExperimentalConfig, Header, NEW_FILE_HEADER, TablePath, Value, key_repr,
-    line_number_at, lines_by_header, read_experimental_config, read_experimental_config_file,
-    remove_file_keys, remove_keys, set_file_values, sorted_headers, table_at, toml_string,
-    with_values, write_experimental_config, write_experimental_config_file, write_replacing,
+    ConfiguredGamePaths, ExperimentalConfig, Header, MetaserverHostOverrides, NET_PROFILE_HEADER,
+    NET_PROFILE_NAME, NEW_FILE_HEADER, TablePath, Value, key_repr, line_number_at, lines_by_header,
+    read_experimental_config, read_experimental_config_file, read_metaserver_host_overrides,
+    read_metaserver_host_overrides_from_dir, remove_file_keys, remove_keys, set_file_values,
+    sorted_headers, table_at, toml_string, validate_metaserver_host_override, with_values,
+    write_experimental_config, write_experimental_config_file, write_metaserver_host_overrides,
+    write_metaserver_host_overrides_file, write_replacing, write_replacing_private,
 };
 
 use crate::user_dirs::home_dir;

@@ -1226,3 +1226,137 @@ fn import_myth2_controls_auto_detects_preselects_active_imports_persists_and_pre
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn metaserver_host_override_loads_edits_clears_validates_and_preserves_credentials() {
+    use crate::toml_patch::read_metaserver_host_overrides;
+
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-metaserver-host-override-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let profile_path = dir.join(NET_PROFILE_NAME);
+    std::fs::write(
+        &profile_path,
+        "\
+# Multiplayer profile and metaserver credentials, shared across presets.
+[net]
+name = \"PlayerOne\"
+
+[net.metaserver]
+# Keep credentials
+login = \"player_one\"
+password = \"deadbeef0102\"
+save_password = true
+host_override = \"initial.example:6321\"
+
+[net.tfl.metaserver]
+login = \"tfl_player\"
+password = \"cafebabe\"
+",
+    )
+    .expect("write initial net_profile.toml");
+
+    let mut app = LauncherApp::new(dir.clone(), None, None);
+    assert_eq!(app.metaserver_host_myth2_input, "initial.example:6321");
+    assert_eq!(app.metaserver_host_tfl_input, "");
+
+    app.metaserver_host_myth2_input = "myserver.local:".to_owned();
+    app.on_metaserver_host_edited(Game::Myth2);
+    let after_invalid = std::fs::read_to_string(&profile_path).expect("read after invalid");
+    assert_eq!(
+        read_metaserver_host_overrides(&after_invalid)
+            .myth2
+            .as_deref(),
+        Some("initial.example:6321"),
+        "invalid mid-typing value must not clobber disk"
+    );
+
+    app.metaserver_host_myth2_input = "myserver.local:6321".to_owned();
+    app.on_metaserver_host_edited(Game::Myth2);
+    app.metaserver_host_tfl_input = "[::1]:6322".to_owned();
+    app.on_metaserver_host_edited(Game::Tfl);
+    assert!(app.error_notice.is_none());
+
+    let after_valid = std::fs::read_to_string(&profile_path).expect("read after valid");
+    assert!(after_valid.contains("# Keep credentials"));
+    assert!(after_valid.contains("login = \"player_one\""));
+    assert!(after_valid.contains("password = \"deadbeef0102\""));
+    assert!(after_valid.contains("login = \"tfl_player\""));
+    assert!(after_valid.contains("password = \"cafebabe\""));
+    assert_eq!(
+        read_metaserver_host_overrides(&after_valid),
+        MetaserverHostOverrides {
+            myth2: Some("myserver.local:6321".to_owned()),
+            tfl: Some("[::1]:6322".to_owned()),
+        }
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&profile_path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    app.clear_metaserver_host_override(Game::Myth2);
+    assert!(app.metaserver_host_myth2_input.is_empty());
+    assert!(app.error_notice.is_none());
+    let after_clear = std::fs::read_to_string(&profile_path).expect("read after clear");
+    assert_eq!(
+        read_metaserver_host_overrides(&after_clear),
+        MetaserverHostOverrides {
+            myth2: None,
+            tfl: Some("[::1]:6322".to_owned()),
+        }
+    );
+    assert!(after_clear.contains("password = \"deadbeef0102\""));
+
+    std::fs::write(
+        &profile_path,
+        "[net.metaserver]\nhost_override = \"reloaded.example:6321\"\n",
+    )
+    .expect("overwrite externally");
+    app.reload_metaserver_host_overrides();
+    assert_eq!(app.metaserver_host_myth2_input, "reloaded.example:6321");
+    assert!(app.metaserver_host_tfl_input.is_empty());
+
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+    app.metaserver_host_tfl_input = "bad:0".to_owned();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.render_advanced_tab(ui);
+    });
+    output.textures_delta.clear();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn metaserver_host_override_surfaces_disk_write_errors() {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-metaserver-write-err-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(NET_PROFILE_NAME)).expect("create blocking dir");
+
+    let mut app = LauncherApp::new(dir.clone(), None, None);
+    app.metaserver_host_myth2_input = "myserver.local:6321".to_owned();
+    app.on_metaserver_host_edited(Game::Myth2);
+    assert!(
+        app.error_notice
+            .as_deref()
+            .is_some_and(|msg| msg.contains(NET_PROFILE_NAME))
+    );
+    assert_eq!(app.metaserver_host_saved.myth2, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

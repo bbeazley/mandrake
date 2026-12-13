@@ -359,6 +359,76 @@ impl LauncherApp {
         ui.add_space(12.0);
         Self::section_frame(
             ui,
+            "Metaserver Host Override",
+            Some(
+                "Optional custom metaserver host[:port] stored in net_profile.toml and shared across presets.",
+            ),
+            |ui| {
+                let mut edited_game: Option<Game> = None;
+                let mut cleared_game: Option<Game> = None;
+                egui::Grid::new("metaserver_host_override_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 8.0])
+                    .min_col_width(130.0)
+                    .show(ui, |ui| {
+                        for (game, label, hint, input) in [
+                            (
+                                Game::Myth2,
+                                "Myth II:",
+                                "e.g. myserver.local:6321 (blank = active metaserver plugin)",
+                                &mut self.metaserver_host_myth2_input,
+                            ),
+                            (
+                                Game::Tfl,
+                                "The Fallen Lords:",
+                                "e.g. myserver.local:6321 (blank = game default)",
+                                &mut self.metaserver_host_tfl_input,
+                            ),
+                        ] {
+                            ui.label(RichText::new(label).strong().color(palette.heading_text));
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    let input_w = (ui.available_width() - 68.0).max(160.0);
+                                    let resp = ui.add_sized(
+                                        Vec2::new(input_w, 28.0),
+                                        egui::TextEdit::singleline(input)
+                                            .font(egui::TextStyle::Monospace)
+                                            .hint_text(hint),
+                                    );
+                                    if resp.changed() {
+                                        edited_game = Some(game);
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !input.is_empty(),
+                                            egui::Button::new("Clear")
+                                                .min_size(Vec2::new(56.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        cleared_game = Some(game);
+                                    }
+                                });
+                                if let Err(err) = validate_metaserver_host_override(input) {
+                                    ui.label(
+                                        RichText::new(err).small().color(palette.status_error_text),
+                                    );
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                if let Some(game) = cleared_game {
+                    self.clear_metaserver_host_override(game);
+                } else if let Some(game) = edited_game {
+                    self.on_metaserver_host_edited(game);
+                }
+            },
+        );
+
+        ui.add_space(12.0);
+        Self::section_frame(
+            ui,
             "Updates",
             Some("Check GitHub Releases silently in the background when the launcher opens."),
             |ui| {
@@ -430,6 +500,7 @@ impl LauncherApp {
                             self.sync_folder_input(g);
                         }
                         self.experimental_m3_maps = read_experimental_m3_maps(&self.config_dir);
+                        self.reload_metaserver_host_overrides();
                         self.refresh_m3_in_m2_status();
                         if !self.store.exists(&self.state.preset) {
                             self.select_preset(PresetId::default());

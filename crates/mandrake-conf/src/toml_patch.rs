@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 use crate::DEFAULT_CONF_TOML;
 
 pub const NEW_FILE_HEADER: &str = "# Mandrake settings, merged over the shipped defaults.\n";
+pub const NET_PROFILE_NAME: &str = "net_profile.toml";
+pub const NET_PROFILE_HEADER: &str =
+    "# Multiplayer profile and metaserver credentials, shared across presets.\n";
 
 pub type TablePath<'a> = &'a [&'a str];
 
@@ -530,6 +533,12 @@ pub fn write_replacing(path: &Path, text: &str) -> Result<(), String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub fn write_replacing_private(path: &Path, text: &str) -> Result<(), String> {
+    mandrake_common::desktop::write_replacing_private(path, text)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn set_file_values(
     path: &Path,
     table: TablePath,
@@ -878,6 +887,188 @@ pub fn read_game_paths(
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MetaserverHostOverrides {
+    pub myth2: Option<String>,
+    pub tfl: Option<String>,
+}
+
+const MYTH2_METASERVER_TABLE: TablePath<'static> = &["net", "metaserver"];
+const TFL_METASERVER_TABLE: TablePath<'static> = &["net", "tfl", "metaserver"];
+const HOST_OVERRIDE_KEY: &str = "host_override";
+
+fn validate_port(port_str: &str) -> Result<(), String> {
+    if port_str.is_empty() {
+        return Err("Port number is missing after ':'.".to_owned());
+    }
+    if !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("Invalid port `{port_str}` (expected 1-65535)."));
+    }
+    match port_str.parse::<u16>() {
+        Ok(port) if port != 0 => Ok(()),
+        _ => Err(format!("Port `{port_str}` must be between 1 and 65535.")),
+    }
+}
+
+pub fn validate_metaserver_host_override(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || (c as u32) < 0x20 || c == '\x7f' || c.is_control())
+    {
+        return Err("Host cannot contain spaces or control characters.".to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return Err("Missing closing ']' in bracketed host.".to_owned());
+        };
+        if host.is_empty() {
+            return Err("Host name cannot be empty inside '[]'.".to_owned());
+        }
+        if host.contains('[') {
+            return Err("Unexpected '[' in host name.".to_owned());
+        }
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return Err("Expected ':port' after ']'.".to_owned());
+            };
+            validate_port(port_str)?;
+        }
+        return Ok(Some(trimmed.to_owned()));
+    }
+    if trimmed.contains(['[', ']']) {
+        return Err("Invalid brackets in host name.".to_owned());
+    }
+    if let Some((host, port_str)) = trimmed.split_once(':') {
+        if port_str.contains(':') {
+            if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+                return Ok(Some(trimmed.to_owned()));
+            }
+            return Err(
+                "Invalid host:port (wrap IPv6 addresses in brackets, e.g. [::1]:6321).".to_owned(),
+            );
+        }
+        if host.is_empty() {
+            return Err("Host name cannot be empty before ':'.".to_owned());
+        }
+        validate_port(port_str)?;
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn read_host_override_key_at(
+    doc: &toml_edit::Document<String>,
+    path: TablePath,
+) -> Option<Option<String>> {
+    let s = table_like_at(doc, path)?.get(HOST_OVERRIDE_KEY)?.as_str()?;
+    let trimmed = s.trim();
+    Some((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+}
+
+fn read_metaserver_host_override_keys(
+    text: &str,
+) -> (Option<Option<String>>, Option<Option<String>>) {
+    let Ok(doc) = toml_edit::Document::parse(text.to_owned()) else {
+        return (None, None);
+    };
+    (
+        read_host_override_key_at(&doc, MYTH2_METASERVER_TABLE),
+        read_host_override_key_at(&doc, TFL_METASERVER_TABLE),
+    )
+}
+
+pub fn read_metaserver_host_overrides(text: &str) -> MetaserverHostOverrides {
+    let (myth2, tfl) = read_metaserver_host_override_keys(text);
+    MetaserverHostOverrides {
+        myth2: myth2.flatten(),
+        tfl: tfl.flatten(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_metaserver_host_overrides_from_dir(config_dir: &Path) -> MetaserverHostOverrides {
+    let (profile_myth2, profile_tfl) = std::fs::read_to_string(config_dir.join(NET_PROFILE_NAME))
+        .map(|text| read_metaserver_host_override_keys(&text))
+        .unwrap_or((None, None));
+    let mut myth2 = profile_myth2.clone().flatten();
+    let mut tfl = profile_tfl.clone().flatten();
+    if (profile_myth2.is_none() || profile_tfl.is_none())
+        && let Ok(legacy_text) = std::fs::read_to_string(config_dir.join("mandrake.toml"))
+    {
+        let legacy = read_metaserver_host_overrides(&legacy_text);
+        if profile_myth2.is_none() {
+            myth2 = legacy.myth2;
+        }
+        if profile_tfl.is_none() {
+            tfl = legacy.tfl;
+        }
+    }
+    MetaserverHostOverrides { myth2, tfl }
+}
+
+fn normalize_host_overrides(
+    overrides: &MetaserverHostOverrides,
+) -> Result<MetaserverHostOverrides, String> {
+    let myth2 = match overrides.myth2.as_deref() {
+        Some(raw) => validate_metaserver_host_override(raw)?,
+        None => None,
+    };
+    let tfl = match overrides.tfl.as_deref() {
+        Some(raw) => validate_metaserver_host_override(raw)?,
+        None => None,
+    };
+    Ok(MetaserverHostOverrides { myth2, tfl })
+}
+
+pub fn write_metaserver_host_overrides(
+    text: &str,
+    overrides: &MetaserverHostOverrides,
+) -> Result<String, String> {
+    let normalized = normalize_host_overrides(overrides)?;
+    let out = match normalized.myth2 {
+        Some(val) => with_values(
+            text,
+            MYTH2_METASERVER_TABLE,
+            &[(HOST_OVERRIDE_KEY, Value::Str(val))],
+        )?,
+        None => remove_keys(text, MYTH2_METASERVER_TABLE, &[HOST_OVERRIDE_KEY])?,
+    };
+    match normalized.tfl {
+        Some(val) => with_values(
+            &out,
+            TFL_METASERVER_TABLE,
+            &[(HOST_OVERRIDE_KEY, Value::Str(val))],
+        ),
+        None => remove_keys(&out, TFL_METASERVER_TABLE, &[HOST_OVERRIDE_KEY]),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_metaserver_host_overrides_file(
+    path: &Path,
+    overrides: &MetaserverHostOverrides,
+) -> Result<(), String> {
+    let normalized = normalize_host_overrides(overrides)?;
+    let (text, exists) = match std::fs::read_to_string(path) {
+        Ok(text) => (text, true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if normalized.myth2.is_none() && normalized.tfl.is_none() {
+                return Ok(());
+            }
+            (NET_PROFILE_HEADER.to_owned(), false)
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let next = write_metaserver_host_overrides(&text, &normalized)?;
+    if exists && next == text {
+        return Ok(());
+    }
+    write_replacing_private(path, &next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1099,5 +1290,235 @@ name = \"OldM3\"
                 .and_then(|d| d["net"]["name"].as_str().map(str::to_owned)),
             Some("Filled".to_owned())
         );
+    }
+
+    #[test]
+    fn validate_metaserver_host_override_checks_formats_and_edge_cases() {
+        assert_eq!(validate_metaserver_host_override(""), Ok(None));
+        assert_eq!(validate_metaserver_host_override("   \t  "), Ok(None));
+        assert_eq!(
+            validate_metaserver_host_override("  myserver.local:6321  "),
+            Ok(Some("myserver.local:6321".to_owned()))
+        );
+        assert_eq!(
+            validate_metaserver_host_override("metaserver.example"),
+            Ok(Some("metaserver.example".to_owned()))
+        );
+        assert_eq!(
+            validate_metaserver_host_override("127.0.0.1:6321"),
+            Ok(Some("127.0.0.1:6321".to_owned()))
+        );
+        assert_eq!(
+            validate_metaserver_host_override("[::1]"),
+            Ok(Some("[::1]".to_owned()))
+        );
+        assert_eq!(
+            validate_metaserver_host_override("[::1]:6321"),
+            Ok(Some("[::1]:6321".to_owned()))
+        );
+        assert_eq!(
+            validate_metaserver_host_override("[2001:db8::1]:65535"),
+            Ok(Some("[2001:db8::1]:65535".to_owned()))
+        );
+        assert_eq!(
+            validate_metaserver_host_override("::1"),
+            Ok(Some("::1".to_owned()))
+        );
+
+        for invalid in [
+            "my server.local:6321",
+            "myserver.local\t:6321",
+            "myserver.local\nnext",
+            "myserver.local\x00",
+            "myserver.local\x1f",
+            "myserver.local\x7f",
+            ":6321",
+            "myserver.local:",
+            "myserver.local:0",
+            "myserver.local:65536",
+            "myserver.local:abc",
+            "myserver.local:+6321",
+            "myserver.local:-1",
+            "[]",
+            "[]:6321",
+            "[::1",
+            "::1]",
+            "[::1]extra",
+            "[::1]:",
+            "[::1]:0",
+            "[::1]:70000",
+            "http://myserver.local:6321",
+            "a:b:c",
+        ] {
+            assert!(
+                validate_metaserver_host_override(invalid).is_err(),
+                "expected invalid: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn metaserver_host_overrides_patch_preserves_credentials_and_comments() {
+        let initial = "\
+# Multiplayer profile and metaserver credentials, shared across presets.
+[net]
+name = \"PlayerOne\"
+
+[net.metaserver]
+# Keep Myth II credentials
+login = \"player_one\"
+password = \"deadbeef0102\"
+save_password = true
+host_override = \"old.example:6321\" # keep inline comment
+
+[net.tfl.metaserver]
+login = \"tfl_player\"
+password = \"cafebabe\"
+";
+        let loaded = read_metaserver_host_overrides(initial);
+        assert_eq!(
+            loaded,
+            MetaserverHostOverrides {
+                myth2: Some("old.example:6321".to_owned()),
+                tfl: None,
+            }
+        );
+
+        let updated = write_metaserver_host_overrides(
+            initial,
+            &MetaserverHostOverrides {
+                myth2: Some("myserver.local:6321".to_owned()),
+                tfl: Some("[::1]:6322".to_owned()),
+            },
+        )
+        .expect("update both");
+        assert!(updated.contains("# Keep Myth II credentials"));
+        assert!(updated.contains("login = \"player_one\""));
+        assert!(updated.contains("password = \"deadbeef0102\""));
+        assert!(updated.contains("host_override = \"myserver.local:6321\" # keep inline comment"));
+        assert!(updated.contains("login = \"tfl_player\""));
+        assert!(updated.contains("password = \"cafebabe\""));
+        assert_eq!(
+            read_metaserver_host_overrides(&updated),
+            MetaserverHostOverrides {
+                myth2: Some("myserver.local:6321".to_owned()),
+                tfl: Some("[::1]:6322".to_owned()),
+            }
+        );
+
+        let cleared = write_metaserver_host_overrides(
+            &updated,
+            &MetaserverHostOverrides {
+                myth2: None,
+                tfl: None,
+            },
+        )
+        .expect("clear both");
+        assert!(!cleared.contains("host_override"));
+        assert!(cleared.contains("login = \"player_one\""));
+        assert!(cleared.contains("password = \"deadbeef0102\""));
+        assert!(cleared.contains("login = \"tfl_player\""));
+        assert!(cleared.contains("password = \"cafebabe\""));
+        assert_eq!(
+            read_metaserver_host_overrides(&cleared),
+            MetaserverHostOverrides::default()
+        );
+    }
+
+    #[test]
+    fn metaserver_host_overrides_file_and_legacy_fallback_respect_permissions_and_absent_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "mandrake-conf-metaserver-overrides-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let profile_path = dir.join(NET_PROFILE_NAME);
+        let legacy_path = dir.join("mandrake.toml");
+
+        assert_eq!(
+            read_metaserver_host_overrides_from_dir(&dir),
+            MetaserverHostOverrides::default()
+        );
+
+        write_metaserver_host_overrides_file(&profile_path, &MetaserverHostOverrides::default())
+            .expect("clearing absent file is a no-op");
+        assert!(
+            !profile_path.exists(),
+            "net_profile.toml must not be created when both overrides are None"
+        );
+
+        std::fs::write(
+            &legacy_path,
+            "[net.metaserver]\nhost_override = \"legacy-m2.example:6321\"\n\n[net.tfl.metaserver]\nhost_override = \"legacy-tfl.example:6322\"\n",
+        )
+        .expect("write legacy mandrake.toml");
+        assert_eq!(
+            read_metaserver_host_overrides_from_dir(&dir),
+            MetaserverHostOverrides {
+                myth2: Some("legacy-m2.example:6321".to_owned()),
+                tfl: Some("legacy-tfl.example:6322".to_owned()),
+            }
+        );
+
+        write_metaserver_host_overrides_file(
+            &profile_path,
+            &MetaserverHostOverrides {
+                myth2: Some("myserver.local:6321".to_owned()),
+                tfl: None,
+            },
+        )
+        .expect("write profile");
+        assert!(profile_path.exists());
+        let text = std::fs::read_to_string(&profile_path).expect("read profile");
+        assert!(text.starts_with(NET_PROFILE_HEADER));
+        assert!(text.contains("[net.metaserver]"));
+        assert!(!text.contains("[net.tfl.metaserver]"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&profile_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        assert_eq!(
+            read_metaserver_host_overrides_from_dir(&dir),
+            MetaserverHostOverrides {
+                myth2: Some("myserver.local:6321".to_owned()),
+                tfl: Some("legacy-tfl.example:6322".to_owned()),
+            }
+        );
+
+        std::fs::write(
+            &profile_path,
+            "[net.metaserver]\nhost_override = \"\"\n[net.tfl.metaserver]\nhost_override = \"tfl.example:6321\"\n",
+        )
+        .expect("write explicit empty myth2");
+        assert_eq!(
+            read_metaserver_host_overrides_from_dir(&dir),
+            MetaserverHostOverrides {
+                myth2: None,
+                tfl: Some("tfl.example:6321".to_owned()),
+            }
+        );
+
+        assert!(
+            write_metaserver_host_overrides_file(
+                &profile_path,
+                &MetaserverHostOverrides {
+                    myth2: Some("bad host:0".to_owned()),
+                    tfl: None,
+                },
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

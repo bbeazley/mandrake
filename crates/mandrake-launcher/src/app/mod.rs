@@ -53,6 +53,10 @@ use crate::tfl_sprite_cache::{
     TflCacheJobKind, TflCacheNotice, TflCacheState, TflSpriteCacheManager, format_status_summary,
 };
 use crate::theme::{LauncherPalette, LauncherTheme, dark_visuals, light_visuals};
+use crate::toml_patch::{
+    MetaserverHostOverrides, NET_PROFILE_NAME, read_metaserver_host_overrides_from_dir,
+    validate_metaserver_host_override, write_metaserver_host_overrides_file,
+};
 use crate::updater::{
     CURRENT_VERSION, GITHUB_RELEASES_PAGE_URL, InstallLocation, InstallOutcome, ReleaseInfo,
     ReleaseTarget, check_can_self_update_current, download_verify_and_install,
@@ -280,6 +284,9 @@ pub struct LauncherApp {
     tfl_sprite_cache: TflSpriteCacheManager,
     experimental_m3_maps: bool,
     m3_in_m2_status: M3InM2AssetStatus,
+    metaserver_host_saved: MetaserverHostOverrides,
+    metaserver_host_myth2_input: String,
+    metaserver_host_tfl_input: String,
 
     shipped_per_map_reference: String,
 
@@ -358,6 +365,9 @@ impl LauncherApp {
         let experimental_m3_maps = read_experimental_m3_maps(&config_dir);
         let m3_in_m2_status =
             M3InM2AssetStatus::inspect(&config_dir, folders.effective_dir(Game::Myth3));
+        let metaserver_host_saved = read_metaserver_host_overrides_from_dir(&config_dir);
+        let metaserver_host_myth2_input = metaserver_host_saved.myth2.clone().unwrap_or_default();
+        let metaserver_host_tfl_input = metaserver_host_saved.tfl.clone().unwrap_or_default();
 
         Self {
             config_dir,
@@ -388,6 +398,9 @@ impl LauncherApp {
             tfl_sprite_cache: TflSpriteCacheManager::new(),
             experimental_m3_maps,
             m3_in_m2_status,
+            metaserver_host_saved,
+            metaserver_host_myth2_input,
+            metaserver_host_tfl_input,
             shipped_per_map_reference: shipped_per_map_defaults(),
             modal: None,
             report_modal: None,
