@@ -937,19 +937,24 @@ impl WorldHooks<'_, '_> {
             {
                 point = p;
             }
-            let tobj = &w.monsters[t];
-            if tobj.mode == 4 && t != i {
-                let tf = w
-                    .movers
-                    .get(t)
-                    .and_then(Option::as_ref)
-                    .map(|tm| tm.desired_facing)
-                    .ok_or_else(|| {
-                        Unmodelled::new(
-                            draw_site::ENGAGED_LEG_TARGET_NO_MOVER,
-                            format!("monster {id}: target without a mover"),
-                        )
-                    })?;
+            if w.monsters[t].mode == 4 {
+                let tf = if t == i {
+                    mv.desired_facing
+                } else {
+                    if w.movers.get(t).is_none_or(Option::is_none) {
+                        w.ensure_mover(t)?;
+                    }
+                    w.movers
+                        .get(t)
+                        .and_then(Option::as_ref)
+                        .map(|tm| tm.desired_facing)
+                        .ok_or_else(|| {
+                            Unmodelled::new(
+                                draw_site::ENGAGED_LEG_TARGET_NO_MOVER,
+                                format!("monster {id}: target without a mover"),
+                            )
+                        })?
+                };
                 edx = angular_difference(mv.desired_facing, tf) > 0x3fff;
             }
         }
@@ -1023,5 +1028,39 @@ impl WorldHooks<'_, '_> {
         let m = &mut self.world.monsters[i];
         m.flags = (m.flags & !0x80) | 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engaged_leg_start_self_target_reads_own_desired_facing_without_no_mover() {
+        let mut w = crate::collide::tests::world((10_000, 10_000), (20_000, 20_000));
+        w.monsters[0].mode = 4;
+        w.monsters[0].flags = 0x9;
+        w.combat_mut(0).target = 0;
+        w.movers = vec![None, None];
+        w.active_mover_monster = Some(0);
+        let mut mv = crate::collide::tests::mover((10_000, 10_000), (0, 0));
+        mv.mode = MoveMode::Walking;
+        mv.desired_facing = 0x1234;
+        let (mut rng_state, mut sites) = (mandrake_math::BungieRng::new(1), Default::default());
+        let mut rng = EngineRng {
+            rng: &mut rng_state,
+            sites: &mut sites,
+        };
+        let mut actions = None;
+        let mut host = crate::engine_attack::NoHost;
+        let mut hooks = WorldHooks {
+            world: &mut w,
+            actions: &mut actions,
+            rng: &mut rng,
+            monster: 0,
+            time: 0,
+            host: &mut host,
+        };
+        hooks.engaged_leg_start(&mut mv).unwrap();
     }
 }

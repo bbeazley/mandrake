@@ -1817,15 +1817,33 @@ impl<'r> WorldHooks<'_, 'r> {
         {
             return Ok(());
         }
+        let block = i16::from_le_bytes([tdef.ai.byte_198, tdef.ai.byte_199]);
+        let extra = block_warning_bonus(block, tdef.ai.raw.get(0x4d).copied().unwrap_or(0));
+        if t == i {
+            return if mv.pose_timer > 9 {
+                Ok(())
+            } else {
+                mv.pose_timer = mv.pose_timer.wrapping_add(0x1e).wrapping_add(extra);
+                mv.set_mode(
+                    MoveMode::Blocking,
+                    ModeState::Value((ticks + 4) as i8),
+                    self,
+                )
+            };
+        }
         let tid = w.monsters[t].identifier;
+        if w.movers.get(t).is_none_or(Option::is_none) {
+            w.ensure_mover(t)?;
+        }
+        let seq_before = w.monster_creation_seq(t);
         let Some(mut tmv) = w.movers.get_mut(t).and_then(Option::take) else {
             return Err(Unmodelled::new(
                 draw_site::BLOCK_WARNING_NO_MOVER,
                 format!("monster {id}: the block warning to {tid} without its mover"),
             ));
         };
-        let block = i16::from_le_bytes([tdef.ai.byte_198, tdef.ai.byte_199]);
-        let extra = block_warning_bonus(block, tdef.ai.raw.get(0x4d).copied().unwrap_or(0));
+        let prev_active = self.world.active_mover_monster;
+        self.world.active_mover_monster = Some(t);
         let r = if tmv.pose_timer > 9 {
             Ok(())
         } else {
@@ -1837,7 +1855,16 @@ impl<'r> WorldHooks<'_, 'r> {
                 &mut h,
             )
         };
-        self.world.movers[t] = Some(tmv);
+        self.world.active_mover_monster = prev_active;
+        if self
+            .world
+            .monsters
+            .get(t)
+            .is_some_and(|m| m.identifier != 0)
+            && self.world.monster_creation_seq(t) == seq_before
+        {
+            self.world.movers[t] = Some(tmv);
+        }
         r
     }
 
@@ -2176,5 +2203,46 @@ mod tests {
         assert_eq!(r.unwrap(), (true, 0, 0));
         assert_eq!(log.len(), 1);
         assert_eq!((log[0].from, log[0].to, log[0].flag), (kp, q, false));
+    }
+
+    #[test]
+    fn self_attack_does_not_hit_block_warning_no_mover() {
+        let mut w = crate::collide::tests::world((10_000, 10_000), (20_000, 20_000));
+        let col = w.monsters[0].object.collection;
+        let hdr = mandrake_tag::SequenceHeader {
+            number_of_views: 1,
+            frames_per_view: 4,
+            ticks_per_frame: 2,
+            key_frame: 2,
+            loop_frame: 0,
+            ..Default::default()
+        };
+        w.collections.insert(col, vec![hdr]);
+        w.monster_definitions[0].ai.block_sequence = 0;
+        let mut raw_proj = [0u8; 256];
+        raw_proj[0..4].copy_from_slice(&0x2000u32.to_be_bytes());
+        let p =
+            mandrake_tag::projectile::ProjectileDefinition::from_bytes(BOLT, &raw_proj).unwrap();
+        let flight = crate::projectiles::FlightDefinition::new(
+            &p,
+            mandrake_tag::object::ObjectPhysics::default(),
+            Default::default(),
+        );
+        w.catalog.flights.insert(BOLT, std::sync::Arc::new(flight));
+        let mut raw_atk = [0u8; 0x40];
+        raw_atk[0x08..0x0c].copy_from_slice(&BOLT.0);
+        w.monster_definitions[0].ai.attacks =
+            vec![crate::attack_ai::AttackDefinition::at(&raw_atk, 0)];
+        w.monsters[0].mode = 6;
+        w.monsters[0].anim_state = 0;
+        w.monsters[0].flags = 0x8;
+        w.combat_mut(0).target = 0;
+        w.movers = vec![None, None];
+        w.active_mover_monster = Some(0);
+        let mut mv = crate::collide::tests::mover((10_000, 10_000), (0, 0));
+        mv.mode = crate::engine_move::MoveMode::Holding;
+
+        with_hooks(&mut w, |h| h.aim_done(&mut mv)).unwrap();
+        assert_eq!(w.monsters[0].mode, 8);
     }
 }
