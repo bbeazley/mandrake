@@ -101,21 +101,30 @@ pub(super) fn process_login_packet(
                 return false;
             };
 
+            let client_version_build = MetaserverPlayerData::read(&login_player_data)
+                .ok()
+                .map(|pd| (pd.version, pd.build));
             outbox.send(&MetaserverPacket::VersionCheckRequest);
             *stage = LoginStage::AwaitVersion {
                 user_id,
                 username: canonical_name,
                 order_id,
                 is_guest: false,
+                client_version_build,
             };
             true
         }
-        MetaserverPacket::VersionControl { .. } => {
+        MetaserverPacket::VersionControl {
+            game_version,
+            build_number,
+            ..
+        } => {
             let LoginStage::AwaitVersion {
                 user_id,
                 username,
                 order_id,
                 is_guest,
+                client_version_build,
             } = std::mem::replace(stage, LoginStage::Done)
             else {
                 return false;
@@ -132,7 +141,15 @@ pub(super) fn process_login_packet(
                     tok
                 };
                 let canonical = if !is_guest && let Some(acc) = st.accounts_by_id.get(&user_id) {
-                    let raw = acc.player_data.to_bytes();
+                    let mut pd = acc.player_data.clone();
+                    if let Some((ver, bld)) = client_version_build {
+                        pd.version = ver;
+                        pd.build = bld;
+                    } else if game_version != 0 {
+                        pd.version = game_version as u16;
+                        pd.build = build_number as u16;
+                    }
+                    let raw = pd.to_bytes();
                     let aux = st.canonical_aux_for_account(acc, -1, raw.len());
                     Some(MetaserverPacket::SetPlayerDataFromServer { aux, data: raw })
                 } else {
@@ -198,6 +215,7 @@ fn handle_login_request(
             },
             order_id: 0,
             is_guest: true,
+            client_version_build: None,
         };
         return true;
     }

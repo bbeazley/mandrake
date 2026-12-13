@@ -1,15 +1,15 @@
 # Dedicated server, metaserver & WebSocket proxy (mandrake-server, docker/)
 
 The `mandrake-server` crate provides the headless dedicated server for Myth II 1.8.5, TFL 1.5, and
-Myth III 1.3.1 network games (with optional Myth II metaserver auto-registration), a standalone
-Myth II / TFL metaserver (`mandrake-metaserver`), a WebSocket proxy and web site
-(`mandrake-ws-proxy`, including an allowlist-only WebSocket metaserver bridge), and the `docker/`
-folder that packages the server and web client as one container. This file covers the server's game
-loop, its config file, who starts a game (the owner, or the autohost rule), dedicated-host
-metaserver auto-registration, the standalone metaserver, the proxy and the site, and how to build
-and run the container. The network and metaserver protocols are in [networking.md](networking.md);
-the web client the site serves is in [web.md](web.md); the client's own settings files are in
-[configuration.md](configuration.md).
+Myth III 1.3.1 network games (with optional Myth II and Myth III metaserver auto-registration), a
+standalone Myth II / TFL / Myth III metaserver (`mandrake-metaserver`), a WebSocket proxy and web
+site (`mandrake-ws-proxy`, including an allowlist-only WebSocket metaserver bridge), and the
+`docker/` folder that packages the server and web client as one container. This file covers the
+server's game loop, its config file, who starts a game (the owner, or the autohost rule),
+dedicated-host metaserver auto-registration, the standalone metaserver, the proxy and the site, and
+how to build and run the container. The network and metaserver protocols are in
+[networking.md](networking.md); the web client the site serves is in [web.md](web.md); the client's
+own settings files are in [configuration.md](configuration.md).
 
 ## What the server is
 
@@ -28,8 +28,8 @@ host with **"Server is Observer"** on:
 - it logs everything to stdout (`tracing`, filtered by `RUST_LOG`, `info` by default).
 
 The binaries: `mandrake-server` (the dedicated game server), `mandrake-metaserver` (the standalone
-Myth II / TFL metaserver), `mandrake-ws-proxy` (the WebSocket proxy, metaserver bridge, and web
-site), and `mandrake-ws-tunnel` (a test aid). Module map:
+Myth II / TFL / Myth III metaserver), `mandrake-ws-proxy` (the WebSocket proxy, metaserver bridge,
+and web site), and `mandrake-ws-tunnel` (a test aid). Module map:
 
 | Module | What |
 |-|-|
@@ -38,7 +38,7 @@ site), and `mandrake-ws-tunnel` (a test aid). Module map:
 | `mandrake_server::tfl_game` | TFL dedicated-server map checks, films, and campaign progression |
 | `mandrake_server::m3_game` | Myth III dedicated-server map checks, films, and `M3Sim` match hosting |
 | `mandrake_server::match_loop` | shared headless lockstep match runner reused across Myth II, TFL, and Myth III |
-| `mandrake_server::metaserver_host` | dedicated-host Myth II metaserver auto-registration (`DedicatedMetaserver`), reverse-connect proxy dialing, scoring, and film uploads |
+| `mandrake_server::metaserver_host` | dedicated-host Myth II and Myth III metaserver auto-registration (`DedicatedMetaserver`), reverse-connect proxy dialing, scoring, and Myth II film uploads |
 | `mandrake_server::metaserver` | standalone metaserver (`MetaserverHandle`, `MetaserverConfig`, `state`, `handlers`, `commands`, `scoring`, `transport`) |
 | `mandrake_server::owner` | the game's owner (our first client) and its requests (`Owner`, `Policy`) |
 | `mandrake_server::autohost` | the original autohost start rule, for a lobby with no owner |
@@ -89,7 +89,7 @@ config file's folder.
 | `[game] max_players` | | at most this many players; also the cap on the owner's choice |
 | `[game] cooperative` | | true/false: game option 0x80 |
 | `[game] password` | `""` | the game's password |
-| `[metaserver]` | none | Myth II only (`MetaserverHostConfig`): `host`, `port` (default `6321`), `login`, `password`, `room_id`, `advertised_port`, `allow_private_proxy_connect` (default `false`) |
+| `[metaserver]` | none | Myth II and Myth III (`MetaserverHostConfig`): `host`, `port` (default `6321`), `login`, `password`, `room_id`, `advertised_port`, `allow_private_proxy_connect` (default `false`) |
 
 `Config::description` builds the first lobby's description: the base (the description file's,
 or a new host's from `mandrake_session::net::host_description`), then the `[game]` keys over it, the
@@ -222,13 +222,15 @@ every out-of-sync report of the server's sim, and each game's summary.
 
 ## Dedicated-host metaserver auto-registration (`mandrake_server::metaserver_host`)
 
-When `[metaserver]` is configured on a Myth II `mandrake-server` instance, `DedicatedMetaserver`
-automatically logs into the configured metaserver, joins `room_id`, advertises the live lobby
-(`build_hosted_game_blob`), updates player counts and in-progress flags as matches start and end,
-reports team rosters (`game_player_teams_from_sim`), submits post-game scores
-(`game_score_from_sim`, built on `mandrake_session::metaserver_scoring`), streams recorded films,
-and reconnects with exponential backoff (`INITIAL_RECONNECT_BACKOFF` 2 s up to
-`MAX_RECONNECT_BACKOFF` 60 s, `next_backoff`).
+When `[metaserver]` is configured on a Myth II or Myth III `mandrake-server` instance,
+`DedicatedMetaserver` automatically logs into the configured metaserver using the matching game
+identity (`MYTH2` or `MYTH3`), joins `room_id`, opens the host listener in metaserver mode
+(no-greeting handshake with `on_metaserver = true`), advertises the live lobby
+(`build_hosted_game_blob_for_kind`), updates player counts and in-progress flags as matches start
+and end, reports team rosters (`game_player_teams_from_sim` / `game_player_teams_from_m3_sim`),
+submits post-game scores (`game_score_from_sim` / `game_score_from_m3_sim`), streams recorded
+`.m2rec` films for Myth II rooms, and reconnects with exponential backoff
+(`INITIAL_RECONNECT_BACKOFF` 2 s up to `MAX_RECONNECT_BACKOFF` 60 s, `next_backoff`).
 
 Reverse-connect proxy requests from the metaserver (`HostProxyConnect`) are bounded to
 `MAX_PENDING_PROXY_DIALS` (8) concurrent outbound dials and checked against
@@ -238,8 +240,10 @@ to the host via `Endpoint::accept_outbound_peer`.
 
 ## Standalone metaserver (`mandrake-metaserver`, `mandrake_server::metaserver`)
 
-`mandrake-metaserver` runs a self-hosted Myth II / TFL metaserver (login listener on port `6321` by
-default plus one TCP listener per configured room):
+`mandrake-metaserver` runs a self-hosted Myth II / TFL / Myth III metaserver (login listener on
+port `6321` by default plus one TCP listener per configured room). Myth II (`MYTH2`), TFL
+(`MYTH1`), and Myth III (`MYTH3`) clients share the same wire framing and login/room lifecycle
+while keeping their advertised game blobs separated by gameplay version:
 
 ```
 mandrake-metaserver [CONFIG.toml] [--bind ADDR] [--login-port PORT] [--advertised-host IP] [--recordings-dir DIR] [--no-guests]

@@ -222,7 +222,7 @@ impl Server {
         let metaserver = config
             .metaserver
             .clone()
-            .map(|meta_cfg| DedicatedMetaserver::new(meta_cfg, &config.name));
+            .map(|meta_cfg| DedicatedMetaserver::new(meta_cfg, &config.name, config.kind));
         Ok(Server {
             config,
             game_dir,
@@ -261,8 +261,15 @@ impl Server {
         let name = self.config.name.as_bytes();
         let mut player = PlayerData::new(name, name, COLORS);
         player.field_22 = mandrake_net::ours::SERVER_MARK;
-        if self.config.kind == GameKind::Tfl {
-            player.version = mandrake_net::player_data::TFL_PLAYER_VERSION;
+        match self.config.kind {
+            GameKind::Tfl => {
+                player.version = mandrake_net::player_data::TFL_PLAYER_VERSION;
+            }
+            GameKind::Myth3 => {
+                player.version = mandrake_net::player_data::M3_PLAYER_VERSION;
+                player.build = mandrake_net::player_data::M3_BUILD_NUMBER;
+            }
+            GameKind::Myth2 => {}
         }
         if let Some(meta) = &self.metaserver {
             player.metaserver = 1;
@@ -291,9 +298,9 @@ impl Server {
         let mode = if self.config.kind == GameKind::Tfl {
             HostMode::tfl(self.config.tfl_wire)
         } else if self.metaserver.is_some() {
-            HostMode::METASERVER
+            HostMode::METASERVER.with_kind(self.config.kind)
         } else {
-            HostMode::LAN
+            HostMode::LAN.with_kind(self.config.kind)
         };
         let mut endpoint = Endpoint::host_at_with_mode(addr, self.options(), mode, 0)
             .map_err(|e| anyhow!("listening on {addr}: {e}"))?;
@@ -353,8 +360,23 @@ impl Server {
                     }
                 }
                 LobbyEnd::StartM3(game) => {
+                    let start_policy = self.policy();
+                    let lobby_players: Vec<PlayerData> = endpoint
+                        .as_host()
+                        .expect("a host")
+                        .topology()
+                        .joined()
+                        .map(|p| p.data.clone())
+                        .collect();
+                    if let Some(meta) = &mut self.metaserver {
+                        let host = endpoint.as_host().expect("a host");
+                        let (desc, locked) = metaserver_game_snapshot(host, &owner, &start_policy);
+                        let player_ids = metaserver_player_ids(host);
+                        meta.on_game_start(desc, locked, player_ids);
+                    }
                     self.games += 1;
-                    let (result, next) = self.play_m3(endpoint, clock, *game, &mut owner)?;
+                    let (result, next) =
+                        self.play_m3(endpoint, clock, *game, lobby_players, &mut owner)?;
                     hosted.games.push(result);
                     match next {
                         Next::Lobby {
@@ -362,6 +384,15 @@ impl Server {
                             vets: v,
                             start_now: now,
                         } => {
+                            let lobby_policy = self.policy();
+                            if let Some(meta) = &mut self.metaserver {
+                                let (desc, locked) = metaserver_game_snapshot(
+                                    e.as_host().expect("a host"),
+                                    &owner,
+                                    &lobby_policy,
+                                );
+                                meta.on_return_to_lobby(desc, locked);
+                            }
                             endpoint = e;
                             carry = LobbyCarry {
                                 vets: Some(v),
@@ -369,7 +400,12 @@ impl Server {
                             };
                             continue;
                         }
-                        Next::Leave => return Ok(hosted),
+                        Next::Leave => {
+                            if let Some(meta) = &mut self.metaserver {
+                                meta.on_lobby_close();
+                            }
+                            return Ok(hosted);
+                        }
                     }
                 }
                 LobbyEnd::TimedOut => {

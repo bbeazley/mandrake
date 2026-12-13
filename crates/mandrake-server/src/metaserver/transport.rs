@@ -194,6 +194,7 @@ pub(super) enum LoginStage {
         username: String,
         order_id: u16,
         is_guest: bool,
+        client_version_build: Option<(u16, u16)>,
     },
     Done,
 }

@@ -276,8 +276,8 @@ impl Config {
             }
         };
         ensure!(
-            kind == GameKind::Myth2 || metaserver.is_none(),
-            "[metaserver] is only supported for Myth II (game_kind = \"myth2\")"
+            matches!(kind, GameKind::Myth2 | GameKind::Myth3) || metaserver.is_none(),
+            "[metaserver] is only supported for Myth II (game_kind = \"myth2\") and Myth III (game_kind = \"myth3\")"
         );
         root.finish("")?;
         Ok(Config {
@@ -966,5 +966,22 @@ mod tests {
             )
             .is_err()
         );
+        let with_meta = Config::parse(
+            "game_kind = \"myth3\"\ndata_dir = \"/data/myth3\"\nname = \"M3 Meta\"\n\
+             [metaserver]\nhost = \"127.0.0.1:6321\"\nlogin = \"m3host\"\n\
+             password = \"secret\"\nroom_id = 2\nadvertised_port = 3555\n\
+             allow_private_proxy_connect = true\n",
+            Path::new("."),
+        )
+        .unwrap();
+        assert_eq!(with_meta.kind, GameKind::Myth3);
+        let meta = with_meta.metaserver.as_ref().unwrap();
+        assert_eq!(meta.host, "127.0.0.1");
+        assert_eq!(meta.port, 6321);
+        assert_eq!(meta.login, "m3host");
+        assert_eq!(meta.password, "secret");
+        assert_eq!(meta.room_id, 2);
+        assert_eq!(meta.advertised_port, Some(3555));
+        assert!(meta.allow_private_proxy_connect);
     }
 }
