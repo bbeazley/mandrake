@@ -1749,7 +1749,11 @@ impl<'r> WorldHooks<'_, 'r> {
                     self.world.set_monster_holding_mode(i, self.rng, 0)?;
                 }
             }
-            self.world.carried_launched_finish(i, self.rng)?;
+            if self.world.monster_creation_seq(i) == seq_before {
+                self.with_mover_in_world(mv, |w, rng| w.carried_launched_finish(i, rng))?;
+            } else {
+                self.world.carried_launched_finish(i, self.rng)?;
+            }
         }
         let c = self.world.combat_mut(i);
         if atk.flags & 0x10 != 0 {

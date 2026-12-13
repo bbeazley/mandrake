@@ -10,6 +10,40 @@ pub(crate) struct WorldHooks<'a, 'r> {
 }
 
 impl WorldHooks<'_, '_> {
+    pub(crate) fn with_mover_in_world<R>(
+        &mut self,
+        mv: &mut EngineMover,
+        f: impl FnOnce(&mut EngineWorld, &mut EngineRng) -> R,
+    ) -> R {
+        let i = self.monster;
+        let seq_before = self.world.monster_creation_seq(i);
+        let installed = self
+            .world
+            .monsters
+            .get(i)
+            .is_some_and(|m| m.identifier != 0)
+            && self.world.movers.get(i).is_none_or(Option::is_none);
+        if installed {
+            if self.world.movers.len() <= i {
+                self.world.movers.resize_with(i + 1, || None);
+            }
+            self.world.movers[i] = Some(mv.clone());
+        }
+        let r = f(self.world, self.rng);
+        if installed
+            && self
+                .world
+                .monsters
+                .get(i)
+                .is_some_and(|m| m.identifier != 0)
+            && self.world.monster_creation_seq(i) == seq_before
+            && let Some(updated) = self.world.movers.get_mut(i).and_then(Option::take)
+        {
+            *mv = updated;
+        }
+        r
+    }
+
     pub(super) fn general_attack(&mut self, mv: &mut EngineMover) -> Result<(), Unmodelled> {
         let i = self.monster;
         self.world.monsters[i].flags |= 0x80_0000;
@@ -809,7 +843,9 @@ impl WorldHooks<'_, '_> {
             let object = self.world.combat(i).pick_up;
             if let Some(point) = self.world.pick_up_point(object.0, object.1)
                 && crate::engine_move::distance2d(point.0 - mv.x, point.1 - mv.y) < 0x101
-                && self.world.give_object_at(i, object.0, object.1, self.rng)? != 0
+                && self.with_mover_in_world(mv, |w, rng| {
+                    w.give_object_at(i, object.0, object.1, rng)
+                })? != 0
                 && self.world.monsters[i].flags & 2 != 0
                 && mv.action != -1
             {

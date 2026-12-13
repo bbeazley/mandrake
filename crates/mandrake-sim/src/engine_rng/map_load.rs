@@ -1957,6 +1957,9 @@ impl MarkerContext<'_> {
         };
         world.morphed_units.remove(&index);
         world.ambient_local_groups.remove(&index);
+        if let Some(slot) = world.movers.get_mut(index) {
+            *slot = None;
+        }
         match world.monsters.get_mut(index) {
             Some(slot) => *slot = monster,
             None => world.monsters.push(monster),
