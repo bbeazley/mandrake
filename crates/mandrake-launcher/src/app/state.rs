@@ -516,13 +516,14 @@ impl LauncherApp {
         self.metaserver_host_myth2_input =
             self.metaserver_host_saved.myth2.clone().unwrap_or_default();
         self.metaserver_host_tfl_input = self.metaserver_host_saved.tfl.clone().unwrap_or_default();
+        self.metaserver_host_m3_input = self.metaserver_host_saved.m3.clone().unwrap_or_default();
     }
 
     pub(super) fn on_metaserver_host_edited(&mut self, game: Game) {
         let raw = match game {
             Game::Myth2 => self.metaserver_host_myth2_input.as_str(),
             Game::Tfl => self.metaserver_host_tfl_input.as_str(),
-            Game::Myth3 => return,
+            Game::Myth3 => self.metaserver_host_m3_input.as_str(),
         };
         let Ok(parsed) = validate_metaserver_host_override(raw) else {
             return;
@@ -531,7 +532,7 @@ impl LauncherApp {
         match game {
             Game::Myth2 => next.myth2 = parsed,
             Game::Tfl => next.tfl = parsed,
-            Game::Myth3 => return,
+            Game::Myth3 => next.m3 = parsed,
         }
         let path = self.config_dir.join(NET_PROFILE_NAME);
         match write_metaserver_host_overrides_file(&path, &next) {
@@ -549,7 +550,7 @@ impl LauncherApp {
         match game {
             Game::Myth2 => self.metaserver_host_myth2_input.clear(),
             Game::Tfl => self.metaserver_host_tfl_input.clear(),
-            Game::Myth3 => return,
+            Game::Myth3 => self.metaserver_host_m3_input.clear(),
         }
         self.on_metaserver_host_edited(game);
     }

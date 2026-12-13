@@ -287,6 +287,7 @@ pub struct LauncherApp {
     metaserver_host_saved: MetaserverHostOverrides,
     metaserver_host_myth2_input: String,
     metaserver_host_tfl_input: String,
+    metaserver_host_m3_input: String,
 
     shipped_per_map_reference: String,
 
@@ -368,6 +369,7 @@ impl LauncherApp {
         let metaserver_host_saved = read_metaserver_host_overrides_from_dir(&config_dir);
         let metaserver_host_myth2_input = metaserver_host_saved.myth2.clone().unwrap_or_default();
         let metaserver_host_tfl_input = metaserver_host_saved.tfl.clone().unwrap_or_default();
+        let metaserver_host_m3_input = metaserver_host_saved.m3.clone().unwrap_or_default();
 
         Self {
             config_dir,
@@ -401,6 +403,7 @@ impl LauncherApp {
             metaserver_host_saved,
             metaserver_host_myth2_input,
             metaserver_host_tfl_input,
+            metaserver_host_m3_input,
             shipped_per_map_reference: shipped_per_map_defaults(),
             modal: None,
             report_modal: None,

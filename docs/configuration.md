@@ -14,7 +14,7 @@ bad value or an unknown key is logged as a warning and skipped. It is never fata
 | `[game]` | default game (`soulblighter`/`tfl`/`myth3`) and data folders (`myth2_data`, `tfl_data`, `myth3_data`) | `conf::parse_game` (`GameTable`) | at the start |
 | `[display]` (+ `[display.tfl]`, `[display.m3]`) | loose settings and the command-line settings of a setup | `settings`, `conf::parse_args` (`mandrake_conf::preset_flags`, `m3_display_preset_flags`) | at the start |
 | `[experimental]` | opt-in experimental flags (all `false` by default) | `mandrake_conf::read_experimental_config` | at the start |
-| `[net]` (+ `[net.metaserver]`, `[net.tfl]`, `[net.tfl.metaserver]`) | multiplayer player identity and Myth II / TFL metaserver settings (persisted in `net_profile.toml`, with legacy `mandrake.toml` fallback) | `settings::load_net_settings_from_profile`, `load_metaserver_settings`, `load_tfl_metaserver_settings` | at the start |
+| `[net]` (+ `[net.metaserver]`, `[net.tfl]`, `[net.tfl.metaserver]`, `[net.m3]`, `[net.m3.metaserver]`) | multiplayer player identity and Myth II / TFL / Myth III metaserver settings (persisted in `net_profile.toml`, with legacy `mandrake.toml` fallback) | `settings::load_net_settings_from_profile`, `load_metaserver_settings`, `load_tfl_metaserver_settings` | at the start |
 | `[sound]` | master volume, 3D spatial sound, and EAX reverb mode | `settings`, `conf::parse_args` (`mandrake_conf::sound_preset_flags`) | at the start |
 | `[interface]` | windows, menus, cutscenes, TFL status bar and selection | `interface_config::load` | at the start |
 | `[controls]` (+ `controls.left_handed.toml`) | Myth II's key bindings and mouse options (`mandrake_conf::controls`) | `controls::load` | at the start |
@@ -44,7 +44,7 @@ it stands, so the player's comments and order survive: `[interface]` `control_ba
 `[display]` `ui_zoom` (Ctrl +/-, also keeping an existing `[display]` `ui_scale` value in sync so it
 does not override the new zoom on the next launch, without inserting `ui_scale` if absent), and
 `[display]` `night_brightness` (`[` / `]` hotkeys). Multiplayer identity and metaserver settings
-(`[net]`, `[net.metaserver]`, `[net.tfl]`, `[net.tfl.metaserver]`) are persisted separately in
+(`[net]`, `[net.metaserver]`, `[net.tfl]`, `[net.tfl.metaserver]`, `[net.m3]`, `[net.m3.metaserver]`) are persisted separately in
 `net_profile.toml` beside the active config file (`settings::user_net_profile_path`) so switching
 between graphics presets (`mandrake.toml`, `mandrake.original.toml`, etc.) keeps the player's
 multiplayer profile intact. On Unix, `net_profile.toml` is written atomically with mode `0600`
@@ -445,11 +445,11 @@ write inside the game directory.
 | `plugin_download_max_mb` | Largest plugin download, MB (default 512) | none |
 | `mandrake_conf::PRESET_KEYS` | All 19 `[display]` preset keys mapped to CLI flags (`ui_filter`, `ui_scale`, `resolution_scale`, `sprite_filter`, `sampling`, `lighting`, `night_brightness`, `fog`, `detail_shadows`, `water`, `water_maps`, `fire`, `detail_textures`, `hd_sprites`, `enhancement_packs`, `vsync`, `ten_bit`, `hdr`, `fps_cap`), plus `SOUND_PRESET_KEYS` and `M3_DISPLAY_PRESET_KEYS` | the flag of that name |
 | `[experimental]` `m3_maps_in_myth2` | Off-by-default experimental option (`false`) enabling Myth III multiplayer maps inside Myth II (Mandrake-to-Mandrake only) | `--experimental-m3-maps` |
-| `[net]` `name`, `team`, `address`, `port`, `icon`, `colors` | The player's network identity (and `[net.tfl]` for TFL): name and team (Latin-1, up to 31 bytes), last address and port, icon number, eight colour numbers. Stored in `net_profile.toml` (`settings::save_net_settings_to_profile`) | `--net-name` |
-| `[net.metaserver]` / `[net.tfl.metaserver]` | Myth II and TFL metaserver settings stored in `net_profile.toml` (`settings::load_metaserver_settings` / `load_tfl_metaserver_settings`): `plugin` (type-7 metaserver plugin name), `login`, `save_password`, `password` (hex-encoded saved password when `save_password = true`, redacted in `Debug` output), `update_appearance`, `last_room`, `host_override` (also editable in `mandrake-launcher` under the Advanced tab) | `--metaserver-plugin`, `--metaserver-host` |
+| `[net]` `name`, `team`, `address`, `port`, `icon`, `colors` | The player's network identity (and `[net.tfl]` for TFL, `[net.m3]` for Myth III): name and team (Latin-1, up to 31 bytes), last address and port, icon number, eight colour numbers. Stored in `net_profile.toml` (`settings::save_net_settings_to_profile`) | `--net-name` |
+| `[net.metaserver]` / `[net.tfl.metaserver]` / `[net.m3.metaserver]` | Myth II, TFL, and Myth III metaserver settings stored in `net_profile.toml` (`settings::load_metaserver_settings` / `load_tfl_metaserver_settings`, plus `mandrake_conf::read_metaserver_host_overrides_from_dir`): `plugin` (Myth II type-7 metaserver plugin name), `login`, `save_password`, `password` (hex-encoded saved password when `save_password = true`, redacted in `Debug` output), `update_appearance`, `last_room`, `host_override` (also editable in `mandrake-launcher` under the Advanced tab) | `--metaserver-plugin`, `--metaserver-host` |
 
 **Persistent multiplayer profile (`net_profile.toml`) & first-run import.** Multiplayer tables
-(`[net]`, `[net.metaserver]`, `[net.tfl]`, `[net.tfl.metaserver]`) are resolved in order:
+(`[net]`, `[net.metaserver]`, `[net.tfl]`, `[net.tfl.metaserver]`, `[net.m3]`, `[net.m3.metaserver]`) are resolved in order:
 `net_profile.toml` beside the active config file, then legacy tables in `mandrake.toml` (migrated
 into `net_profile.toml` by `settings::migrate_legacy_net_profile_files`), then read-only first-run
 import from Myth II's `preferences/networking`, `preferences/metaserver plugin`, and
