@@ -302,3 +302,152 @@ fn decode_parameter_values_le(kind: i16, bytes: &[u8]) -> Vec<i32> {
             .collect(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BungieRng;
+    use crate::engine_rng::{EngineRng, EngineWorld, SiteCounts};
+    use mandrake_common::FourCC;
+    use mandrake_tag::{MapActionRecord, MeshMapActions};
+
+    fn param(name: &[u8; 4], kind: i16, values: &[i32]) -> MapActionParameter {
+        MapActionParameter {
+            kind,
+            count: values.len() as i16,
+            name: FourCC(*name),
+            values: values.to_vec(),
+        }
+    }
+
+    fn action(
+        identifier: u16,
+        tag: &[u8; 4],
+        parameters: Vec<MapActionParameter>,
+    ) -> MapActionRecord {
+        MapActionRecord {
+            identifier,
+            kind: 0,
+            tag: u32::from_be_bytes(*tag),
+            flags: 0,
+            delay: 0,
+            delay_range: 0,
+            field_1c: 0,
+            time: 0,
+            param_offset: 0,
+            param_size: 0,
+            parameters,
+        }
+    }
+
+    #[test]
+    fn papp_pdel_flag_cycle_never_hits_stale_append_across_repetitions() {
+        let mut world = EngineWorld::default();
+        world.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+        let target_id = 100i32;
+        let mut actions = MapActions::from_mesh(&MeshMapActions {
+            actions: vec![
+                action(
+                    target_id as u16,
+                    b"ctrl",
+                    vec![
+                        param(b"name", 1, &[b'v' as i32, 0]),
+                        param(b"tain", 0, &[1]),
+                    ],
+                ),
+                action(
+                    101,
+                    b"mung",
+                    vec![
+                        param(b"papp", TYPE_ACTIONS, &[target_id]),
+                        param(b"onii", 0, &[1]),
+                        param(b"papp", TYPE_ACTIONS, &[target_id]),
+                        param(b"tran", 0, &[1]),
+                    ],
+                ),
+                action(
+                    102,
+                    b"mung",
+                    vec![
+                        param(b"pdel", TYPE_ACTIONS, &[target_id]),
+                        param(b"onii", 0, &[1]),
+                        param(b"pdel", TYPE_ACTIONS, &[target_id]),
+                        param(b"tran", 0, &[1]),
+                    ],
+                ),
+                action(
+                    103,
+                    b"mung",
+                    vec![
+                        param(b"pdel", TYPE_ACTIONS, &[target_id]),
+                        param(b"tain", 0, &[1]),
+                        param(b"papp", TYPE_ACTIONS, &[target_id]),
+                        param(b"moen", 0, &[1]),
+                    ],
+                ),
+                action(
+                    104,
+                    b"mung",
+                    vec![
+                        param(b"pdel", TYPE_ACTIONS, &[target_id]),
+                        param(b"moen", 0, &[1]),
+                        param(b"papp", TYPE_ACTIONS, &[target_id]),
+                        param(b"tain", 0, &[1]),
+                    ],
+                ),
+            ],
+            param_buffer_le: Vec::new(),
+        });
+
+        let (mut rng, mut sites) = (BungieRng::new(1), SiteCounts::default());
+        let mut engine_rng = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        let mut ctx = MapActionContext {
+            world: &mut world,
+            rng: &mut engine_rng,
+            time: 0,
+        };
+
+        for _ in 0..8 {
+            actions.munger(1, &mut ctx).unwrap();
+            assert!(
+                actions.actions[0]
+                    .parameters
+                    .iter()
+                    .any(|p| p.name == FourCC(*b"onii") && p.values == [1])
+            );
+            assert!(
+                actions.actions[0]
+                    .parameters
+                    .iter()
+                    .any(|p| p.name == FourCC(*b"tran") && p.values == [1])
+            );
+
+            actions.munger(2, &mut ctx).unwrap();
+            assert!(
+                !actions.actions[0]
+                    .parameters
+                    .iter()
+                    .any(|p| p.name == FourCC(*b"onii") || p.name == FourCC(*b"tran"))
+            );
+
+            actions.munger(3, &mut ctx).unwrap();
+            assert!(
+                actions.actions[0]
+                    .parameters
+                    .iter()
+                    .any(|p| p.name == FourCC(*b"moen") && p.values == [1])
+            );
+
+            actions.munger(4, &mut ctx).unwrap();
+            assert!(
+                actions.actions[0]
+                    .parameters
+                    .iter()
+                    .any(|p| p.name == FourCC(*b"tain") && p.values == [1])
+            );
+        }
+    }
+}

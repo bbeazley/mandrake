@@ -48,6 +48,10 @@ impl Artifact<'_> {
         tag_ref(self.0, 0x98)
     }
 
+    fn becomes_index(&self) -> i16 {
+        be_i16(self.0, 0x30)
+    }
+
     fn recharge(&self) -> Option<FourCC> {
         tag_ref(self.0, 0x1c)
     }
@@ -168,22 +172,32 @@ impl EngineWorld {
         if self.formation_globals.gameplay_version > game_options::GAMEPLAY_1_7_2
             && a.flags() & 0x8_0000 != 0
         {
-            self.artifact_units.get(&target).map(|info| info.mons)
+            Some(
+                self.artifact_units
+                    .get(&target)
+                    .map_or(target, |info| info.mons),
+            )
         } else {
             Some(target)
         }
     }
 
-    fn flag_4(&self, a: &Artifact<'_>) -> bool {
+    fn artifact_becomes_index(&self, a: &Artifact<'_>) -> Option<i16> {
         if a.flags() & 4 == 0 {
-            return false;
+            return None;
         }
-        match a.becomes() {
-            None => true,
-            Some(_) => self
-                .artifact_becomes_mons(a)
-                .is_some_and(|t| self.monster_definitions.iter().any(|d| d.tag == t)),
+        match self.artifact_becomes_mons(a) {
+            None => Some(a.becomes_index()),
+            Some(t) => self
+                .monster_definitions
+                .iter()
+                .position(|d| d.tag == t)
+                .map(|d| d as i16),
         }
+    }
+
+    fn flag_4(&self, a: &Artifact<'_>) -> bool {
+        self.artifact_becomes_index(a).is_some()
     }
 
     fn held_definition(&self, index: i16) -> Option<FourCC> {
@@ -336,21 +350,28 @@ impl EngineWorld {
             let Some((_, a)) = self.artifact_of(definition)? else {
                 continue;
             };
-            if a.flags() & 0x1004 != 0x1004 {
+            if a.flags() & 0x1000 == 0 {
                 continue;
             }
-            let Some(t) = self.artifact_becomes_mons(&a) else {
+            let Some(idx) = self.artifact_becomes_index(&a) else {
+                continue;
+            };
+            if idx == -1 {
+                continue;
+            }
+            let Some(d) = usize::try_from(idx)
+                .ok()
+                .and_then(|i| self.monster_definitions.get(i))
+            else {
                 return Err(Unmodelled::new(
                     draw_site::SPEED_ARTIFACT_WITHOUT_UNIT,
                     format!(
-                        "monster {}: an inventory artifact of flags 0x1004 without +0x98",
+                        "monster {}: an inventory artifact of flags 0x1004 with out-of-range +0x30 ({idx})",
                         self.monsters[m].identifier
                     ),
                 ));
             };
-            if let Some(d) = self.monster_definitions.iter().find(|d| d.tag == t) {
-                speed = speed.min(d.speed);
-            }
+            speed = speed.min(d.speed);
         }
         self.monsters[m].speed = speed;
         if let Some(Some(mv)) = self.movers.get_mut(m) {
@@ -418,8 +439,10 @@ impl EngineWorld {
             let time = be_i16(a.0, 0x32);
             let new_charges =
                 (charges == -1).then(|| a.charges(rng, draw_site::SWITCH_ARTIFACT_CHARGES));
-            let becomes = (self.flag_4(&a) && self.carrier_becomes(m, &a)?)
-                .then(|| self.artifact_becomes_mons(&a));
+            let becomes = match self.artifact_becomes_index(&a) {
+                Some(idx) if self.carrier_becomes(m, &a)? => Some(idx),
+                _ => None,
+            };
             let held = &mut self.projectiles[p];
             if let Some(v) = new_charges {
                 held.object.charges = v;
@@ -428,13 +451,16 @@ impl EngineWorld {
                 held.charge_time = time;
             }
             let mut timer = None;
-            if let Some(becomes) = becomes {
-                let Some(d) =
-                    becomes.and_then(|t| self.monster_definitions.iter().position(|d| d.tag == t))
+            if let Some(idx) = becomes {
+                let Some(d) = usize::try_from(idx)
+                    .ok()
+                    .filter(|&i| i < self.monster_definitions.len())
                 else {
                     return Err(Unmodelled::new(
                         draw_site::SWITCH_ARTIFACT_WITHOUT_UNIT,
-                        format!("monster {id}: an artifact of flag 4 without +0x98's mons"),
+                        format!(
+                            "monster {id}: an artifact of flag 4 with out-of-range +0x30 ({idx})"
+                        ),
                     ));
                 };
                 target = d;
@@ -2962,5 +2988,150 @@ mod tests {
 
         assert_eq!(mv.x, 12_345);
         assert_eq!(w.movers[0].as_ref().unwrap().x, 99_999);
+    }
+
+    #[test]
+    fn switch_monster_artifact_flag_4_without_becomes_tag_uses_raw_index() {
+        let mut w = setup_inventory_world();
+        w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+        let alt_tag = FourCC(*b"altm");
+        let alt_idx = push_alt_monster_definition(&mut w, alt_tag, 25);
+
+        let p_relic = FourCC(*b"prlc");
+        let a_relic = FourCC(*b"arlc");
+        let mut raw = make_arti(0x05e5, 1, [None; 4], 0);
+        raw[0x30..0x32].copy_from_slice(&(alt_idx as i16).to_be_bytes());
+        raw[0x32..0x34].copy_from_slice(&190i16.to_be_bytes());
+        raw[0x98..0x9c].copy_from_slice(&[0xff; 4]);
+        w.catalog.artifacts.push((a_relic, raw));
+        register_projectile(&mut w, p_relic, Some(a_relic));
+        add_held_object(&mut w, 120, p_relic, 1);
+
+        w.combat_mut(0).carried = 120;
+        let (mut rng, mut sites) = (BungieRng::new(21), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+
+        w.switch_monster_artifact(0, Some(0), &mut r).unwrap();
+        assert_eq!(w.monsters[0].definition, alt_idx);
+        assert_eq!(w.combat(0).artifact_timer, 190 * 30);
+
+        let a_oob = FourCC(*b"aoob");
+        let p_oob = FourCC(*b"poob");
+        let mut oob_raw = make_arti(0x05e5, 1, [None; 4], 0);
+        oob_raw[0x30..0x32].copy_from_slice(&99i16.to_be_bytes());
+        oob_raw[0x98..0x9c].copy_from_slice(&[0xff; 4]);
+        w.catalog.artifacts.push((a_oob, oob_raw));
+        register_projectile(&mut w, p_oob, Some(a_oob));
+        add_held_object(&mut w, 121, p_oob, 1);
+        w.combat_mut(0).carried = 121;
+        let err = w
+            .switch_monster_artifact(0, Some(1), &mut r)
+            .expect_err("out-of-range raw +0x30 should halt");
+        assert_eq!(err.site, draw_site::SWITCH_ARTIFACT_WITHOUT_UNIT);
+    }
+
+    #[test]
+    fn switch_monster_artifact_flag_4_unloaded_becomes_tag_clears_flag_4() {
+        let mut w = setup_inventory_world();
+        w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+        let alt_tag = FourCC(*b"altm");
+        let alt_idx = push_alt_monster_definition(&mut w, alt_tag, 25);
+
+        let p_miss = FourCC(*b"pmis");
+        let a_miss = FourCC(*b"amis");
+        let mut raw = make_arti(0x0084, 1, [None; 4], 0);
+        raw[0x30..0x32].copy_from_slice(&(alt_idx as i16).to_be_bytes());
+        raw[0x32..0x34].copy_from_slice(&10i16.to_be_bytes());
+        raw[0x98..0x9c].copy_from_slice(b"miss");
+        w.catalog.artifacts.push((a_miss, raw));
+        register_projectile(&mut w, p_miss, Some(a_miss));
+        add_held_object(&mut w, 122, p_miss, 1);
+        w.combat_mut(0).carried = 122;
+
+        let (mut rng, mut sites) = (BungieRng::new(22), SiteCounts::default());
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+
+        w.switch_monster_artifact(0, Some(0), &mut r).unwrap();
+        assert_eq!(w.monsters[0].definition, 0);
+        assert_eq!(w.combat(0).artifact_timer, 0);
+
+        let p_unit_fb = FourCC(*b"pufb");
+        let a_unit_fb = FourCC(*b"aufb");
+        let mut fb_raw = make_arti(0x0008_0004, 1, [None; 4], 0);
+        fb_raw[0x98..0x9c].copy_from_slice(&alt_tag.0);
+        w.catalog.artifacts.push((a_unit_fb, fb_raw));
+        register_projectile(&mut w, p_unit_fb, Some(a_unit_fb));
+        add_held_object(&mut w, 123, p_unit_fb, 1);
+        w.combat_mut(0).carried = 123;
+
+        w.switch_monster_artifact(0, Some(1), &mut r).unwrap();
+        assert_eq!(w.monsters[0].definition, alt_idx);
+    }
+
+    #[test]
+    fn calculate_monster_speed_flag_1004_handles_missing_and_unloaded_becomes() {
+        let mut w = setup_inventory_world();
+        w.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+        let orig_speed = w.monsters[0].speed;
+        let slow_speed = orig_speed.saturating_sub(20).max(1);
+        let alt_tag = FourCC(*b"slow");
+        let alt_idx = push_alt_monster_definition(&mut w, alt_tag, slow_speed);
+
+        let p_skip = FourCC(*b"pskp");
+        let a_skip = FourCC(*b"askp");
+        let mut skip_raw = make_arti(0x1004, 1, [None; 4], 0);
+        skip_raw[0x30..0x32].copy_from_slice(&(-1i16).to_be_bytes());
+        skip_raw[0x98..0x9c].copy_from_slice(&[0xff; 4]);
+        w.catalog.artifacts.push((a_skip, skip_raw));
+        register_projectile(&mut w, p_skip, Some(a_skip));
+        add_held_object(&mut w, 130, p_skip, 1);
+
+        let p_unloaded = FourCC(*b"punl");
+        let a_unloaded = FourCC(*b"aunl");
+        let mut unl_raw = make_arti(0x0008_1004, 1, [None; 4], 0);
+        unl_raw[0x98..0x9c].copy_from_slice(b"miss");
+        w.catalog.artifacts.push((a_unloaded, unl_raw));
+        register_projectile(&mut w, p_unloaded, Some(a_unloaded));
+        add_held_object(&mut w, 131, p_unloaded, 1);
+
+        w.combat_mut(0).inventory.push(130);
+        w.combat_mut(0).inventory.push(131);
+        w.calculate_monster_speed(0).unwrap();
+        assert_eq!(w.monsters[0].speed, orig_speed);
+
+        let p_raw = FourCC(*b"praw");
+        let a_raw = FourCC(*b"araw");
+        let mut raw_idx = make_arti(0x1004, 1, [None; 4], 0);
+        raw_idx[0x30..0x32].copy_from_slice(&(alt_idx as i16).to_be_bytes());
+        raw_idx[0x98..0x9c].copy_from_slice(&[0xff; 4]);
+        w.catalog.artifacts.push((a_raw, raw_idx));
+        register_projectile(&mut w, p_raw, Some(a_raw));
+        add_held_object(&mut w, 132, p_raw, 1);
+
+        w.combat_mut(0).inventory.push(132);
+        w.calculate_monster_speed(0).unwrap();
+        assert_eq!(w.monsters[0].speed, slow_speed);
+        assert_eq!(w.movers[0].as_ref().unwrap().speed, slow_speed);
+
+        let p_oob = FourCC(*b"poob");
+        let a_oob = FourCC(*b"aoob");
+        let mut oob_raw = make_arti(0x1004, 1, [None; 4], 0);
+        oob_raw[0x30..0x32].copy_from_slice(&99i16.to_be_bytes());
+        oob_raw[0x98..0x9c].copy_from_slice(&[0xff; 4]);
+        w.catalog.artifacts.push((a_oob, oob_raw));
+        register_projectile(&mut w, p_oob, Some(a_oob));
+        add_held_object(&mut w, 133, p_oob, 1);
+
+        w.combat_mut(0).inventory.push(133);
+        let err = w
+            .calculate_monster_speed(0)
+            .expect_err("out-of-range raw +0x30 should halt");
+        assert_eq!(err.site, draw_site::SPEED_ARTIFACT_WITHOUT_UNIT);
     }
 }
