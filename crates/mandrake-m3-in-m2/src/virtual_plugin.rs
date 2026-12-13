@@ -1,7 +1,7 @@
 use mandrake_common::FourCC;
 use mandrake_tag::{MarkerPaletteEntry, MeshTag, TagArchive, myth_crc32, myth_crc32_update};
 
-pub const PATCH_SCHEMA_V: u32 = 1;
+pub const PATCH_SCHEMA_V: u32 = 2;
 pub const M3_VIRTUAL_URL_PREFIX: &str = "mandrake://myth3/";
 pub const STOCK_MAPSET_NAME: &str = "Myth III: The Wolf Age";
 pub const COMPACT_BASE_ARCHIVE_NAME: &str = "myth3_mp_base.tag";

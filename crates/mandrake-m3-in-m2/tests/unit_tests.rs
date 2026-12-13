@@ -246,19 +246,19 @@ fn synthetic_m2_archive() -> TagArchive {
 fn virtual_plugin_urls_and_checksums() {
     assert_eq!(
         VirtualPluginKind::Base.current_url(),
-        "mandrake://myth3/base/v1"
+        format!("mandrake://myth3/base/v{PATCH_SCHEMA_V}")
     );
     assert_eq!(
         VirtualPluginKind::Plugin.current_url(),
-        "mandrake://myth3/plug/v1"
+        format!("mandrake://myth3/plug/v{PATCH_SCHEMA_V}")
     );
     assert_eq!(
         VirtualPluginKind::Pack.current_url(),
-        "mandrake://myth3/pack/v1"
+        format!("mandrake://myth3/pack/v{PATCH_SCHEMA_V}")
     );
     assert_eq!(
         VirtualPluginKind::Balance.current_url(),
-        "mandrake://myth3/bal/v1"
+        format!("mandrake://myth3/bal/v{PATCH_SCHEMA_V}")
     );
 
     for kind in [
@@ -790,7 +790,10 @@ fn discovery_supports_self_contained_pack_with_no_m3_base() {
     assert_eq!(catalog.mapsets.len(), 1);
     let pack = &catalog.mapsets[0];
     assert_eq!(pack.plugin.kind, VirtualPluginKind::Pack);
-    assert_eq!(pack.plugin.url, "mandrake://myth3/pack/v1");
+    assert_eq!(
+        pack.plugin.url,
+        format!("mandrake://myth3/pack/v{PATCH_SCHEMA_V}")
+    );
     assert!(!pack.plugin.requires_m3_base);
     assert!(pack.uses_native_m2_units(FourCC(*b"90sa")));
     assert_eq!(pack.maps.len(), 1);
@@ -1137,7 +1140,10 @@ game_types_mask = 0x0003
         .expect("balance mapset found by stem");
     assert_eq!(bal.display_name, "Myth III: Ladder Balance v1");
     assert_eq!(bal.plugin.kind, VirtualPluginKind::Balance);
-    assert_eq!(bal.plugin.url, "mandrake://myth3/bal/v1");
+    assert_eq!(
+        bal.plugin.url,
+        format!("mandrake://myth3/bal/v{PATCH_SCHEMA_V}")
+    );
     assert_eq!(bal.plugin.name, "M3: Ladder Balance v1");
 
     let ov = M3BalanceOverlay::from_toml(bal_toml).unwrap();
@@ -1573,4 +1579,53 @@ fn discovery_fails_closed_on_corrupt_archive_or_invalid_manifest() {
         .find(|p| p.file_name == "non_redist_pack.tag")
         .expect("non_redist_pack discovered");
     assert!(!non_redist_plugin.redistributable);
+}
+
+#[test]
+fn patch_m3_mesh_remaps_sloped_terrain_and_preserves_obstacles() {
+    let m2 = synthetic_m2_archive();
+    let m3 = TagArchive::from_monolith_tags(
+        "m3_sloped_test",
+        vec![make_tag(
+            b"scen",
+            b"petr",
+            "tree",
+            &make_m3_scen_bytes(0x1c87),
+        )],
+    )
+    .unwrap();
+
+    let mut builder = SyntheticMeshBuilder::new(1, 1, 0, 0x0066);
+    builder.set_cell(1, 1, 0, 0x0044);
+    builder.set_cell(2, 1, 0, 0x1846);
+    builder.set_cell(3, 1, 0, 0x0464);
+    builder.set_cell(4, 1, 0, 0x0055);
+    builder.set_cell(5, 1, 0, 0x00ee);
+    builder.set_cell(6, 1, 0, 0x02ff);
+    builder.set_cell(7, 1, 0, 0x0844);
+
+    let tree_p = builder.add_palette(MarkerPaletteEntry::TYPE_SCENERY, *b"petr");
+    builder.add_marker(
+        0,
+        MarkerPaletteEntry::TYPE_SCENERY,
+        tree_p,
+        1,
+        (7 * 512 + 100, 512 + 100, 0),
+    );
+
+    let raw = builder.build();
+    let (_, patched, summary) =
+        patch_m3_mesh_for_m2(&raw, FourCC(*b"slop"), &m2, &m3, M3PatchOptions::default()).unwrap();
+
+    assert_eq!(summary.remapped_sloped_cells, 4);
+    assert_eq!(summary.blocked_obstacle_cells, 1);
+
+    let cw = patched.cell_width as usize;
+    assert_eq!(patched.cells[cw + 1].flags, 0x0088);
+    assert_eq!(patched.cells[cw + 2].flags, 0x1886);
+    assert_eq!(patched.cells[cw + 3].flags, 0x0468);
+    assert_eq!(patched.cells[cw + 4].flags, 0x0055);
+    assert_eq!(patched.cells[cw + 5].flags, 0x00ee);
+    assert_eq!(patched.cells[cw + 6].flags, 0x02ff);
+    assert_eq!(patched.cells[cw + 7].flags, 0x08ee);
 }

@@ -23,6 +23,8 @@ const MARKER_TYPE_AMBIENT_SOUND: i16 = MarkerPaletteEntry::TYPE_SOUND;
 const MARKER_FLAG_INVISIBLE: u32 = 0x0001;
 const UNIT_PALETTE_FLAG_ADJUSTABLE: u16 = 0x0002;
 const UNIT_PALETTE_FLAG_NO_TRADING: u16 = 0x0008;
+const TERRAIN_M3_SLOPED: u16 = 4;
+const TERRAIN_M2_ROCKY: u16 = 8;
 
 // Preserve intentional flying/elevated unit placements above half a world cell; snap grounded or
 // stale/underground markers cleanly onto the terrain surface.
@@ -53,6 +55,7 @@ pub struct M3PatchSummary {
     pub stripped_other_palettes: usize,
     pub stripped_other_markers: usize,
     pub normalized_marker_z: usize,
+    pub remapped_sloped_cells: usize,
     pub blocked_obstacle_cells: usize,
     pub mapped_media: Option<FourCC>,
     pub kept_scenery_tags: HashSet<FourCC>,
@@ -74,6 +77,7 @@ impl M3PatchSummary {
             stripped_other_palettes: 0,
             stripped_other_markers: 0,
             normalized_marker_z: 0,
+            remapped_sloped_cells: 0,
             blocked_obstacle_cells: 0,
             mapped_media: None,
             kept_scenery_tags: HashSet::new(),
@@ -277,6 +281,53 @@ fn normalize_marker_z(
     }
 }
 
+// Myth III terrain type 4 (Sloped) is passable for all combat units and used on stairs, ladders,
+// and walkable slopes, whereas Myth II terrain type 4 (Steep) is impassable to most walking units.
+fn remap_sloped_terrain_cells(
+    data: &mut [u8],
+    cells_base: Option<usize>,
+    cell_w: usize,
+    cell_h: usize,
+) -> usize {
+    let Some(base) = cells_base else {
+        return 0;
+    };
+    let Some(cell_count) = cell_w.checked_mul(cell_h) else {
+        return 0;
+    };
+    let mut remapped = 0usize;
+    for idx in 0..cell_count {
+        let Some(off) = idx
+            .checked_mul(MeshTag::CELL_SIZE)
+            .and_then(|rel| base.checked_add(rel))
+        else {
+            break;
+        };
+        if !off.checked_add(6).is_some_and(|end| end <= data.len()) {
+            break;
+        }
+        let old_flags = u16::from_be_bytes([data[off + 4], data[off + 5]]);
+        let t_hi = (old_flags >> 4) & 0x000f;
+        let t_lo = old_flags & 0x000f;
+        let new_hi = if t_hi == TERRAIN_M3_SLOPED {
+            TERRAIN_M2_ROCKY
+        } else {
+            t_hi
+        };
+        let new_lo = if t_lo == TERRAIN_M3_SLOPED {
+            TERRAIN_M2_ROCKY
+        } else {
+            t_lo
+        };
+        let new_flags = (old_flags & 0xff00) | (new_hi << 4) | new_lo;
+        if new_flags != old_flags {
+            data[off + 4..off + 6].copy_from_slice(&new_flags.to_be_bytes());
+            remapped += 1;
+        }
+    }
+    remapped
+}
+
 fn stamp_obstacle_cell(
     data: &mut [u8],
     cells_base: Option<usize>,
@@ -404,6 +455,8 @@ pub fn patch_m3_mesh_for_m2(
         .ok_or_else(|| M3InM2Error::InvalidMesh(format!("M3 mesh '{mesh_id}' height overflow")))?;
     let cells_off = u32::from_be_bytes([data[12], data[13], data[14], data[15]]) as usize;
     let cells_base = MeshTag::HEADER_SIZE.checked_add(cells_off);
+    summary.remapped_sloped_cells =
+        remap_sloped_terrain_cells(&mut data, cells_base, cell_w, cell_h);
 
     let mut unit_plans: Vec<UnitPalettePlan> = Vec::new();
     let mut next_unit_pal_idx: i16 = 0;
@@ -723,12 +776,13 @@ pub fn patch_m3_mesh_for_m2(
     patched_mesh.mesh_id = mesh_id;
 
     tracing::info!(
-        "M3->M2 mesh '{mesh_id}': mapped {} units ({} fallback), kept {} M2 scenery palettes, stripped {} M3 scenery palettes ({} obstacle cells), stripped {} other palettes/{} markers, normalized {} marker Zs",
+        "M3->M2 mesh '{mesh_id}': mapped {} units ({} fallback), kept {} M2 scenery palettes, stripped {} M3 scenery palettes ({} obstacle cells), remapped {} sloped cells, stripped {} other palettes/{} markers, normalized {} marker Zs",
         summary.mapped_units,
         summary.fallback_units,
         summary.kept_scenery_palettes,
         summary.stripped_scenery_palettes,
         summary.blocked_obstacle_cells,
+        summary.remapped_sloped_cells,
         summary.stripped_other_palettes,
         summary.stripped_other_markers,
         summary.normalized_marker_z,
@@ -806,5 +860,58 @@ mod tests {
             512,
             512
         ));
+
+        assert_eq!(remap_sloped_terrain_cells(&mut data, None, 32, 32), 0);
+        assert_eq!(
+            remap_sloped_terrain_cells(&mut data, Some(usize::MAX), 32, 32),
+            0
+        );
+        assert_eq!(
+            remap_sloped_terrain_cells(&mut data, Some(usize::MAX - 2), 32, 32),
+            0
+        );
+        assert_eq!(
+            remap_sloped_terrain_cells(&mut data, Some(0), usize::MAX, 2),
+            0
+        );
+    }
+
+    #[test]
+    fn remap_sloped_terrain_cells_remaps_only_nibble_four_and_preserves_upper_flags() {
+        let mut inputs: Vec<u16> = vec![0x0044, 0x0046, 0x0064, 0x1846, 0xff44];
+        for t in 0u16..=15 {
+            if t != TERRAIN_M3_SLOPED {
+                inputs.push(0xab00 | (t << 4) | t);
+            }
+        }
+        let mut data = vec![0x5au8; inputs.len() * MeshTag::CELL_SIZE];
+        for (i, &flags) in inputs.iter().enumerate() {
+            let off = i * MeshTag::CELL_SIZE;
+            data[off + 4..off + 6].copy_from_slice(&flags.to_be_bytes());
+        }
+
+        let count = remap_sloped_terrain_cells(&mut data, Some(0), inputs.len(), 1);
+        assert_eq!(count, 5);
+
+        let read_flags = |i: usize| {
+            let off = i * MeshTag::CELL_SIZE;
+            u16::from_be_bytes([data[off + 4], data[off + 5]])
+        };
+        assert_eq!(read_flags(0), 0x0088);
+        assert_eq!(read_flags(1), 0x0086);
+        assert_eq!(read_flags(2), 0x0068);
+        assert_eq!(read_flags(3), 0x1886);
+        assert_eq!(read_flags(4), 0xff88);
+        for (i, &orig) in inputs.iter().enumerate().skip(5) {
+            assert_eq!(read_flags(i), orig);
+        }
+        for i in 0..inputs.len() {
+            let off = i * MeshTag::CELL_SIZE;
+            assert_eq!(&data[off..off + 4], &[0x5a; 4]);
+            assert_eq!(
+                &data[off + 6..off + MeshTag::CELL_SIZE],
+                &[0x5a; MeshTag::CELL_SIZE - 6]
+            );
+        }
     }
 }

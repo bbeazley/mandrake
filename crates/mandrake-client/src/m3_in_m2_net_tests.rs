@@ -8,7 +8,7 @@ use clap::Parser;
 use mandrake_common::FourCC;
 use mandrake_m3_in_m2::{
     M3_MAPS_SUBDIR, M3M2_MANIFEST_TAG_GROUP, M3M2_MANIFEST_TAG_ID, M3M2Manifest, M3MapsetCatalog,
-    discover_m3_assets_strict,
+    M3PatchOptions, discover_m3_assets_strict, patch_m3_mesh_for_m2,
 };
 use mandrake_net::endpoint::{Endpoint, Event, HostOptions};
 use mandrake_net::game_description::{GameDescription, Plugin};
@@ -23,9 +23,13 @@ use mandrake_session::net::{choose_map, host_description, missing_plugins, net_m
 use mandrake_session::net_game::{PollClock, machine_ticks};
 use mandrake_sim::Simulation;
 use mandrake_sim::game_speed::{GameMode, GameSpeed, NORMAL_INDEX};
+use mandrake_sim::passability::MeshCells;
+use mandrake_sim::pathfinding::{NewPath, NoFire, PathRequest, new_path, search};
 use mandrake_tag::m3::M3TextTag;
 use mandrake_tag::mesh_links::CampaignTags;
-use mandrake_tag::{MonolithTag, SBMonoHeader, SBTagHeader, encode_c_string, write_monolith};
+use mandrake_tag::{
+    MeshTag, MonolithTag, SBMonoHeader, SBTagHeader, TagArchive, encode_c_string, write_monolith,
+};
 
 use crate::args::Args;
 use crate::net_game::NetPlay;
@@ -248,4 +252,152 @@ fn m3_in_m2_download_routes_pack_to_m3_maps_and_rejects_non_redistributable() {
 
     server.join().unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn m3_sloped_stairs_become_passable_for_m2_archer_after_mesh_patching() {
+    let submesh_w = 1u16;
+    let submesh_h = 1u16;
+    let cell_w = usize::from(submesh_w) * 32;
+    let cell_h = usize::from(submesh_h) * 32;
+    let cells_size = (cell_w * cell_h * MeshTag::CELL_SIZE) as u32;
+
+    let mut header = vec![0u8; MeshTag::HEADER_SIZE];
+    header[8..10].copy_from_slice(&submesh_w.to_be_bytes());
+    header[10..12].copy_from_slice(&submesh_h.to_be_bytes());
+    header[12..16].copy_from_slice(&0u32.to_be_bytes());
+    header[16..20].copy_from_slice(&cells_size.to_be_bytes());
+    header[36..40].copy_from_slice(&0u32.to_be_bytes());
+    header[40..44].copy_from_slice(&cells_size.to_be_bytes());
+    header[52..56].copy_from_slice(&0u32.to_be_bytes());
+    header[56..60].copy_from_slice(&cells_size.to_be_bytes());
+
+    let mut raw = header;
+    for cy in 0..cell_h {
+        for cx in 0..cell_w {
+            let on_rampart_box = (4..=10).contains(&cx) && (4..=10).contains(&cy);
+            let on_wall_ring = on_rampart_box && (cx == 4 || cx == 10 || cy == 4 || cy == 10);
+            let on_stairs = (10..=13).contains(&cx) && (6..=8).contains(&cy);
+            let flags: u16 = if on_stairs {
+                0x0044
+            } else if on_wall_ring {
+                0x0055
+            } else if on_rampart_box {
+                0x0088
+            } else {
+                0x0066
+            };
+            let mut rec = [0u8; MeshTag::CELL_SIZE];
+            rec[4..6].copy_from_slice(&flags.to_be_bytes());
+            rec[6..8].copy_from_slice(&(-1i16).to_be_bytes());
+            rec[8..10].copy_from_slice(&(-1024i16).to_be_bytes());
+            rec[10..12].copy_from_slice(&(-1i16).to_be_bytes());
+            raw.extend_from_slice(&rec);
+        }
+    }
+
+    let archer_impassable: u16 = (1 << 4) | (1 << 5) | (0x1f << 11);
+    let rampart_start = (7, 7);
+    let stair_lip = (9, 7);
+    let courtyard_goal = (20, 7);
+
+    let unpatched_mesh = MeshTag::from_bytes(&raw).unwrap();
+    let unpatched_cells = MeshCells::from_mesh(&unpatched_mesh);
+
+    let mut req = PathRequest {
+        flags: 0,
+        impassable: archer_impassable,
+        object: -1,
+        start: (rampart_start.0 * 512 + 256, rampart_start.1 * 512 + 256),
+        goal: (courtyard_goal.0 * 512 + 256, courtyard_goal.1 * 512 + 256),
+    };
+    let unpatched_search = search(
+        &unpatched_cells,
+        &NoFire,
+        &mut req,
+        rampart_start,
+        courtyard_goal,
+    )
+    .unwrap();
+    if let Some((nodes, end)) = unpatched_search {
+        assert_ne!(
+            req.flags & 1,
+            0,
+            "unpatched search must not reach courtyard"
+        );
+        assert!(
+            i32::from(nodes[end].x) < 10,
+            "archer must stay trapped on rampart before patching"
+        );
+    }
+
+    let mut lip_req = PathRequest {
+        flags: 0,
+        impassable: archer_impassable,
+        object: -1,
+        start: (stair_lip.0 * 512 + 256, stair_lip.1 * 512 + 256),
+        goal: (courtyard_goal.0 * 512 + 256, courtyard_goal.1 * 512 + 256),
+    };
+    assert_eq!(
+        new_path(&unpatched_cells, &NoFire, &mut lip_req, Some(128)).unwrap(),
+        NewPath::Retry
+    );
+
+    let empty_m2 = TagArchive::from_monolith_tags("m2", Vec::new()).unwrap();
+    let empty_m3 = TagArchive::from_monolith_tags("m3", Vec::new()).unwrap();
+    let (_, patched_mesh, summary) = patch_m3_mesh_for_m2(
+        &raw,
+        FourCC(*b"ramp"),
+        &empty_m2,
+        &empty_m3,
+        M3PatchOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(summary.remapped_sloped_cells, 12);
+
+    let patched_cells = MeshCells::from_mesh(&patched_mesh);
+
+    let mut patched_req = PathRequest {
+        flags: 0,
+        impassable: archer_impassable,
+        object: -1,
+        start: (rampart_start.0 * 512 + 256, rampart_start.1 * 512 + 256),
+        goal: (courtyard_goal.0 * 512 + 256, courtyard_goal.1 * 512 + 256),
+    };
+    let (nodes, end) = search(
+        &patched_cells,
+        &NoFire,
+        &mut patched_req,
+        rampart_start,
+        courtyard_goal,
+    )
+    .unwrap()
+    .expect("archer must find path down remapped stairs");
+    assert_eq!(
+        patched_req.flags & 1,
+        0,
+        "patched path must reach courtyard"
+    );
+    assert_eq!(
+        (i32::from(nodes[end].x), i32::from(nodes[end].y)),
+        courtyard_goal
+    );
+
+    let mut patched_lip_req = PathRequest {
+        flags: 0,
+        impassable: archer_impassable,
+        object: -1,
+        start: (stair_lip.0 * 512 + 256, stair_lip.1 * 512 + 256),
+        goal: (courtyard_goal.0 * 512 + 256, courtyard_goal.1 * 512 + 256),
+    };
+    match new_path(&patched_cells, &NoFire, &mut patched_lip_req, Some(128)).unwrap() {
+        NewPath::Path(path) => {
+            assert_eq!(patched_lip_req.flags & 1, 0);
+            assert!(
+                path.point.0 > stair_lip.0 * 512 + 256,
+                "path must advance down the stairs toward courtyard"
+            );
+        }
+        NewPath::Retry => panic!("archer must not be blocked at stair lip after patching"),
+    }
 }
