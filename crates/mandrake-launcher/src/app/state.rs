@@ -164,6 +164,107 @@ impl LauncherApp {
         }
     }
 
+    pub(super) fn open_import_myth2_controls_modal(&mut self) {
+        let target_profile = self.controls_profile;
+        let myth2_dir = self.folders.effective_dir(Game::Myth2);
+        let source_path = find_myth2_input_prefs_path(myth2_dir);
+        let parsed = match &source_path {
+            Some(path) => load_myth2_input_prefs_file(path),
+            None => match myth2_dir {
+                Some(dir) => Err(format!(
+                    "No preferences/input file found in {}. Click Browse… to select a Myth II input preferences file.",
+                    dir.display()
+                )),
+                None => Err(
+                    "Myth II data folder is not configured. Configure it in Games & Folders, or click Browse… to select a preferences/input file."
+                        .to_owned(),
+                ),
+            },
+        };
+        let selected_set = parsed.as_ref().map_or(0, |p| p.active_set);
+        self.modal = Some(ModalDialog::ImportMyth2Controls {
+            target_profile,
+            source_path,
+            parsed,
+            selected_set,
+        });
+    }
+
+    pub(super) fn load_myth2_controls_import_file(&mut self, path: PathBuf) {
+        let parsed = load_myth2_input_prefs_file(&path);
+        let selected_set = parsed.as_ref().map_or(0, |p| p.active_set);
+        if let Some(ModalDialog::ImportMyth2Controls {
+            source_path,
+            parsed: modal_parsed,
+            selected_set: modal_selected,
+            ..
+        }) = self.modal.as_mut()
+        {
+            *source_path = Some(path);
+            *modal_parsed = parsed;
+            *modal_selected = selected_set;
+        }
+    }
+
+    pub(super) fn trigger_myth2_controls_import_browse(
+        &mut self,
+        ctx: &egui::Context,
+        current_source: Option<&Path>,
+    ) {
+        if self.controls_import_picker_rx.is_some() {
+            return;
+        }
+        let start = current_source
+            .and_then(Path::parent)
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf)
+            .or_else(|| find_myth2_preferences_dir(self.folders.effective_dir(Game::Myth2)))
+            .or_else(|| {
+                self.folders
+                    .effective_dir(Game::Myth2)
+                    .map(Path::to_path_buf)
+            });
+        let (tx, rx) = mpsc::channel();
+        self.controls_import_picker_rx = Some(rx);
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let picked = pick_open_files(
+                "Select Myth II preferences/input File",
+                start.as_deref(),
+                "Myth II Input Preferences",
+                &[],
+            )
+            .into_iter()
+            .next();
+            let _ = tx.send(picked);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn apply_myth2_controls_import(
+        &mut self,
+        target_profile: ControlsProfile,
+        set: &Myth2InputSet,
+    ) {
+        set.apply_to(self.controls.profile_mut(target_profile));
+        self.on_controls_edited(target_profile);
+        if self.error_notice.is_none() {
+            self.status_notice = Some(match &self.state.preset {
+                PresetId::Custom(name) => format!(
+                    "Imported Myth II controls \"{}\" into {} and saved to `{name}`.",
+                    set.name,
+                    target_profile.table_name()
+                ),
+                PresetId::Shipped(_) => format!(
+                    "Imported Myth II controls \"{}\" into {}. Save as a custom preset to keep changes.",
+                    set.name,
+                    target_profile.table_name()
+                ),
+            });
+        }
+        self.modal = None;
+    }
+
     pub(super) fn per_map_is_dirty(&self) -> bool {
         self.per_map_text != self.saved_per_map_text
     }
@@ -205,6 +306,8 @@ impl LauncherApp {
             conf_path: &conf_path,
             plugin_args: &plugin_args,
             extra_args: &self.state.extra_args,
+            experimental_m3_maps: self.experimental_m3_maps,
+            myth3_dir: self.folders.effective_dir(Game::Myth3),
         })?;
         Ok(cmd.display_command())
     }
@@ -219,6 +322,12 @@ impl LauncherApp {
         if self.state.game == Game::Tfl && self.tfl_sprite_cache.is_busy() {
             return Err(
                 "Wait for the TFL sprite cache operation to finish or cancel it first.".to_owned(),
+            );
+        }
+        if self.state.game == Game::Myth2 && self.m3_import_rx.is_some() {
+            return Err(
+                "Wait for the Myth III MP asset import to finish before launching Myth II."
+                    .to_owned(),
             );
         }
         match self.folders.validation(self.state.game) {
@@ -281,6 +390,8 @@ impl LauncherApp {
             conf_path: &conf_path,
             plugin_args: &plugin_args,
             extra_args: &self.state.extra_args,
+            experimental_m3_maps: self.experimental_m3_maps,
+            myth3_dir: self.folders.effective_dir(Game::Myth3),
         }) {
             Ok(cmd) => cmd,
             Err(e) => {
@@ -352,6 +463,7 @@ impl LauncherApp {
                 self.error_notice = Some(format!("Failed to clear folder: {e}"));
             } else {
                 self.sync_folder_input(game);
+                self.refresh_m3_in_m2_status();
                 self.status_notice = Some(format!(
                     "Cleared configured {} folder",
                     game_short_label(game)
@@ -363,6 +475,7 @@ impl LauncherApp {
         match self.folders.set_dir(&self.config_dir, game, &path) {
             Ok(normalized) => {
                 self.sync_folder_input(game);
+                self.refresh_m3_in_m2_status();
                 self.error_notice = None;
                 self.status_notice = Some(format!(
                     "Saved {} folder: {}",
@@ -374,6 +487,66 @@ impl LauncherApp {
                 self.error_notice = Some(format!("Failed to save folder: {e}"));
             }
         }
+    }
+
+    pub(super) fn refresh_m3_in_m2_status(&mut self) {
+        self.m3_in_m2_status =
+            M3InM2AssetStatus::inspect(&self.config_dir, self.folders.effective_dir(Game::Myth3));
+    }
+
+    pub(super) fn set_experimental_m3_maps(&mut self, enabled: bool) {
+        match write_experimental_m3_maps(&self.config_dir, enabled) {
+            Ok(()) => {
+                self.experimental_m3_maps = enabled;
+                self.error_notice = None;
+                self.status_notice = Some(if enabled {
+                    "Enabled Myth III multiplayer maps in Myth II (mandrake.toml).".to_owned()
+                } else {
+                    "Disabled Myth III multiplayer maps in Myth II (mandrake.toml).".to_owned()
+                });
+            }
+            Err(e) => {
+                self.error_notice = Some(format!("Failed to save [experimental] setting: {e}"));
+            }
+        }
+    }
+
+    pub(super) fn trigger_m3_mp_asset_import(&mut self, ctx: &egui::Context) {
+        if self.m3_import_picker_rx.is_some() || self.m3_import_rx.is_some() {
+            return;
+        }
+        let start = self
+            .folders
+            .effective_dir(Game::Myth3)
+            .map(Path::to_path_buf);
+        let (tx, rx) = mpsc::channel();
+        self.m3_import_picker_rx = Some(rx);
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let picked = pick_folder(
+                "Select your Myth III folder, CD, or extracted ISO (containing tags/small.tag):",
+                start.as_deref(),
+            );
+            let _ = tx.send(picked);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn start_m3_mp_asset_import(&mut self, ctx: &egui::Context, source_dir: PathBuf) {
+        let mandrake_dir = self.config_dir.clone();
+        let (tx, rx) = mpsc::channel();
+        self.m3_import_rx = Some(rx);
+        self.error_notice = None;
+        self.status_notice = Some(format!(
+            "Importing Myth III MP assets from {}...",
+            source_dir.display()
+        ));
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = import_m3_mp_assets_to_dir(&source_dir, &mandrake_dir);
+            let _ = tx.send(result);
+            repaint_ctx.request_repaint();
+        });
     }
 
     pub(super) fn installed_interface_plugins(&mut self) -> Vec<String> {
@@ -941,6 +1114,63 @@ impl LauncherApp {
             }
         }
 
+        if let Some(rx) = &self.controls_import_picker_rx {
+            match rx.try_recv() {
+                Ok(picked) => {
+                    self.controls_import_picker_rx = None;
+                    if let Some(path) = picked {
+                        self.load_myth2_controls_import_file(path);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.controls_import_picker_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.m3_import_picker_rx {
+            match rx.try_recv() {
+                Ok(picked) => {
+                    self.m3_import_picker_rx = None;
+                    if let Some(source_dir) = picked {
+                        self.start_m3_mp_asset_import(ctx, source_dir);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.m3_import_picker_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.m3_import_rx {
+            match rx.try_recv() {
+                Ok(Ok(report)) => {
+                    self.m3_import_rx = None;
+                    self.refresh_m3_in_m2_status();
+                    let mib = report.output_bytes as f64 / (1024.0 * 1024.0);
+                    self.error_notice = None;
+                    self.status_notice = Some(format!(
+                        "Imported Myth III MP assets to {} ({} maps, {:.1} MiB).",
+                        report.out_path.display(),
+                        report.mesh_count,
+                        mib
+                    ));
+                }
+                Ok(Err(err)) => {
+                    self.m3_import_rx = None;
+                    self.error_notice = Some(err);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.m3_import_rx = None;
+                    self.error_notice =
+                        Some("Myth III MP asset import worker stopped unexpectedly.".to_owned());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         let plugins_notice = self
             .plugins_tab
             .poll_background(ctx, self.state.game, &self.folders);
@@ -1027,6 +1257,19 @@ impl LauncherApp {
                 if let Err(e) = result {
                     eprintln!("capture error: {e}");
                 }
+                if LauncherTab::ALL[script.tab_index] == LauncherTab::Controls
+                    && script.modal_stage == 0
+                {
+                    script.modal_stage = 1;
+                    script.settle_frames = 3;
+                    self.open_import_myth2_controls_modal();
+                    ctx.request_repaint();
+                    return;
+                }
+                if script.modal_stage == 1 {
+                    self.modal = None;
+                    script.modal_stage = 0;
+                }
                 script.tab_index += 1;
                 if script.tab_index >= LauncherTab::ALL.len() {
                     self.capture = None;
@@ -1054,7 +1297,12 @@ impl LauncherApp {
             return;
         }
 
-        let out_path = script.out_dir.join(target_tab.capture_filename());
+        let filename = if target_tab == LauncherTab::Controls && script.modal_stage == 1 {
+            "06_controls_import_modal.png"
+        } else {
+            target_tab.capture_filename()
+        };
+        let out_path = script.out_dir.join(filename);
         let slot: CaptureSlot = Arc::new(Mutex::new(None));
         let slot_cb = Arc::clone(&slot);
         let repaint_ctx = ctx.clone();

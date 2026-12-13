@@ -73,6 +73,8 @@ pub struct Session {
     m3_foundation_checksum: Option<u32>,
     tfl: Option<Box<crate::tfl::TflGame>>,
     m3: Option<Box<crate::m3::M3Game>>,
+    m3_in_m2_enabled: bool,
+    m3_in_m2_catalog: Option<mandrake_m3_in_m2::M3MapsetCatalog>,
 }
 
 #[derive(Debug)]
@@ -212,7 +214,33 @@ impl Session {
             m3_foundation_checksum: None,
             tfl: None,
             m3: None,
+            m3_in_m2_enabled: false,
+            m3_in_m2_catalog: None,
         }
+    }
+
+    pub fn set_m3_in_m2(
+        &mut self,
+        enabled: bool,
+        catalog: Option<mandrake_m3_in_m2::M3MapsetCatalog>,
+    ) {
+        self.m3_in_m2_enabled = enabled;
+        if enabled {
+            self.catalog.replace_m3_mapsets(catalog.as_ref());
+            self.m3_in_m2_catalog = catalog;
+        } else {
+            self.catalog.replace_m3_mapsets(None);
+            self.m3_in_m2_catalog = None;
+        }
+        self.recompute_metaserver_compatibility();
+    }
+
+    pub fn m3_in_m2_enabled(&self) -> bool {
+        self.m3_in_m2_enabled
+    }
+
+    pub fn m3_in_m2_catalog(&self) -> Option<&mandrake_m3_in_m2::M3MapsetCatalog> {
+        self.m3_in_m2_catalog.as_ref()
     }
 
     pub fn set_tfl(&mut self, data: crate::net::DataChecksums) {

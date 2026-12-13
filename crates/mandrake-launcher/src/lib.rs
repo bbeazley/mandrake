@@ -4,6 +4,7 @@ pub mod controls;
 pub mod folders;
 pub mod launch;
 pub mod launcher_state;
+pub mod m3_in_m2;
 pub mod mod_install;
 pub mod os_integration;
 pub mod per_map;

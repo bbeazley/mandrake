@@ -29,6 +29,15 @@ enum Message {
     Done(Result<(), String>),
 }
 
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct M3DownloadContext {
+    pub(crate) m3_maps_dir: PathBuf,
+    pub(crate) base: Option<mandrake_m3_in_m2::M3BaseSource>,
+    pub(crate) stock_mp_content_crc: Option<u32>,
+    pub(crate) catalog: Option<mandrake_m3_in_m2::M3MapsetCatalog>,
+}
+
 pub(crate) struct Download {
     cancel: Arc<AtomicBool>,
     messages: mpsc::Receiver<Message>,
@@ -42,6 +51,7 @@ pub(crate) struct Polled {
 }
 
 impl Download {
+    #[allow(dead_code)]
     pub(crate) fn start(
         base: &str,
         host: &str,
@@ -49,13 +59,24 @@ impl Download {
         dir: PathBuf,
         max_bytes: u64,
     ) -> Download {
+        Self::start_with_m3(base, host, plugins, dir, max_bytes, None)
+    }
+
+    pub(crate) fn start_with_m3(
+        base: &str,
+        host: &str,
+        plugins: Vec<Plugin>,
+        dir: PathBuf,
+        max_bytes: u64,
+        m3_ctx: Option<M3DownloadContext>,
+    ) -> Download {
         let base = base.replace("{host}", host);
         let cancel = Arc::new(AtomicBool::new(false));
         let (send, messages) = mpsc::channel();
         let flag = cancel.clone();
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (&base, &plugins, &dir, max_bytes, &flag);
+            let _ = (&base, &plugins, &dir, max_bytes, &m3_ctx, &flag);
             let _ = send.send(Message::Done(Err(
                 "no plugin downloads in the browser".into()
             )));
@@ -66,7 +87,15 @@ impl Download {
             let progress = |p| {
                 let _ = send.send(Message::Progress(p));
             };
-            let result = download_all(&base, &plugins, &dir, max_bytes, &flag, &progress);
+            let result = download_all(
+                &base,
+                &plugins,
+                &dir,
+                max_bytes,
+                m3_ctx.as_ref(),
+                &flag,
+                &progress,
+            );
             let _ = send.send(Message::Done(result));
         });
         Download {
@@ -202,25 +231,80 @@ fn check_expected_length(received: u64, len: u64, max_bytes: u64) -> Result<(), 
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+enum DownloadTarget {
+    Myth2 {
+        dir: PathBuf,
+        file_name: String,
+    },
+    M3Pack {
+        dir: PathBuf,
+        file_name: String,
+        virtual_url: String,
+    },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DownloadTarget {
+    fn dir(&self) -> &Path {
+        match self {
+            Self::Myth2 { dir, .. } | Self::M3Pack { dir, .. } => dir,
+        }
+    }
+
+    fn file_name(&self) -> &str {
+        match self {
+            Self::Myth2 { file_name, .. } | Self::M3Pack { file_name, .. } => file_name,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn download_all(
     base: &str,
     plugins: &[Plugin],
     dir: &Path,
     max_bytes: u64,
+    m3_ctx: Option<&M3DownloadContext>,
     cancel: &AtomicBool,
     progress: &dyn Fn(DownloadProgress),
 ) -> Result<(), String> {
     let agent = agent();
-    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut names = Vec::new();
+    let mut targets = Vec::with_capacity(plugins.len());
     for p in plugins {
-        let name = plain_file_name(&p.name).ok_or_else(|| {
-            format!(
-                "{:?} is not a plain file name",
-                String::from_utf8_lossy(&p.name)
-            )
-        })?;
-        names.push(name);
+        let virtual_url =
+            mandrake_rec::mac_roman::decode(mandrake_net::player_data::until_nul(&p.url));
+        if mandrake_m3_in_m2::is_m3_virtual_url(&virtual_url) {
+            let ctx = m3_ctx.ok_or_else(|| {
+                "Myth III maps in Myth II is disabled; cannot download Myth III pack".to_owned()
+            })?;
+            let file_name =
+                mandrake_m3_in_m2::m3_download_filename_for_url(&p.name, &virtual_url, p.checksum)
+                    .ok_or_else(|| {
+                        format!(
+                            "{:?} is not a valid Myth III pack name",
+                            String::from_utf8_lossy(&p.name)
+                        )
+                    })?;
+            targets.push(DownloadTarget::M3Pack {
+                dir: ctx.m3_maps_dir.clone(),
+                file_name,
+                virtual_url,
+            });
+        } else {
+            let name = plain_file_name(&p.name).ok_or_else(|| {
+                format!(
+                    "{:?} is not a plain file name",
+                    String::from_utf8_lossy(&p.name)
+                )
+            })?;
+            targets.push(DownloadTarget::Myth2 {
+                dir: dir.to_path_buf(),
+                file_name: name.to_owned(),
+            });
+        }
+    }
+    for target in &targets {
+        fs::create_dir_all(target.dir()).map_err(|e| format!("{}: {e}", target.dir().display()))?;
     }
     let mut sizes = Vec::new();
     for p in plugins {
@@ -244,9 +328,11 @@ fn download_all(
     }
     let total: u64 = sizes.iter().sum();
     let mut before = 0;
-    for (index, (p, name)) in plugins.iter().zip(&names).enumerate() {
+    for (index, (p, target)) in plugins.iter().zip(&targets).enumerate() {
+        let name = target.file_name();
+        let target_dir = target.dir();
         let url = plugin_url(base, p.checksum);
-        let part = dir.join(format!("{:08x}.part", p.checksum));
+        let part = target_dir.join(format!("{:08x}.part", p.checksum));
         info!("download: {name} from {url}");
         let report = |received: u64| {
             progress(DownloadProgress {
@@ -257,10 +343,24 @@ fn download_all(
         };
         report(0);
         let got = fetch(&agent, &url, &part, max_bytes, cancel, &report);
-        let checked = got.and_then(|()| check_plugin_file(&part, p.checksum, max_bytes));
+        let checked = got.and_then(|()| match target {
+            DownloadTarget::Myth2 { .. } => check_plugin_file(&part, p.checksum, max_bytes),
+            DownloadTarget::M3Pack { virtual_url, .. } => {
+                let ctx = m3_ctx.expect("checked when resolving M3Pack target");
+                mandrake_m3_in_m2::verify_m3_download_for_catalog(
+                    &part,
+                    virtual_url,
+                    p.checksum,
+                    max_bytes,
+                    ctx.catalog.as_ref(),
+                    ctx.base.as_ref(),
+                    ctx.stock_mp_content_crc,
+                )
+            }
+        });
         match checked {
             Ok(()) => {
-                let to = dir.join(name);
+                let to = target_dir.join(name);
                 fs::rename(&part, &to).map_err(|e| format!("{}: {e}", to.display()))?;
                 info!("download: {name} is in, {}", to.display());
             }
@@ -271,7 +371,7 @@ fn download_all(
                 return Err(format!("{name}: {e}"));
             }
         }
-        before += sizes[index].max(fs::metadata(dir.join(name)).map_or(0, |m| m.len()));
+        before += sizes[index].max(fs::metadata(target_dir.join(name)).map_or(0, |m| m.len()));
     }
     Ok(())
 }

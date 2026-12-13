@@ -6,6 +6,7 @@ pub(super) enum Ambient {
     Deer,
     Soaring,
     Peasant,
+    Bear,
 }
 
 impl MapActions {
@@ -35,6 +36,7 @@ impl MapActions {
                 Ambient::Deer => deer(m, ctx)?,
                 Ambient::Soaring => soaring(m, ctx)?,
                 Ambient::Peasant => peasant(m, ctx)?,
+                Ambient::Bear => bear(m, ctx)?,
             }
         }
         Ok(0)
@@ -548,6 +550,119 @@ pub(super) fn deer(m: usize, ctx: &mut MapActionContext) -> Result<(), Unmodelle
 }
 
 pub(super) fn set_deer(ctx: &mut MapActionContext, m: usize, f: impl FnOnce(&mut AmbientData)) {
+    if let Some(d) = ctx.world.monsters[m].ambient.as_mut() {
+        f(d);
+    }
+}
+
+pub(super) fn bear(m: usize, ctx: &mut MapActionContext) -> Result<(), Unmodelled> {
+    let Some(AmbientData::Bear { flags, .. }) = ctx.world.monsters[m].ambient.clone() else {
+        return Err(Unmodelled::new(
+            draw_site::BEAR_WITHOUT_DATA,
+            "bear without bear data",
+        ));
+    };
+    if flags & 1 == 0 {
+        let w = &ctx.world;
+        let me = &w.monsters[m];
+        let (x, y) = me.position;
+        let (cw, ch) = w.mesh_cells;
+        let (x0, x1) = cell_window(x >> 9, 6, cw);
+        let (y0, y1) = cell_window(y >> 9, 6, ch);
+        let defs = &w.monster_definitions;
+        let target = w.first_monster(m, (x0, x1), (y0, y1), |o| {
+            o.definition != me.definition && o.flags_8 & 4 == 0 && defs[o.definition].field_1b6 != 5
+        });
+        if let Some(t) = target {
+            crate::map_attacks::handle_target_command(ctx.world, -2, 0, &[m], &[t])?;
+            return Ok(());
+        }
+    }
+    let me = &ctx.world.monsters[m];
+    let vitality = me.object.vitality as u16;
+    let Some(AmbientData::Bear { vitality: seen, .. }) = me.ambient.clone() else {
+        unreachable!()
+    };
+    if (vitality as i16) < (seen as i16) {
+        let attacker = usize::try_from(ctx.world.combat(m).attacker)
+            .ok()
+            .filter(|&a| a < ctx.world.monsters.len() && ctx.world.monsters[a].identifier != 0);
+        let (mx, my) = me.position;
+        if let (Some(a), Some(AmbientData::Bear { home, .. })) = (attacker, me.ambient.clone()) {
+            let (ax, ay) = ctx.world.monsters[a].position;
+            let angle = arctangent(mx - ax, my - ay);
+            let (cw, ch) = ctx.world.mesh_cells;
+            let p = polar(home, angle, 0x1e00);
+            let p = (clamp_world(p.0, cw), clamp_world(p.1, ch));
+            ctx.world.order_movement(&[m], p, 0x20, -2)?;
+            let t = 0x96 + ((i32::from(ctx.rng.draw(draw_site::BEAR_HURT_TIMER)) * 60) >> 16);
+            set_bear(ctx, m, |d| {
+                if let AmbientData::Bear { flags, timer, .. } = d {
+                    *flags |= 1;
+                    *timer = t;
+                }
+            });
+        }
+        let vitality = ctx.world.monsters[m].object.vitality as u16;
+        set_bear(ctx, m, |d| {
+            if let AmbientData::Bear { vitality: seen, .. } = d {
+                *seen = vitality;
+            }
+        });
+    }
+    let Some(AmbientData::Bear {
+        flags, timer, home, ..
+    }) = ctx.world.monsters[m].ambient.clone()
+    else {
+        unreachable!()
+    };
+    if timer > 0 {
+        set_bear(ctx, m, |d| {
+            if let AmbientData::Bear { timer, .. } = d {
+                *timer -= 30;
+            }
+        });
+        return Ok(());
+    }
+    let angle = ctx.rng.draw(draw_site::BEAR_WANDER_ANGLE);
+    let r = u32::from(ctx.rng.draw(draw_site::BEAR_WANDER_DISTANCE));
+    let d = ((r * 5) >> 6) as i32 + 0x200;
+    let home = if flags & 1 != 0 {
+        let pos = ctx.world.monsters[m].position;
+        set_bear(ctx, m, |d| {
+            if let AmbientData::Bear {
+                flags: f, home: h, ..
+            } = d
+            {
+                *f &= !1;
+                *h = pos;
+            }
+        });
+        pos
+    } else {
+        home
+    };
+    let (cw, ch) = ctx.world.mesh_cells;
+    let p = polar(home, angle, d);
+    let p = (clamp_world(p.0, cw), clamp_world(p.1, ch));
+    ctx.world.order_movement(&[m], p, 0, -2)?;
+    set_monster_movement_animation(m, 0x12, ctx)?;
+    let speed = i32::from(ctx.world.monsters[m].speed);
+    let mut t = 0;
+    if speed != 0 {
+        let (x, y) = ctx.world.monsters[m].position;
+        t = distance2d(x - p.0, y - p.1) / speed;
+    }
+    t += (i32::from(ctx.rng.draw(draw_site::BEAR_TIMER)) * 0xf0) >> 16;
+    set_bear(ctx, m, |d| {
+        if let AmbientData::Bear { timer, .. } = d {
+            *timer = t;
+        }
+    });
+    Ok(())
+}
+
+pub(super) fn set_bear(ctx: &mut MapActionContext, m: usize, f: impl FnOnce(&mut AmbientData)) {
     if let Some(d) = ctx.world.monsters[m].ambient.as_mut() {
         f(d);
     }

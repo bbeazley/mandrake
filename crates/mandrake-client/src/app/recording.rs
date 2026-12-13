@@ -325,12 +325,25 @@ impl ClientApp {
                 );
                 (seed, veterans, recording)
             } else {
+                let difficulty = if args.play.is_some() {
+                    args.difficulty
+                } else {
+                    mandrake_sim::engine_rng::GameParameters::COMMAND_LINE.difficulty
+                };
+                let mut plugins = plugin_infos(game_dir, &args.plugin);
+                if let Some(vp) = self.m3_map.as_ref().and_then(|m| m.virtual_plugin.as_ref()) {
+                    plugins.push(PluginInfo {
+                        name: vp.name.clone(),
+                        url: vp.url.clone(),
+                        checksum: vp.checksum,
+                    });
+                }
                 let game = NewGameData::solo(&SoloNewGame {
                     mesh,
-                    difficulty: args.difficulty,
+                    difficulty,
                     seed: self.sim.sync_snapshot.0,
                     options: self.sim.game_option_flags(),
-                    plugins: plugin_infos(game_dir, &args.plugin),
+                    plugins,
                 });
                 let seed = game.seed();
                 let veterans = self.sim.carried_initializers.len();

@@ -117,6 +117,7 @@ pub(crate) struct Startup {
     pub(crate) engine_idle: Option<unit_anim::EngineIdleModel>,
     pub(crate) map_load_seed: Option<mandrake_math::BungieRng>,
     pub(crate) sim: Simulation,
+    pub(crate) m3_map: Option<crate::m3_in_m2_adapter::LoadedM3InM2>,
 }
 
 fn solo_simulation(
@@ -450,12 +451,16 @@ fn start_level_of(
     let want_detail = detail_textures_wanted(args);
     let want_hd_sprites = hd_sprites_wanted(args);
     let enhancement_selection = args.enhancement_pack_selection();
+    let film_has_m3_virtual = replay_recording
+        .as_ref()
+        .is_some_and(|r| crate::m3_in_m2_adapter::has_m3_virtual_plugin(&r.header.active_plugins));
     let (film_plugin_names, enhancement_packs) = resolve_plugins_and_enhancement_packs(
         &args.archive,
         replay_recording.as_ref().map(|r| {
             r.header
                 .active_plugins
                 .iter()
+                .filter(|p| !mandrake_m3_in_m2::is_m3_virtual_url(&p.url))
                 .map(|p| p.name.clone())
                 .collect()
         }),
@@ -470,6 +475,7 @@ fn start_level_of(
             r.header
                 .active_plugins
                 .iter()
+                .filter(|p| !mandrake_m3_in_m2::is_m3_virtual_url(&p.url))
                 .map(|p| {
                     crate::conf::presets::ActivePlugin::new(
                         p.name.clone(),
@@ -508,22 +514,86 @@ fn start_level_of(
     check_cancelled(progress)?;
     MODEL_ARCHIVES.get_or_init(|| open_model_archives(&args.archive));
     let metaserver = args.metaserver_plugin.as_deref();
-    let LoadedMap {
-        mesh_tag,
-        mesh_name,
-        mesh_data,
-        terrain_texture,
-        archive,
-        large_archive,
-        connectors,
-        ambient_tag,
-    } = crate::map_load::load_mesh_and_texture_with_metaserver(
-        &args.archive,
-        args.textures_archive.as_deref(),
-        &mesh_query,
-        &film_plugins,
-        metaserver,
-    )?;
+    let (
+        LoadedMap {
+            mesh_tag,
+            mesh_name,
+            mesh_data,
+            terrain_texture,
+            archive,
+            large_archive,
+            connectors,
+            ambient_tag,
+        },
+        m3_map,
+    ) = if film_has_m3_virtual || (args.experimental_m3_maps_enabled() && args.m3_map.is_some()) {
+        let vfs = mandrake_common::game_vfs();
+        let (overrides, _) = scenery::open_override_tag_files_with_metaserver(
+            &args.archive,
+            &film_plugins,
+            metaserver,
+        );
+        let archive = TagArchive::open(vfs, &args.archive.to_string_lossy())
+            .map_err(|e| anyhow::anyhow!("Myth II archive {}: {e}", args.archive.display()))?
+            .with_overrides(overrides);
+        let large_path = args
+            .textures_archive
+            .clone()
+            .or_else(|| args.archive.parent().map(|d| d.join("large install")));
+        let large_archive = large_path.and_then(|p| {
+            crate::game_files::exists(&p)
+                .then(|| TagArchive::open(vfs, &p.to_string_lossy()).ok())
+                .flatten()
+        });
+        let m3 = if film_has_m3_virtual {
+            let rec = replay_recording
+                .as_ref()
+                .expect("film_has_m3_virtual implies replay_recording");
+            crate::m3_in_m2_adapter::load_m3_map_for_virtual_plugins(
+                args.conf.as_deref(),
+                args.m3_data.as_deref(),
+                args.m3_balance.as_deref(),
+                args.experimental_m3_maps_enabled(),
+                rec.header.mesh_tag_id,
+                &rec.header.active_plugins,
+                network.is_some(),
+                &archive,
+            )?
+            .expect("M3 virtual plugin must resolve to an M3 map")
+        } else {
+            let m3_query = args
+                .m3_map
+                .as_deref()
+                .expect("checked args.m3_map.is_some()");
+            crate::m3_in_m2_adapter::load_m3_map_for_cli(
+                args.conf.as_deref(),
+                args.m3_data.as_deref(),
+                m3_query,
+                args.m3_balance.as_deref(),
+                &archive,
+            )?
+        };
+        let loaded = LoadedMap {
+            mesh_tag: m3.map.patched_m2_mesh.clone(),
+            mesh_name: m3.map.mesh_name.clone(),
+            mesh_data: m3.map.patched_m2_bytes.clone(),
+            terrain_texture: None,
+            archive,
+            large_archive,
+            connectors: MeshConnectorList::default(),
+            ambient_tag: m3.map.m3_mesh.ambient_sound_tag,
+        };
+        (loaded, Some(m3))
+    } else {
+        let loaded = crate::map_load::load_mesh_and_texture_with_metaserver(
+            &args.archive,
+            args.textures_archive.as_deref(),
+            &mesh_query,
+            &film_plugins,
+            metaserver,
+        )?;
+        (loaded, None)
+    };
     if let Some(progress) = progress {
         progress.set_name(level_display_name(
             &archive,
@@ -614,12 +684,13 @@ fn start_level_of(
             .iter()
             .chain(std::iter::once(&archive))
             .collect();
+        let mesh_override = m3_map.as_ref().map(|m| m.map.patched_m2_bytes.as_slice());
         if let (Some(role), Some(film)) = (network, film_bytes.as_deref()) {
             let mut sim = Simulation::network_game(film, role)
                 .map_err(|e| anyhow::anyhow!("the network game's start: {e}"))?;
             sim.carried_initializers
                 .clone_from(&args.carried_initializers);
-            scenery::client_game_on_with_metaserver(
+            scenery::client_game_on_with_mesh_override(
                 sim,
                 &args.archive,
                 &film_plugins,
@@ -627,12 +698,13 @@ fn start_level_of(
                 &fallback,
                 mesh_tag.mesh_id,
                 &mesh_tag,
+                mesh_override,
                 film_params.unwrap_or(GameParameters::COMMAND_LINE),
                 !args.no_units,
             )
         } else if args.play.is_some() {
             let (sim, params) = solo_simulation(args, mesh_tag.mesh_id.0, veterans)?;
-            scenery::client_game_on_with_metaserver(
+            scenery::client_game_on_with_mesh_override(
                 sim,
                 &args.archive,
                 &film_plugins,
@@ -640,7 +712,31 @@ fn start_level_of(
                 &fallback,
                 mesh_tag.mesh_id,
                 &mesh_tag,
+                mesh_override,
                 params,
+                !args.no_units,
+            )
+        } else if mesh_override.is_some() {
+            let sim = match film_bytes.as_deref().map(Simulation::from_film) {
+                Some(Ok(sim)) => sim,
+                Some(Err(e)) => {
+                    warn!("Film not readable for the simulation ({e}); starting the -mesh game");
+                    Simulation::command_line_game(args.seed.unwrap_or(scenery::DEFAULT_GAME_SEED))
+                }
+                None => {
+                    Simulation::command_line_game(args.seed.unwrap_or(scenery::DEFAULT_GAME_SEED))
+                }
+            };
+            scenery::client_game_on_with_mesh_override(
+                sim,
+                &args.archive,
+                &film_plugins,
+                metaserver,
+                &fallback,
+                mesh_tag.mesh_id,
+                &mesh_tag,
+                mesh_override,
+                film_params.unwrap_or(GameParameters::COMMAND_LINE),
                 !args.no_units,
             )
         } else {
@@ -797,6 +893,7 @@ fn start_level_of(
         engine_idle,
         map_load_seed,
         sim,
+        m3_map,
     })
 }
 

@@ -117,11 +117,9 @@ impl Myth2Scene {
                 if let Some(menu) = self.menu.as_mut() {
                     menu.set_metaserver_host_port(settings.port);
                 }
-                let Some(path) = crate::settings::user_settings_path() else {
-                    return;
-                };
-                if let Err(e) = crate::settings::save_net_settings(&path, &settings) {
-                    warn!("settings: {}: the player wasn't saved: {e}", path.display());
+                let game_dir = self.menu.as_ref().map(|m| m.game_dir());
+                if let Err(e) = crate::settings::save_user_net_settings(&settings, game_dir) {
+                    warn!("settings: the player wasn't saved: {e}");
                 }
             }
             Request::Net(NetRequest::Join { address, request }) => {
@@ -396,7 +394,16 @@ impl Myth2Scene {
             }
             Request::Net(NetRequest::DownloadPlugins { url, plugins }) => {
                 let settings = crate::settings::download_settings();
-                let dir = mandrake_tag::tag_files::downloads_dir();
+                let m3_ctx = self.menu.as_ref().and_then(|m| m.m3_download_context());
+                let all_m3 = !plugins.is_empty()
+                    && plugins
+                        .iter()
+                        .all(mandrake_session::m3_in_m2::is_m3_virtual_net_plugin);
+                let dir = mandrake_tag::tag_files::downloads_dir().or_else(|| {
+                    all_m3
+                        .then(|| m3_ctx.as_ref().map(|c| c.m3_maps_dir.clone()))
+                        .flatten()
+                });
                 match (self.pending_net.as_mut(), dir) {
                     (Some(net), Some(dir)) => {
                         let base = String::from_utf8_lossy(&url.0).into_owned();
@@ -406,12 +413,13 @@ impl Myth2Scene {
                             net.joined_host,
                             dir.display()
                         );
-                        net.download = Some(crate::net_game::download::Download::start(
+                        net.download = Some(crate::net_game::download::Download::start_with_m3(
                             &base,
                             &net.joined_host,
                             plugins,
                             dir,
                             settings.max_bytes,
+                            m3_ctx,
                         ));
                     }
                     _ => {
@@ -431,8 +439,9 @@ impl Myth2Scene {
                 }
             }
             Request::Net(NetRequest::ReloadPlugins) => {
-                if let Some(menu) = self.menu.as_ref() {
+                if let Some(menu) = self.menu.as_mut() {
                     info!("Reloading plugins from disk...");
+                    menu.refresh_m3_in_m2_catalog(shell.args.m3_data.as_deref());
                     let plugins = installed_plugins(menu.game_dir());
                     self.net_events(shell, vec![NetEvent::Plugins(plugins)], event_loop);
                 }
@@ -518,9 +527,11 @@ impl Myth2Scene {
                 mandrake_tag::tag_files::set_downloads_dir(crate::settings::downloads_dir());
             }
             #[allow(unused_mut)]
-            let mut settings = crate::settings::user_settings_path()
-                .and_then(|p| crate::settings::load_net_settings(&p).ok())
-                .unwrap_or_else(crate::settings::net_defaults);
+            let mut settings = crate::settings::load_user_net_settings(Some(&game_dir))
+                .unwrap_or_else(|e| {
+                    warn!("settings: net profile was not loaded: {e}");
+                    crate::settings::net_defaults()
+                });
             #[cfg(target_arch = "wasm32")]
             if settings.address.0.is_empty() {
                 settings.address = Text(crate::web::site_address().into_bytes());
@@ -588,7 +599,7 @@ impl Myth2Scene {
             .net_play()
             .map(NetPlay::take_session_events)
             .unwrap_or_default();
-        events.extend(self.download_step());
+        events.extend(self.download_step(shell.args.m3_data.as_deref()));
         if !events.is_empty() {
             self.net_events(shell, events, event_loop);
         }
@@ -666,13 +677,11 @@ impl Myth2Scene {
                         } else {
                             self.disk_host_override = ms.host_override.clone();
                         }
-                        if let Some(path) = crate::settings::user_settings_path()
-                            && let Err(err) = crate::settings::save_metaserver_settings(&path, &ms)
+                        let game_dir = self.menu.as_ref().map(|m| m.game_dir());
+                        if let Err(err) =
+                            crate::settings::save_user_metaserver_settings(&ms, game_dir)
                         {
-                            warn!(
-                                "settings: {}: metaserver settings were not saved: {err}",
-                                path.display()
-                            );
+                            warn!("settings: metaserver settings were not saved: {err}");
                         }
                     }
                     MetaserverRequest::OpenUrl(url) => {
@@ -778,9 +787,8 @@ impl Myth2Scene {
             crate::metaserver::compute_foundation_checksum(&game_dir, chosen.as_deref());
         let downloads = crate::settings::download_settings();
         let settings = self.last_net_settings.clone().unwrap_or_else(|| {
-            crate::settings::user_settings_path()
-                .and_then(|p| crate::settings::load_net_settings(&p).ok())
-                .unwrap_or_else(crate::settings::net_defaults)
+            crate::settings::load_user_net_settings(Some(&game_dir))
+                .unwrap_or_else(|_| crate::settings::net_defaults())
         });
         let available = Networking {
             settings,
@@ -986,7 +994,7 @@ impl Myth2Scene {
         }
     }
 
-    fn download_step(&mut self) -> Vec<NetEvent> {
+    fn download_step(&mut self, explicit_m3_dir: Option<&std::path::Path>) -> Vec<NetEvent> {
         let Some(polled) = self
             .pending_net
             .as_mut()
@@ -1008,7 +1016,8 @@ impl Myth2Scene {
                 Ok(()) => info!("download: done; reloading plugins from disk..."),
                 Err(e) => warn!("download: failed: {e}"),
             }
-            if let Some(menu) = self.menu.as_ref() {
+            if let Some(menu) = self.menu.as_mut() {
+                menu.refresh_m3_in_m2_catalog(explicit_m3_dir);
                 events.push(NetEvent::Plugins(installed_plugins(menu.game_dir())));
             }
             events.push(NetEvent::DownloadDone(

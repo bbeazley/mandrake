@@ -121,6 +121,15 @@
 # ragdolls = false
 
 # ---------------------------------------------------------------------------------------------
+# [experimental]: opt-in experimental features (all off by default; read at the start).
+# ---------------------------------------------------------------------------------------------
+[experimental]
+# Allow loading Myth III: The Wolf Age multiplayer maps inside Myth II (Mandrake-to-Mandrake only).
+# Requires a Myth III data folder ([game] myth3_data, MYTH3_DATA_DIR, or auto-detected install),
+# a drop-in <mandrake_dir>/m3_assets/ folder, or a locally imported myth3_mp_base.tag.
+# m3_maps_in_myth2 = false
+
+# ---------------------------------------------------------------------------------------------
 # [net]: your multiplayer player (what the game's player and TCP/IP dialogs keep), written by the
 # client. The name and the team are the game's bytes, one Latin-1 character each, so that every
 # byte comes back as it was. The game's text is Mac Roman: the default team's "Õ" is the byte
@@ -341,6 +350,7 @@ mouse_wheel = "zoom"                # ignored | move | zoom | cycle_presets | cy
 caps_lock = "selection_boxes"       # ignored | selection_boxes | health_bars | player_stats | chat_backlog
 horiz_mouse_movement = "move"       # ignored | move | rotate | orbit
 enable_mouse_movement = true        # edge scrolling
+confine_cursor = true               # fullscreen: keep the mouse on the game's screen
 top_corners_rotate_camera = false
 bottom_corners_orbit_camera = false
 reverse_axis = false

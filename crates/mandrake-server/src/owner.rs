@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use mandrake_common::game_options::HOST_OBSERVER;
 use mandrake_common::{FourCC, NativeVfs};
+use mandrake_m3_in_m2::M3MapsetCatalog;
 use mandrake_net::endpoint::Host;
 use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription};
 use mandrake_net::game_kind::GameKind;
@@ -26,6 +28,7 @@ pub struct Policy {
     pub password: Vec<u8>,
     pub max_players: i16,
     pub kind: PolicyKind,
+    pub m3_in_m2_catalog: Option<Arc<M3MapsetCatalog>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -114,7 +117,11 @@ impl Owner {
                         Ok(d)
                     }
                     PolicyKind::Myth2 => {
-                        let name = check_description_with_name(game_dir, &d)?;
+                        let name = check_description_with_name_and_m3(
+                            game_dir,
+                            &d,
+                            policy.m3_in_m2_catalog.as_deref(),
+                        )?;
                         if !name.is_empty() {
                             d.map_name = name;
                         }
@@ -219,9 +226,26 @@ pub(crate) fn check_description_with_name(
     game_dir: &Path,
     d: &GameDescription,
 ) -> Result<Vec<u8>, String> {
+    check_description_with_name_and_m3(game_dir, d, None)
+}
+
+pub(crate) fn check_description_with_name_and_m3(
+    game_dir: &Path,
+    d: &GameDescription,
+    m3_catalog: Option<&M3MapsetCatalog>,
+) -> Result<Vec<u8>, String> {
     mandrake_net::lobby::check(d).map_err(|e| format!("{e:?}"))?;
+    let m3_match = mandrake_session::m3_in_m2::check_m3_net_plugins(
+        &d.plugins.0,
+        m3_catalog.is_some(),
+        m3_catalog,
+    )
+    .map_err(|refusal| refusal.join_notice_str())?;
     let mut plugins = d.plugins.clone();
     plugins.remove_gameplay_versions();
+    plugins
+        .0
+        .retain(|p| !mandrake_session::m3_in_m2::is_m3_virtual_net_plugin(p));
     let names: Vec<String> = plugins
         .0
         .iter()
@@ -260,6 +284,14 @@ pub(crate) fn check_description_with_name(
         ));
     }
     let mesh = FourCC::new(d.parameters.mesh);
+    if let mandrake_session::m3_in_m2::M3PluginMatch::Matched(mapset) = m3_match {
+        let map_entry =
+            mapset.maps.iter().find(|m| m.id == mesh).ok_or_else(|| {
+                format!("the Myth III map {mesh} isn't in {}", mapset.display_name)
+            })?;
+        let encoded = mandrake_rec::mac_roman::encode(&map_entry.name);
+        return Ok(until_nul_capped(&encoded, 63));
+    }
     let mut found_entry_name: Option<Vec<u8>> = None;
     let mut found_tag_name: Option<Vec<u8>> = None;
     for archive in archives.iter().rev().flatten() {
@@ -286,6 +318,14 @@ pub(crate) fn check_description_with_name(
 
 pub fn check_description(game_dir: &Path, d: &GameDescription) -> Result<(), String> {
     check_description_with_name(game_dir, d).map(|_| ())
+}
+
+pub fn check_description_with_m3(
+    game_dir: &Path,
+    d: &GameDescription,
+    m3_catalog: Option<&M3MapsetCatalog>,
+) -> Result<(), String> {
+    check_description_with_name_and_m3(game_dir, d, m3_catalog).map(|_| ())
 }
 
 fn entry_display_name(entry: &mandrake_tag::SBEntryTag) -> Vec<u8> {
@@ -379,6 +419,7 @@ mod tests {
             password: b"config".to_vec(),
             max_players: 4,
             kind: PolicyKind::Myth2,
+            m3_in_m2_catalog: None,
         }
     }
 

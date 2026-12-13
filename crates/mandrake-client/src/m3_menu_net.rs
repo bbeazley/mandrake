@@ -116,11 +116,14 @@ impl M3MenuNet {
             } else {
                 session.set_m3_net(self.foundation_checksum);
             }
-            let settings = self
-                .settings_path
-                .as_deref()
-                .and_then(|p| crate::settings::load_m3_net_settings(p).ok())
-                .unwrap_or_else(crate::settings::net_defaults);
+            let settings = match self.settings_path.as_deref() {
+                Some(p) if crate::settings::user_net_profile_path().as_deref() == Some(p) => {
+                    crate::settings::load_user_m3_net_settings().ok()
+                }
+                Some(p) => crate::settings::load_m3_net_settings(p).ok(),
+                None => None,
+            }
+            .unwrap_or_else(crate::settings::net_defaults);
             let plugins = m3_installed_net_plugins(&self.game_dir);
             info!(
                 "m3 net: networking offered (checksum {:#010x}, {} plugins, player {:?})",
@@ -208,13 +211,26 @@ impl M3MenuNet {
         let mut out = Vec::new();
         let request = match request {
             Request::SaveNetPlayer(settings) => {
-                if let Some(path) = &self.settings_path
-                    && let Err(e) = crate::settings::save_m3_net_settings(path, &settings)
-                {
-                    warn!(
-                        "settings: {}: Myth III net player wasn't saved: {e}",
-                        path.display()
-                    );
+                if let Some(path) = &self.settings_path {
+                    let result = if crate::settings::user_net_profile_path().as_deref()
+                        == Some(path.as_path())
+                    {
+                        crate::settings::save_user_m3_net_settings(&settings, Some(&self.game_dir))
+                    } else if crate::settings::is_net_profile_path(path) {
+                        crate::settings::save_m3_net_settings_to_profile(
+                            path,
+                            &settings,
+                            Some(&self.game_dir),
+                        )
+                    } else {
+                        crate::settings::save_m3_net_settings(path, &settings)
+                    };
+                    if let Err(e) = result {
+                        warn!(
+                            "settings: {}: Myth III net player wasn't saved: {e}",
+                            path.display()
+                        );
+                    }
                 }
                 return out;
             }

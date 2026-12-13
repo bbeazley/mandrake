@@ -865,7 +865,7 @@ impl Simulation {
                 time,
             },
         );
-        w.map_actions = Some(actions);
+        w.restore_map_actions(Some(actions));
         match r {
             Ok(go) => go,
             Err(e) => {
@@ -896,7 +896,7 @@ impl Simulation {
                 time,
             },
         );
-        w.map_actions = Some(actions);
+        w.restore_map_actions(Some(actions));
         match r {
             Ok(go) => go,
             Err(e) => {

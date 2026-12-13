@@ -7,6 +7,7 @@ pub mod defaults;
 pub mod importers;
 pub mod launch;
 pub mod lightmap_bake;
+pub mod m2_target;
 pub mod map_actions;
 pub use map_actions as map_actions_ui;
 pub mod map_linter;
@@ -33,6 +34,8 @@ use crate::theme::BallisticTheme;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BallisticCli {
     pub m3_data: Option<PathBuf>,
+    pub m2_data: Option<PathBuf>,
+    pub m2_target: bool,
     pub plugin: Option<PathBuf>,
     pub theme: Option<BallisticTheme>,
     pub capture_ui_dir: Option<PathBuf>,
@@ -48,6 +51,15 @@ pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<BallisticCli,
                     .next()
                     .ok_or_else(|| "--m3-data requires a directory path".to_owned())?;
                 cli.m3_data = Some(PathBuf::from(val));
+            }
+            "--m2-data" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--m2-data requires a directory path".to_owned())?;
+                cli.m2_data = Some(PathBuf::from(val));
+            }
+            "--m2-target" => {
+                cli.m2_target = true;
             }
             "--plugin" => {
                 let val = iter
@@ -71,7 +83,7 @@ pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<BallisticCli,
             }
             "-h" | "--help" => {
                 return Err(
-                    "Usage: mandrake-ballistic [--m3-data DIR] [--plugin FILE.tag] [--theme system|light|dark] [--capture-ui DIR]"
+                    "Usage: mandrake-ballistic [--m3-data DIR] [--m2-data DIR] [--m2-target] [--plugin FILE.tag] [--theme system|light|dark] [--capture-ui DIR]"
                         .to_owned(),
                 );
             }
@@ -102,6 +114,8 @@ pub fn run() -> anyhow::Result<()> {
     };
 
     let m3_data = cli.m3_data;
+    let m2_data = cli.m2_data;
+    let m2_target = cli.m2_target;
     let plugin = cli.plugin;
     let theme_override = cli.theme;
     let capture_ui_dir = cli.capture_ui_dir;
@@ -110,13 +124,19 @@ pub fn run() -> anyhow::Result<()> {
         options,
         Box::new(move |cc| {
             BallisticApp::configure_style(&cc.egui_ctx);
-            let app = BallisticApp::new_with_options(
+            let mut app = BallisticApp::new_with_options(
                 m3_data,
                 plugin,
                 cc.wgpu_render_state.clone(),
                 theme_override,
                 capture_ui_dir,
             );
+            if let Some(m2_dir) = m2_data {
+                app.set_myth2_dir(m2_dir);
+            }
+            if m2_target {
+                app.set_m2_target_mode(true);
+            }
             app.apply_active_theme(&cc.egui_ctx);
             Ok(Box::new(app))
         }),

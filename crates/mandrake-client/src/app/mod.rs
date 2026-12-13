@@ -170,6 +170,7 @@ pub(crate) struct ClientApp {
     hd_sprite_packs: Vec<std::sync::Arc<TagArchive>>,
     archive: TagArchive,
     large_archive: Option<TagArchive>,
+    pub(crate) m3_map: Option<crate::m3_in_m2_adapter::LoadedM3InM2>,
     sim: Simulation,
     replay: Option<Recording>,
     replay_path: Option<PathBuf>,
@@ -301,6 +302,11 @@ pub(crate) struct GpuWindowState {
 }
 
 impl ClientApp {
+    #[cfg(all(test, feature = "slow-tests"))]
+    pub(crate) fn sim_mut(&mut self) -> &mut Simulation {
+        &mut self.sim
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         mesh_tag: MeshTag,
@@ -341,6 +347,7 @@ impl ClientApp {
             terrain_texture,
             archive,
             large_archive,
+            m3_map: None,
             sim,
             replay,
             replay_path: None,

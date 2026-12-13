@@ -17,6 +17,7 @@ impl LauncherApp {
                 for g in ALL_GAMES {
                     self.sync_folder_input(g);
                 }
+                self.refresh_m3_in_m2_status();
                 self.status_notice = Some("Rescanned game folders.".to_owned());
             }
         });
@@ -329,6 +330,7 @@ impl LauncherApp {
                     if game == Game::Tfl {
                         self.tfl_sprite_cache.invalidate();
                     }
+                    self.refresh_m3_in_m2_status();
                     self.status_notice = Some(format!(
                         "Reset {} folder to auto-detection",
                         game_short_label(game)
@@ -347,6 +349,102 @@ impl LauncherApp {
                 self.active_tab = LauncherTab::Display;
             }
             ui.add_space(6.0);
+        }
+
+        ui.add_space(4.0);
+        let mut toggle_experimental = self.experimental_m3_maps;
+        let mut import_m3_clicked = false;
+        let mut configure_m3_clicked = false;
+        let mut rescan_m3_clicked = false;
+        let importing = self.m3_import_rx.is_some();
+        let picking_import = self.m3_import_picker_rx.is_some();
+        let (status_sev, status_text) = self.m3_in_m2_status.summary_line();
+        let has_base = self.m3_in_m2_status.has_base();
+        let picker_busy = self.picker_rx.is_some();
+
+        Self::section_frame(
+            ui,
+            "Experimental",
+            Some("Opt-in experimental features stored globally in mandrake.toml ([experimental])."),
+            |ui| {
+                ui.checkbox(
+                    &mut toggle_experimental,
+                    "Myth III multiplayer maps in Myth II (Experimental)",
+                );
+                ui.add_space(4.0);
+                let status_color = match status_sev {
+                    M3InM2StatusSeverity::Ready => palette.status_ok_text,
+                    M3InM2StatusSeverity::Partial => palette.status_warn_text,
+                    M3InM2StatusSeverity::Missing => palette.status_warn_text,
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Myth III assets:")
+                            .small()
+                            .color(palette.secondary_text),
+                    );
+                    ui.label(
+                        RichText::new(&status_text)
+                            .small()
+                            .strong()
+                            .color(status_color),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let import_btn = ui
+                        .add_enabled(
+                            !importing && !picking_import,
+                            egui::Button::new("Import Myth III MP Assets..."),
+                        )
+                        .on_disabled_hover_text("Import already in progress.");
+                    if import_btn.clicked() {
+                        import_m3_clicked = true;
+                    }
+                    if !has_base
+                        && ui
+                            .add_enabled(
+                                !picker_busy,
+                                egui::Button::new("Configure Myth III Folder..."),
+                            )
+                            .clicked()
+                    {
+                        configure_m3_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(!importing, egui::Button::new("Rescan M3 Assets"))
+                        .clicked()
+                    {
+                        rescan_m3_clicked = true;
+                    }
+                    if importing {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(
+                                "Importing Myth III MP assets into m3_maps/myth3_mp_base.tag...",
+                            )
+                            .small()
+                            .color(palette.secondary_text),
+                        );
+                    }
+                });
+            },
+        );
+
+        if toggle_experimental != self.experimental_m3_maps {
+            self.set_experimental_m3_maps(toggle_experimental);
+        }
+        if import_m3_clicked {
+            let ctx = ui.ctx().clone();
+            self.trigger_m3_mp_asset_import(&ctx);
+        }
+        if configure_m3_clicked {
+            let ctx = ui.ctx().clone();
+            self.trigger_folder_browse(&ctx, Game::Myth3);
+        }
+        if rescan_m3_clicked {
+            self.refresh_m3_in_m2_status();
+            self.status_notice = Some("Rescanned Myth III assets for Myth II.".to_owned());
         }
     }
 

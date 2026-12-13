@@ -978,7 +978,7 @@ impl MarkerContext<'_> {
         Ok(Some(row))
     }
 
-    fn new_scenery(
+    pub(super) fn new_scenery(
         &mut self,
         world: &mut EngineWorld,
         marker: usize,
@@ -1106,6 +1106,9 @@ impl MarkerContext<'_> {
                 deleted = true;
                 world.free_objects.insert(obj.index);
             }
+        }
+        if !deleted && let Some(d) = crate::explosions::SceneryDamage::from_tags(&scen, &obje) {
+            world.scenery_damage.insert(obj.index, d);
         }
         world.scenery.push(EngineScenery {
             marker,
@@ -1844,12 +1847,12 @@ impl MarkerContext<'_> {
                     home: position,
                     vitality: obj.vitality as u16,
                 }),
-                b"bear" => {
-                    return Err(Unmodelled::new(
-                        draw_site::MONSTER_BEAR_ACTION,
-                        format!("map action 'bear' for mons {mons}"),
-                    ));
-                }
+                b"bear" => Some(AmbientData::Bear {
+                    flags: 0,
+                    timer: -1,
+                    home: position,
+                    vitality: obj.vitality as u16,
+                }),
                 _ => None,
             };
         }

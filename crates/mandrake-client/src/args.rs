@@ -307,6 +307,37 @@ pub struct Args {
 
     #[arg(
         long,
+        help = "Experimental: enable loading Myth III multiplayer maps inside Myth II \
+                (overrides [experimental] m3_maps_in_myth2)"
+    )]
+    pub(crate) experimental_m3_maps: bool,
+
+    #[arg(
+        long,
+        value_name = "MAP",
+        help = "Experimental: directly launch a Myth III multiplayer map (tag ID or name) inside \
+                Myth II (implies --experimental-m3-maps)"
+    )]
+    pub(crate) m3_map: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "FILE|NAME",
+        help = "Experimental: apply a .m3m2.toml balance overlay (file path or name in \
+                <mandrake_dir>/m3_maps/) when launching a Myth III map"
+    )]
+    pub(crate) m3_balance: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "SOURCE",
+        help = "Headless: import compact Myth III MP base assets from SOURCE into \
+                <mandrake_dir>/m3_maps/myth3_mp_base.tag and exit"
+    )]
+    pub(crate) import_m3_mp_assets: Option<PathBuf>,
+
+    #[arg(
+        long,
         help = "Path to landscape textures archive (defaults to 'large install' in tags dir)"
     )]
     pub(crate) textures_archive: Option<PathBuf>,
@@ -1710,7 +1741,11 @@ pub(crate) fn session_error(a: &Args) -> Option<&'static str> {
 }
 
 pub(crate) fn records_direct_game(a: &Args) -> bool {
-    (a.mesh.is_some() || a.play.is_some() || a.net_join.is_some() || a.net_host.is_some())
+    (a.mesh.is_some()
+        || a.m3_map.is_some()
+        || a.play.is_some()
+        || a.net_join.is_some()
+        || a.net_host.is_some())
         && a.replay.is_none()
         && !a.headless
         && a.screenshot.is_none()
@@ -1744,8 +1779,13 @@ impl Args {
             || self.screenshot.is_some()
             || self.capture_video.is_some()
             || self.export_menu_music.is_some()
+            || self.import_m3_mp_assets.is_some()
             || self.tfl_sprite_cache_cli_requested()
             || self.check_preset_requested()
+    }
+
+    pub(crate) fn experimental_m3_maps_enabled(&self) -> bool {
+        self.experimental_m3_maps || self.m3_map.is_some() || self.m3_balance.is_some()
     }
 
     pub(crate) fn capture_spec(&self) -> Option<crate::video_capture::CaptureSpec> {
@@ -1819,6 +1859,7 @@ impl Args {
 pub(crate) fn wants_menu(a: &Args) -> bool {
     a.session
         || (a.mesh.is_none()
+            && a.m3_map.is_none()
             && a.play.is_none()
             && a.net_join.is_none()
             && a.net_host.is_none()

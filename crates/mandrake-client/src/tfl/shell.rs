@@ -139,7 +139,7 @@ pub(super) struct Menus {
     pub(super) metaserver_settings: mandrake_session::MetaserverSettings,
     pub(super) disk_metaserver_host_override: Option<String>,
     pub(super) cli_metaserver_host: Option<String>,
-    pub(super) settings_path: Option<std::path::PathBuf>,
+    pub(super) game_dir: std::path::PathBuf,
 }
 
 pub(super) struct MoviePlaying {
@@ -199,11 +199,12 @@ impl Menus {
         }
         tfl_menu::list_saves(&mut session, tfl_live::save::saves_dir().as_deref());
         let pending = tfl_menu::take_launch(&mut session, progress.as_ref());
-        let settings_path = crate::settings::user_settings_path();
-        let saved_metaserver = settings_path
-            .as_deref()
-            .and_then(|p| crate::settings::load_tfl_metaserver_settings(p).ok())
-            .unwrap_or_default();
+        let net_profile_path = crate::settings::user_net_profile_path();
+        let saved_metaserver =
+            crate::settings::load_user_tfl_metaserver_settings().unwrap_or_else(|err| {
+                tracing::warn!("settings: TFL metaserver settings were not loaded: {err}");
+                mandrake_session::MetaserverSettings::default()
+            });
         let disk_metaserver_host_override = saved_metaserver.host_override.clone();
         let ms_config = super::metaserver::discover_tfl_metaserver_config(
             &archive,
@@ -212,10 +213,10 @@ impl Menus {
         );
         session.enable_metaserver(ms_config);
         let metaserver_settings = session.metaserver_settings().cloned().unwrap_or_default();
-        let net_settings = settings_path
-            .as_deref()
-            .and_then(|p| crate::settings::load_tfl_net_settings(p).ok())
-            .unwrap_or_else(crate::settings::net_defaults);
+        let net_settings = crate::settings::load_user_tfl_net_settings().unwrap_or_else(|err| {
+            tracing::warn!("settings: TFL net profile was not loaded: {err}");
+            crate::settings::net_defaults()
+        });
         let mut dialogs = TflDialogs::with_shared_archive(std::sync::Arc::clone(&archive));
         dialogs.set_metaserver_settings(Some(metaserver_settings.clone()));
         dialogs.set_metaserver_host_port(net_settings.port);
@@ -227,7 +228,7 @@ impl Menus {
         let net = crate::tfl_net::menu::TflMenuNet::new_with_options(
             std::sync::Arc::clone(&archive),
             true,
-            settings_path.clone(),
+            net_profile_path,
             Some(game_dir.to_path_buf()),
             wire_mode,
             args.metaserver_host.clone(),
@@ -261,7 +262,7 @@ impl Menus {
             metaserver_settings,
             disk_metaserver_host_override,
             cli_metaserver_host: args.metaserver_host.clone(),
-            settings_path,
+            game_dir: game_dir.to_path_buf(),
         })
     }
 
@@ -320,13 +321,12 @@ impl Menus {
                         } else {
                             self.disk_metaserver_host_override = ms.host_override.clone();
                         }
-                        if let Some(path) = self.settings_path.as_deref()
-                            && let Err(err) =
-                                crate::settings::save_tfl_metaserver_settings(path, &ms)
-                        {
+                        if let Err(err) = crate::settings::save_user_tfl_metaserver_settings(
+                            &ms,
+                            Some(&self.game_dir),
+                        ) {
                             tracing::warn!(
-                                "settings: {}: TFL metaserver settings were not saved: {err}",
-                                path.display()
+                                "settings: TFL metaserver settings were not saved: {err}"
                             );
                         }
                     }

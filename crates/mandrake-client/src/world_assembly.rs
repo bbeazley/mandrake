@@ -268,6 +268,7 @@ pub(crate) struct Myth2View<'a> {
     pub(crate) fire_time: f32,
     pub(crate) fire_paused: bool,
     pub(crate) fire_static_lights: &'a [mandrake_render::PointLight],
+    pub(crate) m3_lightmap: Option<&'a mandrake_m3_in_m2_render::M3TerrainLightmap>,
 }
 
 pub(crate) struct Myth2Gpu<'g, 'a> {
@@ -1121,16 +1122,23 @@ impl<'a> Myth2World<'a> {
         };
         let half_w = f32::from(v.mesh_tag.cell_width) * 0.5;
         let half_d = f32::from(v.mesh_tag.cell_height) * 0.5;
-        let sun_shadow_info = v.lighting.and_then(|l| l.sun).map(|sun| {
-            let sun_dir = sun.direction();
-            let bounds =
-                compute_sun_shadow_bounds(v.camera, aspect, sun_dir, gpu.terrain_mesh, |x, z| {
-                    v.mesh_tag.terrain_height_at(half_w - x, z + half_d)
-                });
-            let cfg = sun.to_sun_shadow_config_from_bounds(bounds);
-            let caster_xz = bounds.caster_xz_bounds(sun_dir);
-            (bounds, cfg, caster_xz)
-        });
+        let sun_shadow_info = if v.m3_lightmap.is_some() {
+            None
+        } else {
+            v.lighting.and_then(|l| l.sun).map(|sun| {
+                let sun_dir = sun.direction();
+                let bounds = compute_sun_shadow_bounds(
+                    v.camera,
+                    aspect,
+                    sun_dir,
+                    gpu.terrain_mesh,
+                    |x, z| v.mesh_tag.terrain_height_at(half_w - x, z + half_d),
+                );
+                let cfg = sun.to_sun_shadow_config_from_bounds(bounds);
+                let caster_xz = bounds.caster_xz_bounds(sun_dir);
+                (bounds, cfg, caster_xz)
+            })
+        };
         let sun_caster_xz = sun_shadow_info.map(|(_, _, xz)| xz);
         let mut offscreen_sun_casters = Vec::new();
         let (scenery_billboards, scenery_prefiltered_len, scenery_shadows) = match scenery {
@@ -1564,7 +1572,7 @@ impl<'a> Myth2World<'a> {
                 proj_defs.insert(p.object, p.definition);
             }
         }
-        let (lists, shadows) = myth2_sprites(
+        let (mut lists, shadows) = myth2_sprites(
             &Myth2Frame {
                 v,
                 sprite_mgr,
@@ -1584,6 +1592,11 @@ impl<'a> Myth2World<'a> {
             scenery_shadows,
             caches,
         );
+        if let Some(lm) = v.m3_lightmap {
+            lm.tint_world_billboards(&mut lists.objects);
+            lm.tint_world_billboards(&mut lists.local_projectiles);
+            lm.tint_world_billboards(&mut lists.particles);
+        }
         proj_defs.clear();
         caches.proj_defs_scratch = proj_defs;
         local_sprites.clear();
@@ -1711,6 +1724,33 @@ impl<'a> Myth2World<'a> {
             fire,
             passes,
             timer,
+        );
+    }
+
+    pub(crate) fn encode_with_m3(
+        &self,
+        gpu: &Myth2Gpu<'_, '_>,
+        m3_gpu: &mandrake_m3_in_m2_render::M3InM2Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &WorldTargets<'_>,
+        fire: Option<&FireShading>,
+    ) {
+        let sprite_mgr = gpu.sprite_mgr;
+        crate::m3_in_m2_adapter::encode_m3_world(
+            m3_gpu,
+            gpu.device,
+            encoder,
+            targets,
+            gpu.terrain_renderer,
+            gpu.billboard_renderer,
+            SpriteAtlases {
+                atlas: &sprite_mgr.atlas,
+                team: sprite_mgr.team_cache.atlas.as_ref(),
+            },
+            &self.frame.billboard_buf,
+            &self.frame.billboards,
+            &self.frame.sprite_order,
+            fire,
         );
     }
 }

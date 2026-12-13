@@ -237,6 +237,7 @@ struct PendingPresetSync {
 }
 
 pub struct PluginsTabState {
+    config_dir: PathBuf,
     pub profiles: PluginProfilesConfig,
     scan_gen: u64,
     preset_scan_gen: u64,
@@ -274,6 +275,7 @@ impl PluginsTabState {
         };
         (
             Self {
+                config_dir: config_dir.to_path_buf(),
                 profiles,
                 scan_gen: 0,
                 preset_scan_gen: 0,
@@ -547,6 +549,7 @@ impl PluginsTabState {
         let myth2_dir = folders.effective_dir(Game::Myth2).map(Path::to_path_buf);
         let tfl_dir = folders.effective_dir(Game::Tfl).map(Path::to_path_buf);
         let myth3_dir = folders.effective_dir(Game::Myth3).map(Path::to_path_buf);
+        let mandrake_config = self.config_dir.clone();
         let repaint_ctx = ctx.cloned();
         let (tx, rx) = mpsc::channel();
         self.install_modal = Some(InstallModalState::Inspecting { rx });
@@ -555,6 +558,7 @@ impl PluginsTabState {
                 myth2: myth2_dir.as_deref(),
                 tfl: tfl_dir.as_deref(),
                 myth3: myth3_dir.as_deref(),
+                mandrake_config: Some(mandrake_config.as_path()),
             };
             let modal = InstallPreviewModal::inspect_sources(&paths, active_game, dirs);
             let _ = tx.send(modal);

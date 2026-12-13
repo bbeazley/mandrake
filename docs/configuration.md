@@ -13,7 +13,8 @@ bad value or an unknown key is logged as a warning and skipped. It is never fata
 |---|---|---|---|
 | `[game]` | default game (`soulblighter`/`tfl`/`myth3`) and data folders (`myth2_data`, `tfl_data`, `myth3_data`) | `conf::parse_game` (`GameTable`) | at the start |
 | `[display]` (+ `[display.tfl]`, `[display.m3]`) | loose settings and the command-line settings of a setup | `settings`, `conf::parse_args` (`mandrake_conf::preset_flags`, `m3_display_preset_flags`) | at the start |
-| `[net]` (+ `[net.metaserver]`, `[net.tfl]`, `[net.tfl.metaserver]`) | multiplayer player identity and Myth II / TFL metaserver settings | `settings::load_net_settings`, `load_metaserver_settings`, `load_tfl_metaserver_settings` | at the start |
+| `[experimental]` | opt-in experimental flags (all `false` by default) | `mandrake_conf::read_experimental_config` | at the start |
+| `[net]` (+ `[net.metaserver]`, `[net.tfl]`, `[net.tfl.metaserver]`) | multiplayer player identity and Myth II / TFL metaserver settings (persisted in `net_profile.toml`, with legacy `mandrake.toml` fallback) | `settings::load_net_settings_from_profile`, `load_metaserver_settings`, `load_tfl_metaserver_settings` | at the start |
 | `[sound]` | master volume, 3D spatial sound, and EAX reverb mode | `settings`, `conf::parse_args` (`mandrake_conf::sound_preset_flags`) | at the start |
 | `[interface]` | windows, menus, cutscenes, TFL status bar and selection | `interface_config::load` | at the start |
 | `[controls]` (+ `controls.left_handed.toml`) | Myth II's key bindings and mouse options (`mandrake_conf::controls`) | `controls::load` | at the start |
@@ -41,9 +42,13 @@ as templates: `mandrake.original.toml` and `mandrake.modernretro.toml`.
 **What the client writes** goes to the file in use (`conf::set_values`), each value replaced where
 it stands, so the player's comments and order survive: `[interface]` `control_bar` at quit,
 `[display]` `ui_zoom` (Ctrl +/-, also keeping an existing `[display]` `ui_scale` value in sync so it
-does not override the new zoom on the next launch, without inserting `ui_scale` if absent),
-`[display]` `night_brightness` (`[` / `]` hotkeys), and the `[net]` / `[net.metaserver]` /
-`[net.tfl]` / `[net.tfl.metaserver]` tables (the network and metaserver dialogs).
+does not override the new zoom on the next launch, without inserting `ui_scale` if absent), and
+`[display]` `night_brightness` (`[` / `]` hotkeys). Multiplayer identity and metaserver settings
+(`[net]`, `[net.metaserver]`, `[net.tfl]`, `[net.tfl.metaserver]`) are persisted separately in
+`net_profile.toml` beside the active config file (`settings::user_net_profile_path`) so switching
+between graphics presets (`mandrake.toml`, `mandrake.original.toml`, etc.) keeps the player's
+multiplayer profile intact. On Unix, `net_profile.toml` is written atomically with mode `0600`
+(`config_store::write_replacing_private`, `ensure_private_permissions`).
 
 **Writing a starting file & validating presets.** `--write-default-conf PATH` writes the shipped
 file, every table with its comments, and exits. `--check-preset PATH... [--strict]` validates
@@ -157,12 +162,22 @@ These are the dialog's pop-ups and check boxes (`ControlOptions`).
 | `caps_lock` | `"selection_boxes"` | `ignored`, `selection_boxes` (every unit's frame and bar), `health_bars`, `player_stats` (score table), `chat_backlog` |
 | `horiz_mouse_movement` | `"move"` | what the left and right screen edges do: `ignored`, `move`, `rotate`, `orbit` |
 | `enable_mouse_movement` | `true` | edge scrolling |
+| `confine_cursor` | `true` | in fullscreen, a mouse that leaves the game's window is put back on the edge it crossed, so the edge keeps scrolling beside another monitor (not part of the original dialog; Myth II only) |
 | `top_corners_rotate_camera` | `false` | the top corners rotate the camera |
 | `bottom_corners_orbit_camera` | `false` | the bottom corners orbit the camera |
 | `left_click_doesnt_gesture` | `false` | a left drag never becomes a facing gesture |
 | `tfl_mouse_actions` | `false` | The Fallen Lords' mouse behaviour |
 | `alternate_preset_recall` | `false` | the original game's alternate group-recall behaviour |
 | `reverse_axis`, `use_control_bar_inventory`, `right_click_through_ui`, `tilde_ignores_inventory`, `system_keyboard_layout` (`true`), `alternate_unit_selection` | `false` unless noted | read and kept, but **no client code acts on them yet** |
+
+### Importing Myth II `preferences/input`
+
+`mandrake_conf::myth2_input_prefs::parse_myth2_input_prefs` parses Myth II's binary
+`preferences/input` tag file read-only (`Myth2InputPrefs`, `Myth2InputSet`), extracting all five
+control sets (*Right Handed*, *Left Handed*, *User 1*–*User 3*), key bindings, and mouse/control
+options. `mandrake-launcher`'s Controls tab uses this parser (with a `64 KiB` file-size cap and
+regular-file check in `mandrake_launcher::controls::load_myth2_input_prefs_file`) to import an
+existing Myth II installation's controls directly into `[controls]` in `mandrake.toml`.
 
 ### TFL controls
 
@@ -178,7 +193,7 @@ Module `interface_config.rs`, type `InterfaceConfig`.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `fullscreen` | `true` | Open borderless fullscreen on the current monitor. The display mode doesn't change. `false` opens a `--width` x `--height` window. `Alt+F11` toggles for one run. Headless runs, `--screenshot` and `--frame-budget` always use a window. |
+| `fullscreen` | `true` | Open borderless fullscreen on the current monitor (on macOS, simple fullscreen with the Dock and the menu bar hidden, not auto-hidden, so the screen edges scroll). The display mode doesn't change. `false` opens a `--width` x `--height` window. `Alt+F11` toggles for one run. Headless runs, `--screenshot` and `--frame-budget` always use a window. |
 | `control_bar` | `true` | Show the control bar at the bottom. With `false` the 3D view takes the strip and the bar's keys still work. `Shift+F6` toggles it. At quit the client writes this key back to the settings file in use (`interface_config::save_at_exit`) and keeps the file's other lines. A headless run writes nothing. |
 | `menu_filter` | `"sharp"` | How the menus and pregame screens are scaled up to the window: `"sharp"` or `"lanczos2"`. `--ui-filter` wins. |
 | `lanczos_sharpen` | `0.4` | Sharpening of the `lanczos2` filter, 0 (none) to 1. |
@@ -429,8 +444,19 @@ write inside the game directory.
 | `allow_downloads` | `false` never downloads a game's missing plugins from a dedicated server (default `true`) | none |
 | `plugin_download_max_mb` | Largest plugin download, MB (default 512) | none |
 | `mandrake_conf::PRESET_KEYS` | All 19 `[display]` preset keys mapped to CLI flags (`ui_filter`, `ui_scale`, `resolution_scale`, `sprite_filter`, `sampling`, `lighting`, `night_brightness`, `fog`, `detail_shadows`, `water`, `water_maps`, `fire`, `detail_textures`, `hd_sprites`, `enhancement_packs`, `vsync`, `ten_bit`, `hdr`, `fps_cap`), plus `SOUND_PRESET_KEYS` and `M3_DISPLAY_PRESET_KEYS` | the flag of that name |
-| `[net]` `name`, `team`, `address`, `port`, `icon`, `colors` | The player's network identity (and `[net.tfl]` for TFL): name and team (Latin-1, up to 31 bytes), last address and port, icon number, eight colour numbers. Written by the network dialogs (`settings::save_net_settings`) | `--net-name` |
-| `[net.metaserver]` / `[net.tfl.metaserver]` | Myth II and TFL metaserver settings (`settings::load_metaserver_settings` / `load_tfl_metaserver_settings`): `plugin` (type-7 metaserver plugin name), `login`, `save_password`, `password` (hex-encoded saved password when `save_password = true`), `update_appearance`, `last_room`, `host_override` | `--metaserver-plugin`, `--metaserver-host` |
+| `[experimental]` `m3_maps_in_myth2` | Off-by-default experimental option (`false`) enabling Myth III multiplayer maps inside Myth II (Mandrake-to-Mandrake only) | `--experimental-m3-maps` |
+| `[net]` `name`, `team`, `address`, `port`, `icon`, `colors` | The player's network identity (and `[net.tfl]` for TFL): name and team (Latin-1, up to 31 bytes), last address and port, icon number, eight colour numbers. Stored in `net_profile.toml` (`settings::save_net_settings_to_profile`) | `--net-name` |
+| `[net.metaserver]` / `[net.tfl.metaserver]` | Myth II and TFL metaserver settings stored in `net_profile.toml` (`settings::load_metaserver_settings` / `load_tfl_metaserver_settings`): `plugin` (type-7 metaserver plugin name), `login`, `save_password`, `password` (hex-encoded saved password when `save_password = true`, redacted in `Debug` output), `update_appearance`, `last_room`, `host_override` | `--metaserver-plugin`, `--metaserver-host` |
+
+**Persistent multiplayer profile (`net_profile.toml`) & first-run import.** Multiplayer tables
+(`[net]`, `[net.metaserver]`, `[net.tfl]`, `[net.tfl.metaserver]`) are resolved in order:
+`net_profile.toml` beside the active config file, then legacy tables in `mandrake.toml` (migrated
+into `net_profile.toml` by `settings::migrate_legacy_net_profile_files`), then read-only first-run
+import from Myth II's `preferences/networking`, `preferences/metaserver plugin`, and
+`preferences/<plugin>` / `preferences/metaserver` (`mandrake_conf::myth2_net_prefs`). Preference
+reads enforce filename traversal checks and bounded read limits, credentials are redacted from
+`Debug` formatting (`Myth2MetaserverPrefs`, `MetaserverSettings`), and `net_profile.toml` is
+written atomically with `0600` permissions on Unix (`config_store::write_replacing_private`).
 
 In the config folder, `progress.txt` holds the Myth II campaign progress
 (`mandrake_session::Progress::to_text`), `m3-progress.txt` (`mandrake_session::m3::M3_PROGRESS_FILE`)

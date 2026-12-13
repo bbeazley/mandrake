@@ -129,3 +129,63 @@ Then `https://<hostname>/?game=tfl` is TFL's landing page: Play downloads TFL's 
 opens TFL's main menu, whose Multiplayer Game joins this container's TFL instance at once.
 As with `M2_SITE_DATA`, whatever is mounted there becomes public. A `/config/proxy.toml` of your
 own replaces all of this: add `tfl_dir = "/data/tfl"` and `[targets] tfl = "127.0.0.1:3454"` to it.
+
+## Myth III Maps in Myth II (Feedback Demo)
+
+You can run a second container instance on a separate port to host the experimental **Myth III Maps
+in Myth II** web demo (all 25 stock Myth III multiplayer maps playable in Myth II, starting on
+Pepper Heights, with 0-OOS cross-play against native full Myth II clients).
+
+### 1. Build the local runtime data directory
+
+Never bake Bungie or Take-Two assets into the image. Generate a self-contained runtime mount
+directory (~191 MiB total) from your local Myth II Demo, full Myth II, and Myth III installs:
+
+```bash
+scripts/web/build-m3-demo-data.sh \
+  --demo "$HOME/myth/myth2-demo/Myth II Demo" \
+  --full "$HOME/Myth II" \
+  --m3 "$HOME/Myth III" \
+  --out /path/to/m3-demo-data
+```
+
+This writes:
+- `<out>/myth2/tags/`: Myth II Demo foundation archives (preserving original checksums) supplemented
+  only with the missing Myth II unit/scenery/media tags and transitive dependencies needed by the 25
+  Myth III MP maps.
+- `<out>/plugins/`: the required Myth II Demo patches (`Patch 1.2`..`1.5`, `Patch 1.8 Interface`)
+  and `Myth II Interface (800x600)`.
+- `<out>/m3_maps/myth3_mp_base.tag`: compact Myth III MP archive.
+- `<out>/films/` and `<out>/logs/`: writable mount directories for recordings and logs.
+
+### 2. Run on a separate Compose project and ports
+
+Create an env file (for example `docker/.env.m3-demo`):
+
+```bash
+COMPOSE_PROJECT_NAME=myth2-m3-demo
+M2_PORT=3455
+M2_TFL_PORT=3456
+M2_WEB_BIND=127.0.0.1
+M2_WEB_PORT=8083
+MYTH2_DATA=/path/to/m3-demo-data/myth2
+MYTH2_PLUGINS=/path/to/m3-demo-data/plugins
+M3_MAPS_DATA=/path/to/m3-demo-data/m3_maps
+M2_FILMS=/path/to/m3-demo-data/films
+M2_LOGS=/path/to/m3-demo-data/logs
+M2_SITE_DATA=1
+M2_SITE_M3_MAPS=1
+```
+
+Then start the separate instance:
+
+```bash
+docker compose --env-file docker/.env.m3-demo -f docker/compose.yaml up -d
+```
+
+When `M2_SITE_M3_MAPS=1` (and no custom `/config/server.toml` or `/config/proxy.toml` is mounted),
+the entrypoint enables `experimental_m3_maps = true` with `m3_maps_dir = "/data/m3_maps"`, sets the
+initial lobby map to Pepper Heights (`10ph`, Body Count, 10 min, 16 players), and opts in to serving
+`/data/m3_maps` under `/game/m3_maps/` (`serve_m3_maps = true`). `/plugins/<checksum>` still returns
+HTTP 404 for non-redistributable archives such as `myth3_mp_base.tag`. Put a TLS reverse proxy or
+Cloudflare Tunnel hostname in front of `http://127.0.0.1:8083` (with WebSockets enabled).

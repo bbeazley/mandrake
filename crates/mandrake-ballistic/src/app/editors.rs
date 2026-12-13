@@ -364,6 +364,13 @@ impl BallisticApp {
             self.viewport
                 .mark_active_revision(key, self.catalog_revision);
         }
+        if scope.markers {
+            self.invalidate_m2_palette_sidebar_cache();
+        }
+        if scope.markers && self.m2_target_mode {
+            self.m2_sprites_synced_key = None;
+            self.sync_viewport_m2_sprites(key);
+        }
         if let Some(tab_idx) = self.open_tabs.iter().position(|t| t.key == key)
             && let Some(tag) = self.project.get_tag(key)
         {
@@ -1102,7 +1109,23 @@ impl BallisticApp {
         }
         let report = {
             let session = self.mesh_sessions.get(&mesh_key)?;
-            lint_mesh(&session.editable, &self.project, self.catalog.as_ref())
+            if self.m2_target_mode
+                && let Some(m2_ctx) = self.m2_context.as_ref()
+            {
+                let native_m2 = project_uses_native_m2_units(&self.project, mesh_key.id);
+                let check_self_contained =
+                    project_manifest(&self.project).is_some_and(|m| !m.requires_m3_base);
+                let mut m2_opts = M2LintContext::new(m2_ctx.archive(), native_m2);
+                m2_opts.check_self_contained = check_self_contained;
+                lint_mesh_with_m2_target(
+                    &session.editable,
+                    &self.project,
+                    self.catalog.as_ref(),
+                    Some(m2_opts),
+                )
+            } else {
+                lint_mesh(&session.editable, &self.project, self.catalog.as_ref())
+            }
         };
         let session = self.mesh_sessions.get_mut(&mesh_key)?;
         session.lint_report = Some(report);
@@ -1321,6 +1344,9 @@ impl BallisticApp {
                 MeshUiAction::OpenEditPaletteDialog(idx) => {
                     self.open_palette_modal(key, Some(idx));
                 }
+                MeshUiAction::ConvertMeshToNativeM2 => {
+                    self.convert_mesh_to_native_m2(ctx, key);
+                }
                 MeshUiAction::ImportMapActions => {
                     self.trigger_import_map_actions(ctx, key);
                 }
@@ -1434,6 +1460,38 @@ impl BallisticApp {
             apply_difficulty: single,
             flags,
         });
+    }
+
+    pub(super) fn convert_mesh_to_native_m2(&mut self, ctx: &egui::Context, mesh_key: TagKey) {
+        let Some(m2_ctx) = self.m2_context.as_ref() else {
+            self.error_banner = Some("Select a valid Myth II data folder first".to_owned());
+            return;
+        };
+        let m3_arch = self.project.effective_archive(self.catalog.as_ref()).ok();
+        let changed = if let Some(session) = self.mesh_sessions.get_mut(&mesh_key) {
+            convert_mesh_palettes_to_native_m2(
+                &mut session.editable,
+                m2_ctx.archive(),
+                m3_arch.as_ref(),
+            )
+        } else {
+            return;
+        };
+        let mut manifest = project_manifest(&self.project).unwrap_or_default();
+        manifest.native_m2_units = true;
+        if manifest.name.is_none() {
+            manifest.name = Some(self.project.name.clone());
+        }
+        upsert_project_manifest(&mut self.project, &manifest);
+        self.persist_and_sync_mesh(
+            ctx,
+            mesh_key,
+            MeshSyncScope::MARKERS,
+            format!(
+                "Converted mesh {} to native Myth II units ({changed} palette(s) remapped, text:m3m2 native_m2_units = true)",
+                mesh_key.id
+            ),
+        );
     }
 
     pub(super) fn open_palette_modal(&mut self, mesh_key: TagKey, edit_index: Option<usize>) {

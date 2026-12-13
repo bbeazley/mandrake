@@ -18,6 +18,8 @@ pub struct LaunchSpec<'a> {
     pub conf_path: &'a Path,
     pub plugin_args: &'a [String],
     pub extra_args: &'a str,
+    pub experimental_m3_maps: bool,
+    pub myth3_dir: Option<&'a Path>,
 }
 
 pub fn split_extra_args(raw: &str) -> Result<Vec<String>, String> {
@@ -114,6 +116,13 @@ pub fn build_launch_command(spec: &LaunchSpec<'_>) -> Result<LaunchCommand, Stri
     }
     args.push(OsString::from("--conf"));
     args.push(spec.conf_path.as_os_str().to_owned());
+    if spec.game == Game::Myth2 && spec.experimental_m3_maps {
+        args.push(OsString::from("--experimental-m3-maps"));
+        if let Some(m3_dir) = spec.myth3_dir {
+            args.push(OsString::from("--m3-data"));
+            args.push(m3_dir.as_os_str().to_owned());
+        }
+    }
     for item in spec.plugin_args {
         args.push(OsString::from(item));
     }

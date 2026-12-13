@@ -152,6 +152,16 @@ impl LauncherApp {
                                 .reset_to_defaults();
                             changed = true;
                         }
+                        if ui
+                            .button("Import from Myth II…")
+                            .on_hover_text(
+                                "Import keybindings and control options from a Myth II preferences/input file",
+                            )
+                            .clicked()
+                        {
+                            self.key_capture = None;
+                            self.open_import_myth2_controls_modal();
+                        }
                     });
                 });
                 ui.add_space(4.0);
@@ -331,6 +341,15 @@ impl LauncherApp {
                                 "Alternate unit selection",
                             )
                             .on_hover_text("alternate_unit_selection")
+                            .changed();
+                        ui.end_row();
+
+                        changed |= ui
+                            .checkbox(&mut opts.confine_cursor, "Keep the mouse in the game")
+                            .on_hover_text(
+                                "confine_cursor: in fullscreen, the mouse stays on the game's \
+                                 screen, so edge scrolling works next to another monitor",
+                            )
                             .changed();
                         ui.end_row();
                     });

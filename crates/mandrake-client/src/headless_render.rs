@@ -90,6 +90,7 @@ pub(crate) fn render_headless_frame(
     mesh_ripple: crate::mesh_ripple::MeshRipple,
     (ten_bit, resolution_scale): (bool, f32),
     (hd_sprites, hd_sprite_packs): (bool, &[std::sync::Arc<TagArchive>]),
+    m3_map: Option<&crate::m3_in_m2_adapter::LoadedM3InM2>,
 ) -> anyhow::Result<()> {
     let camera = &crate::screenshot::frame_camera(camera);
     pollster::block_on(async {
@@ -133,6 +134,7 @@ pub(crate) fn render_headless_frame(
                     projfx_log,
                 })),
                 progress: None,
+                m3_map,
             },
             None,
         );
@@ -254,6 +256,7 @@ pub(crate) fn render_headless_frame(
                     water_settings,
                     edits: landscape_edits,
                 },
+                m3_lightmap: m3_map.map(|m| &m.visuals.lightmap),
             },
             RigTargets {
                 fallback: target.views(),

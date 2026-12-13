@@ -6,7 +6,10 @@ use crate::effects::{
 use crate::game_speed::NORMAL_SPEED;
 use crate::headless::{HeadlessInterface, UnitTickRecord, record_unit_tick};
 use crate::headless_render::{Offscreen, headless_device};
-use crate::interface_setup::{load_hud_with_metaserver, load_minimap_with_metaserver, world_frame};
+use crate::interface_setup::{
+    load_hud_with_metaserver_and_title, load_minimap_for_m3, load_minimap_with_metaserver,
+    world_frame,
+};
 use crate::model_instances::{follow_sim_model_animations, tick_model_animations};
 use crate::myth2_rig::{
     Myth2RenderRig, RigBuildMode, RigBuildSpec, RigFrame, RigLandscapeMode, RigTargets,
@@ -50,6 +53,7 @@ impl Myth2OfflineAudio {
         archive: &TagArchive,
         large_archive: Option<&TagArchive>,
         mesh_tag: &mandrake_tag::MeshTag,
+        m3_map: Option<&crate::m3_in_m2_adapter::LoadedM3InM2>,
         ambient_tag: Option<FourCC>,
         sim: &mandrake_sim::Simulation,
         particle_field: Option<&crate::particles::ParticleField>,
@@ -62,8 +66,9 @@ impl Myth2OfflineAudio {
             .chain(large_archive)
             .chain(sound_archives.iter())
             .collect();
-        let mut map_sound = map_sound::MapSound::load(
+        let mut map_sound = crate::app::sound::load_map_sound_for(
             mesh_tag,
+            m3_map,
             ambient_tag,
             &archives,
             initial_distance,
@@ -268,6 +273,7 @@ pub(crate) fn run_myth2_video_capture(
         engine_idle,
         map_load_seed,
         mut sim,
+        m3_map,
         ..
     } = start;
 
@@ -306,12 +312,16 @@ pub(crate) fn run_myth2_video_capture(
         }
         fire_state.set_projectile_lighting(std::sync::Arc::new(proj_lighting));
     }
-    let mut water_settings = crate::headless_run::headless_water_settings_with_presets(
-        &view,
-        args.conf.as_deref(),
-        mesh_tag.mesh_id.as_str(),
-        &presets.water,
-    );
+    let mut water_settings = if m3_map.is_some() {
+        None
+    } else {
+        crate::headless_run::headless_water_settings_with_presets(
+            &view,
+            args.conf.as_deref(),
+            mesh_tag.mesh_id.as_str(),
+            &presets.water,
+        )
+    };
     if let Some(settings) = water_settings.as_mut() {
         crate::water_config::align_with_sun(settings, lighting.sun);
     }
@@ -339,16 +349,20 @@ pub(crate) fn run_myth2_video_capture(
 
     let metaserver = args.metaserver_plugin.as_deref();
     let mut headless_minimap = if args.hud {
-        load_minimap_with_metaserver(
-            &args.archive,
-            &film_plugins,
-            interface.menu_art.plugin_name(),
-            metaserver,
-            Some(&mesh_data),
-            &mesh_tag,
-            &sim,
-            (logical_w, logical_h),
-        )
+        if let Some(m3) = m3_map.as_ref() {
+            load_minimap_for_m3(m3, Some(&mesh_data), &sim, (logical_w, logical_h))
+        } else {
+            load_minimap_with_metaserver(
+                &args.archive,
+                &film_plugins,
+                interface.menu_art.plugin_name(),
+                metaserver,
+                Some(&mesh_data),
+                &mesh_tag,
+                &sim,
+                (logical_w, logical_h),
+            )
+        }
     } else {
         None
     };
@@ -360,12 +374,13 @@ pub(crate) fn run_myth2_video_capture(
         );
     }
     let mut headless_hud = if args.hud {
-        load_hud_with_metaserver(
+        load_hud_with_metaserver_and_title(
             &args.archive,
             &film_plugins,
             metaserver,
             Some(&mesh_data),
             &mesh_tag,
+            m3_map.as_ref().map(|m| m.map.mesh_name.as_str()),
             &sim,
             map_load_seed,
             ((logical_w, logical_h), interface),
@@ -462,6 +477,7 @@ pub(crate) fn run_myth2_video_capture(
                 camera_eye: initial_camera.eye_position(),
                 mode: RigBuildMode::Incremental,
                 progress: None,
+                m3_map: m3_map.as_ref(),
             },
             None,
         );
@@ -521,6 +537,7 @@ pub(crate) fn run_myth2_video_capture(
                 &archive,
                 large_archive.as_ref(),
                 &mesh_tag,
+                m3_map.as_ref(),
                 ambient_tag,
                 &sim,
                 particle_field.as_ref(),
@@ -901,6 +918,7 @@ pub(crate) fn run_myth2_video_capture(
                         landscape: RigLandscapeMode::Incremental {
                             edits: &landscape_edits,
                         },
+                        m3_lightmap: m3_map.as_ref().map(|m| &m.visuals.lightmap),
                     },
                     RigTargets {
                         fallback: target.views(),

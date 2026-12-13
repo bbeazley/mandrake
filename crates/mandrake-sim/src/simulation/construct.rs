@@ -274,11 +274,26 @@ impl Simulation {
             p.id = self.combat.next_projectile_id;
             self.combat.flight.flights.push(p);
         }
-        for e in &world.group_events {
-            if let combat::CombatEvent::StainMesh { stain, .. } = e {
+        self.combat.flight.dormant = std::mem::take(&mut world.dormant_objects);
+        self.combat.explosions = std::mem::take(&mut world.explosions);
+        if !world.scenery_damage.is_empty() {
+            self.combat
+                .flight
+                .scenery_damage
+                .clone_from(&world.scenery_damage);
+        }
+        world.scenery_taken.clear();
+        world.scenery_moved.clear();
+        let mut kept_events = Vec::new();
+        for e in std::mem::take(&mut world.group_events) {
+            if let combat::CombatEvent::StainMesh { stain, .. } = &e {
                 self.combat.flight.stains.push(*stain);
+                self.combat.events.push(e);
+            } else {
+                kept_events.push(e);
             }
         }
+        world.group_events = kept_events;
         self.engine = world;
         self.sequence_headers_cache.clear();
         self.engine_stop = load.unmodelled.first().cloned();
@@ -286,6 +301,12 @@ impl Simulation {
     }
 
     pub fn set_engine_world(&mut self, world: engine_rng::EngineWorld) {
+        if !world.scenery_damage.is_empty() {
+            self.combat
+                .flight
+                .scenery_damage
+                .clone_from(&world.scenery_damage);
+        }
         self.engine = world;
         self.sequence_headers_cache.clear();
         if self
@@ -329,6 +350,11 @@ impl Simulation {
             );
             self.combat.flight.scenery = self.scenery_cylinders(mesh);
             self.combat.flight.scenery_damage = self.scenery_damage_table(mesh, tags);
+        }
+        if self.engine.scenery_damage.is_empty() && !self.combat.flight.scenery_damage.is_empty() {
+            self.engine
+                .scenery_damage
+                .clone_from(&self.combat.flight.scenery_damage);
         }
         let cells = if self.engine.cells.width > 0 {
             out.cells_from_map_load = true;

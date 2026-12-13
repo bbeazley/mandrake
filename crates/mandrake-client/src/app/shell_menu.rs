@@ -24,7 +24,8 @@ use mandrake_tag::tag_files::{
     dialog_tag_files_with_metaserver, engine_interface_tag_files_with_options,
 };
 use mandrake_view::interface_picture::InterfaceFilter;
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -234,6 +235,43 @@ fn build_menu_tags_and_catalog(
         Catalog::from_tags(&visible_tags)
     };
     (all_tags, catalog)
+}
+
+fn log_menu_action(action: &Action) {
+    match action {
+        Action::HostGame { port, .. } => debug!("menu: HostGame {{ port: {port}, .. }}"),
+        Action::JoinByAddress { .. } => debug!("menu: JoinByAddress {{ .. }}"),
+        Action::SetGamePassword(_) => debug!("menu: SetGamePassword(<REDACTED>)"),
+        other => debug!("menu: {other:?}"),
+    }
+}
+
+fn log_metaserver_action(action: &mandrake_session::MetaserverAction) {
+    use mandrake_session::MetaserverAction;
+    match action {
+        MetaserverAction::UpdateLogin {
+            save_password,
+            update_appearance,
+            ..
+        } => debug!(
+            "menu: metaserver UpdateLogin {{ save_password: {save_password}, update_appearance: {update_appearance}, .. }}"
+        ),
+        MetaserverAction::Connect {
+            guest,
+            save_password,
+            update_appearance,
+            ..
+        } => debug!(
+            "menu: metaserver Connect {{ guest: {guest}, save_password: {save_password}, update_appearance: {update_appearance}, .. }}"
+        ),
+        MetaserverAction::HostGame { port, autohost, .. } => {
+            debug!("menu: metaserver HostGame {{ port: {port}, autohost: {autohost}, .. }}")
+        }
+        MetaserverAction::SubmitGamePassword(_) => {
+            debug!("menu: metaserver SubmitGamePassword(<REDACTED>)")
+        }
+        other => debug!("menu: metaserver {other:?}"),
+    }
 }
 
 fn answer_to_unbuilt_screen(screen: &Screen<'_>) -> Option<Action> {
@@ -518,6 +556,10 @@ pub(crate) struct Menu {
     cutscene: Option<Cutscene>,
     audio: Option<AudioLink>,
     menu_filter: InterfaceFilter,
+    m3_in_m2_enabled: bool,
+    mandrake_m3_dir: Option<PathBuf>,
+    m3_in_m2_catalog: Option<mandrake_m3_in_m2::M3MapsetCatalog>,
+    m3_preview_cache: RefCell<HashMap<(u32, FourCC), Option<mandrake_session::PreviewImage>>>,
 }
 
 impl Menu {
@@ -537,9 +579,14 @@ impl Menu {
             .duration_since(crate::clock::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
         let ui_filter = args.ui_filter.map(Into::into);
-        let saved_metaserver = settings::user_settings_path()
-            .and_then(|p| settings::load_metaserver_settings(&p).ok())
-            .unwrap_or_default();
+        let persist =
+            crate::conf::persist_imported_profile(args.conf.as_deref(), args.is_headless());
+        let saved_metaserver =
+            settings::load_user_metaserver_settings_with_persist(Some(&game_dir), persist)
+                .unwrap_or_else(|err| {
+                    warn!("settings: metaserver settings were not loaded: {err}");
+                    mandrake_session::MetaserverSettings::default()
+                });
         let resolved_metaserver = crate::metaserver::resolve_startup_plugin(
             &game_dir,
             args.metaserver_plugin.as_deref(),
@@ -550,6 +597,34 @@ impl Menu {
         let start = Instant::now();
         let (tags, mut catalog) =
             build_menu_tags_and_catalog(&game_dir, metaserver, &args.disabled_plugins);
+        let m3_in_m2_enabled = args.experimental_m3_maps_enabled();
+        let mandrake_m3_dir = settings::mandrake_m3_dir_for_conf(args.conf.as_deref());
+        let m3_in_m2_catalog = if m3_in_m2_enabled {
+            let sources = mandrake_m3_dir
+                .as_deref()
+                .map(|dir| mandrake_m3_in_m2::discover_m3_assets(dir, args.m3_data.as_deref()))
+                .unwrap_or_default();
+            match mandrake_m3_in_m2::M3MapsetCatalog::build(sources) {
+                Ok(m3_catalog) => {
+                    if !m3_catalog.mapsets.is_empty() {
+                        info!(
+                            "menus: indexed {} Myth III virtual mapset(s)",
+                            m3_catalog.mapsets.len()
+                        );
+                        catalog.append_m3_mapsets(&m3_catalog);
+                    } else {
+                        info!("menus: Myth III maps in Myth II enabled, no Myth III assets found");
+                    }
+                    Some(m3_catalog)
+                }
+                Err(e) => {
+                    warn!("menus: failed to index Myth III assets: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if sound_preference_flags(&args.archive) & NO_MENU_MUSIC != 0 {
             catalog.menu_music.clear();
         }
@@ -561,6 +636,12 @@ impl Menu {
             start.elapsed().as_millis()
         );
         let mut menu = Self::with(front_end, catalog, progress);
+        if m3_in_m2_enabled {
+            menu.session.set_m3_in_m2(true, m3_in_m2_catalog.clone());
+        }
+        menu.m3_in_m2_enabled = m3_in_m2_enabled;
+        menu.mandrake_m3_dir = mandrake_m3_dir;
+        menu.m3_in_m2_catalog = m3_in_m2_catalog;
         menu.sound = MenuSound::new_with_metaserver(
             audio.clone(),
             game_dir.clone(),
@@ -641,7 +722,30 @@ impl Menu {
             cutscene: None,
             audio: None,
             menu_filter: InterfaceFilter::default(),
+            m3_in_m2_enabled: false,
+            mandrake_m3_dir: None,
+            m3_in_m2_catalog: None,
+            m3_preview_cache: RefCell::new(HashMap::new()),
         }
+    }
+
+    fn cached_m3_preview(
+        &self,
+        catalog: &mandrake_m3_in_m2::M3MapsetCatalog,
+        mapset: &mandrake_m3_in_m2::M3MapsetEntry,
+        mesh: FourCC,
+    ) -> Option<mandrake_session::PreviewImage> {
+        let key = (mapset.plugin.checksum, mesh);
+        if let Some(cached) = self.m3_preview_cache.borrow().get(&key) {
+            return cached.clone();
+        }
+        let decoded = catalog
+            .decode_map_preview_rgba(mapset, mesh)
+            .map(mandrake_session::PreviewImage::from);
+        self.m3_preview_cache
+            .borrow_mut()
+            .insert(key, decoded.clone());
+        decoded
     }
 
     pub(super) fn list_films(&mut self) {
@@ -652,7 +756,13 @@ impl Menu {
             return;
         };
         let started = Instant::now();
-        let folder = mandrake_session::films::list_folder(&self.game_dir, tags);
+        let folder = mandrake_session::films::list_folder_with_m3_preview(
+            &self.game_dir,
+            tags,
+            self.m3_in_m2_enabled,
+            self.m3_in_m2_catalog.as_ref(),
+            |cat, mapset, mesh| self.cached_m3_preview(cat, mapset, mesh),
+        );
         debug!(
             "menus: {} films in {} ms",
             folder.films.len(),
@@ -664,12 +774,58 @@ impl Menu {
 
     pub(super) fn describe_net_game(&self, game: &mut mandrake_session::FilmGame) {
         if let Some(tags) = &self.tags {
-            mandrake_session::films::FilmTags::new(tags).look_up(game);
+            mandrake_session::films::FilmTags::new(tags).look_up_with_m3_preview(
+                game,
+                self.m3_in_m2_enabled,
+                self.m3_in_m2_catalog.as_ref(),
+                |cat, mapset, mesh| self.cached_m3_preview(cat, mapset, mesh),
+            );
         }
     }
 
     pub(super) fn game_dir(&self) -> &Path {
         &self.game_dir
+    }
+
+    pub(super) fn m3_download_context(
+        &self,
+    ) -> Option<crate::net_game::download::M3DownloadContext> {
+        if !self.m3_in_m2_enabled {
+            return None;
+        }
+        let mandrake_dir = self.mandrake_m3_dir.as_ref()?;
+        Some(crate::net_game::download::M3DownloadContext {
+            m3_maps_dir: mandrake_dir.join(mandrake_m3_in_m2::M3_MAPS_SUBDIR),
+            base: self
+                .m3_in_m2_catalog
+                .as_ref()
+                .and_then(|c| c.sources.base.clone()),
+            stock_mp_content_crc: self
+                .m3_in_m2_catalog
+                .as_ref()
+                .and_then(|c| c.stock_mp_content_crc),
+            catalog: self.m3_in_m2_catalog.clone(),
+        })
+    }
+
+    pub(super) fn refresh_m3_in_m2_catalog(&mut self, explicit_m3_dir: Option<&Path>) {
+        if !self.m3_in_m2_enabled {
+            return;
+        }
+        let Some(mandrake_dir) = self.mandrake_m3_dir.as_deref() else {
+            return;
+        };
+        let sources = mandrake_m3_in_m2::discover_m3_assets(mandrake_dir, explicit_m3_dir);
+        match mandrake_m3_in_m2::M3MapsetCatalog::build(sources) {
+            Ok(m3_catalog) => {
+                self.m3_preview_cache.borrow_mut().clear();
+                self.session.set_m3_in_m2(true, Some(m3_catalog.clone()));
+                self.m3_in_m2_catalog = Some(m3_catalog);
+            }
+            Err(e) => {
+                warn!("menus: failed to refresh Myth III map catalog: {e}");
+            }
+        }
     }
 
     pub(super) fn metaserver_plugin(&self) -> Option<&str> {
@@ -1089,11 +1245,11 @@ impl Menu {
         );
         self.event_buf.clear();
         for action in out.actions {
-            debug!("menu: {action:?}");
+            log_menu_action(&action);
             self.session.act(action);
         }
         for action in out.metaserver_actions {
-            debug!("menu: metaserver {action:?}");
+            log_metaserver_action(&action);
             self.session.metaserver_action(action);
         }
         self.pending_clicked_urls.extend(out.clicked_urls);

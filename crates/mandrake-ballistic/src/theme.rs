@@ -55,9 +55,11 @@ impl BallisticTheme {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BallisticState {
     pub theme: BallisticTheme,
+    pub m2_target_mode: bool,
+    pub myth2_dir: Option<PathBuf>,
 }
 
 impl BallisticState {
@@ -82,6 +84,15 @@ impl BallisticState {
         {
             state.theme = theme;
         }
+        if let Some(enabled) = table.get("m2_target_mode").and_then(|i| i.as_bool()) {
+            state.m2_target_mode = enabled;
+        }
+        if let Some(m2_dir) = table.get("myth2_dir").and_then(|i| i.as_str()) {
+            let trimmed = m2_dir.trim();
+            if !trimmed.is_empty() {
+                state.myth2_dir = Some(PathBuf::from(trimmed));
+            }
+        }
         state
     }
 
@@ -90,25 +101,39 @@ impl BallisticState {
             .map_err(|e| format!("create config dir {}: {e}", config_dir.display()))?;
         let path = config_dir.join(BALLISTIC_STATE_NAME);
         let existing = std::fs::read_to_string(&path).unwrap_or_default();
-        let out = patch_theme_toml(&existing, self.theme);
+        let out = patch_ballistic_toml(&existing, self);
         write_replacing(&path, out.as_bytes()).map_err(|e| format!("write {}: {e}", path.display()))
     }
 }
 
-fn patch_theme_toml(existing: &str, theme: BallisticTheme) -> String {
-    let val_repr = format!("\"{}\"", theme.config_value());
+fn escape_toml_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn patch_ballistic_key(existing: &str, key: &str, val_repr: &str) -> String {
     let Ok(doc) = toml_edit::Document::parse(existing.to_owned()) else {
-        return format!("[ballistic]\ntheme = {val_repr}\n");
+        return format!("[ballistic]\n{key} = {val_repr}\n");
     };
     if let Some(table) = doc.as_table().get("ballistic").and_then(|i| i.as_table()) {
-        if let Some(item) = table.get("theme")
+        if let Some(item) = table.get(key)
             && let Some(span) = item.span()
             && span.start <= span.end
             && span.end <= existing.len()
         {
-            let mut out = String::with_capacity(existing.len() + 16);
+            let mut out = String::with_capacity(existing.len() + val_repr.len() + 8);
             out.push_str(&existing[..span.start]);
-            out.push_str(&val_repr);
+            out.push_str(val_repr);
             out.push_str(&existing[span.end..]);
             if !out.ends_with('\n') {
                 out.push('\n');
@@ -121,12 +146,12 @@ fn patch_theme_toml(existing: &str, theme: BallisticTheme) -> String {
             let insert_at = existing[..span.end]
                 .trim_end_matches([' ', '\t', '\r', '\n'])
                 .len();
-            let mut out = String::with_capacity(existing.len() + 32);
+            let mut out = String::with_capacity(existing.len() + key.len() + val_repr.len() + 16);
             out.push_str(&existing[..insert_at]);
             if !out.ends_with('\n') {
                 out.push('\n');
             }
-            out.push_str(&format!("theme = {val_repr}\n"));
+            out.push_str(&format!("{key} = {val_repr}\n"));
             let rest = &existing[insert_at..];
             let trimmed_rest = rest
                 .strip_prefix("\r\n")
@@ -146,7 +171,34 @@ fn patch_theme_toml(existing: &str, theme: BallisticTheme) -> String {
     if !out.is_empty() && !out.ends_with("\n\n") {
         out.push('\n');
     }
-    out.push_str(&format!("[ballistic]\ntheme = {val_repr}\n"));
+    out.push_str(&format!("[ballistic]\n{key} = {val_repr}\n"));
+    out
+}
+
+fn patch_ballistic_toml(existing: &str, state: &BallisticState) -> String {
+    let theme_repr = format!("\"{}\"", state.theme.config_value());
+    let mut out = patch_ballistic_key(existing, "theme", &theme_repr);
+    let has_m2_key = toml_edit::Document::parse(out.clone())
+        .ok()
+        .and_then(|d| {
+            d.as_table()
+                .get("ballistic")
+                .and_then(|i| i.as_table())
+                .map(|t| t.contains_key("m2_target_mode"))
+        })
+        .unwrap_or(false);
+    if state.m2_target_mode || has_m2_key {
+        let mode_repr = if state.m2_target_mode {
+            "true"
+        } else {
+            "false"
+        };
+        out = patch_ballistic_key(&out, "m2_target_mode", mode_repr);
+    }
+    if let Some(dir) = &state.myth2_dir {
+        let dir_repr = format!("\"{}\"", escape_toml_str(&dir.to_string_lossy()));
+        out = patch_ballistic_key(&out, "myth2_dir", &dir_repr);
+    }
     out
 }
 

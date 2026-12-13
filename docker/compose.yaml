@@ -27,10 +27,12 @@ services:
       M2_SITE_DATA: "${M2_SITE_DATA:-0}"
       M2_TFL_SERVER_ARGS: "${M2_TFL_SERVER_ARGS:-}"
       M2_SITE_TFL: "${M2_SITE_TFL:-0}"
+      M2_SITE_M3_MAPS: "${M2_SITE_M3_MAPS:-0}"
     volumes:
       - "${MYTH2_DATA:-./data}:/data/myth2:ro"
       - "${MYTH2_PLUGINS:-./plugins}:/data/plugins:ro"
       - "${TFL_DATA:-./tfl}:/data/tfl:ro"
+      - "${M3_MAPS_DATA:-./m3_maps}:/data/m3_maps:ro"
       - "${M2_CONFIG:-./config}:/config:ro"
       - "${M2_FILMS:-./films}:/films"
       - "${M2_LOGS:-./logs}:/logs"

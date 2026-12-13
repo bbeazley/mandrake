@@ -319,7 +319,7 @@ impl Session {
             return;
         }
         let game_kind = self.game_kind;
-        let installed = self.installed_plugins().to_vec();
+        let installed = self.effective_installed_plugins();
         let foundation = self
             .networking
             .as_ref()
@@ -409,7 +409,7 @@ impl Session {
 
     pub(super) fn recompute_metaserver_compatibility(&mut self) {
         let game_kind = self.game_kind;
-        let installed = self.installed_plugins().to_vec();
+        let installed = self.effective_installed_plugins();
         let foundation = self
             .networking
             .as_ref()
@@ -527,14 +527,10 @@ impl Session {
     }
 
     fn build_options_mapsets(&self) -> (Vec<crate::net::NetMapset>, Vec<crate::net::NetMapset>) {
-        let installed = self
-            .networking
-            .as_ref()
-            .map(|n| n.plugins.as_slice())
-            .unwrap_or_default();
+        let installed = self.effective_installed_plugins();
         let mut mapsets = net_mapsets(
             &self.catalog.net_mapsets,
-            installed,
+            &installed,
             ENTRY_NET_MASK,
             &self.catalog.net_max_teams,
         );
@@ -558,7 +554,7 @@ impl Session {
             (_, Some(m3)) => vec![m3.coop_mapset()],
             (None, None) => net_mapsets(
                 &self.catalog.campaigns,
-                installed,
+                &installed,
                 crate::rules::ENTRY_SOLO,
                 &self.catalog.net_max_teams,
             ),
@@ -1301,13 +1297,50 @@ impl Session {
             .unwrap_or_default()
     }
 
+    fn effective_installed_plugins(&self) -> Vec<Plugin> {
+        let mut plugins = self.installed_plugins().to_vec();
+        if self.m3_in_m2_enabled {
+            plugins.extend(self.catalog.m3_virtual_plugins.iter().cloned());
+        }
+        plugins
+    }
+
     fn check_lobby_plugins(&mut self) {
         let Some(net) = &self.net else { return };
         if net.lobby.host || !matches!(self.state, State::Net(NetState::Lobby)) {
             return;
         }
+        if self.game_kind == GameKind::Myth2
+            && let Err(refusal) = crate::m3_in_m2::check_m3_net_plugins(
+                &net.lobby.description.plugins.0,
+                self.m3_in_m2_enabled,
+                self.m3_in_m2_catalog.as_ref(),
+            )
+        {
+            let can_try_download = matches!(
+                refusal,
+                crate::m3_in_m2::M3VirtualRefusal::MissingPlugin { .. }
+            ) && self.networking.as_ref().is_some_and(|n| n.allow_downloads)
+                && net.download_url.is_some();
+            if can_try_download {
+                let installed = self.effective_installed_plugins();
+                let missing = missing_plugins(&net.lobby.description, &installed);
+                if !missing.is_empty() && net.download_tried != missing {
+                    self.missing_or_download(missing);
+                    return;
+                }
+            }
+            tracing::info!(?refusal, "session: Myth III mapset check failed in lobby");
+            self.state = State::Net(NetState::LobbyFailed(JoinFailed {
+                reason: JoinFailure::InvalidGame,
+                text: refusal.join_notice(),
+            }));
+            return;
+        }
+        let installed = self.effective_installed_plugins();
+        let Some(net) = &self.net else { return };
         let description = &net.lobby.description;
-        let missing = missing_plugins(description, self.installed_plugins());
+        let missing = missing_plugins(description, &installed);
         if !missing.is_empty() {
             tracing::info!(
                 count = missing.len(),
@@ -1315,7 +1348,7 @@ impl Session {
             );
             self.missing_or_download(missing);
         } else if self.game_kind == GameKind::Myth2 && !description_valid(description) {
-            let text = invalid_game_text(description, self.installed_plugins());
+            let text = invalid_game_text(description, &installed);
             tracing::info!("session: the game's version doesn't match");
             self.state = State::Net(NetState::LobbyFailed(JoinFailed {
                 reason: JoinFailure::InvalidGame,
@@ -1395,6 +1428,23 @@ impl Session {
                         ours: self.tfl_data[1],
                     }),
                 );
+                return;
+            }
+        }
+        if self.game_kind == GameKind::Myth2
+            && let Err(refusal) = crate::m3_in_m2::check_m3_net_plugins(
+                &description.plugins.0,
+                self.m3_in_m2_enabled,
+                self.m3_in_m2_catalog.as_ref(),
+            )
+        {
+            let downloadable = matches!(
+                refusal,
+                crate::m3_in_m2::M3VirtualRefusal::MissingPlugin { .. }
+            ) && self.networking.as_ref().is_some_and(|n| n.allow_downloads)
+                && download_url.is_some();
+            if !downloadable {
+                self.join_failed(JoinFailure::InvalidGame, refusal.join_notice());
                 return;
             }
         }
@@ -2154,7 +2204,7 @@ impl Session {
                         String::from_utf8_lossy(&why.0)
                     );
                 }
-                let installed = self.installed_plugins().to_vec();
+                let installed = self.effective_installed_plugins();
                 let missing = self
                     .net
                     .as_ref()
@@ -2165,6 +2215,18 @@ impl Session {
                     self.state = State::Net(NetState::Lobby);
                     self.describe_net_game();
                     self.check_lobby_plugins();
+                } else if self.game_kind == GameKind::Myth2
+                    && let Some(net) = &self.net
+                    && let Err(refusal) = crate::m3_in_m2::check_m3_net_plugins(
+                        &net.lobby.description.plugins.0,
+                        self.m3_in_m2_enabled,
+                        self.m3_in_m2_catalog.as_ref(),
+                    )
+                {
+                    self.state = State::Net(NetState::LobbyFailed(JoinFailed {
+                        reason: JoinFailure::InvalidGame,
+                        text: refusal.join_notice(),
+                    }));
                 } else {
                     self.missing_or_download(missing);
                 }
@@ -2267,7 +2329,7 @@ impl Session {
                 if let Some(networking) = &mut self.networking {
                     networking.plugins = plugins;
                 }
-                let installed = self.installed_plugins().to_vec();
+                let installed = self.effective_installed_plugins();
                 if let (State::Net(NetState::MissingPlugins(missing)), Some(net)) =
                     (&mut self.state, &self.net)
                 {
@@ -2384,12 +2446,26 @@ impl Session {
                 if matches!(self.state, State::Net(NetState::MissingPlugins(_)))
                     && let Some(net) = &self.net
                 {
-                    let missing = missing_plugins(&net.lobby.description, self.installed_plugins());
-                    if missing.is_empty() {
+                    if self.game_kind == GameKind::Myth2
+                        && crate::m3_in_m2::check_m3_net_plugins(
+                            &net.lobby.description.plugins.0,
+                            self.m3_in_m2_enabled,
+                            self.m3_in_m2_catalog.as_ref(),
+                        )
+                        .is_err()
+                    {
                         self.state = State::Net(NetState::Lobby);
                         self.check_lobby_plugins();
                     } else {
-                        self.missing_or_download(missing);
+                        let installed = self.effective_installed_plugins();
+                        let Some(net) = &self.net else { return };
+                        let missing = missing_plugins(&net.lobby.description, &installed);
+                        if missing.is_empty() {
+                            self.state = State::Net(NetState::Lobby);
+                            self.check_lobby_plugins();
+                        } else {
+                            self.missing_or_download(missing);
+                        }
                     }
                 } else {
                     self.check_lobby_plugins();

@@ -137,24 +137,10 @@ impl MapActions {
         i: usize,
         ctx: &mut MapActionContext,
     ) -> Result<u32, Unmodelled> {
-        for (a, p) in self.iterate(i, ITER_EMPTY, None, None) {
-            let name = self.actions[a].parameters[p].name;
-            if !UNIT_CONTROL_PARAMETERS.iter().any(|n| **n == name.0)
-                && !is_framework_parameter(name.0)
-            {
-                return Err(Unmodelled::new(
-                    draw_site::UNIT_CONTROL_PARAMETER_NOT_IMPLEMENTED,
-                    format!(
-                        "map action {} (#{i}, 'ctrl'): parameter '{name}' not implemented",
-                        self.actions[i].identifier
-                    ),
-                ));
-            }
-        }
         let subjects = self.combined(i, b"subj", TYPE_MONSTERS, 0x190);
         let height = self.raise_subject_markers(i, &subjects, ctx)?;
         let mode = self.visibility_mode(i, ctx.world.formation_globals.gameplay_version);
-        if self.has(i, b"visi") {
+        if self.has(i, b"visi") || self.flag(i, b"moso") {
             let reinforcements = self.has(i, b"rein");
             for &id in &subjects {
                 let shown =
@@ -233,6 +219,40 @@ impl MapActions {
                 }
             }
         }
+        if let Some(on) = flag(b"held") {
+            for &m in &monsters {
+                if on {
+                    let idle_sequence = ctx.world.monster_definitions
+                        [ctx.world.monsters[m].definition]
+                        .idle_sequence;
+                    let EngineWorld {
+                        monsters: world_monsters,
+                        collections,
+                        ..
+                    } = &mut *ctx.world;
+                    let mon = &mut world_monsters[m];
+                    mon.flags_8 |= 0x0200_0000;
+                    mon.mode = 13;
+                    mon.anim_state = 22;
+                    let headers = collections
+                        .get(&mon.object.collection)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    set_object_shape(
+                        &mut mon.object,
+                        headers,
+                        i32::from(idle_sequence),
+                        0x100,
+                        3,
+                        ctx.rng,
+                    )?;
+                } else {
+                    let mon = &mut ctx.world.monsters[m];
+                    mon.flags_8 &= !0x0200_0000;
+                    mon.mode = 1;
+                }
+            }
+        }
         if self.find(i, ITER_EMPTY, b"remo", Some(TYPE_FLAG)).is_some() {
             for (k, &m) in monsters.iter().enumerate() {
                 ctx.world.delete_monster_carried_object_unit_control(m, k)?;
@@ -280,13 +300,39 @@ impl MapActions {
                 c.byte_8d |= 0x80;
             }
         }
-        if gameplay > game_options::GAMEPLAY_1_5_1
-            && let Some(add) = self.long(i, b"exp+", TYPE_INTEGER)
-        {
-            for &m in &monsters {
-                let c = ctx.world.combat_mut(m);
-                c.experience = i32::from(c.experience).wrapping_add(add).clamp(0, 255) as u8;
-                c.byte_8d |= 2;
+        if gameplay > game_options::GAMEPLAY_1_5_1 {
+            if let Some(add) = self.long(i, b"exp+", TYPE_INTEGER) {
+                for &m in &monsters {
+                    let c = ctx.world.combat_mut(m);
+                    c.experience = i32::from(c.experience).wrapping_add(add).clamp(0, 255) as u8;
+                    c.byte_8d |= 2;
+                }
+            }
+            if let Some(add) = self.long(i, b"chr+", TYPE_INTEGER) {
+                for &m in &monsters {
+                    ctx.world.unit_control_add_charges(m, add as i16)?;
+                }
+            }
+            if gameplay > game_options::GAMEPLAY_1_6 && self.flag(i, b"drop") {
+                for (k, &m) in monsters.iter().enumerate() {
+                    let c = ctx.world.combat(m);
+                    if c.carried == -1 || c.inventory.len <= 0 {
+                        continue;
+                    }
+                    let len = (c.inventory.len as usize).min(9);
+                    if let Some(slot) = c.inventory.slots[..len]
+                        .iter()
+                        .position(|&o| o == c.carried)
+                    {
+                        let drop_slot = if gameplay > game_options::GAMEPLAY_1_7_2 {
+                            slot
+                        } else {
+                            k
+                        };
+                        ctx.world
+                            .drop_inventory_slot(m, drop_slot, ctx.rng, ctx.time)?;
+                    }
+                }
             }
         }
         if gameplay > game_options::GAMEPLAY_1_3 {
@@ -334,6 +380,11 @@ impl MapActions {
                 let c = ctx.world.combat_mut(m);
                 c.byte_8d |= 2;
                 c.experience = xp as u8;
+            }
+        }
+        if let Some(battles) = self.long(i, b"lesu", TYPE_INTEGER) {
+            for &m in &monsters {
+                ctx.world.combat_mut(m).battles = battles as i8;
             }
         }
         if let Some(on) = flag(b"majk") {
@@ -399,20 +450,34 @@ impl MapActions {
         {
             self.kill_subjects(i, ctx, &monsters, kill)?;
         }
-        if gameplay > game_options::GAMEPLAY_1_5_1
-            && let Some(height) = self.long(i, b"smht", TYPE_INTEGER)
-        {
-            for &m in &monsters {
-                let (x, y) = ctx.world.monsters[m].position;
-                let ground = i32::from(ctx.world.mesh_height(
-                    x,
-                    y,
-                    mandrake_tag::MeshHeightMode::Surface,
-                ) as i16);
-                let z = ground.max(height);
-                let mon = &mut ctx.world.monsters[m];
-                mon.object.z = z;
-                mon.flying_height = z.wrapping_sub(ground) as i16;
+        if gameplay > game_options::GAMEPLAY_1_5_1 {
+            if let Some(height) = self.long(i, b"smht", TYPE_INTEGER) {
+                for &m in &monsters {
+                    let (x, y) = ctx.world.monsters[m].position;
+                    let ground = i32::from(ctx.world.mesh_height(
+                        x,
+                        y,
+                        mandrake_tag::MeshHeightMode::Surface,
+                    ) as i16);
+                    let z = ground.max(height);
+                    let mon = &mut ctx.world.monsters[m];
+                    mon.object.z = z;
+                    mon.flying_height = z.wrapping_sub(ground) as i16;
+                }
+            }
+            if let Some(delta) = self.long(i, b"imht", TYPE_INTEGER) {
+                for &m in &monsters {
+                    let (x, y) = ctx.world.monsters[m].position;
+                    let ground = i32::from(ctx.world.mesh_height(
+                        x,
+                        y,
+                        mandrake_tag::MeshHeightMode::Surface,
+                    ) as i16);
+                    let mon = &mut ctx.world.monsters[m];
+                    let z = mon.object.z.wrapping_add(delta).max(ground);
+                    mon.object.z = z;
+                    mon.flying_height = z.wrapping_sub(ground) as i16;
+                }
             }
         }
         Ok(2)

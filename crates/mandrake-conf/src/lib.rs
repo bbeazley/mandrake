@@ -1,5 +1,7 @@
 pub mod controls;
 pub mod controls_tfl;
+pub mod myth2_input_prefs;
+pub mod myth2_net_prefs;
 pub mod plugins;
 pub mod preferences;
 pub mod toml_patch;
@@ -17,6 +19,11 @@ pub use controls::{
     KEY_NAMES, LEFT_HANDED_CAMERA_BINDINGS, LayoutPreset, Modifiers, MouseWheel, MythKey, PRESETS,
     RIGHT_HANDED_CAMERA_BINDINGS, RightClick, TFL_PRESETS, format_binding_list, line_of,
     read_controls_profile, read_controls_set, write_controls_profile, write_controls_set,
+};
+pub use myth2_input_prefs::{Myth2InputPrefs, Myth2InputSet, parse_myth2_input_prefs};
+pub use myth2_net_prefs::{
+    Myth2MetaserverPrefs, Myth2NetworkingPrefs, parse_myth2_metaserver_prefs,
+    parse_myth2_networking_prefs,
 };
 pub use plugins::{
     AddonChoice, DEFAULT_PROFILE_NAME, EnhancementMode, M3PluginProfile, Myth2PluginProfile,
@@ -37,13 +44,17 @@ pub use preferences::{
     write_resolution_scale,
 };
 pub use toml_patch::{
-    ConfiguredGamePaths, Header, M3_DISPLAY_PRESET_KEYS, Moved, NEW_FILE_HEADER, OLD_LOOK_KEYS,
-    PRESET_KEYS, SOUND_PRESET_KEYS, TablePath, TableSlice, Value, header_line, key_repr,
-    line_number_at, lines_by_header, m3_display_preset_flags, nested, preset_flags,
+    ConfiguredGamePaths, ExperimentalConfig, Header, M3_DISPLAY_PRESET_KEYS, Moved,
+    NEW_FILE_HEADER, OLD_LOOK_KEYS, PRESET_KEYS, SOUND_PRESET_KEYS, TablePath, TableSlice, Value,
+    header_line, key_repr, line_number_at, lines_by_header, m3_display_preset_flags,
+    merge_missing_tables, nested, parse_experimental_table, preset_flags, read_experimental_config,
     read_game_paths, remove_keys, shipped_table, slice_table, sorted_headers, sound_preset_flags,
     split_table, table_at, table_text, toml_string, with_new_look_keys, with_table_of, with_values,
-    written_inline,
+    write_experimental_config, written_inline,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use toml_patch::{remove_file_keys, set_file_values, write_replacing};
+pub use toml_patch::{
+    read_experimental_config_file, remove_file_keys, set_file_values,
+    write_experimental_config_file, write_replacing,
+};

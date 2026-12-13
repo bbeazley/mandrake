@@ -43,7 +43,7 @@ LABEL org.opencontainers.image.title="myth2-server" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0" \
       org.opencontainers.image.revision="$REVISION"
 RUN groupadd -g 1000 myth2 && useradd -u 1000 -g 1000 -M -d /nonexistent -s /usr/sbin/nologin myth2 \
- && mkdir -p /data/myth2 /data/plugins /data/tfl /config /films /logs /etc/myth2 /usr/share/doc/myth2-server \
+ && mkdir -p /data/myth2 /data/plugins /data/tfl /data/m3_maps /config /films /logs /etc/myth2 /usr/share/doc/myth2-server \
  && chown 1000:1000 /films /logs
 COPY --from=build /out/mandrake-server /out/mandrake-ws-proxy /usr/local/bin/
 COPY --from=build /out/THIRD-PARTY-LICENSES /usr/share/doc/myth2-server/

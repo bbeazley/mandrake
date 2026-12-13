@@ -22,6 +22,7 @@ pub struct Catalog {
     pub net_mapsets: Vec<Campaign>,
     pub net_max_teams: Vec<MaxTeams>,
     pub listed_plugins: Vec<i32>,
+    pub m3_virtual_plugins: Vec<crate::net::Plugin>,
 }
 
 pub type MaxTeams = ((i32, FourCC), i16);
@@ -98,6 +99,7 @@ impl Catalog {
             net_mapsets,
             net_max_teams,
             listed_plugins,
+            m3_virtual_plugins: Vec::new(),
             campaigns,
             levels,
             difficulties: read_difficulties(&base),
@@ -112,6 +114,61 @@ impl Catalog {
                 text: text_tag(&base, Some(CAMPAIGN_END_TEXT)).unwrap_or_default(),
                 narration: Some(CAMPAIGN_END_SOUND).filter(|&tag| base.has(SOUND, tag)),
             },
+        }
+    }
+
+    pub fn replace_m3_mapsets(&mut self, m3_catalog: Option<&mandrake_m3_in_m2::M3MapsetCatalog>) {
+        if !self.m3_virtual_plugins.is_empty() {
+            let old_checksums: Vec<i32> = self
+                .m3_virtual_plugins
+                .iter()
+                .map(|p| p.checksum as i32)
+                .collect();
+            self.net_mapsets
+                .retain(|c| !old_checksums.contains(&c.checksum));
+            self.net_max_teams
+                .retain(|((checksum, _), _)| !old_checksums.contains(checksum));
+            self.m3_virtual_plugins.clear();
+        }
+        if let Some(cat) = m3_catalog {
+            self.append_m3_mapsets(cat);
+        }
+    }
+
+    pub fn append_m3_mapsets(&mut self, m3_catalog: &mandrake_m3_in_m2::M3MapsetCatalog) {
+        for mapset in &m3_catalog.mapsets {
+            let plugin = crate::m3_in_m2::virtual_plugin_for_mapset(mapset);
+            if self
+                .m3_virtual_plugins
+                .iter()
+                .any(|existing| existing.checksum == plugin.checksum && existing.url == plugin.url)
+            {
+                continue;
+            }
+            let checksum = mapset.plugin.checksum as i32;
+            let entries: Vec<ListEntry> = mapset
+                .maps
+                .iter()
+                .map(|m| ListEntry {
+                    mesh: m.id,
+                    name: Text(mandrake_rec::mac_roman::encode(&m.name)),
+                    flags: (m.flags | ENTRY_LISTED) & !crate::rules::ENTRY_OPEN_HIDDEN,
+                    order: m.order,
+                    extra_flags: 0,
+                    plugin_checksum: checksum,
+                })
+                .collect();
+            for m in &mapset.maps {
+                let most = m.starting_locations.clamp(0, i32::from(i16::MAX)) as i16;
+                self.net_max_teams.push(((checksum, m.id), most));
+            }
+            self.net_mapsets.push(Campaign {
+                name: Text(mandrake_rec::mac_roman::encode(&mapset.display_name)),
+                checksum,
+                plugins: vec![mapset.plugin.name.clone()],
+                entries,
+            });
+            self.m3_virtual_plugins.push(plugin);
         }
     }
 }

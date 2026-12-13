@@ -296,6 +296,9 @@ fn set_window_fullscreen(window: &Window, fullscreen: bool) {
         use winit::platform::macos::WindowExtMacOS;
         if fullscreen {
             if !is_window_fullscreen(window) && window.current_monitor().is_some() {
+                // Hide the Dock and the menu bar instead of auto-hiding them, so the bottom and
+                // top screen edges scroll the map rather than bring them up.
+                window.set_borderless_game(true);
                 window.set_simple_fullscreen(true);
             }
         } else {

@@ -13,12 +13,13 @@ use tracing::{info, warn};
 const SHOW_VERSION: bool = false;
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn load_hud_with_metaserver(
+pub(crate) fn load_hud_with_metaserver_and_title(
     archive_path: &Path,
     plugins: &[&str],
     metaserver: Option<&str>,
     mesh_data: Option<&[u8]>,
     mesh_tag: &MeshTag,
+    title_override: Option<&str>,
     sim: &Simulation,
     map_load_seed: Option<mandrake_math::BungieRng>,
     ((width, height), interface): ((u32, u32), InterfaceConfig),
@@ -47,8 +48,19 @@ pub(crate) fn load_hud_with_metaserver(
         .map_or(mandrake_sim::players::COMMAND_LINE_GAME_OPTIONS, |s| {
             s.options
         });
+    let mut title_bytes = tags.title(mesh_tag.string_list_tag, game_type, difficulty);
+    if let Some(custom_title) = title_override.filter(|s| !s.is_empty()) {
+        let suffix = String::from_utf8_lossy(&title_bytes);
+        let trimmed = suffix.trim();
+        let combined = if trimmed.starts_with('(') {
+            format!("{custom_title} {trimmed}")
+        } else {
+            custom_title.to_owned()
+        };
+        title_bytes = combined.into_bytes();
+    }
     let setup = hud::HudSetup {
-        title: tags.title(mesh_tag.string_list_tag, game_type, difficulty),
+        title: title_bytes,
         mesh_flags,
         network_game: sim.is_network_game(),
         game_options,
@@ -130,6 +142,42 @@ pub(crate) fn load_minimap_with_metaserver(
     info!(
         "Overhead map: {}x{} bitmap, window {:?}, explored only {}, zoom {}",
         mm.map.map_w, mm.map.map_h, mm.map.window, mm.map.explored_only, mm.map.zoom
+    );
+    Some(mm)
+}
+
+pub(crate) fn load_minimap_for_m3(
+    m3: &crate::m3_in_m2_adapter::LoadedM3InM2,
+    mesh_data: Option<&[u8]>,
+    sim: &Simulation,
+    (width, height): (u32, u32),
+) -> Option<minimap::Minimap> {
+    let mesh_flags = mesh_data
+        .and_then(|d| d.get(0x4c..0x50))
+        .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let start = crate::world_view::myth2::minimap_start(sim)?;
+    let img = m3.visuals.overhead_minimap_rgba(&m3.map, 256)?;
+    let mut mm = minimap::Minimap::from_rgba(
+        &img.rgba,
+        img.width,
+        img.height,
+        mesh_flags,
+        &start,
+        (width as i32, height as i32),
+    )?;
+    if mesh_flags & hud::MESH_FLAG_MAP_HIDDEN_AT_START == 0 {
+        mm.set_visible(true, 1);
+    }
+    info!(
+        "M3-in-M2 overhead map: {}x{} bitmap, window {:?} (from {})",
+        mm.map.map_w,
+        mm.map.map_h,
+        mm.map.window,
+        if m3.map.overhead_map_256.is_some() {
+            ".256 overhead tag"
+        } else {
+            "landscape RGBA"
+        }
     );
     Some(mm)
 }

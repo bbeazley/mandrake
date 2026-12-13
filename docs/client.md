@@ -214,8 +214,13 @@ The film format and replay rules are in [films.md](films.md) and [session.md](se
   `--net-players`, `--net-coop` and `--net-password` hosts a game. `--net-join HOST:PORT` joins
   one.
 - **Player identity.** The player's name, team and colours come from `[net]` / `[net.tfl]` (and
-  metaserver credentials/room state from `[net.metaserver]` / `[net.tfl.metaserver]`) in
-  `mandrake.toml`, or `--net-name`.
+  metaserver credentials/room state from `[net.metaserver]` / `[net.tfl.metaserver]`), persisted in
+  `net_profile.toml` beside the active config file (`settings::user_net_profile_path`) so switching
+  graphics presets keeps the multiplayer profile intact, or `--net-name`. On first run, existing
+  Myth II networking and metaserver settings are imported read-only from `preferences/`
+  (`mandrake_conf::myth2_net_prefs`), legacy `mandrake.toml` entries are migrated automatically,
+  credentials are redacted from `Debug` output, and `net_profile.toml` is written atomically with
+  `0600` permissions on Unix (`config_store::write_replacing_private`).
 - **Missing plugins.** These can be downloaded from a dedicated server (`net_game_download.rs`,
   native only), within `mandrake.toml`'s `[display]` limits.
 - **During play.** A network game pauses only by a stamped command. A dialog doesn't pause it.
@@ -231,6 +236,10 @@ without modifying the original game's files:
   `parse_github_release`) with a dismissible update banner and modal, verifies downloads against
   `SHA256SUMS.txt` (`lookup_sha256sum`, `verify_sha256_digest`), installs platform archives in place
   (`install_linux_tar_gz`, `install_windows_zip`, `install_macos_zip`), and relaunches.
+- **Myth II Controls import (`controls.rs`):** imports keybindings and mouse/control options
+  read-only from an existing Myth II installation's `preferences/input` file
+  (`mandrake_conf::myth2_input_prefs::parse_myth2_input_prefs`, `load_myth2_input_prefs_file` with
+  a `64 KiB` bounded regular-file read) into `[controls]` in `mandrake.toml`.
 - **Plugins & Mod Manager (`plugins_tab/`, `mod_install.rs`, `zip_extract.rs`):** manages Myth II,
   TFL, and Myth III plugins with named profiles and ZIP/file installation.
 - **Community preset sync & inspector (`presets_sync.rs`):** fetches `index.json` and matching
@@ -268,7 +277,7 @@ kills and losses) on **stdout**. Everything else goes to stderr.
 
 | Where | What |
 |---|---|
-| beside `mandrake` executable (or `<config>/mandrake/` via `user_dirs::config_file`) | `mandrake.toml` (all tables), `progress.txt`, `m3-progress.txt`, `tfl/`, `downloads/` |
+| beside `mandrake` executable (or `<config>/mandrake/` via `user_dirs::config_file`) | `mandrake.toml` (all settings), `net_profile.toml` (multiplayer identity & metaserver profile, `0600` on Unix), `progress.txt`, `m3-progress.txt`, `tfl/`, `downloads/` |
 | `$XDG_DATA_HOME/mandrake/cutscenes-hd/` | optional HD cutscenes |
 | `$XDG_CACHE_HOME/myth2/water-bed/` | enhanced-water river-bed cache |
 | the pictures folder's `Screenshots` | screenshots |

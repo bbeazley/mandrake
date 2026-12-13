@@ -10,10 +10,12 @@ use mandrake_view::landscape::PixelRect;
 
 use crate::camera::{CameraMoveInput, EditorCamera, world_to_cell_coords};
 use crate::catalog::TagKey;
+use crate::m2_target::Myth2TargetContext;
 use crate::mesh_edit::{AxisMode, BrushShape};
 use crate::overlays::{
     BrushCursorOverlay, GridOverlayKind, MarkerDisplayMode, TERRAIN_TYPES, ViewportDisplayOptions,
 };
+use crate::picking::project_world_to_viewport;
 use crate::scene::{BallisticMeshScene, SceneStats, load_ballistic_helper_archive};
 use crate::theme::BallisticPalette;
 use crate::undo::MeshSyncScope;
@@ -477,6 +479,26 @@ impl MeshViewport {
         }
     }
 
+    pub fn sync_m2_unit_sprites(
+        &mut self,
+        enabled: bool,
+        m2_ctx: Option<&mut Myth2TargetContext>,
+        m3_archive: Option<&TagArchive>,
+        native_m2_units: bool,
+    ) {
+        if let (Some(state), Some(scene)) = (self.wgpu_state.as_ref(), self.scene.as_mut()) {
+            scene.sync_m2_unit_sprites(
+                &state.device,
+                &state.queue,
+                enabled,
+                m2_ctx,
+                m3_archive,
+                native_m2_units,
+            );
+            self.viewport_dirty = true;
+        }
+    }
+
     pub fn update_editor_overlays(
         &mut self,
         brush: Option<&BrushCursorOverlay>,
@@ -926,6 +948,44 @@ impl MeshViewport {
                 Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
+            if self.options.marker_mode.shows_models()
+                && let Some(scene) = self.scene.as_ref()
+            {
+                let labels = scene.m2_fallback_labels();
+                if !labels.is_empty() {
+                    let painter = ui.painter().with_clip_rect(rect);
+                    let font = egui::FontId::monospace(10.5);
+                    for (world_pos, text) in labels {
+                        if let Some([sx, sy]) = project_world_to_viewport(
+                            &self.camera,
+                            *world_pos,
+                            [rect.width(), rect.height()],
+                        ) {
+                            let screen_pos = Pos2::new(rect.min.x + sx, rect.min.y + sy);
+                            if !rect.contains(screen_pos) {
+                                continue;
+                            }
+                            let galley =
+                                painter.layout_no_wrap(text.clone(), font.clone(), Color32::WHITE);
+                            let pad = Vec2::new(4.0, 1.5);
+                            let pill =
+                                Rect::from_center_size(screen_pos, galley.size() + pad * 2.0);
+                            painter.rect_filled(
+                                pill,
+                                CornerRadius::same(3),
+                                Color32::from_rgba_unmultiplied(24, 34, 52, 215),
+                            );
+                            painter.rect_stroke(
+                                pill,
+                                CornerRadius::same(3),
+                                Stroke::new(1.0, Color32::from_rgb(130, 180, 255)),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.galley(pill.min + pad, galley, Color32::WHITE);
+                        }
+                    }
+                }
+            }
             if let Some((a, b, color)) = marquee {
                 let mrect = Rect::from_two_pos(a, b).intersect(rect);
                 if mrect.width() > 1.0 && mrect.height() > 1.0 {

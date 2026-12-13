@@ -265,6 +265,32 @@ fn start_simulation(start: &GameStart<'_>) -> Simulation {
 
 #[allow(clippy::too_many_arguments)]
 pub fn client_game_on_with_metaserver(
+    sim: Simulation,
+    archive_path: &Path,
+    plugins: &[&str],
+    metaserver: Option<&str>,
+    fallback: &[&TagArchive],
+    mesh_id: FourCC,
+    client_mesh: &MeshTag,
+    params: GameParameters,
+    spawn_units: bool,
+) -> ClientGame {
+    client_game_on_with_mesh_override(
+        sim,
+        archive_path,
+        plugins,
+        metaserver,
+        fallback,
+        mesh_id,
+        client_mesh,
+        None,
+        params,
+        spawn_units,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn client_game_on_with_mesh_override(
     mut sim: Simulation,
     archive_path: &Path,
     plugins: &[&str],
@@ -272,6 +298,7 @@ pub fn client_game_on_with_metaserver(
     fallback: &[&TagArchive],
     mesh_id: FourCC,
     client_mesh: &MeshTag,
+    mesh_override: Option<&[u8]>,
     params: GameParameters,
     spawn_units: bool,
 ) -> ClientGame {
@@ -286,8 +313,19 @@ pub fn client_game_on_with_metaserver(
         } else {
             opened.iter().collect()
         };
-        let tags = tag_lookup(&archives);
-        let mesh_data = tags(*b"mesh", mesh_id);
+        let base_tags = tag_lookup(&archives);
+        let tags = |group: [u8; 4], id: FourCC| -> Option<Vec<u8>> {
+            if group == *b"mesh"
+                && id == mesh_id
+                && let Some(bytes) = mesh_override
+            {
+                return Some(bytes.to_vec());
+            }
+            base_tags(group, id)
+        };
+        let mesh_data = mesh_override
+            .map(<[u8]>::to_vec)
+            .or_else(|| tags(*b"mesh", mesh_id));
         let mesh = mesh_data
             .as_deref()
             .and_then(|d| MeshTag::from_bytes(d).ok())

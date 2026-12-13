@@ -61,6 +61,10 @@ pub struct Config {
     pub films_dir: PathBuf,
     pub work_dir: PathBuf,
     pub download_url: Option<String>,
+    pub experimental_m3_maps: bool,
+    pub myth3_data: Option<PathBuf>,
+    pub m3_maps_dir: PathBuf,
+    pub m3_assets_dir: PathBuf,
     pub game: GameConfig,
     pub metaserver: Option<MetaserverHostConfig>,
 }
@@ -217,6 +221,41 @@ impl Config {
         let download_url =
             download_url.filter(|_| matches!(kind, GameKind::Myth2 | GameKind::Myth3));
         let plugins_dir = string(root.get("plugins_dir"), "plugins_dir")?.map(|s| base.join(s));
+        let experimental_m3_maps = match root.get("experimental_m3_maps") {
+            None => false,
+            Some(item) => item
+                .as_bool()
+                .ok_or_else(|| anyhow!("experimental_m3_maps: not true or false"))?,
+        };
+        ensure!(
+            kind == GameKind::Myth2 || !experimental_m3_maps,
+            "experimental_m3_maps is only supported for Myth II (game_kind = \"myth2\")"
+        );
+        let myth3_data = string(root.get("myth3_data"), "myth3_data")?
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| base.join(s));
+        ensure!(
+            kind == GameKind::Myth2 || myth3_data.is_none(),
+            "myth3_data is only supported for Myth II (game_kind = \"myth2\")"
+        );
+        let explicit_m3_maps_dir = string(root.get("m3_maps_dir"), "m3_maps_dir")?
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| base.join(s));
+        ensure!(
+            kind == GameKind::Myth2 || explicit_m3_maps_dir.is_none(),
+            "m3_maps_dir is only supported for Myth II (game_kind = \"myth2\")"
+        );
+        let m3_maps_dir =
+            explicit_m3_maps_dir.unwrap_or_else(|| base.join(mandrake_m3_in_m2::M3_MAPS_SUBDIR));
+        let explicit_m3_assets_dir = string(root.get("m3_assets_dir"), "m3_assets_dir")?
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| base.join(s));
+        ensure!(
+            kind == GameKind::Myth2 || explicit_m3_assets_dir.is_none(),
+            "m3_assets_dir is only supported for Myth II (game_kind = \"myth2\")"
+        );
+        let m3_assets_dir = explicit_m3_assets_dir
+            .unwrap_or_else(|| base.join(mandrake_m3_in_m2::M3_ASSETS_SUBDIR));
         let name = string(root.get("name"), "name")?.unwrap_or_else(|| match kind {
             GameKind::Myth3 => "Myth III Server".into(),
             GameKind::Myth2 | GameKind::Tfl => "Myth II Server".into(),
@@ -249,6 +288,10 @@ impl Config {
             tfl_data_words_explicit: has_tfl_words,
             data_dir,
             download_url,
+            experimental_m3_maps,
+            myth3_data,
+            m3_maps_dir,
+            m3_assets_dir,
             plugins_dir,
             port,
             name,
@@ -358,6 +401,33 @@ impl Config {
         d.game_name = self.name.as_bytes().to_vec();
         if let Some(mesh) = g.map {
             d.parameters.mesh = mesh;
+            if g.description_file.is_none()
+                && self.kind == GameKind::Myth2
+                && self.experimental_m3_maps
+            {
+                let sources = mandrake_m3_in_m2::discover_m3_assets_with_dirs(
+                    Some(&self.m3_assets_dir),
+                    Some(&self.m3_maps_dir),
+                    self.myth3_data.as_deref(),
+                );
+                if let Ok(catalog) = mandrake_m3_in_m2::M3MapsetCatalog::build(sources) {
+                    let target = mandrake_common::FourCC::new(mesh);
+                    if let Some((mapset, map_entry)) = catalog
+                        .mapsets
+                        .iter()
+                        .find_map(|ms| ms.maps.iter().find(|m| m.id == target).map(|m| (ms, m)))
+                    {
+                        d.map_name = mandrake_rec::mac_roman::encode(&map_entry.name);
+                        let virtual_plugin =
+                            mandrake_session::m3_in_m2::virtual_plugin_for_mapset(mapset);
+                        d.plugins = PluginList::for_entry_point(
+                            Some(mandrake_common::game_options::GAMEPLAY_1_8_5 as i16),
+                            &[virtual_plugin],
+                        );
+                        d.parameters.plugin_count = d.plugins.0.len() as u16;
+                    }
+                }
+            }
         }
         if let Some(t) = g.game_type {
             d.parameters.game_type = t;
@@ -587,6 +657,8 @@ mod tests {
         assert_eq!(c.data_dir, PathBuf::from("/data/myth2"));
         assert_eq!(c.port, DEFAULT_PORT);
         assert_eq!(c.films_dir, PathBuf::from("/etc/m2/films"));
+        assert_eq!(c.m3_maps_dir, PathBuf::from("/etc/m2/m3_maps"));
+        assert_eq!(c.m3_assets_dir, PathBuf::from("/etc/m2/m3_assets"));
         assert_eq!(c.download_url.as_deref(), Some(DEFAULT_DOWNLOAD_URL));
         let d = c.description().unwrap();
         assert_eq!(&d.parameters.mesh, b"wabe");

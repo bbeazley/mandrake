@@ -252,6 +252,7 @@ impl ClientApp {
                 landscape: RigLandscapeMode::Incremental {
                     edits: &self.landscape_edits,
                 },
+                m3_lightmap: self.m3_map.as_ref().map(|m| &m.visuals.lightmap),
             },
             RigTargets {
                 fallback: WorldTargets {
