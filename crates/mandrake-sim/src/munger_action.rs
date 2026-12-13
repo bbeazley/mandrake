@@ -3,7 +3,7 @@ use crate::engine_rng::Unmodelled;
 use crate::geometry_filter::{PARAMETER_POOL_SIZE, parameter_bytes};
 use crate::map_actions::{MapActionContext, MapActions, TYPE_ACTIONS};
 use mandrake_common::game_options;
-use mandrake_tag::map_action::MapActionParameter;
+use mandrake_tag::map_action::{MapActionParameter, PARAMETER_TYPE_WIDTHS};
 
 const fn tag(s: &[u8; 4]) -> u32 {
     u32::from_be_bytes(*s)
@@ -115,14 +115,7 @@ impl MapActions {
                                 self.insert_parameter(target, &source);
                             }
                             PDEL => self.delete_parameters_like(target, &source),
-                            _ => {
-                                return Err(Unmodelled::new(
-                                    draw_site::MUNGER_APPEND_FROM_OWN_ARRAY,
-                                    "munger_action_proc 'papp': the append proc appends from the \
-                                     target's own array, by a pointer the pool's move leaves \
-                                     stale",
-                                ));
-                            }
+                            _ => self.append_parameter_munge(target, &source)?,
                         }
                     }
                     _ => {}
@@ -157,6 +150,84 @@ impl MapActions {
             .push(if fits { source.clone() } else { empty });
     }
 
+    fn append_parameter_munge(
+        &mut self,
+        target: usize,
+        source: &MapActionParameter,
+    ) -> Result<(), Unmodelled> {
+        let width = parameter_width(source.kind);
+        let add_count = source.count.max(0) as usize;
+        let dst_idx = self.actions[target]
+            .parameters
+            .iter()
+            .position(|p| p.name == source.name && p.kind == source.kind);
+
+        if let Some(idx) = dst_idx {
+            if add_count == 0 {
+                return Ok(());
+            }
+            let dst = &mut self.actions[target].parameters[idx];
+            let old_count = dst.count.max(0) as usize;
+            let old_padded = (old_count * width + 3) & !3;
+            let new_padded = ((old_count + add_count) * width + 3) & !3;
+            if new_padded == old_padded && add_count <= old_count {
+                let copy_scalars = add_count * MapActionParameter::scalars_per_element(source.kind);
+                let copied: Vec<i32> = (0..copy_scalars)
+                    .map(|k| dst.values.get(k).copied().unwrap_or(0))
+                    .collect();
+                dst.values.extend_from_slice(&copied);
+                dst.count += add_count as i16;
+                return Ok(());
+            }
+            return Err(Unmodelled::new(
+                draw_site::MUNGER_APPEND_FROM_OWN_ARRAY,
+                "munger_action_proc 'papp': the append proc appends from the target's own array, \
+                 by a pointer the pool's move leaves stale",
+            ));
+        }
+
+        let used = self.parameter_pool_used();
+        let target_bytes = self.action_bytes(target);
+        if used + target_bytes + 8 >= PARAMETER_POOL_SIZE {
+            return Ok(());
+        }
+
+        let target_bytes_after_new = target_bytes + 8;
+        let pool_used_after_new = used + 8;
+        self.actions[target].parameters.push(MapActionParameter {
+            kind: source.kind,
+            count: 0,
+            name: source.name,
+            values: Vec::new(),
+        });
+
+        if add_count == 0 {
+            return Ok(());
+        }
+
+        let payload_bytes = width * add_count;
+        let added_bytes = ((payload_bytes + 3) & !3) as i32;
+        if pool_used_after_new + target_bytes_after_new + added_bytes >= PARAMETER_POOL_SIZE {
+            return Ok(());
+        }
+
+        if payload_bytes > target_bytes_after_new as usize {
+            return Err(Unmodelled::new(
+                draw_site::MUNGER_APPEND_FROM_OWN_ARRAY,
+                "munger_action_proc 'papp': the append proc reads past the target's serialized \
+                 parameter block into leftover pool bytes",
+            ));
+        }
+
+        let serialized = serialize_action_parameters_le(&self.actions[target].parameters);
+        debug_assert_eq!(serialized.len(), target_bytes_after_new as usize);
+        let values = decode_parameter_values_le(source.kind, &serialized[..payload_bytes]);
+        let dst = self.actions[target].parameters.last_mut().expect("pushed");
+        dst.count = add_count as i16;
+        dst.values = values;
+        Ok(())
+    }
+
     fn reboot(&mut self, target: usize, ctx: &mut MapActionContext) -> Result<(), Unmodelled> {
         let a = &mut self.actions[target];
         a.parameters.retain(|p| p.name.0[0] != b'#');
@@ -166,5 +237,68 @@ impl MapActions {
             self.activate(Some(target), ctx)?;
         }
         Ok(())
+    }
+}
+
+fn parameter_width(kind: i16) -> usize {
+    usize::try_from(kind)
+        .ok()
+        .and_then(|k| PARAMETER_TYPE_WIDTHS.get(k).copied())
+        .unwrap_or(1)
+}
+
+fn serialize_action_parameters_le(parameters: &[MapActionParameter]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for p in parameters {
+        buf.extend_from_slice(&p.kind.to_le_bytes());
+        buf.extend_from_slice(&p.count.to_le_bytes());
+        buf.extend_from_slice(&u32::from_be_bytes(p.name.0).to_le_bytes());
+
+        let width = parameter_width(p.kind);
+        let elem_count = p.count.max(0) as usize;
+        let scalars = MapActionParameter::scalars_per_element(p.kind);
+        let value_count = elem_count * scalars;
+        let payload_start = buf.len();
+        match width {
+            1 => {
+                for idx in 0..value_count {
+                    buf.push(p.values.get(idx).copied().unwrap_or(0) as u8);
+                }
+            }
+            2 => {
+                for idx in 0..value_count {
+                    let v = p.values.get(idx).copied().unwrap_or(0) as i16;
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            _ => {
+                for idx in 0..value_count {
+                    let v = p.values.get(idx).copied().unwrap_or(0);
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        let written = buf.len() - payload_start;
+        let padded = (written + 3) & !3;
+        buf.resize(payload_start + padded, 0);
+    }
+    buf
+}
+
+fn decode_parameter_values_le(kind: i16, bytes: &[u8]) -> Vec<i32> {
+    match parameter_width(kind) {
+        1 => bytes.iter().map(|&b| i32::from(b)).collect(),
+        2 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i32::from(i16::from_le_bytes(*c)))
+            .collect(),
+        _ => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect(),
     }
 }

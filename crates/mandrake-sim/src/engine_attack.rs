@@ -1709,6 +1709,7 @@ impl<'r> WorldHooks<'_, 'r> {
                 }
             }
         }
+        let seq_before = self.world.monster_creation_seq(i);
         let pre_launch_anim_state = self.world.monsters[i].anim_state;
         let mut record = None;
         if let Some(definition) = definition {
@@ -1742,7 +1743,11 @@ impl<'r> WorldHooks<'_, 'r> {
         if spent || atk.flags & 0x20 != 0 {
             let need_hold = self.world.carried_launched_prepare(i, record)?;
             if need_hold {
-                mv.set_mode(MoveMode::Holding, ModeState::Value(0), self)?;
+                if self.world.monster_creation_seq(i) == seq_before {
+                    mv.set_mode(MoveMode::Holding, ModeState::Value(0), self)?;
+                } else {
+                    self.world.set_monster_holding_mode(i, self.rng, 0)?;
+                }
             }
             self.world.carried_launched_finish(i, self.rng)?;
         }
@@ -1834,13 +1839,17 @@ impl<'r> WorldHooks<'_, 'r> {
 
     pub(crate) fn attack_handler(&mut self, mv: &mut EngineMover) -> Result<(), Unmodelled> {
         let i = self.monster;
+        let seq_before = self.world.monster_creation_seq(i);
         let anim = self.world.monsters[i].object.anim_flags;
         if anim & 2 != 0 {
             let st = self.world.monsters[i].anim_state as i8;
             self.attack(mv, i16::from(st), 1)?;
         }
         let m = &self.world.monsters[i];
-        if m.identifier == 0 || m.object.anim_flags & 4 == 0 {
+        if m.identifier == 0
+            || self.world.monster_creation_seq(i) != seq_before
+            || m.object.anim_flags & 4 == 0
+        {
             return Ok(());
         }
         let st = m.anim_state as i8;
