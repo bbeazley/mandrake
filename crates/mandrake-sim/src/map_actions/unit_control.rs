@@ -535,7 +535,8 @@ pub(super) fn kill_monsters(
 ) -> Result<(), Unmodelled> {
     for &m in monsters {
         let mon = &ctx.world.monsters[m];
-        if mon.identifier == 0 {
+        let dead = mon.identifier == 0;
+        if dead && ctx.world.formation_globals.gameplay_version <= 0x712 {
             return Err(Unmodelled::new(
                 draw_site::UNIT_CONTROL_KILL_DEAD_MONSTER,
                 format!(
@@ -558,16 +559,182 @@ pub(super) fn kill_monsters(
         }
         let mon = &ctx.world.monsters[m];
         let point = [mon.position.0, mon.position.1, mon.object.z];
-        crate::engine_rng::WorldHooks {
-            world: &mut *ctx.world,
-            actions,
-            rng: &mut *ctx.rng,
-            monster: m,
-            time: ctx.time,
-            host: &mut crate::engine_attack::NoHost,
+        if dead {
+            kill_dead_monster_without_damage(ctx, m, code, point, 0x19)?;
+        } else {
+            crate::engine_rng::WorldHooks {
+                world: &mut *ctx.world,
+                actions,
+                rng: &mut *ctx.rng,
+                monster: m,
+                time: ctx.time,
+                host: &mut crate::engine_attack::NoHost,
+            }
+            .kill_monster_without_damage(code, point, 0x19)?;
         }
-        .kill_monster_without_damage(code, point, 0x19)?;
     }
+    Ok(())
+}
+
+fn kill_dead_monster_without_damage(
+    ctx: &mut MapActionContext,
+    m: usize,
+    code: u8,
+    point: [i32; 3],
+    magnitude: i32,
+) -> Result<(), Unmodelled> {
+    let mon = &ctx.world.monsters[m];
+    let mode_flags = crate::engine_damage::kill_descriptor_mode_flags(mon.flags_8, mon.mode);
+    let mut desc = crate::projectile_groups::GroupDescriptor {
+        flags: mode_flags,
+        group: FourCC::new([0xff; 4]),
+        shading_object: mon.object.index,
+        object: mon.object.index,
+        owner: -1,
+        point,
+        magnitude,
+        velocity: [0; 3],
+    };
+    let raw = &ctx.world.monster_definitions[ctx.world.kill_definition(m)]
+        .ai
+        .raw;
+    let groups = [
+        crate::engine_rng::tag_ref(raw, 0x1a4),
+        crate::engine_rng::tag_ref(raw, 0x194),
+        crate::engine_rng::tag_ref(raw, 0x3c),
+    ];
+    let body = crate::engine_damage::kill_body_in_mode_13(mon.flags_8, mon.mode);
+    let mons_flags = crate::engine_rng::be_i32(raw, 0) as u32;
+    let projectile = crate::engine_rng::tag_ref(raw, 0x1ec);
+    if mon.mode == 14 {
+        ctx.world.monsters[m].object.shading_slot = 0;
+    }
+    let mon = &ctx.world.monsters[m];
+    let source = crate::projectile_groups::EngineSpawn::monster_object(
+        ctx.world,
+        m,
+        mon.position,
+        mon.facing,
+    );
+    let mut spawn = crate::projectile_groups::EngineSpawn {
+        world: &mut *ctx.world,
+        rng: &mut *ctx.rng,
+        source: Some(source),
+        host: None,
+    };
+    if let Some(group) = crate::combat::death_group(groups, code) {
+        desc.group = group;
+        crate::projectile_groups::new_projectile_group(&mut spawn, &desc)?;
+    }
+    let insd = FourCC::new(*b"insd");
+    if body && spawn.world.catalog.groups.contains_key(&insd) {
+        desc.group = insd;
+        crate::projectile_groups::new_projectile_group(&mut spawn, &desc)?;
+    }
+    desc.group = FourCC::new([0xff; 4]);
+    desc.magnitude = desc.magnitude.max(10);
+    let count = i16::from(spawn.world.combat(m).ammunition as i8);
+    if count > 0
+        && let Some(proj) = projectile
+    {
+        let drop_ok = if mons_flags & 0x4_0000 != 0 {
+            let class = spawn
+                .world
+                .catalog
+                .projectiles
+                .get(&proj)
+                .map(|p| p.class());
+            desc.flags & 0x20 != 0 && matches!(class, Some(8 | 9))
+        } else {
+            true
+        };
+        if drop_ok {
+            for _ in 0..count {
+                crate::engine_damage::ammunition_group_part(&mut spawn, &desc, proj)?;
+            }
+            spawn.world.combat_mut(m).ammunition = 0;
+        }
+    }
+    // In 1.8.2+ (gameplay > 0x712), delete_monster returns early when identifier == 0.
+    let marker = ctx.world.monster_marker(m);
+    let gameplay = ctx.world.formation_globals.gameplay_version;
+    let mon = &ctx.world.monsters[m];
+    let (flags, flags_8, id, owner, team) =
+        (mon.flags, mon.flags_8, mon.identifier, mon.owner, mon.team);
+    let (position, z, facing) = (mon.position, mon.object.z, mon.facing);
+    let option = ctx.world.game_options & game_options::DEATHMATCH != 0;
+    let marker_flags = marker.as_ref().map_or(0, |mk| mk.flags);
+    if marker_flags & 0xa0 == 0xa0
+        && let Some(mk) = &marker
+    {
+        ctx.world.marker_places.insert(
+            mk.marker_id,
+            crate::engine_rng::MarkerPlace {
+                x: position.0,
+                y: position.1,
+                z,
+                yaw: facing as i16,
+                pitch: mk.pitch,
+            },
+        );
+    }
+    let again = ctx.world.made_again(m, marker_flags);
+    if !again || gameplay <= 0x513 {
+        return Ok(());
+    }
+    let Some(t) = usize::try_from(team)
+        .ok()
+        .and_then(|t| ctx.world.players.teams.get(t))
+        .copied()
+    else {
+        return Err(Unmodelled::new(
+            draw_site::MADE_AGAIN_NO_TEAM,
+            format!("kill_monster: {id} made again, of team {team}, which isn't a team"),
+        ));
+    };
+    if t.flags & 1 != 0 || t.players == 0 {
+        return Ok(());
+    }
+    let Some(mk) = marker else {
+        return Ok(());
+    };
+    if !option && mk.flags & 0x40 != 0 {
+        ctx.world.set_marker_created(&mk, false);
+        if gameplay > game_options::GAMEPLAY_1_7_2 {
+            ctx.world.marker_owners.insert(mk.marker_id, owner);
+        }
+        return Ok(());
+    }
+    let Some(creation) = ctx.world.marker_creation.clone() else {
+        return Err(Unmodelled::new(
+            draw_site::MADE_AGAIN_NO_MARKERS,
+            format!("kill_monster: {id} made again without the load's markers"),
+        ));
+    };
+    let mut entry = mk.clone();
+    entry.flags = (entry.flags & !1) | u32::from(ctx.world.marker_is_unplaced(&mk));
+    let Some(n) = ctx
+        .world
+        .new_monster_from_marker(&creation, &entry, ctx.rng)?
+    else {
+        return Ok(());
+    };
+    let nm = &mut ctx.world.monsters[n];
+    let before = nm.flags;
+    nm.flags = (nm.flags & !0x1000_0000) | (flags & 0x1000_0000) | 0x40;
+    nm.flags_8 = (nm.flags_8 & !2) | (flags_8 & 2);
+    if gameplay > 0x73b && (before ^ nm.flags) & 0x1000_0000 != 0 {
+        ctx.world.monster_player_control_changed(n);
+    }
+    ctx.world.detach_monster_with(n, owner, true)?;
+    let new_id = ctx.world.monsters[n].identifier;
+    let mode = if gameplay > game_options::GAMEPLAY_1_3 && mk.flags & 0x100 != 0 {
+        0
+    } else {
+        1
+    };
+    ctx.world
+        .make_monster_visible(new_id, mode, ctx.rng, ctx.time)?;
     Ok(())
 }
 
@@ -654,5 +821,79 @@ impl MapActions {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BungieRng;
+    use crate::engine_rng::{EngineRng, SiteCounts};
+
+    #[test]
+    fn kill_monsters_duplicate_subject_at_185_does_not_halt_or_double_free() {
+        let mut world = crate::collide::tests::world((10_000, 10_000), (20_000, 20_000));
+        world.formation_globals.gameplay_version = game_options::GAMEPLAY_1_8_5;
+        let raw = &mut world.monster_definitions[0].ai.raw;
+        for off in [0x3cusize, 0x194, 0x1a4, 0x1ec] {
+            if off + 4 <= raw.len() {
+                raw[off..off + 4].copy_from_slice(&[0xff; 4]);
+            }
+        }
+        let obj_idx = world.monsters[0].object.index;
+
+        let (mut rng, mut sites) = (BungieRng::new(7), SiteCounts::default());
+        let mut engine_rng = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        let mut ctx = MapActionContext {
+            world: &mut world,
+            rng: &mut engine_rng,
+            time: 0,
+        };
+        let mut actions = None;
+        kill_monsters(&mut ctx, &mut actions, &[0, 0], 0x26, false, (0, 1)).unwrap();
+        assert_eq!(world.monsters[0].identifier, 0);
+        assert!(world.free_objects.contains(&obj_idx));
+
+        // Simulate the freed object index being reused by another object before a later kill pass.
+        world.free_objects.remove(&obj_idx);
+        let mut engine_rng = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        let mut ctx = MapActionContext {
+            world: &mut world,
+            rng: &mut engine_rng,
+            time: 0,
+        };
+        kill_monsters(&mut ctx, &mut actions, &[0], 0x26, false, (0, 1)).unwrap();
+        assert!(
+            !world.free_objects.contains(&obj_idx),
+            "dead monster kill at gameplay > 0x712 must not re-free its object index"
+        );
+    }
+
+    #[test]
+    fn kill_monsters_dead_subject_at_old_gameplay_stops() {
+        let mut world = crate::collide::tests::world((10_000, 10_000), (20_000, 20_000));
+        world.formation_globals.gameplay_version = 0x712;
+        world.monsters[0].identifier = 0;
+
+        let (mut rng, mut sites) = (BungieRng::new(9), SiteCounts::default());
+        let mut engine_rng = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        let mut ctx = MapActionContext {
+            world: &mut world,
+            rng: &mut engine_rng,
+            time: 0,
+        };
+        let mut actions = None;
+        let err = kill_monsters(&mut ctx, &mut actions, &[0], 0x26, false, (0, 1))
+            .expect_err("pre-1.8.2 gameplay must keep reporting dead-monster kill");
+        assert_eq!(err.site, draw_site::UNIT_CONTROL_KILL_DEAD_MONSTER);
     }
 }
