@@ -64,7 +64,7 @@ impl UrlPromptScreen {
     }
 }
 
-fn format_prompt(data: &UrlPromptModal) -> Vec<u8> {
+pub(crate) fn format_prompt(data: &UrlPromptModal) -> Vec<u8> {
     if data.message.0.is_empty() {
         data.url.0.clone()
     } else if data.url.0.is_empty()

@@ -1,0 +1,1657 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use mandrake_common::FourCC;
+use mandrake_dialogs::m3::metaserver::{
+    BUTA, BUTA_TAB, GALI, GALI_LIST, GEID, GEID_CANCEL, GEID_EDIT, GEID_MESSAGE, GEID_OK,
+    GEID_TITLE, LOTA, LOTA_TAB, NATA, NATA_TAB, NEMA, NEMA_BUDDY, NEMA_CHAT_EDIT, NEMA_CHAT_LOG,
+    NEMA_ENTER_OR_JOIN, NEMA_FIND, NEMA_HOST_GAME, NEMA_LEAVE, NEMA_MUTE, NEMA_SAVE_FILM,
+    NEMA_SEND, NEMA_STATS, ORTA, ORTA_TAB, PBLI, PBLI_LIST, PLLI, PLLI_LIST, POLI, POLI_LIST, ROLI,
+    ROLI_LIST, ROTA, ROTA_TAB,
+};
+use mandrake_dialogs::m3::modals::{YESN, YESN_CANCEL, YESN_MESSAGE, YESN_OK, YESN_TITLE};
+use mandrake_dialogs::m3::net::{
+    GAME, GAME_ACCOUNT_EDIT, GAME_ACCOUNT_LABEL, GAME_INSTRUCTIONS, GAME_LOGIN, GAME_PASSWORD_EDIT,
+    GAME_PASSWORD_LABEL, GAME_REMEMBER_PW, GAME_SERVER_EDIT, GAME_UPDATE_APP, GAME_WELCOME, LANN,
+    LANN_DECAL, LANN_DECAL_LABEL, LANN_FLAG, LANN_GAMES_LABEL, LANN_HOST, LANN_IP_EDIT,
+    LANN_IP_LABEL, LANN_JOIN, LANN_LAN_LIST, LANN_NICK_EDIT, LANN_NICK_LABEL, LANN_PRIMARY,
+    LANN_PRIMARY_LABEL, LANN_SECONDARY, LANN_SECONDARY_LABEL, LANN_TEAM_EDIT, LANN_TEAM_LABEL,
+    MUTI, OKDI, OKDI_MESSAGE, OKDI_OK, OKDI_TITLE, PROG, PROG_BAR, PROG_CANCEL, PROG_TEXT, TOBA,
+    TOBA_EXIT, TOBA_PLAYMYTH, TOBA_TCPIP,
+};
+use mandrake_dialogs::m3::{self, DIBA, M3Dialogs};
+use mandrake_dialogs::resources::Resources;
+use mandrake_dialogs::screens::metaserver::{find_player, player_info};
+use mandrake_net::game_description::GameDescription;
+use mandrake_net::game_kind::M3_GAMEPLAY_VERSION;
+use mandrake_net::metaserver::wire::{PLAYER_FLAG_ADMIN, PlayerInfoReply, RoomInfo};
+use mandrake_session::metaserver::{
+    ConnectStage, ErrorReturn, FindPlayerModal, GamePasswordPrompt, MetaserverConnecting,
+    MetaserverError, MetaserverRoom, MetaserverScreen, PlayerInfoModal, RoomChatKind, RoomChatLine,
+    RoomEntry, RoomGame, RoomPlayer, RoomTab, SearchPlayerResult, UrlPromptModal,
+};
+use mandrake_session::net::{HostOrJoin, NetPlayer, NetScreen};
+use mandrake_session::{
+    Action, FrameInput, MetaserverAction, MetaserverSettings, Screen, Text, UiEvent, UiKey,
+};
+use mandrake_tag::dialog::{DIALOG_HEADER_SIZE, DIALOG_ITEM_SIZE};
+use mandrake_tag::font::Bitmap32;
+use mandrake_tag::{DialogDefinition, DialogItem, Rect};
+
+const CANVAS: (u32, u32) = m3::CANVAS;
+
+fn make_item(kind: &[u8; 4], id: i16, rect: Rect, name: &[u8]) -> DialogItem {
+    DialogItem {
+        kind: FourCC(*kind),
+        field_04: 0,
+        id: id as u32,
+        fields_08: [0; 4],
+        rect,
+        name: name.to_vec(),
+    }
+}
+
+fn encode_dialog(def: &DialogDefinition) -> Vec<u8> {
+    let mut out = vec![0u8; DIALOG_HEADER_SIZE + def.items.len() * DIALOG_ITEM_SIZE];
+    out[0..2].copy_from_slice(&def.version.to_be_bytes());
+    out[2..4].copy_from_slice(&(def.items.len() as i16).to_be_bytes());
+    out[4..6].copy_from_slice(&(def.rect.top as i16).to_be_bytes());
+    out[6..8].copy_from_slice(&(def.rect.left as i16).to_be_bytes());
+    out[8..10].copy_from_slice(&(def.rect.bottom as i16).to_be_bytes());
+    out[10..12].copy_from_slice(&(def.rect.right as i16).to_be_bytes());
+    for (idx, item) in def.items.iter().enumerate() {
+        let o = DIALOG_HEADER_SIZE + idx * DIALOG_ITEM_SIZE;
+        out[o..o + 4].copy_from_slice(&item.kind.0);
+        out[o + 4..o + 6].copy_from_slice(&item.field_04.to_be_bytes());
+        out[o + 6..o + 8].copy_from_slice(&(item.id as u16).to_be_bytes());
+        out[o + 16..o + 18].copy_from_slice(&(item.rect.top as i16).to_be_bytes());
+        out[o + 18..o + 20].copy_from_slice(&(item.rect.left as i16).to_be_bytes());
+        out[o + 20..o + 22].copy_from_slice(&(item.rect.bottom as i16).to_be_bytes());
+        out[o + 22..o + 24].copy_from_slice(&(item.rect.right as i16).to_be_bytes());
+    }
+    for item in &def.items {
+        out.extend_from_slice(&item.name);
+        out.push(0);
+    }
+    out
+}
+
+fn synthetic_m3_resources() -> Resources {
+    let mut tags: HashMap<(FourCC, FourCC), Vec<u8>> = HashMap::new();
+    let add_bina = |tags: &mut HashMap<(FourCC, FourCC), Vec<u8>>,
+                    id: FourCC,
+                    rect: Rect,
+                    items: Vec<DialogItem>| {
+        let def = DialogDefinition {
+            version: 1,
+            rect,
+            items,
+        };
+        tags.insert((FourCC(*b"bina"), id), encode_dialog(&def));
+    };
+
+    add_bina(&mut tags, DIBA, Rect::new(0, 0, 1200, 1600), vec![]);
+    add_bina(&mut tags, MUTI, Rect::new(0, 0, 180, 700), vec![]);
+    add_bina(
+        &mut tags,
+        TOBA,
+        Rect::new(7, 703, 177, 1546),
+        vec![
+            make_item(b"butt", TOBA_EXIT, Rect::new(32, 609, 142, 818), b"EXIT"),
+            make_item(b"butt", TOBA_TCPIP, Rect::new(32, 314, 142, 603), b"TCP/IP"),
+            make_item(b"butt", TOBA_PLAYMYTH, Rect::new(15, 19, 160, 304), b""),
+        ],
+    );
+
+    let shared_appearance = || {
+        vec![
+            make_item(b"bitm", LANN_FLAG, Rect::new(48, 812, 240, 1004), b""),
+            make_item(b"colr", LANN_PRIMARY, Rect::new(282, 775, 600, 1115), b""),
+            make_item(
+                b"colr",
+                LANN_SECONDARY,
+                Rect::new(282, 1174, 600, 1514),
+                b"",
+            ),
+            make_item(
+                b"stat",
+                LANN_NICK_LABEL,
+                Rect::new(37, 1055, 76, 1564),
+                b"Nickname:",
+            ),
+            make_item(b"edit", LANN_NICK_EDIT, Rect::new(89, 1069, 128, 1510), b""),
+            make_item(
+                b"stat",
+                LANN_TEAM_LABEL,
+                Rect::new(158, 1055, 197, 1564),
+                b"Team:",
+            ),
+            make_item(
+                b"edit",
+                LANN_TEAM_EDIT,
+                Rect::new(212, 1069, 251, 1510),
+                b"",
+            ),
+            make_item(
+                b"stat",
+                LANN_PRIMARY_LABEL,
+                Rect::new(294, 866, 333, 1135),
+                b"Primary",
+            ),
+            make_item(
+                b"stat",
+                LANN_SECONDARY_LABEL,
+                Rect::new(294, 1267, 333, 1536),
+                b"Secondary",
+            ),
+            make_item(
+                b"stat",
+                LANN_DECAL_LABEL,
+                Rect::new(613, 777, 652, 1556),
+                b"Decal:",
+            ),
+            make_item(b"logo", LANN_DECAL, Rect::new(665, 780, 929, 1552), b""),
+        ]
+    };
+
+    let mut game_items = shared_appearance();
+    game_items.extend([
+        make_item(
+            b"stat",
+            GAME_WELCOME,
+            Rect::new(86, 240, 130, 678),
+            b"Welcome To PlayMyth.net",
+        ),
+        make_item(
+            b"stat",
+            GAME_INSTRUCTIONS,
+            Rect::new(159, 274, 275, 698),
+            b"Enter login info",
+        ),
+        make_item(
+            b"stat",
+            GAME_ACCOUNT_LABEL,
+            Rect::new(293, 274, 335, 698),
+            b"Account Name",
+        ),
+        make_item(
+            b"edit",
+            GAME_ACCOUNT_EDIT,
+            Rect::new(346, 278, 394, 696),
+            b"",
+        ),
+        make_item(
+            b"stat",
+            GAME_PASSWORD_LABEL,
+            Rect::new(451, 274, 493, 698),
+            b"Password",
+        ),
+        make_item(
+            b"edit",
+            GAME_PASSWORD_EDIT,
+            Rect::new(498, 281, 544, 696),
+            b"",
+        ),
+        make_item(
+            b"chek",
+            GAME_REMEMBER_PW,
+            Rect::new(591, 274, 647, 696),
+            b"Remember Password",
+        ),
+        make_item(
+            b"chek",
+            GAME_UPDATE_APP,
+            Rect::new(665, 274, 721, 696),
+            b"Update PlayMyth Appearance",
+        ),
+        make_item(b"butt", GAME_LOGIN, Rect::new(827, 330, 914, 634), b"Login"),
+    ]);
+    add_bina(&mut tags, GAME, Rect::new(186, 0, 1165, 1600), game_items);
+
+    let mut lann_items = shared_appearance();
+    lann_items.extend([
+        make_item(
+            b"stat",
+            LANN_GAMES_LABEL,
+            Rect::new(93, 38, 132, 717),
+            b"Games:",
+        ),
+        make_item(b"gaml", LANN_LAN_LIST, Rect::new(155, 42, 401, 720), b""),
+        make_item(b"butt", LANN_HOST, Rect::new(450, 35, 529, 393), b"Host"),
+        make_item(b"butt", LANN_JOIN, Rect::new(450, 425, 529, 728), b"Join"),
+        make_item(b"stat", LANN_IP_LABEL, Rect::new(540, 35, 579, 266), b"IP"),
+        make_item(b"edit", LANN_IP_EDIT, Rect::new(540, 278, 579, 720), b""),
+    ]);
+    add_bina(&mut tags, LANN, Rect::new(186, 0, 1165, 1600), lann_items);
+
+    add_bina(
+        &mut tags,
+        NEMA,
+        Rect::new(0, 0, 1200, 1600),
+        vec![
+            make_item(b"butt", NEMA_SEND, Rect::new(712, 72, 740, 228), b""),
+            make_item(b"chat", NEMA_CHAT_LOG, Rect::new(756, 34, 1106, 1562), b""),
+            make_item(
+                b"edit",
+                NEMA_CHAT_EDIT,
+                Rect::new(1130, 35, 1171, 1389),
+                b"",
+            ),
+            make_item(
+                b"butt",
+                NEMA_LEAVE,
+                Rect::new(1127, 1424, 1171, 1587),
+                b"Leave",
+            ),
+            make_item(b"butt", NEMA_MUTE, Rect::new(668, 23, 713, 139), b"Mute"),
+            make_item(b"butt", NEMA_STATS, Rect::new(668, 176, 713, 292), b"Stats"),
+            make_item(b"butt", NEMA_FIND, Rect::new(668, 323, 713, 439), b"Find"),
+            make_item(b"butt", NEMA_BUDDY, Rect::new(668, 474, 713, 590), b"Buddy"),
+            make_item(
+                b"butt",
+                NEMA_HOST_GAME,
+                Rect::new(666, 1242, 710, 1405),
+                b"Host Game",
+            ),
+            make_item(
+                b"butt",
+                NEMA_ENTER_OR_JOIN,
+                Rect::new(666, 1418, 710, 1581),
+                b"Enter Room",
+            ),
+            make_item(
+                b"butt",
+                NEMA_SAVE_FILM,
+                Rect::new(666, 679, 710, 842),
+                b"Save Film",
+            ),
+        ],
+    );
+    add_bina(
+        &mut tags,
+        ROTA,
+        Rect::new(17, 46, 71, 242),
+        vec![make_item(
+            b"butt",
+            ROTA_TAB,
+            Rect::new(0, 0, 54, 196),
+            b"Room",
+        )],
+    );
+    add_bina(
+        &mut tags,
+        BUTA,
+        Rect::new(12, 210, 66, 406),
+        vec![make_item(
+            b"butt",
+            BUTA_TAB,
+            Rect::new(0, 0, 54, 196),
+            b"Buddy",
+        )],
+    );
+    add_bina(
+        &mut tags,
+        ORTA,
+        Rect::new(12, 378, 66, 574),
+        vec![make_item(
+            b"butt",
+            ORTA_TAB,
+            Rect::new(0, 0, 54, 196),
+            b"Order",
+        )],
+    );
+    add_bina(
+        &mut tags,
+        LOTA,
+        Rect::new(12, 653, 66, 849),
+        vec![make_item(
+            b"butt",
+            LOTA_TAB,
+            Rect::new(0, 0, 54, 196),
+            b"World",
+        )],
+    );
+    add_bina(
+        &mut tags,
+        NATA,
+        Rect::new(12, 812, 66, 1206),
+        vec![make_item(
+            b"butt",
+            NATA_TAB,
+            Rect::new(0, 0, 54, 394),
+            b"Name",
+        )],
+    );
+    add_bina(
+        &mut tags,
+        PLLI,
+        Rect::new(81, 35, 651, 577),
+        vec![make_item(
+            b"plli",
+            PLLI_LIST,
+            Rect::new(40, 0, 570, 542),
+            b"",
+        )],
+    );
+    add_bina(
+        &mut tags,
+        PBLI,
+        Rect::new(81, 35, 651, 577),
+        vec![make_item(
+            b"pbli",
+            PBLI_LIST,
+            Rect::new(40, 0, 570, 542),
+            b"",
+        )],
+    );
+    add_bina(
+        &mut tags,
+        POLI,
+        Rect::new(81, 35, 651, 577),
+        vec![make_item(
+            b"poli",
+            POLI_LIST,
+            Rect::new(40, 0, 570, 542),
+            b"",
+        )],
+    );
+    add_bina(
+        &mut tags,
+        ROLI,
+        Rect::new(81, 641, 651, 1562),
+        vec![make_item(
+            b"roli",
+            ROLI_LIST,
+            Rect::new(0, 0, 570, 921),
+            b"",
+        )],
+    );
+    add_bina(
+        &mut tags,
+        GALI,
+        Rect::new(81, 641, 651, 1562),
+        vec![make_item(
+            b"gaml",
+            GALI_LIST,
+            Rect::new(0, 0, 570, 921),
+            b"",
+        )],
+    );
+    add_bina(
+        &mut tags,
+        PROG,
+        Rect::new(0, 0, 422, 925),
+        vec![
+            make_item(
+                b"butt",
+                PROG_CANCEL,
+                Rect::new(313, 351, 377, 561),
+                b"Cancel",
+            ),
+            make_item(b"stat", PROG_TEXT, Rect::new(51, 52, 122, 876), b""),
+            make_item(b"prog", PROG_BAR, Rect::new(184, 52, 284, 876), b""),
+        ],
+    );
+    add_bina(
+        &mut tags,
+        OKDI,
+        Rect::new(0, 0, 422, 925),
+        vec![
+            make_item(b"butt", OKDI_OK, Rect::new(314, 350, 378, 560), b"OK"),
+            make_item(b"stat", OKDI_TITLE, Rect::new(51, 52, 92, 876), b""),
+            make_item(b"stat", OKDI_MESSAGE, Rect::new(120, 47, 310, 886), b""),
+        ],
+    );
+    add_bina(
+        &mut tags,
+        YESN,
+        Rect::new(0, 0, 422, 925),
+        vec![
+            make_item(
+                b"butt",
+                YESN_CANCEL,
+                Rect::new(319, 193, 377, 398),
+                b"Cancel",
+            ),
+            make_item(b"butt", YESN_OK, Rect::new(319, 506, 377, 717), b"OK"),
+            make_item(b"stat", YESN_TITLE, Rect::new(51, 52, 92, 876), b""),
+            make_item(b"stat", YESN_MESSAGE, Rect::new(120, 47, 310, 886), b""),
+        ],
+    );
+    add_bina(
+        &mut tags,
+        GEID,
+        Rect::new(0, 0, 422, 925),
+        vec![
+            make_item(
+                b"butt",
+                GEID_CANCEL,
+                Rect::new(318, 194, 376, 399),
+                b"Cancel",
+            ),
+            make_item(b"butt", GEID_OK, Rect::new(318, 507, 376, 718), b"OK"),
+            make_item(b"stat", GEID_TITLE, Rect::new(51, 52, 92, 876), b""),
+            make_item(b"stat", GEID_MESSAGE, Rect::new(120, 47, 216, 886), b""),
+            make_item(b"edit", GEID_EDIT, Rect::new(240, 198, 296, 716), b""),
+        ],
+    );
+    add_bina(
+        &mut tags,
+        find_player::FIPL,
+        Rect::new(134, 68, 354, 508),
+        vec![
+            make_item(
+                b"butt",
+                find_player::GO_TO_PLAYER,
+                Rect::new(142, 125, 164, 214),
+                b"Go To Player",
+            ),
+            make_item(
+                b"butt",
+                find_player::CANCEL,
+                Rect::new(184, 353, 206, 413),
+                b"Cancel",
+            ),
+            make_item(
+                b"slst",
+                find_player::RESULTS,
+                Rect::new(52, 228, 165, 413),
+                b"",
+            ),
+            make_item(
+                b"stat",
+                find_player::NAME_LABEL,
+                Rect::new(54, 25, 72, 73),
+                b"Name:",
+            ),
+            make_item(
+                b"edit",
+                find_player::QUERY_EDIT,
+                Rect::new(54, 79, 70, 209),
+                b"",
+            ),
+            make_item(
+                b"butt",
+                find_player::FIND_PLAYER,
+                Rect::new(142, 27, 164, 116),
+                b"Find Player",
+            ),
+            make_item(
+                b"stat",
+                find_player::INSTRUCTIONS,
+                Rect::new(78, 25, 142, 216),
+                b"Enter name",
+            ),
+        ],
+    );
+    add_bina(
+        &mut tags,
+        player_info::STAT,
+        Rect::new(40, 10, 448, 570),
+        vec![
+            make_item(
+                b"butt",
+                player_info::OK,
+                Rect::new(372, 476, 394, 536),
+                b"OK",
+            ),
+            make_item(
+                b"butt",
+                player_info::CANCEL,
+                Rect::new(372, 404, 394, 464),
+                b"Cancel",
+            ),
+            make_item(
+                b"stat",
+                player_info::NAME,
+                Rect::new(55, 26, 71, 200),
+                b"Name:",
+            ),
+            make_item(
+                b"stat",
+                player_info::LOGIN,
+                Rect::new(75, 26, 91, 200),
+                b"Login:",
+            ),
+            make_item(
+                b"stat",
+                player_info::ORDER,
+                Rect::new(95, 26, 129, 200),
+                b"Order:",
+            ),
+            make_item(
+                b"stat",
+                player_info::CITY_LABEL,
+                Rect::new(152, 36, 168, 80),
+                b"City:",
+            ),
+            make_item(
+                b"edit",
+                player_info::CITY,
+                Rect::new(153, 84, 169, 235),
+                b"",
+            ),
+            make_item(
+                b"stat",
+                player_info::STATE_LABEL,
+                Rect::new(178, 36, 194, 80),
+                b"State:",
+            ),
+            make_item(
+                b"edit",
+                player_info::STATE,
+                Rect::new(178, 84, 194, 235),
+                b"",
+            ),
+            make_item(
+                b"stat",
+                player_info::COUNTRY_LABEL,
+                Rect::new(203, 26, 219, 80),
+                b"Country:",
+            ),
+            make_item(
+                b"edit",
+                player_info::COUNTRY,
+                Rect::new(203, 84, 219, 235),
+                b"",
+            ),
+            make_item(
+                b"stat",
+                player_info::QUOTE_LABEL,
+                Rect::new(228, 36, 244, 80),
+                b"Quote:",
+            ),
+            make_item(
+                b"edit",
+                player_info::QUOTE,
+                Rect::new(228, 84, 350, 235),
+                b"",
+            ),
+            make_item(
+                b"chek",
+                player_info::ORDER_SCORES,
+                Rect::new(51, 279, 70, 433),
+                b"Show Order Scores",
+            ),
+            make_item(
+                b"slst",
+                player_info::CATEGORIES,
+                Rect::new(75, 284, 145, 488),
+                b"",
+            ),
+            make_item(
+                b"stat",
+                player_info::RANK,
+                Rect::new(156, 283, 173, 389),
+                b"Rank:",
+            ),
+            make_item(
+                b"stat",
+                player_info::POINTS,
+                Rect::new(201, 283, 218, 449),
+                b"Points:",
+            ),
+            make_item(
+                b"sacc",
+                player_info::POINTS_BAR,
+                Rect::new(218, 285, 231, 518),
+                b"",
+            ),
+            make_item(
+                b"stat",
+                player_info::WINS,
+                Rect::new(239, 283, 256, 449),
+                b"Wins:",
+            ),
+            make_item(
+                b"sacc",
+                player_info::WINS_BAR,
+                Rect::new(256, 285, 269, 518),
+                b"",
+            ),
+            make_item(
+                b"stat",
+                player_info::DMG_INFLICTED,
+                Rect::new(277, 283, 294, 449),
+                b"Damage Inflicted:",
+            ),
+            make_item(
+                b"sacc",
+                player_info::DMG_INFLICTED_BAR,
+                Rect::new(294, 285, 307, 518),
+                b"",
+            ),
+            make_item(
+                b"stat",
+                player_info::DMG_RECEIVED,
+                Rect::new(315, 283, 332, 449),
+                b"Damage Received:",
+            ),
+            make_item(
+                b"sacc",
+                player_info::DMG_RECEIVED_BAR,
+                Rect::new(332, 285, 345, 518),
+                b"",
+            ),
+            make_item(
+                b"bitm",
+                player_info::AVATAR,
+                Rect::new(54, 215, 74, 235),
+                b"",
+            ),
+            make_item(
+                b"bitm",
+                player_info::RANK_BADGE,
+                Rect::new(78, 215, 98, 235),
+                b"",
+            ),
+            make_item(
+                b"stat",
+                player_info::GAMES,
+                Rect::new(156, 395, 173, 518),
+                b"Games:",
+            ),
+            make_item(
+                b"stat",
+                player_info::TOP_RANKED,
+                Rect::new(175, 283, 192, 518),
+                b"Top Ranked:",
+            ),
+        ],
+    );
+
+    tags.insert(
+        (FourCC(*b"stli"), FourCC(*b"innn")),
+        b"Body Count\rSteal the Bacon\rLast Man on the Hill\rCapture the Flag\r\0".to_vec(),
+    );
+    tags.insert(
+        (FourCC(*b"stli"), FourCC(*b"inas")),
+        b"Total\rBody Count\rCapture the Flag\r\0".to_vec(),
+    );
+
+    Resources::from_source(move |group, id| tags.get(&(group, id)).cloned())
+}
+
+fn click_at(x: i32, y: i32) -> [UiEvent; 3] {
+    [
+        UiEvent::PointerMoved { x, y },
+        UiEvent::Button {
+            left: true,
+            pressed: true,
+        },
+        UiEvent::Button {
+            left: true,
+            pressed: false,
+        },
+    ]
+}
+
+fn center_of_control(dialogs: &M3Dialogs, dialog_id: FourCC, item_id: i16) -> (i32, i32) {
+    let d = dialogs
+        .stack()
+        .find(dialog_id)
+        .unwrap_or_else(|| panic!("dialog {dialog_id} not found"));
+    let b = d.bounds();
+    let r = d
+        .control(item_id)
+        .unwrap_or_else(|| panic!("item {item_id} not found in {dialog_id}"))
+        .item
+        .rect;
+    (
+        b.left + (r.left + r.right) / 2,
+        b.top + (r.top + r.bottom) / 2,
+    )
+}
+
+fn frame_input<'a>(now_ms: u64, events: &'a [UiEvent], shift_held: bool) -> FrameInput<'a> {
+    FrameInput {
+        now_ms,
+        size: CANVAS,
+        events,
+        sound_busy: false,
+        shift_held,
+        ctrl_held: false,
+    }
+}
+
+fn step_click(
+    dialogs: &mut M3Dialogs,
+    screen: &Screen<'_>,
+    ms: Option<&MetaserverScreen<'_>>,
+    x: i32,
+    y: i32,
+    t: &mut u64,
+    shift: bool,
+) -> mandrake_dialogs::MetaserverFrameOutput {
+    let evs = click_at(x, y);
+    *t += 50;
+    let mut out = dialogs.frame_with_metaserver(screen, ms, &frame_input(*t, &evs, shift));
+    // Advance past click-flash delay so the button press completes.
+    *t += 200;
+    let out2 = dialogs.frame_with_metaserver(screen, ms, &frame_input(*t, &[], shift));
+    out.actions.extend(out2.actions);
+    out.metaserver_actions.extend(out2.metaserver_actions);
+    out.clicked_urls.extend(out2.clicked_urls);
+    out
+}
+
+fn sample_room() -> MetaserverRoom {
+    let mut desc1 = GameDescription::read(&[0u8; 0x23e]).unwrap();
+    desc1.parameters.version = M3_GAMEPLAY_VERSION;
+    desc1.parameters.max_players = 8;
+    desc1.parameters.time_limit = 15 * 1800;
+    desc1.player_count = 3;
+    desc1.game_name = b"Wolf Age Brawl".to_vec();
+    desc1.map_name = b"Pepper Heights".to_vec();
+
+    let mut desc2 = GameDescription::read(&[0u8; 0x23e]).unwrap();
+    desc2.parameters.version = M3_GAMEPLAY_VERSION;
+    desc2.parameters.max_players = 6;
+    desc2.parameters.time_limit = 20 * 1800;
+    desc2.player_count = 4;
+    desc2.game_name = b"Locked CTF Match".to_vec();
+    desc2.map_name = b"Pepper Heights".to_vec();
+
+    let mut room = MetaserverRoom {
+        connected: true,
+        user_id: 101,
+        order_id: 7,
+        is_guest: false,
+        active_room_id: Some(0),
+        pending_room_id: None,
+        max_players_per_room: 50,
+        rooms: vec![
+            RoomEntry {
+                info: RoomInfo {
+                    room_id: 0,
+                    player_count: 4,
+                    host_ip: 0,
+                    port: 6322,
+                    game_count: 2,
+                    room_type: 0,
+                    room_flags: 0,
+                    unused: [0; 4],
+                },
+                name: Text(b"Ash".to_vec()),
+                is_ranked: false,
+                is_tournament: false,
+                supports_film_stream: false,
+                is_full: false,
+                is_locked: false,
+            },
+            RoomEntry {
+                info: RoomInfo {
+                    room_id: 1,
+                    player_count: 12,
+                    host_ip: 0,
+                    port: 6323,
+                    game_count: 3,
+                    room_type: 1,
+                    room_flags: 0,
+                    unused: [0; 4],
+                },
+                name: Text(b"Bagrada".to_vec()),
+                is_ranked: true,
+                is_tournament: false,
+                supports_film_stream: false,
+                is_full: false,
+                is_locked: false,
+            },
+            RoomEntry {
+                info: RoomInfo {
+                    room_id: 2,
+                    player_count: 50,
+                    host_ip: 0,
+                    port: 6324,
+                    game_count: 0,
+                    room_type: 0,
+                    room_flags: 0,
+                    unused: [0; 4],
+                },
+                name: Text(b"Full Room".to_vec()),
+                is_ranked: false,
+                is_tournament: false,
+                supports_film_stream: false,
+                is_full: true,
+                is_locked: false,
+            },
+        ],
+        rooms_rev: 1,
+        players: vec![
+            RoomPlayer {
+                player_id: 101,
+                room_id: 0,
+                name: Text(b"Connacht".to_vec()),
+                team_name: Text(b"Heron Guard".to_vec()),
+                icon_index: 1,
+                caste_index: 3,
+                rank_icon: 3,
+                ranking: 10,
+                order_id: 7,
+                flags: 0,
+                colors: [0xc000, 0x2000, 0x2000, 0, 0xe000, 0xc000, 0x4000, 0],
+                in_game: false,
+                is_admin: false,
+                is_guest: false,
+                is_buddy: false,
+                is_gagged: false,
+                version: 0x8c8,
+                build: 4,
+            },
+            RoomPlayer {
+                player_id: 202,
+                room_id: 0,
+                name: Text(b"Damas".to_vec()),
+                team_name: Text(b"Wolf Clan".to_vec()),
+                icon_index: 4,
+                caste_index: 5,
+                rank_icon: 5,
+                ranking: 4,
+                order_id: 7,
+                flags: PLAYER_FLAG_ADMIN,
+                colors: [0x2000, 0x4000, 0xd000, 0, 0xd000, 0xd000, 0xd000, 0],
+                in_game: false,
+                is_admin: true,
+                is_guest: false,
+                is_buddy: false,
+                is_gagged: false,
+                version: 0x8c8,
+                build: 4,
+            },
+        ],
+        players_rev: 1,
+        games: vec![
+            RoomGame {
+                game_id: 501,
+                host_ip: u32::from_be_bytes([127, 0, 0, 1]),
+                host_address: "127.0.0.1".to_string(),
+                port: 3453,
+                room_id: 0,
+                scoring: 0,
+                seconds_remaining: 0,
+                has_password: false,
+                in_progress: false,
+                allows_midgame: false,
+                is_closed: false,
+                incompatible: None,
+                description: desc1,
+            },
+            RoomGame {
+                game_id: 502,
+                host_ip: u32::from_be_bytes([127, 0, 0, 1]),
+                host_address: "127.0.0.1".to_string(),
+                port: 3454,
+                room_id: 0,
+                scoring: 3,
+                seconds_remaining: 420,
+                has_password: true,
+                in_progress: true,
+                allows_midgame: true,
+                is_closed: false,
+                incompatible: None,
+                description: desc2,
+            },
+        ],
+        games_rev: 1,
+        buddy_results: vec![SearchPlayerResult {
+            player_id: 303,
+            room_id: 1,
+            room_name: Text(b"Bagrada".to_vec()),
+            name: Text(b"Myrdred".to_vec()),
+            team_name: Text(b"Avatara".to_vec()),
+            rank_icon: 6,
+            order_id: 7,
+            flags: 0,
+            in_game: false,
+            colors: [0x3000, 0x9000, 0x3000, 0, 0xf000, 0xe000, 0x5000, 0],
+        }],
+        buddies_rev: 1,
+        order_results: vec![SearchPlayerResult {
+            player_id: 202,
+            room_id: 0,
+            room_name: Text(b"Ash".to_vec()),
+            name: Text(b"Damas".to_vec()),
+            team_name: Text(b"Wolf Clan".to_vec()),
+            rank_icon: 5,
+            order_id: 7,
+            flags: 0,
+            in_game: false,
+            colors: [0x2000, 0x4000, 0xd000, 0, 0xd000, 0xd000, 0xd000, 0],
+        }],
+        order_rev: 1,
+        active_tab: RoomTab::Players,
+        buddies_tab_enabled: true,
+        order_tab_enabled: true,
+        selected_player: None,
+        selected_game: None,
+        ..MetaserverRoom::default()
+    };
+    room.push_chat(RoomChatLine {
+        kind: RoomChatKind::Motd,
+        sender_id: None,
+        sender_name: Text::default(),
+        color: [0; 4],
+        text: Text(b"Welcome to Mandrake Myth III Metaserver!".to_vec()),
+    });
+    room.push_chat(RoomChatLine {
+        kind: RoomChatKind::Chat,
+        sender_id: Some(202),
+        sender_name: Text(b"Damas".to_vec()),
+        color: [0x8000, 0xc000, 0xffff, 0],
+        text: Text(b"Anyone up for Body Count on Pepper Heights?".to_vec()),
+    });
+    room
+}
+
+#[test]
+fn playmyth_signin_toba_switching_and_inline_host_override() {
+    let mut dialogs = M3Dialogs::with_resources(synthetic_m3_resources());
+    let settings = MetaserverSettings {
+        host_override: Some("127.0.0.1:6321".to_string()),
+        ..MetaserverSettings::default()
+    };
+    dialogs.set_metaserver_settings(Some(settings));
+
+    // When metaserver is disabled, TOBA_PLAYMYTH stays disabled and LANN opens.
+    let disabled_player = NetPlayer {
+        metaserver: false,
+        name: Text(b"Connacht".to_vec()),
+        team: Text(b"Heron Guard".to_vec()),
+        ..NetPlayer::default()
+    };
+    let mut t = 0u64;
+    let screen_off = Screen::Net(NetScreen::Player(&disabled_player));
+    let _ = dialogs.frame_with_metaserver(&screen_off, None, &frame_input(t, &[], false));
+    assert!(dialogs.stack().find(LANN).is_some());
+    assert!(dialogs.stack().find(GAME).is_none());
+    assert!(
+        !dialogs
+            .stack()
+            .find(TOBA)
+            .unwrap()
+            .is_enabled(TOBA_PLAYMYTH)
+    );
+
+    // Fresh open with metaserver enabled defaults to GAME (PlayMyth sign-in).
+    dialogs.reset();
+    let enabled_player = NetPlayer {
+        metaserver: true,
+        name: Text(b"Connacht".to_vec()),
+        team: Text(b"Heron Guard".to_vec()),
+        ..NetPlayer::default()
+    };
+    let screen_on = Screen::Net(NetScreen::Player(&enabled_player));
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&screen_on, None, &frame_input(t, &[], false));
+    assert!(dialogs.stack().find(GAME).is_some());
+    assert!(dialogs.stack().find(LANN).is_none());
+    assert!(
+        dialogs
+            .stack()
+            .find(TOBA)
+            .unwrap()
+            .is_enabled(TOBA_PLAYMYTH)
+    );
+
+    // Inline server edit is pre-populated from MetaserverSettings.host_override,
+    // and empty account name captions GAME_LOGIN as "Guest".
+    let game = dialogs.stack().find(GAME).unwrap();
+    assert_eq!(game.edit_text_slice(GAME_SERVER_EDIT), b"127.0.0.1:6321");
+    assert_eq!(
+        game.control(GAME_LOGIN)
+            .unwrap()
+            .button()
+            .unwrap()
+            .caption(),
+        b"Guest"
+    );
+    assert!(!game.is_enabled(GAME_REMEMBER_PW));
+
+    // Typing into Account Name changes GAME_LOGIN caption to "Login" and enables Remember Password.
+    let (ax, ay) = center_of_control(&dialogs, GAME, GAME_ACCOUNT_EDIT);
+    let _ = step_click(&mut dialogs, &screen_on, None, ax, ay, &mut t, false);
+    let typed = [UiEvent::Text('a'), UiEvent::Text('l'), UiEvent::Text('r')];
+    t += 50;
+    let out = dialogs.frame_with_metaserver(&screen_on, None, &frame_input(t, &typed, false));
+    assert!(out.metaserver_actions.iter().any(|a| matches!(
+        a,
+        MetaserverAction::UpdateLogin { login, .. } if login.0 == b"alr"
+    )));
+    let game = dialogs.stack().find(GAME).unwrap();
+    assert_eq!(
+        game.control(GAME_LOGIN)
+            .unwrap()
+            .button()
+            .unwrap()
+            .caption(),
+        b"Login"
+    );
+    assert!(game.is_enabled(GAME_REMEMBER_PW));
+
+    // Edit nickname on PlayMyth tab, then switch to TCP/IP via TOBA_TCPIP and verify appearance is preserved!
+    let (nx, ny) = center_of_control(&dialogs, GAME, LANN_NICK_EDIT);
+    let _ = step_click(&mut dialogs, &screen_on, None, nx, ny, &mut t, false);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(
+        &screen_on,
+        None,
+        &frame_input(t, &[UiEvent::Text('!')], false),
+    );
+    let expected_nick = dialogs
+        .stack()
+        .find(GAME)
+        .unwrap()
+        .edit_text_slice(LANN_NICK_EDIT)
+        .to_vec();
+    assert!(expected_nick.contains(&b'!'));
+
+    let (tx, ty) = center_of_control(&dialogs, TOBA, TOBA_TCPIP);
+    let out = step_click(&mut dialogs, &screen_on, None, tx, ty, &mut t, false);
+    assert!(out.actions.contains(&Action::Ok));
+    assert!(dialogs.stack().find(LANN).is_some());
+    assert!(dialogs.stack().find(GAME).is_none());
+    assert_eq!(
+        dialogs
+            .stack()
+            .find(LANN)
+            .unwrap()
+            .edit_text_slice(LANN_NICK_EDIT),
+        expected_nick.as_slice()
+    );
+
+    // Switch back to PlayMyth from HostOrJoin via TOBA_PLAYMYTH; emits Cancel back to Player and restores GAME.
+    let hoj = HostOrJoin::default();
+    let screen_hoj = Screen::Net(NetScreen::HostOrJoin(&hoj));
+    let (px, py) = center_of_control(&dialogs, TOBA, TOBA_PLAYMYTH);
+    let out = step_click(&mut dialogs, &screen_hoj, None, px, py, &mut t, false);
+    assert!(out.actions.contains(&Action::Cancel));
+    assert!(dialogs.stack().find(GAME).is_some());
+    assert_eq!(
+        dialogs
+            .stack()
+            .find(GAME)
+            .unwrap()
+            .edit_text_slice(LANN_NICK_EDIT),
+        expected_nick.as_slice()
+    );
+
+    // Edit Server host override and click Login -> emits SetHostOverride + Connect!
+    let (sx, sy) = center_of_control(&dialogs, GAME, GAME_SERVER_EDIT);
+    let _ = step_click(&mut dialogs, &screen_on, None, sx, sy, &mut t, false);
+    t += 50;
+    let out = dialogs.frame_with_metaserver(
+        &screen_on,
+        None,
+        &frame_input(t, &[UiEvent::Text('9')], false),
+    );
+    assert!(out.metaserver_actions.iter().any(|a| matches!(
+        a,
+        MetaserverAction::SetHostOverride(Some(h)) if h.contains('9')
+    )));
+
+    let (lx, ly) = center_of_control(&dialogs, GAME, GAME_LOGIN);
+    let out = step_click(&mut dialogs, &screen_on, None, lx, ly, &mut t, false);
+    assert!(out.metaserver_actions.iter().any(|a| matches!(
+        a,
+        MetaserverAction::Connect { login, guest: false, .. } if login.0 == b"alr"
+    )));
+}
+
+#[test]
+fn metaserver_room_tabs_actions_and_modals_work_end_to_end() {
+    let mut dialogs = M3Dialogs::with_resources(synthetic_m3_resources());
+    dialogs.set_metaserver_host_port(3453);
+    dialogs.set_metaserver_game_name(Text(b"My M3 Game".to_vec()));
+    let dummy_player = NetPlayer::default();
+    let dummy_screen = Screen::Net(NetScreen::Player(&dummy_player));
+    let mut t = 0u64;
+
+    // 1. Connecting modal -> Cancel.
+    let connecting = MetaserverConnecting {
+        stage: ConnectStage::Login,
+        message: Text(b"Connecting...".to_vec()),
+        host: "127.0.0.1".to_string(),
+        port: 6321,
+    };
+    let ms = MetaserverScreen::Connecting(&connecting);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&dummy_screen, Some(&ms), &frame_input(t, &[], false));
+    let (cx, cy) = center_of_control(&dialogs, PROG, PROG_CANCEL);
+    let out = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        cx,
+        cy,
+        &mut t,
+        false,
+    );
+    assert!(out.metaserver_actions.contains(&MetaserverAction::Cancel));
+
+    // 2. Standalone error modal -> DismissError.
+    let err = MetaserverError {
+        message: Text(b"Wrong password".to_vec()),
+        code: Some(1),
+        return_to: ErrorReturn::NetPlayer,
+    };
+    let ms = MetaserverScreen::Error(None, &err);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&dummy_screen, Some(&ms), &frame_input(t, &[], false));
+    let (ox, oy) = center_of_control(&dialogs, OKDI, OKDI_OK);
+    let out = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        ox,
+        oy,
+        &mut t,
+        false,
+    );
+    assert!(
+        out.metaserver_actions
+            .contains(&MetaserverAction::DismissError)
+    );
+
+    // 3. Room lobby: Save Film hidden, World/Room right tabs toggle button 10 caption.
+    let mut room = sample_room();
+    let ms = MetaserverScreen::Room(&room);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&dummy_screen, Some(&ms), &frame_input(t, &[], false));
+    let nema = dialogs.stack().find(NEMA).unwrap();
+    assert!(!nema.control(NEMA_SAVE_FILM).unwrap().item.visible());
+    assert_eq!(
+        nema.control(NEMA_ENTER_OR_JOIN)
+            .unwrap()
+            .button()
+            .unwrap()
+            .caption(),
+        b"Join Game"
+    );
+    assert!(dialogs.stack().find(GALI).unwrap().is_panel_visible());
+    assert!(!dialogs.stack().find(ROLI).unwrap().is_panel_visible());
+
+    // Switch right tab to World -> ROLI visible, button 10 caption becomes "Enter Room".
+    let (wx, wy) = center_of_control(&dialogs, LOTA, LOTA_TAB);
+    let _ = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        wx,
+        wy,
+        &mut t,
+        false,
+    );
+    assert!(dialogs.stack().find(ROLI).unwrap().is_panel_visible());
+    assert!(!dialogs.stack().find(GALI).unwrap().is_panel_visible());
+    assert_eq!(
+        dialogs
+            .stack()
+            .find(NEMA)
+            .unwrap()
+            .control(NEMA_ENTER_OR_JOIN)
+            .unwrap()
+            .button()
+            .unwrap()
+            .caption(),
+        b"Enter Room"
+    );
+
+    // Click Buddy tab -> SelectTab(Buddies); Order tab -> SelectTab(Order).
+    let (bx, by) = center_of_control(&dialogs, BUTA, BUTA_TAB);
+    let out = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        bx,
+        by,
+        &mut t,
+        false,
+    );
+    assert!(
+        out.metaserver_actions
+            .contains(&MetaserverAction::SelectTab(RoomTab::Buddies))
+    );
+    let (orx, ory) = center_of_control(&dialogs, ORTA, ORTA_TAB);
+    let out = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        orx,
+        ory,
+        &mut t,
+        false,
+    );
+    assert!(
+        out.metaserver_actions
+            .contains(&MetaserverAction::SelectTab(RoomTab::Order))
+    );
+
+    // Switch back to Room right tab and click Host Game (normal + Shift/Autohost) and Find and Leave.
+    let (nx, ny) = center_of_control(&dialogs, NATA, NATA_TAB);
+    let _ = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        nx,
+        ny,
+        &mut t,
+        false,
+    );
+    let (hx, hy) = center_of_control(&dialogs, NEMA, NEMA_HOST_GAME);
+    let out = step_click(&mut dialogs, &dummy_screen, Some(&ms), hx, hy, &mut t, true);
+    assert!(out.metaserver_actions.iter().any(|a| matches!(
+        a,
+        MetaserverAction::HostGame { name, port: 3453, autohost: true, .. }
+            if name.0 == b"My M3 Game"
+    )));
+    let (fx, fy) = center_of_control(&dialogs, NEMA, NEMA_FIND);
+    let out = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        fx,
+        fy,
+        &mut t,
+        false,
+    );
+    assert!(
+        out.metaserver_actions
+            .contains(&MetaserverAction::OpenFindPlayer)
+    );
+
+    // Type chat and press Return -> SendChat.
+    let (ex, ey) = center_of_control(&dialogs, NEMA, NEMA_CHAT_EDIT);
+    let _ = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        ex,
+        ey,
+        &mut t,
+        false,
+    );
+    let chat_evs = [
+        UiEvent::Text('h'),
+        UiEvent::Text('i'),
+        UiEvent::Key {
+            key: UiKey::Return,
+            pressed: true,
+            repeat: false,
+            shift: false,
+            alt: false,
+        },
+    ];
+    t += 50;
+    let out =
+        dialogs.frame_with_metaserver(&dummy_screen, Some(&ms), &frame_input(t, &chat_evs, false));
+    t += 200;
+    let out2 = dialogs.frame_with_metaserver(&dummy_screen, Some(&ms), &frame_input(t, &[], false));
+    assert!(
+        out.metaserver_actions
+            .iter()
+            .chain(&out2.metaserver_actions)
+            .any(|a| matches!(a, MetaserverAction::SendChat(txt) if txt.0 == b"hi"))
+    );
+
+    // Guest hides Order tab and disables Buddy tab.
+    room.is_guest = true;
+    room.buddies_tab_enabled = false;
+    room.order_tab_enabled = false;
+    let ms = MetaserverScreen::Room(&room);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&dummy_screen, Some(&ms), &frame_input(t, &[], false));
+    assert!(!dialogs.stack().find(BUTA).unwrap().is_enabled(BUTA_TAB));
+    assert!(!dialogs.stack().find(ORTA).unwrap().is_panel_visible());
+
+    // 4. Password modal (geid) over room -> SubmitGamePassword & Cancel.
+    let pw = GamePasswordPrompt {
+        game_id: 502,
+        game_name: Text(b"Locked CTF Match".to_vec()),
+        host_address: "127.0.0.1".to_string(),
+        port: 3454,
+        target_room_id: 0,
+        password: Text(b"secret".to_vec()),
+    };
+    let ms = MetaserverScreen::PasswordPrompt(&room, &pw);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&dummy_screen, Some(&ms), &frame_input(t, &[], false));
+    let (okx, oky) = center_of_control(&dialogs, GEID, GEID_OK);
+    let out = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        okx,
+        oky,
+        &mut t,
+        false,
+    );
+    assert!(out.metaserver_actions.iter().any(|a| matches!(
+        a,
+        MetaserverAction::SubmitGamePassword(p) if p.0 == b"secret"
+    )));
+
+    // 5. Find Player modal (fipl) centered over room -> SearchPlayers.
+    let fp = FindPlayerModal {
+        query: Text(b"Damas".to_vec()),
+        searching: false,
+        results: vec![SearchPlayerResult {
+            player_id: 202,
+            room_id: 1,
+            room_name: Text(b"Bagrada".to_vec()),
+            name: Text(b"Damas".to_vec()),
+            team_name: Text(b"Wolf Clan".to_vec()),
+            rank_icon: 5,
+            order_id: 7,
+            flags: 0,
+            in_game: false,
+            colors: [0; 8],
+        }],
+        selected: Some(0),
+    };
+    let ms = MetaserverScreen::FindPlayer(&room, &fp);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&dummy_screen, Some(&ms), &frame_input(t, &[], false));
+    let fipl_bounds = dialogs.stack().find(find_player::FIPL).unwrap().bounds();
+    assert!(fipl_bounds.left > 400 && fipl_bounds.top > 300);
+    let (fpx, fpy) = center_of_control(&dialogs, find_player::FIPL, find_player::FIND_PLAYER);
+    let out = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        fpx,
+        fpy,
+        &mut t,
+        false,
+    );
+    assert!(out.metaserver_actions.iter().any(|a| matches!(
+        a,
+        MetaserverAction::SearchPlayers(q) if q.0 == b"Damas"
+    )));
+
+    // 6. Player Info modal (stat) centered over room -> ToggleOrderScores & Cancel.
+    let mut info = PlayerInfoReply {
+        user_id: 101,
+        icon_index: 1,
+        caste_icon: 3,
+        order_id: 7,
+        colors: [0; 8],
+        totals: [250, 40],
+        strings: [
+            b"Connacht".to_vec(),
+            b"connacht".to_vec(),
+            b"Heron Guard".to_vec(),
+            b"Muirthemne".to_vec(),
+            b"West".to_vec(),
+            b"Province".to_vec(),
+            b"For the Light!".to_vec(),
+        ],
+        ..PlayerInfoReply::default()
+    };
+    info.scores[0].games_played = 12;
+    info.scores[0].wins = 8;
+    info.scores[0].points = 1420;
+    info.scores[0].numerical_rank = 14;
+    let pi = PlayerInfoModal {
+        player_id: 101,
+        is_self: true,
+        loading: false,
+        info: Some(Box::new(info)),
+        show_order_scores: false,
+        selected_category: 0,
+        city: Text(b"Muirthemne".to_vec()),
+        state: Text(b"West".to_vec()),
+        country: Text(b"Province".to_vec()),
+        quote: Text(b"For the Light!".to_vec()),
+        dirty: false,
+    };
+    let ms = MetaserverScreen::PlayerInfo(&room, &pi);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&dummy_screen, Some(&ms), &frame_input(t, &[], false));
+    let stat_bounds = dialogs.stack().find(player_info::STAT).unwrap().bounds();
+    assert!(stat_bounds.left > 400 && stat_bounds.top > 300);
+    let (osx, osy) = center_of_control(&dialogs, player_info::STAT, player_info::ORDER_SCORES);
+    let out = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        osx,
+        osy,
+        &mut t,
+        false,
+    );
+    assert!(
+        out.metaserver_actions
+            .contains(&MetaserverAction::ToggleOrderScores)
+    );
+
+    // 7. URL Prompt (yesn) over room -> ConfirmUrl & DeclineUrl.
+    let url = UrlPromptModal {
+        message: Text(b"Open external link?".to_vec()),
+        url: Text(b"https://example.invalid/profile".to_vec()),
+    };
+    let ms = MetaserverScreen::UrlPrompt(Some(&room), &url);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&dummy_screen, Some(&ms), &frame_input(t, &[], false));
+    let (yx, yy) = center_of_control(&dialogs, YESN, YESN_OK);
+    let out = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        yx,
+        yy,
+        &mut t,
+        false,
+    );
+    assert!(
+        out.metaserver_actions
+            .contains(&MetaserverAction::ConfirmUrl)
+    );
+    let (nx, ny) = center_of_control(&dialogs, YESN, YESN_CANCEL);
+    let out = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        nx,
+        ny,
+        &mut t,
+        false,
+    );
+    assert!(
+        out.metaserver_actions
+            .contains(&MetaserverAction::DeclineUrl)
+    );
+
+    // 8. Leave button -> Disconnect.
+    let ms = MetaserverScreen::Room(&room);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&dummy_screen, Some(&ms), &frame_input(t, &[], false));
+    let (lx, ly) = center_of_control(&dialogs, NEMA, NEMA_LEAVE);
+    let out = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        lx,
+        ly,
+        &mut t,
+        false,
+    );
+    assert!(
+        out.metaserver_actions
+            .contains(&MetaserverAction::Disconnect)
+    );
+}
+
+fn write_bitmap_png(bitmap: &Bitmap32, path: &std::path::Path) {
+    let mut rgba = Vec::with_capacity((bitmap.width * bitmap.height * 4) as usize);
+    for &px in &bitmap.pixels {
+        let r = ((px >> 16) & 0xff) as u8;
+        let g = ((px >> 8) & 0xff) as u8;
+        let b = (px & 0xff) as u8;
+        rgba.extend_from_slice(&[r, g, b, 255]);
+    }
+    let img = image::RgbaImage::from_raw(bitmap.width as u32, bitmap.height as u32, rgba).unwrap();
+    img.save(path).unwrap();
+}
+
+#[test]
+#[ignore]
+fn render_real_m3_metaserver_screens() {
+    let data_dir = PathBuf::from(std::env::var("MYTH3_DATA_DIR").expect("MYTH3_DATA_DIR"));
+    let out_dir = PathBuf::from(std::env::var("M3_VISUAL_OUT_DIR").expect("M3_VISUAL_OUT_DIR"));
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let archive = mandrake_tag::m3::open_m3_tags(&data_dir).expect("open_m3_tags");
+    let mut dialogs = M3Dialogs::new(archive);
+    let mut settings = MetaserverSettings {
+        login: Text(b"connacht".to_vec()),
+        save_password: true,
+        update_appearance: true,
+        host_override: Some("127.0.0.1:6321".to_string()),
+        ..MetaserverSettings::default()
+    };
+    settings.set_password_plaintext(b"wolfage");
+    dialogs.set_metaserver_settings(Some(settings));
+
+    let player = NetPlayer {
+        metaserver: true,
+        name: Text(b"Connacht".to_vec()),
+        team: Text(b"Heron Guard".to_vec()),
+        colors: [0xc000, 0x2000, 0x2000, 0, 0xe000, 0xc000, 0x4000, 0],
+        ..NetPlayer::default()
+    };
+    let screen_player = Screen::Net(NetScreen::Player(&player));
+    let mut t = 0u64;
+
+    // 1. PlayMyth sign-in (game)
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&screen_player, None, &frame_input(t, &[], false));
+    write_bitmap_png(dialogs.canvas(), &out_dir.join("01_playmyth_signin.png"));
+
+    // 2. TCP/IP tab (lann) after clicking TOBA_TCPIP
+    let (tx, ty) = center_of_control(&dialogs, TOBA, TOBA_TCPIP);
+    let _ = step_click(&mut dialogs, &screen_player, None, tx, ty, &mut t, false);
+    write_bitmap_png(dialogs.canvas(), &out_dir.join("02_tcpip_tab.png"));
+
+    // 3. Connecting modal
+    let connecting = MetaserverConnecting {
+        stage: ConnectStage::Login,
+        message: Text(b"Connecting to 127.0.0.1:6321...".to_vec()),
+        host: "127.0.0.1".to_string(),
+        port: 6321,
+    };
+    let ms = MetaserverScreen::Connecting(&connecting);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&screen_player, Some(&ms), &frame_input(t, &[], false));
+    write_bitmap_png(dialogs.canvas(), &out_dir.join("03_connecting.png"));
+
+    // 4. Room lobby (nema + plli + gali)
+    let mut room = sample_room();
+    room.selected_game = Some(501);
+    let ms = MetaserverScreen::Room(&room);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&screen_player, Some(&ms), &frame_input(t, &[], false));
+    write_bitmap_png(dialogs.canvas(), &out_dir.join("04_room_games.png"));
+
+    // 5. Room lobby World tab (nema + plli + roli)
+    let (wx, wy) = center_of_control(&dialogs, LOTA, LOTA_TAB);
+    let _ = step_click(
+        &mut dialogs,
+        &screen_player,
+        Some(&ms),
+        wx,
+        wy,
+        &mut t,
+        false,
+    );
+    write_bitmap_png(dialogs.canvas(), &out_dir.join("05_room_world.png"));
+
+    // 6. Password modal (geid)
+    let pw = GamePasswordPrompt {
+        game_id: 502,
+        game_name: Text(b"Locked CTF Match".to_vec()),
+        host_address: "127.0.0.1".to_string(),
+        port: 3454,
+        target_room_id: 0,
+        password: Text(b"secret".to_vec()),
+    };
+    let ms = MetaserverScreen::PasswordPrompt(&room, &pw);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&screen_player, Some(&ms), &frame_input(t, &[], false));
+    write_bitmap_png(dialogs.canvas(), &out_dir.join("06_modal_password.png"));
+
+    // 7. Find Player modal (fipl)
+    let fp = FindPlayerModal {
+        query: Text(b"Damas".to_vec()),
+        searching: false,
+        results: vec![SearchPlayerResult {
+            player_id: 202,
+            room_id: 1,
+            room_name: Text(b"Bagrada".to_vec()),
+            name: Text(b"Damas".to_vec()),
+            team_name: Text(b"Wolf Clan".to_vec()),
+            rank_icon: 5,
+            order_id: 7,
+            flags: 0,
+            in_game: false,
+            colors: [0; 8],
+        }],
+        selected: Some(0),
+    };
+    let ms = MetaserverScreen::FindPlayer(&room, &fp);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&screen_player, Some(&ms), &frame_input(t, &[], false));
+    write_bitmap_png(dialogs.canvas(), &out_dir.join("07_modal_find.png"));
+
+    // 8. Stats modal (stat)
+    let mut info = PlayerInfoReply {
+        user_id: 101,
+        icon_index: 1,
+        caste_icon: 3,
+        order_id: 7,
+        colors: [0xc000, 0x2000, 0x2000, 0, 0xe000, 0xc000, 0x4000, 0],
+        totals: [250, 40],
+        strings: [
+            b"Connacht".to_vec(),
+            b"connacht".to_vec(),
+            b"Heron Guard".to_vec(),
+            b"Muirthemne".to_vec(),
+            b"West".to_vec(),
+            b"Province".to_vec(),
+            b"For the Light!".to_vec(),
+        ],
+        ..PlayerInfoReply::default()
+    };
+    info.scores[0].games_played = 12;
+    info.scores[0].wins = 8;
+    info.scores[0].points = 1420;
+    info.scores[0].damage_inflicted = 4200;
+    info.scores[0].damage_received = 2100;
+    info.scores[0].numerical_rank = 14;
+    let pi = PlayerInfoModal {
+        player_id: 101,
+        is_self: true,
+        loading: false,
+        info: Some(Box::new(info)),
+        show_order_scores: false,
+        selected_category: 0,
+        city: Text(b"Muirthemne".to_vec()),
+        state: Text(b"West".to_vec()),
+        country: Text(b"Province".to_vec()),
+        quote: Text(b"For the Light!".to_vec()),
+        dirty: false,
+    };
+    let ms = MetaserverScreen::PlayerInfo(&room, &pi);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&screen_player, Some(&ms), &frame_input(t, &[], false));
+    write_bitmap_png(dialogs.canvas(), &out_dir.join("08_modal_stats.png"));
+
+    // 9. URL Prompt modal (yesn)
+    let url = UrlPromptModal {
+        message: Text(b"Open this web page in your browser?".to_vec()),
+        url: Text(b"https://example.invalid/profile/101".to_vec()),
+    };
+    let ms = MetaserverScreen::UrlPrompt(Some(&room), &url);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&screen_player, Some(&ms), &frame_input(t, &[], false));
+    write_bitmap_png(dialogs.canvas(), &out_dir.join("09_modal_url.png"));
+}

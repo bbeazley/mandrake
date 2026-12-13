@@ -175,6 +175,7 @@ const fn is_list(kind: &[u8; 4]) -> bool {
             | b"pbli"
             | b"poli"
             | b"gaml"
+            | b"roli"
             | b"chat"
             | b"cstt"
             | b"mpll"

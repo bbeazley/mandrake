@@ -66,13 +66,35 @@ impl PlayerInfoScreen {
         res: &mut Resources,
         stack: &mut DialogStack,
     ) -> Option<Self> {
+        Self::open_with_flags(data, dialog_flags::MODAL, res, stack)
+    }
+
+    pub fn open_centered(
+        data: &PlayerInfoModal,
+        res: &mut Resources,
+        stack: &mut DialogStack,
+    ) -> Option<Self> {
+        Self::open_with_flags(
+            data,
+            dialog_flags::MODAL | dialog_flags::CENTERED,
+            res,
+            stack,
+        )
+    }
+
+    fn open_with_flags(
+        data: &PlayerInfoModal,
+        flags: u16,
+        res: &mut Resources,
+        stack: &mut DialogStack,
+    ) -> Option<Self> {
         let def = res.dialog(STAT)?;
         let nepi = res.art_beside(NEPI, INMS_PAIR);
         let mut categories = res.string_list_beside(INAS, INMS_PAIR);
         if categories.is_empty() {
             categories = vec![b"Total".to_vec()];
         }
-        let mut dialog = Dialog::new(&def, STAT, dialog_flags::MODAL, res);
+        let mut dialog = Dialog::new(&def, STAT, flags, res);
         dialog.set_background(res.art(INST), 0);
         dialog.set_default_item(OK);
         dialog.set_cancel_item(CANCEL);

@@ -1176,3 +1176,49 @@ fn m3_new_m3_session_uses_networking_checksum_and_returns_cleanly_to_main_menu()
         Screen::MainMenu(m) if m.multiplayer
     ));
 }
+
+#[test]
+fn set_host_override_updates_settings_and_connect_endpoint() {
+    let mut session = new_m3_session(M3_FOUNDATION, Vec::new());
+    session.act(Action::Multiplayer);
+
+    session.metaserver_action(MetaserverAction::SetHostOverride(Some(
+        "  127.0.0.1:7777  ".to_string(),
+    )));
+    let reqs = session.drain_metaserver_requests();
+    assert_eq!(reqs.len(), 1);
+    match &reqs[0] {
+        MetaserverRequest::SaveSettings(s) => {
+            assert_eq!(s.host_override.as_deref(), Some("127.0.0.1:7777"));
+        }
+        other => panic!("expected SaveSettings, got {other:?}"),
+    }
+
+    // Setting the same value again is a no-op.
+    session.metaserver_action(MetaserverAction::SetHostOverride(Some(
+        "127.0.0.1:7777".to_string(),
+    )));
+    assert!(session.drain_metaserver_requests().is_empty());
+
+    // Connect uses the overridden host:port.
+    session.metaserver_action(MetaserverAction::Connect {
+        login: Text::default(),
+        password: Text::default(),
+        guest: true,
+        save_password: false,
+        update_appearance: false,
+    });
+    let reqs = session.drain_metaserver_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        MetaserverRequest::ConnectLogin { config, .. } if config.login_host == "127.0.0.1" && config.login_port == 7777
+    )));
+
+    // Blank override clears back to None.
+    session.metaserver_action(MetaserverAction::SetHostOverride(Some("   ".to_string())));
+    let reqs = session.drain_metaserver_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        MetaserverRequest::SaveSettings(s) if s.host_override.is_none()
+    )));
+}

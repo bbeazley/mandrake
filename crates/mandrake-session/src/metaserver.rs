@@ -529,6 +529,7 @@ pub enum MetaserverAction {
     OpenServerSelect,
     SelectServer(usize),
     ConfirmServerSelect,
+    SetHostOverride(Option<String>),
     UpdateLogin {
         login: Text,
         password: Option<Text>,
@@ -599,6 +600,7 @@ impl std::fmt::Debug for MetaserverAction {
             Self::OpenServerSelect => f.write_str("OpenServerSelect"),
             Self::SelectServer(index) => f.debug_tuple("SelectServer").field(index).finish(),
             Self::ConfirmServerSelect => f.write_str("ConfirmServerSelect"),
+            Self::SetHostOverride(host) => f.debug_tuple("SetHostOverride").field(host).finish(),
             Self::UpdateLogin {
                 login,
                 password: _,
@@ -1178,6 +1180,20 @@ impl MetaserverSession {
                     ));
                     self.ui = MetaserverUi::Hidden;
                     return SessionBridge::ReturnToNetPlayer;
+                }
+                SessionBridge::None
+            }
+            MetaserverAction::SetHostOverride(host) => {
+                let normalized = host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if self.config.settings.host_override != normalized {
+                    self.config.settings.host_override = normalized;
+                    self.requests.push(MetaserverRequest::SaveSettings(
+                        self.config.settings.clone(),
+                    ));
                 }
                 SessionBridge::None
             }
