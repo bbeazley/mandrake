@@ -4,12 +4,13 @@ use crate::game_description::{
     GAME_NAME_MAX, GameDescription, GameParameters, MAP_NAME_MAX, PARAMETERS_SIZE,
     PLUGIN_LIST_SIZE, PluginList,
 };
-use crate::game_kind::GameKind;
+use crate::game_kind::{GameKind, M3_GAMEPLAY_VERSION};
 use crate::metaserver::crypto::{
     CHALLENGE_SALT_LEN, CryptoError, SESSION_KEY_LEN, decode_payload, encode_payload,
 };
 use crate::player_data::{
-    Appearance, BUILD_NUMBER, GAMEPLAY_VERSION, TFL_PLAYER_VERSION, fixed, until_nul,
+    Appearance, BUILD_NUMBER, GAMEPLAY_VERSION, M3_BUILD_NUMBER, M3_PLAYER_VERSION,
+    TFL_PLAYER_VERSION, fixed, until_nul,
 };
 
 pub const PACKET_MAGIC: u16 = 0xDEAD;
@@ -483,7 +484,8 @@ impl MetaserverPlayerData {
     ) -> Self {
         let (version, build) = match game_kind {
             GameKind::Tfl => (TFL_PLAYER_VERSION, 0),
-            GameKind::Myth2 | GameKind::Myth3 => (GAMEPLAY_VERSION, BUILD_NUMBER),
+            GameKind::Myth2 => (GAMEPLAY_VERSION, BUILD_NUMBER),
+            GameKind::Myth3 => (M3_PLAYER_VERSION, M3_BUILD_NUMBER),
         };
         Self {
             icon_index: appearance.field_00 as u8,
@@ -662,6 +664,8 @@ impl MetaserverGameBlob {
         parameters.field_28 = room_id as u16;
         if game_kind == GameKind::Tfl && parameters.version == 0 {
             parameters.version = u32::from(TFL_PLAYER_VERSION);
+        } else if game_kind == GameKind::Myth3 && parameters.version == 0 {
+            parameters.version = M3_GAMEPLAY_VERSION;
         }
         Self {
             parameters,
@@ -1141,13 +1145,14 @@ impl LoginPacket {
         let mut player_data = [0u8; 128];
         let copy_len = player_data_bytes.len().min(player_data.len());
         player_data[..copy_len].copy_from_slice(&player_data_bytes[..copy_len]);
-        let app_name: &[u8] = match game_kind {
-            GameKind::Tfl => b"MYTH1",
-            GameKind::Myth2 | GameKind::Myth3 => b"MYTH2",
+        let (app_name, application_version): (&[u8], u16) = match game_kind {
+            GameKind::Tfl => (b"MYTH1", PROTOCOL_VERSION as u16),
+            GameKind::Myth2 => (b"MYTH2", PROTOCOL_VERSION as u16),
+            GameKind::Myth3 => (b"MYTH3", M3_PLAYER_VERSION),
         };
         Self {
             platform_type: 0,
-            application_version: PROTOCOL_VERSION as u16,
+            application_version,
             flags: u32::from(update_appearance),
             user_id: if guest { -1 } else { 0 },
             max_authentication_type: 2,

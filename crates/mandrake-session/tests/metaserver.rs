@@ -266,11 +266,11 @@ fn server_select_switches_plugin_and_reopens_net_player() {
         server: None,
     }))));
     m3.set_metaserver_config(sample_config());
-    assert!(!m3.metaserver_available());
+    assert!(m3.metaserver_available());
     m3.act(Action::Multiplayer);
     assert!(
-        matches!(m3.screen(), Screen::Net(NetScreen::Player(p)) if !p.metaserver),
-        "Myth III keeps metaserver disabled"
+        matches!(m3.screen(), Screen::Net(NetScreen::Player(p)) if p.metaserver),
+        "Myth III enables metaserver when configured"
     );
 }
 

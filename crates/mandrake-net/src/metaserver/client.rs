@@ -11,7 +11,10 @@ use crate::metaserver::wire::{
     PlayerAuxData, PlayerInfoReply, PlayerListEntry, PlayerSearchEntry, ROOM_TOKEN_LEN, RoomInfo,
     message_code, verb,
 };
-use crate::player_data::{BUILD_NUMBER, GAMEPLAY_VERSION, TFL_BUILD_NUMBER, TFL_PLAYER_VERSION};
+use crate::player_data::{
+    BUILD_NUMBER, GAMEPLAY_VERSION, M3_BUILD_NUMBER, M3_PLAYER_VERSION, TFL_BUILD_NUMBER,
+    TFL_PLAYER_VERSION,
+};
 
 pub const KEEPALIVE_INTERVAL_MS: u64 = 180_000;
 
@@ -738,9 +741,8 @@ impl MetaserverClient {
             MetaserverPacket::VersionCheckRequest => {
                 let (game_version, build_number) = match self.config.game_kind {
                     GameKind::Tfl => (u32::from(TFL_PLAYER_VERSION), u32::from(TFL_BUILD_NUMBER)),
-                    GameKind::Myth2 | GameKind::Myth3 => {
-                        (u32::from(GAMEPLAY_VERSION), u32::from(BUILD_NUMBER))
-                    }
+                    GameKind::Myth2 => (u32::from(GAMEPLAY_VERSION), u32::from(BUILD_NUMBER)),
+                    GameKind::Myth3 => (u32::from(M3_PLAYER_VERSION), u32::from(M3_BUILD_NUMBER)),
                 };
                 self.queue_packet(
                     &MetaserverPacket::VersionControl {

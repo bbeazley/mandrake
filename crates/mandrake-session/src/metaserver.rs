@@ -2144,7 +2144,7 @@ impl MetaserverSession {
         autohost: bool,
     ) -> SessionBridge {
         let recording_stream_allowed =
-            game_kind != GameKind::Tfl && self.room.supports_recording_stream();
+            game_kind == GameKind::Myth2 && self.room.supports_recording_stream();
         self.room.autohost_armed = autohost;
         self.connection_lost_in_game = false;
         self.active_game = Some(MetaserverGameContext {
@@ -2975,6 +2975,10 @@ pub fn check_game_compatibility_with_tfl(
                     expected: foundation_checksum,
                     actual: description.foundation_checksum,
                 });
+            }
+            let missing = missing_plugins(description, installed_plugins);
+            if !missing.is_empty() {
+                return Some(GameIncompatibility::MissingPlugins(missing));
             }
             None
         }

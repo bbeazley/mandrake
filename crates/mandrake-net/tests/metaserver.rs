@@ -2069,3 +2069,261 @@ fn endpoint_join_over_metaserver_as_tfl_sends_client_mark_without_greeting() {
     join_ep.leave();
     host_ep.leave();
 }
+
+#[test]
+fn myth3_metaserver_login_player_data_and_version_control() {
+    use mandrake_net::game_kind::GameKind;
+    use mandrake_net::metaserver::wire::{LoginPacket, PROTOCOL_VERSION};
+    use mandrake_net::player_data::{
+        Appearance, BUILD_NUMBER, GAMEPLAY_VERSION, M3_BUILD_NUMBER, M3_PLAYER_VERSION,
+        TFL_PLAYER_VERSION, fixed, until_nul,
+    };
+
+    assert_eq!(M3_PLAYER_VERSION, 0x8c8);
+    assert_eq!(M3_BUILD_NUMBER, 4);
+
+    let appearance = Appearance {
+        field_00: 3,
+        rank: 6,
+        name: fixed(b"Connacht"),
+        team_name: fixed(b"Heron Guard"),
+        colors: [10, 20, 30, 40, 50, 60, 70, 80],
+    };
+
+    let m3_pd = MetaserverPlayerData::from_appearance_for_kind(&appearance, false, GameKind::Myth3);
+    assert_eq!(m3_pd.version, M3_PLAYER_VERSION);
+    assert_eq!(m3_pd.build, M3_BUILD_NUMBER);
+    assert_eq!(m3_pd.in_game, 0);
+    let m3_pd_rt = MetaserverPlayerData::read(&m3_pd.to_bytes()).unwrap();
+    assert_eq!(m3_pd_rt, m3_pd);
+
+    let m2_pd = MetaserverPlayerData::from_appearance_for_kind(&appearance, false, GameKind::Myth2);
+    assert_eq!(m2_pd.version, GAMEPLAY_VERSION);
+    assert_eq!(m2_pd.build, BUILD_NUMBER);
+    let tfl_pd = MetaserverPlayerData::from_appearance_for_kind(&appearance, false, GameKind::Tfl);
+    assert_eq!(tfl_pd.version, TFL_PLAYER_VERSION);
+    assert_eq!(tfl_pd.build, 0);
+
+    let m3_login =
+        LoginPacket::new_for_kind(GameKind::Myth3, b"connacht", false, true, &m3_pd.to_bytes());
+    assert_eq!(until_nul(&m3_login.application_name), b"MYTH3");
+    assert_eq!(m3_login.application_version, M3_PLAYER_VERSION);
+    let mut encoded = Vec::new();
+    m3_login.write(&mut encoded);
+    let decoded = LoginPacket::read(&encoded).unwrap();
+    assert_eq!(decoded, m3_login);
+
+    let m2_login = LoginPacket::new_for_kind(
+        GameKind::Myth2,
+        b"connacht",
+        false,
+        false,
+        &m2_pd.to_bytes(),
+    );
+    assert_eq!(until_nul(&m2_login.application_name), b"MYTH2");
+    assert_eq!(m2_login.application_version, PROTOCOL_VERSION as u16);
+
+    let tfl_login =
+        LoginPacket::new_for_kind(GameKind::Tfl, b"connacht", false, false, &tfl_pd.to_bytes());
+    assert_eq!(until_nul(&tfl_login.application_name), b"MYTH1");
+    assert_eq!(tfl_login.application_version, PROTOCOL_VERSION as u16);
+
+    let config = LoginConfig {
+        login_host: "meta.invalid".to_string(),
+        login_port: 6321,
+        login: b"connacht".to_vec(),
+        password: b"wolfage".to_vec(),
+        guest: false,
+        update_appearance: true,
+        player_data: m3_pd,
+        language: 0,
+        game_kind: GameKind::Myth3,
+    };
+    let client_dh = DhKeyPair::from_private_lanes([13, 24, 35, 46]);
+    let server_dh = DhKeyPair::from_private_lanes([57, 68, 79, 90]);
+    let mut client = MetaserverClient::with_keypair(config, client_dh, 0);
+
+    let mut srv_split = FrameSplitter::new();
+    srv_split.push(&client.take_outgoing());
+    let client_pub =
+        match MetaserverPacket::decode_raw(&srv_split.next_frame().unwrap().unwrap()).unwrap() {
+            MetaserverPacket::SessionKey(k) => k,
+            other => panic!("expected SessionKey, got {other:?}"),
+        };
+    let key = server_dh.derive_session_key(&client_pub);
+    srv_split.set_session_key(Some(key));
+
+    client.receive(
+        &MetaserverPacket::SessionKey(server_dh.public_key)
+            .encode(None)
+            .unwrap(),
+    );
+    client.receive(
+        &MetaserverPacket::VersionCheckRequest
+            .encode(Some(&key))
+            .unwrap(),
+    );
+    let _ = client.poll(10);
+
+    srv_split.push(&client.take_outgoing());
+    let login_pkt =
+        MetaserverPacket::decode_raw(&srv_split.next_frame().unwrap().unwrap()).unwrap();
+    match login_pkt {
+        MetaserverPacket::Login(login) => {
+            assert_eq!(until_nul(&login.application_name), b"MYTH3");
+            assert_eq!(login.application_version, M3_PLAYER_VERSION);
+            assert_eq!(until_nul(&login.login_name), b"connacht");
+            let pd = MetaserverPlayerData::read(
+                &login.player_data[..usize::from(login.player_data_length)],
+            )
+            .unwrap();
+            assert_eq!(pd.version, M3_PLAYER_VERSION);
+            assert_eq!(pd.build, M3_BUILD_NUMBER);
+        }
+        other => panic!("expected Login, got {other:?}"),
+    }
+
+    let ver_pkt = MetaserverPacket::decode_raw(&srv_split.next_frame().unwrap().unwrap()).unwrap();
+    assert_eq!(
+        ver_pkt,
+        MetaserverPacket::VersionControl {
+            protocol_version: PROTOCOL_VERSION,
+            game_version: u32::from(M3_PLAYER_VERSION),
+            language: 0,
+            build_number: u32::from(M3_BUILD_NUMBER),
+        }
+    );
+}
+
+#[test]
+fn myth3_game_blob_preserves_gameplay_version_and_isolates_from_myth2_and_tfl() {
+    use mandrake_net::game_description::{Plugin, PluginList};
+    use mandrake_net::game_kind::{GameKind, M3_GAMEPLAY_VERSION, TFL_GAMEPLAY_VERSION};
+    use mandrake_net::m3;
+
+    let params = sample_game_description().parameters;
+    let plugins = PluginList(vec![Plugin {
+        checksum: 0x1234_5678,
+        name: b"wolf_maps.tag".to_vec(),
+        url: b"https://example.invalid/wolf_maps.tag".to_vec(),
+    }]);
+    let desc = m3::description(
+        &params,
+        0x8dd8_5b9c,
+        plugins.clone(),
+        b"Wolf Age Lobby",
+        b"For Carnage Apply Within",
+        true,
+    );
+    assert_eq!(desc.parameters.version, M3_GAMEPLAY_VERSION);
+    assert_eq!(GameKind::of(&desc), GameKind::Myth3);
+
+    let blob = MetaserverGameBlob::from_game_description_for_kind(&desc, 5, GameKind::Myth3);
+    assert_eq!(blob.parameters.version, M3_GAMEPLAY_VERSION);
+    assert_eq!(blob.room_id(), 5);
+    assert_eq!(blob.game_kind(), GameKind::Myth3);
+    assert_eq!(blob.foundation_checksum, 0x8dd8_5b9c);
+    assert_eq!(blob.plugins, plugins);
+
+    let rt = MetaserverGameBlob::read(&blob.to_bytes()).unwrap();
+    assert_eq!(rt.parameters.version, M3_GAMEPLAY_VERSION);
+    assert_eq!(rt.game_kind(), GameKind::Myth3);
+    let (rt_desc, room_id) = rt.to_game_description();
+    assert_eq!(room_id, 5);
+    assert_eq!(GameKind::of(&rt_desc), GameKind::Myth3);
+    assert_eq!(rt_desc.foundation_checksum, 0x8dd8_5b9c);
+    assert_eq!(rt_desc.plugins, plugins);
+
+    let mut zero_ver = desc.clone();
+    zero_ver.parameters.version = 0;
+    let normalized =
+        MetaserverGameBlob::from_game_description_for_kind(&zero_ver, 2, GameKind::Myth3);
+    assert_eq!(normalized.parameters.version, M3_GAMEPLAY_VERSION);
+    assert_eq!(normalized.game_kind(), GameKind::Myth3);
+
+    assert_ne!(M3_GAMEPLAY_VERSION, TFL_GAMEPLAY_VERSION);
+    assert_eq!(GameKind::of_version(M3_GAMEPLAY_VERSION), GameKind::Myth3);
+    assert_eq!(GameKind::of_version(TFL_GAMEPLAY_VERSION), GameKind::Tfl);
+    assert_eq!(GameKind::of_version(0x889), GameKind::Myth2);
+}
+
+#[test]
+fn myth3_host_mode_and_join_as_with_greeting_roundtrip() {
+    use mandrake_net::endpoint::{Endpoint, Event, HostMode, HostOptions};
+    use mandrake_net::game_description::PluginList;
+    use mandrake_net::game_kind::{GameKind, M3_GAMEPLAY_VERSION};
+    use mandrake_net::m3;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    let mode = HostMode::METASERVER.with_kind(GameKind::Myth3);
+    assert!(!mode.use_greeting);
+    assert!(mode.on_metaserver);
+    assert_eq!(mode.kind, Some(GameKind::Myth3));
+
+    let params = sample_game_description().parameters;
+    let desc = m3::description(
+        &params,
+        0x8dd8_5b9c,
+        PluginList::default(),
+        b"M3 Meta",
+        b"For Carnage Apply Within",
+        false,
+    );
+    let mut host_player = PlayerData::new(b"M3Host", b"Team", [0; 8]);
+    host_player.metaserver = 1;
+    host_player.metaserver_id = 10;
+    let opts = HostOptions {
+        player: JoinRequest {
+            name: b"M3Host".to_vec(),
+            password: Vec::new(),
+            player: host_player,
+        },
+        password: Vec::new(),
+        description: desc,
+    };
+    let mut host_ep =
+        Endpoint::host_at_with_mode(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), opts, mode, 0)
+            .unwrap();
+    let addr = host_ep.listen_addr().unwrap();
+
+    let mut join_player = PlayerData::new(b"M3Joiner", b"Team", [0; 8]);
+    join_player.metaserver = 1;
+    join_player.metaserver_id = 20;
+    let mut join_ep = Endpoint::join_as_with_greeting(
+        GameKind::Myth3,
+        addr,
+        JoinRequest {
+            name: b"M3Joiner".to_vec(),
+            password: Vec::new(),
+            player: join_player,
+        },
+        0,
+        false,
+    )
+    .unwrap();
+    assert!(!join_ep.joiner().use_greeting());
+
+    let mut joined = false;
+    let mut got_desc = None;
+    for step in 0..100 {
+        let now = step * 10;
+        let _ = host_ep.poll(now);
+        for ev in join_ep.poll(now) {
+            match ev {
+                Event::Joined { .. } => joined = true,
+                Event::Description(d) => got_desc = Some(d),
+                _ => {}
+            }
+        }
+        if joined && got_desc.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(joined, "Myth III metaserver joiner should join");
+    let got_desc = got_desc.expect("Myth III metaserver joiner should receive description");
+    assert_eq!(got_desc.parameters.version, M3_GAMEPLAY_VERSION);
+    assert_eq!(join_ep.joiner().description_check(), Some(Ok(())));
+    join_ep.leave();
+    host_ep.leave();
+}
