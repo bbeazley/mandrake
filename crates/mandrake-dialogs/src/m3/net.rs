@@ -968,13 +968,17 @@ pub fn open(
     if matches!(screen, NetScreen::EndBarrier { .. }) {
         return open_end_barrier(screen, res, stack);
     }
+    if let NetScreen::Joining(j) = screen
+        && j.direct
+    {
+        return open_direct_joining(res, stack);
+    }
     let player = match screen {
         NetScreen::Player(p) => (*p).clone(),
         _ => NetPlayer::default(),
     };
     let address = match screen {
         NetScreen::HostOrJoin(h) => h.address.0.clone(),
-        NetScreen::Joining(j) => j.address.0.clone(),
         _ => Vec::new(),
     };
     let port = match screen {
@@ -1062,16 +1066,148 @@ pub fn open(
         default_game_name,
         art,
         lan: LanList::default(),
-        modal: None,
-        modal_dialog: None,
-        modal_text_id: PROG_TEXT,
-        modal_bar_id: PROG_BAR,
-        modal_cancel_id: PROG_CANCEL,
-        joining_since: None,
+        modal: JoinModalState::new(),
         pending: None,
         appearance_dirty_in_hoj: false,
         pending_metaserver_actions: Vec::new(),
     }))
+}
+
+struct JoinModalState {
+    modal: Option<ModalKind>,
+    dialog: Option<FourCC>,
+    text_id: i16,
+    bar_id: i16,
+    cancel_id: i16,
+    joining_since: Option<u64>,
+}
+
+impl JoinModalState {
+    const fn new() -> Self {
+        Self {
+            modal: None,
+            dialog: None,
+            text_id: PROG_TEXT,
+            bar_id: PROG_BAR,
+            cancel_id: PROG_CANCEL,
+            joining_since: None,
+        }
+    }
+
+    fn close(&mut self, stack: &mut DialogStack) {
+        if let Some(id) = self.dialog.take() {
+            close_if_top(stack, id);
+        }
+        self.modal = None;
+    }
+
+    fn sync(&mut self, net: &NetScreen<'_>, direct: bool, frame: &mut ScreenFrame<'_>) -> bool {
+        let now = frame.input.now_ms;
+        let joining_ms = match net {
+            NetScreen::Joining(_) => now.saturating_sub(*self.joining_since.get_or_insert(now)),
+            _ => {
+                self.joining_since = None;
+                0
+            }
+        };
+        let wanted = if direct && matches!(net, NetScreen::Joining(_)) {
+            Some(ModalKind::Joining)
+        } else {
+            failure_message(net, joining_ms, frame.res)
+        };
+        if wanted != self.modal {
+            self.close(frame.stack);
+            match &wanted {
+                Some(ModalKind::Joining) => {
+                    let msg = frame.res.string_line(STLI_INNS, INNS_ATTEMPTING).to_vec();
+                    let msg = if msg.is_empty() {
+                        b"Attempting to join game...".to_vec()
+                    } else {
+                        msg
+                    };
+                    if let Some((id, text_id, bar_id, cancel_id)) =
+                        open_progress_modal(&msg, true, true, frame.res, frame.stack)
+                    {
+                        self.dialog = Some(id);
+                        self.text_id = text_id;
+                        self.bar_id = bar_id;
+                        self.cancel_id = cancel_id;
+                    }
+                }
+                Some(ModalKind::Error(msg)) => {
+                    if let Some(id) = open_okdi(b"MULTIPLAY", msg, frame.res, frame.stack) {
+                        self.dialog = Some(id);
+                    }
+                }
+                None => {}
+            }
+            self.modal = wanted;
+        }
+        let Some(modal) = &self.modal else {
+            return false;
+        };
+        let Some(dlg_id) = self.dialog else {
+            return false;
+        };
+        match modal {
+            ModalKind::Joining => {
+                let frac = i16::try_from(joining_ms * 0x100 / JOIN_WAIT_MS)
+                    .unwrap_or(0x100)
+                    .min(0x100);
+                update_progress_modal(
+                    frame.stack,
+                    dlg_id,
+                    self.text_id,
+                    self.bar_id,
+                    None,
+                    Some(frac),
+                );
+                if frame
+                    .hits
+                    .iter()
+                    .any(|h| h.dialog == dlg_id && h.item == self.cancel_id)
+                {
+                    frame.out.actions.push(Action::Cancel);
+                }
+            }
+            ModalKind::Error(_) => {
+                let ok_item = if dlg_id == OKDI { OKDI_OK } else { PRDB_CANCEL };
+                if frame
+                    .hits
+                    .iter()
+                    .any(|h| h.dialog == dlg_id && h.item == ok_item)
+                {
+                    frame.out.actions.push(Action::Ok);
+                }
+            }
+        }
+        true
+    }
+}
+
+fn open_direct_joining(
+    res: &mut Resources,
+    stack: &mut DialogStack,
+) -> Option<Box<dyn OpenScreen>> {
+    if let Some(diba) = open_panel(DIBA, Some(BG_ART), 0, res) {
+        stack.push(diba);
+    }
+    Some(Box::new(DirectJoiningScreen {
+        modal: JoinModalState::new(),
+    }))
+}
+
+struct DirectJoiningScreen {
+    modal: JoinModalState,
+}
+
+impl OpenScreen for DirectJoiningScreen {
+    fn frame(&mut self, screen: &Screen<'_>, frame: &mut ScreenFrame<'_>) {
+        let Screen::Net(net) = screen else {
+            return;
+        };
+        let _ = self.modal.sync(net, true, frame);
+    }
 }
 
 struct NetSetupScreen {
@@ -1090,12 +1226,7 @@ struct NetSetupScreen {
     default_game_name: Vec<u8>,
     art: SharedNetArt,
     lan: LanList,
-    modal: Option<ModalKind>,
-    modal_dialog: Option<FourCC>,
-    modal_text_id: i16,
-    modal_bar_id: i16,
-    modal_cancel_id: i16,
-    joining_since: Option<u64>,
+    modal: JoinModalState,
     pending: Option<PendingAction>,
     appearance_dirty_in_hoj: bool,
     pending_metaserver_actions: Vec<MetaserverAction>,
@@ -1132,89 +1263,6 @@ fn failure_message(
 }
 
 impl NetSetupScreen {
-    fn close_modal(&mut self, stack: &mut DialogStack) {
-        if let Some(id) = self.modal_dialog.take() {
-            close_if_top(stack, id);
-        }
-        self.modal = None;
-    }
-
-    fn sync_modal(
-        &mut self,
-        net: &NetScreen<'_>,
-        joining_ms: u64,
-        frame: &mut ScreenFrame<'_>,
-    ) -> bool {
-        let wanted = failure_message(net, joining_ms, frame.res);
-        if wanted != self.modal {
-            self.close_modal(frame.stack);
-            match &wanted {
-                Some(ModalKind::Joining) => {
-                    let msg = frame.res.string_line(STLI_INNS, INNS_ATTEMPTING).to_vec();
-                    let msg = if msg.is_empty() {
-                        b"Attempting to join game...".to_vec()
-                    } else {
-                        msg
-                    };
-                    if let Some((id, text_id, bar_id, cancel_id)) =
-                        open_progress_modal(&msg, true, true, frame.res, frame.stack)
-                    {
-                        self.modal_dialog = Some(id);
-                        self.modal_text_id = text_id;
-                        self.modal_bar_id = bar_id;
-                        self.modal_cancel_id = cancel_id;
-                    }
-                }
-                Some(ModalKind::Error(msg)) => {
-                    if let Some(id) = open_okdi(b"MULTIPLAY", msg, frame.res, frame.stack) {
-                        self.modal_dialog = Some(id);
-                    }
-                }
-                None => {}
-            }
-            self.modal = wanted;
-        }
-        let Some(modal) = &self.modal else {
-            return false;
-        };
-        let Some(dlg_id) = self.modal_dialog else {
-            return false;
-        };
-        match modal {
-            ModalKind::Joining => {
-                let frac = i16::try_from(joining_ms * 0x100 / JOIN_WAIT_MS)
-                    .unwrap_or(0x100)
-                    .min(0x100);
-                update_progress_modal(
-                    frame.stack,
-                    dlg_id,
-                    self.modal_text_id,
-                    self.modal_bar_id,
-                    None,
-                    Some(frac),
-                );
-                if frame
-                    .hits
-                    .iter()
-                    .any(|h| h.dialog == dlg_id && h.item == self.modal_cancel_id)
-                {
-                    frame.out.actions.push(Action::Cancel);
-                }
-            }
-            ModalKind::Error(_) => {
-                let ok_item = if dlg_id == OKDI { OKDI_OK } else { PRDB_CANCEL };
-                if frame
-                    .hits
-                    .iter()
-                    .any(|h| h.dialog == dlg_id && h.item == ok_item)
-                {
-                    frame.out.actions.push(Action::Ok);
-                }
-            }
-        }
-        true
-    }
-
     const fn active_panel_id(&self) -> FourCC {
         match self.tab {
             NetTab::PlayMyth => GAME,
@@ -1301,7 +1349,10 @@ impl NetSetupScreen {
                 password: Text::default(),
                 port: self.port,
             }),
-            PendingAction::JoinLan(address) => out.push(Action::JoinLanGame { address }),
+            PendingAction::JoinLan(address) => out.push(Action::JoinLanGame {
+                address,
+                password: Text::default(),
+            }),
             PendingAction::JoinIp(address) => out.push(Action::JoinByAddress {
                 address,
                 password: Text::default(),
@@ -1426,16 +1477,7 @@ impl OpenScreen for NetSetupScreen {
             self.lan.close();
         }
 
-        let now = frame.input.now_ms;
-        let joining_ms = match net {
-            NetScreen::Joining(_) => now.saturating_sub(*self.joining_since.get_or_insert(now)),
-            _ => {
-                self.joining_since = None;
-                0
-            }
-        };
-
-        if self.sync_modal(net, joining_ms, frame) {
+        if self.modal.sync(net, false, frame) {
             return;
         }
 

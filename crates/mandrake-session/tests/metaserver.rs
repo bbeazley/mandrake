@@ -1828,3 +1828,80 @@ fn switch_room_stays_in_room_clears_state_and_handles_errors() {
         Some(MetaserverScreen::Error(None, e)) if e.return_to == ErrorReturn::MainMenu
     ));
 }
+
+#[test]
+fn metaserver_join_does_not_overwrite_tcpip_address_for_myth2_or_tfl() {
+    use mandrake_session::net::tfl_host_description;
+
+    let check = |is_tfl: bool, initial_address: &[u8]| {
+        let mut session = Session::new(Catalog::default(), Progress::default());
+        let tfl_data = [0x1111_2222, 0x3333_4444];
+        if is_tfl {
+            session.set_tfl(tfl_data);
+        }
+        let mut settings = NetSettings::default();
+        settings.set_name(&Text(b"Alric".to_vec()));
+        settings.set_team(&Text(b"Legion".to_vec()));
+        settings.address = Text(initial_address.to_vec());
+        session.game_event(GameEvent::Net(NetEvent::Available(Box::new(Networking {
+            settings,
+            plugins: Vec::new(),
+            foundation_checksum: 0xabcd,
+            allow_downloads: false,
+            server: None,
+        }))));
+        session.set_metaserver_config(sample_config());
+        let _ = session.take_requests();
+        let _ = session.drain_metaserver_requests();
+
+        login_to_room(&mut session, 101, 0, 1, 5);
+        let desc = if is_tfl {
+            tfl_host_description(&Text(b"TFL Meta Game".to_vec()), &Text::default(), tfl_data)
+        } else {
+            let mut d = host_description(&Text(b"M2 Meta Game".to_vec()), &Text::default(), 0xabcd);
+            d.parameters.field_28 = 1;
+            d
+        };
+        session.metaserver_wire_event(MetaserverEvent::GameList(vec![make_game_entry(
+            901,
+            [203, 0, 113, 42],
+            3453,
+            1,
+            &desc,
+            verb::ADD as u8,
+        )]));
+        let _ = session.take_requests();
+
+        session.metaserver_action(MetaserverAction::JoinGame(901));
+        assert!(matches!(
+            session.screen(),
+            Screen::Net(NetScreen::Joining(j))
+                if j.direct && j.address == Text(b"203.0.113.42:3453".to_vec())
+        ));
+        let reqs = session.take_requests();
+        assert!(
+            !reqs.iter().any(|r| matches!(r, Request::SaveNetPlayer(_))),
+            "metaserver join must not save NetSettings"
+        );
+
+        session.act(Action::Cancel);
+        session.metaserver_action(MetaserverAction::DismissError);
+        session.metaserver_action(MetaserverAction::Disconnect);
+        assert!(matches!(session.screen(), Screen::MainMenu(_)));
+
+        session.act(Action::Multiplayer);
+        if !is_tfl {
+            session.act(Action::ChooseOther);
+        }
+        session.act(Action::Ok);
+        assert!(matches!(
+            session.screen(),
+            Screen::Net(NetScreen::HostOrJoin(h)) if h.address == Text(initial_address.to_vec())
+        ));
+    };
+
+    check(false, b"");
+    check(false, b"198.51.100.7:3453");
+    check(true, b"");
+    check(true, b"198.51.100.7:3453");
+}

@@ -243,6 +243,7 @@ fn log_menu_action(action: &Action) {
     match action {
         Action::HostGame { port, .. } => debug!("menu: HostGame {{ port: {port}, .. }}"),
         Action::JoinByAddress { .. } => debug!("menu: JoinByAddress {{ .. }}"),
+        Action::JoinLanGame { .. } => debug!("menu: JoinLanGame {{ .. }}"),
         Action::SetGamePassword(_) => debug!("menu: SetGamePassword(<REDACTED>)"),
         other => debug!("menu: {other:?}"),
     }

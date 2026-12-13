@@ -87,6 +87,7 @@ pub enum Action {
     },
     JoinLanGame {
         address: Text,
+        password: Text,
     },
     SetReady(bool),
     OpenOptions,
@@ -209,9 +210,13 @@ impl std::fmt::Debug for Action {
                 .field("address", address)
                 .field("password", &"<REDACTED>")
                 .finish(),
-            Self::JoinLanGame { address } => f
+            Self::JoinLanGame {
+                address,
+                password: _,
+            } => f
                 .debug_struct("JoinLanGame")
                 .field("address", address)
+                .field("password", &"<REDACTED>")
                 .finish(),
             Self::SetReady(ready) => f.debug_tuple("SetReady").field(ready).finish(),
             Self::OpenOptions => f.write_str("OpenOptions"),
@@ -331,6 +336,10 @@ mod debug_redaction_tests {
                 port: 3453,
             },
             Action::JoinByAddress {
+                address: Text(b"127.0.0.1:3453".to_vec()),
+                password: Text(secret_bytes.to_vec()),
+            },
+            Action::JoinLanGame {
                 address: Text(b"127.0.0.1:3453".to_vec()),
                 password: Text(secret_bytes.to_vec()),
             },

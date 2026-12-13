@@ -793,7 +793,7 @@ impl Session {
             Action::JoinByAddress { address, password } if !address.0.is_empty() => {
                 self.join_by_address(address, password);
             }
-            Action::JoinLanGame { address } => self.join_lan_game(address),
+            Action::JoinLanGame { address, password } => self.join_lan_game(address, password),
             Action::HostGame {
                 name,
                 password,
@@ -1083,8 +1083,8 @@ impl Session {
         self.join(address, password);
     }
 
-    fn join_lan_game(&mut self, address: Text) {
-        self.join(address, Text::default());
+    fn join_lan_game(&mut self, address: Text, password: Text) {
+        self.join(address, password);
     }
 
     fn direct_server(&self) -> Option<Text> {
