@@ -268,6 +268,7 @@ pub fn parse_myth2_input_prefs(bytes: &[u8]) -> Result<Myth2InputPrefs, String> 
             caps_lock,
             horiz_mouse_movement: decode_horiz_mouse_axis(horiz_mouse_axis),
             enable_mouse_movement: mouse_flags & MOUSE_FLAG_ENABLE_MOVEMENT != 0,
+            confine_cursor: ControlOptions::default().confine_cursor,
             top_corners_rotate_camera: mouse_flags & MOUSE_FLAG_TOP_CORNERS_ROTATE != 0,
             bottom_corners_orbit_camera: mouse_flags & MOUSE_FLAG_BOTTOM_CORNERS_ORBIT != 0,
             reverse_axis: mouse_flags & MOUSE_FLAG_REVERSE_AXIS != 0,
