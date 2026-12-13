@@ -1256,6 +1256,14 @@ host_override = \"initial.example:6321\"
 [net.tfl.metaserver]
 login = \"tfl_player\"
 password = \"cafebabe\"
+
+[net.m3]
+name = \"WolfPlayer\"
+
+[net.m3.metaserver]
+login = \"m3_player\"
+password = \"feedface\"
+host_override = \"initial-m3.example:6321\"
 ",
     )
     .expect("write initial net_profile.toml");
@@ -1263,9 +1271,12 @@ password = \"cafebabe\"
     let mut app = LauncherApp::new(dir.clone(), None, None);
     assert_eq!(app.metaserver_host_myth2_input, "initial.example:6321");
     assert_eq!(app.metaserver_host_tfl_input, "");
+    assert_eq!(app.metaserver_host_m3_input, "initial-m3.example:6321");
 
     app.metaserver_host_myth2_input = "myserver.local:".to_owned();
     app.on_metaserver_host_edited(Game::Myth2);
+    app.metaserver_host_m3_input = "bad m3:0".to_owned();
+    app.on_metaserver_host_edited(Game::Myth3);
     let after_invalid = std::fs::read_to_string(&profile_path).expect("read after invalid");
     assert_eq!(
         read_metaserver_host_overrides(&after_invalid)
@@ -1274,11 +1285,18 @@ password = \"cafebabe\"
         Some("initial.example:6321"),
         "invalid mid-typing value must not clobber disk"
     );
+    assert_eq!(
+        read_metaserver_host_overrides(&after_invalid).m3.as_deref(),
+        Some("initial-m3.example:6321"),
+        "invalid mid-typing Myth III value must not clobber disk"
+    );
 
     app.metaserver_host_myth2_input = "myserver.local:6321".to_owned();
     app.on_metaserver_host_edited(Game::Myth2);
     app.metaserver_host_tfl_input = "[::1]:6322".to_owned();
     app.on_metaserver_host_edited(Game::Tfl);
+    app.metaserver_host_m3_input = "m3server.local:6323".to_owned();
+    app.on_metaserver_host_edited(Game::Myth3);
     assert!(app.error_notice.is_none());
 
     let after_valid = std::fs::read_to_string(&profile_path).expect("read after valid");
@@ -1287,11 +1305,15 @@ password = \"cafebabe\"
     assert!(after_valid.contains("password = \"deadbeef0102\""));
     assert!(after_valid.contains("login = \"tfl_player\""));
     assert!(after_valid.contains("password = \"cafebabe\""));
+    assert!(after_valid.contains("name = \"WolfPlayer\""));
+    assert!(after_valid.contains("login = \"m3_player\""));
+    assert!(after_valid.contains("password = \"feedface\""));
     assert_eq!(
         read_metaserver_host_overrides(&after_valid),
         MetaserverHostOverrides {
             myth2: Some("myserver.local:6321".to_owned()),
             tfl: Some("[::1]:6322".to_owned()),
+            m3: Some("m3server.local:6323".to_owned()),
         }
     );
 
@@ -1307,7 +1329,9 @@ password = \"cafebabe\"
     }
 
     app.clear_metaserver_host_override(Game::Myth2);
+    app.clear_metaserver_host_override(Game::Myth3);
     assert!(app.metaserver_host_myth2_input.is_empty());
+    assert!(app.metaserver_host_m3_input.is_empty());
     assert!(app.error_notice.is_none());
     let after_clear = std::fs::read_to_string(&profile_path).expect("read after clear");
     assert_eq!(
@@ -1315,25 +1339,35 @@ password = \"cafebabe\"
         MetaserverHostOverrides {
             myth2: None,
             tfl: Some("[::1]:6322".to_owned()),
+            m3: None,
         }
     );
     assert!(after_clear.contains("password = \"deadbeef0102\""));
+    assert!(after_clear.contains("name = \"WolfPlayer\""));
+    assert!(after_clear.contains("password = \"feedface\""));
 
     std::fs::write(
         &profile_path,
-        "[net.metaserver]\nhost_override = \"reloaded.example:6321\"\n",
+        "[net.metaserver]\nhost_override = \"reloaded.example:6321\"\n[net.m3.metaserver]\nhost_override = \"reloaded-m3.example:6323\"\n",
     )
     .expect("overwrite externally");
     app.reload_metaserver_host_overrides();
     assert_eq!(app.metaserver_host_myth2_input, "reloaded.example:6321");
     assert!(app.metaserver_host_tfl_input.is_empty());
+    assert_eq!(app.metaserver_host_m3_input, "reloaded-m3.example:6323");
 
     let ctx = egui::Context::default();
     LauncherApp::configure_style(&ctx);
     app.metaserver_host_tfl_input = "bad:0".to_owned();
+    app.metaserver_host_m3_input = "bad-m3:".to_owned();
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
         app.render_advanced_tab(ui);
     });
+    let mut texts = Vec::new();
+    for clipped in &output.shapes {
+        collect_shape_texts(&clipped.shape, &mut texts);
+    }
+    assert!(texts.iter().any(|t| t == "Myth III:"));
     output.textures_delta.clear();
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1357,6 +1391,16 @@ fn metaserver_host_override_surfaces_disk_write_errors() {
             .is_some_and(|msg| msg.contains(NET_PROFILE_NAME))
     );
     assert_eq!(app.metaserver_host_saved.myth2, None);
+
+    app.error_notice = None;
+    app.metaserver_host_m3_input = "m3server.local:6321".to_owned();
+    app.on_metaserver_host_edited(Game::Myth3);
+    assert!(
+        app.error_notice
+            .as_deref()
+            .is_some_and(|msg| msg.contains(NET_PROFILE_NAME))
+    );
+    assert_eq!(app.metaserver_host_saved.m3, None);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

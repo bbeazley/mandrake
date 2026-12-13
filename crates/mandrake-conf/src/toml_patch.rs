@@ -891,10 +891,12 @@ pub fn read_game_paths(
 pub struct MetaserverHostOverrides {
     pub myth2: Option<String>,
     pub tfl: Option<String>,
+    pub m3: Option<String>,
 }
 
 const MYTH2_METASERVER_TABLE: TablePath<'static> = &["net", "metaserver"];
 const TFL_METASERVER_TABLE: TablePath<'static> = &["net", "tfl", "metaserver"];
+const M3_METASERVER_TABLE: TablePath<'static> = &["net", "m3", "metaserver"];
 const HOST_OVERRIDE_KEY: &str = "host_override";
 
 fn validate_port(port_str: &str) -> Result<(), String> {
@@ -968,45 +970,56 @@ fn read_host_override_key_at(
     Some((!trimmed.is_empty()).then(|| trimmed.to_owned()))
 }
 
-fn read_metaserver_host_override_keys(
-    text: &str,
-) -> (Option<Option<String>>, Option<Option<String>>) {
+#[derive(Default)]
+struct MetaserverHostOverrideKeys {
+    myth2: Option<Option<String>>,
+    tfl: Option<Option<String>>,
+    m3: Option<Option<String>>,
+}
+
+fn read_metaserver_host_override_keys(text: &str) -> MetaserverHostOverrideKeys {
     let Ok(doc) = toml_edit::Document::parse(text.to_owned()) else {
-        return (None, None);
+        return MetaserverHostOverrideKeys::default();
     };
-    (
-        read_host_override_key_at(&doc, MYTH2_METASERVER_TABLE),
-        read_host_override_key_at(&doc, TFL_METASERVER_TABLE),
-    )
+    MetaserverHostOverrideKeys {
+        myth2: read_host_override_key_at(&doc, MYTH2_METASERVER_TABLE),
+        tfl: read_host_override_key_at(&doc, TFL_METASERVER_TABLE),
+        m3: read_host_override_key_at(&doc, M3_METASERVER_TABLE),
+    }
 }
 
 pub fn read_metaserver_host_overrides(text: &str) -> MetaserverHostOverrides {
-    let (myth2, tfl) = read_metaserver_host_override_keys(text);
+    let keys = read_metaserver_host_override_keys(text);
     MetaserverHostOverrides {
-        myth2: myth2.flatten(),
-        tfl: tfl.flatten(),
+        myth2: keys.myth2.flatten(),
+        tfl: keys.tfl.flatten(),
+        m3: keys.m3.flatten(),
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_metaserver_host_overrides_from_dir(config_dir: &Path) -> MetaserverHostOverrides {
-    let (profile_myth2, profile_tfl) = std::fs::read_to_string(config_dir.join(NET_PROFILE_NAME))
+    let profile = std::fs::read_to_string(config_dir.join(NET_PROFILE_NAME))
         .map(|text| read_metaserver_host_override_keys(&text))
-        .unwrap_or((None, None));
-    let mut myth2 = profile_myth2.clone().flatten();
-    let mut tfl = profile_tfl.clone().flatten();
-    if (profile_myth2.is_none() || profile_tfl.is_none())
+        .unwrap_or_default();
+    let mut myth2 = profile.myth2.clone().flatten();
+    let mut tfl = profile.tfl.clone().flatten();
+    let mut m3 = profile.m3.clone().flatten();
+    if (profile.myth2.is_none() || profile.tfl.is_none() || profile.m3.is_none())
         && let Ok(legacy_text) = std::fs::read_to_string(config_dir.join("mandrake.toml"))
     {
         let legacy = read_metaserver_host_overrides(&legacy_text);
-        if profile_myth2.is_none() {
+        if profile.myth2.is_none() {
             myth2 = legacy.myth2;
         }
-        if profile_tfl.is_none() {
+        if profile.tfl.is_none() {
             tfl = legacy.tfl;
         }
+        if profile.m3.is_none() {
+            m3 = legacy.m3;
+        }
     }
-    MetaserverHostOverrides { myth2, tfl }
+    MetaserverHostOverrides { myth2, tfl, m3 }
 }
 
 fn normalize_host_overrides(
@@ -1020,7 +1033,11 @@ fn normalize_host_overrides(
         Some(raw) => validate_metaserver_host_override(raw)?,
         None => None,
     };
-    Ok(MetaserverHostOverrides { myth2, tfl })
+    let m3 = match overrides.m3.as_deref() {
+        Some(raw) => validate_metaserver_host_override(raw)?,
+        None => None,
+    };
+    Ok(MetaserverHostOverrides { myth2, tfl, m3 })
 }
 
 pub fn write_metaserver_host_overrides(
@@ -1036,13 +1053,21 @@ pub fn write_metaserver_host_overrides(
         )?,
         None => remove_keys(text, MYTH2_METASERVER_TABLE, &[HOST_OVERRIDE_KEY])?,
     };
-    match normalized.tfl {
+    let out = match normalized.tfl {
         Some(val) => with_values(
             &out,
             TFL_METASERVER_TABLE,
             &[(HOST_OVERRIDE_KEY, Value::Str(val))],
+        )?,
+        None => remove_keys(&out, TFL_METASERVER_TABLE, &[HOST_OVERRIDE_KEY])?,
+    };
+    match normalized.m3 {
+        Some(val) => with_values(
+            &out,
+            M3_METASERVER_TABLE,
+            &[(HOST_OVERRIDE_KEY, Value::Str(val))],
         ),
-        None => remove_keys(&out, TFL_METASERVER_TABLE, &[HOST_OVERRIDE_KEY]),
+        None => remove_keys(&out, M3_METASERVER_TABLE, &[HOST_OVERRIDE_KEY]),
     }
 }
 
@@ -1055,7 +1080,7 @@ pub fn write_metaserver_host_overrides_file(
     let (text, exists) = match std::fs::read_to_string(path) {
         Ok(text) => (text, true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if normalized.myth2.is_none() && normalized.tfl.is_none() {
+            if normalized.myth2.is_none() && normalized.tfl.is_none() && normalized.m3.is_none() {
                 return Ok(());
             }
             (NET_PROFILE_HEADER.to_owned(), false)
@@ -1374,6 +1399,15 @@ host_override = \"old.example:6321\" # keep inline comment
 [net.tfl.metaserver]
 login = \"tfl_player\"
 password = \"cafebabe\"
+
+[net.m3]
+# Keep Myth III sibling keys
+name = \"WolfPlayer\"
+team = \"Heron Guard\"
+
+[net.m3.metaserver]
+login = \"m3_player\"
+password = \"feedface\"
 ";
         let loaded = read_metaserver_host_overrides(initial);
         assert_eq!(
@@ -1381,6 +1415,7 @@ password = \"cafebabe\"
             MetaserverHostOverrides {
                 myth2: Some("old.example:6321".to_owned()),
                 tfl: None,
+                m3: None,
             }
         );
 
@@ -1389,20 +1424,27 @@ password = \"cafebabe\"
             &MetaserverHostOverrides {
                 myth2: Some("myserver.local:6321".to_owned()),
                 tfl: Some("[::1]:6322".to_owned()),
+                m3: Some("m3server.local:6323".to_owned()),
             },
         )
-        .expect("update both");
+        .expect("update all three");
         assert!(updated.contains("# Keep Myth II credentials"));
         assert!(updated.contains("login = \"player_one\""));
         assert!(updated.contains("password = \"deadbeef0102\""));
         assert!(updated.contains("host_override = \"myserver.local:6321\" # keep inline comment"));
         assert!(updated.contains("login = \"tfl_player\""));
         assert!(updated.contains("password = \"cafebabe\""));
+        assert!(updated.contains("# Keep Myth III sibling keys"));
+        assert!(updated.contains("name = \"WolfPlayer\""));
+        assert!(updated.contains("team = \"Heron Guard\""));
+        assert!(updated.contains("login = \"m3_player\""));
+        assert!(updated.contains("password = \"feedface\""));
         assert_eq!(
             read_metaserver_host_overrides(&updated),
             MetaserverHostOverrides {
                 myth2: Some("myserver.local:6321".to_owned()),
                 tfl: Some("[::1]:6322".to_owned()),
+                m3: Some("m3server.local:6323".to_owned()),
             }
         );
 
@@ -1411,17 +1453,47 @@ password = \"cafebabe\"
             &MetaserverHostOverrides {
                 myth2: None,
                 tfl: None,
+                m3: None,
             },
         )
-        .expect("clear both");
+        .expect("clear all three");
         assert!(!cleared.contains("host_override"));
         assert!(cleared.contains("login = \"player_one\""));
         assert!(cleared.contains("password = \"deadbeef0102\""));
         assert!(cleared.contains("login = \"tfl_player\""));
         assert!(cleared.contains("password = \"cafebabe\""));
+        assert!(cleared.contains("name = \"WolfPlayer\""));
+        assert!(cleared.contains("team = \"Heron Guard\""));
+        assert!(cleared.contains("login = \"m3_player\""));
+        assert!(cleared.contains("password = \"feedface\""));
         assert_eq!(
             read_metaserver_host_overrides(&cleared),
             MetaserverHostOverrides::default()
+        );
+
+        let m3_only_sibling = "\
+[net.m3]
+name = \"Connacht\"
+port = 3453
+";
+        let added_m3 = write_metaserver_host_overrides(
+            m3_only_sibling,
+            &MetaserverHostOverrides {
+                myth2: None,
+                tfl: None,
+                m3: Some("m3.example:6321".to_owned()),
+            },
+        )
+        .expect("append [net.m3.metaserver] preserving [net.m3]");
+        assert!(added_m3.contains("[net.m3]\nname = \"Connacht\"\nport = 3453\n"));
+        assert!(added_m3.contains("[net.m3.metaserver]\nhost_override = \"m3.example:6321\"\n"));
+        assert_eq!(
+            read_metaserver_host_overrides(&added_m3),
+            MetaserverHostOverrides {
+                myth2: None,
+                tfl: None,
+                m3: Some("m3.example:6321".to_owned()),
+            }
         );
     }
 
@@ -1446,12 +1518,12 @@ password = \"cafebabe\"
             .expect("clearing absent file is a no-op");
         assert!(
             !profile_path.exists(),
-            "net_profile.toml must not be created when both overrides are None"
+            "net_profile.toml must not be created when all overrides are None"
         );
 
         std::fs::write(
             &legacy_path,
-            "[net.metaserver]\nhost_override = \"legacy-m2.example:6321\"\n\n[net.tfl.metaserver]\nhost_override = \"legacy-tfl.example:6322\"\n",
+            "[net.metaserver]\nhost_override = \"legacy-m2.example:6321\"\n\n[net.tfl.metaserver]\nhost_override = \"legacy-tfl.example:6322\"\n\n[net.m3.metaserver]\nhost_override = \"legacy-m3.example:6323\"\n",
         )
         .expect("write legacy mandrake.toml");
         assert_eq!(
@@ -1459,6 +1531,7 @@ password = \"cafebabe\"
             MetaserverHostOverrides {
                 myth2: Some("legacy-m2.example:6321".to_owned()),
                 tfl: Some("legacy-tfl.example:6322".to_owned()),
+                m3: Some("legacy-m3.example:6323".to_owned()),
             }
         );
 
@@ -1467,6 +1540,7 @@ password = \"cafebabe\"
             &MetaserverHostOverrides {
                 myth2: Some("myserver.local:6321".to_owned()),
                 tfl: None,
+                m3: None,
             },
         )
         .expect("write profile");
@@ -1475,6 +1549,7 @@ password = \"cafebabe\"
         assert!(text.starts_with(NET_PROFILE_HEADER));
         assert!(text.contains("[net.metaserver]"));
         assert!(!text.contains("[net.tfl.metaserver]"));
+        assert!(!text.contains("[net.m3.metaserver]"));
 
         #[cfg(unix)]
         {
@@ -1492,19 +1567,21 @@ password = \"cafebabe\"
             MetaserverHostOverrides {
                 myth2: Some("myserver.local:6321".to_owned()),
                 tfl: Some("legacy-tfl.example:6322".to_owned()),
+                m3: Some("legacy-m3.example:6323".to_owned()),
             }
         );
 
         std::fs::write(
             &profile_path,
-            "[net.metaserver]\nhost_override = \"\"\n[net.tfl.metaserver]\nhost_override = \"tfl.example:6321\"\n",
+            "[net.metaserver]\nhost_override = \"\"\n[net.tfl.metaserver]\nhost_override = \"tfl.example:6321\"\n[net.m3.metaserver]\nhost_override = \"\"\n",
         )
-        .expect("write explicit empty myth2");
+        .expect("write explicit empty myth2 and m3");
         assert_eq!(
             read_metaserver_host_overrides_from_dir(&dir),
             MetaserverHostOverrides {
                 myth2: None,
                 tfl: Some("tfl.example:6321".to_owned()),
+                m3: None,
             }
         );
 
@@ -1514,6 +1591,18 @@ password = \"cafebabe\"
                 &MetaserverHostOverrides {
                     myth2: Some("bad host:0".to_owned()),
                     tfl: None,
+                    m3: None,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            write_metaserver_host_overrides_file(
+                &profile_path,
+                &MetaserverHostOverrides {
+                    myth2: None,
+                    tfl: None,
+                    m3: Some("bad m3:0".to_owned()),
                 },
             )
             .is_err()

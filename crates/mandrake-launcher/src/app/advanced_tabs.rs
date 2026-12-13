@@ -384,6 +384,12 @@ impl LauncherApp {
                                 "e.g. myserver.local:6321 (blank = game default)",
                                 &mut self.metaserver_host_tfl_input,
                             ),
+                            (
+                                Game::Myth3,
+                                "Myth III:",
+                                "e.g. myserver.local:6321 (blank = game default)",
+                                &mut self.metaserver_host_m3_input,
+                            ),
                         ] {
                             ui.label(RichText::new(label).strong().color(palette.heading_text));
                             ui.vertical(|ui| {
