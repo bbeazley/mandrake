@@ -192,6 +192,7 @@ impl M3ShellApp {
             match launch {
                 crate::m3_menu::M3Launch::Quit => {
                     self.drop_active_game();
+                    self.menus.disconnect_metaserver();
                     self.menus.net_mut().leave();
                     self.menus.stop_sound();
                     self.exit = true;
@@ -422,6 +423,11 @@ impl M3ShellApp {
                 self.mode = M3Mode::NetGame(Box::new(app));
                 let step = self.menus.notify_loaded();
                 self.apply_menu_step(step);
+                if let M3Mode::NetGame(app) = &self.mode
+                    && let (Some(sim), Some(net)) = (app.sim.as_ref(), app.net.as_ref())
+                {
+                    self.menus.report_metaserver_game_started(sim, net);
+                }
                 self.menus.clear_input();
             }
             Err(err) => {
@@ -440,6 +446,9 @@ impl M3ShellApp {
         };
         let report = app.postgame_report();
         let veterans = app.map_end_veterans();
+        if let (Some(sim), Some(net)) = (app.sim.as_ref(), app.net.as_ref()) {
+            self.menus.report_metaserver_game_score(sim, net);
+        }
         if let Some(net) = app.net.take() {
             self.menus.net_mut().hold(net);
         }
@@ -530,7 +539,10 @@ impl M3ShellApp {
             return false;
         }
         let step = match &mut self.mode {
-            M3Mode::NetGame(app) => self.menus.step_with_game(ui, app.net.as_deref_mut()),
+            M3Mode::NetGame(app) => {
+                self.menus
+                    .step_with_game_and_sim(ui, app.net.as_deref_mut(), app.sim.as_ref())
+            }
             _ => self.menus.step(ui),
         };
         self.apply_menu_step(step);
@@ -585,6 +597,7 @@ impl GameScene for M3ShellApp {
         self.menus.stop_sound();
         self.menus.clear_input();
         self.drop_active_game();
+        self.menus.disconnect_metaserver();
         self.menus.net_mut().leave();
     }
 
@@ -792,6 +805,24 @@ impl FrameScene for M3ShellApp {
                 if !had_overlay && self.menus.has_overlay() {
                     let _ = self.step_active_overlay(ui);
                 }
+            }
+            let meta_step = match &mut self.mode {
+                M3Mode::NetGame(app) => self.menus.poll_metaserver_in_game(app.net.as_deref_mut()),
+                M3Mode::Game(_) => self.menus.poll_metaserver_in_game(None),
+                _ => crate::m3_menu::M3MenuStep::default(),
+            };
+            self.apply_menu_step(meta_step);
+            if matches!(self.mode, M3Mode::Menu) {
+                let mut iface = mandrake_render::InterfaceFrame {
+                    device,
+                    queue,
+                    encoder,
+                    target: interface,
+                    format: formats.interface,
+                    size,
+                };
+                self.menus.draw(&mut iface, ui, true);
+                return;
             }
             if self.menus.has_overlay() {
                 let mut iface = mandrake_render::InterfaceFrame {

@@ -5,6 +5,7 @@ mod headless;
 mod hud_sync;
 mod input;
 pub(crate) mod map;
+pub mod metaserver;
 pub mod net;
 mod picking;
 mod ragdoll;

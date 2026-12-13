@@ -1637,6 +1637,7 @@ dependencies = [
  "mandrake-net",
  "mandrake-rec",
  "mandrake-render",
+ "mandrake-server",
  "mandrake-session",
  "mandrake-sim",
  "mandrake-smacker",

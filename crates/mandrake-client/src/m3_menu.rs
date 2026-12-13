@@ -20,8 +20,9 @@ use mandrake_session::report::{
 };
 use mandrake_session::saves::{LocalZone, SaveFile, autosave_name, date_string, quicksave_name};
 use mandrake_session::{
-    Action, FrameInput, FrontEnd, GameEvent, GameStart, Overlay, Request, Screen, Session,
-    SoundCue, Text, UiEvent,
+    Action, FrameInput, GameEvent, GameStart, MetaserverAction, MetaserverRequest,
+    MetaserverSessionEvent, MetaserverSettings, Overlay, Request, Screen, Session, SoundCue, Text,
+    UiEvent,
 };
 use mandrake_tag::TagArchive;
 use mandrake_view::canvas_fit::CanvasFit;
@@ -222,6 +223,16 @@ pub struct M3Menus {
     session: Session,
     progress: Option<crate::settings::ProgressFile>,
     net: crate::m3_menu_net::M3MenuNet,
+    metaserver: crate::metaserver::MetaserverConnection,
+    metaserver_waker_set: bool,
+    active_metaserver_game_id: u32,
+    metaserver_user_id: u32,
+    score_reported_for_match: bool,
+    metaserver_settings: MetaserverSettings,
+    disk_metaserver_host_override: Option<String>,
+    cli_metaserver_host: Option<String>,
+    metaserver_settings_path: Option<PathBuf>,
+    game_dir: PathBuf,
     dialogs: M3Dialogs,
     presenter: Option<InterfacePresenter>,
     sound: M3MenuSound,
@@ -325,18 +336,52 @@ impl M3Menus {
             mandrake_tag::m3::open_m3_tag_files(game_dir, &tag_files, args.m3_local)
                 .map_err(|e| anyhow::anyhow!("Myth III tags in {}: {e}", game_dir.display()))?,
         );
-        let (session, progress) = open_session_with_archive(
+        let (mut session, progress) = open_session_with_archive(
             game_dir,
             Arc::clone(&archive),
             our_films,
             our_saves,
             progress_path,
         );
-        let net = crate::m3_menu_net::M3MenuNet::new(
+        let saved_metaserver = match net_settings_path.as_deref() {
+            Some(p) if crate::settings::user_net_profile_path().as_deref() == Some(p) => {
+                crate::settings::load_user_m3_metaserver_settings()
+            }
+            Some(p) => crate::settings::load_m3_metaserver_settings(p),
+            None => Ok(MetaserverSettings::default()),
+        }
+        .unwrap_or_else(|err| {
+            tracing::warn!("settings: Myth III metaserver settings were not loaded: {err}");
+            MetaserverSettings::default()
+        });
+        let disk_metaserver_host_override = saved_metaserver.host_override.clone();
+        let cli_metaserver_host = args
+            .metaserver_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let ms_config = crate::m3::metaserver::discover_m3_metaserver_config(
+            &archive,
+            saved_metaserver,
+            cli_metaserver_host.as_deref(),
+        );
+        session.enable_metaserver(ms_config);
+        let metaserver_settings = session.metaserver_settings().cloned().unwrap_or_default();
+        let net_settings = match net_settings_path.as_deref() {
+            Some(p) if crate::settings::user_net_profile_path().as_deref() == Some(p) => {
+                crate::settings::load_user_m3_net_settings().ok()
+            }
+            Some(p) => crate::settings::load_m3_net_settings(p).ok(),
+            None => None,
+        }
+        .unwrap_or_else(crate::settings::net_defaults);
+        let net = crate::m3_menu_net::M3MenuNet::new_with_metaserver_host(
             game_dir.to_path_buf(),
             Arc::clone(&archive),
             true,
-            net_settings_path,
+            net_settings_path.clone(),
+            cli_metaserver_host.clone(),
         );
         let audio = audio.filter(|_| !args.mute);
         let flags = crate::m3_audio::m3_sound_preference_flags(game_dir);
@@ -352,12 +397,26 @@ impl M3Menus {
         let cursor = CursorBitmap::m3_default_from_archive(&archive).map(SoftwareCursor::new);
         let hud_defs = crate::m3_hud::M3HudDialogDefs::from_archive(&archive);
         let sound = M3MenuSound::new(audio, archive, game_dir.to_path_buf(), seed);
-        let dialogs = M3Dialogs::with_resources(dialogs_res).with_menu_filter(menu_filter);
+        let mut dialogs = M3Dialogs::with_resources(dialogs_res).with_menu_filter(menu_filter);
+        dialogs.set_metaserver_settings(Some(metaserver_settings.clone()));
+        dialogs.set_metaserver_host_port(net_settings.port);
+        dialogs
+            .set_metaserver_game_name(crate::m3::metaserver::default_m3_game_name(&net_settings));
         let last_screen = MenuScreenTag::of(&session.screen());
         Ok(Self {
             session,
             progress,
             net,
+            metaserver: crate::metaserver::MetaserverConnection::new(),
+            metaserver_waker_set: false,
+            active_metaserver_game_id: 0,
+            metaserver_user_id: 0,
+            score_reported_for_match: false,
+            metaserver_settings,
+            disk_metaserver_host_override,
+            cli_metaserver_host,
+            metaserver_settings_path: net_settings_path,
+            game_dir: game_dir.to_path_buf(),
             dialogs,
             presenter: None,
             sound,
@@ -403,7 +462,246 @@ impl M3Menus {
     }
 
     pub(crate) fn set_net_waker(&mut self, waker: Option<mandrake_net::transport::Waker>) {
-        self.net.set_waker(waker);
+        if let Some(waker) = waker {
+            if !self.metaserver_waker_set {
+                self.metaserver.set_waker(Some(waker.clone()));
+                self.metaserver_waker_set = true;
+            }
+            self.net.set_waker(Some(waker));
+        } else {
+            self.metaserver.set_waker(None);
+            self.metaserver_waker_set = false;
+            self.net.set_waker(None);
+        }
+    }
+
+    pub fn metaserver_is_active(&self) -> bool {
+        self.metaserver.is_active()
+    }
+
+    pub fn active_metaserver_game_id(&self) -> u32 {
+        self.active_metaserver_game_id
+    }
+
+    pub fn metaserver_user_id(&self) -> u32 {
+        self.metaserver_user_id
+    }
+
+    pub fn metaserver_settings(&self) -> &MetaserverSettings {
+        &self.metaserver_settings
+    }
+
+    pub fn disconnect_metaserver(&mut self) {
+        self.active_metaserver_game_id = 0;
+        self.metaserver_user_id = 0;
+        self.score_reported_for_match = false;
+        let _ = self.metaserver.send_request(MetaserverRequest::Disconnect);
+    }
+
+    pub fn metaserver_step(
+        &mut self,
+        mut game: Option<&mut crate::m3::net::M3NetWindow>,
+    ) -> M3MenuStep {
+        let mut combined = M3MenuStep::default();
+        let incoming = self.metaserver.poll();
+        for event in incoming {
+            match &event {
+                MetaserverSessionEvent::Wire(
+                    mandrake_net::metaserver::client::MetaserverEvent::LoggedIn { user_id, .. }
+                    | mandrake_net::metaserver::client::MetaserverEvent::RoomEntered {
+                        user_id, ..
+                    },
+                ) if *user_id != 0 => {
+                    self.metaserver_user_id = *user_id;
+                }
+                _ => {}
+            }
+            self.session.metaserver_event(event);
+            combined.merge(self.pump_requests_with_game(game.as_deref_mut()));
+        }
+        let now_ms = self.now_ms();
+        self.session
+            .metaserver_action(MetaserverAction::Tick { now_ms });
+        combined.merge(self.pump_requests_with_game(game));
+        self.drain_metaserver_requests();
+        combined
+    }
+
+    pub fn poll_metaserver_in_game(
+        &mut self,
+        game: Option<&mut crate::m3::net::M3NetWindow>,
+    ) -> M3MenuStep {
+        if !self.metaserver.is_active() && self.session.metaserver_screen().is_none() {
+            return M3MenuStep::default();
+        }
+        self.metaserver_step(game)
+    }
+
+    pub fn drain_metaserver_requests(&mut self) {
+        for _ in 0..8 {
+            let requests = self.session.drain_metaserver_requests();
+            if requests.is_empty() {
+                break;
+            }
+            for req in requests {
+                match req {
+                    MetaserverRequest::SwitchPlugin(_) => {}
+                    MetaserverRequest::SaveSettings(mut ms) => {
+                        self.metaserver_settings = ms.clone();
+                        self.dialogs.set_metaserver_settings(Some(ms.clone()));
+                        if self.cli_metaserver_host.is_some()
+                            && ms.host_override == self.cli_metaserver_host
+                        {
+                            ms.host_override = self.disk_metaserver_host_override.clone();
+                        } else {
+                            self.disk_metaserver_host_override = ms.host_override.clone();
+                            self.cli_metaserver_host = None;
+                        }
+                        if let Some(path) = &self.metaserver_settings_path {
+                            let result = if crate::settings::user_net_profile_path().as_deref()
+                                == Some(path.as_path())
+                            {
+                                crate::settings::save_user_m3_metaserver_settings(
+                                    &ms,
+                                    Some(&self.game_dir),
+                                )
+                            } else if crate::settings::is_net_profile_path(path) {
+                                crate::settings::save_m3_metaserver_settings_to_profile(
+                                    path,
+                                    &ms,
+                                    Some(&self.game_dir),
+                                )
+                            } else {
+                                crate::settings::save_m3_metaserver_settings(path, &ms)
+                            };
+                            if let Err(err) = result {
+                                tracing::warn!(
+                                    "settings: Myth III metaserver settings were not saved: {err}"
+                                );
+                            }
+                        }
+                    }
+                    MetaserverRequest::OpenUrl(url) => {
+                        if let Err(err) = crate::metaserver::open_url(&url) {
+                            tracing::warn!("Myth III metaserver: {err}");
+                        }
+                    }
+                    MetaserverRequest::HostProxyConnect(proxy) => {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let host = String::from_utf8_lossy(
+                                mandrake_net::player_data::until_nul(&proxy.host),
+                            )
+                            .trim()
+                            .to_owned();
+                            if !host.is_empty() && proxy.port != 0 {
+                                let allow_private = self.metaserver.allows_private_proxy_connect();
+                                self.net.start_proxy_peer(host, proxy.port, allow_private);
+                            }
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        let _ = proxy;
+                    }
+                    MetaserverRequest::ConfigureGameTransport { .. } => {}
+                    MetaserverRequest::SetRecordingStream(_)
+                    | MetaserverRequest::SendRecordingHeader(_)
+                    | MetaserverRequest::SendRecordingCommand(_)
+                    | MetaserverRequest::SendRecordingEnd { .. } => {}
+                    MetaserverRequest::SendStartGame { game_id } => {
+                        if game_id != 0 {
+                            self.active_metaserver_game_id = game_id;
+                        }
+                        let _ = self
+                            .metaserver
+                            .send_request(MetaserverRequest::SendStartGame { game_id });
+                    }
+                    MetaserverRequest::SendGamePlayerList {
+                        game_id,
+                        player_ids,
+                    } => {
+                        if game_id != 0 {
+                            self.active_metaserver_game_id = game_id;
+                        }
+                        let _ =
+                            self.metaserver
+                                .send_request(MetaserverRequest::SendGamePlayerList {
+                                    game_id,
+                                    player_ids,
+                                });
+                    }
+                    MetaserverRequest::SyncGameRemove => {
+                        self.active_metaserver_game_id = 0;
+                        self.score_reported_for_match = false;
+                        let _ = self
+                            .metaserver
+                            .send_request(MetaserverRequest::SyncGameRemove);
+                    }
+                    MetaserverRequest::Disconnect => {
+                        self.active_metaserver_game_id = 0;
+                        self.metaserver_user_id = 0;
+                        self.score_reported_for_match = false;
+                        let _ = self.metaserver.send_request(MetaserverRequest::Disconnect);
+                    }
+                    other => {
+                        let _ = self.metaserver.send_request(other);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn report_metaserver_game_started(
+        &mut self,
+        sim: &mandrake_m3_sim::M3Sim,
+        net: &crate::m3::net::M3NetWindow,
+    ) {
+        self.score_reported_for_match = false;
+        if self.session.active_game_is_metaserver() && net.play.is_host() {
+            let teams = crate::m3::metaserver::m3_game_player_teams_from_sim(
+                self.active_metaserver_game_id,
+                sim,
+                &net.play.header,
+                &net.play.lobby_players,
+            );
+            self.session
+                .metaserver_event(MetaserverSessionEvent::GamePlayerTeamsReady(teams));
+            self.drain_metaserver_requests();
+        }
+    }
+
+    pub fn report_metaserver_game_score(
+        &mut self,
+        sim: &mandrake_m3_sim::M3Sim,
+        net: &crate::m3::net::M3NetWindow,
+    ) {
+        if self.score_reported_for_match {
+            return;
+        }
+        if self.session.active_game_is_metaserver() && net.play.is_host() {
+            self.score_reported_for_match = true;
+            let dropped = net.play.dropped_slots();
+            let score = crate::m3::metaserver::m3_game_score_from_sim(
+                self.active_metaserver_game_id,
+                self.metaserver_user_id,
+                sim,
+                &net.play.header,
+                &net.play.lobby_players,
+                &dropped,
+            );
+            self.session
+                .metaserver_event(MetaserverSessionEvent::GameScoringReport(Box::new(score)));
+            self.drain_metaserver_requests();
+        }
+    }
+
+    pub fn metaserver_action(&mut self, action: MetaserverAction) -> M3MenuStep {
+        if matches!(&action, MetaserverAction::SetHostOverride(_)) {
+            self.cli_metaserver_host = None;
+        }
+        self.session.metaserver_action(action);
+        let step = self.pump_requests();
+        self.drain_metaserver_requests();
+        step
     }
 
     pub fn reset_dialogs(&mut self) {
@@ -426,12 +724,13 @@ impl M3Menus {
     }
 
     pub(crate) fn is_compact_overlay(&self) -> bool {
-        matches!(
-            self.session.screen(),
-            Screen::Playing {
-                overlay: Some(Overlay::Paused(_) | Overlay::Hints(_) | Overlay::UnitTrading(_)),
-            }
-        )
+        self.session.metaserver_screen().is_none()
+            && matches!(
+                self.session.screen(),
+                Screen::Playing {
+                    overlay: Some(Overlay::Paused(_) | Overlay::Hints(_) | Overlay::UnitTrading(_)),
+                }
+            )
     }
 
     pub(crate) fn is_unit_trading_overlay(&self) -> bool {
@@ -604,7 +903,11 @@ impl M3Menus {
     }
 
     fn update_menu_music(&mut self, now_ms: u64) {
-        let tag = MenuScreenTag::of(&self.session.screen());
+        let tag = if self.session.metaserver_screen().is_some() {
+            MenuScreenTag::SubMenu
+        } else {
+            MenuScreenTag::of(&self.session.screen())
+        };
         if tag != self.last_screen {
             let prev = self.last_screen;
             self.last_screen = tag;
@@ -667,6 +970,9 @@ impl M3Menus {
         &mut self,
         mut game: Option<&mut crate::m3::net::M3NetWindow>,
     ) -> M3MenuStep {
+        #[cfg(target_arch = "wasm32")]
+        self.net
+            .set_bridge_base(self.metaserver.bridge_base().map(str::to_owned));
         let mut step = M3MenuStep::default();
         for _ in 0..16 {
             let requests = self.session.take_requests();
@@ -785,7 +1091,14 @@ impl M3Menus {
                     | Request::Net(_)
                     | Request::NetChatTo(..)
                     | Request::DescribeNetGame(_)) => {
-                        let events = self.net.perform(req, game.as_deref_mut());
+                        if let Request::SaveNetPlayer(ref settings) = req {
+                            self.dialogs.set_metaserver_host_port(settings.port);
+                            self.dialogs.set_metaserver_game_name(
+                                crate::m3::metaserver::default_m3_game_name(settings),
+                            );
+                        }
+                        let on_metaserver = self.session.active_game_is_metaserver();
+                        let events = self.net.perform(req, game.as_deref_mut(), on_metaserver);
                         if !events.is_empty() {
                             followup = true;
                             for event in events {
@@ -864,7 +1177,16 @@ impl M3Menus {
     pub(crate) fn step_with_game(
         &mut self,
         ui: UiScale,
+        game: Option<&mut crate::m3::net::M3NetWindow>,
+    ) -> M3MenuStep {
+        self.step_with_game_and_sim(ui, game, None)
+    }
+
+    pub(crate) fn step_with_game_and_sim(
+        &mut self,
+        ui: UiScale,
         mut game: Option<&mut crate::m3::net::M3NetWindow>,
+        sim: Option<&mandrake_m3_sim::M3Sim>,
     ) -> M3MenuStep {
         if let Some(launch) = self.pending_launch.take() {
             return M3MenuStep {
@@ -876,6 +1198,7 @@ impl M3Menus {
         if game.is_none() {
             self.net.step(&mut self.session);
             let net_step = self.pump_requests_with_game(None);
+            self.drain_metaserver_requests();
             let has_launch = net_step.launch.is_some();
             combined.merge(net_step);
             if has_launch {
@@ -883,6 +1206,14 @@ impl M3Menus {
                 return combined;
             }
         }
+        let meta_step = self.metaserver_step(game.as_deref_mut());
+        let meta_has_launch = meta_step.launch.is_some();
+        combined.merge(meta_step);
+        if meta_has_launch {
+            self.sound.stop();
+            return combined;
+        }
+        self.dialogs.set_metaserver_host_port(self.net.host_port());
         let now_ms = self.now_ms();
         self.sound.update(now_ms);
         self.update_menu_music(now_ms);
@@ -920,15 +1251,46 @@ impl M3Menus {
             ctrl_held: self.modifiers.control_key(),
             sound_busy: self.sound.busy(),
         };
-        let out = self.dialogs.frame(&self.session.screen(), &input);
+        let out = {
+            let screen = self.session.screen();
+            let metaserver_screen = self.session.metaserver_screen();
+            self.dialogs
+                .frame_with_metaserver(&screen, metaserver_screen.as_ref(), &input)
+        };
         for cue in out.sounds {
             self.sound.cue(cue, now_ms);
         }
+        for url in out.clicked_urls {
+            if let Err(err) = crate::metaserver::open_url(&url) {
+                tracing::warn!("Myth III metaserver: {err}");
+            }
+        }
+        for action in out.metaserver_actions {
+            if matches!(&action, MetaserverAction::SetHostOverride(_)) {
+                self.cli_metaserver_host = None;
+            }
+            self.session.metaserver_action(action);
+            let step = self.pump_requests_with_game(game.as_deref_mut());
+            self.drain_metaserver_requests();
+            let has_launch = step.launch.is_some();
+            combined.merge(step);
+            if has_launch {
+                self.sound.stop();
+                return combined;
+            }
+        }
+        self.drain_metaserver_requests();
 
         for action in out.actions {
+            if action == Action::QuitToMenu
+                && let (Some(sim), Some(net)) = (sim, game.as_deref())
+            {
+                self.report_metaserver_game_score(sim, net);
+            }
             self.play_action_sfx(&action);
             self.session.act(action);
             let step = self.pump_requests_with_game(game.as_deref_mut());
+            self.drain_metaserver_requests();
             let has_launch = step.launch.is_some();
             combined.merge(step);
             if has_launch {
@@ -936,6 +1298,7 @@ impl M3Menus {
                 break;
             }
         }
+        self.drain_metaserver_requests();
         self.update_menu_music(now_ms);
         combined
     }
@@ -1002,7 +1365,9 @@ impl M3Menus {
 
     pub(crate) fn notify_loaded(&mut self) -> M3MenuStep {
         self.session.game_event(GameEvent::Loaded);
-        self.pump_requests()
+        let step = self.pump_requests();
+        self.drain_metaserver_requests();
+        step
     }
 
     pub(crate) fn notify_load_failed(&mut self, err: String) -> M3MenuStep {
@@ -1011,6 +1376,7 @@ impl M3Menus {
         let message = err.clone();
         self.session.game_event(GameEvent::LoadFailed(err));
         let step = self.pump_requests();
+        self.drain_metaserver_requests();
         #[cfg(not(target_arch = "wasm32"))]
         if self.allow_native_dialogs {
             crate::folder_picker::show_error_dialog("Failed to load level", &message);
@@ -1027,7 +1393,9 @@ impl M3Menus {
             report,
             veterans: veterans.into_iter().map(Into::into).collect(),
         });
-        self.pump_requests()
+        let step = self.pump_requests();
+        self.drain_metaserver_requests();
+        step
     }
 
     pub(crate) fn open_pause(&mut self) -> M3MenuStep {
@@ -1067,7 +1435,9 @@ impl M3Menus {
 
     pub fn act(&mut self, action: Action) -> M3MenuStep {
         self.session.act(action);
-        self.pump_requests()
+        let step = self.pump_requests();
+        self.drain_metaserver_requests();
+        step
     }
 
     pub fn push_ui_event(&mut self, event: UiEvent) {

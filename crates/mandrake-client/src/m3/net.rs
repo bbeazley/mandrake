@@ -11,6 +11,7 @@ use mandrake_net::game_description::{GameDescription, PluginList};
 #[cfg(not(target_arch = "wasm32"))]
 use mandrake_net::game_kind::GameKind;
 use mandrake_net::lobby::BarrierKind;
+use mandrake_net::player_data::PlayerData;
 use mandrake_rec::m3::{
     M3_WIRE_ATTACK_LOCATION, M3_WIRE_GENERAL, M3_WIRE_MOVEMENT, M3_WIRE_OBJECT_ACTIVATION,
     M3_WIRE_PICK_UP, M3_WIRE_RENAME, M3_WIRE_ROTATION, M3_WIRE_TARGET, M3MonsterInitializer,
@@ -256,6 +257,7 @@ pub struct M3NetPlay {
     core: NetLoop,
     pub net: NetGame,
     pub header: M3RecordingHeader,
+    pub lobby_players: Vec<PlayerData>,
     pub local_id: u8,
     dropped: Vec<i32>,
     forward: bool,
@@ -297,14 +299,15 @@ impl M3NetPlay {
         let parsed = {
             let j = core.endpoint.joiner();
             let local_id = j.local_id().unwrap_or(0);
+            let lobby_players: Vec<PlayerData> = j.players().into_iter().map(|p| p.data).collect();
             match j.m3_new_game() {
-                Some(Ok(header)) => Ok((local_id, header)),
+                Some(Ok(header)) => Ok((local_id, lobby_players, header)),
                 other => Err(anyhow::anyhow!(
                     "m3 net: no Myth III new-game data at the start: {other:?}"
                 )),
             }
         };
-        let (local_id, mut header) = match parsed {
+        let (local_id, lobby_players, mut header) = match parsed {
             Ok(v) => v,
             Err(err) => return Err((Box::new(core), err)),
         };
@@ -314,6 +317,7 @@ impl M3NetPlay {
             core,
             net: NetGame::new(i16::from(local_id), sync_counter),
             header,
+            lobby_players,
             local_id,
             dropped: Vec::new(),
             forward: false,
@@ -511,14 +515,26 @@ impl M3NetPlay {
         out
     }
 
+    pub fn dropped_slots(&self) -> Vec<usize> {
+        self.header
+            .players
+            .iter()
+            .filter(|p| self.dropped.contains(&p.net_id))
+            .map(|p| p.slot)
+            .collect()
+    }
+
     pub fn next_map(&mut self) -> anyhow::Result<()> {
-        let mut header = match self.core.endpoint.joiner().m3_new_game() {
+        let j = self.core.endpoint.joiner();
+        let lobby_players: Vec<PlayerData> = j.players().into_iter().map(|p| p.data).collect();
+        let mut header = match j.m3_new_game() {
             Some(Ok(h)) => h,
             other => anyhow::bail!("m3 net: no Myth III new-game data for next map: {other:?}"),
         };
         trim_dropped(&mut header, &self.dropped);
         apply_carried_veterans(&mut header, &self.survivors);
         self.header = header;
+        self.lobby_players = lobby_players;
         self.dropped.clear();
         self.barrier_waiting = None;
         self.core.begin_map();
@@ -1020,6 +1036,7 @@ mod oos_reset_tests {
         let play = M3NetPlay {
             core,
             net: NetGame::new(0, 0),
+            lobby_players: Vec::new(),
             header: M3RecordingHeader {
                 name: String::new(),
                 tag_type: M3RecordingHeader::TAG_TYPE,
