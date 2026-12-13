@@ -615,6 +615,10 @@ fn room_chat_whispers_dot_commands_gag_buddy_order_find_info_and_url() {
         player_id: 404,
         room_id: 2,
     });
+    assert!(matches!(
+        session.metaserver_screen(),
+        Some(MetaserverScreen::Room(r)) if r.pending_room_id == Some(2)
+    ));
     let reqs = session.drain_metaserver_requests();
     assert!(reqs.contains(&MetaserverRequest::SendChangeRoom(2)));
     assert!(
@@ -1717,4 +1721,110 @@ fn unranked_caste_icon_decodes_negative_one_and_sorts_below_ranked_players() {
         })
         .expect("NetRequest::Host emitted");
     assert_eq!(host_req.appearance.rank, -1);
+}
+
+#[test]
+fn switch_room_stays_in_room_clears_state_and_handles_errors() {
+    let mut session = new_myth2_session(0xabcd, Vec::new());
+    login_to_room(&mut session, 101, 0, 1, 5);
+
+    session.metaserver_wire_event(MetaserverEvent::PlayerList(vec![make_player_entry(
+        101,
+        b"Alric",
+        5,
+        0,
+        verb::ADD,
+    )]));
+    let mut desc = host_description(&Text(b"Room 1 Game".to_vec()), &Text::default(), 0xabcd);
+    desc.parameters.field_28 = 1;
+    session.metaserver_wire_event(MetaserverEvent::GameList(vec![make_game_entry(
+        77,
+        [10, 0, 0, 1],
+        3453,
+        1,
+        &desc,
+        verb::ADD as u8,
+    )]));
+    session.metaserver_wire_event(MetaserverEvent::Motd(b"Welcome to room 1".to_vec()));
+    let _ = session.drain_metaserver_requests();
+
+    session.metaserver_action(MetaserverAction::SwitchRoom(2));
+    let Some(MetaserverScreen::Room(room)) = session.metaserver_screen() else {
+        panic!("switching rooms must keep MetaserverScreen::Room active");
+    };
+    assert_eq!(room.active_room_id, Some(1));
+    assert_eq!(room.pending_room_id, Some(2));
+    assert_eq!(room.display_room_id(), Some(2));
+    assert!(room.players.is_empty());
+    assert!(room.games.is_empty());
+    assert!(room.chat.is_empty());
+    assert!(room.motd.is_none());
+
+    let reqs = session.drain_metaserver_requests();
+    assert!(reqs.contains(&MetaserverRequest::SendChangeRoom(2)));
+    assert!(
+        reqs.iter()
+            .any(|r| matches!(r, MetaserverRequest::ConnectRoom(t) if t.room_id == 2))
+    );
+
+    session.metaserver_action(MetaserverAction::SendChat(Text(
+        b"Should wait for RoomEntered".to_vec(),
+    )));
+    session.metaserver_action(MetaserverAction::HostGame {
+        name: Text(b"Too Early".to_vec()),
+        password: Text::default(),
+        port: 3453,
+        autohost: false,
+    });
+    assert!(session.drain_metaserver_requests().is_empty());
+    assert!(!session.active_game_is_metaserver());
+
+    session.metaserver_wire_event(MetaserverEvent::RoomEntered {
+        room_id: 2,
+        user_id: 101,
+        max_players_per_room: 50,
+    });
+    let _ = session.drain_metaserver_requests();
+    let Some(MetaserverScreen::Room(room)) = session.metaserver_screen() else {
+        panic!("expected room 2");
+    };
+    assert_eq!(room.active_room_id, Some(2));
+    assert_eq!(room.pending_room_id, None);
+    assert_eq!(room.display_room_id(), Some(2));
+
+    session.metaserver_action(MetaserverAction::SwitchRoom(1));
+    let _ = session.drain_metaserver_requests();
+    assert!(matches!(
+        session.metaserver_screen(),
+        Some(MetaserverScreen::Room(r)) if r.pending_room_id == Some(1)
+    ));
+    session.metaserver_wire_event(MetaserverEvent::ServerMessage {
+        code: message_code::ROOM_FULL,
+        text: b"Room 1 is full.".to_vec(),
+    });
+    assert!(matches!(
+        session.metaserver_screen(),
+        Some(MetaserverScreen::Error(Some(r), e))
+            if r.active_room_id == Some(2)
+                && r.pending_room_id.is_none()
+                && r.display_room_id() == Some(2)
+                && e.return_to == ErrorReturn::Room
+                && e.code == Some(message_code::ROOM_FULL)
+    ));
+    session.metaserver_action(MetaserverAction::DismissError);
+    assert!(matches!(
+        session.metaserver_screen(),
+        Some(MetaserverScreen::Room(r)) if r.active_room_id == Some(2) && r.pending_room_id.is_none()
+    ));
+
+    session.metaserver_action(MetaserverAction::SwitchRoom(1));
+    let _ = session.drain_metaserver_requests();
+    session.metaserver_event(MetaserverSessionEvent::TransportError {
+        message: Text(b"Connection reset.".to_vec()),
+        fatal: true,
+    });
+    assert!(matches!(
+        session.metaserver_screen(),
+        Some(MetaserverScreen::Error(None, e)) if e.return_to == ErrorReturn::MainMenu
+    ));
 }

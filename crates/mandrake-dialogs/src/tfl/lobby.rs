@@ -76,6 +76,7 @@ fn row_of(p: &PlayerData) -> PlayerRow {
         is_buddy: false,
         is_gagged: false,
         is_admin_watermark: false,
+        dimmed: false,
     }
 }
 

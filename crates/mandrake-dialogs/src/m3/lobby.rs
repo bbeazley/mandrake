@@ -129,6 +129,7 @@ fn build_player_rows(lobby: &LobbyScreen<'_>, show_ready: bool) -> Vec<PlayerRow
             is_buddy: false,
             is_gagged: false,
             is_admin_watermark: false,
+            dimmed: false,
         };
         if p.team != -1 && p.team == p.net_id {
             rows.push(PlayerRow {

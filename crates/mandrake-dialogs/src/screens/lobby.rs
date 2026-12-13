@@ -218,10 +218,12 @@ pub(super) fn row_of(p: &PlayerData) -> PlayerRow {
         heading: false,
         right: right_column(p, Some(u16::MAX)),
         right_under_bar: false,
-        rank_icon: None,
+        rank_icon: (p.metaserver != 0 && p.appearance.rank >= 0)
+            .then_some(p.appearance.rank as u16),
         is_buddy: false,
         is_gagged: false,
         is_admin_watermark: false,
+        dimmed: false,
     }
 }
 

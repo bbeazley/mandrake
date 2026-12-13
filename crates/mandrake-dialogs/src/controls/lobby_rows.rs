@@ -45,6 +45,7 @@ pub struct PlayerRow {
     pub is_buddy: bool,
     pub is_gagged: bool,
     pub is_admin_watermark: bool,
+    pub dimmed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +69,12 @@ fn clip_to(r: Rect, clip: Rect) -> Rect {
         r.bottom.min(clip.bottom),
         r.right.min(clip.right),
     )
+}
+
+fn rank_badge_pos(bar: Rect, width: i32, height: i32, origin: (i16, i16)) -> (i32, i32) {
+    let x = bar.right - width - 2 + (width / 2 - i32::from(origin.0));
+    let y = bar.top + (bar.bottom - bar.top) / 2 - height / 2 + (height / 2 - i32::from(origin.1));
+    (x, y)
 }
 
 fn rank_badge_frame(rank: u16, count: i32) -> Option<i32> {
@@ -120,7 +127,8 @@ pub fn draw_player(
         area.left + indent + ICON_WIDTH,
     );
     let bar = Rect::new(area.top, icon.right + 2, area.bottom, area.right);
-    let (bar_transparency, text_transparency) = if enabled {
+    let effective_enabled = enabled && !row.dimmed;
+    let (bar_transparency, text_transparency) = if effective_enabled {
         (0x4000, 0)
     } else {
         (0xc000, 0x8000)
@@ -142,22 +150,35 @@ pub fn draw_player(
             text_transparency,
         );
     }
-    let text = |bitmap: &mut Bitmap32, s: &[u8], flags: u32| {
+    let rank_draw = if let (Some(rank), Some(nepi)) = (row.rank_icon, art.nepi) {
+        let count = nepi.frames(RANK_SEQUENCE) * nepi.views(RANK_SEQUENCE).max(1);
+        rank_badge_frame(rank, count)
+            .and_then(|frame| nepi.bitmap(RANK_SEQUENCE, -1, frame))
+            .map(|(badge, inst)| {
+                let (x, y) = rank_badge_pos(bar, badge.width, badge.height, inst.origin);
+                (nepi, badge, x, y)
+            })
+    } else {
+        None
+    };
+    let mut right_edge = bar.right;
+    if let Some((_, _, x, _)) = rank_draw {
+        right_edge = (x - 2).min(right_edge).max(bar.left);
+    }
+    if row.right_under_bar && !row.right.is_empty() {
+        let under_rect = Rect::new(bar.top, bar.left, bar.bottom, right_edge);
         font::draw_string(
             bitmap,
-            bar,
+            under_rect,
             TextClip::Rect(clip),
             art.family,
             font::STYLE_PLAIN,
-            s,
+            &row.right,
             WHITE,
-            flags,
+            RIGHT_FLAGS,
             text_transparency,
             art.locale,
         );
-    };
-    if row.right_under_bar && !row.right.is_empty() {
-        text(bitmap, &row.right, RIGHT_FLAGS);
     }
     let fill = if row.in_team {
         row.colors[1]
@@ -204,27 +225,6 @@ pub fn draw_player(
             text_transparency,
         );
     }
-    let mut name_left = bar.left;
-    let mut name_right = bar.right;
-    if let (Some(rank), Some(nepi)) = (row.rank_icon, art.nepi) {
-        let count = nepi.frames(RANK_SEQUENCE) * nepi.views(RANK_SEQUENCE).max(1);
-        if let Some(frame) = rank_badge_frame(rank, count)
-            && let Some((badge, _)) = nepi.bitmap(RANK_SEQUENCE, -1, frame)
-        {
-            let bx = bar.left + 2;
-            let by = bar.top + (bar.height() - badge.height) / 2;
-            copy_bitmap(
-                bitmap,
-                badge,
-                nepi.palette(),
-                bx,
-                by,
-                clip_to(bar, clip),
-                text_transparency,
-            );
-            name_left = bar.left + badge.width + 4;
-        }
-    }
     if let (Some(nepi), Some(palette)) = (art.nepi, &palette) {
         let badge_count = nepi.frames(READY_SEQUENCE) * nepi.views(READY_SEQUENCE).max(1);
         if row.is_gagged && GAG_FRAME < badge_count {
@@ -244,9 +244,9 @@ pub fn draw_player(
         if row.is_buddy && BUDDY_FRAME < badge_count {
             let buddy_box = Rect::new(
                 bar.top,
-                (name_right - 18).max(name_left),
+                (right_edge - 18).max(bar.left),
                 bar.bottom,
-                name_right,
+                right_edge,
             );
             draw_bitmap_from_sequence_shaded(
                 bitmap,
@@ -260,7 +260,7 @@ pub fn draw_player(
                 0,
                 text_transparency,
             );
-            name_right = buddy_box.left;
+            right_edge = buddy_box.left;
         }
     }
     let name_trans = if row.is_gagged {
@@ -268,7 +268,7 @@ pub fn draw_player(
     } else {
         text_transparency
     };
-    let name_rect = Rect::new(bar.top, name_left, bar.bottom, name_right);
+    let name_rect = Rect::new(bar.top, bar.left, bar.bottom, right_edge);
     font::draw_string(
         bitmap,
         name_rect,
@@ -281,8 +281,19 @@ pub fn draw_player(
         name_trans,
         art.locale,
     );
+    if let Some((nepi, badge, x, y)) = rank_draw {
+        copy_bitmap(
+            bitmap,
+            badge,
+            nepi.palette(),
+            x,
+            y,
+            clip_to(bar, clip),
+            text_transparency,
+        );
+    }
     if !row.right_under_bar && !row.right.is_empty() {
-        let right_rect = Rect::new(bar.top, name_left, bar.bottom, name_right);
+        let right_rect = Rect::new(bar.top, bar.left, bar.bottom, right_edge);
         font::draw_string(
             bitmap,
             right_rect,
@@ -435,5 +446,14 @@ mod tests {
         assert_eq!(rank_badge_frame(16, 16), Some(0));
         assert_eq!(rank_badge_frame(19, 16), Some(3));
         assert_eq!(rank_badge_frame(799, 16), Some(799 % 16));
+    }
+
+    #[test]
+    fn rank_badge_is_right_aligned_inside_bar() {
+        let bar = Rect::new(10, 30, 27, 200);
+        let (x, y) = rank_badge_pos(bar, 14, 15, (7, 7));
+        assert_eq!(x, 200 - 14 - 2);
+        assert_eq!(y, 10 + 17 / 2 - 7);
+        assert!(x > (bar.left + bar.right) / 2);
     }
 }

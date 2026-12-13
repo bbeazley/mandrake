@@ -376,6 +376,7 @@ pub struct MetaserverRoom {
     pub is_guest: bool,
     pub connected: bool,
     pub active_room_id: Option<i16>,
+    pub pending_room_id: Option<i16>,
     pub max_players_per_room: u16,
     pub rooms: Vec<RoomEntry>,
     pub rooms_rev: u64,
@@ -406,6 +407,13 @@ impl MetaserverRoom {
     pub fn active_room(&self) -> Option<&RoomEntry> {
         let id = self.active_room_id?;
         self.rooms.iter().find(|r| r.info.room_id == id)
+    }
+
+    pub const fn display_room_id(&self) -> Option<i16> {
+        match self.pending_room_id {
+            Some(id) => Some(id),
+            None => self.active_room_id,
+        }
     }
 
     pub fn supports_recording_stream(&self) -> bool {
@@ -1245,13 +1253,13 @@ impl MetaserverSession {
                 SessionBridge::None
             }
             MetaserverAction::SendChat(text) => {
-                if matches!(self.ui, MetaserverUi::Room) {
+                if matches!(self.ui, MetaserverUi::Room) && self.room.pending_room_id.is_none() {
                     self.send_room_chat(text, appearance);
                 }
                 SessionBridge::None
             }
             MetaserverAction::SendWhisper { target_id, text } => {
-                if matches!(self.ui, MetaserverUi::Room) {
+                if matches!(self.ui, MetaserverUi::Room) && self.room.pending_room_id.is_none() {
                     self.send_whisper(target_id, text, appearance);
                 }
                 SessionBridge::None
@@ -1295,6 +1303,7 @@ impl MetaserverSession {
                 autohost,
             } => {
                 if matches!(self.ui, MetaserverUi::Room)
+                    && self.room.pending_room_id.is_none()
                     && let Some(room_id) = self.room.active_room_id
                 {
                     return self.begin_host(game_kind, name, password, port, room_id, autohost);
@@ -1489,6 +1498,7 @@ impl MetaserverSession {
             ),
             MetaserverSessionEvent::TransportError { message, fatal } => {
                 self.pending_join = None;
+                self.room.pending_room_id = None;
                 if self.active_game.is_some() {
                     self.room.connected = false;
                     self.connection_lost_in_game = true;
@@ -1953,6 +1963,7 @@ impl MetaserverSession {
         self.connection_lost_in_game = false;
         self.room.connected = false;
         self.room.active_room_id = None;
+        self.room.pending_room_id = None;
         self.room.rooms_rev = self.room.rooms_rev.wrapping_add(1);
         self.room.players.clear();
         self.room.players_rev = self.room.players_rev.wrapping_add(1);
@@ -1964,7 +1975,7 @@ impl MetaserverSession {
     }
 
     fn switch_room(&mut self, room_id: i16) {
-        if self.room.active_room_id == Some(room_id) {
+        if self.room.display_room_id() == Some(room_id) {
             return;
         }
         let Some(entry) = self
@@ -1974,6 +1985,7 @@ impl MetaserverSession {
             .find(|r| r.info.room_id == room_id)
             .cloned()
         else {
+            self.room.rooms_rev = self.room.rooms_rev.wrapping_add(1);
             self.ui = MetaserverUi::Error(MetaserverError {
                 message: Text(b"Requested room does not exist.".to_vec()),
                 code: None,
@@ -1983,6 +1995,7 @@ impl MetaserverSession {
         };
         if entry.is_locked {
             self.pending_join = None;
+            self.room.rooms_rev = self.room.rooms_rev.wrapping_add(1);
             self.ui = MetaserverUi::Error(MetaserverError {
                 message: Text(b"That room is locked.".to_vec()),
                 code: None,
@@ -1992,6 +2005,7 @@ impl MetaserverSession {
         }
         if entry.is_full {
             self.pending_join = None;
+            self.room.rooms_rev = self.room.rooms_rev.wrapping_add(1);
             self.ui = MetaserverUi::Error(MetaserverError {
                 message: Text(b"That room is full.".to_vec()),
                 code: Some(message_code::ROOM_FULL),
@@ -2006,6 +2020,8 @@ impl MetaserverSession {
             room_type: entry.info.room_type,
             room_flags: entry.info.room_flags,
         };
+        self.room.pending_room_id = Some(room_id);
+        self.room.rooms_rev = self.room.rooms_rev.wrapping_add(1);
         self.room.players.clear();
         self.room.players_rev = self.room.players_rev.wrapping_add(1);
         self.room.games.clear();
@@ -2013,12 +2029,8 @@ impl MetaserverSession {
         self.room.selected_player = None;
         self.room.selected_game = None;
         self.room.motd = None;
-        self.ui = MetaserverUi::Connecting(MetaserverConnecting {
-            stage: ConnectStage::SwitchingRoom { room_id },
-            message: Text(b"Switching rooms...".to_vec()),
-            host: target.host.clone(),
-            port: target.port,
-        });
+        self.room.clear_chat();
+        self.ui = MetaserverUi::Room;
         self.requests
             .push(MetaserverRequest::SendChangeRoom(room_id));
         self.requests.push(MetaserverRequest::ConnectRoom(target));
@@ -2337,6 +2349,7 @@ impl MetaserverSession {
                 }
                 self.room.max_players_per_room = max_players_per_room;
                 self.room.active_room_id = Some(room_id);
+                self.room.pending_room_id = None;
                 self.room.connected = true;
                 self.config.settings.last_room = Some(room_id);
                 self.requests.push(MetaserverRequest::SaveSettings(
@@ -2508,6 +2521,7 @@ impl MetaserverSession {
             MetaserverEvent::ProtocolError(err) => {
                 let message = Text(format!("Metaserver protocol error: {err}").into_bytes());
                 self.pending_join = None;
+                self.room.pending_room_id = None;
                 if self.active_game.is_some() {
                     self.room.connected = false;
                     self.connection_lost_in_game = true;
@@ -2523,6 +2537,7 @@ impl MetaserverSession {
             }
             MetaserverEvent::Disconnected => {
                 self.pending_join = None;
+                self.room.pending_room_id = None;
                 self.room.connected = false;
                 if self.active_game.is_some() {
                     self.connection_lost_in_game = true;
@@ -2578,7 +2593,9 @@ impl MetaserverSession {
             }
             message_code::ROOM_FULL => {
                 self.pending_join = None;
+                self.room.pending_room_id = None;
                 let return_to = if self.room.connected {
+                    self.room.rooms_rev = self.room.rooms_rev.wrapping_add(1);
                     ErrorReturn::Room
                 } else {
                     self.requests.push(MetaserverRequest::Disconnect);
