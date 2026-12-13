@@ -11,8 +11,10 @@
 // Usage (scripts/web/client.js):
 //   const audio = await M2WebAudio.attach(game, { workletUrl: "./mandrake-audio-worklet.js" });
 
-const BLOCK_FRAMES = 128;
-const TARGET_AHEAD_FRAMES = 2048; // ~46 ms at 44.1 kHz of audio queued in the worklet
+const CHUNK_FRAMES = 512;
+const TARGET_AHEAD_FRAMES = 2560; // ~53 ms at 48 kHz of audio queued in the worklet
+const PUMP_INTERVAL_MS = 20;
+const MAX_FREE_BLOCKS = 16;
 
 export class M2WebAudio {
   constructor(client, context, mode) {
@@ -22,6 +24,7 @@ export class M2WebAudio {
     this.node = null;
     this.timer = null;
     this.queuedFrames = 0;
+    this.freeBlocks = [];
     this.removeUnlock = null;
     this.unlocked = context.state === "running";
   }
@@ -57,23 +60,34 @@ export class M2WebAudio {
       numberOfOutputs: 1,
       outputChannelCount: [2],
     });
+    const chunkBytes = CHUNK_FRAMES * 2 * Float32Array.BYTES_PER_ELEMENT;
     node.port.onmessage = (ev) => {
-      // The worklet reports how many frames it has consumed.
-      this.queuedFrames = Math.max(0, this.queuedFrames - ev.data.consumed);
+      const data = ev.data;
+      if (data instanceof Float32Array) {
+        this.queuedFrames = Math.max(0, this.queuedFrames - (data.length >>> 1));
+        if (data.byteLength === chunkBytes && this.freeBlocks.length < MAX_FREE_BLOCKS) {
+          this.freeBlocks.push(data);
+        }
+      } else if (data && typeof data.consumed === "number") {
+        this.queuedFrames = Math.max(0, this.queuedFrames - data.consumed);
+      }
     };
     node.connect(this.context.destination);
     this.node = node;
-    // Top the worklet's ring up from the main thread (where the WASM mixer lives).
-    this.timer = setInterval(() => this.pump(), 10);
+    this.timer = setInterval(() => this.pump(), PUMP_INTERVAL_MS);
   }
 
   pump() {
-    if (this.context.state !== "running") return;
+    if (!this.node || this.context.state !== "running") return;
+    const samples = CHUNK_FRAMES * 2;
     while (this.queuedFrames < TARGET_AHEAD_FRAMES) {
-      const block = new Float32Array(BLOCK_FRAMES * 2);
+      let block = this.freeBlocks.pop();
+      if (!block || block.byteLength === 0 || block.length !== samples) {
+        block = new Float32Array(samples);
+      }
       this.client.mix_audio(block);
       this.node.port.postMessage(block, [block.buffer]);
-      this.queuedFrames += BLOCK_FRAMES;
+      this.queuedFrames += CHUNK_FRAMES;
     }
   }
 
@@ -123,8 +137,17 @@ export class M2WebAudio {
 
   close() {
     if (this.removeUnlock) this.removeUnlock();
-    if (this.timer) clearInterval(this.timer);
-    if (this.node) this.node.disconnect();
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (this.node) {
+      if (this.node.port) this.node.port.onmessage = null;
+      this.node.disconnect();
+      this.node = null;
+    }
+    this.freeBlocks.length = 0;
+    this.queuedFrames = 0;
     return this.context.close();
   }
 }

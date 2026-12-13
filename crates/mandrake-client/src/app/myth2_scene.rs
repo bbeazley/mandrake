@@ -167,6 +167,9 @@ impl Myth2Scene {
         } else if let Some(report) = map_over {
             if self.menu.is_some() {
                 self.map_over(host, report, event_loop);
+                if let Some(window) = host.window() {
+                    window.request_redraw();
+                }
             } else {
                 host.quit(self, event_loop);
             }

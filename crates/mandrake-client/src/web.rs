@@ -145,6 +145,13 @@ pub fn report_context_json() -> String {
 }
 
 pub fn last_recording_bytes() -> Option<Vec<u8>> {
+    if let Some(bytes) = crate::crash_report::snapshot_web_live_recording_bytes()
+        && !bytes.is_empty()
+        && bytes.len() <= MAX_FILM_BYTES
+        && validate_film_bytes("myth2", &bytes).is_ok()
+    {
+        return Some(bytes);
+    }
     let mut candidates: Vec<PathBuf> = Vec::with_capacity(5);
     if let Some(path) = crate::crash_report::last_recording_path() {
         candidates.push(path);

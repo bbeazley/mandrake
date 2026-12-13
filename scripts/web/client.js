@@ -516,6 +516,7 @@ async function run(files, picked, words0) {
   canvas.focus();
 }
 
+const traceAudio = devGame || params.has('post-log');
 let audioPeak = 0;
 let audioMixed = 0;
 async function startAudio() {
@@ -523,7 +524,7 @@ async function startAudio() {
   const game = {
     set_audio_sample_rate: (rate) => set_audio_rate(rate),
     mix_audio: (block) => {
-      if (mix_audio(block)) {
+      if (mix_audio(block) && traceAudio) {
         audioMixed += block.length / 2;
         for (const v of block) audioPeak = Math.max(audioPeak, Math.abs(v));
       }

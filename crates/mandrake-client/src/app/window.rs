@@ -1,7 +1,7 @@
 use crate::app::ClientApp;
 use crate::app::frame_budget::{BudgetOptions, FrameBudget};
 use crate::app::myth2_scene::Myth2Scene;
-use crate::app::shell::{Shell, ShellHost};
+use crate::app::shell::{Shell, ShellHost, idle_control_flow};
 use crate::app::shell_game::MapRun;
 use crate::app::sound::{load_map_sound, play_debug_sound};
 use crate::args::Args;
@@ -21,11 +21,11 @@ use crate::{settings, ui_scale};
 use mandrake_rec::header::MonsterInitializer;
 use tracing::{debug, info, warn};
 use winit::dpi::PhysicalSize;
-use winit::event_loop::{ControlFlow, EventLoop};
+use winit::event_loop::EventLoop;
 
 pub(crate) fn run_window(args: Args, start: Startup) -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(idle_control_flow());
     let mut host = ShellHost::new(args);
     let mut game = Myth2Scene::new();
     game.start_map(&mut host, start, MapRun::Direct);
@@ -39,7 +39,7 @@ pub(crate) fn run_network_window(
     net: crate::net_game::NetPlay,
 ) -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(idle_control_flow());
     let own_pause = crate::app::shell_menu::OwnPauseDialog::new(&args)
         .inspect_err(|e| warn!("the pause dialog won't open: {e:#}"))
         .ok();
