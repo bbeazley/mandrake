@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5,24 +6,29 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use mandrake_m3_sim::scoring::{M3PlayerRuntime, M3TeamRuntime, M3TeamScoreSnapshot};
+use mandrake_m3_sim::{M3GameOutcomeKind, M3Sim, TeamCombatStats};
 use mandrake_net::endpoint::Endpoint;
 use mandrake_net::game_description::GameDescription;
+use mandrake_net::game_kind::GameKind;
 pub use mandrake_net::is_private_or_special_ip;
 use mandrake_net::metaserver::client::{
     ClientPhase, LoginConfig, MetaserverClient, MetaserverEvent,
 };
 use mandrake_net::metaserver::wire::{
-    GameListEntry, GamePlayerTeams, GameScorePacket, HostProxyConnect, MetaserverGameBlob,
-    MetaserverPlayerData, message_code, player_mode, verb,
+    GAME_SCORE_TEAMS, GameListEntry, GamePlayerTeamEntry, GamePlayerTeams, GameScorePacket,
+    GameScorePlayer, GameScoreTeam, HostProxyConnect, MetaserverGameBlob, MetaserverPlayerData,
+    message_code, player_mode, verb,
 };
-use mandrake_net::player_data::until_nul;
+use mandrake_net::player_data::{APPEARANCE_SIZE, Appearance, PlayerData, until_nul};
 use mandrake_net::transport::{CONNECT_TIMEOUT, Connection};
 use mandrake_rec::CommandPacket;
 use mandrake_rec::header::MonsterInitializer;
+use mandrake_rec::m3::{M3PlayerInfo, M3RecordingHeader};
 use mandrake_rec::writer::NewGameData;
 use mandrake_session::metaserver_scoring::{
     GameScoreSnapshot, ScorePlayerSnapshot, ScoreTeamRankingSnapshot, build_game_player_teams,
-    build_game_score_packet,
+    build_game_score_packet, resolve_player_metaserver_id,
 };
 pub use mandrake_session::metaserver_scoring::{
     MetaserverRecordingStream, RECORDING_COMMAND_CHUNK_SIZE, RECORDING_HEADER_CHUNK_SIZE,
@@ -54,7 +60,24 @@ pub fn build_hosted_game_blob(
     locked: bool,
     in_progress: bool,
 ) -> MetaserverGameBlob {
-    let mut blob = MetaserverGameBlob::from_game_description(description, room_id);
+    build_hosted_game_blob_for_kind(
+        description,
+        room_id,
+        locked,
+        in_progress,
+        GameKind::of(description),
+    )
+}
+
+pub fn build_hosted_game_blob_for_kind(
+    description: &GameDescription,
+    room_id: i16,
+    locked: bool,
+    in_progress: bool,
+    game_kind: GameKind,
+) -> MetaserverGameBlob {
+    let mut blob =
+        MetaserverGameBlob::from_game_description_for_kind(description, room_id, game_kind);
     if locked {
         blob.flags |= GAME_FLAG_CLOSED;
     } else {
@@ -166,6 +189,282 @@ pub fn game_score_from_sim(
     build_game_score_packet(game_id, &snapshot, game, host_user_id)
 }
 
+struct M3ScorePlayer {
+    slot: usize,
+    net_id: i32,
+    team: i16,
+    is_observer: bool,
+    is_computer: bool,
+    dropped: bool,
+}
+
+fn m3_score_players(
+    runtime_players: &[M3PlayerRuntime],
+    header_players: &[M3PlayerInfo],
+) -> Vec<M3ScorePlayer> {
+    if !runtime_players.is_empty() {
+        runtime_players
+            .iter()
+            .map(|p| M3ScorePlayer {
+                slot: p.slot,
+                net_id: p.net_id,
+                team: p.team,
+                is_observer: p.is_observer,
+                is_computer: p.is_computer,
+                dropped: p.dropped,
+            })
+            .collect()
+    } else {
+        header_players
+            .iter()
+            .map(|p| M3ScorePlayer {
+                slot: p.slot,
+                net_id: p.net_id,
+                team: p.team,
+                is_observer: p.is_observer(),
+                is_computer: p.is_computer(),
+                dropped: false,
+            })
+            .collect()
+    }
+}
+
+pub fn m3_game_player_teams_from_parts(
+    game_id: u32,
+    runtime_players: &[M3PlayerRuntime],
+    header_players: &[M3PlayerInfo],
+    lobby_players: &[PlayerData],
+) -> GamePlayerTeams {
+    let players = m3_score_players(runtime_players, header_players);
+    let mut teams = Vec::new();
+    for pl in &players {
+        if pl.is_observer || pl.is_computer {
+            continue;
+        }
+        let meta_id = resolve_player_metaserver_id(pl.slot, pl.net_id, lobby_players);
+        let player_id = if meta_id > 0 {
+            meta_id as u32
+        } else if pl.net_id >= 0 {
+            pl.net_id as u32
+        } else {
+            continue;
+        };
+        teams.push(GamePlayerTeamEntry {
+            player_id,
+            team_index: pl.team,
+            unused: 0,
+        });
+    }
+    GamePlayerTeams {
+        game_id,
+        flags: 0,
+        teams,
+    }
+}
+
+pub fn game_player_teams_from_m3_sim(
+    game_id: u32,
+    sim: &M3Sim,
+    header: &M3RecordingHeader,
+    lobby_players: &[PlayerData],
+) -> GamePlayerTeams {
+    let runtime_players = if sim.mp_state.enabled {
+        sim.mp_state.players.as_slice()
+    } else {
+        &[]
+    };
+    m3_game_player_teams_from_parts(game_id, runtime_players, &header.players, lobby_players)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn m3_game_score_from_parts(
+    game_id: u32,
+    game_type: i16,
+    game_options: u32,
+    time_limit: u32,
+    elapsed_tick: u32,
+    host_user_id: u32,
+    team_rankings: &[M3TeamScoreSnapshot],
+    occupied_teams: &[M3TeamRuntime],
+    team_stats: &HashMap<i16, TeamCombatStats>,
+    coop_victory: Option<bool>,
+    runtime_players: &[M3PlayerRuntime],
+    header_players: &[M3PlayerInfo],
+    lobby_players: &[PlayerData],
+) -> GameScorePacket {
+    let coop_flag = u32::from((game_options & mandrake_common::game_options::COOPERATIVE) != 0);
+    let mut packet = GameScorePacket {
+        game_id,
+        game_type: game_type.max(0) as u16,
+        options_or_flags: (game_options & 0xffff) as u16,
+        coop_flag,
+        time_limit: time_limit as i32,
+        elapsed_time: elapsed_tick as i32,
+        host_player_id: if host_user_id > 0 {
+            host_user_id as i32
+        } else {
+            -1
+        },
+        ..GameScorePacket::default()
+    };
+
+    let players = m3_score_players(runtime_players, header_players);
+
+    if !team_rankings.is_empty() {
+        let min_rank = team_rankings
+            .iter()
+            .filter(|tr| usize::try_from(tr.team).is_ok_and(|t| t < GAME_SCORE_TEAMS))
+            .map(|tr| tr.rank)
+            .min()
+            .unwrap_or(0);
+        let normalize_place = |rank: i16| {
+            if min_rank > 0 {
+                rank.saturating_sub(min_rank)
+            } else {
+                rank
+            }
+        };
+        let mut rank_counts: BTreeMap<i16, usize> = BTreeMap::new();
+        for tr in team_rankings {
+            if usize::try_from(tr.team).is_ok_and(|t| t < GAME_SCORE_TEAMS) {
+                *rank_counts.entry(normalize_place(tr.rank)).or_insert(0) += 1;
+            }
+        }
+        let mut team_count = 0u16;
+        for tr in team_rankings {
+            let Ok(team_idx) = usize::try_from(tr.team) else {
+                continue;
+            };
+            if team_idx >= GAME_SCORE_TEAMS {
+                continue;
+            }
+            let place = normalize_place(tr.rank);
+            let place_tie = i16::from(rank_counts.get(&place).copied().unwrap_or(0) > 1);
+            packet.teams[team_idx] = GameScoreTeam {
+                place,
+                place_tie,
+                spectators_or_valid: 1,
+                eliminated: u16::from(tr.eliminated),
+                team_score: tr.score,
+            };
+            team_count = team_count.saturating_add(1);
+        }
+        packet.team_count = team_count;
+    } else if coop_flag != 0 {
+        let victory = coop_victory.unwrap_or(false);
+        let mut seen_teams = BTreeSet::new();
+        for pl in &players {
+            if pl.is_observer || pl.is_computer {
+                continue;
+            }
+            if let Ok(team_idx) = usize::try_from(pl.team)
+                && team_idx < GAME_SCORE_TEAMS
+                && seen_teams.insert(team_idx)
+            {
+                packet.teams[team_idx] = GameScoreTeam {
+                    place: i16::from(!victory),
+                    place_tie: 0,
+                    spectators_or_valid: 1,
+                    eliminated: u16::from(!victory),
+                    team_score: i32::from(victory),
+                };
+            }
+        }
+        packet.team_count = seen_teams.len() as u16;
+    } else {
+        let mut occupied: Vec<&M3TeamRuntime> = occupied_teams
+            .iter()
+            .filter(|t| {
+                t.occupied && usize::try_from(t.team).is_ok_and(|idx| idx < GAME_SCORE_TEAMS)
+            })
+            .collect();
+        occupied.sort_by_key(|t| t.team);
+        let place_tie = i16::from(occupied.len() > 1);
+        for t in &occupied {
+            let team_idx = t.team as usize;
+            packet.teams[team_idx] = GameScoreTeam {
+                place: 0,
+                place_tie,
+                spectators_or_valid: 1,
+                eliminated: u16::from(t.eliminated),
+                team_score: t.score,
+            };
+        }
+        packet.team_count = occupied.len() as u16;
+    }
+
+    let mut score_players = Vec::new();
+    for pl in &players {
+        if pl.is_observer || pl.is_computer {
+            continue;
+        }
+        let metaserver_id = resolve_player_metaserver_id(pl.slot, pl.net_id, lobby_players);
+        let player_id = if metaserver_id > 0 {
+            metaserver_id as u32
+        } else if pl.net_id >= 0 {
+            pl.net_id as u32
+        } else {
+            0
+        };
+        let stats = team_rankings
+            .iter()
+            .find(|tr| tr.team == pl.team)
+            .map(|tr| (tr.kills, tr.casualties, tr.damage_dealt, tr.damage_taken))
+            .or_else(|| {
+                team_stats
+                    .get(&pl.team)
+                    .map(|st| (st.kills, st.casualties, st.damage_dealt, st.damage_taken))
+            })
+            .unwrap_or((0, 0, 0, 0));
+        score_players.push(GameScorePlayer {
+            team_index: pl.team,
+            dropped: u16::from(pl.dropped),
+            player_id,
+            units_killed: stats.0.min(i32::MAX as u32) as i32,
+            units_lost: stats.1.min(i32::MAX as u32) as i32,
+            damage_given: stats.2.min(i32::MAX as u32) as i32,
+            damage_taken: stats.3.min(i32::MAX as u32) as i32,
+            metaserver_id,
+        });
+    }
+    packet.player_count = score_players.len() as u16;
+    packet.players = score_players;
+    packet
+}
+
+pub fn game_score_from_m3_sim(
+    game_id: u32,
+    sim: &M3Sim,
+    header: &M3RecordingHeader,
+    lobby_players: &[PlayerData],
+    host_user_id: u32,
+) -> GameScorePacket {
+    let runtime_players = if sim.mp_state.enabled {
+        sim.mp_state.players.as_slice()
+    } else {
+        &[]
+    };
+    let coop_victory = sim
+        .map_actions
+        .game_outcome
+        .map(|o| o.kind == M3GameOutcomeKind::Victory);
+    m3_game_score_from_parts(
+        game_id,
+        header.game_type,
+        header.game_options_flags,
+        header.time_limit,
+        sim.tick,
+        host_user_id,
+        &sim.mp_state.team_rankings,
+        &sim.mp_state.teams,
+        &sim.team_stats,
+        coop_victory,
+        runtime_players,
+        &header.players,
+        lobby_players,
+    )
+}
+
 struct ActiveDialGuard(Arc<AtomicUsize>);
 
 impl ActiveDialGuard {
@@ -226,6 +525,7 @@ enum ConnState {
 
 pub struct DedicatedMetaserver {
     config: MetaserverHostConfig,
+    game_kind: GameKind,
     server_name: String,
     epoch: Instant,
     initial_backoff: Duration,
@@ -241,9 +541,10 @@ pub struct DedicatedMetaserver {
 }
 
 impl DedicatedMetaserver {
-    pub fn new(config: MetaserverHostConfig, server_name: &str) -> Self {
+    pub fn new(config: MetaserverHostConfig, server_name: &str, game_kind: GameKind) -> Self {
         let mut this = Self {
             config,
+            game_kind,
             server_name: server_name.to_owned(),
             epoch: Instant::now(),
             initial_backoff: INITIAL_RECONNECT_BACKOFF,
@@ -262,6 +563,10 @@ impl DedicatedMetaserver {
         };
         this.begin_login_connect();
         this
+    }
+
+    pub fn game_kind(&self) -> GameKind {
+        self.game_kind
     }
 
     pub fn active_proxy_dial_count(&self) -> usize {
@@ -332,12 +637,18 @@ impl DedicatedMetaserver {
         });
         let now_ms = self.now_ms();
         let room_id = self.config.room_id;
+        let game_kind = self.game_kind;
         let failed = match (&mut self.conn, &self.active_game) {
             (ConnState::Connected { stream, client, .. }, Some(active))
                 if matches!(client.phase(), ClientPhase::InRoom { .. }) =>
             {
-                let blob =
-                    build_hosted_game_blob(&active.description, room_id, active.locked, false);
+                let blob = build_hosted_game_blob_for_kind(
+                    &active.description,
+                    room_id,
+                    active.locked,
+                    false,
+                    game_kind,
+                );
                 client.set_in_game(true, now_ms);
                 client.add_game(active.port, 0, &blob, now_ms);
                 flush_stream(stream, client).err()
@@ -360,15 +671,17 @@ impl DedicatedMetaserver {
         }
         let now_ms = self.now_ms();
         let room_id = self.config.room_id;
+        let game_kind = self.game_kind;
         let failed = match (&mut self.conn, &self.active_game) {
             (ConnState::Connected { stream, client, .. }, Some(active))
                 if matches!(client.phase(), ClientPhase::InRoom { .. }) =>
             {
-                let blob = build_hosted_game_blob(
+                let blob = build_hosted_game_blob_for_kind(
                     &active.description,
                     room_id,
                     active.locked,
                     active.in_progress,
+                    game_kind,
                 );
                 if client.is_hosting_game() {
                     client.update_game(active.port, 0, &blob, now_ms);
@@ -403,8 +716,9 @@ impl DedicatedMetaserver {
 
         let now_ms = self.now_ms();
         let room_id = self.config.room_id;
-        let stream_allowed =
-            (self.room_flags & RECORDING_STREAM_ROOM_MASK) == RECORDING_STREAM_ROOM_MASK;
+        let game_kind = self.game_kind;
+        let stream_allowed = self.game_kind == GameKind::Myth2
+            && (self.room_flags & RECORDING_STREAM_ROOM_MASK) == RECORDING_STREAM_ROOM_MASK;
         self.recording_stream
             .set_active(stream_allowed && self.is_in_room());
 
@@ -412,8 +726,13 @@ impl DedicatedMetaserver {
             (ConnState::Connected { stream, client, .. }, Some(active))
                 if matches!(client.phase(), ClientPhase::InRoom { .. }) =>
             {
-                let blob =
-                    build_hosted_game_blob(&active.description, room_id, active.locked, true);
+                let blob = build_hosted_game_blob_for_kind(
+                    &active.description,
+                    room_id,
+                    active.locked,
+                    true,
+                    game_kind,
+                );
                 if client.is_hosting_game() {
                     client.update_game(active.port, 0, &blob, now_ms);
                 } else {
@@ -533,6 +852,67 @@ impl DedicatedMetaserver {
         }
     }
 
+    pub fn on_m3_sim_loaded(
+        &mut self,
+        sim: &M3Sim,
+        game: &M3RecordingHeader,
+        lobby_players: &[PlayerData],
+    ) {
+        let Some(active) = self.active_game.as_mut() else {
+            return;
+        };
+        let teams = game_player_teams_from_m3_sim(active.game_id, sim, game, lobby_players);
+        active.player_teams = Some(teams.clone());
+        let now_ms = self.now_ms();
+        let failed = match &mut self.conn {
+            ConnState::Connected { stream, client, .. }
+                if matches!(client.phase(), ClientPhase::InRoom { .. }) =>
+            {
+                client.send_game_player_teams(teams, now_ms);
+                flush_stream(stream, client).err()
+            }
+            _ => None,
+        };
+        if let Some(err) = failed {
+            self.schedule_reconnect(&format!("write error sending Myth III teams: {err}"));
+        }
+    }
+
+    pub fn on_m3_game_end(
+        &mut self,
+        sim: &M3Sim,
+        game: &M3RecordingHeader,
+        lobby_players: &[PlayerData],
+    ) {
+        let Some(active) = self.active_game.as_mut() else {
+            return;
+        };
+        if active.score_sent {
+            return;
+        }
+        active.score_sent = true;
+        let score = game_score_from_m3_sim(
+            active.game_id,
+            sim,
+            game,
+            lobby_players,
+            self.user_id.unwrap_or(0),
+        );
+        let now_ms = self.now_ms();
+        let failed = match &mut self.conn {
+            ConnState::Connected { stream, client, .. }
+                if matches!(client.phase(), ClientPhase::InRoom { .. }) =>
+            {
+                client.send_game_score(score, now_ms);
+                flush_stream(stream, client).err()
+            }
+            _ => None,
+        };
+        if let Some(err) = failed {
+            self.schedule_reconnect(&format!("write error sending Myth III game score: {err}"));
+        }
+    }
+
     pub fn on_return_to_lobby(&mut self, description: GameDescription, locked: bool) {
         self.recording_stream.set_active(false);
         let Some(active) = self.active_game.as_mut() else {
@@ -547,14 +927,20 @@ impl DedicatedMetaserver {
 
         let now_ms = self.now_ms();
         let room_id = self.config.room_id;
+        let game_kind = self.game_kind;
         let failed = match (&mut self.conn, &self.active_game) {
             (ConnState::Connected { stream, client, .. }, Some(active))
                 if matches!(client.phase(), ClientPhase::InRoom { .. }) =>
             {
                 client.set_recording_stream_enabled(false);
                 client.set_player_mode(player_mode::NORMAL, now_ms);
-                let blob =
-                    build_hosted_game_blob(&active.description, room_id, active.locked, false);
+                let blob = build_hosted_game_blob_for_kind(
+                    &active.description,
+                    room_id,
+                    active.locked,
+                    false,
+                    game_kind,
+                );
                 if client.is_hosting_game() {
                     client.update_game(active.port, 0, &blob, now_ms);
                 } else {
@@ -836,11 +1222,12 @@ impl DedicatedMetaserver {
             return;
         };
         active.game_id = 0;
-        let blob = build_hosted_game_blob(
+        let blob = build_hosted_game_blob_for_kind(
             &active.description,
             room_id,
             active.locked,
             active.in_progress,
+            self.game_kind,
         );
         client.set_in_game(true, now_ms);
         client.add_game(active.port, 0, &blob, now_ms);
@@ -869,7 +1256,9 @@ impl DedicatedMetaserver {
                     let Ok(blob) = entry.game_blob() else {
                         continue;
                     };
-                    if blob.game_name == active.description.game_name {
+                    if blob.game_kind() == self.game_kind
+                        && blob.game_name == active.description.game_name
+                    {
                         active.game_id = entry.aux.game_id;
                         debug!(
                             "metaserver: learned own game_id {} for \"{}\"",
@@ -1043,14 +1432,19 @@ impl DedicatedMetaserver {
         } else {
             self.server_name.as_bytes().to_vec()
         };
-        let player_data = MetaserverPlayerData {
-            in_game: u16::from(self.active_game.is_some()),
-            name: display_name.clone(),
-            team_name: display_name,
-            ..MetaserverPlayerData::default()
-        };
+        let mut appearance = Appearance::read(&[0u8; APPEARANCE_SIZE]);
+        let name_len = display_name.len().min(appearance.name.len() - 1);
+        appearance.name[..name_len].copy_from_slice(&display_name[..name_len]);
+        let team_len = display_name.len().min(appearance.team_name.len() - 1);
+        appearance.team_name[..team_len].copy_from_slice(&display_name[..team_len]);
+        let mut player_data = MetaserverPlayerData::from_appearance_for_kind(
+            &appearance,
+            self.active_game.is_some(),
+            self.game_kind,
+        );
+        player_data.name = display_name.clone();
+        player_data.team_name = display_name;
         LoginConfig {
-            game_kind: mandrake_net::game_kind::GameKind::Myth2,
             login_host: self.config.host.clone(),
             login_port: self.config.port,
             login: login_bytes,
@@ -1063,7 +1457,9 @@ impl DedicatedMetaserver {
             update_appearance: false,
             player_data,
             language: 0,
+            ..LoginConfig::default()
         }
+        .with_game_kind(self.game_kind)
     }
 
     fn now_ms(&self) -> u64 {
@@ -1297,6 +1693,7 @@ mod tests {
                 advertised_port: None,
                 allow_private_proxy_connect: true,
             },
+            game_kind: GameKind::Myth2,
             server_name: "GuardTest".to_owned(),
             epoch: Instant::now(),
             initial_backoff: INITIAL_RECONNECT_BACKOFF,
@@ -1392,6 +1789,7 @@ mod tests {
                 advertised_port: None,
                 allow_private_proxy_connect: false,
             },
+            game_kind: GameKind::Myth2,
             server_name: "Test".to_owned(),
             epoch: Instant::now(),
             initial_backoff: INITIAL_RECONNECT_BACKOFF,
@@ -1490,6 +1888,7 @@ mod tests {
                 advertised_port: None,
                 allow_private_proxy_connect: false,
             },
+            game_kind: GameKind::Myth2,
             server_name: "FloodTest".to_owned(),
             epoch: Instant::now(),
             initial_backoff: INITIAL_RECONNECT_BACKOFF,
@@ -1577,5 +1976,252 @@ mod tests {
         assert!(!final_chunks.is_empty());
         assert_eq!(final_tick, Some(123));
         assert!(!stream.is_active());
+    }
+
+    #[test]
+    fn myth3_login_config_blob_and_recording_stream_suppression() {
+        use mandrake_net::game_description::PluginList;
+        use mandrake_net::game_kind::M3_GAMEPLAY_VERSION;
+        use mandrake_net::player_data::{M3_BUILD_NUMBER, M3_PLAYER_VERSION};
+
+        let mut host = DedicatedMetaserver {
+            config: MetaserverHostConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 6321,
+                login: "m3host".to_owned(),
+                password: "pw".to_owned(),
+                room_id: 1,
+                advertised_port: None,
+                allow_private_proxy_connect: false,
+            },
+            game_kind: GameKind::Myth3,
+            server_name: "M3 Dedicated".to_owned(),
+            epoch: Instant::now(),
+            initial_backoff: INITIAL_RECONNECT_BACKOFF,
+            max_backoff: MAX_RECONNECT_BACKOFF,
+            current_backoff: INITIAL_RECONNECT_BACKOFF,
+            conn: ConnState::Idle {
+                next_attempt: Instant::now() + Duration::from_secs(60),
+                in_backoff: false,
+            },
+            user_id: Some(101),
+            room_flags: RECORDING_STREAM_ROOM_MASK,
+            active_game: None,
+            recording_stream: MetaserverRecordingStream::new(),
+            pending_proxy_dials: Vec::new(),
+            active_proxy_dials: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let cfg = host.login_config();
+        assert_eq!(cfg.game_kind, GameKind::Myth3);
+        assert_eq!(cfg.player_data.version, M3_PLAYER_VERSION);
+        assert_eq!(cfg.player_data.build, M3_BUILD_NUMBER);
+        assert_eq!(cfg.player_data.name, b"M3 Dedicated");
+
+        let desc = mandrake_session::net::m3_host_description(
+            &mandrake_session::Text(b"M3 Dedicated".to_vec()),
+            &mandrake_session::Text::default(),
+            0x1234_5678,
+            None,
+            PluginList::default(),
+        );
+        let blob = build_hosted_game_blob_for_kind(&desc, 1, true, true, GameKind::Myth3);
+        assert_eq!(blob.game_kind(), GameKind::Myth3);
+        assert_eq!(blob.parameters.version, M3_GAMEPLAY_VERSION);
+        assert_eq!(blob.parameters.field_28, 1);
+        assert_ne!(blob.flags & GAME_FLAG_CLOSED, 0);
+        assert_ne!(blob.flags & GAME_FLAG_IN_PROGRESS, 0);
+
+        host.on_lobby_open(3453, desc.clone(), false);
+        host.on_game_start(desc, false, vec![101, 202]);
+        assert!(
+            !host.recording_stream.is_active(),
+            "Myth III dedicated hosts must not stream Myth II .m2rec recordings"
+        );
+    }
+
+    #[test]
+    fn m3_player_teams_and_score_packets_cover_mp_ties_and_coop() {
+        let mut p1 = PlayerData::new(b"Alric", b"Light", [0; 8]);
+        p1.net_id = 1;
+        p1.metaserver = 1;
+        p1.metaserver_id = 101;
+        let mut p2 = PlayerData::new(b"Shiver", b"Dark", [0; 8]);
+        p2.net_id = 2;
+        p2.metaserver = 1;
+        p2.metaserver_id = 202;
+        let mut obs = PlayerData::new(b"Server", b"Server", [0; 8]);
+        obs.net_id = 0;
+        obs.metaserver = 1;
+        obs.metaserver_id = 999;
+        let lobby = vec![obs, p1, p2];
+
+        let runtime = vec![
+            M3PlayerRuntime {
+                slot: 0,
+                net_id: 1,
+                captain: 1,
+                team: 0,
+                initial_team: 0,
+                flags: 0,
+                is_observer: false,
+                is_computer: false,
+                dropped: false,
+                name: "Alric".to_owned(),
+                team_name: "Light".to_owned(),
+                primary_color: [0; 3],
+                secondary_color: [0; 3],
+            },
+            M3PlayerRuntime {
+                slot: 1,
+                net_id: 2,
+                captain: 2,
+                team: 1,
+                initial_team: 1,
+                flags: 0,
+                is_observer: false,
+                is_computer: false,
+                dropped: true,
+                name: "Shiver".to_owned(),
+                team_name: "Dark".to_owned(),
+                primary_color: [0; 3],
+                secondary_color: [0; 3],
+            },
+            M3PlayerRuntime {
+                slot: 2,
+                net_id: 0,
+                captain: 0,
+                team: -1,
+                initial_team: -1,
+                flags: M3PlayerInfo::OBSERVER_FLAG,
+                is_observer: true,
+                is_computer: false,
+                dropped: false,
+                name: "Server".to_owned(),
+                team_name: "Server".to_owned(),
+                primary_color: [0; 3],
+                secondary_color: [0; 3],
+            },
+        ];
+
+        let teams = m3_game_player_teams_from_parts(42, &runtime, &[], &lobby);
+        assert_eq!(teams.game_id, 42);
+        assert_eq!(
+            teams.teams,
+            vec![
+                GamePlayerTeamEntry {
+                    player_id: 101,
+                    team_index: 0,
+                    unused: 0,
+                },
+                GamePlayerTeamEntry {
+                    player_id: 202,
+                    team_index: 1,
+                    unused: 0,
+                },
+            ]
+        );
+
+        let rankings = vec![
+            M3TeamScoreSnapshot {
+                team: 0,
+                rank: 0,
+                score: 12,
+                flags_held: 1,
+                flag_time: 100,
+                eliminated: false,
+                occupied: true,
+                active_players: 1,
+                kills: 7,
+                casualties: 2,
+                damage_dealt: 900,
+                damage_taken: 250,
+                survivors: 5,
+            },
+            M3TeamScoreSnapshot {
+                team: 1,
+                rank: 1,
+                score: 4,
+                flags_held: 0,
+                flag_time: 10,
+                eliminated: true,
+                occupied: true,
+                active_players: 0,
+                kills: 2,
+                casualties: 7,
+                damage_dealt: 250,
+                damage_taken: 900,
+                survivors: 0,
+            },
+        ];
+        let stats = HashMap::new();
+        let score = m3_game_score_from_parts(
+            42,
+            13,
+            0,
+            18_000,
+            4_500,
+            999,
+            &rankings,
+            &[],
+            &stats,
+            None,
+            &runtime,
+            &[],
+            &lobby,
+        );
+        assert_eq!(score.game_id, 42);
+        assert_eq!(score.game_type, 13);
+        assert_eq!(score.coop_flag, 0);
+        assert_eq!(score.time_limit, 18_000);
+        assert_eq!(score.elapsed_time, 4_500);
+        assert_eq!(score.host_player_id, 999);
+        assert_eq!(score.team_count, 2);
+        assert_eq!(score.teams[0].place, 0);
+        assert_eq!(score.teams[0].place_tie, 0);
+        assert_eq!(score.teams[0].eliminated, 0);
+        assert_eq!(score.teams[1].place, 1);
+        assert_eq!(score.teams[1].eliminated, 1);
+        assert_eq!(score.player_count, 2);
+        assert_eq!(score.players[0].player_id, 101);
+        assert_eq!(score.players[0].metaserver_id, 101);
+        assert_eq!(score.players[0].units_killed, 7);
+        assert_eq!(score.players[0].damage_given, 900);
+        assert_eq!(score.players[1].player_id, 202);
+        assert_eq!(score.players[1].dropped, 1);
+
+        let header_players = vec![M3PlayerInfo {
+            slot: 0,
+            team: 0,
+            field_02: 0,
+            flags: 0,
+            captain: 1,
+            net_id: 1,
+            name: "Alric".to_owned(),
+            team_name: "Light".to_owned(),
+            primary_color: [0; 3],
+            secondary_color: [0; 3],
+        }];
+        let coop_score = m3_game_score_from_parts(
+            43,
+            0,
+            mandrake_common::game_options::COOPERATIVE,
+            0,
+            1_200,
+            999,
+            &[],
+            &[],
+            &stats,
+            Some(true),
+            &[],
+            &header_players,
+            &lobby,
+        );
+        assert_eq!(coop_score.coop_flag, 1);
+        assert_eq!(coop_score.team_count, 1);
+        assert_eq!(coop_score.teams[0].place, 0);
+        assert_eq!(coop_score.teams[0].eliminated, 0);
+        assert_eq!(coop_score.player_count, 1);
+        assert_eq!(coop_score.players[0].metaserver_id, 101);
     }
 }
