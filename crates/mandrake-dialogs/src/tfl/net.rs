@@ -367,6 +367,11 @@ pub(super) fn open(
     res: &mut Resources,
     stack: &mut DialogStack,
 ) -> Option<Box<dyn OpenScreen>> {
+    if let NetScreen::Joining(j) = screen
+        && j.direct
+    {
+        return Some(Box::new(DirectJoining::default()));
+    }
     let player = match screen {
         NetScreen::Player(p) => (*p).clone(),
         _ => NetPlayer::default(),
@@ -411,6 +416,65 @@ struct Open {
     pending_metaserver_actions: Vec<MetaserverAction>,
     pending_clicked_urls: Vec<Text>,
     inet: Option<InetOpen>,
+}
+
+#[derive(Default)]
+struct DirectJoining {
+    notice: Option<Notice>,
+    joining_since: Option<u64>,
+}
+
+fn sync_tfl_notice(
+    current: &mut Option<Notice>,
+    wanted: Option<Notice>,
+    address: &[u8],
+    joining_ms: u64,
+    frame: &mut ScreenFrame<'_>,
+) -> bool {
+    if wanted != *current {
+        if current.is_some() {
+            frame.stack.pop();
+        }
+        if let Some(n) = &wanted {
+            join_failed::push(n, frame.res, frame.stack);
+        }
+        *current = wanted;
+    }
+    let Some(notice) = current.as_ref() else {
+        return false;
+    };
+    join_failed::frame(notice, address, joining_ms, frame);
+    if *notice == Notice::Joining
+        && let Some((item, bar)) = frame
+            .stack
+            .find_mut(join_failed::PRDB)
+            .and_then(|d| d.control_mut(3))
+            .and_then(|c| c.progress_mut())
+    {
+        let fraction = i16::try_from(joining_ms * 0x100 / JOIN_WAIT_MS).unwrap_or(0x100);
+        bar.set_fraction(item, fraction.min(0x100));
+        bar.set_color(item, crate::controls::progress::TFL_COLOR);
+    }
+    true
+}
+
+impl OpenScreen for DirectJoining {
+    fn frame(&mut self, screen: &Screen<'_>, frame: &mut ScreenFrame<'_>) {
+        let Screen::Net(net) = screen else { return };
+        let now = frame.input.now_ms;
+        let joining_ms = match net {
+            NetScreen::Joining(_) => now.saturating_sub(*self.joining_since.get_or_insert(now)),
+            _ => {
+                self.joining_since = None;
+                0
+            }
+        };
+        let wanted = match net {
+            NetScreen::Joining(_) => Some(Notice::Joining),
+            _ => notice_for(net, joining_ms, frame.res),
+        };
+        sync_tfl_notice(&mut self.notice, wanted, &[], joining_ms, frame);
+    }
 }
 
 #[derive(Default)]
@@ -606,10 +670,7 @@ impl InetOpen {
                     let password = edit_text(dialog, PASSWORD);
                     frame.out.actions.push(
                         match lan.filter(|_| !dialog.is_checked(JOIN_BY_ADDRESS)) {
-                            Some(a) if password.is_empty() => Action::JoinLanGame {
-                                address: Text(a.to_string().into_bytes()),
-                            },
-                            Some(a) => Action::JoinByAddress {
+                            Some(a) => Action::JoinLanGame {
                                 address: Text(a.to_string().into_bytes()),
                                 password: Text(password),
                             },
@@ -647,28 +708,7 @@ impl InetOpen {
             }
         };
         let wanted = notice_for(net, joining_ms, frame.res);
-        if wanted != self.notice {
-            if self.notice.is_some() {
-                frame.stack.pop();
-            }
-            if let Some(n) = &wanted {
-                join_failed::push(n, frame.res, frame.stack);
-            }
-            self.notice = wanted;
-        }
-        if let Some(notice) = &self.notice {
-            join_failed::frame(notice, &self.address, joining_ms, frame);
-            if *notice == Notice::Joining
-                && let Some((item, bar)) = frame
-                    .stack
-                    .find_mut(join_failed::PRDB)
-                    .and_then(|d| d.control_mut(3))
-                    .and_then(|c| c.progress_mut())
-            {
-                let fraction = i16::try_from(joining_ms * 0x100 / JOIN_WAIT_MS).unwrap_or(0x100);
-                bar.set_fraction(item, fraction.min(0x100));
-                bar.set_color(item, crate::controls::progress::TFL_COLOR);
-            }
+        if sync_tfl_notice(&mut self.notice, wanted, &self.address, joining_ms, frame) {
             return;
         }
         let data = match net {
@@ -876,6 +916,7 @@ mod tests {
             out.actions,
             [Action::JoinLanGame {
                 address: Text(b"10.0.0.5:3453".to_vec()),
+                password: Text::default(),
             }]
         );
 
@@ -898,10 +939,164 @@ mod tests {
         );
         assert_eq!(
             out.actions,
-            [Action::JoinByAddress {
+            [Action::JoinLanGame {
                 address: Text(b"10.0.0.5:3453".to_vec()),
                 password: Text(b"secret".to_vec()),
             }]
         );
+    }
+
+    #[test]
+    fn tfl_direct_joining_skips_nesp_and_inet() {
+        use mandrake_session::net::{JoinFailed, JoinFailure, Joining};
+        use mandrake_session::{FrameInput, FrameOutput};
+        use mandrake_tag::dialog::{DIALOG_HEADER_SIZE, DIALOG_ITEM_SIZE};
+        use mandrake_tag::{DialogDefinition, DialogItem, Rect};
+
+        let make_item = |kind: &[u8; 4], id: i16| DialogItem {
+            kind: FourCC(*kind),
+            field_04: 0,
+            id: id as u32,
+            fields_08: [0; 4],
+            rect: Rect::new(0, 0, 100, 100),
+            name: Vec::new(),
+        };
+        let encode = |items: Vec<DialogItem>| -> Vec<u8> {
+            let def = DialogDefinition {
+                version: 1,
+                rect: Rect::new(0, 0, 300, 200),
+                items,
+            };
+            let mut out = vec![0u8; DIALOG_HEADER_SIZE + def.items.len() * DIALOG_ITEM_SIZE];
+            out[0..2].copy_from_slice(&def.version.to_be_bytes());
+            out[2..4].copy_from_slice(&(def.items.len() as i16).to_be_bytes());
+            out[4..6].copy_from_slice(&(def.rect.top as i16).to_be_bytes());
+            out[6..8].copy_from_slice(&(def.rect.left as i16).to_be_bytes());
+            out[8..10].copy_from_slice(&(def.rect.bottom as i16).to_be_bytes());
+            out[10..12].copy_from_slice(&(def.rect.right as i16).to_be_bytes());
+            for (idx, item) in def.items.iter().enumerate() {
+                let o = DIALOG_HEADER_SIZE + idx * DIALOG_ITEM_SIZE;
+                out[o..o + 4].copy_from_slice(&item.kind.0);
+                out[o + 4..o + 6].copy_from_slice(&item.field_04.to_be_bytes());
+                out[o + 6..o + 8].copy_from_slice(&(item.id as u16).to_be_bytes());
+                out[o + 16..o + 18].copy_from_slice(&(item.rect.top as i16).to_be_bytes());
+                out[o + 18..o + 20].copy_from_slice(&(item.rect.left as i16).to_be_bytes());
+                out[o + 20..o + 22].copy_from_slice(&(item.rect.bottom as i16).to_be_bytes());
+                out[o + 22..o + 24].copy_from_slice(&(item.rect.right as i16).to_be_bytes());
+            }
+            for item in &def.items {
+                out.extend_from_slice(&item.name);
+                out.push(0);
+            }
+            out
+        };
+        let prdb_bytes = encode(vec![
+            make_item(b"stat", 1),
+            make_item(b"butt", join_failed::PRDB_CANCEL),
+            make_item(b"prog", 3),
+        ]);
+        let prdn_bytes = encode(vec![make_item(b"stat", 1), make_item(b"butt", 2)]);
+        let mut res = Resources::from_source(move |group, id| {
+            if group == FourCC(*b"bina") && id == join_failed::PRDB {
+                return Some(prdb_bytes.clone());
+            }
+            if group == FourCC(*b"bina") && id == join_failed::PRDN {
+                return Some(prdn_bytes.clone());
+            }
+            None
+        });
+        let mut stack = DialogStack::tfl();
+        let joining = Joining {
+            address: Text(b"203.0.113.42:3453".to_vec()),
+            id: None,
+            direct: true,
+        };
+        let mut screen = open(&NetScreen::Joining(&joining), None, &mut res, &mut stack)
+            .expect("direct joining opens");
+        assert!(stack.find(NESP).is_none());
+        assert!(stack.find(INET).is_none());
+
+        let input = FrameInput {
+            now_ms: 0,
+            size: (640, 480),
+            events: &[],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        };
+        let mut out = FrameOutput::default();
+        screen.frame(
+            &Screen::Net(NetScreen::Joining(&joining)),
+            &mut ScreenFrame {
+                stack: &mut stack,
+                res: &mut res,
+                input: &input,
+                now_tick: 0,
+                ticks: 0,
+                hits: &[],
+                out: &mut out,
+            },
+        );
+        assert!(stack.find(NESP).is_none());
+        assert!(stack.find(INET).is_none());
+        assert!(stack.find(join_failed::PRDB).is_some());
+
+        let cancel_hits = [crate::core::Hit {
+            dialog: join_failed::PRDB,
+            item: join_failed::PRDB_CANCEL,
+        }];
+        screen.frame(
+            &Screen::Net(NetScreen::Joining(&joining)),
+            &mut ScreenFrame {
+                stack: &mut stack,
+                res: &mut res,
+                input: &input,
+                now_tick: 1,
+                ticks: 1,
+                hits: &cancel_hits,
+                out: &mut out,
+            },
+        );
+        assert_eq!(out.actions, [Action::Cancel]);
+
+        let failed = JoinFailed {
+            reason: JoinFailure::Denied(Text(b"Game is full.".to_vec())),
+            text: Text::default(),
+        };
+        out.actions.clear();
+        screen.frame(
+            &Screen::Net(NetScreen::JoinFailed(&failed)),
+            &mut ScreenFrame {
+                stack: &mut stack,
+                res: &mut res,
+                input: &input,
+                now_tick: 2,
+                ticks: 1,
+                hits: &[],
+                out: &mut out,
+            },
+        );
+        assert!(stack.find(join_failed::PRDB).is_none());
+        assert!(stack.find(join_failed::PRDN).is_some());
+        assert!(stack.find(NESP).is_none());
+        assert!(stack.find(INET).is_none());
+
+        let ok_hits = [crate::core::Hit {
+            dialog: join_failed::PRDN,
+            item: 2,
+        }];
+        screen.frame(
+            &Screen::Net(NetScreen::JoinFailed(&failed)),
+            &mut ScreenFrame {
+                stack: &mut stack,
+                res: &mut res,
+                input: &input,
+                now_tick: 3,
+                ticks: 1,
+                hits: &ok_hits,
+                out: &mut out,
+            },
+        );
+        assert_eq!(out.actions, [Action::Ok]);
     }
 }

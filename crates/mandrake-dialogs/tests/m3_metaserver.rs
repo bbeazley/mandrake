@@ -1655,3 +1655,87 @@ fn render_real_m3_metaserver_screens() {
     let _ = dialogs.frame_with_metaserver(&screen_player, Some(&ms), &frame_input(t, &[], false));
     write_bitmap_png(dialogs.canvas(), &out_dir.join("09_modal_url.png"));
 }
+
+#[test]
+fn m3_direct_joining_does_not_open_lann_or_prefill_tcpip_ip() {
+    use mandrake_session::MainMenu;
+    use mandrake_session::net::{JoinFailed, JoinFailure, Joining};
+
+    let mut dialogs = M3Dialogs::with_resources(synthetic_m3_resources());
+    let mut t = 0u64;
+
+    let joining = Joining {
+        address: Text(b"203.0.113.42:3453".to_vec()),
+        id: None,
+        direct: true,
+    };
+    let screen_joining = Screen::Net(NetScreen::Joining(&joining));
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&screen_joining, None, &frame_input(t, &[], false));
+
+    assert!(dialogs.stack().find(DIBA).is_some());
+    assert!(dialogs.stack().find(PROG).is_some());
+    assert!(dialogs.stack().find(LANN).is_none());
+    assert!(dialogs.stack().find(MUTI).is_none());
+    assert!(dialogs.stack().find(TOBA).is_none());
+
+    let (cx, cy) = center_of_control(&dialogs, PROG, PROG_CANCEL);
+    let cancel_out = step_click(&mut dialogs, &screen_joining, None, cx, cy, &mut t, false);
+    assert!(cancel_out.actions.contains(&Action::Cancel));
+
+    let failed = JoinFailed {
+        reason: JoinFailure::Denied(Text(b"Join game denied.".to_vec())),
+        text: Text::default(),
+    };
+    let screen_failed = Screen::Net(NetScreen::JoinFailed(&failed));
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&screen_failed, None, &frame_input(t, &[], false));
+    assert!(dialogs.stack().find(PROG).is_none());
+    assert!(dialogs.stack().find(OKDI).is_some());
+    assert!(dialogs.stack().find(LANN).is_none());
+
+    let (ox, oy) = center_of_control(&dialogs, OKDI, OKDI_OK);
+    let ok_out = step_click(&mut dialogs, &screen_failed, None, ox, oy, &mut t, false);
+    assert!(ok_out.actions.contains(&Action::Ok));
+
+    let main_menu = MainMenu::default();
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(
+        &Screen::MainMenu(&main_menu),
+        None,
+        &frame_input(t, &[], false),
+    );
+
+    let hoj_empty = HostOrJoin::default();
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(
+        &Screen::Net(NetScreen::HostOrJoin(&hoj_empty)),
+        None,
+        &frame_input(t, &[], false),
+    );
+    let lann = dialogs.stack().find(LANN).expect("LANN opened for TCP/IP");
+    assert_eq!(lann.edit_text_slice(LANN_IP_EDIT), b"");
+
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(
+        &Screen::MainMenu(&main_menu),
+        None,
+        &frame_input(t, &[], false),
+    );
+
+    let hoj_saved = HostOrJoin {
+        address: Text(b"198.51.100.9:3453".to_vec()),
+        ..HostOrJoin::default()
+    };
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(
+        &Screen::Net(NetScreen::HostOrJoin(&hoj_saved)),
+        None,
+        &frame_input(t, &[], false),
+    );
+    let lann = dialogs
+        .stack()
+        .find(LANN)
+        .expect("LANN opened with saved TCP/IP address");
+    assert_eq!(lann.edit_text_slice(LANN_IP_EDIT), b"198.51.100.9:3453");
+}

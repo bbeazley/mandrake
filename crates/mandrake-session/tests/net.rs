@@ -805,6 +805,7 @@ fn a_lan_game_joins_at_its_address_and_keeps_the_last_address() {
         joiner,
         Action::JoinLanGame {
             address: text(ADDRESS),
+            password: Text::default(),
         },
     );
     assert!(pipe.net_requests(joiner).iter().any(|r| matches!(
@@ -817,6 +818,50 @@ fn a_lan_game_joins_at_its_address_and_keeps_the_last_address() {
         saved,
         "nothing saved"
     );
+}
+
+#[test]
+fn a_passworded_lan_game_joins_without_overwriting_saved_tcpip_address() {
+    let mut pipe = Pipe::default();
+    let host = pipe.add("Host", Vec::new());
+    let joiner = pipe.add("Joiner", Vec::new());
+    pipe.host(host, "secret");
+
+    pipe.open_host_or_join(joiner);
+    let prior = text("198.51.100.7:3453");
+    pipe.act(
+        joiner,
+        Action::JoinByAddress {
+            address: prior.clone(),
+            password: Text::default(),
+        },
+    );
+    pipe.act(joiner, Action::Cancel);
+    pipe.act(joiner, Action::Ok);
+    assert!(matches!(pipe.net(joiner), NetScreen::HostOrJoin(h) if h.address == prior));
+
+    let saved = pipe.peers[joiner].saved_settings.len();
+    pipe.act(
+        joiner,
+        Action::JoinLanGame {
+            address: text(ADDRESS),
+            password: text("secret"),
+        },
+    );
+    assert!(pipe.net_requests(joiner).iter().any(|r| matches!(
+        r,
+        NetRequest::Join { address, request } if *address == text(ADDRESS) && request.password == b"secret"
+    )));
+    pipe.lobby(joiner);
+    assert_eq!(
+        pipe.peers[joiner].saved_settings.len(),
+        saved,
+        "passworded LAN join must not save over the TCP/IP address"
+    );
+
+    pipe.act(joiner, Action::Leave);
+    pipe.open_host_or_join(joiner);
+    assert!(matches!(pipe.net(joiner), NetScreen::HostOrJoin(h) if h.address == prior));
 }
 
 #[test]

@@ -1222,3 +1222,73 @@ fn set_host_override_updates_settings_and_connect_endpoint() {
         MetaserverRequest::SaveSettings(s) if s.host_override.is_none()
     )));
 }
+
+#[test]
+fn m3_metaserver_join_does_not_overwrite_tcpip_address() {
+    for initial_address in [b"".as_slice(), b"198.51.100.9:3453".as_slice()] {
+        let game = M3Game::with(
+            Path::new("/nonexistent/m3"),
+            synthetic_m3_archive(M3_FOUNDATION),
+            M3Prefs::default(),
+            None,
+            None,
+        );
+        let mut session = Session::new_m3(game, None);
+        let mut settings = NetSettings::default();
+        settings.set_name(&Text(b"Connacht".to_vec()));
+        settings.set_team(&Text(b"Heron Guard".to_vec()));
+        settings.address = Text(initial_address.to_vec());
+        session.game_event(GameEvent::Net(NetEvent::Available(Box::new(Networking {
+            settings,
+            plugins: Vec::new(),
+            foundation_checksum: M3_FOUNDATION,
+            allow_downloads: false,
+            server: None,
+        }))));
+        session.enable_metaserver(sample_m3_config());
+        let _ = session.take_requests();
+        let _ = session.drain_metaserver_requests();
+
+        login_to_room(&mut session, 42, 0, 0, 3);
+        let desc = m3_host_description(
+            &Text(b"M3 Meta Match".to_vec()),
+            &Text::default(),
+            M3_FOUNDATION,
+            None,
+            PluginList::default(),
+        );
+        session.metaserver_wire_event(MetaserverEvent::GameList(vec![make_game_entry(
+            902,
+            [203, 0, 113, 42],
+            3453,
+            0,
+            &desc,
+            verb::ADD as u8,
+        )]));
+        let _ = session.take_requests();
+
+        session.metaserver_action(MetaserverAction::JoinGame(902));
+        assert!(matches!(
+            session.screen(),
+            Screen::Net(NetScreen::Joining(j))
+                if j.direct && j.address == Text(b"203.0.113.42:3453".to_vec())
+        ));
+        let reqs = session.take_requests();
+        assert!(
+            !reqs.iter().any(|r| matches!(r, Request::SaveNetPlayer(_))),
+            "Myth III metaserver join must not save NetSettings"
+        );
+
+        session.act(Action::Cancel);
+        session.metaserver_action(MetaserverAction::DismissError);
+        session.metaserver_action(MetaserverAction::Disconnect);
+        assert!(matches!(session.screen(), Screen::MainMenu(_)));
+
+        session.act(Action::Multiplayer);
+        session.act(Action::Ok);
+        assert!(matches!(
+            session.screen(),
+            Screen::Net(NetScreen::HostOrJoin(h)) if h.address == Text(initial_address.to_vec())
+        ));
+    }
+}
