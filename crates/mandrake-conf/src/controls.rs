@@ -635,6 +635,7 @@ pub struct ControlOptions {
     pub caps_lock: CapsLock,
     pub horiz_mouse_movement: HorizMouseMovement,
     pub enable_mouse_movement: bool,
+    pub confine_cursor: bool,
     pub top_corners_rotate_camera: bool,
     pub bottom_corners_orbit_camera: bool,
     pub reverse_axis: bool,
@@ -665,6 +666,7 @@ impl ControlOptions {
             caps_lock: CapsLock::SelectionBoxes,
             horiz_mouse_movement: HorizMouseMovement::Move,
             enable_mouse_movement: true,
+            confine_cursor: true,
             top_corners_rotate_camera: false,
             bottom_corners_orbit_camera: false,
             reverse_axis: false,
@@ -682,6 +684,7 @@ impl ControlOptions {
     pub fn bool_mut(&mut self, name: &str) -> Option<&mut bool> {
         Some(match name {
             "enable_mouse_movement" => &mut self.enable_mouse_movement,
+            "confine_cursor" => &mut self.confine_cursor,
             "top_corners_rotate_camera" => &mut self.top_corners_rotate_camera,
             "bottom_corners_orbit_camera" => &mut self.bottom_corners_orbit_camera,
             "reverse_axis" => &mut self.reverse_axis,
@@ -734,7 +737,7 @@ impl ControlOptions {
         })
     }
 
-    pub fn toml_entries(&self) -> [(&'static str, Value); 16] {
+    pub fn toml_entries(&self) -> [(&'static str, Value); 17] {
         [
             ("right_click", Value::from(self.right_click.as_str())),
             ("mouse_wheel", Value::from(self.mouse_wheel.as_str())),
@@ -747,6 +750,7 @@ impl ControlOptions {
                 "enable_mouse_movement",
                 Value::from(self.enable_mouse_movement),
             ),
+            ("confine_cursor", Value::from(self.confine_cursor)),
             (
                 "top_corners_rotate_camera",
                 Value::from(self.top_corners_rotate_camera),
