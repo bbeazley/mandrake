@@ -35,8 +35,12 @@ impl Simulation {
         let n = self.execute_monster_commands(body_tick);
         self.total_dispatched_commands += n;
         let live = self.engine.mode != 0;
-        if std::mem::take(&mut self.first_body) && live {
-            self.broadcast_formation_definition();
+        if std::mem::take(&mut self.first_body) {
+            // Original 1.8.5 unmutes sound here on the first tick, discarding earlier requests.
+            self.engine.game.game_sound_requests.clear();
+            if live {
+                self.broadcast_formation_definition();
+            }
         }
         n
     }

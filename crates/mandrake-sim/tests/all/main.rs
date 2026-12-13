@@ -14,6 +14,7 @@ mod legion_action;
 mod lightning;
 mod ma2_procs;
 mod map_load_catalogs;
+mod map_load_sounds;
 mod map_procs;
 mod mode1_reset_no_mover;
 mod model_anim;

@@ -482,6 +482,8 @@ fn load_stages_with(
         }
         draws.map_actions = r.sites.total() - before;
     }
+    // Original 1.8.5 keeps sound muted during map load, so discard queued game sounds.
+    world.game.game_sound_requests.clear();
     if let Some(d) = tags
         .tag(*b"form", FourCC::new(*b"info"))
         .and_then(|d| crate::formations::FormationDefinition::from_tag(&d))
