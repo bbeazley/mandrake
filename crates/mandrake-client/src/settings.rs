@@ -740,6 +740,49 @@ pub fn save_tfl_metaserver_settings(
     }
 }
 
+pub fn parse_m3_metaserver_settings(
+    text: &str,
+) -> Result<mandrake_session::MetaserverSettings, String> {
+    let doc = parsed(text)?;
+    let Some(table) = doc
+        .as_table()
+        .get(NET_TABLE)
+        .and_then(|t| t.as_table_like())
+        .and_then(|t| t.get(M3_TABLE))
+        .and_then(|t| t.as_table_like())
+        .and_then(|t| t.get(METASERVER_TABLE))
+        .and_then(|t| t.as_table_like())
+    else {
+        return Ok(mandrake_session::MetaserverSettings::default());
+    };
+    parse_metaserver_table(table, "net.m3.metaserver")
+}
+
+pub fn with_m3_metaserver_settings(
+    text: &str,
+    ms: &mandrake_session::MetaserverSettings,
+) -> Result<String, String> {
+    with_metaserver_settings_at(text, &[NET_TABLE, M3_TABLE, METASERVER_TABLE], ms)
+}
+
+pub fn load_m3_metaserver_settings(
+    path: &Path,
+) -> Result<mandrake_session::MetaserverSettings, String> {
+    load_with(path, |text| parse_m3_metaserver_settings(text).map(Some))
+        .map(Option::unwrap_or_default)
+}
+
+pub fn save_m3_metaserver_settings(
+    path: &Path,
+    ms: &mandrake_session::MetaserverSettings,
+) -> Result<(), String> {
+    if is_net_profile_path(path) {
+        patch_net_profile_file(path, None, |text| with_m3_metaserver_settings(text, ms))
+    } else {
+        crate::conf::patch_file(path, |text| with_m3_metaserver_settings(text, ms))
+    }
+}
+
 pub(crate) fn is_net_profile_path(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()) == Some(NET_PROFILE_NAME)
 }
@@ -843,6 +886,7 @@ const LEGACY_NET_SUBTABLES: &[mandrake_conf::TablePath<'static>] = &[
     &[NET_TABLE, TFL_TABLE],
     &[NET_TABLE, TFL_TABLE, METASERVER_TABLE],
     &[NET_TABLE, M3_TABLE],
+    &[NET_TABLE, M3_TABLE, METASERVER_TABLE],
 ];
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -1185,6 +1229,45 @@ pub(crate) fn save_m3_net_settings_to_profile(
     })
 }
 
+fn load_m3_metaserver_settings_from_profile(
+    profile_path: Option<&Path>,
+    fallback_conf_path: Option<&Path>,
+) -> Result<mandrake_session::MetaserverSettings, String> {
+    if let Some(path) = profile_path
+        && let Some(ms) = load_with(path, |text| {
+            parse_present_metaserver_settings(
+                text,
+                &[NET_TABLE, M3_TABLE, METASERVER_TABLE],
+                "net.m3.metaserver",
+            )
+        })?
+    {
+        return Ok(ms);
+    }
+    if let Some(conf) = fallback_conf_path.filter(|c| Some(*c) != profile_path)
+        && let Some(ms) = load_with(conf, |text| {
+            parse_present_metaserver_settings(
+                text,
+                &[NET_TABLE, M3_TABLE, METASERVER_TABLE],
+                "net.m3.metaserver",
+            )
+        })?
+    {
+        return Ok(ms);
+    }
+    Ok(mandrake_session::MetaserverSettings::default())
+}
+
+pub(crate) fn save_m3_metaserver_settings_to_profile(
+    profile_path: &Path,
+    ms: &mandrake_session::MetaserverSettings,
+    game_dir: Option<&Path>,
+) -> Result<(), String> {
+    patch_net_profile_file(profile_path, game_dir, |text| {
+        with_m3_metaserver_settings(text, ms)
+    })
+}
+
 pub fn load_user_net_settings(
     game_dir: Option<&Path>,
 ) -> Result<mandrake_session::net::NetSettings, String> {
@@ -1284,6 +1367,20 @@ pub fn save_user_m3_net_settings(
 ) -> Result<(), String> {
     let path = user_net_profile_path().ok_or_else(|| "no net profile path".to_owned())?;
     save_m3_net_settings_to_profile(&path, net, game_dir)
+}
+
+pub fn load_user_m3_metaserver_settings() -> Result<mandrake_session::MetaserverSettings, String> {
+    let conf = crate::conf::in_use();
+    let profile = net_profile_path_for_conf(conf.as_deref());
+    load_m3_metaserver_settings_from_profile(profile.as_deref(), conf.as_deref())
+}
+
+pub fn save_user_m3_metaserver_settings(
+    ms: &mandrake_session::MetaserverSettings,
+    game_dir: Option<&Path>,
+) -> Result<(), String> {
+    let path = user_net_profile_path().ok_or_else(|| "no net profile path".to_owned())?;
+    save_m3_metaserver_settings_to_profile(&path, ms, game_dir)
 }
 
 pub fn user_progress_path() -> Option<PathBuf> {
@@ -2095,9 +2192,19 @@ mod tests {
                 .unwrap_err()
                 .contains("game directory")
         );
+        assert!(
+            save_m3_metaserver_settings_to_profile(
+                &m3_dir.join(NET_PROFILE_NAME),
+                &ms,
+                Some(&m3_dir)
+            )
+            .unwrap_err()
+            .contains("game directory")
+        );
         assert!(save_tfl_net_settings_to_profile(&profile, &net, Some(&tfl_dir)).is_ok());
         assert!(save_tfl_metaserver_settings_to_profile(&profile, &ms, Some(&tfl_dir)).is_ok());
         assert!(save_m3_net_settings_to_profile(&profile, &net, Some(&m3_dir)).is_ok());
+        assert!(save_m3_metaserver_settings_to_profile(&profile, &ms, Some(&m3_dir)).is_ok());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2144,6 +2251,103 @@ mod tests {
         assert_eq!(ms.login.0, b"HeadlessUser");
         assert_eq!(ms.password_plaintext(), b"topsecret");
         assert!(!profile.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m3_metaserver_settings_round_trip_fallback_and_preserve_siblings() {
+        let root = unique_test_dir("m3-metaserver-settings");
+        let profile = root.join(NET_PROFILE_NAME);
+        let legacy_conf = root.join("mandrake.toml");
+
+        let legacy_text = "\
+# keep comment
+[net.m3]
+name = \"Connacht\"
+port = 3455
+
+[net.m3.metaserver]
+login = \"LegacyWolf\"
+password = \"1122aaff\"
+save_password = true
+update_appearance = false
+last_room = 2
+host_override = \"legacy.m3.test:6321\"
+";
+        std::fs::write(&legacy_conf, legacy_text).unwrap();
+
+        let from_fallback =
+            load_m3_metaserver_settings_from_profile(Some(&profile), Some(&legacy_conf)).unwrap();
+        assert_eq!(from_fallback.login.0, b"LegacyWolf");
+        assert_eq!(from_fallback.encoded_password, vec![0x11, 0x22, 0xaa, 0xff]);
+        assert!(from_fallback.save_password);
+        assert!(!from_fallback.update_appearance);
+        assert_eq!(from_fallback.last_room, Some(2));
+        assert_eq!(
+            from_fallback.host_override.as_deref(),
+            Some("legacy.m3.test:6321")
+        );
+
+        let m3_net = mandrake_session::net::NetSettings {
+            name: mandrake_session::Text(b"Damas".to_vec()),
+            team: mandrake_session::Text(b"Wolfpack".to_vec()),
+            port: 3477,
+            ..net_defaults()
+        };
+        save_m3_net_settings_to_profile(&profile, &m3_net, None).unwrap();
+
+        let mut updated = mandrake_session::MetaserverSettings {
+            login: mandrake_session::Text(b"WolfHost".to_vec()),
+            save_password: true,
+            update_appearance: true,
+            last_room: Some(4),
+            host_override: Some("127.0.0.1:6399".to_owned()),
+            ..mandrake_session::MetaserverSettings::default()
+        };
+        updated.set_password_plaintext(b"secret-wolf");
+        let dbg = format!("{updated:?}");
+        assert!(!dbg.contains("secret-wolf"), "Debug must redact password");
+
+        save_m3_metaserver_settings_to_profile(&profile, &updated, None).unwrap();
+        assert_eq!(load_m3_net_settings(&profile).unwrap(), m3_net);
+        assert_eq!(
+            load_m3_metaserver_settings_from_profile(Some(&profile), Some(&legacy_conf)).unwrap(),
+            updated
+        );
+        assert_eq!(
+            load_metaserver_settings(&profile).unwrap(),
+            mandrake_session::MetaserverSettings::default()
+        );
+        assert_eq!(
+            load_tfl_metaserver_settings(&profile).unwrap(),
+            mandrake_session::MetaserverSettings::default()
+        );
+
+        let raw_profile = std::fs::read_to_string(&profile).unwrap();
+        assert!(raw_profile.contains("[net.m3.metaserver]"), "{raw_profile}");
+        assert!(!raw_profile.contains("secret-wolf"), "{raw_profile}");
+
+        let cleared = mandrake_session::MetaserverSettings {
+            save_password: false,
+            ..updated.clone()
+        };
+        let cleared_text = with_m3_metaserver_settings(&raw_profile, &cleared).unwrap();
+        let parsed_cleared = parse_m3_metaserver_settings(&cleared_text).unwrap();
+        assert!(!parsed_cleared.save_password);
+        assert!(parsed_cleared.encoded_password.is_empty());
+
+        let merged = merge_legacy_net_profile("", legacy_text).unwrap();
+        assert_eq!(
+            parse_m3_metaserver_settings(&merged).unwrap(),
+            from_fallback
+        );
+
+        let err = parse_m3_metaserver_settings(
+            "[net.m3.metaserver]\nsave_password = true\npassword = \"xyz\"\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("net.m3.metaserver"), "{err}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

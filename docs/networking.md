@@ -31,7 +31,7 @@ game is in [tfl.md](tfl.md).
 | `mandrake_net::game_kind` | `GameKind` (Myth II, TFL, or Myth III) and each kind's command codes | no |
 | `mandrake_net::tfl` | what a TFL game changes on the same wire (`TflWireMode::Mandrake` / `Stock15`) | no |
 | `mandrake_net::m3` | Myth III game descriptions, data checksums, and new-game headers on the wire | no |
-| `mandrake_net::metaserver` | Myth II 1.8.5 & TFL metaserver wire protocol (`wire`, `crypto`, `client`), plus shared SSRF guard `is_private_or_special_ip` | no |
+| `mandrake_net::metaserver` | Myth II 1.8.5, TFL, and Myth III metaserver wire protocol (`wire`, `crypto`, `client`), plus shared SSRF guard `is_private_or_special_ip` | no |
 
 ### The sans-IO design
 
@@ -616,8 +616,8 @@ UDP broadcast, as the original game:
 
 ## Metaserver wire protocol (`mandrake_net::metaserver`)
 
-`mandrake-net` implements the Myth II 1.8.5 and TFL metaserver protocol (Bagrada, Gate of Storms,
-and standalone `mandrake-metaserver`) as socket-free state machines:
+`mandrake-net` implements the Myth II 1.8.5, TFL, and Myth III metaserver protocol (Bagrada, Gate
+of Storms, and standalone `mandrake-metaserver`) as socket-free state machines:
 
 - **`metaserver::wire`**: big-endian 8-byte header (`PacketHeader`, magic `PACKET_MAGIC = 0xDEAD`,
   `HEADER_SIZE = 8`, `MAX_PACKET_SIZE = 65536`, `DEFAULT_LOGIN_PORT = 6321`,
@@ -634,8 +634,9 @@ and standalone `mandrake-metaserver`) as socket-free state machines:
   (`encode_saved_password`, `decode_saved_password`).
 - **`metaserver::client`**: sans-IO `MetaserverClient` (`ClientPhase`, `LoginConfig`, `RoomTarget`,
   `MetaserverEvent`, `KEEPALIVE_INTERVAL_MS = 180_000`) handling login, room transitions,
-  keep-alives, chat, hosting/updating/closing games, scoring, and reverse-connect dispatch for both
-  Myth II and TFL.
+  keep-alives, chat, hosting/updating/closing games, scoring, and reverse-connect dispatch for
+  Myth II (`MYTH2`), TFL (`MYTH1`), and Myth III (`MYTH3`, version `0x8c8` / build `4`, `M331` game
+  blobs).
 - **SSRF / private-IP guard (`metaserver::is_private_or_special_ip`)**: shared validator classifying
   loopback, RFC 1918, link-local, CGNAT, documentation, multicast, unspecified, and IPv4-mapped
   IPv6 addresses so metaserver hosts and clients reject untrusted private/special reverse-connect

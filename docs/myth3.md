@@ -253,13 +253,19 @@ and `mandrake-ballistic`) while reusing `mandrake-render`'s `TerrainRenderer`, `
 - **Dialogs (`mandrake_dialogs::m3::M3Dialogs`):** Implements `mandrake_session::FrontEnd` on a
   `1600x1200` canvas (`CANVAS`), rendering Myth III's `diba`/`bina`/`ditl` dialogs and `jpeg`
   backdrops across `main_menu`, `new_game`, `briefing`, `postgame`, `films`, `saved_games`,
-  `overlays`, `modals`, and multiplayer (`net`, `lobby`, `options`, `unit_trading`). Shift+Ctrl+click
-  on New Game unlocks all and secret missions.
-- **Multiplayer & dedicated server:** Myth III deterministic lockstep multiplayer runs over
-  `mandrake_net::m3` + `mandrake_m3_sim::{net_game, scoring}` across all 14 scoring modes with
+  `overlays`, `modals`, and multiplayer (`net`, `metaserver`, `lobby`, `options`, `unit_trading`).
+  Shift+Ctrl+click on New Game unlocks all and secret missions.
+- **Multiplayer, metaserver, & dedicated server:** Myth III deterministic lockstep multiplayer runs
+  over `mandrake_net::m3` + `mandrake_m3_sim::{net_game, scoring}` across all 14 scoring modes with
   pre-game unit trading (`scoring/unit_trading.rs`), driven in the client by `m3/net.rs` and
   `m3_menu_net.rs`, and hosted headlessly by `mandrake-server` (`game_kind = "myth3"`,
-  `mandrake_server::m3_game`).
+  `mandrake_server::m3_game`, with optional `[metaserver]` auto-registration). Myth III metaserver
+  play uses `mandrake_net::metaserver` (`MYTH3` login identity, version `0x8c8` / build `4`,
+  `M331` game blobs, no-greeting game joins, `0x0016` reverse-connect proxy peers, and
+  `GamePlayerTeams` / `GameScorePacket` reporting), `m3/metaserver.rs` (`stli inms` host/room
+  discovery and sim scoring builders), `M3Dialogs::frame_with_metaserver` (`bina game` sign-in,
+  `nema` room lobby, `geid`/`fipl`/`stat`/`prog`/`okdi` modals), and `[net.m3.metaserver]`
+  persistence in `net_profile.toml` (with `mandrake.toml` fallback and `--metaserver-host` override).
 - **Client game switch (`tfl_game::chosen_game`, `lib.rs`):** `--game myth3` (or `[game] game =
   "myth3"`), `--m3-data <dir>`, or `--archive .../tags/small.tag` routes startup directly into
   `m3::shell::run_m3` (`crates/mandrake-client/src/m3/shell.rs`).
@@ -267,8 +273,9 @@ and `mandrake-ballistic`) while reusing `mandrake-render`'s `TerrainRenderer`, `
   - `m3/shell.rs` (`run_m3`, `run_m3_menu_window`, `run_m3_window`),
   - `m3/game_scene.rs` (`M3WindowApp`, implements `GameScene` inside the shared `Shell`),
   - `m3/input.rs` (keyboard/mouse routing), `m3/net.rs` (multiplayer endpoint & lockstep),
-    `m3/replay_theater.rs` (`F10` Film Theater replay HUD), and `m3/headless.rs` (headless
-    screenshots & video capture),
+    `m3/metaserver.rs` (`stli inms` metaserver config discovery and Myth III `GamePlayerTeams` /
+    `GameScorePacket` builders), `m3/replay_theater.rs` (`F10` Film Theater replay HUD), and
+    `m3/headless.rs` (headless screenshots & video capture),
   - `m3/scene.rs` (+ `scene/{assets,collect,passes,types}.rs`: map load, tick/interpolation loop,
     camera, render pass orchestration),
   - `m3/map.rs` (`M3Map`), `m3/skmd.rs` (skeletal mesh cache), `m3/textures.rs` (`txst`/`spri` GPU
@@ -280,8 +287,9 @@ and `mandrake-ballistic`) while reusing `mandrake-render`'s `TerrainRenderer`, `
   - `m3_hud/` (`mod.rs`, `bitmaps.rs`, `gpu.rs`, `minimap.rs`, `strings.rs`: in-game bars, overhead
     map with drawing pen/eraser, unit sets, event banners, subtitles, screen fades),
   - `m3_menu.rs` and `m3_menu_net.rs` (menu bridge between `Session`, `M3Dialogs`,
-    `InterfacePresenter`, `M3MenuSound`, multiplayer lobby/unit trading, and pure-Rust QuickTime
-    `.mov` cutscenes via `mandrake-mov`),
+    `InterfacePresenter`, `M3MenuSound`, persistent `MetaserverConnection`, multiplayer lobby/unit
+    trading/reverse-connect proxy peers, and pure-Rust QuickTime `.mov` cutscenes via
+    `mandrake-mov`),
   - `m3_audio.rs` (3D/ambient level audio over `SharedAudio` with `resolve_reverb_preset` auto EAX
     reverb, plus `M3MenuSound` and MP3 decoding of `movies/*.mp3` via
     `mandrake_audio::decode_mp3_file`).

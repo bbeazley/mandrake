@@ -24,7 +24,7 @@ Engine:
   projectiles, game end, the SYNC checksum.
 - [films.md](films.md): `mandrake-rec`. The film format, recording, replay.
 - [session.md](session.md): `mandrake-session`. Game setup, saves, campaign flow, the menu state machine, metaserver session & scoring core.
-- [networking.md](networking.md): `mandrake-net`. The wire protocol compatible with 1.8.5, metaserver wire protocol (Myth II & TFL), lobby, orders, drops, reverse-connect.
+- [networking.md](networking.md): `mandrake-net`. The wire protocol compatible with 1.8.5, metaserver wire protocol (Myth II, TFL, & Myth III), lobby, orders, drops, reverse-connect.
 - [server.md](server.md): `mandrake-server`. The dedicated server (Myth II, TFL, Myth III), dedicated-host metaserver auto-registration, standalone `mandrake-metaserver`, the WebSocket proxy & metaserver bridge, Docker.
 - [tfl.md](tfl.md): `mandrake-tfl-sim`. *Myth: The Fallen Lords* and what it shares with Myth II.
 - [myth3.md](myth3.md): `mandrake-m3-sim`, `mandrake-m3-render`, and `mandrake-ballistic`. *Myth III: The
@@ -178,8 +178,8 @@ enabled.
 - `tfl::TflSession` for The Fallen Lords, and `Session::new_m3` / `m3::M3Game` for Myth III.
 
 **mandrake-net**: TCP/IP multiplayer compatible with the original 1.8.5 wire protocol, plus TFL
-(`tfl`, including `--tfl-15-wire` / `TflWireMode::Stock15`), Myth III (`m3`), and the Myth II / TFL
-metaserver protocol (`metaserver/{wire,crypto,client}`). The protocol is written as socket-free state machines:
+(`tfl`, including `--tfl-15-wire` / `TflWireMode::Stock15`), Myth III (`m3`), and the Myth II / TFL /
+Myth III metaserver protocol (`metaserver/{wire,crypto,client}`). The protocol is written as socket-free state machines:
 - joiner: `topology::Topology` + `client::Client` = `endpoint::Joiner`;
 - host: `server::Server` + `topology::HostTopology` = `endpoint::Host`.
 
@@ -251,8 +251,9 @@ for Myth II and TFL cutscenes: `Smacker`, `Decoder`, `Frame`, audio chunks. See
   drawn in software, including Myth II metaserver rooms, modals, and server selection (`screens/metaserver/`).
 - Dialogs, controls and screens: `core::Dialog`, `DialogStack`, `controls`, `screens`.
 - `tfl::TflDialogs` for The Fallen Lords (including TFL multiplayer & metaserver dialogs in `tfl/`),
-  and `m3::M3Dialogs` (also implementing `FrontEnd`) for Myth III (including M3 multiplayer lobby,
-  options, unit trading, and postgame).
+  and `m3::M3Dialogs` (also implementing `FrontEnd`) for Myth III (including M3 multiplayer,
+  PlayMyth metaserver sign-in/room/modals in `m3/metaserver.rs`, lobby, options, unit trading, and
+  postgame).
 
 See [interface.md](interface.md).
 
@@ -288,8 +289,8 @@ It runs `mandrake-client` unchanged. See [web.md](web.md).
 **mandrake-server**: the dedicated server, WebSocket proxy, and standalone metaserver.
 - `mandrake-server` binary: a headless host for Myth II, TFL, or Myth III whose own player only
   observes. Runs its own sim from stamped commands, writes one film per game, and can auto-register
-  Myth II lobbies with a metaserver (`metaserver_host`).
-- `mandrake-metaserver` binary: standalone Myth II / TFL metaserver (login + room servers, chat,
+  Myth II and Myth III lobbies with a metaserver (`metaserver_host`).
+- `mandrake-metaserver` binary: standalone Myth II / TFL / Myth III metaserver (login + room servers, chat,
   buddy/order lists, game hosting & reverse-connect proxy coordination, scoring, and film uploads).
 - `mandrake-ws-proxy` binary: carries browsers' WebSockets to the server over TCP, provides an
   allowlist-only WebSocket metaserver bridge (`/metaserver-ws`), and serves the web client and,
