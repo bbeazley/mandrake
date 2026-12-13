@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use mandrake_common::FourCC;
-use mandrake_net::game_kind::{TFL_GAMEPLAY_VERSION, TFL_METASERVER_VERSION_RANGE};
+use mandrake_net::game_kind::{
+    M3_GAMEPLAY_VERSION, TFL_GAMEPLAY_VERSION, TFL_METASERVER_VERSION_RANGE,
+};
 use mandrake_net::gameplay::{gameplay_version_from_version_id, gameplay_version_to_string};
 use mandrake_session::metaserver::{
     MetaserverRoom, PLAYER_FLAG_ADMIN, RoomChatKind, RoomChatLine, RoomEntry, RoomGame, RoomPlayer,
@@ -705,7 +707,10 @@ pub(crate) fn player_row_of(p: &RoomPlayer) -> PlayerRow {
     }
 }
 
-fn search_rows_of(entries: &[SearchPlayerResult], room: &MetaserverRoom) -> Vec<PlayerRow> {
+pub(crate) fn search_rows_of(
+    entries: &[SearchPlayerResult],
+    room: &MetaserverRoom,
+) -> Vec<PlayerRow> {
     entries
         .iter()
         .map(|e| PlayerRow {
@@ -738,6 +743,8 @@ pub(crate) fn game_row_of(g: &RoomGame, game_types: &[Vec<u8>]) -> GameRow {
         || TFL_METASERVER_VERSION_RANGE.contains(&raw_version)
     {
         b"v1.5".to_vec()
+    } else if raw_version == M3_GAMEPLAY_VERSION {
+        b"v1.3.1".to_vec()
     } else {
         let gv = gameplay_version_from_version_id(
             raw_version as i32,

@@ -199,7 +199,7 @@ fn starts_with_fuzzy(name: &[u8], typed: &[u8]) -> bool {
 impl List {
     pub fn new(item: &DialogItem, res: &mut Resources) -> Self {
         let kind = match &item.kind.0 {
-            b"slst" => Kind::Strings,
+            b"slst" | b"roli" => Kind::Strings,
             b"lstm" => Kind::Entries,
             b"lstp" => Kind::Plugins,
             b"lstg" => Kind::Tags,

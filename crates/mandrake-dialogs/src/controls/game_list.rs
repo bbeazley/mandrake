@@ -116,8 +116,13 @@ pub fn draw_game(
     if selected {
         if let Some(negi) = art.negi
             && let Some((src, _)) = negi.bitmap(SEQ_HIGHLIGHT, -1, 0)
+            && src.width > 0
         {
-            copy_bitmap(bitmap, src, negi.palette(), rect.left, rect.top, visible, 0);
+            let mut x = rect.left;
+            while x < rect.right {
+                copy_bitmap(bitmap, src, negi.palette(), x, rect.top, visible, 0);
+                x += src.width;
+            }
         } else {
             fill_rect(bitmap, SELECTED_FALLBACK, visible, 0x4000);
         }

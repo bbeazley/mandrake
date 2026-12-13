@@ -211,6 +211,17 @@ impl Dialog {
         self.opacity
     }
 
+    pub fn set_panel_visible(&mut self, visible: bool) {
+        if self.visible != visible {
+            self.visible = visible;
+            self.dirty = true;
+        }
+    }
+
+    pub const fn is_panel_visible(&self) -> bool {
+        self.visible
+    }
+
     pub fn set_background_three_slice(
         &mut self,
         art: Option<Arc<InterfaceArt>>,
