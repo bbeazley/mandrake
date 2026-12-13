@@ -216,6 +216,15 @@ impl ModeHooks for WorldHooks<'_, '_> {
                 (seq, 0x100, value(state, m), 12, 0)
             }
             MoveMode::Flinching => (def.ai.hit_sequence, 0x100, value(state, m), 15, 0),
+            MoveMode::Knockback => {
+                let seq = if def.ai.raw.len() >= 0x2e {
+                    def.ai.word(0x2c)
+                } else {
+                    -1
+                };
+                let seq = if seq != -1 { seq } else { def.ai.hit_sequence };
+                (seq, 0x100, value(state, m), 16, 0)
+            }
         };
         let collection = m.object.collection;
         let idle_sequence = def.idle_sequence;
@@ -642,6 +651,42 @@ impl WorldHooks<'_, '_> {
                 mv.animation_state = 0;
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn knockback_handler(
+        &mut self,
+        mv: &mut EngineMover,
+        terrain: Option<&MeshCells>,
+    ) -> Result<(), Unmodelled> {
+        let i = self.monster;
+        let idx = crate::engine_move::angle_index(mv.knockback_angle);
+        let trig = crate::engine_move::trig_tables();
+        let speed = i32::from(mv.knockback_speed);
+        let vx = ((i32::from(trig.cosine[idx]) * speed) >> 14) as i16;
+        let vy = ((i32::from(trig.sine[idx]) * speed) >> 14) as i16;
+        mv.velocity = [vx, vy, 0];
+        self.world.monsters[i].object.velocity = [vx, vy, 0];
+        mv.knockback_speed = if mv.knockback_speed <= 0 {
+            0
+        } else {
+            mv.knockback_speed - 1
+        };
+        let r = self.world.step_monster(i, mv, terrain)?;
+        if mv.knockback_timer <= 0 {
+            self.finish_action(mv)?;
+            mv.knockback_speed = 0;
+            if self.world.monsters[i].flags & 0x4000 != 0 {
+                self.world.monsters[i].flags |= crate::engine_move::NEW_LEG;
+            }
+        } else if mv.knockback_speed != 0 && r & 0x34 != 0 {
+            mv.knockback_speed = 0;
+            mv.set_mode(MoveMode::Flinching, ModeState::Zero, self)?;
+            if self.world.monsters[i].flags & 0x4000 != 0 {
+                self.world.monsters[i].flags |= crate::engine_move::NEW_LEG;
+            }
+        }
+        mv.knockback_timer = mv.knockback_timer.wrapping_sub(1);
         Ok(())
     }
 

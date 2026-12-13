@@ -443,6 +443,9 @@ impl WorldHooks<'_, '_> {
     fn conversion_player(&self, info: &DamageInfo) -> Result<Conversion, Unmodelled> {
         let w = &self.world;
         let v = self.monster;
+        if info.unit.is_none() {
+            return Ok(Conversion::None);
+        }
         let gameplay = w.formation_globals.gameplay_version;
         let Some(row) = usize::try_from(info.unit.0)
             .ok()
@@ -469,22 +472,13 @@ impl WorldHooks<'_, '_> {
         if gameplay <= game_options::GAMEPLAY_1_5 {
             return Ok(Conversion::Change(player));
         }
-        if gameplay > game_options::GAMEPLAY_1_6 {
-            let own = usize::try_from(w.statistics.monster_unit(v))
+        if gameplay > game_options::GAMEPLAY_1_6
+            && let Some(own) = usize::try_from(w.statistics.monster_unit(v))
                 .ok()
-                .and_then(|u| w.statistics.units.get(u));
-            let Some(own) = own else {
-                return Err(Unmodelled::new(
-                    draw_site::CONVERSION_NO_UNIT_ROW,
-                    format!(
-                        "monster {}: a conversion of a monster without a unit row",
-                        w.monsters[v].identifier
-                    ),
-                ));
-            };
-            if w.statistics.find_unit(player, own.tag).is_some() {
-                return Ok(Conversion::Change(player));
-            }
+                .and_then(|u| w.statistics.units.get(u))
+            && w.statistics.find_unit(player, own.tag).is_some()
+        {
+            return Ok(Conversion::Change(player));
         }
         let definition = w.own_definition(v) as i16;
         if w.statistics
@@ -738,6 +732,7 @@ impl WorldHooks<'_, '_> {
             .damage_monster_object(v, damage, amount, chance, self.rng)?;
         let lethal = r.lethal;
         let f58 = r.flags;
+        let raw_dealt = r.dealt;
         let mut dealt = r.dealt;
         if !lethal {
             if f58 & 1 != 0 && !(11..=14).contains(&mode) {
@@ -788,19 +783,13 @@ impl WorldHooks<'_, '_> {
                 s18 = damage.flags & 0x4000 == 0;
             }
         }
-        let knockback = def.flags & 0x80_0000 != 0
+        let mut knockback = def.flags & 0x80_0000 != 0
             && (def.w44 as u16 <= ratio || f58 & 8 != 0)
             && !(12..=14).contains(&mode)
             && (f58 & 2 != 0 || dealt != 0)
             && (t & 0xfffa == 0 || t == 8)
             && !(mode == 11 && self.world.monsters[v].flags & 0x400_0000 != 0)
             && damage.flags & 0x4000 == 0;
-        if knockback {
-            return Err(Unmodelled::new(
-                draw_site::KNOCKBACK,
-                format!("monster {id}: the knockback"),
-            ));
-        }
         let m = &self.world.monsters[v];
         if m.flags_8 & 0x4000 == 0 {
             let w218 = def.w218 as u16;
@@ -814,13 +803,14 @@ impl WorldHooks<'_, '_> {
                 mode = self.world.monsters[v].mode;
             }
         }
-        if s18 && mode == 8 {
+        if (s18 || knockback) && mode == 8 {
             let st = self.world.monsters[v].anim_state as i8;
             if st != -1 {
                 let atk = self.world.attack_definition(v, i16::from(st))?;
                 let flags = atk.map_or(0, |a| a.flags);
                 if flags & 0x100 != 0 || damage.flags & 0x4 != 0 {
                     s18 = false;
+                    knockback = false;
                 } else {
                     let Some(mv) = mv.as_deref_mut() else {
                         return Err(Unmodelled::new(
@@ -875,7 +865,7 @@ impl WorldHooks<'_, '_> {
                 c.experience = (i32::from(c.experience) + xp).min(0xff) as u8;
                 c.byte_8d |= 2;
             } else {
-                let r8 = s18 || mode != 8;
+                let r8 = s18 || knockback || mode != 8;
                 let gameplay = self.world.formation_globals.gameplay_version;
                 if gameplay <= game_options::GAMEPLAY_1_6 {
                     return Err(Unmodelled::new(
@@ -925,7 +915,97 @@ impl WorldHooks<'_, '_> {
             }
             return Ok(());
         }
-        if s18 {
+        if knockback {
+            let impulse = knockback_impulse(t, raw_dealt, info.magnitude, def.w46);
+            if impulse == 0 {
+                let Some(mv) = mv else {
+                    return Err(Unmodelled::new(
+                        draw_site::MODE_15_NO_MOVER,
+                        format!("monster {id}: mode 15 without its mover"),
+                    ));
+                };
+                mv.set_mode(MoveMode::Flinching, ModeState::Value(0), self)?;
+            } else {
+                let Some(mv) = mv else {
+                    return Err(Unmodelled::new(
+                        draw_site::KNOCKBACK,
+                        format!("monster {id}: mode 16 without its mover"),
+                    ));
+                };
+                let prev_mode = self.world.monsters[v].mode;
+                let (vx, vy) = (mv.x, mv.y);
+                let mut src_x = info.point[0];
+                let mut src_y = info.point[1];
+                if let Some(att) = usize::try_from(info.attacker).ok().filter(|&a| {
+                    self.world
+                        .monsters
+                        .get(a)
+                        .is_some_and(|x| x.identifier != 0 && x.identifier == info.attacker_id)
+                }) {
+                    let radius = {
+                        let o = &self.world.monsters[v].object;
+                        o.bounds(self.world.headers(o.collection))
+                            .map_or(0, |b| i32::from(b.0))
+                    };
+                    let same_point = vx == src_x && vy == src_y;
+                    let close = same_point
+                        || (src_x.wrapping_sub(vx).wrapping_abs() <= radius.wrapping_mul(2)
+                            && src_y.wrapping_sub(vy).wrapping_abs() <= radius.wrapping_mul(2));
+                    if close {
+                        let (ax, ay) = if att == v {
+                            (vx, vy)
+                        } else {
+                            self.world.monsters[att].position
+                        };
+                        src_x = ax;
+                        src_y = ay;
+                        let angle = crate::engine_move::arctangent(
+                            ax.wrapping_sub(vx),
+                            ay.wrapping_sub(vy),
+                        );
+                        let facing = mv.facing;
+                        if u32::from(angle)
+                            .wrapping_sub(u32::from(facing))
+                            .wrapping_add(0x3fff)
+                            <= 0x7ffe
+                        {
+                            mv.facing = angle;
+                            self.world.monsters[v].facing = angle;
+                        }
+                    }
+                }
+                mv.set_mode(MoveMode::Knockback, ModeState::Zero, self)?;
+                let dx = vx.wrapping_sub(src_x);
+                let dy = vy.wrapping_sub(src_y);
+                mv.knockback_angle = crate::engine_move::arctangent(dx, dy);
+                let (mesh_w, mesh_h) = self.world.mesh_cells;
+                let dest_x = if src_x > vx {
+                    src_x.wrapping_sub(vx).max(0)
+                } else if src_x < vx {
+                    vx.wrapping_add(dx).min(i32::from(mesh_w as i16))
+                } else {
+                    vx
+                };
+                let dest_y = if src_y > vy {
+                    src_y.wrapping_sub(vy).max(0)
+                } else if src_y < vy {
+                    vy.wrapping_add(dy).min(i32::from(mesh_h as i16))
+                } else {
+                    vy
+                };
+                let keep_existing = prev_mode == 16 && {
+                    let cur = i32::from(mv.knockback_speed) + i32::from(mv.knockback_speed / 4);
+                    let limit = i32::from(0x6e0000i32.wrapping_div(impulse) as i16);
+                    cur >= limit
+                };
+                if !keep_existing {
+                    self.world.monsters[v].flags &= !0x4_0000;
+                    mv.target = (dest_x, dest_y);
+                    mv.knockback_timer = (impulse.wrapping_mul(10) / 65536) as i16;
+                    mv.knockback_speed = (impulse.wrapping_mul(0x6e) / 65536) as i16;
+                }
+            }
+        } else if s18 {
             let Some(mv) = mv else {
                 return Err(Unmodelled::new(
                     draw_site::MODE_15_NO_MOVER,
@@ -960,6 +1040,7 @@ struct HitMonsterDef {
     w6c: i16,
     w19e: i16,
     w44: i16,
+    w46: u16,
     w218: i16,
     w21a: i16,
     w1ba: i16,
@@ -979,6 +1060,7 @@ impl HitMonsterDef {
             w6c: def.ai.word(0x6c),
             w19e: def.ai.word(0x19e),
             w44: def.ai.word(0x44),
+            w46: def.ai.word(0x46) as u16,
             w218: def.ai.word(0x218),
             w21a: def.ai.word(0x21a),
             w1ba: def.ai.word(0x1ba),
@@ -991,6 +1073,25 @@ impl HitMonsterDef {
             },
         }
     }
+}
+
+fn knockback_impulse(damage_type: u16, dealt: i32, magnitude: i16, factor: u16) -> i32 {
+    let dealt_f = dealt as f32;
+    let mag_i = i32::from(magnitude);
+    let factor_d = (f64::from(factor) * 0.75) / 65535.0;
+    let scaled = if damage_type.wrapping_sub(4) <= 1 {
+        let mult = if magnitude > 5 { 6.0f32 } else { mag_i as f32 };
+        f64::from(dealt_f * mult)
+    } else {
+        let mag_f = (mag_i as f32) * 0.015_625f32;
+        let base = if 1.0f32 > mag_f {
+            mag_f * dealt_f
+        } else {
+            dealt_f
+        };
+        f64::from(base)
+    };
+    (((scaled * factor_d) * 0.003_906_25) * 65536.0) as i32
 }
 
 fn missile_drops_target(f4: u32, f8: u32) -> u32 {
@@ -1513,14 +1614,9 @@ impl WorldHooks<'_, '_> {
 
     pub(crate) fn held_handler(&mut self, mv: &mut EngineMover) -> Result<(), Unmodelled> {
         let v = self.monster;
-        let (held_vitality_multiplier, xp_word, death_group) = {
+        let (held_vitality_multiplier, xp_word) = {
             let def = &self.world.monster_definitions[self.world.monsters[v].definition];
-            let raw = &def.ai.raw;
-            (
-                def.held_vitality_multiplier,
-                def.ai.word(0x1ba),
-                group_at(raw, 0x1a4).or_else(|| group_at(raw, 0x194)),
-            )
+            (def.held_vitality_multiplier, def.ai.word(0x1ba))
         };
         let gameplay = self.world.formation_globals.gameplay_version;
         let held_unit = if gameplay > 0x71e {
@@ -1602,25 +1698,39 @@ impl WorldHooks<'_, '_> {
                         c.experience = (i32::from(c.experience) + xp).min(0xff) as u8;
                         c.byte_8d |= 2;
                     }
+                    let (death_group, mons_flags_val, projectile) = {
+                        let raw = &self.world.monster_definitions[self.world.kill_definition(v)]
+                            .ai
+                            .raw;
+                        (
+                            group_at(raw, 0x1a4).or_else(|| group_at(raw, 0x194)),
+                            mons_flags(raw),
+                            group_at(raw, 0x1ec),
+                        )
+                    };
+                    let source = crate::projectile_groups::EngineSpawn::monster_object(
+                        self.world,
+                        v,
+                        (mv.x, mv.y),
+                        mv.facing,
+                    );
+                    let mut desc = GroupDescriptor {
+                        flags: kill_descriptor_mode_flags(
+                            self.world.monsters[v].flags_8,
+                            self.world.monsters[v].mode,
+                        ),
+                        group: FourCC::new([0xff; 4]),
+                        shading_object: source.index,
+                        object: source.index,
+                        owner: -1,
+                        point: source.position,
+                        magnitude: 0,
+                        velocity: [0; 3],
+                    };
                     if let Some(group) =
                         death_group.filter(|group| self.world.catalog.groups.contains_key(group))
                     {
-                        let source = crate::projectile_groups::EngineSpawn::monster_object(
-                            self.world,
-                            v,
-                            (mv.x, mv.y),
-                            mv.facing,
-                        );
-                        let desc = GroupDescriptor {
-                            flags: 0x10,
-                            group,
-                            shading_object: source.index,
-                            object: source.index,
-                            owner: -1,
-                            point: source.position,
-                            magnitude: 0,
-                            velocity: [0; 3],
-                        };
+                        desc.group = group;
                         let mut w = crate::projectile_groups::EngineSpawn {
                             world: &mut *self.world,
                             rng: &mut *self.rng,
@@ -1634,9 +1744,30 @@ impl WorldHooks<'_, '_> {
                         };
                         crate::projectile_groups::new_projectile_group(&mut w, &desc)?;
                     }
-                    if !self.world.combat(v).inventory.is_empty() {
-                        return Err(inventory_stop(self.world.monsters[v].identifier));
+                    desc.group = FourCC::new([0xff; 4]);
+                    desc.magnitude = desc.magnitude.max(10);
+                    let count = i16::from(self.world.combat(v).ammunition as i8);
+                    let dropped = {
+                        let mut w = crate::projectile_groups::EngineSpawn {
+                            world: &mut *self.world,
+                            rng: &mut *self.rng,
+                            source: Some(source),
+                            host: Some(crate::projectile_groups::StageHost {
+                                host: &mut *self.host,
+                                actions: &mut *self.actions,
+                                time: self.time,
+                                launcher: (v, &mut *mv),
+                            }),
+                        };
+                        drop_ammunition(&mut w, mons_flags_val, projectile, count, &desc, 0)?
+                    };
+                    if dropped {
+                        self.world.combat_mut(v).ammunition = 0;
                     }
+                    self.world.monsters[v].position = (mv.x, mv.y);
+                    self.world.monsters[v].facing = mv.facing;
+                    self.kill_inventory(&desc)?;
+                    self.kill_carried_object(&desc)?;
                     self.kill_monster()?;
                 }
             }
@@ -2832,13 +2963,6 @@ impl WorldHooks<'_, '_> {
     }
 }
 
-fn inventory_stop(identifier: i16) -> Unmodelled {
-    Unmodelled::new(
-        draw_site::KILL_DROPS_INVENTORY,
-        format!("kill_monster: monster {identifier} drops an inventory"),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::{EngineRng, WorldHooks, class_1_flees_flag_8};
@@ -3236,5 +3360,340 @@ mod tests {
         assert_eq!(detached.owner_monster, -1);
         assert_eq!(detached.target_monster, -1);
         assert_eq!(detached.target, None);
+    }
+
+    fn set_be16(raw: &mut [u8], offset: usize, value: i16) {
+        let bytes = value.to_be_bytes();
+        raw[offset] = bytes[0];
+        raw[offset + 1] = bytes[1];
+    }
+
+    fn knockback_world(w44: i16, w46: u16, kb_seq: i16) -> (EngineWorld, EngineMover) {
+        let (mut w, mv) = hit_world();
+        w.mesh_cells = (128, 128);
+        w.monsters[1].mode = 1;
+        w.monsters[0].object.max_vitality = 0x400;
+        w.monsters[0].object.vitality = 0x400;
+        let def = &mut w.monster_definitions[0];
+        def.flags |= 0x80_0000;
+        def.object_modifiers = [0x100; 9];
+        def.ai.hit_sequence = 0;
+        set_be16(&mut def.ai.raw, 0x14, 0);
+        set_be16(&mut def.ai.raw, 0x2c, kb_seq);
+        set_be16(&mut def.ai.raw, 0x44, w44);
+        set_be16(&mut def.ai.raw, 0x46, w46 as i16);
+        set_be16(&mut def.ai.raw, 0x19e, 0x7fff);
+        (w, mv)
+    }
+
+    #[test]
+    fn knockback_impulse_scales_by_type_and_zero_falls_back_to_flinching() {
+        assert_eq!(super::knockback_impulse(0, 0x100, 0x40, 0xffff), 0xc000);
+        assert_eq!(super::knockback_impulse(0, 0x100, 0x20, 0xffff), 0x6000);
+        assert_eq!(super::knockback_impulse(0, 0x100, 0x80, 0xffff), 0xc000);
+        assert_eq!(super::knockback_impulse(4, 0x100, 3, 0xffff), 0x2_4000);
+        assert_eq!(super::knockback_impulse(5, 0x100, 9, 0xffff), 0x4_8000);
+        assert_eq!(super::knockback_impulse(0, 0x100, 0x40, 0), 0);
+
+        let (mut w, mut mv) = knockback_world(0, 0, -1);
+        let mut dmg = damage(0);
+        dmg.flags = 0;
+        let mut i = info(0x100);
+        i.magnitude = 0x40;
+        i.point = [9_000, 10_000, 0];
+        with_hooks(&mut w, |h| {
+            h.accelerate_monster(Some(&mut mv), &dmg, &mut i)
+        })
+        .0
+        .unwrap();
+        assert_eq!((w.monsters[0].mode, mv.mode), (15, MoveMode::Flinching));
+    }
+
+    #[test]
+    fn knockback_enters_mode_16_steps_and_finishes_on_timer_and_collision() {
+        let (mut w, mut mv) = knockback_world(0, 0xffff, 0);
+        w.monsters[0].flags |= 0x4_4000;
+        let dmg = damage(4);
+        let mut i = info(0x200);
+        i.magnitude = 6;
+        i.point = [9_000, 10_000, 0];
+        with_hooks(&mut w, |h| {
+            h.accelerate_monster(Some(&mut mv), &dmg, &mut i)
+        })
+        .0
+        .unwrap();
+        assert_eq!((w.monsters[0].mode, mv.mode), (16, MoveMode::Knockback));
+        assert_eq!(w.monsters[0].flags & 0x4_0000, 0);
+        assert_eq!(mv.knockback_angle, 0);
+        assert!(mv.knockback_timer > 0);
+        assert!(mv.knockback_speed > 0);
+        assert_eq!(mv.target, (128, 10_000));
+
+        let speed_before = mv.knockback_speed;
+        let timer_before = mv.knockback_timer;
+        let x_before = mv.x;
+        let (mut rng, mut sites) = (mandrake_math::BungieRng::new(7), Default::default());
+        w.movers[0] = Some(mv);
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        w.update_monsters(&mut r, None, 1, &mut crate::engine_attack::NoHost)
+            .unwrap();
+        let mut mv = w.movers[0].take().unwrap();
+        assert_eq!(mv.mode, MoveMode::Knockback);
+        assert!(mv.x > x_before);
+        assert_eq!(mv.knockback_speed, speed_before - 1);
+        assert_eq!(mv.knockback_timer, timer_before - 1);
+
+        let saved_speed = mv.knockback_speed;
+        let saved_timer = mv.knockback_timer;
+        let mut weak = info(0x20);
+        weak.magnitude = 1;
+        weak.point = [mv.x - 500, mv.y, 0];
+        with_hooks(&mut w, |h| {
+            h.accelerate_monster(Some(&mut mv), &dmg, &mut weak)
+        })
+        .0
+        .unwrap();
+        assert_eq!(mv.knockback_speed, saved_speed);
+        assert_eq!(mv.knockback_timer, saved_timer);
+
+        mv.knockback_timer = 0;
+        w.movers[0] = Some(mv);
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        w.update_monsters(&mut r, None, 2, &mut crate::engine_attack::NoHost)
+            .unwrap();
+        let mv = w.movers[0].take().unwrap();
+        assert_ne!(mv.mode, MoveMode::Knockback);
+        assert_eq!(mv.knockback_speed, 0);
+        assert_eq!(mv.knockback_timer, -1);
+        assert_ne!(w.monsters[0].flags & crate::engine_move::NEW_LEG, 0);
+
+        let (mut w, mut mv) = knockback_world(0, 0xffff, -1);
+        w.monsters[0].flags |= 0x4000;
+        let mut cells = crate::passability::MeshCells {
+            width: 64,
+            height: 64,
+            flags: vec![0u16; 64 * 64],
+            models: vec![-1i16; 64 * 64],
+        };
+        let wall_cell = ((mv.y >> 9) * 64 + ((mv.x >> 9) + 1)) as usize;
+        cells.flags[wall_cell] = 0x11;
+        w.cells = cells.clone().into();
+        mv.passability.impassable = 1 << 1;
+        w.monsters[0].impassable = 1 << 1;
+        mv.x = ((mv.x >> 9) << 9) + 500;
+        w.monsters[0].position = (mv.x, mv.y);
+        mv.mode = MoveMode::Knockback;
+        w.monsters[0].mode = 16;
+        mv.knockback_angle = 0;
+        mv.knockback_timer = 5;
+        mv.knockback_speed = 64;
+        w.movers[0] = Some(mv);
+        let mut r = EngineRng {
+            rng: &mut rng,
+            sites: &mut sites,
+        };
+        w.update_monsters(&mut r, Some(&cells), 3, &mut crate::engine_attack::NoHost)
+            .unwrap();
+        let mv = w.movers[0].take().unwrap();
+        assert_eq!((w.monsters[0].mode, mv.mode), (15, MoveMode::Flinching));
+        assert_eq!(mv.knockback_speed, 0);
+        assert_eq!(mv.knockback_timer, 4);
+        assert_ne!(w.monsters[0].flags & crate::engine_move::NEW_LEG, 0);
+    }
+
+    #[test]
+    fn knockback_respects_uninterruptible_attack_flags() {
+        let (mut w, mut mv) = knockback_world(0, 0xffff, 0);
+        set_be16(&mut w.monster_definitions[0].ai.raw, 0x88, 1);
+        w.monster_definitions[0]
+            .ai
+            .attacks
+            .push(crate::attack_ai::AttackDefinition {
+                flags: 0x100,
+                miss_fraction: 0,
+                projectile: None,
+                minimum_range: 0,
+                maximum_range: 0,
+                sequences: [(1, 0); 4],
+                repetitions: 1,
+                velocity: 0,
+                velocity_delta: 0,
+                error: 0,
+                error_experience: 0,
+                recovery: 0,
+                recovery_experience: 0,
+                flags_3c: 0,
+                mana: 0,
+            });
+        w.monsters[0].mode = 8;
+        w.monsters[0].anim_state = 0;
+        mv.mode = MoveMode::Attacking;
+        let dmg = damage(4);
+        let mut i = info(0x200);
+        i.magnitude = 6;
+        i.point = [9_000, 10_000, 0];
+        with_hooks(&mut w, |h| {
+            h.accelerate_monster(Some(&mut mv), &dmg, &mut i)
+        })
+        .0
+        .unwrap();
+        assert_eq!((w.monsters[0].mode, mv.mode), (8, MoveMode::Attacking));
+    }
+
+    #[test]
+    fn held_death_drops_inventory_and_carried_without_stopping() {
+        let (mut w, mut mv) = hit_world();
+        w.monsters[0].mode = 11;
+        mv.mode = MoveMode::Held;
+        w.monsters[0].object.vitality = -1;
+        mv.pose_timer = -1;
+        w.monster_definitions[0].held_vitality_multiplier = 0;
+
+        let proj_tag = mandrake_common::FourCC::new(*b"artp");
+        let art_tag = mandrake_common::FourCC::new(*b"arti");
+        let mut art_bytes = vec![0u8; 0x9c];
+        art_bytes[0..4].copy_from_slice(&0x400u32.to_be_bytes());
+        art_bytes[0x18..0x1c].copy_from_slice(&proj_tag.0);
+        w.catalog.artifacts.push((art_tag, art_bytes));
+        let mut proj_raw = vec![0u8; 256];
+        proj_raw[0x78..0x7c].copy_from_slice(&art_tag.0);
+        w.catalog.insert_projectile(
+            proj_tag,
+            mandrake_tag::ProjectileDefinition::from_bytes(proj_tag, &proj_raw).unwrap(),
+        );
+
+        let mut inv_obj =
+            crate::engine_rng::EngineObject::new(501, mandrake_common::FourCC::new(*b"col0"));
+        inv_obj.kind = 4;
+        inv_obj.identifier = 501;
+        w.projectiles.push(crate::engine_rng::EngineProjectile {
+            marker: 0,
+            identifier: 501,
+            definition: proj_tag,
+            first_draw: 0,
+            object: inv_obj,
+            position: (10_000, 10_000),
+            charge_time: 0,
+            facing: 0,
+            elevation: 0,
+            cell_link: 1,
+        });
+        let mut carried_obj =
+            crate::engine_rng::EngineObject::new(502, mandrake_common::FourCC::new(*b"col0"));
+        carried_obj.kind = 4;
+        carried_obj.identifier = 502;
+        w.projectiles.push(crate::engine_rng::EngineProjectile {
+            marker: 1,
+            identifier: 502,
+            definition: proj_tag,
+            first_draw: 0,
+            object: carried_obj,
+            position: (10_000, 10_000),
+            charge_time: 0,
+            facing: 0,
+            elevation: 0,
+            cell_link: 2,
+        });
+
+        let c = w.combat_mut(0);
+        c.inventory.len = 2;
+        c.inventory.slots[0] = 501;
+        c.inventory.slots[1] = 502;
+        c.carried = 502;
+
+        with_hooks(&mut w, |h| h.held_handler(&mut mv)).0.unwrap();
+        assert_eq!(w.monsters[0].identifier, 0);
+        assert!(w.projectiles.is_empty());
+    }
+
+    #[test]
+    fn conversion_skips_none_unit_and_handles_missing_victim_unit_row() {
+        let (mut w, mut mv) = hit_world();
+        w.monster_definitions[0].object_modifiers = [0x100; 9];
+        w.monsters[0].owner = 0;
+        w.players.teams = vec![
+            crate::players::Team {
+                flags: 0,
+                players: 1,
+                player: 0,
+            },
+            crate::players::Team {
+                flags: 0,
+                players: 1,
+                player: 1,
+            },
+        ];
+        w.players.players = vec![
+            crate::players::Player {
+                flags: 0,
+                field_09: 0,
+                team: 0,
+                field_0b: 0,
+                id: 0,
+            },
+            crate::players::Player {
+                flags: 0,
+                field_09: 0,
+                team: 1,
+                field_0b: 0,
+                id: 1,
+            },
+        ];
+
+        let dmg = damage(11);
+        let mut none_info = info(0x100);
+        none_info.unit = crate::statistics::UnitRef::NONE;
+        with_hooks(&mut w, |h| {
+            h.accelerate_monster(Some(&mut mv), &dmg, &mut none_info)
+        })
+        .0
+        .unwrap();
+        assert_eq!(w.monsters[0].owner, 0);
+
+        w.statistics.units.push(crate::statistics::UnitRow {
+            tag: u32::from_be_bytes(*b"unit"),
+            owner: 0,
+            custom: false,
+            mons: 0,
+            mons_tag: u32::from_be_bytes(*b"mons"),
+            costs: None,
+            totals: Default::default(),
+            deleted: false,
+        });
+        w.statistics.units.push(crate::statistics::UnitRow {
+            tag: u32::from_be_bytes(*b"unit"),
+            owner: 1,
+            custom: false,
+            mons: 0,
+            mons_tag: u32::from_be_bytes(*b"mons"),
+            costs: None,
+            totals: Default::default(),
+            deleted: false,
+        });
+        let mut valid_info = info(0x100);
+        valid_info.unit = crate::statistics::UnitRef(1);
+        w.statistics.units[1].mons = 99;
+        with_hooks(&mut w, |h| {
+            h.accelerate_monster(Some(&mut mv), &dmg, &mut valid_info)
+        })
+        .0
+        .unwrap();
+        assert_eq!(w.monsters[0].owner, 0);
+
+        w.statistics.units[1].mons = 0;
+        w.statistics
+            .monster_created(0, 0, Default::default(), 0x100, 0);
+        with_hooks(&mut w, |h| {
+            h.accelerate_monster(Some(&mut mv), &dmg, &mut valid_info)
+        })
+        .0
+        .unwrap();
+        assert_eq!(w.monsters[0].owner, 1);
     }
 }

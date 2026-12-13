@@ -239,6 +239,7 @@ pub enum MoveMode {
     LowVitality = 13,
     Paralyzed = 14,
     Flinching = 15,
+    Knockback = 16,
 }
 
 impl MoveMode {
@@ -263,6 +264,7 @@ impl MoveMode {
             13 => Self::LowVitality,
             14 => Self::Paralyzed,
             15 => Self::Flinching,
+            16 => Self::Knockback,
             _ => return None,
         })
     }
@@ -443,6 +445,12 @@ pub struct EngineMover {
     pub pose_timer: i16,
     #[serde(default)]
     pub step_terrain: usize,
+    #[serde(default)]
+    pub knockback_angle: u16,
+    #[serde(default)]
+    pub knockback_timer: i16,
+    #[serde(default)]
+    pub knockback_speed: i16,
 }
 
 impl EngineMover {
@@ -502,6 +510,9 @@ impl EngineMover {
             bump_count: 0,
             step_terrain: 0,
             pose_timer: 0,
+            knockback_angle: 0,
+            knockback_timer: 0,
+            knockback_speed: 0,
         }
     }
 

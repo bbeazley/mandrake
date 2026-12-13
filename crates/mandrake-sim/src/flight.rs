@@ -1843,44 +1843,49 @@ impl Simulation {
             if let Some((kind::SCENERY, index)) = other {
                 return self.detonate_on_scenery(p, proj, &damage, index, keep, tick, mana);
             }
-            if let Some((k @ (kind::PROJECTILE | 4 | crate::flags::OBJECT_KIND_FLAG), index)) =
-                other
-            {
+            if let Some((kind::PROJECTILE | 4 | crate::flags::OBJECT_KIND_FLAG, index)) = other {
                 let flight = &self.combat.flight;
-                let victim = if k == kind::PROJECTILE {
-                    (flight.flights.iter())
-                        .find(|q| q.shape.as_ref().is_some_and(|o| o.index == index))
-                        .map(|q| crate::explosions::VictimObject::Flight(q.id))
-                } else {
-                    (flight.dormant.iter())
-                        .any(|d| d.object.index == index)
-                        .then_some(crate::explosions::VictimObject::Dormant(index))
-                        .or_else(|| {
-                            (self.engine.projectiles.iter())
-                                .any(|pr| pr.object.index == index)
-                                .then_some(crate::explosions::VictimObject::Marker(index))
-                        })
-                };
-                let Some(victim) = victim else {
-                    return Err(Unmodelled::new(
-                        draw_site::DETONATION_ON_PROJECTILE_OBJECT,
-                        format!("object {index} of kind {k} is gone"),
-                    ));
-                };
-                return self.detonate_on_object(p, proj, &damage, victim, keep, tick, mana);
-            }
-            if hit && hit_unit.is_none() && single_target && !matches!(other, Some((5, _))) {
-                return Err(Unmodelled::new(
-                    draw_site::DETONATION_ON_PROJECTILE_OBJECT,
-                    "cause_damage on a projectile object (accelerate_projectile)",
-                ));
-            }
-            if let Some((5, _)) = other {
-                if damage.damage_delta > 0 {
+                let victim = (flight.flights.iter())
+                    .find(|q| q.shape.as_ref().is_some_and(|o| o.index == index))
+                    .map(|q| crate::explosions::VictimObject::Flight(q.id))
+                    .or_else(|| {
+                        (flight.dormant.iter())
+                            .any(|d| d.object.index == index)
+                            .then_some(crate::explosions::VictimObject::Dormant(index))
+                    })
+                    .or_else(|| {
+                        (self.engine.projectiles.iter())
+                            .any(|pr| pr.object.index == index)
+                            .then_some(crate::explosions::VictimObject::Marker(index))
+                    })
+                    .or_else(|| {
+                        (self.engine.scenery.iter())
+                            .position(|s| !s.deleted && s.object.index == index)
+                            .map(crate::explosions::VictimObject::Scenery)
+                    });
+                if let Some(victim) = victim {
+                    return self.detonate_on_object(p, proj, &damage, victim, keep, tick, mana);
+                }
+                if flight
+                    .detonating_records
+                    .iter()
+                    .any(|s| s.index == index && s.flags & 0x200 == 0)
+                    && damage.damage_delta > 0
+                {
                     self.engine_sites.add(draw_site::DAMAGE_AMOUNT, 1);
                     crate::engine_rng::log_draw(draw_site::DAMAGE_AMOUNT, self.rng.state);
                     self.rng.next_u16();
                 }
+                return self.detonate_on_object_group(p, proj, None, keep, tick);
+            }
+            if let Some((kind, _)) = other {
+                if kind != kind::MONSTER && damage.damage_delta > 0 {
+                    self.engine_sites.add(draw_site::DAMAGE_AMOUNT, 1);
+                    crate::engine_rng::log_draw(draw_site::DAMAGE_AMOUNT, self.rng.state);
+                    self.rng.next_u16();
+                }
+                None
+            } else if hit && hit_unit.is_none() && single_target {
                 None
             } else if single_target
                 && (self.engine_attack_launch || p.engine)
@@ -2021,10 +2026,7 @@ impl Simulation {
             .iter()
             .position(|s| !s.deleted && s.object.index == index)
         else {
-            return Err(Unmodelled::new(
-                draw_site::DETONATION_ON_PROJECTILE_OBJECT,
-                format!("object {index}"),
-            ));
+            return self.detonate_on_object_group(p, proj, None, keep, tick);
         };
         let mut amount = i32::from(damage.damage_lower_bound as u16);
         if damage.damage_delta > 0 {
@@ -3487,5 +3489,185 @@ mod history_map_tests {
         assert!(sim.engine_terrain.is_some());
         assert!(sim.units.contains_key(&1001));
         assert!(!sim.units.contains_key(&1002));
+    }
+
+    #[test]
+    fn single_target_detonation_on_projectile_object_accelerates_or_completes_cleanly() {
+        use crate::projectiles::kind;
+
+        let mut sim = crate::Simulation::new(1);
+        let mut w = crate::collide::tests::world((10_000, 10_000), (20_000, 20_000));
+        w.formation_globals.gameplay_version = 0x726;
+
+        let coll = FourCC::new(*b"col0");
+        let attacker_tag = FourCC::new(*b"attp");
+        let victim_tag = FourCC::new(*b"vicp");
+        let obje_tag = FourCC::new(*b"obje");
+
+        w.collections.insert(
+            coll,
+            vec![mandrake_tag::SequenceHeader {
+                flags: 0,
+                number_of_views: 1,
+                frames_per_view: 1,
+                ticks_per_frame: 1,
+                key_frame: 0,
+                loop_frame: 0,
+                field_24: 0,
+                field_26: 0,
+                world_bounds: mandrake_tag::SequenceWorldBounds {
+                    half_width: 0x80,
+                    top: 0x100,
+                    bottom: 0,
+                },
+            }],
+        );
+
+        let mut attacker_raw = vec![0u8; 256];
+        for off in [0x10, 0x14, 0x3c, 0x40, 0x5c, 0x60, 0x7c, 0x80, 0x90] {
+            attacker_raw[off..off + 4].fill(0xff);
+        }
+        attacker_raw[0x04..0x08].copy_from_slice(&coll.0);
+        attacker_raw[0x0a..0x0c].copy_from_slice(&(-1i16).to_be_bytes());
+        attacker_raw[0x0c..0x0e].copy_from_slice(&(-1i16).to_be_bytes());
+        attacker_raw[0x68..0x6a].copy_from_slice(&0i16.to_be_bytes());
+        attacker_raw[0x6a..0x6c].copy_from_slice(&0u16.to_be_bytes());
+        attacker_raw[0x6c..0x6e].copy_from_slice(&0x40i16.to_be_bytes());
+        attacker_raw[0x6e..0x70].copy_from_slice(&0i16.to_be_bytes());
+        attacker_raw[0x76..0x78].copy_from_slice(&0x1000i16.to_be_bytes());
+        let attacker_def =
+            mandrake_tag::ProjectileDefinition::from_bytes(attacker_tag, &attacker_raw).unwrap();
+        let attacker_flight = crate::projectiles::FlightDefinition::new(
+            &attacker_def,
+            mandrake_tag::object::ObjectPhysics::default(),
+            mandrake_tag::SequenceWorldBounds::default(),
+        );
+        w.catalog.insert_projectile(attacker_tag, attacker_def);
+        w.catalog
+            .flights
+            .insert(attacker_tag, std::sync::Arc::new(attacker_flight.clone()));
+
+        let mut victim_raw = vec![0u8; 256];
+        for off in [0x10, 0x14, 0x3c, 0x40, 0x5c, 0x60, 0x7c, 0x80, 0x90] {
+            victim_raw[off..off + 4].fill(0xff);
+        }
+        victim_raw[0x04..0x08].copy_from_slice(&coll.0);
+        victim_raw[0x0a..0x0c].copy_from_slice(&(-1i16).to_be_bytes());
+        victim_raw[0x0c..0x0e].copy_from_slice(&(-1i16).to_be_bytes());
+        victim_raw[0x1c..0x20].copy_from_slice(&obje_tag.0);
+        victim_raw[0x20..0x22].copy_from_slice(&0x0100i16.to_be_bytes());
+        victim_raw[0x50..0x52].copy_from_slice(&30i16.to_be_bytes());
+        victim_raw[0x68..0x6a].copy_from_slice(&(-1i16).to_be_bytes());
+        let victim_def =
+            mandrake_tag::ProjectileDefinition::from_bytes(victim_tag, &victim_raw).unwrap();
+        let victim_flight = crate::projectiles::FlightDefinition::new(
+            &victim_def,
+            mandrake_tag::object::ObjectPhysics::default(),
+            mandrake_tag::SequenceWorldBounds::default(),
+        );
+        w.catalog.insert_projectile(victim_tag, victim_def);
+        w.catalog
+            .flights
+            .insert(victim_tag, std::sync::Arc::new(victim_flight.clone()));
+
+        let mut obje_raw = vec![0u8; 64];
+        obje_raw[0x08..0x0a].copy_from_slice(&0x100i16.to_be_bytes());
+        obje_raw[0x0c..0x0e].copy_from_slice(&0x0100u16.to_be_bytes());
+        w.catalog.objects.insert(
+            obje_tag,
+            mandrake_tag::object::ObjectDefinition::from_bytes(obje_tag, &obje_raw).unwrap(),
+        );
+        sim.set_engine_world(w);
+
+        let make_flight = |id: u32,
+                           index: i32,
+                           def: &crate::projectiles::FlightDefinition,
+                           obj_index: i32,
+                           pos: [i32; 3]| {
+            let desc = crate::projectiles::LaunchDescriptor {
+                flags: 0,
+                position: pos,
+                velocity: [0, 0, 0],
+                facing: 0,
+                elevation: 0,
+                owner_object: -1,
+            };
+            let mut f = crate::projectiles::FlightProjectile::launch(
+                id,
+                def,
+                0,
+                None,
+                &desc,
+                0,
+                &mut |_| 0,
+            )
+            .unwrap();
+            f.index = index;
+            f.engine = true;
+            let mut shape = crate::engine_rng::EngineObject::new(obj_index, coll);
+            shape.kind = kind::PROJECTILE;
+            shape.vitality = 0x100;
+            shape.max_vitality = 0x100;
+            f.shape = Some(shape);
+            f
+        };
+
+        let target = make_flight(1, 0, &victim_flight, 300, [10_512, 10_000, 100]);
+        sim.combat.flight.flights.push(Box::new(target));
+
+        let mut hitter = make_flight(2, 1, &attacker_flight, 301, [10_000, 10_000, 100]);
+        let keep = sim
+            .detonate_record_hit(
+                &mut hitter,
+                false,
+                true,
+                None,
+                Some((kind::PROJECTILE, 300)),
+                1,
+            )
+            .unwrap();
+        assert!(!keep);
+        assert!(sim.combat.flight.flights[0].object.vx > 0);
+
+        let mut dorm_obj = crate::engine_rng::EngineObject::new(302, coll);
+        dorm_obj.kind = 4;
+        dorm_obj.vitality = 0x100;
+        dorm_obj.max_vitality = 0x100;
+        sim.combat.flight.dormant.push(super::DormantObject {
+            definition: victim_tag,
+            object: dorm_obj,
+            position: [10_512, 10_000, 100],
+            facing: 0,
+            record_36: 0,
+            flags_3d: 0,
+            elevation: 0,
+            cell_link: 5,
+        });
+        let mut stale_hitter = make_flight(3, 2, &attacker_flight, 303, [10_000, 10_000, 100]);
+        sim.detonate_record_hit(
+            &mut stale_hitter,
+            false,
+            true,
+            None,
+            Some((kind::PROJECTILE, 302)),
+            2,
+        )
+        .unwrap();
+        assert!(sim.combat.flight.dormant.is_empty());
+
+        let mut gone_hitter = make_flight(4, 3, &attacker_flight, 304, [10_000, 10_000, 100]);
+        sim.detonate_record_hit(
+            &mut gone_hitter,
+            false,
+            true,
+            None,
+            Some((kind::PROJECTILE, 999)),
+            3,
+        )
+        .unwrap();
+
+        let mut missing_target = make_flight(5, 4, &attacker_flight, 305, [10_000, 10_000, 100]);
+        sim.detonate_record_hit(&mut missing_target, false, true, None, None, 4)
+            .unwrap();
     }
 }
