@@ -254,7 +254,12 @@ pub struct GameDescription {
     pub map_name: Vec<u8>,
 }
 
+pub const FLAG_IN_PROGRESS: u16 = 1;
 pub const FLAG_PASSWORD: u16 = 2;
+/// The host has locked the game, or it can't take any more players.
+pub const FLAG_CLOSED: u16 = 0x10;
+/// Players may join while the game is in progress.
+pub const FLAG_MIDGAME_ALLOWED: u16 = 0x20;
 
 impl GameDescription {
     /// The time limit in seconds, or 0 for an untimed game.

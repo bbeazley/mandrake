@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use mandrake_m3_sim::scoring::{M3PlayerRuntime, M3TeamRuntime, M3TeamScoreSnapshot};
 use mandrake_m3_sim::{M3GameOutcomeKind, M3Sim, TeamCombatStats};
 use mandrake_net::endpoint::Endpoint;
-use mandrake_net::game_description::GameDescription;
+use mandrake_net::game_description::{FLAG_CLOSED, FLAG_IN_PROGRESS, GameDescription};
 use mandrake_net::game_kind::GameKind;
 pub use mandrake_net::is_private_or_special_ip;
 use mandrake_net::metaserver::client::{
@@ -49,8 +49,6 @@ const METASERVER_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PROXY_DIAL_ADDRS: usize = 4;
 const MAX_METASERVER_READ_BYTES_PER_POLL: usize = 128 * 1024;
 const RECORDING_STREAM_ROOM_MASK: u16 = 3;
-const GAME_FLAG_IN_PROGRESS: u16 = 0x0001;
-const GAME_FLAG_CLOSED: u16 = 0x0004;
 
 pub fn proxy_target_allowed(ip: IpAddr, allow_private: bool) -> bool {
     allow_private || !is_private_or_special_ip(ip)
@@ -81,14 +79,14 @@ pub fn build_hosted_game_blob_for_kind(
     let mut blob =
         MetaserverGameBlob::from_game_description_for_kind(description, room_id, game_kind);
     if locked {
-        blob.flags |= GAME_FLAG_CLOSED;
+        blob.flags |= FLAG_CLOSED;
     } else {
-        blob.flags &= !GAME_FLAG_CLOSED;
+        blob.flags &= !FLAG_CLOSED;
     }
     if in_progress {
-        blob.flags |= GAME_FLAG_IN_PROGRESS;
+        blob.flags |= FLAG_IN_PROGRESS;
     } else {
-        blob.flags &= !GAME_FLAG_IN_PROGRESS;
+        blob.flags &= !FLAG_IN_PROGRESS;
     }
     blob
 }
@@ -1981,8 +1979,8 @@ mod tests {
         assert_eq!(blob.game_kind(), GameKind::Myth3);
         assert_eq!(blob.parameters.version, M3_GAMEPLAY_VERSION);
         assert_eq!(blob.parameters.field_28, 1);
-        assert_ne!(blob.flags & GAME_FLAG_CLOSED, 0);
-        assert_ne!(blob.flags & GAME_FLAG_IN_PROGRESS, 0);
+        assert_ne!(blob.flags & FLAG_CLOSED, 0);
+        assert_ne!(blob.flags & FLAG_IN_PROGRESS, 0);
 
         host.on_lobby_open(3453, desc.clone(), false);
         host.on_game_start(desc, false, vec![101, 202]);
