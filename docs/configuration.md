@@ -63,7 +63,9 @@ warning-as-error exit codes.
 `*.preset.toml` sidecars (schema version 1, `SCHEMA_VERSION = 1`, max `256 KiB`) combining
 `[lighting]` (including directional sun keys), `[fog]`, `[water]`, and `[projectile_lighting]` in
 one file (legacy `*.lighting.toml` and shorthand `[map.*]` / `[proj.*]` / `[ligh.*]` / `[tfl.*]`
-tables remain supported). Sidecars are discovered from:
+tables remain supported). `mandrake-ballistic` (`--game myth2`) provides a live WYSIWYG Preset Studio
+for authoring, strict-validating, preserving untouched sections on sidecar re-export, and testing
+`*.preset.toml` files in `mandrake`. Sidecars are discovered from:
 
 1. `<config_dir>/presets/synced/*.toml` (community presets synced by `mandrake-launcher`),
 2. plugin-bundled sidecars (`plugins/<plugin>.preset.toml`, `plugins/<plugin>.lighting.toml`,
@@ -475,4 +477,6 @@ In the config folder, `progress.txt` holds the Myth II campaign progress
 holds Myth III campaign progress (imported once from Myth III's `preferences/game`, read-only), and
 TFL progress lives in its own file. On a first Myth II run with no `progress.txt`, progress is
 imported once from the original game's `preferences/game 2`, read-only. Plugin downloads go to
-`<config>/mandrake/downloads/`.
+`<config>/mandrake/downloads/`. `ballistic.toml` stores `mandrake-ballistic` workspace preferences under
+`[ballistic]` (`theme`, `editor_game` = `"myth3"` | `"myth2"`, `m2_target_mode`, `myth2_dir`;
+overridden per invocation by `--game`, `--m2-data`, `--m2-target`, `--theme`).

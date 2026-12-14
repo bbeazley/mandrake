@@ -55,9 +55,50 @@ impl BallisticTheme {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditorGame {
+    #[default]
+    Myth3,
+    Myth2,
+}
+
+impl EditorGame {
+    pub const ALL: [Self; 2] = [Self::Myth3, Self::Myth2];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Myth3 => "Myth III",
+            Self::Myth2 => "Myth II",
+        }
+    }
+
+    pub const fn full_name(self) -> &'static str {
+        match self {
+            Self::Myth3 => "Myth III: The Wolf Age",
+            Self::Myth2 => "Myth II: Soulblighter",
+        }
+    }
+
+    pub const fn config_value(self) -> &'static str {
+        match self {
+            Self::Myth3 => "myth3",
+            Self::Myth2 => "myth2",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "myth3" | "m3" | "wolfage" => Some(Self::Myth3),
+            "myth2" | "m2" | "soulblighter" => Some(Self::Myth2),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BallisticState {
     pub theme: BallisticTheme,
+    pub editor_game: EditorGame,
     pub m2_target_mode: bool,
     pub myth2_dir: Option<PathBuf>,
 }
@@ -83,6 +124,11 @@ impl BallisticState {
             && let Some(theme) = BallisticTheme::parse(theme_str)
         {
             state.theme = theme;
+        }
+        if let Some(game_str) = table.get("editor_game").and_then(|i| i.as_str())
+            && let Some(game) = EditorGame::parse(game_str)
+        {
+            state.editor_game = game;
         }
         if let Some(enabled) = table.get("m2_target_mode").and_then(|i| i.as_bool()) {
             state.m2_target_mode = enabled;
@@ -194,6 +240,19 @@ fn patch_ballistic_toml(existing: &str, state: &BallisticState) -> String {
             "false"
         };
         out = patch_ballistic_key(&out, "m2_target_mode", mode_repr);
+    }
+    let has_game_key = toml_edit::Document::parse(out.clone())
+        .ok()
+        .and_then(|d| {
+            d.as_table()
+                .get("ballistic")
+                .and_then(|i| i.as_table())
+                .map(|t| t.contains_key("editor_game"))
+        })
+        .unwrap_or(false);
+    if state.editor_game != EditorGame::Myth3 || has_game_key {
+        let game_repr = format!("\"{}\"", state.editor_game.config_value());
+        out = patch_ballistic_key(&out, "editor_game", &game_repr);
     }
     if let Some(dir) = &state.myth2_dir {
         let dir_repr = format!("\"{}\"", escape_toml_str(&dir.to_string_lossy()));

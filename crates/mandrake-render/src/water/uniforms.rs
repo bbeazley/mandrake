@@ -55,6 +55,28 @@ pub(super) fn initial(
     settings: &WaterSettings,
     display_format: wgpu::TextureFormat,
 ) -> WaterUniforms {
+    let light = mesh
+        .landscape_shading
+        .light_color
+        .map(|c| 1.0 + (f32::from(c) / 65535.0 - 1.0) * settings.sheen_tint);
+    let uniforms = build_uniforms(mesh, cell_size, wobble, settings, display_format);
+    tracing::info!(
+        "--water enhanced: wobble amplitude {:?} frequency {:?}, phase steps {:?}, light colour {:?}",
+        wobble.amplitude,
+        wobble.frequency,
+        &uniforms.phase[1..3],
+        light
+    );
+    uniforms
+}
+
+pub(super) fn build_uniforms(
+    mesh: &mandrake_tag::MeshTag,
+    cell_size: f32,
+    wobble: &MediaWobble,
+    settings: &WaterSettings,
+    display_format: wgpu::TextureFormat,
+) -> WaterUniforms {
     // The glint is the sun's mirror image, so white; the mesh header's light colour is the
     // baked shading's palette tint (e.g. Salvation's (1, 0.63, 0)), mixed in by `sheen_tint`.
     let light = mesh
@@ -70,7 +92,7 @@ pub(super) fn initial(
     let f = i32::from(wobble.frequency[2]);
     // Coefficients per metre to per render unit.
     let per_cell = settings.meters_per_cell / cell_size;
-    let uniforms = WaterUniforms {
+    WaterUniforms {
         grid: [
             f32::from(mesh.cell_width) * cell_size * 0.5,
             f32::from(mesh.cell_height) * cell_size * 0.5,
@@ -214,13 +236,5 @@ pub(super) fn initial(
             per_cell,
             std::f32::consts::TAU / settings.ripple_max_wavelength.max(1e-3),
         ],
-    };
-    tracing::info!(
-        "--water enhanced: wobble amplitude {:?} frequency {:?}, phase steps {:?}, light colour {:?}",
-        wobble.amplitude,
-        wobble.frequency,
-        &uniforms.phase[1..3],
-        light
-    );
-    uniforms
+    }
 }

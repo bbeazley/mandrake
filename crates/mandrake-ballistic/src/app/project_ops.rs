@@ -739,7 +739,7 @@ impl BallisticApp {
                 }
                 Ok(PickerRequest::Myth2Folder(Some(dir))) => {
                     self.set_myth2_dir(dir);
-                    if !self.m2_target_mode {
+                    if self.editor_game == crate::theme::EditorGame::Myth3 && !self.m2_target_mode {
                         self.set_m2_target_mode(true);
                     }
                     self.refresh_all_open_tabs(ctx);
@@ -1133,6 +1133,82 @@ impl BallisticApp {
                         }
                         Err(e) => {
                             self.error_banner = Some(format!("Failed to export lightmap PNG: {e}"));
+                        }
+                    }
+                }
+                Ok(PickerRequest::OpenM2Plugin(Some(path))) => {
+                    match crate::m2_studio::catalog::M2PluginProject::open_file(&path) {
+                        Ok(proj) => {
+                            let cnt = proj.tags.len();
+                            let pname = proj.name.clone();
+                            self.m2_studio.plugin_project = proj;
+                            self.m2_studio.plugin_revision =
+                                self.m2_studio.plugin_revision.wrapping_add(1);
+                            self.m2_studio.open_tabs.clear();
+                            self.m2_studio.active_tab = None;
+                            self.m2_studio.tag_editors.clear();
+                            self.error_banner = None;
+                            self.status_message = format!(
+                                "Opened Myth II plugin '{}' ({cnt} tags) from {}",
+                                pname,
+                                path.display()
+                            );
+                            if let Some(map_id) = self.m2_studio.selected_map {
+                                self.open_m2_map(map_id);
+                            }
+                        }
+                        Err(err) => {
+                            self.error_banner = Some(format!("Failed opening Myth II .tag: {err}"));
+                        }
+                    }
+                }
+                Ok(PickerRequest::SaveM2Plugin(Some(path))) => {
+                    match self.m2_studio.plugin_project.save_as(&path) {
+                        Ok(crc) => {
+                            self.error_banner = None;
+                            self.status_message =
+                                format!("Saved Myth II plugin (0x{crc:08x}) to {}", path.display());
+                        }
+                        Err(err) => {
+                            self.error_banner = Some(format!("Failed saving Myth II .tag: {err}"));
+                        }
+                    }
+                }
+                Ok(PickerRequest::OpenM2Preset(Some(path))) => {
+                    let target_mesh = self.m2_studio.selected_map;
+                    match crate::m2_studio::preset::M2PresetState::load_from_path(
+                        &path,
+                        target_mesh,
+                    ) {
+                        Ok((loaded, report)) => {
+                            let errs = report.error_count();
+                            let warns = report.warning_count();
+                            self.m2_studio.preset = loaded;
+                            self.m2_studio.preset_report = Some(report);
+                            self.viewport.sync_m2_preset(&self.m2_studio.preset);
+                            self.error_banner = None;
+                            self.status_message = format!(
+                                "Loaded preset {} ({errs} error(s), {warns} warning(s))",
+                                path.display()
+                            );
+                        }
+                        Err(err) => {
+                            self.error_banner = Some(format!("Failed loading preset: {err}"));
+                        }
+                    }
+                }
+                Ok(PickerRequest::SaveM2Preset(Some(path))) => {
+                    match self.m2_studio.preset.save_to_path(&path) {
+                        Ok(report) => {
+                            let errs = report.error_count();
+                            let warns = report.warning_count();
+                            self.m2_studio.preset_report = Some(report);
+                            self.error_banner = None;
+                            self.status_message =
+                                format!("Exported preset to {} ({errs}E/{warns}W)", path.display());
+                        }
+                        Err(err) => {
+                            self.error_banner = Some(format!("Failed exporting preset: {err}"));
                         }
                     }
                 }

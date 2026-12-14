@@ -1,5 +1,6 @@
 mod chrome;
 mod editors;
+mod m2_workspace;
 mod mesh_modals;
 mod modals;
 mod project_ops;
@@ -304,6 +305,10 @@ enum PickerRequest {
         mesh_key: TagKey,
         path: Option<PathBuf>,
     },
+    OpenM2Plugin(Option<PathBuf>),
+    SaveM2Plugin(Option<PathBuf>),
+    OpenM2Preset(Option<PathBuf>),
+    SaveM2Preset(Option<PathBuf>),
 }
 
 struct RunningMandrake {
@@ -428,6 +433,8 @@ pub struct BallisticApp {
     mesh_sessions: HashMap<TagKey, MeshEditorSession>,
     tag_editors: HashMap<TagKey, TagEditorSession>,
     catalog_revision: u64,
+    editor_game: crate::theme::EditorGame,
+    m2_studio: m2_workspace::M2StudioAppState,
     m2_target_mode: bool,
     myth2_dir: Option<PathBuf>,
     m2_context: Option<Myth2TargetContext>,
@@ -467,6 +474,7 @@ impl BallisticApp {
         let saved_theme = saved_state.theme;
         let active_theme = theme_override.unwrap_or(saved_theme);
         let initial_m2_mode = saved_state.m2_target_mode;
+        let initial_editor_game = saved_state.editor_game;
         let initial_m2_dir = saved_state.myth2_dir.or_else(discover_myth2_dir);
         let game_dir = initial_game_dir
             .map(|p| normalize_myth3_dir(&p))
@@ -506,6 +514,8 @@ impl BallisticApp {
             mesh_sessions: HashMap::new(),
             tag_editors: HashMap::new(),
             catalog_revision: 1,
+            editor_game: crate::theme::EditorGame::Myth3,
+            m2_studio: m2_workspace::M2StudioAppState::default(),
             m2_target_mode: false,
             myth2_dir: initial_m2_dir,
             m2_context: None,
@@ -526,6 +536,9 @@ impl BallisticApp {
         if initial_m2_mode {
             app.set_m2_target_mode_internal(true, false);
         }
+        if initial_editor_game == crate::theme::EditorGame::Myth2 {
+            app.set_editor_game_internal(initial_editor_game, false);
+        }
 
         app
     }
@@ -541,10 +554,15 @@ impl BallisticApp {
         self.save_ballistic_state();
     }
 
+    pub fn set_config_dir(&mut self, dir: Option<PathBuf>) {
+        self.config_dir = dir;
+    }
+
     pub(super) fn save_ballistic_state(&mut self) {
         if let Some(dir) = self.config_dir.as_deref() {
             let state = BallisticState {
                 theme: self.saved_theme,
+                editor_game: self.editor_game,
                 m2_target_mode: self.m2_target_mode,
                 myth2_dir: self.myth2_dir.clone(),
             };
@@ -566,6 +584,9 @@ impl BallisticApp {
         self.myth2_dir = Some(dir.clone());
         self.m2_sprites_synced_key = None;
         self.invalidate_m2_palette_sidebar_cache();
+        if self.editor_game == crate::theme::EditorGame::Myth2 {
+            self.reload_m2_catalog(&dir);
+        }
         if self.m2_target_mode {
             self.load_myth2_context(&dir);
             self.mark_all_mesh_lints_dirty();
@@ -813,7 +834,11 @@ impl BallisticApp {
                     .stroke(Stroke::new(1.0, palette.chrome_border)),
             )
             .show(ui, |ui| {
-                self.render_toolbar(ui);
+                if self.editor_game == crate::theme::EditorGame::Myth2 {
+                    self.render_m2_toolbar(ui);
+                } else {
+                    self.render_toolbar(ui);
+                }
             });
 
         egui::Panel::bottom("ballistic_status_bar")
@@ -838,11 +863,30 @@ impl BallisticApp {
                         .stroke(Stroke::new(1.0, palette.chrome_border)),
                 )
                 .show(ui, |ui| {
-                    self.render_catalog_panel(ui);
+                    if self.editor_game == crate::theme::EditorGame::Myth2 {
+                        self.render_m2_catalog_panel(ui);
+                    } else {
+                        self.render_catalog_panel(ui);
+                    }
                 });
         }
 
-        if self.show_active_plugin_panel {
+        if self.editor_game == crate::theme::EditorGame::Myth2 {
+            if self.m2_studio.show_preset_studio {
+                egui::Panel::right("ballistic_m2_preset_studio")
+                    .default_size(310.0)
+                    .size_range(240.0..=480.0)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(palette.panel_bg)
+                            .inner_margin(Margin::same(10))
+                            .stroke(Stroke::new(1.0, palette.chrome_border)),
+                    )
+                    .show(ui, |ui| {
+                        self.render_m2_preset_studio_panel(ui);
+                    });
+            }
+        } else if self.show_active_plugin_panel {
             egui::Panel::right("ballistic_active_plugin")
                 .default_size(240.0)
                 .size_range(180.0..=480.0)
@@ -864,7 +908,11 @@ impl BallisticApp {
                     .inner_margin(Margin::same(12)),
             )
             .show(ui, |ui| {
-                self.render_central_workspace(ui);
+                if self.editor_game == crate::theme::EditorGame::Myth2 {
+                    self.render_m2_central_workspace(ui);
+                } else {
+                    self.render_central_workspace(ui);
+                }
             });
 
         self.render_modals(&ctx);

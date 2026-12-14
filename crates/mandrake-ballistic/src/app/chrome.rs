@@ -665,6 +665,20 @@ impl BallisticApp {
                 }
                 ui.separator();
                 ui.label(
+                    RichText::new("Game Mode")
+                        .small()
+                        .strong()
+                        .color(palette.secondary_text),
+                );
+                for game in crate::theme::EditorGame::ALL {
+                    let selected = self.editor_game == game;
+                    if ui.selectable_label(selected, game.full_name()).clicked() && !selected {
+                        self.set_editor_game(game);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.label(
                     RichText::new("Theme")
                         .small()
                         .strong()
@@ -725,6 +739,8 @@ impl BallisticApp {
         let ctx = ui.ctx().clone();
         let palette = BallisticPalette::for_ui(ui);
         ui.horizontal_wrapped(|ui| {
+            self.render_game_switcher(ui);
+            ui.separator();
             if ui.button("New").clicked() {
                 self.request_guarded_action(PendingAction::NewPlugin, &ctx);
             }
@@ -1387,15 +1403,36 @@ impl BallisticApp {
                     .color(palette.secondary_text),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let catalog_count = self.catalog.as_ref().map_or(0, TagCatalog::total_tags);
-                ui.label(
-                    RichText::new(format!(
-                        "Catalog: {catalog_count} tags  |  Plugin: {} tags",
-                        self.project.tags.len()
-                    ))
-                    .small()
-                    .color(palette.muted_text),
-                );
+                if self.editor_game == crate::theme::EditorGame::Myth2 {
+                    let cat_count = self
+                        .m2_studio
+                        .catalog
+                        .as_ref()
+                        .map_or(0, |c| c.entries().len());
+                    let map_count = self
+                        .m2_studio
+                        .catalog
+                        .as_ref()
+                        .map_or(0, |c| c.maps().len());
+                    ui.label(
+                        RichText::new(format!(
+                            "Myth II Catalog: {cat_count} tags ({map_count} maps)  |  Plugin: {} tags",
+                            self.m2_studio.plugin_project.tags.len()
+                        ))
+                        .small()
+                        .color(palette.muted_text),
+                    );
+                } else {
+                    let catalog_count = self.catalog.as_ref().map_or(0, TagCatalog::total_tags);
+                    ui.label(
+                        RichText::new(format!(
+                            "Catalog: {catalog_count} tags  |  Plugin: {} tags",
+                            self.project.tags.len()
+                        ))
+                        .small()
+                        .color(palette.muted_text),
+                    );
+                }
             });
         });
     }

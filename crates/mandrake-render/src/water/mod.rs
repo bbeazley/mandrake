@@ -697,6 +697,71 @@ impl WaterShading {
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
     }
 
+    pub fn requires_rebuild_for(&self, settings: &WaterSettings, cell_size: f32) -> bool {
+        let per_cell = settings.meters_per_cell / cell_size.max(1e-4);
+        let want_wet = settings.wet_sand || settings.physical;
+        let want_shelter = settings.shelter && settings.wind_ripples;
+        let max_wavelength = std::f32::consts::TAU / self.uniforms.fetch[3].max(1e-6);
+        settings.physical != self.physical
+            || want_wet != self.pipelines.wet.is_some()
+            || settings.wind_ripples != self.wind.is_some()
+            || settings.ripples != self.ripples.is_some()
+            || want_shelter != self.shelter.is_some()
+            || settings.color_mode != self.color_mode
+            || (settings.color_mode == WaterColorMode::Map
+                && (settings.color_radius - self.color_radius).abs() > 1e-4)
+            || (per_cell - self.uniforms.fetch[2]).abs() > 1e-4
+            || (settings.ripple_min_wavelength - self.min_wavelength).abs() > 1e-4
+            || (settings.wind_ripples
+                && (settings.ripple_max_wavelength - max_wavelength).abs() > 1e-3)
+    }
+
+    pub fn update_settings(
+        &mut self,
+        queue: &wgpu::Queue,
+        mesh: &mandrake_tag::MeshTag,
+        cell_size: f32,
+        settings: &WaterSettings,
+    ) -> bool {
+        if self.requires_rebuild_for(settings, cell_size) {
+            return false;
+        }
+        let wobble = self.wobble;
+        let mut next = build_uniforms(mesh, cell_size, &wobble, settings, self.display_format);
+        next.phase[0] = self.uniforms.phase[0];
+        next.absorb[3] = self.uniforms.absorb[3];
+        next.ripple = self.uniforms.ripple;
+        next.fft[1] = self.uniforms.fft[1];
+        next.spectrum = self.uniforms.spectrum;
+        next.fetch[1] = self.uniforms.fetch[1];
+        next.glint[3] = self.uniforms.glint[3];
+        next.gust[2] = self.uniforms.gust[2];
+        next.gust[3] = self.uniforms.gust[3];
+
+        self.gust_drift.1 = f64::from(settings.gust_speed);
+        self.gust_drift.2 = f64::from(settings.gust_scale.max(1e-3));
+        self.specular = settings.specular;
+        self.light_fit_min_r2 = settings.light_fit_min_r2;
+        self.light_fallback = settings.light_fallback;
+        self.light_direction = settings.light_direction;
+        let resolved_light = settings
+            .light_direction
+            .map(normalized)
+            .or(self.fitted_light)
+            .or_else(|| {
+                settings
+                    .light_fallback
+                    .map(|(elevation, azimuth)| light_from_angles(elevation, azimuth))
+            });
+        match resolved_light {
+            Some(d) => next.light = [d[0], d[1], d[2], settings.specular],
+            None => next.light[3] = 0.0,
+        }
+        self.uniforms = next;
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&self.uniforms));
+        true
+    }
+
     fn set_map_colors(
         &mut self,
         queue: &wgpu::Queue,

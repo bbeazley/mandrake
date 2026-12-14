@@ -217,7 +217,8 @@ sprite scatter (`mandrake_view::m3`). See [rendering.md](rendering.md) and [myth
   `UploadPriority`, `UploadBudgetConfig`, `StreamingStats`) for budgeted per-frame streaming uploads.
 - Shared data: the uniform block `SceneUniforms` (up to `MAX_LIGHTS = 16` point lights, including
   subtractive negative-intensity lights), the WGSL shaders in `shaders/`, and the enhanced water
-  (`water::WaterShading`).
+  (`water::WaterShading`, with `update_settings` and `requires_rebuild_for` for live parameter editing
+  without reallocating FFT textures).
 
 It re-exports `mandrake-view`'s modules. See [rendering.md](rendering.md).
 
@@ -289,12 +290,16 @@ inspecting active sidecars (`presets_sync`), managing the TFL sprite interpolati
 reviewing and submitting opt-in bug/crash reports (`bug_report`, dev-depends on `mandrake-reports`
 for end-to-end tests), registering per-user `mandrake://` invite URI handlers (`uri_register`), and launching `mandrake`.
 
-**mandrake-ballistic**: the native `eframe`/`egui` + `wgpu` Myth III map and tag editor
-(`mandrake-ballistic` binary). Shares `mandrake-m3-render` for its 3D viewport and supports interactive
-terrain, marker, and map-action editing, Colormap Painting (`colormap_paint`), GLLI Lightmap Baking
-(`lightmap_bake`), Gameplay Tag Editors (`gameplay_editors`), Map Linter (`map_linter`),
-`txst` texture-stack editors, map image importers, live `GLLI` lighting, undo/redo, and
-building/launching `.tag` plugins. See [myth3.md](myth3.md).
+**mandrake-ballistic**: the native `eframe`/`egui` + `wgpu` Myth III and Myth II map, preset, and tag
+editor (`mandrake-ballistic` binary, `--game myth2|myth3`). Shares `mandrake-m3-render` for its Myth III
+3D viewport (interactive terrain, marker, and map-action editing, Colormap Painting, GLLI Lightmap
+Baking, Gameplay Tag Editors, Map Linter, `txst` texture-stack editors, map image importers, undo/redo,
+and `.tag` plugins) and reuses `mandrake-render` (`TerrainRenderer`, `ModelRenderer`, `SunShadowMap`,
+`WaterShading`, `GtaoPass`, `SceneUniforms`) for its Myth II Studio mode (`m2_studio`): Myth II archive
+& plugin catalog browsing (`M2Catalog`), lossless tag editors with undo/redo (`mesh`, `mons`, `unit`,
+`proj`, `obje`, `scen`), `.tag` plugin building, Myth II Map Linter, and a live WYSIWYG `*.preset.toml`
+Studio for tuning sun/shadows, night ambience, height fog, enhanced water, and GTAO with strict
+validation and one-click `mandrake --play` launch. See [myth3.md](myth3.md).
 
 **mandrake-web**: the browser build, a `cdylib` with `wasm-bindgen` exports. `add_game_file` loads files,
 `start_game` starts the game, and `set_audio_rate`/`mix_audio` run audio. Supports Myth II and TFL

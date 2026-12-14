@@ -7,6 +7,7 @@ pub mod defaults;
 pub mod importers;
 pub mod launch;
 pub mod lightmap_bake;
+pub mod m2_studio;
 pub mod m2_target;
 pub mod map_actions;
 pub use map_actions as map_actions_ui;
@@ -29,10 +30,11 @@ pub mod viewport;
 use std::path::PathBuf;
 
 use crate::app::BallisticApp;
-use crate::theme::BallisticTheme;
+use crate::theme::{BallisticTheme, EditorGame};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BallisticCli {
+    pub game: Option<EditorGame>,
     pub m3_data: Option<PathBuf>,
     pub m2_data: Option<PathBuf>,
     pub m2_target: bool,
@@ -46,6 +48,14 @@ pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<BallisticCli,
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--game" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--game requires myth2 or myth3".to_owned())?;
+                cli.game = Some(EditorGame::parse(&val).ok_or_else(|| {
+                    format!("Invalid --game value `{val}` (expected myth2 or myth3)")
+                })?);
+            }
             "--m3-data" => {
                 let val = iter
                     .next()
@@ -83,7 +93,7 @@ pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<BallisticCli,
             }
             "-h" | "--help" => {
                 return Err(
-                    "Usage: mandrake-ballistic [--m3-data DIR] [--m2-data DIR] [--m2-target] [--plugin FILE.tag] [--theme system|light|dark] [--capture-ui DIR]"
+                    "Usage: mandrake-ballistic [--game myth2|myth3] [--m3-data DIR] [--m2-data DIR] [--m2-target] [--plugin FILE.tag] [--theme system|light|dark] [--capture-ui DIR]"
                         .to_owned(),
                 );
             }
@@ -107,16 +117,26 @@ pub fn run() -> anyhow::Result<()> {
         renderer: eframe::Renderer::Wgpu,
         wgpu_options,
         viewport: egui::ViewportBuilder::default()
-            .with_title("Mandrake Ballistic — Myth III Map Editor")
+            .with_title("Mandrake Ballistic — Map Editor & Preset Studio")
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([960.0, 620.0]),
         ..Default::default()
     };
 
+    let game_override = cli.game;
     let m3_data = cli.m3_data;
     let m2_data = cli.m2_data;
     let m2_target = cli.m2_target;
-    let plugin = cli.plugin;
+    let m3_plugin = if game_override == Some(EditorGame::Myth2) {
+        None
+    } else {
+        cli.plugin.clone()
+    };
+    let m2_plugin = if game_override == Some(EditorGame::Myth2) {
+        cli.plugin
+    } else {
+        None
+    };
     let theme_override = cli.theme;
     let capture_ui_dir = cli.capture_ui_dir;
     eframe::run_native(
@@ -126,7 +146,7 @@ pub fn run() -> anyhow::Result<()> {
             BallisticApp::configure_style(&cc.egui_ctx);
             let mut app = BallisticApp::new_with_options(
                 m3_data,
-                plugin,
+                m3_plugin,
                 cc.wgpu_render_state.clone(),
                 theme_override,
                 capture_ui_dir,
@@ -136,6 +156,19 @@ pub fn run() -> anyhow::Result<()> {
             }
             if m2_target {
                 app.set_m2_target_mode(true);
+            }
+            if let Some(game) = game_override {
+                app.set_editor_game(game);
+            }
+            if let Some(path) = m2_plugin
+                && let Ok(proj) = crate::m2_studio::catalog::M2PluginProject::open_file(&path)
+            {
+                app.m2_studio_mut().plugin_project = proj;
+                app.m2_studio_mut().plugin_revision =
+                    app.m2_studio().plugin_revision.wrapping_add(1);
+                if let Some(map_id) = app.m2_studio().selected_map {
+                    app.open_m2_map(map_id);
+                }
             }
             app.apply_active_theme(&cc.egui_ctx);
             Ok(Box::new(app))

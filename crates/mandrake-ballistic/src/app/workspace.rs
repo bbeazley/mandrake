@@ -927,6 +927,10 @@ impl BallisticApp {
                     {
                         self.request_guarded_action(PendingAction::BuildFromLocal, &ctx);
                     }
+                    ui.separator();
+                    if ui.button("Switch to Myth II Studio").clicked() {
+                        self.set_editor_game(crate::theme::EditorGame::Myth2);
+                    }
                 });
             });
     }

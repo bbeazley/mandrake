@@ -339,6 +339,11 @@ when the water is the original's: a textured, wobbling surface with reflections.
 - **Lighting the water.** Reflections are drawn into their own layer and distorted by the wave
   slope, with Fresnel. The light direction for the sun glint is fitted from the map's baked shading
   (`water::fit_light`), because the original data has no light direction.
+- **Live preset preview.** `mandrake-ballistic`'s Myth II viewport (`m2_studio::M2ViewportScene`) reuses
+  `TerrainRenderer`, `ModelRenderer`, `BillboardRenderer`, `SunShadowMap`, `WaterShading`,
+  `GtaoPass`, and `SceneUniforms` directly inside its `wgpu` viewport (`WaterShading::update_settings`
+  updates live water uniforms without reallocating FFT cascades when resolution-affecting flags are
+  unchanged).
 
 ## Measuring: `--frame-budget`
 
