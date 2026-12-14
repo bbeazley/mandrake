@@ -74,12 +74,23 @@ if [ "${M2_ROOMS_ENABLED:-0}" = 1 ]; then
       echo "[rooms]"
       echo "enabled = true"
       echo "max_rooms = ${M2_ROOMS_MAX:-8}"
-      echo "port_start = ${M2_ROOMS_PORT_START:-3453}"
-      echo "port_end = ${M2_ROOMS_PORT_END:-3460}"
+      echo "port_start = ${M2_ROOMS_PORT_START:-3460}"
+      echo "port_end = ${M2_ROOMS_PORT_END:-3467}"
       echo 'control_bind = "127.0.0.1:3452"'
       echo "idle_timeout_secs = ${M2_ROOMS_IDLE_TIMEOUT_SECS:-120}"
       echo "empty_reap_secs = ${M2_ROOMS_EMPTY_REAP_SECS:-30}"
       echo "create_rate_limit_per_ip = ${M2_ROOMS_RATE_LIMIT:-5}"
+      _public_host="${M2_PUBLIC_HOST:-}"
+      if [ -n "${_public_host//[[:space:]]/}" ]; then
+        _esc_host=${_public_host//\\/\\\\}
+        _esc_host=${_esc_host//\"/\\\"}
+        echo "public_host = \"${_esc_host}\""
+      fi
+      if [ "${M2_SITE_DATA:-0}" = 1 ]; then
+        echo ""
+        echo "[plugins]"
+        echo "allow_downloads = true"
+      fi
     } >/tmp/server-rooms.toml
     SERVER_CONF=/tmp/server-rooms.toml
   fi

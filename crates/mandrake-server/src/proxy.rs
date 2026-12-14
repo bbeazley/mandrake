@@ -47,6 +47,7 @@ pub const DEFAULT_MAX_DOWNLOADS: usize = 4;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 pub const DEFAULT_MAX_FILE_TRANSFERS: usize = 16;
 pub const DEFAULT_METASERVER_PATH: &str = "/metaserver-ws";
+pub const DEFAULT_LOBBY_ROOM: &str = "lobby";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaserverProxyConfig {
@@ -269,10 +270,7 @@ impl ProxyConfig {
         {
             return ms.route(path, query);
         }
-        let game = query
-            .split('&')
-            .find_map(|kv| kv.strip_prefix("game="))
-            .filter(|g| !g.is_empty());
+        let game = extract_game_query(query);
         let name = if path == self.path || path == "/" {
             game
         } else {
@@ -668,8 +666,7 @@ pub fn answer_with_client(
     client_ip: IpAddr,
 ) -> Answer {
     let text = "text/plain";
-    let (path_only, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
-    let path_only = path_only.split('#').next().unwrap_or("");
+    let (path_only, query) = split_path_and_query(&req.path);
     let room_api = config.rooms_control_url.is_some() && path_only.starts_with("/api/rooms/");
     let head_only = req.method == "HEAD";
     if req.method != "GET" && !head_only && !(room_api && req.method == "POST") {
@@ -751,10 +748,8 @@ pub fn answer_with_client(
         );
         return plain("200 OK", "", &body, "application/json", head_only);
     }
-    let room_query = extract_room_query(query);
     if let Some(control_url) = config.rooms_control_url.as_deref()
-        && (path_only == config.path || path_only == "/")
-        && let Some(raw_room) = room_query
+        && let Some(raw_room) = room_code_for_ws_request(config, path_only, query)
     {
         let key = match check_ws_upgrade_headers(config, req, sessions, head_only) {
             Ok(key) => key,
@@ -1502,11 +1497,8 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, limits: &Limits, id: u64) {
         req.header("x-forwarded-for"),
         req.header("x-real-ip"),
     );
-    let room_routed = config.rooms_control_url.is_some()
-        && req
-            .path
-            .split_once('?')
-            .is_some_and(|(_, q)| extract_room_query(q).is_some());
+    let (path_only, query) = split_path_and_query(&req.path);
+    let room_routed = room_code_for_ws_request(config, path_only, query).is_some();
     let (target, mode, response) = match answer_with_client(
         config,
         &req,
@@ -1897,11 +1889,40 @@ fn split_authority_host(authority: &str) -> &str {
         .map_or(authority, |(host, _)| host)
 }
 
+fn split_path_and_query(path: &str) -> (&str, &str) {
+    let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
+    let path_only = path_only.split('#').next().unwrap_or("");
+    (path_only, query)
+}
+
 fn extract_room_query(query: &str) -> Option<&str> {
     if query.is_empty() {
         return None;
     }
     query.split('&').find_map(|kv| kv.strip_prefix("room="))
+}
+
+fn extract_game_query(query: &str) -> Option<&str> {
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("game="))
+        .filter(|g| !g.is_empty())
+}
+
+fn room_code_for_ws_request<'a>(
+    config: &ProxyConfig,
+    path_only: &str,
+    query: &'a str,
+) -> Option<&'a str> {
+    config.rooms_control_url.as_ref()?;
+    if path_only != config.path && path_only != "/" {
+        return None;
+    }
+    match extract_room_query(query) {
+        Some(room) => Some(room),
+        None if extract_game_query(query).is_some() => None,
+        None => Some(DEFAULT_LOBBY_ROOM),
+    }
 }
 
 fn resolve_client_ip(peer: Option<IpAddr>, xff: Option<&str>, x_real_ip: Option<&str>) -> IpAddr {
@@ -3685,38 +3706,58 @@ path = "/ms"
         }
     }
 
+    struct TestEchoBackend(&'static [u8]);
+
+    impl crate::rooms::RoomBackend for TestEchoBackend {
+        fn spawn_room(
+            &self,
+            _room: &str,
+            bind_addr: SocketAddr,
+            signal: Arc<crate::game::RoomSignal>,
+        ) -> anyhow::Result<std::thread::JoinHandle<()>> {
+            let listener = TcpListener::bind(bind_addr)?;
+            let port = listener.local_addr()?.port();
+            listener.set_nonblocking(true)?;
+            signal.bound_port.store(port, Ordering::Release);
+            signal.max_players.store(16, Ordering::Release);
+            signal.ready.store(true, Ordering::Release);
+            let payload = self.0;
+            Ok(std::thread::spawn(move || {
+                while !signal.stop.load(Ordering::Acquire) {
+                    if let Ok((mut s, _)) = listener.accept() {
+                        let _ = s.write_all(payload);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                signal.exited.store(true, Ordering::Release);
+            }))
+        }
+    }
+
+    fn read_first_ws_payload(proxy_addr: SocketAddr, path: &str) -> Vec<u8> {
+        let (mut ws, early) = connect_ws(&proxy_addr.to_string(), path).unwrap();
+        let mut dec = Decoder::new(false);
+        dec.push(&early);
+        let mut frame_buf = [0u8; 256];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Some(Frame::Data(d))) = dec.next_frame() {
+                return d;
+            }
+            if let Ok(n) = ws.read(&mut frame_buf)
+                && n > 0
+            {
+                dec.push(&frame_buf[..n]);
+            }
+        }
+        panic!("timed out waiting for WebSocket payload on {path}");
+    }
+
     #[test]
     fn room_api_join_page_and_ws_upgrade_route_strictly_to_loopback() {
         use crate::config::RoomsConfig;
-        use crate::game::RoomSignal;
-        use crate::rooms::{RoomBackend, RoomManager, run_control_server};
+        use crate::rooms::{RoomManager, run_control_server};
         use std::sync::atomic::AtomicU16;
-
-        struct TestEchoBackend;
-        impl RoomBackend for TestEchoBackend {
-            fn spawn_room(
-                &self,
-                _room: &str,
-                bind_addr: SocketAddr,
-                signal: Arc<RoomSignal>,
-            ) -> anyhow::Result<std::thread::JoinHandle<()>> {
-                let listener = TcpListener::bind(bind_addr)?;
-                let port = listener.local_addr()?.port();
-                listener.set_nonblocking(true)?;
-                signal.bound_port.store(port, Ordering::Release);
-                signal.max_players.store(16, Ordering::Release);
-                signal.ready.store(true, Ordering::Release);
-                Ok(std::thread::spawn(move || {
-                    while !signal.stop.load(Ordering::Acquire) {
-                        if let Ok((mut s, _)) = listener.accept() {
-                            let _ = s.write_all(b"ROOM_OK");
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    signal.exited.store(true, Ordering::Release);
-                }))
-            }
-        }
 
         static BASE: AtomicU16 = AtomicU16::new(26000);
         let p0 = BASE.fetch_add(4, Ordering::Relaxed);
@@ -3733,7 +3774,7 @@ path = "/ms"
             create_rate_limit_per_ip: 5,
             public_host: None,
         };
-        let mgr = RoomManager::new(rooms_cfg, Arc::new(TestEchoBackend)).unwrap();
+        let mgr = RoomManager::new(rooms_cfg, Arc::new(TestEchoBackend(b"ROOM_OK"))).unwrap();
         let ctrl_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let ctrl_addr = ctrl_listener.local_addr().unwrap();
         let ctrl_mgr = Arc::clone(&mgr);
@@ -3816,25 +3857,10 @@ path = "/ms"
         }
 
         // Actual live WS session through proxy connects to TestEchoBackend on 127.0.0.1:p0.
-        let (mut ws, early) =
-            connect_ws(&proxy_addr.to_string(), "/myth2-ws?room=dwarves42").unwrap();
-        let mut dec = Decoder::new(false);
-        dec.push(&early);
-        let mut frame_buf = [0u8; 256];
-        let mut seen = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && seen.is_empty() {
-            if let Ok(Some(Frame::Data(d))) = dec.next_frame() {
-                seen = d;
-                break;
-            }
-            if let Ok(n) = ws.read(&mut frame_buf)
-                && n > 0
-            {
-                dec.push(&frame_buf[..n]);
-            }
-        }
-        assert_eq!(&seen, b"ROOM_OK");
+        assert_eq!(
+            read_first_ws_payload(proxy_addr, "/myth2-ws?room=dwarves42"),
+            b"ROOM_OK"
+        );
 
         // 5. Public listing /api/rooms is disabled (404) so active slugs are not enumerable.
         proxy_cfg.public_host = None;
@@ -3999,6 +4025,144 @@ path = "/ms"
         let req = parse_request(b"GET /api/plugins/abcd1234 HTTP/1.1\r\nHost: 127.0.0.1").unwrap();
         assert_eq!(answer_status(answer(&disabled_cfg, &req, 0)), "404");
 
+        mgr.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bare_ws_path_routes_to_lobby_room_while_named_targets_bypass_rooms() {
+        use crate::config::RoomsConfig;
+        use crate::rooms::{RoomManager, run_control_server};
+        use std::sync::atomic::{AtomicBool, AtomicU16};
+
+        let dir = std::env::temp_dir().join(format!("m2-lobby-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("web")).unwrap();
+        std::fs::write(dir.join("web/index.html"), "<p>home</p>").unwrap();
+
+        static BASE: AtomicU16 = AtomicU16::new(28000);
+        let p0 = BASE.fetch_add(4, Ordering::Relaxed);
+        let rooms_cfg = RoomsConfig {
+            enabled: true,
+            max_rooms: 2,
+            port_start: p0,
+            port_end: p0 + 1,
+            bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            control_bind: "127.0.0.1:0".to_owned(),
+            allow_non_loopback_control: false,
+            idle_timeout_secs: 120,
+            empty_reap_secs: 30,
+            create_rate_limit_per_ip: 5,
+            public_host: None,
+        };
+        let mgr = RoomManager::new(rooms_cfg, Arc::new(TestEchoBackend(b"LOBBY_OK"))).unwrap();
+        let ctrl_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let ctrl_addr = ctrl_listener.local_addr().unwrap();
+        let ctrl_mgr = Arc::clone(&mgr);
+        std::thread::spawn(move || {
+            let _ = run_control_server(ctrl_mgr, ctrl_listener);
+        });
+
+        let tfl_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tfl_addr = tfl_listener.local_addr().unwrap();
+        tfl_listener.set_nonblocking(true).unwrap();
+        let tfl_stop = Arc::new(AtomicBool::new(false));
+        let tfl_stop_thread = Arc::clone(&tfl_stop);
+        let tfl_thread = std::thread::spawn(move || {
+            while !tfl_stop_thread.load(Ordering::Acquire) {
+                if let Ok((mut s, _)) = tfl_listener.accept() {
+                    let _ = s.write_all(b"TFL_OK");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        // Point `target` at an unreachable discard port (9) to prove bare /myth2-ws does not fall through.
+        let proxy_cfg = ProxyConfig::parse(&format!(
+            "listen = \"127.0.0.1:0\"\ntarget = \"127.0.0.1:9\"\nrooms_control_url = \"http://{ctrl_addr}\"\nweb_root = {:?}\n[targets]\ntfl = \"{tfl_addr}\"\n",
+            dir.join("web").display()
+        ))
+        .unwrap();
+        let proxy_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let cfg_clone = proxy_cfg.clone();
+        std::thread::spawn(move || {
+            let _ = run(cfg_clone, proxy_listener);
+        });
+
+        // Plain GET / serves the web page without spawning the default lobby room.
+        let home_req = parse_request(b"GET / HTTP/1.1\r\nHost: play.example.com").unwrap();
+        assert!(matches!(
+            answer_with_client(&proxy_cfg, &home_req, 0, IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            Answer::Site { .. }
+        ));
+        // Non-upgrade GET /myth2-ws returns 426 without spawning the default lobby room.
+        let plain_ws = parse_request(b"GET /myth2-ws HTTP/1.1\r\nHost: play.example.com").unwrap();
+        assert_eq!(
+            answer_status(answer_with_client(
+                &proxy_cfg,
+                &plain_ws,
+                0,
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            )),
+            "426"
+        );
+        assert_eq!(mgr.list_rooms().active_rooms, 0);
+
+        // Bare /myth2-ws WebSocket upgrade resolves/creates the "lobby" room via RoomManager.
+        match answer_with_client(
+            &proxy_cfg,
+            &ws_upgrade_request("/myth2-ws"),
+            0,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ) {
+            Answer::Upgrade { target, mode, .. } => {
+                assert_eq!(target, format!("127.0.0.1:{p0}"));
+                assert_eq!(mode, RouteMode::GameGreeting);
+            }
+            other => panic!("expected lobby upgrade, got {other:?}"),
+        }
+        let snap = mgr.list_rooms();
+        assert_eq!(snap.active_rooms, 1);
+        assert_eq!(snap.rooms[0].room, "lobby");
+        assert_eq!(snap.rooms[0].port, p0);
+
+        // Bare "/" WebSocket upgrade also resolves to the same "lobby" room.
+        match answer_with_client(
+            &proxy_cfg,
+            &ws_upgrade_request("/"),
+            0,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ) {
+            Answer::Upgrade { target, .. } => assert_eq!(target, format!("127.0.0.1:{p0}")),
+            other => panic!("expected root lobby upgrade, got {other:?}"),
+        }
+
+        // Named target subpaths and ?game=tfl continue routing straight to the TFL target.
+        for tfl_path in ["/myth2-ws/tfl", "/myth2-ws?game=tfl"] {
+            match answer_with_client(
+                &proxy_cfg,
+                &ws_upgrade_request(tfl_path),
+                0,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ) {
+                Answer::Upgrade { target, mode, .. } => {
+                    assert_eq!(target, tfl_addr.to_string(), "{tfl_path}");
+                    assert_eq!(mode, RouteMode::GameGreeting);
+                }
+                other => panic!("expected TFL upgrade for {tfl_path}, got {other:?}"),
+            }
+        }
+
+        // Live WebSocket connections verify end-to-end routing for both /myth2-ws and /myth2-ws/tfl.
+        assert_eq!(read_first_ws_payload(proxy_addr, "/myth2-ws"), b"LOBBY_OK");
+        assert_eq!(
+            read_first_ws_payload(proxy_addr, "/myth2-ws/tfl"),
+            b"TFL_OK"
+        );
+
+        tfl_stop.store(true, Ordering::Release);
+        let _ = tfl_thread.join();
         mgr.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
