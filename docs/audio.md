@@ -54,9 +54,14 @@ engine's 3D device:
   attenuation, because distance gain comes from the sound manager's volumes.
 - **HRTF binaural mode (`hrtf.rs`).** Opt-in via `SharedAudio::set_hrtf(true)` (`--hrtf on` or
   `--3d-sound hrtf`). For mono sources placed with `Place3d::At`, each channel passes through a
-  sample-rate-adaptive `ChannelHrtf` combining Woodworth-Schlosberg fractional-delay ITD with
-  per-sample exponential slew, Brown-Duda spherical-head shadowing (preserving `FLAT_MONO_GAIN` /
-  `unity_centre` centred loudness), and two-stage biquad elevation/front-back pinna cues.
+  sample-rate-adaptive `ChannelHrtf` powered by measured MIT Media Lab KEMAR diffuse-field
+  equalized HRIRs (`crates/mandrake-audio/data/kemar_compact.bin`, 368 symmetric half-sphere
+  positions across `-40°..=+90°` elevation, 96 onset-aligned minimum-phase taps and measured ITD
+  at 44.1 kHz, resampled via windowed sinc into a shared `Arc<KemarTable>` across all eight mixer
+  channels). Per-channel FIR convolution uses zero-allocation block crossfading, fractional
+  contralateral ITD delay with per-sample exponential slew, front-center RMS parity matching
+  `FLAT_MONO_GAIN` / `unity_centre`, and RTS downward elevation compression (`0.45×` for negative
+  elevations) so Myth's high overhead camera preserves strong horizontal binaural cues.
   `Place3d::Flat` and stereo buffers bypass HRTF cleanly, `space.send` continues feeding the mono
   reverb input unchanged, and per-channel delay/filter state resets on stop or idle.
 - **Doppler.** `device3d::doppler` uses `SPEED_OF_SOUND` = 343.3 and caps the pitch at

@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::device3d::{FLAT_MONO_GAIN, Listener3d, Place3d, doppler, pan};
-use crate::hrtf::ChannelHrtf;
+use crate::hrtf::{ChannelHrtf, KemarTable};
 use crate::reverb::Reverb;
 
 /// Number of engine hardware channels (Myth II's sound manager drives eight: five one-shot
@@ -320,6 +320,7 @@ pub struct SpatialAudioMixer {
     pub master_volume: f32,
     sample_rate: u32,
     hrtf_enabled: bool,
+    hrtf_table: Arc<KemarTable>,
     engine_channels: [EngineChannel; ENGINE_CHANNEL_COUNT],
     hrtf_channels: [ChannelHrtf; ENGINE_CHANNEL_COUNT],
     /// The 3D device's listener ([`Self::engine_channel_set_space`]).
@@ -349,12 +350,16 @@ impl SpatialAudioMixer {
         } else {
             sample_rate
         };
+        let hrtf_table = KemarTable::for_sample_rate(sample_rate);
         Self {
             master_volume: 1.0,
             sample_rate,
             hrtf_enabled: false,
+            hrtf_channels: std::array::from_fn(|_| {
+                ChannelHrtf::with_table(Arc::clone(&hrtf_table))
+            }),
+            hrtf_table,
             engine_channels: Default::default(),
-            hrtf_channels: std::array::from_fn(|_| ChannelHrtf::new(sample_rate)),
             listener3d: Listener3d::default(),
             reverb: None,
             send: Vec::new(),
@@ -371,9 +376,12 @@ impl SpatialAudioMixer {
         if sample_rate == 0 {
             return;
         }
-        self.sample_rate = sample_rate;
-        for hrtf in &mut self.hrtf_channels {
-            hrtf.set_sample_rate(sample_rate);
+        if self.sample_rate != sample_rate {
+            self.sample_rate = sample_rate;
+            self.hrtf_table = KemarTable::for_sample_rate(sample_rate);
+            for hrtf in &mut self.hrtf_channels {
+                hrtf.set_table(Arc::clone(&self.hrtf_table));
+            }
         }
     }
 
@@ -1023,7 +1031,7 @@ mod tests {
         m.mix(&mut out);
         assert!((out[10] - 0.4).abs() < 1e-4 && out[10] == out[11]);
 
-        // Centered mono source preserves unity_centre loudness parity.
+        // Centered mono source preserves unity_centre in-band RMS parity and exact L == R symmetry.
         m.engine_channel_set_space(
             1,
             ChannelSpace {
@@ -1036,13 +1044,34 @@ mod tests {
                 unity_centre: true,
             },
         );
-        m.engine_channel_queue(1, mono(512));
-        let mut center_out = vec![0.0; 1024];
+        let sfx_chord: Vec<f32> = (0..4096)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                0.15 * ((std::f32::consts::TAU * 250.0 * t).sin()
+                    + (std::f32::consts::TAU * 500.0 * t).sin()
+                    + (std::f32::consts::TAU * 1_000.0 * t).sin()
+                    + (std::f32::consts::TAU * 2_000.0 * t).sin()
+                    + (std::f32::consts::TAU * 4_000.0 * t).sin())
+            })
+            .collect();
+        let in_rms = (sfx_chord[512..].iter().map(|s| s * s).sum::<f32>() / 3584.0).sqrt();
+        m.engine_channel_queue(1, Arc::new(SoundBuffer::from_f32_mono(sfx_chord, 48_000)));
+        let mut center_out = vec![0.0; 2 * 4096];
         m.mix(&mut center_out);
+        for f in 512..4096 {
+            assert_eq!(center_out[f * 2], center_out[f * 2 + 1]);
+        }
+        let out_rms = (center_out[1024..]
+            .iter()
+            .step_by(2)
+            .map(|s| s * s)
+            .sum::<f32>()
+            / 3584.0)
+            .sqrt();
+        let expected_rms = in_rms * 0.8;
         assert!(
-            (center_out[400] - 0.4).abs() < 1e-4 && center_out[400] == center_out[401],
-            "expected unity_centre steady-state parity, got {:?}",
-            &center_out[400..402]
+            (out_rms - expected_rms).abs() / expected_rms < 0.10,
+            "expected unity_centre RMS parity ~{expected_rms}, got {out_rms}"
         );
 
         // Reverb send works seamlessly alongside HRTF.
@@ -1090,5 +1119,16 @@ mod tests {
             .step_by(2)
             .fold(0.0f32, |a, b| a.max(b.abs()));
         assert!(l_peak > r_peak && r_peak > 0.01, "l={l_peak} r={r_peak}");
+
+        // All eight channels share one resampled Arc<KemarTable> across rate changes.
+        for hrtf in &m.hrtf_channels {
+            assert!(Arc::ptr_eq(&m.hrtf_table, hrtf.table_arc()));
+        }
+        m.set_sample_rate(96_000);
+        assert_eq!(m.sample_rate(), 96_000);
+        for hrtf in &m.hrtf_channels {
+            assert_eq!(hrtf.sample_rate(), 96_000);
+            assert!(Arc::ptr_eq(&m.hrtf_table, hrtf.table_arc()));
+        }
     }
 }
