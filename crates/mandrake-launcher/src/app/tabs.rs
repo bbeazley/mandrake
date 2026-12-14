@@ -1107,6 +1107,23 @@ impl LauncherApp {
                         }
                         ui.end_row();
 
+                        ui.label("HRTF Binaural");
+                        ui.add_enabled_ui(self.prefs.sound_3d, |ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.prefs.hrtf,
+                                    "Enable HRTF binaural 3D audio for headphones (Myth II, TFL, Myth III)",
+                                )
+                                .on_hover_text(
+                                    "Synthesizes inter-aural time delay, spherical head shadowing, and elevation/front-back pinna cues for headphones. Requires 3D Sound.",
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                        ui.end_row();
+
                         ui.label("Reverb");
                         ui.add_enabled_ui(self.prefs.sound_3d, |ui| {
                             changed |= enum_combo_with_tooltip(

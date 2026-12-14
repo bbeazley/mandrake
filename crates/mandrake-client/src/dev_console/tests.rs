@@ -554,17 +554,19 @@ fn preset_dump_and_save_toml_patch_roundtrip() {
     console.execute("render.resolution_scale 1.5", &mut host);
     console.execute("render.sampling sharp", &mut host);
     console.execute("audio.volume 0.75", &mut host);
+    console.execute("audio.hrtf true", &mut host);
     console.execute("audio.reverb on", &mut host);
 
     let original =
         "# My comment\n[display]\nsampling = \"software\" # keep inline\n\n[sound]\nvolume = 1.0\n";
     let (patched, keys) = console.registry.patch_toml_text(original).expect("patch");
-    assert_eq!(keys.len(), 5);
+    assert_eq!(keys.len(), 6);
     assert!(patched.contains("# My comment"));
     assert!(patched.contains("sampling = \"sharp\" # keep inline"));
     assert!(patched.contains("night_brightness = 20"));
     assert!(patched.contains("resolution_scale = 150"));
     assert!(patched.contains("volume = 0.75"));
+    assert!(patched.contains("hrtf = true"));
     assert!(patched.contains("reverb = \"on\""));
 
     // Temp-file `save` command roundtrip on native.
@@ -577,6 +579,7 @@ fn preset_dump_and_save_toml_patch_roundtrip() {
     let saved_text = std::fs::read_to_string(&path).unwrap();
     assert!(saved_text.contains("night_brightness = 20"));
     assert!(saved_text.contains("resolution_scale = 150"));
+    assert!(saved_text.contains("hrtf = true"));
     assert!(saved_text.contains("reverb = \"on\""));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -584,12 +587,27 @@ fn preset_dump_and_save_toml_patch_roundtrip() {
 #[test]
 fn custom_cvars_register_cleanly_for_future_features() {
     let mut console = DevConsole::new();
+    // Builtin audio.hrtf toggles and completes out of the box.
+    let mut host = MockHost::default();
+    assert_eq!(
+        console.registry.value("audio.hrtf"),
+        Some(&CvarValue::Bool(false))
+    );
+    console.execute("toggle audio.hrtf", &mut host);
+    assert_eq!(
+        console.registry.value("audio.hrtf"),
+        Some(&CvarValue::Bool(true))
+    );
+    console.set_input_for_test("audio.hr");
+    complete_input(&mut console);
+    assert_eq!(console.input_text(), "audio.hrtf ");
+
     console.registry.register(CvarMeta {
-        name: "audio.hrtf",
-        description: "Binaural HRTF spatialization",
+        name: "audio.loudness_norm",
+        description: "Automatic loudness normalization",
         default: CvarValue::Bool(false),
         bounds: CvarBounds::None,
-        toml_key: Some(CvarTomlKey::direct(&["sound"], "hrtf")),
+        toml_key: Some(CvarTomlKey::direct(&["sound"], "loudness_norm")),
     });
     console.registry.register(CvarMeta {
         name: "render.ao_radius",
@@ -602,10 +620,9 @@ fn custom_cvars_register_cleanly_for_future_features() {
         toml_key: None,
     });
 
-    let mut host = MockHost::default();
-    console.execute("toggle audio.hrtf", &mut host);
+    console.execute("toggle audio.loudness_norm", &mut host);
     assert_eq!(
-        console.registry.value("audio.hrtf"),
+        console.registry.value("audio.loudness_norm"),
         Some(&CvarValue::Bool(true))
     );
     console.execute("render.ao_radius 3.25", &mut host);
@@ -614,9 +631,9 @@ fn custom_cvars_register_cleanly_for_future_features() {
         Some(&CvarValue::Float(3.25))
     );
 
-    console.set_input_for_test("audio.hr");
+    console.set_input_for_test("audio.loud");
     complete_input(&mut console);
-    assert_eq!(console.input_text(), "audio.hrtf ");
+    assert_eq!(console.input_text(), "audio.loudness_norm ");
 }
 
 #[test]

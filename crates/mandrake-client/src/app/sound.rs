@@ -82,7 +82,11 @@ pub(crate) fn open_audio_device(args: &Args) -> Option<audio_out::AudioOutput> {
         eprintln!("[audio] --mute: no audio device opened");
         return None;
     }
-    audio_out::AudioOutput::open(crate::settings::sound_volume(args.master_volume))
+    let out = audio_out::AudioOutput::open(crate::settings::sound_volume(args.master_volume));
+    if let Some(out) = out.as_ref() {
+        out.link().audio.set_hrtf(args.hrtf_enabled());
+    }
+    out
 }
 
 pub(crate) fn load_map_sound_for(
@@ -157,13 +161,15 @@ pub(crate) fn load_map_sound(app: &mut ClientApp, args: &Args, ambient_tag: Opti
             Some(preset) => format!("preset {preset} ({reverb_mode:?})"),
             None => format!("off ({reverb_mode:?})"),
         };
+        let hrtf_on = app.audio.as_ref().is_some_and(|a| a.audio.hrtf());
         eprintln!(
-            "[audio] sound preference flags {flags}, 3D sound {}, reverb {reverb_label}",
+            "[audio] sound preference flags {flags}, 3D sound {}, hrtf {}, reverb {reverb_label}",
             if map_sound.manager.sound_3d {
                 "on"
             } else {
                 "off"
-            }
+            },
+            if hrtf_on { "on" } else { "off" }
         );
         app.map_sound = Some(map_sound);
         app.load_unit_voices();

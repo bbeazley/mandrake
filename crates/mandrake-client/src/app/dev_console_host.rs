@@ -187,11 +187,13 @@ impl ClientApp {
             .clamp(0.0, 1.0);
         r.sync_initial("audio.volume", CvarValue::Float(volume));
         let sound_3d = self.map_sound.as_ref().is_none_or(|ms| ms.sound_3d());
+        let hrtf = self.audio.as_ref().is_some_and(|a| a.audio.hrtf());
         let reverb = self
             .map_sound
             .as_ref()
             .map_or(ReverbMode::Auto, |ms| ms.reverb_mode());
         r.sync_initial("audio.sound_3d", CvarValue::Bool(sound_3d));
+        r.sync_initial("audio.hrtf", CvarValue::Bool(hrtf));
         r.sync_initial(
             "audio.reverb",
             CvarValue::enum_val(
@@ -469,6 +471,20 @@ impl DevConsoleHost for ClientApp {
                     return Ok(None);
                 }
                 return Ok(Some("takes effect on next map load".to_owned()));
+            }
+            "audio.hrtf" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                if let Some(audio) = self.audio.as_ref() {
+                    audio.audio.set_hrtf(on);
+                    if on && self.map_sound.as_ref().is_some_and(|ms| !ms.sound_3d()) {
+                        return Ok(Some(
+                            "HRTF enabled, but audio.sound_3d is false — enable audio.sound_3d to hear binaural 3D audio"
+                                .to_owned(),
+                        ));
+                    }
+                    return Ok(None);
+                }
+                return Ok(Some("audio device unavailable".to_owned()));
             }
             "audio.reverb" => {
                 let mode =

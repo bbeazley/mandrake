@@ -61,6 +61,7 @@ impl Myth2OfflineAudio {
         initial_distance: f32,
     ) -> anyhow::Result<Self> {
         let audio = mandrake_audio::SharedAudio::new(CAPTURE_AUDIO_RATE, 1.0);
+        audio.set_hrtf(args.hrtf_enabled());
         let sound_archives = crate::app::sound::open_sound_archives(&args.archive);
         let archives: Vec<&TagArchive> = std::iter::once(archive)
             .chain(large_archive)

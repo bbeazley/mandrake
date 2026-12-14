@@ -35,6 +35,7 @@ impl TflOfflineAudio {
         sound_rules: TflSoundRules,
     ) -> anyhow::Result<Self> {
         let audio = mandrake_audio::SharedAudio::new(CAPTURE_AUDIO_RATE, 1.0);
+        audio.set_hrtf(args.hrtf_enabled());
         let link = AudioLink {
             audio: audio.clone(),
             stats: Arc::new(CallbackStats::default()),

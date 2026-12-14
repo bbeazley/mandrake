@@ -409,6 +409,13 @@ impl CvarRegistry {
             toml_key: Some(CvarTomlKey::direct(&["sound"], "sound_3d")),
         });
         r.register(CvarMeta {
+            name: "audio.hrtf",
+            description: "HRTF binaural 3D spatialization for headphones",
+            default: CvarValue::Bool(false),
+            bounds: CvarBounds::None,
+            toml_key: Some(CvarTomlKey::direct(&["sound"], "hrtf")),
+        });
+        r.register(CvarMeta {
             name: "audio.reverb",
             description: "EAX environmental reverb mode",
             default: CvarValue::enum_val("auto", REVERB_CHOICES),

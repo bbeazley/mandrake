@@ -33,6 +33,7 @@ impl M3OfflineAudio {
         args: &Args,
     ) -> anyhow::Result<Self> {
         let audio = mandrake_audio::SharedAudio::new(CAPTURE_AUDIO_RATE, 1.0);
+        audio.set_hrtf(args.hrtf_enabled());
         let player = M3AudioPlayer::new_with_config(
             Some(audio.clone()),
             &map.archive,

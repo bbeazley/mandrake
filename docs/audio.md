@@ -52,6 +52,13 @@ engine's 3D device:
 - **Panning.** `device3d::pan_angles(azimuth, elevation)` interpolates bilinearly in a measured pan
   table (`pan_table.rs`), so it is a lookup, not a formula. This layer applies no distance
   attenuation, because distance gain comes from the sound manager's volumes.
+- **HRTF binaural mode (`hrtf.rs`).** Opt-in via `SharedAudio::set_hrtf(true)` (`--hrtf on` or
+  `--3d-sound hrtf`). For mono sources placed with `Place3d::At`, each channel passes through a
+  sample-rate-adaptive `ChannelHrtf` combining Woodworth-Schlosberg fractional-delay ITD with
+  per-sample exponential slew, Brown-Duda spherical-head shadowing (preserving `FLAT_MONO_GAIN` /
+  `unity_centre` centred loudness), and two-stage biquad elevation/front-back pinna cues.
+  `Place3d::Flat` and stereo buffers bypass HRTF cleanly, `space.send` continues feeding the mono
+  reverb input unchanged, and per-channel delay/filter state resets on stop or idle.
 - **Doppler.** `device3d::doppler` uses `SPEED_OF_SOUND` = 343.3 and caps the pitch at
   `MAX_DOPPLER`.
 - **Reverb.** A located source with `send` feeds a mono send into `Reverb`, which is set with
@@ -86,9 +93,11 @@ Stereo buffers play unpanned, and `Place3d::Flat` plays at `FLAT_MONO_GAIN`.
   channel calls to `SharedAudio`.
 - Without 3D sound, a channel gets left and right gains. With 3D sound, it gets a `ChannelSpace`
   and, according to the reverb mode, the mesh's reverb preset.
-- Sound settings come from `[sound]` in `mandrake.toml` (`volume`, `sound_3d`, `reverb`) and CLI
-  flags (`--master-volume`, `--3d-sound`, `--reverb`), overriding the original game's read-only
-  `preferences/sound` flags (`app/sound.rs`, `sound_preference_flags`).
+- Sound settings come from `[sound]` in `mandrake.toml` (`volume`, `sound_3d`, `hrtf`, `reverb`) and
+  CLI flags (`--master-volume`, `--3d-sound`, `--hrtf`, `--reverb`), overriding the original game's
+  read-only `preferences/sound` flags (`app/sound.rs`, `sound_preference_flags`), and can also be
+  adjusted live via the in-game console (`audio.volume`, `audio.sound_3d`, `audio.hrtf`,
+  `audio.reverb`).
 - **Auto reverb (`map_sound::resolve_reverb_preset`):** When 3D sound is on, `ReverbMode::Auto`
   (default) enables EAX reverb only for indoor/enclosed presets (`1..=14` and `21`), keeping
   unconfigured `0` and outdoor presets (`15..=20`) dry in both Myth II and Myth III. `ReverbMode::On`

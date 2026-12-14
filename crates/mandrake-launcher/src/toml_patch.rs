@@ -1,7 +1,7 @@
 use std::path::Path;
 
 pub use mandrake_conf::preferences::{
-    FirePref, NIGHT_BRIGHTNESS_DEFAULT, NIGHT_BRIGHTNESS_MAX, NIGHT_BRIGHTNESS_MIN,
+    FirePref, HRTF_DEFAULT, NIGHT_BRIGHTNESS_DEFAULT, NIGHT_BRIGHTNESS_MAX, NIGHT_BRIGHTNESS_MIN,
     NIGHT_BRIGHTNESS_STEP, RESOLUTION_SCALE_DEFAULT, RESOLUTION_SCALE_MAX, RESOLUTION_SCALE_MIN,
     ReverbPref, SOUND_3D_DEFAULT, clamp_night_brightness, compute_configured_water_maps,
     extract_display_water_maps, extract_water_map_ids, format_night_brightness_label,
@@ -36,6 +36,7 @@ mod tests {
     fn sound_3d_reverb_and_fire_toml_round_trip() {
         let base = read_preferences("").expect("empty");
         assert!(base.sound_3d);
+        assert!(!base.hrtf);
         assert_eq!(base.reverb, ReverbPref::Auto);
         assert_eq!(base.fire, FirePref::Off);
         assert_eq!(base.resolution_scale_pct, 100);
@@ -50,18 +51,20 @@ fire = \"off\" # inline fire note
 # Keep volume comment
 volume = 0.85 # inline volume note
 sound_3d = true # inline 3d note
+hrtf = false # inline hrtf note
 reverb = \"auto\" # inline reverb note
 ";
 
-        for (sound_3d, reverb, fire) in [
-            (true, ReverbPref::Auto, FirePref::Off),
-            (true, ReverbPref::On, FirePref::Enhanced),
-            (true, ReverbPref::Off, FirePref::Off),
-            (false, ReverbPref::On, FirePref::Enhanced),
-            (false, ReverbPref::Off, FirePref::Off),
+        for (sound_3d, hrtf, reverb, fire) in [
+            (true, false, ReverbPref::Auto, FirePref::Off),
+            (true, true, ReverbPref::On, FirePref::Enhanced),
+            (true, false, ReverbPref::Off, FirePref::Off),
+            (false, true, ReverbPref::On, FirePref::Enhanced),
+            (false, false, ReverbPref::Off, FirePref::Off),
         ] {
             let mut prefs = read_preferences(initial).expect("read initial");
             prefs.sound_3d = sound_3d;
+            prefs.hrtf = hrtf;
             prefs.reverb = reverb;
             prefs.fire = fire;
             prefs.resolution_scale_pct = 125;
@@ -71,6 +74,7 @@ reverb = \"auto\" # inline reverb note
             assert!(patched.contains("# Keep volume comment"));
             assert!(patched.contains("# inline volume note"));
             assert!(patched.contains("# inline 3d note"));
+            assert!(patched.contains("# inline hrtf note"));
             assert!(patched.contains("# inline reverb note"));
             assert!(patched.contains("# inline fire note"));
             let reloaded = read_preferences(&patched).expect("read back");

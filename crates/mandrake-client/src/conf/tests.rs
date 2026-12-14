@@ -532,7 +532,35 @@ fn sound_toml_keys_parse_and_cli_wins() {
 
     let mr = read(MODERNRETRO_CONF_TOML, &[]);
     assert_eq!(mr.sound_3d, Some(Sound3d::On));
+    assert_eq!(mr.hrtf, Some(crate::args::HrtfMode::Off));
+    assert!(!mr.hrtf_enabled());
     assert_eq!(mr.reverb, Some(ReverbMode::Auto));
+
+    assert!(DEFAULT_CONF_TOML.contains("# hrtf = false"));
+    let orig = read(include_str!("../../mandrake.original.toml"), &[]);
+    assert_eq!(orig.hrtf, Some(crate::args::HrtfMode::Off));
+    assert!(!orig.hrtf_enabled());
+
+    for (raw, expected) in [
+        ("true", crate::args::HrtfMode::On),
+        ("false", crate::args::HrtfMode::Off),
+        ("\"on\"", crate::args::HrtfMode::On),
+        ("\"off\"", crate::args::HrtfMode::Off),
+    ] {
+        let a = read(&format!("[sound]\nhrtf = {raw}\n"), &[]);
+        assert_eq!(a.hrtf, Some(expected), "{raw}");
+        assert_eq!(a.hrtf_enabled(), expected == crate::args::HrtfMode::On);
+    }
+
+    let shorthand = read("[sound]\nhrtf = false\n", &["--3d-sound", "hrtf"]);
+    assert!(shorthand.sound_3d_enabled());
+    assert!(shorthand.hrtf_enabled());
+
+    let cli_hrtf = read("[sound]\nhrtf = false\n", &["--hrtf"]);
+    assert!(cli_hrtf.hrtf_enabled());
+
+    let cli_hrtf_off = read("[sound]\nhrtf = true\n", &["--hrtf", "off"]);
+    assert!(!cli_hrtf_off.hrtf_enabled());
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

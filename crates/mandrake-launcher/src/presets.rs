@@ -288,12 +288,14 @@ mod tests {
             .load(&PresetId::Shipped(ShippedPreset::ModernRetro))
             .expect("load ModernRetro");
         assert!(mr.preferences.sound_3d);
+        assert!(!mr.preferences.hrtf);
         assert_eq!(mr.preferences.reverb, ReverbPref::Auto);
         assert_eq!(mr.preferences.fire, FirePref::Enhanced);
         assert_eq!(mr.preferences.resolution_scale_pct, 100);
 
         let mut custom_prefs = mr.preferences.clone();
         custom_prefs.sound_3d = false;
+        custom_prefs.hrtf = true;
         custom_prefs.reverb = ReverbPref::Off;
         custom_prefs.fire = FirePref::Off;
         custom_prefs.resolution_scale_pct = 150;

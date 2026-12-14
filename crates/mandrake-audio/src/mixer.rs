@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::device3d::{FLAT_MONO_GAIN, Listener3d, Place3d, doppler, pan};
+use crate::hrtf::ChannelHrtf;
 use crate::reverb::Reverb;
 
 /// Number of engine hardware channels (Myth II's sound manager drives eight: five one-shot
@@ -71,6 +72,19 @@ impl EngineChannel {
         }
     }
 
+    fn spatial_hrtf_gain(space: &ChannelSpace) -> f32 {
+        let g = if space.gain.is_finite() {
+            space.gain.max(0.0)
+        } else {
+            0.0
+        };
+        if space.unity_centre {
+            g
+        } else {
+            g * FLAT_MONO_GAIN
+        }
+    }
+
     fn frame_ahead(&self, ahead: usize) -> (f32, f32) {
         let mut index = self.cursor_frame + ahead;
         for queued in &self.queue {
@@ -94,6 +108,31 @@ impl EngineChannel {
         if self.queue.is_empty() {
             self.cursor_frame = 0;
             self.cursor_fraction = 0.0;
+        }
+    }
+
+    #[inline]
+    fn next_sample(&mut self, spatial_rate: f32, all_unity: bool) -> Option<(f32, f32)> {
+        let front = self.queue.front()?;
+        if all_unity {
+            let sample = front.buffer.get_frame(self.cursor_frame);
+            self.cursor_frame += 1;
+            if self.cursor_frame >= front.buffer.frame_count() {
+                self.queue.pop_front();
+                self.cursor_frame = 0;
+            }
+            Some(sample)
+        } else {
+            let rate = spatial_rate * front.pitch;
+            let rate = if rate.is_finite() { rate.max(0.0) } else { 1.0 };
+            let (a, b) = (self.frame_ahead(0), self.frame_ahead(1));
+            let u = self.cursor_fraction;
+            let sample = (a.0 + (b.0 - a.0) * u, a.1 + (b.1 - a.1) * u);
+            let next = self.cursor_fraction + rate;
+            let whole = next.floor();
+            self.cursor_fraction = next - whole;
+            self.advance(whole as usize);
+            Some(sample)
         }
     }
 }
@@ -279,7 +318,10 @@ impl SoundBuffer {
 /// The mixer of the engine channels into the device's stereo output.
 pub struct SpatialAudioMixer {
     pub master_volume: f32,
+    sample_rate: u32,
+    hrtf_enabled: bool,
     engine_channels: [EngineChannel; ENGINE_CHANNEL_COUNT],
+    hrtf_channels: [ChannelHrtf; ENGINE_CHANNEL_COUNT],
     /// The 3D device's listener ([`Self::engine_channel_set_space`]).
     listener3d: Listener3d,
     /// The map's reverb, fed by the located channels on the 3D device.
@@ -295,14 +337,82 @@ impl Default for SpatialAudioMixer {
 }
 
 impl SpatialAudioMixer {
-    /// A mixer with idle channels, no reverb and master volume 1.0.
+    /// A mixer with idle channels, no reverb, 48 kHz rate, HRTF off, and master volume 1.0.
     pub fn new() -> Self {
+        Self::with_sample_rate(48_000)
+    }
+
+    /// A mixer initialized for `sample_rate` Hz.
+    pub fn with_sample_rate(sample_rate: u32) -> Self {
+        let sample_rate = if sample_rate == 0 {
+            48_000
+        } else {
+            sample_rate
+        };
         Self {
             master_volume: 1.0,
+            sample_rate,
+            hrtf_enabled: false,
             engine_channels: Default::default(),
+            hrtf_channels: std::array::from_fn(|_| ChannelHrtf::new(sample_rate)),
             listener3d: Listener3d::default(),
             reverb: None,
             send: Vec::new(),
+        }
+    }
+
+    /// Configured output sample rate in Hz.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Update the output sample rate for rate-adaptive DSP such as HRTF.
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        if sample_rate == 0 {
+            return;
+        }
+        self.sample_rate = sample_rate;
+        for hrtf in &mut self.hrtf_channels {
+            hrtf.set_sample_rate(sample_rate);
+        }
+    }
+
+    /// Enable or disable binaural HRTF processing on located mono 3D channels.
+    pub fn set_hrtf(&mut self, enabled: bool) {
+        if self.hrtf_enabled == enabled {
+            return;
+        }
+        self.hrtf_enabled = enabled;
+        for (ch, hrtf) in self.engine_channels.iter_mut().zip(&mut self.hrtf_channels) {
+            if !enabled || ch.queue.is_empty() {
+                hrtf.reset();
+            }
+            if ch.queue.is_empty()
+                && let Some(space) = ch.space
+            {
+                ch.target =
+                    Self::channel_target_gains(&space, false, &self.listener3d, self.hrtf_enabled);
+                ch.gains = ch.target;
+            }
+        }
+    }
+
+    /// Whether binaural HRTF processing is enabled on located mono 3D channels.
+    pub fn hrtf(&self) -> bool {
+        self.hrtf_enabled
+    }
+
+    fn channel_target_gains(
+        space: &ChannelSpace,
+        stereo: bool,
+        listener: &Listener3d,
+        hrtf_enabled: bool,
+    ) -> (f32, f32) {
+        if hrtf_enabled && !stereo && matches!(space.place, Place3d::At { .. }) {
+            let g = EngineChannel::spatial_hrtf_gain(space);
+            (g, g)
+        } else {
+            EngineChannel::spatial(space, stereo, listener).0
         }
     }
 
@@ -326,11 +436,15 @@ impl SpatialAudioMixer {
     /// takes it off again.
     pub fn engine_channel_set_space(&mut self, channel: usize, space: ChannelSpace) {
         let listener = self.listener3d;
+        let hrtf_enabled = self.hrtf_enabled;
         if let Some(ch) = self.engine_channels.get_mut(channel) {
             ch.space = Some(space);
+            if !matches!(space.place, Place3d::At { .. }) {
+                self.hrtf_channels[channel].reset();
+            }
             if ch.queue.is_empty() {
                 // Mono until a buffer says otherwise; the first block corrects a stereo one.
-                ch.target = EngineChannel::spatial(&space, false, &listener).0;
+                ch.target = Self::channel_target_gains(&space, false, &listener, hrtf_enabled);
                 ch.gains = ch.target;
             }
         }
@@ -345,6 +459,9 @@ impl SpatialAudioMixer {
     pub fn stop_all(&mut self) {
         for ch in &mut self.engine_channels {
             *ch = EngineChannel::default();
+        }
+        for hrtf in &mut self.hrtf_channels {
+            hrtf.reset();
         }
         // The map's reverb stays, without the tail of what it was fed.
         if let Some(reverb) = &mut self.reverb {
@@ -389,9 +506,15 @@ impl SpatialAudioMixer {
             if ch.queue.is_empty() {
                 ch.cursor_frame = 0;
                 ch.cursor_fraction = 0.0;
+                self.hrtf_channels[channel].reset();
                 if let Some(space) = ch.space {
                     let stereo = buffer.channels() == Channels::Stereo;
-                    ch.target = EngineChannel::spatial(&space, stereo, &self.listener3d).0;
+                    ch.target = Self::channel_target_gains(
+                        &space,
+                        stereo,
+                        &self.listener3d,
+                        self.hrtf_enabled,
+                    );
                 }
                 ch.gains = ch.target;
             }
@@ -404,6 +527,7 @@ impl SpatialAudioMixer {
     pub fn engine_channel_set_gains(&mut self, channel: usize, left: f32, right: f32) {
         if let Some(ch) = self.engine_channels.get_mut(channel) {
             ch.space = None;
+            self.hrtf_channels[channel].reset();
             let l = if left.is_finite() { left.max(0.0) } else { 0.0 };
             let r = if right.is_finite() {
                 right.max(0.0)
@@ -423,6 +547,7 @@ impl SpatialAudioMixer {
             ch.queue.clear();
             ch.cursor_frame = 0;
             ch.cursor_fraction = 0.0;
+            self.hrtf_channels[channel].reset();
         }
     }
 
@@ -436,27 +561,58 @@ impl SpatialAudioMixer {
         let listener = self.listener3d;
         let reverb = self.reverb.is_some();
         let mut send_ready = false;
-        for ch in &mut self.engine_channels {
+        for (ch, hrtf) in self.engine_channels.iter_mut().zip(&mut self.hrtf_channels) {
             if ch.queue.is_empty() {
                 ch.gains = ch.target;
+                if self.hrtf_enabled && hrtf.has_tail() {
+                    for f in 0..num_frames {
+                        let Some((l, r)) = hrtf.process_tail() else {
+                            break;
+                        };
+                        output[f * 2] += l * master;
+                        output[f * 2 + 1] += r * master;
+                    }
+                } else {
+                    hrtf.reset();
+                }
                 continue;
             }
             let mut spatial_rate = 1.0f32;
             let mut send = None;
+            let mut use_hrtf = false;
             if let Some(space) = ch.space {
                 let stereo = ch
                     .queue
                     .front()
                     .is_some_and(|q| q.buffer.channels() == Channels::Stereo);
-                let (target, ratio) = EngineChannel::spatial(&space, stereo, &listener);
-                ch.target = target;
-                spatial_rate = if ratio.is_finite() {
-                    ratio.max(0.0)
+                if self.hrtf_enabled
+                    && !stereo
+                    && let Place3d::At { position, velocity } = space.place
+                {
+                    use_hrtf = true;
+                    let mono_gain = EngineChannel::spatial_hrtf_gain(&space);
+                    ch.target = (mono_gain, mono_gain);
+                    let ratio = doppler(&listener, position, velocity);
+                    spatial_rate = if ratio.is_finite() {
+                        ratio.max(0.0)
+                    } else {
+                        1.0
+                    };
+                    hrtf.update_for_listener(&listener, position);
                 } else {
-                    1.0
-                };
+                    hrtf.reset();
+                    let (target, ratio) = EngineChannel::spatial(&space, stereo, &listener);
+                    ch.target = target;
+                    spatial_rate = if ratio.is_finite() {
+                        ratio.max(0.0)
+                    } else {
+                        1.0
+                    };
+                }
                 send = (space.send && reverb && space.gain.is_finite() && space.gain > 0.0)
                     .then_some(space.gain);
+            } else {
+                hrtf.reset();
             }
             if send.is_some() && !send_ready {
                 self.send.clear();
@@ -469,45 +625,38 @@ impl SpatialAudioMixer {
             let all_unity = spatial_rate == 1.0
                 && ch.cursor_fraction == 0.0
                 && ch.queue.iter().all(|q| q.pitch == 1.0);
-            if !all_unity {
+            if use_hrtf {
+                let g0 = (l0 + r0) * 0.5;
+                let g1 = l1;
                 for f in 0..num_frames {
-                    let Some(front) = ch.queue.front() else {
+                    if let Some((mono, _)) = ch.next_sample(spatial_rate, all_unity) {
+                        let t = (f + 1) as f32 * step;
+                        let gain_t = g0 + (g1 - g0) * t;
+                        let (l, r) = hrtf.process(mono * gain_t);
+                        output[f * 2] += l * master;
+                        output[f * 2 + 1] += r * master;
+                        if let Some(gain) = send {
+                            self.send[f] += mono * gain;
+                        }
+                    } else if let Some((l, r)) = hrtf.process_tail() {
+                        output[f * 2] += l * master;
+                        output[f * 2 + 1] += r * master;
+                    } else {
                         break;
-                    };
-                    let rate = spatial_rate * front.pitch;
-                    let rate = if rate.is_finite() { rate.max(0.0) } else { 1.0 };
-                    let t = (f + 1) as f32 * step;
-                    let (a, b) = (ch.frame_ahead(0), ch.frame_ahead(1));
-                    let u = ch.cursor_fraction;
-                    let (s_l, s_r) = (a.0 + (b.0 - a.0) * u, a.1 + (b.1 - a.1) * u);
-                    output[f * 2] += s_l * (l0 + (l1 - l0) * t) * master;
-                    output[f * 2 + 1] += s_r * (r0 + (r1 - r0) * t) * master;
-                    if let Some(gain) = send {
-                        self.send[f] += (s_l + s_r) * 0.5 * gain;
                     }
-                    let next = ch.cursor_fraction + rate;
-                    let whole = next.floor();
-                    ch.cursor_fraction = next - whole;
-                    ch.advance(whole as usize);
                 }
                 ch.gains = ch.target;
                 continue;
             }
             for f in 0..num_frames {
-                let Some(front) = ch.queue.front() else {
+                let Some((s_l, s_r)) = ch.next_sample(spatial_rate, all_unity) else {
                     break;
                 };
                 let t = (f + 1) as f32 * step;
-                let (s_l, s_r) = front.buffer.get_frame(ch.cursor_frame);
                 output[f * 2] += s_l * (l0 + (l1 - l0) * t) * master;
                 output[f * 2 + 1] += s_r * (r0 + (r1 - r0) * t) * master;
                 if let Some(gain) = send {
                     self.send[f] += (s_l + s_r) * 0.5 * gain;
-                }
-                ch.cursor_frame += 1;
-                if ch.cursor_frame >= front.buffer.frame_count() {
-                    ch.queue.pop_front();
-                    ch.cursor_frame = 0;
                 }
             }
             ch.gains = ch.target;
@@ -843,5 +992,103 @@ mod tests {
         let mut tail = vec![0.0; 2 * 4800];
         m.mix(&mut tail);
         assert!(tail.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn hrtf_bypasses_flat_and_stereo_preserves_reverb_and_resets_on_stop() {
+        let mut m = SpatialAudioMixer::with_sample_rate(48_000);
+        m.set_hrtf(true);
+        assert!(m.hrtf());
+
+        // Place3d::Flat bypasses HRTF cleanly (identical L == R at FLAT_MONO_GAIN).
+        let flat = ChannelSpace {
+            gain: 0.8,
+            place: Place3d::Flat,
+            send: false,
+            unity_centre: false,
+        };
+        m.engine_channel_set_space(0, flat);
+        m.engine_channel_queue(0, mono(256));
+        let mut out = vec![0.0; 512];
+        m.mix(&mut out);
+        assert!((out[10] - 0.4 * FLAT_MONO_GAIN).abs() < 1e-4);
+        assert_eq!(out[10], out[11]);
+
+        // Stereo buffer bypasses HRTF cleanly even when placed off-axis.
+        m.engine_channel_set_space(7, located([0.0, 10.0, 0.0], [0.0; 3], false));
+        m.engine_channel_queue(
+            7,
+            Arc::new(SoundBuffer::from_f32_stereo(vec![0.5; 512], 48_000)),
+        );
+        m.mix(&mut out);
+        assert!((out[10] - 0.4).abs() < 1e-4 && out[10] == out[11]);
+
+        // Centered mono source preserves unity_centre loudness parity.
+        m.engine_channel_set_space(
+            1,
+            ChannelSpace {
+                gain: 0.8,
+                place: Place3d::At {
+                    position: [10.0, 0.0, 0.0],
+                    velocity: [0.0; 3],
+                },
+                send: false,
+                unity_centre: true,
+            },
+        );
+        m.engine_channel_queue(1, mono(512));
+        let mut center_out = vec![0.0; 1024];
+        m.mix(&mut center_out);
+        assert!(
+            (center_out[400] - 0.4).abs() < 1e-4 && center_out[400] == center_out[401],
+            "expected unity_centre steady-state parity, got {:?}",
+            &center_out[400..402]
+        );
+
+        // Reverb send works seamlessly alongside HRTF.
+        let preset = crate::reverb_presets::REVERB_PRESETS[19];
+        m.set_reverb(Some(Reverb::new(preset, 48_000)));
+        m.engine_channel_set_space(2, located([0.0, 5.0, 0.0], [0.0; 3], true));
+        m.engine_channel_queue(2, mono(480));
+        let mut wet = vec![0.0; 2 * 480];
+        m.mix(&mut wet);
+        assert_eq!(m.engine_channel_status(2), EngineChannelStatus::Idle);
+        let mut tail = vec![0.0; 2 * 48_000];
+        m.mix(&mut tail);
+        let energy: f32 = tail.iter().map(|s| s * s).sum();
+        assert!(energy > 1e-6, "HRTF reverb tail missing: {energy}");
+
+        // channel_stop resets HRTF delay/filter tail immediately.
+        m.set_reverb(None);
+        m.engine_channel_set_space(3, located([0.0, 10.0, 0.0], [0.0; 3], false));
+        let mut impulse = vec![0.0; 16];
+        impulse[0] = 0.8;
+        m.engine_channel_queue(3, Arc::new(SoundBuffer::from_f32_mono(impulse, 48_000)));
+        let mut head = vec![0.0; 2 * 8];
+        m.mix(&mut head);
+        m.engine_channel_stop(3);
+        let mut post_stop = vec![0.0; 2 * 128];
+        m.mix(&mut post_stop);
+        assert!(
+            post_stop.iter().all(|&s| s == 0.0),
+            "stale HRTF tail leaked after channel_stop"
+        );
+
+        // Short 1-sample impulse still delivers delayed contralateral response across tail drain.
+        let mut one_sample = vec![0.0; 4];
+        one_sample[0] = 1.0;
+        m.engine_channel_queue(3, Arc::new(SoundBuffer::from_f32_mono(one_sample, 48_000)));
+        let mut impulse_out = vec![0.0; 2 * 96];
+        m.mix(&mut impulse_out);
+        let l_peak = impulse_out
+            .iter()
+            .step_by(2)
+            .fold(0.0f32, |a, b| a.max(b.abs()));
+        let r_peak = impulse_out
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .fold(0.0f32, |a, b| a.max(b.abs()));
+        assert!(l_peak > r_peak && r_peak > 0.01, "l={l_peak} r={r_peak}");
     }
 }

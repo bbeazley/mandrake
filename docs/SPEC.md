@@ -230,8 +230,8 @@ skeletal scenery, and water passes inside the Myth II render pipeline when enabl
 - `SharedAudio` is the mixer handle; eight engine channels match the original's channel model.
 - `SoundManager` (`sound_manager`, `SoundChannelBackend`, `SoundRules`) implements the original
   channel allocation, ambient sources, and 3D distance/volume rules.
-- 3D panning and Doppler as the original's 3D device does them, and a reverb with the original's
-  26 presets (`REVERB_PRESETS`).
+- 3D panning, optional binaural HRTF headphone spatialization (`hrtf`), and Doppler as the
+  original's 3D device does them, and a reverb with the original's 26 presets (`REVERB_PRESETS`).
 - MP3 decoding (`mp3::decode_mp3_file`, `decode_mp3_bytes`, `Mp3Stream`) for Myth III music and
   narration.
 

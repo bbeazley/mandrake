@@ -154,9 +154,13 @@
 # where the loudest moments can clip. --master-volume wins for a run.
 # volume = 1.0
 # sound_3d: 3D spatial panning and Doppler across Myth II, The Fallen Lords, and Myth III
-# (overrides legacy preferences/sound). false uses 2D software panning and disables reverb.
-# --3d-sound on|off (or true|false) wins for a run.
+# (overrides legacy preferences/sound). false uses 2D software panning and disables reverb;
+# "hrtf" enables both 3D sound and binaural headphone HRTF. --3d-sound on|off|hrtf wins for a run.
 # sound_3d = true
+# hrtf: binaural HRTF headphone spatialization when sound_3d is on (inter-aural time delay,
+# spherical head shadowing, and elevation/front-back pinna cues). --hrtf on|off (or
+# --3d-sound hrtf) wins for a run.
+# hrtf = false
 # reverb: EAX reverb when sound_3d is on. "auto" (default) enables EAX reverb only for
 # indoor/enclosed presets (1..=14, 21), keeping open/outdoor maps (unconfigured 0 and outdoor
 # presets 15..=20) clean and dry in both Myth II and Myth III; "on" enables full engine EAX

@@ -105,6 +105,16 @@ pub enum Sound3d {
     On,
     #[value(alias = "false")]
     Off,
+    Hrtf,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum HrtfMode {
+    #[value(alias = "true")]
+    On,
+    #[default]
+    #[value(alias = "false")]
+    Off,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -1428,10 +1438,22 @@ pub struct Args {
         long = "3d-sound",
         value_enum,
         help = "3D spatial panning and Doppler across Myth II, TFL, and Myth III: on (or true, \
-                the default) or off (or false, 2D software panning and disables reverb). Wins \
-                over [sound] sound_3d in the settings file"
+                the default), off (or false, 2D software panning and disables reverb), or hrtf \
+                (enables 3D sound plus binaural headphone HRTF). Wins over [sound] sound_3d in \
+                the settings file"
     )]
     pub(crate) sound_3d: Option<Sound3d>,
+
+    #[arg(
+        long,
+        value_enum,
+        num_args = 0..=1,
+        default_missing_value = "on",
+        help = "Binaural HRTF headphone 3D spatialization when 3D sound is on: on (or true, or \
+                bare --hrtf) or off (or false, the default). Wins over [sound] hrtf in the \
+                settings file"
+    )]
+    pub(crate) hrtf: Option<HrtfMode>,
 
     #[arg(
         long,
@@ -1804,7 +1826,15 @@ impl Args {
     }
 
     pub(crate) fn sound_3d_enabled(&self) -> bool {
-        self.sound_3d.unwrap_or_default() == Sound3d::On
+        self.sound_3d.unwrap_or_default() != Sound3d::Off
+    }
+
+    pub(crate) fn hrtf_enabled(&self) -> bool {
+        match self.hrtf {
+            Some(HrtfMode::On) => true,
+            Some(HrtfMode::Off) => false,
+            None => self.sound_3d == Some(Sound3d::Hrtf),
+        }
     }
 
     pub(crate) fn reverb_mode(&self) -> ReverbMode {
@@ -2434,12 +2464,33 @@ mod sound_flag_tests {
             ("true", Sound3d::On),
             ("off", Sound3d::Off),
             ("false", Sound3d::Off),
+            ("hrtf", Sound3d::Hrtf),
         ] {
             let a = parse(&["--3d-sound", raw]).unwrap();
             assert_eq!(a.sound_3d, Some(expected), "{raw}");
-            assert_eq!(a.sound_3d_enabled(), expected == Sound3d::On, "{raw}");
+            assert_eq!(a.sound_3d_enabled(), expected != Sound3d::Off, "{raw}");
+            assert_eq!(a.hrtf_enabled(), expected == Sound3d::Hrtf, "{raw}");
         }
         assert!(parse(&["--3d-sound", "maybe"]).is_err());
+
+        assert!(!def.hrtf_enabled());
+        let bare_hrtf = parse(&["--hrtf"]).unwrap();
+        assert_eq!(bare_hrtf.hrtf, Some(HrtfMode::On));
+        assert!(bare_hrtf.hrtf_enabled());
+        for (raw, expected) in [
+            ("on", HrtfMode::On),
+            ("true", HrtfMode::On),
+            ("off", HrtfMode::Off),
+            ("false", HrtfMode::Off),
+        ] {
+            let a = parse(&["--hrtf", raw]).unwrap();
+            assert_eq!(a.hrtf, Some(expected), "{raw}");
+            assert_eq!(a.hrtf_enabled(), expected == HrtfMode::On, "{raw}");
+        }
+        let hrtf_override_off = parse(&["--3d-sound", "hrtf", "--hrtf", "off"]).unwrap();
+        assert!(hrtf_override_off.sound_3d_enabled());
+        assert!(!hrtf_override_off.hrtf_enabled());
+        assert!(parse(&["--hrtf", "stereo"]).is_err());
 
         for (raw, expected) in [
             ("auto", ReverbMode::Auto),

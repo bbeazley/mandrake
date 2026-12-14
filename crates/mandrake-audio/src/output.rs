@@ -96,7 +96,7 @@ impl SharedAudio {
     /// Create a shared mixer whose output is consumed at `device_rate` Hz.
     /// `volume` is the master volume; pass `0.0` for muted.
     pub fn new(device_rate: u32, volume: f32) -> Self {
-        let mut engine = SpatialAudioMixer::new();
+        let mut engine = SpatialAudioMixer::with_sample_rate(device_rate);
         engine.master_volume = volume.max(0.0);
         Self {
             engine: Arc::new(Mutex::new(engine)),
@@ -183,6 +183,16 @@ impl SharedAudio {
     /// The 3D device's listener.
     pub fn set_listener_3d(&self, listener: Listener3d) {
         self.lock().set_listener_3d(listener);
+    }
+
+    /// Enable or disable binaural HRTF processing on located 3D mono channels.
+    pub fn set_hrtf(&self, enabled: bool) {
+        self.lock().set_hrtf(enabled);
+    }
+
+    /// Whether binaural HRTF processing is enabled.
+    pub fn hrtf(&self) -> bool {
+        self.lock().hrtf()
     }
 
     /// The reverb the located channels on the 3D device feed, at the device rate; `None` for none.
@@ -405,5 +415,37 @@ mod tests {
         assert_eq!(a.reverb_preset(), Some(crate::REVERB_PRESETS[13]));
         a.clear_reverb_if_generation(g2);
         assert_eq!(a.reverb_preset(), None);
+    }
+
+    #[test]
+    fn shared_audio_hrtf_toggle_routes_directional_cues_at_device_rate() {
+        let a = SharedAudio::new(44_100, 1.0);
+        assert!(!a.hrtf());
+        a.set_hrtf(true);
+        assert!(a.hrtf());
+        a.set_listener_3d(Listener3d::default());
+        a.channel_set_space(
+            0,
+            ChannelSpace {
+                gain: 0.8,
+                place: crate::Place3d::At {
+                    position: [0.0, 10.0, 0.0],
+                    velocity: [0.0; 3],
+                },
+                send: false,
+                unity_centre: false,
+            },
+        );
+        let noise: Vec<f32> = (0..1024)
+            .map(|i| ((i as f32 * 0.37).sin() + (i as f32 * 1.13).cos()) * 0.25)
+            .collect();
+        a.channel_queue(0, &SoundBuffer::from_f32_mono(noise, 44_100), 1.0);
+        let mut out = vec![0.0; 2 * 1024];
+        a.fill_stereo(&mut out);
+        let rms_l: f32 = out.iter().step_by(2).map(|s| s * s).sum();
+        let rms_r: f32 = out.iter().skip(1).step_by(2).map(|s| s * s).sum();
+        assert!(rms_l > rms_r * 2.0, "rms_l={rms_l} rms_r={rms_r}");
+        a.set_hrtf(false);
+        assert!(!a.hrtf());
     }
 }

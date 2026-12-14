@@ -310,6 +310,11 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
                 || (id == "enhancement_packs"
                     && matches.value_source("enhancement_pack")
                         == Some(clap::parser::ValueSource::CommandLine))
+                || (id == "hrtf"
+                    && matches.value_source("sound_3d")
+                        == Some(clap::parser::ValueSource::CommandLine)
+                    && matches.get_one::<crate::args::Sound3d>("sound_3d")
+                        == Some(&crate::args::Sound3d::Hrtf))
             {
                 continue;
             }

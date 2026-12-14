@@ -11,6 +11,7 @@ pub const NIGHT_BRIGHTNESS_MAX: i16 = 100;
 pub const NIGHT_BRIGHTNESS_STEP: i16 = 10;
 pub const NIGHT_BRIGHTNESS_DEFAULT: i16 = 0;
 pub const SOUND_3D_DEFAULT: bool = true;
+pub const HRTF_DEFAULT: bool = false;
 
 const CUSTOM_PREFIX: &str = "mandrake.";
 const CUSTOM_SUFFIX: &str = ".toml";
@@ -380,6 +381,7 @@ pub struct PreferencesState {
 
     pub master_volume_pct: u16,
     pub sound_3d: bool,
+    pub hrtf: bool,
     pub reverb: ReverbPref,
     pub tfl_sound_rules: TflSoundRulesPref,
 
@@ -512,6 +514,7 @@ pub fn shipped_base_preferences() -> PreferencesState {
         ten_bit: true,
         master_volume_pct: 100,
         sound_3d: SOUND_3D_DEFAULT,
+        hrtf: HRTF_DEFAULT,
         reverb: ReverbPref::Auto,
         tfl_sound_rules: TflSoundRulesPref::Myth2,
         control_bar: true,
@@ -876,6 +879,16 @@ pub fn read_preferences(text: &str) -> Result<PreferencesState, String> {
         }
         if let Some(v) = parse_switch(sound.get("sound_3d")) {
             prefs.sound_3d = v;
+        } else if sound
+            .get("sound_3d")
+            .and_then(|i| i.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("hrtf"))
+        {
+            prefs.sound_3d = true;
+            prefs.hrtf = true;
+        }
+        if let Some(v) = parse_switch(sound.get("hrtf")) {
+            prefs.hrtf = v;
         }
         if let Some(item) = sound.get("reverb") {
             if let Some(b) = item.as_bool() {
@@ -1120,6 +1133,7 @@ pub fn write_preferences(text: &str, prefs: &PreferencesState) -> Result<String,
     let sound_values = [
         ("volume", Value::Float(vol)),
         ("sound_3d", Value::Bool(prefs.sound_3d)),
+        ("hrtf", Value::Bool(prefs.hrtf)),
         ("reverb", Value::from(prefs.reverb.as_toml_str())),
     ];
 
@@ -1345,17 +1359,20 @@ fire = \"off\" # fire note
 # Keep volume comment
 volume = 0.85 # inline volume note
 sound_3d = true # inline 3d note
+hrtf = false # inline hrtf note
 reverb = \"auto\" # inline reverb note
 ";
         let mut prefs = read_preferences(initial).expect("read initial");
         assert_eq!(prefs.resolution_scale_pct, 75);
         assert_eq!(prefs.fire, FirePref::Off);
         assert!(prefs.sound_3d);
+        assert!(!prefs.hrtf);
         assert_eq!(prefs.reverb, ReverbPref::Auto);
 
         prefs.resolution_scale_pct = 150;
         prefs.fire = FirePref::Enhanced;
         prefs.sound_3d = false;
+        prefs.hrtf = true;
         prefs.reverb = ReverbPref::On;
         prefs.m3_ragdolls = true;
 
@@ -1365,10 +1382,15 @@ reverb = \"auto\" # inline reverb note
         assert!(patched.contains("fire = \"enhanced\" # fire note"));
         assert!(patched.contains("# Keep volume comment"));
         assert!(patched.contains("sound_3d = false # inline 3d note"));
+        assert!(patched.contains("hrtf = true # inline hrtf note"));
         assert!(patched.contains("reverb = \"on\" # inline reverb note"));
 
         let reloaded = read_preferences(&patched).expect("read back");
         assert_eq!(reloaded, prefs);
+
+        let shorthand = read_preferences("[sound]\nsound_3d = \"hrtf\"\n").expect("shorthand");
+        assert!(shorthand.sound_3d);
+        assert!(shorthand.hrtf);
     }
 
     #[test]

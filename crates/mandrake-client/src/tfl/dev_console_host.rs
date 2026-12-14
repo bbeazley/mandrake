@@ -87,6 +87,11 @@ impl TflApp {
             "audio.sound_3d",
             CvarValue::Bool(self.args.sound_3d_enabled()),
         );
+        let hrtf = self
+            .audio
+            .as_ref()
+            .map_or_else(|| self.args.hrtf_enabled(), |a| a.audio.hrtf());
+        r.sync_initial("audio.hrtf", CvarValue::Bool(hrtf));
         r.sync_initial(
             "camera.edge_scroll",
             CvarValue::Bool(self.controls.options.enable_mouse_movement),
@@ -380,6 +385,25 @@ impl DevConsoleHost for TflApp {
             }
             "audio.sound_3d" | "audio.reverb" => {
                 return Ok(Some("takes effect on next map load".to_owned()));
+            }
+            "audio.hrtf" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                self.args.hrtf = Some(if on {
+                    crate::args::HrtfMode::On
+                } else {
+                    crate::args::HrtfMode::Off
+                });
+                if let Some(audio) = self.audio.as_ref() {
+                    audio.audio.set_hrtf(on);
+                    if on && !self.args.sound_3d_enabled() {
+                        return Ok(Some(
+                            "HRTF enabled, but audio.sound_3d is false — enable audio.sound_3d to hear binaural 3D audio"
+                                .to_owned(),
+                        ));
+                    }
+                    return Ok(None);
+                }
+                return Ok(Some("audio device unavailable".to_owned()));
             }
             "camera.edge_scroll" => {
                 let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;

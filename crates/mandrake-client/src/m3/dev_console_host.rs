@@ -54,6 +54,11 @@ impl M3WindowApp {
             .clamp(0.0, 1.0);
         r.sync_initial("audio.volume", CvarValue::Float(volume));
         r.sync_initial("audio.sound_3d", CvarValue::Bool(self.audio.sound_3d()));
+        let hrtf = self
+            .audio_link
+            .as_ref()
+            .map_or_else(|| self.args.hrtf_enabled(), |a| a.audio.hrtf());
+        r.sync_initial("audio.hrtf", CvarValue::Bool(hrtf));
         r.sync_initial(
             "audio.reverb",
             CvarValue::enum_val(
@@ -173,6 +178,25 @@ impl DevConsoleHost for M3WindowApp {
                 let reverb = self.audio.reverb_mode();
                 self.audio.apply_sound_config(on, reverb);
                 return Ok(None);
+            }
+            "audio.hrtf" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                self.args.hrtf = Some(if on {
+                    crate::args::HrtfMode::On
+                } else {
+                    crate::args::HrtfMode::Off
+                });
+                if let Some(audio) = self.audio_link.as_ref() {
+                    audio.audio.set_hrtf(on);
+                    if on && !self.audio.sound_3d() {
+                        return Ok(Some(
+                            "HRTF enabled, but audio.sound_3d is false — enable audio.sound_3d to hear binaural 3D audio"
+                                .to_owned(),
+                        ));
+                    }
+                    return Ok(None);
+                }
+                return Ok(Some("audio device unavailable".to_owned()));
             }
             "audio.reverb" => {
                 let mode =

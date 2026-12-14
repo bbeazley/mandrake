@@ -592,8 +592,11 @@ pub const PRESET_KEYS: [(&str, &str); 19] = [
     ("fps_cap", "--fps-cap"),
 ];
 
-pub const SOUND_PRESET_KEYS: [(&str, &str); 2] =
-    [("sound_3d", "--3d-sound"), ("reverb", "--reverb")];
+pub const SOUND_PRESET_KEYS: [(&str, &str); 3] = [
+    ("sound_3d", "--3d-sound"),
+    ("hrtf", "--hrtf"),
+    ("reverb", "--reverb"),
+];
 
 pub const M3_DISPLAY_PRESET_KEYS: [(&str, &str, &str); 1] =
     [("ragdolls", "m3_ragdolls", "--m3-ragdolls")];
@@ -1177,10 +1180,11 @@ keep = true
             ["--night-brightness".to_owned(), "-30".to_owned()]
         )));
 
-        let sound = "sound_3d = false\nreverb = \"on\"\n";
+        let sound = "sound_3d = false\nhrtf = true\nreverb = \"on\"\n";
         let (sflags, sproblems) = sound_preset_flags(sound);
         assert!(sproblems.is_empty());
         assert!(sflags.contains(&("sound_3d", ["--3d-sound".to_owned(), "off".to_owned()])));
+        assert!(sflags.contains(&("hrtf", ["--hrtf".to_owned(), "on".to_owned()])));
         assert!(sflags.contains(&("reverb", ["--reverb".to_owned(), "on".to_owned()])));
     }
 

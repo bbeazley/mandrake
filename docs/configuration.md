@@ -15,7 +15,7 @@ bad value or an unknown key is logged as a warning and skipped. It is never fata
 | `[display]` (+ `[display.tfl]`, `[display.m3]`) | loose settings and the command-line settings of a setup | `settings`, `conf::parse_args` (`mandrake_conf::preset_flags`, `m3_display_preset_flags`) | at the start |
 | `[experimental]` | opt-in experimental flags (all `false` by default) | `mandrake_conf::read_experimental_config` | at the start |
 | `[net]` (+ `[net.metaserver]`, `[net.tfl]`, `[net.tfl.metaserver]`, `[net.m3]`, `[net.m3.metaserver]`) | multiplayer player identity and Myth II / TFL / Myth III metaserver settings (persisted in `net_profile.toml`, with legacy `mandrake.toml` fallback) | `settings::load_net_settings_from_profile`, `load_metaserver_settings`, `load_tfl_metaserver_settings` | at the start |
-| `[sound]` | master volume, 3D spatial sound, and EAX reverb mode | `settings`, `conf::parse_args` (`mandrake_conf::sound_preset_flags`) | at the start |
+| `[sound]` | master volume, 3D spatial sound, HRTF binaural headphone mode, and EAX reverb mode | `settings`, `conf::parse_args` (`mandrake_conf::sound_preset_flags`) | at the start |
 | `[interface]` | windows, menus, cutscenes, TFL status bar and selection | `interface_config::load` | at the start |
 | `[controls]` (+ `controls.left_handed.toml`) | Myth II's key bindings and mouse options (`mandrake_conf::controls`) | `controls::load` | at the start |
 | `[fog]` | the height fog | `fog_config::load_native` | live |
@@ -411,7 +411,8 @@ Fallen Lords, and Myth III:
 | Key | Default | Meaning | Flag that wins |
 |---|---|---|---|
 | `volume` | `1.0` | Master volume multiplier (0.0 silent, 1.0 original level) | `--master-volume` |
-| `sound_3d` | `true` | 3D spatial panning and Doppler (overrides legacy `preferences/sound`). `false` uses 2D software panning and disables reverb | `--3d-sound` (`on`/`off`, `true`/`false`) |
+| `sound_3d` | `true` | 3D spatial panning and Doppler (overrides legacy `preferences/sound`). `false` uses 2D software panning and disables reverb; `"hrtf"` enables both 3D sound and binaural HRTF | `--3d-sound` (`on`/`off`/`hrtf`, `true`/`false`) |
+| `hrtf` | `false` | Binaural HRTF headphone spatialization when `sound_3d` is on (inter-aural time delay, spherical head shadowing, and elevation/front-back pinna cues) | `--hrtf` (`on`/`off`, `true`/`false`), or `--3d-sound hrtf` |
 | `reverb` | `"auto"` | EAX reverb when `sound_3d` is on: `"auto"` enables EAX reverb only for indoor/enclosed presets (`1..=14`, `21`), skipping unconfigured `0` and outdoor presets (`15..=20`) in both Myth II and Myth III; `"on"` enables full engine EAX reverb; `"off"` disables reverb while keeping 3D panning | `--reverb` (`auto`/`on`/`off`) |
 
 ---

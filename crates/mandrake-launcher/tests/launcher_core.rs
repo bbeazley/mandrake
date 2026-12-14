@@ -241,6 +241,7 @@ fullscreen = true
         ten_bit: false,
         master_volume_pct: 125,
         sound_3d: false,
+        hrtf: true,
         reverb: ReverbPref::On,
         tfl_sound_rules: TflSoundRulesPref::Tfl,
         control_bar: true,
