@@ -75,6 +75,11 @@ pub struct Session {
     m3: Option<Box<crate::m3::M3Game>>,
     m3_in_m2_enabled: bool,
     m3_in_m2_catalog: Option<mandrake_m3_in_m2::M3MapsetCatalog>,
+    plugin_auto_fetch: bool,
+    plugin_fetch: Option<crate::plugin_fetch::PluginFetchModal>,
+    checked_missing_plugins: Vec<crate::plugin_fetch::MissingPluginSpec>,
+    pending_film_resume: Option<PathBuf>,
+    refreshed_installed_plugins: Vec<crate::net::Plugin>,
 }
 
 #[derive(Debug)]
@@ -216,6 +221,79 @@ impl Session {
             m3: None,
             m3_in_m2_enabled: false,
             m3_in_m2_catalog: None,
+            plugin_auto_fetch: false,
+            plugin_fetch: None,
+            checked_missing_plugins: Vec::new(),
+            pending_film_resume: None,
+            refreshed_installed_plugins: Vec::new(),
+        }
+    }
+
+    pub fn set_plugin_auto_fetch(&mut self, enabled: bool) {
+        self.plugin_auto_fetch = enabled;
+        if let Some(ms) = &mut self.metaserver {
+            ms.set_auto_fetch_plugins(enabled);
+        }
+        self.recompute_metaserver_compatibility();
+    }
+
+    pub fn plugin_auto_fetch(&self) -> bool {
+        self.plugin_auto_fetch
+    }
+
+    pub fn plugin_fetch_modal(&self) -> Option<&crate::plugin_fetch::PluginFetchModal> {
+        self.plugin_fetch.as_ref()
+    }
+
+    pub fn refresh_plugins(&mut self, mut catalog: Catalog, installed: Vec<crate::net::Plugin>) {
+        if matches!(
+            self.state,
+            State::Loading(_) | State::Playing(_) | State::Restoring(_)
+        ) {
+            tracing::warn!(
+                screen = self.state.name(),
+                "session: ignoring plugin refresh while a map or load is active"
+            );
+            return;
+        }
+        if self.m3_in_m2_enabled {
+            catalog.replace_m3_mapsets(self.m3_in_m2_catalog.as_ref());
+        }
+        self.catalog = catalog;
+        if matches!(self.state, State::MainMenu) {
+            self.main_menu.music = self.catalog.menu_music.clone();
+        }
+        self.refreshed_installed_plugins = installed.clone();
+        self.net_plugins_refreshed(installed);
+        if let State::NewGame(current) = &self.state {
+            let previous_checksum = self
+                .catalog
+                .campaigns
+                .get(current.campaign)
+                .map(|c| c.checksum);
+            let previous_level = current.level;
+            let difficulty = current.difficulty;
+            let mut next = self.new_game_dialog(false, false);
+            if let Some(checksum) = previous_checksum
+                && let Some(idx) = self
+                    .catalog
+                    .campaigns
+                    .iter()
+                    .position(|c| c.checksum == checksum)
+            {
+                next.campaign = idx;
+                self.fill_level_list(&mut next, previous_level, false, false);
+            }
+            if usize::try_from(difficulty).is_ok_and(|d| d < next.difficulties.len()) {
+                next.difficulty = difficulty;
+            }
+            self.state = State::NewGame(next);
+        }
+        if self.main_menu.films || matches!(self.state, State::Films(_)) {
+            self.requests.push(Request::ListFilms);
+        }
+        if self.main_menu.saved_games || matches!(self.state, State::SavedGames(_)) {
+            self.requests.push(Request::ListSaves);
         }
     }
 
@@ -365,6 +443,11 @@ impl Session {
     }
 
     pub fn act(&mut self, action: Action) {
+        if self.plugin_fetch.is_some() {
+            self.plugin_fetch_act(action);
+            self.save_progress_if_changed();
+            return;
+        }
         if self.m3.is_some() {
             if self.m3_networked(Some(&action)) {
                 self.myth2_act(action);
@@ -394,6 +477,18 @@ impl Session {
             self.save_progress_if_changed();
             return;
         };
+        if action == Action::ReloadPlugins {
+            if !matches!(
+                self.state,
+                State::Loading(_) | State::Playing(_) | State::Restoring(_) | State::Quit
+            ) {
+                self.requests.push(Request::ReloadPlugins);
+            } else {
+                tracing::debug!(screen = self.state.name(), "session: ignored ReloadPlugins");
+            }
+            self.save_progress_if_changed();
+            return;
+        }
         match &self.state {
             State::MainMenu => self.main_menu_act(action),
             State::NewGame(_) | State::Playing(Some(OpenOverlay::NewGame(_))) => {
@@ -766,6 +861,18 @@ impl Session {
                     self.play_film(&film);
                 }
             }
+            (State::Films(films), Action::ViewFilm) if films.can_view && films.find_plugins => {
+                let row = films.selected;
+                if let Some(film) = row.and_then(|row| self.films.films.get(row)).cloned() {
+                    self.find_missing_film_plugins(row, &film);
+                }
+            }
+            (State::Films(films), Action::FindMissingPlugins) if films.find_plugins => {
+                let row = films.selected;
+                if let Some(film) = row.and_then(|row| self.films.films.get(row)).cloned() {
+                    self.find_missing_film_plugins(row, &film);
+                }
+            }
             (State::Films(films), Action::ReplayLastFilm) if films.last_film => {
                 if let Some(film) = self.films.last.clone() {
                     self.play_film(&film);
@@ -815,6 +922,11 @@ impl Session {
     }
 
     pub fn game_event(&mut self, event: GameEvent) {
+        if let GameEvent::PluginFetch(fetch_event) = event {
+            self.handle_plugin_fetch_event(fetch_event);
+            self.save_progress_if_changed();
+            return;
+        }
         if self.m3.is_some() {
             if matches!(event, GameEvent::Net(_)) || self.m3_networked(None) {
                 self.myth2_game_event(event);
@@ -922,6 +1034,28 @@ impl Session {
         }
         if std::mem::take(&mut self.save_film_wanted) {
             self.open_save_film();
+        }
+        if let Some(resume_path) = self.pending_film_resume.take()
+            && matches!(self.state, State::Films(_))
+            && let Some((row, film)) = self
+                .films
+                .films
+                .iter()
+                .enumerate()
+                .find(|(_, f)| f.path == resume_path)
+                .map(|(r, f)| (r, f.clone()))
+        {
+            if !film.game.plugins_missing {
+                self.film_row = Some(row);
+                self.play_film(&film);
+            } else {
+                self.plugin_fetch = Some(crate::plugin_fetch::PluginFetchModal::Notice {
+                    message: crate::text::Text(
+                        b"Plugins were reloaded, but this recording still has missing plugins."
+                            .to_vec(),
+                    ),
+                });
+            }
         }
     }
 
@@ -1388,6 +1522,7 @@ impl Session {
     pub fn front_end_has_input(&self) -> bool {
         !matches!(self.state, State::Playing(None))
             || self.net.as_ref().is_some_and(|n| n.restoring().is_some())
+            || self.plugin_fetch.is_some()
     }
 
     fn open_new_game(&mut self, all_levels: bool, include_secret: bool) {
@@ -1870,6 +2005,223 @@ impl Session {
         if std::mem::take(&mut self.progress_changed) {
             self.requests
                 .push(Request::SaveProgress(self.progress.clone()));
+        }
+    }
+
+    fn find_missing_film_plugins(&mut self, row: Option<usize>, film: &FilmFile) {
+        if let Some(notice) = &film.game.plugin_notice {
+            self.plugin_fetch = Some(crate::plugin_fetch::PluginFetchModal::Notice {
+                message: notice.clone(),
+            });
+            return;
+        }
+        let installed = self.effective_installed_plugins();
+        let mut missing = crate::plugin_fetch::missing_film_plugins(&film.game.plugins, &installed);
+        if missing.is_empty() && film.game.plugins_missing {
+            // Fall back to listing film plugins if tag lookup reported missing due to mismatched mesh/name.
+            for p in &film.game.plugins {
+                let encoded = mandrake_rec::mac_roman::encode(&p.name);
+                if !crate::net::is_built_in_plugin_name(p.checksum as u32, &encoded)
+                    && !mandrake_m3_in_m2::is_m3_virtual_url(&p.url)
+                {
+                    missing.push(crate::plugin_fetch::MissingPluginSpec::from_film_plugin(p));
+                }
+            }
+        }
+        if missing.is_empty() {
+            self.plugin_fetch = Some(crate::plugin_fetch::PluginFetchModal::Notice {
+                message: crate::text::Text(
+                    b"No downloadable Myth II plugins were listed for this recording.".to_vec(),
+                ),
+            });
+            return;
+        }
+        self.begin_plugin_resolve(
+            crate::plugin_fetch::PluginFetchSource::Film {
+                row,
+                path: film.path.clone(),
+            },
+            missing,
+            true,
+        );
+    }
+
+    pub(super) fn begin_plugin_resolve(
+        &mut self,
+        source: crate::plugin_fetch::PluginFetchSource,
+        plugins: Vec<crate::plugin_fetch::MissingPluginSpec>,
+        explicit: bool,
+    ) {
+        if plugins.is_empty() {
+            return;
+        }
+        if !self.plugin_auto_fetch {
+            if explicit {
+                self.plugin_fetch = Some(crate::plugin_fetch::PluginFetchModal::Notice {
+                    message: crate::text::Text(
+                        b"Automatic plugin lookup is disabled ([plugins] auto_fetch = false).\rEnable auto_fetch in mandrake.toml or pass --plugin-auto-fetch on.".to_vec(),
+                    ),
+                });
+            }
+            return;
+        }
+        if explicit {
+            let message = crate::plugin_fetch::format_resolving_message(&plugins);
+            self.plugin_fetch = Some(crate::plugin_fetch::PluginFetchModal::Resolving {
+                source: source.clone(),
+                message,
+            });
+        }
+        self.requests.push(Request::ResolveMissingPlugins {
+            source,
+            explicit,
+            plugins,
+        });
+    }
+
+    fn plugin_fetch_act(&mut self, action: Action) {
+        use crate::plugin_fetch::{PluginFetchModal, format_downloading_message};
+        let Some(modal) = self.plugin_fetch.take() else {
+            return;
+        };
+        match (modal, action) {
+            (PluginFetchModal::Confirm { source, items, .. }, Action::ConfirmPluginFetch) => {
+                let first_name = items
+                    .first()
+                    .map(|i| i.plugin_name.clone())
+                    .unwrap_or_default();
+                let total_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
+                let message = format_downloading_message(&first_name, 0, total_bytes);
+                self.plugin_fetch = Some(PluginFetchModal::Downloading {
+                    source: source.clone(),
+                    plugin_name: crate::text::Text(mandrake_rec::mac_roman::encode(&first_name)),
+                    done_bytes: 0,
+                    total_bytes,
+                    message,
+                });
+                self.requests
+                    .push(Request::StartPluginFetch { source, items });
+            }
+            (
+                PluginFetchModal::Confirm { .. } | PluginFetchModal::Resolving { .. },
+                Action::CancelPluginFetch | Action::Cancel,
+            ) => {}
+            (PluginFetchModal::Downloading { .. }, Action::CancelPluginFetch | Action::Cancel) => {
+                self.requests.push(Request::CancelPluginFetch);
+            }
+            (
+                PluginFetchModal::Notice { .. },
+                Action::DismissPluginFetchNotice | Action::Ok | Action::Cancel,
+            ) => {}
+            (modal, action) => {
+                tracing::debug!(?action, "session: plugin fetch modal is open");
+                self.plugin_fetch = Some(modal);
+            }
+        }
+    }
+
+    fn handle_plugin_fetch_event(&mut self, event: crate::plugin_fetch::PluginFetchEvent) {
+        use crate::plugin_fetch::{
+            PluginFetchEvent, PluginFetchModal, PluginFetchSource, format_confirm_message,
+            format_downloading_message, format_error_message, format_unavailable_message,
+        };
+        match event {
+            PluginFetchEvent::Resolved {
+                source,
+                explicit,
+                items,
+                unavailable,
+                error,
+            } => {
+                if !items.is_empty() {
+                    let message = format_confirm_message(&items, &unavailable);
+                    self.plugin_fetch = Some(PluginFetchModal::Confirm {
+                        source,
+                        items,
+                        unavailable,
+                        message,
+                    });
+                } else if explicit {
+                    self.plugin_fetch = Some(PluginFetchModal::Notice {
+                        message: format_unavailable_message(&unavailable, error.as_deref()),
+                    });
+                } else if matches!(self.plugin_fetch, Some(PluginFetchModal::Resolving { .. })) {
+                    self.plugin_fetch = None;
+                }
+            }
+            PluginFetchEvent::Progress {
+                plugin_name,
+                done_bytes,
+                total_bytes,
+            } => {
+                if let Some(PluginFetchModal::Downloading {
+                    source,
+                    plugin_name: _,
+                    done_bytes: _,
+                    total_bytes: _,
+                    message: _,
+                }) = self.plugin_fetch.take()
+                {
+                    let message = format_downloading_message(&plugin_name, done_bytes, total_bytes);
+                    self.plugin_fetch = Some(PluginFetchModal::Downloading {
+                        source,
+                        plugin_name: crate::text::Text(mandrake_rec::mac_roman::encode(
+                            &plugin_name,
+                        )),
+                        done_bytes,
+                        total_bytes,
+                        message,
+                    });
+                }
+            }
+            PluginFetchEvent::Done {
+                source,
+                installed_plugins: _,
+                error,
+            } => {
+                if let Some(err) = error {
+                    self.plugin_fetch = Some(PluginFetchModal::Notice {
+                        message: format_error_message(&err),
+                    });
+                    return;
+                }
+                self.plugin_fetch = None;
+                match source {
+                    PluginFetchSource::Film { row, path } => {
+                        if let Some((found_row, film)) = self
+                            .films
+                            .films
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| f.path == path)
+                            .or_else(|| row.and_then(|r| self.films.films.get(r).map(|f| (r, f))))
+                            .map(|(r, f)| (r, f.clone()))
+                        {
+                            if !film.game.plugins_missing {
+                                self.film_row = Some(found_row);
+                                self.play_film(&film);
+                            } else {
+                                self.pending_film_resume = Some(path);
+                                self.requests.push(Request::ListFilms);
+                            }
+                        } else {
+                            self.pending_film_resume = Some(path);
+                            self.requests.push(Request::ListFilms);
+                        }
+                    }
+                    PluginFetchSource::NetLobby => {
+                        self.finish_net_lobby_fetch();
+                    }
+                    PluginFetchSource::MetaserverRoom { game_id } => {
+                        let bridge = if let Some(ms) = &mut self.metaserver {
+                            ms.join_game_after_plugin_fetch(self.game_kind, game_id)
+                        } else {
+                            crate::metaserver::SessionBridge::None
+                        };
+                        self.apply_metaserver_bridge(bridge);
+                    }
+                }
+            }
         }
     }
 }

@@ -18,10 +18,12 @@ mod desktop_win;
 pub mod game_options;
 pub mod legacy_config;
 pub mod mac_roman;
+pub mod plugin_registry;
 pub mod report;
 pub mod stop;
 pub mod user_dirs;
 pub mod world;
+pub mod zip;
 
 pub use stop::Stop;
 pub use world::{ChannelObject, LocalRandom, ObjectPlace, WorldPoint};

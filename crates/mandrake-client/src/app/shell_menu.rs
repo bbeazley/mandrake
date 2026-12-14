@@ -29,6 +29,8 @@ use mandrake_view::interface_picture::InterfaceFilter;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, info, warn};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::EventLoop;
@@ -62,6 +64,26 @@ pub(crate) trait WindowFrontEnd: FrontEnd + DrawInterface {
         }
     }
 
+    fn frame_with_metaserver_and_fetch(
+        &mut self,
+        screen: &Screen<'_>,
+        metaserver: Option<&mandrake_session::MetaserverScreen<'_>>,
+        _plugin_fetch: Option<&mandrake_session::plugin_fetch::PluginFetchModal>,
+        input: &FrameInput<'_>,
+    ) -> mandrake_dialogs::MetaserverFrameOutput {
+        self.frame_with_metaserver(screen, metaserver, input)
+    }
+
+    fn invalidate_plugin_art_cache(&mut self) {}
+
+    fn font(&self) -> Option<&mandrake_tag::font::FontFamily> {
+        None
+    }
+
+    fn locale(&self) -> Option<&mandrake_tag::font::TextLocale> {
+        None
+    }
+
     fn set_metaserver_settings(&mut self, _settings: Option<mandrake_session::MetaserverSettings>) {
     }
 
@@ -83,6 +105,7 @@ fn build_dialog_resources(
     mut interface: Option<&str>,
     metaserver: Option<&str>,
     seed: u32,
+    art_cache_gen: Arc<AtomicU64>,
 ) -> anyhow::Result<mandrake_dialogs::resources::Resources> {
     let mut files = dialog_tag_files_with_metaserver(game_dir, interface, metaserver);
     if !files.missing_plugins.is_empty() {
@@ -102,7 +125,7 @@ fn build_dialog_resources(
     let game_dir = game_dir.to_path_buf();
     let interface_plugin = interface.map(str::to_owned);
     let metaserver_plugin = metaserver.map(str::to_owned);
-    let art_cache: std::cell::RefCell<Option<(Vec<String>, TagLookup)>> =
+    let art_cache: std::cell::RefCell<Option<(u64, Vec<String>, TagLookup)>> =
         std::cell::RefCell::new(None);
     let mut res = mandrake_dialogs::resources::Resources::new(TagLookup::open(&files));
     res.set_random_seed(seed);
@@ -110,6 +133,7 @@ fn build_dialog_resources(
         campaign_art(
             &game_dir,
             &art_cache,
+            art_cache_gen.load(Ordering::Acquire),
             interface_plugin.as_deref(),
             metaserver_plugin.as_deref(),
             plugins,
@@ -126,21 +150,34 @@ fn engine_front_end(
     metaserver: Option<&str>,
     seed: u32,
 ) -> anyhow::Result<Box<dyn WindowFrontEnd>> {
-    let res = build_dialog_resources(game_dir, config.menu_art.plugin_name(), metaserver, seed)?;
+    let art_cache_gen = Arc::new(AtomicU64::new(0));
+    let res = build_dialog_resources(
+        game_dir,
+        config.menu_art.plugin_name(),
+        metaserver,
+        seed,
+        Arc::clone(&art_cache_gen),
+    )?;
     let filter = ui_filter.unwrap_or_else(|| config.menu_filter.into());
     Ok(Box::new(DialogsWindow::new(
         EngineDialogs::with_resources(res).with_menu_filter(filter),
+        art_cache_gen,
     )))
 }
 
 struct DialogsWindow {
     dialogs: EngineDialogs,
     gpu: Option<InterfacePresenter>,
+    art_cache_gen: Arc<AtomicU64>,
 }
 
 impl DialogsWindow {
-    fn new(dialogs: EngineDialogs) -> Self {
-        Self { dialogs, gpu: None }
+    fn new(dialogs: EngineDialogs, art_cache_gen: Arc<AtomicU64>) -> Self {
+        Self {
+            dialogs,
+            gpu: None,
+            art_cache_gen,
+        }
     }
 }
 
@@ -179,6 +216,30 @@ impl WindowFrontEnd for DialogsWindow {
             .frame_with_metaserver(screen, metaserver, input)
     }
 
+    fn frame_with_metaserver_and_fetch(
+        &mut self,
+        screen: &Screen<'_>,
+        metaserver: Option<&mandrake_session::MetaserverScreen<'_>>,
+        plugin_fetch: Option<&mandrake_session::plugin_fetch::PluginFetchModal>,
+        input: &FrameInput<'_>,
+    ) -> mandrake_dialogs::MetaserverFrameOutput {
+        self.dialogs
+            .frame_with_metaserver_and_fetch(screen, metaserver, plugin_fetch, input)
+    }
+
+    fn invalidate_plugin_art_cache(&mut self) {
+        self.art_cache_gen.fetch_add(1, Ordering::Release);
+        self.dialogs.invalidate_plugin_art_cache();
+    }
+
+    fn font(&self) -> Option<&mandrake_tag::font::FontFamily> {
+        self.dialogs.font(0).map(|f| &**f)
+    }
+
+    fn locale(&self) -> Option<&mandrake_tag::font::TextLocale> {
+        Some(self.dialogs.locale())
+    }
+
     fn set_metaserver_settings(&mut self, settings: Option<mandrake_session::MetaserverSettings>) {
         self.dialogs.set_metaserver_settings(settings);
     }
@@ -194,7 +255,14 @@ impl WindowFrontEnd for DialogsWindow {
         metaserver: Option<&str>,
         seed: u32,
     ) -> anyhow::Result<()> {
-        let res = build_dialog_resources(game_dir, interface, metaserver, seed)?;
+        self.art_cache_gen.fetch_add(1, Ordering::Release);
+        let res = build_dialog_resources(
+            game_dir,
+            interface,
+            metaserver,
+            seed,
+            Arc::clone(&self.art_cache_gen),
+        )?;
         self.dialogs.reload_resources(res);
         Ok(())
     }
@@ -202,7 +270,8 @@ impl WindowFrontEnd for DialogsWindow {
 
 fn campaign_art(
     game_dir: &Path,
-    cache: &std::cell::RefCell<Option<(Vec<String>, TagLookup)>>,
+    cache: &std::cell::RefCell<Option<(u64, Vec<String>, TagLookup)>>,
+    generation: u64,
     interface: Option<&str>,
     metaserver: Option<&str>,
     plugins: &[String],
@@ -211,17 +280,18 @@ fn campaign_art(
     let mut cached = cache.borrow_mut();
     let matches = cached
         .as_ref()
-        .is_some_and(|(keys, _)| keys.as_slice() == plugins);
+        .is_some_and(|(gen_id, keys, _)| *gen_id == generation && keys.as_slice() == plugins);
     if !matches {
         let names: Vec<&str> = plugins.iter().map(String::as_str).collect();
         *cached = Some((
+            generation,
             plugins.to_vec(),
             TagLookup::open(&engine_interface_tag_files_with_options(
                 game_dir, &names, interface, metaserver,
             )),
         ));
     }
-    cached.as_ref()?.1.get(FourCC(*b".256"), id)
+    cached.as_ref()?.2.get(FourCC(*b".256"), id)
 }
 
 fn build_menu_tags_and_catalog(
@@ -563,6 +633,9 @@ pub(crate) struct Menu {
     mandrake_m3_dir: Option<PathBuf>,
     m3_in_m2_catalog: Option<mandrake_m3_in_m2::M3MapsetCatalog>,
     m3_preview_cache: RefCell<HashMap<(u32, FourCC), Option<mandrake_session::PreviewImage>>>,
+    pub(super) menu_console: crate::dev_console::DevConsole,
+    console_renderer: crate::dev_console::DevConsoleRenderer,
+    console_overlay: Option<mandrake_render::overlay::OverlayRenderer>,
 }
 
 impl Menu {
@@ -639,6 +712,8 @@ impl Menu {
             start.elapsed().as_millis()
         );
         let mut menu = Self::with(front_end, catalog, progress);
+        menu.session
+            .set_plugin_auto_fetch(args.plugins_settings.auto_fetch);
         if m3_in_m2_enabled {
             menu.session.set_m3_in_m2(true, m3_in_m2_catalog.clone());
         }
@@ -729,6 +804,9 @@ impl Menu {
             mandrake_m3_dir: None,
             m3_in_m2_catalog: None,
             m3_preview_cache: RefCell::new(HashMap::new()),
+            menu_console: crate::dev_console::DevConsole::new(),
+            console_renderer: crate::dev_console::DevConsoleRenderer::new(),
+            console_overlay: None,
         }
     }
 
@@ -788,6 +866,10 @@ impl Menu {
 
     pub(super) fn game_dir(&self) -> &Path {
         &self.game_dir
+    }
+
+    pub(super) fn set_plugin_auto_fetch(&mut self, enabled: bool) {
+        self.session.set_plugin_auto_fetch(enabled);
     }
 
     pub(super) fn m3_download_context(
@@ -896,6 +978,40 @@ impl Menu {
         self.metaserver_plugin = plugin;
         self.front_end_dirty = true;
         Ok(())
+    }
+
+    pub(super) fn refresh_plugins(&mut self, args: &Args) -> usize {
+        self.disabled_plugins = args.disabled_plugins.clone();
+        self.m3_in_m2_enabled = args.experimental_m3_maps_enabled();
+        self.mandrake_m3_dir = settings::mandrake_m3_dir_for_conf(args.conf.as_deref());
+        let (tags, mut catalog) = build_menu_tags_and_catalog(
+            &self.game_dir,
+            self.metaserver_plugin.as_deref(),
+            &self.disabled_plugins,
+        );
+        self.refresh_m3_in_m2_catalog(args.m3_data.as_deref());
+        if sound_preference_flags(&args.archive) & NO_MENU_MUSIC != 0 {
+            catalog.menu_music.clear();
+        }
+        self.tags = Some(tags);
+        self.front_end.invalidate_plugin_art_cache();
+        let interface = self.config.menu_art.plugin_name().map(str::to_owned);
+        self.sound.stop();
+        self.sound = MenuSound::new_with_metaserver(
+            self.audio.clone(),
+            self.game_dir.clone(),
+            interface,
+            self.metaserver_plugin.clone(),
+            self.seed,
+        )
+        .into_async();
+        let installed = crate::app::shell_net::installed_plugins(&self.game_dir);
+        let count = installed.len();
+        self.session.refresh_plugins(catalog, installed);
+        self.list_films();
+        self.list_saves();
+        self.front_end_dirty = true;
+        count
     }
 
     pub(super) fn last_recording_name(&self) -> Vec<u8> {
@@ -1155,6 +1271,17 @@ impl Menu {
         self.sound.stop();
     }
 
+    pub(super) fn handle_console_wheel(&mut self, delta: winit::event::MouseScrollDelta) -> bool {
+        if !self.menu_console.is_open() {
+            return false;
+        }
+        let notches = self.wheel_notches.push(delta);
+        if notches != 0 {
+            self.menu_console.handle_mouse_wheel(notches);
+        }
+        true
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn briefing_preload_game(&self) -> Option<mandrake_session::GameStart> {
         (!self.fail_next_load)
@@ -1241,9 +1368,10 @@ impl Menu {
         }
         self.front_end
             .set_metaserver_settings(self.session.metaserver_settings().cloned());
-        let out = self.front_end.frame_with_metaserver(
+        let out = self.front_end.frame_with_metaserver_and_fetch(
             &self.session.screen(),
             self.session.metaserver_screen().as_ref(),
+            self.session.plugin_fetch_modal(),
             &input,
         );
         self.event_buf.clear();
@@ -1402,6 +1530,39 @@ impl Menu {
             self.fade
                 .get_or_insert_with(|| mandrake_render::ScreenFade::new(device, format))
                 .encode(&mut encoder, target, fade);
+        }
+        if !self.over_the_game() && self.menu_console.is_open() {
+            let Self {
+                front_end,
+                console_overlay,
+                console_renderer,
+                menu_console,
+                clock,
+                ..
+            } = self;
+            let font = front_end.font();
+            let locale = front_end.locale();
+            let overlay = console_overlay.get_or_insert_with(|| {
+                mandrake_render::overlay::OverlayRenderer::new(device, format)
+            });
+            console_renderer.update(
+                overlay,
+                device,
+                queue,
+                size.0 as i32,
+                size.1 as i32,
+                0,
+                menu_console,
+                crate::dev_console::ConsoleStatus::new("Myth II", "menu"),
+                font,
+                locale,
+            );
+            let elapsed_ms = clock.elapsed().as_millis() as u64;
+            let draws = console_renderer.draws(
+                menu_console,
+                crate::dev_console::DevConsole::cursor_blink_visible(elapsed_ms),
+            );
+            overlay.encode(device, queue, &mut encoder, target, size, &draws);
         }
         encoder.finish()
     }
@@ -1937,13 +2098,23 @@ pub(crate) mod tests {
         let plugins = vec!["Campaign Mod".to_owned()];
         let cache = RefCell::new(None);
         assert_eq!(
-            campaign_art(&dir, &cache, Some("Custom Interface"), None, &plugins, inge).as_deref(),
+            campaign_art(
+                &dir,
+                &cache,
+                0,
+                Some("Custom Interface"),
+                None,
+                &plugins,
+                inge
+            )
+            .as_deref(),
             Some(b"iface-inge".as_slice())
         );
         assert_eq!(
             campaign_art(
                 &dir,
                 &cache,
+                0,
                 Some("Custom Interface"),
                 None,
                 &plugins,
@@ -1956,6 +2127,7 @@ pub(crate) mod tests {
             campaign_art(
                 &dir,
                 &cache,
+                0,
                 Some("Custom Interface"),
                 None,
                 &plugins,
@@ -1968,6 +2140,7 @@ pub(crate) mod tests {
             campaign_art(
                 &dir,
                 &cache,
+                0,
                 Some("Custom Interface"),
                 None,
                 &plugins,
@@ -1979,15 +2152,15 @@ pub(crate) mod tests {
 
         let no_iface_cache = RefCell::new(None);
         assert_eq!(
-            campaign_art(&dir, &no_iface_cache, None, None, &plugins, inge).as_deref(),
+            campaign_art(&dir, &no_iface_cache, 0, None, None, &plugins, inge).as_deref(),
             Some(b"stock-inge".as_slice())
         );
         assert_eq!(
-            campaign_art(&dir, &no_iface_cache, None, None, &plugins, iface_only),
+            campaign_art(&dir, &no_iface_cache, 0, None, None, &plugins, iface_only),
             None
         );
         assert_eq!(
-            campaign_art(&dir, &no_iface_cache, None, None, &plugins, mod_art).as_deref(),
+            campaign_art(&dir, &no_iface_cache, 0, None, None, &plugins, mod_art).as_deref(),
             Some(b"campaign-m0n".as_slice())
         );
 
@@ -2001,6 +2174,7 @@ pub(crate) mod tests {
             campaign_art(
                 &dir,
                 &meta_cache,
+                0,
                 None,
                 Some("Custom Metaserver"),
                 &[],
@@ -2317,5 +2491,170 @@ pub(crate) mod tests {
         menu.session.act(Action::BriefingDone);
         let _ = menu.step((800, 600), false, false, None);
         assert!(!menu.awaiting_first_briefing_frame());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hot_mount_refresh_plugins_updates_catalog_films_and_networking() {
+        let dir = std::env::temp_dir().join(format!(
+            "m2-hot-mount-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tags")).unwrap();
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        std::fs::create_dir_all(dir.join("recordings")).unwrap();
+
+        let write_map_archive =
+            |path: &Path, archive_type: i16, checksum: i32, mesh: FourCC, name: &str| {
+                let mut mesh_header = vec![0xffu8; mandrake_tag::mesh_links::MESH_HEADER_SIZE];
+                let flags: u32 = mandrake_session::rules::ENTRY_SOLO
+                    | mandrake_session::rules::ENTRY_LISTED
+                    | 0x0001;
+                mesh_header[0x4c..0x50].copy_from_slice(&flags.to_be_bytes());
+                mesh_header[0x54..0x58].copy_from_slice(&2i32.to_be_bytes());
+                mesh_header[0x224..0x228].copy_from_slice(&0u32.to_be_bytes());
+
+                let header = mandrake_tag::SBMonoHeader {
+                    r#type: archive_type,
+                    version: 1,
+                    name: mandrake_tag::encode_c_string(name),
+                    description: [0; 64],
+                    entry_tag_count: 1,
+                    tag_list_count: 1,
+                    checksum: checksum.to_be_bytes(),
+                    flags: 1,
+                    size: 0,
+                    header_checksum: [0; 4],
+                    padding: [0; 4],
+                    signature: mandrake_tag::SBMonoHeader::SIG_DNG2,
+                };
+                let entry = mandrake_tag::SBEntryTag {
+                    tag_id: mesh,
+                    reserved1: [0; 12],
+                    internal_name: mandrake_tag::encode_c_string("01 level"),
+                    display_name: mandrake_tag::encode_c_string(name),
+                    description: [0; 32],
+                };
+                let tag = mandrake_tag::MonolithTag {
+                    header: mandrake_tag::SBTagHeader {
+                        identifier: 0,
+                        flags: 0,
+                        tag_type_idx: archive_type as i8,
+                        name: mandrake_tag::encode_c_string("mesh"),
+                        tag_type: FourCC(*b"mesh"),
+                        tag_id: mesh,
+                        tag_data_offset: 0,
+                        tag_data_size: 0,
+                        user_data: 0,
+                        version: 1,
+                        destination: 0,
+                        owner_index: 0,
+                        signature: mandrake_tag::SBTagHeader::SIGNATURE,
+                    },
+                    data: mesh_header,
+                };
+                let bytes = mandrake_tag::write_monolith(&header, &[entry], &[tag]).unwrap();
+                std::fs::write(path, bytes).unwrap();
+            };
+
+        let base_mesh = FourCC(*b"b001");
+        let plugin_mesh = FourCC(*b"h002");
+        let plugin_checksum = 0x3344_5566u32;
+        write_map_archive(
+            &dir.join("tags/small install"),
+            3,
+            1,
+            base_mesh,
+            "Base Level",
+        );
+
+        let new_game =
+            mandrake_rec::writer::NewGameData::solo(&mandrake_rec::writer::SoloNewGame {
+                mesh: plugin_mesh,
+                difficulty: 2,
+                seed: 42,
+                options: 0,
+                plugins: vec![mandrake_rec::header::PluginInfo {
+                    name: "Hot Mounted Campaign".to_owned(),
+                    url: String::new(),
+                    checksum: plugin_checksum,
+                }],
+            });
+        let rec_header = mandrake_rec::writer::recording_header(
+            3,
+            &new_game,
+            120,
+            mandrake_rec::writer::BlockSizes::default(),
+            false,
+        );
+        let film_bytes = mandrake_rec::writer::film_file(b"DesertReplay", plugin_mesh, &rec_header);
+        std::fs::write(dir.join("recordings/DesertReplay.m2rec"), film_bytes).unwrap();
+
+        let (tags, catalog) = build_menu_tags_and_catalog(&dir, None, &[]);
+        assert!(
+            !catalog
+                .campaigns
+                .iter()
+                .any(|c| c.name.to_plain_utf8() == "Hot Mounted Campaign")
+        );
+
+        let seen = Rc::new(RefCell::new(Seen::default()));
+        let mut menu = Menu::with(Box::new(Fake(seen)), catalog, Progress::default());
+        menu.game_dir = dir.clone();
+        menu.tags = Some(tags);
+        menu.list_films();
+        menu.session.act(Action::OpenFilms);
+        menu.list_films();
+        let Screen::Films(films_before) = menu.session.screen() else {
+            panic!("expected Films screen");
+        };
+        assert!(films_before.can_view);
+        assert!(films_before.find_plugins);
+        assert!(films_before.details.as_ref().unwrap().game.plugins_missing);
+
+        write_map_archive(
+            &dir.join("plugins/Hot Mounted Campaign"),
+            mandrake_tag::tag_files::TYPE_PLUGIN,
+            plugin_checksum as i32,
+            plugin_mesh,
+            "Hot Mounted Campaign",
+        );
+
+        let mut args = crate::conf::parse_args(vec![
+            std::ffi::OsString::from("mandrake"),
+            std::ffi::OsString::from("--headless"),
+        ])
+        .unwrap();
+        args.archive = dir.join("tags/small install");
+        let count = menu.refresh_plugins(&args);
+        assert_eq!(count, 1);
+
+        let Screen::Films(films_after) = menu.session.screen() else {
+            panic!("expected Films screen after refresh");
+        };
+        assert!(films_after.can_view);
+        assert!(!films_after.find_plugins);
+        assert!(!films_after.details.as_ref().unwrap().game.plugins_missing);
+        assert!(films_after.details.as_ref().unwrap().game.plugins_present);
+
+        menu.session.act(Action::Cancel);
+        menu.session.act(Action::NewGame {
+            all_levels: true,
+            include_secret: false,
+        });
+        let Screen::NewGame(ng) = menu.session.screen() else {
+            panic!("expected NewGame screen");
+        };
+        assert!(
+            ng.campaigns
+                .iter()
+                .any(|c| c.to_plain_utf8() == "Hot Mounted Campaign")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

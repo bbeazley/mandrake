@@ -102,9 +102,11 @@ The graph keeps some boundaries, so keep them when you change code:
 and `world` types (including the presentation `LocalRandom`), `game_options`, Mac Roman conversion
 (`mac_roman`), the game-folder file system `VirtualFileSystem` with `NativeVfs` (disk) and `MemoryVfs`
 (the browser; accessed via `game_vfs()` / `set_game_vfs()`), data/user folder discovery (`data_dirs`,
-`user_dirs`, `legacy_config`), and native desktop helpers (`desktop`: OS file/folder/message dialogs,
+`user_dirs`, `legacy_config`), native desktop helpers (`desktop`: OS file/folder/message dialogs,
 `open_in_os`, atomic `write_replacing`, `LaunchCommand`, `run_mandrake_blocking`, `BoundedTailBuffer`),
-and the opt-in bug/crash reporting schema, PII redactor, and Proof-of-Work helpers (`report`).
+the versioned curated plugin registry schema and HTTPS/allowlist/SSRF validators (`plugin_registry`),
+bounded ZIP extraction with traversal/symlink/bomb checks (`zip`: `ZipArchiveReader`), and the opt-in
+bug/crash reporting schema, PII redactor, and Proof-of-Work helpers (`report`).
 
 **mandrake-math**: deterministic math that gives the same bits on x86, ARM and wasm.
 - `Fixed16` is 16.16 fixed point.
@@ -119,22 +121,25 @@ the tag types:
   `ProjectileDefinition`, `SceneryTag`;
 - dialogs (`DialogDefinition`), fonts, string lists, HUD layouts, detail maps (`DetailMap`, `DetailTexture`).
 
-`tag_files` and `tagset` reproduce the original search order and checksums over `tags/` and `plugins/`
-(`engine_tag_files`, `TagLookup`). `mandrake_tag::tfl` reads The Fallen Lords' data, and
-`mandrake_tag::m3` reads and writes Myth III's `dng2` tag archives, runtime plugins (`m3::plugins`),
-loose `local/` tags, tag/plugin writers (`m3::writer`), skeletal models (`skmd`), skeletal animations
-(`skan`), texture stacks (`txst`), sprite sheets (`spri`), ground sprites (`grsp`), JPEGs (`jpeg`),
-and lighting tags (`glli`/`loli`/`meef`).
+`tag_files`, `tagset`, and `plugin_catalog` reproduce the original search order and checksums over
+`tags/` and `plugins/` (`engine_tag_files`, `TagLookup`, `scan_myth2_plugins`) and verify/stage-install
+downloaded Myth II plugin archives (`verify_myth2_plugin_reader`, `install_staged_myth2_download`).
+`mandrake_tag::tfl` reads The Fallen Lords' data, and `mandrake_tag::m3` reads and writes Myth III's
+`dng2` tag archives, runtime plugins (`m3::plugins`), loose `local/` tags, tag/plugin writers
+(`m3::writer`), skeletal models (`skmd`), skeletal animations (`skan`), texture stacks (`txst`),
+sprite sheets (`spri`), ground sprites (`grsp`), JPEGs (`jpeg`), and lighting tags (`glli`/`loli`/`meef`).
 
 **mandrake-conf**: pure-Rust shared configuration crate used by `mandrake-client` and
 `mandrake-launcher`. Holds the compiled-in shipped templates (`DEFAULT_CONF_TOML`,
 `ORIGINAL_TEMPLATE_TOML`, `MODERNRETRO_TEMPLATE_TOML`, `LEFT_HANDED_TOML`), key bindings and mouse
 options (`controls`, `controls_tfl`), read-only Myth II binary preference parsers
 (`myth2_input_prefs` for `preferences/input`, `myth2_net_prefs` for `preferences/networking` and
-metaserver preferences with redacted credential `Debug` output), typed preset/preference state
-(`preferences`), and format-preserving TOML slicing and patching (`toml_patch`: `PRESET_KEYS`,
-`SOUND_PRESET_KEYS`, `M3_DISPLAY_PRESET_KEYS`, `ExperimentalConfig`, `with_values`,
-`with_new_look_keys`). See [configuration.md](configuration.md).
+metaserver preferences with redacted credential `Debug` output), `[plugins]` settings and
+TOML/JSON registry manifest parsing (`plugin_settings`: `PluginsSettings`,
+`parse_plugin_registry_manifest`), typed preset/preference state (`preferences`), and
+format-preserving TOML slicing and patching (`toml_patch`: `PRESET_KEYS`, `SOUND_PRESET_KEYS`,
+`M3_DISPLAY_PRESET_KEYS`, `ExperimentalConfig`, `with_values`, `with_new_look_keys`). See
+[configuration.md](configuration.md).
 
 **mandrake-rec**: films (`.m2rec`/recordings) and saved games.
 - `Recording` holds a `RecordingHeader` (map, seed, plugins, players, teams, game options) and the

@@ -66,3 +66,8 @@ hrtf = false
 # EAX reverb when sound_3d is on: "auto" (default: indoor/enclosed presets 1..=14, 21 only,
 # keeping open/outdoor maps dry), "on" (full engine EAX reverb), or "off" (dry with 3D panning).
 reverb = "auto"
+
+[plugins]
+# auto_fetch = true
+# registry_url = ""
+# allowed_hosts = ["tain.totalcodex.net", "github.com", "objects.githubusercontent.com", "raw.githubusercontent.com"]

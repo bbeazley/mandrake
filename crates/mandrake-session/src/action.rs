@@ -67,6 +67,10 @@ pub enum Action {
     Quicksave,
     Ok,
     ReloadPlugins,
+    FindMissingPlugins,
+    ConfirmPluginFetch,
+    CancelPluginFetch,
+    DismissPluginFetchNotice,
     Multiplayer,
     SetNetPlayer {
         name: Text,
@@ -177,6 +181,10 @@ impl std::fmt::Debug for Action {
             Self::Quicksave => f.write_str("Quicksave"),
             Self::Ok => f.write_str("Ok"),
             Self::ReloadPlugins => f.write_str("ReloadPlugins"),
+            Self::FindMissingPlugins => f.write_str("FindMissingPlugins"),
+            Self::ConfirmPluginFetch => f.write_str("ConfirmPluginFetch"),
+            Self::CancelPluginFetch => f.write_str("CancelPluginFetch"),
+            Self::DismissPluginFetchNotice => f.write_str("DismissPluginFetchNotice"),
             Self::Multiplayer => f.write_str("Multiplayer"),
             Self::SetNetPlayer {
                 name,
@@ -256,20 +264,44 @@ pub enum Request {
     SaveProgress(Progress),
     ListFilms,
     ListSaves,
-    SaveFilm { name: Text },
-    DeleteFilm { file_name: Vec<u8> },
-    DeleteSave { file_name: Vec<u8> },
-    RenameFilm { file_name: Vec<u8>, name: Text },
+    SaveFilm {
+        name: Text,
+    },
+    DeleteFilm {
+        file_name: Vec<u8>,
+    },
+    DeleteSave {
+        file_name: Vec<u8>,
+    },
+    RenameFilm {
+        file_name: Vec<u8>,
+        name: Text,
+    },
     TakeSnapshot,
-    SaveGame { name: Text },
+    SaveGame {
+        name: Text,
+    },
     Autosave,
     Quicksave,
-    PlayCutscene { name: String },
+    PlayCutscene {
+        name: String,
+    },
     Exit,
     Net(NetRequest),
     SaveNetPlayer(NetSettings),
     DescribeNetGame(Box<crate::films::FilmGame>),
     NetChatTo(crate::net::ChatTo, Text),
+    ReloadPlugins,
+    ResolveMissingPlugins {
+        source: crate::plugin_fetch::PluginFetchSource,
+        explicit: bool,
+        plugins: Vec<crate::plugin_fetch::MissingPluginSpec>,
+    },
+    StartPluginFetch {
+        source: crate::plugin_fetch::PluginFetchSource,
+        items: Vec<crate::plugin_fetch::PluginFetchConfirmItem>,
+    },
+    CancelPluginFetch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -319,6 +351,7 @@ pub enum GameEvent {
     IntroFound(bool),
     CutsceneOver,
     Net(NetEvent),
+    PluginFetch(crate::plugin_fetch::PluginFetchEvent),
 }
 
 #[cfg(test)]

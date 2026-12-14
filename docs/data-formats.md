@@ -563,13 +563,26 @@ returns the payload from the last file that has it; `get_beside(group, id, besid
 file that also holds `beside` (a metaserver collection next to its string list).
 `TagArchive::with_overrides` is the equivalent as one merged archive.
 
-### 4.2 Downloaded plugins
+### 4.2 Downloaded plugins & verified installs
 
-The client can download a network game's missing plugins into its own downloads folder
-(`tag_files::set_downloads_dir`, never the game folder). `tag_files::downloaded_plugins` lists
-type-1 archives there (files ending `.part` are in-progress downloads and skipped); they are
-searched after the game's `plugins/`, so an installed file of the same name wins. The dedicated
-server and the browser never set a downloads folder. See [networking.md](networking.md).
+Two mechanisms handle missing Myth II plugins without restarting the client:
+
+- **Dedicated-server transfers (`tag_files::set_downloads_dir`).** The client can download a
+  network game's missing plugins into its own downloads folder (never the game folder).
+  `tag_files::downloaded_plugins` lists type-1 archives there (files ending `.part` are in-progress
+  downloads and skipped); they are searched after the game's `plugins/`, so an installed file of
+  the same name wins. The dedicated server and the browser never set a downloads folder. See
+  [networking.md](networking.md).
+- **Verified registry / launcher installs into `plugins/` (`plugin_catalog::install_staged_myth2_download`).**
+  Curated plugin registry manifests (`mandrake_common::plugin_registry::PluginRegistryManifest`,
+  `schema_version = 1`) and `mandrake-launcher`'s plugin browser stage downloads into `.part` temp
+  files, verify the SHA-256 digest and optional Myth II header checksum, extract ZIP archives safely
+  through `mandrake_common::zip::ZipArchiveReader` (traversal/symlink/bomb/Windows-reserved-name
+  guards, skipping `REQUIRED_PATCHES`), validate the monolith archive header (`SBMonoHeader`) and
+  checksum via `verify_myth2_plugin_reader` (`VerifiedMyth2Plugin`), and atomically rename the verified
+  archive into `<game>/plugins/`. Newly installed plugins can then be hot-mounted immediately without
+  restarting (rebuilding `TagLookup`, campaign/map catalogs, art/audio caches, film/save lists, and
+  lobby plugin lists).
 
 ### 4.3 Menus' view of tag files (`mandrake_tag::mesh_links`)
 

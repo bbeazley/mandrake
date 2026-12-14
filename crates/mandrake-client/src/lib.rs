@@ -70,6 +70,7 @@ mod net_game;
 mod net_menu_common;
 mod overlays;
 mod picking;
+pub(crate) mod plugin_fetch;
 mod region_view;
 mod render_passes;
 pub mod replay_hud;

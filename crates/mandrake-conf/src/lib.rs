@@ -2,6 +2,7 @@ pub mod controls;
 pub mod controls_tfl;
 pub mod myth2_input_prefs;
 pub mod myth2_net_prefs;
+pub mod plugin_settings;
 pub mod plugins;
 pub mod preferences;
 pub mod toml_patch;
@@ -25,6 +26,12 @@ pub use myth2_net_prefs::{
     Myth2MetaserverPrefs, Myth2NetworkingPrefs, parse_myth2_metaserver_prefs,
     parse_myth2_networking_prefs,
 };
+pub use plugin_settings::{
+    PluginsSettings, parse_plugin_registry_manifest, parse_plugins_table, read_plugins_settings,
+    write_plugins_settings,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use plugin_settings::{read_plugins_settings_file, write_plugins_settings_file};
 pub use plugins::{
     AddonChoice, DEFAULT_PROFILE_NAME, EnhancementMode, M3PluginProfile, Myth2PluginProfile,
     PLUGINS_CONFIG_FILENAME, PluginGame, PluginProfilesConfig, TflPluginProfile,

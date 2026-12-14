@@ -46,3 +46,8 @@ hrtf = false
 # The Fallen Lords selects units by Myth II 1.8.5's rules (the shipped behaviour); "tfl" keeps
 # TFL 1.5's: the band adds to the selection, the double click and the flick as TFL 1.5's.
 # selection = "tfl"
+
+[plugins]
+# auto_fetch = true
+# registry_url = ""
+# allowed_hosts = ["tain.totalcodex.net", "github.com", "objects.githubusercontent.com", "raw.githubusercontent.com"]

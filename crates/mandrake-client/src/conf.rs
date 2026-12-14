@@ -252,6 +252,7 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
     ensure_default_conf(args.conf.as_deref(), headless);
     let Some(path) = to_read(args.conf.as_deref(), headless) else {
         mandrake_common::data_dirs::set_from_settings(None, None);
+        apply_plugin_cli_overrides(&mut args);
         return Ok(args);
     };
     let text = crate::config_store::read_to_string(&path)
@@ -279,6 +280,11 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
         mandrake_conf::parse_experimental_table(&table_text(&text, &["experimental"]));
     for p in exp_problems {
         eprintln!("experimental: {}: {p}; left out", path.display());
+    }
+    let (plugins_cfg, plugins_problems) =
+        mandrake_conf::parse_plugins_table(&table_text(&text, &["plugins"]));
+    for p in plugins_problems {
+        eprintln!("plugins: {}: {p}; left out", path.display());
     }
     mandrake_common::data_dirs::set_from_settings(game.myth2_data.clone(), game.tfl_data.clone());
     mandrake_common::data_dirs::set_myth3_from_settings(game.myth3_data.clone());
@@ -351,7 +357,18 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
     if !given("archive") {
         args.archive = crate::args::default_archive();
     }
+    args.plugins_settings = plugins_cfg;
+    apply_plugin_cli_overrides(&mut args);
     Ok(args)
+}
+
+fn apply_plugin_cli_overrides(args: &mut Args) {
+    if let Some(url) = &args.plugin_registry {
+        args.plugins_settings.registry_url = url.trim().to_owned();
+    }
+    if let Some(auto) = args.plugin_auto_fetch {
+        args.plugins_settings.auto_fetch = auto == crate::args::PluginAutoFetch::On;
+    }
 }
 
 pub fn old_keys_notice(path: &Path, moved: &[Moved], written: bool) -> String {

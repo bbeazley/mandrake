@@ -226,8 +226,11 @@ impl Session {
     pub fn set_metaserver_config(&mut self, config: MetaserverConfig) {
         if let Some(ms) = &mut self.metaserver {
             ms.update_config(config);
+            ms.set_auto_fetch_plugins(self.plugin_auto_fetch);
         } else {
-            self.metaserver = Some(MetaserverSession::new(config));
+            let mut ms = MetaserverSession::new(config);
+            ms.set_auto_fetch_plugins(self.plugin_auto_fetch);
+            self.metaserver = Some(ms);
         }
         let available = self.metaserver_available();
         if let State::Net(NetState::Player(p) | NetState::Protocol(_, p)) = &mut self.state {
@@ -350,7 +353,7 @@ impl Session {
         self.metaserver_event(MetaserverSessionEvent::Wire(event));
     }
 
-    fn apply_metaserver_bridge(&mut self, bridge: SessionBridge) {
+    pub(super) fn apply_metaserver_bridge(&mut self, bridge: SessionBridge) {
         match bridge {
             SessionBridge::None => {}
             SessionBridge::ReturnToNetPlayer => {
@@ -384,6 +387,9 @@ impl Session {
                         .chat
                         .push(ChatLine::notice(b"Connection to metaserver lost."));
                 }
+            }
+            SessionBridge::ResolveMissingPlugins { source, plugins } => {
+                self.begin_plugin_resolve(source, plugins, true);
             }
         }
     }
@@ -663,6 +669,17 @@ impl Session {
             }
             (NetState::MissingPlugins(_), Action::ReloadPlugins) => {
                 self.net_push(NetRequest::ReloadPlugins);
+            }
+            (NetState::MissingPlugins(missing), Action::FindMissingPlugins) => {
+                let specs: Vec<_> = missing
+                    .iter()
+                    .map(crate::plugin_fetch::MissingPluginSpec::from_net_plugin)
+                    .collect();
+                self.begin_plugin_resolve(
+                    crate::plugin_fetch::PluginFetchSource::NetLobby,
+                    specs,
+                    true,
+                );
             }
             (NetState::Downloading(_), Action::Cancel) => {
                 tracing::info!("session: the download was cancelled");
@@ -1299,11 +1316,60 @@ impl Session {
     fn installed_plugins(&self) -> &[Plugin] {
         self.networking
             .as_ref()
-            .map(|n| n.plugins.as_slice())
-            .unwrap_or_default()
+            .map_or(&self.refreshed_installed_plugins, |n| n.plugins.as_slice())
     }
 
-    fn effective_installed_plugins(&self) -> Vec<Plugin> {
+    pub(super) fn net_plugins_refreshed(&mut self, plugins: Vec<Plugin>) {
+        self.checked_missing_plugins.clear();
+        if let Some(networking) = &mut self.networking {
+            networking.plugins = plugins;
+        }
+        let installed = self.effective_installed_plugins();
+        match &mut self.state {
+            State::Net(NetState::MissingPlugins(missing)) => {
+                if let Some(net) = &self.net {
+                    *missing = missing_plugins(&net.lobby.description, &installed);
+                }
+            }
+            State::Net(NetState::GameOptions(_)) => {
+                let (mapsets, cooperative_mapsets) = self.build_options_mapsets();
+                if let State::Net(NetState::GameOptions(o)) = &mut self.state {
+                    o.mapsets = mapsets;
+                    o.cooperative_mapsets = cooperative_mapsets;
+                }
+            }
+            _ => {}
+        }
+        self.recompute_metaserver_compatibility();
+    }
+
+    pub(super) fn finish_net_lobby_fetch(&mut self) {
+        let installed = self.effective_installed_plugins();
+        let missing = self
+            .net
+            .as_ref()
+            .map(|n| missing_plugins(&n.lobby.description, &installed))
+            .unwrap_or_default();
+        if missing.is_empty() && matches!(self.state, State::Net(NetState::MissingPlugins(_))) {
+            self.checked_missing_plugins.clear();
+            self.resume_net_lobby_after_fetch();
+        } else if let State::Net(NetState::MissingPlugins(cur)) = &mut self.state {
+            *cur = missing;
+            self.plugin_fetch = Some(crate::plugin_fetch::PluginFetchModal::Notice {
+                message: crate::text::Text(
+                    b"Installed plugin(s), but the lobby still requires additional missing plugins.".to_vec(),
+                ),
+            });
+        }
+    }
+
+    pub(super) fn resume_net_lobby_after_fetch(&mut self) {
+        self.state = State::Net(NetState::Lobby);
+        self.describe_net_game();
+        self.check_lobby_plugins();
+    }
+
+    pub(super) fn effective_installed_plugins(&self) -> Vec<Plugin> {
         let mut plugins = self.installed_plugins().to_vec();
         if self.m3_in_m2_enabled {
             plugins.extend(self.catalog.m3_virtual_plugins.iter().cloned());
@@ -1389,7 +1455,26 @@ impl Session {
                     progress: Default::default(),
                 }));
             }
-            None => self.state = State::Net(NetState::MissingPlugins(missing)),
+            None => {
+                let specs: Vec<_> = missing
+                    .iter()
+                    .map(crate::plugin_fetch::MissingPluginSpec::from_net_plugin)
+                    .collect();
+                self.state = State::Net(NetState::MissingPlugins(missing));
+                if self.plugin_auto_fetch
+                    && self.game_kind == GameKind::Myth2
+                    && self.plugin_fetch.is_none()
+                    && !specs.is_empty()
+                    && self.checked_missing_plugins != specs
+                {
+                    self.checked_missing_plugins = specs.clone();
+                    self.begin_plugin_resolve(
+                        crate::plugin_fetch::PluginFetchSource::NetLobby,
+                        specs,
+                        false,
+                    );
+                }
+            }
         }
     }
 

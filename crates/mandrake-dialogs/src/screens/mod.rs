@@ -17,6 +17,7 @@ pub mod net_player;
 pub mod net_postgame;
 pub mod new_game;
 pub mod paused;
+pub mod plugin_fetch;
 pub mod plugins_download;
 pub mod plugins_missing;
 pub mod postgame;

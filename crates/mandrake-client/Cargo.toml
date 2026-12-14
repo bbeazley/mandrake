@@ -65,8 +65,8 @@ wasm-bindgen-futures = "0.4"
 cpal = "0.18"
 # AV1 decoder for HD cutscenes (10-bit only); x86_64 Linux enables assembly below where nasm is available.
 rav1d = { version = "1.1", default-features = false, features = ["bitdepth_16"] }
-# Plain HTTP client for plugin downloads from dedicated servers (no TLS or compression features).
-ureq = { version = "3.4", default-features = false }
+# HTTP/HTTPS client for plugin downloads (rustls only, no compression or openssl).
+ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 mandrake-server = { path = "../mandrake-server" }

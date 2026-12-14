@@ -1,6 +1,7 @@
 mod m3;
 mod modals;
 mod myth2;
+mod registry;
 mod tfl;
 mod widgets;
 
@@ -260,6 +261,7 @@ pub struct PluginsTabState {
     pub(super) profile_modal: Option<ProfileModal>,
     pub(super) install_modal: Option<InstallModalState>,
     mod_picker_rx: Option<Receiver<Vec<PathBuf>>>,
+    registry: registry::PluginRegistryUiState,
 }
 
 impl PluginsTabState {
@@ -296,6 +298,7 @@ impl PluginsTabState {
                 profile_modal: None,
                 install_modal: None,
                 mod_picker_rx: None,
+                registry: registry::PluginRegistryUiState::load(config_dir),
             },
             load_err,
         )
@@ -503,6 +506,10 @@ impl PluginsTabState {
                     notice.error = Some("Plugin preset sync stopped unexpectedly.".to_owned());
                 }
             }
+        }
+
+        if self.registry.poll(ctx, &mut notice) {
+            self.invalidate_caches();
         }
 
         notice

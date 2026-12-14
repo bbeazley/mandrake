@@ -9,6 +9,7 @@ pub mod metaserver;
 pub mod metaserver_scoring;
 pub mod net;
 pub mod net_game;
+pub mod plugin_fetch;
 pub mod progress;
 pub mod report;
 pub mod rules;
@@ -32,6 +33,10 @@ pub use metaserver::{
     MetaserverSettings,
 };
 pub use net::{NetEvent, NetRequest, NetScreen};
+pub use plugin_fetch::{
+    MissingPluginSpec, PluginFetchConfirmItem, PluginFetchEvent, PluginFetchModal,
+    PluginFetchSource,
+};
 pub use progress::Progress;
 pub use report::{
     EpiloguePage, FilmPages, Graph, GraphLine, PostgameReport, RankRow, ReportSection, SectionKind,

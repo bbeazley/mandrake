@@ -16,7 +16,7 @@ use crate::app::shell::ShellHost;
 use crate::app::shell_game::LoadFlow;
 use crate::net_game::NetPlay;
 
-fn installed_plugins(game_dir: &std::path::Path) -> Vec<Plugin> {
+pub(super) fn installed_plugins(game_dir: &std::path::Path) -> Vec<Plugin> {
     let mut names: Vec<String> = crate::game_files::list_dir(&game_dir.join("plugins"))
         .iter()
         .filter_map(|p| mandrake_tag::tag_files::plugin_name(p))
@@ -441,10 +441,27 @@ impl Myth2Scene {
             Request::Net(NetRequest::ReloadPlugins) => {
                 if let Some(menu) = self.menu.as_mut() {
                     info!("Reloading plugins from disk...");
-                    menu.refresh_m3_in_m2_catalog(shell.args.m3_data.as_deref());
+                    menu.refresh_plugins(&shell.args);
                     let plugins = installed_plugins(menu.game_dir());
                     self.net_events(shell, vec![NetEvent::Plugins(plugins)], event_loop);
                 }
+            }
+            Request::ResolveMissingPlugins {
+                source,
+                explicit,
+                plugins,
+            } => {
+                self.plugin_fetch
+                    .start_resolve(&shell.args, source, explicit, plugins);
+            }
+            Request::StartPluginFetch { source, items } => {
+                if let Some(menu) = self.menu.as_ref() {
+                    self.plugin_fetch
+                        .start_download(&shell.args, menu.game_dir(), source, items);
+                }
+            }
+            Request::CancelPluginFetch => {
+                self.plugin_fetch.cancel();
             }
             Request::Net(NetRequest::SaveVeterans { name, table }) => {
                 if let Some(menu) = self.menu.as_ref() {
@@ -599,10 +616,11 @@ impl Myth2Scene {
             .net_play()
             .map(NetPlay::take_session_events)
             .unwrap_or_default();
-        events.extend(self.download_step(shell.args.m3_data.as_deref()));
+        events.extend(self.download_step(&shell.args));
         if !events.is_empty() {
             self.net_events(shell, events, event_loop);
         }
+        self.plugin_fetch_step(shell, event_loop);
         self.metaserver_step(shell, event_loop);
         self.trade_step(shell, event_loop);
     }
@@ -994,7 +1012,7 @@ impl Myth2Scene {
         }
     }
 
-    fn download_step(&mut self, explicit_m3_dir: Option<&std::path::Path>) -> Vec<NetEvent> {
+    fn download_step(&mut self, args: &crate::args::Args) -> Vec<NetEvent> {
         let Some(polled) = self
             .pending_net
             .as_mut()
@@ -1017,7 +1035,7 @@ impl Myth2Scene {
                 Err(e) => warn!("download: failed: {e}"),
             }
             if let Some(menu) = self.menu.as_mut() {
-                menu.refresh_m3_in_m2_catalog(explicit_m3_dir);
+                menu.refresh_plugins(args);
                 events.push(NetEvent::Plugins(installed_plugins(menu.game_dir())));
             }
             events.push(NetEvent::DownloadDone(
@@ -1025,6 +1043,60 @@ impl Myth2Scene {
             ));
         }
         events
+    }
+
+    fn plugin_fetch_step(&mut self, shell: &mut ShellHost, event_loop: &ActiveEventLoop) {
+        if let Some(res) = self.plugin_fetch.poll_registry_refresh()
+            && let Some(menu) = self.menu.as_mut()
+        {
+            match res {
+                Ok(msg) => menu
+                    .menu_console
+                    .log(crate::dev_console::ConsoleSeverity::Success, msg),
+                Err(err) => menu
+                    .menu_console
+                    .log(crate::dev_console::ConsoleSeverity::Error, err),
+            }
+        }
+        let events = self.plugin_fetch.poll();
+        for ev in events {
+            if let mandrake_session::plugin_fetch::PluginFetchEvent::Done {
+                ref installed_plugins,
+                ..
+            } = ev
+                && !installed_plugins.is_empty()
+                && let Some(menu) = self.menu.as_mut()
+            {
+                menu.refresh_plugins(&shell.args);
+            }
+            if let Some(menu) = self.menu.as_mut() {
+                let requests = menu.game_event(GameEvent::PluginFetch(ev));
+                self.perform(shell, requests, event_loop);
+            }
+        }
+    }
+
+    pub(super) fn execute_menu_console_line(
+        &mut self,
+        shell: &mut ShellHost,
+        event_loop: &ActiveEventLoop,
+        line: &str,
+    ) {
+        let Some(mut menu) = self.menu.take() else {
+            return;
+        };
+        let mut console = std::mem::take(&mut menu.menu_console);
+        {
+            let mut host = MenuConsoleHost {
+                scene: self,
+                menu: &mut menu,
+                shell,
+            };
+            console.execute(line, &mut host);
+        }
+        menu.menu_console = console;
+        self.menu = Some(menu);
+        let _ = event_loop;
     }
 
     fn trade_step(&mut self, shell: &mut ShellHost, event_loop: &ActiveEventLoop) {
@@ -1123,6 +1195,107 @@ impl Myth2Scene {
         }
         if !events.is_empty() {
             self.net_events(shell, events, event_loop);
+        }
+    }
+}
+
+struct MenuConsoleHost<'a> {
+    scene: &'a mut Myth2Scene,
+    menu: &'a mut crate::app::shell_menu::Menu,
+    shell: &'a mut ShellHost,
+}
+
+impl crate::dev_console::DevConsoleHost for MenuConsoleHost<'_> {
+    fn apply_cvar(
+        &mut self,
+        name: &str,
+        _value: &crate::dev_console::CvarValue,
+    ) -> Result<Option<String>, String> {
+        Err(format!("cvar '{name}' is only active when a map is loaded"))
+    }
+
+    fn stats(&self) -> crate::dev_console::ConsoleStats {
+        crate::dev_console::ConsoleStats {
+            game: "Myth II",
+            map_id: "menu".to_owned(),
+            map_name: "Main Menu".to_owned(),
+            ..crate::dev_console::ConsoleStats::default()
+        }
+    }
+
+    fn plugins(&self) -> Vec<crate::dev_console::PluginInfo> {
+        installed_plugins(self.menu.game_dir())
+            .into_iter()
+            .map(|p| crate::dev_console::PluginInfo {
+                name: String::from_utf8_lossy(&p.name).into_owned(),
+                checksum: p.checksum,
+            })
+            .collect()
+    }
+
+    fn sync_status(&self) -> crate::dev_console::SyncHealth {
+        crate::dev_console::SyncHealth::NotApplicable
+    }
+
+    fn preset_dump_data(&self) -> crate::dev_console::PresetDumpData {
+        crate::dev_console::PresetDumpData {
+            game: mandrake_tag::tfl::Game::Myth2,
+            mesh_id: "none".to_owned(),
+            lighting: None,
+            fog: None,
+            fog_enabled: false,
+            water_enhanced: false,
+            water: None,
+        }
+    }
+
+    fn save_path(&self) -> Option<std::path::PathBuf> {
+        self.shell.args.conf.clone().or_else(crate::conf::in_use)
+    }
+
+    fn reload_plugins(&mut self) -> Result<String, String> {
+        let count = self.menu.refresh_plugins(&self.shell.args);
+        Ok(format!(
+            "reloaded plugins from plugins/ ({count} installed plugins)"
+        ))
+    }
+
+    fn plugin_registry_command(&mut self, args: &[String]) -> Result<String, String> {
+        let save_path = self.save_path();
+        match crate::plugin_fetch::apply_plugins_registry_args(
+            &mut self.shell.args.plugins_settings,
+            save_path.as_deref(),
+            args,
+            true,
+        )? {
+            crate::plugin_fetch::RegistryCommandOutcome::Status(msg) => Ok(msg),
+            crate::plugin_fetch::RegistryCommandOutcome::Updated(msg) => {
+                self.menu
+                    .set_plugin_auto_fetch(self.shell.args.plugins_settings.auto_fetch);
+                Ok(msg)
+            }
+            crate::plugin_fetch::RegistryCommandOutcome::RefreshRequested => {
+                if self
+                    .shell
+                    .args
+                    .plugins_settings
+                    .registry_url
+                    .trim()
+                    .is_empty()
+                {
+                    return Err(
+                        "no plugin registry URL configured ([plugins] registry_url is empty)"
+                            .to_owned(),
+                    );
+                }
+                self.scene
+                    .plugin_fetch
+                    .start_registry_refresh(&self.shell.args);
+                Ok(format!(
+                    "refreshing plugin registry from {}...",
+                    self.shell.args.plugins_settings.registry_url.trim()
+                ))
+            }
         }
     }
 }

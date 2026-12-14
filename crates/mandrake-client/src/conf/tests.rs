@@ -930,3 +930,50 @@ fn async_streaming_toml_preset_keys_parse_and_cli_wins() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn plugins_toml_and_cli_overrides_survive_display_reparse() {
+    let dir = scratch("plugins-conf");
+    let path = dir.join("mandrake.toml");
+    std::fs::write(
+        &path,
+        "[display]\nui_filter = \"sharp\"\n\n[plugins]\nauto_fetch = false\n\
+         registry_url = \"https://tain.totalcodex.net/plugins.json\"\n\
+         allowed_hosts = [\"tain.totalcodex.net\", \"github.com\"]\n",
+    )
+    .unwrap();
+    let conf = path.to_str().unwrap();
+
+    let from_file = parse_args(words(&["--conf", conf, "--headless"])).unwrap();
+    assert!(!from_file.plugins_settings.auto_fetch);
+    assert_eq!(
+        from_file.plugins_settings.registry_url,
+        "https://tain.totalcodex.net/plugins.json"
+    );
+    assert_eq!(
+        from_file.plugins_settings.allowed_hosts,
+        vec!["tain.totalcodex.net", "github.com"]
+    );
+
+    let from_cli = parse_args(words(&[
+        "--conf",
+        conf,
+        "--headless",
+        "--plugin-auto-fetch",
+        "on",
+        "--plugin-registry",
+        "https://github.com/example/curated.json",
+    ]))
+    .unwrap();
+    assert!(from_cli.plugins_settings.auto_fetch);
+    assert_eq!(
+        from_cli.plugins_settings.registry_url,
+        "https://github.com/example/curated.json"
+    );
+    assert_eq!(
+        from_cli.plugins_settings.allowed_hosts,
+        vec!["tain.totalcodex.net", "github.com"]
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

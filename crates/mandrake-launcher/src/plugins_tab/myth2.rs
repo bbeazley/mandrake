@@ -45,7 +45,10 @@ impl PluginsTabState {
 
         let mut profile_dirty = false;
         self.render_myth2_quick_selectors(ui, plugins, &mut profile_dirty);
-        ui.add_space(8.0);
+        ui.add_space(6.0);
+
+        self.render_myth2_registry_panel(ui, config_dir, m2_dir.as_deref(), plugins, notice);
+        ui.add_space(6.0);
 
         self.render_action_bar(
             ui,

@@ -52,6 +52,7 @@ pub(crate) struct Myth2Scene {
     pub(super) dialog_ui: Option<(u32, u32)>,
     pub(super) modeless_press: bool,
     pub(super) budget_dialog: Option<Menu>,
+    pub(super) plugin_fetch: crate::plugin_fetch::PluginFetchController,
 }
 
 impl Myth2Scene {
@@ -87,6 +88,7 @@ impl Myth2Scene {
             dialog_ui: None,
             modeless_press: false,
             budget_dialog: None,
+            plugin_fetch: crate::plugin_fetch::PluginFetchController::new(),
         }
     }
 
@@ -212,6 +214,36 @@ impl Myth2Scene {
     }
 
     fn input(&mut self, host: &mut ShellHost, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        if self.app.is_none()
+            && let Some(menu) = self.menu.as_mut()
+        {
+            match &event {
+                WindowEvent::KeyboardInput { event: key, .. } => {
+                    let mods = crate::controls::Modifiers {
+                        ctrl: host.modifiers.control_key(),
+                        shift: host.modifiers.shift_key(),
+                        alt: host.modifiers.alt_key() || host.modifiers.super_key(),
+                    };
+                    let ev = crate::dev_console::DevConsoleKeyEvent::from_winit(key, mods);
+                    match menu.menu_console.handle_key(ev) {
+                        crate::dev_console::DevConsoleAction::Ignored => {}
+                        crate::dev_console::DevConsoleAction::Opened
+                        | crate::dev_console::DevConsoleAction::Closed
+                        | crate::dev_console::DevConsoleAction::Consumed => {
+                            return;
+                        }
+                        crate::dev_console::DevConsoleAction::Submit(line) => {
+                            self.execute_menu_console_line(host, event_loop, &line);
+                            return;
+                        }
+                    }
+                }
+                WindowEvent::MouseWheel { delta, .. } if menu.handle_console_wheel(*delta) => {
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Some(rect) = self.menu.as_ref().and_then(|menu| menu.modeless_rect()) {
             self.modeless_event(host, event, rect);
             self.after_map_event(host, event_loop);

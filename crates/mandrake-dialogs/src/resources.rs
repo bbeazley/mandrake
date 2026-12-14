@@ -150,6 +150,10 @@ impl Resources {
         self.campaign_art = Some(source);
     }
 
+    pub fn invalidate_plugin_art_cache(&mut self) {
+        self.plugin_art.clear();
+    }
+
     pub fn art_of_plugins(&mut self, plugins: &[String], id: FourCC) -> Option<Arc<InterfaceArt>> {
         if plugins.is_empty() {
             return self.art(id);

@@ -588,4 +588,18 @@ impl DevConsoleHost for TflApp {
             }
         }
     }
+
+    fn reload_plugins(&mut self) -> Result<String, String> {
+        Err(
+            "plugins.reload is disabled while a map is active to preserve determinism; exit to the main menu first."
+                .to_owned(),
+        )
+    }
+
+    fn plugin_registry_command(&mut self, args: &[String]) -> Result<String, String> {
+        crate::app::dev_console_host::plugin_registry_file_command(
+            self.save_path().as_deref(),
+            args,
+        )
+    }
 }

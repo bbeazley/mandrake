@@ -324,6 +324,14 @@ impl Session {
                     self.tfl_enter_level(level, difficulty);
                 }
             }
+            (state, Action::ReloadPlugins)
+                if !matches!(
+                    state,
+                    State::Loading(_) | State::Playing(_) | State::Restoring(_) | State::Quit
+                ) =>
+            {
+                self.requests.push(Request::ReloadPlugins);
+            }
             (_, action) => self.solo_act_common::<TflFlow>(action),
         }
     }

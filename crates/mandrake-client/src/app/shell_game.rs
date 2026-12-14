@@ -826,10 +826,18 @@ impl Myth2Scene {
                     }
                 }
                 Request::Exit => host.quit(self, event_loop),
+                Request::ReloadPlugins => {
+                    if let Some(menu) = self.menu.as_mut() {
+                        menu.refresh_plugins(&host.args);
+                    }
+                }
                 request @ (Request::Net(_)
                 | Request::SaveNetPlayer(_)
                 | Request::DescribeNetGame(_)
-                | Request::NetChatTo(..)) => {
+                | Request::NetChatTo(..)
+                | Request::ResolveMissingPlugins { .. }
+                | Request::StartPluginFetch { .. }
+                | Request::CancelPluginFetch) => {
                     self.net_request(host, request, event_loop);
                 }
             }
@@ -1006,6 +1014,7 @@ impl Myth2Scene {
                     ..LoadTimes::default()
                 };
                 if let Some(menu) = self.menu.as_mut() {
+                    menu.menu_console.close();
                     menu.stop_sound();
                 }
                 let fail_next_load = self

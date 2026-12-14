@@ -253,8 +253,13 @@ directory, `films::FOLDER`). The file format is in [films.md](films.md).
   from the options and the recorded version id; `films::gameplay_version_to_string` formats it
   for the details pane.
 - Screen behaviour (`choose_film`): View Film works when the map is found or plugins are
-  reported missing; the button becomes Find Plugins when something is missing; Delete works with a
-  film chosen; Rename not for the last recording.
+  reported missing; the button becomes Find Plugins (`Action::FindMissingPlugins`) when something
+  is missing; Delete works with a film chosen; Rename not for the last recording. Starting a film
+  with missing plugins (via `ViewFilm` or `FindMissingPlugins`) emits
+  `Request::ResolveMissingPlugins`, opens `PluginFetchModal` (requiring explicit confirmation before
+  downloading via `Request::StartPluginFetch`), and after `Session::refresh_plugins` hot-mounts the
+  newly installed archives and `GameEvent::PluginFetch(PluginFetchEvent::Done { .. })` arrives,
+  automatically plays the film.
 - **View Film** (`play_film`) starts a `GameStart` with `film: Some(path)` and the film's own mesh,
   difficulty and plugins. The game is entirely the film's. At its end the client sends `MapOver`
   and the session shows `FilmReport`, then the menu.
@@ -323,7 +328,11 @@ Net(Lobby): Ready, Options (host: GameOptions), team buttons, Kick, Lock, chat, 
 - In the lobby the session holds the game description and every player's record (`net::Lobby`)
   and decides who may do what: `net::may_start` (everyone else ready), `net::may_change_options`,
   `net::may_kick`, `net::description_valid`, `net::missing_plugins` (the `MissingPlugins` screen;
-  with our own dedicated server it can download them instead, `NetRequest::DownloadPlugins`).
+  with our own dedicated server it can download them instead, `NetRequest::DownloadPlugins`). When
+  entering `MissingPlugins` with `plugin_auto_fetch` enabled (or when clicking `FIND`,
+  `Action::FindMissingPlugins`), the session emits `Request::ResolveMissingPlugins`, prompts with
+  `PluginFetchModal::Confirm` for explicit user approval, hot-mounts installed plugins via
+  `Session::refresh_plugins`, and automatically resumes joining the lobby.
 - On configuration code `net::CODE_START` (100) every peer builds the same new-game data
   (`mandrake_net::game_description::new_game_data` from the description, the sorted players with Ready
   set, and the local id) into `NetGameStart`. Both the simulation and the film start from it, so it
@@ -348,8 +357,10 @@ with no sockets or GPU:
   overrides), connection progress (`MetaserverConnecting`, `ConnectStage`), error notice
   (`MetaserverError`), main room lobby (`MetaserverRoom` with `RoomTab`, `RoomEntry`, `RoomPlayer`,
   `RoomGame`, `RoomChatLine`, and game compatibility checks via `check_game_compatibility` /
-  `check_game_compatibility_with_tfl`), plus modal prompts (`GamePasswordPrompt`, `FindPlayerModal`,
-  `PlayerInfoModal`, `UrlPromptModal`).
+  `check_game_compatibility_with_tfl`, refreshed cleanly on `Session::refresh_plugins` — joining a
+  `GameIncompatibility::MissingPlugins` Myth II game resolves via the plugin fetch flow and resumes
+  joining once confirmed, downloaded, and hot-mounted), plus modal prompts (`GamePasswordPrompt`,
+  `FindPlayerModal`, `PlayerInfoModal`, `UrlPromptModal`).
 - **Requests & events**: the session emits `MetaserverRequest`s (connect login/room, join/host
   game, send chat, search players, query info, refresh buddies/order every
   `BUDDY_ORDER_REFRESH_INTERVAL_MS = 60_000`) and consumes `MetaserverSessionEvent`s produced by

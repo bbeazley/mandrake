@@ -43,6 +43,14 @@ pub const BUILTIN_COMMANDS: &[(&str, &str)] = &[
         "plugins — list active loaded plugins and checksums",
     ),
     (
+        "plugins.reload",
+        "plugins.reload — rescan plugins/ and remount plugin catalog in menus",
+    ),
+    (
+        "plugins.registry",
+        "plugins.registry [status|url <URL>|auto on|off|refresh] — view or update plugin auto-fetch settings",
+    ),
+    (
         "sync_status",
         "sync_status — print deterministic sync health",
     ),
@@ -121,6 +129,14 @@ pub trait DevConsoleHost {
         println!("{snippet}");
         #[cfg(target_arch = "wasm32")]
         let _ = snippet;
+    }
+
+    fn reload_plugins(&mut self) -> Result<String, String> {
+        Err("plugins.reload is not supported in this view".to_owned())
+    }
+
+    fn plugin_registry_command(&mut self, _args: &[String]) -> Result<String, String> {
+        Err("plugins.registry is not supported in this view".to_owned())
     }
 }
 
@@ -215,6 +231,8 @@ pub fn execute_line(console: &mut DevConsole, line: &str, host: &mut dyn DevCons
         "stats" => cmd_stats(console, host),
         "stream.stats" => cmd_stream_stats(console, host),
         "plugins" => cmd_plugins(console, host),
+        "plugins.reload" => cmd_plugins_reload(console, host),
+        "plugins.registry" => cmd_plugins_registry(console, args, host),
         "sync_status" => cmd_sync_status(console, host),
         "clear" => console.clear_output(),
         other => {
@@ -643,6 +661,20 @@ fn cmd_plugins(console: &mut DevConsole, host: &mut dyn DevConsoleHost) {
     }
 }
 
+fn cmd_plugins_reload(console: &mut DevConsole, host: &mut dyn DevConsoleHost) {
+    match host.reload_plugins() {
+        Ok(msg) => console.log(ConsoleSeverity::Success, msg),
+        Err(err) => console.log(ConsoleSeverity::Error, err),
+    }
+}
+
+fn cmd_plugins_registry(console: &mut DevConsole, args: &[String], host: &mut dyn DevConsoleHost) {
+    match host.plugin_registry_command(args) {
+        Ok(msg) => console.log(ConsoleSeverity::Info, msg),
+        Err(err) => console.log(ConsoleSeverity::Error, err),
+    }
+}
+
 fn cmd_sync_status(console: &mut DevConsole, host: &mut dyn DevConsoleHost) {
     match host.sync_status() {
         SyncHealth::Ok { tick } => {
@@ -843,6 +875,20 @@ pub fn complete_input(console: &mut DevConsole) {
                     m.sort();
                 }
                 m
+            }
+            ("plugins.registry", 1) => ["auto", "refresh", "status", "url"]
+                .into_iter()
+                .filter(|sub| sub.starts_with(&lower_word))
+                .map(str::to_owned)
+                .collect(),
+            ("plugins.registry", 2)
+                if parts.get(1).is_some_and(|p| p.eq_ignore_ascii_case("auto")) =>
+            {
+                ["off", "on"]
+                    .into_iter()
+                    .filter(|v| v.starts_with(&lower_word))
+                    .map(str::to_owned)
+                    .collect()
             }
             ("set", 2) => {
                 let cvar_name = parts.get(1).map(|s| s.to_ascii_lowercase());

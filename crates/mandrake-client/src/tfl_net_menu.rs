@@ -494,7 +494,7 @@ impl TflMenuNet {
                 out.push(NetEvent::Standings(Box::default()));
                 return out;
             }
-            Request::Net(NetRequest::ReloadPlugins) => {
+            Request::Net(NetRequest::ReloadPlugins) | Request::ReloadPlugins => {
                 out.push(NetEvent::Plugins(Vec::new()));
                 return out;
             }

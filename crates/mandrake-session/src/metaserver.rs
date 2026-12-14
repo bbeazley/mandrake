@@ -401,6 +401,7 @@ pub struct MetaserverRoom {
     pub order_rev: u64,
     pub gagged_players: BTreeSet<u32>,
     pub autohost_armed: bool,
+    pub auto_fetch_plugins: bool,
 }
 
 impl MetaserverRoom {
@@ -995,6 +996,10 @@ pub(crate) enum SessionBridge {
         password: Text,
     },
     NotifyLobbyDisconnected,
+    ResolveMissingPlugins {
+        source: crate::plugin_fetch::PluginFetchSource,
+        plugins: Vec<crate::plugin_fetch::MissingPluginSpec>,
+    },
 }
 
 impl std::fmt::Debug for SessionBridge {
@@ -1024,6 +1029,11 @@ impl std::fmt::Debug for SessionBridge {
                 .field("password", &"<REDACTED>")
                 .finish(),
             Self::NotifyLobbyDisconnected => f.write_str("NotifyLobbyDisconnected"),
+            Self::ResolveMissingPlugins { source, plugins } => f
+                .debug_struct("ResolveMissingPlugins")
+                .field("source", source)
+                .field("plugins", plugins)
+                .finish(),
         }
     }
 }
@@ -1042,6 +1052,7 @@ pub struct MetaserverSession {
     connection_lost_in_game: bool,
     last_tab_refresh_ms: u64,
     requests: Vec<MetaserverRequest>,
+    auto_fetch_plugins: bool,
 }
 
 impl MetaserverSession {
@@ -1059,7 +1070,13 @@ impl MetaserverSession {
             connection_lost_in_game: false,
             last_tab_refresh_ms: 0,
             requests: Vec::new(),
+            auto_fetch_plugins: false,
         }
+    }
+
+    pub fn set_auto_fetch_plugins(&mut self, enabled: bool) {
+        self.auto_fetch_plugins = enabled;
+        self.room.auto_fetch_plugins = enabled;
     }
 
     pub fn update_config(&mut self, config: MetaserverConfig) {
@@ -1871,6 +1888,7 @@ impl MetaserverSession {
         self.login_host = host.clone();
         self.room = MetaserverRoom {
             is_guest: effective_guest,
+            auto_fetch_plugins: self.auto_fetch_plugins,
             ..MetaserverRoom::default()
         };
         self.canonical_player = None;
@@ -2190,10 +2208,44 @@ impl MetaserverSession {
     }
 
     fn attempt_join_game(&mut self, game_kind: GameKind, game_id: u32) -> SessionBridge {
+        self.attempt_join_game_with_fetch(game_kind, game_id, self.auto_fetch_plugins)
+    }
+
+    pub(crate) fn join_game_after_plugin_fetch(
+        &mut self,
+        game_kind: GameKind,
+        game_id: u32,
+    ) -> SessionBridge {
+        if !matches!(self.ui, MetaserverUi::Room) {
+            return SessionBridge::None;
+        }
+        self.attempt_join_game_with_fetch(game_kind, game_id, false)
+    }
+
+    fn attempt_join_game_with_fetch(
+        &mut self,
+        game_kind: GameKind,
+        game_id: u32,
+        allow_auto_fetch: bool,
+    ) -> SessionBridge {
         let Some(game) = self.room.game(game_id).cloned() else {
             return SessionBridge::None;
         };
         if let Some(incompat) = &game.incompatible {
+            if allow_auto_fetch
+                && game_kind == GameKind::Myth2
+                && let GameIncompatibility::MissingPlugins(missing) = incompat
+                && !game.is_closed
+                && (!game.in_progress || game.allows_midgame)
+            {
+                return SessionBridge::ResolveMissingPlugins {
+                    source: crate::plugin_fetch::PluginFetchSource::MetaserverRoom { game_id },
+                    plugins: missing
+                        .iter()
+                        .map(crate::plugin_fetch::MissingPluginSpec::from_net_plugin)
+                        .collect(),
+                };
+            }
             self.ui = MetaserverUi::Error(MetaserverError {
                 message: incompat.message(),
                 code: None,

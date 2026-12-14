@@ -372,4 +372,18 @@ impl DevConsoleHost for M3WindowApp {
             },
         }
     }
+
+    fn reload_plugins(&mut self) -> Result<String, String> {
+        Err(
+            "plugins.reload cannot remount plugins while a map is active; exit to the main menu first."
+                .to_owned(),
+        )
+    }
+
+    fn plugin_registry_command(&mut self, args: &[String]) -> Result<String, String> {
+        crate::app::dev_console_host::plugin_registry_file_command(
+            self.save_path().as_deref(),
+            args,
+        )
+    }
 }

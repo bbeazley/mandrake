@@ -715,4 +715,32 @@ impl DevConsoleHost for ClientApp {
             },
         }
     }
+
+    fn reload_plugins(&mut self) -> Result<String, String> {
+        Err(
+            "plugins.reload is disabled while a map is active to preserve determinism; exit to the main menu first."
+                .to_owned(),
+        )
+    }
+
+    fn plugin_registry_command(&mut self, args: &[String]) -> Result<String, String> {
+        plugin_registry_file_command(self.save_path().as_deref(), args)
+    }
+}
+
+pub(crate) fn plugin_registry_file_command(
+    save_path: Option<&std::path::Path>,
+    args: &[String],
+) -> Result<String, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut cfg = save_path
+        .map(mandrake_conf::plugin_settings::read_plugins_settings_file)
+        .unwrap_or_default();
+    #[cfg(target_arch = "wasm32")]
+    let mut cfg = mandrake_conf::plugin_settings::PluginsSettings::default();
+    match crate::plugin_fetch::apply_plugins_registry_args(&mut cfg, save_path, args, false)? {
+        crate::plugin_fetch::RegistryCommandOutcome::Status(msg)
+        | crate::plugin_fetch::RegistryCommandOutcome::Updated(msg) => Ok(msg),
+        crate::plugin_fetch::RegistryCommandOutcome::RefreshRequested => unreachable!(),
+    }
 }

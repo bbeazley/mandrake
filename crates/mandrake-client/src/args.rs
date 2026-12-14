@@ -94,6 +94,14 @@ pub enum AsyncStreaming {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum PluginAutoFetch {
+    #[value(alias = "true")]
+    On,
+    #[value(alias = "false")]
+    Off,
+}
+
 pub(crate) const DEFAULT_STREAM_BUDGET_MB: f32 = 4.0;
 pub(crate) const MIN_STREAM_BUDGET_MB: f32 = 0.5;
 pub(crate) const MAX_STREAM_BUDGET_MB: f32 = 64.0;
@@ -791,6 +799,9 @@ pub struct Args {
     #[arg(skip)]
     pub(crate) from_conf: Vec<&'static str>,
 
+    #[arg(skip)]
+    pub(crate) plugins_settings: mandrake_conf::PluginsSettings,
+
     #[arg(
         long,
         help = "Game seed (game parameters +0x18) of the -mesh game: the RNG starts at \
@@ -1164,6 +1175,22 @@ pub struct Args {
                 they reference)"
     )]
     pub(crate) disabled_plugins: Vec<String>,
+
+    #[arg(
+        long = "plugin-registry",
+        value_name = "URL",
+        help = "Override [plugins] registry_url with a curated plugin registry manifest URL (HTTPS)"
+    )]
+    pub(crate) plugin_registry: Option<String>,
+
+    #[arg(
+        long = "plugin-auto-fetch",
+        value_enum,
+        num_args = 0..=1,
+        default_missing_value = "on",
+        help = "Enable or disable missing-plugin auto-fetch lookup in lobbies and film browser: on or off (wins over [plugins] auto_fetch)"
+    )]
+    pub(crate) plugin_auto_fetch: Option<PluginAutoFetch>,
 
     #[arg(
         long,

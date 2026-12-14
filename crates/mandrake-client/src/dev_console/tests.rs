@@ -18,6 +18,8 @@ struct MockHost {
     sync: Option<SyncHealth>,
     plugins: Vec<PluginInfo>,
     stream: ConsoleStreamStats,
+    reload_result: Option<Result<String, String>>,
+    registry_cfg: mandrake_conf::plugin_settings::PluginsSettings,
 }
 
 impl DevConsoleHost for MockHost {
@@ -104,6 +106,27 @@ impl DevConsoleHost for MockHost {
 
     fn on_preset_dumped(&mut self, snippet: &str) {
         self.dumped.push(snippet.to_owned());
+    }
+
+    fn reload_plugins(&mut self) -> Result<String, String> {
+        self.reload_result
+            .clone()
+            .unwrap_or_else(|| Err("plugins.reload is disabled while a map is active".to_owned()))
+    }
+
+    fn plugin_registry_command(&mut self, args: &[String]) -> Result<String, String> {
+        match crate::plugin_fetch::apply_plugins_registry_args(
+            &mut self.registry_cfg,
+            self.save_path.as_deref(),
+            args,
+            true,
+        )? {
+            crate::plugin_fetch::RegistryCommandOutcome::Status(msg)
+            | crate::plugin_fetch::RegistryCommandOutcome::Updated(msg) => Ok(msg),
+            crate::plugin_fetch::RegistryCommandOutcome::RefreshRequested => {
+                Ok("refreshing plugin registry".to_owned())
+            }
+        }
     }
 }
 
@@ -806,4 +829,68 @@ fn streaming_cvars_stats_command_and_toml_save_roundtrip() {
     console.set_input_for_test("stream.");
     complete_input(&mut console);
     assert_eq!(console.input_text(), "stream.");
+}
+
+#[test]
+fn plugins_reload_and_registry_commands_and_completion() {
+    let mut console = DevConsole::new();
+    let mut active_map_host = MockHost::default();
+    console.execute("plugins.reload", &mut active_map_host);
+    let last = console.entries().back().unwrap();
+    assert_eq!(last.severity, ConsoleSeverity::Error);
+    assert!(last.text.contains("disabled while a map is active"));
+
+    let mut menu_host = MockHost {
+        reload_result: Some(Ok("reloaded 3 plugins".to_owned())),
+        ..Default::default()
+    };
+    console.execute("plugins.reload", &mut menu_host);
+    let last = console.entries().back().unwrap();
+    assert_eq!(last.severity, ConsoleSeverity::Success);
+    assert_eq!(last.text, "reloaded 3 plugins");
+
+    console.execute("plugins.registry status", &mut menu_host);
+    assert!(
+        console
+            .entries()
+            .back()
+            .unwrap()
+            .text
+            .contains("auto_fetch: on")
+    );
+
+    console.execute("plugins.registry auto off", &mut menu_host);
+    assert!(!menu_host.registry_cfg.auto_fetch);
+
+    console.execute(
+        "plugins.registry url http://tain.totalcodex.net/r.json",
+        &mut menu_host,
+    );
+    assert_eq!(
+        console.entries().back().unwrap().severity,
+        ConsoleSeverity::Error
+    );
+
+    console.execute(
+        "plugins.registry url https://tain.totalcodex.net/r.json",
+        &mut menu_host,
+    );
+    assert_eq!(
+        menu_host.registry_cfg.registry_url,
+        "https://tain.totalcodex.net/r.json"
+    );
+
+    console.set_input_for_test("plugins.relo");
+    complete_input(&mut console);
+    assert_eq!(console.input_text(), "plugins.reload ");
+
+    console.set_input_for_test("plugins.registry a");
+    complete_input(&mut console);
+    assert_eq!(console.input_text(), "plugins.registry auto ");
+
+    console.set_input_for_test("plugins.registry auto o");
+    complete_input(&mut console);
+    let completions = &console.entries().back().unwrap().text;
+    assert!(completions.contains("off"));
+    assert!(completions.contains("on"));
 }

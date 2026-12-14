@@ -137,6 +137,18 @@
 # m3_maps_in_myth2 = false
 
 # ---------------------------------------------------------------------------------------------
+# [plugins]: missing-plugin auto-fetch and registry configuration (read at startup and in menus).
+# ---------------------------------------------------------------------------------------------
+[plugins]
+# Prompt to download missing plugins from your configured registry when joining multiplayer games
+# or opening Saved Films with missing dependencies (--plugin-auto-fetch on|off).
+# auto_fetch = true
+# HTTPS URL of a curated JSON or TOML plugin registry manifest (schema_version = 1; empty disables).
+# registry_url = ""
+# Hosts approved for plugin registry manifests, downloads, and HTTP redirects.
+# allowed_hosts = ["tain.totalcodex.net", "github.com", "objects.githubusercontent.com", "raw.githubusercontent.com"]
+
+# ---------------------------------------------------------------------------------------------
 # [net]: your multiplayer player (what the game's player and TCP/IP dialogs keep), written by the
 # client. The name and the team are the game's bytes, one Latin-1 character each, so that every
 # byte comes back as it was. The game's text is Mac Roman: the default team's "Õ" is the byte

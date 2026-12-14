@@ -192,7 +192,11 @@ is strictly client-side and never mutates simulation state, RNG, or stamped comm
   `save` (format-preserving patch to `mandrake.toml` via `mandrake-conf`), `preset.dump` (prints a
   ready-to-paste `*.preset.toml` snippet for the active map's lighting/sun/fog/water overrides),
   `stats`, `stream.stats` (live `AssetStreamer` / `BudgetedUploadQueue` telemetry), `plugins`,
-  `sync_status`, and `clear`.
+  `plugins.reload` (available in menus/lobbies; hot-mounts newly installed plugins and refreshes the
+  catalog, audio/art caches, films, saves, and lobby lists without restarting; refused while a map is
+  active), `plugins.registry [status|url <URL>|auto on|off|refresh]` (inspects or updates `[plugins]`
+  and saves to `mandrake.toml`), `sync_status`, and `clear`.
+  The console also attaches to the front-end menu scene (`Menu` / `Myth2Scene`).
   Live streaming controls (`stream.enabled`, `stream.budget_mb`) toggle async streaming and adjust
   the per-frame GPU upload budget at runtime across Myth II, TFL, and Myth III.
 - **Startup flag:** `--console-open` opens the console on launch (and draws it in headless
@@ -246,8 +250,16 @@ The film format and replay rules are in [films.md](films.md) and [session.md](se
   (`mandrake_conf::myth2_net_prefs`), legacy `mandrake.toml` entries are migrated automatically,
   credentials are redacted from `Debug` output, and `net_profile.toml` is written atomically with
   `0600` permissions on Unix (`config_store::write_replacing_private`).
-- **Missing plugins.** These can be downloaded from a dedicated server (`net_game_download.rs`,
-  native only), within `mandrake.toml`'s `[display]` limits.
+- **Missing plugins & curated registry auto-fetch (`net_game_download.rs`, `plugin_fetch.rs`).**
+  Dedicated-server direct transfers use `net_game_download.rs` (native only) within `mandrake.toml`'s
+  `[display]` limits. For multiplayer lobbies, Metaserver rooms, and Saved Films referencing plugins
+  not present in `plugins/`, `plugin_fetch.rs` resolves entries against the configured HTTPS registry
+  manifest (and optional `<config_dir>/plugin-registry.toml` sidecar + ETag/file cache), enforces
+  HTTPS + `[plugins]` `allowed_hosts` on initial URLs and redirect hops, blocks private/special DNS
+  IPs via `SsrfSafeResolver`, requires explicit player confirmation before downloading, streams
+  bounded downloads, verifies SHA-256 + safe ZIP extraction + `mandrake_tag` monolith checksums via
+  `install_staged_myth2_download`, and calls `Menu::refresh_plugins` to hot-mount and resume the
+  blocked join or replay immediately.
 - **During play.** A network game pauses only by a stamped command. A dialog doesn't pause it.
 
 The wire protocol is in [networking.md](networking.md).
@@ -265,8 +277,11 @@ without modifying the original game's files:
   read-only from an existing Myth II installation's `preferences/input` file
   (`mandrake_conf::myth2_input_prefs::parse_myth2_input_prefs`, `load_myth2_input_prefs_file` with
   a `64 KiB` bounded regular-file read) into `[controls]` in `mandrake.toml`.
-- **Plugins & Mod Manager (`plugins_tab/`, `mod_install.rs`, `zip_extract.rs`):** manages Myth II,
-  TFL, and Myth III plugins with named profiles and ZIP/file installation.
+- **Plugins & Mod Manager (`plugins_tab/`, `mod_install.rs`, `zip_extract.rs`,
+  `plugins_tab/registry.rs`):** manages Myth II, TFL, and Myth III plugins with named profiles,
+  safe ZIP/file installation backed by `mandrake_common::zip::ZipArchiveReader`, `[plugins]`
+  `auto_fetch` toggle, and a curated plugin registry browser that verifies SHA-256 and archive
+  checksums before installing into `plugins/`.
 - **Community preset sync & inspector (`presets_sync.rs`):** fetches `index.json` and matching
   `*.preset.toml` sidecars (`sync_plugin_presets`) into `<config_dir>/presets/synced/` and displays
   active preset sources and overrides (`discover_plugin_preset_info`) in the Plugins tab.

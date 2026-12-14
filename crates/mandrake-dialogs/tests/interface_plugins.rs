@@ -2,11 +2,14 @@ use std::path::Path;
 
 use mandrake_common::FourCC;
 use mandrake_dialogs::canvas::CanvasFit;
-use mandrake_dialogs::screens::{game_options, lobby, net_postgame, plugins_missing};
+use mandrake_dialogs::screens::{
+    game_options, lobby, metaserver as ms_screens, net_postgame, plugins_missing, restoring,
+};
 use mandrake_dialogs::{EngineDialogs, InterfacePicture};
 use mandrake_session::net::{BackLog, Lobby, LobbyScreen, NetPostgame, Plugin, host_description};
+use mandrake_session::plugin_fetch::{PluginFetchConfirmItem, PluginFetchModal, PluginFetchSource};
 use mandrake_session::{
-    Action, FrameInput, FrontEnd, NetScreen, PostgameReport, Screen, Text, UiEvent,
+    Action, FrameInput, FrontEnd, NetScreen, PostgameReport, Screen, Text, UiEvent, UiKey,
 };
 use mandrake_tag::header::{SBMonoHeader, SBTagHeader, encode_c_string};
 use mandrake_tag::tag_files::TYPE_INTERFACE;
@@ -120,6 +123,43 @@ fn synthetic_front_end(tag: &str, imm6_size: (i16, i16)) -> (EngineDialogs, std:
                 FourCC(*b"bina"),
                 plugins_missing::SRSW,
                 encode_bina(400, 300, &srsw_items),
+            ),
+            (
+                FourCC(*b"bina"),
+                ms_screens::url_prompt::MEUD,
+                encode_bina(
+                    360,
+                    180,
+                    &[
+                        (FourCC(*b"stat"), 1, [16, 16, 110, 344], "Message"),
+                        (FourCC(*b"butt"), 2, [130, 40, 154, 140], "No"),
+                        (FourCC(*b"butt"), 3, [130, 220, 154, 320], "Yes"),
+                    ],
+                ),
+            ),
+            (
+                FourCC(*b"bina"),
+                restoring::PRDB,
+                encode_bina(
+                    320,
+                    120,
+                    &[
+                        (FourCC(*b"stat"), 1, [16, 16, 48, 304], "Status"),
+                        (FourCC(*b"butt"), 2, [82, 110, 106, 210], "Cancel"),
+                    ],
+                ),
+            ),
+            (
+                FourCC(*b"bina"),
+                ms_screens::progress::PRDN,
+                encode_bina(
+                    320,
+                    120,
+                    &[
+                        (FourCC(*b"stat"), 1, [16, 16, 68, 304], "Message"),
+                        (FourCC(*b"butt"), 2, [82, 110, 106, 210], "OK"),
+                    ],
+                ),
             ),
             (
                 FourCC(*b"bina"),
@@ -349,4 +389,212 @@ fn full_art_larger_than_canvas_expands_and_parity_800x600_stays_unchanged() {
         mandrake_tag::Rect::new(60, 80, 540, 720)
     );
     let _ = std::fs::remove_dir_all(&dir_800);
+}
+
+#[test]
+fn plugins_missing_find_button_and_plugin_fetch_modals_fire_actions() {
+    let (mut fe, dir) = synthetic_front_end("fetch-modals", (800, 600));
+    let lobby_state = minimal_lobby();
+    let replies = BackLog::default();
+    let missing_plugins = vec![Plugin {
+        name: b"Missing Mod".to_vec(),
+        url: Vec::new(),
+        checksum: 0x1234_5678,
+    }];
+    let missing_screen = Screen::Net(NetScreen::MissingPlugins(
+        lobby_screen(&lobby_state, &replies),
+        &missing_plugins,
+    ));
+
+    let click = |fe: &mut EngineDialogs,
+                 now_ms: &mut u64,
+                 screen: &Screen<'_>,
+                 modal: Option<&PluginFetchModal>,
+                 dialog_id: FourCC,
+                 control_id: i16|
+     -> Vec<Action> {
+        let dialog = fe.stack().find(dialog_id).expect("dialog open");
+        let b = dialog.bounds();
+        let rect = dialog
+            .control(control_id)
+            .expect("control present")
+            .item
+            .rect
+            .offset(b.left, b.top);
+        let x = (rect.left + rect.right) / 2;
+        let y = (rect.top + rect.bottom) / 2;
+        let mut actions = Vec::new();
+        for ev in [
+            vec![
+                UiEvent::PointerMoved { x, y },
+                UiEvent::Button {
+                    left: true,
+                    pressed: true,
+                },
+            ],
+            vec![UiEvent::Button {
+                left: true,
+                pressed: false,
+            }],
+            Vec::new(),
+            Vec::new(),
+        ] {
+            *now_ms += 34;
+            let out = fe.frame_with_fetch(
+                screen,
+                modal,
+                &FrameInput {
+                    now_ms: *now_ms,
+                    size: (800, 600),
+                    events: &ev,
+                    sound_busy: false,
+                    shift_held: false,
+                    ctrl_held: false,
+                },
+            );
+            actions.extend(out.actions);
+        }
+        actions
+    };
+
+    let mut now_ms = 0u64;
+    fe.frame_with_fetch(
+        &missing_screen,
+        None,
+        &FrameInput {
+            now_ms,
+            size: (800, 600),
+            events: &[],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        },
+    );
+    let find_actions = click(
+        &mut fe,
+        &mut now_ms,
+        &missing_screen,
+        None,
+        plugins_missing::SRSW,
+        plugins_missing::FIND,
+    );
+    assert!(
+        find_actions.contains(&Action::FindMissingPlugins),
+        "expected FIND click to emit FindMissingPlugins, got {find_actions:?}"
+    );
+
+    let confirm = PluginFetchModal::Confirm {
+        source: PluginFetchSource::NetLobby,
+        items: vec![PluginFetchConfirmItem {
+            plugin_name: "Missing Mod".to_owned(),
+            plugin_checksum: 0x1234_5678,
+            source_url: "https://tain.totalcodex.net/m.plug".to_owned(),
+            sha256: "a".repeat(64),
+            size_bytes: 1024,
+            archive_kind: mandrake_common::plugin_registry::ArchiveKind::Raw,
+            checksum_mismatch_warning: None,
+            target_filename: "Missing Mod.plug".to_owned(),
+        }],
+        unavailable: Vec::new(),
+        message: Text(b"Download Missing Mod?".to_vec()),
+    };
+    let menu = mandrake_session::MainMenu::default();
+    let main_screen = Screen::MainMenu(&menu);
+    fe.frame_with_fetch(
+        &main_screen,
+        Some(&confirm),
+        &FrameInput {
+            now_ms: now_ms + 34,
+            size: (800, 600),
+            events: &[],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        },
+    );
+    let yes_actions = click(
+        &mut fe,
+        &mut now_ms,
+        &main_screen,
+        Some(&confirm),
+        ms_screens::url_prompt::MEUD,
+        ms_screens::url_prompt::YES,
+    );
+    assert!(yes_actions.contains(&Action::ConfirmPluginFetch));
+
+    let no_actions = click(
+        &mut fe,
+        &mut now_ms,
+        &main_screen,
+        Some(&confirm),
+        ms_screens::url_prompt::MEUD,
+        ms_screens::url_prompt::NO,
+    );
+    assert!(no_actions.contains(&Action::CancelPluginFetch));
+
+    let downloading = PluginFetchModal::Downloading {
+        source: PluginFetchSource::NetLobby,
+        plugin_name: Text(b"Missing Mod".to_vec()),
+        done_bytes: 512,
+        total_bytes: 1024,
+        message: Text(b"Downloading...".to_vec()),
+    };
+    fe.frame_with_fetch(
+        &main_screen,
+        Some(&downloading),
+        &FrameInput {
+            now_ms: now_ms + 34,
+            size: (800, 600),
+            events: &[],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        },
+    );
+    let cancel_actions = click(
+        &mut fe,
+        &mut now_ms,
+        &main_screen,
+        Some(&downloading),
+        restoring::PRDB,
+        restoring::CANCEL,
+    );
+    assert!(cancel_actions.contains(&Action::CancelPluginFetch));
+
+    let notice = PluginFetchModal::Notice {
+        message: Text(b"Download failed".to_vec()),
+    };
+    fe.frame_with_fetch(
+        &main_screen,
+        Some(&notice),
+        &FrameInput {
+            now_ms: now_ms + 34,
+            size: (800, 600),
+            events: &[],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        },
+    );
+    let esc_out = fe.frame_with_fetch(
+        &main_screen,
+        Some(&notice),
+        &FrameInput {
+            now_ms: now_ms + 68,
+            size: (800, 600),
+            events: &[UiEvent::Key {
+                key: UiKey::Escape,
+                pressed: true,
+                repeat: false,
+                shift: false,
+                alt: false,
+            }],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        },
+    );
+    assert!(esc_out.actions.contains(&Action::DismissPluginFetchNotice));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

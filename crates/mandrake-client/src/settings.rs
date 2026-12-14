@@ -1483,6 +1483,26 @@ impl ProgressFile {
     }
 }
 
+pub fn plugin_registry_cache_path(conf: Option<&Path>, registry_url: &str) -> Option<PathBuf> {
+    let dir = conf
+        .and_then(mandrake_common::user_dirs::config_dir_from_conf_path)
+        .or_else(crate::user_dirs::config_dir)?;
+    let mut hasher = mandrake_common::report::Sha256::new();
+    hasher.update(registry_url.trim().as_bytes());
+    let key = mandrake_common::report::hex_encode(&hasher.finalize());
+    Some(
+        dir.join("cache")
+            .join(format!("plugin_registry_{}.json", &key[..16])),
+    )
+}
+
+pub fn plugin_registry_sidecar_path(conf: Option<&Path>) -> Option<PathBuf> {
+    let dir = conf
+        .and_then(mandrake_common::user_dirs::config_dir_from_conf_path)
+        .or_else(crate::user_dirs::config_dir)?;
+    Some(dir.join("plugin_registry.json"))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
