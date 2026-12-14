@@ -1,16 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use mandrake_m3_sim::scoring::{M3PlayerRuntime, M3TeamRuntime, M3TeamScoreSnapshot};
 use mandrake_m3_sim::{M3GameOutcomeKind, M3Sim, TeamCombatStats};
 use mandrake_net::metaserver::wire::{
-    DEFAULT_LOGIN_PORT, GAME_SCORE_TEAMS, GamePlayerTeamEntry, GamePlayerTeams, GameScorePacket,
-    GameScorePlayer, GameScoreTeam,
+    DEFAULT_LOGIN_PORT, GamePlayerTeamEntry, GamePlayerTeams, GameScorePacket, GameScorePlayer,
+    TeamResult,
 };
-use mandrake_net::player_data::PlayerData;
+use mandrake_net::player_data::{M3_PLAYER_VERSION, PlayerData};
 use mandrake_rec::m3::{M3PlayerInfo, M3RecordingHeader};
 use mandrake_session::Text;
 use mandrake_session::metaserver::{MetaserverConfig, MetaserverSettings};
-use mandrake_session::metaserver_scoring::resolve_player_metaserver_id;
+use mandrake_session::metaserver_scoring::{resolve_player_metaserver_id, score_metaserver_id};
 use mandrake_session::net::NetSettings;
 use mandrake_tag::TagArchive;
 
@@ -157,12 +157,11 @@ pub fn m3_game_score_from_parts(
     lobby_players: &[PlayerData],
     dropped_players: &[usize],
 ) -> GameScorePacket {
-    let coop_flag = u32::from((game_options & mandrake_common::game_options::COOPERATIVE) != 0);
+    let coop = game_options & mandrake_common::game_options::COOPERATIVE != 0;
     let mut packet = GameScorePacket {
         game_id,
         game_type: game_type.max(0) as u16,
-        options_or_flags: (game_options & 0xffff) as u16,
-        coop_flag,
+        game_version: u32::from(M3_PLAYER_VERSION),
         time_limit: time_limit as i32,
         elapsed_time: elapsed_tick as i32,
         host_player_id: if host_user_id > 0 {
@@ -175,88 +174,26 @@ pub fn m3_game_score_from_parts(
 
     let players = m3_score_players(runtime_players, header_players);
 
-    if !team_rankings.is_empty() {
-        let min_rank = team_rankings
+    let teams: Vec<(i16, i16, bool)> = if !team_rankings.is_empty() {
+        team_rankings
             .iter()
-            .filter(|tr| usize::try_from(tr.team).is_ok_and(|t| t < GAME_SCORE_TEAMS))
-            .map(|tr| tr.rank)
-            .min()
-            .unwrap_or(0);
-        let normalize_place = |rank: i16| {
-            if min_rank > 0 {
-                rank.saturating_sub(min_rank)
-            } else {
-                rank
-            }
-        };
-        let mut rank_counts: BTreeMap<i16, usize> = BTreeMap::new();
-        for tr in team_rankings {
-            if usize::try_from(tr.team).is_ok_and(|t| t < GAME_SCORE_TEAMS) {
-                *rank_counts.entry(normalize_place(tr.rank)).or_insert(0) += 1;
-            }
-        }
-        let mut team_count = 0u16;
-        for tr in team_rankings {
-            let Ok(team_idx) = usize::try_from(tr.team) else {
-                continue;
-            };
-            if team_idx >= GAME_SCORE_TEAMS {
-                continue;
-            }
-            let place = normalize_place(tr.rank);
-            let place_tie = i16::from(rank_counts.get(&place).copied().unwrap_or(0) > 1);
-            packet.teams[team_idx] = GameScoreTeam {
-                place,
-                place_tie,
-                spectators_or_valid: 1,
-                eliminated: u16::from(tr.eliminated),
-                team_score: tr.score,
-            };
-            team_count = team_count.saturating_add(1);
-        }
-        packet.team_count = team_count;
-    } else if coop_flag != 0 {
-        let victory = coop_victory.unwrap_or(false);
-        let mut seen_teams = BTreeSet::new();
-        for pl in &players {
-            if pl.is_observer || pl.is_computer {
-                continue;
-            }
-            if let Ok(team_idx) = usize::try_from(pl.team)
-                && team_idx < GAME_SCORE_TEAMS
-                && seen_teams.insert(team_idx)
-            {
-                packet.teams[team_idx] = GameScoreTeam {
-                    place: i16::from(!victory),
-                    place_tie: 0,
-                    spectators_or_valid: 1,
-                    eliminated: u16::from(!victory),
-                    team_score: i32::from(victory),
-                };
-            }
-        }
-        packet.team_count = seen_teams.len() as u16;
-    } else {
-        let mut occupied: Vec<&M3TeamRuntime> = occupied_teams
+            .map(|tr| (tr.team, tr.rank, tr.eliminated))
+            .collect()
+    } else if coop {
+        let lost = !coop_victory.unwrap_or(false);
+        let playing: BTreeSet<i16> = players
             .iter()
-            .filter(|t| {
-                t.occupied && usize::try_from(t.team).is_ok_and(|idx| idx < GAME_SCORE_TEAMS)
-            })
+            .filter(|pl| !pl.is_observer && !pl.is_computer)
+            .map(|pl| pl.team)
             .collect();
-        occupied.sort_by_key(|t| t.team);
-        let place_tie = i16::from(occupied.len() > 1);
-        for t in &occupied {
-            let team_idx = t.team as usize;
-            packet.teams[team_idx] = GameScoreTeam {
-                place: 0,
-                place_tie,
-                spectators_or_valid: 1,
-                eliminated: u16::from(t.eliminated),
-                team_score: t.score,
-            };
-        }
-        packet.team_count = occupied.len() as u16;
-    }
+        playing.into_iter().map(|team| (team, 0, lost)).collect()
+    } else {
+        occupied_teams
+            .iter()
+            .filter(|t| t.occupied)
+            .map(|t| (t.team, 0, t.eliminated))
+            .collect()
+    };
 
     let dropped_set: BTreeSet<usize> = dropped_players.iter().copied().collect();
     let mut score_players = Vec::new();
@@ -264,14 +201,6 @@ pub fn m3_game_score_from_parts(
         if pl.is_observer || pl.is_computer {
             continue;
         }
-        let metaserver_id = resolve_player_metaserver_id(pl.slot, pl.net_id, lobby_players);
-        let player_id = if metaserver_id > 0 {
-            metaserver_id as u32
-        } else if pl.net_id >= 0 {
-            pl.net_id as u32
-        } else {
-            0
-        };
         let stats = team_rankings
             .iter()
             .find(|tr| tr.team == pl.team)
@@ -284,17 +213,38 @@ pub fn m3_game_score_from_parts(
             .unwrap_or((0, 0, 0, 0));
         score_players.push(GameScorePlayer {
             team_index: pl.team,
-            dropped: u16::from(pl.dropped || dropped_set.contains(&pl.slot)),
-            player_id,
+            finished: u16::from(!(pl.dropped || dropped_set.contains(&pl.slot))),
+            time_played: elapsed_tick as i32,
             units_killed: stats.0.min(i32::MAX as u32) as i32,
             units_lost: stats.1.min(i32::MAX as u32) as i32,
             damage_given: stats.2.min(i32::MAX as u32) as i32,
             damage_taken: stats.3.min(i32::MAX as u32) as i32,
-            metaserver_id,
+            metaserver_id: score_metaserver_id(pl.slot, pl.net_id, lobby_players),
         });
     }
     packet.player_count = score_players.len() as u16;
     packet.players = score_players;
+    let captain_of = |team: i16| {
+        let slot = occupied_teams
+            .iter()
+            .find(|t| t.team == team)?
+            .captain_player;
+        let pl = players.iter().find(|p| i16::try_from(p.slot) == Ok(slot))?;
+        Some(score_metaserver_id(pl.slot, pl.net_id, lobby_players))
+    };
+    let results = teams
+        .into_iter()
+        .map(|(team, rank, eliminated)| TeamResult {
+            team,
+            rank,
+            eliminated,
+            captain: captain_of(team),
+        })
+        .collect();
+    packet.set_teams(results);
+    if coop && coop_victory != Some(true) {
+        packet.set_coop_loss();
+    }
     packet
 }
 
@@ -541,17 +491,18 @@ mod tests {
         assert_eq!(score.host_player_id, 101);
         assert_eq!(score.team_count, 2);
         assert_eq!(score.teams[0].place, 0);
-        assert_eq!(score.teams[0].place_tie, 0);
+        assert_eq!(score.teams[0].captain_index, 0);
+        assert!(!score.is_tied(0));
         assert_eq!(score.teams[0].eliminated, 0);
-        assert_eq!(score.teams[0].team_score, 500);
         assert_eq!(score.teams[1].place, 1);
+        assert_eq!(score.teams[1].captain_index, 1);
         assert_eq!(score.teams[1].eliminated, 1);
         assert_eq!(score.player_count, 2);
-        assert_eq!(score.players[0].player_id, 101);
-        assert_eq!(score.players[0].dropped, 0);
+        assert_eq!(score.players[0].metaserver_id, 101);
+        assert_eq!(score.players[0].finished, 1);
         assert_eq!(score.players[0].units_killed, 12);
-        assert_eq!(score.players[1].player_id, 202);
-        assert_eq!(score.players[1].dropped, 1);
+        assert_eq!(score.players[1].metaserver_id, 202);
+        assert_eq!(score.players[1].finished, 0);
         assert_eq!(score.players[1].units_lost, 12);
 
         let coop = m3_game_score_from_parts(
@@ -570,10 +521,8 @@ mod tests {
             &lobby,
             &[],
         );
-        assert_eq!(coop.coop_flag, 1);
         assert_eq!(coop.team_count, 1);
         assert_eq!(coop.teams[0].place, 0);
         assert_eq!(coop.teams[0].eliminated, 0);
-        assert_eq!(coop.teams[0].team_score, 1);
     }
 }

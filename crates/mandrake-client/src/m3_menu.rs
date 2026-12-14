@@ -607,13 +607,19 @@ impl M3Menus {
                     | MetaserverRequest::SendRecordingHeader(_)
                     | MetaserverRequest::SendRecordingCommand(_)
                     | MetaserverRequest::SendRecordingEnd { .. } => {}
-                    MetaserverRequest::SendStartGame { game_id } => {
+                    MetaserverRequest::SendStartGame {
+                        game_id,
+                        time_limit_secs,
+                    } => {
                         if game_id != 0 {
                             self.active_metaserver_game_id = game_id;
                         }
                         let _ = self
                             .metaserver
-                            .send_request(MetaserverRequest::SendStartGame { game_id });
+                            .send_request(MetaserverRequest::SendStartGame {
+                                game_id,
+                                time_limit_secs,
+                            });
                     }
                     MetaserverRequest::SendGamePlayerList {
                         game_id,

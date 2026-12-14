@@ -250,7 +250,6 @@ fn make_game_entry(
             host_ip: u32::from_be_bytes(host_ip),
             port,
             verb: verb_code,
-            scoring: 1,
             seconds_remaining: 600,
             game_data_length: raw_data.len() as u16,
             ..GameAuxData::default()
@@ -912,7 +911,10 @@ fn m3_host_lobby_start_end_postgame_and_return_to_room() {
         game_id: 500,
         player_ids: vec![101, 202],
     }));
-    assert!(mreqs.contains(&MetaserverRequest::SendStartGame { game_id: 500 }));
+    assert!(mreqs.iter().any(|r| matches!(
+        r,
+        MetaserverRequest::SendStartGame { game_id: 500, time_limit_secs } if *time_limit_secs > 0
+    )));
     assert!(mreqs.iter().any(|r| matches!(
         r,
         MetaserverRequest::SyncGameUpdate { blob, .. } if blob.flags & GAME_FLAG_IN_PROGRESS != 0

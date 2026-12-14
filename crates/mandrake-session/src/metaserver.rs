@@ -32,9 +32,10 @@ pub const ROOM_TYPE_TOURNAMENT: i16 = 2;
 
 pub const ROOM_FLAG_LOCKED: u16 = 0x0004;
 
-pub const GAME_FLAG_IN_PROGRESS: u16 = 0x0001;
-pub const GAME_FLAG_CLOSED: u16 = 0x0004;
-pub const GAME_FLAG_MIDGAME_ALLOWED: u16 = 0x0008;
+pub use mandrake_net::game_description::{
+    FLAG_CLOSED as GAME_FLAG_CLOSED, FLAG_IN_PROGRESS as GAME_FLAG_IN_PROGRESS,
+    FLAG_MIDGAME_ALLOWED as GAME_FLAG_MIDGAME_ALLOWED,
+};
 
 const ROOM_CHAT_CAPACITY: usize = 512;
 const DISCONNECTED_NOTICE: &[u8] = b"Connection to metaserver lost.";
@@ -783,6 +784,7 @@ pub enum MetaserverRequest {
     SendGamePlayerTeams(GamePlayerTeams),
     SendStartGame {
         game_id: u32,
+        time_limit_secs: i32,
     },
     SendGameScore(Box<GameScorePacket>),
     SetRecordingStream(bool),
@@ -888,9 +890,13 @@ impl std::fmt::Debug for MetaserverRequest {
             Self::SendGamePlayerTeams(teams) => {
                 f.debug_tuple("SendGamePlayerTeams").field(teams).finish()
             }
-            Self::SendStartGame { game_id } => f
+            Self::SendStartGame {
+                game_id,
+                time_limit_secs,
+            } => f
                 .debug_struct("SendStartGame")
                 .field("game_id", game_id)
+                .field("time_limit_secs", time_limit_secs)
                 .finish(),
             Self::SendGameScore(score) => f.debug_tuple("SendGameScore").field(score).finish(),
             Self::SetRecordingStream(enabled) => {
@@ -1701,6 +1707,7 @@ impl MetaserverSession {
             });
             self.requests.push(MetaserverRequest::SendStartGame {
                 game_id: ctx.game_id,
+                time_limit_secs: description.time_limit_secs(),
             });
             if ctx.recording_stream_allowed && !ctx.recording_stream_active {
                 ctx.recording_stream_active = true;
@@ -2822,7 +2829,7 @@ impl MetaserverSession {
                         host_ip: entry.aux.host_ip,
                         host_address,
                         port: entry.aux.port,
-                        scoring: entry.aux.scoring,
+                        scoring: description.parameters.game_type as u8,
                         seconds_remaining: entry.aux.seconds_remaining,
                         room_id,
                         has_password: description.flags & FLAG_PASSWORD != 0,
@@ -3090,5 +3097,59 @@ mod debug_redaction_tests {
             },
         };
         assert_redacted(&format!("{connect_req:?}"), secret_bytes, secret);
+    }
+}
+
+#[cfg(test)]
+mod game_flag_tests {
+    use super::*;
+
+    /// The flags word is what original Myth II hosts send: 0x21 is a game in progress that can
+    /// still be joined.
+    #[test]
+    fn listings_read_the_original_games_flags() {
+        for (flags, in_progress, midgame, closed, password) in [
+            (0x00, false, false, false, false),
+            (0x21, true, true, false, false),
+            (0x01, true, false, false, false),
+            (0x11, true, false, true, false),
+            (0x02, false, false, false, true),
+        ] {
+            let mut description =
+                crate::net::host_description(&Text(b"Game".to_vec()), &Text::default(), 0);
+            description.flags = flags;
+            let blob = MetaserverGameBlob::from_game_description_for_kind(
+                &description,
+                1,
+                GameKind::Myth2,
+            );
+            let mut entry = GameListEntry {
+                aux: mandrake_net::metaserver::wire::GameAuxData::default(),
+                raw_data: blob.to_bytes(),
+            };
+            entry.aux.game_id = 7;
+
+            let mut session = MetaserverSession::new(MetaserverConfig::default());
+            session.apply_game_list(
+                &[entry],
+                GameKind::Myth2,
+                &[],
+                0,
+                DataChecksums::default(),
+                &[],
+                None,
+            );
+            let game = session.room.game(7).expect("listed");
+            assert_eq!(
+                (
+                    game.in_progress,
+                    game.allows_midgame,
+                    game.is_closed,
+                    game.has_password
+                ),
+                (in_progress, midgame, closed, password),
+                "flags {flags:#x}"
+            );
+        }
     }
 }

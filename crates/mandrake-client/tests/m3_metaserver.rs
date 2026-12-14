@@ -1102,7 +1102,6 @@ fn handle_m3_room(
                             host_ip: u32::from_be_bytes([127, 0, 0, 1]),
                             port,
                             verb: verb::ADD as u8,
-                            scoring: 1,
                             game_data_length: game_data.len() as u16,
                             seconds_remaining: 1800,
                             ..GameAuxData::default()
@@ -1455,8 +1454,8 @@ fn m3_wire_identity_game_blob_teams_and_score_verified_on_loopback() {
         if !cap.player_teams.is_empty() && !cap.scores.is_empty() {
             assert_eq!(cap.player_teams[0].teams.len(), 2);
             assert_eq!(cap.scores[0].player_count, 2);
-            assert_eq!(cap.scores[0].players[0].player_id, 101);
-            assert_eq!(cap.scores[0].players[1].player_id, 202);
+            assert_eq!(cap.scores[0].players[0].metaserver_id, 101);
+            assert_eq!(cap.scores[0].players[1].metaserver_id, 202);
             assert_eq!(cap.scores[0].teams[0].place, 0);
             assert_eq!(cap.scores[0].teams[1].place, 1);
             break;

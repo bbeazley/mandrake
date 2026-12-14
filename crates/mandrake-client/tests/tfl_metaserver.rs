@@ -55,7 +55,7 @@ struct TflLoopbackCaptured {
     game_removed: bool,
     player_lists: Vec<(u32, Vec<u32>)>,
     player_teams: Vec<GamePlayerTeams>,
-    started_games: Vec<u32>,
+    start_time_limits: Vec<i32>,
     scores: Vec<GameScorePacket>,
     recording_packets: usize,
     logged_out: bool,
@@ -436,7 +436,6 @@ fn handle_room_conn(
                             host_ip: u32::from_be_bytes([127, 0, 0, 1]),
                             port,
                             verb: verb::ADD as u8,
-                            scoring: 1,
                             game_data_length: game_data.len() as u16,
                             seconds_remaining: 1800,
                             ..GameAuxData::default()
@@ -465,8 +464,14 @@ fn handle_room_conn(
                 MetaserverPacket::GamePlayerTeams(teams) => {
                     captured.lock().unwrap().player_teams.push(teams);
                 }
-                MetaserverPacket::StartGame { game_id, .. } => {
-                    captured.lock().unwrap().started_games.push(game_id);
+                MetaserverPacket::StartGame {
+                    time_limit_secs, ..
+                } => {
+                    captured
+                        .lock()
+                        .unwrap()
+                        .start_time_limits
+                        .push(time_limit_secs);
                 }
                 MetaserverPacket::GameScore(score) => {
                     captured.lock().unwrap().scores.push(*score);
@@ -669,11 +674,17 @@ fn tfl_session_end_to_end_metaserver_login_room_chat_host_join_score_and_return(
                 | MetaserverRequest::ConfigureGameTransport { .. }
                 | MetaserverRequest::OpenUrl(_)
                 | MetaserverRequest::HostProxyConnect(_) => {}
-                MetaserverRequest::SendStartGame { game_id } => {
+                MetaserverRequest::SendStartGame {
+                    game_id,
+                    time_limit_secs,
+                } => {
                     if game_id != 0 {
                         *active_game_id = game_id;
                     }
-                    let _ = conn.send_request(MetaserverRequest::SendStartGame { game_id });
+                    let _ = conn.send_request(MetaserverRequest::SendStartGame {
+                        game_id,
+                        time_limit_secs,
+                    });
                 }
                 MetaserverRequest::SendGamePlayerList {
                     game_id,
@@ -940,7 +951,6 @@ fn tfl_session_end_to_end_metaserver_login_room_chat_host_join_score_and_return(
     session.metaserver_event(MetaserverSessionEvent::GamePlayerTeamsReady(teams));
     let score = tfl_game_score_from_parts(
         700,
-        0,
         0,
         18_000,
         3000,

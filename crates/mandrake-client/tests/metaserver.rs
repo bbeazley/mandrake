@@ -47,7 +47,7 @@ struct LoopbackCaptured {
     reset_scoring: bool,
     player_lists: Vec<(u32, Vec<u32>)>,
     player_teams: Vec<GamePlayerTeams>,
-    started_games: Vec<u32>,
+    start_time_limits: Vec<i32>,
     scores: Vec<GameScorePacket>,
     recording_header: Vec<u8>,
     recording_commands: Vec<u8>,
@@ -434,7 +434,6 @@ fn handle_room_conn(
                 host_ip: u32::from_be_bytes([127, 0, 0, 1]),
                 port: 3453,
                 verb: verb::ADD as u8,
-                scoring: 1,
                 game_data_length: sample_raw.len() as u16,
                 seconds_remaining: 900,
                 ..GameAuxData::default()
@@ -499,7 +498,6 @@ fn handle_room_conn(
                                 host_ip: u32::from_be_bytes([127, 0, 0, 1]),
                                 port,
                                 verb: verb::ADD as u8,
-                                scoring: 1,
                                 game_data_length: game_data.len() as u16,
                                 seconds_remaining: 900,
                                 ..GameAuxData::default()
@@ -528,8 +526,14 @@ fn handle_room_conn(
                 MetaserverPacket::GamePlayerTeams(teams) => {
                     captured.lock().unwrap().player_teams.push(teams);
                 }
-                MetaserverPacket::StartGame { game_id, .. } => {
-                    captured.lock().unwrap().started_games.push(game_id);
+                MetaserverPacket::StartGame {
+                    time_limit_secs, ..
+                } => {
+                    captured
+                        .lock()
+                        .unwrap()
+                        .start_time_limits
+                        .push(time_limit_secs);
                 }
                 MetaserverPacket::GameScore(score) => {
                     captured.lock().unwrap().scores.push(*score);
@@ -858,7 +862,10 @@ fn native_tcp_metaserver_connection_lifecycle_scoring_and_recording_stream() {
         game_id: 500,
         player_ids: vec![101, 202],
     });
-    conn.send_request(MetaserverRequest::SendStartGame { game_id: 500 });
+    conn.send_request(MetaserverRequest::SendStartGame {
+        game_id: 500,
+        time_limit_secs: 900,
+    });
 
     let mut sim = Simulation::new(0x1234);
     sim.current_tick = 1800;
@@ -958,17 +965,18 @@ fn native_tcp_metaserver_connection_lifecycle_scoring_and_recording_stream() {
     assert_eq!(score_pkt.host_player_id, 101);
     assert_eq!(score_pkt.team_count, 2);
     assert_eq!(score_pkt.teams[0].place, 0);
-    assert_eq!(score_pkt.teams[0].place_tie, 0);
+    assert_eq!(score_pkt.teams[0].captain_index, 0);
+    assert!(!score_pkt.is_tied(0));
     assert_eq!(score_pkt.teams[0].eliminated, 0);
-    assert_eq!(score_pkt.teams[0].team_score, 12);
     assert_eq!(score_pkt.teams[1].place, 1);
+    assert_eq!(score_pkt.teams[1].captain_index, 1);
     assert_eq!(score_pkt.teams[1].eliminated, 1);
     assert_eq!(score_pkt.player_count, 2);
     assert_eq!(score_pkt.players[0].metaserver_id, 101);
-    assert_eq!(score_pkt.players[0].dropped, 0);
+    assert_eq!(score_pkt.players[0].finished, 1);
     assert_eq!(score_pkt.players[0].units_killed, 15);
     assert_eq!(score_pkt.players[1].metaserver_id, 202);
-    assert_eq!(score_pkt.players[1].dropped, 1);
+    assert_eq!(score_pkt.players[1].finished, 0);
     assert_eq!(score_pkt.players[1].units_lost, 15);
 
     conn.send_request(MetaserverRequest::SendGamePlayerTeams(teams_pkt));
@@ -1039,7 +1047,7 @@ fn native_tcp_metaserver_connection_lifecycle_scoring_and_recording_stream() {
     assert!(cap.reset_scoring);
     assert!(cap.game_removed);
     assert_eq!(cap.player_lists, vec![(500, vec![101, 202])]);
-    assert_eq!(cap.started_games, vec![500]);
+    assert_eq!(cap.start_time_limits, vec![900]);
     assert_eq!(cap.player_teams.len(), 1);
     assert_eq!(cap.scores.len(), 1);
     assert_eq!(cap.recording_final_tick, Some(300));

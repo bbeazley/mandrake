@@ -563,13 +563,13 @@ impl MetaserverClient {
         true
     }
 
-    pub fn send_start_game(&mut self, game_id: u32, now_ms: u64) -> bool {
+    pub fn send_start_game(&mut self, time_limit_secs: i32, now_ms: u64) -> bool {
         if !self.is_in_room() {
             return false;
         }
         self.queue_packet(
             &MetaserverPacket::StartGame {
-                game_id,
+                time_limit_secs,
                 unused: [0; 8],
             },
             now_ms,
@@ -724,18 +724,18 @@ impl MetaserverClient {
                 }
             }
             MetaserverPacket::PasswordChallenge { auth_type, salt } => {
-                if !self.config.guest {
-                    match AuthType::from_u16(auth_type) {
-                        Ok(kind) => {
-                            let response =
-                                password_challenge_response(&self.config.password, &salt, kind);
-                            self.queue_packet(
-                                &MetaserverPacket::PasswordResponse(response),
-                                now_ms,
-                            );
-                        }
-                        Err(e) => events.push(MetaserverEvent::ProtocolError(e.into())),
+                // A metaserver may challenge guests too; they answer with no password.
+                let password: &[u8] = if self.config.guest {
+                    b""
+                } else {
+                    &self.config.password
+                };
+                match AuthType::from_u16(auth_type) {
+                    Ok(kind) => {
+                        let response = password_challenge_response(password, &salt, kind);
+                        self.queue_packet(&MetaserverPacket::PasswordResponse(response), now_ms);
                     }
+                    Err(e) => events.push(MetaserverEvent::ProtocolError(e.into())),
                 }
             }
             MetaserverPacket::VersionCheckRequest => {

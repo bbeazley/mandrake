@@ -1149,7 +1149,16 @@ impl Session {
                     .networking
                     .as_ref()
                     .map_or(0, |n| n.foundation_checksum);
-                host_description(name, password, foundation)
+                let mut description = host_description(name, password, foundation);
+                let (mapsets, _) = self.build_options_mapsets();
+                if let Some(map) = mapsets
+                    .iter()
+                    .flat_map(|m| &m.maps)
+                    .find(|m| m.mesh.0 == description.parameters.mesh)
+                {
+                    description.map_name = map.name.0.clone();
+                }
+                description
             }
             GameKind::Tfl => tfl_host_description(name, password, self.tfl_data),
             GameKind::Myth3 => {
