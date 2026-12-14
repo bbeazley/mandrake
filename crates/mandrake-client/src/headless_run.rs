@@ -716,6 +716,11 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
     }
     let headless_console = args.console_open.then(|| {
         let mut c = crate::dev_console::DevConsole::new();
+        crate::app::dev_console_host::sync_ao_cvars(&mut c.registry, view.ao_config());
+        c.registry.sync_initial(
+            "audio.hrtf",
+            crate::dev_console::CvarValue::Bool(args.hrtf_enabled()),
+        );
         c.open();
         c.log(
             crate::dev_console::ConsoleSeverity::Echo,

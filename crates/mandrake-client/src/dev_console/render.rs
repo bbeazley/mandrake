@@ -5,20 +5,27 @@ use mandrake_tag::font::{
     text_flags,
 };
 
-use super::{ConsoleEntry, ConsoleSeverity, DevConsole};
+use super::{ConsoleEntry, ConsoleSeverity, CvarValue, DevConsole};
 
-const BG_PANEL: [u8; 3] = [12, 14, 19];
-const BG_HEADER: [u8; 3] = [20, 23, 30];
-const BG_PROMPT: [u8; 3] = [24, 28, 36];
-const BORDER_TINT: [u8; 3] = [146, 122, 76];
-const DIVIDER_TINT: [u8; 3] = [84, 78, 64];
-const CURSOR_TINT: [u8; 3] = [248, 214, 120];
+const BG_PANEL: [u8; 3] = [14, 17, 22];
+const BG_PANEL_ALPHA: u8 = 240;
+const BORDER_TINT: [u8; 3] = [112, 134, 162];
+const BORDER_ALPHA: u8 = 230;
+const DIVIDER_TINT: [u8; 3] = [56, 64, 78];
+const DIVIDER_ALPHA: u8 = 240;
+const CURSOR_TINT: [u8; 3] = [245, 248, 252];
+const CURSOR_ALPHA: u8 = 245;
 
-const HEADER_H: i32 = 22;
+const OUTER_MARGIN_X: i32 = 10;
+const OUTER_MARGIN_Y: i32 = 8;
 const PROMPT_H: i32 = 24;
-const PAD_X: i32 = 10;
-const PAD_Y: i32 = 6;
+const FOOTER_H: i32 = 22;
+const PAD_X: i32 = 12;
+const PAD_Y: i32 = 8;
+const PROMPT_GAP: i32 = 6;
 const PROMPT_PREFIX: &str = "> ";
+const FOOTER_HINT_FULL: &str = "? help  -  Tab complete  -  F8 / Esc close";
+const FOOTER_HINT_COMPACT: &str = "? help  -  Esc close";
 
 const fn rgb8(r: u8, g: u8, b: u8) -> RgbColor {
     [
@@ -28,14 +35,15 @@ const fn rgb8(r: u8, g: u8, b: u8) -> RgbColor {
     ]
 }
 
-const TEXT_HEADER: RgbColor = rgb8(245, 212, 124);
-const TEXT_HINT: RgbColor = rgb8(170, 166, 154);
-const TEXT_INFO: RgbColor = rgb8(232, 226, 210);
-const TEXT_ECHO: RgbColor = rgb8(216, 196, 142);
-const TEXT_WARN: RgbColor = rgb8(246, 200, 108);
-const TEXT_ERROR: RgbColor = rgb8(244, 134, 124);
-const TEXT_SUCCESS: RgbColor = rgb8(168, 226, 152);
-const TEXT_PROMPT: RgbColor = rgb8(248, 244, 230);
+const TEXT_INFO: RgbColor = rgb8(226, 232, 240);
+const TEXT_ECHO: RgbColor = rgb8(214, 158, 247);
+const TEXT_WARN: RgbColor = rgb8(244, 198, 108);
+const TEXT_ERROR: RgbColor = rgb8(244, 132, 132);
+const TEXT_SUCCESS: RgbColor = rgb8(134, 226, 168);
+const TEXT_PROMPT_PREFIX: RgbColor = rgb8(206, 152, 246);
+const TEXT_PROMPT: RgbColor = rgb8(242, 245, 250);
+const TEXT_FOOTER_HINT: RgbColor = rgb8(138, 148, 164);
+const TEXT_FOOTER_STATUS: RgbColor = rgb8(148, 194, 232);
 
 fn severity_color(severity: ConsoleSeverity) -> RgbColor {
     match severity {
@@ -48,12 +56,27 @@ fn severity_color(severity: ConsoleSeverity) -> RgbColor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConsoleStatus<'a> {
+    pub game: &'static str,
+    pub map_id: &'a str,
+}
+
+impl<'a> ConsoleStatus<'a> {
+    pub const fn new(game: &'static str, map_id: &'a str) -> Self {
+        Self { game, map_id }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsoleLayout {
+    pub panel_x: i32,
+    pub panel_y: i32,
     pub panel_w: i32,
     pub panel_h: i32,
-    pub header_h: i32,
     pub prompt_y: i32,
     pub prompt_h: i32,
+    pub footer_y: i32,
+    pub footer_h: i32,
     pub log_top: i32,
     pub log_bottom: i32,
     pub line_h: i32,
@@ -61,24 +84,45 @@ pub struct ConsoleLayout {
 }
 
 impl ConsoleLayout {
-    pub fn compute(viewport_w: i32, viewport_h: i32, font_pitch: i32) -> Self {
-        let panel_w = viewport_w.max(1);
-        let max_h = (viewport_h - 24).max(100).min(viewport_h.max(1));
+    pub fn compute(viewport_w: i32, viewport_h: i32, font_pitch: i32, top_bar_height: i32) -> Self {
+        let vw = viewport_w.max(1);
+        let vh = viewport_h.max(1);
+        let panel_x = OUTER_MARGIN_X.min((vw - 1) / 2);
+        let panel_w = (vw - panel_x * 2).max(1);
+
+        let min_usable_h = 100.min(vh);
+        let raw_top = top_bar_height.max(0) + OUTER_MARGIN_Y;
+        let panel_y = raw_top.min((vh - min_usable_h).max(0));
+        let max_h = (vh - panel_y - OUTER_MARGIN_Y)
+            .max(min_usable_h)
+            .min(vh - panel_y)
+            .max(1);
         let min_h = 160.min(max_h);
-        let panel_h = (viewport_h * 45 / 100).clamp(min_h, max_h);
-        let header_h = HEADER_H.min(panel_h / 4);
-        let prompt_h = PROMPT_H.min(panel_h / 4);
-        let prompt_y = (panel_h - prompt_h - 2).max(header_h);
-        let log_top = header_h + PAD_Y;
-        let log_bottom = (prompt_y - PAD_Y).max(log_top);
+        let panel_h = (vh * 45 / 100).clamp(min_h, max_h);
+
+        let footer_h = FOOTER_H
+            .min((panel_h / 5).max(14))
+            .min((panel_h - 2).max(1));
+        let footer_y = (panel_h - 1 - footer_h).max(1);
+        let prompt_h = PROMPT_H
+            .min((panel_h / 4).max(14))
+            .min((footer_y - 2).max(1));
+        let prompt_y = (footer_y - 1 - prompt_h).max(2);
+
+        let log_top = (1 + PAD_Y).min(prompt_y - 1);
+        let log_bottom = (prompt_y - 1 - PROMPT_GAP).max(log_top);
         let line_h = font_pitch.clamp(14, 22);
         let visible_rows = ((log_bottom - log_top) / line_h).max(1) as usize;
+
         Self {
+            panel_x,
+            panel_y,
             panel_w,
             panel_h,
-            header_h,
             prompt_y,
             prompt_h,
+            footer_y,
+            footer_h,
             log_top,
             log_bottom,
             line_h,
@@ -87,10 +131,13 @@ impl ConsoleLayout {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct CachedKey {
     viewport: (i32, i32),
+    top_bar_height: i32,
     revision: u64,
+    game: &'static str,
+    map_id: String,
 }
 
 #[derive(Default)]
@@ -115,7 +162,9 @@ impl DevConsoleRenderer {
         queue: &wgpu::Queue,
         viewport_w: i32,
         viewport_h: i32,
+        top_bar_height: i32,
         console: &DevConsole,
+        status: ConsoleStatus<'_>,
         font: Option<&FontFamily>,
         locale: Option<&TextLocale>,
     ) {
@@ -126,20 +175,31 @@ impl DevConsoleRenderer {
             self.white = Some(renderer.create_image(device, queue, 1, 1, &[0xff; 4]));
         }
         let pitch = font.map_or(16, |f| f.font(STYLE_PLAIN).line_pitch().max(14));
-        let layout = ConsoleLayout::compute(viewport_w, viewport_h, pitch);
+        let layout = ConsoleLayout::compute(viewport_w, viewport_h, pitch, top_bar_height);
         self.layout = Some(layout);
 
-        let key = CachedKey {
-            viewport: (viewport_w, viewport_h),
-            revision: console.revision(),
-        };
-        if self.cached_key == Some(key) {
+        let cache_hit = self.cached_key.as_ref().is_some_and(|k| {
+            k.viewport == (viewport_w, viewport_h)
+                && k.top_bar_height == top_bar_height
+                && k.revision == console.revision()
+                && k.game == status.game
+                && k.map_id == status.map_id
+        });
+        if cache_hit {
             return;
         }
 
+        let new_key = CachedKey {
+            viewport: (viewport_w, viewport_h),
+            top_bar_height,
+            revision: console.revision(),
+            game: status.game,
+            map_id: status.map_id.to_owned(),
+        };
+
         let Some(font) = font else {
             self.text_image = None;
-            self.cached_key = Some(key);
+            self.cached_key = Some(new_key);
             self.cursor_x = PAD_X + 12;
             return;
         };
@@ -147,7 +207,7 @@ impl DevConsoleRenderer {
         let default_locale = TextLocale::from_stli_bytes(&[]);
         let locale = locale.unwrap_or(&default_locale);
 
-        let (bmp, cursor_x) = rasterize_console(&layout, console, font, locale);
+        let (bmp, cursor_x) = rasterize_console(&layout, console, status, font, locale);
         let img = renderer.create_image(
             device,
             queue,
@@ -157,7 +217,7 @@ impl DevConsoleRenderer {
         );
         self.text_image = Some(img);
         self.cursor_x = cursor_x;
-        self.cached_key = Some(key);
+        self.cached_key = Some(new_key);
     }
 
     pub fn draws<'a>(&'a self, console: &DevConsole, cursor_visible: bool) -> Vec<OverlayDraw<'a>> {
@@ -169,66 +229,86 @@ impl DevConsoleRenderer {
         };
 
         let layer = OverlayLayer::Dialog;
+        let (px, py, pw, ph) = (
+            layout.panel_x,
+            layout.panel_y,
+            layout.panel_w,
+            layout.panel_h,
+        );
+        let inner_w = (pw - 2).max(1);
+        let inner_h = (ph - 2).max(1);
         let mut draws = Vec::with_capacity(10);
 
         draws.push(OverlayDraw::fill(
             layer,
             white,
-            [0, 0, layout.panel_w, layout.panel_h],
+            [px + 1, py + 1, inner_w, inner_h],
             BG_PANEL,
-            228,
+            BG_PANEL_ALPHA,
         ));
+        // 1px outer frame with 1px corner inset so corner pixels never double-blend.
         draws.push(OverlayDraw::fill(
             layer,
             white,
-            [0, 0, layout.panel_w, layout.header_h],
-            BG_HEADER,
-            238,
-        ));
-        draws.push(OverlayDraw::fill(
-            layer,
-            white,
-            [0, layout.header_h, layout.panel_w, 1],
-            DIVIDER_TINT,
-            200,
-        ));
-        draws.push(OverlayDraw::fill(
-            layer,
-            white,
-            [0, layout.prompt_y, layout.panel_w, layout.prompt_h],
-            BG_PROMPT,
-            240,
-        ));
-        draws.push(OverlayDraw::fill(
-            layer,
-            white,
-            [0, layout.prompt_y, layout.panel_w, 1],
-            DIVIDER_TINT,
-            200,
-        ));
-        draws.push(OverlayDraw::fill(
-            layer,
-            white,
-            [0, layout.panel_h - 2, layout.panel_w, 2],
+            [px + 1, py, inner_w, 1],
             BORDER_TINT,
-            235,
+            BORDER_ALPHA,
+        ));
+        draws.push(OverlayDraw::fill(
+            layer,
+            white,
+            [px + 1, py + ph - 1, inner_w, 1],
+            BORDER_TINT,
+            BORDER_ALPHA,
+        ));
+        draws.push(OverlayDraw::fill(
+            layer,
+            white,
+            [px, py + 1, 1, inner_h],
+            BORDER_TINT,
+            BORDER_ALPHA,
+        ));
+        draws.push(OverlayDraw::fill(
+            layer,
+            white,
+            [px + pw - 1, py + 1, 1, inner_h],
+            BORDER_TINT,
+            BORDER_ALPHA,
+        ));
+
+        draws.push(OverlayDraw::fill(
+            layer,
+            white,
+            [px + 1, py + layout.prompt_y - 1, inner_w, 1],
+            DIVIDER_TINT,
+            DIVIDER_ALPHA,
+        ));
+        draws.push(OverlayDraw::fill(
+            layer,
+            white,
+            [px + 1, py + layout.prompt_y + layout.prompt_h, inner_w, 1],
+            DIVIDER_TINT,
+            DIVIDER_ALPHA,
         ));
 
         if let Some(text_img) = self.text_image.as_ref() {
-            draws.push(OverlayDraw::at(layer, text_img, 0, 0, 255));
+            draws.push(OverlayDraw::at(layer, text_img, px, py, 255));
         }
 
         if cursor_visible {
-            let cx = self
-                .cursor_x
-                .clamp(PAD_X, (layout.panel_w - PAD_X - 2).max(PAD_X));
-            let cy = layout.prompt_y + (layout.prompt_h - 14).max(2) / 2;
+            let cursor_w = (layout.line_h / 2).clamp(7, 9);
+            let cursor_h = (layout.line_h - 2).clamp(8, (layout.prompt_h - 4).max(8));
+            let cx = px
+                + self
+                    .cursor_x
+                    .clamp(PAD_X, (pw - PAD_X - cursor_w).max(PAD_X));
+            let cy = py + layout.prompt_y + (layout.prompt_h - cursor_h) / 2;
             draws.push(OverlayDraw::fill(
                 layer,
                 white,
-                [cx, cy, 2, 14.min(layout.prompt_h - 2).max(4)],
+                [cx, cy, cursor_w, cursor_h],
                 CURSOR_TINT,
-                245,
+                CURSOR_ALPHA,
             ));
         }
 
@@ -236,9 +316,42 @@ impl DevConsoleRenderer {
     }
 }
 
+pub(super) fn format_footer_status(status: ConsoleStatus<'_>, console: &DevConsole) -> String {
+    let ao = console
+        .registry
+        .value("render.ao")
+        .and_then(CvarValue::as_str)
+        .unwrap_or("low");
+    let hrtf = if console
+        .registry
+        .value("audio.hrtf")
+        .and_then(CvarValue::as_bool)
+        .unwrap_or(false)
+    {
+        "on"
+    } else {
+        "off"
+    };
+
+    let mut parts: Vec<String> = Vec::with_capacity(5);
+    if console.scroll_offset() > 0 {
+        parts.push(format!("[scroll +{}]", console.scroll_offset()));
+    }
+    if !status.game.is_empty() {
+        parts.push(status.game.to_owned());
+    }
+    if !status.map_id.is_empty() {
+        parts.push(status.map_id.to_owned());
+    }
+    parts.push(format!("ao:{ao}"));
+    parts.push(format!("hrtf:{hrtf}"));
+    parts.join("  -  ")
+}
+
 fn rasterize_console(
     layout: &ConsoleLayout,
     console: &DevConsole,
+    status: ConsoleStatus<'_>,
     font: &FontFamily,
     locale: &TextLocale,
 ) -> (Bitmap32, i32) {
@@ -249,42 +362,7 @@ fn rasterize_console(
     let left_mid = text_flags::MIDDLE | text_flags::SHADOW;
     let right_mid = text_flags::RIGHT | text_flags::MIDDLE | text_flags::SHADOW;
     let content_w = (w - PAD_X * 2).max(16);
-
-    draw_line(
-        &mut bmp,
-        PAD_X,
-        0,
-        content_w,
-        layout.header_h,
-        "Mandrake Console",
-        font,
-        TEXT_HEADER,
-        left_mid,
-        locale,
-    );
-
-    let hint = if console.scroll_offset() > 0 {
-        format!(
-            "[scroll +{}]  F8 / Esc to close | Tab to complete",
-            console.scroll_offset()
-        )
-    } else {
-        "F8 / Esc to close | Tab to complete".to_owned()
-    };
-    if w >= 360 {
-        draw_line(
-            &mut bmp,
-            PAD_X,
-            0,
-            content_w,
-            layout.header_h,
-            &hint,
-            font,
-            TEXT_HINT,
-            right_mid,
-            locale,
-        );
-    }
+    let margin = font.base.margin();
 
     let entries = console.visible_entries(layout.visible_rows);
     let start_y = layout.log_bottom - (entries.len() as i32 * layout.line_h);
@@ -307,15 +385,29 @@ fn rasterize_console(
         );
     }
 
-    let prompt_text = format!("{PROMPT_PREFIX}{}", console.input_text());
-    let prompt_bytes = to_ascii_bytes(&prompt_text);
+    let prefix_bytes = to_ascii_bytes(PROMPT_PREFIX);
+    let prefix_w = string_width(font, STYLE_PLAIN, &prefix_bytes, locale);
     draw_line_bytes(
         &mut bmp,
         PAD_X,
         layout.prompt_y,
         content_w,
         layout.prompt_h,
-        &prompt_bytes,
+        &prefix_bytes,
+        font,
+        TEXT_PROMPT_PREFIX,
+        left_mid,
+        locale,
+    );
+
+    let input_bytes = to_ascii_bytes(console.input_text());
+    draw_line_bytes(
+        &mut bmp,
+        PAD_X + prefix_w,
+        layout.prompt_y,
+        (content_w - prefix_w).max(1),
+        layout.prompt_h,
+        &input_bytes,
         font,
         TEXT_PROMPT,
         left_mid,
@@ -323,11 +415,94 @@ fn rasterize_console(
     );
 
     let cursor_byte = console.cursor_pos().min(console.input_text().len());
-    let before_cursor = format!("{PROMPT_PREFIX}{}", &console.input_text()[..cursor_byte]);
-    let cursor_w = string_width(font, STYLE_PLAIN, &to_ascii_bytes(&before_cursor), locale);
-    let cursor_x = PAD_X + cursor_w + 1;
+    let before_bytes = to_ascii_bytes(&console.input_text()[..cursor_byte]);
+    let before_w = string_width(font, STYLE_PLAIN, &before_bytes, locale);
+    let gap = if cursor_byte == console.input_text().len() {
+        1
+    } else {
+        0
+    };
+    let cursor_x = PAD_X + margin + prefix_w + before_w + gap;
+
+    draw_footer(
+        &mut bmp, layout, console, status, font, locale, left_mid, right_mid,
+    );
 
     (bmp, cursor_x)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_footer(
+    bmp: &mut Bitmap32,
+    layout: &ConsoleLayout,
+    console: &DevConsole,
+    status: ConsoleStatus<'_>,
+    font: &FontFamily,
+    locale: &TextLocale,
+    left_mid: u32,
+    right_mid: u32,
+) {
+    let content_w = (layout.panel_w - PAD_X * 2).max(16);
+    let avail_w = (content_w - font.base.margin() * 2).max(0);
+    let status_text = format_footer_status(status, console);
+    let status_bytes = to_ascii_bytes(&status_text);
+    let status_w = string_width(font, STYLE_PLAIN, &status_bytes, locale);
+
+    let full_hint_bytes = to_ascii_bytes(FOOTER_HINT_FULL);
+    let full_hint_w = string_width(font, STYLE_PLAIN, &full_hint_bytes, locale);
+    let compact_hint_bytes = to_ascii_bytes(FOOTER_HINT_COMPACT);
+    let compact_hint_w = string_width(font, STYLE_PLAIN, &compact_hint_bytes, locale);
+
+    let hint_bytes = if full_hint_w + status_w + 16 <= avail_w {
+        Some(full_hint_bytes.as_slice())
+    } else if compact_hint_w + status_w + 16 <= avail_w {
+        Some(compact_hint_bytes.as_slice())
+    } else {
+        None
+    };
+
+    if let Some(hint) = hint_bytes {
+        draw_line_bytes(
+            bmp,
+            PAD_X,
+            layout.footer_y,
+            content_w,
+            layout.footer_h,
+            hint,
+            font,
+            TEXT_FOOTER_HINT,
+            left_mid,
+            locale,
+        );
+    }
+
+    if status_w <= avail_w {
+        draw_line_bytes(
+            bmp,
+            PAD_X,
+            layout.footer_y,
+            content_w,
+            layout.footer_h,
+            &status_bytes,
+            font,
+            TEXT_FOOTER_STATUS,
+            right_mid,
+            locale,
+        );
+    } else if hint_bytes.is_none() && compact_hint_w <= avail_w {
+        draw_line_bytes(
+            bmp,
+            PAD_X,
+            layout.footer_y,
+            content_w,
+            layout.footer_h,
+            &compact_hint_bytes,
+            font,
+            TEXT_FOOTER_HINT,
+            left_mid,
+            locale,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -358,23 +533,6 @@ fn draw_entry(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_line(
-    bmp: &mut Bitmap32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    text: &str,
-    font: &FontFamily,
-    color: RgbColor,
-    flags: u32,
-    locale: &TextLocale,
-) {
-    let bytes = to_ascii_bytes(text);
-    draw_line_bytes(bmp, x, y, w, h, &bytes, font, color, flags, locale);
-}
-
-#[allow(clippy::too_many_arguments)]
 fn draw_line_bytes(
     bmp: &mut Bitmap32,
     x: i32,
@@ -402,7 +560,7 @@ fn draw_line_bytes(
     );
 }
 
-fn to_ascii_bytes(text: &str) -> Vec<u8> {
+pub(super) fn to_ascii_bytes(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     for ch in text.chars() {
         // Myth's font renderer treats '|' as an inline style/colour escape; double it for a literal pipe.
@@ -411,7 +569,7 @@ fn to_ascii_bytes(text: &str) -> Vec<u8> {
             out.push(b'|');
         } else if ch.is_ascii() && !ch.is_ascii_control() {
             out.push(ch as u8);
-        } else if ch == '—' || ch == '–' {
+        } else if matches!(ch, '—' | '–' | '·' | '•') {
             out.push(b'-');
         } else {
             out.push(b'?');

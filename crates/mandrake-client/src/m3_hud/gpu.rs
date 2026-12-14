@@ -1020,7 +1020,11 @@ impl M3HudGpu {
             &crate::replay_hud::ReplayStatsSnapshot,
             &crate::replay_hud::KillFeedLog,
         )>,
-        dev_console: Option<(&crate::dev_console::DevConsole, bool)>,
+        dev_console: Option<(
+            &crate::dev_console::DevConsole,
+            bool,
+            crate::dev_console::ConsoleStatus<'_>,
+        )>,
     ) {
         let viewport = ui.window;
         let layout = self.layout(ui);
@@ -1563,16 +1567,24 @@ impl M3HudGpu {
                 Some(&self.locale),
             );
         }
-        let visible_console = dev_console.filter(|(c, _)| c.is_open());
-        if let Some((console, _)) = visible_console {
+        let visible_console = dev_console.filter(|(c, _, _)| c.is_open());
+        if let Some((console, _, status)) = visible_console {
             let font = self.font_small.as_ref().or(self.font_title.as_ref());
+            let top_bar_height = layout
+                .top_bar
+                .bottom
+                .max(layout.unit_set_bar.bottom)
+                .max(layout.map_bar.bottom)
+                .max(0);
             self.dev_console_renderer.update(
                 &self.overlay,
                 device,
                 queue,
                 logical_vp.0,
                 logical_vp.1,
+                top_bar_height,
                 console,
+                status,
                 font,
                 Some(&self.locale),
             );
@@ -2047,7 +2059,7 @@ impl M3HudGpu {
                 rstats,
             ));
         }
-        if let Some((console, cursor_visible)) = visible_console {
+        if let Some((console, cursor_visible, _)) = visible_console {
             hud_draws.extend(self.dev_console_renderer.draws(console, cursor_visible));
         }
 

@@ -17,7 +17,7 @@ pub use commands::{
     execute_line, format_preset_dump, tokenize,
 };
 pub use cvar::{CvarBounds, CvarEntry, CvarMeta, CvarRegistry, CvarTomlKey, CvarValue};
-pub use render::DevConsoleRenderer;
+pub use render::{ConsoleStatus, DevConsoleRenderer};
 
 const MAX_LOG_ENTRIES: usize = 512;
 const MAX_HISTORY_ENTRIES: usize = 128;

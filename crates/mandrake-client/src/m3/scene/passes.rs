@@ -2107,7 +2107,16 @@ impl M3GpuScene {
             camera,
             hud_state,
             replay_hud,
-            dev_console,
+            dev_console.map(|(console, cursor)| {
+                (
+                    console,
+                    cursor,
+                    crate::dev_console::ConsoleStatus::new(
+                        "Myth III",
+                        map.mesh.mesh.mesh_id.as_str(),
+                    ),
+                )
+            }),
         );
 
         draw_count

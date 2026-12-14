@@ -177,11 +177,12 @@ Then `render_frame` draws the world (see [rendering.md](rendering.md#the-clients
 
 ## In-game settings console (`dev_console/`)
 
-Pressing **`F8`** or **`Shift+Backquote`** toggles a Quake-style drop-down console rendered through
-`OverlayRenderer` and the game's own `FontFamily` (`dev_console/{mod,cvar,commands,render}.rs`),
-shared across Myth II, The Fallen Lords, and Myth III (`app/dev_console_host.rs`,
-`tfl/dev_console_host.rs`, `m3/dev_console_host.rs`). The console is strictly client-side and never
-mutates simulation state, RNG, or stamped commands.
+Pressing **`F8`** or **`Shift+Backquote`** toggles a floating dark TUI settings console rendered
+below the top status bar through `OverlayRenderer` and the game's own `FontFamily`
+(`dev_console/{mod,cvar,commands,render}.rs`), shared across Myth II, The Fallen Lords, and Myth
+III (`app/dev_console_host.rs`, `tfl/dev_console_host.rs`, `m3/dev_console_host.rs`), with
+semantic log output, hairline-framed prompt, and compact game/map/mode footer status. The console
+is strictly client-side and never mutates simulation state, RNG, or stamped commands.
 
 - **Editing & navigation:** Tab completion (commands, cvars, and bool/enum value choices), Up/Down
   command history, Left/Right/Home/End/Backspace/Delete/`Ctrl+U`/`Ctrl+K`/`Ctrl+W`/`Ctrl+L`, and

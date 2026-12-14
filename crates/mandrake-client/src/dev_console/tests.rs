@@ -4,7 +4,7 @@ use mandrake_tag::tfl::Game;
 use winit::keyboard::KeyCode;
 
 use super::cvar::{AO_CHOICES, CvarTomlKey};
-use super::render::ConsoleLayout;
+use super::render::{ConsoleLayout, format_footer_status, to_ascii_bytes};
 use super::*;
 use crate::controls::Modifiers;
 
@@ -671,16 +671,68 @@ fn closed_renderer_emits_zero_draws_and_layout_clamps_responsively() {
     assert!(!console.is_open());
     assert!(renderer.draws(&console, true).is_empty());
 
-    let deck = ConsoleLayout::compute(1280, 800, 16);
-    assert_eq!(deck.panel_w, 1280);
+    // Floats cleanly below top status bar with 10px side margins and 8px top gap.
+    let hd = ConsoleLayout::compute(1280, 720, 16, 64);
+    assert_eq!(hd.panel_x, 10);
+    assert_eq!(hd.panel_y, 72);
+    assert_eq!(hd.panel_w, 1260);
+    assert_eq!(hd.panel_h, 324);
+    assert!(hd.panel_y + hd.panel_h < 720);
+    assert!(hd.log_top < hd.log_bottom);
+    assert!(hd.log_bottom < hd.prompt_y);
+    assert!(hd.prompt_y + hd.prompt_h + 1 == hd.footer_y);
+    assert!(hd.footer_y + hd.footer_h == hd.panel_h - 1);
+    assert!(hd.visible_rows >= 15);
+
+    let deck = ConsoleLayout::compute(1280, 800, 16, 0);
+    assert_eq!(deck.panel_x, 10);
+    assert_eq!(deck.panel_y, 8);
+    assert_eq!(deck.panel_w, 1260);
     assert_eq!(deck.panel_h, 360);
     assert!(deck.visible_rows >= 15);
 
-    let uhd = ConsoleLayout::compute(3840, 2160, 16);
-    assert_eq!(uhd.panel_w, 3840);
+    let uhd = ConsoleLayout::compute(3840, 2160, 16, 64);
+    assert_eq!(uhd.panel_x, 10);
+    assert_eq!(uhd.panel_y, 72);
+    assert_eq!(uhd.panel_w, 3820);
     assert_eq!(uhd.panel_h, 972);
 
-    let tiny = ConsoleLayout::compute(320, 240, 16);
-    assert!(tiny.panel_h <= 240);
+    let tiny = ConsoleLayout::compute(320, 240, 16, 64);
+    assert!(tiny.panel_y + tiny.panel_h <= 240);
+    assert!(tiny.panel_h >= 100);
     assert!(tiny.visible_rows >= 1);
+}
+
+#[test]
+fn footer_status_and_ascii_sanitization_avoid_glyph_glitches() {
+    let mut console = DevConsole::new();
+    console.open();
+    let status = ConsoleStatus::new("Myth II", "cr01");
+    assert_eq!(
+        format_footer_status(status, &console),
+        "Myth II  -  cr01  -  ao:low  -  hrtf:off"
+    );
+
+    let mut host = MockHost::default();
+    console.execute("render.ao high", &mut host);
+    console.execute("audio.hrtf true", &mut host);
+    for i in 0..10 {
+        console.log(ConsoleSeverity::Info, format!("line {i}"));
+    }
+    console.handle_key(key_press(KeyCode::PageUp, NO_MODS, None));
+    assert_eq!(
+        format_footer_status(status, &console),
+        "[scroll +6]  -  Myth II  -  cr01  -  ao:high  -  hrtf:on"
+    );
+    assert_eq!(
+        format_footer_status(ConsoleStatus::new("TFL", ""), &console),
+        "[scroll +6]  -  TFL  -  ao:high  -  hrtf:on"
+    );
+
+    assert_eq!(to_ascii_bytes("a|b"), b"a||b");
+    assert_eq!(to_ascii_bytes("a · b — c • d"), b"a - b - c - d");
+    assert_eq!(
+        to_ascii_bytes("? help  -  Tab complete  -  F8 / Esc close"),
+        b"? help  -  Tab complete  -  F8 / Esc close"
+    );
 }

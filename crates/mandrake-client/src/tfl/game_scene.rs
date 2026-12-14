@@ -1445,6 +1445,7 @@ pub(super) fn draw_hud(
         Some(live) => u64::from(live.game.tick()),
         None => game.replay.as_ref().map_or(0, |r| u64::from(r.tick())),
     };
+    let map_id = game.map.mesh.mesh_id.as_str();
     let Some(hud) = game.hud.as_mut() else {
         return;
     };
@@ -1510,6 +1511,11 @@ pub(super) fn draw_hud(
     let replay_prompt_tags = (replay_theater.is_some() || dev_console.is_open())
         .then(|| hud.prompt_tags())
         .flatten();
+    let top_bar_height = if dev_console.is_open() {
+        hud.bar_rect(logical).map_or(0, |r| r.bottom.max(0))
+    } else {
+        0
+    };
     let layers = hud.layers(logical, now);
     lap(parts, Part::HudLayers);
     images.resize_with(layers.len().max(images.len()), Default::default);
@@ -1559,7 +1565,9 @@ pub(super) fn draw_hud(
             gpu.queue,
             logical.0,
             logical.1,
+            top_bar_height,
             dev_console,
+            crate::dev_console::ConsoleStatus::new("TFL", map_id),
             font,
             locale,
         );

@@ -478,13 +478,18 @@ pub(crate) fn render_headless_frame(
                 let prompt_tags = hud.and_then(|h| h.prompt_tags()).or(console_prompt_tags);
                 let (font, locale) =
                     prompt_tags.map_or((None, None), |t| (Some(&t.family), Some(&t.locale)));
+                let top_bar_height = hud.map_or(0, |h| h.status.rect.bottom.max(0));
+                let status =
+                    crate::dev_console::ConsoleStatus::new("Myth II", mesh_tag.mesh_id.as_str());
                 dev_console_renderer.update(
                     &overlay,
                     &rig.device,
                     &rig.queue,
                     ui.logical.0 as i32,
                     ui.logical.1 as i32,
+                    top_bar_height,
                     console,
+                    status,
                     font,
                     locale,
                 );

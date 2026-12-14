@@ -477,13 +477,20 @@ impl ClientApp {
                 let (font, locale) = hud
                     .prompt_tags()
                     .map_or((None, None), |t| (Some(&t.family), Some(&t.locale)));
+                let top_bar_height = hud.status.rect.bottom.max(0);
+                let status = crate::dev_console::ConsoleStatus::new(
+                    "Myth II",
+                    self.mesh_tag.mesh_id.as_str(),
+                );
                 gpu.dev_console_renderer.update(
                     &gpu.overlay,
                     &gpu.rig.device,
                     &gpu.rig.queue,
                     ui.logical.0 as i32,
                     ui.logical.1 as i32,
+                    top_bar_height,
                     &self.dev_console,
+                    status,
                     font,
                     locale,
                 );
