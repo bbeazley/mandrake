@@ -12,7 +12,7 @@ use anyhow::{Context, anyhow};
 use tracing::{info, warn};
 
 use crate::config::{Config, RoomsConfig};
-use crate::game::{RoomPluginRef, RoomSignal, Server};
+use crate::game::{RoomInviteInfo, RoomPluginRef, RoomSignal, Server};
 use crate::proxy::{Request, parse_request, plain_bytes, read_head_within};
 use crate::site::{self, Reply, SiteConfig, json_string};
 
@@ -196,6 +196,13 @@ impl ServerRoomBackend {
         })
     }
 
+    pub fn room_invite_for(&self, room: &str) -> RoomInviteInfo {
+        RoomInviteInfo {
+            room: room.to_owned(),
+            public_host: self.base_config.rooms.public_host.clone(),
+        }
+    }
+
     pub fn room_plugins_config(&self) -> RoomPluginsConfig {
         let downloads_dir = self
             .base_config
@@ -233,6 +240,7 @@ impl RoomBackend for ServerRoomBackend {
         let game_dir = self.prepared_game_dir.clone();
         let stop_at_tick = self.stop_at_tick;
         let room_code = room.to_owned();
+        let room_invite = self.room_invite_for(&room_code);
         let worker_signal = Arc::clone(&signal);
         let handle = std::thread::Builder::new()
             .name(format!("room-{room_code}"))
@@ -254,6 +262,7 @@ impl RoomBackend for ServerRoomBackend {
                 server.film_prefix = Some(room_code.clone());
                 server.stop_at_tick = stop_at_tick;
                 server.room_signal = Some(Arc::clone(&worker_signal));
+                server.room_invite = Some(room_invite);
                 while !worker_signal.stop.load(Ordering::Acquire) {
                     match server.host_one(bind_addr, None) {
                         Ok(hosted) => {
@@ -1258,5 +1267,51 @@ mod tests {
         mgr.shutdown();
         let _ = TcpStream::connect(addr);
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn server_room_backend_propagates_room_code_and_public_host_to_invite_info() {
+        let base = std::env::temp_dir().join(format!("m2-rooms-invite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let films = base.join("films");
+
+        let with_host = Config::parse(
+            &format!(
+                "data_dir = \"{}\"\nfilms_dir = \"{}\"\n[game]\nmap = \"85gi\"\n[rooms]\nenabled = true\npublic_host = \"play.example.com\"\n",
+                base.display(),
+                films.display(),
+            ),
+            std::path::Path::new("/"),
+        )
+        .unwrap();
+        let backend_with_host = ServerRoomBackend::new(with_host, None).unwrap();
+        assert_eq!(
+            backend_with_host.room_invite_for("dwarves42"),
+            RoomInviteInfo {
+                room: "dwarves42".to_owned(),
+                public_host: Some("play.example.com".to_owned()),
+            }
+        );
+
+        let without_host = Config::parse(
+            &format!(
+                "data_dir = \"{}\"\nfilms_dir = \"{}\"\n[game]\nmap = \"85gi\"\n[rooms]\nenabled = true\n",
+                base.display(),
+                films.display(),
+            ),
+            std::path::Path::new("/"),
+        )
+        .unwrap();
+        let backend_without_host = ServerRoomBackend::new(without_host, None).unwrap();
+        assert_eq!(
+            backend_without_host.room_invite_for("dwarves42"),
+            RoomInviteInfo {
+                room: "dwarves42".to_owned(),
+                public_host: None,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

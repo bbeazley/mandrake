@@ -67,7 +67,27 @@ pub struct Server {
     pub metaserver: Option<DedicatedMetaserver>,
     pub film_prefix: Option<String>,
     pub room_signal: Option<Arc<RoomSignal>>,
+    pub room_invite: Option<RoomInviteInfo>,
     peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomInviteInfo {
+    pub room: String,
+    pub public_host: Option<String>,
+}
+
+impl RoomInviteInfo {
+    pub fn chat_line(&self) -> String {
+        format_room_invite_chat(&self.room, self.public_host.as_deref())
+    }
+}
+
+pub fn format_room_invite_chat(room: &str, public_host: Option<&str>) -> String {
+    match public_host.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(host) => format!("Room \"{room}\" - invite friends: https://{host}/join/{room}"),
+        None => format!("Room \"{room}\" - share room code \"{room}\" (/join/{room})"),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,6 +289,7 @@ impl Server {
             metaserver,
             film_prefix: None,
             room_signal: None,
+            room_invite: None,
             peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache::default(),
         })
     }
@@ -805,8 +826,20 @@ impl Server {
                             warn!("lobby: the owner's Start refused: {unready:?} aren't ready");
                         }
                     }
-                    HostEvent::Joined { .. } => {
+                    HostEvent::Joined { id, .. } => {
                         meta_dirty = true;
+                        if !started
+                            && id != 0
+                            && let Some(invite) = &self.room_invite
+                        {
+                            let line = invite.chat_line();
+                            info!("lobby: room invite to player {id}: {line}");
+                            host.chat_as_to(
+                                crate::owner::SERVER_NAME,
+                                mandrake_net::lobby::ChatTo::Player(u16::from(id)),
+                                line.as_bytes(),
+                            );
+                        }
                         log_host_event("", &e, None);
                     }
                     HostEvent::PlayerLeft { id, joined, .. } => {
@@ -1883,5 +1916,218 @@ fn log_tick_commands(sim: &Simulation) {
             ),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn format_room_invite_chat_handles_public_host_and_fallback() {
+        assert_eq!(
+            format_room_invite_chat("dwarves42", Some("play.example.com")),
+            "Room \"dwarves42\" - invite friends: https://play.example.com/join/dwarves42"
+        );
+        assert_eq!(
+            format_room_invite_chat("dwarves42", Some("play.example.com:8443")),
+            "Room \"dwarves42\" - invite friends: https://play.example.com:8443/join/dwarves42"
+        );
+        assert_eq!(
+            format_room_invite_chat("dwarves42", None),
+            "Room \"dwarves42\" - share room code \"dwarves42\" (/join/dwarves42)"
+        );
+        assert_eq!(
+            format_room_invite_chat("dwarves42", Some("   ")),
+            "Room \"dwarves42\" - share room code \"dwarves42\" (/join/dwarves42)"
+        );
+    }
+
+    fn test_server(room_invite: Option<RoomInviteInfo>, signal: Arc<RoomSignal>) -> Server {
+        let mut config =
+            Config::parse("data_dir = \".\"\n[game]\nmap = \"85gi\"\n", Path::new("/")).unwrap();
+        config.plugins.allow_peer_uploads = false;
+        let description = mandrake_session::net::host_description(
+            &mandrake_session::Text(b"Myth II Server".to_vec()),
+            &mandrake_session::Text::default(),
+            0,
+        );
+        Server {
+            config,
+            game_dir: PathBuf::from("."),
+            description,
+            games: 0,
+            stop_at_tick: None,
+            max_games: None,
+            autohost_restart: AUTOHOST_RESTART,
+            ownerless: false,
+            table: Vec::new(),
+            tfl_sync_counter: 0,
+            tfl_survivors: Vec::new(),
+            tfl_last_players: Vec::new(),
+            m3_foundation_checksum: 0,
+            m3_sync_counter: 0,
+            m3_veterans: Vec::new(),
+            m3_in_m2_catalog: None,
+            metaserver: None,
+            film_prefix: None,
+            room_signal: Some(signal),
+            room_invite,
+            peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache::default(),
+        }
+    }
+
+    fn test_join_request(name: &[u8]) -> JoinRequest {
+        JoinRequest {
+            name: name.to_vec(),
+            password: Vec::new(),
+            player: PlayerData::new(name, b"Team", [0; 8]),
+        }
+    }
+
+    fn spawn_test_lobby(
+        room_invite: Option<RoomInviteInfo>,
+    ) -> (
+        SocketAddr,
+        Arc<RoomSignal>,
+        std::thread::JoinHandle<anyhow::Result<Hosted>>,
+    ) {
+        let signal = Arc::new(RoomSignal::default());
+        let mut server = test_server(room_invite, Arc::clone(&signal));
+        let handle = std::thread::spawn(move || {
+            server.host_one(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                Some(Duration::from_secs(5)),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !signal.ready.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for test lobby to bind"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let port = signal.bound_port.load(Ordering::Acquire);
+        (
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            signal,
+            handle,
+        )
+    }
+
+    fn pump_until_chat(
+        endpoints: &mut [&mut Endpoint],
+        clock: Instant,
+        wait_without_chat: Duration,
+    ) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut seen_description = vec![false; endpoints.len()];
+        let mut chats = vec![Vec::new(); endpoints.len()];
+        let mut desc_at: Option<Instant> = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            for (i, ep) in endpoints.iter_mut().enumerate() {
+                for ev in ep.poll(clock.elapsed().as_millis() as u64) {
+                    match ev {
+                        Event::Description(_) => seen_description[i] = true,
+                        Event::Chat { chat, .. } => {
+                            let sender = mandrake_net::player_data::until_nul(&chat.name).to_vec();
+                            chats[i].push((sender, chat.text));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if seen_description.iter().all(|&s| s) {
+                let first_desc = *desc_at.get_or_insert_with(Instant::now);
+                if chats.iter().all(|c| !c.is_empty()) || first_desc.elapsed() >= wait_without_chat
+                {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        chats
+    }
+
+    #[test]
+    fn lobby_joiner_receives_room_invite_chat_when_configured() {
+        let invite = RoomInviteInfo {
+            room: "dwarves42".to_owned(),
+            public_host: Some("play.example.com".to_owned()),
+        };
+        let expected =
+            b"Room \"dwarves42\" - invite friends: https://play.example.com/join/dwarves42";
+        let (addr, signal, handle) = spawn_test_lobby(Some(invite));
+        let clock = Instant::now();
+
+        let mut alric = Endpoint::join(addr, test_join_request(b"Alric"), 0).unwrap();
+        let chats_1 = pump_until_chat(&mut [&mut alric], clock, Duration::from_millis(300));
+        assert_eq!(
+            chats_1[0],
+            vec![(crate::owner::SERVER_NAME.to_vec(), expected.to_vec())]
+        );
+
+        let mut balin = Endpoint::join(addr, test_join_request(b"Balin"), 0).unwrap();
+        let chats_2 = pump_until_chat(
+            &mut [&mut alric, &mut balin],
+            clock,
+            Duration::from_millis(300),
+        );
+        assert!(
+            chats_2[0].is_empty(),
+            "existing player should not receive duplicate room invite when another player joins"
+        );
+        assert_eq!(
+            chats_2[1],
+            vec![(crate::owner::SERVER_NAME.to_vec(), expected.to_vec())]
+        );
+
+        signal.stop.store(true, Ordering::Release);
+        alric.leave();
+        balin.leave();
+        assert!(handle.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn lobby_joiner_receives_fallback_invite_without_public_host() {
+        let invite = RoomInviteInfo {
+            room: "thrall-7319".to_owned(),
+            public_host: None,
+        };
+        let expected =
+            b"Room \"thrall-7319\" - share room code \"thrall-7319\" (/join/thrall-7319)";
+        let (addr, signal, handle) = spawn_test_lobby(Some(invite));
+        let clock = Instant::now();
+
+        let mut alric = Endpoint::join(addr, test_join_request(b"Alric"), 0).unwrap();
+        let chats = pump_until_chat(&mut [&mut alric], clock, Duration::from_millis(300));
+        assert_eq!(
+            chats[0],
+            vec![(crate::owner::SERVER_NAME.to_vec(), expected.to_vec())]
+        );
+
+        signal.stop.store(true, Ordering::Release);
+        alric.leave();
+        assert!(handle.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn lobby_joiner_receives_no_room_invite_in_single_room_mode() {
+        let (addr, signal, handle) = spawn_test_lobby(None);
+        let clock = Instant::now();
+
+        let mut alric = Endpoint::join(addr, test_join_request(b"Alric"), 0).unwrap();
+        let chats = pump_until_chat(&mut [&mut alric], clock, Duration::from_millis(120));
+        assert!(
+            chats[0].is_empty(),
+            "single-room mode must not send room invite chat: {:?}",
+            chats[0]
+        );
+
+        signal.stop.store(true, Ordering::Release);
+        alric.leave();
+        assert!(handle.join().unwrap().is_ok());
     }
 }

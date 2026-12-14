@@ -34,7 +34,7 @@ and web site), and `mandrake-ws-tunnel` (a test aid). Module map:
 | Module | What |
 |-|-|
 | `mandrake_server::config` | the server's TOML file (`Config`, `GameConfig`, `MetaserverHostConfig`) |
-| `mandrake_server::game` | one lobby and its games: `Server::host_one`, the tick loop, films |
+| `mandrake_server::game` | one lobby and its games: `Server::host_one`, room invite announcements (`RoomInviteInfo`, `format_room_invite_chat`), the tick loop, films |
 | `mandrake_server::tfl_game` | TFL dedicated-server map checks, films, and campaign progression |
 | `mandrake_server::m3_game` | Myth III dedicated-server map checks, films, and `M3Sim` match hosting |
 | `mandrake_server::match_loop` | shared headless lockstep match runner reused across Myth II, TFL, and Myth III |
@@ -173,7 +173,11 @@ restart in 30 seconds.") and restarts with the same players.
    carrying `SERVER_MARK`, which also turns on the host's hardening, see networking.md). The loop
    polls the endpoint, handles `HostEvent`s (Hello, the owner's requests, its Start, its leaving),
    runs the autohost rule when there is no owner, logs latencies every 10 s, and waits for
-   arrivals (`Endpoint::wait`, 5 ms at most).
+   arrivals (`Endpoint::wait`, 5 ms at most). When `Server::room_invite` is configured (set by
+   `ServerRoomBackend::spawn_room` from the room code and optional `[rooms] public_host`), each
+   joining player receives a lobby chat line (`format_room_invite_chat`) showing the room's
+   `https://<public_host>/join/<room>` invite link or room code fallback across native, web, and
+   original 1.8.5 clients.
 2. **Start with the map loaded first.** Before the Start goes out, the server takes the new-game
    data the Start will give (`Host::start_preview`), loads the map and the sim from it
    (`game::start_sim_with`), and only then sends the Start (`Host::start`) with the same seeds. A
@@ -273,7 +277,8 @@ mandrake-ws-proxy CONFIG.toml [--listen ADDR] [--rooms-control-url URL] [--publi
 
 - **Plain HTTP and WebSocket only**; TLS ends in front of it (a reverse proxy or tunnel). One
   port serves the WebSocket, the web site and `GET /healthz` (JSON:
-  `{"status":"ok","sessions":N,"max_sessions":M}`). Methods other than GET and HEAD (plus POST on
+  `{"status":"ok","sessions":N,"max_sessions":M,"rooms":B}`, where `rooms` is `true` when
+  multi-room routing is active and `false` otherwise). Methods other than GET and HEAD (plus POST on
   `/api/rooms/<room>` when multi-room routing is active) get a 405
   (and are logged with their path). A request head must arrive whole within
   `proxy::HANDSHAKE_TIMEOUT` (10 s).

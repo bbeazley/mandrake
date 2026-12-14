@@ -38,8 +38,14 @@ let menu = params.has('menu');
 const metaserver = params.has('metaserver')
   ? (params.get('metaserver').trim() || '/metaserver-ws')
   : null;
+const ROOM_RE = /^[a-zA-Z0-9_-]{3,24}$/;
+const ROOM_WORDS = [
+  'dwarf', 'thrall', 'wight', 'ghol', 'fetch', 'warlock', 'trow', 'maul',
+  'berserk', 'heron', 'shade', 'mortar', 'gimble', 'willow', 'madrigal',
+  'alric', 'firbolg', 'brethren', 'soulless', 'myrmidon',
+];
 const rawRoom = params.get('room');
-const room = rawRoom !== null && /^[a-zA-Z0-9_-]{3,24}$/.test(rawRoom)
+let room = rawRoom !== null && ROOM_RE.test(rawRoom)
   ? rawRoom.toLowerCase()
   : null;
 const extra = (params.get('args') ?? '').split(' ').filter(Boolean);
@@ -377,6 +383,143 @@ async function servedList(url = SERVED.list) {
   } catch { return null; }
 }
 
+async function fetchRoomsEnabled() {
+  if (tfl) return false;
+  try {
+    const r = await fetch('/healthz', { cache: 'no-store' });
+    if (!r.ok || !(r.headers.get('content-type') ?? '').startsWith('application/json')) return false;
+    const data = await r.json();
+    return Boolean(data && data.rooms === true);
+  } catch { return false; }
+}
+
+function randomRoomCode() {
+  const buf = new Uint32Array(2);
+  if (globalThis.crypto?.getRandomValues) {
+    crypto.getRandomValues(buf);
+  } else {
+    buf[0] = Math.floor(Math.random() * 0xffffffff);
+    buf[1] = Math.floor(Math.random() * 0xffffffff);
+  }
+  const word = ROOM_WORDS[buf[0] % ROOM_WORDS.length];
+  const num = 1000 + (buf[1] % 9000);
+  return `${word}-${num}`;
+}
+
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {  }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.append(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  ta.remove();
+  return ok;
+}
+
+function initRoomBox() {
+  const box = $('room-box');
+  const input = $('room-input');
+  const randomBtn = $('room-random');
+  const copyBtn = $('room-copy');
+  const previewUrl = $('room-preview-url');
+  const roomError = $('room-error');
+  let copyTimer = null;
+  const noteShown = Boolean(room);
+
+  const inviteUrl = (code) => `${location.origin}/join/${code}`;
+  const setValidationError = (msg) => {
+    if (msg) {
+      input.setAttribute('aria-invalid', 'true');
+      roomError.textContent = msg;
+      roomError.hidden = false;
+    } else {
+      input.removeAttribute('aria-invalid');
+      roomError.textContent = '';
+      roomError.hidden = true;
+    }
+  };
+  const sync = (showInvalid) => {
+    const raw = input.value.trim();
+    if (!raw) {
+      room = null;
+      previewUrl.textContent = inviteUrl('lobby');
+      setValidationError('');
+      if (noteShown) $('room-note').hidden = true;
+      return true;
+    }
+    if (!ROOM_RE.test(raw)) {
+      room = null;
+      previewUrl.textContent = inviteUrl('lobby');
+      if (showInvalid) {
+        setValidationError('Use 3–24 letters, digits, _ or -, or leave blank for public lobby.');
+      } else {
+        setValidationError('');
+      }
+      if (noteShown) $('room-note').hidden = true;
+      return false;
+    }
+    room = raw.toLowerCase();
+    previewUrl.textContent = inviteUrl(room);
+    setValidationError('');
+    if (noteShown) {
+      $('room-note').hidden = false;
+      $('room-note-title').textContent = `Joining Room "${room}"`;
+    }
+    return true;
+  };
+
+  box.hidden = false;
+  input.value = room ?? '';
+  sync(false);
+
+  input.addEventListener('input', () => {
+    const raw = input.value.trim();
+    const badChars = raw.length > 0 && !/^[a-zA-Z0-9_-]*$/.test(raw);
+    sync(badChars);
+  });
+  input.addEventListener('blur', () => {
+    if (input.value.trim().length > 0) sync(true);
+  });
+  randomBtn.addEventListener('click', () => {
+    const code = randomRoomCode();
+    input.value = code;
+    sync(false);
+    $('error').hidden = true;
+  });
+  copyBtn.addEventListener('click', async () => {
+    const raw = input.value.trim();
+    if (raw && !ROOM_RE.test(raw)) {
+      sync(true);
+      input.focus();
+      return;
+    }
+    const target = raw ? raw.toLowerCase() : 'lobby';
+    input.value = target;
+    sync(false);
+    const ok = await copyText(inviteUrl(target));
+    if (copyTimer) clearTimeout(copyTimer);
+    copyBtn.textContent = ok ? 'Copied!' : 'Copy failed';
+    copyBtn.classList.toggle('copied', ok);
+    copyTimer = setTimeout(() => {
+      copyBtn.textContent = 'Copy Invite Link';
+      copyBtn.classList.remove('copied');
+      copyTimer = null;
+    }, 1800);
+  });
+
+  return () => sync(true);
+}
+
 async function opfsGame(create) {
   const root = await navigator.storage.getDirectory();
   return root.getDirectoryHandle(SERVED.ownOpfs, { create });
@@ -712,7 +855,10 @@ try {
     $('link-own-anchor').textContent = 'Use your own Myth: The Fallen Lords folder instead.';
     $('own-folder-label').innerHTML = 'Myth: The Fallen Lords folder (the one with <code>tags</code>)';
   }
-  const list = devGame || params.has('own') ? null : await servedList();
+  const [list, roomsEnabled] = await Promise.all([
+    devGame || params.has('own') ? Promise.resolve(null) : servedList(),
+    !autoplay && !tfl ? fetchRoomsEnabled() : Promise.resolve(false),
+  ]);
   const m3MapsServed = !tfl && Array.isArray(list) && list.some((e) => e.path.startsWith('m3_maps/'));
   if (rawRoom !== null && !room) {
     showError(new Error('Invalid room code in URL (expected 3..24 letters, digits, _ or -).'));
@@ -721,6 +867,7 @@ try {
     $('room-note-title').textContent = `Joining Room "${room}"`;
     $('room-note-text').textContent = 'Click Play to connect straight to this room lobby.';
   }
+  const validateRoom = !autoplay && !tfl && (roomsEnabled || Boolean(room)) ? initRoomBox() : null;
   if (m3MapsServed) {
     $('m3-demo-note').hidden = false;
     $('game-fieldset').hidden = true;
@@ -798,6 +945,10 @@ try {
       e.preventDefault();
       if (busy) return;
       if (engineStarted) { location.reload(); return; }
+      if (validateRoom && !validateRoom()) {
+        $('room-input').focus();
+        return;
+      }
       if (source) {
         go(source, false);
       } else if (window.showDirectoryPicker) {

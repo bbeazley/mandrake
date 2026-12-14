@@ -742,8 +742,9 @@ pub fn answer_with_client(
         return Answer::Site { reply, head_only };
     }
     if path_only == "/healthz" {
+        let rooms = config.rooms_control_url.is_some();
         let body = format!(
-            "{{\"status\":\"ok\",\"sessions\":{sessions},\"max_sessions\":{}}}\n",
+            "{{\"status\":\"ok\",\"sessions\":{sessions},\"max_sessions\":{},\"rooms\":{rooms}}}\n",
             config.max_sessions
         );
         return plain("200 OK", "", &body, "application/json", head_only);
@@ -4165,5 +4166,38 @@ path = "/ms"
         let _ = tfl_thread.join();
         mgr.shutdown();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn healthz_reports_rooms_flag_based_on_rooms_control_url() {
+        let req = parse_request(b"GET /healthz HTTP/1.1\r\nHost: x").unwrap();
+
+        let single = config("127.0.0.1:3453");
+        let Answer::Plain(single_resp) = answer(&single, &req, 2) else {
+            panic!("expected Plain response for /healthz");
+        };
+        let single_text = String::from_utf8(single_resp).unwrap();
+        assert!(
+            single_text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{single_text}"
+        );
+        assert!(
+            single_text.contains("\"sessions\":2,\"max_sessions\":64,\"rooms\":false"),
+            "{single_text}"
+        );
+
+        let multi = ProxyConfig::parse("rooms_control_url = \"http://127.0.0.1:3452\"\n").unwrap();
+        let Answer::Plain(multi_resp) = answer(&multi, &req, 3) else {
+            panic!("expected Plain response for /healthz");
+        };
+        let multi_text = String::from_utf8(multi_resp).unwrap();
+        assert!(
+            multi_text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{multi_text}"
+        );
+        assert!(
+            multi_text.contains("\"sessions\":3,\"max_sessions\":64,\"rooms\":true"),
+            "{multi_text}"
+        );
     }
 }

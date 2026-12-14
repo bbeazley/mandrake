@@ -84,7 +84,12 @@ page when the game quits. Other `cfg(target_arch = "wasm32")` branches in the cl
 | `mandrake-net-ws.js` | `installNet()` sets `globalThis.m2Net` (`open`, `state`, `take`, `send`, `close`, `url`, `why`), a WebSocket to the page's own host at `/myth2-ws` (`wss:` on https). |
 
 The page itself is `scripts/web/client.html` and `scripts/web/client.js`. It is the landing page:
-a display preset, the player's name and colours, then Play. The page then:
+a display preset, the player's name and colours, an optional **Private Room** row when multi-room
+mode is enabled, then Play. When `GET /healthz` reports `"rooms": true` (or `?room=CODE` is in the
+URL for Myth II), the landing card reveals `#room-box` with a room-code field (`^[a-zA-Z0-9_-]{3,24}$`
+or blank for public `lobby`), a **Random** generator, a **Copy Invite Link** button (`<origin>/join/<room>`
+that also selects that room for Play), and a live invite URL preview; single-room deployments leave it
+hidden. The page then:
 
 1. Finds the data. If the site serves data, it uses `GET /game/list` and fetches the needed files,
    caching them in the browser's OPFS by version, so a second visit downloads nothing. Otherwise

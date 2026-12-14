@@ -76,6 +76,18 @@
   .swatch:focus-visible { outline: 2px solid var(--accent-hi); outline-offset: 2px; }
   .picked { font-size: 12px; color: var(--muted); margin-top: 6px; min-height: 1.4em; }
 
+  .room-row { display: flex; gap: 6px; align-items: stretch; }
+  .room-row input[type="text"] { flex: 1 1 auto; min-width: 0;
+    font: 13.5px/1.3 ui-monospace, monospace; padding: 9px 11px; }
+  .room-row input[type="text"][aria-invalid="true"] { border-color: var(--error); }
+  .room-btn { white-space: nowrap; flex: 0 0 auto; padding: 8px 11px; font-size: 12.5px; }
+  .room-btn.copied { border-color: var(--accent-hi); color: var(--accent-hi);
+    background: rgba(201, 162, 90, 0.14); }
+  .room-preview { margin-top: 6px; font: 12px/1.35 ui-monospace, monospace; color: var(--muted);
+    overflow-wrap: anywhere; }
+  .room-preview span { color: var(--accent-hi); }
+  .room-error { color: var(--error); }
+
   button { font: inherit; }
   .play { width: 100%; padding: 13px; margin-top: 4px; background: #8a6a32; color: #fff8ea;
     border: 1px solid var(--accent); border-radius: 4px; font-size: 16px; font-weight: 600;
@@ -187,6 +199,9 @@
   @media (max-width: 460px) {
     .panel { padding: 22px 16px 18px; }
     .presets, .colours { grid-template-columns: 1fr; }
+    .room-row { flex-wrap: wrap; }
+    .room-row input[type="text"] { flex: 1 1 100%; }
+    .room-btn { flex: 1 1 auto; }
     .report-dialog { padding: 16px 14px; }
   }
 </style>
@@ -259,6 +274,18 @@
             <div class="picked" id="secondary-name"></div>
           </div>
         </div>
+      </fieldset>
+
+      <fieldset id="room-box" hidden>
+        <label class="field" for="room-input">Private Room</label>
+        <div class="room-row">
+          <input type="text" id="room-input" maxlength="24"
+            placeholder="lobby (public) or type any room name" spellcheck="false">
+          <button type="button" class="btn-ghost room-btn" id="room-random">Random</button>
+          <button type="button" class="btn-ghost room-btn" id="room-copy">Copy Invite Link</button>
+        </div>
+        <div class="room-preview" id="room-preview">Invite link: <span id="room-preview-url"></span></div>
+        <div class="hint room-error" id="room-error" role="alert" hidden></div>
       </fieldset>
 
       <button type="submit" class="play" id="play" disabled>Loading…</button>
