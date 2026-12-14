@@ -51,6 +51,14 @@ pub const BUILTIN_COMMANDS: &[(&str, &str)] = &[
         "plugins.registry [status|url <URL>|auto on|off|refresh] — view or update plugin auto-fetch settings",
     ),
     (
+        "invite.link",
+        "invite.link <host[:port]> <room> — print shareable HTTPS and mandrake:// invite links",
+    ),
+    (
+        "invite.join",
+        "invite.join <mandrake://...> — validate an invite URL and join in menus (or show join target)",
+    ),
+    (
         "sync_status",
         "sync_status — print deterministic sync health",
     ),
@@ -137,6 +145,14 @@ pub trait DevConsoleHost {
 
     fn plugin_registry_command(&mut self, _args: &[String]) -> Result<String, String> {
         Err("plugins.registry is not supported in this view".to_owned())
+    }
+
+    fn invite_join(&mut self, target: &mandrake_conf::InviteTarget) -> Result<String, String> {
+        Ok(format!(
+            "validated invite target ({}); run 'mandrake --open-url {}' or join from the main menu",
+            target.display_summary(),
+            target.to_mandrake_url(),
+        ))
     }
 }
 
@@ -233,6 +249,8 @@ pub fn execute_line(console: &mut DevConsole, line: &str, host: &mut dyn DevCons
         "plugins" => cmd_plugins(console, host),
         "plugins.reload" => cmd_plugins_reload(console, host),
         "plugins.registry" => cmd_plugins_registry(console, args, host),
+        "invite.link" => cmd_invite_link(console, args),
+        "invite.join" => cmd_invite_join(console, args, host),
         "sync_status" => cmd_sync_status(console, host),
         "clear" => console.clear_output(),
         other => {
@@ -671,6 +689,45 @@ fn cmd_plugins_reload(console: &mut DevConsole, host: &mut dyn DevConsoleHost) {
 fn cmd_plugins_registry(console: &mut DevConsole, args: &[String], host: &mut dyn DevConsoleHost) {
     match host.plugin_registry_command(args) {
         Ok(msg) => console.log(ConsoleSeverity::Info, msg),
+        Err(err) => console.log(ConsoleSeverity::Error, err),
+    }
+}
+
+fn cmd_invite_link(console: &mut DevConsole, args: &[String]) {
+    if args.len() != 2 {
+        console.log(
+            ConsoleSeverity::Warn,
+            "usage: invite.link <host[:port]> <room>".to_owned(),
+        );
+        return;
+    }
+    match crate::invite::format_console_invite_links(&args[0], &args[1]) {
+        Ok(msg) => {
+            for line in msg.lines() {
+                console.log(ConsoleSeverity::Success, line.to_owned());
+            }
+        }
+        Err(err) => console.log(ConsoleSeverity::Error, err),
+    }
+}
+
+fn cmd_invite_join(console: &mut DevConsole, args: &[String], host: &mut dyn DevConsoleHost) {
+    let Some(raw) = args.first().filter(|_| args.len() == 1) else {
+        console.log(
+            ConsoleSeverity::Warn,
+            "usage: invite.join <mandrake://...>".to_owned(),
+        );
+        return;
+    };
+    let target = match mandrake_conf::InviteTarget::parse(raw.trim()) {
+        Ok(t) => t,
+        Err(err) => {
+            console.log(ConsoleSeverity::Error, format!("invalid invite URL: {err}"));
+            return;
+        }
+    };
+    match host.invite_join(&target) {
+        Ok(msg) => console.log(ConsoleSeverity::Success, msg),
         Err(err) => console.log(ConsoleSeverity::Error, err),
     }
 }

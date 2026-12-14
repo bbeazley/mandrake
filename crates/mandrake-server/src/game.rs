@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
@@ -64,6 +65,18 @@ pub struct Server {
     pub(crate) m3_veterans: Vec<mandrake_rec::m3::M3MonsterInitializer>,
     pub m3_in_m2_catalog: Option<Arc<M3MapsetCatalog>>,
     pub metaserver: Option<DedicatedMetaserver>,
+    pub film_prefix: Option<String>,
+    pub room_signal: Option<Arc<RoomSignal>>,
+}
+
+#[derive(Debug, Default)]
+pub struct RoomSignal {
+    pub stop: AtomicBool,
+    pub ready: AtomicBool,
+    pub active_players: AtomicUsize,
+    pub bound_port: AtomicU16,
+    pub max_players: AtomicU16,
+    pub exited: AtomicBool,
 }
 
 pub(crate) enum Next {
@@ -97,6 +110,7 @@ enum LobbyEnd {
     StartM3(Box<mandrake_rec::m3::M3RecordingHeader>),
     TimedOut,
     OwnerLeft,
+    Shutdown,
     Refused(String),
 }
 
@@ -114,8 +128,12 @@ enum PlayPhase {
 }
 
 impl Server {
-    pub fn new(mut config: Config) -> anyhow::Result<Server> {
+    pub fn new(config: Config) -> anyhow::Result<Server> {
         let game_dir = config.game_dir()?;
+        Self::new_with_prepared_dir(config, game_dir)
+    }
+
+    pub fn new_with_prepared_dir(mut config: Config, game_dir: PathBuf) -> anyhow::Result<Server> {
         let mut description = config.description()?;
         let mut m3_foundation_checksum = 0;
         let mut m3_in_m2_catalog: Option<Arc<M3MapsetCatalog>> = None;
@@ -241,7 +259,29 @@ impl Server {
             m3_veterans: Vec::new(),
             m3_in_m2_catalog,
             metaserver,
+            film_prefix: None,
+            room_signal: None,
         })
+    }
+
+    pub(crate) fn update_room_players(&self, endpoint: &Endpoint) {
+        if let Some(signal) = &self.room_signal {
+            let count = human_player_count(endpoint);
+            signal.active_players.store(count, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn room_should_stop(&self) -> bool {
+        self.room_signal
+            .as_ref()
+            .is_some_and(|signal| signal.stop.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn film_name(&self) -> String {
+        match &self.film_prefix {
+            Some(prefix) => format!("Server Game {prefix} {}", self.games),
+            None => format!("Server Game {}", self.games),
+        }
     }
 
     fn policy(&self) -> Policy {
@@ -325,6 +365,17 @@ impl Server {
         let mut hosted = Hosted::default();
         let mut carry = LobbyCarry::default();
         let bound_port = endpoint.listen_addr().map_or(addr.port(), |a| a.port());
+        if let Some(signal) = &self.room_signal {
+            signal.bound_port.store(bound_port, Ordering::Release);
+            signal.max_players.store(
+                u16::try_from(d.parameters.max_players.max(0)).unwrap_or(16),
+                Ordering::Release,
+            );
+            signal
+                .active_players
+                .store(human_player_count(&endpoint), Ordering::Release);
+            signal.ready.store(true, Ordering::Release);
+        }
         let init_policy = self.policy();
         if let Some(meta) = &mut self.metaserver {
             let port = meta.advertised_port(bound_port);
@@ -425,6 +476,14 @@ impl Server {
                     endpoint.leave();
                     return Ok(hosted);
                 }
+                LobbyEnd::Shutdown => {
+                    info!("lobby: room stopped by manager");
+                    if let Some(meta) = &mut self.metaserver {
+                        meta.on_lobby_close();
+                    }
+                    endpoint.leave();
+                    return Ok(hosted);
+                }
                 LobbyEnd::Refused(why) => {
                     if let Some(meta) = &mut self.metaserver {
                         meta.on_lobby_close();
@@ -513,6 +572,10 @@ impl Server {
         let mut latencies_logged = Instant::now();
         loop {
             let now = clock.elapsed().as_millis() as u64;
+            self.update_room_players(endpoint);
+            if self.room_should_stop() {
+                return Ok(LobbyEnd::Shutdown);
+            }
             if lobby_timeout.is_some_and(|t| clock.elapsed() - opened > t) {
                 return Ok(LobbyEnd::TimedOut);
             }
@@ -819,11 +882,26 @@ impl Server {
             }
             let step = frame.step;
             net.after_batch(&mut sim, step);
+            self.update_room_players(&net.core.endpoint);
             if let Some(meta) = &mut self.metaserver {
                 if let Some(cmds) = sim.recorded_commands.as_deref() {
                     meta.on_sim_commands(cmds);
                 }
                 meta.poll(None, false);
+            }
+            if self.room_should_stop() && stop.why.is_none() {
+                stop.why = Some("room stopped".to_owned());
+                let end = sim.current_tick;
+                film = self.write_film(&game, &mut sim, end);
+                if let Some(meta) = &mut self.metaserver {
+                    meta.on_game_end(&sim, &game, end);
+                }
+                log_out_of_sync(&sim);
+                net.core.endpoint.leave();
+                return Ok((
+                    make_result(&sim, film, net.owner_left, stop.why),
+                    Next::Leave,
+                ));
             }
             if self.stop_at_tick.is_some_and(|t| sim.current_tick >= t) && sim.engine_stop.is_none()
             {
@@ -946,6 +1024,7 @@ impl Server {
                     let mut post = Myth2Postgame {
                         net: &mut net,
                         metaserver: self.metaserver.as_mut(),
+                        room_signal: self.room_signal.as_deref(),
                     };
                     (
                         run_postgame(
@@ -1069,7 +1148,7 @@ impl Server {
             recorder.record_packet(c);
         }
         let data = recorder.finish(end_tick);
-        let name = format!("Server Game {}", self.games);
+        let name = self.film_name();
         let file = mandrake_rec::writer::film_file(
             name.as_bytes(),
             mandrake_rec::writer::subgroup_for_name(name.as_bytes(), &[]),
@@ -1088,10 +1167,11 @@ impl Server {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let path = self
-            .config
-            .films_dir
-            .join(format!("{:03}-{stamp}.{ext}", self.games));
+        let file_name = match &self.film_prefix {
+            Some(prefix) => format!("{prefix}-{:03}-{stamp}.{ext}", self.games),
+            None => format!("{:03}-{stamp}.{ext}", self.games),
+        };
+        let path = self.config.films_dir.join(file_name);
         match std::fs::write(&path, data) {
             Ok(()) => {
                 info!(
@@ -1307,15 +1387,26 @@ impl Postgame for Net {
 struct Myth2Postgame<'a> {
     net: &'a mut Net,
     metaserver: Option<&'a mut DedicatedMetaserver>,
+    room_signal: Option<&'a RoomSignal>,
 }
 
 impl Postgame for Myth2Postgame<'_> {
     fn poll(&mut self) -> Vec<HostEvent> {
         let events = <Net as Postgame>::poll(self.net);
+        if let Some(signal) = self.room_signal {
+            signal
+                .active_players
+                .store(human_player_count(self.endpoint()), Ordering::Release);
+        }
         if let Some(meta) = self.metaserver.as_deref_mut() {
             meta.poll(None, false);
         }
         events
+    }
+
+    fn should_stop(&self) -> bool {
+        self.room_signal
+            .is_some_and(|signal| signal.stop.load(Ordering::Acquire))
     }
 
     fn endpoint(&self) -> &Endpoint {
@@ -1354,8 +1445,17 @@ fn metaserver_player_ids(host: &mandrake_net::endpoint::Host) -> Vec<u32> {
 
 pub(crate) trait Postgame {
     fn poll(&mut self) -> Vec<HostEvent>;
+    fn should_stop(&self) -> bool {
+        false
+    }
     fn endpoint(&self) -> &Endpoint;
     fn endpoint_mut(&mut self) -> &mut Endpoint;
+}
+
+pub(crate) fn human_player_count(endpoint: &Endpoint) -> usize {
+    endpoint
+        .as_host()
+        .map_or(0, |h| h.topology().joined().filter(|p| p.id != 0).count())
 }
 
 pub(crate) fn alone(endpoint: &Endpoint) -> bool {
@@ -1372,7 +1472,7 @@ pub(crate) fn run_postgame(
     games: u32,
     autohost_restart: Duration,
 ) -> bool {
-    if owner_left {
+    if owner_left || net.should_stop() {
         info!("game: the owner has left: the server leaves");
         return false;
     }
@@ -1382,6 +1482,9 @@ pub(crate) fn run_postgame(
         }
         let until = Instant::now() + POSTGAME;
         while Instant::now() < until {
+            if net.should_stop() {
+                return false;
+            }
             for e in net.poll() {
                 if let HostEvent::PlayerLeft { id, .. } = e {
                     owner.left(id);
@@ -1404,6 +1507,9 @@ fn postgame_autohost(net: &mut impl Postgame, owner: &mut Owner, wait: Duration)
     let say_at = Instant::now() + ENDI_LINE_DELAY.min(wait);
     let mut said = false;
     while Instant::now() < until {
+        if net.should_stop() {
+            return false;
+        }
         if !said && Instant::now() >= say_at {
             said = true;
             info!(
@@ -1440,6 +1546,9 @@ fn postgame_with_owner(net: &mut impl Postgame, owner: &mut Owner) -> bool {
     info!("game: endi: waiting for the owner's Restart Game");
     let until = Instant::now() + OWNER_POSTGAME;
     while Instant::now() < until {
+        if net.should_stop() {
+            return false;
+        }
         for e in net.poll() {
             match e {
                 HostEvent::ConfigurationRequest {

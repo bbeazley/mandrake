@@ -52,6 +52,7 @@ mod headless_run;
 mod headless_video;
 mod interface_config;
 mod interface_setup;
+mod invite;
 mod landscape_edit;
 mod lighting;
 mod lightning_draw;
@@ -242,6 +243,22 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
     } else {
         None
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(raw_url) = args.open_url.clone() {
+        let Some(resolved) = invite::handle_open_url_startup(
+            &raw_url,
+            args.allow_insecure_invite_http,
+            args.is_headless(),
+        )?
+        else {
+            return Ok(());
+        };
+        if args.is_headless() {
+            args.net_join = Some(resolved);
+        } else {
+            args.resolved_invite_address = Some(resolved);
+        }
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if !folder_picker::ensure_game_data(&mut args)? {
         return Ok(());

@@ -38,6 +38,10 @@ let menu = params.has('menu');
 const metaserver = params.has('metaserver')
   ? (params.get('metaserver').trim() || '/metaserver-ws')
   : null;
+const rawRoom = params.get('room');
+const room = rawRoom !== null && /^[a-zA-Z0-9_-]{3,24}$/.test(rawRoom)
+  ? rawRoom.toLowerCase()
+  : null;
 const extra = (params.get('args') ?? '').split(' ').filter(Boolean);
 const devGame = params.has('dev-game');
 const SERVED = tfl
@@ -500,6 +504,8 @@ async function run(files, picked, words0) {
     (w) => w === '--metaserver-host' || w.startsWith('--metaserver-host='),
   );
   if (metaserver && !hasMetaserverArg) words.push('--metaserver-host', metaserver);
+  const hasRoomArg = extra.some((w) => w === '--room' || w.startsWith('--room='));
+  if (room && !hasRoomArg) words.push('--room', room);
   if (!tfl && paths.some((p) => p.startsWith('m3_maps/')) && !extra.includes('--experimental-m3-maps')) {
     words.push('--experimental-m3-maps');
   }
@@ -708,6 +714,13 @@ try {
   }
   const list = devGame || params.has('own') ? null : await servedList();
   const m3MapsServed = !tfl && Array.isArray(list) && list.some((e) => e.path.startsWith('m3_maps/'));
+  if (rawRoom !== null && !room) {
+    showError(new Error('Invalid room code in URL (expected 3..24 letters, digits, _ or -).'));
+  } else if (room) {
+    $('room-note').hidden = false;
+    $('room-note-title').textContent = `Joining Room "${room}"`;
+    $('room-note-text').textContent = 'Click Play to connect straight to this room lobby.';
+  }
   if (m3MapsServed) {
     $('m3-demo-note').hidden = false;
     $('game-fieldset').hidden = true;

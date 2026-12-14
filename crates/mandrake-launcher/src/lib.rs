@@ -16,6 +16,7 @@ pub mod tfl_sprite_cache;
 pub mod theme;
 pub mod toml_patch;
 pub mod updater;
+pub mod uri_register;
 pub mod user_dirs;
 pub mod zip_extract;
 

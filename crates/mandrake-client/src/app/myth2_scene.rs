@@ -53,6 +53,10 @@ pub(crate) struct Myth2Scene {
     pub(super) modeless_press: bool,
     pub(super) budget_dialog: Option<Menu>,
     pub(super) plugin_fetch: crate::plugin_fetch::PluginFetchController,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) pending_invite_join: Option<crate::invite::PendingInviteJoin>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) pending_invite_address: Option<String>,
 }
 
 impl Myth2Scene {
@@ -89,6 +93,10 @@ impl Myth2Scene {
             modeless_press: false,
             budget_dialog: None,
             plugin_fetch: crate::plugin_fetch::PluginFetchController::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_invite_join: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_invite_address: None,
         }
     }
 

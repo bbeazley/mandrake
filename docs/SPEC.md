@@ -105,7 +105,9 @@ and `world` types (including the presentation `LocalRandom`), `game_options`, Ma
 `user_dirs`, `legacy_config`), native desktop helpers (`desktop`: OS file/folder/message dialogs,
 `open_in_os`, atomic `write_replacing`, `LaunchCommand`, `run_mandrake_blocking`, `BoundedTailBuffer`),
 the versioned curated plugin registry schema and HTTPS/allowlist/SSRF validators (`plugin_registry`),
-bounded ZIP extraction with traversal/symlink/bomb checks (`zip`: `ZipArchiveReader`), and the opt-in
+bounded ZIP extraction with traversal/symlink/bomb checks (`zip`: `ZipArchiveReader`), strict
+`mandrake://` invite URL, room-code validation, and room API JSON helpers (`invite_url`:
+`InviteTarget`, `validate_room_code`), and the opt-in
 bug/crash reporting schema, PII redactor, and Proof-of-Work helpers (`report`).
 
 **mandrake-math**: deterministic math that gives the same bits on x86, ARM and wasm.
@@ -136,7 +138,8 @@ options (`controls`, `controls_tfl`), read-only Myth II binary preference parser
 (`myth2_input_prefs` for `preferences/input`, `myth2_net_prefs` for `preferences/networking` and
 metaserver preferences with redacted credential `Debug` output), `[plugins]` settings and
 TOML/JSON registry manifest parsing (`plugin_settings`: `PluginsSettings`,
-`parse_plugin_registry_manifest`), typed preset/preference state (`preferences`), and
+`parse_plugin_registry_manifest`), re-exported `mandrake://` invite URL and room-code helpers
+(`invite_url`: `InviteTarget`, `validate_room_code`), typed preset/preference state (`preferences`), and
 format-preserving TOML slicing and patching (`toml_patch`: `PRESET_KEYS`, `SOUND_PRESET_KEYS`,
 `M3_DISPLAY_PRESET_KEYS`, `ExperimentalConfig`, `with_values`, `with_new_look_keys`). See
 [configuration.md](configuration.md).
@@ -282,7 +285,7 @@ plugins/profiles/installers (`plugins_tab/`, `mod_install`), syncing community p
 inspecting active sidecars (`presets_sync`), managing the TFL sprite interpolation cache
 (`tfl_sprite_cache`), checking and installing SHA-256 verified GitHub Releases updates (`updater`),
 reviewing and submitting opt-in bug/crash reports (`bug_report`, dev-depends on `mandrake-reports`
-for end-to-end tests), and launching `mandrake`.
+for end-to-end tests), registering per-user `mandrake://` invite URI handlers (`uri_register`), and launching `mandrake`.
 
 **mandrake-ballistic**: the native `eframe`/`egui` + `wgpu` Myth III map and tag editor
 (`mandrake-ballistic` binary). Shares `mandrake-m3-render` for its 3D viewport and supports interactive
@@ -298,13 +301,16 @@ It runs `mandrake-client` unchanged. See [web.md](web.md).
 
 **mandrake-server**: the dedicated server, WebSocket proxy, and standalone metaserver.
 - `mandrake-server` binary: a headless host for Myth II, TFL, or Myth III whose own player only
-  observes. Runs its own sim from stamped commands, writes one film per game, and can auto-register
-  Myth II and Myth III lobbies with a metaserver (`metaserver_host`).
+  observes. Runs its own sim from stamped commands, writes one film per game, can auto-register
+  Myth II and Myth III lobbies with a metaserver (`metaserver_host`), and optionally manages an
+  on-demand multi-room pool (`rooms`: `RoomManager`, per-IP creation rate limits, idle/empty room
+  reaping, loopback control API).
 - `mandrake-metaserver` binary: standalone Myth II / TFL / Myth III metaserver (login + room servers, chat,
   buddy/order lists, game hosting & reverse-connect proxy coordination, scoring, and film uploads).
 - `mandrake-ws-proxy` binary: carries browsers' WebSockets to the server over TCP, provides an
-  allowlist-only WebSocket metaserver bridge (`/metaserver-ws`), and serves the web client and,
-  optionally, game data.
+  allowlist-only WebSocket metaserver bridge (`/metaserver-ws`), serves `/join/<room>` /
+  `/api/rooms/<room>` and `/myth2-ws?room=<room>` strictly via the loopback room control API, and
+  serves the web client and, optionally, game data.
 - `mandrake-ws-tunnel` binary: a test tunnel.
 
 Docker setup in `docker/`. See [server.md](server.md).

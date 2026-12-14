@@ -1,5 +1,6 @@
 pub mod controls;
 pub mod controls_tfl;
+pub mod invite_url;
 pub mod myth2_input_prefs;
 pub mod myth2_net_prefs;
 pub mod plugin_settings;
@@ -20,6 +21,12 @@ pub use controls::{
     KEY_NAMES, LEFT_HANDED_CAMERA_BINDINGS, LayoutPreset, Modifiers, MouseWheel, MythKey, PRESETS,
     RIGHT_HANDED_CAMERA_BINDINGS, RightClick, TFL_PRESETS, format_binding_list, line_of,
     read_controls_profile, read_controls_set, write_controls_profile, write_controls_set,
+};
+pub use invite_url::{
+    INVITE_SCHEME, InviteTarget, InviteUrlError, MAX_INVITE_URL_LEN, MAX_ROOM_CODE_LEN,
+    MIN_ROOM_CODE_LEN, RoomApiResolution, format_authority, format_host_port,
+    format_room_invite_links, parse_room_api_error_message, parse_room_api_json,
+    validate_invite_host, validate_room_code,
 };
 pub use myth2_input_prefs::{Myth2InputPrefs, Myth2InputSet, parse_myth2_input_prefs};
 pub use myth2_net_prefs::{

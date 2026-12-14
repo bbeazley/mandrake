@@ -42,7 +42,8 @@ and web site), and `mandrake-ws-tunnel` (a test aid). Module map:
 | `mandrake_server::metaserver` | standalone metaserver (`MetaserverHandle`, `MetaserverConfig`, `state`, `handlers`, `commands`, `scoring`, `transport`) |
 | `mandrake_server::owner` | the game's owner (our first client) and its requests (`Owner`, `Policy`) |
 | `mandrake_server::autohost` | the original autohost start rule, for a lobby with no owner |
-| `mandrake_server::proxy` | the WebSocket proxy and allowlist-only metaserver bridge (`ProxyConfig`, `MetaserverProxyConfig`, `RouteMode`, `proxy::run`, `proxy::tunnel`) |
+| `mandrake_server::rooms` | bounded on-demand multi-room manager (`RoomManager`, `RoomBackend`, `validate_room_code`), port pool, rate limiting, reaper, and loopback HTTP control API |
+| `mandrake_server::proxy` | the WebSocket proxy, allowlist-only metaserver bridge, and local multi-room `/join/<room>` / `/api/rooms/<room>` / `/myth2-ws?room=` router (`ProxyConfig`, `MetaserverProxyConfig`, `RouteMode`, `proxy::run`, `proxy::tunnel`) |
 | `mandrake_server::ws` | RFC 6455 framing and handshake, std only |
 | `mandrake_server::site` | the web site on the proxy's port (`SiteConfig`, `site::answer`) |
 
@@ -90,6 +91,7 @@ config file's folder.
 | `[game] cooperative` | | true/false: game option 0x80 |
 | `[game] password` | `""` | the game's password |
 | `[metaserver]` | none | Myth II and Myth III (`MetaserverHostConfig`): `host`, `port` (default `6321`), `login`, `password`, `room_id`, `advertised_port`, `allow_private_proxy_connect` (default `false`) |
+| `[rooms]` | `enabled = false` | on-demand multi-room mode (`RoomsConfig`): `enabled`, `max_rooms` (`8`, clamped `1..=64`), `port_start`..=`port_end` (`3453`..=`3460`), `bind_addr` (`0.0.0.0`), `control_bind` (`127.0.0.1:3452`), `allow_non_loopback_control` (`false`), `idle_timeout_secs` (`120`), `empty_reap_secs` (`30`), `create_rate_limit_per_ip` (`5` per 60 s), `public_host` |
 
 `Config::description` builds the first lobby's description: the base (the description file's,
 or a new host's from `mandrake_session::net::host_description`), then the `[game]` keys over it, the
@@ -265,17 +267,30 @@ mandrake-metaserver [CONFIG.toml] [--bind ADDR] [--login-port PORT] [--advertise
 Browsers can't open raw TCP, so `mandrake-ws-proxy` carries a game's TCP stream over a WebSocket:
 
 ```
-mandrake-ws-proxy CONFIG.toml [--listen ADDR]
+mandrake-ws-proxy CONFIG.toml [--listen ADDR] [--rooms-control-url URL] [--public-host HOST]
 ```
 
 - **Plain HTTP and WebSocket only**; TLS ends in front of it (a reverse proxy or tunnel). One
   port serves the WebSocket, the web site and `GET /healthz` (JSON:
-  `{"status":"ok","sessions":N,"max_sessions":M}`). Methods other than GET and HEAD get a 405
+  `{"status":"ok","sessions":N,"max_sessions":M}`). Methods other than GET and HEAD (plus POST on
+  `/api/rooms/<room>` when multi-room routing is active) get a 405
   (and are logged with their path). A request head must arrive whole within
   `proxy::HANDSHAKE_TIMEOUT` (10 s).
 - **Targets come from the config only**: the WebSocket path `path` (default `/myth2-ws`) goes to
   `target`; `<path>/<name>` or `?game=<name>` goes to `[targets].<name>`; anything else is a 404.
   The proxy is never an open relay. `max_sessions` sessions at once, then a 503.
+- **On-demand multi-room routing (`rooms_control_url` / `--rooms-control-url` / `M2_ROOMS_CONTROL_URL`)**:
+  when configured (strictly validated to a loopback HTTP address such as `http://127.0.0.1:3452`):
+  - `GET`/`POST /api/rooms/<room>` validates `<room>` (`^[a-zA-Z0-9_-]{3,24}$`, normalized lowercase),
+    queries the local `RoomManager` control API with the caller IP, and returns `{ room, port,
+    created, players, max_players, ws_path, deep_link, invite_url, tcp_address }` (or `400`/`429`/`503`).
+    Public `/api/rooms` listing returns `404` so active room codes are not enumerable.
+  - `GET /join/<room>` resolves the room and renders an HTML invite landing page with **"Play in
+    Browser (WebGPU)"** (`/?room=<room>`), **"Open in Mandrake Desktop"** (`mandrake://join/<host>/<room>`),
+    and a copyable direct `<host>:<port>` TCP fallback for desktop and original 1.8.5 clients.
+  - WebSocket upgrades on `<path>?room=<room>` or `/?room=<room>` resolve `<room>` via the local
+    control API and connect the upstream TCP stream strictly to `127.0.0.1:<assigned_port>` (never to
+    any user-supplied or non-loopback host).
 - **Allowlist-only metaserver bridge (`[metaserver]`, `MetaserverProxyConfig`)**: when configured,
   WebSocket upgrades under `metaserver.path` (default `DEFAULT_METASERVER_PATH = "/metaserver-ws"`)
   bridge browser clients to allowlisted metaserver endpoints only:
@@ -333,6 +348,8 @@ browser would. With `--once` it exits when the first connection ends.
 | `offered_plugins` | all | only these file names of `downloads_dir` |
 | `max_downloads` | 4 (`proxy::DEFAULT_MAX_DOWNLOADS`) | plugin downloads at once, then a 503 |
 | `max_file_transfers` | 16 (`proxy::DEFAULT_MAX_FILE_TRANSFERS`) | concurrent static/game file transfers |
+| `rooms_control_url` | none | loopback HTTP URL of local `RoomManager` control API (`http://127.0.0.1:3452`); non-loopback URLs are rejected |
+| `public_host` | none | optional `host[:port]` used when rendering `mandrake://join/...` and `https://.../join/...` links (`Host` header fallback otherwise) |
 
 ## The web site (`mandrake_server::site`)
 
@@ -408,6 +425,9 @@ code, so the restart policy brings the whole container back. SIGTERM/SIGINT stop
 | `M2_WEB_BIND`, `M2_WEB_PORT` | `127.0.0.1`, 8080 | the HTTP/WebSocket port, for a TLS front on the same machine |
 | `M2_UID`, `M2_GID` | 1000 | the container's user |
 | `M2_SITE_DATA` | 0 | 1: serve the data and plugins mounts to browsers |
+| `M2_ROOMS_ENABLED` | 0 | 1: enable `[rooms]` multi-room hosting + loopback proxy room routing |
+| `M2_ROOMS_MAX`, `M2_ROOMS_PORT_START`..`END` | `8`, `3453`..`3460` | room cap and TCP pool range when `M2_ROOMS_ENABLED=1` |
+| `M2_PUBLIC_HOST` | empty | optional public hostname for invite links generated by `mandrake-ws-proxy` |
 | `M2_SERVER_ARGS` | empty | extra `mandrake-server` arguments, e.g. `--games 1 --lobby-timeout 600` |
 | `RUST_LOG` | `info` | log filter |
 | `M2_REVISION`, `M2_REVISION_DATE` | `unknown`, empty | the build arguments for the landing page's version |

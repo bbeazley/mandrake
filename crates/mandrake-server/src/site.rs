@@ -252,7 +252,7 @@ fn files_of(dir: &Path) -> io::Result<Vec<(String, fs::Metadata)>> {
     Ok(out)
 }
 
-fn json_string(s: &str) -> String {
+pub(crate) fn json_string(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
@@ -1162,6 +1162,250 @@ pub fn answer_range(
         }
         _ => None,
     }
+}
+
+pub(crate) fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn render_join_page(
+    room: &str,
+    created: bool,
+    players: usize,
+    max_players: u16,
+    invite_url: &str,
+    deep_link: &str,
+    tcp_address: &str,
+) -> String {
+    let room_esc = escape_html(room);
+    let invite_esc = escape_html(invite_url);
+    let deep_esc = escape_html(deep_link);
+    let tcp_esc = escape_html(tcp_address);
+    let browser_href = format!("/?room={room_esc}");
+    let status_note = if created {
+        "Fresh lobby created and ready for players."
+    } else {
+        "Lobby is active and accepting players."
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Myth II — Room {room_esc}</title>
+<style>
+  :root {{
+    color-scheme: dark;
+    --bg: #07080a;
+    --panel: rgba(16, 15, 13, 0.96);
+    --line: #6b5531;
+    --line-soft: #3a3226;
+    --accent: #c9a25a;
+    --accent-hi: #e8c47c;
+    --text: #e6dfd2;
+    --muted: #a39a8a;
+    --field: #0d0c0b;
+  }}
+  * {{ box-sizing: border-box; }}
+  html, body {{ margin: 0; min-height: 100%; }}
+  body {{
+    background: radial-gradient(ellipse at 50% 30%, #1a1712 0%, var(--bg) 70%);
+    color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 16px;
+  }}
+  .panel {{
+    width: 100%;
+    max-width: 520px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 28px 28px 24px;
+    box-shadow: 0 0 40px rgba(201, 162, 90, 0.18), inset 0 0 0 1px rgba(0, 0, 0, 0.6);
+  }}
+  h1 {{
+    margin: 0;
+    font: 600 28px/1.15 Georgia, "Times New Roman", serif;
+    letter-spacing: 0.04em;
+    color: var(--accent-hi);
+    text-align: center;
+  }}
+  .sub {{
+    margin: 6px 0 20px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 13px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }}
+  .meta {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin: 0 0 18px;
+    padding: 12px 14px;
+    background: rgba(201, 162, 90, 0.08);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    font-size: 13.5px;
+  }}
+  .meta b {{ color: var(--accent-hi); }}
+  .note {{ color: var(--muted); font-size: 13px; margin: 0 0 18px; text-align: center; }}
+  .btn {{
+    display: block;
+    width: 100%;
+    text-align: center;
+    text-decoration: none;
+    padding: 13px 16px;
+    border-radius: 4px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    margin-bottom: 10px;
+  }}
+  .btn-primary {{
+    background: #8a6a32;
+    color: #fff8ea;
+    border: 1px solid var(--accent);
+  }}
+  .btn-primary:hover {{ background: #a07c3c; }}
+  .btn-secondary {{
+    background: var(--field);
+    color: var(--accent-hi);
+    border: 1px solid var(--line);
+  }}
+  .btn-secondary:hover {{ border-color: var(--accent-hi); }}
+  .box {{
+    margin-top: 14px;
+    padding: 12px 14px;
+    background: var(--field);
+    border: 1px solid var(--line-soft);
+    border-radius: 4px;
+    font-size: 13px;
+  }}
+  .box-label {{
+    color: var(--muted);
+    font-size: 11.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    margin-bottom: 4px;
+  }}
+  code {{
+    display: block;
+    font: 13px ui-monospace, monospace;
+    color: var(--accent-hi);
+    user-select: all;
+    overflow-wrap: anywhere;
+  }}
+</style>
+</head>
+<body>
+<main class="panel">
+  <h1>Room {room_esc}</h1>
+  <div class="sub">Myth II Multiplayer Invite</div>
+  <div class="meta">
+    <span>Room: <b>{room_esc}</b></span>
+    <span>Players: <b>{players} / {max_players}</b></span>
+  </div>
+  <p class="note">{status_note}</p>
+  <a class="btn btn-primary" href="{browser_href}">Play in Browser (WebGPU)</a>
+  <a class="btn btn-secondary" href="{deep_esc}">Open in Mandrake Desktop</a>
+  <div class="box">
+    <div class="box-label">Direct TCP/IP (Desktop or Original 1.8.5)</div>
+    <code>{tcp_esc}</code>
+  </div>
+  <div class="box">
+    <div class="box-label">Share Invite Link</div>
+    <code>{invite_esc}</code>
+  </div>
+</main>
+</body>
+</html>
+"#
+    )
+}
+
+pub fn render_join_error_page(title: &str, message: &str) -> String {
+    let title_esc = escape_html(title);
+    let msg_esc = escape_html(message);
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title_esc}</title>
+<style>
+  :root {{
+    color-scheme: dark;
+    --bg: #07080a;
+    --panel: rgba(16, 15, 13, 0.96);
+    --line: #6b5531;
+    --accent: #c9a25a;
+    --accent-hi: #e8c47c;
+    --text: #e6dfd2;
+    --muted: #a39a8a;
+    --error: #e06a5a;
+  }}
+  * {{ box-sizing: border-box; }}
+  html, body {{ margin: 0; min-height: 100%; }}
+  body {{
+    background: radial-gradient(ellipse at 50% 30%, #1a1712 0%, var(--bg) 70%);
+    color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 16px;
+  }}
+  .panel {{
+    width: 100%;
+    max-width: 480px;
+    background: var(--panel);
+    border: 1px solid var(--error);
+    border-radius: 6px;
+    padding: 28px;
+    text-align: center;
+  }}
+  h1 {{ margin: 0 0 10px; font: 600 24px/1.2 Georgia, serif; color: var(--error); }}
+  p {{ margin: 0 0 20px; color: var(--muted); }}
+  a {{
+    display: inline-block;
+    padding: 10px 18px;
+    border-radius: 4px;
+    border: 1px solid var(--accent);
+    color: var(--accent-hi);
+    text-decoration: none;
+    font-weight: 600;
+  }}
+</style>
+</head>
+<body>
+<main class="panel">
+  <h1>{title_esc}</h1>
+  <p>{msg_esc}</p>
+  <a href="/">Back to Home</a>
+</main>
+</body>
+</html>
+"#
+    )
 }
 
 #[cfg(test)]
@@ -2131,5 +2375,29 @@ mod tests {
         );
 
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn join_page_html_escapes_untrusted_values() {
+        let html = render_join_page(
+            "dwarves42",
+            true,
+            2,
+            16,
+            "https://example.com/join/dwarves42?x=<tag>",
+            "mandrake://join/example.com/dwarves42",
+            "example.com:3453",
+        );
+        assert!(html.contains("Room dwarves42"));
+        assert!(html.contains("Play in Browser (WebGPU)"));
+        assert!(html.contains("href=\"/?room=dwarves42\""));
+        assert!(html.contains("href=\"mandrake://join/example.com/dwarves42\""));
+        assert!(html.contains("example.com:3453"));
+        assert!(!html.contains("<tag>"));
+        assert!(html.contains("&lt;tag&gt;"));
+
+        let err = render_join_error_page("Server Full", "All <rooms> busy");
+        assert!(err.contains("Server Full"));
+        assert!(err.contains("All &lt;rooms&gt; busy"));
     }
 }

@@ -645,6 +645,14 @@ of Storms, and standalone `mandrake-metaserver`) as socket-free state machines:
   greeting (`Splitter::without_greeting`), using `Endpoint::join_metaserver` (native TCP) or
   `Endpoint::join_over_metaserver_as` (browser `ByteStream` / WebSocket bridge), and hosts accept
   reverse-connected peers through `Endpoint::accept_outbound_peer`.
+- **On-demand room invites (`mandrake://` and `/join/<room>`)**: clients share either an HTTPS
+  landing page link (`https://<host>/join/<room>`) or a deep link (`mandrake://join/<host>[:<port>]/<room>`
+  or `mandrake://tcp/<host>:<port>`). Native `mandrake --open-url` strictly parses the link
+  (`mandrake_conf::InviteTarget`), requires explicit user confirmation before making any network
+  request, resolves the room port over HTTPS (rejecting private/special DNS targets via
+  `validate_resolved_addrs`, with zero redirects), and joins the assigned TCP/IP game port. Browser
+  clients connect over `/myth2-ws?room=<room>`, which `mandrake-ws-proxy` resolves through the
+  loopback control API to `127.0.0.1:<port>` with zero arbitrary outbound proxying.
 
 ## TFL and Myth III games (`mandrake_net::game_kind`, `mandrake_net::tfl`, `mandrake_net::m3`)
 

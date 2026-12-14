@@ -100,18 +100,21 @@ The presets are plain client options:
   --fog on --ui-scale 200`, plus an interface file that hides the control bar.
 
 Both add `--water enhanced --water-maps 85tl`. The query string can override the defaults:
-`?play=MESH`, `?film=NAME`, `?menu`, `?args=...` (extra command-line words), `?mute`, `?own`.
+`?play=MESH`, `?film=NAME`, `?menu`, `?room=CODE` (passes `--room CODE`, routing the multiplayer
+connection straight to `/myth2-ws?room=CODE`), `?args=...` (extra command-line words), `?mute`, `?own`.
 
 ## Networking and metaserver in the browser
 
 A browser can't open raw TCP sockets. Instead:
 
-- **Direct dedicated-server games:** `mandrake_client::web::Connecting::start` / `start_as` wraps
-  `m2Net` (`net_ws::Socket`, which caps each WebSocket send frame to `MAX_WS_WRITE_CHUNK = 16_384`
-  bytes so large transfers stay well under proxy frame limits) as a
+- **Direct dedicated-server & invite-room games:** `mandrake_client::web::Connecting::start` /
+  `start_as` wraps `m2Net` (`net_ws::Socket`, which caps each WebSocket send frame to
+  `MAX_WS_WRITE_CHUNK = 16_384` bytes so large transfers stay well under proxy frame limits) as a
   `mandrake_net::transport::ByteStream`, polled once a frame, and hands it to
-  `mandrake_net::endpoint::Endpoint::join_over_as`. From there the protocol code is identical to
-  native for both Myth II and TFL.
+  `mandrake_net::endpoint::Endpoint::join_over_as`. When launched from `/join/<room>` (`/?room=<room>`
+  → `--room <room>`), `web_direct_server_for_room` targets `/myth2-ws?room=<room>` and automatically
+  enters the room lobby after loading. From there the protocol code is identical to native for both
+  Myth II and TFL.
 - **Myth II and TFL metaserver client:** browsers connect to a metaserver through
   `mandrake-ws-proxy`'s allowlist-only metaserver bridge (`[metaserver]` in `proxy.toml`, default
   path `DEFAULT_WEB_METASERVER_PATH = "/metaserver-ws"`). `crates/mandrake-client/src/metaserver.rs`

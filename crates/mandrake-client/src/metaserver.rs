@@ -53,6 +53,17 @@ pub fn web_direct_server(metaserver_host: Option<&str>, site_address: &str) -> O
     Some(Text(site_address.as_bytes().to_vec()))
 }
 
+pub fn web_direct_server_for_room(
+    metaserver_host: Option<&str>,
+    site_address: &str,
+    room: Option<&str>,
+) -> Option<Text> {
+    if let Some(room) = room.and_then(|r| mandrake_conf::validate_room_code(r.trim()).ok()) {
+        return Some(Text(format!("/myth2-ws?room={room}").into_bytes()));
+    }
+    web_direct_server(metaserver_host, site_address)
+}
+
 pub fn web_bridge_spec_from_host_port(host: &str, port: u16) -> String {
     let trimmed = host.trim();
     if trimmed.is_empty()

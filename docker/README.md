@@ -32,6 +32,12 @@ MYTH2_PLUGINS=/path/to/myth2-demo/Myth II Demo/plugins
 M2_SITE_DATA=1                # serve the demo's tags and plugins to browsers
 M2_WEB_BIND=127.0.0.1         # the TLS front runs on this host; 0.0.0.0 to reach it from the LAN
 M2_WEB_PORT=8080              # the page's port on the host
+# Optional on-demand multi-room hosting (share https://<host>/join/<room>):
+# M2_ROOMS_ENABLED=1
+# M2_ROOMS_MAX=8
+# M2_ROOMS_PORT_START=3453
+# M2_ROOMS_PORT_END=3460
+# M2_PUBLIC_HOST=play.example.com
 ```
 
 Then the volume folders, owned by uid 1000 (`M2_UID` to change it):

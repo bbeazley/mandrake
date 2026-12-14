@@ -344,7 +344,7 @@ impl Server {
             .filter(|c| c.tick < end_tick)
             .cloned()
             .collect();
-        let name = format!("Server Game {}", self.games);
+        let name = self.film_name();
         match film(header, &name, end_tick, &ran) {
             Ok(data) => self.save_film("m3rec", &data, end_tick, ran.len()),
             Err(e) => {

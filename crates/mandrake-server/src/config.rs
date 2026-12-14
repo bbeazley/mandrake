@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail, ensure};
@@ -11,6 +12,14 @@ use mandrake_net::metaserver::wire::DEFAULT_LOGIN_PORT;
 use mandrake_net::tfl::{DataChecksums, TflWireMode};
 
 pub const DEFAULT_PORT: u16 = 3453;
+pub const DEFAULT_ROOMS_CONTROL_BIND: &str = "127.0.0.1:3452";
+pub const DEFAULT_MAX_ROOMS: usize = 8;
+pub const MAX_ALLOWED_ROOMS: usize = 64;
+pub const DEFAULT_ROOM_PORT_START: u16 = 3453;
+pub const DEFAULT_ROOM_PORT_END: u16 = 3460;
+pub const DEFAULT_ROOM_IDLE_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_ROOM_EMPTY_REAP_SECS: u64 = 30;
+pub const DEFAULT_ROOM_CREATE_RATE_LIMIT: u32 = 5;
 const TICKS_A_MINUTE: i32 = 1800;
 pub const DEFAULT_TFL_DATA_WORDS: DataChecksums = [0x1841_8fcf, 0x22cb_50e1];
 
@@ -67,6 +76,178 @@ pub struct Config {
     pub m3_assets_dir: PathBuf,
     pub game: GameConfig,
     pub metaserver: Option<MetaserverHostConfig>,
+    pub rooms: RoomsConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomsConfig {
+    pub enabled: bool,
+    pub max_rooms: usize,
+    pub port_start: u16,
+    pub port_end: u16,
+    pub bind_addr: IpAddr,
+    pub control_bind: String,
+    pub allow_non_loopback_control: bool,
+    pub idle_timeout_secs: u64,
+    pub empty_reap_secs: u64,
+    pub create_rate_limit_per_ip: u32,
+    pub public_host: Option<String>,
+}
+
+impl Default for RoomsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_rooms: DEFAULT_MAX_ROOMS,
+            port_start: DEFAULT_ROOM_PORT_START,
+            port_end: DEFAULT_ROOM_PORT_END,
+            bind_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            control_bind: DEFAULT_ROOMS_CONTROL_BIND.to_owned(),
+            allow_non_loopback_control: false,
+            idle_timeout_secs: DEFAULT_ROOM_IDLE_TIMEOUT_SECS,
+            empty_reap_secs: DEFAULT_ROOM_EMPTY_REAP_SECS,
+            create_rate_limit_per_ip: DEFAULT_ROOM_CREATE_RATE_LIMIT,
+            public_host: None,
+        }
+    }
+}
+
+impl RoomsConfig {
+    fn parse(t: &dyn toml_edit::TableLike) -> anyhow::Result<Self> {
+        let mut keys = TableKeys::new(t);
+        let enabled = match keys.get("enabled") {
+            None => false,
+            Some(item) => item
+                .as_bool()
+                .ok_or_else(|| anyhow!("[rooms] enabled: not true or false"))?,
+        };
+        let max_rooms = match integer(keys.get("max_rooms"), "[rooms] max_rooms")? {
+            None => DEFAULT_MAX_ROOMS,
+            Some(n) => {
+                ensure!(n >= 1, "[rooms] max_rooms {n}: must be at least 1");
+                let clamped = (n as usize).clamp(1, MAX_ALLOWED_ROOMS);
+                if n as usize > MAX_ALLOWED_ROOMS {
+                    tracing::warn!(
+                        "[rooms] max_rooms {n} exceeds {MAX_ALLOWED_ROOMS}; clamping to {clamped}"
+                    );
+                }
+                clamped
+            }
+        };
+        let port_start = match integer(keys.get("port_start"), "[rooms] port_start")? {
+            None => DEFAULT_ROOM_PORT_START,
+            Some(p) => {
+                let port = u16::try_from(p).map_err(|_| anyhow!("[rooms] port_start {p}"))?;
+                ensure!(port > 0, "[rooms] port_start must be non-zero");
+                port
+            }
+        };
+        let port_end = match integer(keys.get("port_end"), "[rooms] port_end")? {
+            None => DEFAULT_ROOM_PORT_END,
+            Some(p) => {
+                let port = u16::try_from(p).map_err(|_| anyhow!("[rooms] port_end {p}"))?;
+                ensure!(port > 0, "[rooms] port_end must be non-zero");
+                port
+            }
+        };
+        let bind_addr = match string(keys.get("bind_addr"), "[rooms] bind_addr")? {
+            None => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            Some(raw) => raw
+                .trim()
+                .parse::<IpAddr>()
+                .map_err(|e| anyhow!("[rooms] bind_addr {raw:?}: {e}"))?,
+        };
+        let allow_non_loopback_control = match keys.get("allow_non_loopback_control") {
+            None => false,
+            Some(item) => item
+                .as_bool()
+                .ok_or_else(|| anyhow!("[rooms] allow_non_loopback_control: not true or false"))?,
+        };
+        let control_bind = string(keys.get("control_bind"), "[rooms] control_bind")?
+            .unwrap_or_else(|| DEFAULT_ROOMS_CONTROL_BIND.to_owned());
+        let idle_timeout_secs =
+            match integer(keys.get("idle_timeout_secs"), "[rooms] idle_timeout_secs")? {
+                None => DEFAULT_ROOM_IDLE_TIMEOUT_SECS,
+                Some(s) => u64::try_from(s)
+                    .map_err(|_| anyhow!("[rooms] idle_timeout_secs {s}: must be non-negative"))?,
+            };
+        let empty_reap_secs = match integer(keys.get("empty_reap_secs"), "[rooms] empty_reap_secs")?
+        {
+            None => DEFAULT_ROOM_EMPTY_REAP_SECS,
+            Some(s) => u64::try_from(s)
+                .map_err(|_| anyhow!("[rooms] empty_reap_secs {s}: must be non-negative"))?,
+        };
+        let create_rate_limit_per_ip = match integer(
+            keys.get("create_rate_limit_per_ip"),
+            "[rooms] create_rate_limit_per_ip",
+        )? {
+            None => DEFAULT_ROOM_CREATE_RATE_LIMIT,
+            Some(limit) => {
+                let v = u32::try_from(limit)
+                    .map_err(|_| anyhow!("[rooms] create_rate_limit_per_ip {limit}"))?;
+                ensure!(
+                    v >= 1,
+                    "[rooms] create_rate_limit_per_ip must be at least 1"
+                );
+                v
+            }
+        };
+        let public_host = match string(keys.get("public_host"), "[rooms] public_host")? {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    let (host, port) =
+                        mandrake_common::invite_url::parse_host_and_optional_port(trimmed)
+                            .map_err(|e| anyhow!("[rooms] public_host {raw:?}: {e}"))?;
+                    Some(mandrake_common::invite_url::format_authority(&host, port))
+                }
+            }
+        };
+        keys.finish("[rooms]")?;
+        if enabled {
+            ensure!(
+                port_end >= port_start,
+                "[rooms] port_end ({port_end}) must be >= port_start ({port_start})"
+            );
+            let pool_size = usize::from(port_end - port_start) + 1;
+            ensure!(
+                pool_size >= max_rooms,
+                "[rooms] port range {port_start}..={port_end} ({pool_size} ports) is smaller than max_rooms ({max_rooms})"
+            );
+            let control_addr: SocketAddr = control_bind
+                .parse()
+                .map_err(|e| anyhow!("[rooms] control_bind {control_bind:?}: {e}"))?;
+            ensure!(
+                control_addr.ip().is_loopback() || allow_non_loopback_control,
+                "[rooms] control_bind {control_bind:?} must be loopback (set allow_non_loopback_control = true only if explicitly required)"
+            );
+            if !control_addr.ip().is_loopback() {
+                tracing::warn!(
+                    "[rooms] control_bind {control_bind:?} is non-loopback; keep it unreachable from the public internet"
+                );
+            }
+        }
+        Ok(Self {
+            enabled,
+            max_rooms,
+            port_start,
+            port_end,
+            bind_addr,
+            control_bind,
+            allow_non_loopback_control,
+            idle_timeout_secs,
+            empty_reap_secs,
+            create_rate_limit_per_ip,
+            public_host,
+        })
+    }
+
+    pub fn pool_ports(&self) -> impl Iterator<Item = u16> {
+        self.port_start..=self.port_end
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -279,6 +460,19 @@ impl Config {
             matches!(kind, GameKind::Myth2 | GameKind::Myth3) || metaserver.is_none(),
             "[metaserver] is only supported for Myth II (game_kind = \"myth2\") and Myth III (game_kind = \"myth3\")"
         );
+        let rooms = match root.get("rooms") {
+            None => RoomsConfig::default(),
+            Some(item) => {
+                let t = item
+                    .as_table_like()
+                    .ok_or_else(|| anyhow!("[rooms] is not a table"))?;
+                RoomsConfig::parse(t)?
+            }
+        };
+        ensure!(
+            !(rooms.enabled && metaserver.is_some()),
+            "[rooms] and [metaserver] cannot both be enabled"
+        );
         root.finish("")?;
         Ok(Config {
             kind,
@@ -299,6 +493,7 @@ impl Config {
             work_dir,
             game,
             metaserver,
+            rooms,
         })
     }
 
@@ -983,5 +1178,53 @@ mod tests {
         assert_eq!(meta.room_id, 2);
         assert_eq!(meta.advertised_port, Some(3555));
         assert!(meta.allow_private_proxy_connect);
+    }
+
+    #[test]
+    fn rooms_table_defaults_validation_and_limits() {
+        let base = Path::new(".");
+        let single = Config::parse("data_dir = \"d\"\n", base).unwrap();
+        assert!(!single.rooms.enabled);
+        assert_eq!(single.rooms.max_rooms, DEFAULT_MAX_ROOMS);
+        assert_eq!(single.rooms.port_start, DEFAULT_ROOM_PORT_START);
+        assert_eq!(single.rooms.port_end, DEFAULT_ROOM_PORT_END);
+        assert_eq!(single.rooms.control_bind, DEFAULT_ROOMS_CONTROL_BIND);
+
+        let multi = Config::parse(
+            "data_dir = \"d\"\n[rooms]\nenabled = true\nmax_rooms = 4\nport_start = 4000\n\
+             port_end = 4003\ncontrol_bind = \"127.0.0.1:4100\"\nidle_timeout_secs = 90\n\
+             empty_reap_secs = 15\ncreate_rate_limit_per_ip = 3\npublic_host = \"play.example.com\"\n",
+            base,
+        )
+        .unwrap();
+        assert!(multi.rooms.enabled);
+        assert_eq!(multi.rooms.max_rooms, 4);
+        assert_eq!(multi.rooms.port_start, 4000);
+        assert_eq!(multi.rooms.port_end, 4003);
+        assert_eq!(multi.rooms.control_bind, "127.0.0.1:4100");
+        assert_eq!(multi.rooms.idle_timeout_secs, 90);
+        assert_eq!(multi.rooms.empty_reap_secs, 15);
+        assert_eq!(multi.rooms.create_rate_limit_per_ip, 3);
+        assert_eq!(multi.rooms.public_host.as_deref(), Some("play.example.com"));
+
+        let clamped = Config::parse(
+            "data_dir = \"d\"\n[rooms]\nenabled = true\nmax_rooms = 999\n\
+             port_start = 5000\nport_end = 5100\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(clamped.rooms.max_rooms, MAX_ALLOWED_ROOMS);
+
+        for bad in [
+            "data_dir = \"d\"\n[rooms]\nenabled = true\nmax_rooms = 0\n",
+            "data_dir = \"d\"\n[rooms]\nenabled = true\nmax_rooms = 4\nport_start = 4000\nport_end = 4001\n",
+            "data_dir = \"d\"\n[rooms]\nenabled = true\nport_start = 4010\nport_end = 4000\n",
+            "data_dir = \"d\"\n[rooms]\nenabled = true\ncontrol_bind = \"0.0.0.0:3452\"\n",
+            "data_dir = \"d\"\n[rooms]\nenabled = true\npublic_host = \"https://bad/host\"\n",
+            "data_dir = \"d\"\n[rooms]\nunknown = 1\n",
+            "data_dir = \"d\"\n[rooms]\nenabled = true\n[metaserver]\nhost = \"127.0.0.1\"\nlogin = \"a\"\npassword = \"b\"\n",
+        ] {
+            assert!(Config::parse(bad, base).is_err(), "{bad}");
+        }
     }
 }

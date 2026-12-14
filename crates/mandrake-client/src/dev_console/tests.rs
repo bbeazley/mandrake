@@ -894,3 +894,48 @@ fn plugins_reload_and_registry_commands_and_completion() {
     assert!(completions.contains("off"));
     assert!(completions.contains("on"));
 }
+
+#[test]
+fn invite_commands_validate_and_format_links() {
+    let mut console = DevConsole::new();
+    let mut host = MockHost::default();
+
+    console.execute("invite.link Play.Example.COM Dwarves42", &mut host);
+    let entries: Vec<&str> = console
+        .entries()
+        .iter()
+        .rev()
+        .take(2)
+        .map(|e| e.text.as_str())
+        .collect();
+    assert!(entries.contains(&"Invite link: https://play.example.com/join/dwarves42"));
+    assert!(entries.contains(&"Desktop link: mandrake://join/play.example.com/dwarves42"));
+
+    console.execute("invite.link bad/host room1", &mut host);
+    assert_eq!(
+        console.entries().back().unwrap().severity,
+        ConsoleSeverity::Error
+    );
+
+    let bad_userinfo = format!("invite.join mandrake://join/user{}evil.com/abc", '@');
+    console.execute(&bad_userinfo, &mut host);
+    assert_eq!(
+        console.entries().back().unwrap().severity,
+        ConsoleSeverity::Error
+    );
+
+    console.execute(
+        "invite.join mandrake://join/play.example.com/Dwarves42",
+        &mut host,
+    );
+    let last = console.entries().back().unwrap();
+    assert_eq!(last.severity, ConsoleSeverity::Success);
+    assert!(last.text.contains("dwarves42"));
+    assert!(last.text.contains("play.example.com"));
+
+    console.set_input_for_test("invite.");
+    complete_input(&mut console);
+    let completions = &console.entries().back().unwrap().text;
+    assert!(completions.contains("invite.join"));
+    assert!(completions.contains("invite.link"));
+}

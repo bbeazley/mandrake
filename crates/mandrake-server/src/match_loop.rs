@@ -8,7 +8,10 @@ use mandrake_rec::CommandPacket;
 use mandrake_session::net_game::{NetLoop, NetNews, NetSim, PollClock, log_host_event};
 use tracing::{info, warn};
 
-use crate::game::{FRAME, GameResult, Next, Postgame, Server, alone, log_event, run_postgame};
+use crate::game::{
+    FRAME, GameResult, Next, Postgame, RoomSignal, Server, alone, human_player_count, log_event,
+    run_postgame,
+};
 use crate::metaserver_host::DedicatedMetaserver;
 use crate::owner::Owner;
 
@@ -132,15 +135,27 @@ struct MatchPostgame<'a, D: DedicatedGameDriver> {
     net: &'a mut MatchNet,
     driver: &'a mut D,
     metaserver: Option<&'a mut DedicatedMetaserver>,
+    room_signal: Option<&'a RoomSignal>,
 }
 
 impl<D: DedicatedGameDriver> Postgame for MatchPostgame<'_, D> {
     fn poll(&mut self) -> Vec<HostEvent> {
         self.driver.poll(self.net);
+        if let Some(signal) = self.room_signal {
+            signal.active_players.store(
+                human_player_count(self.endpoint()),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
         if let Some(meta) = self.metaserver.as_deref_mut() {
             meta.poll(None, false);
         }
         std::mem::take(&mut self.net.host_events)
+    }
+
+    fn should_stop(&self) -> bool {
+        self.room_signal
+            .is_some_and(|signal| signal.stop.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn endpoint(&self) -> &Endpoint {
@@ -189,6 +204,9 @@ pub(crate) fn run_match_loop<D: DedicatedGameDriver>(
         if stopped.is_none() {
             stopped = driver.should_stop(server.stop_at_tick);
         }
+        if stopped.is_none() && server.room_should_stop() {
+            stopped = Some("room stopped".to_owned());
+        }
         let news = match seen {
             Some((news, events)) => {
                 log_events(&events);
@@ -196,6 +214,7 @@ pub(crate) fn run_match_loop<D: DedicatedGameDriver>(
             }
             None => driver.poll(&mut net),
         };
+        server.update_room_players(&net.core.endpoint);
         if news.started {
             info!("game: begins");
             polls_clock = PollClock::new(net.core.elapsed());
@@ -288,6 +307,7 @@ pub(crate) fn run_match_loop<D: DedicatedGameDriver>(
                     net: &mut net,
                     driver: &mut driver,
                     metaserver: server.metaserver.as_mut(),
+                    room_signal: server.room_signal.as_deref(),
                 },
                 owner,
                 owner_left,

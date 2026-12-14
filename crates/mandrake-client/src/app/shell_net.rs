@@ -550,7 +550,9 @@ impl Myth2Scene {
                     crate::settings::net_defaults()
                 });
             #[cfg(target_arch = "wasm32")]
-            if settings.address.0.is_empty() {
+            if let Some(room) = shell.args.room.as_deref() {
+                settings.address = Text(format!("/myth2-ws?room={room}").into_bytes());
+            } else if settings.address.0.is_empty() {
                 settings.address = Text(crate::web::site_address().into_bytes());
             }
             menu.set_metaserver_host_port(settings.port);
@@ -565,9 +567,10 @@ impl Myth2Scene {
                 foundation_checksum: self.foundation_checksum,
                 allow_downloads: downloads.allow,
                 #[cfg(target_arch = "wasm32")]
-                server: crate::metaserver::web_direct_server(
+                server: crate::metaserver::web_direct_server_for_room(
                     shell.args.metaserver_host.as_deref(),
                     &crate::web::site_address(),
+                    shell.args.room.as_deref(),
                 ),
                 #[cfg(not(target_arch = "wasm32"))]
                 server: None,
@@ -577,6 +580,21 @@ impl Myth2Scene {
                 vec![NetEvent::Available(Box::new(available))],
                 event_loop,
             );
+            if shell.args.room.is_some()
+                && cfg!(target_arch = "wasm32")
+                && let Some(menu) = self.menu.as_mut()
+            {
+                let reqs = menu.act(mandrake_session::Action::Multiplayer);
+                self.perform(shell, reqs, event_loop);
+            } else if let Some(addr) = shell.args.resolved_invite_address.clone()
+                && let Some(menu) = self.menu.as_mut()
+            {
+                let reqs = menu.act(mandrake_session::Action::JoinByAddress {
+                    address: Text(addr.into_bytes()),
+                    password: Text::default(),
+                });
+                self.perform(shell, reqs, event_loop);
+            }
         }
         if let Some(answer) = self.connecting.as_mut().and_then(|c| c.poll()) {
             #[cfg(not(target_arch = "wasm32"))]
@@ -621,6 +639,8 @@ impl Myth2Scene {
             self.net_events(shell, events, event_loop);
         }
         self.plugin_fetch_step(shell, event_loop);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.invite_join_step(shell, event_loop);
         self.metaserver_step(shell, event_loop);
         self.trade_step(shell, event_loop);
     }
@@ -814,9 +834,10 @@ impl Myth2Scene {
             foundation_checksum: self.foundation_checksum,
             allow_downloads: downloads.allow,
             #[cfg(target_arch = "wasm32")]
-            server: crate::metaserver::web_direct_server(
+            server: crate::metaserver::web_direct_server_for_room(
                 shell.args.metaserver_host.as_deref(),
                 &crate::web::site_address(),
+                shell.args.room.as_deref(),
             ),
             #[cfg(not(target_arch = "wasm32"))]
             server: None,
@@ -1076,6 +1097,35 @@ impl Myth2Scene {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn invite_join_step(&mut self, shell: &mut ShellHost, event_loop: &ActiveEventLoop) {
+        if let Some(res) = self
+            .pending_invite_join
+            .as_ref()
+            .and_then(crate::invite::PendingInviteJoin::poll)
+        {
+            self.pending_invite_join = None;
+            match res {
+                Ok(addr) => self.pending_invite_address = Some(addr),
+                Err(err) => {
+                    if let Some(menu) = self.menu.as_mut() {
+                        menu.menu_console
+                            .log(crate::dev_console::ConsoleSeverity::Error, err);
+                    }
+                }
+            }
+        }
+        if let Some(addr) = self.pending_invite_address.take()
+            && let Some(menu) = self.menu.as_mut()
+        {
+            let reqs = menu.act(mandrake_session::Action::JoinByAddress {
+                address: Text(addr.into_bytes()),
+                password: Text::default(),
+            });
+            self.perform(shell, reqs, event_loop);
+        }
+    }
+
     pub(super) fn execute_menu_console_line(
         &mut self,
         shell: &mut ShellHost,
@@ -1295,6 +1345,34 @@ impl crate::dev_console::DevConsoleHost for MenuConsoleHost<'_> {
                     "refreshing plugin registry from {}...",
                     self.shell.args.plugins_settings.registry_url.trim()
                 ))
+            }
+        }
+    }
+
+    fn invite_join(&mut self, target: &mandrake_conf::InviteTarget) -> Result<String, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(format!(
+                "validated invite target ({}); open /join/<room> in the browser or pass --open-url on desktop",
+                target.display_summary()
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match target {
+                mandrake_conf::InviteTarget::DirectTcp { host, port } => {
+                    let addr = mandrake_conf::format_host_port(host, *port);
+                    self.scene.pending_invite_address = Some(addr.clone());
+                    Ok(format!("joining {addr}..."))
+                }
+                mandrake_conf::InviteTarget::Room { .. } => {
+                    let summary = target.display_summary();
+                    self.scene.pending_invite_join = Some(crate::invite::PendingInviteJoin::start(
+                        target.clone(),
+                        self.shell.args.allow_insecure_invite_http,
+                    ));
+                    Ok(format!("resolving {summary}..."))
+                }
             }
         }
     }

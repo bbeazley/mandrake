@@ -594,9 +594,12 @@ impl Session {
         }
         if matches!(self.state, State::MainMenu)
             && let Action::JoinByAddress { address, password } = &action
-            && let Some(server) = self.direct_server().filter(|s| s == address)
         {
-            self.join_direct(server, password.clone());
+            if let Some(server) = self.direct_server().filter(|s| s == address) {
+                self.join_direct(server, password.clone());
+            } else if !address.0.is_empty() {
+                self.join_by_address(address.clone(), password.clone());
+            }
             return None;
         }
         if self.net.is_some()

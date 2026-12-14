@@ -73,9 +73,9 @@ impl FetchSecurityPolicy {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
-struct SsrfSafeResolver {
-    inner: ureq::unversioned::resolver::DefaultResolver,
-    allow_loopback: bool,
+pub(crate) struct SsrfSafeResolver {
+    pub(crate) inner: ureq::unversioned::resolver::DefaultResolver,
+    pub(crate) allow_loopback: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -160,7 +160,7 @@ fn http_get_with_redirects(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read_bounded_bytes(
+pub(crate) fn read_bounded_bytes(
     mut resp: ureq::http::Response<ureq::Body>,
     max_bytes: u64,
     cancel: Option<&AtomicBool>,

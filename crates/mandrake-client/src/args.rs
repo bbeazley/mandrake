@@ -215,6 +215,16 @@ fn parse_non_empty_name(text: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+fn parse_room_code(text: &str) -> Result<String, String> {
+    mandrake_conf::validate_room_code(text.trim()).map_err(|e| e.to_string())
+}
+
+fn parse_open_url(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    mandrake_conf::InviteTarget::parse(trimmed).map_err(|e| e.to_string())?;
+    Ok(trimmed.to_owned())
+}
+
 fn parse_stream_budget_mb(text: &str) -> Result<f32, String> {
     let value: f32 = text.trim().parse().map_err(|_| {
         format!(
@@ -1166,6 +1176,34 @@ pub struct Args {
         help = "Override the metaserver login server address (HOST, HOST:PORT, or WebSocket bridge URL/path)"
     )]
     pub(crate) metaserver_host: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "CODE",
+        value_parser = parse_room_code,
+        conflicts_with_all = ["replay", "play", "net_host", "net_join"],
+        help = "Join the dedicated room CODE on startup (used by browser ?room=CODE links via /myth2-ws?room=CODE)"
+    )]
+    pub(crate) room: Option<String>,
+
+    #[arg(
+        long = "open-url",
+        value_name = "URL",
+        value_parser = parse_open_url,
+        conflicts_with_all = ["replay", "play", "net_host", "net_join", "room"],
+        help = "Open a mandrake:// invite link (prompts for explicit confirmation before connecting)"
+    )]
+    pub(crate) open_url: Option<String>,
+
+    #[arg(
+        long = "allow-insecure-invite-http",
+        hide = true,
+        help = "Developer opt-in: allow http:// loopback resolution for mandrake://join links"
+    )]
+    pub(crate) allow_insecure_invite_http: bool,
+
+    #[arg(skip)]
+    pub(crate) resolved_invite_address: Option<String>,
 
     #[arg(
         long = "disabled-plugins",
@@ -2960,5 +2998,42 @@ mod sound_flag_tests {
         assert!(Args::try_parse_from(["mandrake", "--stream-budget-mb", "0.1"]).is_err());
         assert!(Args::try_parse_from(["mandrake", "--stream-budget-mb", "65"]).is_err());
         assert!(Args::try_parse_from(["mandrake", "--stream-budget-mb", "nan"]).is_err());
+    }
+
+    #[test]
+    fn room_and_open_url_validate_and_reject_invalid_inputs() {
+        let room = Args::try_parse_from(["mandrake", "--room", "Dwarves_42"]).unwrap();
+        assert_eq!(room.room.as_deref(), Some("dwarves_42"));
+        assert!(wants_menu(&room));
+        assert!(Args::try_parse_from(["mandrake", "--room", "ab"]).is_err());
+        assert!(Args::try_parse_from(["mandrake", "--room", "../evil"]).is_err());
+
+        let open = Args::try_parse_from([
+            "mandrake",
+            "--open-url",
+            "mandrake://join/play.example.com/dwarves42",
+        ])
+        .unwrap();
+        assert_eq!(
+            open.open_url.as_deref(),
+            Some("mandrake://join/play.example.com/dwarves42")
+        );
+        assert!(wants_menu(&open));
+        assert!(
+            Args::try_parse_from(["mandrake", "--open-url", "https://example.com/join/abc"])
+                .is_err()
+        );
+        let bad_userinfo = format!("mandrake://join/user{}example.com/abc", '@');
+        assert!(Args::try_parse_from(["mandrake", "--open-url", &bad_userinfo]).is_err());
+        assert!(
+            Args::try_parse_from([
+                "mandrake",
+                "--open-url",
+                "mandrake://join/example.com/abc",
+                "--net-join",
+                "127.0.0.1:3453"
+            ])
+            .is_err()
+        );
     }
 }

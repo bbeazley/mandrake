@@ -195,7 +195,9 @@ is strictly client-side and never mutates simulation state, RNG, or stamped comm
   `plugins.reload` (available in menus/lobbies; hot-mounts newly installed plugins and refreshes the
   catalog, audio/art caches, films, saves, and lobby lists without restarting; refused while a map is
   active), `plugins.registry [status|url <URL>|auto on|off|refresh]` (inspects or updates `[plugins]`
-  and saves to `mandrake.toml`), `sync_status`, and `clear`.
+  and saves to `mandrake.toml`), `invite.link <host[:port]> <room>` (prints shareable `https://` and
+  `mandrake://` invite links), `invite.join <mandrake://...>` (validates a deep link and joins when
+  in menus or prints join details), `sync_status`, and `clear`.
   The console also attaches to the front-end menu scene (`Menu` / `Myth2Scene`).
   Live streaming controls (`stream.enabled`, `stream.budget_mb`) toggle async streaming and adjust
   the per-frame GPU upload budget at runtime across Myth II, TFL, and Myth III.
@@ -239,9 +241,14 @@ The film format and replay rules are in [films.md](films.md) and [session.md](se
   `tfl/metaserver.rs`), supporting type-7 server plugins (`--metaserver-plugin`), custom login hosts
   or WebSocket bridge URLs (`--metaserver-host`), reverse-connect proxy peers with
   `is_private_or_special_ip` SSRF filtering, scoring, and chunked film uploads.
-- **Direct.** `--net-host PORT` with `--net-map`, `--net-game-type`, `--net-time-limit`,
-  `--net-players`, `--net-coop` and `--net-password` hosts a game. `--net-join HOST:PORT` joins
-  one.
+- **Direct & `mandrake://` invite links (`invite.rs`).** `--net-host PORT` with `--net-map`,
+  `--net-game-type`, `--net-time-limit`, `--net-players`, `--net-coop` and `--net-password` hosts a
+  game. `--net-join HOST:PORT` joins one. `--open-url mandrake://...` parses and validates invite
+  links via `mandrake_conf::InviteTarget`, prompts the player with a confirmation dialog before
+  making any network request or connection, resolves `mandrake://join/<host>/<room>` over HTTPS with
+  `SsrfSafeResolver` (with `--allow-insecure-invite-http` strictly for loopback development), and
+  enters the TCP/IP join flow for `<host>:<port>`. `--room CODE` joins `/myth2-ws?room=CODE` on
+  startup in the browser build.
 - **Player identity.** The player's name, team and colours come from `[net]` / `[net.tfl]` (and
   metaserver credentials/room state from `[net.metaserver]` / `[net.tfl.metaserver]`), persisted in
   `net_profile.toml` beside the active config file (`settings::user_net_profile_path`) so switching
@@ -287,6 +294,9 @@ without modifying the original game's files:
   active preset sources and overrides (`discover_plugin_preset_info`) in the Plugins tab.
 - **TFL Sprite Cache Manager (`tfl_sprite_cache.rs`):** inspects, pre-builds, rebuilds, or clears
   the RIFE v4.6 TFL locomotion sprite interpolation cache before launching.
+- **Invite URI Scheme Registration (`uri_register.rs`):** per-user registration and status checks for
+  `mandrake://` links in the Advanced tab (Linux `~/.local/share/applications/mandrake-url-handler.desktop`
+  + `xdg-mime`, Windows `HKCU\Software\Classes\mandrake`, macOS `Info.plist` `CFBundleURLTypes`).
 - **Opt-in bug/crash reporting (`bug_report.rs`, `app/report_modal.rs`, client `crash_report.rs`,
   `mandrake_common::report`):** captures fatal crashes or manual reports with automatic redaction
   of usernames, home paths, and IPs, full payload preview, offline bundle export, and optional
@@ -340,7 +350,7 @@ kills and losses) on **stdout**. Everything else goes to stderr.
 | Interface & replay HUD | `hud.rs`, `command_bar.rs`, `console.rs`, `dev_console/` (`mod.rs`, `cvar.rs`, `commands.rs`, `render.rs`), `minimap.rs`, `interface_setup.rs`, `interface_state.rs`, `carnage_report.rs`, `scores.rs`, `unit_info.rs`, `replay_hud/` (`mod.rs`, `host.rs`, `cache.rs`, `render.rs`, `stats.rs`) |
 | Sound and cutscenes | `audio_out.rs`, `map_sound.rs`, `app/sound.rs`, `app/menu_sound.rs`, `app/cutscene.rs`, `app/cutscene_hd.rs` |
 | Settings & presets | `conf.rs` (+ `conf/layered.rs`, `conf/presets.rs`), `settings.rs`, `interface_config.rs`, `fog_config.rs`, `water_config.rs`, `config_store.rs`, `config_watch.rs`, `user_dirs.rs`, `crash_report.rs` |
-| Network & metaserver | `net_game.rs`, `net_game_orders.rs`, `net_game_download.rs`, `net_game_save.rs`, `net_menu_common.rs`, `metaserver.rs` |
+| Network & metaserver | `net_game.rs`, `net_game_orders.rs`, `net_game_download.rs`, `net_game_save.rs`, `net_menu_common.rs`, `metaserver.rs`, `invite.rs`, `plugin_fetch.rs` |
 | Tools | `headless_run.rs`, `headless.rs`, `headless_render.rs`, `headless_video.rs`, `video_capture.rs`, `screenshot.rs`, `film_report.rs`, `app/frame_budget.rs` |
 | The Fallen Lords | `tfl/` (`mod.rs`, `shell.rs`, `game_scene.rs`, `scene/*`, `input.rs`, `headless.rs`, `metaserver.rs`, `replay_theater.rs`), `tfl_live.rs`, `tfl_input.rs`, `tfl_hud.rs`, `tfl_menu.rs`, `tfl_sound.rs`, `tfl_models.rs`, `tfl_objects.rs`, `tfl_net.rs`, `tfl_net_menu.rs`, and the other `tfl_*.rs` files (see [tfl.md](tfl.md)) |
 | Myth III | `m3/` (`mod.rs`, `shell.rs`, `game_scene.rs`, `input.rs`, `headless.rs`, `scene.rs`, `scene/*`, `map.rs`, `skmd.rs`, `textures.rs`, `effects.rs`, `effects/*`, `enhanced_fire/*`, `ragdoll.rs`, `ragdoll/*`, `picking.rs`, `hud_sync.rs`, `recording.rs`, `net.rs`, `replay_theater.rs`), `m3_hud/` (`mod.rs`, `bitmaps.rs`, `gpu.rs`, `minimap.rs`, `strings.rs`), `m3_menu.rs`, `m3_menu_net.rs`, `m3_audio.rs` (see [myth3.md](myth3.md)) |

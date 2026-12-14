@@ -435,6 +435,67 @@ impl LauncherApp {
         ui.add_space(12.0);
         Self::section_frame(
             ui,
+            "Invite Deep Links (mandrake://)",
+            Some(
+                "Register per-user mandrake:// protocol links so desktop invite links open Mandrake directly (requires confirmation before connecting).",
+            ),
+            |ui| {
+                let status_color = match self.uri_registration.state {
+                    crate::uri_register::UriRegistrationState::Registered => palette.status_ok_text,
+                    crate::uri_register::UriRegistrationState::NotRegistered => {
+                        palette.secondary_text
+                    }
+                    crate::uri_register::UriRegistrationState::ManualSetupRequired => {
+                        palette.status_warn_text
+                    }
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Status:")
+                            .strong()
+                            .color(palette.heading_text),
+                    );
+                    ui.label(
+                        RichText::new(&self.uri_registration.summary)
+                            .strong()
+                            .color(status_color),
+                    );
+                });
+                if !self.uri_registration.detail.is_empty() {
+                    ui.label(
+                        RichText::new(&self.uri_registration.detail)
+                            .monospace()
+                            .small()
+                            .color(palette.secondary_text),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Register mandrake:// Invite Links").clicked() {
+                        match crate::uri_register::register_mandrake_uri_scheme(&self.mandrake_bin)
+                        {
+                            Ok(msg) => {
+                                self.error_notice = None;
+                                self.status_notice = Some(msg);
+                            }
+                            Err(err) => {
+                                self.error_notice = Some(err);
+                            }
+                        }
+                        self.uri_registration =
+                            crate::uri_register::inspect_mandrake_uri_scheme(&self.mandrake_bin);
+                    }
+                    if ui.button("Recheck Status").clicked() {
+                        self.uri_registration =
+                            crate::uri_register::inspect_mandrake_uri_scheme(&self.mandrake_bin);
+                    }
+                });
+            },
+        );
+
+        ui.add_space(12.0);
+        Self::section_frame(
+            ui,
             "Updates",
             Some("Check GitHub Releases silently in the background when the launcher opens."),
             |ui| {

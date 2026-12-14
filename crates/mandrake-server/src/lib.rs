@@ -7,6 +7,7 @@ pub mod metaserver;
 pub mod metaserver_host;
 pub mod owner;
 pub mod proxy;
+pub mod rooms;
 pub mod site;
 pub mod tfl_game;
 pub mod ws;

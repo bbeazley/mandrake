@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{
+    IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
+};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -11,7 +13,8 @@ use mandrake_net::wire::{self as net_wire, Body, Message, Splitter, TO_HOST};
 use tracing::{info, warn};
 
 use crate::config::TableKeys;
-use crate::site::{self, Reply, SiteConfig};
+use crate::rooms::{RoomError, RoomResolution, validate_room_code};
+use crate::site::{self, Reply, SiteConfig, json_string};
 use crate::ws::{self, Decoder, Frame};
 
 pub const BUFFER_CAP: usize = 1 << 20;
@@ -36,6 +39,8 @@ pub struct ProxyConfig {
     pub site: SiteConfig,
     pub max_downloads: usize,
     pub max_file_transfers: usize,
+    pub rooms_control_url: Option<String>,
+    pub public_host: Option<String>,
 }
 
 pub const DEFAULT_MAX_DOWNLOADS: usize = 4;
@@ -145,6 +150,32 @@ impl ProxyConfig {
                 .as_bool()
                 .ok_or_else(|| anyhow!("serve_m3_maps: not true or false"))?,
         };
+        let rooms_control_url = match root.get("rooms_control_url") {
+            None => None,
+            Some(i) => {
+                let raw = i
+                    .as_str()
+                    .ok_or_else(|| anyhow!("rooms_control_url: not a string"))?;
+                if raw.trim().is_empty() {
+                    None
+                } else {
+                    Some(validate_loopback_control_url(raw)?)
+                }
+            }
+        };
+        let public_host = match root.get("public_host") {
+            None => None,
+            Some(i) => {
+                let raw = i
+                    .as_str()
+                    .ok_or_else(|| anyhow!("public_host: not a string"))?;
+                if raw.trim().is_empty() {
+                    None
+                } else {
+                    Some(validate_public_authority(raw)?)
+                }
+            }
+        };
         let site = SiteConfig {
             web_root: opt_dir(&mut root, "web_root")?,
             game_dir: opt_dir(&mut root, "game_dir")?,
@@ -170,6 +201,8 @@ impl ProxyConfig {
             site,
             max_downloads,
             max_file_transfers,
+            rooms_control_url,
+            public_host,
         })
     }
 
@@ -439,7 +472,10 @@ fn read_head(s: &mut TcpStream) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     read_head_within(s, HANDSHAKE_TIMEOUT)
 }
 
-fn read_head_within(s: &mut TcpStream, limit: Duration) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn read_head_within(
+    s: &mut TcpStream,
+    limit: Duration,
+) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     let deadline = Instant::now() + limit;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
@@ -546,7 +582,13 @@ pub enum Answer {
     },
 }
 
-fn plain_bytes(status: &str, extra: &str, body: &str, kind: &str, head_only: bool) -> Vec<u8> {
+pub(crate) fn plain_bytes(
+    status: &str,
+    extra: &str,
+    body: &str,
+    kind: &str,
+    head_only: bool,
+) -> Vec<u8> {
     let sent = if head_only { "" } else { body };
     format!(
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{sent}",
@@ -560,9 +602,21 @@ fn plain(status: &str, extra: &str, body: &str, kind: &str, head_only: bool) -> 
 }
 
 pub fn answer(config: &ProxyConfig, req: &Request, sessions: usize) -> Answer {
+    answer_with_client(config, req, sessions, IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+pub fn answer_with_client(
+    config: &ProxyConfig,
+    req: &Request,
+    sessions: usize,
+    client_ip: IpAddr,
+) -> Answer {
     let text = "text/plain";
+    let (path_only, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
+    let path_only = path_only.split('#').next().unwrap_or("");
+    let room_api = config.rooms_control_url.is_some() && path_only.starts_with("/api/rooms/");
     let head_only = req.method == "HEAD";
-    if req.method != "GET" && !head_only {
+    if req.method != "GET" && !head_only && !(room_api && req.method == "POST") {
         return plain(
             "405 Method Not Allowed",
             "Allow: GET, HEAD\r\n",
@@ -572,6 +626,27 @@ pub fn answer(config: &ProxyConfig, req: &Request, sessions: usize) -> Answer {
         );
     }
     let upgrade = req.has_token("upgrade", "websocket");
+    if !upgrade
+        && let Some(control_url) = config.rooms_control_url.as_deref()
+        && let Some(raw_room) = path_only.strip_prefix("/api/rooms/")
+    {
+        return handle_public_room_api(config, control_url, req, raw_room, client_ip, head_only);
+    }
+    if !upgrade && config.rooms_control_url.is_some() && path_only == "/api/rooms" {
+        return plain(
+            "404 Not Found",
+            "",
+            "{\"error\":\"not_found\"}\n",
+            "application/json",
+            head_only,
+        );
+    }
+    if !upgrade
+        && let Some(control_url) = config.rooms_control_url.as_deref()
+        && let Some(raw_room) = path_only.strip_prefix("/join/")
+    {
+        return handle_join_page(config, control_url, req, raw_room, client_ip, head_only);
+    }
     if !upgrade
         && let Some(reply) = site::answer_range(
             &config.site,
@@ -583,77 +658,59 @@ pub fn answer(config: &ProxyConfig, req: &Request, sessions: usize) -> Answer {
     {
         return Answer::Site { reply, head_only };
     }
-    if req.path.split('?').next() == Some("/healthz") {
+    if path_only == "/healthz" {
         let body = format!(
             "{{\"status\":\"ok\",\"sessions\":{sessions},\"max_sessions\":{}}}\n",
             config.max_sessions
         );
         return plain("200 OK", "", &body, "application/json", head_only);
     }
+    let room_query = extract_room_query(query);
+    if let Some(control_url) = config.rooms_control_url.as_deref()
+        && (path_only == config.path || path_only == "/")
+        && let Some(raw_room) = room_query
+    {
+        let key = match check_ws_upgrade_headers(config, req, sessions, head_only) {
+            Ok(key) => key,
+            Err(early) => return early,
+        };
+        let protocol = match select_ws_protocol(req, head_only) {
+            Ok(p) => p,
+            Err(early) => return early,
+        };
+        let res = match resolve_room_via_control(control_url, raw_room, client_ip, false) {
+            Ok(res) => res,
+            Err(err) => {
+                return plain(
+                    err.status_line,
+                    &err.extra_headers,
+                    &err.plain_message(),
+                    text,
+                    head_only,
+                );
+            }
+        };
+        let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), res.port).to_string();
+        return Answer::Upgrade {
+            target,
+            mode: RouteMode::GameGreeting,
+            response: format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n{protocol}\r\n",
+                ws::accept_key(key)
+            )
+            .into_bytes(),
+        };
+    }
     let Some((target, mode)) = config.route_with_mode(&req.path) else {
         return plain("404 Not Found", "", "no such game\n", text, head_only);
     };
-    if !upgrade || !req.has_token("connection", "upgrade") {
-        return plain(
-            "426 Upgrade Required",
-            "Upgrade: websocket\r\nConnection: Upgrade\r\n",
-            "a WebSocket\n",
-            text,
-            head_only,
-        );
-    }
-    if req.method != "GET" {
-        return plain(
-            "405 Method Not Allowed",
-            "Allow: GET\r\n",
-            "GET only\n",
-            text,
-            head_only,
-        );
-    }
-    if req.header("sec-websocket-version") != Some("13") {
-        return plain(
-            "426 Upgrade Required",
-            "Sec-WebSocket-Version: 13\r\n",
-            "WebSocket version 13\n",
-            text,
-            head_only,
-        );
-    }
-    let Some(key) = req.header("sec-websocket-key").filter(|k| !k.is_empty()) else {
-        return plain(
-            "400 Bad Request",
-            "",
-            "no Sec-WebSocket-Key\n",
-            text,
-            head_only,
-        );
+    let key = match check_ws_upgrade_headers(config, req, sessions, head_only) {
+        Ok(key) => key,
+        Err(early) => return early,
     };
-    if sessions >= config.max_sessions {
-        return plain("503 Service Unavailable", "", "full\n", text, head_only);
-    }
-    let protocol = match req.header("sec-websocket-protocol") {
-        Some(raw) => {
-            let mut selected = None;
-            for token in raw.split(',').map(str::trim) {
-                if !is_http_token(token) {
-                    return plain(
-                        "400 Bad Request",
-                        "",
-                        "invalid Sec-WebSocket-Protocol\n",
-                        text,
-                        head_only,
-                    );
-                }
-                if selected.is_none() {
-                    selected = Some(token);
-                }
-            }
-            selected
-                .map(|p| format!("Sec-WebSocket-Protocol: {p}\r\n"))
-                .unwrap_or_default()
-        }
-        None => String::new(),
+    let protocol = match select_ws_protocol(req, head_only) {
+        Ok(p) => p,
+        Err(early) => return early,
     };
     Answer::Upgrade {
         target: target.to_string(),
@@ -663,6 +720,89 @@ pub fn answer(config: &ProxyConfig, req: &Request, sessions: usize) -> Answer {
             ws::accept_key(key)
         )
         .into_bytes(),
+    }
+}
+
+fn check_ws_upgrade_headers<'a>(
+    config: &ProxyConfig,
+    req: &'a Request,
+    sessions: usize,
+    head_only: bool,
+) -> Result<&'a str, Answer> {
+    let text = "text/plain";
+    let upgrade = req.has_token("upgrade", "websocket");
+    if !upgrade || !req.has_token("connection", "upgrade") {
+        return Err(plain(
+            "426 Upgrade Required",
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n",
+            "a WebSocket\n",
+            text,
+            head_only,
+        ));
+    }
+    if req.method != "GET" {
+        return Err(plain(
+            "405 Method Not Allowed",
+            "Allow: GET\r\n",
+            "GET only\n",
+            text,
+            head_only,
+        ));
+    }
+    if req.header("sec-websocket-version") != Some("13") {
+        return Err(plain(
+            "426 Upgrade Required",
+            "Sec-WebSocket-Version: 13\r\n",
+            "WebSocket version 13\n",
+            text,
+            head_only,
+        ));
+    }
+    let Some(key) = req.header("sec-websocket-key").filter(|k| !k.is_empty()) else {
+        return Err(plain(
+            "400 Bad Request",
+            "",
+            "no Sec-WebSocket-Key\n",
+            text,
+            head_only,
+        ));
+    };
+    if sessions >= config.max_sessions {
+        return Err(plain(
+            "503 Service Unavailable",
+            "",
+            "full\n",
+            text,
+            head_only,
+        ));
+    }
+    Ok(key)
+}
+
+fn select_ws_protocol(req: &Request, head_only: bool) -> Result<String, Answer> {
+    let text = "text/plain";
+    match req.header("sec-websocket-protocol") {
+        Some(raw) => {
+            let mut selected = None;
+            for token in raw.split(',').map(str::trim) {
+                if !is_http_token(token) {
+                    return Err(plain(
+                        "400 Bad Request",
+                        "",
+                        "invalid Sec-WebSocket-Protocol\n",
+                        text,
+                        head_only,
+                    ));
+                }
+                if selected.is_none() {
+                    selected = Some(token);
+                }
+            }
+            Ok(selected
+                .map(|p| format!("Sec-WebSocket-Protocol: {p}\r\n"))
+                .unwrap_or_default())
+        }
+        None => Ok(String::new()),
     }
 }
 
@@ -1271,10 +1411,21 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, limits: &Limits, id: u64) {
     let log_method = sanitize_log_field(&req.method, MAX_METHOD_LOG_CHARS);
     let log_path = sanitize_log_field(&req.path, MAX_PATH_LOG_CHARS);
     let ua = user_agent_log_suffix(&req);
-    let (target, mode, response) = match answer(
+    let client_ip = resolve_client_ip(
+        peer.map(|a| a.ip()),
+        req.header("x-forwarded-for"),
+        req.header("x-real-ip"),
+    );
+    let room_routed = config.rooms_control_url.is_some()
+        && req
+            .path
+            .split_once('?')
+            .is_some_and(|(_, q)| extract_room_query(q).is_some());
+    let (target, mode, response) = match answer_with_client(
         config,
         &req,
         limits.sessions.load(Ordering::SeqCst),
+        client_ip,
     ) {
         Answer::Plain(r) => {
             let _ = s.write_all(&r);
@@ -1381,6 +1532,20 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, limits: &Limits, id: u64) {
         ));
         return info!("proxy #{id} {peer:?} ({forwarded}): {log_path} -> 503");
     };
+    if room_routed
+        && !target
+            .parse::<SocketAddr>()
+            .is_ok_and(|a| a.ip().is_loopback())
+    {
+        let _ = s.write_all(&plain_bytes(
+            "500 Internal Server Error",
+            "",
+            "invalid room target\n",
+            "text/plain",
+            false,
+        ));
+        return warn!("proxy #{id}: blocked non-loopback room target {target:?}");
+    }
     let tcp = match connect_target(&target, CONNECT_TIMEOUT) {
         Ok(t) => t,
         Err(e) => {
@@ -1555,6 +1720,461 @@ pub fn connect_ws(authority: &str, path: &str) -> anyhow::Result<(TcpStream, Vec
         "a wrong Sec-WebSocket-Accept"
     );
     Ok((s, early))
+}
+
+const CONTROL_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONTROL_BODY: usize = 16 * 1024;
+
+pub fn validate_loopback_control_url(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "rooms_control_url is empty");
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+        .ok_or_else(|| anyhow!("rooms_control_url {raw:?}: must use http:// on loopback"))?;
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    ensure!(
+        !authority.is_empty()
+            && !authority.chars().any(char::is_whitespace)
+            && !authority.chars().any(char::is_control)
+            && !authority.contains(['/', '\\', '?', '#', '@']),
+        "rooms_control_url {raw:?}: must be a clean http://host:port loopback authority"
+    );
+    let addrs: Vec<SocketAddr> = if let Ok(sa) = authority.parse::<SocketAddr>() {
+        vec![sa]
+    } else {
+        authority
+            .to_socket_addrs()
+            .map_err(|e| anyhow!("rooms_control_url {raw:?}: {e}"))?
+            .collect()
+    };
+    ensure!(
+        !addrs.is_empty() && addrs.iter().all(|a| a.ip().is_loopback() && a.port() > 0),
+        "rooms_control_url {raw:?}: non-loopback address is forbidden"
+    );
+    Ok(format!("http://{authority}"))
+}
+
+pub fn validate_public_authority(raw: &str) -> anyhow::Result<String> {
+    let (host, port) = mandrake_common::invite_url::parse_host_and_optional_port(raw.trim())
+        .map_err(|e| anyhow!("invalid authority {raw:?}: {e}"))?;
+    Ok(mandrake_common::invite_url::format_authority(&host, port))
+}
+
+fn split_authority_host(authority: &str) -> &str {
+    if let Some(close) = authority.find(']')
+        && authority.starts_with('[')
+    {
+        return &authority[..=close];
+    }
+    authority
+        .split_once(':')
+        .map_or(authority, |(host, _)| host)
+}
+
+fn extract_room_query(query: &str) -> Option<&str> {
+    if query.is_empty() {
+        return None;
+    }
+    query.split('&').find_map(|kv| kv.strip_prefix("room="))
+}
+
+fn resolve_client_ip(peer: Option<IpAddr>, xff: Option<&str>, x_real_ip: Option<&str>) -> IpAddr {
+    let peer_ip = peer.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    if !peer_ip.is_loopback() {
+        return peer_ip;
+    }
+    if let Some(raw) = x_real_ip
+        && let Ok(ip) = raw.trim().parse::<IpAddr>()
+    {
+        return ip;
+    }
+    if let Some(raw) = xff
+        && let Some(first) = raw.split(',').next()
+        && let Ok(ip) = first.trim().parse::<IpAddr>()
+    {
+        return ip;
+    }
+    peer_ip
+}
+
+struct RoomControlFailure {
+    status_line: &'static str,
+    title: &'static str,
+    code: &'static str,
+    message: String,
+    extra_headers: String,
+    retry_after_secs: Option<u64>,
+    max_rooms: Option<usize>,
+}
+
+impl RoomControlFailure {
+    fn from_room_error(err: RoomError) -> Box<Self> {
+        let extra_headers = err.extra_headers();
+        let (title, retry_after_secs, max_rooms) = match &err {
+            RoomError::InvalidCode(_) => ("Invalid Room Code", None, None),
+            RoomError::RateLimited { retry_after_secs } => {
+                ("Too Many Requests", Some(*retry_after_secs), None)
+            }
+            RoomError::Full { max_rooms } => ("Server Full", None, Some(*max_rooms)),
+            RoomError::WorkerFailed(_) => ("Room Unavailable", None, None),
+            RoomError::Stopped => ("Server Shutting Down", None, None),
+        };
+        Box::new(Self {
+            status_line: err.status_line(),
+            title,
+            code: err.code(),
+            message: err.to_string(),
+            extra_headers,
+            retry_after_secs,
+            max_rooms,
+        })
+    }
+
+    fn new(
+        status_line: &'static str,
+        title: &'static str,
+        code: &'static str,
+        message: impl Into<String>,
+    ) -> Box<Self> {
+        Box::new(Self {
+            status_line,
+            title,
+            code,
+            message: message.into(),
+            extra_headers: String::new(),
+            retry_after_secs: None,
+            max_rooms: None,
+        })
+    }
+
+    fn to_json(&self) -> String {
+        if let Some(retry) = self.retry_after_secs {
+            format!(
+                "{{\"error\":{},\"retry_after_secs\":{retry},\"message\":{}}}",
+                json_string(self.code),
+                json_string(&self.message),
+            )
+        } else if let Some(max_rooms) = self.max_rooms {
+            format!(
+                "{{\"error\":{},\"max_rooms\":{max_rooms},\"message\":{}}}",
+                json_string(self.code),
+                json_string(&self.message),
+            )
+        } else {
+            format!(
+                "{{\"error\":{},\"message\":{}}}",
+                json_string(self.code),
+                json_string(&self.message),
+            )
+        }
+    }
+
+    fn plain_message(&self) -> String {
+        format!("{}\n", self.message)
+    }
+}
+
+fn resolve_room_via_control(
+    control_url: &str,
+    raw_room: &str,
+    client_ip: IpAddr,
+    use_post: bool,
+) -> Result<RoomResolution, Box<RoomControlFailure>> {
+    let room = validate_room_code(raw_room).map_err(RoomControlFailure::from_room_error)?;
+    let validated_url = validate_loopback_control_url(control_url).map_err(|e| {
+        RoomControlFailure::new(
+            "500 Internal Server Error",
+            "Configuration Error",
+            "invalid_control_url",
+            e.to_string(),
+        )
+    })?;
+    let authority = validated_url
+        .strip_prefix("http://")
+        .unwrap_or(&validated_url);
+    let addrs: Vec<SocketAddr> = match authority.parse::<SocketAddr>() {
+        Ok(sa) if sa.ip().is_loopback() => vec![sa],
+        _ => authority
+            .to_socket_addrs()
+            .map(|it| it.filter(|a| a.ip().is_loopback()).collect())
+            .unwrap_or_default(),
+    };
+    let mut stream = connect_addrs(&addrs, CONTROL_CALL_TIMEOUT).map_err(|e| {
+        RoomControlFailure::new(
+            "502 Bad Gateway",
+            "Room Server Unavailable",
+            "control_unreachable",
+            format!("Could not reach room manager: {e}"),
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(CONTROL_CALL_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CONTROL_CALL_TIMEOUT));
+    let method = if use_post { "POST" } else { "GET" };
+    let req_bytes = format!(
+        "{method} /api/rooms/{room} HTTP/1.1\r\nHost: {authority}\r\nX-Client-IP: {client_ip}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req_bytes.as_bytes()).map_err(|e| {
+        RoomControlFailure::new(
+            "502 Bad Gateway",
+            "Room Server Unavailable",
+            "control_io_error",
+            format!("Room control write failed: {e}"),
+        )
+    })?;
+    let (head_bytes, mut body) =
+        read_head_within(&mut stream, CONTROL_CALL_TIMEOUT).map_err(|e| {
+            RoomControlFailure::new(
+                "502 Bad Gateway",
+                "Room Server Unavailable",
+                "control_bad_response",
+                format!("Room control response failed: {e}"),
+            )
+        })?;
+    let head_str = String::from_utf8_lossy(&head_bytes);
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(502);
+    let mut content_len: Option<usize> = None;
+    let mut retry_after_hdr: Option<u64> = None;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_len = val.trim().parse::<usize>().ok();
+            } else if name.trim().eq_ignore_ascii_case("retry-after") {
+                retry_after_hdr = val.trim().parse::<u64>().ok();
+            }
+        }
+    }
+    let target_len = content_len
+        .unwrap_or(MAX_CONTROL_BODY)
+        .min(MAX_CONTROL_BODY);
+    if body.len() > MAX_CONTROL_BODY {
+        body.truncate(MAX_CONTROL_BODY);
+    }
+    let mut buf = [0u8; 2048];
+    while body.len() < target_len {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(MAX_CONTROL_BODY - body.len());
+                body.extend_from_slice(&buf[..take]);
+                if content_len.is_some() && body.len() >= target_len {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    let parsed = mandrake_common::invite_url::parse_room_control_json(&body).map_err(|e| {
+        RoomControlFailure::new(
+            "502 Bad Gateway",
+            "Room Server Unavailable",
+            "control_bad_json",
+            format!("Invalid room control JSON: {e}"),
+        )
+    })?;
+    if matches!(status_code, 200 | 201) {
+        let parsed_room = parsed
+            .room
+            .as_deref()
+            .and_then(|r| validate_room_code(r).ok())
+            .unwrap_or(room);
+        let port = parsed.port.ok_or_else(|| {
+            RoomControlFailure::new(
+                "502 Bad Gateway",
+                "Room Server Unavailable",
+                "control_missing_port",
+                "Room manager response omitted a valid port",
+            )
+        })?;
+        let created = parsed.created.unwrap_or(status_code == 201);
+        let players = parsed.players.unwrap_or(0);
+        let max_players = parsed.max_players.unwrap_or(16);
+        return Ok(RoomResolution {
+            room: parsed_room,
+            port,
+            created,
+            players,
+            max_players,
+        });
+    }
+    let msg = parsed
+        .message
+        .unwrap_or_else(|| "Room request rejected.".to_owned());
+    let max_rooms = parsed.max_rooms;
+    let retry = retry_after_hdr.or(parsed.retry_after_secs);
+    match status_code {
+        400 => Err(RoomControlFailure::new(
+            "400 Bad Request",
+            "Invalid Room Code",
+            "invalid_room_code",
+            msg,
+        )),
+        429 => {
+            let wait = retry.unwrap_or(10).max(1);
+            Err(Box::new(RoomControlFailure {
+                status_line: "429 Too Many Requests",
+                title: "Too Many Requests",
+                code: "rate_limited",
+                message: msg,
+                extra_headers: format!("Retry-After: {wait}\r\n"),
+                retry_after_secs: Some(wait),
+                max_rooms: None,
+            }))
+        }
+        _ => Err(Box::new(RoomControlFailure {
+            status_line: "503 Service Unavailable",
+            title: "Server Full",
+            code: "server_full",
+            message: msg,
+            extra_headers: "Retry-After: 5\r\n".to_owned(),
+            retry_after_secs: None,
+            max_rooms,
+        })),
+    }
+}
+
+fn public_authority_and_scheme(
+    config: &ProxyConfig,
+    req: &Request,
+    client_is_loopback_peer: bool,
+) -> (String, &'static str) {
+    let authority = config
+        .public_host
+        .clone()
+        .or_else(|| {
+            if client_is_loopback_peer
+                && let Some(raw) = req.header("x-forwarded-host")
+                && let Ok(valid) = validate_public_authority(raw)
+            {
+                return Some(valid);
+            }
+            req.header("host")
+                .and_then(|raw| validate_public_authority(raw).ok())
+        })
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
+    let scheme = if client_is_loopback_peer && let Some(proto) = req.header("x-forwarded-proto") {
+        if proto.trim().eq_ignore_ascii_case("http") {
+            "http"
+        } else {
+            "https"
+        }
+    } else {
+        let host_only = split_authority_host(&authority);
+        if host_only == "localhost" || host_only == "127.0.0.1" || host_only == "[::1]" {
+            "http"
+        } else {
+            "https"
+        }
+    };
+    (authority, scheme)
+}
+
+fn handle_public_room_api(
+    config: &ProxyConfig,
+    control_url: &str,
+    req: &Request,
+    raw_room: &str,
+    client_ip: IpAddr,
+    head_only: bool,
+) -> Answer {
+    let use_post = req.method == "POST";
+    match resolve_room_via_control(control_url, raw_room, client_ip, use_post) {
+        Ok(res) => {
+            let (authority, scheme) =
+                public_authority_and_scheme(config, req, client_ip.is_loopback());
+            let host_only = split_authority_host(&authority);
+            let ws_path = format!("{}?room={}", config.path, res.room);
+            let deep_link = format!("mandrake://join/{authority}/{}", res.room);
+            let invite_url = format!("{scheme}://{authority}/join/{}", res.room);
+            let tcp_address = format!("{host_only}:{}", res.port);
+            let body = format!(
+                "{{\"room\":{},\"port\":{},\"created\":{},\"players\":{},\"max_players\":{},\"ws_path\":{},\"deep_link\":{},\"invite_url\":{},\"tcp_address\":{}}}\n",
+                json_string(&res.room),
+                res.port,
+                res.created,
+                res.players,
+                res.max_players,
+                json_string(&ws_path),
+                json_string(&deep_link),
+                json_string(&invite_url),
+                json_string(&tcp_address),
+            );
+            let status = if res.created { "201 Created" } else { "200 OK" };
+            plain(
+                status,
+                "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
+                &body,
+                "application/json",
+                head_only,
+            )
+        }
+        Err(err) => plain(
+            err.status_line,
+            &format!(
+                "{}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
+                err.extra_headers
+            ),
+            &format!("{}\n", err.to_json()),
+            "application/json",
+            head_only,
+        ),
+    }
+}
+
+fn handle_join_page(
+    config: &ProxyConfig,
+    control_url: &str,
+    req: &Request,
+    raw_room: &str,
+    client_ip: IpAddr,
+    head_only: bool,
+) -> Answer {
+    match resolve_room_via_control(control_url, raw_room, client_ip, false) {
+        Ok(res) => {
+            let (authority, scheme) =
+                public_authority_and_scheme(config, req, client_ip.is_loopback());
+            let host_only = split_authority_host(&authority);
+            let invite_url = format!("{scheme}://{authority}/join/{}", res.room);
+            let deep_link = format!("mandrake://join/{authority}/{}", res.room);
+            let tcp_address = format!("{host_only}:{}", res.port);
+            let html = site::render_join_page(
+                &res.room,
+                res.created,
+                res.players,
+                res.max_players,
+                &invite_url,
+                &deep_link,
+                &tcp_address,
+            );
+            plain(
+                "200 OK",
+                "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
+                &html,
+                "text/html; charset=utf-8",
+                head_only,
+            )
+        }
+        Err(err) => {
+            let html = site::render_join_error_page(err.title, &err.message);
+            plain(
+                err.status_line,
+                &format!(
+                    "{}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
+                    err.extra_headers
+                ),
+                &html,
+                "text/html; charset=utf-8",
+                head_only,
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2801,5 +3421,190 @@ path = "/ms"
         );
 
         assert!(ProxyConfig::parse("serve_m3_maps = \"yes\"\n").is_err());
+    }
+
+    #[test]
+    fn rooms_control_url_enforces_loopback_and_parses_public_host() {
+        let cfg = ProxyConfig::parse(
+            "rooms_control_url = \"http://127.0.0.1:3452\"\npublic_host = \"Play.Example.COM:8443\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.rooms_control_url.as_deref(),
+            Some("http://127.0.0.1:3452")
+        );
+        assert_eq!(cfg.public_host.as_deref(), Some("play.example.com:8443"));
+
+        for bad in [
+            "https://127.0.0.1:3452",
+            "http://10.0.0.5:3452",
+            "http://example.com:3452",
+            "http://127.0.0.1:3452/extra",
+            "http://user@127.0.0.1:3452",
+        ] {
+            assert!(
+                ProxyConfig::parse(&format!("rooms_control_url = {bad:?}\n")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn room_api_join_page_and_ws_upgrade_route_strictly_to_loopback() {
+        use crate::config::RoomsConfig;
+        use crate::game::RoomSignal;
+        use crate::rooms::{RoomBackend, RoomManager, run_control_server};
+        use std::sync::atomic::AtomicU16;
+
+        struct TestEchoBackend;
+        impl RoomBackend for TestEchoBackend {
+            fn spawn_room(
+                &self,
+                _room: &str,
+                bind_addr: SocketAddr,
+                signal: Arc<RoomSignal>,
+            ) -> anyhow::Result<std::thread::JoinHandle<()>> {
+                let listener = TcpListener::bind(bind_addr)?;
+                let port = listener.local_addr()?.port();
+                listener.set_nonblocking(true)?;
+                signal.bound_port.store(port, Ordering::Release);
+                signal.max_players.store(16, Ordering::Release);
+                signal.ready.store(true, Ordering::Release);
+                Ok(std::thread::spawn(move || {
+                    while !signal.stop.load(Ordering::Acquire) {
+                        if let Ok((mut s, _)) = listener.accept() {
+                            let _ = s.write_all(b"ROOM_OK");
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    signal.exited.store(true, Ordering::Release);
+                }))
+            }
+        }
+
+        static BASE: AtomicU16 = AtomicU16::new(26000);
+        let p0 = BASE.fetch_add(4, Ordering::Relaxed);
+        let rooms_cfg = RoomsConfig {
+            enabled: true,
+            max_rooms: 1,
+            port_start: p0,
+            port_end: p0,
+            bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            control_bind: "127.0.0.1:0".to_owned(),
+            allow_non_loopback_control: false,
+            idle_timeout_secs: 120,
+            empty_reap_secs: 30,
+            create_rate_limit_per_ip: 5,
+            public_host: None,
+        };
+        let mgr = RoomManager::new(rooms_cfg, Arc::new(TestEchoBackend)).unwrap();
+        let ctrl_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let ctrl_addr = ctrl_listener.local_addr().unwrap();
+        let ctrl_mgr = Arc::clone(&mgr);
+        let _ctrl = std::thread::spawn(move || {
+            let _ = run_control_server(ctrl_mgr, ctrl_listener);
+        });
+
+        let mut proxy_cfg = ProxyConfig::parse(&format!(
+            "listen = \"127.0.0.1:0\"\nrooms_control_url = \"http://{ctrl_addr}\"\npublic_host = \"play.example.com\"\n"
+        ))
+        .unwrap();
+        let proxy_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let cfg_clone = proxy_cfg.clone();
+        std::thread::spawn(move || {
+            let _ = run(cfg_clone, proxy_listener);
+        });
+
+        // 1. Public API GET /api/rooms/Dwarves42 creates room and returns ws_path + deep_link.
+        let mut api = TcpStream::connect(proxy_addr).unwrap();
+        api.write_all(b"GET /api/rooms/Dwarves42 HTTP/1.1\r\nHost: play.example.com\r\n\r\n")
+            .unwrap();
+        let mut api_resp = String::new();
+        api.read_to_string(&mut api_resp).unwrap();
+        assert!(
+            api_resp.starts_with("HTTP/1.1 201 Created\r\n"),
+            "{api_resp}"
+        );
+        assert!(api_resp.contains("\"room\":\"dwarves42\""), "{api_resp}");
+        assert!(
+            api_resp.contains("\"ws_path\":\"/myth2-ws?room=dwarves42\""),
+            "{api_resp}"
+        );
+        assert!(
+            api_resp.contains("\"deep_link\":\"mandrake://join/play.example.com/dwarves42\""),
+            "{api_resp}"
+        );
+
+        // 2. /join/dwarves42 renders landing page with browser and desktop buttons + TCP fallback.
+        let mut join = TcpStream::connect(proxy_addr).unwrap();
+        join.write_all(b"GET /join/dwarves42 HTTP/1.1\r\nHost: play.example.com\r\n\r\n")
+            .unwrap();
+        let mut join_resp = String::new();
+        join.read_to_string(&mut join_resp).unwrap();
+        assert!(join_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{join_resp}");
+        assert!(
+            join_resp.contains("Play in Browser (WebGPU)"),
+            "{join_resp}"
+        );
+        assert!(join_resp.contains("/?room=dwarves42"), "{join_resp}");
+        assert!(
+            join_resp.contains("mandrake://join/play.example.com/dwarves42"),
+            "{join_resp}"
+        );
+        assert!(
+            join_resp.contains(&format!("play.example.com:{p0}")),
+            "{join_resp}"
+        );
+
+        // 3. Another room when full -> 503 Server Full HTML on /join/other99.
+        let mut full = TcpStream::connect(proxy_addr).unwrap();
+        full.write_all(b"GET /join/other99 HTTP/1.1\r\nHost: play.example.com\r\n\r\n")
+            .unwrap();
+        let mut full_resp = String::new();
+        full.read_to_string(&mut full_resp).unwrap();
+        assert!(
+            full_resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{full_resp}"
+        );
+        assert!(full_resp.contains("Server Full"), "{full_resp}");
+
+        // 4. WebSocket /myth2-ws?room=dwarves42 routes strictly to 127.0.0.1:<assigned_port>.
+        let req = parse_request(
+            b"GET /myth2-ws?room=dwarves42 HTTP/1.1\r\nHost: play.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: a2V5\r\nSec-WebSocket-Version: 13",
+        )
+        .unwrap();
+        match answer_with_client(&proxy_cfg, &req, 0, IpAddr::V4(Ipv4Addr::LOCALHOST)) {
+            Answer::Upgrade { target, .. } => assert_eq!(target, format!("127.0.0.1:{p0}")),
+            other => panic!("expected upgrade, got {other:?}"),
+        }
+
+        // Actual live WS session through proxy connects to TestEchoBackend on 127.0.0.1:p0.
+        let (mut ws, early) =
+            connect_ws(&proxy_addr.to_string(), "/myth2-ws?room=dwarves42").unwrap();
+        let mut dec = Decoder::new(false);
+        dec.push(&early);
+        let mut frame_buf = [0u8; 256];
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && seen.is_empty() {
+            if let Ok(Some(Frame::Data(d))) = dec.next_frame() {
+                seen = d;
+                break;
+            }
+            if let Ok(n) = ws.read(&mut frame_buf)
+                && n > 0
+            {
+                dec.push(&frame_buf[..n]);
+            }
+        }
+        assert_eq!(&seen, b"ROOM_OK");
+
+        // 5. Public listing /api/rooms is disabled (404) so active slugs are not enumerable.
+        proxy_cfg.public_host = None;
+        let list_req = parse_request(b"GET /api/rooms HTTP/1.1\r\nHost: x").unwrap();
+        assert_eq!(answer_status(answer(&proxy_cfg, &list_req, 0)), "404");
+
+        mgr.shutdown();
     }
 }

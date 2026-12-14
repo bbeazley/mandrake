@@ -289,6 +289,7 @@ pub struct LauncherApp {
     metaserver_host_myth2_input: String,
     metaserver_host_tfl_input: String,
     metaserver_host_m3_input: String,
+    uri_registration: crate::uri_register::UriRegistrationStatus,
 
     shipped_per_map_reference: String,
 
@@ -371,6 +372,7 @@ impl LauncherApp {
         let metaserver_host_myth2_input = metaserver_host_saved.myth2.clone().unwrap_or_default();
         let metaserver_host_tfl_input = metaserver_host_saved.tfl.clone().unwrap_or_default();
         let metaserver_host_m3_input = metaserver_host_saved.m3.clone().unwrap_or_default();
+        let uri_registration = crate::uri_register::inspect_mandrake_uri_scheme(&mandrake_bin);
 
         Self {
             config_dir,
@@ -405,6 +407,7 @@ impl LauncherApp {
             metaserver_host_myth2_input,
             metaserver_host_tfl_input,
             metaserver_host_m3_input,
+            uri_registration,
             shipped_per_map_reference: shipped_per_map_defaults(),
             modal: None,
             report_modal: None,
