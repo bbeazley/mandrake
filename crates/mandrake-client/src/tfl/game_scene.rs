@@ -1223,6 +1223,7 @@ impl TflApp {
                     if let Some(look) = game.look.take() {
                         scene.set_look(look);
                     }
+                    scene.enqueue_deferred_detail(gpu.device, &game.map);
                     scene.set_frame_per_prepare();
                     scene
                 });

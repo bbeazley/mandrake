@@ -570,7 +570,7 @@ pub fn remove_file_keys(path: &Path, table: TablePath, keys: &[&str]) -> Result<
     write_replacing(path, &next)
 }
 
-pub const PRESET_KEYS: [(&str, &str); 20] = [
+pub const PRESET_KEYS: [(&str, &str); 22] = [
     ("ui_filter", "--ui-filter"),
     ("ui_scale", "--ui-scale"),
     ("resolution_scale", "--resolution-scale"),
@@ -587,6 +587,8 @@ pub const PRESET_KEYS: [(&str, &str); 20] = [
     ("detail_textures", "--detail-textures"),
     ("hd_sprites", "--hd-sprites"),
     ("enhancement_packs", "--enhancement-packs"),
+    ("async_streaming", "--async-streaming"),
+    ("stream_budget_mb", "--stream-budget-mb"),
     ("vsync", "--vsync"),
     ("ten_bit", "--ten-bit"),
     ("hdr", "--hdr"),
@@ -1168,8 +1170,7 @@ keep = true
 
     #[test]
     fn preset_flags_includes_fire_resolution_scale_and_sound_keys() {
-        let display =
-            "ao = \"high\"\nfire = \"enhanced\"\nresolution_scale = 150\nnight_brightness = -30\n";
+        let display = "ao = \"high\"\nfire = \"enhanced\"\nresolution_scale = 150\nnight_brightness = -30\nasync_streaming = false\nstream_budget_mb = 8.5\n";
         let (flags, problems) = preset_flags(display);
         assert!(problems.is_empty());
         assert!(flags.contains(&("ao", ["--ao".to_owned(), "high".to_owned()])));
@@ -1181,6 +1182,14 @@ keep = true
         assert!(flags.contains(&(
             "night_brightness",
             ["--night-brightness".to_owned(), "-30".to_owned()]
+        )));
+        assert!(flags.contains(&(
+            "async_streaming",
+            ["--async-streaming".to_owned(), "off".to_owned()]
+        )));
+        assert!(flags.contains(&(
+            "stream_budget_mb",
+            ["--stream-budget-mb".to_owned(), "8.5".to_owned()]
         )));
 
         let sound = "sound_3d = false\nhrtf = true\nreverb = \"on\"\n";

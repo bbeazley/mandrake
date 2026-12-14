@@ -85,6 +85,19 @@ pub(crate) enum HdSprites {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum AsyncStreaming {
+    #[default]
+    #[value(alias = "true")]
+    On,
+    #[value(alias = "false")]
+    Off,
+}
+
+pub(crate) const DEFAULT_STREAM_BUDGET_MB: f32 = 4.0;
+pub(crate) const MIN_STREAM_BUDGET_MB: f32 = 0.5;
+pub(crate) const MAX_STREAM_BUDGET_MB: f32 = 64.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum DetailShadows {
     On,
@@ -192,6 +205,20 @@ fn parse_non_empty_name(text: &str) -> Result<String, String> {
         return Err("expected a non-empty plugin name".to_owned());
     }
     Ok(trimmed.to_owned())
+}
+
+fn parse_stream_budget_mb(text: &str) -> Result<f32, String> {
+    let value: f32 = text.trim().parse().map_err(|_| {
+        format!(
+            "{text}: expected a number in MiB ({MIN_STREAM_BUDGET_MB}..={MAX_STREAM_BUDGET_MB})"
+        )
+    })?;
+    if !value.is_finite() || !(MIN_STREAM_BUDGET_MB..=MAX_STREAM_BUDGET_MB).contains(&value) {
+        return Err(format!(
+            "stream budget must be between {MIN_STREAM_BUDGET_MB} and {MAX_STREAM_BUDGET_MB} MiB"
+        ));
+    }
+    Ok(value)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1078,6 +1105,22 @@ pub struct Args {
 
     #[arg(
         long,
+        value_enum,
+        help = "Stream terrain detail textures, HD sprites, and Myth III textures on background \
+                worker threads within the per-frame GPU upload budget: on or off (default on)"
+    )]
+    pub(crate) async_streaming: Option<AsyncStreaming>,
+
+    #[arg(
+        long,
+        value_name = "MB",
+        value_parser = parse_stream_budget_mb,
+        help = "Per-frame GPU upload budget in MiB for async asset streaming (0.5..=64.0; default 4.0)"
+    )]
+    pub(crate) stream_budget_mb: Option<f32>,
+
+    #[arg(
+        long,
         value_name = "AUTO|STOCK|NAME",
         default_value = "auto",
         value_parser = parse_addon_choice,
@@ -1880,6 +1923,18 @@ impl Args {
 
     pub(crate) fn fire_enhanced_enabled(&self) -> bool {
         self.fire.unwrap_or_default().is_enhanced()
+    }
+
+    pub(crate) fn async_streaming_enabled(&self) -> bool {
+        self.async_streaming.unwrap_or_default() != AsyncStreaming::Off
+    }
+
+    pub(crate) fn stream_budget_mb_value(&self) -> f32 {
+        self.stream_budget_mb
+            .filter(|v| v.is_finite())
+            .map_or(DEFAULT_STREAM_BUDGET_MB, |v| {
+                v.clamp(MIN_STREAM_BUDGET_MB, MAX_STREAM_BUDGET_MB)
+            })
     }
 
     pub(crate) fn ao_quality(&self) -> mandrake_render::AoQuality {
@@ -2854,5 +2909,29 @@ mod sound_flag_tests {
         assert!(parse_cli(&["--check-preset"]).is_err());
         assert!(parse_cli(&["--check-preset", "--strict"]).is_err());
         assert!(parse_cli(&["stray.toml"]).is_err());
+    }
+
+    #[test]
+    fn async_streaming_and_stream_budget_mb_parse_and_validate() {
+        let bare = Args::try_parse_from(["mandrake"]).unwrap();
+        assert_eq!(bare.async_streaming, None);
+        assert!(bare.async_streaming_enabled());
+        assert_eq!(bare.stream_budget_mb, None);
+        assert!((bare.stream_budget_mb_value() - DEFAULT_STREAM_BUDGET_MB).abs() < 1e-6);
+
+        let off = Args::try_parse_from(["mandrake", "--async-streaming", "off"]).unwrap();
+        assert_eq!(off.async_streaming, Some(AsyncStreaming::Off));
+        assert!(!off.async_streaming_enabled());
+
+        let false_alias = Args::try_parse_from(["mandrake", "--async-streaming", "false"]).unwrap();
+        assert_eq!(false_alias.async_streaming, Some(AsyncStreaming::Off));
+
+        let custom = Args::try_parse_from(["mandrake", "--stream-budget-mb", "12.5"]).unwrap();
+        assert_eq!(custom.stream_budget_mb, Some(12.5));
+        assert!((custom.stream_budget_mb_value() - 12.5).abs() < 1e-6);
+
+        assert!(Args::try_parse_from(["mandrake", "--stream-budget-mb", "0.1"]).is_err());
+        assert!(Args::try_parse_from(["mandrake", "--stream-budget-mb", "65"]).is_err());
+        assert!(Args::try_parse_from(["mandrake", "--stream-budget-mb", "nan"]).is_err());
     }
 }

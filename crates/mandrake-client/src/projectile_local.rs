@@ -2695,6 +2695,23 @@ impl LocalSprites {
         Some(((*entry.bitmaps.get(at)?)?, entry.core))
     }
 
+    pub(crate) fn refresh_atlas_entries(
+        &mut self,
+        upgraded: &std::collections::BTreeMap<usize, [f32; 2]>,
+        anchor: impl Fn(usize) -> [f32; 2],
+    ) {
+        for entry in self.sequences.values_mut() {
+            for bitmap in entry.bitmaps.iter_mut().flatten() {
+                if let Some(&[rx, ry]) = upgraded.get(&bitmap.atlas_index) {
+                    bitmap.world_size[0] *= rx;
+                    bitmap.world_size[1] *= ry;
+                    bitmap.rect =
+                        InstanceRect::from_sprite(bitmap.world_size, anchor(bitmap.atlas_index));
+                }
+            }
+        }
+    }
+
     pub(crate) fn overlay(&self, key: &(FourCC, u8), frame: usize) -> Option<&ShadowSprite> {
         self.overlays.get(key)?.get(frame)?.as_ref()
     }

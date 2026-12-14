@@ -131,6 +131,7 @@ impl ClientApp {
         }
 
         let interface_collection = self.interface_collection.take();
+        let detail_packs = std::mem::take(&mut self.detail_packs);
         let hd_sprite_packs = std::mem::take(&mut self.hd_sprite_packs);
         let interface_colors = self.interface_colors.take();
         let scenery_objects = std::mem::take(&mut self.scenery_objects);
@@ -149,8 +150,12 @@ impl ClientApp {
                 water: self.water.as_ref(),
                 terrain_texture: self.terrain_texture.as_ref(),
                 landscape_detail: self.landscape_detail.as_deref(),
+                detail_textures: self.detail_textures,
+                detail_packs: &detail_packs,
                 hd_sprites: self.hd_sprites,
                 hd_sprite_packs: &hd_sprite_packs,
+                async_streaming: self.async_streaming,
+                stream_budget_mb: self.stream_budget_mb,
                 archive: &self.archive,
                 large_archive: self.large_archive.as_ref(),
                 mesh_tag: &self.mesh_tag,
@@ -170,6 +175,7 @@ impl ClientApp {
             self.terrain_texture = None;
         }
         drop(interface_collection);
+        drop(detail_packs);
         drop(hd_sprite_packs);
 
         let depth_view = if rig.scene_scale.is_none() {

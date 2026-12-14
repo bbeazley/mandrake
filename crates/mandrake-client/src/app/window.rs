@@ -99,6 +99,7 @@ impl ClientApp {
             mesh_data,
             terrain_texture,
             landscape_detail,
+            detail_packs,
             hd_sprite_packs,
             archive,
             large_archive,
@@ -159,8 +160,12 @@ impl ClientApp {
         app.film_names = film_names;
         app.m3_map = m3_map;
         app.landscape_detail = landscape_detail;
+        app.detail_textures = ctx.view.detail_textures;
+        app.detail_packs = detail_packs;
         app.hd_sprites = ctx.view.hd_sprites;
         app.hd_sprite_packs = hd_sprite_packs;
+        app.async_streaming = ctx.view.async_streaming;
+        app.stream_budget_mb = ctx.view.stream_budget_mb;
         app.observer.min_zoom = crate::start_camera::start_min_zoom(
             &mesh_data,
             &crate::start_camera::StartTeams::of(&app.sim),

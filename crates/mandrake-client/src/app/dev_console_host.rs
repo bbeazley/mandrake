@@ -8,8 +8,8 @@ use crate::app::fps_cap::FpsCap;
 use crate::args::{ReverbMode, Water};
 use crate::controls::{Modifiers, MouseWheel};
 use crate::dev_console::{
-    ConsoleStats, CvarRegistry, CvarValue, DevConsoleAction, DevConsoleHost, DevConsoleKeyEvent,
-    PluginInfo, PresetDumpData, SyncHealth,
+    ConsoleStats, ConsoleStreamStats, CvarRegistry, CvarValue, DevConsoleAction, DevConsoleHost,
+    DevConsoleKeyEvent, PluginInfo, PresetDumpData, SyncHealth,
 };
 use crate::lighting::{
     DEFAULT_SUN_AZIMUTH, DEFAULT_SUN_COLOR, DEFAULT_SUN_ELEVATION, DirectionalSun,
@@ -106,6 +106,17 @@ pub(crate) fn sync_ao_cvars(r: &mut CvarRegistry, cfg: mandrake_render::GtaoConf
     r.sync_initial(
         "render.ao_strength",
         CvarValue::Float(cfg.sanitized_strength()),
+    );
+}
+
+pub(crate) fn sync_stream_cvars(r: &mut CvarRegistry, enabled: bool, budget_mb: f32) {
+    r.sync_initial("stream.enabled", CvarValue::Bool(enabled));
+    r.sync_initial(
+        "stream.budget_mb",
+        CvarValue::Float(budget_mb.clamp(
+            crate::args::MIN_STREAM_BUDGET_MB,
+            crate::args::MAX_STREAM_BUDGET_MB,
+        )),
     );
 }
 
@@ -269,6 +280,7 @@ impl ClientApp {
                 crate::dev_console::cvar::MOUSE_WHEEL_CHOICES,
             ),
         );
+        sync_stream_cvars(r, self.async_streaming, self.stream_budget_mb);
     }
 
     pub(crate) fn handle_dev_console_key(&mut self, event: &KeyEvent) -> bool {
@@ -575,6 +587,39 @@ impl DevConsoleHost for ClientApp {
                 self.controls.options.mouse_wheel = mode;
                 return Ok(None);
             }
+            "stream.enabled" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                self.async_streaming = on;
+                if let Some(gpu) = self.gpu_state.as_mut() {
+                    gpu.rig.streamer.set_enabled(on);
+                    if !on {
+                        let local_time = crate::media::local_time(self.sim.current_tick);
+                        if let Some(detail) = gpu.rig.drain_streaming_sync(
+                            &self.mesh_tag,
+                            &self.connectors,
+                            local_time,
+                            self.render_camera.eye_position(),
+                        ) {
+                            self.landscape_detail = Some(detail);
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+            "stream.budget_mb" => {
+                let mb = value
+                    .as_float()
+                    .ok_or_else(|| "expected number".to_owned())?
+                    .clamp(
+                        crate::args::MIN_STREAM_BUDGET_MB,
+                        crate::args::MAX_STREAM_BUDGET_MB,
+                    );
+                self.stream_budget_mb = mb;
+                if let Some(gpu) = self.gpu_state.as_mut() {
+                    gpu.rig.streamer.set_budget_mb(mb);
+                }
+                return Ok(None);
+            }
             _ => {}
         }
         Ok(None)
@@ -654,5 +699,20 @@ impl DevConsoleHost for ClientApp {
 
     fn save_path(&self) -> Option<PathBuf> {
         self.settings_path.clone().or_else(crate::conf::in_use)
+    }
+
+    fn stream_stats(&self) -> ConsoleStreamStats {
+        match self.gpu_state.as_ref() {
+            Some(gpu) => ConsoleStreamStats {
+                enabled: gpu.rig.streamer.is_enabled(),
+                budget_mb: gpu.rig.streamer.budget_mb(),
+                stats: gpu.rig.streamer.stats(),
+            },
+            None => ConsoleStreamStats {
+                enabled: self.async_streaming,
+                budget_mb: self.stream_budget_mb,
+                stats: mandrake_render::upload_budget::StreamingStats::default(),
+            },
+        }
     }
 }

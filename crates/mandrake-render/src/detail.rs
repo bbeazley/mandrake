@@ -556,17 +556,27 @@ impl DetailTextures {
         })
     }
 
-    pub fn new(
+    pub fn compute_array_layout(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        layout: &wgpu::BindGroupLayout,
         detail: &LandscapeDetail,
-    ) -> Self {
+    ) -> (u32, u32, u32, u32) {
+        let limits = device.limits();
+        Self::compute_array_layout_for_limits(
+            limits.max_texture_dimension_2d,
+            limits.max_texture_array_layers,
+            detail,
+        )
+    }
+
+    pub fn compute_array_layout_for_limits(
+        max_texture_dimension_2d: u32,
+        max_texture_array_layers: u32,
+        detail: &LandscapeDetail,
+    ) -> (u32, u32, u32, u32) {
         let (raw_w, raw_h) = detail.array_size();
         let raw_layers = detail.textures.len().max(1) as u32;
-        let limits = device.limits();
-        let max_dim = limits.max_texture_dimension_2d.min(MAX_MIP_TEXTURE_DIM);
-        let max_layers = limits.max_texture_array_layers.max(1);
+        let max_dim = max_texture_dimension_2d.clamp(1, MAX_MIP_TEXTURE_DIM);
+        let max_layers = max_texture_array_layers.max(1);
         let layers = raw_layers.min(max_layers);
         if raw_layers > layers {
             tracing::warn!(
@@ -578,7 +588,7 @@ impl DetailTextures {
         }
         let (w, h) =
             bounded_detail_array_size(raw_w, raw_h, layers, max_dim, DETAIL_ARRAY_MAX_BYTES);
-        let (w, h, layers) = crate::gpu_buf::clamp_extent_to_limits(&limits, w, h, layers);
+        let (w, h) = (w.clamp(1, max_dim), h.clamp(1, max_dim));
         let (mips, est_bytes) = estimated_rgba8_mip_array_bytes(w, h, layers);
         if (w, h) != (raw_w, raw_h) {
             let (_, raw_bytes) = estimated_rgba8_mip_array_bytes(raw_w, raw_h, layers);
@@ -607,11 +617,22 @@ impl DetailTextures {
                 est_bytes as f64 / (1024.0 * 1024.0),
             );
         }
+        (w, h, layers, mips)
+    }
+
+    pub fn allocate_empty(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        width: u32,
+        height: u32,
+        layers: u32,
+        mips: u32,
+    ) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Detail Texture Array"),
             size: wgpu::Extent3d {
-                width: w,
-                height: h,
+                width,
+                height,
                 depth_or_array_layers: layers,
             },
             mip_level_count: mips,
@@ -621,39 +642,6 @@ impl DetailTextures {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let mut pending_upload_bytes = 0u64;
-        for i in 0..detail.textures.len().min(layers as usize) {
-            for (level, (lw, lh, data)) in detail.mip_chain_at(i, w, h).into_iter().enumerate() {
-                pending_upload_bytes = pending_upload_bytes.saturating_add(data.len() as u64);
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &texture,
-                        mip_level: level as u32,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: i as u32,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &data,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(4 * lw),
-                        rows_per_image: Some(lh),
-                    },
-                    wgpu::Extent3d {
-                        width: lw,
-                        height: lh,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-            if pending_upload_bytes >= LARGE_TEXTURE_LOG_THRESHOLD_BYTES {
-                queue.submit(std::iter::empty());
-                pending_upload_bytes = 0;
-            }
-        }
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
@@ -686,6 +674,63 @@ impl DetailTextures {
             texture,
             bind_group,
         }
+    }
+
+    pub fn upload_layer(
+        &self,
+        queue: &wgpu::Queue,
+        layer: u32,
+        mip_chain: &[(u32, u32, Vec<u8>)],
+    ) -> usize {
+        let mut uploaded = 0usize;
+        for (level, (lw, lh, data)) in mip_chain.iter().enumerate() {
+            uploaded = uploaded.saturating_add(data.len());
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * *lw),
+                    rows_per_image: Some(*lh),
+                },
+                wgpu::Extent3d {
+                    width: *lw,
+                    height: *lh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        uploaded
+    }
+
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        detail: &LandscapeDetail,
+    ) -> Self {
+        let (w, h, layers, mips) = Self::compute_array_layout(device, detail);
+        let out = Self::allocate_empty(device, layout, w, h, layers, mips);
+        let mut pending_upload_bytes = 0u64;
+        for i in 0..detail.textures.len().min(layers as usize) {
+            let chain = detail.mip_chain_at(i, w, h);
+            pending_upload_bytes = pending_upload_bytes
+                .saturating_add(out.upload_layer(queue, i as u32, &chain) as u64);
+            if pending_upload_bytes >= LARGE_TEXTURE_LOG_THRESHOLD_BYTES {
+                queue.submit(std::iter::empty());
+                pending_upload_bytes = 0;
+            }
+        }
+        out
     }
 }
 

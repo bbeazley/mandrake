@@ -99,6 +99,7 @@ pub(crate) struct Startup {
     pub(crate) mesh_data: Vec<u8>,
     pub(crate) terrain_texture: Option<TerrainTexture>,
     pub(crate) landscape_detail: Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>>,
+    pub(crate) detail_packs: Vec<std::sync::Arc<TagArchive>>,
     pub(crate) hd_sprite_packs: Vec<std::sync::Arc<TagArchive>>,
     pub(crate) archive: TagArchive,
     pub(crate) large_archive: Option<TagArchive>,
@@ -635,7 +636,8 @@ fn start_level_of(
     } else {
         Vec::new()
     };
-    let landscape_detail = want_detail
+    let defer_detail = want_detail && !args.is_headless() && args.async_streaming_enabled();
+    let landscape_detail = (want_detail && !defer_detail)
         .then(|| {
             let search: Vec<&TagArchive> = opened_packs
                 .iter()
@@ -646,6 +648,11 @@ fn start_level_of(
             crate::map_load::load_landscape_detail(&search, &mesh_tag)
         })
         .flatten();
+    let detail_packs = if defer_detail {
+        opened_packs.clone()
+    } else {
+        Vec::new()
+    };
     let hd_sprite_packs = if want_hd_sprites {
         opened_packs
     } else {
@@ -875,6 +882,7 @@ fn start_level_of(
         mesh_data,
         terrain_texture,
         landscape_detail,
+        detail_packs,
         hd_sprite_packs,
         archive,
         large_archive,

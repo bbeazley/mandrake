@@ -26,6 +26,8 @@ fog = "engine"
 lighting = "off"
 ao = "off"
 detail_shadows = false
+async_streaming = true
+stream_budget_mb = 4.0
 
 [display.tfl]
 # The Fallen Lords as TFL 1.5 draws it: tick by tick, no hover frame.

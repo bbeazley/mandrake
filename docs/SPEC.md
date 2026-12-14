@@ -31,12 +31,12 @@ Engine:
   Wolf Age* (1.3.1) formats, runtime plugins/`local/` overrides, skeletal models, simulation,
   rendering, dialogs, the map/tag editor, and verification.
 
-Client:
-- [client.md](client.md): `mandrake-client`. Startup, the game switch, the main loop, input and controls,
-  camera, interpolation between ticks, settings files.
+- Client:
+  [client.md](client.md): `mandrake-client`. Startup, the game switch, the main loop, input and controls,
+  camera, interpolation between ticks, async asset streaming, settings files.
 - [rendering.md](rendering.md): `mandrake-view` and `mandrake-render`. The wgpu passes, shaders, terrain,
   sprites, models, fog, lighting, point-light & directional sun shadows, GTAO ambient occlusion,
-  water, enhanced fire, the frame budget.
+  water, enhanced fire, budgeted GPU upload streaming, the frame budget.
 - [audio.md](audio.md): `mandrake-audio`, `mandrake-smacker`, and `mandrake-mov`. The mixer, `SoundManager`,
   3D sound, reverb, `.smk` and QuickTime `.mov` cutscenes.
 - [interface.md](interface.md): `mandrake-dialogs`. The dialog boundary, the screens, how a replacement
@@ -203,7 +203,8 @@ sprite scatter (`mandrake_view::m3`). See [rendering.md](rendering.md) and [myth
   `sun_shadow` (camera-fitted orthographic directional sun shadow map with 9-tap PCF), and
   `gtao` (`GtaoPass`, half-resolution depth-only ambient occlusion).
 - Interface and targets: `InterfaceScaler`, `InterfacePresenter`, `ScreenFade`, `SceneScaleTarget`,
-  `GrowableGpuBuffer` and `OffscreenTarget` (`gpu_buf`).
+  `GrowableGpuBuffer` and `OffscreenTarget` (`gpu_buf`), plus `upload_budget` (`BudgetedUploadQueue`,
+  `UploadPriority`, `UploadBudgetConfig`, `StreamingStats`) for budgeted per-frame streaming uploads.
 - Shared data: the uniform block `SceneUniforms` (up to `MAX_LIGHTS = 16` point lights, including
   subtractive negative-intensity lights), the WGSL shaders in `shaders/`, and the enhanced water
   (`water::WaterShading`).
@@ -216,7 +217,7 @@ built on `mandrake-common`, `mandrake-render`, `mandrake-tag`, and `mandrake-vie
 - `M3ModelRenderer` (skinned 3D skeletal models with global + local lighting),
 - `M3ShadowMapRenderer` (directional shadow map and terrain shadow receiver) and
   `M3PointShadowRenderer` (local point-light shadow atlas),
-- `M3DetailRenderer` (multi-layer terrain detail blending),
+- `M3DetailRenderer` (multi-layer terrain detail blending, including staged per-layer streaming),
 - `M3WaterRenderer` (multi-layer scrolling/wobbling water),
 - `M3EnhancedFireRenderer` (`--fire enhanced` HDR ground fire, volumetric flames/explosions, sparks, and bloom),
 - `M3LightningRenderer`, `M3SelectionRenderer`, `M3GroundMarkerRenderer`, `M3TerrainStainSurface`,
@@ -260,8 +261,9 @@ for Myth II and TFL cutscenes: `Smacker`, `Decoder`, `Frame`, audio chunks. See
 See [interface.md](interface.md).
 
 **mandrake-client**: the game: window, input, camera, the per-frame build of what is drawn (unified
-around `Myth2RenderRig` for Myth II), HUD, `F8`/`Shift+Backquote` drop-down settings console
-(`dev_console`), `F10` Film Theater replay HUD (`replay_hud`), sound,
+around `Myth2RenderRig` for Myth II), progressive async asset streaming (`asset_stream`) with
+budgeted GPU uploads, HUD, `F8`/`Shift+Backquote` drop-down settings console (`dev_console`),
+`F10` Film Theater replay HUD (`replay_hud`), sound,
 cutscenes, films, saves, persistent multiplayer profile (`net_profile.toml` with first-run Myth II
 `preferences/` import), unified plugin preset sidecars and `--check-preset` validation
 (`conf/presets.rs`), and network/metaserver play, around one simulation. It is a library

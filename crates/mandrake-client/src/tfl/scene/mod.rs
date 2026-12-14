@@ -287,6 +287,15 @@ pub(crate) struct TflScene {
     render_size: (u32, u32),
     caches: TflSceneCaches,
     scratch: TflPrepareScratch,
+    pub(crate) streamer: crate::asset_stream::AssetStreamer,
+    pending_detail: Option<TflPendingDetail>,
+}
+
+struct TflPendingDetail {
+    batch_id: u64,
+    detail: std::sync::Arc<mandrake_render::detail::LandscapeDetail>,
+    textures: mandrake_render::detail::DetailTextures,
+    remaining_layers: usize,
 }
 
 impl TflScene {
@@ -435,6 +444,11 @@ impl TflScene {
             render_size: (config.width, config.height),
             caches: TflSceneCaches::default(),
             scratch: TflPrepareScratch::default(),
+            streamer: crate::asset_stream::AssetStreamer::new(
+                true,
+                crate::args::DEFAULT_STREAM_BUDGET_MB,
+            ),
+            pending_detail: None,
         }
     }
 
@@ -482,10 +496,121 @@ impl TflScene {
     }
 
     pub(crate) fn set_look(&mut self, look: TflLook) {
+        self.streamer.set_enabled(look.view.async_streaming);
+        self.streamer.set_budget_mb(look.view.stream_budget_mb);
         self.look = look;
         self.prepared = None;
         self.detail_applied = false;
         self.water_followed = false;
+    }
+
+    pub(crate) fn enqueue_deferred_detail(&mut self, device: &wgpu::Device, map: &TflMap) {
+        if self.look.detail.is_some() || !self.look.view.detail_textures {
+            return;
+        }
+        let packs = std::mem::take(&mut self.look.deferred_detail_packs);
+        let limits = device.limits();
+        let batch_id = self.streamer.next_batch_id();
+        if let Some(job) = crate::map_load::prepare_landscape_detail_job(
+            batch_id,
+            mandrake_render::upload_budget::UploadPriority::High,
+            &packs,
+            &map.archive,
+            None,
+            &map.mesh,
+            (
+                limits.max_texture_dimension_2d,
+                limits.max_texture_array_layers,
+            ),
+        ) {
+            self.streamer.submit(
+                mandrake_render::upload_budget::UploadPriority::High,
+                crate::asset_stream::StreamDecodeJob::LandscapeDetail(Box::new(job)),
+            );
+        }
+    }
+
+    pub(super) fn pump_streaming(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.streamer.is_idle() {
+            return;
+        }
+        let blocking = !self.streamer.is_enabled();
+        self.run_streaming_step(device, queue, blocking);
+    }
+
+    fn run_streaming_step(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, blocking: bool) {
+        use crate::asset_stream::{StreamUploadOutcome, StreamUploadPayload};
+
+        let mut finished: Option<(
+            mandrake_render::detail::DetailTextures,
+            std::sync::Arc<mandrake_render::detail::LandscapeDetail>,
+        )> = None;
+
+        let streamer = &mut self.streamer;
+        let terrain_renderer = &mut self.terrain_renderer;
+        let pending_detail = &mut self.pending_detail;
+
+        let mut handle_payload = |payload: StreamUploadPayload| -> StreamUploadOutcome {
+            match payload {
+                StreamUploadPayload::LandscapeDetailStart(start) => {
+                    let layout = terrain_renderer.detail_bind_group_layout(device).clone();
+                    let textures = mandrake_render::detail::DetailTextures::allocate_empty(
+                        device,
+                        &layout,
+                        start.width,
+                        start.height,
+                        start.layers,
+                        start.mips,
+                    );
+                    if start.total_to_upload == 0 {
+                        finished = Some((textures, start.detail));
+                        *pending_detail = None;
+                    } else {
+                        *pending_detail = Some(TflPendingDetail {
+                            batch_id: start.batch_id,
+                            detail: start.detail,
+                            textures,
+                            remaining_layers: start.total_to_upload,
+                        });
+                    }
+                    StreamUploadOutcome::NONE
+                }
+                StreamUploadPayload::LandscapeDetailLayer(layer) => {
+                    let mut uploaded = 0usize;
+                    let mut completed = false;
+                    if let Some(pending) = pending_detail.as_mut()
+                        && pending.batch_id == layer.batch_id
+                    {
+                        uploaded = pending.textures.upload_layer(
+                            queue,
+                            layer.layer_index,
+                            &layer.mip_chain,
+                        );
+                        pending.remaining_layers = pending.remaining_layers.saturating_sub(1);
+                        if pending.remaining_layers == 0 {
+                            completed = true;
+                        }
+                    }
+                    if completed && let Some(done) = pending_detail.take() {
+                        finished = Some((done.textures, done.detail));
+                    }
+                    StreamUploadOutcome::detail_layer(uploaded)
+                }
+                _ => StreamUploadOutcome::NONE,
+            }
+        };
+
+        if blocking || !streamer.is_enabled() {
+            streamer.drain_all_blocking(&mut handle_payload);
+        } else {
+            streamer.pump_uploads(&mut handle_payload);
+        }
+
+        if let Some((textures, detail)) = finished {
+            self.terrain_renderer.attach_detail_textures(Some(textures));
+            self.look.detail = Some(detail);
+            self.detail_applied = true;
+        }
     }
 
     pub(crate) fn look(&self) -> &TflLook {

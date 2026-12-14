@@ -67,23 +67,33 @@ pub(super) fn resolve_tfl_enhancement_packs(
     }
 }
 
-pub(super) fn tfl_landscape_detail(
-    args: &Args,
-    map: &TflMap,
-) -> Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>> {
+fn open_tfl_detail_packs(args: &Args) -> Vec<std::sync::Arc<mandrake_tag::TagArchive>> {
     let vfs = mandrake_common::game_vfs();
     let tfl_dir = args
         .tfl_data
         .clone()
         .unwrap_or_else(crate::tfl_map::default_tfl_dir);
     let selection = args.enhancement_pack_selection();
-    let packs: Vec<mandrake_tag::TagArchive> =
-        resolve_tfl_enhancement_packs(&tfl_dir, &args.archive, &args.plugin, &selection)
-            .iter()
-            .filter_map(|(_, p)| mandrake_tag::TagArchive::open(vfs, &p.to_string_lossy()).ok())
-            .collect();
-    let search: Vec<&mandrake_tag::TagArchive> =
-        packs.iter().chain(std::iter::once(&map.archive)).collect();
+    resolve_tfl_enhancement_packs(&tfl_dir, &args.archive, &args.plugin, &selection)
+        .iter()
+        .filter_map(|(_, p)| {
+            mandrake_tag::TagArchive::open(vfs, &p.to_string_lossy())
+                .ok()
+                .map(std::sync::Arc::new)
+        })
+        .collect()
+}
+
+pub(super) fn tfl_landscape_detail(
+    args: &Args,
+    map: &TflMap,
+) -> Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>> {
+    let packs = open_tfl_detail_packs(args);
+    let search: Vec<&mandrake_tag::TagArchive> = packs
+        .iter()
+        .map(|a| a.as_ref())
+        .chain(std::iter::once(&map.archive))
+        .collect();
     crate::map_load::load_landscape_detail(&search, &map.mesh)
 }
 
@@ -231,6 +241,7 @@ pub(crate) struct TflLook {
     pub(super) fog_reload: Option<crate::fog::FogReload>,
     pub(super) lighting_reload: Option<crate::lighting::LightingReload>,
     pub(super) detail: Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>>,
+    pub(super) deferred_detail_packs: Vec<std::sync::Arc<mandrake_tag::TagArchive>>,
     pub(in crate::tfl) water: Option<mandrake_view::water::WaterSettings>,
     pub(super) water_explicit_light: bool,
     pub(super) fog_seconds_override: Option<f32>,
@@ -344,10 +355,14 @@ impl TflLook {
                 active_plugins.clone(),
             )
         });
-        let detail = view
-            .detail_textures
-            .then(|| tfl_landscape_detail(args, map))
-            .flatten();
+        let defer_detail = view.detail_textures && view.async_streaming && !headless;
+        let (detail, deferred_detail_packs) = if view.detail_textures && !defer_detail {
+            (tfl_landscape_detail(args, map), Vec::new())
+        } else if defer_detail {
+            (None, open_tfl_detail_packs(args))
+        } else {
+            (None, Vec::new())
+        };
         let mesh_id = map.mesh.mesh_id.as_str();
         let mut water_explicit_light = false;
         let water = view
@@ -395,6 +410,7 @@ impl TflLook {
             fog_reload,
             lighting_reload,
             detail,
+            deferred_detail_packs,
             water,
             water_explicit_light,
             fog_seconds_override: None,
@@ -501,6 +517,7 @@ impl TflLook {
             fog_reload: None,
             lighting_reload: None,
             detail: None,
+            deferred_detail_packs: Vec::new(),
             water: None,
             water_explicit_light: false,
             fog_seconds_override: None,

@@ -25,13 +25,14 @@ pub mod sun_shadow;
 #[path = "../../mandrake-common/tests/support/require_data.rs"]
 pub(crate) mod test_data;
 pub mod uniforms;
+pub mod upload_budget;
 pub mod vertex;
 pub mod water;
 
 pub use billboard::{
-    BillboardRenderer, TextureAtlas, create_atlas_from_collection, create_atlas_from_images,
-    create_atlas_from_images_with_offsets, create_texture_from_rgba, frame_to_rgba_image,
-    grow_atlas_from_images_with_offsets,
+    BillboardRenderer, PreparedAtlasCell, TextureAtlas, atlas_max_cell_dim, build_atlas_cell_rgba,
+    create_atlas_from_collection, create_atlas_from_images, create_atlas_from_images_with_offsets,
+    create_texture_from_rgba, frame_to_rgba_image, grow_atlas_from_images_with_offsets,
 };
 pub use frame_canvas::{CANVAS_FORMAT, FrameCanvas};
 #[cfg(not(target_arch = "wasm32"))]
@@ -73,6 +74,11 @@ pub use sun_shadow::{
     sun_shadow_bounds_for_camera_with_height, sun_shadow_focus,
 };
 pub use uniforms::{MAX_LIGHTS, PointLight, SceneUniforms, TextureSampling};
+pub use upload_budget::{
+    BudgetedUploadQueue, DEFAULT_MAX_UPLOAD_MS_PER_FRAME, DEFAULT_MAX_UPLOADS_PER_FRAME,
+    DEFAULT_STREAM_BUDGET_BYTES, DEFAULT_STREAM_BUDGET_MB, DrainReport, STREAM_BUDGET_MB_MAX,
+    STREAM_BUDGET_MB_MIN, StreamingStats, UploadBudgetConfig, UploadPriority,
+};
 pub use vertex::{OccluderVertex, TerrainVertex};
 
 pub const SCENE_UNIFORMS_WGSL: &str = include_str!("../shaders/scene_uniforms.wgsl");

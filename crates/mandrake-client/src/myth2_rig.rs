@@ -229,8 +229,12 @@ pub(crate) struct RigBuildSpec<'a> {
     pub(crate) water: Option<&'a mandrake_view::water::WaterSettings>,
     pub(crate) terrain_texture: Option<&'a TerrainTexture>,
     pub(crate) landscape_detail: Option<&'a mandrake_render::detail::LandscapeDetail>,
+    pub(crate) detail_textures: bool,
+    pub(crate) detail_packs: &'a [Arc<TagArchive>],
     pub(crate) hd_sprites: bool,
     pub(crate) hd_sprite_packs: &'a [Arc<TagArchive>],
+    pub(crate) async_streaming: bool,
+    pub(crate) stream_budget_mb: f32,
     pub(crate) archive: &'a TagArchive,
     pub(crate) large_archive: Option<&'a TagArchive>,
     pub(crate) mesh_tag: &'a MeshTag,
@@ -347,6 +351,15 @@ pub(crate) struct Myth2RenderRig {
     static_ripples_gen: u64,
     dynamic_scenery_cache: DynamicSceneryCache,
     frame_caches: Myth2FrameCaches,
+    pub(crate) streamer: crate::asset_stream::AssetStreamer,
+    pending_detail: Option<PendingLandscapeDetail>,
+}
+
+struct PendingLandscapeDetail {
+    batch_id: u64,
+    detail: Arc<mandrake_render::detail::LandscapeDetail>,
+    textures: mandrake_render::detail::DetailTextures,
+    remaining_layers: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -880,22 +893,58 @@ impl Myth2RenderRig {
             progress.set_fraction(36);
         }
 
-        let mut sprite_mgr = ClientSpriteManager::build_with_hd_sprites_and_progress(
-            &device,
-            &queue,
-            &billboard_renderer.texture_bind_group_layout,
-            spec.archive,
-            spec.large_archive,
-            spec.mesh_tag,
-            spec.connectors,
-            spec.interface_collection,
-            Some(&corpse::EngineDeathGroups::of(&spec.sim.engine)),
-            object_bounds::mons_postprocess_of(spec.sim),
-            &spec.scenery_objects.team_colours,
-            spec.hd_sprites,
-            spec.hd_sprite_packs,
-            spec.progress,
-        );
+        let mut streamer =
+            crate::asset_stream::AssetStreamer::new(spec.async_streaming, spec.stream_budget_mb);
+        let incremental_streaming =
+            matches!(spec.mode, RigBuildMode::Incremental) && spec.async_streaming;
+
+        let (mut sprite_mgr, deferred_hd_plan) =
+            ClientSpriteManager::build_with_hd_sprites_streaming(
+                &device,
+                &queue,
+                &billboard_renderer.texture_bind_group_layout,
+                spec.archive,
+                spec.large_archive,
+                spec.mesh_tag,
+                spec.connectors,
+                spec.interface_collection,
+                Some(&corpse::EngineDeathGroups::of(&spec.sim.engine)),
+                object_bounds::mons_postprocess_of(spec.sim),
+                &spec.scenery_objects.team_colours,
+                spec.hd_sprites,
+                spec.hd_sprite_packs,
+                spec.progress,
+                incremental_streaming && spec.hd_sprites,
+            );
+        if let Some(plan) = deferred_hd_plan {
+            for (priority, job) in plan.jobs {
+                streamer.submit(
+                    priority,
+                    crate::asset_stream::StreamDecodeJob::BindHdCollection(Box::new(job)),
+                );
+            }
+        }
+        if incremental_streaming && spec.detail_textures && spec.landscape_detail.is_none() {
+            let limits = device.limits();
+            let batch_id = streamer.next_batch_id();
+            if let Some(job) = crate::map_load::prepare_landscape_detail_job(
+                batch_id,
+                mandrake_render::upload_budget::UploadPriority::High,
+                spec.detail_packs,
+                spec.archive,
+                spec.large_archive,
+                spec.mesh_tag,
+                (
+                    limits.max_texture_dimension_2d,
+                    limits.max_texture_array_layers,
+                ),
+            ) {
+                streamer.submit(
+                    mandrake_render::upload_budget::UploadPriority::High,
+                    crate::asset_stream::StreamDecodeJob::LandscapeDetail(Box::new(job)),
+                );
+            }
+        }
         sprite_mgr.interface_colors = spec.interface_colors;
         sprite_mgr.scenery_objects = spec.scenery_objects;
 
@@ -1169,7 +1218,198 @@ impl Myth2RenderRig {
             static_ripples_gen: 0,
             dynamic_scenery_cache: DynamicSceneryCache::default(),
             frame_caches: Myth2FrameCaches::default(),
+            streamer,
+            pending_detail: None,
         }
+    }
+
+    pub(crate) fn pump_streaming(
+        &mut self,
+        mesh_tag: &MeshTag,
+        connectors: &MeshConnectorList,
+        local_time: i32,
+        camera_eye: [f32; 3],
+    ) -> Option<Arc<mandrake_render::detail::LandscapeDetail>> {
+        if self.streamer.is_idle() {
+            return None;
+        }
+        self.run_streaming_step(mesh_tag, connectors, local_time, camera_eye, false)
+    }
+
+    pub(crate) fn drain_streaming_sync(
+        &mut self,
+        mesh_tag: &MeshTag,
+        connectors: &MeshConnectorList,
+        local_time: i32,
+        camera_eye: [f32; 3],
+    ) -> Option<Arc<mandrake_render::detail::LandscapeDetail>> {
+        if self.streamer.is_idle() {
+            return None;
+        }
+        self.run_streaming_step(mesh_tag, connectors, local_time, camera_eye, true)
+    }
+
+    fn run_streaming_step(
+        &mut self,
+        mesh_tag: &MeshTag,
+        connectors: &MeshConnectorList,
+        local_time: i32,
+        camera_eye: [f32; 3],
+        blocking: bool,
+    ) -> Option<Arc<mandrake_render::detail::LandscapeDetail>> {
+        use crate::asset_stream::{StreamUploadOutcome, StreamUploadPayload};
+
+        let mut finished_detail: Option<(
+            mandrake_render::detail::DetailTextures,
+            Arc<mandrake_render::detail::LandscapeDetail>,
+        )> = None;
+        let mut upgraded: BTreeMap<usize, [f32; 2]> = BTreeMap::new();
+        let mut scenery_dirty = false;
+
+        let streamer = &mut self.streamer;
+        let sprite_mgr = &mut self.sprite_mgr;
+        let terrain_renderer = &mut self.terrain_renderer;
+        let pending_detail = &mut self.pending_detail;
+        let device = &self.device;
+        let queue = &self.queue;
+        let atlas_layout = &self.billboard_renderer.texture_bind_group_layout;
+
+        let mut handle_payload = |payload: StreamUploadPayload| -> StreamUploadOutcome {
+            match payload {
+                StreamUploadPayload::LandscapeDetailStart(start) => {
+                    let layout = terrain_renderer.detail_bind_group_layout(device).clone();
+                    let textures = mandrake_render::detail::DetailTextures::allocate_empty(
+                        device,
+                        &layout,
+                        start.width,
+                        start.height,
+                        start.layers,
+                        start.mips,
+                    );
+                    if start.total_to_upload == 0 {
+                        finished_detail = Some((textures, start.detail));
+                        *pending_detail = None;
+                    } else {
+                        *pending_detail = Some(PendingLandscapeDetail {
+                            batch_id: start.batch_id,
+                            detail: start.detail,
+                            textures,
+                            remaining_layers: start.total_to_upload,
+                        });
+                    }
+                    StreamUploadOutcome::NONE
+                }
+                StreamUploadPayload::LandscapeDetailLayer(layer) => {
+                    let mut uploaded = 0usize;
+                    let mut completed = false;
+                    if let Some(pending) = pending_detail.as_mut()
+                        && pending.batch_id == layer.batch_id
+                    {
+                        uploaded = pending.textures.upload_layer(
+                            queue,
+                            layer.layer_index,
+                            &layer.mip_chain,
+                        );
+                        pending.remaining_layers = pending.remaining_layers.saturating_sub(1);
+                        if pending.remaining_layers == 0 {
+                            completed = true;
+                        }
+                    }
+                    if completed && let Some(done) = pending_detail.take() {
+                        finished_detail = Some((done.textures, done.detail));
+                    }
+                    StreamUploadOutcome::detail_layer(uploaded)
+                }
+                StreamUploadPayload::HdCollectionBound { coll_id, bound } => {
+                    sprite_mgr.attach_hd_detail_collection(
+                        coll_id,
+                        bound,
+                        device,
+                        queue,
+                        atlas_layout,
+                    );
+                    StreamUploadOutcome::NONE
+                }
+                StreamUploadPayload::HdAtlasCells(cells) => {
+                    let bytes = sprite_mgr.atlas.replace_frames_from_cell(
+                        device,
+                        queue,
+                        atlas_layout,
+                        &cells.cell,
+                        &cells.targets,
+                    );
+                    if bytes > 0 {
+                        scenery_dirty |= cells.is_scenery;
+                        let entry = upgraded.entry(cells.base_atlas_idx).or_insert([1.0, 1.0]);
+                        if let Some(r) = cells.world_size_ratio {
+                            *entry = r;
+                        }
+                    }
+                    StreamUploadOutcome::hd_upgrade(bytes)
+                }
+                StreamUploadPayload::M3DetailStart(_)
+                | StreamUploadPayload::M3DetailLayer { .. }
+                | StreamUploadPayload::M3TxstReady { .. } => StreamUploadOutcome::NONE,
+            }
+        };
+
+        if blocking || !streamer.is_enabled() {
+            streamer.drain_all_blocking(&mut handle_payload);
+        } else {
+            streamer.pump_uploads(&mut handle_payload);
+        }
+
+        if !upgraded.is_empty() {
+            self.sprite_mgr.apply_hd_atlas_batch(&upgraded);
+            self.dynamic_scenery_cache.billboard_key = None;
+            self.dynamic_scenery_cache.shadow_key = None;
+            self.frame_caches.invalidate_sprites();
+            if scenery_dirty {
+                let (mut scenery_billboards, scenery_ripples, _) =
+                    generate_scenery_billboards_with_fire(
+                        mesh_tag,
+                        &self.sprite_mgr,
+                        local_time,
+                        SceneryView::new(mesh_tag, camera_eye, &self.scenery_animator, 0),
+                        SceneryPart::Static,
+                        self.fire.is_some(),
+                    );
+                scenery_billboards.extend(generate_connector_billboards(
+                    mesh_tag,
+                    connectors,
+                    &self.sprite_mgr,
+                ));
+                self.scenery_billboards = scenery_billboards;
+                self.scenery_ripples = scenery_ripples;
+                self.scenery_ripples_time = None;
+                self.static_ripples_gen = self.static_ripples_gen.wrapping_add(1);
+                self.on_static_scenery_rebuilt(mesh_tag);
+            }
+        }
+
+        if let Some((detail_textures, detail)) = finished_detail {
+            self.terrain_renderer
+                .attach_detail_textures(Some(detail_textures));
+            self.terrain_mesh = build_terrain_mesh(
+                &self.device,
+                self.mesh_ripple.mesh(mesh_tag),
+                CELL_SIZE,
+                self.sprite_mgr.scenery_objects.media.as_deref(),
+                Some(&detail),
+                self.mesh_ripple.lod(),
+            );
+            self.media_time = None;
+            if let Some(water) = self.water.as_mut() {
+                water.update_terrain(
+                    &self.device,
+                    &self.queue,
+                    self.mesh_ripple.mesh(mesh_tag),
+                    &self.terrain_mesh,
+                );
+            }
+            return Some(detail);
+        }
+        None
     }
 
     pub(crate) fn set_fire_enhanced(&mut self, enabled: bool) {

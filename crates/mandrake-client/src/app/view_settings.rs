@@ -16,6 +16,8 @@ pub(crate) struct ViewSettings {
     pub(crate) ao_config: mandrake_render::GtaoConfig,
     pub(crate) detail_textures: bool,
     pub(crate) hd_sprites: bool,
+    pub(crate) async_streaming: bool,
+    pub(crate) stream_budget_mb: f32,
     pub(crate) translucent_bars: bool,
     pub(crate) smoothing: bool,
     pub(crate) sprite_interpolation: bool,
@@ -54,6 +56,8 @@ impl ViewSettings {
             ao_config: mandrake_render::GtaoConfig::with_quality(a.ao_quality()),
             detail_textures: crate::startup::detail_textures_wanted(a),
             hd_sprites: crate::startup::hd_sprites_wanted(a),
+            async_streaming: a.async_streaming_enabled(),
+            stream_budget_mb: a.stream_budget_mb_value(),
             translucent_bars: a.translucent_bars,
             smoothing: tfl_switch(crate::settings::load_tfl_smoothing, "TFL is drawn smoothed")
                 .unwrap_or(true),

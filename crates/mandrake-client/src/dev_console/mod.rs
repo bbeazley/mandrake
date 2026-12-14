@@ -13,8 +13,8 @@ use crate::clock::Instant;
 use crate::controls::Modifiers;
 
 pub use commands::{
-    ConsoleStats, DevConsoleHost, PluginInfo, PresetDumpData, SyncHealth, complete_input,
-    execute_line, format_preset_dump, tokenize,
+    ConsoleStats, ConsoleStreamStats, DevConsoleHost, PluginInfo, PresetDumpData, SyncHealth,
+    complete_input, execute_line, format_preset_dump, tokenize,
 };
 pub use cvar::{CvarBounds, CvarEntry, CvarMeta, CvarRegistry, CvarTomlKey, CvarValue};
 pub use render::{ConsoleStatus, DevConsoleRenderer};

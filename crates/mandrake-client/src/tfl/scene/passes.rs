@@ -1245,6 +1245,7 @@ impl TflScene {
         camera: &Camera,
     ) {
         self.poll_reloads_and_apply(queue);
+        self.pump_streaming(device, queue);
         let lists = self.lists(camera, size);
         self.follow_soft_edge(device, size);
         if let Some(w) = self.water.as_mut() {

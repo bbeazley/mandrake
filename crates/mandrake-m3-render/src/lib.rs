@@ -20,7 +20,11 @@ pub fn billboard_instances_as_bytes(
     bytemuck::cast_slice(instances)
 }
 
-pub use detail::{M3DetailRenderer, M3DetailTextures, M3DetailUniforms};
+pub use detail::{
+    M3DetailMipChain, M3DetailRenderer, M3DetailStagedSpec, M3DetailTextures, M3DetailUniforms,
+    PreparedM3DetailLayer, compute_detail_array_layout, detail_array_limits,
+    prepare_detail_layer_mips, prepare_m3_detail_staging,
+};
 pub use enhanced_fire::{
     EnhancedFireKind, FireFrameParams, FireSparkInstance, FireVolumeInstance,
     GroundFireCardInstance, M3EnhancedFireRenderer, VOLUME_KIND_EXPLOSION, VOLUME_KIND_FIREBALL,
@@ -61,9 +65,10 @@ pub use terrain_stain::{
     M3StainDirtyCoalescer, M3TerrainStainSurface, STAIN_DIRTY_TILE_SIZE, coalesce_stain_dirty_rects,
 };
 pub use textures::{
-    TXST_LAYER_ENVMAP_GLOSS, TXST_LAYER_SELF_ILLUM, TXST_LAYER_TYPE_MASK, TxstBindGroupCache,
-    TxstBindGroupKey, apply_m3_team_colors_modulate, decode_txst_m3_spri_rgba_at,
-    decode_txst_material_mask, decode_txst_part_rgba, decode_txst_sprite_rgba_at,
+    DecodedTxstPart, TXST_LAYER_ENVMAP_GLOSS, TXST_LAYER_SELF_ILLUM, TXST_LAYER_TYPE_MASK,
+    TxstBindGroupCache, TxstBindGroupKey, apply_m3_team_colors_modulate,
+    decode_txst_m3_spri_rgba_at, decode_txst_material_mask, decode_txst_part_rgba,
+    decode_txst_part_with_mask, decode_txst_part_with_mask_from_bytes, decode_txst_sprite_rgba_at,
     load_m3_mesh_envmap_rgba, tag_data,
 };
 pub use water::{

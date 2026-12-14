@@ -35,6 +35,10 @@ pub const BUILTIN_COMMANDS: &[(&str, &str)] = &[
         "stats — print active game, map, tick, speed, FPS, and resolution",
     ),
     (
+        "stream.stats",
+        "stream.stats — print async asset streaming queue and GPU upload telemetry",
+    ),
+    (
         "plugins",
         "plugins — list active loaded plugins and checksums",
     ),
@@ -84,9 +88,29 @@ pub struct PresetDumpData {
     pub water: Option<mandrake_view::water::WaterSettings>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConsoleStreamStats {
+    pub enabled: bool,
+    pub budget_mb: f32,
+    pub stats: mandrake_render::upload_budget::StreamingStats,
+}
+
+impl Default for ConsoleStreamStats {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            budget_mb: crate::args::DEFAULT_STREAM_BUDGET_MB,
+            stats: mandrake_render::upload_budget::StreamingStats::default(),
+        }
+    }
+}
+
 pub trait DevConsoleHost {
     fn apply_cvar(&mut self, name: &str, value: &CvarValue) -> Result<Option<String>, String>;
     fn stats(&self) -> ConsoleStats;
+    fn stream_stats(&self) -> ConsoleStreamStats {
+        ConsoleStreamStats::default()
+    }
     fn plugins(&self) -> Vec<PluginInfo>;
     fn sync_status(&self) -> SyncHealth;
     fn preset_dump_data(&self) -> PresetDumpData;
@@ -189,6 +213,7 @@ pub fn execute_line(console: &mut DevConsole, line: &str, host: &mut dyn DevCons
         "save" => cmd_save(console, host),
         "preset.dump" => cmd_preset_dump(console, host),
         "stats" => cmd_stats(console, host),
+        "stream.stats" => cmd_stream_stats(console, host),
         "plugins" => cmd_plugins(console, host),
         "sync_status" => cmd_sync_status(console, host),
         "clear" => console.clear_output(),
@@ -578,6 +603,26 @@ fn cmd_stats(console: &mut DevConsole, host: &mut dyn DevConsoleHost) {
             ),
         );
     }
+    let st = host.stream_stats();
+    console.log(
+        ConsoleSeverity::Info,
+        format!(
+            "  {}",
+            crate::asset_stream::AssetStreamer::format_stats_line(
+                &st.stats,
+                st.enabled,
+                st.budget_mb,
+            )
+        ),
+    );
+}
+
+fn cmd_stream_stats(console: &mut DevConsole, host: &mut dyn DevConsoleHost) {
+    let st = host.stream_stats();
+    console.log(
+        ConsoleSeverity::Success,
+        crate::asset_stream::AssetStreamer::format_stats_line(&st.stats, st.enabled, st.budget_mb),
+    );
 }
 
 fn cmd_plugins(console: &mut DevConsole, host: &mut dyn DevConsoleHost) {

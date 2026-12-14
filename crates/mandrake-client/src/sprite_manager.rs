@@ -131,6 +131,93 @@ impl ClientSpriteManager {
         })
     }
 
+    pub(crate) fn rebuild_team_cache(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+    ) {
+        if self.team_cache.rows.is_empty() {
+            return;
+        }
+        let team = &self.scenery_objects.team_colours;
+        let cache = &mut self.team_cache;
+        let mut cache_atlas = SpriteAtlasBuilder::default();
+        cache.index = decode_team_rows(
+            team,
+            &cache.sources,
+            cache.rows.iter().copied(),
+            &mut cache_atlas,
+        );
+        let atlas = cache_atlas.build_atlas(device, queue, layout);
+        info!(
+            "Team colours: {} rows taken after the map load drawn, {} unique sprite images ({} frames) in a {}x{}x{} px texture",
+            cache.rows.len(),
+            cache_atlas.images.len(),
+            atlas.frame_count(),
+            atlas.width,
+            atlas.height,
+            atlas.layers
+        );
+        cache.atlas = Some(atlas);
+    }
+
+    pub(crate) fn attach_hd_detail_collection(
+        &mut self,
+        coll_id: FourCC,
+        bound: Arc<BoundDetailCollection>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+    ) {
+        let mut affected_unit = false;
+        for (&unit, src) in &mut self.team_cache.sources {
+            if src.coll_id == coll_id {
+                src.detail = Some(Arc::clone(&bound));
+                if self.team_cache.rows.iter().any(|&(u, _)| u == unit) {
+                    affected_unit = true;
+                }
+            }
+        }
+        if affected_unit {
+            self.rebuild_team_cache(device, queue, layout);
+        }
+    }
+
+    pub(crate) fn apply_hd_atlas_batch(&mut self, upgraded: &BTreeMap<usize, [f32; 2]>) {
+        if upgraded.is_empty() {
+            return;
+        }
+        let ratios_only: BTreeMap<usize, [f32; 2]> = upgraded
+            .iter()
+            .filter(|&(_, r)| *r != [1.0, 1.0])
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        if !ratios_only.is_empty() {
+            for visual in self.scenery_visuals.values_mut() {
+                apply_hd_size_ratios(&mut visual.frames, &ratios_only);
+                if let Some(remains) = visual.remains.as_deref_mut() {
+                    apply_hd_size_ratios(&mut remains.frames, &ratios_only);
+                }
+            }
+            for visual in self.unit_visuals.values_mut() {
+                for seq in visual.sequences.values_mut() {
+                    apply_hd_size_ratios(&mut seq.frames, &ratios_only);
+                }
+            }
+            for seq in self.corpse_sprites.sequences.values_mut() {
+                apply_hd_size_ratios(&mut seq.frames, &ratios_only);
+            }
+        }
+        if let Some(particle_sprites) = self.particle_sprites.as_mut() {
+            particle_sprites
+                .refresh_atlas_entries(upgraded, |index| atlas_anchor(&self.atlas, index));
+        }
+        self.local_projectile_sprites
+            .refresh_atlas_entries(upgraded, |index| atlas_anchor(&self.atlas, index));
+        *self.drawn_world_cache.borrow_mut() = None;
+    }
+
     pub(crate) fn update_team_cache(
         &mut self,
         device: &wgpu::Device,
@@ -155,24 +242,7 @@ impl ClientSpriteManager {
             .filter(|r| !self.team_rows.contains(r) && cache.sources.contains_key(&r.0))
             .collect();
         cache.rows = drawn;
-        let mut cache_atlas = SpriteAtlasBuilder::default();
-        cache.index = decode_team_rows(
-            team,
-            &cache.sources,
-            cache.rows.iter().copied(),
-            &mut cache_atlas,
-        );
-        let atlas = cache_atlas.build_atlas(device, queue, layout);
-        info!(
-            "Team colours: {} rows taken after the map load drawn, {} unique sprite images ({} frames) in a {}x{}x{} px texture",
-            cache.rows.len(),
-            cache_atlas.images.len(),
-            atlas.frame_count(),
-            atlas.width,
-            atlas.height,
-            atlas.layers
-        );
-        cache.atlas = Some(atlas);
+        self.rebuild_team_cache(device, queue, layout);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -257,6 +327,44 @@ impl ClientSpriteManager {
         hd_sprite_packs: &[Arc<TagArchive>],
         progress: Option<&crate::startup::LoadProgress>,
     ) -> Self {
+        Self::build_with_hd_sprites_streaming(
+            device,
+            queue,
+            layout,
+            small_archive,
+            large_archive,
+            mesh_tag,
+            connectors,
+            interface_collection,
+            engine_groups,
+            mons_postprocess,
+            team_colours,
+            hd_sprites,
+            hd_sprite_packs,
+            progress,
+            false,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_with_hd_sprites_streaming(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        small_archive: &TagArchive,
+        large_archive: Option<&TagArchive>,
+        mesh_tag: &MeshTag,
+        connectors: &MeshConnectorList,
+        interface_collection: Option<&CollectionTag>,
+        engine_groups: Option<&corpse::EngineDeathGroups<'_>>,
+        mons_postprocess: mandrake_sim::mons_postprocess::MonsPostprocess,
+        team_colours: &team_colours::TeamColours,
+        hd_sprites: bool,
+        hd_sprite_packs: &[Arc<TagArchive>],
+        progress: Option<&crate::startup::LoadProgress>,
+        defer_hd_sprites: bool,
+    ) -> (Self, Option<DeferredHdSpritesPlan>) {
         let bounds_tags = |group: [u8; 4], id: FourCC| {
             let from = |a: &TagArchive| {
                 a.find_tag_by_id(FourCC::new(group), id)
@@ -795,7 +903,7 @@ impl ClientSpriteManager {
             }
         }
 
-        let (detail_of, hd_size_ratios) = if hd_sprites {
+        let (detail_of, hd_size_ratios) = if hd_sprites && !defer_hd_sprites {
             substitute_hd_sprites(
                 small_archive,
                 large_archive,
@@ -873,6 +981,7 @@ impl ClientSpriteManager {
                 )
             })
             .unwrap_or_default();
+        let mut collected_variants: Vec<CollectedHdVariant> = Vec::new();
         let permuted_atlas = decode_permuted_sprites_into(
             &permutation_sources,
             &|core, p| {
@@ -887,6 +996,7 @@ impl ClientSpriteManager {
             &mut get_collection,
             &detail_of,
             &mut atlas_builder,
+            defer_hd_sprites.then_some(&mut collected_variants),
         );
 
         let flag_atlas = flag_source
@@ -899,6 +1009,7 @@ impl ClientSpriteManager {
                     &mut get_collection,
                     &detail_of,
                     &mut atlas_builder,
+                    defer_hd_sprites.then_some(&mut collected_variants),
                 )
             })
             .unwrap_or_default();
@@ -928,11 +1039,12 @@ impl ClientSpriteManager {
         let team_rows: std::collections::BTreeSet<(FourCC, i16)> =
             team_colours.monsters.values().copied().collect();
         let images_before = atlas_builder.images.len();
-        let team_atlas = decode_team_rows(
+        let team_atlas = decode_team_rows_variants(
             team_colours,
             &team_sources,
             team_rows.iter().copied(),
             &mut atlas_builder,
+            defer_hd_sprites.then_some(&mut collected_variants),
         );
         info!(
             "Team colours: {} unique sprite images for {} (unit, player, base) draws of {} rows",
@@ -940,6 +1052,23 @@ impl ClientSpriteManager {
             team_atlas.len(),
             team_colours.rows.len()
         );
+
+        let hd_plan = if hd_sprites && defer_hd_sprites {
+            Some(collect_deferred_hd_plan(
+                device,
+                small_archive,
+                large_archive,
+                hd_sprite_packs,
+                &mut get_collection,
+                &atlas_builder.atlas_of,
+                &scenery_visuals,
+                &scenery_collections,
+                &unit_collections,
+                &collected_variants,
+            ))
+        } else {
+            None
+        };
 
         if let Some(progress) = progress {
             progress.set_fraction(76);
@@ -992,7 +1121,7 @@ impl ClientSpriteManager {
             collect_velocity_aligned_unit_sequences(&unit_visuals);
         let permuted_cores: HashSet<FourCC> = permuted_atlas.keys().map(|&(c, _, _)| c).collect();
 
-        Self {
+        let mgr = Self {
             atlas,
             scenery_visuals,
             scenery_objects: scenery::SceneryObjects::default(),
@@ -1028,7 +1157,8 @@ impl ClientSpriteManager {
             mesh_effect_sprites,
             projfx_log: None,
             marker_sprites,
-        }
+        };
+        (mgr, hd_plan)
     }
 
     pub(crate) fn marker_billboards(
@@ -2108,14 +2238,17 @@ fn substitute_hd_sprites(
     (detail_of, size_ratios)
 }
 
+type VariantTagMeta<K> = HashMap<(FourCC, K), (FourCC, Arc<[[u16; 4]]>)>;
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_permuted_sprites_into(
+fn decode_permuted_sprites_into(
     sources: &[(FourCC, FourCC)],
     drawn: &dyn Fn(FourCC, usize) -> bool,
     core_archives: &[&TagArchive],
     get_collection: &mut dyn FnMut(FourCC) -> Option<std::sync::Arc<CollectionTag>>,
     detail_of: &BTreeMap<FourCC, Arc<BoundDetailCollection>>,
     atlas: &mut SpriteAtlasBuilder,
+    mut variant_out: Option<&mut Vec<CollectedHdVariant>>,
 ) -> BTreeMap<(FourCC, usize, usize), usize> {
     let mut sources = sources.to_vec();
     sources.sort_unstable();
@@ -2147,6 +2280,7 @@ pub(crate) fn decode_permuted_sprites_into(
         colls.entry(coll_id).or_insert(coll);
         resolved_sources.push((core_id, coll_id, core));
     }
+    let mut tag_meta: VariantTagMeta<usize> = HashMap::new();
     let mut groups: Vec<PalettedGroup<'_, (FourCC, usize)>> = Vec::new();
     for (core_id, coll_id, core) in &resolved_sources {
         let coll = colls[coll_id].as_ref();
@@ -2155,6 +2289,9 @@ pub(crate) fn decode_permuted_sprites_into(
         for p in (0..core.len()).filter(|&p| drawn(*core_id, p)) {
             let colors = core.colors(p, coll.hue_changes.len());
             let palette = coll.palette_of_colors(&colors);
+            if variant_out.is_some() {
+                tag_meta.insert((*core_id, p), (*coll_id, Arc::from(colors.as_slice())));
+            }
             groups.push(PalettedGroup {
                 tag: (*core_id, p),
                 coll_id: *coll_id,
@@ -2169,6 +2306,16 @@ pub(crate) fn decode_permuted_sprites_into(
     for ((core_id, p), base, index) in atlas.decode_paletted_groups(&groups) {
         if index != base {
             permuted.insert((core_id, base, p), index);
+            if let Some(out) = variant_out.as_deref_mut()
+                && let Some((coll_id, target_colors)) = tag_meta.get(&(core_id, p))
+            {
+                out.push(CollectedHdVariant {
+                    coll_id: *coll_id,
+                    base_atlas_idx: base,
+                    target_atlas_idx: index,
+                    target_colors: Arc::clone(target_colors),
+                });
+            }
         }
     }
     info!(
@@ -2180,7 +2327,7 @@ pub(crate) fn decode_permuted_sprites_into(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_flag_tables(
+fn decode_flag_tables(
     tables: &team_colours::FlagTables,
     core_id: FourCC,
     coll_id: FourCC,
@@ -2188,6 +2335,7 @@ pub(crate) fn decode_flag_tables(
     get_collection: &mut dyn FnMut(FourCC) -> Option<std::sync::Arc<CollectionTag>>,
     detail_of: &BTreeMap<FourCC, Arc<BoundDetailCollection>>,
     atlas: &mut SpriteAtlasBuilder,
+    mut variant_out: Option<&mut Vec<CollectedHdVariant>>,
 ) -> BTreeMap<(usize, i16), usize> {
     let mut out = BTreeMap::new();
     let Some(core) = core_archives.iter().rev().find_map(|a| {
@@ -2207,6 +2355,7 @@ pub(crate) fn decode_flag_tables(
     let base = core.colors(0, coll.hue_changes.len());
     let detail = detail_of.get(&coll_id).map(Arc::as_ref);
     let images_before = atlas.images.len();
+    let mut tag_meta: HashMap<i16, Arc<[[u16; 4]]>> = HashMap::new();
     let mut groups: Vec<PalettedGroup<'_, i16>> = Vec::new();
     for (team, colours) in tables.teams.iter().enumerate() {
         let Some((primary, secondary)) = *colours else {
@@ -2214,8 +2363,12 @@ pub(crate) fn decode_flag_tables(
         };
         let colors = coll.team_colors(&base, primary, secondary);
         let palette = coll.palette_of_colors(&colors);
+        let team_i16 = team as i16;
+        if variant_out.is_some() {
+            tag_meta.insert(team_i16, Arc::from(colors.as_slice()));
+        }
         groups.push(PalettedGroup {
-            tag: team as i16,
+            tag: team_i16,
             coll_id,
             coll: &coll,
             detail,
@@ -2226,6 +2379,17 @@ pub(crate) fn decode_flag_tables(
     }
     for (team, b, index) in atlas.decode_paletted_groups(&groups) {
         out.insert((b, team), index);
+        if index != b
+            && let Some(variants) = variant_out.as_deref_mut()
+            && let Some(target_colors) = tag_meta.get(&team)
+        {
+            variants.push(CollectedHdVariant {
+                coll_id,
+                base_atlas_idx: b,
+                target_atlas_idx: index,
+                target_colors: Arc::clone(target_colors),
+            });
+        }
     }
     info!(
         "Flag tables: {} unique sprite images for {} teams of collection '{coll_id}'",
@@ -2298,7 +2462,18 @@ pub(crate) fn decode_team_rows(
     rows: impl IntoIterator<Item = (FourCC, i16)>,
     atlas: &mut SpriteAtlasBuilder,
 ) -> BTreeMap<(FourCC, i16, usize), usize> {
+    decode_team_rows_variants(team, sources, rows, atlas, None)
+}
+
+fn decode_team_rows_variants(
+    team: &team_colours::TeamColours,
+    sources: &BTreeMap<FourCC, TeamUnitSprites>,
+    rows: impl IntoIterator<Item = (FourCC, i16)>,
+    atlas: &mut SpriteAtlasBuilder,
+    mut variant_out: Option<&mut Vec<CollectedHdVariant>>,
+) -> BTreeMap<(FourCC, i16, usize), usize> {
     let mut out = BTreeMap::new();
+    let mut tag_meta: VariantTagMeta<i16> = HashMap::new();
     let mut groups: Vec<PalettedGroup<'_, (FourCC, i16)>> = Vec::new();
     for (unit, player) in rows {
         let (Some(row), Some(src)) = (team.rows.get(&(unit, player)), sources.get(&unit)) else {
@@ -2307,6 +2482,9 @@ pub(crate) fn decode_team_rows(
         let base = src.core.colors(row.base, src.coll.hue_changes.len());
         let colors = src.coll.team_colors(&base, row.primary, row.secondary);
         let palette = src.coll.palette_of_colors(&colors);
+        if variant_out.is_some() {
+            tag_meta.insert((unit, player), (src.coll_id, Arc::from(colors.as_slice())));
+        }
         groups.push(PalettedGroup {
             tag: (unit, player),
             coll_id: src.coll_id,
@@ -2319,8 +2497,167 @@ pub(crate) fn decode_team_rows(
     }
     for ((unit, player), base, index) in atlas.decode_paletted_groups(&groups) {
         out.insert((unit, player, base), index);
+        if index != base
+            && let Some(variants) = variant_out.as_deref_mut()
+            && let Some((coll_id, target_colors)) = tag_meta.get(&(unit, player))
+        {
+            variants.push(CollectedHdVariant {
+                coll_id: *coll_id,
+                base_atlas_idx: base,
+                target_atlas_idx: index,
+                target_colors: Arc::clone(target_colors),
+            });
+        }
     }
     out
+}
+
+struct CollectedHdVariant {
+    coll_id: FourCC,
+    base_atlas_idx: usize,
+    target_atlas_idx: usize,
+    target_colors: Arc<[[u16; 4]]>,
+}
+
+pub(crate) struct DeferredHdSpritesPlan {
+    pub(crate) jobs: Vec<(
+        mandrake_render::upload_budget::UploadPriority,
+        crate::asset_stream::HdCollectionBindJob,
+    )>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_deferred_hd_plan(
+    device: &wgpu::Device,
+    small_archive: &TagArchive,
+    large_archive: Option<&TagArchive>,
+    hd_sprite_packs: &[Arc<TagArchive>],
+    get_collection: &mut dyn FnMut(FourCC) -> Option<Arc<CollectionTag>>,
+    atlas_of: &BTreeMap<(FourCC, usize), usize>,
+    scenery_visuals: &BTreeMap<FourCC, scenery::SceneryVisual>,
+    scenery_collections: &BTreeMap<FourCC, FourCC>,
+    unit_collections: &BTreeMap<FourCC, (FourCC, FourCC)>,
+    variants: &[CollectedHdVariant],
+) -> DeferredHdSpritesPlan {
+    use crate::asset_stream::{HdBitmapTarget, HdCollectionBindJob, HdVariantTarget};
+    use mandrake_render::upload_budget::UploadPriority;
+
+    let d256 = FourCC::new(*b"d256");
+    let max_dim = mandrake_render::billboard::atlas_max_cell_dim(device);
+    let mut scenery_indices: HashSet<usize> = HashSet::new();
+    for visual in scenery_visuals.values() {
+        for frame in &visual.frames {
+            for v in frame.views.iter().flatten() {
+                scenery_indices.insert(v.atlas_index);
+            }
+        }
+        if let Some(remains) = visual.remains.as_deref() {
+            for frame in &remains.frames {
+                for v in frame.views.iter().flatten() {
+                    scenery_indices.insert(v.atlas_index);
+                }
+            }
+        }
+    }
+    let high_prio_colls: HashSet<FourCC> = unit_collections
+        .values()
+        .map(|&(_, coll)| coll)
+        .chain(scenery_collections.values().copied())
+        .collect();
+
+    let mut variant_groups: HashMap<(FourCC, usize), Vec<HdVariantTarget>> = HashMap::new();
+    for v in variants {
+        let list = variant_groups
+            .entry((v.coll_id, v.base_atlas_idx))
+            .or_default();
+        if let Some(existing) = list.iter_mut().find(|g| {
+            g.target_colors
+                .as_deref()
+                .is_some_and(|c| c == &*v.target_colors)
+        }) {
+            if !existing.atlas_indices.contains(&v.target_atlas_idx) {
+                existing.atlas_indices.push(v.target_atlas_idx);
+            }
+        } else {
+            list.push(HdVariantTarget {
+                target_colors: Some(Arc::clone(&v.target_colors)),
+                atlas_indices: vec![v.target_atlas_idx],
+            });
+        }
+    }
+
+    let mut by_coll: BTreeMap<FourCC, Vec<(usize, usize)>> = BTreeMap::new();
+    for (&(coll_id, bitmap_idx), &base_atlas_idx) in atlas_of {
+        by_coll
+            .entry(coll_id)
+            .or_default()
+            .push((bitmap_idx, base_atlas_idx));
+    }
+
+    let mut jobs = Vec::new();
+    for (coll_id, bitmaps_raw) in by_coll {
+        let has_pack_d256 = hd_sprite_packs
+            .iter()
+            .any(|a| !a.find_tags_by_subgroup(d256, coll_id).is_empty());
+        let mut extra_d256_blobs = Vec::new();
+        for archive in std::iter::once(small_archive).chain(large_archive) {
+            for entry in archive.find_tags_by_subgroup(d256, coll_id) {
+                if let Ok(bytes) = archive.get_tag_data(entry) {
+                    extra_d256_blobs.push(bytes);
+                }
+            }
+        }
+        if !has_pack_d256 && extra_d256_blobs.is_empty() {
+            continue;
+        }
+        let Some(coll) = get_collection(coll_id) else {
+            continue;
+        };
+        let Some(coll_bytes) =
+            crate::map_load::find_tag_data(small_archive, large_archive, *b".256", coll_id, true)
+        else {
+            continue;
+        };
+        let mut bitmaps = Vec::with_capacity(bitmaps_raw.len());
+        for (bitmap_idx, base_atlas_idx) in bitmaps_raw {
+            let mut var_targets = Vec::new();
+            var_targets.push(HdVariantTarget {
+                target_colors: None,
+                atlas_indices: vec![base_atlas_idx],
+            });
+            if let Some(extra) = variant_groups.remove(&(coll_id, base_atlas_idx)) {
+                var_targets.extend(extra);
+            }
+            bitmaps.push(HdBitmapTarget {
+                bitmap_idx,
+                base_atlas_idx,
+                is_scenery: scenery_indices.contains(&base_atlas_idx),
+                variants: var_targets,
+            });
+        }
+        if bitmaps.is_empty() {
+            continue;
+        }
+        let priority = if high_prio_colls.contains(&coll_id) {
+            UploadPriority::High
+        } else {
+            UploadPriority::Normal
+        };
+        jobs.push((
+            priority,
+            HdCollectionBindJob {
+                coll_id,
+                coll,
+                coll_bytes,
+                hd_sprite_packs: hd_sprite_packs.to_vec(),
+                extra_d256_blobs,
+                bitmaps,
+                atlas_max_dim: max_dim,
+                priority,
+            },
+        ));
+    }
+    DeferredHdSpritesPlan { jobs }
 }
 
 #[derive(Default)]

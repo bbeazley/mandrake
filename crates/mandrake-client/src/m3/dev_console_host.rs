@@ -5,12 +5,12 @@ use winit::event::KeyEvent;
 
 use crate::app::dev_console_host::{
     apply_ao_cvar, fps_cap_to_int, int_to_fps_cap, parse_mouse_wheel_cvar, parse_reverb_cvar,
-    reverb_to_cvar, sync_ao_cvars,
+    reverb_to_cvar, sync_ao_cvars, sync_stream_cvars,
 };
 use crate::controls::Modifiers;
 use crate::dev_console::{
-    ConsoleStats, CvarValue, DevConsoleAction, DevConsoleHost, DevConsoleKeyEvent, PluginInfo,
-    PresetDumpData, SyncHealth,
+    ConsoleStats, ConsoleStreamStats, CvarValue, DevConsoleAction, DevConsoleHost,
+    DevConsoleKeyEvent, PluginInfo, PresetDumpData, SyncHealth,
 };
 
 use crate::game_speed::GAME_SPEEDS;
@@ -82,6 +82,11 @@ impl M3WindowApp {
                 self.controls.options.mouse_wheel.as_str(),
                 crate::dev_console::cvar::MOUSE_WHEEL_CHOICES,
             ),
+        );
+        sync_stream_cvars(
+            r,
+            self.args.async_streaming_enabled(),
+            self.args.stream_budget_mb_value(),
         );
     }
 
@@ -233,6 +238,32 @@ impl DevConsoleHost for M3WindowApp {
                 self.controls.options.mouse_wheel = mode;
                 return Ok(None);
             }
+            "stream.enabled" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                self.args.async_streaming = Some(if on {
+                    crate::args::AsyncStreaming::On
+                } else {
+                    crate::args::AsyncStreaming::Off
+                });
+                if let Some(scene) = self.scene.as_mut() {
+                    scene.streamer.set_enabled(on);
+                }
+                return Ok(None);
+            }
+            "stream.budget_mb" => {
+                let mb = value
+                    .as_float()
+                    .ok_or_else(|| "expected number".to_owned())?
+                    .clamp(
+                        crate::args::MIN_STREAM_BUDGET_MB,
+                        crate::args::MAX_STREAM_BUDGET_MB,
+                    );
+                self.args.stream_budget_mb = Some(mb);
+                if let Some(scene) = self.scene.as_mut() {
+                    scene.streamer.set_budget_mb(mb);
+                }
+                return Ok(None);
+            }
             "display.night_brightness"
             | "render.sampling"
             | "render.sprites"
@@ -325,5 +356,20 @@ impl DevConsoleHost for M3WindowApp {
 
     fn save_path(&self) -> Option<PathBuf> {
         self.args.conf.clone().or_else(crate::conf::in_use)
+    }
+
+    fn stream_stats(&self) -> ConsoleStreamStats {
+        match self.scene.as_ref() {
+            Some(scene) => ConsoleStreamStats {
+                enabled: scene.streamer.is_enabled(),
+                budget_mb: scene.streamer.budget_mb(),
+                stats: scene.streamer.stats(),
+            },
+            None => ConsoleStreamStats {
+                enabled: self.args.async_streaming_enabled(),
+                budget_mb: self.args.stream_budget_mb_value(),
+                stats: mandrake_render::upload_budget::StreamingStats::default(),
+            },
+        }
     }
 }

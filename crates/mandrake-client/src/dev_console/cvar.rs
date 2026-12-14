@@ -479,6 +479,24 @@ impl CvarRegistry {
             toml_key: Some(CvarTomlKey::direct(&["controls", "options"], "mouse_wheel")),
         });
 
+        r.register(CvarMeta {
+            name: "stream.enabled",
+            description: "Stream terrain detail textures, HD sprites, and Myth III textures asynchronously",
+            default: CvarValue::Bool(true),
+            bounds: CvarBounds::None,
+            toml_key: Some(CvarTomlKey::direct(&["display"], "async_streaming")),
+        });
+        r.register(CvarMeta {
+            name: "stream.budget_mb",
+            description: "Per-frame async GPU upload budget in MiB",
+            default: CvarValue::Float(crate::args::DEFAULT_STREAM_BUDGET_MB),
+            bounds: CvarBounds::FloatRange {
+                min: crate::args::MIN_STREAM_BUDGET_MB,
+                max: crate::args::MAX_STREAM_BUDGET_MB,
+            },
+            toml_key: Some(CvarTomlKey::direct(&["display"], "stream_budget_mb")),
+        });
+
         r
     }
 

@@ -2157,7 +2157,7 @@ impl FrameScene for M3WindowApp {
         let map = &self.map;
         let live_sim = self.sim.is_some();
         let scene = self.scene.get_or_insert_with(|| {
-            let mut built = M3GpuScene::new(
+            let mut built = M3GpuScene::new_with_streaming(
                 frame.device,
                 frame.queue,
                 map,
@@ -2165,6 +2165,8 @@ impl FrameScene for M3WindowApp {
                 frame.formats.interface,
                 frame.size,
                 live_sim,
+                self.args.async_streaming_enabled(),
+                self.args.stream_budget_mb_value(),
             );
             built.set_enhanced_fire(
                 frame.device,
@@ -2177,7 +2179,11 @@ impl FrameScene for M3WindowApp {
             );
             built.set_ao_config(self.ao_config);
             if let Some(sim) = self.sim.as_ref() {
-                built.prewarm_sim_assets(map, sim, frame.device, frame.queue);
+                if built.streamer.is_enabled() {
+                    built.prewarm_sim_assets_streaming(map, sim, frame.device, frame.queue);
+                } else {
+                    built.prewarm_sim_assets(map, sim, frame.device, frame.queue);
+                }
             }
             if let Some(rm) = self.ragdolls.as_mut() {
                 built.sync_shared_skmds_to_ragdolls(rm);
@@ -2263,6 +2269,7 @@ impl FrameScene for M3WindowApp {
             .dev_console
             .is_open()
             .then_some((&self.dev_console, console_cursor));
+        scene.pump_streaming(frame.device, frame.queue);
         scene.render_scaled_with_replay_hud(
             frame.device,
             frame.queue,
@@ -2572,6 +2579,7 @@ impl M3WindowApp {
             built.set_ao_config(self.ao_config);
             built
         });
+        scene.drain_streaming_sync(device, queue);
         let view_formats: &[wgpu::TextureFormat] = if formats.interface != formats.scene {
             &[formats.interface]
         } else {

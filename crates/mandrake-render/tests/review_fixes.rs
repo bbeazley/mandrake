@@ -871,3 +871,109 @@ fn sharded_gpu_atlas_grows_without_reallocating_prior_shards_and_renders() {
     assert_pixel_near(left_px, [220, 20, 20, 255], 4, "shard 0 sprite");
     assert_pixel_near(right_px, [20, 40, 230, 255], 4, "shard 1 sprite");
 }
+
+#[test]
+fn streaming_atlas_replace_and_staged_detail_array_upload_correctly() {
+    let Some((device, queue)) = support::gpu("streaming atlas GPU test", wgpu::Features::empty())
+    else {
+        return;
+    };
+    let size = (64, 64);
+    let config = RenderPipelineConfig {
+        width: size.0,
+        height: size.1,
+        target_format: wgpu::TextureFormat::Rgba8Unorm,
+        depth_format: None,
+    };
+    let terrain = TerrainRenderer::new(&device, &queue, &config);
+    let mut billboards = BillboardRenderer::new(&device, &queue, &config);
+
+    let red = image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 30, 30, 255]));
+    let mut atlas = mandrake_render::billboard::create_atlas_from_images_with_offsets(
+        &device,
+        &queue,
+        &billboards.texture_bind_group_layout,
+        &[red],
+        &[(2, 2)],
+    );
+    let initial_shards = atlas.shard_count();
+
+    let hd_green = image::RgbaImage::from_pixel(8, 8, image::Rgba([30, 230, 50, 255]));
+    let cell = mandrake_render::billboard::build_atlas_cell_rgba(&hd_green, 64);
+    let uploaded = atlas.replace_frames_from_cell(
+        &device,
+        &queue,
+        &billboards.texture_bind_group_layout,
+        &cell,
+        &[(0, (4, 4))],
+    );
+    assert_eq!(uploaded, cell.cell_rgba.len());
+    assert!(atlas.shard_count() > initial_shards);
+    let upgraded_frame = atlas.frame(0).unwrap();
+    assert_eq!(upgraded_frame.width, 8);
+    assert_eq!(upgraded_frame.height, 8);
+    assert_eq!(upgraded_frame.offset_x, 4);
+    assert_eq!(upgraded_frame.offset_y, 4);
+
+    let cam = Camera::new([0.0, 0.0, 0.0], 6.0, 0.0, 0.0);
+    let uniforms = SceneUniforms::from_camera(&cam, 1.0).with_viewport(size.0, size.1);
+    terrain.update_uniforms(&queue, &uniforms);
+
+    let inst =
+        BillboardInstance::from_atlas_frame(upgraded_frame, [0.0, 0.0, 0.0], [2.0, 2.0], false);
+    let inst_buf = billboards.upload_instances(&device, &queue, &[inst]);
+    let target = OffscreenTarget::new(&device, config.target_format, size);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Streaming Upgrade Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        billboards.render_range(
+            &mut pass,
+            Some(&terrain.uniform_bind_group),
+            Some(atlas.shard_bind_group(inst.atlas_shard())),
+            &inst_buf,
+            0..1,
+        );
+    }
+    queue.submit(std::iter::once(encoder.finish()));
+
+    let pixels = target.read(&device, &queue);
+    let center_px = pixel_at(&pixels, size.0, size.0 / 2, size.1 / 2);
+    assert_pixel_near(
+        center_px,
+        [30, 230, 50, 255],
+        4,
+        "upgraded streaming sprite",
+    );
+
+    let detail_layout = mandrake_render::detail::DetailTextures::bind_group_layout(&device);
+    let detail_tex = mandrake_render::detail::DetailTextures::allocate_empty(
+        &device,
+        &detail_layout,
+        4,
+        4,
+        2,
+        3,
+    );
+    let mips = vec![
+        (4u32, 4u32, vec![128u8; 4 * 4 * 4]),
+        (2u32, 2u32, vec![128u8; 2 * 2 * 4]),
+        (1u32, 1u32, vec![128u8; 4]),
+    ];
+    let bytes = detail_tex.upload_layer(&queue, 1, &mips);
+    assert_eq!(bytes, (4 * 4 + 2 * 2 + 1) * 4);
+}

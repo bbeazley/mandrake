@@ -52,7 +52,7 @@ landscape-coplanar model polygons. Category 4 is reflections of sprites and mode
 | `TerrainRenderer` | `pipeline.rs` | Landscape and occluder pipelines, scene uniforms, detail textures. `render_terrain_media`, `render_terrain_dry`, `render_terrain_occluders`, `update_uniforms` |
 | `TerrainMesh` | `mesh.rs` | Landscape mesh from the `mesh` tag (`from_mesh_tag`), LOD blocks, water vertices (`update_media`). `mesh_ripple.rs` rebuilds LOD blocks when cell heights change |
 | `ModelRenderer`, `ModelMesh` | `model.rs` | 3D models from `geom`/`mode`: `render`, `render_depth_only`, `render_category2`, `render_reflection_triangles`, `render_sprite_triangles`, plus translucent batches (`TranslucentBatch`) |
-| `BillboardRenderer`, `TextureAtlas` | `billboard.rs` | Instanced sprite quads from one atlas: `upload_instances`, `render_range`, `render_reflections`, `render_interface_range` |
+| `BillboardRenderer`, `TextureAtlas` | `billboard.rs` | Instanced sprite quads from one atlas (`upload_instances`, `render_range`, `render_reflections`, `render_interface_range`), plus `replace_frames_from_cell` for incremental HD atlas upgrades across shards without disturbing earlier shards |
 | `FireShading`, `FireUniforms`, `FireEmber`, `FireDistortion` | `fire.rs` | Opt-in HDR fire and explosion enhancement pipeline (`--fire enhanced`): `Rgba16Float` fire buffer, soft depth feathering, embers/colored sparks, heat-haze shimmer, refractive shockwave ripples, 4-level color-preserving Dual-Kawase bloom, and filmic composite |
 | `PointLightShadowAtlas`, `PointShadowPipelines`, `PointLightShadowUniforms` | `point_shadow.rs` | Shared 4-face point-light shadow atlas (`POINT_SHADOW_FACE_SIZE = 256`, up to `MAX_SHADOWED_POINT_LIGHTS = 6` lights) casting real-time shadows from terrain, models, and alpha-tested billboards |
 | `SunShadowMap`, `SunShadowFrustum`, `SunShadowConfig`, `SunShadowBounds`, `SunShadowUniforms` | `sun_shadow.rs` | Camera-fitted orthographic directional sun shadow map (`SUN_SHADOW_MAP_SIZE = 4096` native / `2048` wasm32, clamped to device limits) with 9-tap PCF filtering and off-screen caster stability |
@@ -66,7 +66,8 @@ landscape-coplanar model polygons. Category 4 is reflections of sprites and mode
 | `ScreenFade` | `screen_fade.rs` | The fade to and from black |
 | `ReflectionEdge` | `reflection_edge.rs` | Mask for `--reflection-soft-edge` |
 | `SceneUniforms` | `uniforms.rs` | The shared uniform block, group 0 binding 0 in every shader |
-| `detail::LandscapeDetail` | `detail.rs` | A plugin's detail textures (`dmap`/`dtex`) |
+| `detail::LandscapeDetail`, `detail::DetailTextures` | `detail.rs` | A plugin's detail textures (`dmap`/`dtex`), plus `allocate_empty` and `upload_layer` for per-layer GPU array streaming |
+| `upload_budget` | `upload_budget.rs` | Priority-bucketed GPU upload scheduler (`UploadPriority`, `UploadBudgetConfig`, `BudgetedUploadQueue`, `StreamingStats`, `DrainReport`, `drain_within_budget`, `drain_all`; defaults `4.0 MiB` / `32` uploads / `0.75 ms` per frame) |
 | `water::WaterShading` | `water/` | Enhanced water (below) |
 | `rife46` | `rife46.rs` | GPU compute pipeline for TFL locomotion sprite interpolation (RIFE v4.6) |
 
@@ -177,12 +178,25 @@ interactive window rendering (`app/render.rs`), headless single-frame screenshot
 
 - the terrain mesh (`map_load::build_terrain_mesh`);
 - the sprite atlas (`sprite_manager::ClientSpriteManager::build`, which decodes every sprite the
-  map needs, plus optional `d256` high-res sprites when `--hd-sprites on`);
+  map needs, plus optional `d256` high-res sprites when `--hd-sprites on`; with `--async-streaming on`,
+  base `.256` frames are ready immediately while HD `d256` collections decode in background chunks
+  and replace frames shard-by-shard within the per-frame upload budget);
 - optional landscape detail textures (`map_load::load_landscape_detail` with automatic detail-pack
-  conflict resolution via `map_load::enhancement_packs_for_plugins` or `--enhancement-packs`);
+  conflict resolution via `map_load::enhancement_packs_for_plugins` or `--enhancement-packs`;
+  with `--async-streaming on`, `DetailTextures::allocate_empty` stages the array texture and
+  `AssetStreamer` decodes/uploads one layer at a time before attaching to `TerrainRenderer`);
 - the static scenery billboards and static torch lights (`lighting::extract_static_torch_lights`);
 - the shaded landscape texels with static shadows;
 - the enhanced water (and its river bed if on) and `FireShading` (if `--fire enhanced`).
+
+When `--async-streaming` is disabled (`off`) or in `--headless` / screenshot runs, pending
+streaming decodes and GPU uploads are drained synchronously before rendering so headless captures
+always reflect every detail texture and HD sprite on frame 1. When enabled in interactive windows,
+background worker threads (`crates/mandrake-client/src/asset_stream.rs`, with chunked frame-stepped
+fallback on `wasm32`) decode `LandscapeDetail`, `d256` HD sprite collections, and Myth III
+`M3DetailTextures` / `TxstBindGroupCache` entries with generation-token cancellation on map transitions,
+while `BudgetedUploadQueue` bounds each interactive frame's GPU writes to `stream_budget_mb`
+(`0.5..=64.0 MiB`, default `4.0 MiB`) within the 4 ms frame budget without procedural placeholders.
 
 `window_surface::create_window_surface` tries the backends in order. `handle_surface_error`
 reconfigures the surface when it is lost or outdated.

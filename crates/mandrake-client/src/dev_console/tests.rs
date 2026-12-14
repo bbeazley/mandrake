@@ -17,6 +17,7 @@ struct MockHost {
     dumped: Vec<String>,
     sync: Option<SyncHealth>,
     plugins: Vec<PluginInfo>,
+    stream: ConsoleStreamStats,
 }
 
 impl DevConsoleHost for MockHost {
@@ -47,6 +48,10 @@ impl DevConsoleHost for MockHost {
             frame_budget_enabled: false,
             frame_budget_detail: None,
         }
+    }
+
+    fn stream_stats(&self) -> ConsoleStreamStats {
+        self.stream
     }
 
     fn plugins(&self) -> Vec<PluginInfo> {
@@ -735,4 +740,70 @@ fn footer_status_and_ascii_sanitization_avoid_glyph_glitches() {
         to_ascii_bytes("? help  -  Tab complete  -  F8 / Esc close"),
         b"? help  -  Tab complete  -  F8 / Esc close"
     );
+}
+
+#[test]
+fn streaming_cvars_stats_command_and_toml_save_roundtrip() {
+    let mut console = DevConsole::new();
+    let mut host = MockHost {
+        stream: ConsoleStreamStats {
+            enabled: true,
+            budget_mb: 6.0,
+            stats: mandrake_render::upload_budget::StreamingStats {
+                queued_decodes: 2,
+                pending_uploads: 5,
+                completed_uploads: 18,
+                bytes_uploaded_total: 3 * 1024 * 1024,
+                bytes_uploaded_last_frame: 512 * 1024,
+                last_frame_upload_ms: 0.42,
+                hd_upgrades_completed: 12,
+                detail_layers_completed: 6,
+                budget_deferrals: 3,
+            },
+        },
+        ..Default::default()
+    };
+
+    assert_eq!(
+        console.registry.value("stream.enabled"),
+        Some(&CvarValue::Bool(true))
+    );
+    assert_eq!(
+        console.registry.value("stream.budget_mb"),
+        Some(&CvarValue::Float(4.0))
+    );
+
+    console.execute("stream.stats", &mut host);
+    let last = &console.entries().back().unwrap().text;
+    assert!(last.contains("stream: on (budget 6.0 MiB)"));
+    assert!(last.contains("queued 2 pending 5"));
+    assert!(last.contains("hd 12 detail 6 deferrals 3"));
+
+    console.execute("stats", &mut host);
+    assert!(console.entries().back().unwrap().text.contains("stream:"));
+
+    console.execute("stream.enabled off", &mut host);
+    console.execute("stream.budget_mb 12.5", &mut host);
+    console.execute("stream.budget_mb 0.1", &mut host);
+    assert_eq!(
+        console.registry.value("stream.enabled"),
+        Some(&CvarValue::Bool(false))
+    );
+    assert_eq!(
+        console.registry.value("stream.budget_mb"),
+        Some(&CvarValue::Float(12.5))
+    );
+
+    let (patched, keys) = console
+        .registry
+        .patch_toml_text("[display]\nasync_streaming = true\n")
+        .expect("patch");
+    assert!(keys.contains(&"[display].async_streaming = false".to_owned()));
+    assert!(keys.contains(&"[display].stream_budget_mb = 12.50".to_owned()));
+    assert!(patched.contains("async_streaming = false"));
+    assert!(patched.contains("stream_budget_mb = 12.50"));
+
+    console.set_input_for_test("stream.");
+    complete_input(&mut console);
+    assert_eq!(console.input_text(), "stream.");
 }

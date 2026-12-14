@@ -954,6 +954,15 @@ pub(crate) struct Myth2FrameCaches {
 }
 
 impl Myth2FrameCaches {
+    pub(crate) fn invalidate_sprites(&mut self) {
+        self.visible_static_key = None;
+        self.offscreen_sun_rect_key = None;
+        self.offscreen_sun_static_key = None;
+        self.mirror_surfaces_key = None;
+        self.mirror_billboards_key = None;
+        self.unit_shadows = UnitShadowCache::default();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_view_parts(
         &mut self,

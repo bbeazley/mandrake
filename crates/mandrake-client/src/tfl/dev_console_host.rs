@@ -6,12 +6,13 @@ use winit::event::KeyEvent;
 use crate::app::dev_console_host::{
     apply_ao_cvar, fps_cap_to_int, int_to_fps_cap, parse_mouse_wheel_cvar, parse_sampling_cvar,
     parse_sprite_filter_cvar, sampling_to_cvar, sprite_filter_to_cvar, sync_ao_cvars,
+    sync_stream_cvars,
 };
 use crate::args::Water;
 use crate::controls::Modifiers;
 use crate::dev_console::{
-    ConsoleStats, CvarValue, DevConsoleAction, DevConsoleHost, DevConsoleKeyEvent, PluginInfo,
-    PresetDumpData, SyncHealth,
+    ConsoleStats, ConsoleStreamStats, CvarValue, DevConsoleAction, DevConsoleHost,
+    DevConsoleKeyEvent, PluginInfo, PresetDumpData, SyncHealth,
 };
 use crate::lighting::{
     DEFAULT_SUN_AZIMUTH, DEFAULT_SUN_COLOR, DEFAULT_SUN_ELEVATION, DirectionalSun,
@@ -111,6 +112,7 @@ impl TflApp {
                 crate::dev_console::cvar::MOUSE_WHEEL_CHOICES,
             ),
         );
+        sync_stream_cvars(r, self.view.async_streaming, self.view.stream_budget_mb);
     }
 
     pub(super) fn handle_dev_console_key(&mut self, event: &KeyEvent) -> bool {
@@ -436,6 +438,28 @@ impl DevConsoleHost for TflApp {
                 self.controls.options.mouse_wheel = mode;
                 return Ok(None);
             }
+            "stream.enabled" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                self.view.async_streaming = on;
+                if let Some(scene) = self.game.as_mut().and_then(|g| g.scene.as_mut()) {
+                    scene.streamer.set_enabled(on);
+                }
+                return Ok(None);
+            }
+            "stream.budget_mb" => {
+                let mb = value
+                    .as_float()
+                    .ok_or_else(|| "expected number".to_owned())?
+                    .clamp(
+                        crate::args::MIN_STREAM_BUDGET_MB,
+                        crate::args::MAX_STREAM_BUDGET_MB,
+                    );
+                self.view.stream_budget_mb = mb;
+                if let Some(scene) = self.game.as_mut().and_then(|g| g.scene.as_mut()) {
+                    scene.streamer.set_budget_mb(mb);
+                }
+                return Ok(None);
+            }
             _ => {}
         }
         Ok(None)
@@ -547,5 +571,21 @@ impl DevConsoleHost for TflApp {
             .as_ref()
             .and_then(|g| g.settings_path.clone())
             .or_else(crate::conf::in_use)
+    }
+
+    fn stream_stats(&self) -> ConsoleStreamStats {
+        if let Some(scene) = self.game.as_ref().and_then(|g| g.scene.as_ref()) {
+            ConsoleStreamStats {
+                enabled: scene.streamer.is_enabled(),
+                budget_mb: scene.streamer.budget_mb(),
+                stats: scene.streamer.stats(),
+            }
+        } else {
+            ConsoleStreamStats {
+                enabled: self.view.async_streaming,
+                budget_mb: self.view.stream_budget_mb,
+                stats: mandrake_render::upload_budget::StreamingStats::default(),
+            }
+        }
     }
 }

@@ -888,3 +888,45 @@ fn experimental_m3_maps_defaults_false_and_cli_overrides_conf() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn async_streaming_toml_preset_keys_parse_and_cli_wins() {
+    let dir = scratch("streaming-conf");
+    let path = dir.join("mandrake.toml");
+    let conf = path.to_str().unwrap();
+    let read = |text: &str, extra: &[&str]| {
+        std::fs::write(&path, text).unwrap();
+        let mut all = vec!["--conf", conf, "--headless"];
+        all.extend_from_slice(extra);
+        parse_args(words(&all)).unwrap()
+    };
+
+    assert!(DEFAULT_CONF_TOML.contains("# async_streaming = true"));
+    assert!(DEFAULT_CONF_TOML.contains("# stream_budget_mb = 4.0"));
+    assert!(read(DEFAULT_CONF_TOML, &[]).async_streaming_enabled());
+    assert!((read(DEFAULT_CONF_TOML, &[]).stream_budget_mb_value() - 4.0).abs() < 1e-6);
+
+    let mr = read(MODERNRETRO_CONF_TOML, &[]);
+    assert_eq!(mr.async_streaming, Some(crate::args::AsyncStreaming::On));
+    assert_eq!(mr.stream_budget_mb, Some(4.0));
+
+    let orig = read(include_str!("../../mandrake.original.toml"), &[]);
+    assert_eq!(orig.async_streaming, Some(crate::args::AsyncStreaming::On));
+    assert_eq!(orig.stream_budget_mb, Some(4.0));
+
+    let off = read(
+        "[display]\nasync_streaming = false\nstream_budget_mb = 8.0\n",
+        &[],
+    );
+    assert!(!off.async_streaming_enabled());
+    assert!((off.stream_budget_mb_value() - 8.0).abs() < 1e-6);
+
+    let cli_wins = read(
+        "[display]\nasync_streaming = false\nstream_budget_mb = 8.0\n",
+        &["--async-streaming", "on", "--stream-budget-mb", "16.0"],
+    );
+    assert!(cli_wins.async_streaming_enabled());
+    assert!((cli_wins.stream_budget_mb_value() - 16.0).abs() < 1e-6);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

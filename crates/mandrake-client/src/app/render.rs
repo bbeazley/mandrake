@@ -169,6 +169,24 @@ impl ClientApp {
             formats.scene,
             formats.interface,
         );
+        let stream_detail = if self.snapshot_wanted.is_some() || self.screenshot_requested {
+            gpu.rig.drain_streaming_sync(
+                &self.mesh_tag,
+                &self.connectors,
+                local_time,
+                self.render_camera.eye_position(),
+            )
+        } else {
+            gpu.rig.pump_streaming(
+                &self.mesh_tag,
+                &self.connectors,
+                local_time,
+                self.render_camera.eye_position(),
+            )
+        };
+        if let Some(detail) = stream_detail {
+            self.landscape_detail = Some(detail);
+        }
         let mut encoder = gpu
             .rig
             .device

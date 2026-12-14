@@ -470,6 +470,19 @@ impl TerrainRenderer {
         });
     }
 
+    pub fn detail_bind_group_layout(&mut self, device: &wgpu::Device) -> &wgpu::BindGroupLayout {
+        self.enable_detail(device);
+        &self
+            .detail_pipeline
+            .get()
+            .expect("enabled")
+            .texture_bind_group_layout
+    }
+
+    pub fn attach_detail_textures(&mut self, detail: Option<crate::detail::DetailTextures>) {
+        self.detail_textures = detail;
+    }
+
     pub fn set_detail(
         &mut self,
         device: &wgpu::Device,

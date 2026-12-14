@@ -1,7 +1,7 @@
 use mandrake_common::FourCC;
 use mandrake_m3_render::M3ModelUniforms;
 use mandrake_tag::TagArchive;
-use mandrake_tag::m3::{LoliTag, M3ProjectileTag, M3UnitTag};
+use mandrake_tag::m3::{LoliTag, M3ProjectileTag, M3UnitTag, SkmdTag};
 use mandrake_view::m3::{M3LocalLightParams, SkanPoseBlend, m3_bone_matrix_yup, m3_mat4_mul};
 
 use super::super::effects::{
@@ -405,6 +405,160 @@ impl M3GpuScene {
             }
         }
 
+        self.dynamic_effects
+            .flush_atlas(device, queue, &self.billboard_renderer);
+        self.proj_sprites
+            .flush_atlas(device, queue, &self.billboard_renderer);
+    }
+
+    pub(in crate::m3) fn prewarm_sim_assets_streaming(
+        &mut self,
+        map: &M3Map,
+        sim: &mandrake_m3_sim::M3Sim,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        let mut skmd_part_txsts: HashMap<FourCC, Vec<FourCC>> = HashMap::new();
+        let mut visited_skmds: std::collections::HashSet<SkmdCacheKey> =
+            std::collections::HashSet::new();
+        let mut visited_projs: std::collections::HashSet<SkmdCacheKey> =
+            std::collections::HashSet::new();
+        let mut queued_txsts: std::collections::HashSet<mandrake_m3_render::TxstBindGroupKey> =
+            std::collections::HashSet::new();
+        let mut raw_txsts: HashMap<FourCC, Option<std::sync::Arc<Vec<u8>>>> = HashMap::new();
+
+        let mut collect_skmd = |scene: &mut Self,
+                                initial_skmd: FourCC,
+                                pcol: Option<[u8; 3]>,
+                                scol: Option<[u8; 3]>| {
+            let mut stack = vec![(initial_skmd, 0usize)];
+            while let Some((skmd_id, depth)) = stack.pop() {
+                if depth >= 4 {
+                    continue;
+                }
+                let (cp, cs) =
+                    scene
+                        .txst_bind_group_cache
+                        .canonical_colors(&map.archive, skmd_id, pcol, scol);
+                if !visited_skmds.insert((skmd_id, cp, cs)) {
+                    continue;
+                }
+                let txsts = skmd_part_txsts.entry(skmd_id).or_insert_with(|| {
+                    let mut ids = Vec::new();
+                    if let Some(raw) = tag_data(&map.archive, b"skmd", skmd_id)
+                        && let Ok(skmd) = SkmdTag::from_bytes(&raw)
+                    {
+                        for part in &skmd.parts {
+                            if let Some(tid) = part.texture_stack {
+                                ids.push(tid);
+                            }
+                            for bone in &part.bones {
+                                if let Some(child_skmd) = bone.skmd_tag {
+                                    stack.push((child_skmd, depth + 1));
+                                }
+                            }
+                        }
+                    }
+                    ids
+                });
+                let txst_ids = txsts.clone();
+                for txst_id in txst_ids {
+                    let key = scene.txst_bind_group_cache.canonical_txst_key(
+                        &map.archive,
+                        txst_id,
+                        cp,
+                        cs,
+                    );
+                    if scene.txst_bind_group_cache.contains_key(&key) || !queued_txsts.insert(key) {
+                        continue;
+                    }
+                    let raw = raw_txsts
+                        .entry(txst_id)
+                        .or_insert_with(|| {
+                            tag_data(&map.archive, b"txst", txst_id).map(std::sync::Arc::new)
+                        })
+                        .clone();
+                    if let Some(txst_bytes) = raw {
+                        scene.streamer.submit(
+                            mandrake_render::upload_budget::UploadPriority::Normal,
+                            crate::asset_stream::StreamDecodeJob::M3Txst(Box::new(
+                                crate::asset_stream::M3TxstDecodeJob {
+                                    key,
+                                    txst_bytes,
+                                    priority:
+                                        mandrake_render::upload_budget::UploadPriority::Normal,
+                                },
+                            )),
+                        );
+                    }
+                }
+            }
+        };
+
+        for (&unit_id, unit) in &sim.data.unit_defs {
+            let (pcol, scol) = self.unit_team_colors(&map.archive, unit_id);
+            let cp = pcol.or(unit.primary_color);
+            let cs = scol.or(unit.secondary_color);
+            if let Some(mons) = sim.data.monster_defs.get(&unit.monster_tag) {
+                if let Some(skmd_id) = mons.skmd_tag {
+                    collect_skmd(self, skmd_id, cp, cs);
+                }
+                for proj_id in mons
+                    .attacks
+                    .iter()
+                    .filter_map(|atk| atk.projectile)
+                    .chain(mons.proj_ammo)
+                {
+                    if visited_projs.insert((proj_id, cp, cs))
+                        && let Some(proj) = sim.data.proj_defs.get(&proj_id)
+                        && let Some(skmd_id) = proj.tag.skmd_tag
+                    {
+                        collect_skmd(self, skmd_id, cp, cs);
+                    }
+                }
+            }
+            if let Some(lpgr_id) = self.resolve_mons_ambient_lpgr(&map.archive, unit.monster_tag) {
+                self.prewarm_lpgr_chain(&map.archive, lpgr_id);
+            }
+        }
+
+        for (&mons_id, mons) in &sim.data.monster_defs {
+            if let Some(skmd_id) = mons.skmd_tag {
+                collect_skmd(self, skmd_id, None, None);
+            }
+            for proj_id in mons
+                .attacks
+                .iter()
+                .filter_map(|atk| atk.projectile)
+                .chain(mons.proj_ammo)
+            {
+                if visited_projs.insert((proj_id, None, None))
+                    && let Some(proj) = sim.data.proj_defs.get(&proj_id)
+                    && let Some(skmd_id) = proj.tag.skmd_tag
+                {
+                    collect_skmd(self, skmd_id, None, None);
+                }
+            }
+            if let Some(lpgr_id) = self.resolve_mons_ambient_lpgr(&map.archive, mons_id) {
+                self.prewarm_lpgr_chain(&map.archive, lpgr_id);
+            }
+        }
+
+        for &skmd_id in sim.data.skmd_defs.keys() {
+            collect_skmd(self, skmd_id, None, None);
+        }
+        for (&proj_id, proj) in &sim.data.proj_defs {
+            if visited_projs.insert((proj_id, None, None))
+                && let Some(skmd_id) = proj.tag.skmd_tag
+            {
+                collect_skmd(self, skmd_id, None, None);
+            }
+        }
+        for prgr in sim.data.prgr_defs.values() {
+            if let Some(lpgr_id) = prgr.local_group {
+                self.prewarm_lpgr_chain(&map.archive, lpgr_id);
+            }
+        }
         self.dynamic_effects
             .flush_atlas(device, queue, &self.billboard_renderer);
         self.proj_sprites

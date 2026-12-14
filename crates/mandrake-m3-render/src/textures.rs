@@ -78,6 +78,21 @@ pub fn apply_m3_team_colors_modulate(
     }
 }
 
+pub fn decode_txst_part_rgba_from_tag(
+    txst: &TxstTag,
+    primary_color: Option<[u8; 3]>,
+    secondary_color: Option<[u8; 3]>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let tex = txst.stacks.first()?.textures.first()?;
+    let mut rgba = tex.decode_rgba().ok()?;
+    let w = u32::from(tex.width);
+    let h = u32::from(tex.height);
+    if primary_color.is_some() || secondary_color.is_some() {
+        apply_m3_team_colors_modulate(txst, primary_color, secondary_color, &mut rgba, w, h);
+    }
+    Some((w, h, rgba))
+}
+
 pub fn decode_txst_part_rgba(
     archive: &TagArchive,
     id: FourCC,
@@ -86,14 +101,7 @@ pub fn decode_txst_part_rgba(
 ) -> Option<(u32, u32, Vec<u8>)> {
     let data = tag_data(archive, b"txst", id)?;
     let txst = TxstTag::from_bytes(&data).ok()?;
-    let tex = txst.stacks.first()?.textures.first()?;
-    let mut rgba = tex.decode_rgba().ok()?;
-    let w = u32::from(tex.width);
-    let h = u32::from(tex.height);
-    if primary_color.is_some() || secondary_color.is_some() {
-        apply_m3_team_colors_modulate(&txst, primary_color, secondary_color, &mut rgba, w, h);
-    }
-    Some((w, h, rgba))
+    decode_txst_part_rgba_from_tag(&txst, primary_color, secondary_color)
 }
 
 pub fn decode_txst_sprite_rgba_at(
@@ -151,9 +159,7 @@ pub fn decode_txst_m3_spri_rgba_at(
     Some((u32::from(tex.width), u32::from(tex.height), rgba))
 }
 
-pub fn decode_txst_material_mask(archive: &TagArchive, id: FourCC) -> Option<(u32, u32, Vec<u8>)> {
-    let data = tag_data(archive, b"txst", id)?;
-    let txst = TxstTag::from_bytes(&data).ok()?;
+pub fn decode_txst_material_mask_from_tag(txst: &TxstTag) -> Option<(u32, u32, Vec<u8>)> {
     let stack = txst.stacks.first()?;
     let glow_tex = stack
         .textures
@@ -242,6 +248,46 @@ pub fn load_m3_mesh_envmap_rgba(
 
 pub type TxstBindGroupKey = (FourCC, Option<[u8; 3]>, Option<[u8; 3]>);
 
+pub struct DecodedTxstPart {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub material_mask: Option<(u32, u32, Vec<u8>)>,
+}
+
+pub fn decode_txst_material_mask(archive: &TagArchive, id: FourCC) -> Option<(u32, u32, Vec<u8>)> {
+    let data = tag_data(archive, b"txst", id)?;
+    let txst = TxstTag::from_bytes(&data).ok()?;
+    decode_txst_material_mask_from_tag(&txst)
+}
+
+pub fn decode_txst_part_with_mask_from_bytes(
+    bytes: &[u8],
+    primary_color: Option<[u8; 3]>,
+    secondary_color: Option<[u8; 3]>,
+) -> Option<DecodedTxstPart> {
+    let txst = TxstTag::from_bytes(bytes).ok()?;
+    let (width, height, rgba) =
+        decode_txst_part_rgba_from_tag(&txst, primary_color, secondary_color)?;
+    let material_mask = decode_txst_material_mask_from_tag(&txst);
+    Some(DecodedTxstPart {
+        width,
+        height,
+        rgba,
+        material_mask,
+    })
+}
+
+pub fn decode_txst_part_with_mask(
+    archive: &TagArchive,
+    txst_id: FourCC,
+    primary_color: Option<[u8; 3]>,
+    secondary_color: Option<[u8; 3]>,
+) -> Option<DecodedTxstPart> {
+    let data = tag_data(archive, b"txst", txst_id)?;
+    decode_txst_part_with_mask_from_bytes(&data, primary_color, secondary_color)
+}
+
 #[derive(Default)]
 pub struct TxstBindGroupCache {
     txst_color_flags: HashMap<FourCC, (bool, bool)>,
@@ -310,6 +356,64 @@ impl TxstBindGroupCache {
         )
     }
 
+    pub fn canonical_txst_key(
+        &mut self,
+        archive: &TagArchive,
+        id: FourCC,
+        primary_color: Option<[u8; 3]>,
+        secondary_color: Option<[u8; 3]>,
+    ) -> TxstBindGroupKey {
+        let (has_p, has_s) = if primary_color.is_some() || secondary_color.is_some() {
+            self.txst_color_mask_flags(archive, id)
+        } else {
+            (false, false)
+        };
+        (
+            id,
+            if has_p { primary_color } else { None },
+            if has_s { secondary_color } else { None },
+        )
+    }
+
+    pub fn contains_key(&self, key: &TxstBindGroupKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub fn insert_decoded(
+        &mut self,
+        key: TxstBindGroupKey,
+        decoded: Option<DecodedTxstPart>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &M3ModelRenderer,
+    ) -> usize {
+        if self.entries.contains_key(&key) {
+            return 0;
+        }
+        let mut uploaded_bytes = 0usize;
+        let loaded = decoded.map(|part| {
+            uploaded_bytes = part.rgba.len()
+                + part
+                    .material_mask
+                    .as_ref()
+                    .map_or(0, |(_, _, mrgba)| mrgba.len());
+            let mask_ref = part
+                .material_mask
+                .as_ref()
+                .map(|(mw, mh, mrgba)| (*mw, *mh, mrgba.as_slice()));
+            renderer.create_texture_bind_group_with_mask_and_alpha(
+                device,
+                queue,
+                part.width,
+                part.height,
+                &part.rgba,
+                mask_ref,
+            )
+        });
+        self.entries.insert(key, loaded);
+        uploaded_bytes
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn get_or_load(
         &mut self,
@@ -322,35 +426,16 @@ impl TxstBindGroupCache {
         renderer: &M3ModelRenderer,
     ) -> (wgpu::BindGroup, bool) {
         if let Some(id) = txst_id {
-            let (has_p, has_s) = if primary_color.is_some() || secondary_color.is_some() {
-                self.txst_color_mask_flags(archive, id)
-            } else {
-                (false, false)
-            };
-            let key = (
-                id,
-                if has_p { primary_color } else { None },
-                if has_s { secondary_color } else { None },
-            );
+            let key = self.canonical_txst_key(archive, id, primary_color, secondary_color);
             if let Some(cached) = self.entries.get(&key) {
                 if let Some((bg, alpha)) = cached {
                     return (bg.clone(), *alpha);
                 }
             } else {
-                let loaded =
-                    decode_txst_part_rgba(archive, id, key.1, key.2).map(|(w, h, rgba)| {
-                        let mask = decode_txst_material_mask(archive, id);
-                        let mask_ref = mask
-                            .as_ref()
-                            .map(|(mw, mh, mrgba)| (*mw, *mh, mrgba.as_slice()));
-                        renderer.create_texture_bind_group_with_mask_and_alpha(
-                            device, queue, w, h, &rgba, mask_ref,
-                        )
-                    });
-                let result = loaded.as_ref().map(|(bg, alpha)| (bg.clone(), *alpha));
-                self.entries.insert(key, loaded);
-                if let Some(pair) = result {
-                    return pair;
+                let decoded = decode_txst_part_with_mask(archive, id, key.1, key.2);
+                self.insert_decoded(key, decoded, device, queue, renderer);
+                if let Some(Some((bg, alpha))) = self.entries.get(&key) {
+                    return (bg.clone(), *alpha);
                 }
             }
         }

@@ -25,6 +25,7 @@ macro_rules! println {
 
 mod app;
 pub mod args;
+mod asset_stream;
 mod attack_click;
 mod audio_out;
 mod camera_control;

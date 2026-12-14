@@ -590,6 +590,61 @@ pub(crate) fn load_landscape_detail(
     None
 }
 
+pub(crate) fn prepare_landscape_detail_job(
+    batch_id: u64,
+    priority: mandrake_render::upload_budget::UploadPriority,
+    detail_packs: &[std::sync::Arc<TagArchive>],
+    small_archive: &TagArchive,
+    large_archive: Option<&TagArchive>,
+    mesh: &MeshTag,
+    detail_limits: (u32, u32),
+) -> Option<crate::asset_stream::LandscapeDetailJob> {
+    let id = mesh.landscape_tag;
+    let dmap_group = FourCC::new(*b"dmap");
+    let dtex_group = FourCC::new(*b"dtex");
+    let has_pack_dmap = detail_packs
+        .iter()
+        .any(|a| a.find_tag_by_id(dmap_group, id).is_some());
+    let mut fallback_dmap_blobs = Vec::new();
+    let mut fallback_dtex_blobs = std::collections::HashMap::new();
+    for fallback in std::iter::once(small_archive).chain(large_archive) {
+        if let Some(entry) = fallback.find_tag_by_id(dmap_group, id)
+            && let Ok(bytes) = fallback.get_tag_data(entry)
+        {
+            if let Ok(map) = mandrake_tag::DetailMap::from_bytes(&bytes) {
+                for e in &map.entries {
+                    let Some(tex_id) = e.texture else {
+                        continue;
+                    };
+                    if !fallback_dtex_blobs.contains_key(&tex_id)
+                        && let Some(te) = fallback.find_tag_by_id(dtex_group, tex_id)
+                        && let Ok(tbytes) = fallback.get_tag_data(te)
+                    {
+                        fallback_dtex_blobs.insert(tex_id, tbytes);
+                    }
+                }
+            }
+            fallback_dmap_blobs.push(bytes);
+        }
+    }
+    if !has_pack_dmap && fallback_dmap_blobs.is_empty() {
+        info!("Detail textures: no dmap {id} for this landscape; drawing without detail");
+        return None;
+    }
+    Some(crate::asset_stream::LandscapeDetailJob {
+        batch_id,
+        priority,
+        landscape_tag: id,
+        submesh_w: mesh.submesh_w,
+        submesh_h: mesh.submesh_h,
+        pack_archives: detail_packs.to_vec(),
+        fallback_dmap_blobs,
+        fallback_dtex_blobs: std::sync::Arc::new(fallback_dtex_blobs),
+        max_texture_dimension_2d: detail_limits.0,
+        max_texture_array_layers: detail_limits.1,
+    })
+}
+
 pub(crate) fn build_terrain_mesh(
     device: &wgpu::Device,
     mesh_tag: &MeshTag,

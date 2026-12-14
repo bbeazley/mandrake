@@ -35,6 +35,8 @@ fire = "enhanced"
 # (85tc, 85tk) are water demos: the enhanced water on them, the game's own on every other map.
 water = "enhanced"
 water_maps = ["85tl", "85tk", "85tc"]
+async_streaming = true
+stream_budget_mb = 4.0
 
 [display.tfl]
 # The Fallen Lords with Myth II's behaviour: smoothed between ticks, the hover frame (the shipped
