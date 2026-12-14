@@ -783,6 +783,7 @@ pub enum MetaserverRequest {
     SendGamePlayerTeams(GamePlayerTeams),
     SendStartGame {
         game_id: u32,
+        time_limit_secs: i32,
     },
     SendGameScore(Box<GameScorePacket>),
     SetRecordingStream(bool),
@@ -888,9 +889,13 @@ impl std::fmt::Debug for MetaserverRequest {
             Self::SendGamePlayerTeams(teams) => {
                 f.debug_tuple("SendGamePlayerTeams").field(teams).finish()
             }
-            Self::SendStartGame { game_id } => f
+            Self::SendStartGame {
+                game_id,
+                time_limit_secs,
+            } => f
                 .debug_struct("SendStartGame")
                 .field("game_id", game_id)
+                .field("time_limit_secs", time_limit_secs)
                 .finish(),
             Self::SendGameScore(score) => f.debug_tuple("SendGameScore").field(score).finish(),
             Self::SetRecordingStream(enabled) => {
@@ -1701,6 +1706,7 @@ impl MetaserverSession {
             });
             self.requests.push(MetaserverRequest::SendStartGame {
                 game_id: ctx.game_id,
+                time_limit_secs: description.time_limit_secs(),
             });
             if ctx.recording_stream_allowed && !ctx.recording_stream_active {
                 ctx.recording_stream_active = true;
@@ -2822,7 +2828,7 @@ impl MetaserverSession {
                         host_ip: entry.aux.host_ip,
                         host_address,
                         port: entry.aux.port,
-                        scoring: entry.aux.scoring,
+                        scoring: description.parameters.game_type as u8,
                         seconds_remaining: entry.aux.seconds_remaining,
                         room_id,
                         has_password: description.flags & FLAG_PASSWORD != 0,

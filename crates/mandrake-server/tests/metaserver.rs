@@ -997,7 +997,7 @@ fn full_scoring_lifecycle_updates_player_and_order_stats() {
         },
         alric.now_ms,
     ));
-    assert!(alric.client.send_start_game(game_id, alric.now_ms));
+    assert!(alric.client.send_start_game(600, alric.now_ms));
     alric.flush_outgoing();
 
     alric.wait_for(|_, c| {
@@ -1009,8 +1009,6 @@ fn full_scoring_lifecycle_updates_player_and_order_stats() {
     let mut score = GameScorePacket {
         game_id,
         game_type: 2,
-        options_or_flags: 0,
-        coop_flag: 0,
         time_limit: 18_000,
         elapsed_time: 6_000,
         host_player_id: 101,
@@ -1020,23 +1018,23 @@ fn full_scoring_lifecycle_updates_player_and_order_stats() {
     };
     score.teams[0] = GameScoreTeam {
         place: 0,
-        place_tie: 0,
-        spectators_or_valid: 1,
+        captain_index: 0,
+        valid: 1,
         eliminated: 0,
-        team_score: 100,
+        time_of_elimination: 0,
     };
     score.teams[1] = GameScoreTeam {
         place: 1,
-        place_tie: 0,
-        spectators_or_valid: 1,
+        captain_index: 1,
+        valid: 1,
         eliminated: 1,
-        team_score: 20,
+        time_of_elimination: 0,
     };
     score.players = vec![
         GameScorePlayer {
             team_index: 0,
-            dropped: 0,
-            player_id: 0,
+            finished: 1,
+            time_played: 6_000,
             units_killed: 15,
             units_lost: 4,
             damage_given: 640,
@@ -1045,8 +1043,8 @@ fn full_scoring_lifecycle_updates_player_and_order_stats() {
         },
         GameScorePlayer {
             team_index: 1,
-            dropped: 0,
-            player_id: 1,
+            finished: 1,
+            time_played: 6_000,
             units_killed: 4,
             units_lost: 15,
             damage_given: 180,
@@ -1143,7 +1141,7 @@ fn live_recording_stream_writes_valid_m2rec_to_disk() {
             .exists()
     );
 
-    assert!(host.client.send_start_game(game_id, host.now_ms));
+    assert!(host.client.send_start_game(600, host.now_ms));
     host.flush_outgoing();
     host.wait_for(|_, c| {
         c.games()
@@ -1308,8 +1306,6 @@ fn make_two_player_score(game_id: u32, host_id: u32, player_ids: &[u32]) -> Game
     let mut score = GameScorePacket {
         game_id,
         game_type: 2,
-        options_or_flags: 0,
-        coop_flag: 0,
         time_limit: 18_000,
         elapsed_time: 6_000,
         host_player_id: host_id as i32,
@@ -1319,25 +1315,25 @@ fn make_two_player_score(game_id: u32, host_id: u32, player_ids: &[u32]) -> Game
     };
     score.teams[0] = GameScoreTeam {
         place: 0,
-        place_tie: 0,
-        spectators_or_valid: 1,
+        captain_index: 0,
+        valid: 1,
         eliminated: 0,
-        team_score: 100,
+        time_of_elimination: 0,
     };
     score.teams[1] = GameScoreTeam {
         place: 1,
-        place_tie: 0,
-        spectators_or_valid: 1,
+        captain_index: 1,
+        valid: 1,
         eliminated: 1,
-        team_score: 20,
+        time_of_elimination: 0,
     };
     score.players = player_ids
         .iter()
         .enumerate()
         .map(|(i, &uid)| GameScorePlayer {
             team_index: if i == 0 { 0 } else { 1 },
-            dropped: 0,
-            player_id: i as u32,
+            finished: 1,
+            time_played: 6_000,
             units_killed: 10,
             units_lost: 2,
             damage_given: 300,
@@ -1403,7 +1399,7 @@ fn game_score_rejects_guests_non_hosts_unstarted_out_of_roster_and_replays() {
             .client
             .send_game_player_list(game_id, &[101, 303], alric.now_ms)
     );
-    assert!(alric.client.send_start_game(game_id, alric.now_ms));
+    assert!(alric.client.send_start_game(600, alric.now_ms));
     alric.flush_outgoing();
     alric.wait_for(|_, c| {
         c.games()
@@ -2300,7 +2296,7 @@ fn myth3_metaserver_login_chat_gameinfo_join_reverse_connect_scoring_and_isolati
         },
         host_meta.now_ms,
     ));
-    assert!(host_meta.client.send_start_game(game_id, host_meta.now_ms));
+    assert!(host_meta.client.send_start_game(600, host_meta.now_ms));
     host_meta.flush_outgoing();
     joiner_meta.wait_for(|_, c| {
         c.games()
@@ -2319,8 +2315,8 @@ fn myth3_metaserver_login_chat_gameinfo_join_reverse_connect_scoring_and_isolati
         players: vec![
             GameScorePlayer {
                 team_index: 0,
-                dropped: 0,
-                player_id: 101,
+                finished: 1,
+                time_played: 6_000,
                 units_killed: 8,
                 units_lost: 2,
                 damage_given: 1000,
@@ -2329,8 +2325,8 @@ fn myth3_metaserver_login_chat_gameinfo_join_reverse_connect_scoring_and_isolati
             },
             GameScorePlayer {
                 team_index: 1,
-                dropped: 0,
-                player_id: 202,
+                finished: 1,
+                time_played: 6_000,
                 units_killed: 2,
                 units_lost: 8,
                 damage_given: 300,
@@ -2342,17 +2338,17 @@ fn myth3_metaserver_login_chat_gameinfo_join_reverse_connect_scoring_and_isolati
     };
     score.teams[0] = GameScoreTeam {
         place: 0,
-        place_tie: 0,
-        spectators_or_valid: 1,
+        captain_index: 0,
+        valid: 1,
         eliminated: 0,
-        team_score: 10,
+        time_of_elimination: 0,
     };
     score.teams[1] = GameScoreTeam {
         place: 1,
-        place_tie: 0,
-        spectators_or_valid: 1,
+        captain_index: 1,
+        valid: 1,
         eliminated: 1,
-        team_score: 2,
+        time_of_elimination: 0,
     };
     assert!(host_meta.client.send_game_score(score, host_meta.now_ms));
     assert!(host_meta.client.query_player_info(101, host_meta.now_ms));

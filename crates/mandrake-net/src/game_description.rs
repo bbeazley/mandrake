@@ -257,6 +257,11 @@ pub struct GameDescription {
 pub const FLAG_PASSWORD: u16 = 2;
 
 impl GameDescription {
+    /// The time limit in seconds, or 0 for an untimed game.
+    pub fn time_limit_secs(&self) -> i32 {
+        self.parameters.time_limit.max(0) / crate::server::TICKS_PER_SECOND as i32
+    }
+
     pub fn read(b: &[u8]) -> Result<GameDescription, WireError> {
         if b.len() < FIXED_SIZE {
             return Err(bad("game description too short"));

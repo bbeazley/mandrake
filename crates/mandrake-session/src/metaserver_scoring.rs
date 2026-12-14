@@ -1,11 +1,9 @@
-use std::collections::BTreeMap;
-
 use mandrake_common::FourCC;
 use mandrake_net::metaserver::wire::{
-    GAME_SCORE_TEAMS, GamePlayerTeamEntry, GamePlayerTeams, GameScorePacket, GameScorePlayer,
-    GameScoreTeam,
+    GamePlayerTeamEntry, GamePlayerTeams, GameScorePacket, GameScorePlayer, NO_METASERVER_ID,
+    TeamResult,
 };
-use mandrake_net::player_data::{PLAYER_DATA_SIZE, PlayerData};
+use mandrake_net::player_data::{GAMEPLAY_VERSION, PLAYER_DATA_SIZE, PlayerData};
 use mandrake_rec::CommandPacket;
 use mandrake_rec::header::MonsterInitializer;
 use mandrake_rec::writer::{
@@ -38,14 +36,15 @@ pub struct ScorePlayerSnapshot {
 pub struct ScoreTeamRankingSnapshot {
     pub team: i16,
     pub rank: i16,
-    pub score: i32,
     pub eliminated: bool,
+    /// The captain's `sim_index`.
+    pub captain: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GameScoreSnapshot {
     pub game_type: i16,
-    pub game_options: u32,
+    pub coop_lost: bool,
     pub elapsed_time: i32,
     pub has_statistics: bool,
     pub team_rankings: Vec<ScoreTeamRankingSnapshot>,
@@ -87,6 +86,14 @@ pub fn resolve_player_metaserver_id(sim_index: usize, net_id: i32, records: &[Pl
         return pd.metaserver_id;
     }
     0
+}
+
+/// The id to put in a score packet, which needs to tell an unknown player from user 0.
+pub fn score_metaserver_id(sim_index: usize, net_id: i32, records: &[PlayerData]) -> i32 {
+    match resolve_player_metaserver_id(sim_index, net_id, records) {
+        id if id > 0 => id,
+        _ => NO_METASERVER_ID,
+    }
 }
 
 pub fn build_game_player_teams(
@@ -133,13 +140,10 @@ pub fn build_game_score_packet(
             g.0.get(NEW_GAME_TIME_LIMIT_OFFSET..NEW_GAME_TIME_LIMIT_OFFSET + 4)
         })
         .map_or(0, |b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-    let coop_flag =
-        u32::from((snapshot.game_options & mandrake_common::game_options::COOPERATIVE) != 0);
     let mut packet = GameScorePacket {
         game_id,
         game_type: snapshot.game_type.max(0) as u16,
-        options_or_flags: (snapshot.game_options & 0xffff) as u16,
-        coop_flag,
+        game_version: u32::from(GAMEPLAY_VERSION),
         time_limit,
         elapsed_time: snapshot.elapsed_time,
         host_player_id: if host_user_id > 0 {
@@ -154,59 +158,41 @@ pub fn build_game_score_packet(
         return packet;
     }
 
-    let mut rank_counts: BTreeMap<i16, usize> = BTreeMap::new();
-    for tr in &snapshot.team_rankings {
-        if usize::try_from(tr.team).is_ok_and(|t| t < GAME_SCORE_TEAMS) {
-            *rank_counts.entry(tr.rank).or_insert(0) += 1;
-        }
-    }
-
-    let mut team_count = 0u16;
-    for tr in &snapshot.team_rankings {
-        let Ok(team_idx) = usize::try_from(tr.team) else {
-            continue;
-        };
-        if team_idx >= GAME_SCORE_TEAMS {
-            continue;
-        }
-        let place_tie = i16::from(rank_counts.get(&tr.rank).copied().unwrap_or(0) > 1);
-        packet.teams[team_idx] = GameScoreTeam {
-            place: tr.rank,
-            place_tie,
-            spectators_or_valid: 1,
-            eliminated: u16::from(tr.eliminated),
-            team_score: tr.score,
-        };
-        team_count = team_count.saturating_add(1);
-    }
-    packet.team_count = team_count;
-
     let mut players = Vec::new();
     for pl in &snapshot.players {
         if pl.is_observer {
             continue;
         }
-        let metaserver_id = resolve_player_metaserver_id(pl.sim_index, pl.net_id, &records);
-        let player_id = if metaserver_id > 0 {
-            metaserver_id as u32
-        } else if pl.net_id >= 0 {
-            pl.net_id as u32
-        } else {
-            0
-        };
         players.push(GameScorePlayer {
             team_index: pl.team_index,
-            dropped: u16::from(pl.dropped),
-            player_id,
+            finished: u16::from(!pl.dropped),
+            time_played: snapshot.elapsed_time,
             units_killed: pl.units_killed,
             units_lost: pl.units_lost,
             damage_given: pl.damage_given,
             damage_taken: pl.damage_taken,
-            metaserver_id,
+            metaserver_id: score_metaserver_id(pl.sim_index, pl.net_id, &records),
         });
     }
     packet.player_count = players.len() as u16;
     packet.players = players;
+    let teams = snapshot
+        .team_rankings
+        .iter()
+        .map(|tr| TeamResult {
+            team: tr.team,
+            rank: tr.rank,
+            eliminated: tr.eliminated,
+            captain: tr.captain.and_then(|captain| {
+                let pl = snapshot.players.iter().find(|p| p.sim_index == captain)?;
+                Some(score_metaserver_id(pl.sim_index, pl.net_id, &records))
+            }),
+        })
+        .collect();
+    packet.set_teams(teams);
+    if snapshot.coop_lost {
+        packet.set_coop_loss();
+    }
     packet
 }
 
@@ -330,6 +316,8 @@ impl MetaserverRecordingStream {
 
 #[cfg(test)]
 mod tests {
+    use mandrake_net::metaserver::wire::game_ended;
+
     use super::*;
 
     fn new_game_with_players(time_limit: i32, players: &[PlayerData]) -> NewGameData {
@@ -425,21 +413,21 @@ mod tests {
 
         let snapshot = GameScoreSnapshot {
             game_type: 2,
-            game_options: mandrake_common::game_options::COOPERATIVE | 0x0010,
+            coop_lost: false,
             elapsed_time: 1234,
             has_statistics: true,
             team_rankings: vec![
                 ScoreTeamRankingSnapshot {
                     team: 0,
                     rank: 1,
-                    score: 10,
                     eliminated: false,
+                    captain: Some(0),
                 },
                 ScoreTeamRankingSnapshot {
                     team: 1,
                     rank: 1,
-                    score: 10,
                     eliminated: true,
+                    captain: Some(1),
                 },
             ],
             players,
@@ -448,23 +436,24 @@ mod tests {
         let score = build_game_score_packet(77, &snapshot, Some(&game), 555);
         assert_eq!(score.game_id, 77);
         assert_eq!(score.game_type, 2);
-        assert_eq!(score.coop_flag, 1);
+        assert_eq!(score.ended_code, game_ended::NORMALLY);
         assert_eq!(score.time_limit, 18_000);
         assert_eq!(score.elapsed_time, 1234);
         assert_eq!(score.host_player_id, 555);
         assert_eq!(score.team_count, 2);
-        assert_eq!(score.teams[0].place, 1);
-        assert_eq!(score.teams[0].place_tie, 1);
+        assert_eq!(score.teams[0].place, 0);
+        assert_eq!(score.teams[0].captain_index, 0);
+        assert!(score.is_tied(0));
         assert_eq!(score.teams[0].eliminated, 0);
-        assert_eq!(score.teams[1].place_tie, 1);
+        assert_eq!(score.teams[1].place, 0);
+        assert_eq!(score.teams[1].captain_index, 1);
         assert_eq!(score.teams[1].eliminated, 1);
         assert_eq!(score.player_count, 2);
-        assert_eq!(score.players[0].player_id, 1001);
+        assert_eq!(score.players[0].finished, 1);
         assert_eq!(score.players[0].metaserver_id, 1001);
         assert_eq!(score.players[0].units_killed, 5);
-        assert_eq!(score.players[1].player_id, 2);
-        assert_eq!(score.players[1].metaserver_id, 0);
-        assert_eq!(score.players[1].dropped, 1);
+        assert_eq!(score.players[1].metaserver_id, NO_METASERVER_ID);
+        assert_eq!(score.players[1].finished, 0);
     }
 
     #[test]
