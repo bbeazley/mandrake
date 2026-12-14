@@ -8,6 +8,60 @@ use crate::theme::LauncherTheme;
 use crate::toml_patch::{Value, remove_file_keys, set_file_values};
 use crate::user_dirs::LAUNCHER_STATE_NAME;
 
+pub const LAUNCHER_SCALE_MIN_PCT: u16 = 75;
+pub const LAUNCHER_SCALE_MAX_PCT: u16 = 200;
+pub const LAUNCHER_SCALE_DEFAULT_PCT: u16 = 100;
+pub const LAUNCHER_SCALE_STEP_PCT: u16 = 10;
+pub const LAUNCHER_SCALE_PRESETS_PCT: [u16; 6] = [75, 100, 125, 150, 175, 200];
+
+pub fn clamp_launcher_scale_pct(pct: u16) -> u16 {
+    pct.clamp(LAUNCHER_SCALE_MIN_PCT, LAUNCHER_SCALE_MAX_PCT)
+}
+
+pub fn step_launcher_scale_pct(current: u16, delta: i16) -> u16 {
+    let next = i32::from(current) + i32::from(delta);
+    next.clamp(
+        i32::from(LAUNCHER_SCALE_MIN_PCT),
+        i32::from(LAUNCHER_SCALE_MAX_PCT),
+    ) as u16
+}
+
+fn parse_launcher_scale_float(f: f64) -> Option<u16> {
+    if !f.is_finite() {
+        return None;
+    }
+    let min_factor = f64::from(LAUNCHER_SCALE_MIN_PCT) / 100.0;
+    let max_factor = f64::from(LAUNCHER_SCALE_MAX_PCT) / 100.0;
+    if (min_factor..=max_factor).contains(&f) {
+        Some(clamp_launcher_scale_pct((f * 100.0).round() as u16))
+    } else {
+        None
+    }
+}
+
+pub fn parse_launcher_scale_str(raw: &str) -> Option<u16> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(pct_str) = s.strip_suffix('%') {
+        let f = pct_str.trim().parse::<f64>().ok()?;
+        if f.is_finite()
+            && (f64::from(LAUNCHER_SCALE_MIN_PCT)..=f64::from(LAUNCHER_SCALE_MAX_PCT)).contains(&f)
+        {
+            return Some(clamp_launcher_scale_pct(f.round() as u16));
+        }
+        return None;
+    }
+    if let Ok(i) = s.parse::<i64>() {
+        return (i64::from(LAUNCHER_SCALE_MIN_PCT)..=i64::from(LAUNCHER_SCALE_MAX_PCT))
+            .contains(&i)
+            .then_some(i as u16);
+    }
+    let f = s.parse::<f64>().ok()?;
+    parse_launcher_scale_float(f)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LauncherState {
     pub game: Game,
@@ -17,6 +71,7 @@ pub struct LauncherState {
     pub myth3_preset: Option<PresetId>,
     pub extra_args: String,
     pub theme: LauncherTheme,
+    pub ui_scale_pct: u16,
     pub report_url: Option<String>,
     pub check_updates_on_startup: bool,
     pub dismissed_update_tag: Option<String>,
@@ -32,6 +87,7 @@ impl Default for LauncherState {
             myth3_preset: None,
             extra_args: String::new(),
             theme: LauncherTheme::default(),
+            ui_scale_pct: LAUNCHER_SCALE_DEFAULT_PCT,
             report_url: None,
             check_updates_on_startup: true,
             dismissed_update_tag: None,
@@ -85,6 +141,20 @@ impl LauncherState {
             && let Some(theme) = LauncherTheme::parse(theme_str)
         {
             state.theme = theme;
+        }
+        if let Some(item) = table.get("ui_scale") {
+            let parsed = item
+                .as_integer()
+                .and_then(|i| {
+                    (i64::from(LAUNCHER_SCALE_MIN_PCT)..=i64::from(LAUNCHER_SCALE_MAX_PCT))
+                        .contains(&i)
+                        .then_some(i as u16)
+                })
+                .or_else(|| item.as_float().and_then(parse_launcher_scale_float))
+                .or_else(|| item.as_str().and_then(parse_launcher_scale_str));
+            if let Some(pct) = parsed {
+                state.ui_scale_pct = pct;
+            }
         }
         if let Some(url) = table.get("report_url").and_then(|i| i.as_str()) {
             let trimmed = url.trim();
@@ -179,6 +249,10 @@ impl LauncherState {
             ("preset", Value::from(preset_key)),
             ("extra_args", Value::from(self.extra_args.as_str())),
             ("theme", Value::from(self.theme.config_value())),
+            (
+                "ui_scale",
+                Value::from(i64::from(clamp_launcher_scale_pct(self.ui_scale_pct))),
+            ),
             (
                 "check_updates_on_startup",
                 Value::from(self.check_updates_on_startup),

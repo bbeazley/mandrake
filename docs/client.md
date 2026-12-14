@@ -283,6 +283,13 @@ The wire protocol is in [networking.md](networking.md).
 The companion `eframe`/`egui` binary `crates/mandrake-launcher` configures and launches `mandrake`
 without modifying the original game's files:
 
+- **Appearance & UI scaling (`launcher_state.rs`, `theme.rs`, `app/chrome.rs`,
+  `app/advanced_tabs.rs`):** persists launcher theme (`[launcher] theme` = `system` / `light` /
+  `dark`, CLI `--theme`) and UI scale (`[launcher] ui_scale` = `75..=200` percent, default `100`,
+  CLI `--scale PCT` accepting `75%`–`200%` or `0.75`–`2.0` and forwarded across self-update
+  relaunches) in `launcher.toml`. Adjustable from the header controls, the Advanced tab's
+  Launcher Appearance section, or `Ctrl`+`+`/`=` / `Ctrl`+`-` / `Ctrl`+`0` (suspended during
+  Controls key capture).
 - **Self-updater (`updater.rs`):** checks GitHub Releases on startup (`fetch_latest_release`,
   `parse_github_release`) with a dismissible update banner and modal, verifies downloads against
   `SHA256SUMS.txt` (`lookup_sha256sum`, `verify_sha256_digest`), installs platform archives in place

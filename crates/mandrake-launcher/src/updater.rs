@@ -1949,7 +1949,7 @@ pub fn forwarded_relaunch_args(raw_args: impl IntoIterator<Item = String>) -> Ve
     let mut iter = raw_args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--config-dir" | "--theme" => {
+            "--config-dir" | "--theme" | "--scale" => {
                 if let Some(val) = iter.next() {
                     out.push(arg);
                     out.push(val);
@@ -2704,12 +2704,21 @@ not-a-valid-hash  ignored.bin
             "/tmp/shots".to_owned(),
             "--theme".to_owned(),
             "dark".to_owned(),
+            "--scale".to_owned(),
+            "150".to_owned(),
             "--report-crash".to_owned(),
             "/tmp/crash.json".to_owned(),
         ];
         assert_eq!(
             forwarded_relaunch_args(args),
-            vec!["--config-dir", "/tmp/cfg", "--theme", "dark"]
+            vec![
+                "--config-dir",
+                "/tmp/cfg",
+                "--theme",
+                "dark",
+                "--scale",
+                "150"
+            ]
         );
     }
 

@@ -31,6 +31,41 @@ impl LauncherApp {
         self.save_launcher_state();
     }
 
+    pub(super) fn select_scale(&mut self, ctx: &egui::Context, pct: u16) {
+        let clamped = clamp_launcher_scale_pct(pct);
+        self.active_scale_pct = clamped;
+        self.state.ui_scale_pct = clamped;
+        self.apply_active_scale(ctx);
+        self.save_launcher_state();
+    }
+
+    pub(super) fn step_scale(&mut self, ctx: &egui::Context, delta: i16) {
+        let next = step_launcher_scale_pct(self.active_scale_pct, delta);
+        if next != self.active_scale_pct || self.state.ui_scale_pct != next {
+            self.select_scale(ctx, next);
+        }
+    }
+
+    pub(super) fn handle_scale_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.key_capture.is_some() {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_RESET)) {
+            self.select_scale(ctx, LAUNCHER_SCALE_DEFAULT_PCT);
+            return;
+        }
+        let zoom_in = ctx.input_mut(|i| {
+            i.consume_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_IN)
+                || i.consume_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_IN_SECONDARY)
+        });
+        if zoom_in {
+            self.step_scale(ctx, LAUNCHER_SCALE_STEP_PCT as i16);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_OUT)) {
+            self.step_scale(ctx, -(LAUNCHER_SCALE_STEP_PCT as i16));
+        }
+    }
+
     pub(super) fn resolved_default_preset(&self, game: Game) -> PresetId {
         let candidate = self.state.default_preset_for(game);
         if self.store.exists(&candidate) {

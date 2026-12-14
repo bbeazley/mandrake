@@ -23,6 +23,7 @@ pub mod zip_extract;
 use std::path::PathBuf;
 
 use crate::app::LauncherApp;
+use crate::launcher_state::{LauncherState, clamp_launcher_scale_pct, parse_launcher_scale_str};
 use crate::theme::LauncherTheme;
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -46,7 +47,17 @@ pub struct LauncherCli {
     pub config_dir: Option<PathBuf>,
     pub capture_tabs_dir: Option<PathBuf>,
     pub theme: Option<LauncherTheme>,
+    pub scale_pct: Option<u16>,
     pub report_crash: Option<PathBuf>,
+}
+
+pub fn initial_viewport_size(scale_pct: u16) -> [f32; 2] {
+    let s = f32::from(clamp_launcher_scale_pct(scale_pct)) / 100.0;
+    if s > 1.0 {
+        [(980.0 * s).min(1440.0), (720.0 * s).min(960.0)]
+    } else {
+        [980.0, 720.0]
+    }
 }
 
 pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<LauncherCli, String> {
@@ -74,6 +85,14 @@ pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<LauncherCli, 
                     format!("Invalid --theme value `{val}` (expected system, light, or dark)")
                 })?);
             }
+            "--scale" => {
+                let val = iter.next().ok_or_else(|| {
+                    "--scale requires a scale percentage (75%–200%) or factor (0.75–2.0)".to_owned()
+                })?;
+                cli.scale_pct = Some(parse_launcher_scale_str(&val).ok_or_else(|| {
+                    format!("Invalid --scale value `{val}` (expected 75%–200% or 0.75–2.0)")
+                })?);
+            }
             "--report-crash" => {
                 let val = iter
                     .next()
@@ -82,7 +101,7 @@ pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<LauncherCli, 
             }
             "-h" | "--help" => {
                 return Err(
-                    "Usage: mandrake-launcher [--config-dir DIR] [--capture-tabs DIR] [--theme system|light|dark] [--report-crash PATH]"
+                    "Usage: mandrake-launcher [--config-dir DIR] [--capture-tabs DIR] [--theme system|light|dark] [--scale PCT] [--report-crash PATH]"
                         .to_owned(),
                 );
             }
@@ -102,16 +121,21 @@ pub fn run() -> Result<(), String> {
         .or_else(user_dirs::resolve_config_dir)
         .ok_or_else(|| "Cannot determine configuration directory".to_owned())?;
 
+    let initial_scale_pct = clamp_launcher_scale_pct(
+        cli.scale_pct
+            .unwrap_or_else(|| LauncherState::load(&config_dir).ui_scale_pct),
+    );
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Mandrake Launcher")
-            .with_inner_size([980.0, 720.0])
-            .with_min_inner_size([780.0, 560.0]),
+            .with_inner_size(initial_viewport_size(initial_scale_pct))
+            .with_min_inner_size([640.0, 480.0]),
         ..Default::default()
     };
 
     let capture_dir = cli.capture_tabs_dir;
     let theme_override = cli.theme;
+    let scale_override = cli.scale_pct;
     let report_crash = cli.report_crash;
     eframe::run_native(
         "Mandrake Launcher",
@@ -119,8 +143,9 @@ pub fn run() -> Result<(), String> {
         Box::new(move |cc| {
             LauncherApp::configure_style(&cc.egui_ctx);
             let is_capture = capture_dir.is_some();
-            let mut app = LauncherApp::new(config_dir, capture_dir, theme_override);
+            let mut app = LauncherApp::new(config_dir, capture_dir, theme_override, scale_override);
             app.apply_active_theme(&cc.egui_ctx);
+            app.apply_active_scale(&cc.egui_ctx);
             if let Some(pending_path) = report_crash {
                 app.open_pending_crash_report(&pending_path);
             }
