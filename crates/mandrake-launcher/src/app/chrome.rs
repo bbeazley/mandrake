@@ -1,126 +1,286 @@
 use super::*;
 
 impl LauncherApp {
-    pub(super) fn render_header(&mut self, ui: &mut egui::Ui) {
-        let palette = LauncherPalette::for_ui(ui);
-        let compact_header = ui.available_width() < 830.0;
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = if compact_header { 4.0 } else { 5.0 };
-            ui.spacing_mut().button_padding = if compact_header {
-                Vec2::new(6.0, 3.0)
+    fn render_header_title_and_games(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &LauncherPalette,
+        compact: bool,
+    ) {
+        ui.label(
+            RichText::new("Mandrake Launcher")
+                .size(if compact { 17.0 } else { 19.0 })
+                .strong()
+                .color(palette.title_text),
+        );
+        ui.label(
+            RichText::new(format!("v{CURRENT_VERSION}"))
+                .small()
+                .color(palette.muted_text),
+        );
+        ui.add_space(if compact { 3.0 } else { 6.0 });
+        ui.label(
+            RichText::new("Game:")
+                .strong()
+                .color(palette.secondary_text),
+        );
+        for game in ALL_GAMES {
+            let selected = self.state.game == game;
+            let valid = self.folders.validation(game).is_valid();
+            let label = if valid {
+                game_short_label(game).to_owned()
             } else {
-                Vec2::new(7.0, 4.0)
+                format!("{} !", game_short_label(game))
             };
-            ui.label(
-                RichText::new("Mandrake Launcher")
-                    .size(if compact_header { 17.0 } else { 19.0 })
-                    .strong()
-                    .color(palette.title_text),
-            );
-            ui.label(
-                RichText::new(format!("v{CURRENT_VERSION}"))
-                    .small()
-                    .color(palette.muted_text),
-            );
-            ui.add_space(if compact_header { 3.0 } else { 6.0 });
-            ui.label(
-                RichText::new("Game:")
-                    .strong()
-                    .color(palette.secondary_text),
-            );
-            for game in ALL_GAMES {
-                let selected = self.state.game == game;
-                let valid = self.folders.validation(game).is_valid();
-                let label = if valid {
-                    game_short_label(game).to_owned()
-                } else {
-                    format!("{} !", game_short_label(game))
-                };
-                let resp = ui.selectable_label(selected, label);
-                if !valid {
-                    resp.clone()
-                        .on_hover_text("Data folder not configured or invalid");
-                }
-                if resp.clicked() && !selected {
-                    self.select_game(game);
+            let resp = ui.selectable_label(selected, label);
+            if !valid {
+                resp.clone()
+                    .on_hover_text("Data folder not configured or invalid");
+            }
+            if resp.clicked() && !selected {
+                self.select_game(game);
+            }
+        }
+    }
+
+    fn render_header_theme_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &LauncherPalette,
+        show_label: bool,
+        rtl: bool,
+    ) {
+        let mut picked_theme = None;
+        if rtl {
+            for theme in LauncherTheme::ALL.into_iter().rev() {
+                let selected = self.active_theme == theme;
+                if ui
+                    .selectable_label(selected, RichText::new(theme.label()).small())
+                    .clicked()
+                    && (!selected || self.state.theme != theme)
+                {
+                    picked_theme = Some(theme);
                 }
             }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
-                let mut picked_theme = None;
-                for theme in LauncherTheme::ALL.into_iter().rev() {
-                    let selected = self.active_theme == theme;
-                    if ui
-                        .selectable_label(selected, RichText::new(theme.label()).small())
-                        .clicked()
-                        && (!selected || self.state.theme != theme)
-                    {
-                        picked_theme = Some(theme);
-                    }
+            if show_label {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Theme:")
+                        .small()
+                        .strong()
+                        .color(palette.secondary_text),
+                );
+            }
+        } else {
+            if show_label {
+                ui.label(
+                    RichText::new("Theme:")
+                        .small()
+                        .strong()
+                        .color(palette.secondary_text),
+                );
+            }
+            for theme in LauncherTheme::ALL {
+                let selected = self.active_theme == theme;
+                if ui
+                    .selectable_label(selected, RichText::new(theme.label()).small())
+                    .clicked()
+                    && (!selected || self.state.theme != theme)
+                {
+                    picked_theme = Some(theme);
                 }
-                if !compact_header {
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("Theme:")
+            }
+        }
+        if let Some(theme) = picked_theme {
+            let ctx = ui.ctx().clone();
+            self.select_theme(&ctx, theme);
+        }
+    }
+
+    fn render_header_scale_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &LauncherPalette,
+        show_label: bool,
+        rtl: bool,
+    ) {
+        let ctx = ui.ctx().clone();
+        let can_zoom_out = self.active_scale_pct > LAUNCHER_SCALE_MIN_PCT;
+        let can_zoom_in = self.active_scale_pct < LAUNCHER_SCALE_MAX_PCT;
+        let is_default = self.active_scale_pct == LAUNCHER_SCALE_DEFAULT_PCT;
+        let readout_tip = if is_default {
+            "Launcher UI scale (Ctrl++ / Ctrl+- / Ctrl+0)"
+        } else {
+            "Reset launcher UI scale to 100% (Ctrl+0). Use Ctrl++ / Ctrl+- to zoom."
+        };
+        let mut step_delta: Option<i16> = None;
+        let mut reset = false;
+
+        let draw_minus = |ui: &mut egui::Ui, delta: &mut Option<i16>| {
+            if ui
+                .add_enabled(
+                    can_zoom_out,
+                    egui::Button::new(RichText::new("-").small().strong())
+                        .min_size(Vec2::new(20.0, 0.0)),
+                )
+                .on_hover_text("Zoom out (Ctrl+-)")
+                .clicked()
+            {
+                *delta = Some(-(LAUNCHER_SCALE_STEP_PCT as i16));
+            }
+        };
+        let draw_readout = |ui: &mut egui::Ui, reset_flag: &mut bool| {
+            let resp = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("{}%", self.active_scale_pct))
                             .small()
-                            .strong()
-                            .color(palette.secondary_text),
-                    );
-                }
-                if let Some(theme) = picked_theme {
-                    let ctx = ui.ctx().clone();
-                    self.select_theme(&ctx, theme);
-                }
+                            .monospace(),
+                    )
+                    .min_size(Vec2::new(38.0, 0.0)),
+                )
+                .on_hover_text(readout_tip);
+            if resp.clicked() && !is_default {
+                *reset_flag = true;
+            }
+        };
+        let draw_plus = |ui: &mut egui::Ui, delta: &mut Option<i16>| {
+            if ui
+                .add_enabled(
+                    can_zoom_in,
+                    egui::Button::new(RichText::new("+").small().strong())
+                        .min_size(Vec2::new(20.0, 0.0)),
+                )
+                .on_hover_text("Zoom in (Ctrl++ / Ctrl+=)")
+                .clicked()
+            {
+                *delta = Some(LAUNCHER_SCALE_STEP_PCT as i16);
+            }
+        };
 
+        if rtl {
+            draw_plus(ui, &mut step_delta);
+            draw_readout(ui, &mut reset);
+            draw_minus(ui, &mut step_delta);
+            if show_label {
                 ui.add_space(2.0);
-                ui.separator();
-                ui.add_space(2.0);
-                let update_phase = self.update_modal.as_ref().map(|m| &m.phase);
-                let update_resp = if matches!(update_phase, Some(UpdatePhase::Installed { .. })) {
-                    ui.add(
-                        egui::Button::new(
-                            RichText::new("Restart...")
-                                .small()
-                                .strong()
-                                .color(palette.play_enabled_text),
-                        )
-                        .fill(palette.play_enabled_bg)
-                        .corner_radius(CornerRadius::same(10)),
-                    )
-                    .on_hover_text("Update installed — click to restart Mandrake Launcher")
-                } else if update_phase.is_some_and(UpdatePhase::is_in_flight_install) {
-                    ui.button(RichText::new("Updating...").small())
-                        .on_hover_text("Mandrake update is in progress")
-                } else if let Some(avail) = self.available_update.as_ref().filter(|o| o.is_newer) {
-                    let tip = format!(
-                        "Mandrake {} is available (installed: v{CURRENT_VERSION}). Click to view release notes and update.",
-                        avail.release.tag_name
-                    );
-                    ui.add(
-                        egui::Button::new(
-                            RichText::new(format!("Update {}", avail.release.tag_name))
-                                .small()
-                                .strong()
-                                .color(palette.selected_badge_text),
-                        )
-                        .fill(palette.selected_badge_bg)
-                        .stroke(Stroke::new(1.0, palette.selected_badge_border))
-                        .corner_radius(CornerRadius::same(10)),
-                    )
-                    .on_hover_text(tip)
-                } else {
-                    ui.button(RichText::new("Update").small())
-                        .on_hover_text("Check GitHub Releases for Mandrake updates")
-                };
-                if update_resp.clicked() {
-                    let ctx = ui.ctx().clone();
-                    self.open_update_modal(Some(&ctx));
-                }
+                ui.label(
+                    RichText::new("Scale:")
+                        .small()
+                        .strong()
+                        .color(palette.secondary_text),
+                );
+            }
+        } else {
+            if show_label {
+                ui.label(
+                    RichText::new("Scale:")
+                        .small()
+                        .strong()
+                        .color(palette.secondary_text),
+                );
+            }
+            draw_minus(ui, &mut step_delta);
+            draw_readout(ui, &mut reset);
+            draw_plus(ui, &mut step_delta);
+        }
+
+        if reset {
+            self.select_scale(&ctx, LAUNCHER_SCALE_DEFAULT_PCT);
+        } else if let Some(delta) = step_delta {
+            self.step_scale(&ctx, delta);
+        }
+    }
+
+    fn render_header_update_button(&mut self, ui: &mut egui::Ui, palette: &LauncherPalette) {
+        let update_phase = self.update_modal.as_ref().map(|m| &m.phase);
+        let update_resp = if matches!(update_phase, Some(UpdatePhase::Installed { .. })) {
+            ui.add(
+                egui::Button::new(
+                    RichText::new("Restart...")
+                        .small()
+                        .strong()
+                        .color(palette.play_enabled_text),
+                )
+                .fill(palette.play_enabled_bg)
+                .corner_radius(CornerRadius::same(10)),
+            )
+            .on_hover_text("Update installed — click to restart Mandrake Launcher")
+        } else if update_phase.is_some_and(UpdatePhase::is_in_flight_install) {
+            ui.button(RichText::new("Updating...").small())
+                .on_hover_text("Mandrake update is in progress")
+        } else if let Some(avail) = self.available_update.as_ref().filter(|o| o.is_newer) {
+            let tip = format!(
+                "Mandrake {} is available (installed: v{CURRENT_VERSION}). Click to view release notes and update.",
+                avail.release.tag_name
+            );
+            ui.add(
+                egui::Button::new(
+                    RichText::new(format!("Update {}", avail.release.tag_name))
+                        .small()
+                        .strong()
+                        .color(palette.selected_badge_text),
+                )
+                .fill(palette.selected_badge_bg)
+                .stroke(Stroke::new(1.0, palette.selected_badge_border))
+                .corner_radius(CornerRadius::same(10)),
+            )
+            .on_hover_text(tip)
+        } else {
+            ui.button(RichText::new("Update").small())
+                .on_hover_text("Check GitHub Releases for Mandrake updates")
+        };
+        if update_resp.clicked() {
+            let ctx = ui.ctx().clone();
+            self.open_update_modal(Some(&ctx));
+        }
+    }
+
+    pub(super) fn render_header(&mut self, ui: &mut egui::Ui) {
+        let palette = LauncherPalette::for_ui(ui);
+        let available_w = ui.available_width();
+        let stacked_header = available_w < 890.0;
+        let show_prefix_labels = stacked_header || available_w >= 910.0;
+        ui.add_space(4.0);
+        if stacked_header {
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
+                ui.horizontal_wrapped(|ui| {
+                    self.render_header_title_and_games(ui, &palette, true);
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    self.render_header_update_button(ui, &palette);
+                    ui.separator();
+                    self.render_header_scale_controls(ui, &palette, true, false);
+                    ui.separator();
+                    self.render_header_theme_controls(ui, &palette, true, false);
+                });
             });
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().button_padding = Vec2::new(7.0, 4.0);
+                self.render_header_title_and_games(ui, &palette, false);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().button_padding = Vec2::new(6.0, 3.0);
+                    self.render_header_theme_controls(ui, &palette, show_prefix_labels, true);
+
+                    ui.add_space(2.0);
+                    ui.separator();
+                    ui.add_space(2.0);
+                    self.render_header_scale_controls(ui, &palette, show_prefix_labels, true);
+
+                    ui.add_space(2.0);
+                    ui.separator();
+                    ui.add_space(2.0);
+                    self.render_header_update_button(ui, &palette);
+                });
+            });
+        }
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -245,9 +405,9 @@ impl LauncherApp {
         ui.add_space(4.0);
         ui.separator();
         ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
             ui.spacing_mut().button_padding = Vec2::new(8.0, 5.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for tab in LauncherTab::ALL {
                     let selected = self.active_tab == tab;
                     let mut label = tab.label().to_owned();

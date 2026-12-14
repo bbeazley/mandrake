@@ -435,6 +435,100 @@ impl LauncherApp {
         ui.add_space(12.0);
         Self::section_frame(
             ui,
+            "Launcher Appearance",
+            Some(
+                "Stored in launcher.toml. Zoom with Ctrl++ / Ctrl+=, Ctrl+-, and Ctrl+0 to reset.",
+            ),
+            |ui| {
+                egui::Grid::new("launcher_appearance_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 10.0])
+                    .min_col_width(130.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Launcher Theme:")
+                                .strong()
+                                .color(palette.heading_text),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            let mut picked_theme = None;
+                            for theme in LauncherTheme::ALL {
+                                let selected = self.active_theme == theme;
+                                if ui.selectable_label(selected, theme.label()).clicked()
+                                    && (!selected || self.state.theme != theme)
+                                {
+                                    picked_theme = Some(theme);
+                                }
+                            }
+                            if let Some(theme) = picked_theme {
+                                let ctx = ui.ctx().clone();
+                                self.select_theme(&ctx, theme);
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(
+                            RichText::new("Launcher Scale:")
+                                .strong()
+                                .color(palette.heading_text),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            let ctx = ui.ctx().clone();
+                            if ui
+                                .add_enabled(
+                                    self.active_scale_pct > LAUNCHER_SCALE_MIN_PCT,
+                                    egui::Button::new("-").min_size(Vec2::new(26.0, 24.0)),
+                                )
+                                .on_hover_text("Decrease launcher UI scale (Ctrl+-)")
+                                .clicked()
+                            {
+                                self.step_scale(&ctx, -(LAUNCHER_SCALE_STEP_PCT as i16));
+                            }
+                            ui.label(
+                                RichText::new(format!("{}%", self.active_scale_pct))
+                                    .monospace()
+                                    .strong()
+                                    .color(palette.heading_text),
+                            );
+                            if ui
+                                .add_enabled(
+                                    self.active_scale_pct < LAUNCHER_SCALE_MAX_PCT,
+                                    egui::Button::new("+").min_size(Vec2::new(26.0, 24.0)),
+                                )
+                                .on_hover_text("Increase launcher UI scale (Ctrl++ / Ctrl+=)")
+                                .clicked()
+                            {
+                                self.step_scale(&ctx, LAUNCHER_SCALE_STEP_PCT as i16);
+                            }
+                            ui.separator();
+                            for pct in LAUNCHER_SCALE_PRESETS_PCT {
+                                let selected = self.active_scale_pct == pct;
+                                if ui.selectable_label(selected, format!("{pct}%")).clicked()
+                                    && (!selected || self.state.ui_scale_pct != pct)
+                                {
+                                    self.select_scale(&ctx, pct);
+                                }
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.active_scale_pct != LAUNCHER_SCALE_DEFAULT_PCT
+                                        || self.state.ui_scale_pct != LAUNCHER_SCALE_DEFAULT_PCT,
+                                    egui::Button::new("Reset"),
+                                )
+                                .on_hover_text("Reset launcher UI scale to 100% (Ctrl+0)")
+                                .clicked()
+                            {
+                                self.select_scale(&ctx, LAUNCHER_SCALE_DEFAULT_PCT);
+                            }
+                        });
+                        ui.end_row();
+                    });
+            },
+        );
+
+        ui.add_space(12.0);
+        Self::section_frame(
+            ui,
             "Updates",
             Some("Check GitHub Releases silently in the background when the launcher opens."),
             |ui| {

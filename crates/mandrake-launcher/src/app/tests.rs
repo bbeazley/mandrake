@@ -42,7 +42,7 @@ fn cli_theme_override_applies_without_clobbering_saved_preference() {
     let ctx = egui::Context::default();
     LauncherApp::configure_style(&ctx);
 
-    let mut app = LauncherApp::new(dir.clone(), None, Some(LauncherTheme::Light));
+    let mut app = LauncherApp::new(dir.clone(), None, Some(LauncherTheme::Light), None);
     app.apply_active_theme(&ctx);
     assert_eq!(app.active_theme, LauncherTheme::Light);
     assert_eq!(app.state.theme, LauncherTheme::Dark);
@@ -79,7 +79,7 @@ fn launch_preview_reflects_saved_plugin_profiles_for_each_game() {
     cfg.active_myth3_mut().local_overrides = true;
     cfg.save_to_config_dir(&dir).expect("save plugins.toml");
 
-    let mut app = LauncherApp::new(dir.clone(), None, None);
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
 
     app.state.game = Game::Myth2;
     let m2_preview = app.launch_preview_result().expect("m2 preview");
@@ -133,7 +133,7 @@ fn can_play_blocks_only_tfl_while_tfl_sprite_cache_job_is_active() {
     std::fs::create_dir_all(m3_dir.join("tags")).expect("create m3 tags");
     std::fs::write(m3_dir.join("tags/small.tag"), &dng2).expect("write m3 tag");
 
-    let mut app = LauncherApp::new(dir.clone(), None, None);
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
     app.folders
         .set_dir(&dir, Game::Myth2, &m2_dir)
         .expect("set m2 dir");
@@ -170,7 +170,7 @@ fn night_brightness_launcher_controls_step_clamp_reset_and_persist() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
 
-    let mut app = LauncherApp::new(dir.clone(), None, None);
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
     assert_eq!(app.prefs.night_brightness, NIGHT_BRIGHTNESS_DEFAULT);
     assert!(!app.shipped_modified);
 
@@ -255,7 +255,7 @@ fn update_modal_state_transitions_and_play_and_running_guards() {
     std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
     std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
 
-    let mut app = LauncherApp::new(dir.clone(), None, None);
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
     app.folders
         .set_dir(&dir, Game::Myth2, &m2_dir)
         .expect("set m2 dir");
@@ -438,7 +438,7 @@ fn update_modal_renders_all_phases_in_dark_and_light_themes() {
     for theme in [LauncherTheme::Dark, LauncherTheme::Light] {
         let ctx = egui::Context::default();
         LauncherApp::configure_style(&ctx);
-        let mut app = LauncherApp::new(dir.clone(), None, Some(theme));
+        let mut app = LauncherApp::new(dir.clone(), None, Some(theme), None);
         app.apply_active_theme(&ctx);
 
         for phase in &phases {
@@ -495,7 +495,7 @@ fn silent_update_check_populates_clears_and_ignores_errors_silently() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
 
-    let mut app = LauncherApp::new(dir.clone(), None, None);
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
     assert!(app.update_rx.is_none());
     assert!(app.update_modal.is_none());
     assert!(app.available_update.is_none());
@@ -570,7 +570,7 @@ fn clicking_update_upgrades_inflight_silent_check_and_reuses_cached_available_ou
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
 
-    let mut app = LauncherApp::new(dir.clone(), None, None);
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
     let release = sample_release_with_tag("v0.2.0");
     let loc = InstallLocation {
         install_root: dir.join("install"),
@@ -661,7 +661,7 @@ fn dismissing_update_banner_persists_tag_keeps_header_available_and_reappears_fo
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
 
-    let mut app = LauncherApp::new(dir.clone(), None, None);
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
     let loc = InstallLocation {
         install_root: dir.join("install"),
         launcher_exe: dir.join("install/mandrake-launcher"),
@@ -695,7 +695,7 @@ fn dismissing_update_banner_persists_tag_keeps_header_available_and_reappears_fo
         Some("v0.2.0")
     );
 
-    let mut reloaded_app = LauncherApp::new(dir.clone(), None, None);
+    let mut reloaded_app = LauncherApp::new(dir.clone(), None, None, None);
     reloaded_app.apply_update_event(UpdateWorkerEvent::CheckCompleted(Ok(Box::new(
         UpdateCheckOutcome {
             release: sample_release_with_tag("v0.2.0"),
@@ -742,7 +742,7 @@ fn update_banner_and_accented_header_button_render_in_dark_and_light_and_min_wid
     for theme in [LauncherTheme::Dark, LauncherTheme::Light] {
         let ctx = egui::Context::default();
         LauncherApp::configure_style(&ctx);
-        let mut app = LauncherApp::new(dir.clone(), None, Some(theme));
+        let mut app = LauncherApp::new(dir.clone(), None, Some(theme), None);
         app.apply_active_theme(&ctx);
 
         app.available_update = Some(UpdateCheckOutcome {
@@ -838,7 +838,7 @@ fn update_check_skips_write_check_when_up_to_date_and_rechecks_err_on_reopen_and
     assert!(checked);
     assert!(matches!(newer.install_check, Some(Err(_))));
 
-    let mut app = LauncherApp::new(dir.clone(), None, None);
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
     let mut no_sums_release = sample_release_with_tag("v0.3.0");
     no_sums_release.checksums_asset = None;
     let loc = InstallLocation {
@@ -1015,7 +1015,7 @@ fn import_myth2_controls_auto_detects_preselects_active_imports_persists_and_pre
     std::fs::write(&input_path, build_synthetic_myth2_input_prefs(2))
         .expect("write synthetic preferences/input");
 
-    let mut app = LauncherApp::new(dir.clone(), None, None);
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
     app.folders
         .set_dir(&dir, Game::Myth2, &m2_dir)
         .expect("set m2 dir");
@@ -1268,7 +1268,7 @@ host_override = \"initial-m3.example:6321\"
     )
     .expect("write initial net_profile.toml");
 
-    let mut app = LauncherApp::new(dir.clone(), None, None);
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
     assert_eq!(app.metaserver_host_myth2_input, "initial.example:6321");
     assert_eq!(app.metaserver_host_tfl_input, "");
     assert_eq!(app.metaserver_host_m3_input, "initial-m3.example:6321");
@@ -1382,7 +1382,7 @@ fn metaserver_host_override_surfaces_disk_write_errors() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join(NET_PROFILE_NAME)).expect("create blocking dir");
 
-    let mut app = LauncherApp::new(dir.clone(), None, None);
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
     app.metaserver_host_myth2_input = "myserver.local:6321".to_owned();
     app.on_metaserver_host_edited(Game::Myth2);
     assert!(
@@ -1401,6 +1401,194 @@ fn metaserver_host_override_surfaces_disk_write_errors() {
             .is_some_and(|msg| msg.contains(NET_PROFILE_NAME))
     );
     assert_eq!(app.metaserver_host_saved.m3, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_scale_override_applies_without_clobbering_saved_preference() {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-scale-override-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let saved = LauncherState {
+        ui_scale_pct: 125,
+        ..LauncherState::default()
+    };
+    saved.save(&dir).expect("save 125% scale");
+
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+    assert!(!ctx.options(|o| o.zoom_with_keyboard));
+
+    let mut app = LauncherApp::new(dir.clone(), None, None, Some(150));
+    app.apply_active_scale(&ctx);
+    let mut output = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+    output.textures_delta.clear();
+    assert_eq!(app.active_scale_pct, 150);
+    assert_eq!(app.state.ui_scale_pct, 125);
+    assert!((ctx.zoom_factor() - 1.5).abs() < 1e-5);
+
+    app.save_launcher_state();
+    assert_eq!(LauncherState::load(&dir).ui_scale_pct, 125);
+
+    app.select_scale(&ctx, 175);
+    let mut output = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+    output.textures_delta.clear();
+    assert_eq!(app.active_scale_pct, 175);
+    assert_eq!(app.state.ui_scale_pct, 175);
+    assert!((ctx.zoom_factor() - 1.75).abs() < 1e-5);
+    assert_eq!(LauncherState::load(&dir).ui_scale_pct, 175);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn keyboard_scale_shortcuts_step_clamp_reset_persist_and_respect_key_capture() {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-scale-shortcuts-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+
+    let mut app = LauncherApp::new(dir.clone(), None, None, None);
+    app.apply_active_scale(&ctx);
+
+    let send_shortcut = |ctx: &egui::Context, app: &mut LauncherApp, key: egui::Key| {
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            app.handle_scale_shortcuts(ui.ctx());
+        });
+        output.textures_delta.clear();
+    };
+
+    send_shortcut(&ctx, &mut app, egui::Key::Equals);
+    assert_eq!(app.active_scale_pct, 110);
+    assert_eq!(LauncherState::load(&dir).ui_scale_pct, 110);
+
+    send_shortcut(&ctx, &mut app, egui::Key::Plus);
+    assert_eq!(app.active_scale_pct, 120);
+    assert_eq!(LauncherState::load(&dir).ui_scale_pct, 120);
+
+    send_shortcut(&ctx, &mut app, egui::Key::Minus);
+    assert_eq!(app.active_scale_pct, 110);
+    assert_eq!(LauncherState::load(&dir).ui_scale_pct, 110);
+
+    for _ in 0..12 {
+        send_shortcut(&ctx, &mut app, egui::Key::Plus);
+    }
+    assert_eq!(app.active_scale_pct, LAUNCHER_SCALE_MAX_PCT);
+    assert_eq!(
+        LauncherState::load(&dir).ui_scale_pct,
+        LAUNCHER_SCALE_MAX_PCT
+    );
+
+    for _ in 0..20 {
+        send_shortcut(&ctx, &mut app, egui::Key::Minus);
+    }
+    assert_eq!(app.active_scale_pct, LAUNCHER_SCALE_MIN_PCT);
+    assert_eq!(
+        LauncherState::load(&dir).ui_scale_pct,
+        LAUNCHER_SCALE_MIN_PCT
+    );
+
+    send_shortcut(&ctx, &mut app, egui::Key::Num0);
+    assert_eq!(app.active_scale_pct, LAUNCHER_SCALE_DEFAULT_PCT);
+    assert_eq!(
+        LauncherState::load(&dir).ui_scale_pct,
+        LAUNCHER_SCALE_DEFAULT_PCT
+    );
+
+    app.key_capture = Some(KeyCaptureState {
+        profile: ControlsProfile::Myth2,
+        action: ControlAction::ZoomIn,
+        pending_modifier: None,
+    });
+    send_shortcut(&ctx, &mut app, egui::Key::Plus);
+    send_shortcut(&ctx, &mut app, egui::Key::Equals);
+    send_shortcut(&ctx, &mut app, egui::Key::Minus);
+    assert_eq!(app.active_scale_pct, LAUNCHER_SCALE_DEFAULT_PCT);
+    assert_eq!(
+        LauncherState::load(&dir).ui_scale_pct,
+        LAUNCHER_SCALE_DEFAULT_PCT
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn header_and_advanced_appearance_controls_render_across_scales_and_narrow_widths() {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-scale-render-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    for theme in [LauncherTheme::Dark, LauncherTheme::Light] {
+        let ctx = egui::Context::default();
+        LauncherApp::configure_style(&ctx);
+        let mut app = LauncherApp::new(dir.clone(), None, Some(theme), Some(150));
+        app.apply_active_theme(&ctx);
+        app.apply_active_scale(&ctx);
+
+        for width in [980.0_f32, 720.0_f32, 460.0_f32] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(width, 2000.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::Panel::top("scale_test_header").show(ui, |ui| {
+                    app.render_header(ui);
+                });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.render_advanced_tab(ui);
+                });
+            });
+            output.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_shape_texts(&clipped.shape, &mut texts);
+            }
+            for expected in [
+                "Scale:",
+                "Launcher Appearance",
+                "Launcher Theme:",
+                "Launcher Scale:",
+                "75%",
+                "100%",
+                "125%",
+                "150%",
+                "175%",
+                "200%",
+                "Reset",
+            ] {
+                assert!(
+                    texts.iter().any(|t| t.contains(expected)),
+                    "missing `{expected}` at width={width} ({theme:?})"
+                );
+            }
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

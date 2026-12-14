@@ -16,8 +16,11 @@ use mandrake_launcher::controls::{
 };
 use mandrake_launcher::folders::{FolderValidation, GlobalGameFolders};
 use mandrake_launcher::launch::{resolve_mandrake_binary_from, run_mandrake_blocking};
-use mandrake_launcher::launcher_state::LauncherState;
-use mandrake_launcher::parse_cli;
+use mandrake_launcher::launcher_state::{
+    LAUNCHER_SCALE_DEFAULT_PCT, LAUNCHER_SCALE_MAX_PCT, LAUNCHER_SCALE_MIN_PCT,
+    LAUNCHER_SCALE_PRESETS_PCT, LAUNCHER_SCALE_STEP_PCT, LauncherState, clamp_launcher_scale_pct,
+    parse_launcher_scale_str, step_launcher_scale_pct,
+};
 use mandrake_launcher::per_map::{
     AppendBlockResult, MapEntry, PerMapBlockKind, PerMapGame, SHIPPED_DEFAULT_CONF_TOML,
     append_map_block, extract_per_map_toml, generate_map_block, has_map_block, merge_per_map_toml,
@@ -35,6 +38,7 @@ use mandrake_launcher::toml_patch::{
 use mandrake_launcher::user_dirs::{
     APP_DIR, DEFAULT_CONF_NAME, config_base_from, expand_game_folder, os_config_dir,
 };
+use mandrake_launcher::{initial_viewport_size, parse_cli};
 use mandrake_tag::tfl::Game;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -424,6 +428,7 @@ fn launcher_state_and_binary_resolution_and_user_dirs() {
         myth3_preset: None,
         extra_args: "--mesh 03di".to_owned(),
         theme: LauncherTheme::Light,
+        ui_scale_pct: 125,
         report_url: None,
         check_updates_on_startup: true,
         dismissed_update_tag: None,
@@ -1414,6 +1419,143 @@ fn parse_cli_supports_theme_override_and_rejects_invalid_values() {
         ])
         .is_err()
     );
+}
+
+#[test]
+fn launcher_scale_parsing_stepping_clamping_and_state_round_trip() {
+    assert_eq!(LAUNCHER_SCALE_MIN_PCT, 75);
+    assert_eq!(LAUNCHER_SCALE_MAX_PCT, 200);
+    assert_eq!(LAUNCHER_SCALE_DEFAULT_PCT, 100);
+    assert_eq!(LAUNCHER_SCALE_STEP_PCT, 10);
+    assert_eq!(LAUNCHER_SCALE_PRESETS_PCT, [75, 100, 125, 150, 175, 200]);
+
+    assert_eq!(clamp_launcher_scale_pct(50), 75);
+    assert_eq!(clamp_launcher_scale_pct(125), 125);
+    assert_eq!(clamp_launcher_scale_pct(300), 200);
+
+    assert_eq!(step_launcher_scale_pct(100, 10), 110);
+    assert_eq!(step_launcher_scale_pct(100, -10), 90);
+    assert_eq!(step_launcher_scale_pct(195, 10), 200);
+    assert_eq!(step_launcher_scale_pct(80, -10), 75);
+    assert_eq!(step_launcher_scale_pct(75, -10), 75);
+    assert_eq!(step_launcher_scale_pct(200, 10), 200);
+
+    for (raw, expected) in [
+        ("75", Some(75)),
+        ("100", Some(100)),
+        ("150", Some(150)),
+        ("200", Some(200)),
+        (" 125 ", Some(125)),
+        ("75%", Some(75)),
+        ("125%", Some(125)),
+        ("200%", Some(200)),
+        (" 150 % ", Some(150)),
+        ("0.75", Some(75)),
+        ("1.0", Some(100)),
+        ("1.25", Some(125)),
+        ("1.5", Some(150)),
+        ("2.0", Some(200)),
+        ("74", None),
+        ("201", None),
+        ("74%", None),
+        ("201%", None),
+        ("0.74", None),
+        ("2.01", None),
+        ("-100", None),
+        ("-1.0", None),
+        ("NaN", None),
+        ("inf", None),
+        ("-inf", None),
+        ("", None),
+        ("%", None),
+        ("bogus", None),
+    ] {
+        assert_eq!(parse_launcher_scale_str(raw), expected, "raw={raw:?}");
+    }
+
+    assert_eq!(LauncherState::default().ui_scale_pct, 100);
+    assert_eq!(LauncherState::parse("").ui_scale_pct, 100);
+    assert_eq!(
+        LauncherState::parse("[launcher]\nui_scale = 150\n").ui_scale_pct,
+        150
+    );
+    assert_eq!(
+        LauncherState::parse("[launcher]\nui_scale = 1.25\n").ui_scale_pct,
+        125
+    );
+    assert_eq!(
+        LauncherState::parse("[launcher]\nui_scale = \"175%\"\n").ui_scale_pct,
+        175
+    );
+    assert_eq!(
+        LauncherState::parse("[launcher]\nui_scale = \"0.75\"\n").ui_scale_pct,
+        75
+    );
+    for invalid in [
+        "[launcher]\nui_scale = 50\n",
+        "[launcher]\nui_scale = 250\n",
+        "[launcher]\nui_scale = 0.5\n",
+        "[launcher]\nui_scale = 2.5\n",
+        "[launcher]\nui_scale = \"invalid\"\n",
+        "[launcher]\nui_scale = true\n",
+    ] {
+        assert_eq!(
+            LauncherState::parse(invalid).ui_scale_pct,
+            100,
+            "invalid={invalid:?}"
+        );
+    }
+
+    let dir = temp_dir("scale-state");
+    for pct in LAUNCHER_SCALE_PRESETS_PCT {
+        let state = LauncherState {
+            ui_scale_pct: pct,
+            ..LauncherState::default()
+        };
+        state.save(&dir).expect("save launcher.toml");
+        let raw = std::fs::read_to_string(dir.join("launcher.toml")).expect("read launcher.toml");
+        assert!(raw.contains(&format!("ui_scale = {pct}")));
+        assert_eq!(LauncherState::load(&dir).ui_scale_pct, pct);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_cli_supports_scale_override_and_viewport_sizing() {
+    let default_cli = parse_cli(["mandrake-launcher".to_owned()]).expect("empty args");
+    assert_eq!(default_cli.scale_pct, None);
+
+    for (arg, expected) in [("75", 75), ("150%", 150), ("1.25", 125), ("2.0", 200)] {
+        let cli = parse_cli([
+            "mandrake-launcher".to_owned(),
+            "--scale".to_owned(),
+            arg.to_owned(),
+        ])
+        .expect("parse valid --scale");
+        assert_eq!(cli.scale_pct, Some(expected));
+    }
+
+    let missing_err =
+        parse_cli(["mandrake-launcher".to_owned(), "--scale".to_owned()]).expect_err("missing");
+    assert!(missing_err.contains("75%"));
+
+    let invalid_err = parse_cli([
+        "mandrake-launcher".to_owned(),
+        "--scale".to_owned(),
+        "300%".to_owned(),
+    ])
+    .expect_err("out of range");
+    assert!(invalid_err.contains("75%") && invalid_err.contains("200%"));
+
+    let help = parse_cli(["mandrake-launcher".to_owned(), "--help".to_owned()]).expect_err("help");
+    assert!(help.contains("[--scale PCT]"));
+
+    assert_eq!(initial_viewport_size(75), [980.0, 720.0]);
+    assert_eq!(initial_viewport_size(100), [980.0, 720.0]);
+    assert_eq!(initial_viewport_size(125), [1225.0, 900.0]);
+    assert_eq!(initial_viewport_size(150), [1440.0, 960.0]);
+    assert_eq!(initial_viewport_size(200), [1440.0, 960.0]);
 }
 
 fn relative_luminance(c: egui::Color32) -> f64 {

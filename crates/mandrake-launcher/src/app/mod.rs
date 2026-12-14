@@ -36,7 +36,11 @@ use crate::launch::{
     LaunchOutcome, LaunchSpec, build_launch_command, resolve_mandrake_binary,
     run_mandrake_from_launcher, split_extra_args,
 };
-use crate::launcher_state::LauncherState;
+use crate::launcher_state::{
+    LAUNCHER_SCALE_DEFAULT_PCT, LAUNCHER_SCALE_MAX_PCT, LAUNCHER_SCALE_MIN_PCT,
+    LAUNCHER_SCALE_PRESETS_PCT, LAUNCHER_SCALE_STEP_PCT, LauncherState, clamp_launcher_scale_pct,
+    step_launcher_scale_pct,
+};
 use crate::m3_in_m2::{
     M3InM2AssetStatus, M3InM2StatusSeverity, import_m3_mp_assets_to_dir, read_experimental_m3_maps,
     write_experimental_m3_maps,
@@ -260,6 +264,7 @@ pub struct LauncherApp {
     store: PresetStore,
     state: LauncherState,
     active_theme: LauncherTheme,
+    active_scale_pct: u16,
 
     active_tab: LauncherTab,
     prefs: PreferencesState,
@@ -324,12 +329,15 @@ impl LauncherApp {
         config_dir: PathBuf,
         capture_dir: Option<PathBuf>,
         theme_override: Option<LauncherTheme>,
+        scale_override: Option<u16>,
     ) -> Self {
         let mandrake_bin = resolve_mandrake_binary();
         let folders = GlobalGameFolders::load(&config_dir);
         let store = PresetStore::discover(config_dir.clone());
         let mut state = LauncherState::load(&config_dir);
         let active_theme = theme_override.unwrap_or(state.theme);
+        let active_scale_pct =
+            clamp_launcher_scale_pct(scale_override.unwrap_or(state.ui_scale_pct));
         let startup_preset = state.startup_preset();
         state.preset = if store.exists(&startup_preset) {
             startup_preset
@@ -379,6 +387,7 @@ impl LauncherApp {
             store,
             state,
             active_theme,
+            active_scale_pct,
             active_tab: LauncherTab::GamesAndFolders,
             prefs: loaded.preferences,
             controls: loaded.controls,
@@ -428,7 +437,13 @@ impl LauncherApp {
         ctx.set_theme(self.active_theme.to_egui_preference());
     }
 
+    pub fn apply_active_scale(&self, ctx: &egui::Context) {
+        ctx.set_zoom_factor(f32::from(self.active_scale_pct) / 100.0);
+    }
+
     pub fn configure_style(ctx: &egui::Context) {
+        // Keyboard zoom is handled explicitly so key capture is respected and changes persist.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         ctx.set_visuals_of(egui::Theme::Dark, dark_visuals());
         ctx.set_visuals_of(egui::Theme::Light, light_visuals());
         ctx.all_styles_mut(|style| {
@@ -476,6 +491,7 @@ impl eframe::App for LauncherApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_background_tasks(&ctx);
+        self.handle_scale_shortcuts(&ctx);
         let palette = LauncherPalette::for_ui(ui);
 
         egui::Panel::top("launcher_header")
