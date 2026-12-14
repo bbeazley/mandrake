@@ -80,6 +80,14 @@ pub(crate) trait FrameScene: GameScene {
     fn current_camera(&self) -> Option<[f32; 6]> {
         None
     }
+
+    fn take_fps_cap_override(&mut self) -> Option<super::fps_cap::FpsCap> {
+        None
+    }
+
+    fn take_ui_zoom_override(&mut self) -> Option<u16> {
+        None
+    }
 }
 
 pub(crate) struct Ended;

@@ -679,6 +679,10 @@ impl TflApp {
             .unwrap_or(crate::lighting::NIGHT_BRIGHTNESS_DEFAULT);
         let next = mandrake_conf::step_night_brightness(current, delta);
         self.args.night_brightness = Some(next);
+        self.dev_console.registry.sync_live(
+            "display.night_brightness",
+            crate::dev_console::CvarValue::Int(i32::from(next)),
+        );
         let map_lit = game.apply_night_brightness(next);
         let msg = crate::lighting::night_brightness_hud_message(next, map_lit);
         info!("{msg}");

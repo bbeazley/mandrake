@@ -1527,6 +1527,7 @@ impl M3GpuScene {
             sim_tick,
             ragdolls,
             None,
+            None,
         )
     }
 
@@ -1556,6 +1557,7 @@ impl M3GpuScene {
             &crate::replay_hud::ReplayStatsSnapshot,
             &crate::replay_hud::KillFeedLog,
         )>,
+        dev_console: Option<(&crate::dev_console::DevConsole, bool)>,
     ) -> usize {
         self.render_frame_id = self.render_frame_id.wrapping_add(1);
         let frame_id = self.render_frame_id;
@@ -2037,7 +2039,16 @@ impl M3GpuScene {
         self.scratch_translucent_batch_specs = translucent_specs;
 
         self.hud.render_with_replay_hud(
-            device, queue, encoder, interface, ui, ui_filter, camera, hud_state, replay_hud,
+            device,
+            queue,
+            encoder,
+            interface,
+            ui,
+            ui_filter,
+            camera,
+            hud_state,
+            replay_hud,
+            dev_console,
         );
 
         draw_count

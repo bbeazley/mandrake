@@ -156,6 +156,10 @@ impl Myth2Scene {
         if let Some(pct) = app.night_brightness_override.take() {
             host.args.night_brightness = Some(pct);
         }
+        if let Some(cap) = app.fps_cap_override.take() {
+            host.set_fps_cap_override(cap);
+        }
+        host.view.water = app.console_view_water;
         let granted = app.granted_window_size.take();
         let quit = std::mem::take(&mut app.quit_requested);
         let map_over = app.map_over.take();

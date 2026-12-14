@@ -321,6 +321,11 @@ pub(super) struct M3WindowApp {
     pub(super) depth: Option<((u32, u32), wgpu::TextureView)>,
     pub(super) scene_scale: Option<mandrake_render::SceneScaleTarget>,
     pub(super) exit: bool,
+    pub(super) dev_console: crate::dev_console::DevConsole,
+    pub(super) frame_timing: crate::dev_console::FrameTimingTracker,
+    pub(super) fps_cap_override: Option<crate::app::fps_cap::FpsCap>,
+    pub(super) ui_zoom_override: Option<u16>,
+    pub(super) winit_modifiers: winit::keyboard::ModifiersState,
     #[cfg(test)]
     pub(super) dispatched_commands: Vec<M3PlayerCommand>,
     #[cfg(test)]
@@ -545,6 +550,11 @@ impl M3WindowApp {
             depth: None,
             scene_scale: None,
             exit: false,
+            dev_console: crate::dev_console::DevConsole::new(),
+            frame_timing: crate::dev_console::FrameTimingTracker::default(),
+            fps_cap_override: None,
+            ui_zoom_override: None,
+            winit_modifiers: winit::keyboard::ModifiersState::empty(),
             #[cfg(test)]
             dispatched_commands: Vec::new(),
             #[cfg(test)]
@@ -559,6 +569,10 @@ impl M3WindowApp {
             app.sync_camera_hint();
         }
         app.reseed_m3_alive_monsters();
+        app.sync_dev_console_initial();
+        if app.args.console_open {
+            app.dev_console.open();
+        }
         let difficulty = app.sim.as_ref().map(|s| s.difficulty);
         crate::crash_report::enter_map(
             "myth3",
@@ -749,6 +763,11 @@ impl M3WindowApp {
             depth: None,
             scene_scale: None,
             exit: false,
+            dev_console: crate::dev_console::DevConsole::new(),
+            frame_timing: crate::dev_console::FrameTimingTracker::default(),
+            fps_cap_override: None,
+            ui_zoom_override: None,
+            winit_modifiers: winit::keyboard::ModifiersState::empty(),
             #[cfg(test)]
             dispatched_commands: Vec::new(),
             #[cfg(test)]
@@ -763,6 +782,10 @@ impl M3WindowApp {
             app.sync_camera_hint();
         }
         app.reseed_m3_alive_monsters();
+        app.sync_dev_console_initial();
+        if app.args.console_open {
+            app.dev_console.open();
+        }
         crate::crash_report::enter_map(
             "myth3",
             "network",
@@ -2017,7 +2040,13 @@ impl FrameScene for M3WindowApp {
                     scene.hud.cancel_input();
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.winit_modifiers = modifiers.state();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
+                if self.handle_dev_console_key(event) {
+                    return;
+                }
                 let code = match event.physical_key {
                     PhysicalKey::Code(code) => Some(code),
                     PhysicalKey::Unidentified(_) => None,
@@ -2033,6 +2062,13 @@ impl FrameScene for M3WindowApp {
                 self.handle_key_input_with(code, mapped, event.state, event.repeat);
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.dev_console.is_open() {
+                    let notches = self.wheel_notches.push(*delta);
+                    if notches != 0 {
+                        self.dev_console.handle_mouse_wheel(notches);
+                    }
+                    return;
+                }
                 let notches = self.wheel_notches.push(*delta);
                 if notches != 0 {
                     let up = if notches > 0 { 1.0 } else { -1.0 };
@@ -2049,6 +2085,7 @@ impl FrameScene for M3WindowApp {
         self.size = frame.size;
         self.ui = frame.ui;
         let now = Instant::now();
+        self.frame_timing.record(now);
         let frame_start = now;
         self.tick_to(now);
         self.poll_volume_adjustment();
@@ -2212,6 +2249,13 @@ impl FrameScene for M3WindowApp {
                     .flatten()
             })
             .flatten();
+        let console_cursor = crate::dev_console::DevConsole::cursor_blink_visible(
+            self.machine_clock.elapsed().as_millis() as u64,
+        );
+        let dev_console = self
+            .dev_console
+            .is_open()
+            .then_some((&self.dev_console, console_cursor));
         scene.render_scaled_with_replay_hud(
             frame.device,
             frame.queue,
@@ -2232,6 +2276,7 @@ impl FrameScene for M3WindowApp {
             self.sim_tick,
             self.ragdolls.as_mut(),
             replay_hud,
+            dev_console,
         );
         self.hud_state.fade = saved_fade;
         if let Some(entry_fade) = &mut self.entry_fade {
@@ -2336,6 +2381,14 @@ impl FrameScene for M3WindowApp {
             c.yaw,
             c.pitch,
         ])
+    }
+
+    fn take_fps_cap_override(&mut self) -> Option<crate::app::fps_cap::FpsCap> {
+        self.fps_cap_override.take()
+    }
+
+    fn take_ui_zoom_override(&mut self) -> Option<u16> {
+        self.ui_zoom_override.take()
     }
 }
 

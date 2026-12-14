@@ -223,18 +223,18 @@ pub(super) struct TflReloadResult {
 }
 
 pub(crate) struct TflLook {
-    pub(super) view: ViewSettings,
-    pub(super) fog: Option<crate::fog::MapFog>,
-    pub(super) lighting: Option<crate::lighting::MapLighting>,
+    pub(in crate::tfl) view: ViewSettings,
+    pub(in crate::tfl) fog: Option<crate::fog::MapFog>,
+    pub(in crate::tfl) lighting: Option<crate::lighting::MapLighting>,
     pub(super) projectile_lighting: std::sync::Arc<crate::lighting::ProjectileLightingConfig>,
     pub(super) projectile_lighting_gen: u64,
     pub(super) fog_reload: Option<crate::fog::FogReload>,
     pub(super) lighting_reload: Option<crate::lighting::LightingReload>,
     pub(super) detail: Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>>,
-    pub(super) water: Option<mandrake_view::water::WaterSettings>,
+    pub(in crate::tfl) water: Option<mandrake_view::water::WaterSettings>,
     pub(super) water_explicit_light: bool,
     pub(super) fog_seconds_override: Option<f32>,
-    pub(super) point_shadows: bool,
+    pub(in crate::tfl) point_shadows: bool,
     pub(super) ambient_pulse: TflAmbientPulseState,
 }
 

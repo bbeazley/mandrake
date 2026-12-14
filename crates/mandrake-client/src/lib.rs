@@ -37,6 +37,7 @@ mod config_watch;
 mod console;
 mod controls;
 pub mod crash_report;
+pub mod dev_console;
 mod effects;
 mod fire_fx;
 mod fog;

@@ -314,7 +314,9 @@ pub(crate) struct Myth2RenderRig {
     pub(crate) point_shadow_atlas: mandrake_render::PointLightShadowAtlas,
     pub(crate) sun_shadow_map: mandrake_render::SunShadowMap,
     pub(crate) water: Option<mandrake_render::water::WaterShading>,
+    pub(crate) water_enabled: bool,
     pub(crate) fire: Option<mandrake_render::fire::FireShading>,
+    render_config: RenderPipelineConfig,
     pub(crate) ripple_sources: crate::water_ripples_input::RippleSources,
     pub(crate) ripple_clock: Option<u128>,
     pub(crate) model_renderer: ModelRenderer,
@@ -1128,7 +1130,9 @@ impl Myth2RenderRig {
             point_shadow_atlas,
             sun_shadow_map,
             water,
+            water_enabled: true,
             fire,
+            render_config,
             ripple_sources: Default::default(),
             ripple_clock: None,
             model_renderer,
@@ -1157,6 +1161,25 @@ impl Myth2RenderRig {
             dynamic_scenery_cache: DynamicSceneryCache::default(),
             frame_caches: Myth2FrameCaches::default(),
         }
+    }
+
+    pub(crate) fn set_fire_enhanced(&mut self, enabled: bool) {
+        if enabled {
+            if self.fire.is_none() {
+                self.fire = Some(mandrake_render::fire::FireShading::new(
+                    &self.device,
+                    &self.render_config,
+                    &self.billboard_renderer,
+                ));
+            }
+        } else {
+            self.fire = None;
+        }
+    }
+
+    pub(crate) fn set_water_enabled(&mut self, enabled: bool) -> bool {
+        self.water_enabled = enabled;
+        !enabled || self.water.is_some()
     }
 
     pub(crate) fn scene_size(&self, output_size: (u32, u32)) -> (u32, u32) {
@@ -1534,6 +1557,7 @@ impl Myth2RenderRig {
         let landscape_edits_applied = &mut self.landscape_edits_applied;
         let stain_random = &mut self.stain_random;
         let moving_shadows = &mut self.moving_shadows;
+        let water_enabled = self.water_enabled;
         let water = &mut self.water;
         let fire = &mut self.fire;
         let m3_gpu = &mut self.m3_gpu;
@@ -1836,7 +1860,7 @@ impl Myth2RenderRig {
                 encoder,
                 &world_targets,
                 landscape_bg,
-                water.as_ref(),
+                water_enabled.then_some(water.as_ref()).flatten(),
                 fire.as_ref(),
                 passes,
                 timer,

@@ -258,7 +258,8 @@ for Myth II and TFL cutscenes: `Smacker`, `Decoder`, `Frame`, audio chunks. See
 See [interface.md](interface.md).
 
 **mandrake-client**: the game: window, input, camera, the per-frame build of what is drawn (unified
-around `Myth2RenderRig` for Myth II), HUD, `F10` Film Theater replay HUD (`replay_hud`), sound,
+around `Myth2RenderRig` for Myth II), HUD, `F8`/`Shift+Backquote` drop-down settings console
+(`dev_console`), `F10` Film Theater replay HUD (`replay_hud`), sound,
 cutscenes, films, saves, persistent multiplayer profile (`net_profile.toml` with first-run Myth II
 `preferences/` import), unified plugin preset sidecars and `--check-preset` validation
 (`conf/presets.rs`), and network/metaserver play, around one simulation. It is a library

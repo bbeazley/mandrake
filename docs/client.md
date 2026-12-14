@@ -168,10 +168,31 @@ Then `render_frame` draws the world (see [rendering.md](rendering.md#the-clients
   `DialogAsk` values for the session. At the main menu, Shift+click New Game unlocks all campaign
   missions and **Shift+Ctrl+click New Game** unlocks all missions including secret missions across
   Myth II, TFL, and Myth III.
-- **Not in the sim.** Some things are local only: chat (`console.rs`), the score table, the frame
-  rate display, screenshots, fullscreen, the interface zoom (Ctrl +/-, persisted to `mandrake.toml`
-  and synced with any existing `ui_scale`), and quitting (`quit`, default `Ctrl+Q`; Escape pauses, as
-  in the original game).
+- **Not in the sim.** Some things are local only: chat (`console.rs`), the drop-down settings
+  console (`dev_console/`, toggled with **`F8`** or **`Shift+Backquote`** across Myth II, TFL,
+  and Myth III without colliding with plain `Backquote` `clear_selection`), the score table, the
+  frame rate display, screenshots, fullscreen, the interface zoom (Ctrl +/-, persisted to
+  `mandrake.toml` and synced with any existing `ui_scale`), and quitting (`quit`, default `Ctrl+Q`;
+  Escape pauses, as in the original game).
+
+## In-game settings console (`dev_console/`)
+
+Pressing **`F8`** or **`Shift+Backquote`** toggles a Quake-style drop-down console rendered through
+`OverlayRenderer` and the game's own `FontFamily` (`dev_console/{mod,cvar,commands,render}.rs`),
+shared across Myth II, The Fallen Lords, and Myth III (`app/dev_console_host.rs`,
+`tfl/dev_console_host.rs`, `m3/dev_console_host.rs`). The console is strictly client-side and never
+mutates simulation state, RNG, or stamped commands.
+
+- **Editing & navigation:** Tab completion (commands, cvars, and bool/enum value choices), Up/Down
+  command history, Left/Right/Home/End/Backspace/Delete/`Ctrl+U`/`Ctrl+K`/`Ctrl+W`/`Ctrl+L`, and
+  PageUp/PageDown/mouse-wheel scrollback. `Escape` or `F8` closes the console.
+- **Commands:** `help [cmd_or_cvar]`, `list [prefix]`, `find <substring>`, `get <cvar>`,
+  `set <cvar> <value>` (or Quake-style `<cvar> [value]`), `toggle <cvar>`, `reset <cvar|all>`,
+  `save` (format-preserving patch to `mandrake.toml` via `mandrake-conf`), `preset.dump` (prints a
+  ready-to-paste `*.preset.toml` snippet for the active map's lighting/sun/fog/water overrides),
+  `stats`, `plugins`, `sync_status`, and `clear`.
+- **Startup flag:** `--console-open` opens the console on launch (and draws it in headless
+  screenshots).
 
 ## Camera (`camera_control.rs`, `mandrake_view::camera`)
 
@@ -297,7 +318,7 @@ kills and losses) on **stdout**. Everything else goes to stderr.
 | Camera | `camera_control.rs`, `start_camera.rs` |
 | What is drawn | `world_view.rs` (+ `world_view/myth2.rs`, `world_view/tfl.rs`, `world_view/pick.rs`), `world_assembly.rs`, `object_history.rs`, `unit_anim.rs`, `unit_billboards.rs`, `scenery.rs`, `scenery_billboards.rs`, `object_sprites.rs`, `projectile_local.rs`, `particles.rs`, `corpse.rs`, `effects.rs`, `fire_fx.rs`, `model_instances.rs`, `model_effects.rs`, `shadowgen.rs`, `sprite_manager.rs`, `sprite_interp.rs`, `team_colours.rs`, `media.rs` (water drawing, not audio or video) |
 | Passes and looks | `render_passes.rs`, `region_view.rs`, `fog.rs`, `lighting.rs` (+ `lighting/projectiles.rs`, `lighting/tfl.rs`), `water_bed.rs`, `water_ripples_input.rs`, `ui_scale.rs`, `window_surface.rs`, `win_hdr.rs` |
-| Interface & replay HUD | `hud.rs`, `command_bar.rs`, `console.rs`, `minimap.rs`, `interface_setup.rs`, `interface_state.rs`, `carnage_report.rs`, `scores.rs`, `unit_info.rs`, `replay_hud/` (`mod.rs`, `host.rs`, `cache.rs`, `render.rs`, `stats.rs`) |
+| Interface & replay HUD | `hud.rs`, `command_bar.rs`, `console.rs`, `dev_console/` (`mod.rs`, `cvar.rs`, `commands.rs`, `render.rs`), `minimap.rs`, `interface_setup.rs`, `interface_state.rs`, `carnage_report.rs`, `scores.rs`, `unit_info.rs`, `replay_hud/` (`mod.rs`, `host.rs`, `cache.rs`, `render.rs`, `stats.rs`) |
 | Sound and cutscenes | `audio_out.rs`, `map_sound.rs`, `app/sound.rs`, `app/menu_sound.rs`, `app/cutscene.rs`, `app/cutscene_hd.rs` |
 | Settings & presets | `conf.rs` (+ `conf/layered.rs`, `conf/presets.rs`), `settings.rs`, `interface_config.rs`, `fog_config.rs`, `water_config.rs`, `config_store.rs`, `config_watch.rs`, `user_dirs.rs`, `crash_report.rs` |
 | Network & metaserver | `net_game.rs`, `net_game_orders.rs`, `net_game_download.rs`, `net_game_save.rs`, `net_menu_common.rs`, `metaserver.rs` |

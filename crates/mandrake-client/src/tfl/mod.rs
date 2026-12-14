@@ -1,3 +1,4 @@
+mod dev_console_host;
 mod game_scene;
 mod headless;
 mod input;

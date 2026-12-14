@@ -254,8 +254,11 @@ impl ClientApp {
             &app.mesh_tag,
             &app.mesh_name,
             plugins_dir,
-            film_active_plugins,
+            film_active_plugins.clone(),
         );
+        app.active_plugins = film_active_plugins;
+        app.lighting_base_enabled = app.lighting.enabled;
+        app.console_view_water = view.water;
         app.reflection_soft_edge = view.reflection_soft_edge;
         app.water_explicit_light = false;
         app.water = (app.m3_map.is_none()
@@ -371,6 +374,11 @@ impl ClientApp {
         app.sound_load = sound_start.elapsed();
         if run != MapRun::Rebuild {
             play_debug_sound(&app, args);
+        }
+        let initial_fps_cap = crate::startup::fps_cap_wanted(args).0;
+        app.sync_dev_console_initial(initial_fps_cap);
+        if args.console_open {
+            app.dev_console.open();
         }
         app
     }
@@ -567,6 +575,10 @@ impl ClientApp {
         };
         self.ui_mode = ui_scale::UiScaleMode::from_zoom(level);
         self.set_screen_size(self.width, self.height);
+        self.dev_console.registry.sync_live(
+            "display.ui_zoom",
+            crate::dev_console::CvarValue::Int(i32::from(level)),
+        );
         let granted = ui_zoom_applied(
             level,
             (self.width, self.height),

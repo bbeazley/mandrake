@@ -227,6 +227,23 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         .iter()
         .map(|c| parse_hud_click(c))
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let console_prompt_tags = if args.console_open && !args.hud {
+        args.archive
+            .parent()
+            .and_then(std::path::Path::parent)
+            .and_then(|game_dir| {
+                hud::HudTags::load_with_options(
+                    game_dir,
+                    &film_plugins,
+                    interface.menu_art.plugin_name(),
+                    metaserver,
+                )
+                .ok()
+            })
+            .and_then(|tags| tags.prompts)
+    } else {
+        None
+    };
     let mut headless_hud = if args.hud {
         load_hud_with_metaserver_and_title(
             &args.archive,
@@ -697,6 +714,46 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
     if let Some(settings) = water_settings.as_mut() {
         crate::water_config::align_with_sun(settings, lighting.sun);
     }
+    let headless_console = args.console_open.then(|| {
+        let mut c = crate::dev_console::DevConsole::new();
+        c.open();
+        c.log(
+            crate::dev_console::ConsoleSeverity::Echo,
+            "> stats".to_owned(),
+        );
+        c.log(
+            crate::dev_console::ConsoleSeverity::Success,
+            format!(
+                "Myth II | map: {} ({}) | tick: {} | speed: 1.00x",
+                mesh_tag.mesh_id, mesh_name, sim.current_tick
+            ),
+        );
+        c.log(
+            crate::dev_console::ConsoleSeverity::Info,
+            format!(
+                "  render: {}x{} (scale {:.2}) | sampling: {} | fog: {}",
+                args.width,
+                args.height,
+                view.resolution_scale,
+                crate::app::dev_console_host::sampling_to_cvar(view.sampling),
+                map_fog.is_enabled()
+            ),
+        );
+        c.log(
+            crate::dev_console::ConsoleSeverity::Echo,
+            "> render.resolution_scale 1.25".to_owned(),
+        );
+        c.log(
+            crate::dev_console::ConsoleSeverity::Success,
+            "render.resolution_scale = 1.25".to_owned(),
+        );
+        c.log(
+            crate::dev_console::ConsoleSeverity::Warn,
+            "render.water = enhanced [takes effect on next map load]".to_owned(),
+        );
+        c.set_input_for_test("lighting.sun_");
+        c
+    });
     render_headless_frame(
         &mesh_tag,
         &connectors,
@@ -748,6 +805,7 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         ),
         (view.hd_sprites, &hd_sprite_packs),
         m3_map.as_ref(),
+        (headless_console.as_ref(), console_prompt_tags.as_ref()),
     )?;
     info!("SUCCESS: Rendered frame saved to {:?}", output_path);
     Ok(())

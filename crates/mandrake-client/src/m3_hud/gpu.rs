@@ -350,6 +350,7 @@ pub struct M3HudGpu {
     pub(super) drawing_minimap: bool,
     pub(super) last_minimap_view: Option<MinimapView>,
     pub(super) replay_hud_renderer: crate::replay_hud::ReplayHudRenderer,
+    pub(super) dev_console_renderer: crate::dev_console::DevConsoleRenderer,
 }
 
 impl M3HudGpu {
@@ -536,6 +537,7 @@ impl M3HudGpu {
             drawing_minimap: false,
             last_minimap_view: None,
             replay_hud_renderer: crate::replay_hud::ReplayHudRenderer::new(),
+            dev_console_renderer: crate::dev_console::DevConsoleRenderer::new(),
         }
     }
 
@@ -998,7 +1000,7 @@ impl M3HudGpu {
         state: &M3HudState,
     ) {
         self.render_with_replay_hud(
-            device, queue, encoder, target, ui, ui_filter, camera, state, None,
+            device, queue, encoder, target, ui, ui_filter, camera, state, None, None,
         );
     }
 
@@ -1018,6 +1020,7 @@ impl M3HudGpu {
             &crate::replay_hud::ReplayStatsSnapshot,
             &crate::replay_hud::KillFeedLog,
         )>,
+        dev_console: Option<(&crate::dev_console::DevConsole, bool)>,
     ) {
         let viewport = ui.window;
         let layout = self.layout(ui);
@@ -1560,6 +1563,20 @@ impl M3HudGpu {
                 Some(&self.locale),
             );
         }
+        let visible_console = dev_console.filter(|(c, _)| c.is_open());
+        if let Some((console, _)) = visible_console {
+            let font = self.font_small.as_ref().or(self.font_title.as_ref());
+            self.dev_console_renderer.update(
+                &self.overlay,
+                device,
+                queue,
+                logical_vp.0,
+                logical_vp.1,
+                console,
+                font,
+                Some(&self.locale),
+            );
+        }
 
         let mut hud_draws: Vec<OverlayDraw<'_>> = Vec::with_capacity(16);
         let mut minimap_bottom: Option<i32> = None;
@@ -2029,6 +2046,9 @@ impl M3HudGpu {
                 rstate,
                 rstats,
             ));
+        }
+        if let Some((console, cursor_visible)) = visible_console {
+            hud_draws.extend(self.dev_console_renderer.draws(console, cursor_visible));
         }
 
         let (under_hud_fade, over_hud_fade) = match state.fade.filter(|f| f.alpha > 0.0) {

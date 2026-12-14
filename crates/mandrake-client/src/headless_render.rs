@@ -91,6 +91,10 @@ pub(crate) fn render_headless_frame(
     (ten_bit, resolution_scale): (bool, f32),
     (hd_sprites, hd_sprite_packs): (bool, &[std::sync::Arc<TagArchive>]),
     m3_map: Option<&crate::m3_in_m2_adapter::LoadedM3InM2>,
+    (dev_console, console_prompt_tags): (
+        Option<&crate::dev_console::DevConsole>,
+        Option<&crate::command_bar::PromptTags>,
+    ),
 ) -> anyhow::Result<()> {
     let camera = &crate::screenshot::frame_camera(camera);
     pollster::block_on(async {
@@ -421,49 +425,70 @@ pub(crate) fn render_headless_frame(
         let interface_view = &target.interface;
 
         let ingame_fade = sim.engine.ingame_fade.overlay();
-        if let Some(hud) = hud {
+        let open_console = dev_console.filter(|c| c.is_open());
+        if hud.is_some() || open_console.is_some() {
             let mut overlay =
                 OverlayRenderer::new(&rig.device, rig.billboard_renderer.interface_format);
-            let mut images = hud::HudImages::default();
-            images.update(&overlay, &rig.device, &rig.queue, hud);
-            let mut map_images = minimap::MinimapImages::default();
-            let map_frame = minimap.and_then(|mm| {
-                let outline = minimap_outline(
-                    camera,
-                    mesh_tag,
-                    rig.sprite_mgr.scenery_objects.media.as_deref(),
-                    region_view.zip(view_region),
-                );
-                info!(
-                    "Overhead map outline: from {:?} to {:?} polygon {:?}",
-                    outline.from, outline.to, outline.polygon
-                );
-                if let Ok(dir) = std::env::var("MYTH2_MINIMAP_DUMP") {
-                    let lines: Vec<String> = mm
-                        .map
-                        .outline_segments(&outline)
-                        .iter()
-                        .map(|(a, b)| format!("L p0 {},{} p1 {},{}", a.0, a.1, b.0, b.1))
-                        .collect();
-                    let _ = std::fs::write(
-                        Path::new(&dir).join(format!("outline.t{ticks}.txt")),
-                        lines.join("\n") + "\n",
-                    );
-                }
-                map_images.update(&overlay, &rig.device, &rig.queue, &mm.map);
-                mm.map
-                    .draws(&outline, world_frame(ui.logical.0, ui.logical.1).1)
-            });
             let mut scaler = mandrake_render::InterfaceScaler::new(&rig.device, overlay.format);
-            let map_draws = map_frame
-                .as_ref()
-                .map(|f| map_images.draws(f))
-                .unwrap_or_default();
+            let mut map_images = minimap::MinimapImages::default();
+            let mut map_draws = Vec::new();
             let mut draws = Vec::new();
-            draws.extend(images.console_draws());
-            draws.extend(images.score_draws());
-            draws.extend(images.key_binding_draws());
-            draws.extend(images.draws(hud, translucent_bars));
+            let mut images = hud::HudImages::default();
+            if let Some(hud) = hud {
+                images.update(&overlay, &rig.device, &rig.queue, hud);
+                let map_frame = minimap.and_then(|mm| {
+                    let outline = minimap_outline(
+                        camera,
+                        mesh_tag,
+                        rig.sprite_mgr.scenery_objects.media.as_deref(),
+                        region_view.zip(view_region),
+                    );
+                    info!(
+                        "Overhead map outline: from {:?} to {:?} polygon {:?}",
+                        outline.from, outline.to, outline.polygon
+                    );
+                    if let Ok(dir) = std::env::var("MYTH2_MINIMAP_DUMP") {
+                        let lines: Vec<String> = mm
+                            .map
+                            .outline_segments(&outline)
+                            .iter()
+                            .map(|(a, b)| format!("L p0 {},{} p1 {},{}", a.0, a.1, b.0, b.1))
+                            .collect();
+                        let _ = std::fs::write(
+                            Path::new(&dir).join(format!("outline.t{ticks}.txt")),
+                            lines.join("\n") + "\n",
+                        );
+                    }
+                    map_images.update(&overlay, &rig.device, &rig.queue, &mm.map);
+                    mm.map
+                        .draws(&outline, world_frame(ui.logical.0, ui.logical.1).1)
+                });
+                map_draws = map_frame
+                    .as_ref()
+                    .map(|f| map_images.draws(f))
+                    .unwrap_or_default();
+                draws.extend(images.console_draws());
+                draws.extend(images.score_draws());
+                draws.extend(images.key_binding_draws());
+                draws.extend(images.draws(hud, translucent_bars));
+            }
+            let mut dev_console_renderer = crate::dev_console::DevConsoleRenderer::new();
+            if let Some(console) = open_console {
+                let prompt_tags = hud.and_then(|h| h.prompt_tags()).or(console_prompt_tags);
+                let (font, locale) =
+                    prompt_tags.map_or((None, None), |t| (Some(&t.family), Some(&t.locale)));
+                dev_console_renderer.update(
+                    &overlay,
+                    &rig.device,
+                    &rig.queue,
+                    ui.logical.0 as i32,
+                    ui.logical.1 as i32,
+                    console,
+                    font,
+                    locale,
+                );
+                draws.extend(dev_console_renderer.draws(console, true));
+            }
             let fade =
                 ingame_fade.map(|_| mandrake_render::ScreenFade::new(&rig.device, overlay.format));
             crate::app::render::encode_hud_with_ingame_fade(

@@ -1333,6 +1333,12 @@ pub struct Args {
 
     #[arg(
         long,
+        help = "Start with the in-game settings console open (also drawn in headless screenshots)"
+    )]
+    pub(crate) console_open: bool,
+
+    #[arg(
+        long,
         value_delimiter = ',',
         value_name = "ID,...",
         help = "Headless: these units are the targets of a command just given (object flag \

@@ -618,7 +618,14 @@ impl M3AudioPlayer {
         }
     }
 
-    #[cfg(all(test, feature = "slow-tests"))]
+    pub(crate) fn sound_3d(&self) -> bool {
+        self.sound.sound_3d()
+    }
+
+    pub(crate) fn reverb_mode(&self) -> ReverbMode {
+        self.sound.reverb_mode()
+    }
+
     pub(crate) fn apply_sound_config(&mut self, sound_3d: bool, reverb_mode: ReverbMode) {
         self.sound.apply_sound_config(sound_3d, reverb_mode);
         if let Some(audio) = self.audio.as_ref() {

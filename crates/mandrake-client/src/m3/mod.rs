@@ -1,3 +1,4 @@
+mod dev_console_host;
 mod effects;
 mod enhanced_fire;
 mod game_scene;

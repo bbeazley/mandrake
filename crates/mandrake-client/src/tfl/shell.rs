@@ -615,6 +615,12 @@ pub(crate) struct TflApp {
     pub(super) tfl_tags: Option<std::sync::Arc<mandrake_tag::TagArchive>>,
     pub(super) quit_cache: QuitDialogCache,
     pub(super) held_actions: Vec<u16>,
+    pub(super) dev_console: crate::dev_console::DevConsole,
+    pub(super) frame_timing: crate::dev_console::FrameTimingTracker,
+    pub(super) fps_cap_override: Option<crate::app::fps_cap::FpsCap>,
+    pub(super) ui_zoom_override: Option<u16>,
+    pub(super) saved_sun: Option<crate::lighting::DirectionalSun>,
+    pub(super) winit_modifiers: ModifiersState,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) sprite_gen: Option<SpriteCacheOverlay>,
 }
@@ -733,7 +739,7 @@ impl TflApp {
             info!("TFL: no cursor in the interface collection; the system's shows");
         }
         let system_arrow = shows_system_cursor(cursor.is_some());
-        Ok(Self {
+        let mut app = Self {
             args: args.clone(),
             audio: setup.audio,
             system_arrow,
@@ -766,9 +772,20 @@ impl TflApp {
             quit_cache: QuitDialogCache::new(tfl_tags.clone()),
             tfl_tags,
             held_actions: Vec::new(),
+            dev_console: crate::dev_console::DevConsole::new(),
+            frame_timing: crate::dev_console::FrameTimingTracker::default(),
+            fps_cap_override: None,
+            ui_zoom_override: None,
+            saved_sun: None,
+            winit_modifiers: ModifiersState::empty(),
             #[cfg(not(target_arch = "wasm32"))]
             sprite_gen,
-        })
+        };
+        app.sync_dev_console_initial();
+        if args.console_open {
+            app.dev_console.open();
+        }
+        Ok(app)
     }
 
     pub(super) fn start_network_game(&mut self, net: Box<crate::tfl_net::TflNetWindow>) {

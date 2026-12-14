@@ -486,6 +486,14 @@ impl TflScene {
         self.water_followed = false;
     }
 
+    pub(crate) fn look(&self) -> &TflLook {
+        &self.look
+    }
+
+    pub(crate) fn look_mut(&mut self) -> &mut TflLook {
+        &mut self.look
+    }
+
     pub(crate) fn night_brightness(&self) -> Option<i16> {
         self.look.night_brightness()
     }

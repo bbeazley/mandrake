@@ -5,6 +5,7 @@ pub(crate) mod cutscene;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod cutscene_hd;
 pub(crate) mod detach;
+pub(crate) mod dev_console_host;
 pub(crate) mod fps_cap;
 pub(crate) mod frame_budget;
 pub(crate) mod game_scene;
@@ -284,6 +285,14 @@ pub(crate) struct ClientApp {
     shell_fade: f32,
     force_end: Option<crate::args::ForceEnd>,
     sound_load: std::time::Duration,
+    pub(crate) dev_console: crate::dev_console::DevConsole,
+    pub(crate) active_plugins: Vec<crate::conf::presets::ActivePlugin>,
+    pub(crate) fps_cap_override: Option<crate::app::fps_cap::FpsCap>,
+    pub(crate) saved_sun: Option<crate::lighting::DirectionalSun>,
+    pub(crate) lighting_base_enabled: bool,
+    pub(crate) frame_timing: crate::dev_console::FrameTimingTracker,
+    pub(crate) console_view_water: Option<crate::args::Water>,
+    pub(crate) winit_modifiers: winit::keyboard::ModifiersState,
 }
 
 pub(crate) struct GpuWindowState {
@@ -296,6 +305,7 @@ pub(crate) struct GpuWindowState {
     detach_menu_images: detach::MenuImages,
     minimap_images: minimap::MinimapImages,
     replay_hud_renderer: crate::replay_hud::ReplayHudRenderer,
+    dev_console_renderer: crate::dev_console::DevConsoleRenderer,
     interface_scaler: mandrake_render::InterfaceScaler,
     dialog_scaler: mandrake_render::InterfaceScaler,
     gpu_timer: Option<frame_budget::GpuTimer>,
@@ -467,6 +477,14 @@ impl ClientApp {
             shell_fade: 0.0,
             force_end: None,
             sound_load: std::time::Duration::ZERO,
+            dev_console: crate::dev_console::DevConsole::new(),
+            active_plugins: Vec::new(),
+            fps_cap_override: None,
+            saved_sun: None,
+            lighting_base_enabled: false,
+            frame_timing: crate::dev_console::FrameTimingTracker::default(),
+            console_view_water: None,
+            winit_modifiers: winit::keyboard::ModifiersState::empty(),
         };
         app.reseed_replay_alive_monsters();
         app

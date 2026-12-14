@@ -69,7 +69,12 @@ fn resolve_height(
 pub(crate) struct MapFog {
     mode: Fog,
     mesh_fog: MeshFog,
+    orig_mesh_fog: MeshFog,
     height: Option<HeightFog>,
+    settings: FogSettings,
+    low: f32,
+    high: f32,
+    clock: Clock,
 }
 
 impl Default for MapFog {
@@ -77,7 +82,12 @@ impl Default for MapFog {
         Self {
             mode: Fog::Off,
             mesh_fog: MeshFog::default(),
+            orig_mesh_fog: MeshFog::default(),
             height: None,
+            settings: FogSettings::default(),
+            low: 0.0,
+            high: 0.0,
+            clock: Clock::Stopped(0.0),
         }
     }
 }
@@ -159,25 +169,91 @@ impl MapFog {
         config: &FogConfig,
     ) -> Self {
         let mode = args::fog_mode(args.fog, args.sampling);
-        let mesh_fog = drawn_mesh_fog(mode, mesh.landscape_shading.fog);
-        let height = resolve_height(
-            game,
-            mode,
-            config,
-            &flag_layer(args),
-            &MapInfo::of(mesh),
-            clock,
-        )
-        .map(|(height, _)| height);
+        let orig_mesh_fog = mesh.landscape_shading.fog;
+        let mesh_fog = drawn_mesh_fog(mode, orig_mesh_fog);
+        let info = MapInfo::of(mesh);
+        let flags = flag_layer(args);
+        let resolved = resolve_height(game, mode, config, &flags, &info, clock);
+        let settings = resolved
+            .as_ref()
+            .map(|(_, s)| *s)
+            .unwrap_or_else(|| config.resolve_in(game, &info.id, &flags));
+        let height = resolved.map(|(height, _)| height);
         Self {
             mode,
             mesh_fog,
+            orig_mesh_fog,
             height,
+            settings,
+            low: info.low,
+            high: info.high,
+            clock,
         }
     }
 
     pub(crate) fn mode(&self) -> Fog {
         self.mode
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.mode != Fog::Off
+    }
+
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+        if enabled {
+            self.mode = Fog::On;
+            self.mesh_fog = drawn_mesh_fog(Fog::On, self.orig_mesh_fog);
+            if self.height.is_none() {
+                let info = MapInfo {
+                    id: String::new(),
+                    fog: self.orig_mesh_fog,
+                    low: self.low,
+                    high: self.high,
+                };
+                self.height = Some(height_fog(&self.settings, &info, self.clock));
+            }
+        } else {
+            self.mode = Fog::Off;
+            self.mesh_fog = MeshFog::default();
+            self.height = None;
+        }
+    }
+
+    pub(crate) fn density(&self) -> f32 {
+        self.height.map_or(0.0, |h| h.shape[0])
+    }
+
+    pub(crate) fn set_density(&mut self, density: f32) {
+        let density = density.clamp(0.0, 2.0);
+        if self.height.is_none() && self.mode == Fog::On {
+            let info = MapInfo {
+                id: String::new(),
+                fog: self.orig_mesh_fog,
+                low: self.low,
+                high: self.high,
+            };
+            self.height = Some(height_fog(&self.settings, &info, self.clock));
+        }
+        let falloff = ((self.high - self.low) * self.settings.falloff).max(0.01);
+        self.settings.opacity = (1.0 - (-density * falloff).exp()).clamp(0.0, 0.999);
+        if let Some(h) = self.height.as_mut() {
+            h.shape[0] = density;
+        }
+    }
+
+    pub(crate) fn height_base(&self) -> f32 {
+        self.settings.base
+    }
+
+    pub(crate) fn set_height_base(&mut self, base: f32) {
+        self.settings.base = base;
+        if let Some(h) = self.height.as_mut() {
+            h.shape[1] = self.low + base;
+        }
+    }
+
+    pub(crate) fn current_settings(&self) -> Option<FogSettings> {
+        self.height.is_some().then_some(self.settings)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -693,6 +769,7 @@ mod tests {
             mode: Fog::Engine,
             mesh_fog: cr01,
             height: None,
+            ..MapFog::default()
         };
         let u = engine.apply(SceneUniforms::default(), 5.0);
         assert_eq!(u.fog, SceneUniforms::default().with_fog(&cr01).fog);
@@ -711,6 +788,7 @@ mod tests {
                 edges: [0.25, 0.75, 0.0, 0.0],
                 clock,
             }),
+            ..MapFog::default()
         };
         let stopped = fog(Clock::Stopped(7.5));
         assert_eq!(stopped.seconds_now(), 7.5);

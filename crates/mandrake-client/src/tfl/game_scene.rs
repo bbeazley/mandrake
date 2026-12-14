@@ -166,6 +166,7 @@ pub(super) struct HudGpu {
     pub(super) minimap: crate::minimap::MinimapImages,
     pub(super) minimap_revision: Option<u64>,
     pub(super) replay_hud_renderer: crate::replay_hud::ReplayHudRenderer,
+    pub(super) dev_console_renderer: crate::dev_console::DevConsoleRenderer,
 }
 
 pub(super) fn sound_log_enabled() -> bool {
@@ -1372,6 +1373,7 @@ impl TflApp {
                     size,
                     now_ms,
                     &mut self.parts,
+                    &self.dev_console,
                 );
                 draw_quit(&gpu, game, encoder, interface, size);
                 lap(&mut self.parts, Part::Live);
@@ -1435,6 +1437,7 @@ pub(super) fn draw_hud(
     size: (u32, u32),
     now_ms: u32,
     parts: &mut Option<tfl_frame_parts::FrameParts>,
+    dev_console: &crate::dev_console::DevConsole,
 ) {
     let paused = game.paused;
     let trading = game.modeless_rect();
@@ -1459,6 +1462,7 @@ pub(super) fn draw_hud(
         minimap,
         minimap_revision,
         replay_hud_renderer,
+        dev_console_renderer,
     } = game.hud_gpu.get_or_insert_with(|| HudGpu {
         overlay: OverlayRenderer::new(gpu.device, gpu.interface_format),
         images: Vec::new(),
@@ -1468,6 +1472,7 @@ pub(super) fn draw_hud(
         minimap: Default::default(),
         minimap_revision: None,
         replay_hud_renderer: crate::replay_hud::ReplayHudRenderer::new(),
+        dev_console_renderer: crate::dev_console::DevConsoleRenderer::new(),
     });
     let fps_frame = hud.view_frame(logical);
     let mut fps_buf = [0u8; 32];
@@ -1502,7 +1507,9 @@ pub(super) fn draw_hud(
         .is_none()
         .then(|| game.replay_theater.as_ref().filter(|t| t.state.visible))
         .flatten();
-    let replay_prompt_tags = replay_theater.and_then(|_| hud.prompt_tags());
+    let replay_prompt_tags = (replay_theater.is_some() || dev_console.is_open())
+        .then(|| hud.prompt_tags())
+        .flatten();
     let layers = hud.layers(logical, now);
     lap(parts, Part::HudLayers);
     images.resize_with(layers.len().max(images.len()), Default::default);
@@ -1542,11 +1549,30 @@ pub(super) fn draw_hud(
             locale,
         );
     }
+    if dev_console.is_open() {
+        let (font, locale) = replay_prompt_tags
+            .as_ref()
+            .map_or((None, None), |t| (Some(&t.family), Some(&t.locale)));
+        dev_console_renderer.update(
+            overlay,
+            gpu.device,
+            gpu.queue,
+            logical.0,
+            logical.1,
+            dev_console,
+            font,
+            locale,
+        );
+    }
     let replay_draws = replay_theater
         .map(|theater| {
             replay_hud_renderer.draws(logical.0, logical.1, &theater.state, &theater.stats)
         })
         .unwrap_or_default();
+    let console_draws = dev_console_renderer.draws(
+        dev_console,
+        crate::dev_console::DevConsole::cursor_blink_visible(u64::from(now_ms)),
+    );
     let draws: Vec<_> = map_draws
         .into_iter()
         .chain(images.iter().zip(&layers).filter_map(|(slot, l)| {
@@ -1555,6 +1581,7 @@ pub(super) fn draw_hud(
         }))
         .chain(fps.draw())
         .chain(replay_draws)
+        .chain(console_draws)
         .collect();
     if !ui.is_scaled() {
         overlay.encode(gpu.device, gpu.queue, encoder, target, size, &draws);
@@ -1723,8 +1750,14 @@ impl FrameScene for TflApp {
         if self.game.is_none() {
             self.menu_event(event);
         }
+        if let WindowEvent::ModifiersChanged(modifiers) = event {
+            self.winit_modifiers = modifiers.state();
+        }
         match event {
             WindowEvent::KeyboardInput { event, .. } if self.game.is_some() => {
+                if self.handle_dev_console_key(event) {
+                    return;
+                }
                 let mapped = crate::app::input::myth_key_for_event(
                     event,
                     self.controls.options.system_keyboard_layout,
@@ -1867,6 +1900,13 @@ impl FrameScene for TflApp {
                 self.live_mouse(event);
             }
             WindowEvent::MouseWheel { delta, .. } if self.game.is_some() => {
+                if self.dev_console.is_open() {
+                    let notches = self.wheel_notches.push(*delta);
+                    if notches != 0 {
+                        self.dev_console.handle_mouse_wheel(notches);
+                    }
+                    return;
+                }
                 let notches = self.wheel_notches.push(*delta);
                 if notches != 0 {
                     let up = if notches > 0 { 1.0 } else { -1.0 };
@@ -1880,6 +1920,7 @@ impl FrameScene for TflApp {
     }
 
     fn frame(&mut self, frame: SceneFrame<'_>) {
+        self.frame_timing.record(Instant::now());
         #[cfg(target_arch = "wasm32")]
         {
             static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2001,6 +2042,14 @@ impl FrameScene for TflApp {
             c.yaw,
             c.pitch,
         ])
+    }
+
+    fn take_fps_cap_override(&mut self) -> Option<crate::app::fps_cap::FpsCap> {
+        self.fps_cap_override.take()
+    }
+
+    fn take_ui_zoom_override(&mut self) -> Option<u16> {
+        self.ui_zoom_override.take()
     }
 }
 

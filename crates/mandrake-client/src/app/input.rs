@@ -842,6 +842,10 @@ impl ClientApp {
     fn adjust_night_brightness(&mut self, delta: i16) {
         let next = self.lighting.step_night_brightness(delta);
         self.night_brightness_override = Some(next);
+        self.dev_console.registry.sync_live(
+            "display.night_brightness",
+            crate::dev_console::CvarValue::Int(i32::from(next)),
+        );
         let msg = crate::lighting::night_brightness_hud_message(next, self.lighting.enabled);
         info!("{msg}");
         if let Some(hud) = self.hud.as_mut() {
@@ -1769,13 +1773,20 @@ impl ClientApp {
                 self.focused = true;
                 self.sync_freecam_cursor();
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.winit_modifiers = modifiers.state();
+            }
             WindowEvent::Focused(false) => {
                 debug!("window unfocused at tick {}", self.sim.current_tick);
                 self.focused = false;
+                self.winit_modifiers = winit::keyboard::ModifiersState::empty();
                 self.clear_held_input();
                 self.sync_freecam_cursor();
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                if self.handle_dev_console_key(&event) {
+                    return;
+                }
                 let key = myth_key_for_event(&event, self.controls.options.system_keyboard_layout);
                 if event.state == ElementState::Pressed && self.chat_typing() {
                     self.typing_key_myth(key, event.text.as_deref(), event.repeat);
@@ -1925,6 +1936,13 @@ impl ClientApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.dev_console.is_open() {
+                    let notches = self.wheel_notches.push(delta);
+                    if notches != 0 {
+                        self.dev_console.handle_mouse_wheel(notches);
+                    }
+                    return;
+                }
                 if self.freecam.active {
                     return;
                 }
@@ -1971,7 +1989,7 @@ impl ClientApp {
         }
     }
 
-    fn clear_held_input(&mut self) {
+    pub(super) fn clear_held_input(&mut self) {
         self.held_keys.clear();
         self.dialog_volume_keys = (false, false, false);
         self.volume_adjust.reset();

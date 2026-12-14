@@ -81,6 +81,14 @@ impl FpsDisplay {
         self.shown = !self.shown;
     }
 
+    pub fn set_shown(&mut self, shown: bool) {
+        self.shown = shown;
+    }
+
+    pub fn rate(&self) -> f32 {
+        self.rate
+    }
+
     fn reset(&mut self) {
         *self = Self {
             shown: self.shown,

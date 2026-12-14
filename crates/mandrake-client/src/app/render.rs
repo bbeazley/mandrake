@@ -108,6 +108,7 @@ impl ClientApp {
             .frame_budget
             .as_mut()
             .map(|budget| budget.start_frame(self.sim.current_tick));
+        self.frame_timing.record(crate::clock::Instant::now());
         self.update_physics_and_simulation();
         self.sync_replay_theater_for_render();
         lap(&mut clock, Lap::Sim);
@@ -470,6 +471,26 @@ impl ClientApp {
                     ui.logical.1 as i32,
                     &theater.state,
                     &theater.stats,
+                ));
+            }
+            if self.dev_console.is_open() {
+                let (font, locale) = hud
+                    .prompt_tags()
+                    .map_or((None, None), |t| (Some(&t.family), Some(&t.locale)));
+                gpu.dev_console_renderer.update(
+                    &gpu.overlay,
+                    &gpu.rig.device,
+                    &gpu.rig.queue,
+                    ui.logical.0 as i32,
+                    ui.logical.1 as i32,
+                    &self.dev_console,
+                    font,
+                    locale,
+                );
+                let elapsed_ms = self.machine_clock.elapsed().as_millis() as u64;
+                draws.extend(gpu.dev_console_renderer.draws(
+                    &self.dev_console,
+                    crate::dev_console::DevConsole::cursor_blink_visible(elapsed_ms),
                 ));
             }
             encode_hud_with_ingame_fade(

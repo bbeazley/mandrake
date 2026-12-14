@@ -882,6 +882,12 @@ impl ShellHost {
                 }
                 let size = self.map_size();
                 scene.window_event(&event, size);
+                if let Some(cap) = scene.take_fps_cap_override() {
+                    self.set_fps_cap_override(cap);
+                }
+                if let Some(level) = scene.take_ui_zoom_override() {
+                    self.apply_ui_zoom_level(level);
+                }
             }
         }
         if scene.wants_exit() {
@@ -911,9 +917,21 @@ impl ShellHost {
         let Some(level) = super::window::ui_zoom_press(self.ui_mode, &ui, delta, window) else {
             return;
         };
+        self.apply_ui_zoom_level(level);
+    }
+
+    pub(crate) fn apply_ui_zoom_level(&mut self, level: u16) {
+        let size = self.map_size();
+        let window = self.window.as_deref();
         self.ui_mode = ui_scale::UiScaleMode::from_zoom(level);
         super::window::ui_zoom_applied(level, size, window, self.settings_path.as_deref());
         self.sync_scene_min_window();
+    }
+
+    pub(crate) fn set_fps_cap_override(&mut self, cap: FpsCap) {
+        self.fps_cap = (cap, "console");
+        self.cap_monitor = None;
+        self.follow_monitor();
     }
 
     fn sync_scene_min_window(&mut self) {

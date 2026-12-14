@@ -1,0 +1,641 @@
+use std::path::PathBuf;
+
+use mandrake_tag::tfl::Game;
+use winit::keyboard::KeyCode;
+
+use super::cvar::CvarTomlKey;
+use super::render::ConsoleLayout;
+use super::*;
+use crate::controls::Modifiers;
+
+#[derive(Default)]
+struct MockHost {
+    applied: Vec<(String, CvarValue)>,
+    fail_on: Option<String>,
+    note_on: Option<(String, String)>,
+    save_path: Option<PathBuf>,
+    dumped: Vec<String>,
+    sync: Option<SyncHealth>,
+    plugins: Vec<PluginInfo>,
+}
+
+impl DevConsoleHost for MockHost {
+    fn apply_cvar(&mut self, name: &str, value: &CvarValue) -> Result<Option<String>, String> {
+        if self.fail_on.as_deref() == Some(name) {
+            return Err("rejected by host".to_owned());
+        }
+        self.applied.push((name.to_owned(), value.clone()));
+        if let Some((target, note)) = &self.note_on
+            && target == name
+        {
+            return Ok(Some(note.clone()));
+        }
+        Ok(None)
+    }
+
+    fn stats(&self) -> ConsoleStats {
+        ConsoleStats {
+            game: "Myth II",
+            map_id: "cr01".to_owned(),
+            map_name: "Willow Creek".to_owned(),
+            tick: 420,
+            game_speed: "1.00x".to_owned(),
+            fps: 240.0,
+            frame_ms: 3.12,
+            resolution: (1920, 1080),
+            scene_resolution: (1920, 1080),
+            frame_budget_enabled: false,
+            frame_budget_detail: None,
+        }
+    }
+
+    fn plugins(&self) -> Vec<PluginInfo> {
+        self.plugins.clone()
+    }
+
+    fn sync_status(&self) -> SyncHealth {
+        self.sync.unwrap_or(SyncHealth::Ok { tick: 420 })
+    }
+
+    fn preset_dump_data(&self) -> PresetDumpData {
+        PresetDumpData {
+            game: Game::Myth2,
+            mesh_id: "cr01".to_owned(),
+            lighting: Some(crate::lighting::MapLighting {
+                enabled: true,
+                ambient_tint: [0.3, 0.35, 0.5],
+                base_ambient_tint: [0.3, 0.35, 0.5],
+                night_brightness: 0,
+                light_intensity: 1.25,
+                point_shadows: true,
+                sun: Some(crate::lighting::DirectionalSun {
+                    elevation: 30.0,
+                    azimuth: -120.0,
+                    color: [1.0, 0.85, 0.65],
+                    intensity: 0.75,
+                    shadow_strength: 0.5,
+                }),
+            }),
+            fog: Some(crate::fog_config::FogSettings {
+                opacity: 0.5,
+                falloff: 0.25,
+                base: 0.5,
+                patchiness: 0.7,
+                patch_size: 6.0,
+                speed: 0.35,
+                coverage: 0.5,
+                softness: 0.5,
+                color: Some([0.4, 0.45, 0.5]),
+            }),
+            fog_enabled: true,
+            water_enhanced: true,
+            water: Some(mandrake_view::water::WaterSettings::default()),
+        }
+    }
+
+    fn save_path(&self) -> Option<PathBuf> {
+        self.save_path.clone()
+    }
+
+    fn on_preset_dumped(&mut self, snippet: &str) {
+        self.dumped.push(snippet.to_owned());
+    }
+}
+
+fn key_press(code: KeyCode, mods: Modifiers, text: Option<&str>) -> DevConsoleKeyEvent<'_> {
+    DevConsoleKeyEvent {
+        code: Some(code),
+        pressed: true,
+        repeat: false,
+        modifiers: mods,
+        text,
+    }
+}
+
+const NO_MODS: Modifiers = Modifiers {
+    ctrl: false,
+    shift: false,
+    alt: false,
+};
+
+const SHIFT_MOD: Modifiers = Modifiers {
+    ctrl: false,
+    shift: true,
+    alt: false,
+};
+
+const CTRL_MOD: Modifiers = Modifiers {
+    ctrl: true,
+    shift: false,
+    alt: false,
+};
+
+#[test]
+fn hotkey_toggle_never_swallows_plain_backquote() {
+    let mut console = DevConsole::new();
+    assert!(!console.is_open());
+
+    // Plain Backquote is Myth II's clear_selection key and must pass through.
+    assert_eq!(
+        console.handle_key(key_press(KeyCode::Backquote, NO_MODS, Some("`"))),
+        DevConsoleAction::Ignored
+    );
+    assert!(!console.is_open());
+
+    // Ctrl+Alt+Backquote is freecam and must pass through.
+    let ctrl_alt = Modifiers {
+        ctrl: true,
+        shift: false,
+        alt: true,
+    };
+    assert_eq!(
+        console.handle_key(key_press(KeyCode::Backquote, ctrl_alt, None)),
+        DevConsoleAction::Ignored
+    );
+    assert!(!console.is_open());
+
+    // F8 opens and closes cleanly.
+    assert_eq!(
+        console.handle_key(key_press(KeyCode::F8, NO_MODS, None)),
+        DevConsoleAction::Opened
+    );
+    assert!(console.is_open());
+    assert_eq!(
+        console.handle_key(key_press(KeyCode::F8, NO_MODS, None)),
+        DevConsoleAction::Closed
+    );
+    assert!(!console.is_open());
+
+    // Shift+Backquote opens cleanly and does not insert '~' into input.
+    assert_eq!(
+        console.handle_key(key_press(KeyCode::Backquote, SHIFT_MOD, Some("~"))),
+        DevConsoleAction::Opened
+    );
+    assert!(console.is_open());
+    assert_eq!(console.input_text(), "");
+
+    // Escape closes when open.
+    assert_eq!(
+        console.handle_key(key_press(KeyCode::Escape, NO_MODS, None)),
+        DevConsoleAction::Closed
+    );
+    assert!(!console.is_open());
+
+    // Escape is ignored when closed.
+    assert_eq!(
+        console.handle_key(key_press(KeyCode::Escape, NO_MODS, None)),
+        DevConsoleAction::Ignored
+    );
+}
+
+#[test]
+fn tokenize_handles_quotes_and_escapes() {
+    assert_eq!(
+        tokenize("set render.fire enhanced").unwrap(),
+        vec!["set", "render.fire", "enhanced"]
+    );
+    assert_eq!(
+        tokenize("find \"sun shadow\"").unwrap(),
+        vec!["find", "sun shadow"]
+    );
+    assert_eq!(
+        tokenize("set name 'hello world'").unwrap(),
+        vec!["set", "name", "hello world"]
+    );
+    assert_eq!(
+        tokenize("set msg \"a\\\"b\"").unwrap(),
+        vec!["set", "msg", "a\"b"]
+    );
+    assert!(tokenize("set foo \"unterminated").is_err());
+}
+
+#[test]
+fn commands_set_shorthand_toggle_reset_find_list_help_clear() {
+    let mut console = DevConsole::new();
+    let mut host = MockHost::default();
+
+    // Quake-style shorthand set.
+    console.execute("render.resolution_scale 1.5", &mut host);
+    assert_eq!(
+        console.registry.value("render.resolution_scale"),
+        Some(&CvarValue::Float(1.5))
+    );
+    assert_eq!(host.applied.len(), 1);
+
+    // Bare cvar name prints details.
+    let before = console.entries().len();
+    console.execute("render.resolution_scale", &mut host);
+    assert!(console.entries().len() > before);
+    assert!(
+        console
+            .entries()
+            .iter()
+            .rev()
+            .take(3)
+            .any(|e| e.text.contains("render.resolution_scale = 1.5"))
+    );
+
+    // Toggle bool cvar.
+    console.execute("toggle render.fog", &mut host);
+    assert_eq!(
+        console.registry.value("render.fog"),
+        Some(&CvarValue::Bool(false))
+    );
+    console.execute("toggle render.fog", &mut host);
+    assert_eq!(
+        console.registry.value("render.fog"),
+        Some(&CvarValue::Bool(true))
+    );
+
+    // Toggle enum cvar cycles choices.
+    console.execute("toggle render.fire", &mut host);
+    assert_eq!(
+        console
+            .registry
+            .value("render.fire")
+            .and_then(CvarValue::as_str),
+        Some("enhanced")
+    );
+    console.execute("toggle render.fire", &mut host);
+    assert_eq!(
+        console
+            .registry
+            .value("render.fire")
+            .and_then(CvarValue::as_str),
+        Some("off")
+    );
+
+    // Reset single cvar.
+    console.execute("reset render.resolution_scale", &mut host);
+    assert_eq!(
+        console.registry.value("render.resolution_scale"),
+        Some(&CvarValue::Float(1.0))
+    );
+
+    // Modify two and reset all.
+    console.execute("set display.night_brightness 30", &mut host);
+    console.execute("set audio.volume 0.5", &mut host);
+    console.execute("reset all", &mut host);
+    assert_eq!(
+        console.registry.value("display.night_brightness"),
+        Some(&CvarValue::Int(0))
+    );
+    assert_eq!(
+        console.registry.value("audio.volume"),
+        Some(&CvarValue::Float(1.0))
+    );
+
+    // list, find, help, stats, plugins, sync_status, clear.
+    console.execute("list render.", &mut host);
+    assert!(
+        console
+            .entries()
+            .iter()
+            .any(|e| e.text.contains("render.sampling"))
+    );
+
+    console.execute("find reverb", &mut host);
+    assert!(
+        console
+            .entries()
+            .iter()
+            .any(|e| e.text.contains("audio.reverb"))
+    );
+
+    console.execute("help toggle", &mut host);
+    assert!(
+        console
+            .entries()
+            .back()
+            .is_some_and(|e| e.text.contains("toggle <cvar>"))
+    );
+
+    host.plugins.push(PluginInfo {
+        name: "Detail Texture Pack".to_owned(),
+        checksum: 0xdead_beef,
+    });
+    console.execute("plugins", &mut host);
+    assert!(
+        console
+            .entries()
+            .back()
+            .is_some_and(|e| e.text.contains("Detail Texture Pack") && e.text.contains("deadbeef"))
+    );
+
+    console.execute("display.frame_budget true", &mut host);
+    console.execute("stats", &mut host);
+    assert!(
+        console
+            .entries()
+            .iter()
+            .rev()
+            .take(4)
+            .any(|e| e.text.contains("Myth II") && e.text.contains("cr01"))
+    );
+    assert!(
+        console
+            .entries()
+            .iter()
+            .rev()
+            .take(4)
+            .any(|e| e.text.contains("frame budget: active"))
+    );
+
+    host.sync = Some(SyncHealth::OutOfSync { tick: 99 });
+    console.execute("sync_status", &mut host);
+    assert!(
+        console
+            .entries()
+            .back()
+            .is_some_and(|e| e.severity == ConsoleSeverity::Error && e.text.contains("tick 99"))
+    );
+
+    console.execute("clear", &mut host);
+    assert!(console.entries().is_empty());
+}
+
+#[test]
+fn cvar_bounds_and_validation_reject_invalid_values() {
+    let mut console = DevConsole::new();
+    let mut host = MockHost::default();
+
+    // Out-of-bounds integer.
+    console.execute("display.night_brightness 150", &mut host);
+    assert_eq!(
+        console.registry.value("display.night_brightness"),
+        Some(&CvarValue::Int(0))
+    );
+    assert_eq!(
+        console.entries().back().unwrap().severity,
+        ConsoleSeverity::Error
+    );
+
+    // Out-of-bounds float and NaN.
+    console.execute("render.resolution_scale 5.0", &mut host);
+    assert_eq!(
+        console.registry.value("render.resolution_scale"),
+        Some(&CvarValue::Float(1.0))
+    );
+    console.execute("render.resolution_scale NaN", &mut host);
+    assert_eq!(
+        console.entries().back().unwrap().severity,
+        ConsoleSeverity::Error
+    );
+
+    // Invalid enum.
+    console.execute("render.fire nuclear", &mut host);
+    assert_eq!(
+        console
+            .registry
+            .value("render.fire")
+            .and_then(CvarValue::as_str),
+        Some("off")
+    );
+    assert_eq!(
+        console.entries().back().unwrap().severity,
+        ConsoleSeverity::Error
+    );
+
+    // Sampling alias "software" maps to "nearest".
+    console.execute("render.sampling bicubic", &mut host);
+    console.execute("render.sampling software", &mut host);
+    assert_eq!(
+        console
+            .registry
+            .value("render.sampling")
+            .and_then(CvarValue::as_str),
+        Some("nearest")
+    );
+
+    // Bool accepts on/off/1/0/yes/no.
+    console.execute("render.fog off", &mut host);
+    assert_eq!(
+        console.registry.value("render.fog"),
+        Some(&CvarValue::Bool(false))
+    );
+    console.execute("render.fog 1", &mut host);
+    assert_eq!(
+        console.registry.value("render.fog"),
+        Some(&CvarValue::Bool(true))
+    );
+    console.execute("render.fog maybe", &mut host);
+    assert_eq!(
+        console.entries().back().unwrap().severity,
+        ConsoleSeverity::Error
+    );
+}
+
+#[test]
+fn tab_completion_handles_unique_prefix_and_enum_values() {
+    let mut console = DevConsole::new();
+    console.open();
+
+    // Unique command match appends trailing space.
+    console.set_input_for_test("sync_st");
+    complete_input(&mut console);
+    assert_eq!(console.input_text(), "sync_status ");
+
+    // Multiple matches complete longest common prefix and log candidates.
+    console.set_input_for_test("lighting.sun_");
+    let before = console.entries().len();
+    complete_input(&mut console);
+    assert_eq!(console.input_text(), "lighting.sun_");
+    assert!(console.entries().len() > before);
+    assert!(
+        console
+            .entries()
+            .back()
+            .is_some_and(|e| e.text.contains("lighting.sun_azimuth")
+                && e.text.contains("lighting.sun_elevation"))
+    );
+
+    // Common prefix extension when partial prefix is shorter than LCP.
+    console.set_input_for_test("lighting.s");
+    complete_input(&mut console);
+    assert_eq!(console.input_text(), "lighting.sun_");
+
+    // Enum value completion for bare cvar shorthand.
+    console.set_input_for_test("render.fire e");
+    complete_input(&mut console);
+    assert_eq!(console.input_text(), "render.fire enhanced ");
+
+    // Enum value completion for `set <cvar> <val>`.
+    console.set_input_for_test("set render.sampling bi");
+    complete_input(&mut console);
+    assert_eq!(console.input_text(), "set render.sampling bicubic ");
+
+    // Bool value completion.
+    console.set_input_for_test("render.fog f");
+    complete_input(&mut console);
+    assert_eq!(console.input_text(), "render.fog false ");
+}
+
+#[test]
+fn cursor_editing_history_and_scrollback_work() {
+    let mut console = DevConsole::new();
+    let mut host = MockHost::default();
+    console.open();
+
+    // Type "hello world"
+    for ch in "hello world".chars() {
+        let s = ch.to_string();
+        console.handle_key(key_press(KeyCode::KeyA, NO_MODS, Some(&s)));
+    }
+    assert_eq!(console.input_text(), "hello world");
+    assert_eq!(console.cursor_pos(), 11);
+
+    // Home, Right, Delete
+    console.handle_key(key_press(KeyCode::Home, NO_MODS, None));
+    assert_eq!(console.cursor_pos(), 0);
+    console.handle_key(key_press(KeyCode::ArrowRight, NO_MODS, None));
+    assert_eq!(console.cursor_pos(), 1);
+    console.handle_key(key_press(KeyCode::Delete, NO_MODS, None));
+    assert_eq!(console.input_text(), "hllo world");
+
+    // End, Ctrl+W deletes previous word ("world")
+    console.handle_key(key_press(KeyCode::End, NO_MODS, None));
+    console.handle_key(key_press(KeyCode::KeyW, CTRL_MOD, None));
+    assert_eq!(console.input_text(), "hllo ");
+
+    // Backspace deletes trailing space, Ctrl+U clears line to cursor
+    console.handle_key(key_press(KeyCode::Backspace, NO_MODS, None));
+    assert_eq!(console.input_text(), "hllo");
+    console.handle_key(key_press(KeyCode::ArrowLeft, NO_MODS, None));
+    console.handle_key(key_press(KeyCode::KeyU, CTRL_MOD, None));
+    assert_eq!(console.input_text(), "o");
+    assert_eq!(console.cursor_pos(), 0);
+
+    // History navigation with draft preservation
+    console.set_input_for_test("");
+    console.execute("render.fog false", &mut host);
+    console.execute("audio.volume 0.5", &mut host);
+    console.set_input_for_test("draft");
+
+    console.handle_key(key_press(KeyCode::ArrowUp, NO_MODS, None));
+    assert_eq!(console.input_text(), "audio.volume 0.5");
+    console.handle_key(key_press(KeyCode::ArrowUp, NO_MODS, None));
+    assert_eq!(console.input_text(), "render.fog false");
+    console.handle_key(key_press(KeyCode::ArrowDown, NO_MODS, None));
+    assert_eq!(console.input_text(), "audio.volume 0.5");
+    console.handle_key(key_press(KeyCode::ArrowDown, NO_MODS, None));
+    assert_eq!(console.input_text(), "draft");
+
+    // Scrollback via PageUp / PageDown / MouseWheel
+    for i in 0..20 {
+        console.log(ConsoleSeverity::Info, format!("line {i}"));
+    }
+    assert_eq!(console.scroll_offset(), 0);
+    console.handle_key(key_press(KeyCode::PageUp, NO_MODS, None));
+    assert_eq!(console.scroll_offset(), 6);
+    assert!(console.handle_mouse_wheel(-1));
+    assert_eq!(console.scroll_offset(), 3);
+    console.handle_key(key_press(KeyCode::PageDown, NO_MODS, None));
+    assert_eq!(console.scroll_offset(), 0);
+}
+
+#[test]
+fn preset_dump_and_save_toml_patch_roundtrip() {
+    let mut console = DevConsole::new();
+    let mut host = MockHost::default();
+
+    // preset.dump emits valid schema_version + lighting + fog + water sections.
+    console.execute("preset.dump", &mut host);
+    assert_eq!(host.dumped.len(), 1);
+    let snippet = &host.dumped[0];
+    assert!(snippet.contains("schema_version = 1"));
+    assert!(snippet.contains("[lighting.map.cr01]"));
+    assert!(snippet.contains("sun_elevation = 30.00"));
+    assert!(snippet.contains("sun_azimuth = -120.00"));
+    assert!(snippet.contains("[fog.map.cr01]"));
+    assert!(snippet.contains("[water.map.cr01]"));
+
+    // Pure TOML patching preserves comments and encodes values accurately.
+    console.execute("display.night_brightness 20", &mut host);
+    console.execute("render.resolution_scale 1.5", &mut host);
+    console.execute("render.sampling sharp", &mut host);
+    console.execute("audio.volume 0.75", &mut host);
+    console.execute("audio.reverb on", &mut host);
+
+    let original =
+        "# My comment\n[display]\nsampling = \"software\" # keep inline\n\n[sound]\nvolume = 1.0\n";
+    let (patched, keys) = console.registry.patch_toml_text(original).expect("patch");
+    assert_eq!(keys.len(), 5);
+    assert!(patched.contains("# My comment"));
+    assert!(patched.contains("sampling = \"sharp\" # keep inline"));
+    assert!(patched.contains("night_brightness = 20"));
+    assert!(patched.contains("resolution_scale = 150"));
+    assert!(patched.contains("volume = 0.75"));
+    assert!(patched.contains("reverb = \"on\""));
+
+    // Temp-file `save` command roundtrip on native.
+    let dir = std::env::temp_dir().join(format!("mandrake-console-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mandrake.toml");
+    std::fs::write(&path, original).unwrap();
+    host.save_path = Some(path.clone());
+    console.execute("save", &mut host);
+    let saved_text = std::fs::read_to_string(&path).unwrap();
+    assert!(saved_text.contains("night_brightness = 20"));
+    assert!(saved_text.contains("resolution_scale = 150"));
+    assert!(saved_text.contains("reverb = \"on\""));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_cvars_register_cleanly_for_future_features() {
+    let mut console = DevConsole::new();
+    console.registry.register(CvarMeta {
+        name: "audio.hrtf",
+        description: "Binaural HRTF spatialization",
+        default: CvarValue::Bool(false),
+        bounds: CvarBounds::None,
+        toml_key: Some(CvarTomlKey::direct(&["sound"], "hrtf")),
+    });
+    console.registry.register(CvarMeta {
+        name: "render.ao_radius",
+        description: "Terrain ambient occlusion radius",
+        default: CvarValue::Float(1.5),
+        bounds: CvarBounds::FloatRange {
+            min: 0.25,
+            max: 8.0,
+        },
+        toml_key: None,
+    });
+
+    let mut host = MockHost::default();
+    console.execute("toggle audio.hrtf", &mut host);
+    assert_eq!(
+        console.registry.value("audio.hrtf"),
+        Some(&CvarValue::Bool(true))
+    );
+    console.execute("render.ao_radius 3.25", &mut host);
+    assert_eq!(
+        console.registry.value("render.ao_radius"),
+        Some(&CvarValue::Float(3.25))
+    );
+
+    console.set_input_for_test("audio.hr");
+    complete_input(&mut console);
+    assert_eq!(console.input_text(), "audio.hrtf ");
+}
+
+#[test]
+fn closed_renderer_emits_zero_draws_and_layout_clamps_responsively() {
+    let renderer = DevConsoleRenderer::new();
+    let console = DevConsole::new();
+    assert!(!console.is_open());
+    assert!(renderer.draws(&console, true).is_empty());
+
+    let deck = ConsoleLayout::compute(1280, 800, 16);
+    assert_eq!(deck.panel_w, 1280);
+    assert_eq!(deck.panel_h, 360);
+    assert!(deck.visible_rows >= 15);
+
+    let uhd = ConsoleLayout::compute(3840, 2160, 16);
+    assert_eq!(uhd.panel_w, 3840);
+    assert_eq!(uhd.panel_h, 972);
+
+    let tiny = ConsoleLayout::compute(320, 240, 16);
+    assert!(tiny.panel_h <= 240);
+    assert!(tiny.visible_rows >= 1);
+}

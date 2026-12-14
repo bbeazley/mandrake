@@ -42,8 +42,10 @@ as templates: `mandrake.original.toml` and `mandrake.modernretro.toml`.
 **What the client writes** goes to the file in use (`conf::set_values`), each value replaced where
 it stands, so the player's comments and order survive: `[interface]` `control_bar` at quit,
 `[display]` `ui_zoom` (Ctrl +/-, also keeping an existing `[display]` `ui_scale` value in sync so it
-does not override the new zoom on the next launch, without inserting `ui_scale` if absent), and
-`[display]` `night_brightness` (`[` / `]` hotkeys). Multiplayer identity and metaserver settings
+does not override the new zoom on the next launch, without inserting `ui_scale` if absent),
+`[display]` `night_brightness` (`[` / `]` hotkeys), and any modified config-backed cvars persisted
+via the in-game settings console's `save` command (`F8` or `Shift+Backquote`; see
+[client.md](client.md#in-game-settings-console-dev_console)). Multiplayer identity and metaserver settings
 (`[net]`, `[net.metaserver]`, `[net.tfl]`, `[net.tfl.metaserver]`, `[net.m3]`, `[net.m3.metaserver]`) are persisted separately in
 `net_profile.toml` beside the active config file (`settings::user_net_profile_path`) so switching
 between graphics presets (`mandrake.toml`, `mandrake.original.toml`, etc.) keeps the player's
