@@ -472,14 +472,28 @@ impl M3NetPlay {
         sim: &mut M3Sim,
         polls: u32,
     ) -> Result<(NetNews, Option<GateStep>), Stop> {
+        self.frame_with_before_body(sim, polls, |_, _, _| {})
+    }
+
+    pub fn frame_with_before_body(
+        &mut self,
+        sim: &mut M3Sim,
+        polls: u32,
+        before_body: impl FnMut(&M3Sim, usize, usize),
+    ) -> Result<(NetNews, Option<GateStep>), Stop> {
         let tick = sim.tick;
         let mut seen = None;
         let core = &mut self.core;
         let step = if polls > 0 {
-            self.net
-                .frame(sim, polls.min(i16::MAX as u32) as i16, false, |n| {
+            self.net.frame_with_before_body(
+                sim,
+                polls.min(i16::MAX as u32) as i16,
+                false,
+                |n| {
                     seen = Some(Self::poll_into(core, n, tick));
-                })?
+                },
+                before_body,
+            )?
         } else {
             None
         };
@@ -704,6 +718,7 @@ pub fn trade_offer(sim: &M3Sim, archive: &TagArchive) -> Option<UnitTrading> {
 #[derive(Debug, Default)]
 pub struct M3WindowNetFrame {
     pub stepped: u32,
+    pub penultimate_snapshot: Option<mandrake_m3_sim::M3SimSnapshot>,
     pub chats: Vec<(M3ChatEvent, bool)>,
     pub sketches: Vec<M3SketchEvent>,
     pub dropped: Vec<(usize, String)>,
@@ -855,17 +870,26 @@ impl M3NetWindow {
         }
         let polls = if self.takes_polls() { polls } else { 0 };
         let before = sim.tick;
-        let news = match self.play.frame(sim, polls) {
-            Ok((news, _)) => news,
-            Err(stop) => {
-                if self.stopped.is_none() {
-                    warn!("m3 net: sim stopped at tick {}: {stop}", sim.tick);
+        let mut penultimate_snapshot = None;
+        let news =
+            match self
+                .play
+                .frame_with_before_body(sim, polls, |sim, body_index, total_bodies| {
+                    if body_index > 0 && body_index + 1 == total_bodies {
+                        penultimate_snapshot = Some(sim.snapshot());
+                    }
+                }) {
+                Ok((news, _)) => news,
+                Err(stop) => {
+                    if self.stopped.is_none() {
+                        warn!("m3 net: sim stopped at tick {}: {stop}", sim.tick);
+                    }
+                    self.stopped = Some(stop.to_string());
+                    self.play.poll(sim.tick)
                 }
-                self.stopped = Some(stop.to_string());
-                self.play.poll(sim.tick)
-            }
-        };
+            };
         out.stepped = sim.tick.saturating_sub(before);
+        out.penultimate_snapshot = penultimate_snapshot;
         if news.started {
             info!("m3 net: game begins");
         }
@@ -1009,6 +1033,68 @@ impl M3NetWindow {
             .collect();
         self.reset_per_map_state();
         self.load(game_dir)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl M3NetWindow {
+    pub(super) fn new_test_host(mesh_id: FourCC) -> Self {
+        use clap::Parser;
+
+        let desc_bytes = vec![0u8; mandrake_net::game_description::FIXED_SIZE + 2];
+        let options = mandrake_net::endpoint::HostOptions {
+            player: mandrake_net::player_data::JoinRequest {
+                name: b"Host".to_vec(),
+                password: Vec::new(),
+                player: mandrake_net::player_data::PlayerData::new(b"Host", b"", [0; 8]),
+            },
+            password: Vec::new(),
+            description: mandrake_net::game_description::GameDescription::read(&desc_bytes)
+                .unwrap(),
+        };
+        let endpoint = mandrake_net::endpoint::Endpoint::host(0, options, 0).unwrap();
+        let clock = Instant::now();
+        let core = NetLoop::new(endpoint, Box::new(move || clock.elapsed()), "m3-test");
+        let play = M3NetPlay {
+            core,
+            net: NetGame::new(0, 0),
+            lobby_players: Vec::new(),
+            header: M3RecordingHeader {
+                name: String::new(),
+                tag_type: M3RecordingHeader::TAG_TYPE,
+                tag_id: mesh_id,
+                version: 3,
+                sub_version: 0,
+                commands_offset: 0,
+                end_tick: 0,
+                mode: 1,
+                game_type: 0,
+                game_options_flags: 0,
+                time_limit: 0,
+                mesh_tag_id: mesh_id,
+                difficulty: 2,
+                max_players: 2,
+                team_size: 1,
+                initial_seed: 1,
+                planning_time: 0,
+                local_player: 0,
+                timestamp: String::new(),
+                active_plugins: Vec::new(),
+                players: Vec::new(),
+                thumbnail: None,
+                monster_initializers: Vec::new(),
+            },
+            local_id: 0,
+            dropped: Vec::new(),
+            forward: false,
+            session_events: Vec::new(),
+            survivors: Vec::new(),
+            barrier_waiting: None,
+        };
+        let args = Args::try_parse_from(["mandrake", "--game", "myth3"]).unwrap();
+        let mut window = Self::new(&args, play, clock);
+        window.film_path = None;
+        window
     }
 }
 
