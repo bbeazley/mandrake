@@ -11,16 +11,29 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, SystemTime};
 
-use mandrake_common::plugin_registry::validate_fetch_url;
+use mandrake_common::plugin_registry::{
+    ArchiveKind, DEFAULT_PLUGIN_MAX_DOWNLOAD_BYTES, is_protected_stock_archive_name,
+    sanitize_peer_plugin_filename, validate_fetch_url,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use mandrake_common::plugin_registry::{
-    DEFAULT_PLUGIN_MAX_DOWNLOAD_BYTES, MAX_REGISTRY_MANIFEST_BYTES, PluginRegistryEntry,
-    PluginRegistryManifest, RegistryMatchQuality, resolve_redirect_url,
-    target_filename_for_raw_entry, validate_resolved_addrs,
+    MAX_REGISTRY_MANIFEST_BYTES, PluginRegistryEntry, PluginRegistryManifest, RegistryMatchQuality,
+    resolve_redirect_url, target_filename_for_raw_entry, validate_resolved_addrs,
 };
 use mandrake_session::plugin_fetch::{
     MissingPluginSpec, PluginFetchConfirmItem, PluginFetchEvent, PluginFetchSource,
 };
+
+#[derive(Clone, Debug)]
+pub(crate) enum PeerQueryTarget {
+    #[cfg(not(target_arch = "wasm32"))]
+    Socket(std::net::SocketAddr),
+    #[cfg(not(target_arch = "wasm32"))]
+    HostPort { host: String, port: u16 },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const PEER_PLUGINS_ONLY_ERR: &str = "No curated plugin registry URL is configured. Set [plugins] registry_url in mandrake.toml or pass --plugin-registry <URL>.";
 
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_REDIRECTS: usize = 5;
@@ -392,6 +405,282 @@ fn create_staging_part_file(plugins_dir: &Path) -> Result<(StagingFileGuard, fs:
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn peer_offer_matches_spec_name(offer_name: &str, spec: &MissingPluginSpec) -> bool {
+    let spec_name = spec.display_name();
+    if spec_name.is_empty() {
+        return true;
+    }
+    offer_name.eq_ignore_ascii_case(&spec_name)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_peer_socket(target: &PeerQueryTarget) -> Option<std::net::SocketAddr> {
+    match target {
+        PeerQueryTarget::Socket(addr) => Some(*addr),
+        PeerQueryTarget::HostPort { host, port } => {
+            crate::net_game::resolve(&mandrake_conf::format_host_port(host, *port)).ok()
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_missing_plugins_with_peer_and_policy(
+    peer: Option<&PeerQueryTarget>,
+    registry_url: &str,
+    cache_path: Option<&Path>,
+    sidecar_path: Option<&Path>,
+    plugins: &[MissingPluginSpec],
+    max_bytes: u64,
+    policy: &FetchSecurityPolicy,
+) -> Result<ResolvePluginsOutcome, String> {
+    let mut items: Vec<PluginFetchConfirmItem> = Vec::new();
+    let mut resolved_indices = vec![false; plugins.len()];
+    let mut peer_notice: Option<String> = None;
+
+    if let Some(target) = peer
+        && let Some(addr) = resolve_peer_socket(target)
+    {
+        let mut query_checksums = Vec::new();
+        for spec in plugins {
+            if spec.checksum == 0 || spec.checksum == u32::MAX {
+                continue;
+            }
+            let virtual_url =
+                mandrake_rec::mac_roman::decode(mandrake_net::player_data::until_nul(&spec.url));
+            if mandrake_m3_in_m2::is_m3_virtual_url(&virtual_url)
+                || is_protected_stock_archive_name(&spec.display_name())
+            {
+                continue;
+            }
+            if !query_checksums.contains(&spec.checksum) {
+                query_checksums.push(spec.checksum);
+            }
+        }
+        if !query_checksums.is_empty() {
+            match mandrake_net::plugin_transfer::query_peer_plugins(
+                addr,
+                &query_checksums,
+                mandrake_net::plugin_transfer::M2PT_QUERY_TIMEOUT,
+            ) {
+                Ok(offers) => {
+                    for (idx, spec) in plugins.iter().enumerate() {
+                        if let Some(offer) = offers.iter().find(|o| o.checksum == spec.checksum)
+                            && !is_protected_stock_archive_name(&offer.name)
+                            && offer.size_bytes > 0
+                            && offer.size_bytes <= max_bytes
+                            && let Ok(clean_name) = sanitize_peer_plugin_filename(&offer.name)
+                            && peer_offer_matches_spec_name(&clean_name, spec)
+                        {
+                            resolved_indices[idx] = true;
+                            if !items.iter().any(|existing| {
+                                existing.plugin_name.eq_ignore_ascii_case(&clean_name)
+                                    && existing.plugin_checksum == offer.checksum
+                            }) {
+                                items.push(PluginFetchConfirmItem {
+                                    plugin_name: clean_name.clone(),
+                                    plugin_checksum: offer.checksum,
+                                    source_url:
+                                        mandrake_net::plugin_transfer::format_m2pt_source_url(
+                                            addr,
+                                            offer.checksum,
+                                        ),
+                                    sha256: mandrake_common::report::hex_encode(&offer.sha256),
+                                    size_bytes: offer.size_bytes,
+                                    archive_kind: ArchiveKind::Raw,
+                                    checksum_mismatch_warning: None,
+                                    target_filename: clean_name,
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(mandrake_net::plugin_transfer::PeerTransferError::UnsupportedHost) => {}
+                Err(err) => {
+                    peer_notice = Some(err.to_string());
+                }
+            }
+        }
+    }
+
+    let remaining: Vec<MissingPluginSpec> = plugins
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !resolved_indices[*idx])
+        .map(|(_, s)| s.clone())
+        .collect();
+    if remaining.is_empty() {
+        return Ok(ResolvePluginsOutcome {
+            items,
+            unavailable: Vec::new(),
+            error: None,
+        });
+    }
+
+    let has_registry = !registry_url.trim().is_empty() || sidecar_path.is_some_and(Path::is_file);
+    if !has_registry {
+        let unavailable = remaining
+            .iter()
+            .map(MissingPluginSpec::display_name)
+            .collect();
+        let error = if items.is_empty() {
+            Some(peer_notice.unwrap_or_else(|| PEER_PLUGINS_ONLY_ERR.to_owned()))
+        } else {
+            peer_notice
+        };
+        return Ok(ResolvePluginsOutcome {
+            items,
+            unavailable,
+            error,
+        });
+    }
+
+    match resolve_missing_plugins_with_policy(
+        registry_url,
+        cache_path,
+        sidecar_path,
+        &remaining,
+        policy,
+    ) {
+        Ok(reg_outcome) => {
+            for item in reg_outcome.items {
+                if !items.iter().any(|existing| {
+                    existing.plugin_name.eq_ignore_ascii_case(&item.plugin_name)
+                        && existing.plugin_checksum == item.plugin_checksum
+                }) {
+                    items.push(item);
+                }
+            }
+            let err = reg_outcome.error.or(peer_notice);
+            Ok(ResolvePluginsOutcome {
+                items,
+                unavailable: reg_outcome.unavailable,
+                error: err,
+            })
+        }
+        Err(reg_err) => {
+            if items.is_empty() {
+                if let Some(p_err) = peer_notice {
+                    Err(format!("{p_err} ({reg_err})"))
+                } else {
+                    Err(reg_err)
+                }
+            } else {
+                Ok(ResolvePluginsOutcome {
+                    items,
+                    unavailable: remaining
+                        .iter()
+                        .map(MissingPluginSpec::display_name)
+                        .collect(),
+                    error: Some(reg_err),
+                })
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn download_and_install_m2pt_item(
+    game_dir: &Path,
+    item: &PluginFetchConfirmItem,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<Vec<mandrake_tag::plugin_catalog::VerifiedPluginInstall>, String> {
+    let Some((authority, url_checksum)) =
+        mandrake_net::plugin_transfer::parse_m2pt_source_url(&item.source_url)
+    else {
+        return Err(format!("invalid peer plugin URL `{}`", item.source_url));
+    };
+    let addr: std::net::SocketAddr = authority
+        .parse()
+        .map_err(|e| format!("invalid peer socket address `{authority}`: {e}"))?;
+    if item.plugin_checksum == 0
+        || item.plugin_checksum == u32::MAX
+        || item.plugin_checksum != url_checksum
+    {
+        return Err(format!(
+            "refused mismatched peer checksum 0x{:08x}",
+            item.plugin_checksum
+        ));
+    }
+    if item.archive_kind != ArchiveKind::Raw {
+        return Err("peer transfers only accept raw Myth II plugins".to_owned());
+    }
+    if is_protected_stock_archive_name(&item.target_filename)
+        || is_protected_stock_archive_name(&item.plugin_name)
+    {
+        return Err(format!(
+            "refused protected stock or patch archive `{}`",
+            item.target_filename
+        ));
+    }
+    let clean_target =
+        sanitize_peer_plugin_filename(&item.target_filename).map_err(|e| format!("{e}"))?;
+    if item.size_bytes == 0 || item.size_bytes > max_bytes {
+        return Err(format!(
+            "{}: declared size {} bytes exceeds cap of {max_bytes} bytes",
+            item.plugin_name, item.size_bytes
+        ));
+    }
+    let expected_sha = mandrake_net::plugin_transfer::parse_sha256_hex_bytes(&item.sha256)?;
+
+    let plugins_dir = game_dir.join("plugins");
+    let final_dest = plugins_dir.join(&clean_target);
+    if final_dest.exists() {
+        return Err(format!(
+            "refused to overwrite existing plugin `{}`",
+            final_dest.display()
+        ));
+    }
+    let (part_guard, mut part_file) = create_staging_part_file(&plugins_dir)?;
+    on_progress(0, item.size_bytes);
+    mandrake_net::plugin_transfer::fetch_peer_plugin_to_writer(
+        addr,
+        item.plugin_checksum,
+        &expected_sha,
+        item.size_bytes,
+        max_bytes,
+        mandrake_net::plugin_transfer::M2PT_HEADER_TIMEOUT,
+        cancel,
+        &mut part_file,
+        on_progress,
+    )
+    .map_err(|e| format!("{}: {e}", item.plugin_name))?;
+    part_file
+        .sync_all()
+        .map_err(|e| format!("failed flushing staging file: {e}"))?;
+    drop(part_file);
+
+    let check_file =
+        fs::File::open(&part_guard.0).map_err(|e| format!("{}: {e}", part_guard.0.display()))?;
+    let verified = mandrake_tag::plugin_catalog::verify_myth2_plugin_reader(
+        Box::new(check_file),
+        &clean_target,
+        Some(item.plugin_checksum),
+        max_bytes,
+    )?;
+    if verified.header_type != mandrake_tag::tag_files::TYPE_PLUGIN {
+        return Err(format!(
+            "refused non-plugin archive type {} from peer",
+            verified.header_type
+        ));
+    }
+
+    let (installed, _) = mandrake_tag::plugin_catalog::install_staged_myth2_download_with_options(
+        &part_guard.0,
+        &plugins_dir,
+        ArchiveKind::Raw,
+        &item.sha256,
+        Some(item.plugin_checksum),
+        &clean_target,
+        max_bytes,
+        false,
+    )?;
+    Ok(installed)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn download_and_install_item_with_policy(
     game_dir: &Path,
     item: &PluginFetchConfirmItem,
@@ -400,6 +689,9 @@ pub(crate) fn download_and_install_item_with_policy(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Vec<mandrake_tag::plugin_catalog::VerifiedPluginInstall>, String> {
+    if item.source_url.starts_with("m2pt://") {
+        return download_and_install_m2pt_item(game_dir, item, max_bytes, cancel, on_progress);
+    }
     policy.validate_url(&item.source_url)?;
     if item.size_bytes > max_bytes {
         return Err(format!(
@@ -508,28 +800,114 @@ impl PluginFetchController {
         source: PluginFetchSource,
         explicit: bool,
         plugins: Vec<MissingPluginSpec>,
+        peer_target: Option<PeerQueryTarget>,
     ) {
         self.cancel();
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        #[cfg(target_arch = "wasm32")]
+        let worker_cancel = cancel.clone();
         self.cancel = Some(cancel);
         self.rx = Some(rx);
 
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (args, explicit, &plugins);
-            let _ = tx.send(PluginFetchEvent::Resolved {
-                source,
-                explicit,
-                items: Vec::new(),
-                unavailable: plugins
-                    .iter()
-                    .map(MissingPluginSpec::display_name)
-                    .collect(),
-                error: Some(
-                    "Automatic plugin downloads are only available on desktop platforms."
-                        .to_owned(),
-                ),
+            let _ = peer_target;
+            let download_cap = crate::settings::download_settings()
+                .max_bytes
+                .clamp(1024 * 1024, DEFAULT_PLUGIN_MAX_DOWNLOAD_BYTES);
+            let base_urls = wasm_plugin_base_urls(args);
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut items = Vec::new();
+                let mut unavailable = Vec::new();
+                for spec in &plugins {
+                    if worker_cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let spec_name = spec.display_name();
+                    let virtual_url = mandrake_rec::mac_roman::decode(
+                        mandrake_net::player_data::until_nul(&spec.url),
+                    );
+                    if spec.checksum == 0
+                        || spec.checksum == u32::MAX
+                        || mandrake_m3_in_m2::is_m3_virtual_url(&virtual_url)
+                        || is_protected_stock_archive_name(&spec_name)
+                    {
+                        unavailable.push(spec_name);
+                        continue;
+                    }
+                    let mut matched = None;
+                    for base in &base_urls {
+                        if worker_cancel.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let url = format!("{base}{:08x}", spec.checksum);
+                        let Ok(meta) = crate::web::web_fetch::head_plugin(&url).await else {
+                            continue;
+                        };
+                        if meta.status != 200 {
+                            continue;
+                        }
+                        let Some(size_bytes) = meta
+                            .content_length
+                            .filter(|&len| len > 0 && len <= download_cap)
+                        else {
+                            continue;
+                        };
+                        let Some(sha256) = meta.sha256_header else {
+                            continue;
+                        };
+                        let raw_name = meta
+                            .name_header
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&spec_name);
+                        let Ok(clean_name) = sanitize_peer_plugin_filename(raw_name) else {
+                            continue;
+                        };
+                        if is_protected_stock_archive_name(&clean_name) {
+                            continue;
+                        }
+                        if !spec_name.is_empty() && !clean_name.eq_ignore_ascii_case(&spec_name) {
+                            continue;
+                        }
+                        matched = Some(PluginFetchConfirmItem {
+                            plugin_name: clean_name.clone(),
+                            plugin_checksum: spec.checksum,
+                            source_url: url,
+                            sha256,
+                            size_bytes,
+                            archive_kind: ArchiveKind::Raw,
+                            checksum_mismatch_warning: None,
+                            target_filename: clean_name,
+                        });
+                        break;
+                    }
+                    if let Some(item) = matched {
+                        if !items.iter().any(|existing: &PluginFetchConfirmItem| {
+                            existing.plugin_name.eq_ignore_ascii_case(&item.plugin_name)
+                                && existing.plugin_checksum == item.plugin_checksum
+                        }) {
+                            items.push(item);
+                        }
+                    } else {
+                        unavailable.push(spec_name);
+                    }
+                }
+                let error = if items.is_empty() && !unavailable.is_empty() {
+                    Some(
+                        "The server does not offer downloads for the missing plugin(s).".to_owned(),
+                    )
+                } else {
+                    None
+                };
+                let _ = tx.send(PluginFetchEvent::Resolved {
+                    source,
+                    explicit,
+                    items,
+                    unavailable,
+                    error,
+                });
             });
         }
 
@@ -541,13 +919,18 @@ impl PluginFetchController {
             let cache_path =
                 crate::settings::plugin_registry_cache_path(conf_path.as_deref(), &registry_url);
             let sidecar_path = crate::settings::plugin_registry_sidecar_path(conf_path.as_deref());
+            let download_cap = crate::settings::download_settings()
+                .max_bytes
+                .clamp(1024 * 1024, DEFAULT_PLUGIN_MAX_DOWNLOAD_BYTES);
             std::thread::spawn(move || {
                 let policy = FetchSecurityPolicy::production(allowed_hosts);
-                let event = match resolve_missing_plugins_with_policy(
+                let event = match resolve_missing_plugins_with_peer_and_policy(
+                    peer_target.as_ref(),
                     &registry_url,
                     cache_path.as_deref(),
                     sidecar_path.as_deref(),
                     &plugins,
+                    download_cap,
                     &policy,
                 ) {
                     Ok(outcome) => PluginFetchEvent::Resolved {
@@ -589,14 +972,133 @@ impl PluginFetchController {
 
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (args, game_dir, &items, worker_cancel);
-            let _ = tx.send(PluginFetchEvent::Done {
-                source,
-                installed_plugins: Vec::new(),
-                error: Some(
-                    "Automatic plugin downloads are only available on desktop platforms."
-                        .to_owned(),
-                ),
+            let _ = args;
+            let plugins_dir = game_dir.join("plugins");
+            let dir_str = plugins_dir.to_string_lossy().replace('\\', "/");
+            let dir_clean = dir_str.trim_end_matches('/').to_owned();
+            let download_cap = crate::settings::download_settings()
+                .max_bytes
+                .clamp(1024 * 1024, DEFAULT_PLUGIN_MAX_DOWNLOAD_BYTES);
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut installed_names = Vec::new();
+                let total_all: u64 = items.iter().map(|i| i.size_bytes).sum();
+                let mut completed_bytes = 0u64;
+                let mut result_err = None;
+
+                for item in &items {
+                    if worker_cancel.load(Ordering::SeqCst) {
+                        result_err = Some("cancelled".to_owned());
+                        break;
+                    }
+                    let step = async {
+                        if is_protected_stock_archive_name(&item.target_filename)
+                            || is_protected_stock_archive_name(&item.plugin_name)
+                        {
+                            return Err(format!(
+                                "refused protected stock or patch archive `{}`",
+                                item.target_filename
+                            ));
+                        }
+                        let clean_target = sanitize_peer_plugin_filename(&item.target_filename)
+                            .map_err(|e| e.to_string())?;
+                        if item.archive_kind != ArchiveKind::Raw {
+                            return Err(
+                                "browser plugin downloads only support raw Myth II plugins"
+                                    .to_owned(),
+                            );
+                        }
+                        if item.plugin_checksum == 0 || item.plugin_checksum == u32::MAX {
+                            return Err(format!(
+                                "refused invalid plugin checksum 0x{:08x}",
+                                item.plugin_checksum
+                            ));
+                        }
+                        if item.size_bytes == 0 || item.size_bytes > download_cap {
+                            return Err(format!(
+                                "{}: declared size {} bytes exceeds cap of {download_cap} bytes",
+                                item.plugin_name, item.size_bytes
+                            ));
+                        }
+                        let vfs_path = format!("{dir_clean}/{clean_target}");
+                        if mandrake_common::game_vfs().exists(&vfs_path) {
+                            let same_valid = mandrake_common::game_vfs()
+                                .read_file(&vfs_path)
+                                .ok()
+                                .is_some_and(|existing| {
+                                    crate::net_game::download::verify_myth2_plugin_bytes(
+                                        &existing,
+                                        &clean_target,
+                                        item.plugin_checksum,
+                                        download_cap,
+                                    )
+                                    .is_ok()
+                                });
+                            if same_valid {
+                                return Ok(item.plugin_name.clone());
+                            }
+                            return Err(format!(
+                                "refused to overwrite existing plugin file `{vfs_path}`"
+                            ));
+                        }
+                        let item_name = item.plugin_name.clone();
+                        let mut report = |done: u64, total: u64| {
+                            let _ = tx.send(PluginFetchEvent::Progress {
+                                plugin_name: item_name.clone(),
+                                done_bytes: completed_bytes.saturating_add(done),
+                                total_bytes: total_all.max(completed_bytes.saturating_add(total)),
+                            });
+                        };
+                        let (_meta, bytes) = crate::web::web_fetch::fetch_bytes_bounded(
+                            &item.source_url,
+                            download_cap,
+                            &worker_cancel,
+                            &mut report,
+                        )
+                        .await?;
+                        if bytes.len() as u64 != item.size_bytes {
+                            return Err(format!(
+                                "{}: downloaded size {} bytes does not match expected {} bytes",
+                                item.plugin_name,
+                                bytes.len(),
+                                item.size_bytes
+                            ));
+                        }
+                        let mut hasher = mandrake_common::report::Sha256::new();
+                        hasher.update(&bytes);
+                        let actual_sha = mandrake_common::report::hex_encode(&hasher.finalize());
+                        if !actual_sha.eq_ignore_ascii_case(item.sha256.trim()) {
+                            return Err(format!(
+                                "{}: SHA-256 mismatch (got {actual_sha}, expected {})",
+                                item.plugin_name,
+                                item.sha256.trim().to_ascii_lowercase()
+                            ));
+                        }
+                        let verified = crate::net_game::download::verify_myth2_plugin_bytes(
+                            &bytes,
+                            &clean_target,
+                            item.plugin_checksum,
+                            download_cap,
+                        )?;
+                        crate::web::insert_game_file(&vfs_path, bytes)?;
+                        Ok(verified.plugin_name)
+                    }
+                    .await;
+                    match step {
+                        Ok(name) => {
+                            completed_bytes = completed_bytes.saturating_add(item.size_bytes);
+                            installed_names.push(name);
+                        }
+                        Err(err) => {
+                            result_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                let _ = tx.send(PluginFetchEvent::Done {
+                    source,
+                    installed_plugins: installed_names,
+                    error: result_err,
+                });
             });
         }
 
@@ -730,6 +1232,48 @@ impl PluginFetchController {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn wasm_plugin_base_urls(args: &crate::args::Args) -> Vec<String> {
+    let mut bases = vec!["/plugins/".to_owned(), "/api/plugins/".to_owned()];
+    if let Some(raw) = args.metaserver_host.as_deref() {
+        let trimmed = raw.trim();
+        let candidate = if let Some(rest) = trimmed.strip_prefix("wss://") {
+            Some(format!("https://{rest}"))
+        } else if let Some(rest) = trimmed.strip_prefix("ws://") {
+            Some(format!("http://{rest}"))
+        } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            Some(trimmed.to_owned())
+        } else {
+            None
+        };
+        if let Some(url) = candidate
+            && let Ok(parsed) = mandrake_common::plugin_registry::parse_http_url(&url)
+        {
+            let origin = crate::web::site_origin();
+            let same_origin = origin
+                .as_ref()
+                .is_some_and(|o| o.host.eq_ignore_ascii_case(&parsed.host));
+            let https_ok = origin
+                .as_ref()
+                .is_none_or(|o| !o.is_https || parsed.scheme == "https");
+            if !same_origin && https_ok {
+                let port_part = if (parsed.scheme == "https" && parsed.port == 443)
+                    || (parsed.scheme == "http" && parsed.port == 80)
+                {
+                    String::new()
+                } else {
+                    format!(":{}", parsed.port)
+                };
+                bases.push(format!(
+                    "{}://{}{port_part}/plugins/",
+                    parsed.scheme, parsed.host
+                ));
+            }
+        }
+    }
+    bases
+}
+
 pub(crate) fn format_plugins_registry_status(
     cfg: &mandrake_conf::plugin_settings::PluginsSettings,
 ) -> String {
@@ -823,6 +1367,48 @@ pub(crate) fn apply_plugins_registry_args(
             Ok(RegistryCommandOutcome::RefreshRequested)
         }
         _ => Err("usage: plugins.registry [status|url <URL>|auto on|off|refresh]".to_owned()),
+    }
+}
+
+pub(crate) fn format_plugins_peer_uploads_status(
+    cfg: &mandrake_conf::plugin_settings::PluginsSettings,
+) -> String {
+    format!(
+        "peer_uploads: {}",
+        if cfg.allow_peer_uploads { "on" } else { "off" }
+    )
+}
+
+pub(crate) fn apply_plugins_peer_uploads_args(
+    cfg: &mut mandrake_conf::plugin_settings::PluginsSettings,
+    save_path: Option<&Path>,
+    args: &[String],
+) -> Result<(bool, String), String> {
+    match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+        None | Some("status") if args.len() <= 1 => {
+            Ok((false, format_plugins_peer_uploads_status(cfg)))
+        }
+        Some("on" | "true" | "1") if args.len() == 1 => {
+            cfg.allow_peer_uploads = true;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(path) = save_path {
+                mandrake_conf::plugin_settings::write_plugins_settings_file(path, cfg)?;
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = save_path;
+            Ok((true, format_plugins_peer_uploads_status(cfg)))
+        }
+        Some("off" | "false" | "0") if args.len() == 1 => {
+            cfg.allow_peer_uploads = false;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(path) = save_path {
+                mandrake_conf::plugin_settings::write_plugins_settings_file(path, cfg)?;
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = save_path;
+            Ok((true, format_plugins_peer_uploads_status(cfg)))
+        }
+        _ => Err("usage: plugins.peer_uploads [status|on|off]".to_owned()),
     }
 }
 
@@ -1547,6 +2133,363 @@ archive_kind = "raw"
         let reread = mandrake_conf::plugin_settings::read_plugins_settings(&saved_toml);
         assert!(!reread.auto_fetch);
         assert_eq!(reread.registry_url, "https://tain.totalcodex.net/r.json");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn spawn_m2pt_host_with_plugin(
+        name: &str,
+        bytes: &[u8],
+        checksum: u32,
+        allow_peer_uploads: bool,
+    ) -> (
+        PathBuf,
+        SocketAddr,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+        Arc<mandrake_net::plugin_transfer::PeerPluginHostState>,
+    ) {
+        let dir = temp_dir("m2pt-e2e");
+        let plugins_dir = dir.join("host/plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        let plug_path = plugins_dir.join(name);
+        fs::write(&plug_path, bytes).unwrap();
+
+        let mut parameters = mandrake_net::game_description::GameParameters::read(
+            &[0; mandrake_net::game_description::PARAMETERS_SIZE],
+        );
+        parameters.max_players = 4;
+        parameters.mesh = *b"wabe";
+        let desc = mandrake_net::game_description::GameDescription {
+            parameters,
+            plugins: mandrake_net::game_description::PluginList::default(),
+            foundation_checksum: 0,
+            field_230: 0,
+            flags: 0,
+            player_count: 0,
+            game_name: b"M2PT Client Test".to_vec(),
+            map_name: Vec::new(),
+        };
+        let host_opts = mandrake_net::endpoint::HostOptions {
+            player: mandrake_net::player_data::JoinRequest {
+                name: b"Host".to_vec(),
+                password: Vec::new(),
+                player: mandrake_net::player_data::PlayerData::new(b"Host", b"Team", [0; 8]),
+            },
+            password: Vec::new(),
+            description: desc,
+        };
+        let mut endpoint = mandrake_net::endpoint::Endpoint::host_at(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            host_opts,
+            0,
+        )
+        .unwrap();
+        endpoint.set_peer_plugin_config(mandrake_net::plugin_transfer::PeerPluginServerConfig {
+            allow_peer_uploads,
+            ..Default::default()
+        });
+        let cache = mandrake_net::plugin_transfer::HostPluginHashCache::default();
+        if let Ok(shared) =
+            cache.load_shared_plugin(name.to_owned(), checksum, plug_path, 4 * 1024 * 1024)
+        {
+            endpoint.set_peer_shared_plugins(vec![shared]);
+        }
+        let state = endpoint.peer_plugins_state().unwrap();
+        let addr = endpoint.listen_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                let _ = endpoint.poll(started.elapsed().as_millis() as u64);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        (dir, addr, stop, handle, state)
+    }
+
+    #[test]
+    fn e2e_peer_m2pt_resolves_installs_verifies_and_refuses_overwrite() {
+        let plug_bytes = synthetic_myth2_plugin("Custom Arena", 0x55AA_66BB);
+        let (dir, addr, stop, handle, state) =
+            spawn_m2pt_host_with_plugin("Custom Arena", &plug_bytes, 0x55AA_66BB, true);
+        let client_game_dir = dir.join("client");
+        fs::create_dir_all(client_game_dir.join("plugins")).unwrap();
+
+        let policy = FetchSecurityPolicy::production(Vec::new());
+        let specs = vec![MissingPluginSpec {
+            name: b"Custom Arena".to_vec(),
+            checksum: 0x55AA_66BB,
+            url: Vec::new(),
+        }];
+        let resolved = resolve_missing_plugins_with_peer_and_policy(
+            Some(&PeerQueryTarget::Socket(addr)),
+            "",
+            None,
+            None,
+            &specs,
+            4 * 1024 * 1024,
+            &policy,
+        )
+        .unwrap();
+        assert!(resolved.unavailable.is_empty());
+        assert_eq!(resolved.items.len(), 1);
+        assert!(resolved.items[0].source_url.starts_with("m2pt://"));
+
+        let cancel = AtomicBool::new(false);
+        let mut progress = Vec::new();
+        let installed = download_and_install_item_with_policy(
+            &client_game_dir,
+            &resolved.items[0],
+            4 * 1024 * 1024,
+            &policy,
+            &cancel,
+            &mut |done, tot| progress.push((done, tot)),
+        )
+        .expect("M2PT peer plugin download & install");
+        assert!(!progress.is_empty());
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].verified.checksum, 0x55AA_66BB);
+        assert_eq!(
+            dir_entries(&client_game_dir.join("plugins")),
+            vec!["Custom Arena".to_owned()]
+        );
+
+        let overwrite_err = download_and_install_item_with_policy(
+            &client_game_dir,
+            &resolved.items[0],
+            4 * 1024 * 1024,
+            &policy,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(overwrite_err.contains("overwrite"), "{overwrite_err}");
+
+        state.set_config(mandrake_net::plugin_transfer::PeerPluginServerConfig {
+            allow_peer_uploads: false,
+            ..Default::default()
+        });
+        let disabled = resolve_missing_plugins_with_peer_and_policy(
+            Some(&PeerQueryTarget::Socket(addr)),
+            "",
+            None,
+            None,
+            &specs,
+            4 * 1024 * 1024,
+            &policy,
+        )
+        .unwrap();
+        assert!(disabled.items.is_empty());
+        assert!(
+            disabled
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("disabled")),
+            "{:?}",
+            disabled.error
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e2e_peer_m2pt_rejects_stock_traversal_sha_mismatch_wrong_type_size_cap_and_185_host() {
+        let valid_bytes = synthetic_myth2_plugin("Custom Arena", 0x3344_5566);
+        let valid_sha = sha256_hex_bytes(&valid_bytes);
+        let dir = temp_dir("m2pt-sec");
+        let client_game_dir = dir.join("client");
+        fs::create_dir_all(client_game_dir.join("plugins")).unwrap();
+        let policy = FetchSecurityPolicy::production(Vec::new());
+        let cancel = AtomicBool::new(false);
+
+        let traversal = download_and_install_item_with_policy(
+            &client_game_dir,
+            &PluginFetchConfirmItem {
+                plugin_name: "Evil".to_owned(),
+                plugin_checksum: 0x3344_5566,
+                source_url: "m2pt://127.0.0.1:9/33445566".to_owned(),
+                sha256: valid_sha.clone(),
+                size_bytes: valid_bytes.len() as u64,
+                archive_kind: ArchiveKind::Raw,
+                checksum_mismatch_warning: None,
+                target_filename: "../Evil".to_owned(),
+            },
+            4 * 1024 * 1024,
+            &policy,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(!traversal.is_empty());
+
+        let stock = download_and_install_item_with_policy(
+            &client_game_dir,
+            &PluginFetchConfirmItem {
+                plugin_name: "Patch 1.5".to_owned(),
+                plugin_checksum: 0x3344_5566,
+                source_url: "m2pt://127.0.0.1:9/33445566".to_owned(),
+                sha256: valid_sha.clone(),
+                size_bytes: valid_bytes.len() as u64,
+                archive_kind: ArchiveKind::Raw,
+                checksum_mismatch_warning: None,
+                target_filename: "Patch 1.5".to_owned(),
+            },
+            4 * 1024 * 1024,
+            &policy,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(stock.contains("protected"), "{stock}");
+
+        let (hdir, addr, stop, handle, _) =
+            spawn_m2pt_host_with_plugin("Custom Arena", &valid_bytes, 0x3344_5566, true);
+        let cap_err = download_and_install_item_with_policy(
+            &client_game_dir,
+            &PluginFetchConfirmItem {
+                plugin_name: "Custom Arena".to_owned(),
+                plugin_checksum: 0x3344_5566,
+                source_url: format!("m2pt://{addr}/33445566"),
+                sha256: valid_sha,
+                size_bytes: valid_bytes.len() as u64,
+                archive_kind: ArchiveKind::Raw,
+                checksum_mismatch_warning: None,
+                target_filename: "Custom Arena".to_owned(),
+            },
+            16,
+            &policy,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(cap_err.contains("cap"), "{cap_err}");
+        stop.store(true, Ordering::Release);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&hdir);
+
+        let wrong_sha = download_and_install_item_with_policy(
+            &client_game_dir,
+            &PluginFetchConfirmItem {
+                plugin_name: "Custom Arena".to_owned(),
+                plugin_checksum: 0x3344_5566,
+                source_url: "m2pt://127.0.0.1:9/33445566".to_owned(),
+                sha256: "00".repeat(32),
+                size_bytes: valid_bytes.len() as u64,
+                archive_kind: ArchiveKind::Raw,
+                checksum_mismatch_warning: None,
+                target_filename: "Custom Arena".to_owned(),
+            },
+            4 * 1024 * 1024,
+            &policy,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(!wrong_sha.is_empty());
+
+        let iface_header = mandrake_tag::SBMonoHeader {
+            r#type: mandrake_tag::tag_files::TYPE_INTERFACE,
+            version: 1,
+            name: mandrake_tag::encode_c_string("Bad Interface"),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 1,
+            checksum: 0x7788_9900u32.to_be_bytes(),
+            flags: 0,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: mandrake_tag::SBMonoHeader::SIG_MTH2,
+        };
+        let iface_tag = mandrake_tag::MonolithTag {
+            header: mandrake_tag::SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: mandrake_tag::encode_c_string("test"),
+                tag_type: FourCC(*b"stli"),
+                tag_id: FourCC(*b"test"),
+                tag_data_offset: 0,
+                tag_data_size: 0,
+                user_data: 0,
+                version: 1,
+                destination: -1,
+                owner_index: -1,
+                signature: mandrake_tag::SBTagHeader::SIGNATURE,
+            },
+            data: b"iface".to_vec(),
+        };
+        let iface_bytes = mandrake_tag::write_monolith(&iface_header, &[], &[iface_tag]).unwrap();
+        let iface_sha = sha256_hex_bytes(&iface_bytes);
+        let (idir, iaddr, istop, ihandle, _) =
+            spawn_m2pt_host_with_plugin("Bad Interface", &iface_bytes, 0x7788_9900, true);
+        let iface_err = download_and_install_item_with_policy(
+            &client_game_dir,
+            &PluginFetchConfirmItem {
+                plugin_name: "Bad Interface".to_owned(),
+                plugin_checksum: 0x7788_9900,
+                source_url: format!("m2pt://{iaddr}/77889900"),
+                sha256: iface_sha,
+                size_bytes: iface_bytes.len() as u64,
+                archive_kind: ArchiveKind::Raw,
+                checksum_mismatch_warning: None,
+                target_filename: "Bad Interface".to_owned(),
+            },
+            4 * 1024 * 1024,
+            &policy,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(iface_err.contains("non-plugin"), "{iface_err}");
+        istop.store(true, Ordering::Release);
+        let _ = ihandle.join();
+        let _ = fs::remove_dir_all(&idir);
+        assert!(!client_game_dir.join("plugins/Bad Interface").exists());
+
+        let legacy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let legacy_addr = legacy.local_addr().unwrap();
+        let legacy_thread = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = legacy.accept() {
+                let mut req = [0u8; 32];
+                let _ = s.read(&mut req);
+                let _ = s.write_all(&[0x00, 0x00, 0x86, 0x9F]);
+                let _ = s.flush();
+            }
+        });
+        let legacy_res = resolve_missing_plugins_with_peer_and_policy(
+            Some(&PeerQueryTarget::Socket(legacy_addr)),
+            "",
+            None,
+            None,
+            &[MissingPluginSpec {
+                name: b"Custom Arena".to_vec(),
+                checksum: 0x3344_5566,
+                url: Vec::new(),
+            }],
+            4 * 1024 * 1024,
+            &policy,
+        )
+        .unwrap();
+        assert!(legacy_res.items.is_empty());
+        let _ = legacy_thread.join();
+
+        let toml_path = dir.join("mandrake.toml");
+        fs::write(&toml_path, "[plugins]\nauto_fetch = true\n").unwrap();
+        let mut cfg = mandrake_conf::plugin_settings::PluginsSettings::default();
+        let (changed, msg) =
+            apply_plugins_peer_uploads_args(&mut cfg, Some(&toml_path), &["on".to_owned()])
+                .unwrap();
+        assert!(changed);
+        assert!(msg.contains("on"));
+        assert!(
+            mandrake_conf::plugin_settings::read_plugins_settings_file(&toml_path)
+                .allow_peer_uploads
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

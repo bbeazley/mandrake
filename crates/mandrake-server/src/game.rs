@@ -67,6 +67,13 @@ pub struct Server {
     pub metaserver: Option<DedicatedMetaserver>,
     pub film_prefix: Option<String>,
     pub room_signal: Option<Arc<RoomSignal>>,
+    peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomPluginRef {
+    pub name: String,
+    pub checksum: u32,
 }
 
 #[derive(Debug, Default)]
@@ -77,6 +84,7 @@ pub struct RoomSignal {
     pub bound_port: AtomicU16,
     pub max_players: AtomicU16,
     pub exited: AtomicBool,
+    pub active_plugins: std::sync::Mutex<Vec<RoomPluginRef>>,
 }
 
 pub(crate) enum Next {
@@ -261,6 +269,7 @@ impl Server {
             metaserver,
             film_prefix: None,
             room_signal: None,
+            peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache::default(),
         })
     }
 
@@ -269,6 +278,76 @@ impl Server {
             let count = human_player_count(endpoint);
             signal.active_players.store(count, Ordering::Release);
         }
+    }
+
+    fn sync_host_plugins(&self, endpoint: &Endpoint, description: &GameDescription) {
+        let max_bytes = self.config.plugins.max_download_bytes();
+        endpoint.set_peer_plugin_config(mandrake_net::plugin_transfer::PeerPluginServerConfig {
+            allow_peer_uploads: self.config.plugins.allow_peer_uploads,
+            max_plugin_bytes: max_bytes,
+            ..mandrake_net::plugin_transfer::PeerPluginServerConfig::default()
+        });
+        let mut room_refs = Vec::new();
+        let mut peer_shared = Vec::new();
+        let offered = self.config.plugins.offered_plugins.as_deref();
+        let mut active_list = description.plugins.clone();
+        active_list.remove_gameplay_versions();
+        for p in &active_list.0 {
+            if p.checksum == 0
+                || p.checksum == u32::MAX
+                || mandrake_session::net::is_built_in_plugin_name(p.checksum, &p.name)
+            {
+                continue;
+            }
+            let raw_name =
+                mandrake_rec::mac_roman::decode(mandrake_net::player_data::until_nul(&p.name));
+            let Ok(clean_name) =
+                mandrake_common::plugin_registry::sanitize_peer_plugin_filename(&raw_name)
+            else {
+                continue;
+            };
+            if let Some(allow) = offered
+                && !allow.iter().any(|a| a.eq_ignore_ascii_case(&clean_name))
+            {
+                continue;
+            }
+            room_refs.push(RoomPluginRef {
+                name: clean_name.clone(),
+                checksum: p.checksum,
+            });
+            if self.config.plugins.allow_peer_uploads
+                && !mandrake_session::m3_in_m2::is_m3_virtual_net_plugin(p)
+                && self.config.kind == GameKind::Myth2
+            {
+                let files = engine_tag_files(&self.game_dir, &[clean_name.as_str()]);
+                if files.missing_plugins.is_empty()
+                    && let Some(path) = files.paths.last()
+                    && let Ok(file) = std::fs::File::open(path)
+                    && mandrake_tag::plugin_catalog::verify_myth2_plugin_reader(
+                        Box::new(file),
+                        &clean_name,
+                        Some(p.checksum),
+                        max_bytes,
+                    )
+                    .is_ok()
+                    && let Ok(shared) = self.peer_hash_cache.load_shared_plugin(
+                        clean_name,
+                        p.checksum,
+                        path.clone(),
+                        max_bytes,
+                    )
+                {
+                    peer_shared.push(shared);
+                }
+            }
+        }
+        if let Some(signal) = &self.room_signal {
+            *signal
+                .active_plugins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = room_refs;
+        }
+        endpoint.set_peer_shared_plugins(peer_shared);
     }
 
     pub(crate) fn room_should_stop(&self) -> bool {
@@ -570,6 +649,13 @@ impl Server {
         }
         let mut autohost_start: Option<(Vec<i32>, Instant, bool)> = None;
         let mut latencies_logged = Instant::now();
+        let desc = endpoint
+            .as_host()
+            .expect("a host")
+            .lobby()
+            .description()
+            .clone();
+        self.sync_host_plugins(endpoint, &desc);
         loop {
             let now = clock.elapsed().as_millis() as u64;
             self.update_room_players(endpoint);
@@ -656,6 +742,7 @@ impl Server {
                 }
             }
             let mut meta_dirty = false;
+            let mut plugins_dirty = false;
             let host = endpoint.as_host_mut().expect("a host");
             for e in host.take_events() {
                 match e {
@@ -682,6 +769,7 @@ impl Server {
                     HostEvent::Ours { from, ours } => {
                         if owner.request(host, &self.game_dir, &policy, from, ours) {
                             meta_dirty = true;
+                            plugins_dirty = true;
                         }
                     }
                     HostEvent::ConfigurationRequest {
@@ -774,6 +862,15 @@ impl Server {
                         }
                     }
                 }
+            }
+            if plugins_dirty {
+                let updated_desc = endpoint
+                    .as_host()
+                    .expect("a host")
+                    .lobby()
+                    .description()
+                    .clone();
+                self.sync_host_plugins(endpoint, &updated_desc);
             }
             if let Some(meta) = &mut self.metaserver {
                 let (accepting, update) = {

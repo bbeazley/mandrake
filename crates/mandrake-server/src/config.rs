@@ -20,6 +20,8 @@ pub const DEFAULT_ROOM_PORT_END: u16 = 3460;
 pub const DEFAULT_ROOM_IDLE_TIMEOUT_SECS: u64 = 120;
 pub const DEFAULT_ROOM_EMPTY_REAP_SECS: u64 = 30;
 pub const DEFAULT_ROOM_CREATE_RATE_LIMIT: u32 = 5;
+pub const DEFAULT_SERVER_MAX_DOWNLOAD_MB: u64 = 512;
+pub const MAX_SERVER_DOWNLOAD_MB: u64 = 4096;
 const TICKS_A_MINUTE: i32 = 1800;
 pub const DEFAULT_TFL_DATA_WORDS: DataChecksums = [0x1841_8fcf, 0x22cb_50e1];
 
@@ -77,6 +79,85 @@ pub struct Config {
     pub game: GameConfig,
     pub metaserver: Option<MetaserverHostConfig>,
     pub rooms: RoomsConfig,
+    pub plugins: ServerPluginsConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerPluginsConfig {
+    pub allow_downloads: bool,
+    pub allow_peer_uploads: bool,
+    pub max_download_mb: u64,
+    pub offered_plugins: Option<Vec<String>>,
+}
+
+impl Default for ServerPluginsConfig {
+    fn default() -> Self {
+        Self {
+            allow_downloads: false,
+            allow_peer_uploads: false,
+            max_download_mb: DEFAULT_SERVER_MAX_DOWNLOAD_MB,
+            offered_plugins: None,
+        }
+    }
+}
+
+impl ServerPluginsConfig {
+    pub fn max_download_bytes(&self) -> u64 {
+        self.max_download_mb << 20
+    }
+
+    fn parse(t: &dyn toml_edit::TableLike) -> anyhow::Result<Self> {
+        let mut keys = TableKeys::new(t);
+        let allow_downloads = match keys.get("allow_downloads") {
+            None => false,
+            Some(item) => item
+                .as_bool()
+                .ok_or_else(|| anyhow!("[plugins] allow_downloads: not true or false"))?,
+        };
+        let allow_peer_uploads = match keys.get("allow_peer_uploads") {
+            None => false,
+            Some(item) => item
+                .as_bool()
+                .ok_or_else(|| anyhow!("[plugins] allow_peer_uploads: not true or false"))?,
+        };
+        let max_download_mb =
+            match integer(keys.get("max_download_mb"), "[plugins] max_download_mb")? {
+                None => DEFAULT_SERVER_MAX_DOWNLOAD_MB,
+                Some(mb) => {
+                    ensure!(
+                        (1..=MAX_SERVER_DOWNLOAD_MB as i64).contains(&mb),
+                        "[plugins] max_download_mb {mb}: must be 1..={MAX_SERVER_DOWNLOAD_MB}"
+                    );
+                    mb as u64
+                }
+            };
+        let offered_plugins = match keys.get("offered_plugins") {
+            None => None,
+            Some(item) => {
+                let arr = item
+                    .as_array()
+                    .ok_or_else(|| anyhow!("[plugins] offered_plugins: not an array"))?;
+                let mut names = Vec::with_capacity(arr.len());
+                for v in arr.iter() {
+                    let raw = v
+                        .as_str()
+                        .ok_or_else(|| anyhow!("[plugins] offered_plugins: not a string"))?;
+                    let clean =
+                        mandrake_common::plugin_registry::sanitize_peer_plugin_filename(raw)
+                            .map_err(|e| anyhow!("[plugins] offered_plugins {raw:?}: {e}"))?;
+                    names.push(clean);
+                }
+                Some(names)
+            }
+        };
+        keys.finish("[plugins]")?;
+        Ok(Self {
+            allow_downloads,
+            allow_peer_uploads,
+            max_download_mb,
+            offered_plugins,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -473,6 +554,15 @@ impl Config {
             !(rooms.enabled && metaserver.is_some()),
             "[rooms] and [metaserver] cannot both be enabled"
         );
+        let plugins = match root.get("plugins") {
+            None => ServerPluginsConfig::default(),
+            Some(item) => {
+                let t = item
+                    .as_table_like()
+                    .ok_or_else(|| anyhow!("[plugins] is not a table"))?;
+                ServerPluginsConfig::parse(t)?
+            }
+        };
         root.finish("")?;
         Ok(Config {
             kind,
@@ -494,6 +584,7 @@ impl Config {
             game,
             metaserver,
             rooms,
+            plugins,
         })
     }
 
@@ -1223,6 +1314,39 @@ mod tests {
             "data_dir = \"d\"\n[rooms]\nenabled = true\npublic_host = \"https://bad/host\"\n",
             "data_dir = \"d\"\n[rooms]\nunknown = 1\n",
             "data_dir = \"d\"\n[rooms]\nenabled = true\n[metaserver]\nhost = \"127.0.0.1\"\nlogin = \"a\"\npassword = \"b\"\n",
+        ] {
+            assert!(Config::parse(bad, base).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn plugins_table_parses_opt_in_and_rejects_stock_and_invalid_values() {
+        let base = Path::new(".");
+        let def = Config::parse("data_dir = \"d\"\n", base).unwrap();
+        assert!(!def.plugins.allow_downloads);
+        assert!(!def.plugins.allow_peer_uploads);
+        assert_eq!(def.plugins.max_download_mb, DEFAULT_SERVER_MAX_DOWNLOAD_MB);
+        assert!(def.plugins.offered_plugins.is_none());
+
+        let enabled = Config::parse(
+            "data_dir = \"d\"\n[plugins]\nallow_downloads = true\nallow_peer_uploads = true\nmax_download_mb = 128\noffered_plugins = [\"Desert Arena\"]\n",
+            base,
+        )
+        .unwrap();
+        assert!(enabled.plugins.allow_downloads);
+        assert!(enabled.plugins.allow_peer_uploads);
+        assert_eq!(enabled.plugins.max_download_mb, 128);
+        assert_eq!(
+            enabled.plugins.offered_plugins.as_deref(),
+            Some(&["Desert Arena".to_owned()][..])
+        );
+
+        for bad in [
+            "data_dir = \"d\"\n[plugins]\nallow_downloads = 1\n",
+            "data_dir = \"d\"\n[plugins]\nmax_download_mb = 0\n",
+            "data_dir = \"d\"\n[plugins]\noffered_plugins = [\"Patch 1.5\"]\n",
+            "data_dir = \"d\"\n[plugins]\noffered_plugins = [\"../secret\"]\n",
+            "data_dir = \"d\"\n[plugins]\nunknown = true\n",
         ] {
             assert!(Config::parse(bad, base).is_err(), "{bad}");
         }

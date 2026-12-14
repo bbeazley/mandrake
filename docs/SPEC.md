@@ -104,7 +104,7 @@ and `world` types (including the presentation `LocalRandom`), `game_options`, Ma
 (the browser; accessed via `game_vfs()` / `set_game_vfs()`), data/user folder discovery (`data_dirs`,
 `user_dirs`, `legacy_config`), native desktop helpers (`desktop`: OS file/folder/message dialogs,
 `open_in_os`, atomic `write_replacing`, `LaunchCommand`, `run_mandrake_blocking`, `BoundedTailBuffer`),
-the versioned curated plugin registry schema and HTTPS/allowlist/SSRF validators (`plugin_registry`),
+the versioned curated plugin registry schema, stock-archive filename guards, and HTTPS/allowlist/SSRF validators (`plugin_registry`),
 bounded ZIP extraction with traversal/symlink/bomb checks (`zip`: `ZipArchiveReader`), strict
 `mandrake://` invite URL, room-code validation, and room API JSON helpers (`invite_url`:
 `InviteTarget`, `validate_room_code`), and the opt-in
@@ -125,7 +125,8 @@ the tag types:
 
 `tag_files`, `tagset`, and `plugin_catalog` reproduce the original search order and checksums over
 `tags/` and `plugins/` (`engine_tag_files`, `TagLookup`, `scan_myth2_plugins`) and verify/stage-install
-downloaded Myth II plugin archives (`verify_myth2_plugin_reader`, `install_staged_myth2_download`).
+downloaded Myth II plugin archives (`verify_myth2_plugin_reader`, `install_staged_myth2_download`,
+`install_staged_myth2_download_with_options`, rejecting protected stock/patch archives).
 `mandrake_tag::tfl` reads The Fallen Lords' data, and `mandrake_tag::m3` reads and writes Myth III's
 `dng2` tag archives, runtime plugins (`m3::plugins`), loose `local/` tags, tag/plugin writers
 (`m3::writer`), skeletal models (`skmd`), skeletal animations (`skan`), texture stacks (`txst`),
@@ -193,7 +194,8 @@ Myth III metaserver protocol (`metaserver/{wire,crypto,client}`). The protocol i
 - host: `server::Server` + `topology::HostTopology` = `endpoint::Host`.
 
 Sockets live only in `transport` and `endpoint::Endpoint` (including metaserver joins
-`join_over_metaserver_as` and reverse-connect proxy peers `accept_outbound_peer`). `wire::Message`
+`join_over_metaserver_as`, reverse-connect proxy peers `accept_outbound_peer`, and opt-in `M2PT`
+peer plugin transfer `plugin_transfer`). `wire::Message`
 is the framing, `game_description::GameDescription` the game, `metaserver::is_private_or_special_ip`
 the shared SSRF/private-IP guard, and `lan` the LAN list. See [networking.md](networking.md).
 
@@ -309,8 +311,9 @@ It runs `mandrake-client` unchanged. See [web.md](web.md).
   buddy/order lists, game hosting & reverse-connect proxy coordination, scoring, and film uploads).
 - `mandrake-ws-proxy` binary: carries browsers' WebSockets to the server over TCP, provides an
   allowlist-only WebSocket metaserver bridge (`/metaserver-ws`), serves `/join/<room>` /
-  `/api/rooms/<room>` and `/myth2-ws?room=<room>` strictly via the loopback room control API, and
-  serves the web client and, optionally, game data.
+  `/api/rooms/<room>` and `/myth2-ws?room=<room>` strictly via the loopback room control API,
+  serves active verified third-party room plugins over `/plugins/<8-hex>` and
+  `/api/plugins/<8-hex>` when enabled, and serves the web client and, optionally, game data.
 - `mandrake-ws-tunnel` binary: a test tunnel.
 
 Docker setup in `docker/`. See [server.md](server.md).

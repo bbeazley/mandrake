@@ -12,9 +12,9 @@ use anyhow::{Context, anyhow};
 use tracing::{info, warn};
 
 use crate::config::{Config, RoomsConfig};
-use crate::game::{RoomSignal, Server};
+use crate::game::{RoomPluginRef, RoomSignal, Server};
 use crate::proxy::{Request, parse_request, plain_bytes, read_head_within};
-use crate::site::json_string;
+use crate::site::{self, Reply, SiteConfig, json_string};
 
 pub use mandrake_common::invite_url::{MAX_ROOM_CODE_LEN, MIN_ROOM_CODE_LEN};
 
@@ -195,6 +195,30 @@ impl ServerRoomBackend {
             stop_at_tick,
         })
     }
+
+    pub fn room_plugins_config(&self) -> RoomPluginsConfig {
+        let downloads_dir = self
+            .base_config
+            .plugins_dir
+            .clone()
+            .unwrap_or_else(|| self.prepared_game_dir.join("plugins"));
+        let max_download_bytes = self.base_config.plugins.max_download_bytes();
+        RoomPluginsConfig {
+            allow_downloads: self.base_config.plugins.allow_downloads,
+            max_download_bytes,
+            site: SiteConfig {
+                downloads_dir: Some(downloads_dir),
+                offered_plugins: self.base_config.plugins.offered_plugins.clone(),
+                allow_downloads: Some(self.base_config.plugins.allow_downloads),
+                max_download_bytes: Some(max_download_bytes),
+                experimental_m3_maps: self.base_config.experimental_m3_maps,
+                m3_maps_dir: Some(self.base_config.m3_maps_dir.clone()),
+                m3_assets_dir: Some(self.base_config.m3_assets_dir.clone()),
+                myth3_data: self.base_config.myth3_data.clone(),
+                ..SiteConfig::default()
+            },
+        }
+    }
 }
 
 impl RoomBackend for ServerRoomBackend {
@@ -286,9 +310,27 @@ struct RoomState {
     shutting_down: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct RoomPluginsConfig {
+    pub allow_downloads: bool,
+    pub max_download_bytes: u64,
+    pub site: SiteConfig,
+}
+
+impl Default for RoomPluginsConfig {
+    fn default() -> Self {
+        Self {
+            allow_downloads: false,
+            max_download_bytes: mandrake_common::plugin_registry::DEFAULT_PLUGIN_MAX_DOWNLOAD_BYTES,
+            site: SiteConfig::default(),
+        }
+    }
+}
+
 pub struct RoomManager {
     config: RoomsConfig,
     backend: Arc<dyn RoomBackend>,
+    plugins: RoomPluginsConfig,
     state: Mutex<RoomState>,
     cv: Condvar,
     shutdown: AtomicBool,
@@ -297,6 +339,14 @@ pub struct RoomManager {
 
 impl RoomManager {
     pub fn new(config: RoomsConfig, backend: Arc<dyn RoomBackend>) -> anyhow::Result<Arc<Self>> {
+        Self::new_with_plugins(config, backend, RoomPluginsConfig::default())
+    }
+
+    pub fn new_with_plugins(
+        config: RoomsConfig,
+        backend: Arc<dyn RoomBackend>,
+        plugins: RoomPluginsConfig,
+    ) -> anyhow::Result<Arc<Self>> {
         let free_ports: BTreeSet<u16> = config.pool_ports().collect();
         anyhow::ensure!(
             free_ports.len() >= config.max_rooms,
@@ -307,6 +357,7 @@ impl RoomManager {
         let mgr = Arc::new(Self {
             config,
             backend,
+            plugins,
             state: Mutex::new(RoomState {
                 rooms: HashMap::new(),
                 creating: HashSet::new(),
@@ -327,6 +378,18 @@ impl RoomManager {
         config: RoomsConfig,
         backend: Arc<dyn RoomBackend>,
     ) -> anyhow::Result<Arc<Self>> {
+        Self::new_without_background_reaper_and_plugins(
+            config,
+            backend,
+            RoomPluginsConfig::default(),
+        )
+    }
+
+    pub fn new_without_background_reaper_and_plugins(
+        config: RoomsConfig,
+        backend: Arc<dyn RoomBackend>,
+        plugins: RoomPluginsConfig,
+    ) -> anyhow::Result<Arc<Self>> {
         let free_ports: BTreeSet<u16> = config.pool_ports().collect();
         anyhow::ensure!(
             free_ports.len() >= config.max_rooms,
@@ -337,6 +400,7 @@ impl RoomManager {
         Ok(Arc::new(Self {
             config,
             backend,
+            plugins,
             state: Mutex::new(RoomState {
                 rooms: HashMap::new(),
                 creating: HashSet::new(),
@@ -374,6 +438,38 @@ impl RoomManager {
 
     pub fn config(&self) -> &RoomsConfig {
         &self.config
+    }
+
+    pub fn active_third_party_plugin(&self, checksum: u32) -> Option<PathBuf> {
+        if !self.plugins.allow_downloads || checksum == 0 || checksum == u32::MAX {
+            return None;
+        }
+        let is_active_in_any_room = {
+            let state = self.state.lock().unwrap();
+            state.rooms.values().any(|slot| {
+                !slot.signal.exited.load(Ordering::Acquire)
+                    && slot
+                        .signal
+                        .active_plugins
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|p: &RoomPluginRef| {
+                            p.checksum == checksum
+                                && !mandrake_common::plugin_registry::is_protected_stock_archive_name(
+                                    &p.name,
+                                )
+                                && mandrake_common::plugin_registry::sanitize_peer_plugin_filename(
+                                    &p.name,
+                                )
+                                .is_ok()
+                        })
+            })
+        };
+        if !is_active_in_any_room {
+            return None;
+        }
+        site::offered_plugin(&self.plugins.site, checksum)
     }
 
     pub fn get_or_create_room(
@@ -789,6 +885,59 @@ pub fn answer_control_request(manager: &RoomManager, req: &Request, peer_ip: IpA
     )
 }
 
+pub fn answer_control_plugin_reply(manager: &RoomManager, req: &Request) -> Option<(Reply, bool)> {
+    let head_only = req.method == "HEAD";
+    if !matches!(req.method.as_str(), "GET" | "HEAD") {
+        return None;
+    }
+    let path = req.path.split(['?', '#']).next().unwrap_or("");
+    let slug = path.strip_prefix("/internal/plugins/")?;
+    if slug.is_empty() || slug.contains('/') {
+        return None;
+    }
+    let checksum = mandrake_common::plugin_registry::parse_plugin_checksum_slug(slug)?;
+    let file_path = manager.active_third_party_plugin(checksum)?;
+    Some((
+        site::plugin_download_reply(
+            file_path,
+            req.header("range"),
+            manager.plugins.max_download_bytes,
+        ),
+        head_only,
+    ))
+}
+
+fn write_control_reply(stream: &mut TcpStream, reply: Reply, head_only: bool) {
+    match reply {
+        Reply::Bytes { head, body } => {
+            let _ = stream.write_all(&head);
+            if !head_only {
+                let _ = stream.write_all(&body);
+            }
+        }
+        Reply::File { head, path } => {
+            let _ = stream.write_all(&head);
+            if !head_only && let Ok(mut f) = std::fs::File::open(path) {
+                let _ = io::copy(&mut f, stream);
+            }
+        }
+        Reply::Part {
+            head,
+            path,
+            start,
+            len,
+        } => {
+            let _ = stream.write_all(&head);
+            if !head_only && let Ok(mut f) = std::fs::File::open(path) {
+                use std::io::{Read, Seek};
+                if f.seek(io::SeekFrom::Start(start)).is_ok() {
+                    let _ = io::copy(&mut f.take(len), stream);
+                }
+            }
+        }
+    }
+}
+
 fn resolve_control_client_ip(req: &Request, peer_ip: IpAddr) -> IpAddr {
     if peer_ip.is_loopback()
         && let Some(raw) = req.header("x-client-ip")
@@ -834,6 +983,11 @@ fn handle_control_connection(manager: &RoomManager, stream: &mut TcpStream) {
             return;
         }
     };
+    if let Some((reply, head_only)) = answer_control_plugin_reply(manager, &req) {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+        write_control_reply(stream, reply, head_only);
+        return;
+    }
     let reply = answer_control_request(manager, &req, peer_ip);
     let _ = stream.write_all(&reply);
 }

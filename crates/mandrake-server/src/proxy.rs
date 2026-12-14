@@ -176,12 +176,62 @@ impl ProxyConfig {
                 }
             }
         };
+        let mut plugin_allow_downloads: Option<bool> = None;
+        let mut plugin_max_download_bytes: Option<u64> = None;
+        let mut plugin_offered: Option<Vec<String>> = None;
+        if let Some(p_item) = root.get("plugins") {
+            let pt = p_item
+                .as_table_like()
+                .ok_or_else(|| anyhow!("[plugins] is not a table"))?;
+            let mut p_keys = TableKeys::new(pt);
+            if let Some(v) = p_keys.get("allow_downloads") {
+                plugin_allow_downloads = Some(
+                    v.as_bool()
+                        .ok_or_else(|| anyhow!("[plugins] allow_downloads: not true or false"))?,
+                );
+            }
+            if let Some(v) = p_keys.get("max_download_mb") {
+                let mb = v
+                    .as_integer()
+                    .ok_or_else(|| anyhow!("[plugins] max_download_mb: not an integer"))?;
+                ensure!(
+                    (1..=crate::config::MAX_SERVER_DOWNLOAD_MB as i64).contains(&mb),
+                    "[plugins] max_download_mb {mb}: must be 1..={}",
+                    crate::config::MAX_SERVER_DOWNLOAD_MB
+                );
+                plugin_max_download_bytes = Some((mb as u64) << 20);
+            }
+            if let Some(v) = p_keys.get("offered_plugins") {
+                let arr = v
+                    .as_array()
+                    .ok_or_else(|| anyhow!("[plugins] offered_plugins: not an array"))?;
+                let mut names = Vec::with_capacity(arr.len());
+                for item in arr.iter() {
+                    let raw = item
+                        .as_str()
+                        .ok_or_else(|| anyhow!("[plugins] offered_plugins: not a string"))?;
+                    let clean =
+                        mandrake_common::plugin_registry::sanitize_peer_plugin_filename(raw)
+                            .map_err(|e| anyhow!("[plugins] offered_plugins {raw:?}: {e}"))?;
+                    names.push(clean);
+                }
+                plugin_offered = Some(names);
+            }
+            p_keys.finish("[plugins]")?;
+        }
+        ensure!(
+            !(offered_plugins.is_some() && plugin_offered.is_some()),
+            "cannot specify both root offered_plugins and [plugins] offered_plugins"
+        );
+        let offered_plugins = offered_plugins.or(plugin_offered);
         let site = SiteConfig {
             web_root: opt_dir(&mut root, "web_root")?,
             game_dir: opt_dir(&mut root, "game_dir")?,
             plugins_dir: opt_dir(&mut root, "plugins_dir")?,
             downloads_dir: opt_dir(&mut root, "downloads_dir")?,
             offered_plugins,
+            allow_downloads: plugin_allow_downloads,
+            max_download_bytes: plugin_max_download_bytes,
             tfl_dir: opt_dir(&mut root, "tfl_dir")?,
             experimental_m3_maps,
             serve_m3_maps,
@@ -580,6 +630,12 @@ pub enum Answer {
         reply: Reply,
         head_only: bool,
     },
+    RoomPlugin {
+        control_url: String,
+        slug: String,
+        range: Option<String>,
+        head_only: bool,
+    },
 }
 
 pub(crate) fn plain_bytes(
@@ -646,6 +702,36 @@ pub fn answer_with_client(
         && let Some(raw_room) = path_only.strip_prefix("/join/")
     {
         return handle_join_page(config, control_url, req, raw_room, client_ip, head_only);
+    }
+    if !upgrade && let Some(raw_slug) = site::parse_plugin_route(path_only) {
+        if let Some(reply) = site::answer_range(
+            &config.site,
+            &req.path,
+            req.header("if-none-match"),
+            req.header("accept-encoding"),
+            req.header("range"),
+        ) && reply.status() != "404"
+        {
+            return Answer::Site { reply, head_only };
+        }
+        if config.site.allow_downloads != Some(false)
+            && let Some(control_url) = config.rooms_control_url.as_deref()
+            && mandrake_common::plugin_registry::parse_plugin_checksum_slug(raw_slug).is_some()
+        {
+            return Answer::RoomPlugin {
+                control_url: control_url.to_owned(),
+                slug: raw_slug.to_ascii_lowercase(),
+                range: req.header("range").map(str::to_owned),
+                head_only,
+            };
+        }
+        return plain(
+            "404 Not Found",
+            "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
+            "not found\n",
+            text,
+            head_only,
+        );
     }
     if !upgrade
         && let Some(reply) = site::answer_range(
@@ -1516,6 +1602,45 @@ fn serve(config: &ProxyConfig, mut s: TcpStream, limits: &Limits, id: u64) {
             }
             return;
         }
+        Answer::RoomPlugin {
+            control_url,
+            slug,
+            range,
+            head_only,
+        } => {
+            let _slot = if !head_only {
+                match Slot::take(&limits.downloads, config.max_downloads) {
+                    Some(slot) => Some(slot),
+                    None => {
+                        let _ = s.write_all(&plain_bytes(
+                            "503 Service Unavailable",
+                            "Retry-After: 5\r\n",
+                            "",
+                            "text/plain",
+                            false,
+                        ));
+                        return info!(
+                            "site #{id} {peer:?} ({forwarded}): {log_path} -> 503, {} downloads at once",
+                            config.max_downloads
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            let _ = s.set_write_timeout(Some(SITE_WRITE_TIMEOUT));
+            let status = stream_room_plugin_from_control(
+                &control_url,
+                &slug,
+                range.as_deref(),
+                head_only,
+                config.site.effective_max_download_bytes(),
+                &mut s,
+            );
+            let _ = s.shutdown(Shutdown::Write);
+            info!("site #{id} {peer:?} ({forwarded}): {log_method} {log_path} -> {status}{ua}");
+            return;
+        }
         Answer::Upgrade {
             target,
             mode,
@@ -2040,6 +2165,115 @@ fn resolve_room_via_control(
     }
 }
 
+fn stream_room_plugin_from_control(
+    control_url: &str,
+    slug: &str,
+    range: Option<&str>,
+    head_only: bool,
+    max_bytes: u64,
+    out: &mut TcpStream,
+) -> String {
+    let Ok(validated_url) = validate_loopback_control_url(control_url) else {
+        let _ = out.write_all(&plain_bytes(
+            "500 Internal Server Error",
+            "Cache-Control: no-store\r\n",
+            "invalid control url\n",
+            "text/plain",
+            head_only,
+        ));
+        return "500".to_owned();
+    };
+    let authority = validated_url
+        .strip_prefix("http://")
+        .unwrap_or(&validated_url);
+    let addrs: Vec<SocketAddr> = match authority.parse::<SocketAddr>() {
+        Ok(sa) if sa.ip().is_loopback() => vec![sa],
+        _ => authority
+            .to_socket_addrs()
+            .map(|it| it.filter(|a| a.ip().is_loopback()).collect())
+            .unwrap_or_default(),
+    };
+    let Ok(mut ctrl) = connect_addrs(&addrs, CONTROL_CALL_TIMEOUT) else {
+        let _ = out.write_all(&plain_bytes(
+            "502 Bad Gateway",
+            "Cache-Control: no-store\r\n",
+            "",
+            "text/plain",
+            head_only,
+        ));
+        return "502".to_owned();
+    };
+    let _ = ctrl.set_read_timeout(Some(SITE_WRITE_TIMEOUT));
+    let _ = ctrl.set_write_timeout(Some(CONTROL_CALL_TIMEOUT));
+    let method = if head_only { "HEAD" } else { "GET" };
+    let range_hdr = range
+        .filter(|r| !r.contains(['\r', '\n']))
+        .map_or_else(String::new, |r| format!("Range: {r}\r\n"));
+    let req = format!(
+        "{method} /internal/plugins/{slug} HTTP/1.1\r\nHost: {authority}\r\n{range_hdr}Connection: close\r\n\r\n"
+    );
+    if ctrl.write_all(req.as_bytes()).is_err() {
+        let _ = out.write_all(&plain_bytes(
+            "502 Bad Gateway",
+            "Cache-Control: no-store\r\n",
+            "",
+            "text/plain",
+            head_only,
+        ));
+        return "502".to_owned();
+    }
+    let Ok((head_bytes, early)) = read_head_within(&mut ctrl, CONTROL_CALL_TIMEOUT) else {
+        let _ = out.write_all(&plain_bytes(
+            "502 Bad Gateway",
+            "Cache-Control: no-store\r\n",
+            "",
+            "text/plain",
+            head_only,
+        ));
+        return "502".to_owned();
+    };
+    let head_str = String::from_utf8_lossy(&head_bytes);
+    let status_line = head_str.lines().next().unwrap_or("");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("502")
+        .to_owned();
+    let content_len = head_str.lines().find_map(|line| {
+        let (name, val) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| val.trim().parse::<u64>().ok())
+            .flatten()
+    });
+    if content_len.is_some_and(|len| len > max_bytes) {
+        let _ = out.write_all(&plain_bytes(
+            "404 Not Found",
+            "Cache-Control: no-store\r\n",
+            "",
+            "text/plain",
+            head_only,
+        ));
+        return "404".to_owned();
+    }
+    if out.write_all(&head_bytes).is_err() {
+        return status;
+    }
+    if head_only {
+        return status;
+    }
+    let allowed = content_len.unwrap_or(max_bytes).min(max_bytes);
+    let early_take = (early.len() as u64).min(allowed) as usize;
+    if early_take > 0 && out.write_all(&early[..early_take]).is_err() {
+        return status;
+    }
+    let remaining = allowed.saturating_sub(early_take as u64);
+    if remaining > 0 {
+        let _ = io::copy(&mut ctrl.take(remaining), out);
+    }
+    status
+}
+
 fn public_authority_and_scheme(
     config: &ProxyConfig,
     req: &Request,
@@ -2278,6 +2512,7 @@ mod tests {
             Answer::Plain(r) => String::from_utf8(r[9..12].to_vec()).unwrap(),
             Answer::Upgrade { .. } => "101".into(),
             Answer::Site { reply, .. } => reply.status().to_string(),
+            Answer::RoomPlugin { .. } => "room-plugin".into(),
         };
         assert_eq!(status(answer(&c, &req, 64)), "503");
         let mut no_key = req.clone();
@@ -2879,6 +3114,7 @@ mod tests {
             Answer::Plain(r) => String::from_utf8(r[9..12].to_vec()).unwrap(),
             Answer::Upgrade { .. } => "101".into(),
             Answer::Site { reply, .. } => reply.status().to_string(),
+            Answer::RoomPlugin { .. } => "room-plugin".into(),
         }
     }
 
@@ -3606,5 +3842,164 @@ path = "/ms"
         assert_eq!(answer_status(answer(&proxy_cfg, &list_req, 0)), "404");
 
         mgr.shutdown();
+    }
+
+    #[test]
+    fn multi_room_proxy_serves_active_custom_plugins_and_refuses_unlisted_or_disabled() {
+        use crate::config::RoomsConfig;
+        use crate::game::{RoomPluginRef, RoomSignal};
+        use crate::rooms::{RoomBackend, RoomManager, RoomPluginsConfig, run_control_server};
+        use std::sync::atomic::{AtomicU16, Ordering};
+
+        struct PluginRoomBackend {
+            active_checksum: u32,
+            active_name: String,
+        }
+
+        impl RoomBackend for PluginRoomBackend {
+            fn spawn_room(
+                &self,
+                _room: &str,
+                bind_addr: SocketAddr,
+                signal: Arc<RoomSignal>,
+            ) -> anyhow::Result<std::thread::JoinHandle<()>> {
+                let listener = TcpListener::bind(bind_addr)?;
+                let port = listener.local_addr()?.port();
+                listener.set_nonblocking(true)?;
+                signal.bound_port.store(port, Ordering::Release);
+                signal.max_players.store(16, Ordering::Release);
+                *signal.active_plugins.lock().unwrap() = vec![RoomPluginRef {
+                    name: self.active_name.clone(),
+                    checksum: self.active_checksum,
+                }];
+                signal.ready.store(true, Ordering::Release);
+                Ok(std::thread::spawn(move || {
+                    while !signal.stop.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    signal.exited.store(true, Ordering::Release);
+                }))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("m2-room-plugins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_plug = |name: &str, cksum: u32, body: &[u8]| {
+            let mut buf = vec![0u8; 128];
+            buf[0..2].copy_from_slice(&1i16.to_be_bytes());
+            buf[0x68..0x6c].copy_from_slice(&cksum.to_be_bytes());
+            buf[124..128].copy_from_slice(b"mth2");
+            buf.extend_from_slice(body);
+            std::fs::write(dir.join(name), buf).unwrap();
+        };
+        write_plug("Active Arena", 0xabcd_1234, b"active-plugin-bytes");
+        write_plug("Unlisted Plug", 0x9876_5432, b"unlisted-bytes");
+        write_plug("Patch 1.5", 0xa45c_5dba, b"stock-patch");
+
+        static BASE: AtomicU16 = AtomicU16::new(27000);
+        let p0 = BASE.fetch_add(4, Ordering::Relaxed);
+        let rooms_cfg = RoomsConfig {
+            enabled: true,
+            max_rooms: 1,
+            port_start: p0,
+            port_end: p0,
+            bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            control_bind: "127.0.0.1:0".to_owned(),
+            allow_non_loopback_control: false,
+            idle_timeout_secs: 120,
+            empty_reap_secs: 30,
+            create_rate_limit_per_ip: 5,
+            public_host: None,
+        };
+        let plugins_cfg = RoomPluginsConfig {
+            allow_downloads: true,
+            max_download_bytes: 1 << 20,
+            site: SiteConfig {
+                downloads_dir: Some(dir.clone()),
+                allow_downloads: Some(true),
+                max_download_bytes: Some(1 << 20),
+                ..SiteConfig::default()
+            },
+        };
+        let mgr = RoomManager::new_with_plugins(
+            rooms_cfg.clone(),
+            Arc::new(PluginRoomBackend {
+                active_checksum: 0xabcd_1234,
+                active_name: "Active Arena".to_owned(),
+            }),
+            plugins_cfg,
+        )
+        .unwrap();
+        let ctrl_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let ctrl_addr = ctrl_listener.local_addr().unwrap();
+        let ctrl_mgr = Arc::clone(&mgr);
+        std::thread::spawn(move || {
+            let _ = run_control_server(ctrl_mgr, ctrl_listener);
+        });
+
+        let proxy_cfg = ProxyConfig::parse(&format!(
+            "listen = \"127.0.0.1:0\"\nrooms_control_url = \"http://{ctrl_addr}\"\n"
+        ))
+        .unwrap();
+        let proxy_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let cfg_clone = proxy_cfg.clone();
+        std::thread::spawn(move || {
+            let _ = run(cfg_clone, proxy_listener);
+        });
+
+        let http_get = |path: &str, range: Option<&str>| -> Vec<u8> {
+            let mut s = TcpStream::connect(proxy_addr).unwrap();
+            let rng = range.map_or_else(String::new, |r| format!("Range: {r}\r\n"));
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{rng}\r\n").as_bytes())
+                .unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).unwrap();
+            out
+        };
+
+        // Before room exists, even active plugin checksum isn't served yet.
+        let before = String::from_utf8_lossy(&http_get("/api/plugins/abcd1234", None)).into_owned();
+        assert!(before.starts_with("HTTP/1.1 404 "), "{before}");
+
+        // Create room so Active Arena is active.
+        let create = String::from_utf8_lossy(&http_get("/api/rooms/arena1", None)).into_owned();
+        assert!(create.starts_with("HTTP/1.1 201 "), "{create}");
+
+        // Both /plugins/<hex> and /api/plugins/<hex> serve the active custom plugin cleanly.
+        let got_a = http_get("/plugins/abcd1234", None);
+        let got_b = http_get("/api/plugins/abcd1234", None);
+        assert!(got_a.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(got_b.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        let split_a = got_a.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert!(got_a[split_a..].ends_with(b"active-plugin-bytes"));
+
+        let ranged = http_get("/api/plugins/abcd1234", Some("bytes=128-133"));
+        assert!(ranged.starts_with(b"HTTP/1.1 206 Partial Content\r\n"));
+        let split_r = ranged.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(&ranged[split_r..], b"active");
+
+        // Unlisted plugin and stock/patch archive are blocked (404).
+        let unlisted =
+            String::from_utf8_lossy(&http_get("/api/plugins/98765432", None)).into_owned();
+        assert!(unlisted.starts_with("HTTP/1.1 404 "), "{unlisted}");
+        let stock = String::from_utf8_lossy(&http_get("/plugins/a45c5dba", None)).into_owned();
+        assert!(stock.starts_with("HTTP/1.1 404 "), "{stock}");
+        let malformed =
+            String::from_utf8_lossy(&http_get("/api/plugins/..%2fbad", None)).into_owned();
+        assert!(malformed.starts_with("HTTP/1.1 404 "), "{malformed}");
+
+        // Proxy [plugins] allow_downloads = false blocks serving cleanly.
+        let disabled_cfg = ProxyConfig::parse(&format!(
+            "listen = \"127.0.0.1:0\"\nrooms_control_url = \"http://{ctrl_addr}\"\n[plugins]\nallow_downloads = false\n"
+        ))
+        .unwrap();
+        let req = parse_request(b"GET /api/plugins/abcd1234 HTTP/1.1\r\nHost: 127.0.0.1").unwrap();
+        assert_eq!(answer_status(answer(&disabled_cfg, &req, 0)), "404");
+
+        mgr.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

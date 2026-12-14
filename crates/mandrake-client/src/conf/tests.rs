@@ -946,6 +946,7 @@ fn plugins_toml_and_cli_overrides_survive_display_reparse() {
 
     let from_file = parse_args(words(&["--conf", conf, "--headless"])).unwrap();
     assert!(!from_file.plugins_settings.auto_fetch);
+    assert!(!from_file.plugins_settings.allow_peer_uploads);
     assert_eq!(
         from_file.plugins_settings.registry_url,
         "https://tain.totalcodex.net/plugins.json"
@@ -961,11 +962,13 @@ fn plugins_toml_and_cli_overrides_survive_display_reparse() {
         "--headless",
         "--plugin-auto-fetch",
         "on",
+        "--allow-peer-plugin-uploads",
         "--plugin-registry",
         "https://github.com/example/curated.json",
     ]))
     .unwrap();
     assert!(from_cli.plugins_settings.auto_fetch);
+    assert!(from_cli.plugins_settings.allow_peer_uploads);
     assert_eq!(
         from_cli.plugins_settings.registry_url,
         "https://github.com/example/curated.json"

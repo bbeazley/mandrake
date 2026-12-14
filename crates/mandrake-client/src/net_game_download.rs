@@ -15,7 +15,6 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use mandrake_session::net::{DownloadProgress, Plugin};
-#[cfg(not(target_arch = "wasm32"))]
 use mandrake_tag::header::SBMonoHeader;
 #[cfg(not(target_arch = "wasm32"))]
 use tracing::{info, warn};
@@ -70,34 +69,42 @@ impl Download {
         max_bytes: u64,
         m3_ctx: Option<M3DownloadContext>,
     ) -> Download {
-        let base = base.replace("{host}", host);
         let cancel = Arc::new(AtomicBool::new(false));
         let (send, messages) = mpsc::channel();
         let flag = cancel.clone();
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (&base, &plugins, &dir, max_bytes, &m3_ctx, &flag);
-            let _ = send.send(Message::Done(Err(
-                "no plugin downloads in the browser".into()
-            )));
+            let raw_base = base.to_owned();
+            let _ = (host, &m3_ctx);
+            wasm_bindgen_futures::spawn_local(async move {
+                let result =
+                    download_all_browser(&raw_base, &plugins, &dir, max_bytes, &flag, &|p| {
+                        let _ = send.send(Message::Progress(p));
+                    })
+                    .await;
+                let _ = send.send(Message::Done(result));
+            });
         }
         #[cfg(not(target_arch = "wasm32"))]
-        std::thread::spawn(move || {
-            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-            let progress = |p| {
-                let _ = send.send(Message::Progress(p));
-            };
-            let result = download_all(
-                &base,
-                &plugins,
-                &dir,
-                max_bytes,
-                m3_ctx.as_ref(),
-                &flag,
-                &progress,
-            );
-            let _ = send.send(Message::Done(result));
-        });
+        {
+            let base = base.replace("{host}", host);
+            std::thread::spawn(move || {
+                let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+                let progress = |p| {
+                    let _ = send.send(Message::Progress(p));
+                };
+                let result = download_all(
+                    &base,
+                    &plugins,
+                    &dir,
+                    max_bytes,
+                    m3_ctx.as_ref(),
+                    &flag,
+                    &progress,
+                );
+                let _ = send.send(Message::Done(result));
+            });
+        }
         Download {
             cancel,
             messages,
@@ -149,7 +156,6 @@ pub(crate) fn host_of(address: &str) -> &str {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn plain_file_name(name: &[u8]) -> Option<&str> {
     let name = std::str::from_utf8(name).ok()?;
     let plain = !name.is_empty()
@@ -164,13 +170,229 @@ pub(crate) fn plain_file_name(name: &[u8]) -> Option<&str> {
     plain.then_some(name)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn plugin_url(base: &str, checksum: u32) -> String {
     format!("{base}{checksum:08x}")
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn verify_myth2_plugin_bytes(
+    bytes: &[u8],
+    target_name: &str,
+    checksum: u32,
+    max_bytes: u64,
+) -> Result<mandrake_tag::plugin_catalog::VerifiedMyth2Plugin, String> {
+    if checksum == 0 || checksum == u32::MAX {
+        return Err(format!("refused invalid plugin checksum 0x{checksum:08x}"));
+    }
+    if mandrake_common::plugin_registry::is_protected_stock_archive_name(target_name) {
+        return Err(format!(
+            "refused protected stock or patch archive `{target_name}`"
+        ));
+    }
+    let len = bytes.len() as u64;
+    if len > max_bytes {
+        return Err(format!("{len} bytes, more than the cap of {max_bytes}"));
+    }
+    let mut cursor = std::io::Cursor::new(bytes);
+    let h = SBMonoHeader::read(&mut cursor).map_err(|e| format!("no tag-file header: {e}"))?;
+    if h.r#type != mandrake_tag::tag_files::TYPE_PLUGIN {
+        return Err(format!("a file of type {}, not a plugin", h.r#type));
+    }
+    if h.signature != SBMonoHeader::SIG_DNG2 && h.signature != SBMonoHeader::SIG_MTH2 {
+        return Err("no tag-file signature".into());
+    }
+    let theirs = u32::from_be_bytes(h.checksum);
+    if theirs != checksum {
+        return Err(format!(
+            "checksum {theirs:08x}, the game's is {checksum:08x}"
+        ));
+    }
+    if u64::from(h.size) != len {
+        return Err(format!("{len} bytes, its header says {}", h.size));
+    }
+    mandrake_tag::plugin_catalog::verify_myth2_plugin_reader(
+        Box::new(std::io::Cursor::new(bytes.to_vec())),
+        target_name,
+        Some(checksum),
+        max_bytes,
+    )
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn resolve_browser_plugin_base(
+    raw_base: &str,
+    site_host: Option<&str>,
+    is_https: bool,
+) -> Result<String, String> {
+    let trimmed = raw_base.trim();
+    if trimmed.is_empty() {
+        return Ok("/plugins/".to_owned());
+    }
+    let ensure_slash = |s: &str| -> String {
+        if s.ends_with('/') {
+            s.to_owned()
+        } else {
+            format!("{s}/")
+        }
+    };
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        return Ok(ensure_slash(trimmed));
+    }
+    let had_placeholder = trimmed.contains("{host}");
+    let expanded = trimmed.replace("{host}", site_host.unwrap_or("localhost"));
+    let parsed = mandrake_common::plugin_registry::parse_http_url(&expanded)
+        .map_err(|e| format!("invalid plugin download URL `{trimmed}`: {e}"))?;
+    let path_only = parsed
+        .path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("/");
+    let same_host = site_host
+        .map(|h| h.split(':').next().unwrap_or(h))
+        .is_some_and(|h| h.eq_ignore_ascii_case(&parsed.host));
+    if had_placeholder || same_host {
+        let rel = if path_only.starts_with("/api/plugins") {
+            "/api/plugins/"
+        } else if path_only.starts_with("/plugins") {
+            "/plugins/"
+        } else {
+            path_only
+        };
+        return Ok(ensure_slash(rel));
+    }
+    if is_https && parsed.scheme != "https" {
+        return Err(format!(
+            "refused non-HTTPS cross-origin plugin download `{expanded}`"
+        ));
+    }
+    Ok(ensure_slash(&expanded))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn download_all_browser(
+    raw_base: &str,
+    plugins: &[Plugin],
+    dir: &std::path::Path,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(DownloadProgress),
+) -> Result<(), String> {
+    use mandrake_common::plugin_registry::is_protected_stock_archive_name;
+
+    let origin = crate::web::site_origin();
+    let base = resolve_browser_plugin_base(
+        raw_base,
+        origin.as_ref().map(|o| o.host.as_str()),
+        origin.as_ref().is_some_and(|o| o.is_https),
+    )?;
+    let dir_str = dir.to_string_lossy().replace('\\', "/");
+    let dir_clean = dir_str.trim_end_matches('/');
+
+    let mut target_names = Vec::with_capacity(plugins.len());
+    for p in plugins {
+        let virtual_url =
+            mandrake_rec::mac_roman::decode(mandrake_net::player_data::until_nul(&p.url));
+        if mandrake_m3_in_m2::is_m3_virtual_url(&virtual_url) {
+            return Err(
+                "Myth III map pack downloads are only supported on desktop platforms.".to_owned(),
+            );
+        }
+        let name = plain_file_name(&p.name).ok_or_else(|| {
+            format!(
+                "{:?} is not a plain file name",
+                String::from_utf8_lossy(&p.name)
+            )
+        })?;
+        if is_protected_stock_archive_name(name) {
+            return Err(format!("refused protected stock or patch archive `{name}`"));
+        }
+        target_names.push(name.to_owned());
+    }
+
+    let mut sizes = Vec::with_capacity(plugins.len());
+    for p in plugins {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".to_owned());
+        }
+        let url = plugin_url(&base, p.checksum);
+        let size = crate::web::web_fetch::head_plugin(&url)
+            .await
+            .ok()
+            .filter(|m| m.status == 200)
+            .and_then(|m| m.content_length)
+            .unwrap_or(0);
+        if size > max_bytes {
+            return Err(format!(
+                "{}: {size} bytes exceeds cap of {max_bytes}",
+                String::from_utf8_lossy(&p.name)
+            ));
+        }
+        sizes.push(size);
+    }
+
+    let total: u64 = sizes.iter().sum();
+    let mut before = 0u64;
+    for (index, (p, name)) in plugins.iter().zip(&target_names).enumerate() {
+        let vfs_path = format!("{dir_clean}/{name}");
+        if mandrake_common::game_vfs().exists(&vfs_path) {
+            let matches_existing = mandrake_common::game_vfs()
+                .read_file(&vfs_path)
+                .ok()
+                .is_some_and(|existing| {
+                    verify_myth2_plugin_bytes(&existing, name, p.checksum, max_bytes).is_ok()
+                });
+            if matches_existing {
+                before = before.saturating_add(sizes[index]);
+                continue;
+            }
+            return Err(format!(
+                "refused to overwrite existing plugin file `{vfs_path}`"
+            ));
+        }
+        let url = plugin_url(&base, p.checksum);
+        let (meta, bytes) = crate::web::web_fetch::fetch_bytes_bounded(
+            &url,
+            max_bytes,
+            cancel,
+            &mut |received, item_total| {
+                progress(DownloadProgress {
+                    index,
+                    received: before.saturating_add(received),
+                    total: total.max(before.saturating_add(item_total)),
+                });
+            },
+        )
+        .await?;
+        if let Some(expected_sha) = &meta.sha256_header {
+            let mut hasher = mandrake_common::report::Sha256::new();
+            hasher.update(&bytes);
+            let actual_sha = mandrake_common::report::hex_encode(&hasher.finalize());
+            if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                return Err(format!(
+                    "{name}: SHA-256 mismatch (got {actual_sha}, expected {expected_sha})"
+                ));
+            }
+        }
+        verify_myth2_plugin_bytes(&bytes, name, p.checksum, max_bytes)?;
+        let len = bytes.len() as u64;
+        crate::web::insert_game_file(&vfs_path, bytes)?;
+        before = before.saturating_add(sizes[index].max(len));
+    }
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn check_plugin_file(path: &Path, checksum: u32, max_bytes: u64) -> Result<(), String> {
+pub(crate) fn check_plugin_file(
+    path: &Path,
+    target_name: &str,
+    checksum: u32,
+    max_bytes: u64,
+) -> Result<(), String> {
+    if mandrake_common::plugin_registry::is_protected_stock_archive_name(target_name) {
+        return Err(format!(
+            "refused protected stock or patch archive `{target_name}`"
+        ));
+    }
     let len = fs::metadata(path).map_err(|e| e.to_string())?.len();
     if len > max_bytes {
         return Err(format!("{len} bytes, more than the cap of {max_bytes}"));
@@ -191,6 +413,19 @@ pub(crate) fn check_plugin_file(path: &Path, checksum: u32, max_bytes: u64) -> R
     }
     if u64::from(h.size) != len {
         return Err(format!("{len} bytes, its header says {}", h.size));
+    }
+    let check_file = File::open(path).map_err(|e| e.to_string())?;
+    let verified = mandrake_tag::plugin_catalog::verify_myth2_plugin_reader(
+        Box::new(check_file),
+        target_name,
+        Some(checksum),
+        max_bytes,
+    )?;
+    if verified.header_type != mandrake_tag::tag_files::TYPE_PLUGIN {
+        return Err(format!(
+            "a file of type {}, not a plugin",
+            verified.header_type
+        ));
     }
     Ok(())
 }
@@ -344,7 +579,9 @@ fn download_all(
         report(0);
         let got = fetch(&agent, &url, &part, max_bytes, cancel, &report);
         let checked = got.and_then(|()| match target {
-            DownloadTarget::Myth2 { .. } => check_plugin_file(&part, p.checksum, max_bytes),
+            DownloadTarget::Myth2 { file_name, .. } => {
+                check_plugin_file(&part, file_name, p.checksum, max_bytes)
+            }
             DownloadTarget::M3Pack { virtual_url, .. } => {
                 let ctx = m3_ctx.expect("checked when resolving M3Pack target");
                 mandrake_m3_in_m2::verify_m3_download_for_catalog(
@@ -480,5 +717,124 @@ mod tests {
         assert!(check_expected_length(u64::MAX, 1, 1 << 20).is_err());
         assert!(check_expected_length(512, 512, 1024).is_ok());
         assert!(check_expected_length(512, 513, 1024).is_err());
+    }
+
+    fn synthetic_monolith(kind: i16, name: &str, checksum: u32) -> Vec<u8> {
+        let header = SBMonoHeader {
+            r#type: kind,
+            version: 1,
+            name: mandrake_tag::encode_c_string(name),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 1,
+            checksum: checksum.to_be_bytes(),
+            flags: 0,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_MTH2,
+        };
+        let tag = mandrake_tag::MonolithTag {
+            header: mandrake_tag::SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: mandrake_tag::encode_c_string("test"),
+                tag_type: mandrake_common::FourCC(*b"stli"),
+                tag_id: mandrake_common::FourCC(*b"test"),
+                tag_data_offset: 0,
+                tag_data_size: 0,
+                user_data: 0,
+                version: 1,
+                destination: -1,
+                owner_index: -1,
+                signature: mandrake_tag::SBTagHeader::SIGNATURE,
+            },
+            data: b"payload".to_vec(),
+        };
+        mandrake_tag::write_monolith(&header, &[], &[tag]).unwrap()
+    }
+
+    #[test]
+    fn browser_base_rewrites_same_origin_and_blocks_mixed_content() {
+        assert_eq!(
+            resolve_browser_plugin_base(
+                "http://{host}:8080/plugins/",
+                Some("play.example.com"),
+                true
+            )
+            .unwrap(),
+            "/plugins/"
+        );
+        assert_eq!(
+            resolve_browser_plugin_base(
+                "https://play.example.com:8443/api/plugins",
+                Some("play.example.com"),
+                true
+            )
+            .unwrap(),
+            "/api/plugins/"
+        );
+        assert_eq!(
+            resolve_browser_plugin_base("", Some("localhost:8080"), false).unwrap(),
+            "/plugins/"
+        );
+        assert!(
+            resolve_browser_plugin_base(
+                "http://cdn.other.example/plugins/",
+                Some("play.example.com"),
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn verify_myth2_plugin_bytes_and_disk_check_enforce_type_checksum_and_stock_guards() {
+        let valid = synthetic_monolith(
+            mandrake_tag::tag_files::TYPE_PLUGIN,
+            "Custom Pack",
+            0x1234_5678,
+        );
+        let verified =
+            verify_myth2_plugin_bytes(&valid, "Custom Pack", 0x1234_5678, 1 << 20).unwrap();
+        assert_eq!(verified.checksum, 0x1234_5678);
+
+        assert!(
+            verify_myth2_plugin_bytes(&valid, "Patch 1.5", 0x1234_5678, 1 << 20).is_err(),
+            "protected patch name must be refused"
+        );
+        assert!(
+            verify_myth2_plugin_bytes(&valid, "small install", 0x1234_5678, 1 << 20).is_err(),
+            "protected stock foundation must be refused"
+        );
+        assert!(
+            verify_myth2_plugin_bytes(&valid, "Custom Pack", 0xdead_beef, 1 << 20).is_err(),
+            "checksum mismatch must fail"
+        );
+        assert!(verify_myth2_plugin_bytes(&valid, "Custom Pack", 0, 1 << 20).is_err());
+        assert!(verify_myth2_plugin_bytes(&valid, "Custom Pack", u32::MAX, 1 << 20).is_err());
+
+        let patch = synthetic_monolith(
+            mandrake_tag::tag_files::TYPE_PATCH,
+            "Custom Patch",
+            0x2233_4455,
+        );
+        assert!(
+            verify_myth2_plugin_bytes(&patch, "Custom Patch", 0x2233_4455, 1 << 20).is_err(),
+            "non-plugin patch type must fail"
+        );
+
+        let dir = std::env::temp_dir().join(format!("m2-dl-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("Custom Pack");
+        fs::write(&file_path, &valid).unwrap();
+        check_plugin_file(&file_path, "Custom Pack", 0x1234_5678, 1 << 20).unwrap();
+        assert!(
+            check_plugin_file(&file_path, "Patch 1.8 Interface", 0x1234_5678, 1 << 20).is_err()
+        );
+        assert!(check_plugin_file(&file_path, "Custom Pack", 0x1111_1111, 1 << 20).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

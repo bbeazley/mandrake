@@ -541,6 +541,26 @@ impl PluginsTabState {
 
                     ui.separator();
 
+                    let mut peer_uploads = self.registry.settings.allow_peer_uploads;
+                    if ui
+                        .checkbox(&mut peer_uploads, "Share lobby plugins with peers")
+                        .on_hover_text(
+                            "When enabled ([plugins] allow_peer_uploads = true), hosting a Myth II multiplayer game allows joining Mandrake peers to download active third-party lobby plugins directly from you.",
+                        )
+                        .changed()
+                    {
+                        self.registry.settings.allow_peer_uploads = peer_uploads;
+                        self.registry.save(config_dir, notice);
+                        if notice.error.is_none() {
+                            notice.status = Some(format!(
+                                "Updated [plugins] allow_peer_uploads = {} in mandrake.toml.",
+                                peer_uploads
+                            ));
+                        }
+                    }
+
+                    ui.separator();
+
                     let toggle_label = if self.registry.expanded {
                         "Hide Registry Browser"
                     } else {

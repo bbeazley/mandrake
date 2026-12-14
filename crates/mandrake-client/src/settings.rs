@@ -270,12 +270,6 @@ pub fn load_download_settings(path: &Path) -> Result<DownloadSettings, String> {
 }
 
 pub fn download_settings() -> DownloadSettings {
-    if cfg!(target_arch = "wasm32") {
-        return DownloadSettings {
-            allow: false,
-            ..DownloadSettings::default()
-        };
-    }
     user_settings_path()
         .map(|path| {
             load_download_settings(&path).unwrap_or_else(|e| {

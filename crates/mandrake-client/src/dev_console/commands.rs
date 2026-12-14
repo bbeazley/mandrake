@@ -51,6 +51,10 @@ pub const BUILTIN_COMMANDS: &[(&str, &str)] = &[
         "plugins.registry [status|url <URL>|auto on|off|refresh] — view or update plugin auto-fetch settings",
     ),
     (
+        "plugins.peer_uploads",
+        "plugins.peer_uploads [status|on|off] — view or toggle sharing active lobby plugins with peers",
+    ),
+    (
         "invite.link",
         "invite.link <host[:port]> <room> — print shareable HTTPS and mandrake:// invite links",
     ),
@@ -145,6 +149,10 @@ pub trait DevConsoleHost {
 
     fn plugin_registry_command(&mut self, _args: &[String]) -> Result<String, String> {
         Err("plugins.registry is not supported in this view".to_owned())
+    }
+
+    fn plugin_peer_uploads_command(&mut self, _args: &[String]) -> Result<String, String> {
+        Err("plugins.peer_uploads is not supported in this view".to_owned())
     }
 
     fn invite_join(&mut self, target: &mandrake_conf::InviteTarget) -> Result<String, String> {
@@ -249,6 +257,7 @@ pub fn execute_line(console: &mut DevConsole, line: &str, host: &mut dyn DevCons
         "plugins" => cmd_plugins(console, host),
         "plugins.reload" => cmd_plugins_reload(console, host),
         "plugins.registry" => cmd_plugins_registry(console, args, host),
+        "plugins.peer_uploads" => cmd_plugins_peer_uploads(console, args, host),
         "invite.link" => cmd_invite_link(console, args),
         "invite.join" => cmd_invite_join(console, args, host),
         "sync_status" => cmd_sync_status(console, host),
@@ -693,6 +702,17 @@ fn cmd_plugins_registry(console: &mut DevConsole, args: &[String], host: &mut dy
     }
 }
 
+fn cmd_plugins_peer_uploads(
+    console: &mut DevConsole,
+    args: &[String],
+    host: &mut dyn DevConsoleHost,
+) {
+    match host.plugin_peer_uploads_command(args) {
+        Ok(msg) => console.log(ConsoleSeverity::Info, msg),
+        Err(err) => console.log(ConsoleSeverity::Error, err),
+    }
+}
+
 fn cmd_invite_link(console: &mut DevConsole, args: &[String]) {
     if args.len() != 2 {
         console.log(
@@ -934,6 +954,11 @@ pub fn complete_input(console: &mut DevConsole) {
                 m
             }
             ("plugins.registry", 1) => ["auto", "refresh", "status", "url"]
+                .into_iter()
+                .filter(|sub| sub.starts_with(&lower_word))
+                .map(str::to_owned)
+                .collect(),
+            ("plugins.peer_uploads", 1) => ["off", "on", "status"]
                 .into_iter()
                 .filter(|sub| sub.starts_with(&lower_word))
                 .map(str::to_owned)

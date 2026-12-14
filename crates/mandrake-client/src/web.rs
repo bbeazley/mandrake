@@ -64,11 +64,24 @@ impl mandrake_session::films::tfl::FilmStore for ConfigStoreFilmStore {
     }
 }
 
-pub fn set_game_files(sink: fn(&str, Option<Vec<u8>>)) {
+type GameFilesSink = fn(&str, Option<Vec<u8>>);
+
+static GAME_FILES_SINK: std::sync::OnceLock<GameFilesSink> = std::sync::OnceLock::new();
+
+pub fn set_game_files(sink: GameFilesSink) {
+    let _ = GAME_FILES_SINK.set(sink);
     if let Some(dir) = crate::tfl_live::our_films_dir() {
         crate::config_store::mirror_into_game_files(&dir, sink);
     }
     let _ = mandrake_session::films::tfl::set_film_store(Box::new(ConfigStoreFilmStore));
+}
+
+pub(crate) fn insert_game_file(path: &str, bytes: Vec<u8>) -> Result<(), String> {
+    let Some(sink) = GAME_FILES_SINK.get() else {
+        return Err("browser game file store is not initialized".to_owned());
+    };
+    sink(path, Some(bytes));
+    Ok(())
 }
 
 pub fn push_log_line(line: &str) {
@@ -596,5 +609,196 @@ pub(crate) fn quit_to_page() {
         .and_then(|f| f.dyn_into::<js_sys::Function>().ok());
     if let Some(quit) = quit {
         let _ = quit.call0(&JsValue::NULL);
+    }
+}
+
+pub(crate) mod web_fetch {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wasm_bindgen_futures::JsFuture;
+    use web_sys::wasm_bindgen::{JsCast, JsValue};
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct WebFetchMeta {
+        pub(crate) status: u16,
+        pub(crate) content_length: Option<u64>,
+        pub(crate) sha256_header: Option<String>,
+        pub(crate) name_header: Option<String>,
+    }
+
+    fn header_str(headers: &JsValue, name: &str) -> Option<String> {
+        let get_fn: js_sys::Function = js_sys::Reflect::get(headers, &JsValue::from_str("get"))
+            .ok()?
+            .dyn_into()
+            .ok()?;
+        let val = get_fn.call1(headers, &JsValue::from_str(name)).ok()?;
+        val.as_string()
+    }
+
+    async fn send_fetch(url: &str, method: &str) -> Result<(JsValue, WebFetchMeta), String> {
+        let fetch_fn: js_sys::Function =
+            js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("fetch"))
+                .ok()
+                .and_then(|v| v.dyn_into().ok())
+                .ok_or_else(|| "browser fetch API is unavailable".to_owned())?;
+        let init = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(
+            &init,
+            &JsValue::from_str("method"),
+            &JsValue::from_str(method),
+        );
+        let _ = js_sys::Reflect::set(
+            &init,
+            &JsValue::from_str("cache"),
+            &JsValue::from_str("no-store"),
+        );
+        let promise_val = fetch_fn
+            .call2(&js_sys::global(), &JsValue::from_str(url), &init)
+            .map_err(|e| format!("fetch({url}) failed: {e:?}"))?;
+        let promise: js_sys::Promise = promise_val
+            .dyn_into()
+            .map_err(|_| "fetch did not return a Promise".to_owned())?;
+        let resp = JsFuture::from(promise)
+            .await
+            .map_err(|e| format!("fetch({url}) failed: {e:?}"))?;
+        let status = js_sys::Reflect::get(&resp, &JsValue::from_str("status"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .map(|n| n as u16)
+            .unwrap_or(0);
+        let headers = js_sys::Reflect::get(&resp, &JsValue::from_str("headers"))
+            .unwrap_or(JsValue::UNDEFINED);
+        let content_length =
+            header_str(&headers, "content-length").and_then(|s| s.trim().parse::<u64>().ok());
+        let sha256_header = header_str(&headers, "x-plugin-sha256")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| mandrake_common::plugin_registry::is_valid_sha256_hex(s));
+        let name_header = header_str(&headers, "x-plugin-name")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Ok((
+            resp,
+            WebFetchMeta {
+                status,
+                content_length,
+                sha256_header,
+                name_header,
+            },
+        ))
+    }
+
+    pub(crate) async fn head_plugin(url: &str) -> Result<WebFetchMeta, String> {
+        let (_resp, meta) = send_fetch(url, "HEAD").await?;
+        Ok(meta)
+    }
+
+    fn cancel_reader(reader: &JsValue) {
+        if let Ok(cancel_fn) = js_sys::Reflect::get(reader, &JsValue::from_str("cancel"))
+            .and_then(|v| v.dyn_into::<js_sys::Function>())
+        {
+            let _ = cancel_fn.call0(reader);
+        }
+    }
+
+    pub(crate) async fn fetch_bytes_bounded(
+        url: &str,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(WebFetchMeta, Vec<u8>), String> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".to_owned());
+        }
+        let (resp, meta) = send_fetch(url, "GET").await?;
+        if meta.status != 200 {
+            return Err(format!("server returned HTTP {}", meta.status));
+        }
+        if let Some(len) = meta.content_length
+            && len > max_bytes
+        {
+            return Err(format!(
+                "{len} bytes exceeds plugin download limit of {max_bytes}"
+            ));
+        }
+        let expected_total = meta.content_length.unwrap_or(0);
+        on_progress(0, expected_total);
+
+        let body =
+            js_sys::Reflect::get(&resp, &JsValue::from_str("body")).unwrap_or(JsValue::UNDEFINED);
+        if body.is_object()
+            && !body.is_null()
+            && let Ok(get_reader) = js_sys::Reflect::get(&body, &JsValue::from_str("getReader"))
+                .and_then(|f| f.dyn_into::<js_sys::Function>())
+            && let Ok(reader) = get_reader.call0(&body)
+        {
+            let read_fn: js_sys::Function =
+                js_sys::Reflect::get(&reader, &JsValue::from_str("read"))
+                    .ok()
+                    .and_then(|f| f.dyn_into().ok())
+                    .ok_or_else(|| "ReadableStream reader missing read()".to_owned())?;
+            let mut out = Vec::with_capacity(
+                usize::try_from(expected_total.min(8 * 1024 * 1024)).unwrap_or(0),
+            );
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    cancel_reader(&reader);
+                    return Err("cancelled".to_owned());
+                }
+                let chunk_promise: js_sys::Promise = read_fn
+                    .call0(&reader)
+                    .map_err(|e| format!("stream read failed: {e:?}"))?
+                    .dyn_into()
+                    .map_err(|_| "stream read did not return a Promise".to_owned())?;
+                let chunk = JsFuture::from(chunk_promise)
+                    .await
+                    .map_err(|e| format!("stream read failed: {e:?}"))?;
+                let done = js_sys::Reflect::get(&chunk, &JsValue::from_str("done"))
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if done {
+                    break;
+                }
+                let val = js_sys::Reflect::get(&chunk, &JsValue::from_str("value"))
+                    .unwrap_or(JsValue::UNDEFINED);
+                if let Some(arr) = val.dyn_ref::<js_sys::Uint8Array>() {
+                    let chunk_len = arr.length() as u64;
+                    let next_len = (out.len() as u64).saturating_add(chunk_len);
+                    if next_len > max_bytes {
+                        cancel_reader(&reader);
+                        return Err(format!("download exceeds plugin cap of {max_bytes} bytes"));
+                    }
+                    let start = out.len();
+                    out.resize(start + chunk_len as usize, 0);
+                    arr.copy_to(&mut out[start..]);
+                    on_progress(out.len() as u64, expected_total.max(out.len() as u64));
+                }
+            }
+            return Ok((meta, out));
+        }
+
+        let buf_fn: js_sys::Function =
+            js_sys::Reflect::get(&resp, &JsValue::from_str("arrayBuffer"))
+                .ok()
+                .and_then(|f| f.dyn_into().ok())
+                .ok_or_else(|| "fetch response missing arrayBuffer()".to_owned())?;
+        let promise: js_sys::Promise = buf_fn
+            .call0(&resp)
+            .map_err(|e| format!("arrayBuffer() failed: {e:?}"))?
+            .dyn_into()
+            .map_err(|_| "arrayBuffer() did not return a Promise".to_owned())?;
+        let abuf = JsFuture::from(promise)
+            .await
+            .map_err(|e| format!("reading response body failed: {e:?}"))?;
+        let bytes = js_sys::Uint8Array::new(&abuf);
+        let len = bytes.length() as u64;
+        if len > max_bytes {
+            return Err(format!(
+                "{len} bytes exceeds plugin download limit of {max_bytes}"
+            ));
+        }
+        let mut out = vec![0u8; len as usize];
+        bytes.copy_to(&mut out);
+        on_progress(len, len);
+        Ok((meta, out))
     }
 }

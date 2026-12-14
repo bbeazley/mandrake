@@ -15,6 +15,17 @@ use crate::transport::{
     ByteStream, CONNECT_TIMEOUT, Connection, Listener, Notify, PongTimes, Waker,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct HostPeerPlugins(Arc<crate::plugin_transfer::PeerPluginHostState>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for HostPeerPlugins {
+    fn drop(&mut self) {
+        self.0.signal_shutdown();
+    }
+}
+
 #[derive(Debug)]
 pub struct Endpoint {
     role: Role,
@@ -32,6 +43,10 @@ enum Role {
         listener: Listener,
         host: Box<Host>,
         connections: BTreeMap<u8, Connection>,
+        #[cfg(not(target_arch = "wasm32"))]
+        pending_accept: Vec<crate::plugin_transfer::PendingAccept>,
+        #[cfg(not(target_arch = "wasm32"))]
+        peer_plugins: HostPeerPlugins,
     },
 }
 
@@ -202,6 +217,12 @@ impl Endpoint {
                 listener,
                 host,
                 connections: BTreeMap::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                pending_accept: Vec::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                peer_plugins: HostPeerPlugins(Arc::new(
+                    crate::plugin_transfer::PeerPluginHostState::default(),
+                )),
             },
             notify: Arc::new(Notify::default()),
         })
@@ -266,8 +287,31 @@ impl Endpoint {
                 listener,
                 host,
                 connections,
+                #[cfg(not(target_arch = "wasm32"))]
+                pending_accept,
+                #[cfg(not(target_arch = "wasm32"))]
+                peer_plugins,
             } => {
-                for stream in listener.accept_all() {
+                #[cfg(not(target_arch = "wasm32"))]
+                let incoming_myth = {
+                    let (m2pt_streams, myth_streams) =
+                        crate::plugin_transfer::partition_accepted_streams(
+                            listener.accept_all(),
+                            pending_accept,
+                            std::time::Instant::now(),
+                            crate::plugin_transfer::M2PT_PEEK_GRACE,
+                        );
+                    for stream in m2pt_streams {
+                        crate::plugin_transfer::spawn_m2pt_worker(
+                            stream,
+                            Arc::clone(&peer_plugins.0),
+                        );
+                    }
+                    myth_streams
+                };
+                #[cfg(target_arch = "wasm32")]
+                let incoming_myth = listener.accept_all();
+                for stream in incoming_myth {
                     if let Some(id) = host.accept() {
                         match Connection::accepted_with_greeting(
                             stream,
@@ -387,6 +431,35 @@ impl Endpoint {
         match &self.role {
             Role::Host { listener, .. } => listener.local_addr().ok(),
             Role::Join { .. } => None,
+        }
+    }
+
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        match &self.role {
+            Role::Join { connection, .. } => connection.peer_addr(),
+            Role::Host { .. } => None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn peer_plugins_state(&self) -> Option<Arc<crate::plugin_transfer::PeerPluginHostState>> {
+        match &self.role {
+            Role::Host { peer_plugins, .. } => Some(Arc::clone(&peer_plugins.0)),
+            Role::Join { .. } => None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_peer_plugin_config(&self, config: crate::plugin_transfer::PeerPluginServerConfig) {
+        if let Role::Host { peer_plugins, .. } = &self.role {
+            peer_plugins.0.set_config(config);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_peer_shared_plugins(&self, plugins: Vec<crate::plugin_transfer::HostSharedPlugin>) {
+        if let Role::Host { peer_plugins, .. } = &self.role {
+            peer_plugins.0.set_active_plugins(plugins);
         }
     }
 

@@ -140,9 +140,12 @@
 # [plugins]: missing-plugin auto-fetch and registry configuration (read at startup and in menus).
 # ---------------------------------------------------------------------------------------------
 [plugins]
-# Prompt to download missing plugins from your configured registry when joining multiplayer games
-# or opening Saved Films with missing dependencies (--plugin-auto-fetch on|off).
+# Prompt to download missing plugins from a peer host or curated registry when joining
+# multiplayer games or opening Saved Films with missing dependencies (--plugin-auto-fetch on|off).
 # auto_fetch = true
+# Opt in to share third-party plugins currently active in your hosted lobby with joining
+# Mandrake peers over the game port (--allow-peer-plugin-uploads on|off). Disabled by default.
+# allow_peer_uploads = false
 # HTTPS URL of a curated JSON or TOML plugin registry manifest (schema_version = 1; empty disables).
 # registry_url = ""
 # Hosts approved for plugin registry manifests, downloads, and HTTP redirects.

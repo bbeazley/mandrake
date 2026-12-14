@@ -167,7 +167,16 @@ pub fn format_confirm_message(items: &[PluginFetchConfirmItem], unavailable: &[S
     for item in items.iter().take(3) {
         let short_sha: String = item.sha256.chars().take(12).collect();
         let size = format_bytes(item.size_bytes);
-        lines.push(format!("{} ({size}, sha256:{short_sha})", item.plugin_name));
+        if item.source_url.starts_with("m2pt://") {
+            lines.push(format!(
+                "Host offers {} ({size}, sha256:{short_sha})",
+                item.plugin_name
+            ));
+        } else if short_sha.is_empty() {
+            lines.push(format!("{} ({size})", item.plugin_name));
+        } else {
+            lines.push(format!("{} ({size}, sha256:{short_sha})", item.plugin_name));
+        }
         lines.push(format!("From: {}", item.source_url));
         if let Some(warn) = &item.checksum_mismatch_warning {
             lines.push(format!("Warning: {warn}"));

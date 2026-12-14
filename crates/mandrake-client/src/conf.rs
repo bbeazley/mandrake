@@ -369,6 +369,9 @@ fn apply_plugin_cli_overrides(args: &mut Args) {
     if let Some(auto) = args.plugin_auto_fetch {
         args.plugins_settings.auto_fetch = auto == crate::args::PluginAutoFetch::On;
     }
+    if let Some(peer_uploads) = args.allow_peer_plugin_uploads {
+        args.plugins_settings.allow_peer_uploads = peer_uploads == crate::args::PluginAutoFetch::On;
+    }
 }
 
 pub fn old_keys_notice(path: &Path, moved: &[Moved], written: bool) -> String {

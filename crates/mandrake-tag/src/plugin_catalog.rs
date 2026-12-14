@@ -189,12 +189,9 @@ pub fn verify_myth2_plugin_reader(
     expected_checksum: Option<u32>,
     max_bytes: u64,
 ) -> Result<VerifiedMyth2Plugin, String> {
-    if crate::tag_files::REQUIRED_PATCHES
-        .iter()
-        .any(|patch| patch.eq_ignore_ascii_case(target_filename.trim()))
-    {
+    if mandrake_common::plugin_registry::is_protected_stock_archive_name(target_filename) {
         return Err(format!(
-            "refused protected required patch name `{target_filename}`"
+            "refused protected stock or patch name `{target_filename}`"
         ));
     }
     let archive = TagArchive::from_reader(reader)
@@ -208,6 +205,11 @@ pub fn verify_myth2_plugin_archive(
     expected_checksum: Option<u32>,
     max_bytes: u64,
 ) -> Result<VerifiedMyth2Plugin, String> {
+    if mandrake_common::plugin_registry::is_protected_stock_archive_name(target_filename) {
+        return Err(format!(
+            "refused protected stock or patch name `{target_filename}`"
+        ));
+    }
     if archive.format() != ArchiveFormat::Myth2Monolith {
         return Err("archive is not a Myth II monolith".to_owned());
     }
@@ -234,20 +236,25 @@ pub fn verify_myth2_plugin_archive(
     } else {
         &header_name
     };
-    if crate::tag_files::REQUIRED_PATCHES
-        .iter()
-        .any(|patch| patch.eq_ignore_ascii_case(check_name))
-    {
+    if mandrake_common::plugin_registry::is_protected_stock_archive_name(check_name) {
         return Err(format!(
-            "refused protected required patch header name `{check_name}`"
+            "refused protected stock or patch header name `{check_name}`"
         ));
     }
     let kind = classify_myth2_archive(archive, check_name)
         .ok_or_else(|| format!("unsupported Myth II archive type {}", header.r#type))?;
-    if kind.is_required_patch() {
+    if matches!(
+        kind,
+        Myth2PluginKind::RequiredPatch | Myth2PluginKind::TflUnityPatch
+    ) {
         return Err("refused protected patch archive".to_owned());
     }
     let checksum = u32::from_be_bytes(header.checksum);
+    if checksum == 0 || checksum == u32::MAX {
+        return Err(format!(
+            "refused invalid Myth II plugin checksum 0x{checksum:08x}"
+        ));
+    }
     if let Some(expected) = expected_checksum.filter(|&c| c != 0)
         && checksum != expected
     {
@@ -373,6 +380,33 @@ fn atomic_rename_staged(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn install_staged_target(src: &Path, dst: &Path, allow_overwrite: bool) -> Result<(), String> {
+    if allow_overwrite {
+        return atomic_rename_staged(src, dst);
+    }
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(src);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+            "refused to overwrite existing plugin `{}`",
+            dst.display()
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            if dst.exists() {
+                return Err(format!(
+                    "refused to overwrite existing plugin `{}`",
+                    dst.display()
+                ));
+            }
+            atomic_rename_staged(src, dst)
+        }
+        Err(err) => Err(format!("failed to install {}: {err}", dst.display())),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn is_zip_doc_skip_entry(normalized_path: &str) -> bool {
     let lower = normalized_path.to_ascii_lowercase();
     if lower.starts_with("__macosx/") || lower == "__macosx" {
@@ -411,18 +445,41 @@ pub fn install_staged_myth2_download(
     target_filename: &str,
     max_bytes: u64,
 ) -> Result<(Vec<VerifiedPluginInstall>, String), String> {
-    use mandrake_common::plugin_registry::{ArchiveKind, is_safe_plugin_filename};
+    install_staged_myth2_download_with_options(
+        staged_path,
+        plugins_dir,
+        archive_kind,
+        expected_sha256,
+        expected_checksum,
+        target_filename,
+        max_bytes,
+        true,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub fn install_staged_myth2_download_with_options(
+    staged_path: &Path,
+    plugins_dir: &Path,
+    archive_kind: mandrake_common::plugin_registry::ArchiveKind,
+    expected_sha256: &str,
+    expected_checksum: Option<u32>,
+    target_filename: &str,
+    max_bytes: u64,
+    allow_overwrite: bool,
+) -> Result<(Vec<VerifiedPluginInstall>, String), String> {
+    use mandrake_common::plugin_registry::{
+        ArchiveKind, is_protected_stock_archive_name, is_safe_plugin_filename,
+    };
     use mandrake_common::zip::{ZipArchiveReader, ZipLimits};
 
     if !is_safe_plugin_filename(target_filename) {
         return Err(format!("unsafe target plugin filename `{target_filename}`"));
     }
-    if crate::tag_files::REQUIRED_PATCHES
-        .iter()
-        .any(|patch| patch.eq_ignore_ascii_case(target_filename.trim()))
-    {
+    if is_protected_stock_archive_name(target_filename) {
         return Err(format!(
-            "refused protected required patch name `{target_filename}`"
+            "refused protected stock or patch name `{target_filename}`"
         ));
     }
 
@@ -445,6 +502,13 @@ pub fn install_staged_myth2_download(
                 expected_checksum,
                 max_bytes,
             )?;
+            let dst_path = plugins_dir.join(target_filename);
+            if !allow_overwrite && dst_path.exists() {
+                return Err(format!(
+                    "refused to overwrite existing plugin `{}`",
+                    dst_path.display()
+                ));
+            }
             let (tmp_path, mut tmp_file) = open_staging_temp_file(plugins_dir, "plugin-raw")?;
             cleanup.0.push(tmp_path.clone());
             let mut src = std::fs::File::open(staged_path)
@@ -452,8 +516,7 @@ pub fn install_staged_myth2_download(
             std::io::copy(&mut src, &mut tmp_file).map_err(|e| e.to_string())?;
             tmp_file.sync_all().map_err(|e| e.to_string())?;
             drop(tmp_file);
-            let dst_path = plugins_dir.join(target_filename);
-            atomic_rename_staged(&tmp_path, &dst_path)?;
+            install_staged_target(&tmp_path, &dst_path, allow_overwrite)?;
             Ok((
                 vec![VerifiedPluginInstall {
                     verified,
@@ -483,9 +546,7 @@ pub fn install_staged_myth2_download(
                     .unwrap_or("")
                     .to_owned();
                 if !is_safe_plugin_filename(&base_name)
-                    || crate::tag_files::REQUIRED_PATCHES
-                        .iter()
-                        .any(|patch| patch.eq_ignore_ascii_case(base_name.trim()))
+                    || is_protected_stock_archive_name(&base_name)
                 {
                     continue;
                 }
@@ -540,8 +601,13 @@ pub fn install_staged_myth2_download(
                     } else {
                         base_name
                     };
+                if is_protected_stock_archive_name(&final_name) {
+                    return Err(format!(
+                        "refused protected stock or patch name `{final_name}`"
+                    ));
+                }
                 let dst_path = plugins_dir.join(&final_name);
-                atomic_rename_staged(&tmp_path, &dst_path)?;
+                install_staged_target(&tmp_path, &dst_path, allow_overwrite)?;
                 installed.push(VerifiedPluginInstall {
                     verified,
                     installed_path: dst_path,

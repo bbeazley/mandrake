@@ -82,6 +82,7 @@ config file's folder.
 | `films_dir` | `films` | where each game's film goes |
 | `work_dir` | `work` | where a game folder is put together when `plugins_dir` is apart from `data_dir` |
 | `download_url` | `config::DEFAULT_DOWNLOAD_URL` (`http://{host}:8080/plugins/`) | base URL for our clients' plugin downloads; `""` offers none |
+| `[plugins]` | `allow_downloads = false`, `allow_peer_uploads = false`, `max_download_mb = 512`, optional `offered_plugins` | server-wide HTTP and peer `M2PT` plugin transfer policy: HTTP `/plugins/<checksum>` & `/api/plugins/<checksum>` remain off unless enabled; single-room and multi-room proxies strictly serve active third-party lobby plugins and never stock or patch archives |
 | `[game] description_file` | none | a type-6 message as it travels, as the base description |
 | `[game] map` | | the map's mesh tag, four characters (required unless the base has one) |
 | `[game] game_type` | | the game type (0 Body Count, 2 Last Man on the Hill, ...) |
@@ -344,8 +345,10 @@ browser would. With `--once` it exits when the first connection ends.
 | `web_root` | none | the web client's files |
 | `game_dir` | none | its `tags/` served under `/game/tags/` |
 | `plugins_dir` | none | served under `/game/plugins/` |
-| `downloads_dir` | none | our clients' plugin downloads, `/plugins/<checksum>` |
+| `downloads_dir` | none | our clients' plugin downloads, `/plugins/<checksum>` and `/api/plugins/<checksum>` |
 | `offered_plugins` | all | only these file names of `downloads_dir` |
+| `allow_downloads` | `false` (`[plugins]` in `proxy.toml`) | opt-in HTTP plugin serving (`[plugins] allow_downloads = true` or `SiteConfig::allow_downloads`) |
+| `max_download_mb` | `512` (`[plugins]` in `proxy.toml`) | per-plugin HTTP cap (`1..=4096` MiB) |
 | `max_downloads` | 4 (`proxy::DEFAULT_MAX_DOWNLOADS`) | plugin downloads at once, then a 503 |
 | `max_file_transfers` | 16 (`proxy::DEFAULT_MAX_FILE_TRANSFERS`) | concurrent static/game file transfers |
 | `rooms_control_url` | none | loopback HTTP URL of local `RoomManager` control API (`http://127.0.0.1:3452`); non-loopback URLs are rejected |
@@ -363,17 +366,22 @@ answered by the site (`site::answer_range`) on the same port:
 | `/game/list` | JSON list of every served game file: `path`, `size`, `version` (`site::game_list`) | `no-store` |
 | `/game/tags/<name>` | `game_dir/tags/<name>` | `no-store` |
 | `/game/plugins/<name>` | `plugins_dir/<name>` | `no-store` |
-| `/plugins/<checksum>` | the plugin of `downloads_dir` whose file header checksum is that (8 hex digits) | `no-store` |
+| `/plugins/<checksum>` & `/api/plugins/<checksum>` | the active custom plugin matching that 8-hex header checksum (with `X-Plugin-Sha256` and `X-Plugin-Name`) | `no-store` |
 
 The web client downloads the game data through `/game/` once and keeps it in the browser's
 storage ([web.md](web.md)). A file's version and ETag are its modification time and size. A file
 with a newer pre-compressed copy beside it (`<name>.br`, `<name>.gz`) is sent as that copy with
-its `Content-Encoding` to a browser that accepts it (brotli first). `/plugins/<checksum>` serves
-only plugin files with a valid header (`site::plugin_checksum`, `site::offered_plugin`) and takes
-`Range: bytes=from-[to]` (206, or 416 past the end) so a cut download resumes. Names are one path
-segment each, percent-decoded, with no `..`, no hidden files and no folders: nothing outside the
-configured folders is reachable. **Everything under the served folders is public**; only ever
-serve data you are allowed to share (for example the freely distributed Myth II demo).
+its `Content-Encoding` to a browser that accepts it (brotli first). `/plugins/<checksum>` and
+`/api/plugins/<checksum>` (including multi-room forwarding via `RoomManager`'s loopback
+`/internal/plugins/<checksum>` route) serve only verified non-stock third-party Myth II plugins
+active in the room (`site::plugin_checksum`, `site::offered_plugin`,
+`RoomManager::active_third_party_plugin`), emit `X-Plugin-Sha256` and `X-Plugin-Name`, enforce
+`max_download_mb`, and accept `Range: bytes=from-[to]` (206, or 416 past the end) so a cut
+download resumes. Stock foundations (`small/medium/large install`, international files) and patch
+archives are always excluded. Names are one path segment each, percent-decoded, with no `..`, no
+hidden files and no folders: nothing outside the configured folders is reachable. **Everything
+under the served folders is public**; only ever serve data you are allowed to share (for example
+the freely distributed Myth II demo).
 
 ## The container (`docker/`)
 

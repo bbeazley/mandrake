@@ -49,5 +49,6 @@ hrtf = false
 
 [plugins]
 # auto_fetch = true
+# allow_peer_uploads = false
 # registry_url = ""
 # allowed_hosts = ["tain.totalcodex.net", "github.com", "objects.githubusercontent.com", "raw.githubusercontent.com"]

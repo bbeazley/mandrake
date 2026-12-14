@@ -925,6 +925,19 @@ impl Menu {
         self.session.active_game_is_metaserver()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn metaserver_game_host_port(&self, game_id: u32) -> Option<(String, u16)> {
+        let mandrake_session::MetaserverScreen::Room(room) = self.session.metaserver_screen()?
+        else {
+            return None;
+        };
+        let game = room.game(game_id)?;
+        if game.port == 0 || game.host_address.trim().is_empty() {
+            return None;
+        }
+        Some((game.host_address.clone(), game.port))
+    }
+
     pub(super) fn set_metaserver_host_port(&mut self, port: u16) {
         self.front_end.set_metaserver_host_port(port);
     }

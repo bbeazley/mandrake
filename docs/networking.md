@@ -27,6 +27,7 @@ game is in [tfl.md](tfl.md).
 | `mandrake_net::endpoint` | `Joiner`, `Host` (the above combined) and `Endpoint` (them on sockets) | `Endpoint` only |
 | `mandrake_net::transport` | `Connection`, `Listener`, `ByteStream`, `Notify` | yes |
 | `mandrake_net::ours` | our extension messages between our client and our server | no |
+| `mandrake_net::plugin_transfer` | opt-in direct host-to-joiner peer plugin transfer (`M2PT`) | `Endpoint` / loopback |
 | `mandrake_net::lan` | LAN browse queries and answers, `LanList`, `Browser` | `Browser` only |
 | `mandrake_net::game_kind` | `GameKind` (Myth II, TFL, or Myth III) and each kind's command codes | no |
 | `mandrake_net::tfl` | what a TFL game changes on the same wire (`TflWireMode::Mandrake` / `Stock15`) | no |
@@ -593,6 +594,28 @@ the client joined by.
 barrier entry to anyone but net id 0, or non-request configuration is not relayed
 (`HostEvent::NotRelayed`). A client that hosts keeps the original host's behaviour and relays
 everything.
+
+### Direct host-to-joiner plugin side-channel (`mandrake_net::plugin_transfer`, `M2PT`)
+
+Mandrake hosts and servers can optionally share custom plugins directly with connecting joiners on
+the **same listening TCP port** without altering a single byte of Myth II 1.8.5's TCP handshake or
+lobby packets:
+
+- **Demultiplexing on accept (`partition_accepted_streams`):** Incoming TCP connections are briefly
+  peeked (`MSG_PEEK`) before entering Myth II's `Joiner` / `Host` lobby splitter. Connections
+  whose leading bytes do not match the 4-byte ASCII magic `M2PT` (or that do not complete it
+  within `M2PT_PEEK_GRACE = 80 ms`) pass immediately into the untouched Myth II greeting/lobby
+  stream. Original 1.8.5 clients never start with `M2PT` and see zero protocol difference; when a
+  joiner queries an original 1.8.5 host with `M2PT`, the non-`M2PT` reply or close is handled
+  gracefully (`PeerTransferError::UnsupportedHost`) without disturbing the lobby.
+- **Protocol v1 framing:** `M2PT` connections carry a 1-byte version (`M2PT_VERSION = 1`) and 1-byte
+  opcode/status (`Query { checksums }` -> `Offer { plugins }`, `Fetch { checksum }` -> `FileData`
+  followed by raw bytes, or structured `Error`).
+- **Opt-in & security guards:** Peer uploads default to **off** (`PeerPluginServerConfig`:
+  `allow_peer_uploads = false`), advertise only active third-party `TYPE_PLUGIN` files in the
+  current lobby (never stock foundations, patch archives, interfaces, or unlisted files), bound
+  concurrent handlers/transfers (`M2PT_MAX_CONCURRENT_HANDLERS = 8`, default 2 concurrent uploads)
+  and rate/size caps, and verify SHA-256 + monolith header checksums end-to-end.
 
 ## LAN game list (`mandrake_net::lan`)
 

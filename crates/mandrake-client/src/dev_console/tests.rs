@@ -128,6 +128,15 @@ impl DevConsoleHost for MockHost {
             }
         }
     }
+
+    fn plugin_peer_uploads_command(&mut self, args: &[String]) -> Result<String, String> {
+        crate::plugin_fetch::apply_plugins_peer_uploads_args(
+            &mut self.registry_cfg,
+            self.save_path.as_deref(),
+            args,
+        )
+        .map(|(_, msg)| msg)
+    }
 }
 
 fn key_press(code: KeyCode, mods: Modifiers, text: Option<&str>) -> DevConsoleKeyEvent<'_> {
@@ -893,6 +902,32 @@ fn plugins_reload_and_registry_commands_and_completion() {
     let completions = &console.entries().back().unwrap().text;
     assert!(completions.contains("off"));
     assert!(completions.contains("on"));
+
+    console.execute("plugins.peer_uploads status", &mut menu_host);
+    assert!(
+        console
+            .entries()
+            .back()
+            .unwrap()
+            .text
+            .contains("peer_uploads: off")
+    );
+    console.execute("plugins.peer_uploads on", &mut menu_host);
+    assert!(menu_host.registry_cfg.allow_peer_uploads);
+    assert!(
+        console
+            .entries()
+            .back()
+            .unwrap()
+            .text
+            .contains("peer_uploads: on")
+    );
+    console.execute("plugins.peer_uploads off", &mut menu_host);
+    assert!(!menu_host.registry_cfg.allow_peer_uploads);
+
+    console.set_input_for_test("plugins.peer_uploads s");
+    complete_input(&mut console);
+    assert_eq!(console.input_text(), "plugins.peer_uploads status ");
 }
 
 #[test]

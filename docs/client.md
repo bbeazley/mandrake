@@ -195,7 +195,8 @@ is strictly client-side and never mutates simulation state, RNG, or stamped comm
   `plugins.reload` (available in menus/lobbies; hot-mounts newly installed plugins and refreshes the
   catalog, audio/art caches, films, saves, and lobby lists without restarting; refused while a map is
   active), `plugins.registry [status|url <URL>|auto on|off|refresh]` (inspects or updates `[plugins]`
-  and saves to `mandrake.toml`), `invite.link <host[:port]> <room>` (prints shareable `https://` and
+  and saves to `mandrake.toml`), `plugins.peer_uploads [status|on|off]` (toggles `[plugins]`
+  `allow_peer_uploads` and updates an active host lobby live), `invite.link <host[:port]> <room>` (prints shareable `https://` and
   `mandrake://` invite links), `invite.join <mandrake://...>` (validates a deep link and joins when
   in menus or prints join details), `sync_status`, and `clear`.
   The console also attaches to the front-end menu scene (`Menu` / `Myth2Scene`).
@@ -257,16 +258,22 @@ The film format and replay rules are in [films.md](films.md) and [session.md](se
   (`mandrake_conf::myth2_net_prefs`), legacy `mandrake.toml` entries are migrated automatically,
   credentials are redacted from `Debug` output, and `net_profile.toml` is written atomically with
   `0600` permissions on Unix (`config_store::write_replacing_private`).
-- **Missing plugins & curated registry auto-fetch (`net_game_download.rs`, `plugin_fetch.rs`).**
-  Dedicated-server direct transfers use `net_game_download.rs` (native only) within `mandrake.toml`'s
+- **Missing plugins, peer transfer & curated registry auto-fetch (`net_game_download.rs`, `plugin_fetch.rs`).**
+  Dedicated-server direct transfers use `net_game_download.rs` (disk staging natively, verified
+  in-memory `MemoryVfs` insertion via `web::insert_game_file` on `wasm32`) within `mandrake.toml`'s
   `[display]` limits. For multiplayer lobbies, Metaserver rooms, and Saved Films referencing plugins
-  not present in `plugins/`, `plugin_fetch.rs` resolves entries against the configured HTTPS registry
-  manifest (and optional `<config_dir>/plugin-registry.toml` sidecar + ETag/file cache), enforces
-  HTTPS + `[plugins]` `allowed_hosts` on initial URLs and redirect hops, blocks private/special DNS
-  IPs via `SsrfSafeResolver`, requires explicit player confirmation before downloading, streams
-  bounded downloads, verifies SHA-256 + safe ZIP extraction + `mandrake_tag` monolith checksums via
-  `install_staged_myth2_download`, and calls `Menu::refresh_plugins` to hot-mount and resume the
-  blocked join or replay immediately.
+  not present in `plugins/`, `plugin_fetch.rs` queries direct peer hosts first via the `M2PT`
+  side-channel (when joining a Mandrake host or Metaserver game with `port != 0`) and falls back to
+  the configured HTTPS registry manifest (and optional `<config_dir>/plugin-registry.toml` sidecar +
+  file cache); browser builds query same-origin `/plugins/<8-hex>` and `/api/plugins/<8-hex>`. Both
+  paths enforce HTTPS + `[plugins]` `allowed_hosts` on registry/HTTP URLs and redirects, block
+  private/special DNS IPs via `SsrfSafeResolver`, always require explicit player confirmation
+  (`PluginFetchModal::Confirm`) before downloading, stream bounded downloads, refuse stock/patch
+  archives and path-traversal or overwrite targets, verify SHA-256 + `TYPE_PLUGIN` headers and
+  checksums via `install_staged_myth2_download_with_options(..., allow_overwrite = false)`, and call
+  `Menu::refresh_plugins` to hot-mount and resume the blocked join or replay immediately. Host-side
+  peer sharing is strictly opt-in via `--allow-peer-plugin-uploads`, `[plugins] allow_peer_uploads`,
+  the launcher Plugins tab toggle, or `plugins.peer_uploads on`.
 - **During play.** A network game pauses only by a stamped command. A dialog doesn't pause it.
 
 The wire protocol is in [networking.md](networking.md).

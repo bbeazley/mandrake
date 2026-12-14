@@ -726,6 +726,37 @@ impl DevConsoleHost for ClientApp {
     fn plugin_registry_command(&mut self, args: &[String]) -> Result<String, String> {
         plugin_registry_file_command(self.save_path().as_deref(), args)
     }
+
+    fn plugin_peer_uploads_command(&mut self, args: &[String]) -> Result<String, String> {
+        let save_path = self.save_path();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut cfg = save_path
+            .as_deref()
+            .map(mandrake_conf::plugin_settings::read_plugins_settings_file)
+            .unwrap_or_default();
+        #[cfg(target_arch = "wasm32")]
+        let mut cfg = mandrake_conf::plugin_settings::PluginsSettings::default();
+        let (changed, msg) = crate::plugin_fetch::apply_plugins_peer_uploads_args(
+            &mut cfg,
+            save_path.as_deref(),
+            args,
+        )?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if changed
+            && let Some(net) = self.net.as_ref()
+            && net.is_host()
+        {
+            net.endpoint.set_peer_plugin_config(
+                mandrake_net::plugin_transfer::PeerPluginServerConfig {
+                    allow_peer_uploads: cfg.allow_peer_uploads,
+                    ..mandrake_net::plugin_transfer::PeerPluginServerConfig::default()
+                },
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = changed;
+        Ok(msg)
+    }
 }
 
 pub(crate) fn plugin_registry_file_command(

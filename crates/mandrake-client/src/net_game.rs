@@ -407,6 +407,8 @@ pub(crate) struct NetPlay {
     lobby_logged: Option<Instant>,
     pub(crate) window_occluded: Option<bool>,
     pub(crate) joined_host: String,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) peer_addr: Option<SocketAddr>,
     pub(crate) download: Option<download::Download>,
     waker_set: bool,
     barrier_waiting: Option<i32>,
@@ -429,6 +431,7 @@ impl std::ops::Deref for NetPlay {
 impl NetPlay {
     pub(crate) fn new(endpoint: Endpoint, clock: Instant, forward: bool) -> Self {
         let local_id = endpoint.joiner().local_id().unwrap_or(0);
+        let peer_addr = endpoint.peer_addr();
         let role = if endpoint.as_host().is_some() {
             NetRole::Host
         } else {
@@ -450,6 +453,7 @@ impl NetPlay {
             lobby_logged: None,
             window_occluded: None,
             joined_host: String::new(),
+            peer_addr,
             download: None,
             waker_set: false,
             barrier_waiting: None,

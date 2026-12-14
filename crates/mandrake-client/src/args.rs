@@ -1231,6 +1231,15 @@ pub struct Args {
     pub(crate) plugin_auto_fetch: Option<PluginAutoFetch>,
 
     #[arg(
+        long = "allow-peer-plugin-uploads",
+        value_enum,
+        num_args = 0..=1,
+        default_missing_value = "on",
+        help = "Opt in to share active third-party lobby plugins with joining Mandrake peers over the game port: on or off (wins over [plugins] allow_peer_uploads)"
+    )]
+    pub(crate) allow_peer_plugin_uploads: Option<PluginAutoFetch>,
+
+    #[arg(
         long,
         value_enum,
         help = "The Fallen Lords: draw Myth II 1.8.5's detail shadows under its objects (on, the \

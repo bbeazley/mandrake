@@ -10,6 +10,7 @@ use crate::toml_patch::{Value, table_text, with_values};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginsSettings {
     pub auto_fetch: bool,
+    pub allow_peer_uploads: bool,
     pub registry_url: String,
     pub allowed_hosts: Vec<String>,
 }
@@ -18,6 +19,7 @@ impl Default for PluginsSettings {
     fn default() -> Self {
         Self {
             auto_fetch: true,
+            allow_peer_uploads: false,
             registry_url: String::new(),
             allowed_hosts: default_allowed_hosts(),
         }
@@ -39,6 +41,10 @@ pub fn parse_plugins_table(text: &str) -> (PluginsSettings, Vec<String>) {
             "auto_fetch" => match item.as_bool() {
                 Some(v) => cfg.auto_fetch = v,
                 None => problems.push("`auto_fetch` must be true or false".to_owned()),
+            },
+            "allow_peer_uploads" => match item.as_bool() {
+                Some(v) => cfg.allow_peer_uploads = v,
+                None => problems.push("`allow_peer_uploads` must be true or false".to_owned()),
             },
             "registry_url" => match item.as_str() {
                 Some(s) => cfg.registry_url = s.trim().to_owned(),
@@ -72,7 +78,7 @@ pub fn parse_plugins_table(text: &str) -> (PluginsSettings, Vec<String>) {
                 None => problems.push("`allowed_hosts` must be a list of strings".to_owned()),
             },
             _ => problems.push(format!(
-                "unknown key `{key}` (expected auto_fetch, registry_url, allowed_hosts)"
+                "unknown key `{key}` (expected auto_fetch, allow_peer_uploads, registry_url, allowed_hosts)"
             )),
         }
     }
@@ -96,6 +102,7 @@ pub fn write_plugins_settings(text: &str, cfg: &PluginsSettings) -> Result<Strin
         &["plugins"],
         &[
             ("auto_fetch", Value::Bool(cfg.auto_fetch)),
+            ("allow_peer_uploads", Value::Bool(cfg.allow_peer_uploads)),
             (
                 "registry_url",
                 Value::Str(cfg.registry_url.trim().to_owned()),
@@ -119,6 +126,7 @@ pub fn write_plugins_settings_file(path: &Path, cfg: &PluginsSettings) -> Result
         &["plugins"],
         &[
             ("auto_fetch", Value::Bool(cfg.auto_fetch)),
+            ("allow_peer_uploads", Value::Bool(cfg.allow_peer_uploads)),
             (
                 "registry_url",
                 Value::Str(cfg.registry_url.trim().to_owned()),
@@ -258,6 +266,7 @@ mod tests {
     fn shipped_defaults_for_plugins_table() {
         let cfg = read_plugins_settings(DEFAULT_CONF_TOML);
         assert!(cfg.auto_fetch);
+        assert!(!cfg.allow_peer_uploads);
         assert!(cfg.registry_url.is_empty());
         assert_eq!(cfg.allowed_hosts, default_allowed_hosts());
     }
@@ -269,6 +278,7 @@ mod tests {
             base,
             &PluginsSettings {
                 auto_fetch: false,
+                allow_peer_uploads: true,
                 registry_url: "https://github.com/org/repo/raw/main/plugins.json".to_owned(),
                 allowed_hosts: vec![
                     "github.com".to_owned(),
@@ -281,6 +291,7 @@ mod tests {
         assert!(updated.contains("# keep me"));
         let parsed = read_plugins_settings(&updated);
         assert!(!parsed.auto_fetch);
+        assert!(parsed.allow_peer_uploads);
         assert_eq!(
             parsed.registry_url,
             "https://github.com/org/repo/raw/main/plugins.json"

@@ -65,7 +65,8 @@ fn main() -> anyhow::Result<()> {
             config.films_dir.display()
         );
         let backend = Arc::new(ServerRoomBackend::new(config, stop_at_tick)?);
-        let manager = RoomManager::new(rooms_cfg.clone(), backend)?;
+        let plugins_cfg = backend.room_plugins_config();
+        let manager = RoomManager::new_with_plugins(rooms_cfg.clone(), backend, plugins_cfg)?;
         let listener = TcpListener::bind(&rooms_cfg.control_bind)
             .with_context(|| format!("control_bind {}", rooms_cfg.control_bind))?;
         info!(

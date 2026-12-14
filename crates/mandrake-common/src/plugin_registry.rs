@@ -14,6 +14,34 @@ pub const DEFAULT_PLUGIN_ALLOWED_HOSTS: &[&str] = &[
     "objects.githubusercontent.com",
     "raw.githubusercontent.com",
 ];
+pub const MAX_PEER_PLUGIN_NAME_LEN: usize = 64;
+
+pub const PROTECTED_STOCK_ARCHIVE_NAMES: &[&str] = &[
+    "small install",
+    "medium install",
+    "large install",
+    "international small install",
+    "international large install",
+    "patch 1.2",
+    "patch 1.3",
+    "patch 1.4",
+    "patch 1.5",
+    "patch 1.8 interface",
+    "patch 1.4 unity",
+    "patch 1.5 unity",
+    "patch 1.8.5 unity",
+    "patch tfl",
+    "patch mariusnet",
+    "patch 1.8.5 maps",
+    "myth ii interface (800x600)",
+    "myth3_mp_base.tag",
+    "ffpatch.tag",
+    "ffpatch",
+    "tags.gor",
+    "artsound.gor",
+    "cutscene.gor",
+    "private.gor",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -281,6 +309,35 @@ where
 
 pub fn is_valid_sha256_hex(hex: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn is_protected_stock_archive_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && PROTECTED_STOCK_ARCHIVE_NAMES
+            .iter()
+            .any(|stock| stock.eq_ignore_ascii_case(trimmed))
+}
+
+pub fn sanitize_peer_plugin_filename(name: &str) -> Result<String, RegistryError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_PEER_PLUGIN_NAME_LEN
+        || trimmed.contains("..")
+        || !is_safe_plugin_filename(trimmed)
+        || is_protected_stock_archive_name(trimmed)
+    {
+        return Err(RegistryError::UnsafeFilename(name.to_owned()));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn parse_plugin_checksum_slug(slug: &str) -> Option<u32> {
+    if slug.len() != 8 || !slug.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let checksum = u32::from_str_radix(slug, 16).ok()?;
+    (checksum != 0 && checksum != u32::MAX).then_some(checksum)
 }
 
 pub fn is_safe_plugin_filename(name: &str) -> bool {

@@ -20,6 +20,7 @@ pub mod midgame;
 pub mod netsave;
 pub mod ours;
 pub mod player_data;
+pub mod plugin_transfer;
 pub mod server;
 pub mod tfl;
 pub mod topology;

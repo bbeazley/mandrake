@@ -884,7 +884,7 @@ pub fn description_valid(description: &GameDescription) -> bool {
     VERSIONS.contains(&description.parameters.version)
 }
 
-pub(crate) fn is_built_in_plugin_name(checksum: u32, name: &[u8]) -> bool {
+pub fn is_built_in_plugin_name(checksum: u32, name: &[u8]) -> bool {
     GAMEPLAY_VERSION_PLUGINS.iter().any(|&(c, v)| {
         c == checksum
             && gameplay_version_plugin(v).is_some_and(|g| g.name.eq_ignore_ascii_case(name))

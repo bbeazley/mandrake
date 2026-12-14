@@ -15,12 +15,27 @@ pub struct SiteConfig {
     pub plugins_dir: Option<PathBuf>,
     pub downloads_dir: Option<PathBuf>,
     pub offered_plugins: Option<Vec<String>>,
+    pub allow_downloads: Option<bool>,
+    pub max_download_bytes: Option<u64>,
     pub tfl_dir: Option<PathBuf>,
     pub experimental_m3_maps: bool,
     pub serve_m3_maps: bool,
     pub m3_maps_dir: Option<PathBuf>,
     pub m3_assets_dir: Option<PathBuf>,
     pub myth3_data: Option<PathBuf>,
+}
+
+impl SiteConfig {
+    pub fn allows_plugin_downloads(&self) -> bool {
+        self.allow_downloads != Some(false)
+            && (self.downloads_dir.is_some()
+                || (self.experimental_m3_maps && self.m3_maps_dir.is_some()))
+    }
+
+    pub fn effective_max_download_bytes(&self) -> u64 {
+        self.max_download_bytes
+            .unwrap_or(mandrake_common::plugin_registry::DEFAULT_PLUGIN_MAX_DOWNLOAD_BYTES)
+    }
 }
 
 const TFL_PRIVATE_GROUPS: [&str; 1] = ["RECO"];
@@ -371,17 +386,31 @@ pub fn tfl_list(config: &SiteConfig) -> String {
 }
 
 pub fn plugin_checksum(path: &Path) -> Option<u32> {
+    use mandrake_common::plugin_registry::{
+        is_protected_stock_archive_name, is_safe_plugin_filename,
+    };
     use std::io::Read;
     if mandrake_m3_in_m2::is_non_redistributable_m3_archive(path) {
+        return None;
+    }
+    let file_name = path.file_name().and_then(|s| s.to_str())?;
+    if !is_safe_plugin_filename(file_name) || is_protected_stock_archive_name(file_name) {
         return None;
     }
     let mut b = [0u8; mandrake_tag::header::SBMonoHeader::SIZE];
     fs::File::open(path).ok()?.read_exact(&mut b).ok()?;
     let h = mandrake_tag::header::SBMonoHeader::read(&mut &b[..]).ok()?;
+    if is_protected_stock_archive_name(&h.name_as_str()) {
+        return None;
+    }
     let signed = h.signature == mandrake_tag::header::SBMonoHeader::SIG_DNG2
         || h.signature == mandrake_tag::header::SBMonoHeader::SIG_MTH2;
-    (signed && h.r#type == mandrake_tag::tag_files::TYPE_PLUGIN)
-        .then(|| u32::from_be_bytes(h.checksum))
+    let checksum = u32::from_be_bytes(h.checksum);
+    (signed
+        && h.r#type == mandrake_tag::tag_files::TYPE_PLUGIN
+        && checksum != 0
+        && checksum != u32::MAX)
+        .then_some(checksum)
 }
 
 #[derive(Clone)]
@@ -446,11 +475,20 @@ fn plugin_cache() -> &'static Mutex<HashMap<PathBuf, DirCache>> {
 }
 
 pub fn offered_plugin(config: &SiteConfig, checksum: u32) -> Option<PathBuf> {
-    if let Some(path) = offered_standard_plugin(config, checksum) {
+    if !config.allows_plugin_downloads() || checksum == 0 || checksum == u32::MAX {
+        return None;
+    }
+    let max_bytes = config.effective_max_download_bytes();
+    if let Some(path) = offered_standard_plugin(config, checksum)
+        && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= max_bytes)
+    {
         return Some(path);
     }
-    if config.experimental_m3_maps {
-        return offered_m3_plugin(config, checksum);
+    if config.experimental_m3_maps
+        && let Some(path) = offered_m3_plugin(config, checksum)
+        && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= max_bytes)
+    {
+        return Some(path);
     }
     None
 }
@@ -998,19 +1036,76 @@ fn byte_range(range: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ()> 
     Ok(Some((start, end - start)))
 }
 
-fn plugin_download(config: &SiteConfig, name: &str, range: Option<&str>) -> Reply {
-    let checksum = (name.len() == 8)
-        .then(|| u32::from_str_radix(name, 16).ok())
-        .flatten();
-    let Some(path) = checksum.and_then(|c| offered_plugin(config, c)) else {
-        return not_found();
-    };
+type Sha256CacheEntry = (Option<SystemTime>, String);
+type Sha256CacheMap = HashMap<(PathBuf, u64), Sha256CacheEntry>;
+
+fn sha256_cache() -> &'static Mutex<Sha256CacheMap> {
+    static CACHE: OnceLock<Mutex<Sha256CacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_plugin_sha256(path: &Path, modified: Option<SystemTime>, size: u64) -> Option<String> {
+    let key = (path.to_path_buf(), size);
+    if let Some((cached_mod, digest)) = sha256_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+        && cached_mod == modified
+    {
+        return Some(digest);
+    }
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut hasher = mandrake_common::report::Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    let mut read_total = 0u64;
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        read_total = read_total.saturating_add(n as u64);
+        if read_total > size {
+            return None;
+        }
+        hasher.update(&buf[..n]);
+    }
+    if read_total != size {
+        return None;
+    }
+    let hex = mandrake_common::report::hex_encode(&hasher.finalize());
+    let mut guard = sha256_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 512 {
+        guard.clear();
+    }
+    guard.insert(key, (modified, hex.clone()));
+    Some(hex)
+}
+
+pub fn plugin_download_reply(path: PathBuf, range: Option<&str>, max_bytes: u64) -> Reply {
     let Ok(meta) = fs::metadata(&path) else {
         return not_found();
     };
+    if !meta.is_file() {
+        return not_found();
+    }
     let size = meta.len();
+    if size == 0 || size > max_bytes {
+        return not_found();
+    }
     let kind = "application/octet-stream";
+    let modified = meta.modified().ok();
     let v = version(&meta);
+    let sha_header = cached_plugin_sha256(&path, modified, size)
+        .map(|sha| format!("X-Plugin-Sha256: {sha}\r\n"))
+        .unwrap_or_default();
+    let name_header = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| mandrake_common::plugin_registry::sanitize_peer_plugin_filename(s).is_ok())
+        .map(|s| format!("X-Plugin-Name: {s}\r\n"))
+        .unwrap_or_default();
     match byte_range(range, size) {
         Ok(None) => Reply::Part {
             head: head_with(
@@ -1019,7 +1114,7 @@ fn plugin_download(config: &SiteConfig, name: &str, range: Option<&str>) -> Repl
                 size,
                 "no-store",
                 Some(&v),
-                "Accept-Ranges: bytes\r\n",
+                &format!("Accept-Ranges: bytes\r\n{sha_header}{name_header}"),
             ),
             path,
             start: 0,
@@ -1033,7 +1128,7 @@ fn plugin_download(config: &SiteConfig, name: &str, range: Option<&str>) -> Repl
                 "no-store",
                 Some(&v),
                 &format!(
-                    "Accept-Ranges: bytes\r\nContent-Range: bytes {start}-{}/{size}\r\n",
+                    "Accept-Ranges: bytes\r\n{sha_header}{name_header}Content-Range: bytes {start}-{}/{size}\r\n",
                     start + len - 1
                 ),
             ),
@@ -1055,6 +1150,28 @@ fn plugin_download(config: &SiteConfig, name: &str, range: Option<&str>) -> Repl
     }
 }
 
+pub fn parse_plugin_route(path: &str) -> Option<&str> {
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let rest = path.strip_prefix('/')?;
+    if let Some(slug) = rest.strip_prefix("plugins/") {
+        return (!slug.is_empty() && !slug.contains('/')).then_some(slug);
+    }
+    if let Some(slug) = rest.strip_prefix("api/plugins/") {
+        return (!slug.is_empty() && !slug.contains('/')).then_some(slug);
+    }
+    None
+}
+
+fn plugin_download(config: &SiteConfig, name: &str, range: Option<&str>) -> Reply {
+    let Some(checksum) = mandrake_common::plugin_registry::parse_plugin_checksum_slug(name) else {
+        return not_found();
+    };
+    let Some(path) = offered_plugin(config, checksum) else {
+        return not_found();
+    };
+    plugin_download_reply(path, range, config.effective_max_download_bytes())
+}
+
 pub fn answer_range(
     config: &SiteConfig,
     path: &str,
@@ -1070,10 +1187,7 @@ pub fn answer_range(
     let parts: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
     const GAME: &str = "no-store";
     match parts.as_slice() {
-        ["plugins", name]
-            if config.downloads_dir.is_some()
-                || (config.experimental_m3_maps && config.m3_maps_dir.is_some()) =>
-        {
+        ["plugins", name] | ["api", "plugins", name] if config.allows_plugin_downloads() => {
             Some(plugin_download(config, name, range))
         }
         ["game", "list"]
@@ -1722,6 +1836,59 @@ mod tests {
         );
         c.downloads_dir = None;
         assert_eq!(answer(&c, "/plugins/0badf00d", None, None), None);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn api_plugins_alias_serves_custom_and_excludes_stock_or_patch_archives() {
+        let (mut c, base) = site("api-plugins");
+        let dir = base.join("plugins");
+        plugin(&dir.join("Custom Map"), 0x1234_abcd, b"payload-data");
+        plugin(&dir.join("Patch 1.5"), 0xa45c_5dba, b"patch");
+        plugin(&dir.join("small install"), 0x2222_3333, b"foundation");
+        plugin(&dir.join("Patch 1.8.5 Unity"), 0x4444_5555, b"unity");
+
+        let mut disguised_hdr = vec![0u8; 138];
+        disguised_hdr[0..2].copy_from_slice(&1i16.to_be_bytes());
+        disguised_hdr[0x04..0x0d].copy_from_slice(b"Patch 1.4");
+        disguised_hdr[0x68..0x6c].copy_from_slice(&0x7777_8888u32.to_be_bytes());
+        disguised_hdr[124..128].copy_from_slice(b"mth2");
+        fs::write(dir.join("Renamed Patch"), disguised_hdr).unwrap();
+
+        c.downloads_dir = Some(dir);
+        let api_ok = answer(&c, "/api/plugins/1234abcd", None, None).unwrap();
+        assert_eq!(api_ok.status(), "200");
+        assert!(header(&api_ok, "X-Plugin-Sha256: ").is_some());
+        assert_eq!(
+            header(&api_ok, "X-Plugin-Name: ").as_deref(),
+            Some("Custom Map")
+        );
+
+        let api_part =
+            answer_range(&c, "/api/plugins/1234abcd", None, None, Some("bytes=0-3")).unwrap();
+        assert_eq!(api_part.status(), "206");
+
+        for blocked in [
+            "a45c5dba", "22223333", "44445555", "77778888", "ffffffff", "00000000",
+        ] {
+            assert_eq!(
+                answer(&c, &format!("/plugins/{blocked}"), None, None)
+                    .unwrap()
+                    .status(),
+                "404",
+                "stock/patch checksum {blocked} must be refused on /plugins/"
+            );
+            assert_eq!(
+                answer(&c, &format!("/api/plugins/{blocked}"), None, None)
+                    .unwrap()
+                    .status(),
+                "404",
+                "stock/patch checksum {blocked} must be refused on /api/plugins/"
+            );
+        }
+
+        c.allow_downloads = Some(false);
+        assert_eq!(answer(&c, "/api/plugins/1234abcd", None, None), None);
         fs::remove_dir_all(base).unwrap();
     }
 
