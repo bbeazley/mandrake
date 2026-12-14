@@ -232,8 +232,7 @@ pub(super) struct M3WindowApp {
     pub(super) map: M3Map,
     pub(super) sim: Option<M3Sim>,
     pub(super) net: Option<Box<super::net::M3NetWindow>>,
-    pub(super) net_polls: mandrake_session::net_game::PollClock,
-    pub(super) net_started_clock: bool,
+    pub(super) net_sim_step_at: Option<Instant>,
     pub(super) chat_input: Option<(bool, String)>,
     pub(super) is_replay: bool,
     pub(super) replay_theater:
@@ -464,8 +463,7 @@ impl M3WindowApp {
             map,
             sim,
             net: None,
-            net_polls: mandrake_session::net_game::PollClock::new(Duration::ZERO),
-            net_started_clock: false,
+            net_sim_step_at: None,
             chat_input: None,
             is_replay,
             replay_theater,
@@ -671,7 +669,6 @@ impl M3WindowApp {
         if args.caps_lock {
             caps_lock_key.press();
         }
-        let net_polls = mandrake_session::net_game::PollClock::new(net.play.elapsed());
         let difficulty = sim.difficulty;
         let ao_config = mandrake_render::GtaoConfig::with_quality(args.ao_quality());
         let mut app = Self {
@@ -679,8 +676,7 @@ impl M3WindowApp {
             map,
             sim: Some(sim),
             net: Some(net),
-            net_polls,
-            net_started_clock: false,
+            net_sim_step_at: None,
             chat_input: None,
             is_replay: false,
             replay_theater: None,
@@ -1628,20 +1624,11 @@ impl M3WindowApp {
         }
     }
 
-    pub(super) fn poll_network_frame(&mut self) {
+    pub(super) fn poll_network_frame(&mut self, observer_polls: u32) {
         let Some(mut net) = self.net.take() else {
             return;
         };
-        let elapsed = net.play.elapsed();
-        if net.play.started && !self.net_started_clock {
-            self.net_started_clock = true;
-            self.net_polls = mandrake_session::net_game::PollClock::new(elapsed);
-        }
-        let polls = if net.takes_polls() {
-            self.net_polls.polls(elapsed)
-        } else {
-            0
-        };
+        let polls = if net.takes_polls() { observer_polls } else { 0 };
         let listener = self.sound_listener();
         let local_team = self.local_team_index();
         let mut sound_events = Vec::new();
@@ -1649,7 +1636,7 @@ impl M3WindowApp {
         let mut outcome_to_trigger: Option<M3GameOutcome> = None;
 
         let net_frame = if let Some(sim) = self.sim.as_mut() {
-            let frame = net.frame(sim, polls);
+            let mut frame = net.frame(sim, polls);
             if frame.stepped > 0 {
                 sound_events = sim.drain_sound_events();
                 for ev in sim.drain_narration_events() {
@@ -1690,8 +1677,13 @@ impl M3WindowApp {
                     self.casualty_tracker.observe_snapshot(&snap, local_team);
                 }
                 casualty_voice = self.casualty_tracker.poll_voice(snap.tick);
-                self.prev_snapshot = self.latest_snapshot.take();
+                self.prev_snapshot = frame
+                    .penultimate_snapshot
+                    .take()
+                    .filter(|ps| ps.tick < snap.tick)
+                    .or_else(|| self.latest_snapshot.take());
                 self.latest_snapshot = Some(snap);
+                self.net_sim_step_at = Some(self.last_tick);
                 self.snapshot_rev = self.snapshot_rev.wrapping_add(1).max(1);
             }
             if sim.game_over() && self.end_game.is_none() {
@@ -1756,28 +1748,38 @@ impl M3WindowApp {
 
     pub(super) fn tick_to(&mut self, now: Instant) {
         self.last_tick = catch_up_from(self.last_tick, now);
+        let mut observer_polls: u32 = 0;
         while now.saturating_duration_since(self.last_tick) >= OBSERVER_TICK {
             self.last_tick += OBSERVER_TICK;
+            observer_polls = observer_polls.saturating_add(1);
             self.step_observer();
         }
         if self.net.is_some() {
-            self.poll_network_frame();
+            self.poll_network_frame(observer_polls);
         }
         if self.is_replay_seeking() {
             self.step_replay_seek_budgeted();
         }
         let alpha = camera_alpha(now.saturating_duration_since(self.last_tick));
-        self.render_alpha =
-            if self.hud_state.paused || self.end_game.as_ref().is_some_and(M3EndGame::is_fading) {
+        self.render_alpha = if self.net.is_some() {
+            if self.end_game.as_ref().is_some_and(M3EndGame::is_fading) {
                 1.0
+            } else if let Some(step_at) = self.net_sim_step_at {
+                camera_alpha(now.saturating_duration_since(step_at))
             } else {
-                let speed = i32::from(GAME_SPEEDS[self.speed_index]);
-                if speed > 0 && speed < 0x100 {
-                    ((self.speed_accum as f32 + alpha * speed as f32) / 256.0).clamp(0.0, 1.0)
-                } else {
-                    alpha
-                }
-            };
+                1.0
+            }
+        } else if self.hud_state.paused || self.end_game.as_ref().is_some_and(M3EndGame::is_fading)
+        {
+            1.0
+        } else {
+            let speed = i32::from(GAME_SPEEDS[self.speed_index]);
+            if speed > 0 && speed < 0x100 {
+                ((self.speed_accum as f32 + alpha * speed as f32) / 256.0).clamp(0.0, 1.0)
+            } else {
+                alpha
+            }
+        };
         self.render_camera = if alpha < 1.0 {
             self.camera.interpolate(&self.camera_before, alpha)
         } else {
