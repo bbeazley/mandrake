@@ -141,6 +141,41 @@ pub enum EnhancedWaterPref {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AoPref {
+    Off,
+    #[default]
+    Low,
+    High,
+}
+
+impl AoPref {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Low => "Low",
+            Self::High => "High",
+        }
+    }
+
+    pub const fn as_toml_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::High => "high",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "false" => Some(Self::Off),
+            "low" | "on" | "true" => Some(Self::Low),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FirePref {
     #[default]
     Off,
@@ -369,6 +404,7 @@ pub struct PreferencesState {
     pub lighting: bool,
     pub night_brightness: i16,
     pub fog: FogPref,
+    pub ao: AoPref,
     pub enhanced_water: EnhancedWaterPref,
     pub fire: FirePref,
     pub detail_textures: bool,
@@ -503,6 +539,7 @@ pub fn shipped_base_preferences() -> PreferencesState {
         lighting: true,
         night_brightness: NIGHT_BRIGHTNESS_DEFAULT,
         fog: FogPref::On,
+        ao: AoPref::Low,
         enhanced_water: EnhancedWaterPref::Off,
         fire: FirePref::Off,
         detail_textures: false,
@@ -803,6 +840,15 @@ pub fn read_preferences(text: &str) -> Result<PreferencesState, String> {
         } else if display.contains_key("water") {
             prefs.enhanced_water = EnhancedWaterPref::Off;
         }
+        if let Some(item) = display.get("ao") {
+            if let Some(b) = item.as_bool() {
+                prefs.ao = if b { AoPref::Low } else { AoPref::Off };
+            } else if let Some(s) = item.as_str()
+                && let Some(parsed) = AoPref::parse(s)
+            {
+                prefs.ao = parsed;
+            }
+        }
         if let Some(item) = display.get("fire") {
             if let Some(b) = item.as_bool() {
                 prefs.fire = if b { FirePref::Enhanced } else { FirePref::Off };
@@ -1098,6 +1144,7 @@ pub fn write_preferences(text: &str, prefs: &PreferencesState) -> Result<String,
             Value::Int(i64::from(clamp_night_brightness(prefs.night_brightness))),
         ),
         ("fog", Value::from(fog_str)),
+        ("ao", Value::from(prefs.ao.as_toml_str())),
         ("water", Value::from(water_str)),
         ("water_maps", water_maps_val),
         ("fire", Value::from(prefs.fire.as_toml_str())),
@@ -1457,6 +1504,7 @@ night_brightness = -20 # OLED night
     fn shipped_presets_parse_to_expected_preset_kind() {
         let orig = read_preferences(&ShippedPreset::Original.template_toml()).unwrap();
         assert_eq!(orig.preset(), PreferencesPreset::Original);
+        assert_eq!(orig.ao, AoPref::Off);
         assert_eq!(orig.fire, FirePref::Off);
         assert_eq!(orig.resolution_scale_pct, 100);
         assert!(orig.sound_3d);
@@ -1464,11 +1512,31 @@ night_brightness = -20 # OLED night
 
         let mr = read_preferences(&ShippedPreset::ModernRetro.template_toml()).unwrap();
         assert_eq!(mr.preset(), PreferencesPreset::ModernRetro);
+        assert_eq!(mr.ao, AoPref::Low);
         assert_eq!(mr.fire, FirePref::Enhanced);
 
         let tb = read_preferences(&ShippedPreset::TwiceBornHd.template_toml()).unwrap();
         assert_eq!(tb.preset(), PreferencesPreset::TwiceBornHd);
+        assert_eq!(tb.ao, AoPref::Low);
         assert_eq!(tb.fire, FirePref::Enhanced);
+    }
+
+    #[test]
+    fn ao_pref_parses_aliases_and_ignores_invalid() {
+        assert_eq!(read_preferences("").unwrap().ao, AoPref::Low);
+        for (raw, expected) in [
+            ("\"off\"", AoPref::Off),
+            ("\"low\"", AoPref::Low),
+            ("\"HIGH\"", AoPref::High),
+            ("\"on\"", AoPref::Low),
+            ("true", AoPref::Low),
+            ("false", AoPref::Off),
+            ("123", AoPref::Low),
+            ("\"ultra\"", AoPref::Low),
+        ] {
+            let text = format!("[display]\nao = {raw}\n");
+            assert_eq!(read_preferences(&text).unwrap().ao, expected, "{raw}");
+        }
     }
 
     #[test]

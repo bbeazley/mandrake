@@ -484,6 +484,7 @@ impl TflLook {
     pub(crate) fn tfl_1_5() -> Self {
         let mut view = ViewSettings::of(&Args::parse_from(["mandrake"]));
         view.reflection_soft_edge = false;
+        view.ao_config = mandrake_render::GtaoConfig::default();
         view.extras = crate::args::TflExtras {
             detail_shadows: false,
             fog: false,

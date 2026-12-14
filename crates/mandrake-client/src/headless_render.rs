@@ -88,7 +88,7 @@ pub(crate) fn render_headless_frame(
     local_projectiles: Option<&projectile_local::LocalProjectiles>,
     landscape_edits: &[corpse::LandscapeEdit],
     mesh_ripple: crate::mesh_ripple::MeshRipple,
-    (ten_bit, resolution_scale): (bool, f32),
+    (ten_bit, resolution_scale, ao_config): (bool, f32, mandrake_render::GtaoConfig),
     (hd_sprites, hd_sprite_packs): (bool, &[std::sync::Arc<TagArchive>]),
     m3_map: Option<&crate::m3_in_m2_adapter::LoadedM3InM2>,
     (dev_console, console_prompt_tags): (
@@ -117,6 +117,7 @@ pub(crate) fn render_headless_frame(
                 resolution_scale,
                 reflection_soft_edge,
                 fire_enhanced,
+                ao_config,
                 water: water_settings,
                 terrain_texture: texture,
                 landscape_detail: detail,

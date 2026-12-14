@@ -225,6 +225,7 @@ pub(crate) struct RigBuildSpec<'a> {
     pub(crate) resolution_scale: f32,
     pub(crate) reflection_soft_edge: bool,
     pub(crate) fire_enhanced: bool,
+    pub(crate) ao_config: mandrake_render::GtaoConfig,
     pub(crate) water: Option<&'a mandrake_view::water::WaterSettings>,
     pub(crate) terrain_texture: Option<&'a TerrainTexture>,
     pub(crate) landscape_detail: Option<&'a mandrake_render::detail::LandscapeDetail>,
@@ -316,6 +317,8 @@ pub(crate) struct Myth2RenderRig {
     pub(crate) water: Option<mandrake_render::water::WaterShading>,
     pub(crate) water_enabled: bool,
     pub(crate) fire: Option<mandrake_render::fire::FireShading>,
+    pub(crate) gtao: Option<mandrake_render::GtaoPass>,
+    pub(crate) ao_config: mandrake_render::GtaoConfig,
     render_config: RenderPipelineConfig,
     pub(crate) ripple_sources: crate::water_ripples_input::RippleSources,
     pub(crate) ripple_clock: Option<u128>,
@@ -1000,6 +1003,10 @@ impl Myth2RenderRig {
         let fire = spec.fire_enhanced.then(|| {
             mandrake_render::fire::FireShading::new(&device, &render_config, &billboard_renderer)
         });
+        let gtao = spec
+            .ao_config
+            .is_enabled()
+            .then(|| mandrake_render::GtaoPass::new(&device, render_config.target_format));
         if let Some(progress) = spec.progress {
             progress.set_fraction(250);
         }
@@ -1132,6 +1139,8 @@ impl Myth2RenderRig {
             water,
             water_enabled: true,
             fire,
+            gtao,
+            ao_config: spec.ao_config,
             render_config,
             ripple_sources: Default::default(),
             ripple_clock: None,
@@ -1174,6 +1183,20 @@ impl Myth2RenderRig {
             }
         } else {
             self.fire = None;
+        }
+    }
+
+    pub(crate) fn set_ao_config(&mut self, config: mandrake_render::GtaoConfig) {
+        self.ao_config = config;
+        if config.is_enabled() {
+            if self.gtao.is_none() {
+                self.gtao = Some(mandrake_render::GtaoPass::new(
+                    &self.device,
+                    self.render_config.target_format,
+                ));
+            }
+        } else if let Some(gtao) = self.gtao.as_mut() {
+            gtao.release_targets();
         }
     }
 
@@ -1560,6 +1583,8 @@ impl Myth2RenderRig {
         let water_enabled = self.water_enabled;
         let water = &mut self.water;
         let fire = &mut self.fire;
+        let gtao = &mut self.gtao;
+        let ao_config = self.ao_config;
         let m3_gpu = &mut self.m3_gpu;
         let scene_scale = self.scene_scale.as_ref();
         let staged = std::mem::take(&mut self.dynamic_scenery_cache.staged);
@@ -1607,6 +1632,7 @@ impl Myth2RenderRig {
                 point_shadow_atlas,
                 sun_shadow_map,
                 fire_state: fire_state.as_deref_mut(),
+                gtao: None,
             };
             Myth2World::prepare(
                 &Myth2View {
@@ -1791,6 +1817,7 @@ impl Myth2RenderRig {
             point_shadow_atlas,
             sun_shadow_map,
             fire_state,
+            gtao: None,
         };
 
         let world_targets = match scene_scale {
@@ -1829,6 +1856,22 @@ impl Myth2RenderRig {
             );
         }
 
+        if let Some(gtao) = gtao.as_mut() {
+            gtao.prepare(
+                device,
+                queue,
+                world_targets.depth,
+                scene_size,
+                world_targets.color_texture.map(wgpu::Texture::format),
+                camera,
+                ao_config,
+            );
+        }
+        let myth2 = Myth2Gpu {
+            gtao: gtao.as_ref(),
+            ..myth2
+        };
+
         if let Some(timer) = timer {
             timer.mark(encoder, crate::app::frame_budget::Mark::Start);
         }
@@ -1843,6 +1886,7 @@ impl Myth2RenderRig {
                     Mark::Category4,
                     Mark::OpaqueModels,
                     Mark::DryLandscape,
+                    Mark::Gtao,
                     Mark::SpriteOccluders,
                 ] {
                     timer.mark(encoder, m);

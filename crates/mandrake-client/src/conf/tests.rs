@@ -134,6 +134,8 @@ fn the_shipped_presets_parse() {
             assert_eq!(args.m3_ragdolls, Some(crate::args::M3Ragdolls::Off));
             assert!(!args.m3_ragdolls_enabled());
             assert!(!args.fire_enhanced_enabled());
+            assert_eq!(args.ao, Some(crate::args::Ao::Off));
+            assert_eq!(args.ao_quality(), mandrake_render::AoQuality::Off);
         } else {
             assert_eq!(args.ui_filter, Some(UiFilter::Lanczos2));
             assert_eq!(args.lighting, Some(crate::args::Lighting::On));
@@ -142,6 +144,8 @@ fn the_shipped_presets_parse() {
             assert!(args.m3_ragdolls_enabled());
             assert_eq!(args.fire, Some(crate::args::Fire::Enhanced));
             assert!(args.fire_enhanced_enabled());
+            assert_eq!(args.ao, Some(crate::args::Ao::Low));
+            assert_eq!(args.ao_quality(), mandrake_render::AoQuality::Low);
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();
@@ -741,6 +745,49 @@ fn fire_toml_preset_key_parses_and_cli_wins() {
     );
     assert!(DEFAULT_CONF_TOML.contains("# fire = \"off\""));
     assert_eq!(read(DEFAULT_CONF_TOML, &[]).fire, None);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn ao_toml_preset_key_parses_and_cli_wins() {
+    let dir = scratch("ao-conf");
+    let path = dir.join("mandrake.toml");
+    let conf = path.to_str().unwrap();
+    let read = |text: &str, extra: &[&str]| {
+        std::fs::write(&path, text).unwrap();
+        let mut all = vec!["--conf", conf, "--headless"];
+        all.extend_from_slice(extra);
+        parse_args(words(&all)).unwrap()
+    };
+
+    assert_eq!(read("[display]\n", &[]).ao, None);
+    assert_eq!(
+        read("[display]\nao = \"off\"\n", &[]).ao,
+        Some(crate::args::Ao::Off)
+    );
+    assert_eq!(
+        read("[display]\nao = \"low\"\n", &[]).ao,
+        Some(crate::args::Ao::Low)
+    );
+    assert_eq!(
+        read("[display]\nao = \"high\"\n", &[]).ao,
+        Some(crate::args::Ao::High)
+    );
+    assert_eq!(
+        read("[display]\nao = \"high\"\n", &["--ao", "off"]).ao,
+        Some(crate::args::Ao::Off)
+    );
+    assert_eq!(
+        read("[display]\nao = \"off\"\n", &["--ao", "high"]).ao,
+        Some(crate::args::Ao::High)
+    );
+    assert!(DEFAULT_CONF_TOML.contains("# ao = \"low\""));
+    assert_eq!(read(DEFAULT_CONF_TOML, &[]).ao, None);
+    assert_eq!(
+        read(DEFAULT_CONF_TOML, &[]).ao_quality(),
+        mandrake_render::AoQuality::Low
+    );
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

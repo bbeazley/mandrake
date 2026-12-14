@@ -35,7 +35,8 @@ Client:
 - [client.md](client.md): `mandrake-client`. Startup, the game switch, the main loop, input and controls,
   camera, interpolation between ticks, settings files.
 - [rendering.md](rendering.md): `mandrake-view` and `mandrake-render`. The wgpu passes, shaders, terrain,
-  sprites, models, fog, lighting, point-light & directional sun shadows, water, enhanced fire, the frame budget.
+  sprites, models, fog, lighting, point-light & directional sun shadows, GTAO ambient occlusion,
+  water, enhanced fire, the frame budget.
 - [audio.md](audio.md): `mandrake-audio`, `mandrake-smacker`, and `mandrake-mov`. The mixer, `SoundManager`,
   3D sound, reverb, `.smk` and QuickTime `.mov` cutscenes.
 - [interface.md](interface.md): `mandrake-dialogs`. The dialog boundary, the screens, how a replacement
@@ -198,8 +199,9 @@ sprite scatter (`mandrake_view::m3`). See [rendering.md](rendering.md) and [myth
 **mandrake-render**: the wgpu renderer.
 - Renderers: `TerrainRenderer`, `ModelRenderer`, `BillboardRenderer`, `OverlayRenderer`, `FireShading`
   (`--fire enhanced` HDR fire, explosions, color-preserving bloom, embers, and ripples),
-  `point_shadow` (shared 4-face point-light shadow atlas for up to 6 shadowed lights), and
-  `sun_shadow` (camera-fitted orthographic directional sun shadow map with 9-tap PCF).
+  `point_shadow` (shared 4-face point-light shadow atlas for up to 6 shadowed lights),
+  `sun_shadow` (camera-fitted orthographic directional sun shadow map with 9-tap PCF), and
+  `gtao` (`GtaoPass`, half-resolution depth-only ambient occlusion).
 - Interface and targets: `InterfaceScaler`, `InterfacePresenter`, `ScreenFade`, `SceneScaleTarget`,
   `GrowableGpuBuffer` and `OffscreenTarget` (`gpu_buf`).
 - Shared data: the uniform block `SceneUniforms` (up to `MAX_LIGHTS = 16` point lights, including

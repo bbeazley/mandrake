@@ -56,6 +56,7 @@
 # water = "off"             # --water: enhanced or off
 # water_maps = ["85tl"]     # --water-maps: only these maps' water enhanced (default all)
 # fire = "off"              # --fire: enhanced or off
+# ao = "low"                # --ao: off, low or high (half-resolution GTAO; off with sampling "linear")
 
 # The look switches, for whichever game is run (Myth II or The Fallen Lords); each game has its
 # own default when a key is left out. The [fog] and [lighting] tables below give the values, by

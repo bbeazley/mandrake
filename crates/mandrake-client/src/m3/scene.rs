@@ -10,8 +10,8 @@ use mandrake_m3_render::{
     M3ShadowMapRenderer, M3StainDirtyCoalescer, M3TerrainStainSurface, M3WaterRenderer,
 };
 use mandrake_render::{
-    BillboardRenderer, LandscapeTexture, MAX_SHADOWED_POINT_LIGHTS, PointLight,
-    PointLightShadowAtlas, RenderPipelineConfig, SelectedPointShadows, TerrainMesh,
+    BillboardRenderer, GtaoConfig, GtaoPass, LandscapeTexture, MAX_SHADOWED_POINT_LIGHTS,
+    PointLight, PointLightShadowAtlas, RenderPipelineConfig, SelectedPointShadows, TerrainMesh,
     TerrainRenderer, select_shadowed_lights,
 };
 use mandrake_tag::TagArchive;
@@ -195,6 +195,8 @@ pub(super) struct M3GpuScene {
     pub(super) contrail_scratch: ContrailScratch,
     pub(super) scene_format: wgpu::TextureFormat,
     pub(super) scene_size: (u32, u32),
+    pub(super) ao_config: GtaoConfig,
+    pub(super) gtao: Option<GtaoPass>,
     pub(super) hud: M3HudGpu,
     pub(super) fog: MeshFog,
     pub(super) clear_color: wgpu::Color,
@@ -600,6 +602,8 @@ impl M3GpuScene {
             contrail_scratch: ContrailScratch::default(),
             scene_format,
             scene_size: size,
+            ao_config: GtaoConfig::default(),
+            gtao: None,
             hud,
             // The original Myth III renderer does not apply the legacy mesh header fog fields.
             fog: MeshFog::default(),
@@ -636,6 +640,15 @@ impl M3GpuScene {
 
     pub(in crate::m3) fn set_point_light_shadows_enabled(&mut self, enabled: bool) {
         self.point_light_shadows_enabled = enabled;
+    }
+
+    pub(in crate::m3) fn set_ao_config(&mut self, config: GtaoConfig) {
+        self.ao_config = config;
+        if !config.is_enabled()
+            && let Some(gtao) = self.gtao.as_mut()
+        {
+            gtao.release_targets();
+        }
     }
 
     #[cfg(all(test, feature = "slow-tests"))]

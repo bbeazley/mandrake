@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mandrake_conf::{
-    CutsceneFilterPref, EnhancedWaterPref, FirePref, FogPref, FpsCapPref, HdrPref, MenuArtPref,
-    PreferencesPreset, PreferencesState, ReverbPref, SamplingPref, SpriteFilterPref,
+    AoPref, CutsceneFilterPref, EnhancedWaterPref, FirePref, FogPref, FpsCapPref, HdrPref,
+    MenuArtPref, PreferencesPreset, PreferencesState, ReverbPref, SamplingPref, SpriteFilterPref,
     TflSelectionPref, TflSoundRulesPref, TflStatusBarPref, UiFilterPref, UiScalePref,
 };
 use mandrake_launcher::app::{LauncherApp, LauncherTab};
@@ -232,6 +232,7 @@ fullscreen = true
         fog: FogPref::Engine,
         enhanced_water: EnhancedWaterPref::AllMaps,
         fire: FirePref::Enhanced,
+        ao: AoPref::High,
         detail_textures: true,
         hd_sprites: true,
         detail_shadows: false,

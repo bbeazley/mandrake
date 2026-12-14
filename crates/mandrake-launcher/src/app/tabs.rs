@@ -652,6 +652,19 @@ impl LauncherApp {
                         );
                         ui.end_row();
 
+                        let ao_tip = "Half-resolution screen-space ground-truth ambient occlusion (GTAO) on terrain and opaque 3D models (--ao: off, low, or high).";
+                        ui.label("Ambient Occlusion (GTAO)").on_hover_text(ao_tip);
+                        changed |= enum_combo_with_tooltip(
+                            ui,
+                            "ambient_occlusion",
+                            200.0,
+                            &mut self.prefs.ao,
+                            &[AoPref::Off, AoPref::Low, AoPref::High],
+                            AoPref::label,
+                            ao_tip,
+                        );
+                        ui.end_row();
+
                         let water_tip = "Enable enhanced water only on maps that have a [water.map.*] configuration";
                         ui.label("Enhanced Water").on_hover_text(water_tip);
                         changed |= enum_combo_with_tooltip(

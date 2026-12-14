@@ -56,6 +56,7 @@ landscape-coplanar model polygons. Category 4 is reflections of sprites and mode
 | `FireShading`, `FireUniforms`, `FireEmber`, `FireDistortion` | `fire.rs` | Opt-in HDR fire and explosion enhancement pipeline (`--fire enhanced`): `Rgba16Float` fire buffer, soft depth feathering, embers/colored sparks, heat-haze shimmer, refractive shockwave ripples, 4-level color-preserving Dual-Kawase bloom, and filmic composite |
 | `PointLightShadowAtlas`, `PointShadowPipelines`, `PointLightShadowUniforms` | `point_shadow.rs` | Shared 4-face point-light shadow atlas (`POINT_SHADOW_FACE_SIZE = 256`, up to `MAX_SHADOWED_POINT_LIGHTS = 6` lights) casting real-time shadows from terrain, models, and alpha-tested billboards |
 | `SunShadowMap`, `SunShadowFrustum`, `SunShadowConfig`, `SunShadowBounds`, `SunShadowUniforms` | `sun_shadow.rs` | Camera-fitted orthographic directional sun shadow map (`SUN_SHADOW_MAP_SIZE = 4096` native / `2048` wasm32, clamped to device limits) with 9-tap PCF filtering and off-screen caster stability |
+| `GtaoPass`, `GtaoConfig`, `GtaoUniforms`, `AoQuality` | `gtao.rs` | Half-resolution depth-only Ground-Truth Ambient Occlusion (`--ao off|low|high`) with cross-bilateral depth-aware blur and multiplicative scene composite (`Off` allocates zero GPU targets) |
 | `OverlayRenderer` | `overlay.rs` | HUD and dialog bitmaps (`OverlayImage`, `OverlayLayer`) |
 | `InterfaceScaler` | `interface_scale.rs` | Draws the interface into a logical-size layer and scales it to the window (`composite`, `composite_content`, `composite_into`). Holds the FSR1 and Lanczos-2 passes |
 | `InterfacePresenter`, `MenuCanvasGpu` | `interface_present.rs` | Draws an `InterfacePicture` from the dialogs |
@@ -103,6 +104,7 @@ The shaders are WGSL. Most of them are concatenated with `fog.wgsl` through
 | `reflection_edge.wgsl`, `reflection_edge_fade.wgsl` | | Dry-shore mask and edge fade for soft reflection edges |
 | `fire_sprite.wgsl`, `fire_embers.wgsl`, `fire_distort.wgsl`, `fire_post.wgsl` | | Enhanced fire (`--fire enhanced`): HDR fire/magic billboards, velocity-stretched embers and sparks, heat-haze and shockwave distortion, color-preserving Dual-Kawase bloom and filmic composite |
 | `point_shadow_depth.wgsl` | | Depth-only shadow-caster shader shared by `PointLightShadowAtlas` and `SunShadowMap` (terrain, models, and alpha-tested billboards) |
+| `gtao.wgsl`, `gtao_blur.wgsl`, `gtao_apply.wgsl` | `fs_main`, `fs_blur_h`, `fs_blur_v` | Half-resolution horizon-based GTAO using `textureLoad` on scene depth + analytical Interleaved Gradient Noise, separable 5-tap depth-aware blur, and full-resolution bilateral upsample composite |
 | `water.wgsl`, `water_waves.wgsl`, `water_bed.wgsl`, `water_surface.wgsl`, `water_billboard.wgsl`, `water_ripples.wgsl` | | Enhanced water |
 | `scene_uniforms.wgsl`, `filter_helpers.wgsl`, `rife46.wgsl` | | Shared uniform/filter includes and RIFE v4.6 sprite interpolation compute shader |
 
@@ -157,9 +159,13 @@ interactive window rendering (`app/render.rs`), headless single-frame screenshot
 3. **Enhanced water only**: the surface seen from below (`render_under`).
 4. **Opaque**: the water's dry, wet and surface-depth draws, the opaque models, and the dry
    landscape (`render_terrain_dry`).
-5. **Sprite occluder pass** (clears depth): model depth (`render_depth_only`) and the landscape
+5. **GTAO (optional, `--ao low|high`)**: `GtaoPass` reads opaque scene depth at half resolution,
+   applies a separable bilateral depth blur, and darkens terrain crevices and opaque model bases
+   before any billboards, translucent models, enhanced fire, or Myth III water render (preventing
+   dark halos on sprites and particles). Zero passes or targets run when `--ao off`.
+6. **Sprite occluder pass** (clears depth): model depth (`render_depth_only`) and the landscape
    occluders.
-6. **Sprite display pass**: billboard runs (split by atlas and team-colour cache), translucent
+7. **Sprite display pass**: billboard runs (split by atlas and team-colour cache), translucent
    model triangles and interface rectangles, in `SpriteStep` order.
 
 `PassRule` selects the Myth II or The Fallen Lords variant of these passes.
@@ -251,6 +257,23 @@ preset sidecars, or `mandrake.toml`) or forced with `--lighting-darkness` /
   (`-50%` to `+100%`, `[` / `]` hotkeys, `--night-brightness`, or launcher Display tab controls) that
   brightens or darkens night-map ambient light while keeping dynamic point lights and cast shadows
   active.
+
+## Ambient occlusion (`--ao`)
+
+`mandrake_render::gtao::GtaoPass` adds depth-only half-resolution Ground-Truth Ambient Occlusion
+(`--ao off|low|high`, or `[display] ao`) across Myth II, TFL, and Myth III:
+
+- **Zero procedural art:** horizon integration samples only the rendered scene `Depth32Float`
+  buffer via `inv_proj`, reconstructing minimum-depth-difference view normals and using analytical
+  Interleaved Gradient Noise for per-pixel slice/step jitter (`Low`: 2 directions × 2 steps;
+  `High`: 4 directions × 3 steps).
+- **Clean pass placement:** executes immediately after opaque terrain and opaque 3D models and
+  before sprite occluders, billboards, translucent skeletal models, enhanced fire, and Myth III
+  water/effects so sprites never acquire dark halos. When `AoQuality::Off`, half-resolution `R8Unorm`
+  targets are unallocated/released and no passes run.
+- **Target encoding & live tuning:** handles both hardware sRGB scene targets and non-sRGB
+  10-bit/HDR targets via `SCENE_ENCODE_SRGB`, smooth-fading toward the horizon and configurable live
+  via the in-game console (`render.ao`, `render.ao_radius`, `render.ao_strength`).
 
 ## Enhanced fire (`--fire enhanced`)
 

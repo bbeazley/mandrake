@@ -8,8 +8,8 @@ use crate::app::fps_cap::FpsCap;
 use crate::args::{ReverbMode, Water};
 use crate::controls::{Modifiers, MouseWheel};
 use crate::dev_console::{
-    ConsoleStats, CvarValue, DevConsoleAction, DevConsoleHost, DevConsoleKeyEvent, PluginInfo,
-    PresetDumpData, SyncHealth,
+    ConsoleStats, CvarRegistry, CvarValue, DevConsoleAction, DevConsoleHost, DevConsoleKeyEvent,
+    PluginInfo, PresetDumpData, SyncHealth,
 };
 use crate::lighting::{
     DEFAULT_SUN_AZIMUTH, DEFAULT_SUN_COLOR, DEFAULT_SUN_ELEVATION, DirectionalSun,
@@ -97,6 +97,58 @@ pub(crate) fn int_to_fps_cap(v: i32) -> FpsCap {
     }
 }
 
+pub(crate) fn sync_ao_cvars(r: &mut CvarRegistry, cfg: mandrake_render::GtaoConfig) {
+    r.sync_initial(
+        "render.ao",
+        CvarValue::enum_val(cfg.quality.as_str(), crate::dev_console::cvar::AO_CHOICES),
+    );
+    r.sync_initial("render.ao_radius", CvarValue::Float(cfg.sanitized_radius()));
+    r.sync_initial(
+        "render.ao_strength",
+        CvarValue::Float(cfg.sanitized_strength()),
+    );
+}
+
+pub(crate) fn apply_ao_cvar(
+    cfg: &mut mandrake_render::GtaoConfig,
+    name: &str,
+    value: &CvarValue,
+) -> Option<Result<(), String>> {
+    match name {
+        "render.ao" => {
+            let Some(mode) = value.as_str() else {
+                return Some(Err("expected string".to_owned()));
+            };
+            let Some(quality) = mandrake_render::AoQuality::parse(mode) else {
+                return Some(Err(format!("invalid ao mode '{mode}'")));
+            };
+            cfg.quality = quality;
+            Some(Ok(()))
+        }
+        "render.ao_radius" => {
+            let Some(radius) = value.as_float() else {
+                return Some(Err("expected number".to_owned()));
+            };
+            cfg.radius = radius.clamp(
+                mandrake_render::AO_RADIUS_MIN,
+                mandrake_render::AO_RADIUS_MAX,
+            );
+            Some(Ok(()))
+        }
+        "render.ao_strength" => {
+            let Some(strength) = value.as_float() else {
+                return Some(Err("expected number".to_owned()));
+            };
+            cfg.strength = strength.clamp(
+                mandrake_render::AO_STRENGTH_MIN,
+                mandrake_render::AO_STRENGTH_MAX,
+            );
+            Some(Ok(()))
+        }
+        _ => None,
+    }
+}
+
 impl ClientApp {
     pub(crate) fn sync_dev_console_initial(&mut self, initial_fps_cap: FpsCap) {
         let r = &mut self.dev_console.registry;
@@ -159,6 +211,7 @@ impl ClientApp {
                 crate::dev_console::cvar::FIRE_CHOICES,
             ),
         );
+        sync_ao_cvars(r, self.ao_config);
         r.sync_initial(
             "render.resolution_scale",
             CvarValue::Float(self.resolution_scale),
@@ -399,6 +452,15 @@ impl DevConsoleHost for ClientApp {
                     gpu.rig.set_fire_enhanced(enabled);
                 }
                 return Ok(None);
+            }
+            "render.ao" | "render.ao_radius" | "render.ao_strength" => {
+                if let Some(res) = apply_ao_cvar(&mut self.ao_config, name, value) {
+                    res?;
+                    if let Some(gpu) = self.gpu_state.as_mut() {
+                        gpu.rig.set_ao_config(self.ao_config);
+                    }
+                    return Ok(None);
+                }
             }
             "render.resolution_scale" => {
                 let scale = value

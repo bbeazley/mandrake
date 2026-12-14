@@ -4,8 +4,8 @@ use mandrake_tag::tfl::Game;
 use winit::event::KeyEvent;
 
 use crate::app::dev_console_host::{
-    fps_cap_to_int, int_to_fps_cap, parse_mouse_wheel_cvar, parse_sampling_cvar,
-    parse_sprite_filter_cvar, sampling_to_cvar, sprite_filter_to_cvar,
+    apply_ao_cvar, fps_cap_to_int, int_to_fps_cap, parse_mouse_wheel_cvar, parse_sampling_cvar,
+    parse_sprite_filter_cvar, sampling_to_cvar, sprite_filter_to_cvar, sync_ao_cvars,
 };
 use crate::args::Water;
 use crate::controls::Modifiers;
@@ -23,6 +23,9 @@ use super::shell::TflApp;
 impl TflApp {
     pub(super) fn sync_dev_console_initial(&mut self) {
         let initial_fps_cap = crate::startup::fps_cap_wanted(&self.args).0;
+        let ao_config = self
+            .tfl_look()
+            .map_or(self.view.ao_config, |l| l.view.ao_config);
         let r = &mut self.dev_console.registry;
         let night = self
             .game
@@ -73,6 +76,7 @@ impl TflApp {
             "render.fire",
             CvarValue::enum_val("off", crate::dev_console::cvar::FIRE_CHOICES),
         );
+        sync_ao_cvars(r, ao_config);
         r.sync_initial(
             "render.resolution_scale",
             CvarValue::Float(self.view.resolution_scale),
@@ -307,6 +311,16 @@ impl DevConsoleHost for TflApp {
             }
             "render.fire" => {
                 return Ok(Some("enhanced fire is not supported in TFL".to_owned()));
+            }
+            "render.ao" | "render.ao_radius" | "render.ao_strength" => {
+                if let Some(res) = apply_ao_cvar(&mut self.view.ao_config, name, value) {
+                    res?;
+                    let ao_config = self.view.ao_config;
+                    if let Some(look) = self.tfl_look_mut() {
+                        look.view.ao_config = ao_config;
+                    }
+                    return Ok(None);
+                }
             }
             "render.resolution_scale" => {
                 let scale = value

@@ -12,6 +12,26 @@ pub(crate) enum Water {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Ao {
+    #[value(alias = "false")]
+    Off,
+    #[default]
+    #[value(alias = "on", alias = "true")]
+    Low,
+    High,
+}
+
+impl Ao {
+    pub(crate) fn into_quality(self) -> mandrake_render::AoQuality {
+        match self {
+            Self::Off => mandrake_render::AoQuality::Off,
+            Self::Low => mandrake_render::AoQuality::Low,
+            Self::High => mandrake_render::AoQuality::High,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Fire {
     Enhanced,
     #[default]
@@ -1002,6 +1022,15 @@ pub struct Args {
 
     #[arg(
         long,
+        value_enum,
+        help = "Not parity: half-resolution horizon-based ambient occlusion (GTAO) on terrain \
+                and opaque 3D models (Myth II, TFL, and Myth III). off: disabled; low (default \
+                except with --sampling linear): 2 directions x 2 steps; high: 4 directions x 3 steps"
+    )]
+    pub(crate) ao: Option<Ao>,
+
+    #[arg(
+        long,
         value_delimiter = ',',
         value_name = "MESH,...",
         help = "With --water enhanced: only the maps of these mesh ids (e.g. 85tl) draw it, the \
@@ -1853,6 +1882,16 @@ impl Args {
         self.fire.unwrap_or_default().is_enhanced()
     }
 
+    pub(crate) fn ao_quality(&self) -> mandrake_render::AoQuality {
+        match self.ao {
+            Some(ao) => ao.into_quality(),
+            None if self.sampling == crate::ui_scale::Sampling::Linear => {
+                mandrake_render::AoQuality::Off
+            }
+            None => mandrake_render::AoQuality::Low,
+        }
+    }
+
     pub(crate) fn enhancement_pack_selection(&self) -> EnhancementPackSelection {
         let mut saw_any = false;
         let mut packs: Vec<String> = Vec::new();
@@ -2551,6 +2590,32 @@ mod sound_flag_tests {
         assert!(enh.fire_enhanced_enabled());
 
         assert!(parse(&["--fire", "wild"]).is_err());
+    }
+
+    #[test]
+    fn ao_mode_defaults_low_follows_linear_sampling_and_parses_values() {
+        use mandrake_render::AoQuality;
+        let def = parse(&[]).unwrap();
+        assert_eq!(def.ao, None);
+        assert_eq!(def.ao_quality(), AoQuality::Low);
+
+        let lin = parse(&["--sampling", "linear"]).unwrap();
+        assert_eq!(lin.ao, None);
+        assert_eq!(lin.ao_quality(), AoQuality::Off);
+
+        let lin_high = parse(&["--sampling", "linear", "--ao", "high"]).unwrap();
+        assert_eq!(lin_high.ao, Some(Ao::High));
+        assert_eq!(lin_high.ao_quality(), AoQuality::High);
+
+        let off = parse(&["--ao", "off"]).unwrap();
+        assert_eq!(off.ao, Some(Ao::Off));
+        assert_eq!(off.ao_quality(), AoQuality::Off);
+
+        let high = parse(&["--ao", "high"]).unwrap();
+        assert_eq!(high.ao, Some(Ao::High));
+        assert_eq!(high.ao_quality(), AoQuality::High);
+
+        assert!(parse(&["--ao", "ultra"]).is_err());
     }
 
     #[test]

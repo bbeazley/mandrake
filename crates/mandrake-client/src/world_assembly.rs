@@ -288,6 +288,7 @@ pub(crate) struct Myth2Gpu<'g, 'a> {
     pub(crate) point_shadow_atlas: &'g mandrake_render::PointLightShadowAtlas,
     pub(crate) sun_shadow_map: &'g mandrake_render::SunShadowMap,
     pub(crate) fire_state: Option<&'g mut crate::fire_fx::FireFxState>,
+    pub(crate) gtao: Option<&'g mandrake_render::GtaoPass>,
 }
 
 pub(crate) struct WorldFeed<'f> {
@@ -326,6 +327,7 @@ pub(crate) struct WorldGpu<'g> {
     pub(crate) queue: Option<&'g wgpu::Queue>,
     pub(crate) point_shadow_atlas: Option<&'g mandrake_render::PointLightShadowAtlas>,
     pub(crate) sun_shadow_map: Option<&'g mandrake_render::SunShadowMap>,
+    pub(crate) gtao: Option<&'g mandrake_render::GtaoPass>,
 }
 
 pub(crate) struct WorldFrame<'a> {
@@ -452,6 +454,7 @@ impl<'a> WorldFrame<'a> {
                 soft_edge: gpu.soft_edge,
                 water,
                 fire,
+                gtao: gpu.gtao,
                 device: gpu.device,
                 queue: gpu.queue,
                 point_shadow_atlas: gpu.point_shadow_atlas,
@@ -1716,6 +1719,7 @@ impl<'a> Myth2World<'a> {
                 queue: Some(gpu.queue),
                 point_shadow_atlas: Some(gpu.point_shadow_atlas),
                 sun_shadow_map: Some(gpu.sun_shadow_map),
+                gtao: gpu.gtao,
             },
             encoder,
             targets,

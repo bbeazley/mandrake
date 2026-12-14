@@ -145,6 +145,7 @@ impl ClientApp {
                 resolution_scale: self.resolution_scale,
                 reflection_soft_edge: self.reflection_soft_edge,
                 fire_enhanced: self.fire_enhanced,
+                ao_config: self.ao_config,
                 water: self.water.as_ref(),
                 terrain_texture: self.terrain_texture.as_ref(),
                 landscape_detail: self.landscape_detail.as_deref(),

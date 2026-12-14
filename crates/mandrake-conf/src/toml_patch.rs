@@ -570,7 +570,7 @@ pub fn remove_file_keys(path: &Path, table: TablePath, keys: &[&str]) -> Result<
     write_replacing(path, &next)
 }
 
-pub const PRESET_KEYS: [(&str, &str); 19] = [
+pub const PRESET_KEYS: [(&str, &str); 20] = [
     ("ui_filter", "--ui-filter"),
     ("ui_scale", "--ui-scale"),
     ("resolution_scale", "--resolution-scale"),
@@ -579,6 +579,7 @@ pub const PRESET_KEYS: [(&str, &str); 19] = [
     ("lighting", "--lighting"),
     ("night_brightness", "--night-brightness"),
     ("fog", "--fog"),
+    ("ao", "--ao"),
     ("detail_shadows", "--detail-shadows"),
     ("water", "--water"),
     ("water_maps", "--water-maps"),
@@ -1167,9 +1168,11 @@ keep = true
 
     #[test]
     fn preset_flags_includes_fire_resolution_scale_and_sound_keys() {
-        let display = "fire = \"enhanced\"\nresolution_scale = 150\nnight_brightness = -30\n";
+        let display =
+            "ao = \"high\"\nfire = \"enhanced\"\nresolution_scale = 150\nnight_brightness = -30\n";
         let (flags, problems) = preset_flags(display);
         assert!(problems.is_empty());
+        assert!(flags.contains(&("ao", ["--ao".to_owned(), "high".to_owned()])));
         assert!(flags.contains(&("fire", ["--fire".to_owned(), "enhanced".to_owned()])));
         assert!(flags.contains(&(
             "resolution_scale",

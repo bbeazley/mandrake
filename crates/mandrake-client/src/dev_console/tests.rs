@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use mandrake_tag::tfl::Game;
 use winit::keyboard::KeyCode;
 
-use super::cvar::CvarTomlKey;
+use super::cvar::{AO_CHOICES, CvarTomlKey};
 use super::render::ConsoleLayout;
 use super::*;
 use crate::controls::Modifiers;
@@ -553,6 +553,7 @@ fn preset_dump_and_save_toml_patch_roundtrip() {
     console.execute("display.night_brightness 20", &mut host);
     console.execute("render.resolution_scale 1.5", &mut host);
     console.execute("render.sampling sharp", &mut host);
+    console.execute("render.ao high", &mut host);
     console.execute("audio.volume 0.75", &mut host);
     console.execute("audio.hrtf true", &mut host);
     console.execute("audio.reverb on", &mut host);
@@ -560,9 +561,10 @@ fn preset_dump_and_save_toml_patch_roundtrip() {
     let original =
         "# My comment\n[display]\nsampling = \"software\" # keep inline\n\n[sound]\nvolume = 1.0\n";
     let (patched, keys) = console.registry.patch_toml_text(original).expect("patch");
-    assert_eq!(keys.len(), 6);
+    assert_eq!(keys.len(), 7);
     assert!(patched.contains("# My comment"));
     assert!(patched.contains("sampling = \"sharp\" # keep inline"));
+    assert!(patched.contains("ao = \"high\""));
     assert!(patched.contains("night_brightness = 20"));
     assert!(patched.contains("resolution_scale = 150"));
     assert!(patched.contains("volume = 0.75"));
@@ -577,6 +579,7 @@ fn preset_dump_and_save_toml_patch_roundtrip() {
     host.save_path = Some(path.clone());
     console.execute("save", &mut host);
     let saved_text = std::fs::read_to_string(&path).unwrap();
+    assert!(saved_text.contains("ao = \"high\""));
     assert!(saved_text.contains("night_brightness = 20"));
     assert!(saved_text.contains("resolution_scale = 150"));
     assert!(saved_text.contains("hrtf = true"));
@@ -587,7 +590,7 @@ fn preset_dump_and_save_toml_patch_roundtrip() {
 #[test]
 fn custom_cvars_register_cleanly_for_future_features() {
     let mut console = DevConsole::new();
-    // Builtin audio.hrtf toggles and completes out of the box.
+    // Builtin audio.hrtf and render.ao* cvars toggle and complete out of the box.
     let mut host = MockHost::default();
     assert_eq!(
         console.registry.value("audio.hrtf"),
@@ -602,6 +605,34 @@ fn custom_cvars_register_cleanly_for_future_features() {
     complete_input(&mut console);
     assert_eq!(console.input_text(), "audio.hrtf ");
 
+    assert_eq!(
+        console.registry.value("render.ao"),
+        Some(&CvarValue::enum_val("low", AO_CHOICES))
+    );
+    console.execute("toggle render.ao", &mut host);
+    assert_eq!(
+        console.registry.value("render.ao"),
+        Some(&CvarValue::enum_val("high", AO_CHOICES))
+    );
+    console.execute("toggle render.ao", &mut host);
+    assert_eq!(
+        console.registry.value("render.ao"),
+        Some(&CvarValue::enum_val("off", AO_CHOICES))
+    );
+    console.execute("render.ao_radius 3.25", &mut host);
+    assert_eq!(
+        console.registry.value("render.ao_radius"),
+        Some(&CvarValue::Float(3.25))
+    );
+    console.execute("render.ao_strength 1.4", &mut host);
+    assert_eq!(
+        console.registry.value("render.ao_strength"),
+        Some(&CvarValue::Float(1.4))
+    );
+    console.set_input_for_test("render.ao h");
+    complete_input(&mut console);
+    assert_eq!(console.input_text(), "render.ao high ");
+
     console.registry.register(CvarMeta {
         name: "audio.loudness_norm",
         description: "Automatic loudness normalization",
@@ -610,13 +641,10 @@ fn custom_cvars_register_cleanly_for_future_features() {
         toml_key: Some(CvarTomlKey::direct(&["sound"], "loudness_norm")),
     });
     console.registry.register(CvarMeta {
-        name: "render.ao_radius",
-        description: "Terrain ambient occlusion radius",
-        default: CvarValue::Float(1.5),
-        bounds: CvarBounds::FloatRange {
-            min: 0.25,
-            max: 8.0,
-        },
+        name: "render.motion_blur_scale",
+        description: "Custom motion blur scale factor",
+        default: CvarValue::Float(1.0),
+        bounds: CvarBounds::FloatRange { min: 0.0, max: 2.0 },
         toml_key: None,
     });
 
@@ -625,10 +653,10 @@ fn custom_cvars_register_cleanly_for_future_features() {
         console.registry.value("audio.loudness_norm"),
         Some(&CvarValue::Bool(true))
     );
-    console.execute("render.ao_radius 3.25", &mut host);
+    console.execute("render.motion_blur_scale 1.5", &mut host);
     assert_eq!(
-        console.registry.value("render.ao_radius"),
-        Some(&CvarValue::Float(3.25))
+        console.registry.value("render.motion_blur_scale"),
+        Some(&CvarValue::Float(1.5))
     );
 
     console.set_input_for_test("audio.loud");

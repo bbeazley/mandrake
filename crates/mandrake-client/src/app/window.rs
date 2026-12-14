@@ -280,6 +280,7 @@ impl ClientApp {
             settings
         });
         app.fire_enhanced = view.fire == crate::args::Fire::Enhanced;
+        app.ao_config = view.ao_config();
         app.sprite_filter = view.sprite_filter;
         app.resolution_scale = view.resolution_scale;
         app.ui = ui_scale::UiScale::new(app.ui_mode, width, height);

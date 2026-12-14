@@ -1,14 +1,14 @@
 use std::path::Path;
 
 pub use mandrake_conf::preferences::{
-    FirePref, HRTF_DEFAULT, NIGHT_BRIGHTNESS_DEFAULT, NIGHT_BRIGHTNESS_MAX, NIGHT_BRIGHTNESS_MIN,
-    NIGHT_BRIGHTNESS_STEP, RESOLUTION_SCALE_DEFAULT, RESOLUTION_SCALE_MAX, RESOLUTION_SCALE_MIN,
-    ReverbPref, SOUND_3D_DEFAULT, clamp_night_brightness, compute_configured_water_maps,
-    extract_display_water_maps, extract_water_map_ids, format_night_brightness_label,
-    parse_night_brightness_item, parse_night_brightness_str, parse_resolution_scale_item,
-    parse_resolution_scale_str, read_preferences, read_resolution_scale, shipped_base_preferences,
-    shipped_water_map_ids, step_night_brightness, sync_configured_water_maps_after_per_map,
-    write_preferences, write_resolution_scale,
+    AoPref, FirePref, HRTF_DEFAULT, NIGHT_BRIGHTNESS_DEFAULT, NIGHT_BRIGHTNESS_MAX,
+    NIGHT_BRIGHTNESS_MIN, NIGHT_BRIGHTNESS_STEP, RESOLUTION_SCALE_DEFAULT, RESOLUTION_SCALE_MAX,
+    RESOLUTION_SCALE_MIN, ReverbPref, SOUND_3D_DEFAULT, clamp_night_brightness,
+    compute_configured_water_maps, extract_display_water_maps, extract_water_map_ids,
+    format_night_brightness_label, parse_night_brightness_item, parse_night_brightness_str,
+    parse_resolution_scale_item, parse_resolution_scale_str, read_preferences,
+    read_resolution_scale, shipped_base_preferences, shipped_water_map_ids, step_night_brightness,
+    sync_configured_water_maps_after_per_map, write_preferences, write_resolution_scale,
 };
 pub use mandrake_conf::toml_patch::{
     ConfiguredGamePaths, ExperimentalConfig, Header, MetaserverHostOverrides, NET_PROFILE_HEADER,
@@ -39,12 +39,14 @@ mod tests {
         assert!(!base.hrtf);
         assert_eq!(base.reverb, ReverbPref::Auto);
         assert_eq!(base.fire, FirePref::Off);
+        assert_eq!(base.ao, AoPref::Low);
         assert_eq!(base.resolution_scale_pct, 100);
 
         let initial = "\
 # Player header
 [display]
 sampling = \"software\"
+ao = \"low\" # inline ao note
 fire = \"off\" # inline fire note
 
 [sound]
@@ -66,6 +68,11 @@ reverb = \"auto\" # inline reverb note
             prefs.sound_3d = sound_3d;
             prefs.hrtf = hrtf;
             prefs.reverb = reverb;
+            prefs.ao = if fire == FirePref::Enhanced {
+                AoPref::High
+            } else {
+                AoPref::Off
+            };
             prefs.fire = fire;
             prefs.resolution_scale_pct = 125;
 
@@ -76,6 +83,7 @@ reverb = \"auto\" # inline reverb note
             assert!(patched.contains("# inline 3d note"));
             assert!(patched.contains("# inline hrtf note"));
             assert!(patched.contains("# inline reverb note"));
+            assert!(patched.contains("# inline ao note"));
             assert!(patched.contains("# inline fire note"));
             let reloaded = read_preferences(&patched).expect("read back");
             assert_eq!(reloaded, prefs);

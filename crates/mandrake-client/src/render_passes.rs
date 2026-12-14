@@ -176,6 +176,7 @@ pub(crate) struct WorldDraws<'r> {
     pub(crate) soft_edge: Option<&'r ReflectionEdge>,
     pub(crate) water: Option<&'r mandrake_render::water::WaterShading>,
     pub(crate) fire: Option<&'r mandrake_render::fire::FireShading>,
+    pub(crate) gtao: Option<&'r mandrake_render::GtaoPass>,
     pub(crate) device: Option<&'r wgpu::Device>,
     pub(crate) queue: Option<&'r wgpu::Queue>,
     pub(crate) point_shadow_atlas: Option<&'r mandrake_render::PointLightShadowAtlas>,
@@ -419,6 +420,12 @@ pub(crate) fn encode_world(
         }
         mark_pass(&mut pass, Mark::DryLandscape);
     }
+    if let Some(gtao) = draws.gtao
+        && gtao.is_active()
+    {
+        gtao.encode(encoder, targets.color);
+    }
+    mark(encoder, Mark::Gtao);
     if !passes.skip.sprites {
         encode_sprite_category(encoder, targets, draws, |pass| {
             mark_pass(pass, Mark::SpriteOccluders);

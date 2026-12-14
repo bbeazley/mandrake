@@ -5,6 +5,7 @@ pub mod detail;
 pub mod fire;
 pub mod frame_canvas;
 pub mod gpu_buf;
+pub mod gtao;
 pub mod interface_frame;
 pub mod interface_present;
 pub mod interface_scale;
@@ -38,6 +39,10 @@ pub use gpu_buf::OffscreenReadbackError;
 pub use gpu_buf::{
     GrowableGpuBuffer, OffscreenTarget, checked_rgba_len, clamp_extent_to_limits,
     clamp_rgba_image_to_limit, fit_dimensions_to_limit, next_grown_capacity, validate_rgba_texture,
+};
+pub use gtao::{
+    AO_RADIUS_MAX, AO_RADIUS_MIN, AO_STRENGTH_MAX, AO_STRENGTH_MIN, AoQuality, DEFAULT_AO_RADIUS,
+    DEFAULT_AO_STRENGTH, GtaoConfig, GtaoPass, GtaoUniforms,
 };
 pub use interface_frame::{DrawInterface, InterfaceFrame};
 pub use interface_present::{InterfacePresenter, MenuCanvasGpu};

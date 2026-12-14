@@ -13,6 +13,7 @@ pub(crate) struct ViewSettings {
     pub(crate) water: Option<args::Water>,
     pub(crate) water_maps: Vec<String>,
     pub(crate) fire: args::Fire,
+    pub(crate) ao_config: mandrake_render::GtaoConfig,
     pub(crate) detail_textures: bool,
     pub(crate) hd_sprites: bool,
     pub(crate) translucent_bars: bool,
@@ -50,6 +51,7 @@ impl ViewSettings {
             water: a.water,
             water_maps: a.water_maps.clone(),
             fire: a.fire.unwrap_or_default(),
+            ao_config: mandrake_render::GtaoConfig::with_quality(a.ao_quality()),
             detail_textures: crate::startup::detail_textures_wanted(a),
             hd_sprites: crate::startup::hd_sprites_wanted(a),
             translucent_bars: a.translucent_bars,
@@ -78,6 +80,10 @@ impl ViewSettings {
             tfl_selection_boxes: a.tfl_selection_boxes,
             resolution_scale: a.resolution_scale,
         }
+    }
+
+    pub(crate) fn ao_config(&self) -> mandrake_render::GtaoConfig {
+        self.ao_config
     }
 
     #[cfg(test)]

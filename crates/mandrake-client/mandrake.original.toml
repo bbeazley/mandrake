@@ -24,6 +24,7 @@ water_maps = ["85tl", "85tk", "85tc"]
 # lighting, and in The Fallen Lords TFL 1.5's shadow bitmaps.
 fog = "engine"
 lighting = "off"
+ao = "off"
 detail_shadows = false
 
 [display.tfl]

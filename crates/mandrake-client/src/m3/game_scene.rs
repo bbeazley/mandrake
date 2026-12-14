@@ -325,6 +325,7 @@ pub(super) struct M3WindowApp {
     pub(super) frame_timing: crate::dev_console::FrameTimingTracker,
     pub(super) fps_cap_override: Option<crate::app::fps_cap::FpsCap>,
     pub(super) ui_zoom_override: Option<u16>,
+    pub(super) ao_config: mandrake_render::GtaoConfig,
     pub(super) winit_modifiers: winit::keyboard::ModifiersState,
     #[cfg(test)]
     pub(super) dispatched_commands: Vec<M3PlayerCommand>,
@@ -457,6 +458,7 @@ impl M3WindowApp {
         if args.caps_lock {
             caps_lock_key.press();
         }
+        let ao_config = mandrake_render::GtaoConfig::with_quality(args.ao_quality());
         let mut app = Self {
             args,
             map,
@@ -554,6 +556,7 @@ impl M3WindowApp {
             frame_timing: crate::dev_console::FrameTimingTracker::default(),
             fps_cap_override: None,
             ui_zoom_override: None,
+            ao_config,
             winit_modifiers: winit::keyboard::ModifiersState::empty(),
             #[cfg(test)]
             dispatched_commands: Vec::new(),
@@ -670,6 +673,7 @@ impl M3WindowApp {
         }
         let net_polls = mandrake_session::net_game::PollClock::new(net.play.elapsed());
         let difficulty = sim.difficulty;
+        let ao_config = mandrake_render::GtaoConfig::with_quality(args.ao_quality());
         let mut app = Self {
             args,
             map,
@@ -767,6 +771,7 @@ impl M3WindowApp {
             frame_timing: crate::dev_console::FrameTimingTracker::default(),
             fps_cap_override: None,
             ui_zoom_override: None,
+            ao_config,
             winit_modifiers: winit::keyboard::ModifiersState::empty(),
             #[cfg(test)]
             dispatched_commands: Vec::new(),
@@ -2170,6 +2175,7 @@ impl FrameScene for M3WindowApp {
             built.set_point_light_shadows_enabled(
                 self.args.lighting != Some(crate::args::Lighting::Off),
             );
+            built.set_ao_config(self.ao_config);
             if let Some(sim) = self.sim.as_ref() {
                 built.prewarm_sim_assets(map, sim, frame.device, frame.queue);
             }
@@ -2235,6 +2241,7 @@ impl FrameScene for M3WindowApp {
         self.hud_state.fade = compose_entry_fade(saved_fade, entry_alpha);
         scene.set_target_object_highlight(target_object_ring);
         scene.set_show_all_status_bars(show_all_status_bars);
+        scene.set_ao_config(self.ao_config);
         let replay_hud = self
             .is_replay
             .then(|| {
@@ -2562,6 +2569,7 @@ impl M3WindowApp {
             built.set_point_light_shadows_enabled(
                 self.args.lighting != Some(crate::args::Lighting::Off),
             );
+            built.set_ao_config(self.ao_config);
             built
         });
         let view_formats: &[wgpu::TextureFormat] = if formats.interface != formats.scene {

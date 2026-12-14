@@ -802,6 +802,7 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
         (
             args.ten_bit == Some(args::TenBit::On),
             view.resolution_scale,
+            view.ao_config(),
         ),
         (view.hd_sprites, &hd_sprite_packs),
         m3_map.as_ref(),

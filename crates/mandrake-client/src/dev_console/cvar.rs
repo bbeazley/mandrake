@@ -202,6 +202,7 @@ pub const SAMPLING_CHOICES: &[&str] = &["nearest", "linear", "bicubic", "sharp"]
 pub const SPRITE_FILTER_CHOICES: &[&str] = &["nearest", "linear", "sharp", "lanczos2"];
 pub const WATER_CHOICES: &[&str] = &["off", "enhanced", "auto"];
 pub const FIRE_CHOICES: &[&str] = &["off", "enhanced"];
+pub const AO_CHOICES: &[&str] = &["off", "low", "high"];
 pub const REVERB_CHOICES: &[&str] = &["auto", "on", "off"];
 pub const MOUSE_WHEEL_CHOICES: &[&str] = &[
     "ignored",
@@ -325,6 +326,33 @@ impl CvarRegistry {
             default: CvarValue::enum_val("off", FIRE_CHOICES),
             bounds: CvarBounds::EnumChoices(FIRE_CHOICES),
             toml_key: Some(CvarTomlKey::direct(&["display"], "fire")),
+        });
+        r.register(CvarMeta {
+            name: "render.ao",
+            description: "Half-resolution terrain and model-base GTAO (off, low, high)",
+            default: CvarValue::enum_val("low", AO_CHOICES),
+            bounds: CvarBounds::EnumChoices(AO_CHOICES),
+            toml_key: Some(CvarTomlKey::direct(&["display"], "ao")),
+        });
+        r.register(CvarMeta {
+            name: "render.ao_radius",
+            description: "GTAO world-space sampling radius",
+            default: CvarValue::Float(mandrake_render::DEFAULT_AO_RADIUS),
+            bounds: CvarBounds::FloatRange {
+                min: mandrake_render::AO_RADIUS_MIN,
+                max: mandrake_render::AO_RADIUS_MAX,
+            },
+            toml_key: None,
+        });
+        r.register(CvarMeta {
+            name: "render.ao_strength",
+            description: "GTAO darkening intensity",
+            default: CvarValue::Float(mandrake_render::DEFAULT_AO_STRENGTH),
+            bounds: CvarBounds::FloatRange {
+                min: mandrake_render::AO_STRENGTH_MIN,
+                max: mandrake_render::AO_STRENGTH_MAX,
+            },
+            toml_key: None,
         });
         r.register(CvarMeta {
             name: "render.resolution_scale",

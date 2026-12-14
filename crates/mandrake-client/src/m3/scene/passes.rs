@@ -9,7 +9,7 @@ use mandrake_m3_render::{
     M3ShadowMapUniforms,
 };
 use mandrake_m3_sim::M3SimSnapshot;
-use mandrake_render::{PointLight, SceneUniforms};
+use mandrake_render::{GtaoPass, PointLight, SceneUniforms};
 use mandrake_tag::m3::TxstTag;
 use mandrake_view::camera::Camera;
 
@@ -1961,6 +1961,31 @@ impl M3GpuScene {
             ),
             None => (color, interface, depth),
         };
+        if self.ao_config.is_enabled() {
+            let target_format = scene_scale
+                .map(|s| s.color_texture().format())
+                .or(Some(self.scene_format));
+            let gtao = self
+                .gtao
+                .get_or_insert_with(|| GtaoPass::new(device, self.scene_format));
+            gtao.prepare(
+                device,
+                queue,
+                scene_depth,
+                (scene_w, scene_h),
+                target_format,
+                camera,
+                self.ao_config,
+            );
+        } else if let Some(gtao) = self.gtao.as_mut() {
+            gtao.release_targets();
+        }
+        let gtao_active = self.gtao.as_ref().is_some_and(GtaoPass::is_active);
+        let main_pass_translucent = if gtao_active {
+            &[][..]
+        } else {
+            &translucent_batches
+        };
         self.encode_main_pass(
             device,
             queue,
@@ -1974,10 +1999,44 @@ impl M3GpuScene {
             &static_occluder_batches,
             &dynamic_batches,
             &shadow_dynamic_batches,
-            &translucent_batches,
+            main_pass_translucent,
             &point_shadow_batches,
             &point_shadow_slot_ranges,
         );
+        if gtao_active && let Some(gtao) = self.gtao.as_ref() {
+            gtao.encode(encoder, scene_color);
+            if translucent_batches.iter().any(|b| !b.instances.is_empty()) {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Myth III Translucent Models Pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: scene_color,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: scene_depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                self.m3_model_renderer.draw_instanced_translucent(
+                    &mut pass,
+                    &self.terrain_renderer.uniform_bind_group,
+                    self.dynamic_instance_buffer.buffer(),
+                    &translucent_batches,
+                );
+            }
+        }
         self.encode_billboard_pass(device, encoder, scene_interface, scene_depth);
         if let Some(ef) = self.enhanced_fire.as_mut() {
             let vp = camera.view_proj_matrix(aspect);

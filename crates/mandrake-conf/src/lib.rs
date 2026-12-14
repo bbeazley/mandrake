@@ -30,8 +30,8 @@ pub use plugins::{
     PLUGINS_CONFIG_FILENAME, PluginGame, PluginProfilesConfig, TflPluginProfile,
 };
 pub use preferences::{
-    CutsceneFilterPref, EnhancedWaterPref, FirePref, FogPref, FpsCapPref, HRTF_DEFAULT, HdrPref,
-    MenuArtPref, NIGHT_BRIGHTNESS_DEFAULT, NIGHT_BRIGHTNESS_MAX, NIGHT_BRIGHTNESS_MIN,
+    AoPref, CutsceneFilterPref, EnhancedWaterPref, FirePref, FogPref, FpsCapPref, HRTF_DEFAULT,
+    HdrPref, MenuArtPref, NIGHT_BRIGHTNESS_DEFAULT, NIGHT_BRIGHTNESS_MAX, NIGHT_BRIGHTNESS_MIN,
     NIGHT_BRIGHTNESS_STEP, PreferencesPreset, PreferencesState, PresetId, RESOLUTION_SCALE_DEFAULT,
     RESOLUTION_SCALE_MAX, RESOLUTION_SCALE_MIN, ReverbPref, SOUND_3D_DEFAULT, SamplingPref,
     ShippedPreset, SpriteFilterPref, TflSelectionPref, TflSoundRulesPref, TflStatusBarPref,

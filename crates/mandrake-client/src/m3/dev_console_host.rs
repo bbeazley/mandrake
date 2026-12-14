@@ -4,7 +4,8 @@ use mandrake_tag::tfl::Game;
 use winit::event::KeyEvent;
 
 use crate::app::dev_console_host::{
-    fps_cap_to_int, int_to_fps_cap, parse_mouse_wheel_cvar, parse_reverb_cvar, reverb_to_cvar,
+    apply_ao_cvar, fps_cap_to_int, int_to_fps_cap, parse_mouse_wheel_cvar, parse_reverb_cvar,
+    reverb_to_cvar, sync_ao_cvars,
 };
 use crate::controls::Modifiers;
 use crate::dev_console::{
@@ -47,6 +48,7 @@ impl M3WindowApp {
                 crate::dev_console::cvar::FIRE_CHOICES,
             ),
         );
+        sync_ao_cvars(r, self.ao_config);
         let volume = self
             .audio_link
             .as_ref()
@@ -162,6 +164,15 @@ impl DevConsoleHost for M3WindowApp {
                     _ => return Err(format!("invalid fire mode '{mode}'")),
                 });
                 return Ok(Some("takes effect on next map load".to_owned()));
+            }
+            "render.ao" | "render.ao_radius" | "render.ao_strength" => {
+                if let Some(res) = apply_ao_cvar(&mut self.ao_config, name, value) {
+                    res?;
+                    if let Some(scene) = self.scene.as_mut() {
+                        scene.set_ao_config(self.ao_config);
+                    }
+                    return Ok(None);
+                }
             }
             "audio.volume" => {
                 let vol = value
