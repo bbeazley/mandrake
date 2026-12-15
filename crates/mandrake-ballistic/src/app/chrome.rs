@@ -2,6 +2,10 @@ use super::*;
 
 impl BallisticApp {
     pub(super) fn render_menu_bar(&mut self, ui: &mut egui::Ui) {
+        if self.editor_game == crate::theme::EditorGame::Myth2 {
+            self.render_m2_menu_bar(ui);
+            return;
+        }
         let ctx = ui.ctx().clone();
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
@@ -706,32 +710,242 @@ impl BallisticApp {
                 }
             });
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let palette = BallisticPalette::for_ui(ui);
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
-                let mut picked_theme = None;
-                for theme in BallisticTheme::ALL.into_iter().rev() {
-                    let selected = self.active_theme == theme;
-                    if ui
-                        .selectable_label(selected, RichText::new(theme.label()).small())
-                        .clicked()
-                        && (!selected || self.saved_theme != theme)
-                    {
-                        picked_theme = Some(theme);
+            self.render_menu_theme_switcher(ui, &ctx);
+        });
+    }
+
+    fn render_m2_menu_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("New Plugin  (Ctrl+N)").clicked() {
+                    ui.close();
+                    self.request_guarded_action(PendingAction::M2NewPlugin, &ctx);
+                }
+                if ui.button("Open Plugin...  (Ctrl+O)").clicked() {
+                    ui.close();
+                    self.request_guarded_action(PendingAction::M2OpenPlugin, &ctx);
+                }
+                ui.separator();
+                if ui.button("Save  (Ctrl+S)").clicked() {
+                    ui.close();
+                    self.trigger_save_m2_plugin(&ctx, false);
+                }
+                if ui.button("Save As...  (Ctrl+Shift+S)").clicked() {
+                    ui.close();
+                    self.trigger_save_m2_plugin(&ctx, true);
+                }
+                ui.separator();
+                if ui.button("Load Preset...").clicked() {
+                    ui.close();
+                    self.trigger_open_m2_preset(&ctx);
+                }
+                if ui.button("Export Preset...").clicked() {
+                    ui.close();
+                    self.trigger_save_m2_preset(&ctx);
+                }
+                ui.separator();
+                if ui.button("Select Myth II Folder...").clicked() {
+                    ui.close();
+                    self.trigger_pick_myth2_folder(&ctx);
+                }
+                if ui.button("Select Myth III Folder...").clicked() {
+                    ui.close();
+                    self.trigger_pick_folder(&ctx);
+                }
+                if ui.button("Reload Catalog  (Ctrl+R)").clicked() {
+                    ui.close();
+                    if let Some(dir) = self.myth2_dir.clone() {
+                        self.reload_m2_catalog(&dir);
+                    } else {
+                        self.error_banner = Some("Select a Myth II folder first".to_owned());
                     }
                 }
-                ui.add_space(2.0);
+                ui.separator();
+                if ui.button("Quit  (Ctrl+Q)").clicked() {
+                    ui.close();
+                    self.request_guarded_action(PendingAction::Quit, &ctx);
+                }
+            });
+
+            ui.menu_button("Edit", |ui| {
+                let active_tag = self.active_m2_tag_editor_info();
+                let (can_undo, can_redo) = match active_tag {
+                    Some((key, false)) => self
+                        .m2_studio
+                        .tag_editors
+                        .get(&key)
+                        .map_or((false, false), |e| (e.can_undo(), e.can_redo())),
+                    _ => (false, false),
+                };
+                if ui
+                    .add_enabled(can_undo, egui::Button::new("Undo  (Ctrl+Z)"))
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some((tag_key, false)) = active_tag
+                        && let Some(editor) = self.m2_studio.tag_editors.get_mut(&tag_key)
+                        && editor.undo()
+                    {
+                        self.status_message = format!("Undid edit to {tag_key}");
+                        ctx.request_repaint();
+                    }
+                }
+                if ui
+                    .add_enabled(can_redo, egui::Button::new("Redo  (Ctrl+Y)"))
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some((tag_key, false)) = active_tag
+                        && let Some(editor) = self.m2_studio.tag_editors.get_mut(&tag_key)
+                        && editor.redo()
+                    {
+                        self.status_message = format!("Redid edit to {tag_key}");
+                        ctx.request_repaint();
+                    }
+                }
+            });
+
+            ui.menu_button("Tag", |ui| {
+                let selected_any = self.m2_studio.selected_catalog_tag;
+                if ui
+                    .add_enabled(
+                        selected_any.is_some() && self.m2_studio.catalog.is_some(),
+                        egui::Button::new("Copy Selected to Plugin"),
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some(key) = selected_any {
+                        self.copy_m2_tag_to_project(key);
+                    }
+                }
+                ui.separator();
+                if ui.button("Find Tag  (Ctrl+F)").clicked() {
+                    ui.close();
+                    self.show_all_tags_panel = true;
+                    self.m2_studio.focus_search = true;
+                }
+            });
+
+            ui.menu_button("Run", |ui| {
+                let can_run = self.myth2_dir.is_some()
+                    && self.m2_studio.selected_map.is_some()
+                    && self.running.is_none();
+                let label = match self.m2_studio.selected_map {
+                    Some(id) => format!(
+                        "Test '{}' in Mandrake",
+                        crate::m2_studio::tag_editor::decode_fourcc_mac_roman(id)
+                    ),
+                    None => "Test in Mandrake".to_owned(),
+                };
+                if ui.add_enabled(can_run, egui::Button::new(label)).clicked() {
+                    ui.close();
+                    self.launch_m2_test_in_mandrake(&ctx);
+                }
+            });
+
+            ui.menu_button("View", |ui| {
+                let palette = BallisticPalette::for_ui(ui);
+                ui.checkbox(&mut self.show_all_tags_panel, "Tag Browser");
+                ui.checkbox(&mut self.m2_studio.show_preset_studio, "Preset Studio");
+                ui.checkbox(&mut self.m2_studio.show_linter_drawer, "Map Linter");
+                ui.separator();
+                ui.checkbox(&mut self.viewport.options.show_colormap, "Show Colormap");
+                ui.checkbox(
+                    &mut self.viewport.options.show_terrain_type,
+                    "Show Terrain Type",
+                );
+                ui.checkbox(
+                    &mut self.viewport.options.show_render_grid,
+                    "Show Render Grid",
+                );
+                ui.checkbox(
+                    &mut self.viewport.options.show_physics_grid,
+                    "Show Physics Grid",
+                );
+                ui.checkbox(
+                    &mut self.viewport.options.show_media_grid,
+                    "Show Media Grid",
+                );
+                ui.checkbox(&mut self.viewport.options.show_water, "Show Water");
+                ui.add_enabled(
+                    self.viewport.options.show_water,
+                    egui::Checkbox::new(&mut self.viewport.options.animate_water, "Animate Water"),
+                );
+                ui.separator();
                 ui.label(
-                    RichText::new("Theme:")
+                    RichText::new("Game Mode")
                         .small()
                         .strong()
                         .color(palette.secondary_text),
                 );
+                for game in crate::theme::EditorGame::ALL {
+                    let selected = self.editor_game == game;
+                    if ui.selectable_label(selected, game.full_name()).clicked() && !selected {
+                        self.set_editor_game(game);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.label(
+                    RichText::new("Theme")
+                        .small()
+                        .strong()
+                        .color(palette.secondary_text),
+                );
+                let mut picked_theme = None;
+                for theme in BallisticTheme::ALL {
+                    let selected = self.active_theme == theme;
+                    if ui.selectable_label(selected, theme.label()).clicked()
+                        && (!selected || self.saved_theme != theme)
+                    {
+                        picked_theme = Some(theme);
+                        ui.close();
+                    }
+                }
                 if let Some(theme) = picked_theme {
                     self.select_theme(&ctx, theme);
                 }
             });
+
+            ui.menu_button("Help", |ui| {
+                if ui.button("About Mandrake Ballistic").clicked() {
+                    ui.close();
+                    self.modal = Some(ModalDialog::About);
+                }
+            });
+
+            self.render_menu_theme_switcher(ui, &ctx);
+        });
+    }
+
+    fn render_menu_theme_switcher(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let palette = BallisticPalette::for_ui(ui);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
+            let mut picked_theme = None;
+            for theme in BallisticTheme::ALL.into_iter().rev() {
+                let selected = self.active_theme == theme;
+                if ui
+                    .selectable_label(selected, RichText::new(theme.label()).small())
+                    .clicked()
+                    && (!selected || self.saved_theme != theme)
+                {
+                    picked_theme = Some(theme);
+                }
+            }
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Theme:")
+                    .small()
+                    .strong()
+                    .color(palette.secondary_text),
+            );
+            if let Some(theme) = picked_theme {
+                self.select_theme(ctx, theme);
+            }
         });
     }
 

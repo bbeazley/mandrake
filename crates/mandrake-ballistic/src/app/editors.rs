@@ -1632,8 +1632,13 @@ impl BallisticApp {
     }
 
     pub(super) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.project.dirty
-        {
+        let is_m2 = self.editor_game == crate::theme::EditorGame::Myth2;
+        let has_unsaved = if is_m2 {
+            self.has_unsaved_m2_changes()
+        } else {
+            self.project.dirty
+        };
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && has_unsaved {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.modal = Some(ModalDialog::UnsavedChanges {
                 pending: PendingAction::Quit,
@@ -1667,6 +1672,67 @@ impl BallisticApp {
                     i.consume_shortcut(&reload_sc),
                 )
             });
+
+        if is_m2 {
+            if do_new {
+                self.request_guarded_action(PendingAction::M2NewPlugin, ctx);
+                return;
+            } else if do_open {
+                self.request_guarded_action(PendingAction::M2OpenPlugin, ctx);
+                return;
+            } else if do_save {
+                self.trigger_save_m2_plugin(ctx, false);
+                return;
+            } else if do_save_as {
+                self.trigger_save_m2_plugin(ctx, true);
+                return;
+            } else if do_find {
+                self.show_all_tags_panel = true;
+                self.m2_studio.focus_search = true;
+                return;
+            } else if do_quit {
+                self.request_guarded_action(PendingAction::Quit, ctx);
+                return;
+            } else if do_reload {
+                if let Some(dir) = self.myth2_dir.clone() {
+                    self.reload_m2_catalog(&dir);
+                } else {
+                    self.error_banner = Some("Select a Myth II folder first".to_owned());
+                }
+                return;
+            }
+
+            if ctx.egui_wants_keyboard_input() {
+                return;
+            }
+
+            if let Some((tag_key, is_read_only)) = self.active_m2_tag_editor_info() {
+                let undo_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
+                let redo_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
+                let redo_shift_sc =
+                    KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+                let (do_undo, do_redo) = ctx.input_mut(|i| {
+                    let redo = i.consume_shortcut(&redo_shift_sc) || i.consume_shortcut(&redo_sc);
+                    let undo = !redo && i.consume_shortcut(&undo_sc);
+                    (undo, redo)
+                });
+                if do_undo || do_redo {
+                    if is_read_only {
+                        self.status_message =
+                            "Read-only tag: click 'Copy to Active Plugin' to modify.".to_owned();
+                    } else if let Some(editor) = self.m2_studio.tag_editors.get_mut(&tag_key) {
+                        if do_undo && editor.undo() {
+                            self.status_message = format!("Undid edit to {tag_key}");
+                            ctx.request_repaint();
+                        } else if do_redo && editor.redo() {
+                            self.status_message = format!("Redid edit to {tag_key}");
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+            return;
+        }
 
         if do_new {
             self.request_guarded_action(PendingAction::NewPlugin, ctx);

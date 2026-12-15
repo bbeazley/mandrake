@@ -127,10 +127,14 @@ fn palette_tag_group(marker_type: i16) -> Option<[u8; 4]> {
     }
 }
 
-fn is_valid_fourcc_ref(id: FourCC) -> bool {
+pub(crate) fn is_valid_fourcc_ref(id: FourCC) -> bool {
     let b = id.0;
-    !(b == [0, 0, 0, 0] || b == [0xff, 0xff, 0xff, 0xff])
-        && b.iter().all(|&c| c.is_ascii_graphic() || c == b' ')
+    b != [0, 0, 0, 0] && b != [0xff, 0xff, 0xff, 0xff] && b.iter().all(|&c| !c.is_ascii_control())
+}
+
+fn raw_opt_fourcc(raw: &[u8], off: usize) -> Option<FourCC> {
+    let bytes: [u8; 4] = raw.get(off..off + 4)?.try_into().ok()?;
+    (bytes != [0, 0, 0, 0] && bytes != [0xff, 0xff, 0xff, 0xff]).then_some(FourCC(bytes))
 }
 
 pub fn lint_m2_mesh(
@@ -208,15 +212,31 @@ pub fn lint_m2_mesh(
         });
     }
 
+    let string_list_tag = if raw_bytes.len() >= MeshTag::HEADER_SIZE {
+        raw_opt_fourcc(raw_bytes, 140)
+    } else {
+        mesh.string_list_tag
+    };
+    let overhead_tag = if raw_bytes.len() >= MeshTag::HEADER_SIZE {
+        raw_opt_fourcc(raw_bytes, 152)
+    } else {
+        mesh.overhead_tag
+    };
+    let next_mesh_id = if raw_bytes.len() >= MeshTag::HEADER_SIZE {
+        raw_opt_fourcc(raw_bytes, 156)
+    } else {
+        mesh.next_mesh_id
+    };
+
     for (opt_id, group, role, sev) in [
         (
-            mesh.string_list_tag,
+            string_list_tag,
             b"stli",
             "string list",
             M2LintSeverity::Warning,
         ),
         (
-            mesh.overhead_tag,
+            overhead_tag,
             b".256",
             "overhead map",
             M2LintSeverity::Warning,
@@ -228,7 +248,7 @@ pub fn lint_m2_mesh(
             M2LintSeverity::Warning,
         ),
         (
-            mesh.next_mesh_id,
+            next_mesh_id,
             b"mesh",
             "next campaign mesh",
             M2LintSeverity::Info,
@@ -329,6 +349,7 @@ pub fn lint_m2_mesh(
             } else if group == *b"scen"
                 && let Ok(scen) = SceneryTag::from_bytes(&data)
             {
+                let scen_proj = raw_opt_fourcc(&data, 28).or(scen.projectile_tag);
                 if is_valid_fourcc_ref(scen.collection_tag)
                     && !tag_exists(b"core", scen.collection_tag)
                     && !tag_exists(b".256", scen.collection_tag)
@@ -345,7 +366,7 @@ pub fn lint_m2_mesh(
                         focus_world: None,
                     });
                 }
-                if let Some(proj) = scen.projectile_tag
+                if let Some(proj) = scen_proj
                     && is_valid_fourcc_ref(proj)
                     && !tag_exists(b"proj", proj)
                 {
@@ -402,18 +423,17 @@ pub fn lint_m2_mesh(
     // 3. Markers: bounds, palette indices, duplicates, void/elevation checks
     let max_x = i32::from(mesh.cell_width) * WORLD_UNITS_PER_CELL;
     let max_y = i32::from(mesh.cell_height) * WORLD_UNITS_PER_CELL;
-    let mut marker_id_counts: HashMap<i16, Vec<usize>> = HashMap::new();
-    let mut marker_focus_by_id: HashMap<i32, [f32; 3]> = HashMap::new();
+    let mut marker_id_counts: HashMap<u16, Vec<usize>> = HashMap::new();
+    let mut marker_focus_by_id: HashMap<u16, [f32; 3]> = HashMap::new();
 
     for (m_idx, m) in mesh.markers.iter().enumerate() {
         let (wx, wy, wz) = mesh.marker_world_position(m, 1.0);
         let focus = Some([wx, wy, wz]);
+        let mid_u16 = m.marker_id as u16;
 
-        if m.marker_id >= 0 {
-            marker_id_counts.entry(m.marker_id).or_default().push(m_idx);
-            marker_focus_by_id
-                .entry(i32::from(m.marker_id))
-                .or_insert([wx, wy, wz]);
+        if m.marker_id != 0 {
+            marker_id_counts.entry(mid_u16).or_default().push(m_idx);
+            marker_focus_by_id.entry(mid_u16).or_insert([wx, wy, wz]);
         }
 
         if m.x < 0 || m.x >= max_x || m.y < 0 || m.y >= max_y {
@@ -422,8 +442,7 @@ pub fn lint_m2_mesh(
                 category: M2LintCategory::Markers,
                 code: "M2_MARKER_OUT_OF_BOUNDS",
                 message: format!(
-                    "Marker #{m_idx} (id={}, type={}) at ({:.1}, {:.1}) is outside mesh bounds ({}x{} cells)",
-                    m.marker_id,
+                    "Marker #{m_idx} (id={mid_u16}, type={}) at ({:.1}, {:.1}) is outside mesh bounds ({}x{} cells)",
                     m.marker_type,
                     m.x as f32 / MarkerEntry::WORLD_ONE,
                     m.y as f32 / MarkerEntry::WORLD_ONE,
@@ -444,8 +463,7 @@ pub fn lint_m2_mesh(
                     category: M2LintCategory::Markers,
                     code: "M2_MARKER_IN_VOID_CELL",
                     message: format!(
-                        "Marker #{m_idx} (id={}) sits inside void cell ({cx}, {ry})",
-                        m.marker_id
+                        "Marker #{m_idx} (id={mid_u16}) sits inside void cell ({cx}, {ry})"
                     ),
                     target: M2LintTarget::Marker(m_idx),
                     focus_world: focus,
@@ -459,8 +477,7 @@ pub fn lint_m2_mesh(
                 category: M2LintCategory::Markers,
                 code: "M2_MARKER_EXTREME_Z",
                 message: format!(
-                    "Marker #{m_idx} (id={}) has extreme Z offset ({:.2} cells)",
-                    m.marker_id,
+                    "Marker #{m_idx} (id={mid_u16}) has extreme Z offset ({:.2} cells)",
                     m.z as f32 / MarkerEntry::WORLD_ONE
                 ),
                 target: M2LintTarget::Marker(m_idx),
@@ -496,7 +513,7 @@ pub fn lint_m2_mesh(
     for (marker_id, indices) in marker_id_counts {
         if indices.len() > 1 {
             let first = indices[0];
-            let focus = marker_focus_by_id.get(&i32::from(marker_id)).copied();
+            let focus = marker_focus_by_id.get(&marker_id).copied();
             issues.push(M2LintIssue {
                 severity: M2LintSeverity::Warning,
                 category: M2LintCategory::Markers,
@@ -546,11 +563,11 @@ pub fn lint_m2_mesh(
                     });
                 }
 
-                let valid_marker_ids: HashSet<i32> = mesh
+                let valid_marker_ids: HashSet<u16> = mesh
                     .markers
                     .iter()
-                    .filter(|m| m.marker_id >= 0)
-                    .map(|m| i32::from(m.marker_id))
+                    .filter(|m| m.marker_id != 0)
+                    .map(|m| m.marker_id as u16)
                     .collect();
 
                 for act in &ma.actions {
@@ -601,8 +618,8 @@ pub fn lint_m2_mesh(
                             }
                         } else if crate::map_actions::parameter_marker_type(p.kind).is_some() {
                             for &val in &p.values {
-                                let mid = val as i16;
-                                if !valid_marker_ids.contains(&i32::from(mid)) {
+                                let mid = val as u16;
+                                if !valid_marker_ids.contains(&mid) {
                                     issues.push(M2LintIssue {
                                         severity: M2LintSeverity::Warning,
                                         category: M2LintCategory::MapActions,

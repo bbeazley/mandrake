@@ -231,92 +231,99 @@ impl Myth2TargetContext {
         }
         let coll = self.collection_cache.get(&coll_id)?.as_ref()?;
 
-        let seq_idx = usize::try_from(info.standing_sequence)
-            .ok()
-            .filter(|&i| i < coll.sequences.len() && coll.sequences[i].frames_per_view > 0)
-            .or_else(|| {
-                coll.sequences
-                    .iter()
-                    .position(|s| s.num_views > 0 && s.frames_per_view > 0)
-            })?;
-        let seq = coll.sequence(seq_idx)?;
-        let num_views = usize::from(seq.num_views.max(1));
-        let num_frames = usize::from(seq.frames_per_view.max(1));
+        decode_m2_sprite_frame(coll, info.standing_sequence, info.object_scale)
+    }
+}
 
-        let mut picked_frame = None;
-        'search: for view in 0..num_views {
-            for frame_i in 0..num_frames {
-                if !coll.has_bitmap(seq_idx, view, frame_i) {
-                    continue;
-                }
-                if let Some(frame) = coll.sequence_frame(seq_idx, view, frame_i)
-                    && frame.width > 0
-                    && frame.height > 0
-                {
-                    picked_frame = Some(frame);
-                    break 'search;
-                }
+pub fn decode_m2_sprite_frame(
+    coll: &CollectionTag,
+    seq_hint: i16,
+    object_scale: u16,
+) -> Option<DecodedM2UnitSprite> {
+    let seq_idx = usize::try_from(seq_hint)
+        .ok()
+        .filter(|&i| i < coll.sequences.len() && coll.sequences[i].frames_per_view > 0)
+        .or_else(|| {
+            coll.sequences
+                .iter()
+                .position(|s| s.num_views > 0 && s.frames_per_view > 0)
+        })?;
+    let seq = coll.sequence(seq_idx)?;
+    let num_views = usize::from(seq.num_views.max(1));
+    let num_frames = usize::from(seq.frames_per_view.max(1));
+
+    let mut picked_frame = None;
+    'search: for view in 0..num_views {
+        for frame_i in 0..num_frames {
+            if !coll.has_bitmap(seq_idx, view, frame_i) {
+                continue;
+            }
+            if let Some(frame) = coll.sequence_frame(seq_idx, view, frame_i)
+                && frame.width > 0
+                && frame.height > 0
+            {
+                picked_frame = Some(frame);
+                break 'search;
             }
         }
-        let frame = picked_frame?;
+    }
+    let frame = picked_frame?;
 
-        let tiled = (frame.flags & BITMAP_FLAG_RLE) == 0
-            && frame.width.is_power_of_two()
-            && frame.height.is_power_of_two();
-        let keeps_color_alpha = (frame.flags & BITMAP_FLAG_COLOR_ALPHA) != 0 && !tiled;
-        let rgba = if !keeps_color_alpha {
-            if !frame.wide_pixels.is_empty() {
-                frame.to_rgba_wide(&coll.palette)
-            } else {
-                let mut out = frame.to_rgba(&coll.palette);
-                if (frame.flags & BITMAP_FLAG_KEYED_OR_RLE) == 0 {
-                    for (px, &idx) in out
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(frame.pixels.iter())
-                    {
-                        if idx == 0 {
-                            *px = [0; 4];
-                        }
-                    }
-                }
-                out
-            }
+    let tiled = (frame.flags & BITMAP_FLAG_RLE) == 0
+        && frame.width.is_power_of_two()
+        && frame.height.is_power_of_two();
+    let keeps_color_alpha = (frame.flags & BITMAP_FLAG_COLOR_ALPHA) != 0 && !tiled;
+    let rgba = if !keeps_color_alpha {
+        if !frame.wide_pixels.is_empty() {
+            frame.to_rgba_wide(&coll.palette)
         } else {
-            let mut out = frame.to_rgba_color_alpha(&coll.palette, &coll.color_table);
-            for px in out.as_chunks_mut::<4>().0 {
-                let scale = u32::from(px[3]) + 1;
-                for c in &mut px[..3] {
-                    *c = ((u32::from(*c) * scale) >> 8) as u8;
+            let mut out = frame.to_rgba(&coll.palette);
+            if (frame.flags & BITMAP_FLAG_KEYED_OR_RLE) == 0 {
+                for (px, &idx) in out
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(frame.pixels.iter())
+                {
+                    if idx == 0 {
+                        *px = [0; 4];
+                    }
                 }
             }
             out
-        };
+        }
+    } else {
+        let mut out = frame.to_rgba_color_alpha(&coll.palette, &coll.color_table);
+        for px in out.as_chunks_mut::<4>().0 {
+            let scale = u32::from(px[3]) + 1;
+            for c in &mut px[..3] {
+                *c = ((u32::from(*c) * scale) >> 8) as u8;
+            }
+        }
+        out
+    };
 
-        let units_per_px = seq.bounds.world_units_per_pixel_fixed();
-        let world_size = if units_per_px > 0 {
-            let per_px = units_per_px as f32 / 65536.0 * (f32::from(info.object_scale) / 256.0)
-                / WORLD_UNITS_PER_CELL;
-            [
-                (f32::from(frame.width) * per_px).clamp(0.15, 6.0),
-                (f32::from(frame.height) * per_px).clamp(0.15, 6.0),
-            ]
-        } else {
-            let (w, h) = frame.world_size(coll.pixels_to_world);
-            let scale = f32::from(info.object_scale) / 256.0;
-            [(w * scale).clamp(0.15, 6.0), (h * scale).clamp(0.15, 6.0)]
-        };
+    let units_per_px = seq.bounds.world_units_per_pixel_fixed();
+    let scale = f32::from(object_scale) / 256.0;
+    let world_size = if units_per_px > 0 {
+        let per_px = units_per_px as f32 / 65536.0 * scale / WORLD_UNITS_PER_CELL;
+        [
+            (f32::from(frame.width) * per_px).clamp(0.15, 6.0),
+            (f32::from(frame.height) * per_px).clamp(0.15, 6.0),
+        ]
+    } else {
+        let (w, h) = frame.world_size(coll.pixels_to_world);
+        [(w * scale).clamp(0.15, 6.0), (h * scale).clamp(0.15, 6.0)]
+    };
 
-        Some(DecodedM2UnitSprite {
-            width: u32::from(frame.width),
-            height: u32::from(frame.height),
-            rgba,
-            offset_x: frame.offset_x,
-            offset_y: frame.offset_y,
-            world_size,
-        })
-    }
+    Some(DecodedM2UnitSprite {
+        width: u32::from(frame.width),
+        height: u32::from(frame.height),
+        rgba,
+        offset_x: frame.offset_x,
+        offset_y: frame.offset_y,
+        world_size,
+    })
 }
 
 pub fn project_manifest(project: &PluginProject) -> Option<M3M2Manifest> {

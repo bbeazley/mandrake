@@ -94,12 +94,15 @@ struct OpenTab {
     textures: Vec<(String, TextureHandle)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PendingAction {
     NewPlugin,
     OpenPlugin,
     BuildFromLocal,
     RevertPlugin,
+    M2NewPlugin,
+    M2OpenPlugin,
+    M2CloseTagTab(TagKey),
     Quit,
 }
 
@@ -306,15 +309,22 @@ enum PickerRequest {
         path: Option<PathBuf>,
     },
     OpenM2Plugin(Option<PathBuf>),
-    SaveM2Plugin(Option<PathBuf>),
+    SaveM2Plugin {
+        path: Option<PathBuf>,
+        after: Option<PendingAction>,
+    },
     OpenM2Preset(Option<PathBuf>),
-    SaveM2Preset(Option<PathBuf>),
+    SaveM2Preset {
+        path: Option<PathBuf>,
+        after: Option<PendingAction>,
+    },
 }
 
 struct RunningMandrake {
     rx: Receiver<LaunchOutcome>,
     command_display: String,
     temp_plugin: Option<PathBuf>,
+    temp_dir: Option<PathBuf>,
 }
 
 struct LightmapBakeJobInputs {

@@ -13,7 +13,8 @@ pub use linter::{
 };
 pub use preset::{
     M2PresetFogMode, M2PresetState, PresetDiagnostic, PresetSeverity, PresetValidationReport,
-    build_m2_play_command, validate_preset_toml_strict,
+    StagedM2PreviewConfig, build_m2_play_command, stage_m2_preview_config_dir,
+    stage_m2_preview_into_dir, validate_preset_toml_strict,
 };
 pub use scene::{M2PickedMarker, M2SceneStats, M2ViewportScene};
-pub use tag_editor::{M2TagEditorKind, M2TagEditorSession};
+pub use tag_editor::{M2TagEditorKind, M2TagEditorSession, M2TagEditorUiOutcome};

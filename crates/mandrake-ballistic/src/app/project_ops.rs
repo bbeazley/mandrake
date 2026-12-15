@@ -71,7 +71,23 @@ impl BallisticApp {
     }
 
     pub(super) fn request_guarded_action(&mut self, action: PendingAction, ctx: &egui::Context) {
-        if self.project.dirty {
+        let needs_confirm = match &action {
+            PendingAction::M2NewPlugin | PendingAction::M2OpenPlugin => {
+                self.has_unsaved_m2_changes()
+            }
+            PendingAction::M2CloseTagTab(key) => {
+                self.m2_studio.tag_editors.get(key).is_some_and(|e| e.dirty)
+            }
+            PendingAction::Quit => {
+                if self.editor_game == crate::theme::EditorGame::Myth2 {
+                    self.has_unsaved_m2_changes()
+                } else {
+                    self.project.dirty
+                }
+            }
+            _ => self.project.dirty,
+        };
+        if needs_confirm {
             self.modal = Some(ModalDialog::UnsavedChanges { pending: action });
         } else {
             self.execute_pending_action(action, ctx);
@@ -136,6 +152,15 @@ impl BallisticApp {
                     self.error_banner = Some(format!("Revert failed: {e}"));
                 }
             },
+            PendingAction::M2NewPlugin => {
+                self.reset_m2_plugin_project();
+            }
+            PendingAction::M2OpenPlugin => {
+                self.trigger_open_m2_plugin(ctx);
+            }
+            PendingAction::M2CloseTagTab(key) => {
+                self.close_m2_tag_tab_immediately(key);
+            }
             PendingAction::Quit => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -449,6 +474,7 @@ impl BallisticApp {
             rx,
             command_display: display,
             temp_plugin: staged.temp_file,
+            temp_dir: None,
         });
 
         std::thread::spawn(move || {
@@ -721,6 +747,7 @@ impl BallisticApp {
             rx,
             command_display: display,
             temp_plugin: staged.temp_file,
+            temp_dir: None,
         });
 
         std::thread::spawn(move || {
@@ -1141,19 +1168,27 @@ impl BallisticApp {
                         Ok(proj) => {
                             let cnt = proj.tags.len();
                             let pname = proj.name.clone();
+                            let first_proj_map =
+                                proj.entry_tags.first().map(|e| e.tag_id).or_else(|| {
+                                    proj.tags
+                                        .iter()
+                                        .find(|t| t.header.tag_type == FourCC(*b"mesh"))
+                                        .map(|t| t.header.tag_id)
+                                });
                             self.m2_studio.plugin_project = proj;
                             self.m2_studio.plugin_revision =
                                 self.m2_studio.plugin_revision.wrapping_add(1);
                             self.m2_studio.open_tabs.clear();
                             self.m2_studio.active_tab = None;
                             self.m2_studio.tag_editors.clear();
+                            self.m2_studio.preset.dirty = false;
                             self.error_banner = None;
                             self.status_message = format!(
                                 "Opened Myth II plugin '{}' ({cnt} tags) from {}",
                                 pname,
                                 path.display()
                             );
-                            if let Some(map_id) = self.m2_studio.selected_map {
+                            if let Some(map_id) = first_proj_map.or(self.m2_studio.selected_map) {
                                 self.open_m2_map(map_id);
                             }
                         }
@@ -1162,18 +1197,26 @@ impl BallisticApp {
                         }
                     }
                 }
-                Ok(PickerRequest::SaveM2Plugin(Some(path))) => {
-                    match self.m2_studio.plugin_project.save_as(&path) {
-                        Ok(crc) => {
-                            self.error_banner = None;
-                            self.status_message =
-                                format!("Saved Myth II plugin (0x{crc:08x}) to {}", path.display());
-                        }
-                        Err(err) => {
-                            self.error_banner = Some(format!("Failed saving Myth II .tag: {err}"));
+                Ok(PickerRequest::SaveM2Plugin {
+                    path: Some(path),
+                    after,
+                }) => match self.m2_studio.plugin_project.save_as(&path) {
+                    Ok(crc) => {
+                        self.error_banner = None;
+                        self.status_message =
+                            format!("Saved Myth II plugin (0x{crc:08x}) to {}", path.display());
+                        if let Some(next) = after {
+                            if self.m2_studio.preset.dirty {
+                                self.trigger_save_m2_preset_with_after(ctx, Some(next));
+                            } else {
+                                self.execute_pending_action(next, ctx);
+                            }
                         }
                     }
-                }
+                    Err(err) => {
+                        self.error_banner = Some(format!("Failed saving Myth II .tag: {err}"));
+                    }
+                },
                 Ok(PickerRequest::OpenM2Preset(Some(path))) => {
                     let target_mesh = self.m2_studio.selected_map;
                     match crate::m2_studio::preset::M2PresetState::load_from_path(
@@ -1197,21 +1240,25 @@ impl BallisticApp {
                         }
                     }
                 }
-                Ok(PickerRequest::SaveM2Preset(Some(path))) => {
-                    match self.m2_studio.preset.save_to_path(&path) {
-                        Ok(report) => {
-                            let errs = report.error_count();
-                            let warns = report.warning_count();
-                            self.m2_studio.preset_report = Some(report);
-                            self.error_banner = None;
-                            self.status_message =
-                                format!("Exported preset to {} ({errs}E/{warns}W)", path.display());
-                        }
-                        Err(err) => {
-                            self.error_banner = Some(format!("Failed exporting preset: {err}"));
+                Ok(PickerRequest::SaveM2Preset {
+                    path: Some(path),
+                    after,
+                }) => match self.m2_studio.preset.save_to_path(&path) {
+                    Ok(report) => {
+                        let errs = report.error_count();
+                        let warns = report.warning_count();
+                        self.m2_studio.preset_report = Some(report);
+                        self.error_banner = None;
+                        self.status_message =
+                            format!("Exported preset to {} ({errs}E/{warns}W)", path.display());
+                        if let Some(next) = after {
+                            self.execute_pending_action(next, ctx);
                         }
                     }
-                }
+                    Err(err) => {
+                        self.error_banner = Some(format!("Failed exporting preset: {err}"));
+                    }
+                },
                 Ok(_) => {}
                 Err(mpsc::TryRecvError::Empty) => {
                     self.picker_rx = Some(rx);
@@ -1225,6 +1272,9 @@ impl BallisticApp {
                 Ok(outcome) => {
                     if let Some(temp) = running.temp_plugin {
                         let _ = std::fs::remove_file(temp);
+                    }
+                    if let Some(dir) = running.temp_dir {
+                        let _ = std::fs::remove_dir_all(dir);
                     }
                     if outcome.success {
                         self.status_message = "Mandrake exited cleanly".to_owned();
@@ -1252,6 +1302,9 @@ impl BallisticApp {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     if let Some(temp) = running.temp_plugin {
                         let _ = std::fs::remove_file(temp);
+                    }
+                    if let Some(dir) = running.temp_dir {
+                        let _ = std::fs::remove_dir_all(dir);
                     }
                 }
             }

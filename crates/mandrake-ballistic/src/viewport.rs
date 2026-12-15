@@ -959,7 +959,11 @@ impl MeshViewport {
         let camera_changed = cam_moved || self.last_rendered_camera != Some(cam_key);
         let options_changed = self.last_rendered_options != Some(self.options);
         let size_changed = self.target.as_ref().is_none_or(|t| t.size != (px_w, px_h));
-        if camera_changed || options_changed || size_changed {
+        let pending_wave_flush = self
+            .m2_scene
+            .as_ref()
+            .is_some_and(M2ViewportScene::has_pending_wave_repaint);
+        if camera_changed || options_changed || size_changed || pending_wave_flush {
             self.viewport_dirty = true;
         }
 
@@ -1073,7 +1077,14 @@ impl MeshViewport {
                 self.last_gpu_render = Some(submitted_at);
                 self.last_rendered_camera = Some(cam_key);
                 self.last_rendered_options = Some(self.options);
-                self.viewport_dirty = false;
+                let still_flushing_waves = self
+                    .m2_scene
+                    .as_ref()
+                    .is_some_and(M2ViewportScene::has_pending_wave_repaint);
+                self.viewport_dirty = still_flushing_waves;
+                if still_flushing_waves && water_repaint_after.is_none() {
+                    water_repaint_after = Some(MAX_GPU_RENDER_INTERVAL);
+                }
                 self.render_count += 1;
             }
         }

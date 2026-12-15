@@ -3,17 +3,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use egui::{Pos2, RawInput, Rect, Vec2};
+use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, Vec2};
 use mandrake_ballistic::app::BallisticApp;
 use mandrake_ballistic::camera::EditorCamera;
 use mandrake_ballistic::catalog::TagKey;
 use mandrake_ballistic::m2_studio::preset::apply_night_brightness;
-use mandrake_ballistic::m2_studio::tag_editor::M2TagEditorKind;
+use mandrake_ballistic::m2_studio::tag_editor::{
+    M2TagEditorKind, decode_fourcc_mac_roman, encode_fourcc_mac_roman, render_m2_tag_editor_ui,
+};
 use mandrake_ballistic::m2_studio::{
     M2Catalog, M2LintCategory, M2LintSeverity, M2PluginProject, M2PresetFogMode, M2PresetState,
     M2TagEditorSession, M2ViewportScene, PresetSeverity, build_m2_play_command, lint_m2_mesh,
-    validate_preset_toml_strict,
+    make_m2_entry_tag, stage_m2_preview_into_dir, validate_preset_toml_strict,
 };
+use mandrake_ballistic::m2_target::decode_m2_sprite_frame;
 use mandrake_ballistic::map_script::compile_map_actions;
 use mandrake_ballistic::overlays::ViewportDisplayOptions;
 use mandrake_ballistic::parse_cli;
@@ -1130,4 +1133,927 @@ fn ballistic_app_m2_studio_renders_light_dark_and_idle_repaints() {
         out.textures_delta.clear();
         assert!(!ctx.has_requested_repaint() || app.m2_studio().active_plugins.len() < 10_000);
     }
+}
+
+#[test]
+fn m2_monster_editor_preserves_adjacent_ai_combat_words_and_links_object_tag() {
+    let mut mons_raw = make_synthetic_mons_bytes();
+    mons_raw[0x58..0x5a].copy_from_slice(&0x1357i16.to_be_bytes());
+    mons_raw[0x5a..0x5c].copy_from_slice(&384i16.to_be_bytes());
+    mons_raw[0x5c..0x5e].copy_from_slice(&0x2468i16.to_be_bytes());
+    mons_raw[0x6c..0x6e].copy_from_slice(&0x1111i16.to_be_bytes());
+    mons_raw[0x6e..0x70].copy_from_slice(&2048i16.to_be_bytes());
+    mons_raw[0x70..0x72].copy_from_slice(&3072i16.to_be_bytes());
+    mons_raw[0x72..0x74].copy_from_slice(&0x2222i16.to_be_bytes());
+    mons_raw[0x74..0x76].copy_from_slice(&0x3333i16.to_be_bytes());
+    mons_raw[0x76..0x78].copy_from_slice(&0x1234i16.to_be_bytes());
+    mons_raw[0x78..0x7a].copy_from_slice(&5120i16.to_be_bytes());
+    mons_raw[0x7a..0x7c].copy_from_slice(&0x2345i16.to_be_bytes());
+    mons_raw[0x7c..0x7e].copy_from_slice(&512u16.to_be_bytes());
+    mons_raw[0x7e..0x80].copy_from_slice(&48i16.to_be_bytes());
+    mons_raw[0x156..0x158].copy_from_slice(&0i16.to_be_bytes());
+    mons_raw[0x15a..0x15e].copy_from_slice(&[0xff; 4]);
+
+    let mut sess = M2TagEditorSession::from_bytes(FourCC(*b"mons"), FourCC(*b"mn01"), &mons_raw)
+        .expect("parse mons")
+        .expect("mons session");
+    assert_eq!(sess.serialize_bytes().expect("unmodified mons"), mons_raw);
+
+    let M2TagEditorKind::Monster(m) = &mut sess.state else {
+        panic!("expected monster editor");
+    };
+    assert_eq!(m.pathfinding_radius, 384);
+    assert_eq!(m.alert_radius, 2048);
+    assert_eq!(m.engage_distance, 3072);
+    assert_eq!(m.vision, 5120);
+    assert_eq!(m.turn_rate, 512);
+    assert_eq!(m.speed, 48);
+    assert_eq!(m.attack_count, 0);
+    assert_eq!(m.object_tag, Some(FourCC(*b"ob01")));
+
+    m.pathfinding_radius = 420;
+    m.alert_radius = 2560;
+    m.engage_distance = 3584;
+    m.vision = 6144;
+    m.turn_rate = 640;
+    m.speed = 64;
+
+    let out = sess.serialize_bytes().expect("serialize edited mons");
+    assert_eq!(i16::from_be_bytes([out[0x5a], out[0x5b]]), 420);
+    assert_eq!(i16::from_be_bytes([out[0x6e], out[0x6f]]), 2560);
+    assert_eq!(i16::from_be_bytes([out[0x70], out[0x71]]), 3584);
+    assert_eq!(i16::from_be_bytes([out[0x78], out[0x79]]), 6144);
+    assert_eq!(u16::from_be_bytes([out[0x7c], out[0x7d]]), 640);
+    assert_eq!(i16::from_be_bytes([out[0x7e], out[0x7f]]), 64);
+
+    assert_eq!(&out[0x58..0x5a], &mons_raw[0x58..0x5a]);
+    assert_eq!(&out[0x5c..0x6e], &mons_raw[0x5c..0x6e]);
+    assert_eq!(&out[0x72..0x78], &mons_raw[0x72..0x78]);
+    assert_eq!(&out[0x7a..0x7c], &mons_raw[0x7a..0x7c]);
+    assert_eq!(&out[0x80..], &mons_raw[0x80..]);
+
+    let ctx = egui::Context::default();
+    let mut ui_outcome = None;
+    let mut ui_out = ctx.run_ui(RawInput::default(), |ui| {
+        ui_outcome = Some(render_m2_tag_editor_ui(ui, &mut sess, false));
+    });
+    ui_out.textures_delta.clear();
+    let outcome = ui_outcome.expect("rendered monster ui");
+    assert!(!outcome.dirty_now);
+    assert_eq!(outcome.open_tag, None);
+    let after_ui = sess.serialize_bytes().expect("after ui render");
+    assert_eq!(&after_ui[0x15a..0x15e], &[0xff; 4]);
+}
+
+#[test]
+fn m2_mesh_marker_roundtrip_preserves_velocity_height_and_writes_angles_to_type_data() {
+    let mut mesh_raw = make_synthetic_m2_mesh_bytes(Some(CLEAN_ACTION_SCRIPT));
+    let mkr_off =
+        MeshTag::HEADER_SIZE + u32::from_be_bytes(mesh_raw[56..60].try_into().unwrap()) as usize;
+
+    mesh_raw[mkr_off + 24..mkr_off + 28].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+    mesh_raw[mkr_off + 28..mkr_off + 32].copy_from_slice(&0x5566_7788u32.to_be_bytes());
+    mesh_raw[mkr_off + 32..mkr_off + 34].copy_from_slice(&128i16.to_be_bytes());
+    mesh_raw[mkr_off + 34..mkr_off + 36].copy_from_slice(&(-64i16).to_be_bytes());
+    for i in 36..64 {
+        mesh_raw[mkr_off + i] = (i as u8) ^ 0xa5;
+    }
+
+    let mut sess = M2TagEditorSession::from_bytes(FourCC(*b"mesh"), FourCC(*b"00tm"), &mesh_raw)
+        .expect("parse mesh")
+        .expect("mesh session");
+    assert_eq!(
+        sess.serialize_bytes().expect("unmodified marker roundtrip"),
+        mesh_raw
+    );
+
+    let M2TagEditorKind::Mesh(m) = &mut sess.state else {
+        panic!("expected mesh editor");
+    };
+    assert_eq!(m.markers[0].yaw, 128);
+    assert_eq!(m.markers[0].pitch, -64);
+
+    m.markers[0].yaw = 250;
+    m.markers[0].pitch = 45;
+
+    let edited = sess.serialize_bytes().expect("edited marker roundtrip");
+    assert_eq!(
+        &edited[mkr_off + 24..mkr_off + 28],
+        &0x1122_3344u32.to_be_bytes()
+    );
+    assert_eq!(
+        &edited[mkr_off + 28..mkr_off + 32],
+        &0x5566_7788u32.to_be_bytes()
+    );
+    assert_eq!(
+        i16::from_be_bytes([edited[mkr_off + 32], edited[mkr_off + 33]]),
+        250
+    );
+    assert_eq!(
+        i16::from_be_bytes([edited[mkr_off + 34], edited[mkr_off + 35]]),
+        45
+    );
+    assert_eq!(
+        &edited[mkr_off + 36..mkr_off + 64],
+        &mesh_raw[mkr_off + 36..mkr_off + 64]
+    );
+}
+
+#[test]
+fn m2_shortcuts_and_unsaved_guards_route_to_m2_studio_not_myth3_project() {
+    let tmp = TempDir::new("m2_shortcuts");
+    let _ = build_synthetic_m2_dir(tmp.path(), &[]);
+
+    let ctx = egui::Context::default();
+    BallisticApp::configure_style(&ctx);
+    let mut app = BallisticApp::new_with_wgpu(None, None, None);
+    app.set_config_dir(None);
+    app.set_myth2_dir(tmp.path().to_path_buf());
+    app.set_editor_game(EditorGame::Myth2);
+
+    assert!(!app.has_unsaved_m2_changes());
+    assert!(!app.project_mut().dirty);
+
+    let unit_key = TagKey::new(FourCC(*b"unit"), FourCC(*b"un01"));
+    app.copy_m2_tag_to_project(unit_key);
+    app.open_m2_tag_tab(unit_key);
+    assert!(app.has_unsaved_m2_changes());
+    assert!(!app.project_mut().dirty);
+
+    {
+        let sess = app
+            .m2_studio_mut()
+            .tag_editors
+            .get_mut(&unit_key)
+            .expect("unit editor");
+        let before = sess.state.clone();
+        if let M2TagEditorKind::Unit(u) = &mut sess.state {
+            u.monster_tag_id = FourCC(*b"mn77");
+        }
+        sess.commit(before);
+    }
+
+    let run_shortcut = |app: &mut BallisticApp, key: Key, modifiers: Modifiers| {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        input.events.push(Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+        let mut out = ctx.run_ui(input, |ui| {
+            app.render_root_ui(ui);
+        });
+        out.textures_delta.clear();
+    };
+
+    run_shortcut(&mut app, Key::Z, Modifiers::COMMAND);
+    {
+        let M2TagEditorKind::Unit(u) = &app.m2_studio().tag_editors[&unit_key].state else {
+            panic!("unit state");
+        };
+        assert_eq!(u.monster_tag_id, FourCC(*b"mn01"));
+    }
+
+    run_shortcut(&mut app, Key::Y, Modifiers::COMMAND);
+    {
+        let M2TagEditorKind::Unit(u) = &app.m2_studio().tag_editors[&unit_key].state else {
+            panic!("unit state");
+        };
+        assert_eq!(u.monster_tag_id, FourCC(*b"mn77"));
+    }
+
+    run_shortcut(&mut app, Key::F, Modifiers::COMMAND);
+    assert!(!app.is_unsaved_changes_modal_open());
+
+    app.request_close_m2_tag_tab(unit_key);
+    assert!(app.is_unsaved_changes_modal_open());
+    assert!(app.m2_studio().open_tabs.iter().any(|t| t.key == unit_key));
+
+    let mut esc_app = BallisticApp::new_with_wgpu(None, None, None);
+    esc_app.set_config_dir(None);
+    esc_app.set_myth2_dir(tmp.path().to_path_buf());
+    esc_app.set_editor_game(EditorGame::Myth2);
+    esc_app.m2_studio_mut().preset.dirty = true;
+    assert!(esc_app.has_unsaved_m2_changes());
+    assert!(!esc_app.project_mut().dirty);
+    run_shortcut(&mut esc_app, Key::Q, Modifiers::COMMAND);
+    assert!(esc_app.is_unsaved_changes_modal_open());
+}
+
+#[test]
+fn m2_plugin_project_preserves_monolith_header_mac_roman_checksum_and_entry_tags() {
+    let tmp = TempDir::new("m2_monolith_header");
+    let addon_path = tmp.path().join("chimera_addon.tag");
+
+    let mesh_tag = make_mesh_monolith_tag(
+        *b"00tm",
+        "Valley",
+        make_synthetic_m2_mesh_bytes(Some(CLEAN_ACTION_SCRIPT)),
+    );
+    let stli_same_id = make_monolith_tag(*b"stli", *b"00tm", "Map Strings", b"Hello\0".to_vec());
+    let entry = make_m2_entry_tag(FourCC(*b"00tm"), "Valley", "01 Valley of Mist", 1);
+
+    let mut name_buf = [0u8; 32];
+    let mac_name = mandrake_common::mac_roman::encode("Chim\u{00e9}ra");
+    name_buf[..mac_name.len()].copy_from_slice(&mac_name);
+
+    let mut desc_buf = [0u8; 64];
+    let mac_desc = mandrake_common::mac_roman::encode("Addon \u{00e9}dition");
+    desc_buf[..mac_desc.len()].copy_from_slice(&mac_desc);
+
+    let orig_hdr = SBMonoHeader {
+        r#type: 2,
+        version: 0xffff,
+        name: name_buf,
+        description: desc_buf,
+        entry_tag_count: 1,
+        tag_list_count: 2,
+        checksum: [0; 4],
+        flags: 0x0018,
+        size: 0,
+        header_checksum: [0; 4],
+        padding: [0x12, 0x34, 0x56, 0x78],
+        signature: SBMonoHeader::SIG_MTH2,
+    };
+    let raw_in = write_monolith(
+        &orig_hdr,
+        std::slice::from_ref(&entry),
+        &[mesh_tag, stli_same_id],
+    )
+    .expect("write synthetic addon");
+    fs::write(&addon_path, &raw_in).expect("write addon file");
+
+    let mut proj = M2PluginProject::open_file(&addon_path).expect("open addon project");
+    assert_eq!(proj.name, "Chim\u{00e9}ra");
+    assert_eq!(proj.description, "Addon \u{00e9}dition");
+    assert_eq!(proj.entry_tags.len(), 1);
+
+    assert!(proj.remove_tag(TagKey::new(FourCC(*b"stli"), FourCC(*b"00tm"))));
+    assert_eq!(
+        proj.entry_tags.len(),
+        1,
+        "removing non-mesh tag sharing FourCC must not strip mesh SBEntryTag"
+    );
+
+    let out_path = tmp.path().join("resaved_addon.tag");
+    let crc = proj.save_as(&out_path).expect("save addon");
+    assert_ne!(crc, 0);
+    assert_ne!(crc, u32::MAX);
+
+    let expected_hdr_crc = |hdr: &SBMonoHeader| {
+        let mut seed = hdr.clone();
+        seed.header_checksum = [0; 4];
+        let mut buf = Vec::with_capacity(SBMonoHeader::SIZE);
+        seed.write(&mut buf).expect("write header seed");
+        mandrake_tag::myth_crc32(&buf).to_be_bytes()
+    };
+
+    let saved_bytes = fs::read(&out_path).expect("read saved bytes");
+    let mut cursor = std::io::Cursor::new(&saved_bytes[..SBMonoHeader::SIZE]);
+    let saved_hdr = SBMonoHeader::read(&mut cursor).expect("read saved SBMonoHeader");
+    assert_eq!(saved_hdr.r#type, 2);
+    assert_eq!(saved_hdr.version, 0xffff);
+    assert_eq!(saved_hdr.flags, 0x0018);
+    assert_eq!(saved_hdr.padding, [0x12, 0x34, 0x56, 0x78]);
+    assert_eq!(saved_hdr.signature, SBMonoHeader::SIG_MTH2);
+    assert_eq!(saved_hdr.name_as_str(), "Chim\u{00e9}ra");
+    assert_eq!(saved_hdr.description_as_str(), "Addon \u{00e9}dition");
+    assert_eq!(saved_hdr.size as usize, saved_bytes.len());
+    assert_eq!(saved_hdr.header_checksum, expected_hdr_crc(&saved_hdr));
+
+    assert!(proj.remove_tag(TagKey::new(FourCC(*b"mesh"), FourCC(*b"00tm"))));
+    assert!(proj.entry_tags.is_empty());
+    let (empty_bytes, empty_crc) = proj.serialize_bytes().expect("serialize empty project");
+    assert_eq!(empty_crc, 0);
+    let mut empty_cur = std::io::Cursor::new(&empty_bytes[..SBMonoHeader::SIZE]);
+    let empty_hdr = SBMonoHeader::read(&mut empty_cur).expect("read empty header");
+    assert_eq!(u32::from_be_bytes(empty_hdr.checksum), 0);
+    assert_eq!(empty_hdr.size as usize, empty_bytes.len());
+    assert_eq!(empty_hdr.header_checksum, expected_hdr_crc(&empty_hdr));
+}
+
+#[test]
+fn preset_toml_case_sensitivity_quoting_format_preserving_water_and_fog_override() {
+    let mut mixed = M2PresetState::new_for_map(FourCC(*b"Cr01"), "Case Plugin");
+    mixed.lighting_enabled = true;
+    mixed.water_enabled = true;
+    let mixed_toml = mixed.to_preset_toml();
+    assert!(mixed_toml.contains("[lighting.map.cr01]"), "{mixed_toml}");
+    assert!(mixed_toml.contains("[fog.map.Cr01]"), "{mixed_toml}");
+    assert!(mixed_toml.contains("[water.map.Cr01]"), "{mixed_toml}");
+    assert!(validate_preset_toml_strict(&mixed_toml, "mixed.preset.toml").is_valid_strict());
+
+    let mut spaced = M2PresetState::new_for_map(FourCC(*b"M 01"), "Space Plugin");
+    spaced.lighting_enabled = true;
+    spaced.water_enabled = true;
+    let spaced_toml = spaced.to_preset_toml();
+    assert!(
+        spaced_toml.contains("[lighting.map.\"m 01\"]"),
+        "{spaced_toml}"
+    );
+    assert!(spaced_toml.contains("[fog.map.\"M 01\"]"), "{spaced_toml}");
+    assert!(
+        spaced_toml.contains("[water.map.\"M 01\"]"),
+        "{spaced_toml}"
+    );
+    assert!(validate_preset_toml_strict(&spaced_toml, "spaced.preset.toml").is_valid_strict());
+
+    let hand_sidecar = r#"# Hand-authored preset header comment
+schema_version = 1
+plugin = "Case Plugin"
+
+[meta]
+author = "Curator" # preserve inline meta comment
+notes = "Custom water and light intensity"
+
+[fog.default]
+opacity = 0.22
+
+[lighting.map.cr01]
+darkness = 0.0
+light_intensity = 1.35
+
+[water.map.Cr01]
+physical = true
+color_mode = "color"
+water_color = [0.10, 0.30, 0.40]
+color_scale = 1.15
+color_radius = 4.5
+pure_absorption = [0.32, 0.08, 0.02]
+dissolved_absorption = [0.18, 0.09, 0.03]
+turbidity = 0.42 # murky bog comment
+turbidity_absorption = 0.12
+backscatter_ratio = 0.05
+scatter_tint = true
+shore_fade = 0.65
+surface_fade = 0.35
+wave_depth = 1.25
+normal_strength = 0.95
+swell = 0.45
+specular = 1.10
+shininess = 96.0
+sheen_tint = 0.25
+light_direction = [0.40, 0.70, -0.59]
+light_fallback = [22.5, -110.0]
+light_fit_min_r2 = 0.35
+meters_per_cell = 2.75
+refraction = true
+refraction_strength = 0.60
+ripples = true
+ripple_strength = 0.80
+ripple_damping = 0.96
+wind_ripples = true
+ripple_wind_scale = 1.20
+ripple_calm = 0.15
+ripple_min_wavelength = 0.08
+ripple_max_wavelength = 18.0
+gusts = true
+gust_scale = 14.0
+gust_strength = 0.55
+gust_speed = 0.90
+shelter = true
+river_bed = true
+bed_blur = 0.30
+reflection_strength = 0.85
+reflection_distortion = 0.40
+reflection_blur = 0.25
+glint_sparkle = 0.75
+glint_facet = 0.008
+glint_lifetime = 0.45
+glint_size = 1.20
+shore_swash = 0.65
+min_depth = 0.04
+wet_sand = true
+wet_height = 0.35
+wet_darken = 0.45
+wet_specular = 0.70
+wet_distance = 1.80
+"#;
+    let (mut loaded, rep) =
+        M2PresetState::from_preset_toml(hand_sidecar, "hand.preset.toml", Some(FourCC(*b"Cr01")))
+            .expect("parse hand sidecar");
+    assert!(rep.is_valid_strict(), "{:?}", rep.diagnostics);
+    assert!(!loaded.has_fog_override);
+    assert!(loaded.preserve_zero_darkness);
+    assert!(loaded.has_light_intensity_override);
+    assert_eq!(loaded.water.light_fallback, Some((22.5, -110.0)));
+
+    loaded.water.specular = 1.45;
+    let roundtripped = loaded.to_preset_toml();
+    assert!(
+        roundtripped.starts_with("# Hand-authored preset header comment\n"),
+        "{roundtripped}"
+    );
+    assert!(
+        roundtripped.contains("# preserve inline meta comment"),
+        "{roundtripped}"
+    );
+    assert!(
+        roundtripped.contains("# murky bog comment"),
+        "{roundtripped}"
+    );
+    assert!(
+        !roundtripped.contains("[fog.map."),
+        "fog-free map must not gain spurious [fog.map] override:\n{roundtripped}"
+    );
+    assert!(roundtripped.contains("darkness = 0.0000"), "{roundtripped}");
+    assert!(
+        roundtripped.contains("light_intensity = 1.3500"),
+        "{roundtripped}"
+    );
+    assert!(
+        roundtripped.contains("light_fallback = [22.500, -110.000]"),
+        "{roundtripped}"
+    );
+    assert!(
+        roundtripped.contains("meters_per_cell = 2.750"),
+        "{roundtripped}"
+    );
+    assert!(
+        roundtripped.contains("wet_distance = 1.800"),
+        "{roundtripped}"
+    );
+    assert!(
+        roundtripped.contains("glint_facet = 0.0080"),
+        "{roundtripped}"
+    );
+    let rt_rep = validate_preset_toml_strict(&roundtripped, "hand.preset.toml");
+    assert!(
+        rt_rep.is_valid_strict(),
+        "diags={:?}\n{roundtripped}",
+        rt_rep.diagnostics
+    );
+}
+
+#[test]
+fn m2_linter_supports_high_unsigned_loathing_marker_ids_and_rejects_zero() {
+    let tmp = TempDir::new("linter_u16_ids");
+    let cat = build_synthetic_m2_dir(tmp.path(), &[]);
+    let proj = M2PluginProject::new_empty();
+
+    let high_id_u16: u16 = 40_000;
+    let high_id_i16: i16 = high_id_u16 as i16;
+    let script_valid_high = format!(
+        r#"
+action 1 'move' {{
+    deactivates: on_execution
+    string 'name' = "High Subject\0"
+    monster 'subj' = [{high_id_i16}]
+}}
+"#
+    );
+    let mut raw_valid = make_synthetic_m2_mesh_bytes(Some(&script_valid_high));
+    let mkr_off =
+        MeshTag::HEADER_SIZE + u32::from_be_bytes(raw_valid[56..60].try_into().unwrap()) as usize;
+    raw_valid[mkr_off + 8..mkr_off + 10].copy_from_slice(&high_id_i16.to_be_bytes());
+    let parsed_valid = MeshTag::from_bytes(&raw_valid).expect("parse high-id mesh");
+    let rep_valid = lint_m2_mesh(&parsed_valid, &raw_valid, &cat, &proj);
+    assert!(
+        !rep_valid
+            .issues
+            .iter()
+            .any(|i| i.code == "M2_MA_MISSING_SUBJECT"),
+        "Loathing marker ID 40000 should match subj: {:?}",
+        rep_valid.issues
+    );
+
+    let missing_high_i16: i16 = 40_001u16 as i16;
+    let script_missing = format!(
+        r#"
+action 1 'move' {{
+    deactivates: on_execution
+    string 'name' = "Zero And Missing High\0"
+    monster 'subj' = [0, {missing_high_i16}]
+}}
+"#
+    );
+    let mut raw_missing = make_synthetic_m2_mesh_bytes(Some(&script_missing));
+    let mkr_off2 =
+        MeshTag::HEADER_SIZE + u32::from_be_bytes(raw_missing[56..60].try_into().unwrap()) as usize;
+    raw_missing[mkr_off2 + 8..mkr_off2 + 10].copy_from_slice(&0i16.to_be_bytes());
+    let parsed_missing = MeshTag::from_bytes(&raw_missing).expect("parse zero-id mesh");
+    let rep_missing = lint_m2_mesh(&parsed_missing, &raw_missing, &cat, &proj);
+    let subj_msgs: Vec<&str> = rep_missing
+        .issues
+        .iter()
+        .filter(|i| i.code == "M2_MA_MISSING_SUBJECT")
+        .map(|i| i.message.as_str())
+        .collect();
+    assert_eq!(subj_msgs.len(), 2, "{subj_msgs:?}");
+    assert!(subj_msgs.iter().any(|m| m.contains("subject id 0")));
+    assert!(subj_msgs.iter().any(|m| m.contains("subject id 40001")));
+}
+
+#[test]
+fn stage_m2_preview_preserves_user_mandrake_toml_and_passes_light_intensity() {
+    let tmp = TempDir::new("preview_stage");
+    let user_cfg = tmp.path().join("user_cfg");
+    fs::create_dir_all(user_cfg.join("presets")).expect("create user presets");
+    let user_toml = r#"# User Mandrake Configuration
+[controls]
+camera_orbit_speed = 1.35
+
+[sound]
+master_volume = 0.75
+
+[display]
+fps_cap = 240
+water_maps = ["01tf"]
+"#;
+    fs::write(user_cfg.join("mandrake.toml"), user_toml).expect("write user mandrake.toml");
+    fs::write(
+        user_cfg.join("presets").join("existing.preset.toml"),
+        "schema_version = 1\nplugin = \"Existing\"\n\n[meta]\nauthor = \"User\"\n",
+    )
+    .expect("write existing sidecar");
+
+    let mut preset = M2PresetState::new_for_map(FourCC(*b"Cr01"), "Preview Mod");
+    preset.lighting_enabled = false;
+    preset.dynamic_point_lights = true;
+    preset.light_intensity = 1.45;
+    preset.water_enabled = true;
+    preset.ao_quality = AoQuality::High;
+    preset.ao_radius = 1.4;
+    preset.ao_strength = 0.9;
+    preset.night_brightness = 20;
+
+    let cmd = build_m2_play_command(
+        Path::new("mandrake"),
+        Path::new("myth2_data"),
+        FourCC(*b"Cr01"),
+        &["PreviewMod.tag".to_owned()],
+        &preset,
+    );
+    let cmd_str = cmd.display_command();
+    assert!(cmd_str.contains("--lighting on"), "{cmd_str}");
+    assert!(
+        cmd_str.contains("--lighting-light-intensity 1.4500"),
+        "dynamic_point_lights without custom ambient must still pass --lighting-light-intensity: {cmd_str}"
+    );
+
+    let stage_dir = tmp.path().join("staged");
+    let staged = stage_m2_preview_into_dir(
+        &stage_dir,
+        Some(&user_cfg),
+        &preset,
+        &["PreviewMod.tag".to_owned()],
+    )
+    .expect("stage preview config");
+
+    let staged_conf = fs::read_to_string(&staged.conf_path).expect("read staged mandrake.toml");
+    assert!(
+        staged_conf.contains("camera_orbit_speed = 1.35"),
+        "{staged_conf}"
+    );
+    assert!(
+        staged_conf.contains("master_volume = 0.75"),
+        "{staged_conf}"
+    );
+    assert!(staged_conf.contains("fps_cap = 240"), "{staged_conf}");
+    assert!(staged_conf.contains("ao = \"high\""), "{staged_conf}");
+    assert!(staged_conf.contains("ao_radius = 1.400"), "{staged_conf}");
+    assert!(staged_conf.contains("ao_strength = 0.900"), "{staged_conf}");
+    assert!(
+        staged_conf.contains("night_brightness = 20"),
+        "{staged_conf}"
+    );
+    assert!(
+        staged_conf.contains("water_maps = [\"01tf\", \"Cr01\"]"),
+        "{staged_conf}"
+    );
+    assert!(
+        stage_dir
+            .join("presets")
+            .join("existing.preset.toml")
+            .is_file()
+    );
+
+    let sidecar_text = fs::read_to_string(&staged.sidecar_path).expect("read preview sidecar");
+    let sidecar_rep = validate_preset_toml_strict(&sidecar_text, "_ballistic_preview.preset.toml");
+    assert!(
+        sidecar_rep.is_valid_strict(),
+        "{:?}\n{sidecar_text}",
+        sidecar_rep.diagnostics
+    );
+}
+
+#[test]
+fn mac_roman_fourcc_refs_roundtrip_across_tag_editors_and_linter() {
+    let mac_id = FourCC([b'g', b'h', 0xbf, b'l']);
+    let decoded = decode_fourcc_mac_roman(mac_id);
+    assert_eq!(decoded.chars().count(), 4);
+    assert_eq!(encode_fourcc_mac_roman(&decoded), Some(mac_id));
+
+    let mut mons_raw = make_synthetic_mons_bytes();
+    mons_raw[0x84..0x88].copy_from_slice(&mac_id.0);
+    let mons_sess = M2TagEditorSession::from_bytes(FourCC(*b"mons"), FourCC(*b"mn01"), &mons_raw)
+        .expect("parse mons")
+        .expect("mons session");
+    if let M2TagEditorKind::Monster(m) = &mons_sess.state {
+        assert_eq!(m.object_tag, Some(mac_id));
+    } else {
+        panic!("expected monster");
+    }
+    assert_eq!(
+        &mons_sess.serialize_bytes().expect("serialize mons")[0x84..0x88],
+        &mac_id.0
+    );
+
+    let mut proj_raw = make_synthetic_proj_bytes();
+    proj_raw[0x10..0x14].copy_from_slice(&mac_id.0);
+    let proj_sess = M2TagEditorSession::from_bytes(FourCC(*b"proj"), FourCC(*b"pr01"), &proj_raw)
+        .expect("parse proj")
+        .expect("proj session");
+    if let M2TagEditorKind::Projectile(p) = &proj_sess.state {
+        assert_eq!(p.detonation_group, Some(mac_id));
+    } else {
+        panic!("expected proj");
+    }
+    assert_eq!(
+        &proj_sess.serialize_bytes().expect("serialize proj")[0x10..0x14],
+        &mac_id.0
+    );
+
+    let mut scen_raw = make_synthetic_scen_bytes();
+    scen_raw[28..32].copy_from_slice(&mac_id.0);
+    let scen_sess = M2TagEditorSession::from_bytes(FourCC(*b"scen"), FourCC(*b"sc01"), &scen_raw)
+        .expect("parse scen")
+        .expect("scen session");
+    if let M2TagEditorKind::Scenery(sc) = &scen_sess.state {
+        assert_eq!(sc.projectile_tag, Some(mac_id));
+    } else {
+        panic!("expected scen");
+    }
+    assert_eq!(
+        &scen_sess.serialize_bytes().expect("serialize scen")[28..32],
+        &mac_id.0
+    );
+
+    let tmp = TempDir::new("mac_roman_lint");
+    let cat = build_synthetic_m2_dir(tmp.path(), &[]);
+    let mut proj = M2PluginProject::new_empty();
+    let mac_unit = make_monolith_tag(
+        *b"unit",
+        mac_id.0,
+        "MacRoman Unit",
+        make_synthetic_unit_bytes(),
+    );
+    proj.upsert_tag(mac_unit.header, mac_unit.data);
+
+    let mut mesh_raw = make_synthetic_m2_mesh_bytes(Some(CLEAN_ACTION_SCRIPT));
+    let pal_off =
+        MeshTag::HEADER_SIZE + u32::from_be_bytes(mesh_raw[40..44].try_into().unwrap()) as usize;
+    mesh_raw[pal_off + 4..pal_off + 8].copy_from_slice(&mac_id.0);
+    mesh_raw[144..148].copy_from_slice(&mac_id.0);
+
+    let mesh_sess = M2TagEditorSession::from_bytes(FourCC(*b"mesh"), FourCC(*b"00tm"), &mesh_raw)
+        .expect("parse mesh")
+        .expect("mesh session");
+    if let M2TagEditorKind::Mesh(m) = &mesh_sess.state {
+        assert_eq!(m.postgame_tag, Some(mac_id));
+    } else {
+        panic!("expected mesh");
+    }
+    assert_eq!(
+        mesh_sess.serialize_bytes().expect("serialize mesh"),
+        mesh_raw
+    );
+
+    let parsed_mesh = MeshTag::from_bytes(&mesh_raw).expect("parse mesh tag");
+    let lint = lint_m2_mesh(&parsed_mesh, &mesh_raw, &cat, &proj);
+    assert!(
+        !lint
+            .issues
+            .iter()
+            .any(|i| i.code == "M2_MISSING_PALETTE_TAG"),
+        "MacRoman unit present in active plugin must resolve cleanly: {:?}",
+        lint.issues
+    );
+}
+
+#[test]
+fn selected_marker_syncs_with_mesh_editor_and_viewport_resolves_merged_map_title() {
+    let tmp = TempDir::new("marker_sync_title");
+    let _ = build_synthetic_m2_dir(tmp.path(), &[]);
+
+    let mut app = BallisticApp::new_with_wgpu(None, None, None);
+    app.set_config_dir(None);
+    app.set_myth2_dir(tmp.path().to_path_buf());
+    app.set_editor_game(EditorGame::Myth2);
+
+    let custom_id = FourCC(*b"m900");
+    let mesh_tag = make_mesh_monolith_tag(
+        custom_id.0,
+        "Internal Name",
+        make_synthetic_m2_mesh_bytes(Some(CLEAN_ACTION_SCRIPT)),
+    );
+    app.m2_studio_mut()
+        .plugin_project
+        .upsert_tag(mesh_tag.header, mesh_tag.data);
+    app.m2_studio_mut().plugin_project.entry_tags = vec![make_m2_entry_tag(
+        custom_id,
+        "Internal Name",
+        "Custom Merged Title",
+        1,
+    )];
+
+    app.open_m2_map(custom_id);
+    assert_eq!(app.resolved_m2_map_title(custom_id), "Custom Merged Title");
+
+    app.select_m2_marker(Some(1));
+    assert_eq!(app.m2_studio().selected_marker, Some(1));
+
+    let mesh_key = TagKey::new(FourCC(*b"mesh"), custom_id);
+    app.open_m2_tag_tab(mesh_key);
+    assert_eq!(
+        app.m2_studio().tag_editors[&mesh_key].selected_marker,
+        Some(1)
+    );
+
+    app.select_m2_marker(Some(2));
+    assert_eq!(
+        app.m2_studio().tag_editors[&mesh_key].selected_marker,
+        Some(2)
+    );
+}
+
+#[test]
+fn scene_only_treats_type_projectile_markers_as_flaming_projectiles_and_flushes_static_water() {
+    let Some((device, queue)) = headless_device_queue() else {
+        return;
+    };
+    let tmp = TempDir::new("proj_marker_water_flush");
+    let cat = build_synthetic_m2_dir(tmp.path(), &[]);
+    let mut proj = M2PluginProject::new_empty();
+
+    let mut fire_proj = make_synthetic_proj_bytes();
+    fire_proj[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    let fire_tag = make_monolith_tag(*b"proj", *b"fl01", "Flaming Proj", fire_proj);
+    proj.upsert_tag(fire_tag.header, fire_tag.data);
+
+    let make_mesh_with_marker_type = |mtype: i16| {
+        let mut raw = make_synthetic_m2_mesh_bytes(Some(CLEAN_ACTION_SCRIPT));
+        let pal_off =
+            MeshTag::HEADER_SIZE + u32::from_be_bytes(raw[40..44].try_into().unwrap()) as usize;
+        raw[pal_off..pal_off + 2].copy_from_slice(&mtype.to_be_bytes());
+        raw[pal_off + 4..pal_off + 8].copy_from_slice(b"fl01");
+        let mkr_off =
+            MeshTag::HEADER_SIZE + u32::from_be_bytes(raw[56..60].try_into().unwrap()) as usize;
+        raw[mkr_off + 4..mkr_off + 6].copy_from_slice(&mtype.to_be_bytes());
+        raw[mkr_off + 6..mkr_off + 8].copy_from_slice(&0i16.to_be_bytes());
+        raw
+    };
+
+    let sound_mesh = make_mesh_monolith_tag(
+        *b"sndm",
+        "Sound Marker Map",
+        make_mesh_with_marker_type(MarkerPaletteEntry::TYPE_SOUND),
+    );
+    let proj_mesh = make_mesh_monolith_tag(
+        *b"prjm",
+        "Projectile Marker Map",
+        make_mesh_with_marker_type(MarkerPaletteEntry::TYPE_PROJECTILE),
+    );
+    proj.upsert_tag(sound_mesh.header, sound_mesh.data);
+    proj.upsert_tag(proj_mesh.header, proj_mesh.data);
+
+    let mut preset = M2PresetState::new_for_map(FourCC(*b"sndm"), "Test");
+    let sound_scene = M2ViewportScene::build(
+        &device,
+        &queue,
+        Some(&cat),
+        &proj,
+        FourCC(*b"sndm"),
+        &preset,
+    )
+    .expect("build sound marker scene");
+    assert_eq!(
+        sound_scene.stats().local_lights,
+        0,
+        "non-projectile marker sharing FourCC with flaming proj must not spawn point light"
+    );
+
+    preset.mesh_id = FourCC(*b"prjm");
+    preset.water_enabled = true;
+    preset.water.physical = true;
+    preset.water.wind_ripples = true;
+    let mut proj_scene = M2ViewportScene::build(
+        &device,
+        &queue,
+        Some(&cat),
+        &proj,
+        FourCC(*b"prjm"),
+        &preset,
+    )
+    .expect("build projectile marker scene");
+    assert_eq!(proj_scene.stats().local_lights, 1);
+    assert!(proj_scene.has_pending_wave_repaint());
+
+    let (w, h) = (160u32, 120u32);
+    let target = OffscreenTarget::new(&device, w, h);
+    let cam = EditorCamera::for_mesh(proj_scene.mesh());
+    let static_opts = ViewportDisplayOptions {
+        animate_water: false,
+        ..Default::default()
+    };
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    proj_scene.render_frame(
+        &device,
+        &queue,
+        &mut encoder,
+        &target.color_srgb,
+        &target.color_unorm,
+        &target.depth,
+        (w, h),
+        &cam,
+        &static_opts,
+        0.0,
+    );
+    queue.submit([encoder.finish()]);
+    assert!(!proj_scene.has_pending_wave_repaint());
+    let px = target
+        .readback_rgba(&device, &queue)
+        .expect("readback static water");
+    assert_eq!(px.len(), (w * h * 4) as usize);
+}
+
+#[test]
+fn strict_preset_validator_checks_projectile_lighting_tfl_sections_and_non_finite_floats() {
+    let valid_full = r#"schema_version = 1
+plugin = "Cross-Game Pack"
+
+[meta]
+author = "Author"
+
+[lighting.tfl.map."01tf"]
+darkness = 0.45
+ambient_color = [0.4, 0.5, 0.7]
+
+[fog.tfl.map."01tf"]
+opacity = 0.35
+
+[water.tfl.map."01tf"]
+physical = true
+turbidity = 0.5
+
+[projectile_lighting.proj.arrw]
+enabled = true
+color = [1.0, 0.65, 0.25]
+radius = 4.5
+intensity = 1.2
+flicker = 0.15
+glow = "fire"
+spark_style = "fire"
+
+[projectile_lighting.tfl.ligh.lt01]
+intensity = 0.9
+"#;
+    let ok_rep = validate_preset_toml_strict(valid_full, "full.preset.toml");
+    assert!(ok_rep.is_valid_strict(), "{:?}", ok_rep.diagnostics);
+
+    for (label, bad_src) in [
+        (
+            "bad_proj_id",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[projectile_lighting.proj.toolong]\nenabled = true\n",
+        ),
+        (
+            "bad_proj_field",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[projectile_lighting.proj.arrw]\nbogus_key = 1\n",
+        ),
+        (
+            "bad_tfl_subkey",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[lighting.tfl.bogus]\ndarkness = 0.5\n",
+        ),
+        (
+            "nan_darkness",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[lighting.default]\ndarkness = nan\n",
+        ),
+        (
+            "inf_water",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water.default]\nturbidity = inf\n",
+        ),
+        (
+            "nan_light_fallback",
+            "schema_version = 1\nplugin = \"P\"\n[meta]\nauthor = \"A\"\n[water.default]\nlight_fallback = [nan, 0.0]\n",
+        ),
+    ] {
+        let rep = validate_preset_toml_strict(bad_src, label);
+        assert!(
+            !rep.is_valid_strict(),
+            "case `{label}` should fail strict preset validation: {:?}",
+            rep.diagnostics
+        );
+    }
+
+    let coll = CollectionTag::from_bytes(&make_synthetic_sprite_dot256([200, 90, 40]))
+        .expect("parse synthetic sprite collection");
+    let decoded = decode_m2_sprite_frame(&coll, 0, 256).expect("decode shared sprite frame");
+    assert_eq!(decoded.width, 16);
+    assert_eq!(decoded.height, 16);
+    assert_eq!(decoded.rgba.len(), 16 * 16 * 4);
 }

@@ -5,9 +5,7 @@ use anyhow::{Context, Result, anyhow};
 use mandrake_common::FourCC;
 use mandrake_common::desktop::write_replacing;
 use mandrake_tag::archive_writer::{MonolithTag, write_monolith};
-use mandrake_tag::header::{
-    SBEntryTag, SBMonoHeader, SBTagHeader, decode_c_string, encode_c_string,
-};
+use mandrake_tag::header::{SBEntryTag, SBMonoHeader, SBTagHeader, decode_c_string};
 use mandrake_tag::plugin_catalog::{Myth2PluginInfo, Myth2PluginKind, scan_myth2_plugins};
 use mandrake_tag::tag_files::{TYPE_PATCH, TYPE_PLUGIN, engine_tag_files, plugin_name};
 use mandrake_tag::{MeshTag, TagArchive, myth_crc32};
@@ -226,14 +224,14 @@ impl M2Catalog {
         self.entries.sort_by(|a, b| {
             a.key
                 .group
-                .as_str()
-                .cmp(b.key.group.as_str())
+                .0
+                .cmp(&b.key.group.0)
                 .then_with(|| {
                     a.name
                         .to_ascii_lowercase()
                         .cmp(&b.name.to_ascii_lowercase())
                 })
-                .then_with(|| a.key.id.as_str().cmp(b.key.id.as_str()))
+                .then_with(|| a.key.id.0.cmp(&b.key.id.0))
         });
         for (idx, entry) in self.entries.iter().enumerate() {
             self.index_by_key.insert(entry.key, idx);
@@ -262,7 +260,7 @@ impl M2Catalog {
             a.display_name
                 .to_ascii_lowercase()
                 .cmp(&b.display_name.to_ascii_lowercase())
-                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+                .then_with(|| a.id.0.cmp(&b.id.0))
         });
         self.maps = maps;
     }
@@ -407,10 +405,10 @@ impl M2Catalog {
             .collect();
         out.sort_by(|a, b| {
             a.0.group
-                .as_str()
-                .cmp(b.0.group.as_str())
+                .0
+                .cmp(&b.0.group.0)
                 .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
-                .then_with(|| a.0.id.as_str().cmp(b.0.id.as_str()))
+                .then_with(|| a.0.id.0.cmp(&b.0.id.0))
         });
         out
     }
@@ -445,7 +443,7 @@ impl M2Catalog {
                 M2MapEntry {
                     id,
                     display_name: if disp.is_empty() {
-                        id.as_str().to_owned()
+                        mandrake_common::mac_roman::decode(&id.0)
                     } else {
                         disp
                     },
@@ -464,7 +462,7 @@ impl M2Catalog {
                         .to_ascii_lowercase()
                         .cmp(&b.display_name.to_ascii_lowercase())
                 })
-                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+                .then_with(|| a.id.0.cmp(&b.id.0))
         });
         out
     }
@@ -524,6 +522,11 @@ impl M2Catalog {
 pub struct M2PluginProject {
     pub name: String,
     pub description: String,
+    pub header_type: i16,
+    pub header_version: u16,
+    pub header_flags: u32,
+    pub header_padding: [u8; 4],
+    pub header_signature: FourCC,
     pub path: Option<PathBuf>,
     pub dirty: bool,
     pub tags: Vec<MonolithTag>,
@@ -542,6 +545,11 @@ impl M2PluginProject {
         Self {
             name: "Untitled Myth II Plugin".to_owned(),
             description: "Created with Mandrake Ballistic".to_owned(),
+            header_type: TYPE_PLUGIN,
+            header_version: 0,
+            header_flags: 1,
+            header_padding: [0; 4],
+            header_signature: SBMonoHeader::SIG_MTH2,
             path: None,
             dirty: false,
             tags: Vec::new(),
@@ -565,9 +573,21 @@ impl M2PluginProject {
                 data,
             });
         }
+        let header_signature = if header.signature == SBMonoHeader::SIG_MTH2
+            || header.signature == SBMonoHeader::SIG_DNG2
+        {
+            header.signature
+        } else {
+            SBMonoHeader::SIG_MTH2
+        };
         Ok(Self {
             name: header.name_as_str().into_owned(),
             description: header.description_as_str().into_owned(),
+            header_type: header.r#type,
+            header_version: header.version,
+            header_flags: header.flags,
+            header_padding: header.padding,
+            header_signature,
             path: None,
             dirty: false,
             tags,
@@ -582,6 +602,26 @@ impl M2PluginProject {
         let mut proj = Self::from_bytes(bytes)?;
         proj.path = Some(path.to_path_buf());
         Ok(proj)
+    }
+
+    pub fn map_title_for(&self, mesh_id: FourCC) -> Option<String> {
+        if let Some(entry) = self.entry_tags.iter().find(|e| e.tag_id == mesh_id) {
+            let disp = decode_entry_display_name(entry);
+            if !disp.is_empty() {
+                return Some(disp);
+            }
+        }
+        self.tags
+            .iter()
+            .find(|t| t.header.tag_type == FourCC(*b"mesh") && t.header.tag_id == mesh_id)
+            .map(|t| {
+                let name = t.header.name_as_str().into_owned();
+                if name.is_empty() {
+                    mandrake_common::mac_roman::decode(&mesh_id.0)
+                } else {
+                    name
+                }
+            })
     }
 
     pub fn contains(&self, key: TagKey) -> bool {
@@ -631,7 +671,9 @@ impl M2PluginProject {
             .retain(|t| !(t.header.tag_type == key.group && t.header.tag_id == key.id));
         let removed = self.tags.len() != before;
         if removed {
-            self.entry_tags.retain(|e| e.tag_id != key.id);
+            if key.group == FourCC(*b"mesh") {
+                self.entry_tags.retain(|e| e.tag_id != key.id);
+            }
             self.dirty = true;
         }
         removed
@@ -662,23 +704,37 @@ impl M2PluginProject {
 
     pub fn serialize_bytes(&mut self) -> Result<(Vec<u8>, u32)> {
         self.sync_entry_tags();
-        let mut payload_crc = 0xffff_ffffu32;
-        for tag in &self.tags {
-            payload_crc = mandrake_tag::myth_crc32_update(payload_crc, &tag.data);
-        }
+        let entry_tag_count = u16::try_from(self.entry_tags.len())
+            .map_err(|_| anyhow!("Too many entry tags in plugin: {}", self.entry_tags.len()))?;
+        let tag_list_count = u16::try_from(self.tags.len())
+            .map_err(|_| anyhow!("Too many tags in plugin: {}", self.tags.len()))?;
+        let total_size = checked_monolith_total_size(
+            self.entry_tags.len(),
+            self.tags.len(),
+            self.tags.iter().map(|t| t.data.len()),
+        )?;
+        let payload_crc = if self.tags.is_empty() {
+            0
+        } else {
+            let mut crc = 0xffff_ffffu32;
+            for tag in &self.tags {
+                crc = mandrake_tag::myth_crc32_update(crc, &tag.data);
+            }
+            if crc == u32::MAX { 0 } else { crc }
+        };
         let header_seed = SBMonoHeader {
-            r#type: TYPE_PLUGIN,
-            version: 0,
-            name: encode_c_string(&self.name),
-            description: encode_c_string(&self.description),
-            entry_tag_count: self.entry_tags.len() as u16,
-            tag_list_count: self.tags.len() as u16,
+            r#type: self.header_type,
+            version: self.header_version,
+            name: encode_mac_roman_c_string(&self.name),
+            description: encode_mac_roman_c_string(&self.description),
+            entry_tag_count,
+            tag_list_count,
             checksum: payload_crc.to_be_bytes(),
-            flags: 1,
-            size: 0,
+            flags: self.header_flags,
+            size: total_size,
             header_checksum: [0; 4],
-            padding: [0; 4],
-            signature: SBMonoHeader::SIG_MTH2,
+            padding: self.header_padding,
+            signature: self.header_signature,
         };
         let mut hdr_bytes = Vec::with_capacity(SBMonoHeader::SIZE);
         header_seed
@@ -724,10 +780,44 @@ pub fn make_m2_entry_tag(
     SBEntryTag {
         tag_id: mesh_id,
         reserved1,
-        internal_name: encode_c_string(internal_name),
-        display_name: encode_c_string(display_name),
+        internal_name: encode_mac_roman_c_string(internal_name),
+        display_name: encode_mac_roman_c_string(display_name),
         description: [0; 32],
     }
+}
+
+fn encode_mac_roman_c_string<const N: usize>(s: &str) -> [u8; N] {
+    let mut arr = [0u8; N];
+    let encoded = mandrake_common::mac_roman::encode(s);
+    let copy_len = encoded.len().min(N.saturating_sub(1));
+    arr[..copy_len].copy_from_slice(&encoded[..copy_len]);
+    arr
+}
+
+fn checked_monolith_total_size(
+    entry_count: usize,
+    tag_count: usize,
+    payload_lens: impl IntoIterator<Item = usize>,
+) -> Result<u32> {
+    let overflow = || anyhow!("Myth II archive size overflow");
+    let entries_bytes = entry_count
+        .checked_mul(SBEntryTag::SIZE)
+        .ok_or_else(overflow)?;
+    let directory = SBMonoHeader::SIZE
+        .checked_add(entries_bytes)
+        .ok_or_else(overflow)?;
+    let tags_bytes = tag_count
+        .checked_mul(SBTagHeader::SIZE)
+        .ok_or_else(overflow)?;
+    let data_start = directory.checked_add(tags_bytes).ok_or_else(overflow)?;
+    let total = payload_lens
+        .into_iter()
+        .try_fold(data_start, |acc, len| acc.checked_add(len))
+        .ok_or_else(overflow)?;
+    u32::try_from(total)
+        .ok()
+        .filter(|&t| t <= i32::MAX as u32)
+        .ok_or_else(|| anyhow!("Myth II archive too large: {total} bytes"))
 }
 
 fn decode_entry_display_name(entry: &SBEntryTag) -> String {
