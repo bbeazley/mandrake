@@ -180,6 +180,8 @@ impl PluginsTabState {
 
         let mut toggle_enhancement: Option<(String, bool)> = None;
         let mut move_enhancement: Option<(String, i32)> = None;
+        let mut set_external_plugin_list: Option<Option<String>> = None;
+        let mut set_external_plugin_inspector: Option<Option<String>> = None;
         let selected_snapshot = self.selected.clone();
         let mut next_selected = self.selected.clone();
 
@@ -323,12 +325,30 @@ impl PluginsTabState {
                                     &next_selected,
                                     Some(SelectedItem::TflGor(p)) if p == &gor.path
                                 );
+                                let is_external_plugin =
+                                    !gor.is_stock && is_in_tfl_plugins_dir(&gor.path);
+                                let is_active_plugin =
+                                    is_active_tfl_external_plugin(&active_profile, gor);
                                 let resp = render_selectable_row_frame(
                                     ui,
                                     ("tfl_gor_row", &gor.path),
                                     is_selected,
                                     &palette,
                                     |ui| {
+                                        if is_external_plugin {
+                                            let mut enabled = is_active_plugin;
+                                            if ui
+                                                .checkbox(&mut enabled, "")
+                                                .on_hover_text(
+                                                    "Activate this TFL external plugin for Single Player \
+                                                     and default Multiplayer (at most one active at a time)",
+                                                )
+                                                .changed()
+                                            {
+                                                set_external_plugin_list =
+                                                    Some(enabled.then(|| gor.file_name.clone()));
+                                            }
+                                        }
                                         if gor.is_stock {
                                             pill_badge(
                                                 ui,
@@ -337,15 +357,27 @@ impl PluginsTabState {
                                                 palette.info_banner_border,
                                                 palette.info_banner_text,
                                             );
-                                        } else {
-                                            let badge = if is_in_tfl_plugins_dir(&gor.path) {
-                                                "Plugin"
-                                            } else {
-                                                "Custom"
-                                            };
+                                        } else if is_external_plugin {
                                             pill_badge(
                                                 ui,
-                                                badge,
+                                                "Plugin",
+                                                palette.card_bg,
+                                                palette.card_border,
+                                                palette.secondary_text,
+                                            );
+                                            if is_active_plugin {
+                                                pill_badge(
+                                                    ui,
+                                                    "Active",
+                                                    palette.selected_badge_bg,
+                                                    palette.selected_badge_border,
+                                                    palette.selected_badge_text,
+                                                );
+                                            }
+                                        } else {
+                                            pill_badge(
+                                                ui,
+                                                "Custom",
                                                 palette.selected_badge_bg,
                                                 palette.selected_badge_border,
                                                 palette.selected_badge_text,
@@ -411,13 +443,22 @@ impl PluginsTabState {
                     inner_h,
                     &selected_snapshot,
                     catalog,
+                    &active_profile,
                     &preset_index,
+                    &mut set_external_plugin_inspector,
                     notice,
                 );
             },
         );
         self.selected = next_selected;
 
+        if let Some(next_plugin) = set_external_plugin_list.or(set_external_plugin_inspector) {
+            let prof = self.profiles.active_tfl_mut();
+            if prof.external_plugin != next_plugin {
+                prof.external_plugin = next_plugin;
+                profile_dirty = true;
+            }
+        }
         if let Some((name, enabled)) = toggle_enhancement {
             let prof = self.profiles.active_tfl_mut();
             set_ordered_list_member(&mut prof.enhancement_packs, &name, enabled);
@@ -442,12 +483,42 @@ fn is_in_tfl_plugins_dir(path: &Path) -> bool {
         .is_some_and(|n| n.eq_ignore_ascii_case("plugins"))
 }
 
+fn is_active_tfl_external_plugin(profile: &TflPluginProfile, gor: &TflGorEntry) -> bool {
+    if gor.is_stock || !is_in_tfl_plugins_dir(&gor.path) {
+        return false;
+    }
+    let Some(active) = profile
+        .external_plugin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if gor.file_name.eq_ignore_ascii_case(active) {
+        return true;
+    }
+    if gor
+        .path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case(active))
+    {
+        return true;
+    }
+    let archive_name = gor.archive_name.trim();
+    !archive_name.is_empty() && archive_name.eq_ignore_ascii_case(active)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_tfl_inspector(
     ui: &mut egui::Ui,
     height: f32,
     selected: &Option<SelectedItem>,
     catalog: &TflPluginCatalog,
+    active_profile: &TflPluginProfile,
     preset_index: &PresetIndex,
+    set_external_plugin: &mut Option<Option<String>>,
     notice: &mut PluginsTabNotice,
 ) {
     let palette = LauncherPalette::for_ui(ui);
@@ -536,19 +607,32 @@ fn render_tfl_inspector(
                     );
                 }
                 ui.add_space(6.0);
-                pill_badge(
-                    ui,
-                    if gor.is_stock {
-                        "Stock TFL Archive"
-                    } else if is_in_tfl_plugins_dir(&gor.path) {
-                        "TFL Plugin"
-                    } else {
-                        "Custom .gor Archive"
-                    },
-                    palette.info_banner_bg,
-                    palette.info_banner_border,
-                    palette.info_banner_text,
-                );
+                let is_external_plugin = !gor.is_stock && is_in_tfl_plugins_dir(&gor.path);
+                let is_active_plugin = is_active_tfl_external_plugin(active_profile, gor);
+                ui.horizontal_wrapped(|ui| {
+                    pill_badge(
+                        ui,
+                        if gor.is_stock {
+                            "Stock TFL Archive"
+                        } else if is_external_plugin {
+                            "TFL Plugin"
+                        } else {
+                            "Custom .gor Archive"
+                        },
+                        palette.info_banner_bg,
+                        palette.info_banner_border,
+                        palette.info_banner_text,
+                    );
+                    if is_active_plugin {
+                        pill_badge(
+                            ui,
+                            "Active",
+                            palette.selected_badge_bg,
+                            palette.selected_badge_border,
+                            palette.selected_badge_text,
+                        );
+                    }
+                });
                 ui.add_space(8.0);
                 egui::Grid::new("tfl_gor_meta")
                     .num_columns(2)
@@ -556,7 +640,31 @@ fn render_tfl_inspector(
                     .show(ui, |ui| {
                         meta_row(ui, "Tags", &gor.tag_count.to_string(), &palette);
                         meta_row(ui, "Size", &format_bytes(gor.file_size), &palette);
+                        if is_external_plugin {
+                            meta_row(
+                                ui,
+                                "Status",
+                                if is_active_plugin {
+                                    "Active for Single Player / default Multiplayer"
+                                } else {
+                                    "Inactive (available in Multiplayer Game Options)"
+                                },
+                                &palette,
+                            );
+                        }
                     });
+                if is_external_plugin {
+                    ui.add_space(8.0);
+                    let button_label = if is_active_plugin {
+                        "Deactivate"
+                    } else {
+                        "Activate for Single Player"
+                    };
+                    if ui.button(button_label).clicked() {
+                        *set_external_plugin =
+                            Some((!is_active_plugin).then(|| gor.file_name.clone()));
+                    }
+                }
                 let gor_name = if gor.archive_name.trim().is_empty() {
                     gor.file_name.as_str()
                 } else {
@@ -576,4 +684,56 @@ fn render_tfl_inspector(
             }
             _ => render_empty_inspector(ui, &palette),
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn gor_entry(path: &str, file_name: &str, archive_name: &str, is_stock: bool) -> TflGorEntry {
+        TflGorEntry {
+            path: PathBuf::from(path),
+            file_name: file_name.to_owned(),
+            archive_name: archive_name.to_owned(),
+            tag_count: 10,
+            file_size: 4096,
+            is_stock,
+        }
+    }
+
+    #[test]
+    fn active_external_plugin_matches_only_plugins_dir_entries_case_insensitively() {
+        let plugin = gor_entry(
+            "tfl/tags/plugins/FallenCampaign.gor",
+            "FallenCampaign.gor",
+            "The Fallen Campaign",
+            false,
+        );
+        let stock = gor_entry("tfl/tags/TAGS.GOR", "TAGS.GOR", "public.gor", true);
+        let custom_root = gor_entry(
+            "tfl/tags/FallenCampaign.gor",
+            "FallenCampaign.gor",
+            "The Fallen Campaign",
+            false,
+        );
+
+        let mut profile = TflPluginProfile::default();
+        assert!(!is_active_tfl_external_plugin(&profile, &plugin));
+
+        profile.external_plugin = Some("fallencampaign.gor".to_owned());
+        assert!(is_active_tfl_external_plugin(&profile, &plugin));
+        assert!(!is_active_tfl_external_plugin(&profile, &stock));
+        assert!(!is_active_tfl_external_plugin(&profile, &custom_root));
+
+        profile.external_plugin = Some("FALLENCAMPAIGN".to_owned());
+        assert!(is_active_tfl_external_plugin(&profile, &plugin));
+
+        profile.external_plugin = Some("the fallen campaign".to_owned());
+        assert!(is_active_tfl_external_plugin(&profile, &plugin));
+
+        profile.external_plugin = Some("other.gor".to_owned());
+        assert!(!is_active_tfl_external_plugin(&profile, &plugin));
+    }
 }

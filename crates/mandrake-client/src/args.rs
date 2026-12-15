@@ -265,6 +265,15 @@ pub struct Args {
 
     #[arg(
         long,
+        value_name = "NAME",
+        value_parser = parse_non_empty_name,
+        help = "With --game tfl: activate a TFL external plugin from tags/plugins/ (by filename, \
+                stem, header name, or path) at startup for Single Player and default Multiplayer"
+    )]
+    pub(crate) tfl_plugin: Option<String>,
+
+    #[arg(
+        long,
         help = "With --game tfl: emit stock TFL 1.5 wire descriptions (version 0 instead of the \
                 TFL5 marker) for interoperability with stock TFL 1.5 peers"
     )]
@@ -2619,6 +2628,7 @@ mod sound_flag_tests {
         assert_eq!(parsed.disabled_plugins, ["Plugin One, v1", "Plugin Two"]);
 
         let tfl_none = TflPluginProfile {
+            external_plugin: None,
             enhancement_mode: EnhancementMode::None,
             enhancement_packs: vec!["Ignored".to_owned()],
         };
@@ -2627,14 +2637,36 @@ mod sound_flag_tests {
             .chain(tfl_args.iter().map(String::as_str))
             .collect();
         let parsed_tfl = Args::try_parse_from(tfl_argv).unwrap();
+        assert_eq!(parsed_tfl.tfl_plugin, None);
         assert_eq!(
             parsed_tfl.enhancement_pack_selection(),
             EnhancementPackSelection::None
         );
 
+        let tfl_with_plugin = TflPluginProfile {
+            external_plugin: Some("Fallen Campaign.gor".to_owned()),
+            enhancement_mode: EnhancementMode::Custom,
+            enhancement_packs: vec!["TFL Detail".to_owned()],
+        };
+        let tfl_plugin_args = tfl_with_plugin.cli_args();
+        let tfl_plugin_argv: Vec<&str> = std::iter::once("mandrake")
+            .chain(tfl_plugin_args.iter().map(String::as_str))
+            .collect();
+        let parsed_tfl_plugin = Args::try_parse_from(tfl_plugin_argv).unwrap();
+        assert_eq!(
+            parsed_tfl_plugin.tfl_plugin.as_deref(),
+            Some("Fallen Campaign.gor")
+        );
+        assert_eq!(
+            parsed_tfl_plugin.enhancement_pack_selection(),
+            EnhancementPackSelection::Explicit(vec!["TFL Detail".to_owned()])
+        );
+
         assert!(parse(&["--formation-addon", ""]).is_err());
         assert!(parse(&["--camera-addon", "   "]).is_err());
         assert!(parse(&["--metaserver-plugin", ""]).is_err());
+        assert!(parse(&["--tfl-plugin", ""]).is_err());
+        assert!(parse(&["--tfl-plugin", "   "]).is_err());
     }
 
     #[test]

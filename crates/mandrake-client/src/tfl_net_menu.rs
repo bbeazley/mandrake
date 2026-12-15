@@ -170,6 +170,10 @@ impl TflMenuNet {
         self.bridge_base = base;
     }
 
+    pub(crate) fn set_base_archive(&mut self, base: std::sync::Arc<mandrake_tag::TagArchive>) {
+        self.base_archive = Some(base);
+    }
+
     pub(crate) fn set_waker(&mut self, waker: Option<mandrake_net::transport::Waker>) {
         self.waker = waker.clone();
         self.held.set_waker(waker);

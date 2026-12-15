@@ -73,6 +73,7 @@ fn launch_preview_reflects_saved_plugin_profiles_for_each_game() {
     let mut cfg = PluginProfilesConfig::default();
     cfg.active_myth2_mut().formation_addon = AddonChoice::Stock;
     cfg.active_myth2_mut().disabled_plugins = vec!["HiddenMod".to_owned()];
+    cfg.active_tfl_mut().external_plugin = Some("Fallen Campaign.gor".to_owned());
     cfg.active_tfl_mut().enhancement_mode = EnhancementMode::Custom;
     cfg.active_tfl_mut().enhancement_packs = vec!["TFL Detail".to_owned()];
     cfg.active_myth3_mut().plugins = vec!["wolf.tag".to_owned()];
@@ -88,7 +89,31 @@ fn launch_preview_reflects_saved_plugin_profiles_for_each_game() {
 
     app.state.game = Game::Tfl;
     let tfl_preview = app.launch_preview_result().expect("tfl preview");
+    assert!(tfl_preview.contains("--tfl-plugin \"Fallen Campaign.gor\""));
     assert!(tfl_preview.contains("--enhancement-pack \"TFL Detail\""));
+    let tfl_plugin_args = cfg.active_cli_args(Game::Tfl);
+    let tfl_cmd = build_launch_command(&LaunchSpec {
+        binary: Path::new("/usr/bin/mandrake"),
+        game: Game::Tfl,
+        game_dir: Path::new("/games/tfl"),
+        conf_path: Path::new("/cfg/mandrake.toml"),
+        plugin_args: &tfl_plugin_args,
+        extra_args: "",
+        experimental_m3_maps: false,
+        myth3_dir: None,
+    })
+    .expect("build TFL launch command");
+    let tfl_argv: Vec<String> = tfl_cmd
+        .args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        tfl_argv
+            .windows(2)
+            .any(|w| w == ["--tfl-plugin", "Fallen Campaign.gor"]),
+        "expected --tfl-plugin in {tfl_argv:?}"
+    );
 
     app.state.game = Game::Myth3;
     let m3_preview = app.launch_preview_result().expect("m3 preview");

@@ -123,6 +123,7 @@ impl Myth2PluginProfile {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TflPluginProfile {
+    pub external_plugin: Option<String>,
     pub enhancement_mode: EnhancementMode,
     pub enhancement_packs: Vec<String>,
 }
@@ -130,6 +131,15 @@ pub struct TflPluginProfile {
 impl TflPluginProfile {
     pub fn cli_args(&self) -> Vec<String> {
         let mut args = Vec::new();
+        if let Some(plugin) = self
+            .external_plugin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            args.push("--tfl-plugin".to_owned());
+            args.push(plugin.to_owned());
+        }
         push_enhancement_args(&mut args, self.enhancement_mode, &self.enhancement_packs);
         args
     }
@@ -635,6 +645,14 @@ impl PluginProfilesConfig {
         for (name, profile) in &self.tfl {
             writeln!(out).unwrap();
             writeln!(out, "[tfl.profiles.{}]", key_repr(name)).unwrap();
+            if let Some(plugin) = profile
+                .external_plugin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                writeln!(out, "external_plugin = {}", toml_string(plugin)).unwrap();
+            }
             writeln!(
                 out,
                 "enhancement_mode = {}",
@@ -780,9 +798,11 @@ fn parse_tfl_profile(
     profile_name: &str,
     table: &dyn toml_edit::TableLike,
 ) -> Result<TflPluginProfile, String> {
+    let external_plugin = read_optional_string(table, "external_plugin")?;
     let enhancement_mode = read_enhancement_mode(profile_name, table)?;
     let enhancement_packs = read_string_array(table, "enhancement_packs")?;
     Ok(TflPluginProfile {
+        external_plugin,
         enhancement_mode,
         enhancement_packs,
     })
@@ -830,6 +850,7 @@ mod tests {
 
         cfg.create_profile(PluginGame::Tfl, "Purist").unwrap();
         let tfl = cfg.active_tfl_mut();
+        tfl.external_plugin = Some("Fallen Campaign.gor".to_owned());
         tfl.enhancement_mode = EnhancementMode::None;
 
         cfg.create_profile(PluginGame::Myth3, "Wolf Age Modded")
@@ -953,19 +974,33 @@ enhancement_mode = "none"
         );
 
         let tfl_none = TflPluginProfile {
+            external_plugin: None,
             enhancement_mode: EnhancementMode::None,
             enhancement_packs: vec!["Ignored".to_owned()],
         };
         assert_eq!(tfl_none.cli_args(), vec!["--enhancement-pack", "none"]);
 
         let tfl_custom = TflPluginProfile {
+            external_plugin: Some("  Campaign Mod.gor  ".to_owned()),
             enhancement_mode: EnhancementMode::Custom,
             enhancement_packs: vec!["TFL Detail".to_owned()],
         };
         assert_eq!(
             tfl_custom.cli_args(),
-            vec!["--enhancement-pack", "TFL Detail"]
+            vec![
+                "--tfl-plugin",
+                "Campaign Mod.gor",
+                "--enhancement-pack",
+                "TFL Detail",
+            ]
         );
+
+        let tfl_blank_plugin = TflPluginProfile {
+            external_plugin: Some("   ".to_owned()),
+            enhancement_mode: EnhancementMode::Auto,
+            enhancement_packs: Vec::new(),
+        };
+        assert!(tfl_blank_plugin.cli_args().is_empty());
 
         let m3 = M3PluginProfile {
             plugins: vec!["WolfPack.tag".to_owned(), "Extras.tag".to_owned()],
@@ -1008,5 +1043,36 @@ enhancement_mode = "none"
         assert_eq!(reloaded, updated);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tfl_external_plugin_normalizes_whitespace_and_omits_blank_in_toml() {
+        let raw = r#"
+[active]
+tfl = "Trimmed"
+
+[tfl.profiles."Blank"]
+external_plugin = "   "
+enhancement_mode = "auto"
+enhancement_packs = []
+
+[tfl.profiles."Trimmed"]
+external_plugin = "  CustomCampaign.gor  "
+enhancement_mode = "auto"
+enhancement_packs = []
+"#;
+        let parsed = PluginProfilesConfig::from_toml_str(raw).unwrap();
+        assert_eq!(parsed.tfl["Blank"].external_plugin, None);
+        assert_eq!(
+            parsed.tfl["Trimmed"].external_plugin.as_deref(),
+            Some("CustomCampaign.gor")
+        );
+
+        let mut with_blank = PluginProfilesConfig::default();
+        with_blank.active_tfl_mut().external_plugin = Some(" \t ".to_owned());
+        let serialized = with_blank.to_toml_string();
+        assert!(!serialized.contains("external_plugin"));
+        let reparsed = PluginProfilesConfig::from_toml_str(&serialized).unwrap();
+        assert_eq!(reparsed.active_tfl().unwrap().external_plugin, None);
     }
 }

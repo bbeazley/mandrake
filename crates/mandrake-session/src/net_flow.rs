@@ -495,9 +495,31 @@ impl Session {
         self.net = None;
         self.game.net = None;
         self.net_load = None;
-        if self.game_kind == GameKind::Tfl && self.tfl_data[1] != self.tfl_private_checksum {
-            self.switch_tfl_plugin(self.tfl_private_checksum);
+        if self.game_kind == GameKind::Tfl {
+            let target = self
+                .tfl
+                .as_deref()
+                .and_then(|t| t.default_plugin_checksum)
+                .unwrap_or(self.tfl_private_checksum);
+            if self.tfl_data[1] != target {
+                self.switch_tfl_plugin(target);
+            }
         }
+    }
+
+    pub fn select_tfl_plugin(&mut self, checksum: u32) -> bool {
+        if self.game_kind != GameKind::Tfl {
+            return false;
+        }
+        if !self.switch_tfl_plugin(checksum) {
+            return false;
+        }
+        if let Some(tfl) = self.tfl.as_mut() {
+            tfl.default_plugin_checksum = (checksum != self.tfl_private_checksum
+                && checksum != mandrake_net::tfl::NO_PLUGIN)
+                .then_some(checksum);
+        }
+        true
     }
 
     fn switch_tfl_plugin(&mut self, checksum: u32) -> bool {
@@ -519,6 +541,17 @@ impl Session {
                         );
                         self.catalog.net_mapsets = vec![net_mapset];
                         self.catalog.net_max_teams = net_max_teams;
+                        self.catalog.difficulties = tfl
+                            .difficulties()
+                            .into_iter()
+                            .map(|name| crate::screen::Difficulty {
+                                name: Text(name),
+                                description: Text::default(),
+                            })
+                            .collect();
+                        if matches!(self.state, State::MainMenu) {
+                            self.main_menu.intro = tfl.has_intro();
+                        }
                     }
                 }
                 Err(error) => {

@@ -10,7 +10,8 @@ pub mod shading;
 
 pub use crate::tag_files::{
     TflExternalPlugin, find_tfl_external_plugin_by_checksum,
-    find_tfl_external_plugin_by_checksum_in_vfs, open_tfl_tags, open_tfl_tags_with_plugin,
+    find_tfl_external_plugin_by_checksum_in_vfs, find_tfl_external_plugin_by_name,
+    find_tfl_external_plugin_by_name_in_vfs, open_tfl_tags, open_tfl_tags_with_plugin,
     open_tfl_tags_with_plugin_in_vfs, tfl_data_checksums, tfl_data_checksums_in_vfs,
     tfl_external_plugins, tfl_external_plugins_in_vfs, tfl_private_checksum,
     tfl_private_checksum_in_vfs, tfl_tag_files, tfl_tag_files_with_plugin,

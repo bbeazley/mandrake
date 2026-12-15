@@ -1045,3 +1045,200 @@ fn tfl_plugin_switch_orders_campaign_and_mp_maps_with_v0_stli_and_style_codes() 
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn tfl_select_plugin_at_startup_unlocks_solo_campaign_and_restores_stock() {
+    use mandrake_session::tfl::{LEVEL_SOLO, TflGame};
+    use mandrake_tag::tfl::gor::{GorHeader, GorTagHeader};
+
+    type GorTagSpec<'a> = ([u8; 4], [u8; 4], &'a str, u16, &'a [u8]);
+
+    fn build_gor(name: &str, checksum: u32, gor_type: u16, tags: &[GorTagSpec<'_>]) -> Vec<u8> {
+        let mut out = vec![0u8; GorHeader::DATA_START as usize];
+        let mut dir = Vec::new();
+        for &(group, id, tag_name, version, payload) in tags {
+            let mut entry = [0u8; GorTagHeader::SIZE];
+            let nb = tag_name.as_bytes();
+            let nlen = nb.len().min(31);
+            entry[..nlen].copy_from_slice(&nb[..nlen]);
+            entry[0x20..0x24].copy_from_slice(&group);
+            entry[0x24..0x28].copy_from_slice(&id);
+            entry[0x2a..0x2c].copy_from_slice(&version.to_be_bytes());
+            entry[0x30..0x34].copy_from_slice(&(out.len() as u32).to_be_bytes());
+            entry[0x34..0x38].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+            entry[0x3c..0x40].copy_from_slice(&GorTagHeader::SIGNATURE.0);
+            out.extend_from_slice(payload);
+            dir.extend_from_slice(&entry);
+        }
+        let dir_off = out.len() as u32;
+        out[0..2].copy_from_slice(&gor_type.to_be_bytes());
+        out[2..4].copy_from_slice(&1u16.to_be_bytes());
+        let nb = name.as_bytes();
+        let nlen = nb.len().min(31);
+        out[4..4 + nlen].copy_from_slice(&nb[..nlen]);
+        out[0x24..0x28].copy_from_slice(&checksum.to_be_bytes());
+        out[0x28..0x2c].copy_from_slice(&dir_off.to_be_bytes());
+        out[0x2c..0x2e].copy_from_slice(&(tags.len() as u16).to_be_bytes());
+        out[0x2e..0x30].copy_from_slice(&(GorTagHeader::SIZE as u16).to_be_bytes());
+        out.extend_from_slice(&dir);
+        out
+    }
+
+    fn mesh_payload(flags: u32, names: &[u8; 4]) -> Vec<u8> {
+        let mut d = vec![0u8; 0x110];
+        d[0x4c..0x50].copy_from_slice(&flags.to_be_bytes());
+        d[0x8c..0x90].copy_from_slice(names);
+        d
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "mandrake_tfl_select_plugin_solo_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let tags_dir = tmp.join("tags");
+    let plugins_dir = tags_dir.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let private_checksum = 0x22cb_50e1;
+    let plugin_checksum = 0xfeed_beef;
+
+    let ambu = mesh_payload(LEVEL_SOLO, b"st01");
+    let willow = mesh_payload(LEVEL_SOLO, b"st02");
+    let prologue = mesh_payload(LEVEL_SOLO, b"pl01");
+    let mission2 = mesh_payload(LEVEL_SOLO, b"pl02");
+
+    std::fs::write(
+        tags_dir.join("ARTSOUND.GOR"),
+        build_gor(
+            "ARTSOUND",
+            0x1111_0000,
+            0,
+            &[(*b"soun", *b"s001", "snd", 1, &[1, 2, 3, 4])],
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        tags_dir.join("TAGS.GOR"),
+        build_gor(
+            "TAGS",
+            0x0000_2222,
+            0,
+            &[
+                (*b"mesh", *b"ambu", "01 crow's bridge", 7, &ambu),
+                (*b"mesh", *b"02wa", "02 willow creek", 7, &willow),
+                (*b"stli", *b"st01", "st01", 1, b"Crow's Bridge\0"),
+                (*b"stli", *b"st02", "st02", 1, b"Willow Creek\0"),
+            ],
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        tags_dir.join("PRIVATE.GOR"),
+        build_gor(
+            "PRIVATE",
+            private_checksum,
+            0,
+            &[(*b"text", *b"t001", "priv", 1, b"hi")],
+        ),
+    )
+    .unwrap();
+    let plugin_path = plugins_dir.join("FallenCampaign.gor");
+    std::fs::write(
+        &plugin_path,
+        build_gor(
+            "Fallen Campaign",
+            plugin_checksum,
+            1,
+            &[
+                (*b"mesh", *b"zm02", "zm02 Second Mission", 7, &mission2),
+                (*b"mesh", *b"zm01", "zm01 Prologue", 7, &prologue),
+                (*b"stli", *b"pl01", "pl01", 1, b"~ Prologue ~\0"),
+                (*b"stli", *b"pl02", "pl02", 1, b"Second Mission\0"),
+            ],
+        ),
+    )
+    .unwrap();
+
+    let checksums = mandrake_tag::tag_files::tfl_data_checksums(&tmp, None).unwrap();
+    let game = TflGame::new(&tmp, None).unwrap();
+    let mut session = Session::new_tfl(game, Some(Progress::default()), checksums);
+
+    assert!(!session.select_tfl_plugin(0xdead_0000));
+    assert_eq!(session.tfl_data()[1], private_checksum);
+
+    assert!(session.select_tfl_plugin(plugin_checksum));
+    assert_eq!(session.tfl_data()[1], plugin_checksum);
+    assert_eq!(
+        session.tfl().unwrap().active_plugin_path(),
+        Some(plugin_path.as_path())
+    );
+    assert!(
+        session
+            .tfl()
+            .unwrap()
+            .archive
+            .find_tag_by_id(FourCC(*b"mesh"), FourCC(*b"zm01"))
+            .is_some()
+    );
+
+    session.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
+    let Screen::NewGame(ng) = session.screen() else {
+        panic!("expected NewGame");
+    };
+    let listed: Vec<FourCC> = ng.levels.iter().map(|l| l.mesh).collect();
+    assert_eq!(listed, [FourCC(*b"zm01"), FourCC(*b"ambu")]);
+    assert_eq!(ng.level, Some(FourCC(*b"zm01")));
+    session.act(Action::Cancel);
+
+    session.act(Action::NewGame {
+        all_levels: true,
+        include_secret: false,
+    });
+    let Screen::NewGame(ng) = session.screen() else {
+        panic!("expected Shift NewGame");
+    };
+    let listed_all: Vec<FourCC> = ng.levels.iter().map(|l| l.mesh).collect();
+    assert_eq!(
+        listed_all,
+        [
+            FourCC(*b"zm01"),
+            FourCC(*b"zm02"),
+            FourCC(*b"ambu"),
+            FourCC(*b"02wa"),
+        ]
+    );
+    assert_eq!(ng.level, Some(FourCC(*b"zm01")));
+    session.act(Action::Cancel);
+
+    assert!(session.select_tfl_plugin(private_checksum));
+    assert_eq!(session.tfl_data()[1], private_checksum);
+    assert!(session.tfl().unwrap().active_plugin_path().is_none());
+    assert!(
+        session
+            .tfl()
+            .unwrap()
+            .archive
+            .find_tag_by_id(FourCC(*b"mesh"), FourCC(*b"zm01"))
+            .is_none()
+    );
+
+    session.act(Action::NewGame {
+        all_levels: false,
+        include_secret: false,
+    });
+    let Screen::NewGame(ng) = session.screen() else {
+        panic!("expected stock NewGame");
+    };
+    let listed_stock: Vec<FourCC> = ng.levels.iter().map(|l| l.mesh).collect();
+    assert_eq!(listed_stock, [FourCC(*b"ambu")]);
+    assert_eq!(ng.level, Some(FourCC(*b"ambu")));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

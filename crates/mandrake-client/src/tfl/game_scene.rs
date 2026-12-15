@@ -521,10 +521,17 @@ impl GameView {
     ) -> Self {
         let hud = tfl_tags
             .or_else(|| {
-                crate::tfl_game::chosen_game(args)
-                    .1
-                    .and_then(|dir| mandrake_tag::tag_files::open_tfl_tags(&dir).ok())
+                crate::tfl_game::chosen_game(args).1.and_then(|dir| {
+                    let plugin = args.tfl_plugin.as_deref().and_then(|name| {
+                        mandrake_tag::tfl::find_tfl_external_plugin_by_name(&dir, name)
+                    });
+                    mandrake_tag::tag_files::open_tfl_tags_with_plugin(
+                        &dir,
+                        plugin.as_ref().map(|p| p.path.as_path()),
+                    )
+                    .ok()
                     .map(std::sync::Arc::new)
+                })
             })
             .map(|archive| {
                 let setup = match replay

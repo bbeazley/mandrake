@@ -554,6 +554,44 @@ fn tfl_plugin_fallback_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+fn read_tfl_external_plugin_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    path: &Path,
+) -> Option<TflExternalPlugin> {
+    let entry = path.to_string_lossy();
+    if !vfs.is_file(&entry) || is_os_metadata_file(&entry) {
+        return None;
+    }
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("part"))
+    {
+        return None;
+    }
+    let mut reader = vfs.open_reader(&entry).ok()?;
+    let (header, file_len) = crate::tfl::gor::read_gor_header(&mut reader).ok()??;
+    if !header.is_valid_external_plugin(file_len) {
+        return None;
+    }
+    let (header, tags) = crate::tfl::gor::read_gor_directory(&mut reader).ok()??;
+    if !header.holds_its_data(&tags) {
+        return None;
+    }
+    let header_name = header.name.trim();
+    let name = if !header_name.is_empty() {
+        header_name.to_owned()
+    } else {
+        tfl_plugin_fallback_name(path)
+    };
+    Some(TflExternalPlugin {
+        path: path.to_path_buf(),
+        name,
+        checksum: header.checksum,
+        tag_count: tags.len(),
+    })
+}
+
 pub fn tfl_external_plugins(game_dir: &Path) -> Vec<TflExternalPlugin> {
     tfl_external_plugins_in_vfs(mandrake_common::game_vfs(), game_dir)
 }
@@ -570,44 +608,10 @@ pub fn tfl_external_plugins_in_vfs(
     };
     let mut plugins = Vec::new();
     for entry in vfs.list_dir(&plugins_dir.to_string_lossy()) {
-        if !vfs.is_file(&entry) || is_os_metadata_file(&entry) {
-            continue;
-        }
         let path = PathBuf::from(&entry);
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("part"))
-        {
-            continue;
+        if let Some(plugin) = read_tfl_external_plugin_in_vfs(vfs, &path) {
+            plugins.push(plugin);
         }
-        let Ok(mut reader) = vfs.open_reader(&entry) else {
-            continue;
-        };
-        let Ok(Some((header, file_len))) = crate::tfl::gor::read_gor_header(&mut reader) else {
-            continue;
-        };
-        if !header.is_valid_external_plugin(file_len) {
-            continue;
-        }
-        let Ok(Some((header, tags))) = crate::tfl::gor::read_gor_directory(&mut reader) else {
-            continue;
-        };
-        if !header.holds_its_data(&tags) {
-            continue;
-        }
-        let header_name = header.name.trim();
-        let name = if !header_name.is_empty() {
-            header_name.to_owned()
-        } else {
-            tfl_plugin_fallback_name(&path)
-        };
-        plugins.push(TflExternalPlugin {
-            path,
-            name,
-            checksum: header.checksum,
-            tag_count: tags.len(),
-        });
     }
     plugins.sort_by(|a, b| {
         a.name
@@ -634,6 +638,49 @@ pub fn find_tfl_external_plugin_by_checksum_in_vfs(
     tfl_external_plugins_in_vfs(vfs, game_dir)
         .into_iter()
         .find(|plugin| plugin.checksum == checksum)
+}
+
+pub fn find_tfl_external_plugin_by_name(game_dir: &Path, name: &str) -> Option<TflExternalPlugin> {
+    find_tfl_external_plugin_by_name_in_vfs(mandrake_common::game_vfs(), game_dir, name)
+}
+
+pub fn find_tfl_external_plugin_by_name_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    game_dir: &Path,
+    name: &str,
+) -> Option<TflExternalPlugin> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let plugins = tfl_external_plugins_in_vfs(vfs, game_dir);
+    if let Some(found) = plugins.iter().find(|p| {
+        p.path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(trimmed))
+    }) {
+        return Some(found.clone());
+    }
+    if let Some(found) = plugins.iter().find(|p| {
+        p.path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case(trimmed))
+    }) {
+        return Some(found.clone());
+    }
+    if let Some(found) = plugins
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(found.clone());
+    }
+    let candidate = Path::new(trimmed);
+    if let Some(found) = plugins.iter().find(|p| p.path == candidate) {
+        return Some(found.clone());
+    }
+    read_tfl_external_plugin_in_vfs(vfs, candidate)
 }
 
 fn read_tfl_gor_checksum(

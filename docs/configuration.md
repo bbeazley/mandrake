@@ -458,6 +458,13 @@ reads enforce filename traversal checks and bounded read limits, credentials are
 `Debug` formatting (`Myth2MetaserverPrefs`, `MetaserverSettings`), and `net_profile.toml` is
 written atomically with `0600` permissions on Unix (`config_store::write_replacing_private`).
 
+In the config folder, `plugins.toml` (`mandrake_conf::PluginProfilesConfig`) stores named launcher
+plugin profiles per game (`[myth2.profiles.<name>]`, `[tfl.profiles.<name>]`, and
+`[myth3.profiles.<name>]`). Under `[tfl.profiles.<name>]`, `external_plugin` names an optional
+single TFL external plugin `.gor` archive from `tags/plugins/` (omitted when unset/blank); when set,
+the launcher passes `--tfl-plugin <NAME>` to activate that external plugin at startup for Single
+Player (New Game, saves, films, HUD, and pause dialogs) and as the default Multiplayer plugin.
+
 In the config folder, `progress.txt` holds the Myth II campaign progress
 (`mandrake_session::Progress::to_text`), `m3-progress.txt` (`mandrake_session::m3::M3_PROGRESS_FILE`)
 holds Myth III campaign progress (imported once from Myth III's `preferences/game`, read-only), and
