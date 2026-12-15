@@ -48,7 +48,15 @@ impl Value {
         match self {
             Self::Bool(b) => b.to_string(),
             Self::Int(i) => i.to_string(),
-            Self::Float(f) => format!("{f:.2}"),
+            Self::Float(f) => {
+                let normalized = if *f == 0.0 { 0.0 } else { *f };
+                let mut s = format!("{normalized:.4}");
+                while s.ends_with('0') && s.split_once('.').is_some_and(|(_, frac)| frac.len() > 2)
+                {
+                    s.pop();
+                }
+                s
+            }
             Self::Str(s) => toml_string(s),
             Self::Ints(v) => {
                 let items: Vec<String> = v.iter().map(i64::to_string).collect();
@@ -1625,5 +1633,26 @@ port = 3453
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn float_value_repr_preserves_four_decimals_and_trims_trailing_zeros() {
+        let patched = with_values(
+            "[water]\n",
+            &["water"],
+            &[
+                ("scale", Value::Float(1.25)),
+                ("whole", Value::Float(12.5)),
+                ("backscatter_ratio", Value::Float(0.019)),
+                ("fine", Value::Float(0.0025)),
+                ("neg_zero", Value::Float(-0.0)),
+            ],
+        )
+        .unwrap();
+        assert!(patched.contains("scale = 1.25\n"), "{patched}");
+        assert!(patched.contains("whole = 12.50\n"), "{patched}");
+        assert!(patched.contains("backscatter_ratio = 0.019\n"), "{patched}");
+        assert!(patched.contains("fine = 0.0025\n"), "{patched}");
+        assert!(patched.contains("neg_zero = 0.00\n"), "{patched}");
     }
 }

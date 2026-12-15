@@ -132,12 +132,13 @@ impl ConsoleLayout {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CachedKey {
-    viewport: (i32, i32),
-    top_bar_height: i32,
-    revision: u64,
-    game: &'static str,
-    map_id: String,
+pub(crate) struct CachedKey {
+    pub(crate) viewport: (i32, i32),
+    pub(crate) top_bar_height: i32,
+    pub(crate) revision: u64,
+    pub(crate) registry_revision: u64,
+    pub(crate) game: &'static str,
+    pub(crate) map_id: String,
 }
 
 #[derive(Default)]
@@ -182,6 +183,7 @@ impl DevConsoleRenderer {
             k.viewport == (viewport_w, viewport_h)
                 && k.top_bar_height == top_bar_height
                 && k.revision == console.revision()
+                && k.registry_revision == console.registry.revision()
                 && k.game == status.game
                 && k.map_id == status.map_id
         });
@@ -193,6 +195,7 @@ impl DevConsoleRenderer {
             viewport: (viewport_w, viewport_h),
             top_bar_height,
             revision: console.revision(),
+            registry_revision: console.registry.revision(),
             game: status.game,
             map_id: status.map_id.to_owned(),
         };

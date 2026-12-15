@@ -66,7 +66,7 @@ use crate::toml_patch::{
 use crate::updater::{
     CURRENT_VERSION, GITHUB_RELEASES_PAGE_URL, InstallLocation, InstallOutcome, ReleaseInfo,
     ReleaseTarget, check_can_self_update_current, download_verify_and_install,
-    fetch_latest_release, is_newer_version, relaunch_launcher,
+    fetch_latest_release, is_newer_version, relaunch_launcher_with_overrides,
 };
 
 const ALL_GAMES: [Game; 3] = [Game::Myth2, Game::Tfl, Game::Myth3];
@@ -267,6 +267,8 @@ pub struct LauncherApp {
     state: LauncherState,
     active_theme: LauncherTheme,
     active_scale_pct: u16,
+    theme_changed_in_session: bool,
+    scale_changed_in_session: bool,
 
     active_tab: LauncherTab,
     prefs: PreferencesState,
@@ -398,6 +400,8 @@ impl LauncherApp {
             state,
             active_theme,
             active_scale_pct,
+            theme_changed_in_session: false,
+            scale_changed_in_session: false,
             active_tab: LauncherTab::GamesAndFolders,
             prefs: loaded.preferences,
             controls: loaded.controls,

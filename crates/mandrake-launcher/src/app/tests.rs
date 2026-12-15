@@ -1624,3 +1624,62 @@ fn header_and_advanced_appearance_controls_render_across_scales_and_narrow_width
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn footer_and_modals_clamp_within_narrow_200_percent_viewport_and_track_session_overrides() {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-narrow-modals-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+    let mut app = LauncherApp::new(dir.clone(), None, Some(LauncherTheme::Dark), Some(200));
+    assert!(!app.theme_changed_in_session);
+    assert!(!app.scale_changed_in_session);
+
+    app.select_theme(&ctx, LauncherTheme::Light);
+    app.select_scale(&ctx, 175);
+    assert!(app.theme_changed_in_session);
+    assert!(app.scale_changed_in_session);
+
+    app.open_import_myth2_controls_modal();
+    app.update_modal = Some(UpdateModalState {
+        phase: UpdatePhase::Checking,
+        target: ReleaseTarget::current(),
+        open: true,
+    });
+
+    let narrow_w = 460.0_f32;
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(narrow_w, 700.0),
+        )),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        egui::Panel::bottom("narrow_footer").show(ui, |ui| {
+            app.render_footer(ui);
+        });
+        egui::CentralPanel::default().show(ui, |ui| {
+            app.render_display_tab(ui);
+        });
+        let inner_ctx = ui.ctx().clone();
+        app.render_modals(&inner_ctx);
+        app.render_update_modal(&inner_ctx);
+    });
+    output.textures_delta.clear();
+
+    for clipped in &output.shapes {
+        assert!(
+            clipped.clip_rect.right() <= narrow_w + 1.0,
+            "clipped shape exceeded narrow viewport width ({narrow_w}): {:?}",
+            clipped.clip_rect
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

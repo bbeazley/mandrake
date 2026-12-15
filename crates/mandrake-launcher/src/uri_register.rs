@@ -47,18 +47,29 @@ pub fn escape_desktop_exec_arg(exe_path: &Path) -> Result<String, String> {
     if raw.chars().any(char::is_control) {
         return Err("Mandrake executable path contains control characters".to_owned());
     }
-    let mut escaped = String::with_capacity(raw.len() + 4);
+    // Desktop Entry Exec= values undergo two unescaping passes:
+    // 1) Desktop Entry `string` value unescaping (`\\` -> `\`), then
+    // 2) Exec quoted-argument unescaping (`\"`, `\\`, `\$`, `` \` ``) and `%` field codes (`%%`).
+    let mut arg_escaped = String::with_capacity(raw.len() + 8);
     for ch in raw.chars() {
         match ch {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '$' => escaped.push_str("\\$"),
-            '`' => escaped.push_str("\\`"),
-            '%' => escaped.push_str("%%"),
-            _ => escaped.push(ch),
+            '"' => arg_escaped.push_str("\\\""),
+            '\\' => arg_escaped.push_str("\\\\"),
+            '$' => arg_escaped.push_str("\\$"),
+            '`' => arg_escaped.push_str("\\`"),
+            '%' => arg_escaped.push_str("%%"),
+            _ => arg_escaped.push(ch),
         }
     }
-    Ok(format!("\"{escaped}\""))
+    let mut string_escaped = String::with_capacity(arg_escaped.len() + 8);
+    for ch in arg_escaped.chars() {
+        if ch == '\\' {
+            string_escaped.push_str("\\\\");
+        } else {
+            string_escaped.push(ch);
+        }
+    }
+    Ok(format!("\"{string_escaped}\""))
 }
 
 pub fn render_linux_desktop_entry(exe_path: &Path) -> Result<String, String> {
@@ -205,6 +216,30 @@ pub fn inspect_macos_plist_text(plist_text: &str) -> bool {
         && plist_text.contains("<string>mandrake</string>")
 }
 
+pub fn macos_uri_registration_status(mandrake_bin: &Path) -> UriRegistrationStatus {
+    if let Some(plist) = macos_bundle_info_plist(mandrake_bin) {
+        if let Ok(text) = std::fs::read_to_string(&plist)
+            && inspect_macos_plist_text(&text)
+        {
+            return UriRegistrationStatus {
+                state: UriRegistrationState::ManualSetupRequired,
+                summary: "Bundle Info.plist declares mandrake://, but Apple Event URL dispatch is not active (use --open-url)".to_owned(),
+                detail: plist.display().to_string(),
+            };
+        }
+        return UriRegistrationStatus {
+            state: UriRegistrationState::ManualSetupRequired,
+            summary: "Missing CFBundleURLTypes in bundle Info.plist (use --open-url)".to_owned(),
+            detail: plist.display().to_string(),
+        };
+    }
+    UriRegistrationStatus {
+        state: UriRegistrationState::ManualSetupRequired,
+        summary: "macOS URL dispatch is not registered; use `mandrake --open-url <url>`".to_owned(),
+        detail: mandrake_bin.display().to_string(),
+    }
+}
+
 pub fn inspect_mandrake_uri_scheme(mandrake_bin: &Path) -> UriRegistrationStatus {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -227,27 +262,7 @@ pub fn inspect_mandrake_uri_scheme(mandrake_bin: &Path) -> UriRegistrationStatus
 
     #[cfg(target_os = "macos")]
     {
-        if let Some(plist) = macos_bundle_info_plist(mandrake_bin) {
-            if let Ok(text) = std::fs::read_to_string(&plist)
-                && inspect_macos_plist_text(&text)
-            {
-                return UriRegistrationStatus {
-                    state: UriRegistrationState::Registered,
-                    summary: "Registered in app bundle Info.plist".to_owned(),
-                    detail: plist.display().to_string(),
-                };
-            }
-            return UriRegistrationStatus {
-                state: UriRegistrationState::ManualSetupRequired,
-                summary: "Missing CFBundleURLTypes in bundle Info.plist".to_owned(),
-                detail: plist.display().to_string(),
-            };
-        }
-        UriRegistrationStatus {
-            state: UriRegistrationState::ManualSetupRequired,
-            summary: "Requires an .app bundle Info.plist with CFBundleURLTypes".to_owned(),
-            detail: mandrake_bin.display().to_string(),
-        }
+        macos_uri_registration_status(mandrake_bin)
     }
 }
 
@@ -379,7 +394,7 @@ mod tests {
         assert!(entry.contains("[Desktop Entry]\n"));
         assert!(entry.contains("MimeType=x-scheme-handler/mandrake;\n"));
         assert!(entry.contains(
-            "Exec=\"/opt/Mandrake \\\"Beta\\\"/\\$HOME/mandrake%%20bin\" --open-url %u\n"
+            "Exec=\"/opt/Mandrake \\\\\"Beta\\\\\"/\\\\$HOME/mandrake%%20bin\" --open-url %u\n"
         ));
 
         assert!(render_linux_desktop_entry(Path::new("/bad\npath/mandrake")).is_err());
@@ -438,5 +453,86 @@ mod tests {
         let snippet = render_macos_plist_url_types();
         assert!(inspect_macos_plist_text(snippet));
         assert!(!inspect_macos_plist_text("<key>CFBundleName</key>"));
+    }
+
+    fn unescape_desktop_exec_first_arg(exec_value: &str) -> String {
+        let mut string_unescaped = String::new();
+        let mut chars = exec_value.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('s') => string_unescaped.push(' '),
+                    Some('n') => string_unescaped.push('\n'),
+                    Some('t') => string_unescaped.push('\t'),
+                    Some('r') => string_unescaped.push('\r'),
+                    Some('\\') => string_unescaped.push('\\'),
+                    Some(other) => {
+                        string_unescaped.push('\\');
+                        string_unescaped.push(other);
+                    }
+                    None => string_unescaped.push('\\'),
+                }
+            } else {
+                string_unescaped.push(ch);
+            }
+        }
+
+        let mut c = string_unescaped.trim_start().chars().peekable();
+        assert_eq!(c.next(), Some('"'));
+        let mut arg0 = String::new();
+        while let Some(ch) = c.next() {
+            match ch {
+                '"' => break,
+                '\\' => {
+                    if let Some(escaped) = c.next() {
+                        arg0.push(escaped);
+                    }
+                }
+                '%' => {
+                    if c.peek() == Some(&'%') {
+                        let _ = c.next();
+                        arg0.push('%');
+                    }
+                }
+                other => arg0.push(other),
+            }
+        }
+        arg0
+    }
+
+    #[test]
+    fn two_pass_desktop_exec_escaping_roundtrips_and_macos_never_claims_registered() {
+        for raw_path in [
+            "/opt/Mandrake \"Beta\"/$HOME/mandrake%20bin",
+            r"/opt/games\dir/mandrake `nightly`/bin$1%u",
+        ] {
+            let entry = render_linux_desktop_entry(Path::new(raw_path)).unwrap();
+            let exec_line = entry
+                .lines()
+                .find_map(|l| l.strip_prefix("Exec="))
+                .expect("Exec= line");
+            assert_eq!(unescape_desktop_exec_first_arg(exec_line), raw_path);
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("mandrake-macos-uri-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let macos_bin = dir.join("Mandrake.app/Contents/MacOS/mandrake");
+        std::fs::create_dir_all(macos_bin.parent().unwrap()).unwrap();
+        std::fs::write(&macos_bin, b"bin").unwrap();
+        let plist_path = dir.join("Mandrake.app/Contents/Info.plist");
+        std::fs::write(
+            &plist_path,
+            format!(
+                "<plist><dict>{}</dict></plist>",
+                render_macos_plist_url_types()
+            ),
+        )
+        .unwrap();
+
+        let status = macos_uri_registration_status(&macos_bin);
+        assert_eq!(status.state, UriRegistrationState::ManualSetupRequired);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

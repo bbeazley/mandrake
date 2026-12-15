@@ -27,6 +27,7 @@ impl LauncherApp {
     pub(super) fn select_theme(&mut self, ctx: &egui::Context, theme: LauncherTheme) {
         self.active_theme = theme;
         self.state.theme = theme;
+        self.theme_changed_in_session = true;
         ctx.set_theme(theme.to_egui_preference());
         self.save_launcher_state();
     }
@@ -35,6 +36,7 @@ impl LauncherApp {
         let clamped = clamp_launcher_scale_pct(pct);
         self.active_scale_pct = clamped;
         self.state.ui_scale_pct = clamped;
+        self.scale_changed_in_session = true;
         self.apply_active_scale(ctx);
         self.save_launcher_state();
     }
@@ -967,7 +969,12 @@ impl LauncherApp {
             return;
         };
 
-        match relaunch_launcher(&launcher_exe, is_macos_bundle) {
+        match relaunch_launcher_with_overrides(
+            &launcher_exe,
+            is_macos_bundle,
+            !self.theme_changed_in_session,
+            !self.scale_changed_in_session,
+        ) {
             Ok(()) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }

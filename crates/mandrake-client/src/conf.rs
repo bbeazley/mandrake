@@ -35,6 +35,16 @@ pub fn default_path() -> Option<PathBuf> {
     }
 }
 
+pub fn plugins_settings_path(conf_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = conf_path {
+        if let Some(dir) = mandrake_common::user_dirs::config_dir_from_conf_path(path) {
+            return Some(dir.join(DEFAULT_NAME));
+        }
+        return Some(path.to_path_buf());
+    }
+    default_path()
+}
+
 pub fn resolve_in(conf: &Path, folder: Option<&Path>) -> PathBuf {
     let bare = conf.parent().is_some_and(|p| p.as_os_str().is_empty());
     match folder {
@@ -226,8 +236,36 @@ pub fn with_new_look_keys(text: &str) -> Option<(String, Vec<Moved>)> {
     }
 }
 
+pub fn validate_open_url_argv(words: &[OsString]) -> Result<(), String> {
+    let has_open_url = words.iter().skip(1).any(|arg| {
+        let s = arg.to_string_lossy();
+        s == "--open-url" || s.starts_with("--open-url=")
+    });
+    if !has_open_url {
+        return Ok(());
+    }
+    let valid_two = words.len() == 2
+        && words[1]
+            .to_str()
+            .is_some_and(|s| s.starts_with("--open-url=") && s.len() > "--open-url=".len());
+    let valid_three = words.len() == 3
+        && words[1].to_str() == Some("--open-url")
+        && words[2].to_str().is_some_and(|s| !s.is_empty());
+    if valid_two || valid_three {
+        Ok(())
+    } else {
+        Err("--open-url must be passed as the sole command-line option".to_owned())
+    }
+}
+
 pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
     use clap::{CommandFactory, FromArgMatches};
+    if let Err(msg) = validate_open_url_argv(&words) {
+        return Err(clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            msg + "\n",
+        ));
+    }
     let fail =
         |message: String| clap::Error::raw(clap::error::ErrorKind::ValueValidation, message + "\n");
     let matches = Args::command().try_get_matches_from(&words)?;
@@ -281,10 +319,26 @@ pub fn parse_args(words: Vec<OsString>) -> Result<Args, clap::Error> {
     for p in exp_problems {
         eprintln!("experimental: {}: {p}; left out", path.display());
     }
-    let (plugins_cfg, plugins_problems) =
-        mandrake_conf::parse_plugins_table(&table_text(&text, &["plugins"]));
+    let plugins_slice = table_text(&text, &["plugins"]);
+    let plugins_table_empty = toml_edit::Document::parse(plugins_slice.clone())
+        .ok()
+        .is_some_and(|doc| doc.as_table().is_empty());
+    let (plugins_cfg, plugins_problems, plugins_source) = if !plugins_table_empty {
+        let (cfg, problems) = mandrake_conf::parse_plugins_table(&plugins_slice);
+        (cfg, problems, path.clone())
+    } else if let Some(fallback_path) =
+        plugins_settings_path(Some(&path)).filter(|p| p != &path && crate::config_store::is_file(p))
+        && let Ok(fallback_text) = crate::config_store::read_to_string(&fallback_path)
+    {
+        let (cfg, problems) =
+            mandrake_conf::parse_plugins_table(&table_text(&fallback_text, &["plugins"]));
+        (cfg, problems, fallback_path)
+    } else {
+        let (cfg, problems) = mandrake_conf::parse_plugins_table(&plugins_slice);
+        (cfg, problems, path.clone())
+    };
     for p in plugins_problems {
-        eprintln!("plugins: {}: {p}; left out", path.display());
+        eprintln!("plugins: {}: {p}; left out", plugins_source.display());
     }
     mandrake_common::data_dirs::set_from_settings(game.myth2_data.clone(), game.tfl_data.clone());
     mandrake_common::data_dirs::set_myth3_from_settings(game.myth3_data.clone());

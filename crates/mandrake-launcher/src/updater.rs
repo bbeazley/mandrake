@@ -1945,18 +1945,51 @@ pub fn install_macos_zip(archive_path: &Path, install_root: &Path) -> Result<Vec
 }
 
 pub fn forwarded_relaunch_args(raw_args: impl IntoIterator<Item = String>) -> Vec<String> {
+    forwarded_relaunch_args_with_overrides(raw_args, true, true)
+}
+
+pub fn forwarded_relaunch_args_with_overrides(
+    raw_args: impl IntoIterator<Item = String>,
+    keep_theme: bool,
+    keep_scale: bool,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut iter = raw_args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--config-dir" | "--theme" | "--scale" => {
+            "--config-dir" => {
                 if let Some(val) = iter.next() {
+                    out.push(arg);
+                    out.push(val);
+                }
+            }
+            "--theme" => {
+                if let Some(val) = iter.next()
+                    && keep_theme
+                {
+                    out.push(arg);
+                    out.push(val);
+                }
+            }
+            "--scale" => {
+                if let Some(val) = iter.next()
+                    && keep_scale
+                {
                     out.push(arg);
                     out.push(val);
                 }
             }
             "--capture-tabs" | "--report-crash" => {
                 let _ = iter.next();
+            }
+            _ if arg.starts_with("--config-dir=") => {
+                out.push(arg);
+            }
+            _ if arg.starts_with("--theme=") && keep_theme => {
+                out.push(arg);
+            }
+            _ if arg.starts_with("--scale=") && keep_scale => {
+                out.push(arg);
             }
             _ => {}
         }
@@ -1965,10 +1998,20 @@ pub fn forwarded_relaunch_args(raw_args: impl IntoIterator<Item = String>) -> Ve
 }
 
 pub fn relaunch_launcher(launcher_exe: &Path, is_macos_bundle: bool) -> Result<(), String> {
+    relaunch_launcher_with_overrides(launcher_exe, is_macos_bundle, true, true)
+}
+
+pub fn relaunch_launcher_with_overrides(
+    launcher_exe: &Path,
+    is_macos_bundle: bool,
+    keep_theme: bool,
+    keep_scale: bool,
+) -> Result<(), String> {
     if cfg!(test) {
         return Ok(());
     }
-    let forwarded = forwarded_relaunch_args(std::env::args());
+    let forwarded =
+        forwarded_relaunch_args_with_overrides(std::env::args(), keep_theme, keep_scale);
 
     #[cfg(target_os = "macos")]
     if is_macos_bundle
@@ -3243,5 +3286,61 @@ not-a-valid-hash  ignored.bin
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forwarded_relaunch_args_omits_stale_cli_theme_or_scale_when_changed_in_session() {
+        let raw: Vec<String> = [
+            "mandrake-launcher",
+            "--config-dir",
+            "/tmp/cfg",
+            "--theme",
+            "dark",
+            "--scale",
+            "175%",
+            "--capture-tabs",
+            "/tmp/shots",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        assert_eq!(
+            forwarded_relaunch_args_with_overrides(raw.clone(), true, true),
+            vec![
+                "--config-dir",
+                "/tmp/cfg",
+                "--theme",
+                "dark",
+                "--scale",
+                "175%"
+            ]
+        );
+        assert_eq!(
+            forwarded_relaunch_args_with_overrides(raw.clone(), false, true),
+            vec!["--config-dir", "/tmp/cfg", "--scale", "175%"]
+        );
+        assert_eq!(
+            forwarded_relaunch_args_with_overrides(raw.clone(), true, false),
+            vec!["--config-dir", "/tmp/cfg", "--theme", "dark"]
+        );
+        assert_eq!(
+            forwarded_relaunch_args_with_overrides(raw, false, false),
+            vec!["--config-dir", "/tmp/cfg"]
+        );
+
+        let raw_eq: Vec<String> = [
+            "mandrake-launcher",
+            "--config-dir=/tmp/cfg",
+            "--theme=light",
+            "--scale=150%",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            forwarded_relaunch_args_with_overrides(raw_eq, false, false),
+            vec!["--config-dir=/tmp/cfg"]
+        );
     }
 }

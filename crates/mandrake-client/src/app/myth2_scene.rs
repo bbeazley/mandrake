@@ -146,6 +146,12 @@ impl Myth2Scene {
             host.fullscreen_setting = menu.config.fullscreen;
         }
         self.menu = Some(menu);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.sync_menu_console_initial(host);
+            if host.args.console_open {
+                menu.menu_console.open();
+            }
+        }
         crate::crash_report::enter_menu("myth2");
         Ok(())
     }
@@ -174,6 +180,7 @@ impl Myth2Scene {
             host.set_fps_cap_override(cap);
         }
         host.view.water = app.console_view_water;
+        host.view.water_maps = app.console_view_water_maps.clone();
         let granted = app.granted_window_size.take();
         let quit = std::mem::take(&mut app.quit_requested);
         let map_over = app.map_over.take();
@@ -237,10 +244,17 @@ impl Myth2Scene {
                         alt: host.modifiers.alt_key() || host.modifiers.super_key(),
                     };
                     let ev = crate::dev_console::DevConsoleKeyEvent::from_winit(key, mods);
-                    match menu.menu_console.handle_key(ev) {
+                    let text_active = menu.has_active_text_input();
+                    match menu
+                        .menu_console
+                        .handle_key_with_context(ev, text_active, true)
+                    {
                         crate::dev_console::DevConsoleAction::Ignored => {}
-                        crate::dev_console::DevConsoleAction::Opened
-                        | crate::dev_console::DevConsoleAction::Closed
+                        crate::dev_console::DevConsoleAction::Opened => {
+                            menu.cancel_pointer_tracking();
+                            return;
+                        }
+                        crate::dev_console::DevConsoleAction::Closed
                         | crate::dev_console::DevConsoleAction::Consumed => {
                             return;
                         }
@@ -251,6 +265,14 @@ impl Myth2Scene {
                     }
                 }
                 WindowEvent::MouseWheel { delta, .. } if menu.handle_console_wheel(*delta) => {
+                    return;
+                }
+                WindowEvent::MouseInput { .. }
+                | WindowEvent::CursorMoved { .. }
+                | WindowEvent::CursorEntered { .. }
+                | WindowEvent::CursorLeft { .. }
+                    if menu.menu_console.is_open() =>
+                {
                     return;
                 }
                 _ => {}
@@ -290,6 +312,16 @@ impl GameScene for Myth2Scene {
             Some(app) => Some(app.title()),
             None if self.menu.is_some() || self.rebuilds.is_some() => Some(MENU_TITLE.to_owned()),
             None => None,
+        }
+    }
+
+    fn dev_console_open(&self) -> bool {
+        if let Some(app) = self.app.as_ref() {
+            app.dev_console.is_open()
+        } else {
+            self.menu
+                .as_ref()
+                .is_some_and(|menu| menu.menu_console.is_open())
         }
     }
 

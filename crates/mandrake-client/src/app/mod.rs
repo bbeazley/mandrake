@@ -297,6 +297,11 @@ pub(crate) struct ClientApp {
     pub(crate) lighting_base_enabled: bool,
     pub(crate) frame_timing: crate::dev_console::FrameTimingTracker,
     pub(crate) console_view_water: Option<crate::args::Water>,
+    pub(crate) console_view_water_maps: Vec<String>,
+    pub(crate) water_preset_has_map: bool,
+    pub(crate) active_game_dir: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache,
     pub(crate) winit_modifiers: winit::keyboard::ModifiersState,
 }
 
@@ -494,6 +499,11 @@ impl ClientApp {
             lighting_base_enabled: false,
             frame_timing: crate::dev_console::FrameTimingTracker::default(),
             console_view_water: None,
+            console_view_water_maps: Vec::new(),
+            water_preset_has_map: false,
+            active_game_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            peer_hash_cache: mandrake_net::plugin_transfer::HostPluginHashCache::default(),
             winit_modifiers: winit::keyboard::ModifiersState::empty(),
         };
         app.reseed_replay_alive_monsters();

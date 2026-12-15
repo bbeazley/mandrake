@@ -974,3 +974,342 @@ fn invite_commands_validate_and_format_links() {
     assert!(completions.contains("invite.join"));
     assert!(completions.contains("invite.link"));
 }
+
+#[test]
+fn toggle_keys_respect_shift_backquote_text_input_and_f8_binding() {
+    let default_controls = crate::controls::Controls::default();
+    assert!(f8_bound_to_show_key_bindings(&default_controls));
+
+    let mut console = DevConsole::new();
+    let plain_backquote = DevConsoleKeyEvent {
+        code: Some(KeyCode::Backquote),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::default(),
+        text: Some("`"),
+    };
+    assert_eq!(
+        console.handle_key_with_context(plain_backquote, false, false),
+        DevConsoleAction::Ignored
+    );
+    assert!(!console.is_open());
+
+    let shift_backquote = DevConsoleKeyEvent {
+        code: Some(KeyCode::Backquote),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+        text: Some("~"),
+    };
+    assert_eq!(
+        console.handle_key_with_context(shift_backquote.clone(), true, false),
+        DevConsoleAction::Ignored
+    );
+    assert!(!console.is_open());
+
+    let f8_ev = DevConsoleKeyEvent {
+        code: Some(KeyCode::F8),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::default(),
+        text: None,
+    };
+    assert_eq!(
+        console.handle_key_with_context(f8_ev.clone(), false, false),
+        DevConsoleAction::Ignored
+    );
+    assert!(!console.is_open());
+
+    assert_eq!(
+        console.handle_key_with_context(shift_backquote, false, false),
+        DevConsoleAction::Opened
+    );
+    assert!(console.is_open());
+
+    assert_eq!(
+        console.handle_key_with_context(f8_ev.clone(), false, false),
+        DevConsoleAction::Closed
+    );
+    assert!(!console.is_open());
+
+    assert_eq!(
+        console.handle_key_with_context(f8_ev, false, true),
+        DevConsoleAction::Opened
+    );
+    assert!(console.is_open());
+}
+
+#[test]
+fn ui_zoom_snaps_to_supported_levels_and_avoids_inserting_legacy_key() {
+    let mut console = DevConsole::new();
+    let mut host = MockHost::default();
+
+    console.execute("display.ui_zoom 130", &mut host);
+    assert_eq!(
+        console.registry.get("display.ui_zoom").unwrap().value,
+        CvarValue::Int(125)
+    );
+    assert_eq!(
+        host.applied.last(),
+        Some(&("display.ui_zoom".to_owned(), CvarValue::Int(125)))
+    );
+
+    let (patched_clean, _) = console
+        .registry
+        .patch_toml_text("[display]\nui_scale = \"native\"\n")
+        .unwrap();
+    assert!(
+        patched_clean.contains("ui_scale = 125\n"),
+        "{patched_clean}"
+    );
+    assert!(!patched_clean.contains("ui_zoom"), "{patched_clean}");
+
+    console.execute("display.ui_zoom 400", &mut host);
+    assert_eq!(
+        console.registry.get("display.ui_zoom").unwrap().value,
+        CvarValue::Int(400)
+    );
+    let (patched_legacy, _) = console
+        .registry
+        .patch_toml_text("[display]\nui_zoom = 100\nui_scale = 100\n")
+        .unwrap();
+    assert!(
+        patched_legacy.contains("ui_zoom = 400\n"),
+        "{patched_legacy}"
+    );
+    assert!(
+        patched_legacy.contains("ui_scale = 400\n"),
+        "{patched_legacy}"
+    );
+}
+
+#[test]
+fn fps_cap_distinguishes_auto_off_and_numeric_across_save_and_reset() {
+    let mut console = DevConsole::new();
+    let mut host = MockHost::default();
+
+    assert_eq!(
+        console
+            .registry
+            .get("display.fps_cap")
+            .unwrap()
+            .value
+            .to_string(),
+        "auto"
+    );
+
+    console.execute("display.fps_cap 0", &mut host);
+    assert_eq!(
+        console
+            .registry
+            .get("display.fps_cap")
+            .unwrap()
+            .value
+            .to_string(),
+        "off"
+    );
+    let (patched_off, _) = console
+        .registry
+        .patch_toml_text("[display]\nfps_cap = \"auto\"\n")
+        .unwrap();
+    assert!(patched_off.contains("fps_cap = \"off\"\n"), "{patched_off}");
+
+    console.execute("display.fps_cap 144", &mut host);
+    let (patched_num, _) = console
+        .registry
+        .patch_toml_text("[display]\nfps_cap = \"auto\"\n")
+        .unwrap();
+    assert!(patched_num.contains("fps_cap = 144\n"), "{patched_num}");
+    console.registry.clear_modified_saved();
+
+    console.execute("reset display.fps_cap", &mut host);
+    assert_eq!(
+        console
+            .registry
+            .get("display.fps_cap")
+            .unwrap()
+            .value
+            .to_string(),
+        "auto"
+    );
+    let (patched_auto, _) = console
+        .registry
+        .patch_toml_text("[display]\nfps_cap = 144\n")
+        .unwrap();
+    assert!(
+        patched_auto.contains("fps_cap = \"auto\"\n"),
+        "{patched_auto}"
+    );
+}
+
+#[test]
+fn water_mode_auto_volume_150_tfl_controls_table_and_registry_revision() {
+    let mut console = DevConsole::new();
+    let mut host = MockHost::default();
+    let rev0 = console.registry.revision();
+
+    console.execute("audio.volume 1.5", &mut host);
+    assert_eq!(
+        console.registry.get("audio.volume").unwrap().value,
+        CvarValue::Float(1.5)
+    );
+    assert!(console.registry.revision() > rev0);
+
+    console.execute("audio.volume 1.6", &mut host);
+    assert_eq!(
+        console.entries().back().unwrap().severity,
+        ConsoleSeverity::Error
+    );
+
+    console.registry.sync_initial(
+        "render.water",
+        CvarValue::enum_val("off", cvar::WATER_CHOICES),
+    );
+    console.execute("render.water auto", &mut host);
+    let (auto_toml, _) = console
+        .registry
+        .patch_toml_text("[display]\nwater = \"off\"\n[water.map.cust]\nturbidity = 1.0\n")
+        .unwrap();
+    assert!(auto_toml.contains("water = \"enhanced\"\n"), "{auto_toml}");
+    assert!(
+        auto_toml.contains("water_maps = [\"85tl\", \"85tn\", \"cust\"]\n"),
+        "{auto_toml}"
+    );
+
+    console.execute("render.water enhanced", &mut host);
+    let (enh_toml, _) = console.registry.patch_toml_text(&auto_toml).unwrap();
+    assert!(enh_toml.contains("water = \"enhanced\"\n"), "{enh_toml}");
+    assert!(enh_toml.contains("water_maps = []\n"), "{enh_toml}");
+
+    console
+        .registry
+        .set_controls_options_table(&["tfl", "controls", "options"]);
+    console.execute("camera.edge_scroll false", &mut host);
+    let (tfl_toml, _) = console
+        .registry
+        .patch_toml_text("[controls.options]\nenable_mouse_movement = true\n")
+        .unwrap();
+    assert!(tfl_toml.contains("[tfl.controls.options]\n"), "{tfl_toml}");
+    assert!(
+        tfl_toml.contains("[controls.options]\nenable_mouse_movement = true\n"),
+        "{tfl_toml}"
+    );
+}
+
+#[test]
+fn save_refuses_readonly_launcher_shipped_preset_path() {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-console-shipped-save-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let shipped_dir = dir.join("shipped");
+    std::fs::create_dir_all(&shipped_dir).unwrap();
+    let shipped_file = shipped_dir.join("mandrake.modernretro.toml");
+    let initial = "[display]\nsampling = \"sharp\"\n";
+    std::fs::write(&shipped_file, initial).unwrap();
+
+    let mut console = DevConsole::new();
+    let mut host = MockHost {
+        save_path: Some(shipped_file.clone()),
+        ..MockHost::default()
+    };
+    console.execute("render.sampling linear", &mut host);
+    console.execute("save", &mut host);
+
+    let last = console.entries().back().unwrap();
+    assert_eq!(last.severity, ConsoleSeverity::Error);
+    assert!(
+        last.text.contains("read-only shipped preset"),
+        "{}",
+        last.text
+    );
+    assert_eq!(std::fs::read_to_string(&shipped_file).unwrap(), initial);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preset_dump_quotes_special_mesh_id_validates_in_per_map_and_handles_m3_and_menu() {
+    let mut data = MockHost::default().preset_dump_data();
+    data.mesh_id = "a.b".to_owned();
+    let snippet = commands::format_preset_dump(&data);
+    assert!(snippet.contains("[lighting.map.\"a.b\"]"), "{snippet}");
+    assert!(snippet.contains("[fog.map.\"a.b\"]"), "{snippet}");
+    assert!(snippet.contains("[water.map.\"a.b\"]"), "{snippet}");
+    mandrake_conf::validate_per_map_toml(&snippet)
+        .expect("preset.dump output must validate in Launcher Per-Map Options");
+    let merged = mandrake_conf::merge_per_map_toml("[display]\nsampling = \"sharp\"\n", &snippet)
+        .expect("preset.dump output must merge cleanly");
+    assert!(!merged.contains("schema_version"), "{merged}");
+
+    struct CustomDumpHost {
+        inner: MockHost,
+        dump: PresetDumpData,
+    }
+    impl DevConsoleHost for CustomDumpHost {
+        fn apply_cvar(&mut self, n: &str, v: &CvarValue) -> Result<Option<String>, String> {
+            self.inner.apply_cvar(n, v)
+        }
+        fn stats(&self) -> ConsoleStats {
+            self.inner.stats()
+        }
+        fn stream_stats(&self) -> ConsoleStreamStats {
+            self.inner.stream_stats()
+        }
+        fn plugins(&self) -> Vec<PluginInfo> {
+            self.inner.plugins()
+        }
+        fn sync_status(&self) -> SyncHealth {
+            self.inner.sync_status()
+        }
+        fn preset_dump_data(&self) -> PresetDumpData {
+            self.dump.clone()
+        }
+        fn save_path(&self) -> Option<PathBuf> {
+            self.inner.save_path()
+        }
+    }
+
+    let mut console = DevConsole::new();
+    let mut m3_host = CustomDumpHost {
+        inner: MockHost::default(),
+        dump: PresetDumpData {
+            game: Game::Myth3,
+            mesh_id: "m301".to_owned(),
+            lighting: None,
+            fog: None,
+            fog_enabled: false,
+            water_enhanced: false,
+            water: None,
+        },
+    };
+    console.execute("preset.dump", &mut m3_host);
+    let m3_msg = console.entries().back().unwrap();
+    assert_eq!(m3_msg.severity, ConsoleSeverity::Info);
+    assert!(m3_msg.text.contains("Myth III"), "{}", m3_msg.text);
+
+    let mut menu_host = CustomDumpHost {
+        inner: MockHost::default(),
+        dump: PresetDumpData {
+            game: Game::Myth2,
+            mesh_id: "none".to_owned(),
+            lighting: None,
+            fog: None,
+            fog_enabled: false,
+            water_enhanced: false,
+            water: None,
+        },
+    };
+    console.execute("preset.dump", &mut menu_host);
+    let menu_msg = console.entries().back().unwrap();
+    assert_eq!(menu_msg.severity, ConsoleSeverity::Info);
+    assert!(
+        menu_msg.text.contains("load a Myth II"),
+        "{}",
+        menu_msg.text
+    );
+}

@@ -386,7 +386,11 @@ impl ClientApp {
     /// In fullscreen, put a cursor that left the window back on the edge it crossed, so a
     /// neighbouring monitor doesn't take it and the edge keeps scrolling.
     fn keep_cursor_in_window(&mut self) -> bool {
-        if !self.controls.options.confine_cursor || !self.focused || self.freecam_mouse_captured() {
+        if !self.controls.options.confine_cursor
+            || !self.focused
+            || self.freecam_mouse_captured()
+            || self.dev_console.is_open()
+        {
             return false;
         }
         let Some(window) = self.window.clone() else {
@@ -452,28 +456,33 @@ impl ClientApp {
         let suppress_clear = self.selection_mode() == command_bar::SELECTION_MODE_INVENTORY
             && !self.controls.options.tilde_ignores_inventory
             && keys.is_down(BACKQUOTE_KEY);
+        let console_open = self.dev_console.is_open();
         let poll = selection_input::PollState {
             cursor: (
                 clamp(self.current_cursor_pos.0, self.width),
                 clamp(self.current_cursor_pos.1, self.height),
             ),
-            left: self.mouse_left_down || left,
-            right: self.mouse_right_down || right,
-            alt: keys.is_down(MythKey::ALT_COMMAND),
-            option: keys.is_down(MythKey::OPTION),
-            control: keys.is_down(MythKey::CONTROL),
-            shift: keys.is_down(MythKey::SHIFT),
-            clear_selection: !suppress_clear
+            left: !console_open && (self.mouse_left_down || left),
+            right: !console_open && (self.mouse_right_down || right),
+            alt: !console_open && keys.is_down(MythKey::ALT_COMMAND),
+            option: !console_open && keys.is_down(MythKey::OPTION),
+            control: !console_open && keys.is_down(MythKey::CONTROL),
+            shift: !console_open && keys.is_down(MythKey::SHIFT),
+            clear_selection: !console_open
+                && !suppress_clear
                 && self.controls.is_held(ControlAction::ClearSelection, keys),
-            attack_ground: self.controls.is_held(ControlAction::AttackGround, keys),
+            attack_ground: !console_open
+                && self.controls.is_held(ControlAction::AttackGround, keys),
         };
         self.selection_actions.poll(poll)
     }
 
     pub(crate) fn step_selection(&mut self, action: selection_input::InputAction) {
         let now_ms = self.machine_clock.elapsed().as_millis() as u32;
-        let pointer_active =
-            self.cursor_in_window && self.focused && !self.freecam_mouse_captured();
+        let pointer_active = self.cursor_in_window
+            && self.focused
+            && !self.freecam_mouse_captured()
+            && !self.dev_console.is_open();
         let sprites = self
             .gpu_state
             .as_ref()
@@ -1799,6 +1808,16 @@ impl ClientApp {
                 self.update_display_chat(key.filter(|_| pressed));
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if self.dev_console.is_open() {
+                    if state == ElementState::Released {
+                        match button {
+                            MouseButton::Left => self.mouse_left_down = false,
+                            MouseButton::Right => self.mouse_right_down = false,
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
                 if self.freecam_mouse_captured() {
                     return;
                 }
@@ -1913,6 +1932,9 @@ impl ClientApp {
                 }
                 self.cursor_in_window = true;
                 self.current_cursor_pos = (position.x as f32, position.y as f32);
+                if self.dev_console.is_open() {
+                    return;
+                }
                 let (ix, iy) = self.ui.to_logical(position.x as f32, position.y as f32);
                 if self.replay_theater_visible() {
                     let (vw, vh) = (self.ui.logical.0 as i32, self.ui.logical.1 as i32);

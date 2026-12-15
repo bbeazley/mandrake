@@ -325,6 +325,7 @@ pub(super) struct M3WindowApp {
     pub(super) fps_cap_override: Option<crate::app::fps_cap::FpsCap>,
     pub(super) ui_zoom_override: Option<u16>,
     pub(super) ao_config: mandrake_render::GtaoConfig,
+    pub(super) pending_enhanced_fire: Option<bool>,
     pub(super) winit_modifiers: winit::keyboard::ModifiersState,
     #[cfg(test)]
     pub(super) dispatched_commands: Vec<M3PlayerCommand>,
@@ -555,6 +556,7 @@ impl M3WindowApp {
             fps_cap_override: None,
             ui_zoom_override: None,
             ao_config,
+            pending_enhanced_fire: None,
             winit_modifiers: winit::keyboard::ModifiersState::empty(),
             #[cfg(test)]
             dispatched_commands: Vec::new(),
@@ -768,6 +770,7 @@ impl M3WindowApp {
             fps_cap_override: None,
             ui_zoom_override: None,
             ao_config,
+            pending_enhanced_fire: None,
             winit_modifiers: winit::keyboard::ModifiersState::empty(),
             #[cfg(test)]
             dispatched_commands: Vec::new(),
@@ -1533,7 +1536,12 @@ impl M3WindowApp {
         let orbit_dragging = self.middle_drag_last.is_some()
             || matches!(self.right_orbit_drag, Some(M3RightOrbitDrag::Active { .. }));
         let edge = match self.mouse {
-            Some((x, y)) if !orbit_dragging && self.size.0 > 0 && self.size.1 > 0 => {
+            Some((x, y))
+                if !self.dev_console.is_open()
+                    && !orbit_dragging
+                    && self.size.0 > 0
+                    && self.size.1 > 0 =>
+            {
                 controls::edge_scroll_axes(
                     x,
                     y,
@@ -1804,6 +1812,7 @@ impl M3WindowApp {
             return M3CursorKind::Hand;
         }
         if let Some((x, y)) = self.mouse
+            && !self.dev_console.is_open()
             && self.size.0 > 0
             && self.size.1 > 0
         {
@@ -1845,7 +1854,7 @@ impl M3WindowApp {
     }
 
     pub(super) fn sync_hud_cursor(&mut self) {
-        self.hud_state.cursor = if self.suppress_hud_cursor {
+        self.hud_state.cursor = if self.suppress_hud_cursor || self.dev_console.is_open() {
             None
         } else {
             self.mouse.map(|pos| M3HudCursor {
@@ -1853,6 +1862,22 @@ impl M3WindowApp {
                 kind: self.active_cursor_kind(),
             })
         };
+    }
+
+    pub(super) fn cancel_active_mouse_input(&mut self) {
+        self.middle_drag_last = None;
+        self.right_orbit_drag = None;
+        self.mouse_input.clear_buttons();
+        self.hud_left_down = false;
+        let _ = self.replay_hud_on_left_up();
+        self.pending_clear_selection = false;
+        self.hud_state.selection_box = None;
+        self.hud_state.formation_line = None;
+        self.ground_markers.clear_preview();
+        self.hovered_monster_id = None;
+        if let Some(scene) = self.scene.as_mut() {
+            scene.hud.cancel_input();
+        }
     }
 }
 
@@ -1862,7 +1887,11 @@ impl GameScene for M3WindowApp {
     }
 
     fn hides_system_cursor(&self) -> bool {
-        self.has_custom_cursor
+        self.has_custom_cursor && !self.dev_console.is_open()
+    }
+
+    fn dev_console_open(&self) -> bool {
+        self.dev_console.is_open()
     }
 
     fn on_window(&mut self, _host: &ShellHost, window: &std::sync::Arc<winit::window::Window>) {
@@ -1925,15 +1954,19 @@ impl FrameScene for M3WindowApp {
 
     fn window_event(&mut self, event: &WindowEvent, size: (u32, u32)) {
         self.size = size;
+        let console_open = self.dev_console.is_open();
         match event {
             WindowEvent::CursorEntered { .. } => {
-                self.set_os_cursor_visible(false);
+                self.set_os_cursor_visible(console_open);
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.set_os_cursor_visible(false);
+                self.set_os_cursor_visible(console_open);
                 let (x, y) = (position.x as f32, position.y as f32);
                 self.mouse = Some((x, y));
                 self.mouse_input.cursor = (position.x.floor() as i32, position.y.floor() as i32);
+                if console_open {
+                    return;
+                }
                 if self.middle_drag_last.is_some() {
                     self.middle_mouse_drag(x, y);
                 } else if self.right_orbit_drag.is_some() {
@@ -1948,6 +1981,11 @@ impl FrameScene for M3WindowApp {
                     if !self.mouse_input.left && !self.mouse_input.right && !self.hud_left_down {
                         self.update_hover(x, y);
                     }
+                }
+            }
+            WindowEvent::MouseInput { state, .. } if console_open => {
+                if *state == ElementState::Released {
+                    self.cancel_active_mouse_input();
                 }
             }
             WindowEvent::MouseInput {
@@ -2213,6 +2251,10 @@ impl FrameScene for M3WindowApp {
             built
         });
 
+        if let Some(enhanced) = self.pending_enhanced_fire.take() {
+            scene.set_enhanced_fire(frame.device, frame.queue, &self.map.archive, enhanced);
+        }
+
         match self.pending_scene_jump_reset.take() {
             Some(M3SceneJumpReset::RewindAll) => scene.reset_for_rewind(frame.queue, &self.map),
             Some(M3SceneJumpReset::ForwardVfx) => scene.reset_transient_vfx(),
@@ -2271,7 +2313,11 @@ impl FrameScene for M3WindowApp {
             .dev_console
             .is_open()
             .then_some((&self.dev_console, console_cursor));
-        scene.pump_streaming(frame.device, frame.queue);
+        if frame.flush_streaming {
+            scene.drain_streaming_sync(frame.device, frame.queue);
+        } else {
+            scene.pump_streaming(frame.device, frame.queue);
+        }
         scene.render_scaled_with_replay_hud(
             frame.device,
             frame.queue,
@@ -2818,5 +2864,36 @@ mod tests {
             false,
         );
         assert!(app.hud_state.inventory_open);
+    }
+
+    #[test]
+    fn dev_console_open_suppresses_edge_scroll_hud_cursor_and_active_drags() {
+        let mut controls = Controls::default();
+        controls.options.enable_mouse_movement = true;
+        let args = Args::parse_from(["mandrake", "--game", "myth3"]);
+        let mut app = M3WindowApp::new(args, synthetic_m3_map(2, 1), controls, None, None);
+        app.size = (1280, 720);
+        app.mouse = Some((0.0, 360.0));
+        app.middle_drag_last = Some((100.0, 100.0));
+        app.hud_left_down = true;
+        app.hud_state.selection_box = Some([10.0, 10.0, 50.0, 50.0]);
+
+        app.dev_console.open();
+        app.cancel_active_mouse_input();
+        app.sync_hud_cursor();
+
+        assert!(app.middle_drag_last.is_none());
+        assert!(!app.hud_left_down);
+        assert!(app.hud_state.selection_box.is_none());
+        assert!(app.hud_state.cursor.is_none());
+        assert!(!app.hides_system_cursor());
+
+        let cam_before = app.camera.current_state();
+        for _ in 0..8 {
+            app.step_observer();
+        }
+        let cam_after = app.camera.current_state();
+        assert_eq!(cam_before.target, cam_after.target);
+        assert_eq!(cam_before.yaw, cam_after.yaw);
     }
 }

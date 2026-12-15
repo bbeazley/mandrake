@@ -630,91 +630,110 @@ impl LauncherApp {
     pub(super) fn render_footer(&mut self, ui: &mut egui::Ui) {
         let palette = LauncherPalette::for_ui(ui);
         ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            let left_width = (ui.available_width() - 315.0).max(160.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(left_width, 38.0),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "{}  |  Preset: {}",
-                                game_label(self.state.game),
-                                self.state.preset.display_name()
-                            ))
-                            .strong()
-                            .color(palette.body_text),
-                        )
-                        .truncate(),
-                    );
-                    if let Some(status) = &self.status_notice {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(status).small().color(palette.status_ok_text),
-                            )
-                            .truncate(),
-                        );
-                    } else {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "Config folder: {}",
-                                    self.config_dir.display()
-                                ))
-                                .small()
-                                .color(palette.muted_text),
-                            )
-                            .truncate(),
-                        );
-                    }
-                },
-            );
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let play_check = self.can_play();
-                let enabled = play_check.is_ok();
-                let btn_label = if self.running_rx.is_some() {
-                    "Running...".to_owned()
-                } else {
-                    format!("Play {}", game_short_label(self.state.game))
-                };
-                let (fill, text_color) = if enabled {
-                    (palette.play_enabled_bg, palette.play_enabled_text)
-                } else {
-                    (palette.play_disabled_bg, palette.play_disabled_text)
-                };
-                let btn = egui::Button::new(
-                    RichText::new(btn_label)
-                        .size(15.0)
-                        .strong()
-                        .color(text_color),
+        let compact = ui.available_width() < 520.0;
+        let render_status_labels = |this: &Self, ui: &mut egui::Ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{}  |  Preset: {}",
+                        game_label(this.state.game),
+                        this.state.preset.display_name()
+                    ))
+                    .strong()
+                    .color(palette.body_text),
                 )
-                .fill(fill)
-                .min_size(Vec2::new(165.0, 36.0));
-
-                let response = ui.add_enabled(enabled, btn);
-                if let Err(reason) = &play_check {
-                    response.clone().on_disabled_hover_text(reason);
-                }
-                if response.clicked() {
-                    let ctx = ui.ctx().clone();
-                    self.trigger_play(&ctx);
-                }
-
-                ui.add_space(6.0);
-                if ui
-                    .add(egui::Button::new("Report a Bug").min_size(Vec2::new(112.0, 36.0)))
-                    .on_hover_text(
-                        "Review and send a diagnostic bug report or save an offline bundle",
+                .truncate(),
+            );
+            if let Some(status) = &this.status_notice {
+                ui.add(
+                    egui::Label::new(RichText::new(status).small().color(palette.status_ok_text))
+                        .truncate(),
+                );
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Config folder: {}", this.config_dir.display()))
+                            .small()
+                            .color(palette.muted_text),
                     )
-                    .clicked()
-                {
-                    let ctx = ui.ctx().clone();
-                    self.open_manual_bug_report(Some(ctx));
-                }
+                    .truncate(),
+                );
+            }
+        };
+        let render_action_buttons = |this: &mut Self, ui: &mut egui::Ui, compact_btns: bool| {
+            let play_check = this.can_play();
+            let enabled = play_check.is_ok();
+            let btn_label = if this.running_rx.is_some() {
+                "Running...".to_owned()
+            } else {
+                format!("Play {}", game_short_label(this.state.game))
+            };
+            let (fill, text_color) = if enabled {
+                (palette.play_enabled_bg, palette.play_enabled_text)
+            } else {
+                (palette.play_disabled_bg, palette.play_disabled_text)
+            };
+            let play_min = if compact_btns {
+                Vec2::new(142.0, 34.0)
+            } else {
+                Vec2::new(165.0, 36.0)
+            };
+            let report_min = if compact_btns {
+                Vec2::new(104.0, 34.0)
+            } else {
+                Vec2::new(112.0, 36.0)
+            };
+            let btn = egui::Button::new(
+                RichText::new(btn_label)
+                    .size(15.0)
+                    .strong()
+                    .color(text_color),
+            )
+            .fill(fill)
+            .min_size(play_min);
+
+            let response = ui.add_enabled(enabled, btn);
+            if let Err(reason) = &play_check {
+                response.clone().on_disabled_hover_text(reason);
+            }
+            if response.clicked() {
+                let ctx = ui.ctx().clone();
+                this.trigger_play(&ctx);
+            }
+
+            ui.add_space(6.0);
+            if ui
+                .add(egui::Button::new("Report a Bug").min_size(report_min))
+                .on_hover_text("Review and send a diagnostic bug report or save an offline bundle")
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                this.open_manual_bug_report(Some(ctx));
+            }
+        };
+
+        if compact {
+            render_status_labels(self, ui);
+            ui.add_space(4.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                render_action_buttons(self, ui, true);
             });
-        });
+        } else {
+            ui.horizontal(|ui| {
+                let left_width = (ui.available_width() - 315.0).max(160.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_width, 38.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        render_status_labels(self, ui);
+                    },
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    render_action_buttons(self, ui, false);
+                });
+            });
+        }
         ui.add_space(2.0);
     }
 }

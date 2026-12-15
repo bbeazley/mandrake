@@ -1182,7 +1182,7 @@ pub struct Args {
         value_name = "CODE",
         value_parser = parse_room_code,
         conflicts_with_all = ["replay", "play", "net_host", "net_join"],
-        help = "Join the dedicated room CODE on startup (used by browser ?room=CODE links via /myth2-ws?room=CODE)"
+        help = "Join the dedicated room CODE on startup (used by browser ?room=CODE links via /?room=CODE)"
     )]
     pub(crate) room: Option<String>,
 
@@ -1190,7 +1190,26 @@ pub struct Args {
         long = "open-url",
         value_name = "URL",
         value_parser = parse_open_url,
-        conflicts_with_all = ["replay", "play", "net_host", "net_join", "room"],
+        conflicts_with_all = [
+            "replay",
+            "play",
+            "net_host",
+            "net_join",
+            "room",
+            "allow_insecure_invite_http",
+            "write_default_conf",
+            "check_preset",
+            "import_m3_mp_assets",
+            "export_menu_music",
+            "screenshot",
+            "capture_video",
+            "film_report",
+            "unit_draw_log",
+            "tfl_sprite_cache_status",
+            "build_tfl_sprite_cache",
+            "rebuild_tfl_sprite_cache",
+            "clear_tfl_sprite_cache",
+        ],
         help = "Open a mandrake:// invite link (prompts for explicit confirmation before connecting)"
     )]
     pub(crate) open_url: Option<String>,

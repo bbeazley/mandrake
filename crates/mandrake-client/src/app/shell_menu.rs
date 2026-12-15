@@ -84,6 +84,10 @@ pub(crate) trait WindowFrontEnd: FrontEnd + DrawInterface {
         None
     }
 
+    fn has_active_text_input(&self) -> bool {
+        false
+    }
+
     fn set_metaserver_settings(&mut self, _settings: Option<mandrake_session::MetaserverSettings>) {
     }
 
@@ -238,6 +242,19 @@ impl WindowFrontEnd for DialogsWindow {
 
     fn locale(&self) -> Option<&mandrake_tag::font::TextLocale> {
         Some(self.dialogs.locale())
+    }
+
+    fn has_active_text_input(&self) -> bool {
+        self.dialogs
+            .stack()
+            .top()
+            .filter(|d| d.is_panel_visible())
+            .is_some_and(|d| {
+                let focus = d.focus();
+                focus >= 0
+                    && d.control(focus)
+                        .is_some_and(|c| c.item.live() && c.edit().is_some())
+            })
     }
 
     fn set_metaserver_settings(&mut self, settings: Option<mandrake_session::MetaserverSettings>) {
@@ -1295,6 +1312,100 @@ impl Menu {
             self.menu_console.handle_mouse_wheel(notches);
         }
         true
+    }
+
+    pub(super) fn has_active_text_input(&self) -> bool {
+        self.front_end.has_active_text_input()
+    }
+
+    pub(super) fn cancel_pointer_tracking(&mut self) {
+        self.events.push(UiEvent::PointerMoved { x: -1, y: -1 });
+        self.events.push(UiEvent::Button {
+            left: true,
+            pressed: false,
+        });
+        self.front_end_dirty = true;
+    }
+
+    pub(super) fn sync_menu_console_initial(&mut self, host: &ShellHost) {
+        use crate::dev_console::CvarValue;
+        use crate::dev_console::host_common::{
+            fps_cap_to_cvar, sampling_to_cvar, sprite_filter_to_cvar, sync_ao_cvars,
+            sync_audio_cvars, sync_camera_cvars, sync_stream_cvars, water_mode_to_cvar,
+        };
+
+        let initial_fps_cap = crate::startup::fps_cap_wanted(&host.args).0;
+        let zoom = match host.ui_mode {
+            crate::ui_scale::UiScaleMode::Zoom(z) => z,
+            _ => 100,
+        };
+        let night = host
+            .args
+            .night_brightness
+            .unwrap_or(crate::lighting::NIGHT_BRIGHTNESS_DEFAULT);
+        let r = &mut self.menu_console.registry;
+        r.sync_initial("display.night_brightness", CvarValue::Int(i32::from(night)));
+        r.sync_initial("display.ui_zoom", CvarValue::Int(i32::from(zoom)));
+        r.sync_initial("display.fps_cap", fps_cap_to_cvar(initial_fps_cap));
+        r.sync_initial(
+            "display.frame_budget",
+            CvarValue::Bool(host.args.frame_budget.is_some()),
+        );
+        r.sync_initial(
+            "render.sampling",
+            CvarValue::enum_val(
+                sampling_to_cvar(host.view.sampling),
+                crate::dev_console::cvar::SAMPLING_CHOICES,
+            ),
+        );
+        r.sync_initial(
+            "render.sprites",
+            CvarValue::enum_val(
+                sprite_filter_to_cvar(host.view.sprite_filter),
+                crate::dev_console::cvar::SPRITE_FILTER_CHOICES,
+            ),
+        );
+        r.sync_initial(
+            "render.lighting",
+            CvarValue::Bool(host.args.lighting != Some(crate::args::Lighting::Off)),
+        );
+        r.sync_initial(
+            "render.fog",
+            CvarValue::Bool(host.args.fog != Some(crate::args::Fog::Off)),
+        );
+        r.sync_initial(
+            "render.water",
+            CvarValue::enum_val(
+                water_mode_to_cvar(host.view.water, &host.view.water_maps),
+                crate::dev_console::cvar::WATER_CHOICES,
+            ),
+        );
+        r.sync_initial(
+            "render.fire",
+            CvarValue::enum_val(
+                if host.view.fire.is_enhanced() {
+                    "enhanced"
+                } else {
+                    "off"
+                },
+                crate::dev_console::cvar::FIRE_CHOICES,
+            ),
+        );
+        sync_ao_cvars(r, host.view.ao_config);
+        r.sync_initial(
+            "render.resolution_scale",
+            CvarValue::Float(host.view.resolution_scale),
+        );
+        let link = host.audio.as_ref().map(crate::audio_out::AudioOutput::link);
+        sync_audio_cvars(
+            r,
+            link.as_ref(),
+            host.args.sound_3d_enabled(),
+            host.args.hrtf_enabled(),
+            host.args.reverb_mode(),
+        );
+        sync_camera_cvars(r, &host.controls.options);
+        sync_stream_cvars(r, host.view.async_streaming, host.view.stream_budget_mb);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

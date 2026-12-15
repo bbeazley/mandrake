@@ -85,6 +85,7 @@ pub enum CvarBounds {
     IntRange { min: i32, max: i32 },
     FloatRange { min: f32, max: f32 },
     EnumChoices(&'static [&'static str]),
+    FpsCap { max: i32 },
 }
 
 impl CvarBounds {
@@ -94,6 +95,15 @@ impl CvarBounds {
             Self::IntRange { min, max } => format!("[{min}..={max}]"),
             Self::FloatRange { min, max } => format!("[{min}..={max}]"),
             Self::EnumChoices(choices) => choices.join("|"),
+            Self::FpsCap { max } => format!("auto|off|0..={max}"),
+        }
+    }
+
+    pub fn completion_choices(&self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::EnumChoices(choices) => Some(*choices),
+            Self::FpsCap { .. } => Some(FPS_CAP_COMPLETIONS),
+            _ => None,
         }
     }
 }
@@ -157,11 +167,26 @@ impl CvarTomlKey {
                 Some(TomlValue::Int(pct))
             }
             TomlEncoding::FpsCap => {
-                let v = value.as_int()?;
-                if v <= 0 {
+                if let Some(v) = value.as_int() {
+                    return if v <= 0 {
+                        Some(TomlValue::Str("off".to_owned()))
+                    } else {
+                        Some(TomlValue::Int(i64::from(v)))
+                    };
+                }
+                let s = value.as_str()?.trim();
+                if s.eq_ignore_ascii_case("auto") {
+                    Some(TomlValue::Str("auto".to_owned()))
+                } else if s.eq_ignore_ascii_case("off") || s == "0" {
                     Some(TomlValue::Str("off".to_owned()))
                 } else {
-                    Some(TomlValue::Int(i64::from(v)))
+                    s.parse::<i64>().ok().map(|n| {
+                        if n <= 0 {
+                            TomlValue::Str("off".to_owned())
+                        } else {
+                            TomlValue::Int(n)
+                        }
+                    })
                 }
             }
             TomlEncoding::SamplingName => {
@@ -170,13 +195,14 @@ impl CvarTomlKey {
                 Some(TomlValue::Str(canonical.to_owned()))
             }
             TomlEncoding::WaterMode => match value.as_str()? {
-                "enhanced" => Some(TomlValue::Str("enhanced".to_owned())),
+                "enhanced" | "auto" => Some(TomlValue::Str("enhanced".to_owned())),
                 "off" => Some(TomlValue::Str("off".to_owned())),
                 _ => None,
             },
             TomlEncoding::UiZoomSync => {
                 let v = value.as_int()?;
-                Some(TomlValue::Int(i64::from(v)))
+                let snapped = mandrake_conf::snap_zoom_pct(i64::from(v));
+                Some(TomlValue::Int(i64::from(snapped)))
             }
         }
     }
@@ -195,6 +221,7 @@ pub struct CvarMeta {
 pub struct CvarEntry {
     pub meta: CvarMeta,
     pub value: CvarValue,
+    pub saved_value: CvarValue,
     pub modified: bool,
 }
 
@@ -204,6 +231,7 @@ pub const WATER_CHOICES: &[&str] = &["off", "enhanced", "auto"];
 pub const FIRE_CHOICES: &[&str] = &["off", "enhanced"];
 pub const AO_CHOICES: &[&str] = &["off", "low", "high"];
 pub const REVERB_CHOICES: &[&str] = &["auto", "on", "off"];
+pub const FPS_CAP_COMPLETIONS: &[&str] = &["auto", "off", "60", "120", "144", "240"];
 pub const MOUSE_WHEEL_CHOICES: &[&str] = &[
     "ignored",
     "move",
@@ -215,11 +243,20 @@ pub const MOUSE_WHEEL_CHOICES: &[&str] = &[
 #[derive(Clone, Debug, Default)]
 pub struct CvarRegistry {
     entries: BTreeMap<&'static str, CvarEntry>,
+    revision: u64,
 }
 
 impl CvarRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn with_builtins() -> Self {
@@ -239,15 +276,15 @@ impl CvarRegistry {
             bounds: CvarBounds::IntRange { min: 100, max: 400 },
             toml_key: Some(CvarTomlKey::encoded(
                 &["display"],
-                "ui_zoom",
+                "ui_scale",
                 TomlEncoding::UiZoomSync,
             )),
         });
         r.register(CvarMeta {
             name: "display.fps_cap",
-            description: "Frame-rate cap in FPS (0 = uncapped)",
-            default: CvarValue::Int(0),
-            bounds: CvarBounds::IntRange { min: 0, max: 1000 },
+            description: "Frame-rate cap (auto = VRR refresh-1, off/0 = uncapped, or 1..=1000 FPS)",
+            default: CvarValue::String("auto".to_owned()),
+            bounds: CvarBounds::FpsCap { max: 1000 },
             toml_key: Some(CvarTomlKey::encoded(
                 &["display"],
                 "fps_cap",
@@ -424,9 +461,9 @@ impl CvarRegistry {
 
         r.register(CvarMeta {
             name: "audio.volume",
-            description: "Master audio output volume multiplier",
+            description: "Master audio output volume multiplier (0.0..=1.5)",
             default: CvarValue::Float(1.0),
-            bounds: CvarBounds::FloatRange { min: 0.0, max: 1.0 },
+            bounds: CvarBounds::FloatRange { min: 0.0, max: 1.5 },
             toml_key: Some(CvarTomlKey::direct(&["sound"], "volume")),
         });
         r.register(CvarMeta {
@@ -500,16 +537,33 @@ impl CvarRegistry {
         r
     }
 
+    pub fn set_controls_options_table(&mut self, table: TablePath<'static>) {
+        for name in [
+            "camera.edge_scroll",
+            "camera.confine_cursor",
+            "camera.mouse_wheel",
+        ] {
+            if let Some(entry) = self.entries.get_mut(name)
+                && let Some(toml_key) = entry.meta.toml_key.as_mut()
+            {
+                toml_key.table = table;
+            }
+        }
+    }
+
     pub fn register(&mut self, meta: CvarMeta) {
         let value = meta.default.clone();
+        let saved_value = value.clone();
         self.entries.insert(
             meta.name,
             CvarEntry {
                 meta,
                 value,
+                saved_value,
                 modified: false,
             },
         );
+        self.bump_revision();
     }
 
     pub fn get(&self, name: &str) -> Option<&CvarEntry> {
@@ -547,17 +601,32 @@ impl CvarRegistry {
             .collect()
     }
 
-    pub fn sync_initial(&mut self, name: &str, value: CvarValue) {
+    pub fn sync_initial(&mut self, name: &str, mut value: CvarValue) {
+        if name == "display.ui_zoom"
+            && let Some(pct) = value.as_int()
+        {
+            value = CvarValue::Int(i32::from(mandrake_conf::snap_zoom_pct(i64::from(pct))));
+        }
         if let Some(entry) = self.entries.get_mut(name) {
             entry.meta.default = value.clone();
+            entry.saved_value = value.clone();
             entry.value = value;
             entry.modified = false;
+            self.bump_revision();
         }
     }
 
-    pub fn sync_live(&mut self, name: &str, value: CvarValue) {
-        if let Some(entry) = self.entries.get_mut(name) {
+    pub fn sync_live(&mut self, name: &str, mut value: CvarValue) {
+        if name == "display.ui_zoom"
+            && let Some(pct) = value.as_int()
+        {
+            value = CvarValue::Int(i32::from(mandrake_conf::snap_zoom_pct(i64::from(pct))));
+        }
+        if let Some(entry) = self.entries.get_mut(name)
+            && entry.value != value
+        {
             entry.value = value;
+            self.bump_revision();
         }
     }
 
@@ -568,17 +637,24 @@ impl CvarRegistry {
             .ok_or_else(|| format!("unknown cvar '{name}'"))?;
         let parsed = parse_value_for(&entry.meta, raw)?;
         entry.value = parsed.clone();
-        entry.modified = entry.value != entry.meta.default;
+        entry.modified = entry.value != entry.saved_value;
+        self.bump_revision();
         Ok(parsed)
     }
 
-    pub fn set_value(&mut self, name: &str, value: CvarValue) -> Result<CvarValue, String> {
+    pub fn set_value(&mut self, name: &str, mut value: CvarValue) -> Result<CvarValue, String> {
+        if name == "display.ui_zoom"
+            && let Some(pct) = value.as_int()
+        {
+            value = CvarValue::Int(i32::from(mandrake_conf::snap_zoom_pct(i64::from(pct))));
+        }
         let entry = self
             .entries
             .get_mut(name)
             .ok_or_else(|| format!("unknown cvar '{name}'"))?;
         entry.value = value.clone();
-        entry.modified = entry.value != entry.meta.default;
+        entry.modified = entry.value != entry.saved_value;
+        self.bump_revision();
         Ok(value)
     }
 
@@ -607,7 +683,8 @@ impl CvarRegistry {
             }
         };
         entry.value = next.clone();
-        entry.modified = entry.value != entry.meta.default;
+        entry.modified = entry.value != entry.saved_value;
+        self.bump_revision();
         Ok(next)
     }
 
@@ -617,8 +694,10 @@ impl CvarRegistry {
             .get_mut(name)
             .ok_or_else(|| format!("unknown cvar '{name}'"))?;
         entry.value = entry.meta.default.clone();
-        entry.modified = false;
-        Ok(entry.value.clone())
+        entry.modified = entry.value != entry.saved_value;
+        let out = entry.value.clone();
+        self.bump_revision();
+        Ok(out)
     }
 
     pub fn reset_all(&mut self) -> Vec<(&'static str, CvarValue)> {
@@ -626,18 +705,25 @@ impl CvarRegistry {
         for entry in self.entries.values_mut() {
             if entry.modified || entry.value != entry.meta.default {
                 entry.value = entry.meta.default.clone();
-                entry.modified = false;
+                entry.modified = entry.value != entry.saved_value;
                 changed.push((entry.meta.name, entry.value.clone()));
             }
+        }
+        if !changed.is_empty() {
+            self.bump_revision();
         }
         changed
     }
 
     pub fn patch_toml_text(&self, text: &str) -> Result<(String, Vec<String>), String> {
-        let mut by_table: BTreeMap<
-            Vec<&'static str>,
-            Vec<(&'static str, TomlValue, TomlEncoding)>,
-        > = BTreeMap::new();
+        struct PendingItem {
+            key: &'static str,
+            val: TomlValue,
+            encoding: TomlEncoding,
+            raw_value: CvarValue,
+        }
+
+        let mut by_table: BTreeMap<Vec<&'static str>, Vec<PendingItem>> = BTreeMap::new();
         let mut saved_labels = Vec::new();
 
         for entry in self.entries.values() {
@@ -656,11 +742,15 @@ impl CvarRegistry {
                 toml_key.key,
                 val.repr()
             ));
-            by_table.entry(toml_key.table.to_vec()).or_default().push((
-                toml_key.key,
-                val,
-                toml_key.encoding,
-            ));
+            by_table
+                .entry(toml_key.table.to_vec())
+                .or_default()
+                .push(PendingItem {
+                    key: toml_key.key,
+                    val,
+                    encoding: toml_key.encoding,
+                    raw_value: entry.value.clone(),
+                });
         }
 
         if by_table.is_empty() {
@@ -669,24 +759,43 @@ impl CvarRegistry {
 
         let mut current = text.to_owned();
         for (table, items) in by_table {
-            let mut pairs: Vec<(&str, TomlValue)> = Vec::with_capacity(items.len() + 1);
-            for (key, val, encoding) in items {
-                if encoding == TomlEncoding::UiZoomSync {
-                    let sync_ui_scale = toml_edit::Document::parse(current.clone())
-                        .ok()
-                        .and_then(|doc| {
-                            doc.as_table()
-                                .get("display")?
-                                .as_table_like()?
-                                .get("ui_scale")
-                                .map(toml_edit::Item::is_value)
-                        })
-                        .unwrap_or(false);
-                    if sync_ui_scale {
-                        pairs.push(("ui_scale", val.clone()));
+            let mut pairs: Vec<(&str, TomlValue)> = Vec::with_capacity(items.len() + 2);
+            for item in items {
+                match item.encoding {
+                    TomlEncoding::UiZoomSync => {
+                        pairs.push((item.key, item.val.clone()));
+                        let has_deprecated_ui_zoom = toml_edit::Document::parse(current.clone())
+                            .ok()
+                            .and_then(|doc| {
+                                mandrake_conf::table_at(&doc, &table)?
+                                    .get("ui_zoom")
+                                    .map(toml_edit::Item::is_value)
+                            })
+                            .unwrap_or(false);
+                        if has_deprecated_ui_zoom {
+                            pairs.push(("ui_zoom", item.val));
+                        }
+                    }
+                    TomlEncoding::WaterMode => {
+                        let water_maps = match item.raw_value.as_str() {
+                            Some("auto") => {
+                                mandrake_conf::compute_configured_water_maps(&current, None)
+                            }
+                            _ => Vec::new(),
+                        };
+                        let maps_val = TomlValue::Strs(water_maps);
+                        saved_labels.push(format!(
+                            "[{}].water_maps = {}",
+                            table.join("."),
+                            maps_val.repr()
+                        ));
+                        pairs.push((item.key, item.val));
+                        pairs.push(("water_maps", maps_val));
+                    }
+                    _ => {
+                        pairs.push((item.key, item.val));
                     }
                 }
-                pairs.push((key, val));
             }
             current = mandrake_conf::with_values(&current, &table, &pairs)?;
         }
@@ -695,10 +804,16 @@ impl CvarRegistry {
     }
 
     pub fn clear_modified_saved(&mut self) {
+        let mut any = false;
         for entry in self.entries.values_mut() {
             if entry.modified && entry.meta.toml_key.is_some() {
+                entry.saved_value = entry.value.clone();
                 entry.modified = false;
+                any = true;
             }
+        }
+        if any {
+            self.bump_revision();
         }
     }
 }
@@ -715,6 +830,28 @@ pub fn parse_bool(raw: &str) -> Result<bool, String> {
 
 fn parse_value_for(meta: &CvarMeta, raw: &str) -> Result<CvarValue, String> {
     let trimmed = raw.trim();
+    if let CvarBounds::FpsCap { max } = meta.bounds {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "auto" {
+            return Ok(CvarValue::String("auto".to_owned()));
+        }
+        if lower == "off" || lower == "0" {
+            return Ok(CvarValue::String("off".to_owned()));
+        }
+        if let Ok(v) = lower.parse::<i32>() {
+            if (1..=max).contains(&v) {
+                return Ok(CvarValue::String(v.to_string()));
+            }
+            return Err(format!(
+                "{} must be 'auto', 'off', 0, or between 1 and {max} (got {v})",
+                meta.name
+            ));
+        }
+        return Err(format!(
+            "invalid value '{trimmed}' for {} (expected 'auto', 'off', 0, or 1..={max})",
+            meta.name
+        ));
+    }
     match &meta.default {
         CvarValue::Bool(_) => Ok(CvarValue::Bool(parse_bool(trimmed)?)),
         CvarValue::Int(_) => {
@@ -729,7 +866,12 @@ fn parse_value_for(meta: &CvarMeta, raw: &str) -> Result<CvarValue, String> {
                     meta.name
                 ));
             }
-            Ok(CvarValue::Int(v))
+            let final_v = if meta.name == "display.ui_zoom" {
+                i32::from(mandrake_conf::snap_zoom_pct(i64::from(v)))
+            } else {
+                v
+            };
+            Ok(CvarValue::Int(final_v))
         }
         CvarValue::Float(_) => {
             let v: f32 = trimmed
@@ -751,7 +893,6 @@ fn parse_value_for(meta: &CvarMeta, raw: &str) -> Result<CvarValue, String> {
         CvarValue::String(_) => Ok(CvarValue::String(trimmed.to_owned())),
         CvarValue::Enum { choices, .. } => {
             let lower = trimmed.to_ascii_lowercase();
-            // Accept "software" as an alias for "nearest" on render.sampling.
             let candidate = if meta.name == "render.sampling" && lower == "software" {
                 "nearest"
             } else {

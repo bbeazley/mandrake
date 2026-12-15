@@ -262,8 +262,20 @@ impl ClientApp {
             film_active_plugins.clone(),
         );
         app.active_plugins = film_active_plugins;
+        app.active_game_dir = args
+            .archive
+            .parent()
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_path_buf);
         app.lighting_base_enabled = app.lighting.enabled;
         app.console_view_water = view.water;
+        app.console_view_water_maps = view.water_maps.clone();
+        app.water_preset_has_map = presets.water.iter().any(|layer| {
+            layer.has_map(
+                crate::fog_config::Game::Myth2,
+                app.mesh_tag.mesh_id.as_str(),
+            )
+        });
         app.reflection_soft_edge = view.reflection_soft_edge;
         app.water_explicit_light = false;
         app.water = (app.m3_map.is_none()

@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod cvar;
+pub(crate) mod host_common;
 pub mod render;
 #[cfg(test)]
 mod tests;
@@ -79,11 +80,19 @@ pub fn is_toggle_key(code: Option<KeyCode>, modifiers: Modifiers) -> bool {
         return false;
     }
     match code {
-        Some(KeyCode::F8) => true,
-        // Never swallow plain Backquote, which is Myth II's default clear_selection binding.
+        Some(KeyCode::F8) => !modifiers.shift,
         Some(KeyCode::Backquote) => modifiers.shift,
         _ => false,
     }
+}
+
+pub fn f8_bound_to_show_key_bindings(controls: &crate::controls::Controls) -> bool {
+    controls
+        .bindings(crate::controls::ControlAction::ShowKeyBindings)
+        .iter()
+        .any(|b| {
+            b.key.name() == "F8" && !b.modifiers.ctrl && !b.modifiers.alt && !b.modifiers.shift
+        })
 }
 
 #[derive(Clone, Debug)]
@@ -234,20 +243,40 @@ impl DevConsole {
     }
 
     pub fn handle_key(&mut self, ev: DevConsoleKeyEvent<'_>) -> DevConsoleAction {
+        self.handle_key_with_context(ev, false, true)
+    }
+
+    pub fn handle_key_with_context(
+        &mut self,
+        ev: DevConsoleKeyEvent<'_>,
+        text_input_active: bool,
+        f8_can_open: bool,
+    ) -> DevConsoleAction {
         if is_toggle_key(ev.code, ev.modifiers) {
-            if ev.pressed && !ev.repeat {
-                let opened = self.toggle();
-                return if opened {
-                    DevConsoleAction::Opened
+            let allow_toggle = if self.open {
+                true
+            } else {
+                match ev.code {
+                    Some(KeyCode::Backquote) => !text_input_active,
+                    Some(KeyCode::F8) => f8_can_open,
+                    _ => false,
+                }
+            };
+            if allow_toggle {
+                if ev.pressed && !ev.repeat {
+                    let opened = self.toggle();
+                    return if opened {
+                        DevConsoleAction::Opened
+                    } else {
+                        DevConsoleAction::Closed
+                    };
+                }
+                return if self.open {
+                    DevConsoleAction::Consumed
                 } else {
-                    DevConsoleAction::Closed
+                    DevConsoleAction::Ignored
                 };
             }
-            return if self.open {
-                DevConsoleAction::Consumed
-            } else {
-                DevConsoleAction::Ignored
-            };
         }
 
         if !self.open {

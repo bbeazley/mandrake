@@ -5,160 +5,22 @@ use winit::event::KeyEvent;
 
 use crate::app::ClientApp;
 use crate::app::fps_cap::FpsCap;
-use crate::args::{ReverbMode, Water};
-use crate::controls::{Modifiers, MouseWheel};
+use crate::args::ReverbMode;
+pub(crate) use crate::dev_console::host_common::{
+    CommonConsoleContext, apply_hrtf_cvar, compute_snapped_ui_zoom, fps_cap_to_cvar,
+    gameplay_console_key_action, parse_reverb_cvar, parse_sampling_cvar, parse_sprite_filter_cvar,
+    parse_water_mode_cvar, plugin_peer_uploads_file_command, plugin_registry_file_command,
+    sampling_to_cvar, sprite_filter_to_cvar, sync_ao_cvars, sync_audio_cvars, sync_camera_cvars,
+    sync_stream_cvars, water_mode_to_cvar,
+};
 use crate::dev_console::{
-    ConsoleStats, ConsoleStreamStats, CvarRegistry, CvarValue, DevConsoleAction, DevConsoleHost,
-    DevConsoleKeyEvent, PluginInfo, PresetDumpData, SyncHealth,
+    ConsoleStats, ConsoleStreamStats, CvarValue, DevConsoleAction, DevConsoleHost, PluginInfo,
+    PresetDumpData, SyncHealth,
 };
 use crate::lighting::{
     DEFAULT_SUN_AZIMUTH, DEFAULT_SUN_COLOR, DEFAULT_SUN_ELEVATION, DirectionalSun,
 };
-use crate::ui_scale::{Sampling, UiFilter, UiScaleMode};
-
-pub(crate) fn sampling_to_cvar(s: Sampling) -> &'static str {
-    match s {
-        Sampling::Software => "nearest",
-        Sampling::Linear => "linear",
-        Sampling::Bicubic => "bicubic",
-        Sampling::Sharp => "sharp",
-    }
-}
-
-pub(crate) fn parse_sampling_cvar(s: &str) -> Result<Sampling, String> {
-    match s {
-        "nearest" | "software" => Ok(Sampling::Software),
-        "linear" => Ok(Sampling::Linear),
-        "bicubic" => Ok(Sampling::Bicubic),
-        "sharp" => Ok(Sampling::Sharp),
-        _ => Err(format!("unknown sampling mode '{s}'")),
-    }
-}
-
-pub(crate) fn sprite_filter_to_cvar(f: Option<UiFilter>) -> &'static str {
-    match f.unwrap_or(UiFilter::Sharp) {
-        UiFilter::Nearest => "nearest",
-        UiFilter::Linear => "linear",
-        UiFilter::Sharp => "sharp",
-        UiFilter::Lanczos2 => "lanczos2",
-    }
-}
-
-pub(crate) fn parse_sprite_filter_cvar(s: &str) -> Result<UiFilter, String> {
-    match s {
-        "nearest" => Ok(UiFilter::Nearest),
-        "linear" => Ok(UiFilter::Linear),
-        "sharp" => Ok(UiFilter::Sharp),
-        "lanczos2" => Ok(UiFilter::Lanczos2),
-        _ => Err(format!("unknown sprite filter '{s}'")),
-    }
-}
-
-pub(crate) fn reverb_to_cvar(r: ReverbMode) -> &'static str {
-    match r {
-        ReverbMode::Auto => "auto",
-        ReverbMode::On => "on",
-        ReverbMode::Off => "off",
-    }
-}
-
-pub(crate) fn parse_reverb_cvar(s: &str) -> Result<ReverbMode, String> {
-    match s {
-        "auto" => Ok(ReverbMode::Auto),
-        "on" => Ok(ReverbMode::On),
-        "off" => Ok(ReverbMode::Off),
-        _ => Err(format!("unknown reverb mode '{s}'")),
-    }
-}
-
-pub(crate) fn parse_mouse_wheel_cvar(s: &str) -> Result<MouseWheel, String> {
-    match s {
-        "ignored" => Ok(MouseWheel::Ignored),
-        "move" => Ok(MouseWheel::Move),
-        "zoom" => Ok(MouseWheel::Zoom),
-        "cycle_presets" => Ok(MouseWheel::CyclePresets),
-        "cycle_inventory" => Ok(MouseWheel::CycleInventory),
-        _ => Err(format!("unknown mouse_wheel mode '{s}'")),
-    }
-}
-
-pub(crate) fn fps_cap_to_int(cap: FpsCap) -> i32 {
-    match cap {
-        FpsCap::Off | FpsCap::Auto => 0,
-        FpsCap::Fixed(n) => n.min(1000) as i32,
-    }
-}
-
-pub(crate) fn int_to_fps_cap(v: i32) -> FpsCap {
-    if v <= 0 {
-        FpsCap::Off
-    } else {
-        FpsCap::Fixed(v as u32)
-    }
-}
-
-pub(crate) fn sync_ao_cvars(r: &mut CvarRegistry, cfg: mandrake_render::GtaoConfig) {
-    r.sync_initial(
-        "render.ao",
-        CvarValue::enum_val(cfg.quality.as_str(), crate::dev_console::cvar::AO_CHOICES),
-    );
-    r.sync_initial("render.ao_radius", CvarValue::Float(cfg.sanitized_radius()));
-    r.sync_initial(
-        "render.ao_strength",
-        CvarValue::Float(cfg.sanitized_strength()),
-    );
-}
-
-pub(crate) fn sync_stream_cvars(r: &mut CvarRegistry, enabled: bool, budget_mb: f32) {
-    r.sync_initial("stream.enabled", CvarValue::Bool(enabled));
-    r.sync_initial(
-        "stream.budget_mb",
-        CvarValue::Float(budget_mb.clamp(
-            crate::args::MIN_STREAM_BUDGET_MB,
-            crate::args::MAX_STREAM_BUDGET_MB,
-        )),
-    );
-}
-
-pub(crate) fn apply_ao_cvar(
-    cfg: &mut mandrake_render::GtaoConfig,
-    name: &str,
-    value: &CvarValue,
-) -> Option<Result<(), String>> {
-    match name {
-        "render.ao" => {
-            let Some(mode) = value.as_str() else {
-                return Some(Err("expected string".to_owned()));
-            };
-            let Some(quality) = mandrake_render::AoQuality::parse(mode) else {
-                return Some(Err(format!("invalid ao mode '{mode}'")));
-            };
-            cfg.quality = quality;
-            Some(Ok(()))
-        }
-        "render.ao_radius" => {
-            let Some(radius) = value.as_float() else {
-                return Some(Err("expected number".to_owned()));
-            };
-            cfg.radius = radius.clamp(
-                mandrake_render::AO_RADIUS_MIN,
-                mandrake_render::AO_RADIUS_MAX,
-            );
-            Some(Ok(()))
-        }
-        "render.ao_strength" => {
-            let Some(strength) = value.as_float() else {
-                return Some(Err("expected number".to_owned()));
-            };
-            cfg.strength = strength.clamp(
-                mandrake_render::AO_STRENGTH_MIN,
-                mandrake_render::AO_STRENGTH_MAX,
-            );
-            Some(Ok(()))
-        }
-        _ => None,
-    }
-}
+use crate::ui_scale::UiScaleMode;
 
 impl ClientApp {
     pub(crate) fn sync_dev_console_initial(&mut self, initial_fps_cap: FpsCap) {
@@ -171,10 +33,7 @@ impl ClientApp {
             "display.ui_zoom",
             CvarValue::Int(i32::from(self.ui.zoom.unwrap_or(100))),
         );
-        r.sync_initial(
-            "display.fps_cap",
-            CvarValue::Int(fps_cap_to_int(initial_fps_cap)),
-        );
+        r.sync_initial("display.fps_cap", fps_cap_to_cvar(initial_fps_cap));
         r.sync_initial(
             "display.frame_budget",
             CvarValue::Bool(self.frame_budget.is_some()),
@@ -202,14 +61,12 @@ impl ClientApp {
             CvarValue::Bool(self.lighting.sun.is_some()),
         );
         r.sync_initial("render.fog", CvarValue::Bool(self.fog.is_enabled()));
-        let water_mode = match self.console_view_water {
-            Some(Water::Enhanced) => "enhanced",
-            Some(Water::Off) => "off",
-            None => "auto",
-        };
         r.sync_initial(
             "render.water",
-            CvarValue::enum_val(water_mode, crate::dev_console::cvar::WATER_CHOICES),
+            CvarValue::enum_val(
+                water_mode_to_cvar(self.console_view_water, &self.console_view_water_maps),
+                crate::dev_console::cvar::WATER_CHOICES,
+            ),
         );
         r.sync_initial(
             "render.fire",
@@ -244,62 +101,39 @@ impl ClientApp {
         r.sync_initial("fog.density", CvarValue::Float(self.fog.density()));
         r.sync_initial("fog.height", CvarValue::Float(self.fog.height_base()));
 
-        let volume = self
-            .audio
-            .as_ref()
-            .map_or(1.0, crate::audio_out::AudioLink::master_volume)
-            .clamp(0.0, 1.0);
-        r.sync_initial("audio.volume", CvarValue::Float(volume));
         let sound_3d = self.map_sound.as_ref().is_none_or(|ms| ms.sound_3d());
-        let hrtf = self.audio.as_ref().is_some_and(|a| a.audio.hrtf());
         let reverb = self
             .map_sound
             .as_ref()
             .map_or(ReverbMode::Auto, |ms| ms.reverb_mode());
-        r.sync_initial("audio.sound_3d", CvarValue::Bool(sound_3d));
-        r.sync_initial("audio.hrtf", CvarValue::Bool(hrtf));
-        r.sync_initial(
-            "audio.reverb",
-            CvarValue::enum_val(
-                reverb_to_cvar(reverb),
-                crate::dev_console::cvar::REVERB_CHOICES,
-            ),
-        );
-        r.sync_initial(
-            "camera.edge_scroll",
-            CvarValue::Bool(self.controls.options.enable_mouse_movement),
-        );
-        r.sync_initial(
-            "camera.confine_cursor",
-            CvarValue::Bool(self.controls.options.confine_cursor),
-        );
-        r.sync_initial(
-            "camera.mouse_wheel",
-            CvarValue::enum_val(
-                self.controls.options.mouse_wheel.as_str(),
-                crate::dev_console::cvar::MOUSE_WHEEL_CHOICES,
-            ),
-        );
+        sync_audio_cvars(r, self.audio.as_ref(), sound_3d, false, reverb);
+        sync_camera_cvars(r, &self.controls.options);
         sync_stream_cvars(r, self.async_streaming, self.stream_budget_mb);
     }
 
     pub(crate) fn handle_dev_console_key(&mut self, event: &KeyEvent) -> bool {
-        let mods = Modifiers {
-            ctrl: self.winit_modifiers.control_key() || self.held_keys.modifiers().ctrl,
-            shift: self.winit_modifiers.shift_key() || self.held_keys.modifiers().shift,
-            alt: self.winit_modifiers.alt_key()
-                || self.winit_modifiers.super_key()
-                || self.held_keys.modifiers().alt,
-        };
-        let ev = DevConsoleKeyEvent::from_winit(event, mods);
-        let action = self.dev_console.handle_key(ev);
+        let text_active = self.chat_typing();
+        let action = gameplay_console_key_action(
+            &mut self.dev_console,
+            event,
+            self.winit_modifiers,
+            self.held_keys.modifiers(),
+            &self.controls,
+            text_active,
+        );
         match action {
             DevConsoleAction::Ignored => false,
             DevConsoleAction::Opened => {
                 self.clear_held_input();
+                self.pending_presses.clear();
+                self.sync_freecam_cursor();
                 true
             }
-            DevConsoleAction::Closed | DevConsoleAction::Consumed => true,
+            DevConsoleAction::Closed => {
+                self.sync_freecam_cursor();
+                true
+            }
+            DevConsoleAction::Consumed => true,
             DevConsoleAction::Submit(line) => {
                 self.execute_dev_console_line(&line);
                 true
@@ -345,6 +179,26 @@ impl ClientApp {
 
 impl DevConsoleHost for ClientApp {
     fn apply_cvar(&mut self, name: &str, value: &CvarValue) -> Result<Option<String>, String> {
+        {
+            let mut common = CommonConsoleContext {
+                fps_cap_override: &mut self.fps_cap_override,
+                resolution_scale: &mut self.resolution_scale,
+                ao_config: &mut self.ao_config,
+                audio_link: self.audio.as_ref(),
+                control_options: &mut self.controls.options,
+            };
+            if let Some(res) = common.try_apply(name, value) {
+                let note = res?;
+                if matches!(
+                    name,
+                    "render.ao" | "render.ao_radius" | "render.ao_strength"
+                ) && let Some(gpu) = self.gpu_state.as_mut()
+                {
+                    gpu.rig.set_ao_config(self.ao_config);
+                }
+                return Ok(note);
+            }
+        }
         match name {
             "display.night_brightness" => {
                 let pct = value
@@ -356,30 +210,10 @@ impl DevConsoleHost for ClientApp {
                 return Ok(None);
             }
             "display.ui_zoom" => {
-                let wanted = value
-                    .as_int()
-                    .ok_or_else(|| "expected integer".to_owned())?
-                    as u16;
-                let level = crate::ui_scale::effective_zoom(
-                    wanted,
-                    (self.width, self.height),
-                    crate::ui_scale::ZOOM_REFERENCE,
-                );
+                let (level, note) = compute_snapped_ui_zoom(value, (self.width, self.height))?;
                 self.ui_mode = UiScaleMode::from_zoom(level);
                 self.set_screen_size(self.width, self.height);
-                if level != wanted {
-                    return Ok(Some(format!("snapped to {level}% for current viewport")));
-                }
-                return Ok(None);
-            }
-            "display.fps_cap" => {
-                let cap = int_to_fps_cap(
-                    value
-                        .as_int()
-                        .ok_or_else(|| "expected integer".to_owned())?,
-                );
-                self.fps_cap_override = Some(cap);
-                return Ok(None);
+                return Ok(note);
             }
             "display.frame_budget" => {
                 let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
@@ -436,13 +270,16 @@ impl DevConsoleHost for ClientApp {
             }
             "render.water" => {
                 let mode = value.as_str().ok_or_else(|| "expected string".to_owned())?;
-                self.console_view_water = match mode {
-                    "enhanced" => Some(Water::Enhanced),
-                    "off" => Some(Water::Off),
-                    "auto" => None,
-                    _ => return Err(format!("invalid water mode '{mode}'")),
-                };
-                let want_enabled = mode != "off";
+                let (water, maps) = parse_water_mode_cvar(mode, &self.console_view_water_maps)?;
+                self.console_view_water = water;
+                self.console_view_water_maps = maps;
+                let want_enabled = self.m3_map.is_none()
+                    && crate::args::water_on_with_preset(
+                        self.console_view_water,
+                        &self.console_view_water_maps,
+                        self.mesh_tag.mesh_id.as_str(),
+                        self.water_preset_has_map,
+                    );
                 let live_ok = self
                     .gpu_state
                     .as_mut()
@@ -463,22 +300,6 @@ impl DevConsoleHost for ClientApp {
                 if let Some(gpu) = self.gpu_state.as_mut() {
                     gpu.rig.set_fire_enhanced(enabled);
                 }
-                return Ok(None);
-            }
-            "render.ao" | "render.ao_radius" | "render.ao_strength" => {
-                if let Some(res) = apply_ao_cvar(&mut self.ao_config, name, value) {
-                    res?;
-                    if let Some(gpu) = self.gpu_state.as_mut() {
-                        gpu.rig.set_ao_config(self.ao_config);
-                    }
-                    return Ok(None);
-                }
-            }
-            "render.resolution_scale" => {
-                let scale = value
-                    .as_float()
-                    .ok_or_else(|| "expected number".to_owned())?;
-                self.resolution_scale = scale.clamp(0.25, 2.0);
                 return Ok(None);
             }
             "lighting.sun_azimuth" => {
@@ -527,16 +348,6 @@ impl DevConsoleHost for ClientApp {
                 self.fog.set_height_base(height);
                 return Ok(None);
             }
-            "audio.volume" => {
-                let vol = value
-                    .as_float()
-                    .ok_or_else(|| "expected number".to_owned())?;
-                if let Some(audio) = self.audio.as_ref() {
-                    audio.set_master_volume(vol);
-                    return Ok(None);
-                }
-                return Ok(Some("audio device unavailable".to_owned()));
-            }
             "audio.sound_3d" => {
                 let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
                 if let (Some(ms), Some(audio)) = (self.map_sound.as_mut(), self.audio.as_ref()) {
@@ -547,18 +358,8 @@ impl DevConsoleHost for ClientApp {
                 return Ok(Some("takes effect on next map load".to_owned()));
             }
             "audio.hrtf" => {
-                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
-                if let Some(audio) = self.audio.as_ref() {
-                    audio.audio.set_hrtf(on);
-                    if on && self.map_sound.as_ref().is_some_and(|ms| !ms.sound_3d()) {
-                        return Ok(Some(
-                            "HRTF enabled, but audio.sound_3d is false — enable audio.sound_3d to hear binaural 3D audio"
-                                .to_owned(),
-                        ));
-                    }
-                    return Ok(None);
-                }
-                return Ok(Some("audio device unavailable".to_owned()));
+                let sound_3d = self.map_sound.as_ref().is_none_or(|ms| ms.sound_3d());
+                return apply_hrtf_cvar(value, self.audio.as_ref(), sound_3d, None);
             }
             "audio.reverb" => {
                 let mode =
@@ -569,23 +370,6 @@ impl DevConsoleHost for ClientApp {
                     return Ok(None);
                 }
                 return Ok(Some("takes effect on next map load".to_owned()));
-            }
-            "camera.edge_scroll" => {
-                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
-                self.controls.options.enable_mouse_movement = on;
-                return Ok(None);
-            }
-            "camera.confine_cursor" => {
-                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
-                self.controls.options.confine_cursor = on;
-                return Ok(None);
-            }
-            "camera.mouse_wheel" => {
-                let mode = parse_mouse_wheel_cvar(
-                    value.as_str().ok_or_else(|| "expected string".to_owned())?,
-                )?;
-                self.controls.options.mouse_wheel = mode;
-                return Ok(None);
             }
             "stream.enabled" => {
                 let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
@@ -728,50 +512,32 @@ impl DevConsoleHost for ClientApp {
     }
 
     fn plugin_peer_uploads_command(&mut self, args: &[String]) -> Result<String, String> {
-        let save_path = self.save_path();
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut cfg = save_path
-            .as_deref()
-            .map(mandrake_conf::plugin_settings::read_plugins_settings_file)
-            .unwrap_or_default();
-        #[cfg(target_arch = "wasm32")]
-        let mut cfg = mandrake_conf::plugin_settings::PluginsSettings::default();
-        let (changed, msg) = crate::plugin_fetch::apply_plugins_peer_uploads_args(
-            &mut cfg,
-            save_path.as_deref(),
-            args,
-        )?;
+        let (changed, cfg, msg) =
+            plugin_peer_uploads_file_command(self.save_path().as_deref(), args)?;
         #[cfg(not(target_arch = "wasm32"))]
         if changed
             && let Some(net) = self.net.as_ref()
             && net.is_host()
         {
-            net.endpoint.set_peer_plugin_config(
-                mandrake_net::plugin_transfer::PeerPluginServerConfig {
-                    allow_peer_uploads: cfg.allow_peer_uploads,
-                    ..mandrake_net::plugin_transfer::PeerPluginServerConfig::default()
-                },
-            );
+            if let Some(game_dir) = self.active_game_dir.as_deref() {
+                crate::app::shell_net::sync_host_peer_plugins_for_allow_flag(
+                    cfg.allow_peer_uploads,
+                    game_dir,
+                    &self.peer_hash_cache,
+                    &net.endpoint,
+                    None,
+                );
+            } else {
+                net.endpoint.set_peer_plugin_config(
+                    mandrake_net::plugin_transfer::PeerPluginServerConfig {
+                        allow_peer_uploads: cfg.allow_peer_uploads,
+                        ..mandrake_net::plugin_transfer::PeerPluginServerConfig::default()
+                    },
+                );
+            }
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = changed;
+        let _ = (changed, cfg);
         Ok(msg)
-    }
-}
-
-pub(crate) fn plugin_registry_file_command(
-    save_path: Option<&std::path::Path>,
-    args: &[String],
-) -> Result<String, String> {
-    #[cfg(not(target_arch = "wasm32"))]
-    let mut cfg = save_path
-        .map(mandrake_conf::plugin_settings::read_plugins_settings_file)
-        .unwrap_or_default();
-    #[cfg(target_arch = "wasm32")]
-    let mut cfg = mandrake_conf::plugin_settings::PluginsSettings::default();
-    match crate::plugin_fetch::apply_plugins_registry_args(&mut cfg, save_path, args, false)? {
-        crate::plugin_fetch::RegistryCommandOutcome::Status(msg)
-        | crate::plugin_fetch::RegistryCommandOutcome::Updated(msg) => Ok(msg),
-        crate::plugin_fetch::RegistryCommandOutcome::RefreshRequested => unreachable!(),
     }
 }

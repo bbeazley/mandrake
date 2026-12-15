@@ -1,9 +1,7 @@
-use std::path::PathBuf;
-
-use mandrake_tag::tfl::Game;
-
-use super::cvar::CvarValue;
-use super::{ConsoleSeverity, DevConsole};
+use super::preset_dump::cmd_preset_dump;
+use super::{DevConsoleHost, SyncHealth};
+use crate::dev_console::cvar::CvarValue;
+use crate::dev_console::{ConsoleSeverity, DevConsole};
 
 pub const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     (
@@ -68,101 +66,6 @@ pub const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ),
     ("clear", "clear — clear console output log"),
 ];
-
-#[derive(Clone, Debug, Default)]
-pub struct ConsoleStats {
-    pub game: &'static str,
-    pub map_id: String,
-    pub map_name: String,
-    pub tick: u32,
-    pub game_speed: String,
-    pub fps: f32,
-    pub frame_ms: f32,
-    pub resolution: (u32, u32),
-    pub scene_resolution: (u32, u32),
-    pub frame_budget_enabled: bool,
-    pub frame_budget_detail: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PluginInfo {
-    pub name: String,
-    pub checksum: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SyncHealth {
-    Ok { tick: u32 },
-    OutOfSync { tick: u32 },
-    NotApplicable,
-}
-
-#[derive(Clone, Debug)]
-pub struct PresetDumpData {
-    pub game: Game,
-    pub mesh_id: String,
-    pub lighting: Option<crate::lighting::MapLighting>,
-    pub fog: Option<crate::fog_config::FogSettings>,
-    pub fog_enabled: bool,
-    pub water_enhanced: bool,
-    pub water: Option<mandrake_view::water::WaterSettings>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ConsoleStreamStats {
-    pub enabled: bool,
-    pub budget_mb: f32,
-    pub stats: mandrake_render::upload_budget::StreamingStats,
-}
-
-impl Default for ConsoleStreamStats {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            budget_mb: crate::args::DEFAULT_STREAM_BUDGET_MB,
-            stats: mandrake_render::upload_budget::StreamingStats::default(),
-        }
-    }
-}
-
-pub trait DevConsoleHost {
-    fn apply_cvar(&mut self, name: &str, value: &CvarValue) -> Result<Option<String>, String>;
-    fn stats(&self) -> ConsoleStats;
-    fn stream_stats(&self) -> ConsoleStreamStats {
-        ConsoleStreamStats::default()
-    }
-    fn plugins(&self) -> Vec<PluginInfo>;
-    fn sync_status(&self) -> SyncHealth;
-    fn preset_dump_data(&self) -> PresetDumpData;
-    fn save_path(&self) -> Option<PathBuf>;
-
-    fn on_preset_dumped(&mut self, snippet: &str) {
-        #[cfg(not(target_arch = "wasm32"))]
-        println!("{snippet}");
-        #[cfg(target_arch = "wasm32")]
-        let _ = snippet;
-    }
-
-    fn reload_plugins(&mut self) -> Result<String, String> {
-        Err("plugins.reload is not supported in this view".to_owned())
-    }
-
-    fn plugin_registry_command(&mut self, _args: &[String]) -> Result<String, String> {
-        Err("plugins.registry is not supported in this view".to_owned())
-    }
-
-    fn plugin_peer_uploads_command(&mut self, _args: &[String]) -> Result<String, String> {
-        Err("plugins.peer_uploads is not supported in this view".to_owned())
-    }
-
-    fn invite_join(&mut self, target: &mandrake_conf::InviteTarget) -> Result<String, String> {
-        Ok(format!(
-            "validated invite target ({}); run 'mandrake --open-url {}' or join from the main menu",
-            target.display_summary(),
-            target.to_mandrake_url(),
-        ))
-    }
-}
 
 pub fn tokenize(line: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
@@ -554,6 +457,17 @@ fn cmd_save(console: &mut DevConsole, host: &mut dyn DevConsoleHost) {
             );
             return;
         };
+        if let Some(shipped) = mandrake_conf::shipped_preset_for_path(&path) {
+            console.log(
+                ConsoleSeverity::Error,
+                format!(
+                    "cannot save to read-only shipped preset `{}` ({}); clone a custom preset in Mandrake Launcher or launch without --conf to save to mandrake.toml",
+                    shipped.label(),
+                    path.display()
+                ),
+            );
+            return;
+        }
         let mut saved_keys = Vec::new();
         let res = crate::conf::patch_file(&path, |text| {
             let (patched, keys) = console.registry.patch_toml_text(text)?;
@@ -589,22 +503,6 @@ fn cmd_save(console: &mut DevConsole, host: &mut dyn DevConsoleHost) {
                 );
             }
         }
-    }
-}
-
-fn cmd_preset_dump(console: &mut DevConsole, host: &mut dyn DevConsoleHost) {
-    let data = host.preset_dump_data();
-    let snippet = format_preset_dump(&data);
-    host.on_preset_dumped(&snippet);
-    console.log(
-        ConsoleSeverity::Success,
-        format!(
-            "preset snippet for {} (also printed to stdout):",
-            data.mesh_id
-        ),
-    );
-    for line in snippet.lines() {
-        console.log(ConsoleSeverity::Info, line.to_owned());
     }
 }
 
@@ -773,280 +671,4 @@ fn cmd_sync_status(console: &mut DevConsole, host: &mut dyn DevConsoleHost) {
             );
         }
     }
-}
-
-pub fn format_preset_dump(data: &PresetDumpData) -> String {
-    let mut out = String::new();
-    let mesh_id = &data.mesh_id;
-    let (lighting_table, fog_table, water_table) = match data.game {
-        Game::Tfl => (
-            format!("lighting.tfl.map.{mesh_id}"),
-            format!("fog.tfl.map.{mesh_id}"),
-            format!("water.tfl.map.{mesh_id}"),
-        ),
-        Game::Myth2 | Game::Myth3 => (
-            format!("lighting.map.{mesh_id}"),
-            format!("fog.map.{mesh_id}"),
-            format!("water.map.{mesh_id}"),
-        ),
-    };
-
-    out.push_str("schema_version = 1\n");
-
-    if let Some(lighting) = data.lighting {
-        out.push('\n');
-        out.push_str(&format!("[{lighting_table}]\n"));
-        if lighting.enabled {
-            let tint = lighting.base_ambient_tint;
-            let peak = tint[0].max(tint[1]).max(tint[2]);
-            let (darkness, ambient) = if peak > 1e-4 {
-                (
-                    peak.clamp(0.0, 1.0),
-                    [tint[0] / peak, tint[1] / peak, tint[2] / peak],
-                )
-            } else {
-                (0.0, [1.0, 1.0, 1.0])
-            };
-            out.push_str(&format!("darkness = {darkness:.3}\n"));
-            out.push_str(&format!(
-                "ambient_color = [{:.3}, {:.3}, {:.3}]\n",
-                ambient[0], ambient[1], ambient[2]
-            ));
-            out.push_str(&format!(
-                "light_intensity = {:.3}\n",
-                lighting.light_intensity
-            ));
-        }
-        if let Some(sun) = lighting.sun {
-            out.push_str(&format!("sun_elevation = {:.2}\n", sun.elevation));
-            out.push_str(&format!("sun_azimuth = {:.2}\n", sun.azimuth));
-            out.push_str(&format!(
-                "sun_color = [{:.3}, {:.3}, {:.3}]\n",
-                sun.color[0], sun.color[1], sun.color[2]
-            ));
-            out.push_str(&format!("sun_intensity = {:.3}\n", sun.intensity));
-            out.push_str(&format!(
-                "sun_shadow_strength = {:.3}\n",
-                sun.shadow_strength
-            ));
-        }
-    }
-
-    if data.fog_enabled
-        && let Some(fog) = data.fog
-    {
-        out.push('\n');
-        out.push_str(&format!("[{fog_table}]\n"));
-        out.push_str(&format!("opacity = {:.3}\n", fog.opacity));
-        out.push_str(&format!("falloff = {:.3}\n", fog.falloff));
-        out.push_str(&format!("base = {:.3}\n", fog.base));
-        if let Some(color) = fog.color {
-            out.push_str(&format!(
-                "color = [{:.3}, {:.3}, {:.3}]\n",
-                color[0], color[1], color[2]
-            ));
-        }
-        out.push_str(&format!("patchiness = {:.3}\n", fog.patchiness));
-        out.push_str(&format!("patch_size = {:.3}\n", fog.patch_size));
-        out.push_str(&format!("speed = {:.3}\n", fog.speed));
-        out.push_str(&format!("coverage = {:.3}\n", fog.coverage));
-        out.push_str(&format!("softness = {:.3}\n", fog.softness));
-    }
-
-    if data.water_enhanced
-        && let Some(water) = data.water
-    {
-        out.push('\n');
-        out.push_str(&format!("[{water_table}]\n"));
-        out.push_str(&format!("turbidity = {:.3}\n", water.turbidity));
-        out.push_str(&format!(
-            "reflection_strength = {:.3}\n",
-            water.reflection_strength
-        ));
-        out.push_str(&format!("specular = {:.3}\n", water.specular));
-        out.push_str(&format!("shore_swash = {:.3}\n", water.shore_swash));
-    }
-
-    out
-}
-
-pub fn complete_input(console: &mut DevConsole) {
-    let cursor = console.cursor.min(console.input.len());
-    let before = &console.input[..cursor];
-    let after = &console.input[cursor..];
-
-    let trailing_space = before.ends_with(char::is_whitespace);
-    let parts: Vec<&str> = before.split_whitespace().collect();
-
-    let (token_start, candidates): (usize, Vec<String>) = if parts.is_empty() {
-        let mut all: Vec<String> = BUILTIN_COMMANDS
-            .iter()
-            .map(|(name, _)| (*name).to_owned())
-            .collect();
-        all.extend(console.registry.names().map(str::to_owned));
-        all.sort();
-        (cursor, all)
-    } else if parts.len() == 1 && !trailing_space {
-        let prefix = parts[0].to_ascii_lowercase();
-        let start = before.len() - parts[0].len();
-        let mut matches: Vec<String> = BUILTIN_COMMANDS
-            .iter()
-            .map(|(name, _)| *name)
-            .filter(|name| name.starts_with(&prefix))
-            .map(str::to_owned)
-            .collect();
-        matches.extend(
-            console
-                .registry
-                .names()
-                .filter(|name| name.to_ascii_lowercase().starts_with(&prefix))
-                .map(str::to_owned),
-        );
-        matches.sort();
-        matches.dedup();
-        (start, matches)
-    } else {
-        let first = parts[0].to_ascii_lowercase();
-        let (arg_index, current_word, word_start) = if trailing_space {
-            (parts.len(), "", cursor)
-        } else {
-            let w = *parts.last().unwrap_or(&"");
-            (parts.len() - 1, w, before.len() - w.len())
-        };
-        let lower_word = current_word.to_ascii_lowercase();
-
-        let matches: Vec<String> = match (first.as_str(), arg_index) {
-            ("help", 1) => {
-                let mut m: Vec<String> = BUILTIN_COMMANDS
-                    .iter()
-                    .map(|(n, _)| *n)
-                    .filter(|n| n.starts_with(&lower_word))
-                    .map(str::to_owned)
-                    .collect();
-                m.extend(
-                    console
-                        .registry
-                        .names()
-                        .filter(|n| n.to_ascii_lowercase().starts_with(&lower_word))
-                        .map(str::to_owned),
-                );
-                m.sort();
-                m.dedup();
-                m
-            }
-            ("get" | "set" | "toggle" | "list", 1) => console
-                .registry
-                .names()
-                .filter(|n| n.to_ascii_lowercase().starts_with(&lower_word))
-                .map(str::to_owned)
-                .collect(),
-            ("reset", 1) => {
-                let mut m: Vec<String> = console
-                    .registry
-                    .names()
-                    .filter(|n| n.to_ascii_lowercase().starts_with(&lower_word))
-                    .map(str::to_owned)
-                    .collect();
-                if "all".starts_with(&lower_word) {
-                    m.push("all".to_owned());
-                    m.sort();
-                }
-                m
-            }
-            ("plugins.registry", 1) => ["auto", "refresh", "status", "url"]
-                .into_iter()
-                .filter(|sub| sub.starts_with(&lower_word))
-                .map(str::to_owned)
-                .collect(),
-            ("plugins.peer_uploads", 1) => ["off", "on", "status"]
-                .into_iter()
-                .filter(|sub| sub.starts_with(&lower_word))
-                .map(str::to_owned)
-                .collect(),
-            ("plugins.registry", 2)
-                if parts.get(1).is_some_and(|p| p.eq_ignore_ascii_case("auto")) =>
-            {
-                ["off", "on"]
-                    .into_iter()
-                    .filter(|v| v.starts_with(&lower_word))
-                    .map(str::to_owned)
-                    .collect()
-            }
-            ("set", 2) => {
-                let cvar_name = parts.get(1).map(|s| s.to_ascii_lowercase());
-                cvar_name
-                    .and_then(|n| console.registry.value(&n))
-                    .and_then(CvarValue::choices)
-                    .map(|choices| {
-                        choices
-                            .iter()
-                            .filter(|c| c.to_ascii_lowercase().starts_with(&lower_word))
-                            .map(|c| (*c).to_owned())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            }
-            (cvar_name, 1) => console
-                .registry
-                .value(cvar_name)
-                .and_then(CvarValue::choices)
-                .map(|choices| {
-                    choices
-                        .iter()
-                        .filter(|c| c.to_ascii_lowercase().starts_with(&lower_word))
-                        .map(|c| (*c).to_owned())
-                        .collect()
-                })
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        (word_start, matches)
-    };
-
-    if candidates.is_empty() {
-        return;
-    }
-
-    if candidates.len() == 1 {
-        let mut replacement = candidates[0].clone();
-        if after.is_empty() || !after.starts_with(char::is_whitespace) {
-            replacement.push(' ');
-        }
-        let new_input = format!("{}{}{}", &console.input[..token_start], replacement, after);
-        console.cursor = token_start + replacement.len();
-        console.input = new_input;
-        console.bump_revision();
-        return;
-    }
-
-    let prefix = longest_common_prefix(&candidates);
-    let current_slice = &console.input[token_start..cursor];
-    if prefix.len() > current_slice.len() {
-        let new_input = format!("{}{}{}", &console.input[..token_start], prefix, after);
-        console.cursor = token_start + prefix.len();
-        console.input = new_input;
-        console.bump_revision();
-    }
-
-    console.log(ConsoleSeverity::Info, candidates.join("  "));
-}
-
-fn longest_common_prefix(items: &[String]) -> String {
-    let Some(first) = items.first() else {
-        return String::new();
-    };
-    let mut prefix = first.as_str();
-    for item in &items[1..] {
-        let common = prefix
-            .char_indices()
-            .zip(item.chars())
-            .take_while(|((_, a), b)| a.eq_ignore_ascii_case(b))
-            .last()
-            .map_or(0, |((idx, ch), _)| idx + ch.len_utf8());
-        prefix = &prefix[..common];
-        if prefix.is_empty() {
-            break;
-        }
-    }
-    prefix.to_owned()
 }

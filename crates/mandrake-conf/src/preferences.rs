@@ -35,6 +35,7 @@ pub enum UiScalePref {
     Pct200,
     Pct250,
     Pct300,
+    Pct400,
     Fit768p,
 }
 
@@ -49,6 +50,7 @@ impl UiScalePref {
             Self::Pct200 => "200%",
             Self::Pct250 => "250%",
             Self::Pct300 => "300%",
+            Self::Pct400 => "400%",
             Self::Fit768p => "768p",
         }
     }
@@ -449,7 +451,9 @@ impl PreferencesState {
                 self.sampling,
                 self.lighting,
                 self.fog,
+                self.ao,
                 self.enhanced_water,
+                self.fire,
                 self.detail_textures,
                 self.hd_sprites,
                 self.detail_shadows,
@@ -461,7 +465,9 @@ impl PreferencesState {
                 SamplingPref::Software,
                 true,
                 FogPref::On,
+                AoPref::Low,
                 EnhancedWaterPref::DemoMaps,
+                FirePref::Enhanced,
                 false,
                 false,
                 true,
@@ -476,7 +482,9 @@ impl PreferencesState {
                 self.sampling,
                 self.lighting,
                 self.fog,
+                self.ao,
                 self.enhanced_water,
+                self.fire,
                 self.detail_textures,
                 self.hd_sprites,
                 self.detail_shadows,
@@ -488,7 +496,9 @@ impl PreferencesState {
                 SamplingPref::Software,
                 true,
                 FogPref::On,
+                AoPref::Low,
                 EnhancedWaterPref::DemoMaps,
+                FirePref::Enhanced,
                 true,
                 true,
                 true,
@@ -503,7 +513,9 @@ impl PreferencesState {
                 self.sampling,
                 self.lighting,
                 self.fog,
+                self.ao,
                 self.enhanced_water,
+                self.fire,
                 self.detail_textures,
                 self.hd_sprites,
                 self.detail_shadows,
@@ -515,7 +527,9 @@ impl PreferencesState {
                 SamplingPref::Linear,
                 false,
                 FogPref::Engine,
+                AoPref::Off,
                 EnhancedWaterPref::DemoMaps,
+                FirePref::Off,
                 false,
                 false,
                 false,
@@ -579,15 +593,31 @@ fn parse_switch(item: Option<&toml_edit::Item>) -> Option<bool> {
     }
 }
 
-fn snap_ui_scale_pct(pct: i64) -> UiScalePref {
+pub const UI_ZOOM_LEVELS: [u16; 8] = [100, 125, 150, 175, 200, 250, 300, 400];
+
+pub const fn snap_zoom_pct(pct: i64) -> u16 {
     match pct {
-        ..=112 => UiScalePref::Pct100,
-        113..=137 => UiScalePref::Pct125,
-        138..=162 => UiScalePref::Pct150,
-        163..=187 => UiScalePref::Pct175,
-        188..=225 => UiScalePref::Pct200,
-        226..=275 => UiScalePref::Pct250,
-        _ => UiScalePref::Pct300,
+        ..=112 => 100,
+        113..=137 => 125,
+        138..=162 => 150,
+        163..=187 => 175,
+        188..=225 => 200,
+        226..=275 => 250,
+        276..=349 => 300,
+        _ => 400,
+    }
+}
+
+fn snap_ui_scale_pct(pct: i64) -> UiScalePref {
+    match snap_zoom_pct(pct) {
+        100 => UiScalePref::Pct100,
+        125 => UiScalePref::Pct125,
+        150 => UiScalePref::Pct150,
+        175 => UiScalePref::Pct175,
+        200 => UiScalePref::Pct200,
+        250 => UiScalePref::Pct250,
+        300 => UiScalePref::Pct300,
+        _ => UiScalePref::Pct400,
     }
 }
 
@@ -629,7 +659,8 @@ fn parse_fps_cap(item: Option<&toml_edit::Item>) -> Option<FpsCapPref> {
     let item = item?;
     if let Some(i) = item.as_integer() {
         return Some(match i {
-            ..=90 => FpsCapPref::Fps60,
+            ..=0 => FpsCapPref::Off,
+            1..=90 => FpsCapPref::Fps60,
             91..=132 => FpsCapPref::Fps120,
             133..=192 => FpsCapPref::Fps144,
             _ => FpsCapPref::Fps240,
@@ -640,7 +671,8 @@ fn parse_fps_cap(item: Option<&toml_edit::Item>) -> Option<FpsCapPref> {
         "auto" => Some(FpsCapPref::Auto),
         "off" => Some(FpsCapPref::Off),
         _ => s.parse::<i64>().ok().map(|i| match i {
-            ..=90 => FpsCapPref::Fps60,
+            ..=0 => FpsCapPref::Off,
+            1..=90 => FpsCapPref::Fps60,
             91..=132 => FpsCapPref::Fps120,
             133..=192 => FpsCapPref::Fps144,
             _ => FpsCapPref::Fps240,
@@ -772,12 +804,14 @@ pub fn read_preferences(text: &str) -> Result<PreferencesState, String> {
                 _ => {}
             }
         }
-        // With linear landscape sampling, omitted sprite_filter and fog follow the engine defaults.
         if prefs.sampling == SamplingPref::Linear {
             prefs.sprite_filter = SpriteFilterPref::Linear;
             prefs.fog = FogPref::Engine;
+            prefs.ao = AoPref::Off;
         }
-        if let Some(scale) = parse_ui_scale(display.get("ui_scale")) {
+        if let Some(scale) = parse_ui_scale(display.get("ui_scale"))
+            .or_else(|| parse_ui_scale(display.get("ui_zoom")))
+        {
             prefs.ui_scale = scale;
         }
         if let Some(pct) = parse_resolution_scale_item(display.get("resolution_scale")) {
@@ -1078,6 +1112,7 @@ pub fn write_preferences(text: &str, prefs: &PreferencesState) -> Result<String,
         UiScalePref::Pct200 => (Value::Int(200), Some(200)),
         UiScalePref::Pct250 => (Value::Int(250), Some(250)),
         UiScalePref::Pct300 => (Value::Int(300), Some(300)),
+        UiScalePref::Pct400 => (Value::Int(400), Some(400)),
         UiScalePref::Fit768p => (Value::Str("768p".to_owned()), None),
     };
     let ui_filter_str = match prefs.ui_filter {
@@ -1366,6 +1401,22 @@ pub fn parse_custom_preset_filename(file_name: &str) -> Option<String> {
     validate_custom_name(inner).ok()
 }
 
+pub fn shipped_preset_for_path(path: &std::path::Path) -> Option<ShippedPreset> {
+    let parent_name = path.parent()?.file_name()?.to_str()?;
+    if !parent_name.eq_ignore_ascii_case("shipped") {
+        return None;
+    }
+    let file_name = path.file_name()?.to_str()?;
+    let slug = file_name
+        .strip_prefix(CUSTOM_PREFIX)?
+        .strip_suffix(CUSTOM_SUFFIX)?;
+    ShippedPreset::from_slug(slug)
+}
+
+pub fn is_launcher_shipped_preset_path(path: &std::path::Path) -> bool {
+    shipped_preset_for_path(path).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1596,5 +1647,76 @@ night_brightness = -20 # OLED night
             );
             assert!(cleared.contains("# header\n"), "{cleared}");
         }
+    }
+
+    #[test]
+    fn ui_scale_400_snap_read_write_and_shipped_path_detection() {
+        assert_eq!(snap_zoom_pct(100), 100);
+        assert_eq!(snap_zoom_pct(130), 125);
+        assert_eq!(snap_zoom_pct(290), 300);
+        assert_eq!(snap_zoom_pct(360), 400);
+        assert_eq!(snap_zoom_pct(500), 400);
+
+        let p400 = read_preferences("[display]\nui_scale = 400\n").unwrap();
+        assert_eq!(p400.ui_scale, UiScalePref::Pct400);
+        let p400_str = read_preferences("[display]\nui_scale = \"400%\"\n").unwrap();
+        assert_eq!(p400_str.ui_scale, UiScalePref::Pct400);
+        let p_legacy = read_preferences("[display]\nui_zoom = 380\n").unwrap();
+        assert_eq!(p_legacy.ui_scale, UiScalePref::Pct400);
+
+        let written = write_preferences("[display]\nui_scale = 100\n", &p400).unwrap();
+        assert!(written.contains("ui_scale = 400\n"), "{written}");
+        assert_eq!(
+            read_preferences(&written).unwrap().ui_scale,
+            UiScalePref::Pct400
+        );
+
+        let shipped_path = std::path::Path::new("/tmp/cfg/shipped/mandrake.modernretro.toml");
+        assert_eq!(
+            shipped_preset_for_path(shipped_path),
+            Some(ShippedPreset::ModernRetro)
+        );
+        assert!(is_launcher_shipped_preset_path(shipped_path));
+        let custom_path = std::path::Path::new("/tmp/cfg/mandrake.modernretro.toml");
+        assert!(!is_launcher_shipped_preset_path(custom_path));
+    }
+
+    #[test]
+    fn parse_fps_cap_maps_zero_and_negative_to_off_and_preserves_auto() {
+        for raw in ["0", "-1", "\"0\"", "\"off\""] {
+            let text = format!("[display]\nfps_cap = {raw}\n");
+            assert_eq!(
+                read_preferences(&text).unwrap().fps_cap,
+                FpsCapPref::Off,
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            read_preferences("[display]\nfps_cap = \"auto\"\n")
+                .unwrap()
+                .fps_cap,
+            FpsCapPref::Auto
+        );
+    }
+
+    #[test]
+    fn linear_sampling_defaults_ao_off_and_preset_detects_ao_and_fire_edits() {
+        let linear = read_preferences("[display]\nsampling = \"linear\"\n").unwrap();
+        assert_eq!(linear.ao, AoPref::Off);
+
+        let mut mr = read_preferences(&ShippedPreset::ModernRetro.template_toml()).unwrap();
+        assert_eq!(mr.preset(), PreferencesPreset::ModernRetro);
+        mr.ao = AoPref::High;
+        assert_eq!(mr.preset(), PreferencesPreset::Custom);
+
+        let mut tb = read_preferences(&ShippedPreset::TwiceBornHd.template_toml()).unwrap();
+        assert_eq!(tb.preset(), PreferencesPreset::TwiceBornHd);
+        tb.fire = FirePref::Off;
+        assert_eq!(tb.preset(), PreferencesPreset::Custom);
+
+        let mut orig = read_preferences(&ShippedPreset::Original.template_toml()).unwrap();
+        assert_eq!(orig.preset(), PreferencesPreset::Original);
+        orig.ao = AoPref::Low;
+        assert_eq!(orig.preset(), PreferencesPreset::Custom);
     }
 }

@@ -725,6 +725,7 @@ impl ShellHost {
                 label: Some("Scene Encoder"),
             });
         let size = (gpu.surface_config.width, gpu.surface_config.height);
+        let flush_streaming = self.scene_shot || self.scene_bug_bundle;
         scene.frame(SceneFrame {
             device: &gpu.device,
             queue: &gpu.queue,
@@ -734,6 +735,7 @@ impl ShellHost {
             size,
             formats,
             ui: ui_scale::UiScale::new(self.ui_mode, size.0, size.1),
+            flush_streaming,
         });
         window_surface::present_canvas(gpu.canvas.as_ref(), &mut encoder, &frame);
         let shot_source = window_surface::screenshot_texture(
@@ -849,19 +851,25 @@ impl ShellHost {
                 self.scene_frame(scene);
             }
             event => {
-                let pressed = match &event {
-                    WindowEvent::KeyboardInput {
-                        event:
-                            key_event @ KeyEvent {
-                                state: ElementState::Pressed,
-                                repeat: false,
-                                ..
-                            },
-                        ..
-                    } => {
-                        myth_key_for_event(key_event, self.controls.options.system_keyboard_layout)
+                let console_open = scene.dev_console_open();
+                let pressed = if console_open {
+                    None
+                } else {
+                    match &event {
+                        WindowEvent::KeyboardInput {
+                            event:
+                                key_event @ KeyEvent {
+                                    state: ElementState::Pressed,
+                                    repeat: false,
+                                    ..
+                                },
+                            ..
+                        } => myth_key_for_event(
+                            key_event,
+                            self.controls.options.system_keyboard_layout,
+                        ),
+                        _ => None,
                     }
-                    _ => None,
                 };
                 let held = binding_modifiers(self.modifiers);
                 if let Some(delta) = pressed.and_then(|key| ui_scale::zoom_key_delta(key, held)) {
@@ -1436,7 +1444,7 @@ impl ApplicationHandler for Shell {
             if matches!(event, WindowEvent::Focused(false)) {
                 host.modifiers = ModifiersState::empty();
             }
-            if !host.fullscreen_key(&event) {
+            if scene.dev_console_open() || !host.fullscreen_key(&event) {
                 if matches!(
                     event,
                     WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }

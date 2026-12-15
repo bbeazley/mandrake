@@ -3,6 +3,7 @@ pub mod controls_tfl;
 pub mod invite_url;
 pub mod myth2_input_prefs;
 pub mod myth2_net_prefs;
+pub mod per_map;
 pub mod plugin_settings;
 pub mod plugins;
 pub mod preferences;
@@ -33,6 +34,12 @@ pub use myth2_net_prefs::{
     Myth2MetaserverPrefs, Myth2NetworkingPrefs, parse_myth2_metaserver_prefs,
     parse_myth2_networking_prefs,
 };
+pub use per_map::{
+    ALLOWED_PER_MAP_TABLES, AppendBlockResult, MapEntry, PerMapBlockKind, PerMapError, PerMapGame,
+    SHIPPED_DEFAULT_CONF_TOML, append_map_block, extract_per_map_toml, fallback_maps,
+    generate_map_block, has_map_block, merge_per_map_toml, shipped_per_map_defaults,
+    sort_map_entries, validate_per_map_toml,
+};
 pub use plugin_settings::{
     PluginsSettings, parse_plugin_registry_manifest, parse_plugins_table, read_plugins_settings,
     write_plugins_settings,
@@ -49,13 +56,15 @@ pub use preferences::{
     NIGHT_BRIGHTNESS_STEP, PreferencesPreset, PreferencesState, PresetId, RESOLUTION_SCALE_DEFAULT,
     RESOLUTION_SCALE_MAX, RESOLUTION_SCALE_MIN, ReverbPref, SOUND_3D_DEFAULT, SamplingPref,
     ShippedPreset, SpriteFilterPref, TflSelectionPref, TflSoundRulesPref, TflStatusBarPref,
-    UiFilterPref, UiScalePref, clamp_night_brightness, compute_configured_water_maps,
-    custom_preset_filename, extract_display_water_maps, extract_water_map_ids,
-    format_night_brightness_label, parse_custom_preset_filename, parse_night_brightness_item,
-    parse_night_brightness_str, parse_resolution_scale_item, parse_resolution_scale_str,
-    read_preferences, read_resolution_scale, shipped_base_preferences, shipped_water_map_ids,
-    step_night_brightness, sync_configured_water_maps_after_per_map, validate_custom_name,
-    write_preferences, write_resolution_scale,
+    UI_ZOOM_LEVELS, UiFilterPref, UiScalePref, clamp_night_brightness,
+    compute_configured_water_maps, custom_preset_filename, extract_display_water_maps,
+    extract_water_map_ids, format_night_brightness_label, is_launcher_shipped_preset_path,
+    parse_custom_preset_filename, parse_night_brightness_item, parse_night_brightness_str,
+    parse_resolution_scale_item, parse_resolution_scale_str, read_preferences,
+    read_resolution_scale, shipped_base_preferences, shipped_preset_for_path,
+    shipped_water_map_ids, snap_zoom_pct, step_night_brightness,
+    sync_configured_water_maps_after_per_map, validate_custom_name, write_preferences,
+    write_resolution_scale,
 };
 pub use toml_patch::{
     ConfiguredGamePaths, ExperimentalConfig, Header, M3_DISPLAY_PRESET_KEYS,

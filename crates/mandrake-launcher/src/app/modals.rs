@@ -18,15 +18,18 @@ impl LauncherApp {
                 } else {
                     "Clone Preset"
                 };
+                let max_modal_w = (ctx.content_rect().width() - 24.0).clamp(240.0, 420.0);
+                let input_w = (max_modal_w - 28.0).clamp(180.0, 320.0);
                 egui::Window::new(title)
                     .collapsible(false)
                     .resizable(false)
+                    .max_width(max_modal_w)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         let palette = LauncherPalette::for_ui(ui);
                         ui.label("New custom preset name (stored as mandrake.<name>.toml):");
                         let resp = ui.add_sized(
-                            Vec2::new(320.0, 28.0),
+                            Vec2::new(input_w, 28.0),
                             egui::TextEdit::singleline(&mut name_input),
                         );
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -99,15 +102,18 @@ impl LauncherApp {
             } => {
                 let mut open = true;
                 let mut submitted = false;
+                let max_modal_w = (ctx.content_rect().width() - 24.0).clamp(240.0, 420.0);
+                let input_w = (max_modal_w - 28.0).clamp(180.0, 320.0);
                 egui::Window::new("Rename Custom Preset")
                     .collapsible(false)
                     .resizable(false)
+                    .max_width(max_modal_w)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         let palette = LauncherPalette::for_ui(ui);
                         ui.label(format!("Rename `{old_name}` to:"));
                         let resp = ui.add_sized(
-                            Vec2::new(320.0, 28.0),
+                            Vec2::new(input_w, 28.0),
                             egui::TextEdit::singleline(&mut new_name),
                         );
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -160,9 +166,11 @@ impl LauncherApp {
             ModalDialog::ConfirmDelete { name } => {
                 let mut open = true;
                 let mut confirm = false;
+                let max_modal_w = (ctx.content_rect().width() - 24.0).clamp(240.0, 440.0);
                 egui::Window::new("Delete Custom Preset")
                     .collapsible(false)
                     .resizable(false)
+                    .max_width(max_modal_w)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         let palette = LauncherPalette::for_ui(ui);
@@ -213,11 +221,15 @@ impl LauncherApp {
                 let mut open = true;
                 let mut insert_into_editor = false;
                 let is_custom = self.state.preset.custom_name().is_some();
+                let screen = ctx.content_rect();
+                let default_w = (screen.width() - 24.0).clamp(280.0, 680.0);
+                let default_h = (screen.height() - 40.0).clamp(220.0, 480.0);
                 egui::Window::new("Shipped Per-Map Defaults ([fog], [lighting], [water])")
                     .open(&mut open)
-                    .default_size(Vec2::new(680.0, 480.0))
+                    .default_size(Vec2::new(default_w, default_h))
+                    .max_width((screen.width() - 24.0).max(280.0))
                     .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.button("Copy All").clicked() {
                                 ctx.copy_text(self.shipped_per_map_reference.clone());
                                 self.status_notice =
@@ -270,11 +282,12 @@ impl LauncherApp {
                 let mut import_clicked = false;
                 let picker_busy = self.controls_import_picker_rx.is_some();
 
+                let modal_w = (ctx.content_rect().width() - 24.0).clamp(280.0, 560.0);
                 egui::Window::new("Import Controls from Myth II")
                     .collapsible(false)
                     .resizable(false)
-                    .min_width(560.0)
-                    .max_width(560.0)
+                    .min_width(modal_w)
+                    .max_width(modal_w)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
                         let palette = LauncherPalette::for_ui(ui);
@@ -543,11 +556,12 @@ impl LauncherApp {
         let mut trigger_relaunch = false;
         let mut open_external_url: Option<String> = None;
 
+        let modal_w = (ctx.content_rect().width() - 24.0).clamp(280.0, 520.0);
         egui::Window::new("Mandrake Update")
             .collapsible(false)
             .resizable(false)
-            .min_width(520.0)
-            .max_width(520.0)
+            .min_width(modal_w)
+            .max_width(modal_w)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 let palette = LauncherPalette::for_ui(ui);
@@ -619,21 +633,16 @@ impl LauncherApp {
                         );
                         render_release_notes_box(ui, &release.body, &palette);
                         ui.add_space(10.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.button("Check Again").clicked() {
                                 trigger_recheck = true;
                             }
                             if ui.button("Open Release Page").clicked() {
                                 open_external_url = Some(release.html_url.clone());
                             }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Close").clicked() {
-                                        close_modal = true;
-                                    }
-                                },
-                            );
+                            if ui.button("Close").clicked() {
+                                close_modal = true;
+                            }
                         });
                     }
                     UpdatePhase::Available {
@@ -715,7 +724,7 @@ impl LauncherApp {
                         }
 
                         ui.add_space(10.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let can_install = disabled_reason.is_none();
                             let (fill, text_color) = if can_install {
                                 (palette.play_enabled_bg, palette.play_enabled_text)
@@ -742,14 +751,9 @@ impl LauncherApp {
                             if ui.button("Open Release Page").clicked() {
                                 open_external_url = Some(release.html_url.clone());
                             }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Close").clicked() {
-                                        close_modal = true;
-                                    }
-                                },
-                            );
+                            if ui.button("Close").clicked() {
+                                close_modal = true;
+                            }
                         });
                     }
                     UpdatePhase::Downloading {
@@ -854,7 +858,7 @@ impl LauncherApp {
                             });
 
                         ui.add_space(10.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -871,14 +875,9 @@ impl LauncherApp {
                             if ui.button("Open Release Page").clicked() {
                                 open_external_url = Some(release.html_url.clone());
                             }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Later").clicked() {
-                                        hide_only = true;
-                                    }
-                                },
-                            );
+                            if ui.button("Later").clicked() {
+                                hide_only = true;
+                            }
                         });
                     }
                     UpdatePhase::Error { message, release } => {
@@ -900,21 +899,16 @@ impl LauncherApp {
                             .to_owned();
 
                         ui.add_space(10.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.button("Try Again").clicked() {
                                 trigger_recheck = true;
                             }
                             if ui.button("Open GitHub Releases").clicked() {
                                 open_external_url = Some(release_url);
                             }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Close").clicked() {
-                                        close_modal = true;
-                                    }
-                                },
-                            );
+                            if ui.button("Close").clicked() {
+                                close_modal = true;
+                            }
                         });
                     }
                 }

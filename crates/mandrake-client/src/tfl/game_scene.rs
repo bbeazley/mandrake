@@ -792,7 +792,7 @@ impl TflApp {
                 }
                 let flags = ObmoCamera::flags(game.replay.as_ref(), game.live.is_some());
                 let locked = crate::camera_control::user_camera_locked_by(flags);
-                let edge = if locked || game.modal() {
+                let edge = if locked || game.modal() || self.dev_console.is_open() {
                     Default::default()
                 } else {
                     crate::controls::tfl::edge_scroll(
@@ -1239,9 +1239,11 @@ impl TflApp {
                 let hovered = match sim {
                     Some(_) if game.hover_frames => {
                         let pointer = mouse.filter(|_| {
-                            game.quit
-                                .as_ref()
-                                .is_none_or(|q| q.modeless_rect().is_some())
+                            !self.dev_console.is_open()
+                                && game
+                                    .quit
+                                    .as_ref()
+                                    .is_none_or(|q| q.modeless_rect().is_some())
                         });
                         let (camera, fraction) = if game.smooth {
                             (&game.render_camera, game.fraction)
@@ -1295,6 +1297,11 @@ impl TflApp {
                 );
                 scene.set_view_size(scene_size);
                 scene.set_glide(game.smooth);
+                if frame.flush_streaming
+                    || (game.snapshots.wanted() && game.snapshot_copy.is_none())
+                {
+                    scene.drain_streaming_sync(gpu.device, gpu.queue);
+                }
                 scene.prepare_changed(
                     gpu.device,
                     gpu.queue,
@@ -1413,7 +1420,12 @@ impl TflApp {
             g.end.frame_presented(end_fade);
         }
         let movie = self.menus.as_ref().is_some_and(|m| m.movie.is_some());
-        if let (Some(cursor), Some(at), false) = (self.cursor.as_mut(), self.mouse, movie) {
+        if let (Some(cursor), Some(at), false, false) = (
+            self.cursor.as_mut(),
+            self.mouse,
+            movie,
+            self.dev_console.is_open(),
+        ) {
             cursor.draw(
                 gpu.device,
                 gpu.queue,
@@ -1650,10 +1662,15 @@ impl GameScene for TflApp {
     }
 
     fn hides_system_cursor(&self) -> bool {
-        !self.system_arrow
+        !self.system_arrow && !self.dev_console.is_open()
+    }
+
+    fn dev_console_open(&self) -> bool {
+        self.game.is_some() && self.dev_console.is_open()
     }
 
     fn on_window(&mut self, host: &ShellHost, window: &std::sync::Arc<winit::window::Window>) {
+        self.window = Some(std::sync::Arc::clone(window));
         if self.hides_system_cursor() {
             window.set_cursor_visible(false);
         }
@@ -1737,14 +1754,17 @@ impl FrameScene for TflApp {
                 live.game.tick()
             );
         }
+        let console_open = self.game.is_some() && self.dev_console.is_open();
         let mut replay_hud_moved_consumed = false;
         match event {
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = Some((position.x.floor() as i32, position.y.floor() as i32));
-                if self.replay_hud_moved() {
-                    replay_hud_moved_consumed = true;
-                } else {
-                    self.bar_moved();
+                if !console_open {
+                    if self.replay_hud_moved() {
+                        replay_hud_moved_consumed = true;
+                    } else {
+                        self.bar_moved();
+                    }
                 }
             }
             WindowEvent::CursorLeft { .. } => self.mouse = None,
@@ -1761,6 +1781,21 @@ impl FrameScene for TflApp {
         }
         if let WindowEvent::ModifiersChanged(modifiers) = event {
             self.winit_modifiers = modifiers.state();
+        }
+        if console_open
+            && matches!(
+                event,
+                WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. }
+            )
+        {
+            if let WindowEvent::MouseInput {
+                state: ElementState::Released,
+                ..
+            } = event
+            {
+                self.clear_console_mouse_buttons();
+            }
+            return;
         }
         match event {
             WindowEvent::KeyboardInput { event, .. } if self.game.is_some() => {

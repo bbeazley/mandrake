@@ -3,22 +3,22 @@ use std::path::PathBuf;
 use mandrake_tag::tfl::Game;
 use winit::event::KeyEvent;
 
-use crate::app::dev_console_host::{
-    apply_ao_cvar, fps_cap_to_int, int_to_fps_cap, parse_mouse_wheel_cvar, parse_sampling_cvar,
-    parse_sprite_filter_cvar, sampling_to_cvar, sprite_filter_to_cvar, sync_ao_cvars,
-    sync_stream_cvars,
+use crate::dev_console::host_common::{
+    CommonConsoleContext, apply_hrtf_cvar, compute_snapped_ui_zoom, fps_cap_to_cvar,
+    gameplay_console_key_action, parse_reverb_cvar, parse_sampling_cvar, parse_sprite_filter_cvar,
+    parse_water_mode_cvar, plugin_peer_uploads_file_command, plugin_registry_file_command,
+    sampling_to_cvar, sprite_filter_to_cvar, sync_ao_cvars, sync_audio_cvars, sync_camera_cvars,
+    sync_stream_cvars, water_mode_to_cvar,
 };
-use crate::args::Water;
-use crate::controls::Modifiers;
 use crate::dev_console::{
-    ConsoleStats, ConsoleStreamStats, CvarValue, DevConsoleAction, DevConsoleHost,
-    DevConsoleKeyEvent, PluginInfo, PresetDumpData, SyncHealth,
+    ConsoleStats, ConsoleStreamStats, CvarValue, DevConsoleAction, DevConsoleHost, PluginInfo,
+    PresetDumpData, SyncHealth,
 };
 use crate::lighting::{
     DEFAULT_SUN_AZIMUTH, DEFAULT_SUN_COLOR, DEFAULT_SUN_ELEVATION, DirectionalSun,
 };
 
-use super::game_scene::GameView;
+use super::game_scene::{GameView, LiveGame};
 use super::shell::TflApp;
 
 impl TflApp {
@@ -28,6 +28,7 @@ impl TflApp {
             .tfl_look()
             .map_or(self.view.ao_config, |l| l.view.ao_config);
         let r = &mut self.dev_console.registry;
+        r.set_controls_options_table(&["tfl", "controls", "options"]);
         let night = self
             .game
             .as_ref()
@@ -37,10 +38,7 @@ impl TflApp {
         r.sync_initial("display.night_brightness", CvarValue::Int(i32::from(night)));
         let zoom = self.ui.and_then(|u| u.zoom).unwrap_or(100);
         r.sync_initial("display.ui_zoom", CvarValue::Int(i32::from(zoom)));
-        r.sync_initial(
-            "display.fps_cap",
-            CvarValue::Int(fps_cap_to_int(initial_fps_cap)),
-        );
+        r.sync_initial("display.fps_cap", fps_cap_to_cvar(initial_fps_cap));
         r.sync_initial(
             "display.frame_budget",
             CvarValue::Bool(self.args.frame_budget.is_some()),
@@ -64,14 +62,12 @@ impl TflApp {
             CvarValue::Bool(self.view.extras.lighting),
         );
         r.sync_initial("render.fog", CvarValue::Bool(self.view.extras.fog));
-        let water_mode = match self.view.water {
-            Some(Water::Enhanced) => "enhanced",
-            Some(Water::Off) => "off",
-            None => "auto",
-        };
         r.sync_initial(
             "render.water",
-            CvarValue::enum_val(water_mode, crate::dev_console::cvar::WATER_CHOICES),
+            CvarValue::enum_val(
+                water_mode_to_cvar(self.view.water, &self.view.water_maps),
+                crate::dev_console::cvar::WATER_CHOICES,
+            ),
         );
         r.sync_initial(
             "render.fire",
@@ -82,52 +78,66 @@ impl TflApp {
             "render.resolution_scale",
             CvarValue::Float(self.view.resolution_scale),
         );
-        let volume = self
-            .audio
-            .as_ref()
-            .map_or(1.0, crate::audio_out::AudioLink::master_volume)
-            .clamp(0.0, 1.0);
-        r.sync_initial("audio.volume", CvarValue::Float(volume));
-        r.sync_initial(
-            "audio.sound_3d",
-            CvarValue::Bool(self.args.sound_3d_enabled()),
+        sync_audio_cvars(
+            r,
+            self.audio.as_ref(),
+            self.args.sound_3d_enabled(),
+            self.args.hrtf_enabled(),
+            self.args.reverb_mode(),
         );
-        let hrtf = self
-            .audio
-            .as_ref()
-            .map_or_else(|| self.args.hrtf_enabled(), |a| a.audio.hrtf());
-        r.sync_initial("audio.hrtf", CvarValue::Bool(hrtf));
-        r.sync_initial(
-            "camera.edge_scroll",
-            CvarValue::Bool(self.controls.options.enable_mouse_movement),
-        );
-        r.sync_initial(
-            "camera.confine_cursor",
-            CvarValue::Bool(self.controls.options.confine_cursor),
-        );
-        r.sync_initial(
-            "camera.mouse_wheel",
-            CvarValue::enum_val(
-                self.controls.options.mouse_wheel.as_str(),
-                crate::dev_console::cvar::MOUSE_WHEEL_CHOICES,
-            ),
-        );
+        sync_camera_cvars(r, &self.controls.options);
         sync_stream_cvars(r, self.view.async_streaming, self.view.stream_budget_mb);
+    }
+
+    pub(super) fn clear_console_mouse_buttons(&mut self) {
+        if let Some(game) = self.game.as_mut() {
+            game.film_mouse.left = false;
+            game.film_mouse.right = false;
+            game.film_mouse.left_pressed = false;
+            game.film_mouse.right_pressed = false;
+            game.film_mouse.press_cursor = None;
+            game.film_mouse.center_held = false;
+            if let Some(live) = game.live.as_mut() {
+                live.mouse.left = false;
+                live.mouse.right = false;
+                live.mouse.left_pressed = false;
+                live.mouse.right_pressed = false;
+                live.mouse.press_cursor = None;
+                live.mouse.center_held = false;
+            }
+            if let Some(hud) = game.hud.as_mut().filter(|h| h.tracking()) {
+                let _ = hud.release((640, 480), i32::MIN, i32::MIN);
+            }
+            if let Some(theater) = game.replay_theater.as_mut() {
+                theater.state.on_pointer_up();
+            }
+        }
+    }
+
+    pub(super) fn sync_system_cursor_visibility(&self) {
+        if let Some(window) = self.window.as_ref() {
+            let visible = self.system_arrow || self.dev_console.is_open();
+            window.set_cursor_visible(visible);
+        }
     }
 
     pub(super) fn handle_dev_console_key(&mut self, event: &KeyEvent) -> bool {
         if self.game.as_ref().is_some_and(GameView::modal) {
             return false;
         }
-        let mods = Modifiers {
-            ctrl: self.winit_modifiers.control_key() || self.keys.modifiers().ctrl,
-            shift: self.winit_modifiers.shift_key() || self.keys.modifiers().shift,
-            alt: self.winit_modifiers.alt_key()
-                || self.winit_modifiers.super_key()
-                || self.keys.modifiers().alt,
-        };
-        let ev = DevConsoleKeyEvent::from_winit(event, mods);
-        let action = self.dev_console.handle_key(ev);
+        let text_active = self
+            .game
+            .as_ref()
+            .and_then(|g| g.live.as_ref())
+            .is_some_and(|l| l.selection.input.typing());
+        let action = gameplay_console_key_action(
+            &mut self.dev_console,
+            event,
+            self.winit_modifiers,
+            self.keys.modifiers(),
+            &self.controls,
+            text_active,
+        );
         match action {
             DevConsoleAction::Ignored => false,
             DevConsoleAction::Opened => {
@@ -136,10 +146,18 @@ impl TflApp {
                 self.wheel_notches.clear();
                 if let Some(game) = self.game.as_mut() {
                     game.observer.stop();
+                    game.volume_adjust.reset();
+                    game.presses.clear();
                 }
+                self.clear_console_mouse_buttons();
+                self.sync_system_cursor_visibility();
                 true
             }
-            DevConsoleAction::Closed | DevConsoleAction::Consumed => true,
+            DevConsoleAction::Closed => {
+                self.sync_system_cursor_visibility();
+                true
+            }
+            DevConsoleAction::Consumed => true,
             DevConsoleAction::Submit(line) => {
                 let mut console = std::mem::take(&mut self.dev_console);
                 console.execute(&line, self);
@@ -182,10 +200,50 @@ impl TflApp {
         }
         lighting.sun.as_mut()
     }
+
+    fn apply_tfl_sound_config(&mut self) {
+        let sound_3d = self.args.sound_3d_enabled();
+        let reverb = self.args.reverb_mode();
+        if let Some(game) = self.game.as_mut() {
+            if let Some(film_sound) = game.film_sound.as_mut() {
+                film_sound.apply_sound_config(sound_3d, reverb);
+            }
+            if let Some(live) = game.live.as_mut() {
+                live.sound.apply_sound_config(sound_3d, reverb);
+            }
+        }
+    }
 }
 
 impl DevConsoleHost for TflApp {
     fn apply_cvar(&mut self, name: &str, value: &CvarValue) -> Result<Option<String>, String> {
+        {
+            let mut common = CommonConsoleContext {
+                fps_cap_override: &mut self.fps_cap_override,
+                resolution_scale: &mut self.view.resolution_scale,
+                ao_config: &mut self.view.ao_config,
+                audio_link: self.audio.as_ref(),
+                control_options: &mut self.controls.options,
+            };
+            if let Some(res) = common.try_apply(name, value) {
+                let note = res?;
+                if name == "render.resolution_scale" {
+                    let scale = self.view.resolution_scale;
+                    if let Some(look) = self.tfl_look_mut() {
+                        look.view.resolution_scale = scale;
+                    }
+                } else if matches!(
+                    name,
+                    "render.ao" | "render.ao_radius" | "render.ao_strength"
+                ) {
+                    let ao_config = self.view.ao_config;
+                    if let Some(look) = self.tfl_look_mut() {
+                        look.view.ao_config = ao_config;
+                    }
+                }
+                return Ok(note);
+            }
+        }
         match name {
             "display.night_brightness" => {
                 let pct = value
@@ -199,29 +257,9 @@ impl DevConsoleHost for TflApp {
                 return Ok(None);
             }
             "display.ui_zoom" => {
-                let wanted = value
-                    .as_int()
-                    .ok_or_else(|| "expected integer".to_owned())?
-                    as u16;
-                let level = crate::ui_scale::effective_zoom(
-                    wanted,
-                    self.size,
-                    crate::ui_scale::ZOOM_REFERENCE,
-                );
+                let (level, note) = compute_snapped_ui_zoom(value, self.size)?;
                 self.ui_zoom_override = Some(level);
-                if level != wanted {
-                    return Ok(Some(format!("snapped to {level}% for current viewport")));
-                }
-                return Ok(None);
-            }
-            "display.fps_cap" => {
-                let cap = int_to_fps_cap(
-                    value
-                        .as_int()
-                        .ok_or_else(|| "expected integer".to_owned())?,
-                );
-                self.fps_cap_override = Some(cap);
-                return Ok(None);
+                return Ok(note);
             }
             "display.frame_budget" => {
                 let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
@@ -303,37 +341,13 @@ impl DevConsoleHost for TflApp {
             }
             "render.water" => {
                 let mode = value.as_str().ok_or_else(|| "expected string".to_owned())?;
-                self.view.water = match mode {
-                    "enhanced" => Some(Water::Enhanced),
-                    "off" => Some(Water::Off),
-                    "auto" => None,
-                    _ => return Err(format!("invalid water mode '{mode}'")),
-                };
+                let (water, maps) = parse_water_mode_cvar(mode, &self.view.water_maps)?;
+                self.view.water = water;
+                self.view.water_maps = maps;
                 return Ok(Some("takes effect on next map load".to_owned()));
             }
             "render.fire" => {
                 return Ok(Some("enhanced fire is not supported in TFL".to_owned()));
-            }
-            "render.ao" | "render.ao_radius" | "render.ao_strength" => {
-                if let Some(res) = apply_ao_cvar(&mut self.view.ao_config, name, value) {
-                    res?;
-                    let ao_config = self.view.ao_config;
-                    if let Some(look) = self.tfl_look_mut() {
-                        look.view.ao_config = ao_config;
-                    }
-                    return Ok(None);
-                }
-            }
-            "render.resolution_scale" => {
-                let scale = value
-                    .as_float()
-                    .ok_or_else(|| "expected number".to_owned())?
-                    .clamp(0.25, 2.0);
-                self.view.resolution_scale = scale;
-                if let Some(look) = self.tfl_look_mut() {
-                    look.view.resolution_scale = scale;
-                }
-                return Ok(None);
             }
             "lighting.sun_azimuth" => {
                 let az = value
@@ -389,54 +403,31 @@ impl DevConsoleHost for TflApp {
                 }
                 return Ok(None);
             }
-            "audio.volume" => {
-                let vol = value
-                    .as_float()
-                    .ok_or_else(|| "expected number".to_owned())?;
-                if let Some(audio) = self.audio.as_ref() {
-                    audio.set_master_volume(vol);
-                    return Ok(None);
-                }
-                return Ok(Some("audio device unavailable".to_owned()));
+            "audio.sound_3d" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                self.args.sound_3d = Some(if on {
+                    crate::args::Sound3d::On
+                } else {
+                    crate::args::Sound3d::Off
+                });
+                self.apply_tfl_sound_config();
+                return Ok(None);
             }
-            "audio.sound_3d" | "audio.reverb" => {
-                return Ok(Some("takes effect on next map load".to_owned()));
+            "audio.reverb" => {
+                let mode =
+                    parse_reverb_cvar(value.as_str().ok_or_else(|| "expected string".to_owned())?)?;
+                self.args.reverb = Some(mode);
+                self.apply_tfl_sound_config();
+                return Ok(None);
             }
             "audio.hrtf" => {
-                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
-                self.args.hrtf = Some(if on {
-                    crate::args::HrtfMode::On
-                } else {
-                    crate::args::HrtfMode::Off
-                });
-                if let Some(audio) = self.audio.as_ref() {
-                    audio.audio.set_hrtf(on);
-                    if on && !self.args.sound_3d_enabled() {
-                        return Ok(Some(
-                            "HRTF enabled, but audio.sound_3d is false — enable audio.sound_3d to hear binaural 3D audio"
-                                .to_owned(),
-                        ));
-                    }
-                    return Ok(None);
-                }
-                return Ok(Some("audio device unavailable".to_owned()));
-            }
-            "camera.edge_scroll" => {
-                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
-                self.controls.options.enable_mouse_movement = on;
-                return Ok(None);
-            }
-            "camera.confine_cursor" => {
-                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
-                self.controls.options.confine_cursor = on;
-                return Ok(None);
-            }
-            "camera.mouse_wheel" => {
-                let mode = parse_mouse_wheel_cvar(
-                    value.as_str().ok_or_else(|| "expected string".to_owned())?,
-                )?;
-                self.controls.options.mouse_wheel = mode;
-                return Ok(None);
+                let sound_3d = self.args.sound_3d_enabled();
+                return apply_hrtf_cvar(
+                    value,
+                    self.audio.as_ref(),
+                    sound_3d,
+                    Some(&mut self.args.hrtf),
+                );
             }
             "stream.enabled" => {
                 let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
@@ -534,10 +525,22 @@ impl DevConsoleHost for TflApp {
     }
 
     fn sync_status(&self) -> SyncHealth {
-        let Some(sim) = self
-            .game
+        let Some(game) = self.game.as_ref() else {
+            return SyncHealth::NotApplicable;
+        };
+        if let Some(live) = game.live.as_ref() {
+            if let LiveGame::Net(net) = &live.game
+                && let Some(oos) = net.play.net.out_of_sync.first()
+            {
+                return SyncHealth::OutOfSync { tick: oos.tick };
+            }
+            return SyncHealth::Ok {
+                tick: live.game.tick(),
+            };
+        }
+        let Some(sim) = game
+            .replay
             .as_ref()
-            .and_then(|g| g.replay.as_ref())
             .and_then(crate::tfl_game::TflReplay::sim)
         else {
             return SyncHealth::NotApplicable;
@@ -597,9 +600,11 @@ impl DevConsoleHost for TflApp {
     }
 
     fn plugin_registry_command(&mut self, args: &[String]) -> Result<String, String> {
-        crate::app::dev_console_host::plugin_registry_file_command(
-            self.save_path().as_deref(),
-            args,
-        )
+        plugin_registry_file_command(self.save_path().as_deref(), args)
+    }
+
+    fn plugin_peer_uploads_command(&mut self, args: &[String]) -> Result<String, String> {
+        let (_, _, msg) = plugin_peer_uploads_file_command(self.save_path().as_deref(), args)?;
+        Ok(msg)
     }
 }

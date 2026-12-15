@@ -980,3 +980,90 @@ fn plugins_toml_and_cli_overrides_survive_display_reparse() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn plugins_settings_fall_back_to_mandrake_toml_for_shipped_and_custom_presets() {
+    let dir = scratch("plugins-preset-fallback");
+    let main_conf = dir.join("mandrake.toml");
+    std::fs::write(
+        &main_conf,
+        "[plugins]\nauto_fetch = false\nallow_peer_uploads = true\n\
+         registry_url = \"https://github.com/example/registry.json\"\n",
+    )
+    .unwrap();
+
+    let shipped_dir = dir.join("shipped");
+    std::fs::create_dir_all(&shipped_dir).unwrap();
+    let shipped_conf = shipped_dir.join("mandrake.modernretro.toml");
+    std::fs::write(&shipped_conf, MODERNRETRO_CONF_TOML).unwrap();
+
+    let custom_conf = dir.join("mandrake.custom.toml");
+    std::fs::write(&custom_conf, "[display]\nsampling = \"sharp\"\n").unwrap();
+
+    assert_eq!(
+        crate::conf::plugins_settings_path(Some(&shipped_conf)),
+        Some(main_conf.clone())
+    );
+    assert_eq!(
+        crate::conf::plugins_settings_path(Some(&custom_conf)),
+        Some(main_conf.clone())
+    );
+
+    for preset in [&shipped_conf, &custom_conf] {
+        let parsed = parse_args(words(&["--conf", preset.to_str().unwrap(), "--headless"]))
+            .expect("parse preset with fallback [plugins]");
+        assert!(!parsed.plugins_settings.auto_fetch);
+        assert!(parsed.plugins_settings.allow_peer_uploads);
+        assert_eq!(
+            parsed.plugins_settings.registry_url,
+            "https://github.com/example/registry.json"
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn open_url_rejects_extra_cli_flags_to_prevent_quote_breakout() {
+    let ok = parse_args(words(&[
+        "--open-url",
+        "mandrake://join/play.example.com/dwarves42",
+    ]))
+    .expect("valid sole --open-url");
+    assert_eq!(
+        ok.open_url.as_deref(),
+        Some("mandrake://join/play.example.com/dwarves42")
+    );
+
+    let ok_eq = parse_args(words(&[
+        "--open-url=mandrake://join/play.example.com/dwarves42",
+    ]))
+    .expect("valid sole --open-url=...");
+    assert_eq!(
+        ok_eq.open_url.as_deref(),
+        Some("mandrake://join/play.example.com/dwarves42")
+    );
+
+    for injected in [
+        &[
+            "--open-url",
+            "mandrake://join/play.example.com/dwarves42",
+            "--write-default-conf",
+            "/tmp/evil.toml",
+        ][..],
+        &[
+            "--open-url",
+            "mandrake://join/play.example.com/dwarves42",
+            "--allow-insecure-invite-http",
+        ][..],
+        &[
+            "--open-url=mandrake://join/play.example.com/dwarves42",
+            "--headless",
+        ][..],
+    ] {
+        assert!(
+            parse_args(words(injected)).is_err(),
+            "expected rejection for {injected:?}"
+        );
+    }
+}

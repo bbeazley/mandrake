@@ -205,6 +205,24 @@ pub unsafe fn init_audio_env() {
 /// Runs the client for parsed command-line arguments ([`parse_command_line`]): everything `main`
 /// does after the logger.
 pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
+    let parsed_open_url_target = if let Some(raw_url) = args.open_url.as_deref() {
+        if args.check_preset_requested()
+            || args.write_default_conf.is_some()
+            || args.import_m3_mp_assets.is_some()
+            || args.export_menu_music.is_some()
+            || args.tfl_sprite_cache_cli_requested()
+            || args.allow_insecure_invite_http
+        {
+            anyhow::bail!("--open-url cannot be combined with file-output or insecure HTTP flags");
+        }
+        Some(
+            mandrake_conf::InviteTarget::parse(raw_url.trim())
+                .map_err(|e| anyhow::anyhow!("invalid --open-url target: {e}"))?,
+        )
+    } else {
+        None
+    };
+
     if args.check_preset_requested() {
         let paths = args.check_preset_paths();
         if paths.is_empty() {
@@ -245,11 +263,14 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
     };
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(raw_url) = args.open_url.clone() {
-        let Some(resolved) = invite::handle_open_url_startup(
-            &raw_url,
-            args.allow_insecure_invite_http,
-            args.is_headless(),
-        )?
+        if matches!(
+            parsed_open_url_target,
+            Some(mandrake_conf::InviteTarget::Room { .. })
+        ) {
+            args.game = Some(mandrake_tag::tfl::Game::Myth2);
+        }
+        let Some(resolved) =
+            invite::handle_open_url_startup(&raw_url, args.allow_insecure_invite_http)?
         else {
             return Ok(());
         };
@@ -259,6 +280,8 @@ pub fn run(#[allow(unused_mut)] mut args: Args) -> anyhow::Result<()> {
             args.resolved_invite_address = Some(resolved);
         }
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = parsed_open_url_target;
     #[cfg(not(target_arch = "wasm32"))]
     if !folder_picker::ensure_game_data(&mut args)? {
         return Ok(());

@@ -60,7 +60,7 @@ pub fn web_direct_server_for_room(
     room: Option<&str>,
 ) -> Option<Text> {
     if let Some(room) = room.and_then(|r| mandrake_conf::validate_room_code(r.trim()).ok()) {
-        return Some(Text(format!("/myth2-ws?room={room}").into_bytes()));
+        return Some(Text(format!("/?room={room}").into_bytes()));
     }
     web_direct_server(metaserver_host, site_address)
 }
@@ -2280,3 +2280,28 @@ mod wasm {
 pub use native::MetaserverConnection;
 #[cfg(target_arch = "wasm32")]
 pub use wasm::MetaserverConnection;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_direct_server_for_room_uses_relative_root_query() {
+        assert_eq!(
+            web_direct_server_for_room(None, "/myth2-ws", Some("Dwarves42")),
+            Some(Text(b"/?room=dwarves42".to_vec()))
+        );
+        assert_eq!(
+            web_direct_server_for_room(None, "/myth2-ws", None),
+            Some(Text(b"/myth2-ws".to_vec()))
+        );
+        assert_eq!(
+            web_direct_server_for_room(Some("play.example.com"), "/myth2-ws", Some("bad/room")),
+            None
+        );
+        assert_eq!(
+            web_direct_server_for_room(Some("play.example.com"), "/myth2-ws", None),
+            None
+        );
+    }
+}

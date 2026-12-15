@@ -494,6 +494,7 @@ impl LauncherApp {
                                 UiScalePref::Pct200,
                                 UiScalePref::Pct250,
                                 UiScalePref::Pct300,
+                                UiScalePref::Pct400,
                                 UiScalePref::Fit768p,
                             ],
                             UiScalePref::label,

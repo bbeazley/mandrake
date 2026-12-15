@@ -744,19 +744,6 @@ pub(crate) fn run_headless(args: Args, start: Startup) -> anyhow::Result<()> {
                 map_fog.is_enabled()
             ),
         );
-        c.log(
-            crate::dev_console::ConsoleSeverity::Echo,
-            "> render.resolution_scale 1.25".to_owned(),
-        );
-        c.log(
-            crate::dev_console::ConsoleSeverity::Success,
-            "render.resolution_scale = 1.25".to_owned(),
-        );
-        c.log(
-            crate::dev_console::ConsoleSeverity::Warn,
-            "render.water = enhanced [takes effect on next map load]".to_owned(),
-        );
-        c.set_input_for_test("lighting.sun_");
         c
     });
     render_headless_frame(

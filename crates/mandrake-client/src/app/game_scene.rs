@@ -16,6 +16,7 @@ pub(crate) struct SceneFrame<'a> {
     pub size: (u32, u32),
     pub formats: SurfaceFormats,
     pub ui: crate::ui_scale::UiScale,
+    pub flush_streaming: bool,
 }
 
 pub(crate) trait GameScene {
@@ -24,6 +25,10 @@ pub(crate) trait GameScene {
     fn finish(&mut self);
 
     fn hides_system_cursor(&self) -> bool {
+        false
+    }
+
+    fn dev_console_open(&self) -> bool {
         false
     }
 

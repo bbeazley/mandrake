@@ -47,16 +47,33 @@ pub(crate) fn sync_host_peer_plugins_with(
     endpoint: &Endpoint,
     description: Option<&mandrake_net::game_description::GameDescription>,
 ) {
+    sync_host_peer_plugins_for_allow_flag(
+        args.plugins_settings.allow_peer_uploads,
+        game_dir,
+        peer_hash_cache,
+        endpoint,
+        description,
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn sync_host_peer_plugins_for_allow_flag(
+    allow_peer_uploads: bool,
+    game_dir: &std::path::Path,
+    peer_hash_cache: &mandrake_net::plugin_transfer::HostPluginHashCache,
+    endpoint: &Endpoint,
+    description: Option<&mandrake_net::game_description::GameDescription>,
+) {
     let max_bytes = crate::settings::download_settings().max_bytes.clamp(
         1024 * 1024,
         mandrake_common::plugin_registry::DEFAULT_PLUGIN_MAX_DOWNLOAD_BYTES,
     );
     endpoint.set_peer_plugin_config(mandrake_net::plugin_transfer::PeerPluginServerConfig {
-        allow_peer_uploads: args.plugins_settings.allow_peer_uploads,
+        allow_peer_uploads,
         max_plugin_bytes: max_bytes,
         ..mandrake_net::plugin_transfer::PeerPluginServerConfig::default()
     });
-    if !args.plugins_settings.allow_peer_uploads {
+    if !allow_peer_uploads {
         endpoint.set_peer_shared_plugins(Vec::new());
         return;
     }
@@ -729,7 +746,7 @@ impl Myth2Scene {
                 });
             #[cfg(target_arch = "wasm32")]
             if let Some(room) = shell.args.room.as_deref() {
-                settings.address = Text(format!("/myth2-ws?room={room}").into_bytes());
+                settings.address = Text(format!("/?room={room}").into_bytes());
             } else if settings.address.0.is_empty() {
                 settings.address = Text(crate::web::site_address().into_bytes());
             }
@@ -1444,9 +1461,161 @@ impl crate::dev_console::DevConsoleHost for MenuConsoleHost<'_> {
     fn apply_cvar(
         &mut self,
         name: &str,
-        _value: &crate::dev_console::CvarValue,
+        value: &crate::dev_console::CvarValue,
     ) -> Result<Option<String>, String> {
-        Err(format!("cvar '{name}' is only active when a map is loaded"))
+        use crate::dev_console::host_common::{
+            CommonConsoleContext, apply_hrtf_cvar, compute_snapped_ui_zoom, parse_reverb_cvar,
+            parse_sampling_cvar, parse_sprite_filter_cvar, parse_water_mode_cvar,
+        };
+
+        let link = self
+            .shell
+            .audio
+            .as_ref()
+            .map(crate::audio_out::AudioOutput::link);
+        let mut fps_override = None;
+        {
+            let mut common = CommonConsoleContext {
+                fps_cap_override: &mut fps_override,
+                resolution_scale: &mut self.shell.view.resolution_scale,
+                ao_config: &mut self.shell.view.ao_config,
+                audio_link: link.as_ref(),
+                control_options: &mut self.shell.controls.options,
+            };
+            if let Some(res) = common.try_apply(name, value) {
+                let note = res?;
+                if let Some(cap) = fps_override {
+                    self.shell.set_fps_cap_override(cap);
+                }
+                self.shell.args.resolution_scale = self.shell.view.resolution_scale;
+                return Ok(note);
+            }
+        }
+        match name {
+            "display.night_brightness" => {
+                let pct = value
+                    .as_int()
+                    .ok_or_else(|| "expected integer".to_owned())? as i16;
+                let clamped = mandrake_conf::clamp_night_brightness(pct);
+                self.shell.args.night_brightness = Some(clamped);
+                Ok(None)
+            }
+            "display.ui_zoom" => {
+                let (level, note) = compute_snapped_ui_zoom(value, self.shell.map_size())?;
+                self.shell.apply_ui_zoom_level(level);
+                Ok(note)
+            }
+            "display.frame_budget" => Ok(Some("takes effect when a map is loaded".to_owned())),
+            "render.sampling" => {
+                let s = parse_sampling_cvar(
+                    value.as_str().ok_or_else(|| "expected string".to_owned())?,
+                )?;
+                self.shell.view.sampling = s;
+                self.shell.args.sampling = s;
+                Ok(None)
+            }
+            "render.sprites" => {
+                let f = parse_sprite_filter_cvar(
+                    value.as_str().ok_or_else(|| "expected string".to_owned())?,
+                )?;
+                self.shell.view.sprite_filter = Some(f);
+                self.shell.args.sprite_filter = Some(f);
+                Ok(None)
+            }
+            "render.lighting" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                self.shell.view.extras.lighting = on;
+                self.shell.args.lighting = Some(if on {
+                    crate::args::Lighting::On
+                } else {
+                    crate::args::Lighting::Off
+                });
+                Ok(None)
+            }
+            "render.fog" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                self.shell.view.extras.fog = on;
+                self.shell.args.fog = Some(if on {
+                    crate::args::Fog::On
+                } else {
+                    crate::args::Fog::Off
+                });
+                Ok(None)
+            }
+            "render.water" => {
+                let mode = value.as_str().ok_or_else(|| "expected string".to_owned())?;
+                let (water, maps) = parse_water_mode_cvar(mode, &self.shell.view.water_maps)?;
+                self.shell.view.water = water;
+                self.shell.view.water_maps = maps.clone();
+                self.shell.args.water = water;
+                self.shell.args.water_maps = maps;
+                Ok(None)
+            }
+            "render.fire" => {
+                let mode = value.as_str().ok_or_else(|| "expected string".to_owned())?;
+                let fire = match mode {
+                    "enhanced" => crate::args::Fire::Enhanced,
+                    "off" => crate::args::Fire::Off,
+                    _ => return Err(format!("invalid fire mode '{mode}'")),
+                };
+                self.shell.view.fire = fire;
+                self.shell.args.fire = Some(fire);
+                Ok(None)
+            }
+            "audio.sound_3d" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                self.shell.args.sound_3d = Some(if on {
+                    crate::args::Sound3d::On
+                } else {
+                    crate::args::Sound3d::Off
+                });
+                Ok(None)
+            }
+            "audio.hrtf" => apply_hrtf_cvar(
+                value,
+                link.as_ref(),
+                self.shell.args.sound_3d_enabled(),
+                Some(&mut self.shell.args.hrtf),
+            ),
+            "audio.reverb" => {
+                let mode =
+                    parse_reverb_cvar(value.as_str().ok_or_else(|| "expected string".to_owned())?)?;
+                self.shell.args.reverb = Some(mode);
+                Ok(None)
+            }
+            "stream.enabled" => {
+                let on = value.as_bool().ok_or_else(|| "expected bool".to_owned())?;
+                self.shell.view.async_streaming = on;
+                self.shell.args.async_streaming = Some(if on {
+                    crate::args::AsyncStreaming::On
+                } else {
+                    crate::args::AsyncStreaming::Off
+                });
+                Ok(None)
+            }
+            "stream.budget_mb" => {
+                let mb = value
+                    .as_float()
+                    .ok_or_else(|| "expected number".to_owned())?
+                    .clamp(
+                        crate::args::MIN_STREAM_BUDGET_MB,
+                        crate::args::MAX_STREAM_BUDGET_MB,
+                    );
+                self.shell.view.stream_budget_mb = mb;
+                self.shell.args.stream_budget_mb = Some(mb);
+                Ok(None)
+            }
+            "render.sun_shadows"
+            | "lighting.sun_azimuth"
+            | "lighting.sun_elevation"
+            | "lighting.sun_intensity"
+            | "lighting.sun_shadow_strength"
+            | "fog.density"
+            | "fog.height" => Ok(Some(
+                "per-map tuning cvar (load a map to preview live)".to_owned(),
+            )),
+            _ => Ok(None),
+        }
     }
 
     fn stats(&self) -> crate::dev_console::ConsoleStats {
@@ -1498,10 +1667,10 @@ impl crate::dev_console::DevConsoleHost for MenuConsoleHost<'_> {
     }
 
     fn plugin_registry_command(&mut self, args: &[String]) -> Result<String, String> {
-        let save_path = self.save_path();
+        let target = crate::conf::plugins_settings_path(self.save_path().as_deref());
         match crate::plugin_fetch::apply_plugins_registry_args(
             &mut self.shell.args.plugins_settings,
-            save_path.as_deref(),
+            target.as_deref(),
             args,
             true,
         )? {
@@ -1537,10 +1706,10 @@ impl crate::dev_console::DevConsoleHost for MenuConsoleHost<'_> {
     }
 
     fn plugin_peer_uploads_command(&mut self, args: &[String]) -> Result<String, String> {
-        let save_path = self.save_path();
+        let target = crate::conf::plugins_settings_path(self.save_path().as_deref());
         let (changed, msg) = crate::plugin_fetch::apply_plugins_peer_uploads_args(
             &mut self.shell.args.plugins_settings,
-            save_path.as_deref(),
+            target.as_deref(),
             args,
         )?;
         #[cfg(not(target_arch = "wasm32"))]

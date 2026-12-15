@@ -75,26 +75,24 @@ pub(crate) fn format_console_invite_links(host: &str, room: &str) -> Result<Stri
 pub(crate) fn handle_open_url_startup(
     raw_url: &str,
     allow_insecure_loopback_http: bool,
-    headless: bool,
 ) -> anyhow::Result<Option<String>> {
-    let allow_stdin = !headless || std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let resolved = confirm_and_resolve_with(
-        raw_url,
-        allow_insecure_loopback_http,
-        |title, message| os_confirm_dialog(title, message, allow_stdin),
-        resolve_invite_target,
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
-    if let Some(addr) = &resolved {
-        tracing::info!("invite: resolved {raw_url} -> {addr}");
-    } else {
+    let target = InviteTarget::parse(raw_url.trim()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let allow_stdin = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let message = format_confirmation_message(&target);
+    let confirmed = os_confirm_dialog(INVITE_DIALOG_TITLE, &message, allow_stdin)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if !confirmed {
         tracing::info!("invite: cancelled by user ({raw_url})");
+        return Ok(None);
     }
-    Ok(resolved)
+    let addr = resolve_invite_target(&target, allow_insecure_loopback_http)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    tracing::info!("invite: resolved {raw_url} -> {addr}");
+    Ok(Some(addr))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn confirm_invite_with<F>(target: &InviteTarget, prompt: F) -> bool
+#[cfg(test)]
+fn confirm_invite_with<F>(target: &InviteTarget, prompt: F) -> bool
 where
     F: FnOnce(&str, &str) -> bool,
 {
@@ -102,8 +100,8 @@ where
     prompt(INVITE_DIALOG_TITLE, &message)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn confirm_and_resolve_with<F, R>(
+#[cfg(test)]
+fn confirm_and_resolve_with<F, R>(
     raw_url: &str,
     allow_insecure_loopback_http: bool,
     prompt: F,
@@ -219,15 +217,15 @@ fn sanitize_dialog_text(raw: &str) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn os_confirm_dialog(title: &str, message: &str, allow_stdin: bool) -> bool {
+fn os_confirm_dialog(title: &str, message: &str, allow_stdin: bool) -> Result<bool, String> {
     if cfg!(test) {
-        return false;
+        return Ok(false);
     }
 
     #[cfg(target_os = "windows")]
     {
         let _ = allow_stdin;
-        return windows_confirm_dialog(title, message);
+        return Ok(windows_confirm_dialog(title, message));
     }
 
     #[cfg(target_os = "macos")]
@@ -244,7 +242,7 @@ fn os_confirm_dialog(title: &str, message: &str, allow_stdin: bool) -> bool {
             .args(["-e", &script])
             .status()
         {
-            return status.success();
+            return Ok(status.success());
         }
     }
 
@@ -270,13 +268,42 @@ fn os_confirm_dialog(title: &str, message: &str, allow_stdin: bool) -> bool {
                 ])
                 .status()
             {
-                return status.success();
+                return Ok(status.success());
             }
             if let Ok(status) = std::process::Command::new("kdialog")
                 .args(["--yesno", &clean_msg, "--title", &clean_title])
                 .status()
             {
-                return status.success();
+                return Ok(status.success());
+            }
+            if let Ok(status) = std::process::Command::new("yad")
+                .args([
+                    "--question",
+                    "--title",
+                    &clean_title,
+                    "--text",
+                    &clean_msg,
+                    "--button=Join:0",
+                    "--button=Cancel:1",
+                ])
+                .status()
+            {
+                return Ok(status.success());
+            }
+            if let Ok(status) = std::process::Command::new("xmessage")
+                .args([
+                    "-center",
+                    "-title",
+                    &clean_title,
+                    "-buttons",
+                    "Join:0,Cancel:1",
+                    "-default",
+                    "Cancel",
+                    &clean_msg,
+                ])
+                .status()
+            {
+                return Ok(status.success());
             }
         }
     }
@@ -290,10 +317,24 @@ fn os_confirm_dialog(title: &str, message: &str, allow_stdin: bool) -> bool {
         let mut line = String::new();
         if std::io::stdin().lock().read_line(&mut line).is_ok() {
             let ans = line.trim();
-            return ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes");
+            return Ok(ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes"));
         }
+        return Ok(false);
     }
-    false
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .args([
+                "Mandrake Invite Link",
+                "Install zenity or kdialog to confirm mandrake:// invite links, or run mandrake --open-url from a terminal.",
+            ])
+            .status();
+    }
+    Err(
+        "cannot display confirmation dialog for mandrake:// invite link (install zenity or kdialog, or run from an interactive terminal)"
+            .to_owned(),
+    )
 }
 
 #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]

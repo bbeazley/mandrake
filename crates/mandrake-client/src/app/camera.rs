@@ -34,6 +34,7 @@ impl ClientApp {
             && self.focused
             && !self.sim_paused
             && !self.chat_typing()
+            && !self.dev_console.is_open()
             && !self.freecam.dialog_has_input
             && !self
                 .own_pause
@@ -175,7 +176,11 @@ impl ClientApp {
         } else {
             Default::default()
         };
-        let edge = if accepted && self.cursor_in_window && !self.mouse_left_down {
+        let edge = if accepted
+            && self.cursor_in_window
+            && !self.mouse_left_down
+            && !self.dev_console.is_open()
+        {
             let options = self.controls.options;
             if options.top_corners_rotate_camera {
                 self.not_implemented
