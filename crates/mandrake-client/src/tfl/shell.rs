@@ -1215,8 +1215,9 @@ impl TflApp {
             return;
         };
         let game = self.game.take();
-        if report.is_some()
-            && menus.session.active_game_is_metaserver()
+        // Report the score even with no postgame report, so a host who quits a game in
+        // progress still sends the standings so far, as Myth III does.
+        if menus.session.active_game_is_metaserver()
             && net.play.endpoint.as_host().is_some()
             && let Some(sim) = game
                 .as_ref()
