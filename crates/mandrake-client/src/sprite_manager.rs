@@ -914,6 +914,17 @@ impl ClientSpriteManager {
         } else {
             (BTreeMap::new(), BTreeMap::new())
         };
+        let deferred_hd_of = if hd_sprites && defer_hd_sprites {
+            prescan_deferred_hd_bitmaps(
+                small_archive,
+                large_archive,
+                hd_sprite_packs,
+                &mut get_collection,
+                &atlas_builder.atlas_of,
+            )
+        } else {
+            BTreeMap::new()
+        };
         if !hd_size_ratios.is_empty() {
             for visual in scenery_visuals.values_mut() {
                 apply_hd_size_ratios(&mut visual.frames, &hd_size_ratios);
@@ -995,6 +1006,7 @@ impl ClientSpriteManager {
             &core_archives,
             &mut get_collection,
             &detail_of,
+            &deferred_hd_of,
             &mut atlas_builder,
             defer_hd_sprites.then_some(&mut collected_variants),
         );
@@ -1008,6 +1020,7 @@ impl ClientSpriteManager {
                     &core_archives,
                     &mut get_collection,
                     &detail_of,
+                    &deferred_hd_of,
                     &mut atlas_builder,
                     defer_hd_sprites.then_some(&mut collected_variants),
                 )
@@ -1043,6 +1056,7 @@ impl ClientSpriteManager {
             team_colours,
             &team_sources,
             team_rows.iter().copied(),
+            &deferred_hd_of,
             &mut atlas_builder,
             defer_hd_sprites.then_some(&mut collected_variants),
         );
@@ -1511,6 +1525,7 @@ pub(crate) struct SpriteAtlasBuilder {
     base_pixel_images: HashMap<BitmapPixelKey, usize>,
     pixel_used_masks: HashMap<BitmapPixelKey, PaletteMask>,
     palette_images: HashMap<PaletteImageKey, usize>,
+    deferred_hd_frames: HashMap<PaletteImageKey, usize>,
     frame_by_image_offset: HashMap<(usize, i16, i16), usize>,
     pub(crate) atlas_of: BTreeMap<(FourCC, usize), usize>,
 }
@@ -1544,6 +1559,26 @@ impl SpriteAtlasBuilder {
         });
         self.frame_by_image_offset
             .insert((image_index, offset_x, offset_y), frame_idx);
+        frame_idx
+    }
+
+    fn intern_deferred_hd_frame(
+        &mut self,
+        hd_key: PaletteImageKey,
+        image_index: usize,
+        offset_x: i16,
+        offset_y: i16,
+    ) -> usize {
+        if let Some(&existing) = self.deferred_hd_frames.get(&hd_key) {
+            return existing;
+        }
+        let frame_idx = self.frame_refs.len();
+        self.frame_refs.push(AtlasFrameRef {
+            image_index,
+            offset_x,
+            offset_y,
+        });
+        self.deferred_hd_frames.insert(hd_key, frame_idx);
         frame_idx
     }
 
@@ -1605,6 +1640,7 @@ impl SpriteAtlasBuilder {
             coll_id,
             coll,
             detail,
+            deferred_hd_bitmaps: None,
             bitmaps,
             palette: Cow::Borrowed(palette),
             target_colors: Cow::Borrowed(target_colors),
@@ -1627,16 +1663,18 @@ impl SpriteAtlasBuilder {
             let palette = group.palette.as_ref();
             let target_colors = group.target_colors.as_ref();
             let has_active_hue = target_colors.iter().any(|c| c[3] & 4 == 0);
+            let has_deferred_hd = group
+                .deferred_hd_bitmaps
+                .is_some_and(|m| m.iter().any(|&b| b));
             if palette == group.coll.palette.as_slice()
-                && !(group.detail.is_some() && has_active_hue)
+                && !((group.detail.is_some() || has_deferred_hd) && has_active_hue)
             {
                 continue;
             }
             let base_diff = palette_diff_mask(palette, group.coll.palette());
             let palette_key: Arc<[[u8; 4]]> = Arc::from(palette);
-            let hd_target_colors = group
-                .detail
-                .map(|_| normalized_hd_target_colors(target_colors, group.coll.hue_changes.len()));
+            let hd_target_colors = (group.detail.is_some() || (has_deferred_hd && has_active_hue))
+                .then(|| normalized_hd_target_colors(target_colors, group.coll.hue_changes.len()));
 
             for &(bitmap, base) in group.bitmaps {
                 let Some(f) = group
@@ -1696,6 +1734,123 @@ impl SpriteAtlasBuilder {
                             palette,
                             palette_key: Arc::clone(&palette_key),
                             base_diff,
+                        });
+                    }
+                    continue;
+                }
+
+                let is_deferred_hd_variant = group.detail.is_none()
+                    && has_active_hue
+                    && group
+                        .deferred_hd_bitmaps
+                        .and_then(|m| m.get(bitmap).copied())
+                        .unwrap_or(false);
+                if is_deferred_hd_variant && let Some(hd_colors) = hd_target_colors.as_ref() {
+                    let hd_key = PaletteImageKey::Hd {
+                        coll_id: group.coll_id,
+                        bitmap,
+                        target_colors: Arc::clone(hd_colors),
+                    };
+                    if let Some(&frame_idx) = self.deferred_hd_frames.get(&hd_key) {
+                        steps.push(PalettedPlanStep::DeferredHdCachedFrame {
+                            tag: group.tag,
+                            base,
+                            frame_idx,
+                        });
+                        continue;
+                    }
+                    let pixel_key = BitmapPixelKey::of(group.coll_id, f);
+                    let offset = (f.offset_x, f.offset_y);
+                    if !f.wide_pixels.is_empty() {
+                        let key = PaletteImageKey::Wide {
+                            pixel: pixel_key,
+                            palette: Arc::clone(&palette_key),
+                        };
+                        if let Some(&img_idx) = self.palette_images.get(&key) {
+                            steps.push(PalettedPlanStep::DeferredHdCachedImage {
+                                tag: group.tag,
+                                base,
+                                hd_key,
+                                image_index: img_idx,
+                                offset,
+                            });
+                        } else {
+                            let job_index = match pending_jobs.get(&key) {
+                                Some(&idx) => idx,
+                                None => {
+                                    let idx = jobs.len();
+                                    pending_jobs.insert(key.clone(), idx);
+                                    jobs.push(PalettedDecodeJob::Standard {
+                                        key,
+                                        frame: f,
+                                        palette,
+                                        color_table: &group.coll.color_table,
+                                    });
+                                    idx
+                                }
+                            };
+                            steps.push(PalettedPlanStep::DeferredHdStandardJob {
+                                tag: group.tag,
+                                base,
+                                hd_key,
+                                job_index,
+                                offset,
+                            });
+                        }
+                        continue;
+                    }
+
+                    let used_mask = self.used_mask_for(&pixel_key, f);
+                    if masks_disjoint(used_mask, base_diff)
+                        && let Some(img_idx) = self
+                            .base_pixel_images
+                            .get(&pixel_key)
+                            .copied()
+                            .or_else(|| self.frame_refs.get(base).map(|r| r.image_index))
+                    {
+                        steps.push(PalettedPlanStep::DeferredHdCachedImage {
+                            tag: group.tag,
+                            base,
+                            hd_key,
+                            image_index: img_idx,
+                            offset,
+                        });
+                        continue;
+                    }
+
+                    let key = PaletteImageKey::Indexed {
+                        pixel: pixel_key,
+                        colors: effective_palette_colors(palette, used_mask),
+                    };
+                    if let Some(&img_idx) = self.palette_images.get(&key) {
+                        steps.push(PalettedPlanStep::DeferredHdCachedImage {
+                            tag: group.tag,
+                            base,
+                            hd_key,
+                            image_index: img_idx,
+                            offset,
+                        });
+                    } else {
+                        let job_index = match pending_jobs.get(&key) {
+                            Some(&idx) => idx,
+                            None => {
+                                let idx = jobs.len();
+                                pending_jobs.insert(key.clone(), idx);
+                                jobs.push(PalettedDecodeJob::Standard {
+                                    key,
+                                    frame: f,
+                                    palette,
+                                    color_table: &group.coll.color_table,
+                                });
+                                idx
+                            }
+                        };
+                        steps.push(PalettedPlanStep::DeferredHdStandardJob {
+                            tag: group.tag,
+                            base,
+                            hd_key,
+                            job_index,
+                            offset,
                         });
                     }
                     continue;
@@ -1917,6 +2072,58 @@ impl SpriteAtlasBuilder {
                     let frame_idx = self.intern_frame(img_idx, offset.0, offset.1);
                     out.push((tag, base, frame_idx));
                 }
+                PalettedPlanStep::DeferredHdCachedFrame {
+                    tag,
+                    base,
+                    frame_idx,
+                } => {
+                    out.push((tag, base, frame_idx));
+                }
+                PalettedPlanStep::DeferredHdCachedImage {
+                    tag,
+                    base,
+                    hd_key,
+                    image_index,
+                    offset,
+                } => {
+                    let frame_idx =
+                        self.intern_deferred_hd_frame(hd_key, image_index, offset.0, offset.1);
+                    out.push((tag, base, frame_idx));
+                }
+                PalettedPlanStep::DeferredHdStandardJob {
+                    tag,
+                    base,
+                    hd_key,
+                    job_index,
+                    offset,
+                } => {
+                    let img_idx = if let Some(idx) = committed_job_image[job_index] {
+                        idx
+                    } else if let Some(img) = decoded[job_index].take() {
+                        let key = job_keys[job_index].take();
+                        let existing = key
+                            .as_ref()
+                            .and_then(|k| self.palette_images.get(k).copied());
+                        let idx = match existing {
+                            Some(idx) => idx,
+                            None => {
+                                let idx = self.images.len();
+                                self.images.push(img);
+                                if let Some(k) = key {
+                                    self.palette_images.insert(k, idx);
+                                }
+                                idx
+                            }
+                        };
+                        committed_job_image[job_index] = Some(idx);
+                        idx
+                    } else {
+                        continue;
+                    };
+                    let frame_idx =
+                        self.intern_deferred_hd_frame(hd_key, img_idx, offset.0, offset.1);
+                    out.push((tag, base, frame_idx));
+                }
             }
         }
         out
@@ -2078,6 +2285,7 @@ struct PalettedGroup<'a, Tag> {
     coll_id: FourCC,
     coll: &'a CollectionTag,
     detail: Option<&'a BoundDetailCollection>,
+    deferred_hd_bitmaps: Option<&'a [bool]>,
     bitmaps: &'a [(usize, usize)],
     palette: Cow<'a, [[u8; 4]]>,
     target_colors: Cow<'a, [[u16; 4]]>,
@@ -2125,6 +2333,219 @@ enum PalettedPlanStep<'a, Tag> {
         job_index: usize,
         offset: (i16, i16),
     },
+    DeferredHdCachedFrame {
+        tag: Tag,
+        base: usize,
+        frame_idx: usize,
+    },
+    DeferredHdCachedImage {
+        tag: Tag,
+        base: usize,
+        hd_key: PaletteImageKey,
+        image_index: usize,
+        offset: (i16, i16),
+    },
+    DeferredHdStandardJob {
+        tag: Tag,
+        base: usize,
+        hd_key: PaletteImageKey,
+        job_index: usize,
+        offset: (i16, i16),
+    },
+}
+
+fn prescan_deferred_hd_collection_bitmaps(
+    small_archive: &TagArchive,
+    large_archive: Option<&TagArchive>,
+    hd_sprite_packs: &[Arc<TagArchive>],
+    coll_id: FourCC,
+    coll: &CollectionTag,
+) -> Option<Arc<[bool]>> {
+    const D256_HEADER_SIZE: usize = 0x40;
+    const D256_REF_SIZE: usize = 0x80;
+    const D256_HUE_SIZE: usize = 0x80;
+    const D256_BITMAP_HDR_MIN: u32 = 0x34;
+    const MAX_BITMAPS: usize = 0x4000;
+    const MAX_CANDIDATES: usize = 32;
+    const FLAG_HAS_HUE_CHANGES: u32 = 0x04;
+
+    let d256 = FourCC::new(*b"d256");
+    let mut entries = Vec::new();
+    for archive in hd_sprite_packs
+        .iter()
+        .map(Arc::as_ref)
+        .chain(std::iter::once(small_archive))
+        .chain(large_archive)
+    {
+        for entry in archive.find_tags_by_subgroup(d256, coll_id) {
+            entries.push((archive, entry));
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    let coll_bytes =
+        crate::map_load::find_tag_data(small_archive, large_archive, *b".256", coll_id, true)?;
+    let identities = mandrake_tag::detail_collection::collection_bitmap_identities(&coll_bytes);
+    if identities.is_empty() {
+        return None;
+    }
+
+    let be_u32 = |d: &[u8], at: usize| u32::from_be_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]]);
+    let be_i32 = |d: &[u8], at: usize| i32::from_be_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]]);
+    let be_u16 = |d: &[u8], at: usize| u16::from_be_bytes([d[at], d[at + 1]]);
+
+    let mut valid_candidates = 0usize;
+    let mut matched_crc_dims: HashSet<(u32, u32)> = HashSet::new();
+    for (archive, entry) in entries {
+        if valid_candidates >= MAX_CANDIDATES || (entry.size as usize) < D256_HEADER_SIZE {
+            continue;
+        }
+        let Ok(hdr) = archive.read_tag_prefix(entry, D256_HEADER_SIZE) else {
+            continue;
+        };
+        if hdr.len() < D256_HEADER_SIZE {
+            continue;
+        }
+        let flags = be_u32(&hdr, 0x00);
+        let bitmap_count = be_i32(&hdr, 0x08);
+        let bitmap_refs_offset = be_i32(&hdr, 0x0c);
+        let bitmap_refs_size = be_i32(&hdr, 0x10);
+        let hue_count = be_i32(&hdr, 0x34);
+        let hue_offset = be_i32(&hdr, 0x38);
+        let hue_size = be_i32(&hdr, 0x3c);
+
+        if bitmap_count < 0 || (bitmap_count as usize) > MAX_BITMAPS {
+            continue;
+        }
+        let bcount = bitmap_count as usize;
+        let (refs_start, refs_end) = if bcount > 0 {
+            if bitmap_refs_offset < 0 || bitmap_refs_size < 0 {
+                continue;
+            }
+            let Some(rs) = D256_HEADER_SIZE.checked_add(bitmap_refs_offset as usize) else {
+                continue;
+            };
+            let Some(needed) = bcount.checked_mul(D256_REF_SIZE) else {
+                continue;
+            };
+            let Some(re) = rs.checked_add(needed) else {
+                continue;
+            };
+            if (bitmap_refs_size as usize) < needed || re > entry.size as usize {
+                continue;
+            }
+            (rs, re)
+        } else {
+            (D256_HEADER_SIZE, D256_HEADER_SIZE)
+        };
+
+        let (parsed_hue_count, hue_start, hue_end) = if flags & FLAG_HAS_HUE_CHANGES != 0
+            && hue_count > 0
+            && hue_offset >= 0
+            && hue_size > 0
+            && (hue_size as usize) / (hue_count as usize) == D256_HUE_SIZE
+            && (hue_size as usize).is_multiple_of(hue_count as usize)
+        {
+            let hc = hue_count as usize;
+            let Some(hs) = D256_HEADER_SIZE.checked_add(hue_offset as usize) else {
+                continue;
+            };
+            let Some(he) = hs.checked_add(hue_size as usize) else {
+                continue;
+            };
+            if he > entry.size as usize {
+                continue;
+            }
+            (hc, hs, he)
+        } else {
+            (0usize, D256_HEADER_SIZE, D256_HEADER_SIZE)
+        };
+
+        if flags & FLAG_HAS_HUE_CHANGES != 0 && parsed_hue_count != coll.hue_changes.len() {
+            continue;
+        }
+
+        let prefix_len = refs_end.max(hue_end);
+        let Ok(prefix) = archive.read_tag_prefix(entry, prefix_len) else {
+            continue;
+        };
+        if prefix.len() < prefix_len {
+            continue;
+        }
+
+        if flags & FLAG_HAS_HUE_CHANGES != 0 {
+            let mut hues_match = true;
+            for (i, c_hue) in coll.hue_changes.iter().enumerate() {
+                let ho = hue_start + i * D256_HUE_SIZE;
+                let range = (be_u16(&prefix, ho + 0x40), be_u16(&prefix, ho + 0x42));
+                let min_sat = be_u16(&prefix, ho + 0x64);
+                if range != c_hue.hue_range || min_sat != c_hue.min_saturation {
+                    hues_match = false;
+                    break;
+                }
+            }
+            if !hues_match {
+                continue;
+            }
+        }
+
+        valid_candidates += 1;
+        for i in 0..bcount {
+            let ro = refs_start + i * D256_REF_SIZE;
+            let ref_flags = be_u16(&prefix, ro + 0x68);
+            if ref_flags & 1 != 0 {
+                continue;
+            }
+            let data_offset = be_u32(&prefix, ro + 0x40);
+            let data_size = be_u32(&prefix, ro + 0x44);
+            let end_in_tag = (D256_HEADER_SIZE as u64)
+                .saturating_add(u64::from(data_offset))
+                .saturating_add(u64::from(data_size));
+            if data_size < D256_BITMAP_HDR_MIN || end_in_tag > u64::from(entry.size) {
+                continue;
+            }
+            let orig_crc = be_u32(&prefix, ro + 0x54);
+            let orig_dims = be_u32(&prefix, ro + 0x64);
+            matched_crc_dims.insert((orig_crc, orig_dims));
+        }
+    }
+
+    if matched_crc_dims.is_empty() {
+        return None;
+    }
+    let mask: Vec<bool> = identities
+        .into_iter()
+        .map(|id| matched_crc_dims.contains(&id))
+        .collect();
+    mask.iter().any(|&b| b).then(|| Arc::from(mask))
+}
+
+fn prescan_deferred_hd_bitmaps(
+    small_archive: &TagArchive,
+    large_archive: Option<&TagArchive>,
+    hd_sprite_packs: &[Arc<TagArchive>],
+    get_collection: &mut dyn FnMut(FourCC) -> Option<Arc<CollectionTag>>,
+    atlas_of: &BTreeMap<(FourCC, usize), usize>,
+) -> BTreeMap<FourCC, Arc<[bool]>> {
+    let coll_ids: std::collections::BTreeSet<FourCC> =
+        atlas_of.keys().map(|&(coll_id, _)| coll_id).collect();
+    let mut out = BTreeMap::new();
+    for coll_id in coll_ids {
+        let Some(coll) = get_collection(coll_id).filter(|c| c.has_hue_changes()) else {
+            continue;
+        };
+        if let Some(mask) = prescan_deferred_hd_collection_bitmaps(
+            small_archive,
+            large_archive,
+            hd_sprite_packs,
+            coll_id,
+            &coll,
+        ) {
+            out.insert(coll_id, mask);
+        }
+    }
+    out
 }
 
 fn substitute_hd_sprites(
@@ -2247,6 +2668,7 @@ fn decode_permuted_sprites_into(
     core_archives: &[&TagArchive],
     get_collection: &mut dyn FnMut(FourCC) -> Option<std::sync::Arc<CollectionTag>>,
     detail_of: &BTreeMap<FourCC, Arc<BoundDetailCollection>>,
+    deferred_hd_of: &BTreeMap<FourCC, Arc<[bool]>>,
     atlas: &mut SpriteAtlasBuilder,
     mut variant_out: Option<&mut Vec<CollectedHdVariant>>,
 ) -> BTreeMap<(FourCC, usize, usize), usize> {
@@ -2286,17 +2708,27 @@ fn decode_permuted_sprites_into(
         let coll = colls[coll_id].as_ref();
         let bitmaps = bitmaps_of[coll_id].as_slice();
         let detail = detail_of.get(coll_id).map(Arc::as_ref);
+        let deferred_hd_bitmaps = variant_out
+            .as_ref()
+            .and_then(|_| deferred_hd_of.get(coll_id).map(Arc::as_ref));
         for p in (0..core.len()).filter(|&p| drawn(*core_id, p)) {
             let colors = core.colors(p, coll.hue_changes.len());
             let palette = coll.palette_of_colors(&colors);
             if variant_out.is_some() {
-                tag_meta.insert((*core_id, p), (*coll_id, Arc::from(colors.as_slice())));
+                tag_meta.insert(
+                    (*core_id, p),
+                    (
+                        *coll_id,
+                        normalized_hd_target_colors(&colors, coll.hue_changes.len()),
+                    ),
+                );
             }
             groups.push(PalettedGroup {
                 tag: (*core_id, p),
                 coll_id: *coll_id,
                 coll,
                 detail,
+                deferred_hd_bitmaps,
                 bitmaps,
                 palette: Cow::Owned(palette),
                 target_colors: Cow::Owned(colors),
@@ -2334,6 +2766,7 @@ fn decode_flag_tables(
     core_archives: &[&TagArchive],
     get_collection: &mut dyn FnMut(FourCC) -> Option<std::sync::Arc<CollectionTag>>,
     detail_of: &BTreeMap<FourCC, Arc<BoundDetailCollection>>,
+    deferred_hd_of: &BTreeMap<FourCC, Arc<[bool]>>,
     atlas: &mut SpriteAtlasBuilder,
     mut variant_out: Option<&mut Vec<CollectedHdVariant>>,
 ) -> BTreeMap<(usize, i16), usize> {
@@ -2354,6 +2787,9 @@ fn decode_flag_tables(
         .collect();
     let base = core.colors(0, coll.hue_changes.len());
     let detail = detail_of.get(&coll_id).map(Arc::as_ref);
+    let deferred_hd_bitmaps = variant_out
+        .as_ref()
+        .and_then(|_| deferred_hd_of.get(&coll_id).map(Arc::as_ref));
     let images_before = atlas.images.len();
     let mut tag_meta: HashMap<i16, Arc<[[u16; 4]]>> = HashMap::new();
     let mut groups: Vec<PalettedGroup<'_, i16>> = Vec::new();
@@ -2365,13 +2801,17 @@ fn decode_flag_tables(
         let palette = coll.palette_of_colors(&colors);
         let team_i16 = team as i16;
         if variant_out.is_some() {
-            tag_meta.insert(team_i16, Arc::from(colors.as_slice()));
+            tag_meta.insert(
+                team_i16,
+                normalized_hd_target_colors(&colors, coll.hue_changes.len()),
+            );
         }
         groups.push(PalettedGroup {
             tag: team_i16,
             coll_id,
             coll: &coll,
             detail,
+            deferred_hd_bitmaps,
             bitmaps: &bitmaps,
             palette: Cow::Owned(palette),
             target_colors: Cow::Owned(colors),
@@ -2462,13 +2902,15 @@ pub(crate) fn decode_team_rows(
     rows: impl IntoIterator<Item = (FourCC, i16)>,
     atlas: &mut SpriteAtlasBuilder,
 ) -> BTreeMap<(FourCC, i16, usize), usize> {
-    decode_team_rows_variants(team, sources, rows, atlas, None)
+    let empty_deferred = BTreeMap::new();
+    decode_team_rows_variants(team, sources, rows, &empty_deferred, atlas, None)
 }
 
 fn decode_team_rows_variants(
     team: &team_colours::TeamColours,
     sources: &BTreeMap<FourCC, TeamUnitSprites>,
     rows: impl IntoIterator<Item = (FourCC, i16)>,
+    deferred_hd_of: &BTreeMap<FourCC, Arc<[bool]>>,
     atlas: &mut SpriteAtlasBuilder,
     mut variant_out: Option<&mut Vec<CollectedHdVariant>>,
 ) -> BTreeMap<(FourCC, i16, usize), usize> {
@@ -2483,13 +2925,23 @@ fn decode_team_rows_variants(
         let colors = src.coll.team_colors(&base, row.primary, row.secondary);
         let palette = src.coll.palette_of_colors(&colors);
         if variant_out.is_some() {
-            tag_meta.insert((unit, player), (src.coll_id, Arc::from(colors.as_slice())));
+            tag_meta.insert(
+                (unit, player),
+                (
+                    src.coll_id,
+                    normalized_hd_target_colors(&colors, src.coll.hue_changes.len()),
+                ),
+            );
         }
+        let deferred_hd_bitmaps = variant_out
+            .as_ref()
+            .and_then(|_| deferred_hd_of.get(&src.coll_id).map(Arc::as_ref));
         groups.push(PalettedGroup {
             tag: (unit, player),
             coll_id: src.coll_id,
             coll: &src.coll,
             detail: src.detail.as_deref(),
+            deferred_hd_bitmaps,
             bitmaps: &src.bitmaps,
             palette: Cow::Owned(palette),
             target_colors: Cow::Owned(colors),
@@ -3542,6 +3994,7 @@ mod tests {
                 coll_id,
                 coll: &coll,
                 detail: None,
+                deferred_hd_bitmaps: None,
                 bitmaps: &bitmaps,
                 palette: Cow::Owned(coll.palette_of_colors(colors)),
                 target_colors: Cow::Owned(colors.to_vec()),
@@ -3688,5 +4141,178 @@ mod tests {
         );
         assert_eq!(img_green_a, img_green_b);
         assert_eq!(builder.images.len(), 2);
+    }
+
+    #[test]
+    fn deferred_hd_prescan_and_paletted_groups_allocate_dedicated_hue_slots_without_aliasing() {
+        use mandrake_tag::tfl::gor::GorTagHeader;
+
+        let orig_pixels = [1u8, 1, 1, 1];
+        let orig_w = 2u16;
+        let orig_h = 2u16;
+        let orig_dims = (u32::from(orig_w) << 16) | u32::from(orig_h);
+        let orig_crc = mandrake_tag::detail_collection::myth_crc32(&orig_pixels);
+
+        let mut coll_bytes = vec![0u8; 0x140 + 0x80 + 0x34 + orig_pixels.len()];
+        coll_bytes[0x60..0x64].copy_from_slice(&1i32.to_be_bytes());
+        coll_bytes[0x64..0x68].copy_from_slice(&0i32.to_be_bytes());
+        let ro = 0x140;
+        coll_bytes[ro + 0x40..ro + 0x44].copy_from_slice(&0x80i32.to_be_bytes());
+        coll_bytes[ro + 0x44..ro + 0x48]
+            .copy_from_slice(&((0x34 + orig_pixels.len()) as i32).to_be_bytes());
+        coll_bytes[ro + 0x4c..ro + 0x50].copy_from_slice(&orig_dims.to_be_bytes());
+        let bo = 0x140 + 0x80;
+        coll_bytes[bo..bo + 2].copy_from_slice(&(orig_w as i16).to_be_bytes());
+        coll_bytes[bo + 2..bo + 4].copy_from_slice(&(orig_h as i16).to_be_bytes());
+        coll_bytes[bo + 6..bo + 8].copy_from_slice(&0x0020u16.to_be_bytes());
+        coll_bytes[bo + 0x34..bo + 0x34 + orig_pixels.len()].copy_from_slice(&orig_pixels);
+
+        let hd_payload = [0x00u8, 0x3e, 0xfe, 0xff, 0x00];
+        let mut d256 = vec![0u8; 0x40 + 0x80 + 0x34 + hd_payload.len()];
+        d256[0x08..0x0c].copy_from_slice(&1i32.to_be_bytes());
+        d256[0x0c..0x10].copy_from_slice(&0i32.to_be_bytes());
+        d256[0x10..0x14].copy_from_slice(&0x80i32.to_be_bytes());
+        let dro = 0x40;
+        d256[dro + 0x40..dro + 0x44].copy_from_slice(&0x80u32.to_be_bytes());
+        d256[dro + 0x44..dro + 0x48]
+            .copy_from_slice(&((0x34 + hd_payload.len()) as u32).to_be_bytes());
+        d256[dro + 0x50..dro + 0x52].copy_from_slice(&1u16.to_be_bytes());
+        d256[dro + 0x52..dro + 0x54].copy_from_slice(&1u16.to_be_bytes());
+        d256[dro + 0x54..dro + 0x58].copy_from_slice(&orig_crc.to_be_bytes());
+        d256[dro + 0x64..dro + 0x68].copy_from_slice(&orig_dims.to_be_bytes());
+        let dbo = 0x40 + 0x80;
+        d256[dbo..dbo + 2].copy_from_slice(&1i16.to_be_bytes());
+        d256[dbo + 2..dbo + 4].copy_from_slice(&1i16.to_be_bytes());
+        d256[dbo + 6..dbo + 8].copy_from_slice(&0x0020u16.to_be_bytes());
+        d256[dbo + 0x10..dbo + 0x12].copy_from_slice(&14u16.to_be_bytes());
+        d256[dbo + 0x34..dbo + 0x34 + hd_payload.len()].copy_from_slice(&hd_payload);
+
+        let coll_id = FourCC(*b"dhdc");
+        let small = TagArchive::from_tfl_tags(
+            "small",
+            vec![(
+                GorTagHeader {
+                    name: "dhdc".into(),
+                    name_bytes: [0; 32],
+                    group: FourCC::new(*b".256"),
+                    id: coll_id,
+                    reserved: 0,
+                    version: 1,
+                    unknown_2c: 0,
+                    flags: 0,
+                    offset: 0,
+                    size: coll_bytes.len() as u32,
+                    user_data: 0,
+                },
+                coll_bytes,
+            )],
+        );
+        let hd_pack = Arc::new(TagArchive::from_tfl_tags(
+            "hd_pack",
+            vec![(
+                GorTagHeader {
+                    name: "d256_dhdc".into(),
+                    name_bytes: [0; 32],
+                    group: FourCC::new(*b"d256"),
+                    id: FourCC(*b"dhd0"),
+                    reserved: 0,
+                    version: 1,
+                    unknown_2c: 0,
+                    flags: 0,
+                    offset: 0,
+                    size: d256.len() as u32,
+                    user_data: u32::from_be_bytes(coll_id.0),
+                },
+                d256,
+            )],
+        ));
+
+        let frame0 = mandrake_tag::BitmapFrame {
+            index: 0,
+            name: "f0".to_string(),
+            width: orig_w,
+            height: orig_h,
+            offset_x: 0,
+            offset_y: 0,
+            flags: 0x0002,
+            pixel_data_offset: 0,
+            pixel_data_size: orig_pixels.len(),
+            pixels: Arc::from(orig_pixels.as_slice()),
+            wide_pixels: Arc::default(),
+        };
+        let coll = Arc::new(make_test_hue_collection(vec![frame0.clone()]));
+        let mut builder = SpriteAtlasBuilder::default();
+        let base_idx = builder
+            .upload_base(coll_id, &coll, 0, &frame0)
+            .expect("base frame uploaded");
+        assert_eq!(base_idx, 0);
+
+        let deferred_hd_of = prescan_deferred_hd_bitmaps(
+            &small,
+            None,
+            std::slice::from_ref(&hd_pack),
+            &mut |id| (id == coll_id).then(|| Arc::clone(&coll)),
+            &builder.atlas_of,
+        );
+        let mask = deferred_hd_of
+            .get(&coll_id)
+            .expect("prescan detects d256 replacement without full decode");
+        assert_eq!(&**mask, &[true]);
+
+        // All three hue sets share the exact 8-bit base palette (exercising both the
+        // palette == coll.palette guard and masks_disjoint base aliasing), while green_a
+        // and blue differ in 16-bit HD target_colors and green_b matches green_a after normalization.
+        let shared_palette = coll.palette.clone();
+        let green_a = [[0x1000u16, 0xf000, 0x1000, 0], [0xaaaa, 0xbbbb, 0xcccc, 4]];
+        let green_b = [[0x1000u16, 0xf000, 0x1000, 0], [0x1111, 0x2222, 0x3333, 6]];
+        let blue = [[0x1000u16, 0x1000, 0xf000, 0], [0xaaaa, 0xbbbb, 0xcccc, 4]];
+        let bitmaps = [(0usize, base_idx)];
+        let groups = [
+            PalettedGroup {
+                tag: 0usize,
+                coll_id,
+                coll: &coll,
+                detail: None,
+                deferred_hd_bitmaps: Some(mask),
+                bitmaps: &bitmaps,
+                palette: Cow::Borrowed(&shared_palette),
+                target_colors: Cow::Borrowed(&green_a),
+            },
+            PalettedGroup {
+                tag: 1usize,
+                coll_id,
+                coll: &coll,
+                detail: None,
+                deferred_hd_bitmaps: Some(mask),
+                bitmaps: &bitmaps,
+                palette: Cow::Borrowed(&shared_palette),
+                target_colors: Cow::Borrowed(&blue),
+            },
+            PalettedGroup {
+                tag: 2usize,
+                coll_id,
+                coll: &coll,
+                detail: None,
+                deferred_hd_bitmaps: Some(mask),
+                bitmaps: &bitmaps,
+                palette: Cow::Borrowed(&shared_palette),
+                target_colors: Cow::Borrowed(&green_b),
+            },
+        ];
+        let results = builder.decode_paletted_groups(&groups);
+        assert_eq!(results.len(), 3);
+        let idx_green_a = results[0].2;
+        let idx_blue = results[1].2;
+        let idx_green_b = results[2].2;
+
+        assert_ne!(idx_green_a, base_idx);
+        assert_ne!(idx_blue, base_idx);
+        assert_ne!(idx_green_a, idx_blue);
+        assert_eq!(idx_green_a, idx_green_b);
+        assert_eq!(
+            builder.images.len(),
+            1,
+            "8-bit placeholder image is shared without duplicate 8-bit decodes"
+        );
     }
 }

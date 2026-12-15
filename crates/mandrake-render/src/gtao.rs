@@ -519,6 +519,35 @@ impl GtaoPass {
         self.active = true;
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_slot(
+        slot: &mut Option<Self>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        depth_view: &wgpu::TextureView,
+        full_size: (u32, u32),
+        default_target_format: wgpu::TextureFormat,
+        actual_target_format: Option<wgpu::TextureFormat>,
+        camera: &Camera,
+        config: GtaoConfig,
+    ) {
+        if config.is_enabled() {
+            let init_format = actual_target_format.unwrap_or(default_target_format);
+            slot.get_or_insert_with(|| Self::new(device, init_format))
+                .prepare(
+                    device,
+                    queue,
+                    depth_view,
+                    full_size,
+                    actual_target_format,
+                    camera,
+                    config,
+                );
+        } else if let Some(gtao) = slot.as_mut() {
+            gtao.release_targets();
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         self.active && self.targets.is_some()
     }
@@ -683,18 +712,122 @@ mod tests {
     }
 
     #[test]
-    fn gtao_wgsl_shaders_parse_cleanly() {
+    fn gtao_wgsl_modules_parse_cleanly() {
         for (name, src) in [
             ("gtao.wgsl", GtaoPass::GTAO_SHADER_SRC),
             ("gtao_blur.wgsl", GtaoPass::GTAO_BLUR_SHADER_SRC),
             ("gtao_apply.wgsl", GtaoPass::GTAO_APPLY_SHADER_SRC),
         ] {
-            let parsed = naga::front::wgsl::parse_str(src);
-            assert!(
-                parsed.is_ok(),
-                "{name} WGSL parse failed: {:?}",
-                parsed.err()
-            );
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{name} WGSL parse failed: {e:?}"));
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name} WGSL validation failed: {e:?}"));
+            let (resolved, _) = naga::back::pipeline_constants::process_overrides(
+                &module,
+                &info,
+                None,
+                &naga::back::PipelineConstants::default(),
+            )
+            .unwrap_or_else(|e| panic!("{name} WGSL override processing failed: {e:?}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&resolved)
+            .unwrap_or_else(|e| panic!("{name} WGSL post-override validation failed: {e:?}"));
         }
+    }
+
+    #[test]
+    fn gtao_prepare_slot_allocates_when_enabled_and_releases_when_disabled() {
+        fn block_on<F: core::future::Future>(f: F) -> F::Output {
+            let mut f = core::pin::pin!(f);
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            loop {
+                if let core::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+        }
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) =
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Test GTAO Depth"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let camera = Camera::default();
+        let mut slot: Option<GtaoPass> = None;
+
+        GtaoPass::prepare_slot(
+            &mut slot,
+            &device,
+            &queue,
+            &depth_view,
+            (64, 64),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            None,
+            &camera,
+            GtaoConfig::default(),
+        );
+        assert!(slot.is_none());
+
+        GtaoPass::prepare_slot(
+            &mut slot,
+            &device,
+            &queue,
+            &depth_view,
+            (64, 64),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            Some(wgpu::TextureFormat::Rgba8Unorm),
+            &camera,
+            GtaoConfig {
+                quality: AoQuality::High,
+                ..GtaoConfig::default()
+            },
+        );
+        assert!(slot.as_ref().is_some_and(GtaoPass::is_active));
+        assert_eq!(
+            slot.as_ref().and_then(GtaoPass::half_res_size),
+            Some((32, 32))
+        );
+
+        GtaoPass::prepare_slot(
+            &mut slot,
+            &device,
+            &queue,
+            &depth_view,
+            (64, 64),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            None,
+            &camera,
+            GtaoConfig::default(),
+        );
+        assert!(slot.as_ref().is_some_and(|g| !g.is_active()));
     }
 }

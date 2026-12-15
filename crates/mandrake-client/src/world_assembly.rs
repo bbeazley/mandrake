@@ -1764,6 +1764,7 @@ impl<'a> Myth2World<'a> {
             &self.frame.billboards,
             &self.frame.sprite_order,
             fire,
+            gpu.gtao,
         );
     }
 }

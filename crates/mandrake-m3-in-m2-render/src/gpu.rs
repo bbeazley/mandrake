@@ -1480,6 +1480,7 @@ impl M3InM2Gpu {
         billboards: &[BillboardInstance],
         sprite_order: &SpritePassOrder,
         fire: Option<&mandrake_render::fire::FireShading>,
+        gtao: Option<&mandrake_render::GtaoPass>,
         mut for_each_atlas_run: impl FnMut(
             Range<u32>,
             bool,
@@ -1545,6 +1546,12 @@ impl M3InM2Gpu {
             if draw_list.capacity() > 0 {
                 return_reused_batch_vec(&self.batch_list_scratch, draw_list);
             }
+        }
+
+        if let Some(gtao) = gtao
+            && gtao.is_active()
+        {
+            gtao.encode(encoder, targets.color);
         }
 
         if let Some(water) = &self.water {

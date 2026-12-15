@@ -1399,7 +1399,13 @@ pub(crate) fn draw_opaque_model_ranges(pass: &mut wgpu::RenderPass<'_>, mesh: &M
     }
     let mut run: Option<core::ops::Range<u32>> = None;
     for sub in &mesh.submeshes {
-        if sub.index_count == 0 || sub.translucent || sub.category2 {
+        if sub.index_count == 0
+            || sub.translucent
+            || sub.category2
+            || (sub.bitmap_index.is_none()
+                && sub.texture_bind_group.is_none()
+                && mesh.texture_bind_group.is_none())
+        {
             continue;
         }
         let start = sub.index_offset;

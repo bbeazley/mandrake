@@ -329,6 +329,7 @@ pub(crate) fn encode_m3_world<'a>(
     billboards: &[BillboardInstance],
     sprite_order: &SpritePassOrder,
     fire: Option<&mandrake_render::fire::FireShading>,
+    gtao: Option<&mandrake_render::GtaoPass>,
 ) {
     let m3_targets = M3WorldTargets {
         color: targets.color,
@@ -346,6 +347,7 @@ pub(crate) fn encode_m3_world<'a>(
         billboards,
         sprite_order,
         fire,
+        gtao,
         |range: Range<u32>,
          exclude_fire: bool,
          f: &mut dyn FnMut(&'a wgpu::BindGroup, Range<u32>)| {

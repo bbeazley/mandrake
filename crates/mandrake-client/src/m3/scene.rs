@@ -699,6 +699,8 @@ impl M3GpuScene {
         let m3_detail = &mut self.m3_detail;
         let pending_detail = &mut self.pending_m3_detail;
         let txst_cache = &mut self.txst_bind_group_cache;
+        let skmd_cache = &mut self.skmd_cache;
+        let static_bundle_epoch = &mut self.static_bundle_epoch;
         let model_renderer = &self.m3_model_renderer;
 
         let mut handle_payload = |payload: StreamUploadPayload| -> StreamUploadOutcome {
@@ -749,6 +751,24 @@ impl M3GpuScene {
                 StreamUploadPayload::M3TxstReady { key, decoded } => {
                     let bytes =
                         txst_cache.insert_decoded(key, decoded, device, queue, model_renderer);
+                    let resolved = txst_cache.get(&key).cloned();
+                    let mut rebound = false;
+                    for cached in skmd_cache.iter_mut() {
+                        for part in &mut cached.parts {
+                            if part.pending_txst_key == Some(key) {
+                                if let Some((ref bg, alpha_tested)) = resolved {
+                                    part.gpu.texture_bind_group = bg.clone();
+                                    part.gpu.alpha_tested = alpha_tested;
+                                    rebound = true;
+                                }
+                                part.pending_txst_key = None;
+                            }
+                        }
+                    }
+                    if rebound {
+                        let next_epoch = static_bundle_epoch.wrapping_add(1);
+                        *static_bundle_epoch = if next_epoch == 0 { 1 } else { next_epoch };
+                    }
                     StreamUploadOutcome::bytes_only(bytes)
                 }
                 _ => StreamUploadOutcome::NONE,

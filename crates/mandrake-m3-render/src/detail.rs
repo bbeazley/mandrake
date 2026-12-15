@@ -1,6 +1,9 @@
 use bytemuck::{Pod, Zeroable};
 use mandrake_render::PointLight;
-use mandrake_render::detail::{DETAIL_TEXTURE_ANISOTROPY, build_rgba_mip_chain};
+use mandrake_render::detail::{
+    DETAIL_ARRAY_MAX_BYTES, DETAIL_TEXTURE_ANISOTROPY, MAX_MIP_TEXTURE_DIM,
+    bounded_detail_array_size, build_rgba_mip_chain,
+};
 use mandrake_render::mesh::TerrainMesh;
 use mandrake_render::pipeline::TerrainRenderer;
 use mandrake_render::vertex::TerrainVertex;
@@ -54,19 +57,27 @@ pub fn compute_detail_array_layout(
     max_array_layers: usize,
     data: Option<&mandrake_view::m3::M3DetailMapData>,
 ) -> (usize, u32, u32, u32) {
+    let clamped_max_dim = max_dim.clamp(1, MAX_MIP_TEXTURE_DIM);
     let count = data.map_or(0, |d| {
         d.layers
             .len()
             .min(mandrake_view::m3::MAX_M3_DETAIL_LAYERS)
             .min(max_array_layers)
     });
-    let (max_w, max_h) = data.map_or((1u32, 1u32), |d| {
+    let (raw_w, raw_h) = data.map_or((1u32, 1u32), |d| {
         d.layers[..count].iter().fold((1u32, 1u32), |(w, h), l| {
-            let lw = l.width.clamp(1, max_dim);
-            let lh = l.height.clamp(1, max_dim);
+            let lw = l.width.clamp(1, clamped_max_dim);
+            let lh = l.height.clamp(1, clamped_max_dim);
             (w.max(lw), h.max(lh))
         })
     });
+    let (max_w, max_h) = bounded_detail_array_size(
+        raw_w,
+        raw_h,
+        count.max(1) as u32,
+        clamped_max_dim,
+        DETAIL_ARRAY_MAX_BYTES,
+    );
     let mips = 32 - max_w.max(max_h).leading_zeros();
     (count, max_w, max_h, mips)
 }
@@ -102,16 +113,20 @@ pub fn prepare_m3_detail_staging(
     max_array_layers: usize,
     data: &mandrake_view::m3::M3DetailMapData,
 ) -> (M3DetailStagedSpec, Vec<PreparedM3DetailLayer>) {
-    let (count, max_w, max_h, mips) =
+    let (candidate_count, max_w, max_h, mips) =
         compute_detail_array_layout(max_dim, max_array_layers, Some(data));
-    let mut layer_uv = Vec::with_capacity(count);
-    let mut prepared = Vec::with_capacity(count);
-    for (idx, layer) in data.layers[..count].iter().enumerate() {
-        layer_uv.push((layer.uv_basis, layer.uv_offset));
-        if let Some(p) = prepare_detail_layer_mips(idx, max_w, max_h, layer) {
+    let mut layer_uv = Vec::with_capacity(candidate_count);
+    let mut masks = Vec::with_capacity(candidate_count);
+    let mut prepared = Vec::with_capacity(candidate_count);
+    for (idx, layer) in data.layers[..candidate_count].iter().enumerate() {
+        let valid_idx = prepared.len();
+        if let Some(p) = prepare_detail_layer_mips(valid_idx, max_w, max_h, layer) {
+            layer_uv.push((layer.uv_basis, layer.uv_offset));
+            masks.push(data.masks.get(idx).cloned().unwrap_or_default());
             prepared.push(p);
         }
     }
+    let count = prepared.len();
     let spec = M3DetailStagedSpec {
         cell_width: data.cell_width,
         cell_height: data.cell_height,
@@ -121,7 +136,7 @@ pub fn prepare_m3_detail_staging(
         mips,
         mask_width: data.mask_width,
         mask_height: data.mask_height,
-        masks: data.masks.clone(),
+        masks,
         layer_uv,
     };
     (spec, prepared)
@@ -906,5 +921,68 @@ mod tests {
         assert_eq!(layers.len(), 1);
         assert_eq!(layers[0].layer_index, 0);
         assert_eq!(layers[0].mips.len(), 3);
+    }
+
+    #[test]
+    fn compute_detail_array_layout_clamps_dim_and_byte_budget() {
+        let oversized = mandrake_view::m3::M3DetailMapData {
+            cell_width: 32,
+            cell_height: 32,
+            mask_width: 4,
+            mask_height: 4,
+            layers: (0..4)
+                .map(|_| mandrake_view::m3::M3DetailLayer {
+                    width: 16_384,
+                    height: 16_384,
+                    rgba: Vec::new(),
+                    uv_basis: [1.0, 0.0, 0.0, 1.0],
+                    uv_offset: [0.0, 0.0],
+                })
+                .collect(),
+            masks: Vec::new(),
+        };
+        let (count, max_w, max_h, mips) = compute_detail_array_layout(16_384, 64, Some(&oversized));
+        assert_eq!(count, 4);
+        assert!(max_w <= MAX_MIP_TEXTURE_DIM && max_h <= MAX_MIP_TEXTURE_DIM);
+        let (est_mips, est_bytes) =
+            mandrake_render::detail::estimated_rgba8_mip_array_bytes(max_w, max_h, count as u32);
+        assert_eq!(mips, est_mips);
+        assert!(
+            est_bytes <= DETAIL_ARRAY_MAX_BYTES,
+            "estimated bytes {est_bytes} exceeded budget {DETAIL_ARRAY_MAX_BYTES}"
+        );
+    }
+
+    #[test]
+    fn prepare_m3_detail_staging_skips_invalid_layers_without_uninitialized_gaps() {
+        let data = mandrake_view::m3::M3DetailMapData {
+            cell_width: 16,
+            cell_height: 16,
+            mask_width: 2,
+            mask_height: 2,
+            layers: vec![
+                mandrake_view::m3::M3DetailLayer {
+                    width: 4,
+                    height: 4,
+                    rgba: vec![0u8; 3],
+                    uv_basis: [9.0, 0.0, 0.0, 9.0],
+                    uv_offset: [0.9, 0.9],
+                },
+                mandrake_view::m3::M3DetailLayer {
+                    width: 4,
+                    height: 4,
+                    rgba: vec![128u8; 4 * 4 * 4],
+                    uv_basis: [2.0, 0.0, 0.0, 2.0],
+                    uv_offset: [0.1, 0.2],
+                },
+            ],
+            masks: vec![vec![11u8; 4], vec![77u8; 4]],
+        };
+        let (spec, prepared) = prepare_m3_detail_staging(16_384, 16, &data);
+        assert_eq!(spec.count, 1);
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].layer_index, 0);
+        assert_eq!(spec.layer_uv, vec![([2.0, 0.0, 0.0, 2.0], [0.1, 0.2])]);
+        assert_eq!(spec.masks, vec![vec![77u8; 4]]);
     }
 }

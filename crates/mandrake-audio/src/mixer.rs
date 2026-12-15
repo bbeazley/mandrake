@@ -5,24 +5,31 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::device3d::{FLAT_MONO_GAIN, Listener3d, Place3d, doppler, pan};
-use crate::hrtf::{ChannelHrtf, KemarTable};
+use crate::device3d::{FLAT_MONO_GAIN, Listener3d, Place3d, doppler, pan, relative_angles};
+use crate::hrtf::{ChannelHrtf, KemarTable, project_rts_elevation};
 use crate::reverb::Reverb;
 
 /// Number of engine hardware channels (Myth II's sound manager drives eight: five one-shot
 /// channels, two ambient loops and the stereo background bed).
 pub const ENGINE_CHANNEL_COUNT: usize = 8;
 
+/// Maximum stereo frames mixed per internal pass so the audio callback runs with fixed scratch.
+pub const MIX_CHUNK_FRAMES: usize = 1024;
+
+const INITIAL_QUEUE_CAPACITY: usize = 16;
+const RETIRE_BUFFER_CAPACITY: usize = 256;
+const UNITY_CENTRE_LATERAL_GAIN: f32 = 0.43;
+
 /// One engine hardware channel: a queue of buffers played back to back with explicit per-side
 /// gains, which the game-side sound manager computes (`crate::sound_manager`), or a source on the
 /// 3D device.
 #[derive(Debug, Clone)]
-struct QueuedBuffer {
+pub(crate) struct QueuedBuffer {
     buffer: Arc<SoundBuffer>,
     pitch: f32,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct EngineChannel {
     queue: VecDeque<QueuedBuffer>,
     cursor_frame: usize,
@@ -30,6 +37,19 @@ struct EngineChannel {
     target: (f32, f32),
     cursor_fraction: f32,
     space: Option<ChannelSpace>,
+}
+
+impl Default for EngineChannel {
+    fn default() -> Self {
+        Self {
+            queue: VecDeque::with_capacity(INITIAL_QUEUE_CAPACITY),
+            cursor_frame: 0,
+            gains: (0.0, 0.0),
+            target: (0.0, 0.0),
+            cursor_fraction: 0.0,
+            space: None,
+        }
+    }
 }
 
 /// A channel's source on the 3D device.
@@ -72,16 +92,35 @@ impl EngineChannel {
         }
     }
 
-    fn spatial_hrtf_gain(space: &ChannelSpace) -> f32 {
+    fn spatial_hrtf_gain(space: &ChannelSpace, listener: &Listener3d) -> f32 {
         let g = if space.gain.is_finite() {
             space.gain.max(0.0)
         } else {
             0.0
         };
         if space.unity_centre {
-            g
+            let lateral = match space.place {
+                Place3d::At { position, .. } => {
+                    let (az, el) = relative_angles(listener, position);
+                    if az.is_finite() && el.is_finite() {
+                        (az.sin().abs() * project_rts_elevation(el).cos().max(0.0)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                }
+                Place3d::Flat => 0.0,
+            };
+            let headroom = 1.0 - (1.0 - UNITY_CENTRE_LATERAL_GAIN) * lateral.sqrt();
+            g * headroom
         } else {
             g * FLAT_MONO_GAIN
+        }
+    }
+
+    #[inline]
+    fn retire_buffer(retired: &mut Vec<Arc<SoundBuffer>>, buffer: Arc<SoundBuffer>) {
+        if retired.len() < retired.capacity() {
+            retired.push(buffer);
         }
     }
 
@@ -96,14 +135,16 @@ impl EngineChannel {
         (0.0, 0.0)
     }
 
-    fn advance(&mut self, frames: usize) {
+    fn advance(&mut self, frames: usize, retired: &mut Vec<Arc<SoundBuffer>>) {
         self.cursor_frame += frames;
         while let Some(front) = self.queue.front() {
             if self.cursor_frame < front.buffer.frame_count() {
                 break;
             }
             self.cursor_frame -= front.buffer.frame_count();
-            self.queue.pop_front();
+            if let Some(done) = self.queue.pop_front() {
+                Self::retire_buffer(retired, done.buffer);
+            }
         }
         if self.queue.is_empty() {
             self.cursor_frame = 0;
@@ -112,13 +153,20 @@ impl EngineChannel {
     }
 
     #[inline]
-    fn next_sample(&mut self, spatial_rate: f32, all_unity: bool) -> Option<(f32, f32)> {
+    fn next_sample(
+        &mut self,
+        spatial_rate: f32,
+        all_unity: bool,
+        retired: &mut Vec<Arc<SoundBuffer>>,
+    ) -> Option<(f32, f32)> {
         let front = self.queue.front()?;
         if all_unity {
             let sample = front.buffer.get_frame(self.cursor_frame);
             self.cursor_frame += 1;
             if self.cursor_frame >= front.buffer.frame_count() {
-                self.queue.pop_front();
+                if let Some(done) = self.queue.pop_front() {
+                    Self::retire_buffer(retired, done.buffer);
+                }
                 self.cursor_frame = 0;
             }
             Some(sample)
@@ -131,7 +179,7 @@ impl EngineChannel {
             let next = self.cursor_fraction + rate;
             let whole = next.floor();
             self.cursor_fraction = next - whole;
-            self.advance(whole as usize);
+            self.advance(whole as usize, retired);
             Some(sample)
         }
     }
@@ -327,8 +375,10 @@ pub struct SpatialAudioMixer {
     listener3d: Listener3d,
     /// The map's reverb, fed by the located channels on the 3D device.
     reverb: Option<Reverb>,
-    /// The reverb's input for a block.
-    send: Vec<f32>,
+    /// Pre-allocated reverb input for one fixed mixing chunk.
+    send: Box<[f32; MIX_CHUNK_FRAMES]>,
+    /// Finished buffers popped on the audio thread and freed on the game thread.
+    retired_buffers: Vec<Arc<SoundBuffer>>,
 }
 
 impl Default for SpatialAudioMixer {
@@ -359,10 +409,11 @@ impl SpatialAudioMixer {
                 ChannelHrtf::with_table(Arc::clone(&hrtf_table))
             }),
             hrtf_table,
-            engine_channels: Default::default(),
+            engine_channels: std::array::from_fn(|_| EngineChannel::default()),
             listener3d: Listener3d::default(),
             reverb: None,
-            send: Vec::new(),
+            send: Box::new([0.0; MIX_CHUNK_FRAMES]),
+            retired_buffers: Vec::with_capacity(RETIRE_BUFFER_CAPACITY),
         }
     }
 
@@ -417,7 +468,7 @@ impl SpatialAudioMixer {
         hrtf_enabled: bool,
     ) -> (f32, f32) {
         if hrtf_enabled && !stereo && matches!(space.place, Place3d::At { .. }) {
-            let g = EngineChannel::spatial_hrtf_gain(space);
+            let g = EngineChannel::spatial_hrtf_gain(space, listener);
             (g, g)
         } else {
             EngineChannel::spatial(space, stereo, listener).0
@@ -431,7 +482,39 @@ impl SpatialAudioMixer {
 
     /// The reverb the located 3D channels feed, or none.
     pub fn set_reverb(&mut self, reverb: Option<Reverb>) {
-        self.reverb = reverb;
+        let _ = self.replace_reverb(reverb);
+    }
+
+    pub(crate) fn replace_reverb(&mut self, reverb: Option<Reverb>) -> Option<Reverb> {
+        std::mem::replace(&mut self.reverb, reverb)
+    }
+
+    pub(crate) fn drain_retired<const N: usize>(
+        &mut self,
+        inline: &mut [Option<Arc<SoundBuffer>>; N],
+        overflow: &mut Vec<Arc<SoundBuffer>>,
+    ) {
+        let mut slot = 0;
+        while slot < N {
+            let Some(buf) = self.retired_buffers.pop() else {
+                return;
+            };
+            inline[slot] = Some(buf);
+            slot += 1;
+        }
+        if !self.retired_buffers.is_empty() {
+            overflow.append(&mut self.retired_buffers);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retired_buffer_count(&self) -> usize {
+        self.retired_buffers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retired_buffer_capacity(&self) -> usize {
+        self.retired_buffers.capacity()
     }
 
     /// The reverb, if any.
@@ -465,16 +548,35 @@ impl SpatialAudioMixer {
 
     /// Stop every engine channel with its queue.
     pub fn stop_all(&mut self) {
-        for ch in &mut self.engine_channels {
-            *ch = EngineChannel::default();
-        }
+        let _ = self.take_all_queues_and_stop();
+    }
+
+    pub(crate) fn take_all_queues_and_stop(
+        &mut self,
+    ) -> [VecDeque<QueuedBuffer>; ENGINE_CHANNEL_COUNT] {
+        let taken = std::array::from_fn(|i| {
+            let ch = &mut self.engine_channels[i];
+            ch.cursor_frame = 0;
+            ch.cursor_fraction = 0.0;
+            ch.gains = (0.0, 0.0);
+            ch.target = (0.0, 0.0);
+            ch.space = None;
+            if ch.queue.is_empty() {
+                VecDeque::new()
+            } else {
+                std::mem::replace(
+                    &mut ch.queue,
+                    VecDeque::with_capacity(INITIAL_QUEUE_CAPACITY),
+                )
+            }
+        });
         for hrtf in &mut self.hrtf_channels {
             hrtf.reset();
         }
-        // The map's reverb stays, without the tail of what it was fed.
         if let Some(reverb) = &mut self.reverb {
             reverb.clear();
         }
+        taken
     }
 
     /// Status of engine channel `channel` (out-of-range channels are always idle).
@@ -551,24 +653,35 @@ impl SpatialAudioMixer {
 
     /// Stop engine channel `channel` and drop its queue.
     pub fn engine_channel_stop(&mut self, channel: usize) {
+        let _ = self.take_channel_queue_and_stop(channel);
+    }
+
+    pub(crate) fn take_channel_queue_and_stop(&mut self, channel: usize) -> VecDeque<QueuedBuffer> {
         if let Some(ch) = self.engine_channels.get_mut(channel) {
-            ch.queue.clear();
             ch.cursor_frame = 0;
             ch.cursor_fraction = 0.0;
             self.hrtf_channels[channel].reset();
+            if ch.queue.is_empty() {
+                VecDeque::new()
+            } else {
+                std::mem::replace(
+                    &mut ch.queue,
+                    VecDeque::with_capacity(INITIAL_QUEUE_CAPACITY),
+                )
+            }
+        } else {
+            VecDeque::new()
         }
     }
 
-    fn mix_engine_channels(&mut self, output: &mut [f32]) {
+    fn mix_engine_channels_chunk(&mut self, output: &mut [f32]) {
         let num_frames = output.len() / 2;
-        let master = if self.master_volume.is_finite() {
-            self.master_volume
-        } else {
-            0.0
-        };
+        debug_assert!(num_frames <= MIX_CHUNK_FRAMES);
         let listener = self.listener3d;
         let reverb = self.reverb.is_some();
         let mut send_ready = false;
+        let send_buf = &mut self.send[..num_frames];
+        let retired = &mut self.retired_buffers;
         for (ch, hrtf) in self.engine_channels.iter_mut().zip(&mut self.hrtf_channels) {
             if ch.queue.is_empty() {
                 ch.gains = ch.target;
@@ -577,8 +690,8 @@ impl SpatialAudioMixer {
                         let Some((l, r)) = hrtf.process_tail() else {
                             break;
                         };
-                        output[f * 2] += l * master;
-                        output[f * 2 + 1] += r * master;
+                        output[f * 2] += l;
+                        output[f * 2 + 1] += r;
                     }
                 } else {
                     hrtf.reset();
@@ -598,7 +711,7 @@ impl SpatialAudioMixer {
                     && let Place3d::At { position, velocity } = space.place
                 {
                     use_hrtf = true;
-                    let mono_gain = EngineChannel::spatial_hrtf_gain(&space);
+                    let mono_gain = EngineChannel::spatial_hrtf_gain(&space, &listener);
                     ch.target = (mono_gain, mono_gain);
                     let ratio = doppler(&listener, position, velocity);
                     spatial_rate = if ratio.is_finite() {
@@ -623,8 +736,7 @@ impl SpatialAudioMixer {
                 hrtf.reset();
             }
             if send.is_some() && !send_ready {
-                self.send.clear();
-                self.send.resize(num_frames, 0.0);
+                send_buf.fill(0.0);
                 send_ready = true;
             }
             let (l0, r0) = ch.gains;
@@ -637,18 +749,18 @@ impl SpatialAudioMixer {
                 let g0 = (l0 + r0) * 0.5;
                 let g1 = l1;
                 for f in 0..num_frames {
-                    if let Some((mono, _)) = ch.next_sample(spatial_rate, all_unity) {
+                    if let Some((mono, _)) = ch.next_sample(spatial_rate, all_unity, retired) {
                         let t = (f + 1) as f32 * step;
                         let gain_t = g0 + (g1 - g0) * t;
                         let (l, r) = hrtf.process(mono * gain_t);
-                        output[f * 2] += l * master;
-                        output[f * 2 + 1] += r * master;
+                        output[f * 2] += l;
+                        output[f * 2 + 1] += r;
                         if let Some(gain) = send {
-                            self.send[f] += mono * gain;
+                            send_buf[f] += mono * gain;
                         }
                     } else if let Some((l, r)) = hrtf.process_tail() {
-                        output[f * 2] += l * master;
-                        output[f * 2 + 1] += r * master;
+                        output[f * 2] += l;
+                        output[f * 2 + 1] += r;
                     } else {
                         break;
                     }
@@ -657,52 +769,65 @@ impl SpatialAudioMixer {
                 continue;
             }
             for f in 0..num_frames {
-                let Some((s_l, s_r)) = ch.next_sample(spatial_rate, all_unity) else {
+                let Some((s_l, s_r)) = ch.next_sample(spatial_rate, all_unity, retired) else {
                     break;
                 };
                 let t = (f + 1) as f32 * step;
-                output[f * 2] += s_l * (l0 + (l1 - l0) * t) * master;
-                output[f * 2 + 1] += s_r * (r0 + (r1 - r0) * t) * master;
+                output[f * 2] += s_l * (l0 + (l1 - l0) * t);
+                output[f * 2 + 1] += s_r * (r0 + (r1 - r0) * t);
                 if let Some(gain) = send {
-                    self.send[f] += (s_l + s_r) * 0.5 * gain;
+                    send_buf[f] += (s_l + s_r) * 0.5 * gain;
                 }
             }
             ch.gains = ch.target;
         }
         if let Some(reverb) = &mut self.reverb {
             if send_ready {
-                for (f, &x) in self.send.iter().enumerate() {
+                for (f, &x) in send_buf.iter().enumerate() {
                     let (l, r) = reverb.process(x);
-                    output[f * 2] += l * master;
-                    output[f * 2 + 1] += r * master;
+                    output[f * 2] += l;
+                    output[f * 2 + 1] += r;
                 }
             } else if !reverb.is_idle() {
                 for f in 0..num_frames {
                     let (l, r) = reverb.process(0.0);
-                    output[f * 2] += l * master;
-                    output[f * 2 + 1] += r * master;
+                    output[f * 2] += l;
+                    output[f * 2 + 1] += r;
                 }
             }
         }
     }
 
     /// Mix the engine channels into an interleaved stereo output buffer `[L0, R0, L1, R1, ...]`,
-    /// clamped to `[-1.0, 1.0]`.
-    pub fn mix(&mut self, output: &mut [f32]) {
+    /// scaled by `master_volume` and sanitized for non-finite values without hard-clamping to
+    /// `[-1.0, 1.0]`.
+    pub fn mix_unclamped(&mut self, output: &mut [f32]) {
         output.fill(0.0);
         let num_frames = output.len() / 2;
         if num_frames == 0 {
             return;
         }
+        let usable = num_frames * 2;
+        for chunk in output[..usable].chunks_mut(MIX_CHUNK_FRAMES * 2) {
+            self.mix_engine_channels_chunk(chunk);
+        }
+        let master = if self.master_volume.is_finite() {
+            self.master_volume.max(0.0)
+        } else {
+            0.0
+        };
+        for sample in output[..usable].iter_mut() {
+            let scaled = *sample * master;
+            *sample = if scaled.is_finite() { scaled } else { 0.0 };
+        }
+    }
 
-        self.mix_engine_channels(output);
-
+    /// Mix the engine channels into an interleaved stereo output buffer `[L0, R0, L1, R1, ...]`,
+    /// clamped to `[-1.0, 1.0]`.
+    pub fn mix(&mut self, output: &mut [f32]) {
+        self.mix_unclamped(output);
         for sample in output.iter_mut() {
-            *sample = if sample.is_finite() {
-                sample.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
+            *sample = sample.clamp(-1.0, 1.0);
         }
     }
 }
@@ -1129,6 +1254,111 @@ mod tests {
         for hrtf in &m.hrtf_channels {
             assert_eq!(hrtf.sample_rate(), 96_000);
             assert!(Arc::ptr_eq(&m.hrtf_table, hrtf.table_arc()));
+        }
+    }
+
+    #[test]
+    fn unity_centre_lateral_hrtf_prevents_pinna_peak_clipping_across_azimuths() {
+        let mut m = SpatialAudioMixer::with_sample_rate(48_000);
+        m.set_hrtf(true);
+        m.set_listener_3d(Listener3d::default());
+
+        let sfx_burst: Vec<f32> = (0..2048)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                0.15 * ((std::f32::consts::TAU * 250.0 * t).sin()
+                    + (std::f32::consts::TAU * 500.0 * t).sin()
+                    + (std::f32::consts::TAU * 1_000.0 * t).sin()
+                    + (std::f32::consts::TAU * 2_000.0 * t).sin()
+                    + (std::f32::consts::TAU * 4_000.0 * t).sin())
+            })
+            .collect();
+
+        for deg in [0_i32, 15, 30, 45, 60, 75, 90, 120, 180, -45, -90] {
+            let rad = (deg as f32).to_radians();
+            let pos = [rad.cos() * 10.0, rad.sin() * 10.0, 0.0];
+            m.engine_channel_stop(0);
+            m.engine_channel_set_space(
+                0,
+                ChannelSpace {
+                    gain: 1.0,
+                    place: Place3d::At {
+                        position: pos,
+                        velocity: [0.0; 3],
+                    },
+                    send: false,
+                    unity_centre: true,
+                },
+            );
+            m.engine_channel_queue(
+                0,
+                Arc::new(SoundBuffer::from_f32_mono(sfx_burst.clone(), 48_000)),
+            );
+            let mut out = vec![0.0; 2 * 2048];
+            m.mix_unclamped(&mut out);
+            let peak = out[256..].iter().fold(0.0_f32, |acc, s| acc.max(s.abs()));
+            assert!(
+                peak <= 1.0,
+                "unity_centre lateral HRTF clipped at {deg} deg: unclamped peak {peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn chunked_mix_and_retired_buffers_preserve_preallocated_capacities() {
+        let mut m = SpatialAudioMixer::with_sample_rate(48_000);
+        let init_retired_cap = m.retired_buffer_capacity();
+        let preset = crate::reverb_presets::REVERB_PRESETS[19];
+        m.set_reverb(Some(Reverb::new(preset, 48_000)));
+        m.engine_channel_set_space(0, located([5.0, 2.0, 0.0], [0.0; 3], true));
+
+        let buf = Arc::new(SoundBuffer::from_f32_mono(vec![0.5; 1500], 48_000));
+        let weak = Arc::downgrade(&buf);
+        m.engine_channel_queue(0, buf);
+
+        let mut large_out = vec![0.0_f32; (MIX_CHUNK_FRAMES * 3 + 137) * 2];
+        m.mix(&mut large_out);
+        assert_eq!(m.engine_channel_status(0), EngineChannelStatus::Idle);
+        assert_eq!(m.retired_buffer_count(), 1);
+        assert_eq!(m.retired_buffer_capacity(), init_retired_cap);
+        assert!(
+            weak.upgrade().is_some(),
+            "finished buffer must not drop on the audio thread"
+        );
+
+        let mut inline: [Option<Arc<SoundBuffer>>; 16] = Default::default();
+        let mut overflow = Vec::new();
+        m.drain_retired(&mut inline, &mut overflow);
+        assert_eq!(m.retired_buffer_count(), 0);
+        drop(inline);
+        drop(overflow);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn master_volume_scales_before_final_clamp_preserving_headroom() {
+        let mut m = SpatialAudioMixer::with_sample_rate(48_000);
+        m.master_volume = 0.5;
+        let sine: Vec<f32> = (0..256).map(|i| (i as f32 * 0.25).sin() * 0.9).collect();
+        m.engine_channel_set_gains(0, 1.0, 1.0);
+        m.engine_channel_set_gains(1, 1.0, 1.0);
+        m.engine_channel_queue(
+            0,
+            Arc::new(SoundBuffer::from_f32_mono(sine.clone(), 48_000)),
+        );
+        m.engine_channel_queue(
+            1,
+            Arc::new(SoundBuffer::from_f32_mono(sine.clone(), 48_000)),
+        );
+        let mut out = vec![0.0_f32; 2 * 256];
+        m.mix(&mut out);
+        for (f, &s) in sine.iter().enumerate() {
+            let expected = s * 0.9_f32 / 0.9_f32;
+            assert!(
+                (out[f * 2] - expected).abs() < 1e-5,
+                "frame {f}: expected unclipped {expected}, got {}",
+                out[f * 2]
+            );
         }
     }
 }

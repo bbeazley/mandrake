@@ -1961,25 +1961,19 @@ impl M3GpuScene {
             ),
             None => (color, interface, depth),
         };
-        if self.ao_config.is_enabled() {
-            let target_format = scene_scale
+        GtaoPass::prepare_slot(
+            &mut self.gtao,
+            device,
+            queue,
+            scene_depth,
+            (scene_w, scene_h),
+            self.scene_format,
+            scene_scale
                 .map(|s| s.color_texture().format())
-                .or(Some(self.scene_format));
-            let gtao = self
-                .gtao
-                .get_or_insert_with(|| GtaoPass::new(device, self.scene_format));
-            gtao.prepare(
-                device,
-                queue,
-                scene_depth,
-                (scene_w, scene_h),
-                target_format,
-                camera,
-                self.ao_config,
-            );
-        } else if let Some(gtao) = self.gtao.as_mut() {
-            gtao.release_targets();
-        }
+                .or(Some(self.scene_format)),
+            camera,
+            self.ao_config,
+        );
         let gtao_active = self.gtao.as_ref().is_some_and(GtaoPass::is_active);
         let main_pass_translucent = if gtao_active {
             &[][..]

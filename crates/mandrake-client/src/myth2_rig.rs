@@ -353,6 +353,7 @@ pub(crate) struct Myth2RenderRig {
     frame_caches: Myth2FrameCaches,
     pub(crate) streamer: crate::asset_stream::AssetStreamer,
     pending_detail: Option<PendingLandscapeDetail>,
+    scenery_hd_dirty: bool,
 }
 
 struct PendingLandscapeDetail {
@@ -1220,6 +1221,7 @@ impl Myth2RenderRig {
             frame_caches: Myth2FrameCaches::default(),
             streamer,
             pending_detail: None,
+            scenery_hd_dirty: false,
         }
     }
 
@@ -1230,7 +1232,7 @@ impl Myth2RenderRig {
         local_time: i32,
         camera_eye: [f32; 3],
     ) -> Option<Arc<mandrake_render::detail::LandscapeDetail>> {
-        if self.streamer.is_idle() {
+        if self.streamer.is_idle() && !self.scenery_hd_dirty {
             return None;
         }
         self.run_streaming_step(mesh_tag, connectors, local_time, camera_eye, false)
@@ -1243,7 +1245,7 @@ impl Myth2RenderRig {
         local_time: i32,
         camera_eye: [f32; 3],
     ) -> Option<Arc<mandrake_render::detail::LandscapeDetail>> {
-        if self.streamer.is_idle() {
+        if self.streamer.is_idle() && !self.scenery_hd_dirty {
             return None;
         }
         self.run_streaming_step(mesh_tag, connectors, local_time, camera_eye, true)
@@ -1364,27 +1366,34 @@ impl Myth2RenderRig {
             self.dynamic_scenery_cache.billboard_key = None;
             self.dynamic_scenery_cache.shadow_key = None;
             self.frame_caches.invalidate_sprites();
-            if scenery_dirty {
-                let (mut scenery_billboards, scenery_ripples, _) =
-                    generate_scenery_billboards_with_fire(
-                        mesh_tag,
-                        &self.sprite_mgr,
-                        local_time,
-                        SceneryView::new(mesh_tag, camera_eye, &self.scenery_animator, 0),
-                        SceneryPart::Static,
-                        self.fire.is_some(),
-                    );
-                scenery_billboards.extend(generate_connector_billboards(
+        }
+        self.scenery_hd_dirty |= scenery_dirty;
+        if should_rebuild_static_scenery(
+            self.scenery_hd_dirty,
+            blocking,
+            self.streamer.is_enabled(),
+            self.streamer.has_pending_scenery_hd(),
+        ) {
+            self.scenery_hd_dirty = false;
+            let (mut scenery_billboards, scenery_ripples, _) =
+                generate_scenery_billboards_with_fire(
                     mesh_tag,
-                    connectors,
                     &self.sprite_mgr,
-                ));
-                self.scenery_billboards = scenery_billboards;
-                self.scenery_ripples = scenery_ripples;
-                self.scenery_ripples_time = None;
-                self.static_ripples_gen = self.static_ripples_gen.wrapping_add(1);
-                self.on_static_scenery_rebuilt(mesh_tag);
-            }
+                    local_time,
+                    SceneryView::new(mesh_tag, camera_eye, &self.scenery_animator, 0),
+                    SceneryPart::Static,
+                    self.fire.is_some(),
+                );
+            scenery_billboards.extend(generate_connector_billboards(
+                mesh_tag,
+                connectors,
+                &self.sprite_mgr,
+            ));
+            self.scenery_billboards = scenery_billboards;
+            self.scenery_ripples = scenery_ripples;
+            self.scenery_ripples_time = None;
+            self.static_ripples_gen = self.static_ripples_gen.wrapping_add(1);
+            self.on_static_scenery_rebuilt(mesh_tag);
         }
 
         if let Some((detail_textures, detail)) = finished_detail {
@@ -1825,6 +1834,7 @@ impl Myth2RenderRig {
         let fire = &mut self.fire;
         let gtao = &mut self.gtao;
         let ao_config = self.ao_config;
+        let default_target_format = self.render_config.target_format;
         let m3_gpu = &mut self.m3_gpu;
         let scene_scale = self.scene_scale.as_ref();
         let staged = std::mem::take(&mut self.dynamic_scenery_cache.staged);
@@ -2096,17 +2106,17 @@ impl Myth2RenderRig {
             );
         }
 
-        if let Some(gtao) = gtao.as_mut() {
-            gtao.prepare(
-                device,
-                queue,
-                world_targets.depth,
-                scene_size,
-                world_targets.color_texture.map(wgpu::Texture::format),
-                camera,
-                ao_config,
-            );
-        }
+        mandrake_render::GtaoPass::prepare_slot(
+            gtao,
+            device,
+            queue,
+            world_targets.depth,
+            scene_size,
+            default_target_format,
+            world_targets.color_texture.map(wgpu::Texture::format),
+            camera,
+            ao_config,
+        );
         let myth2 = Myth2Gpu {
             gtao: gtao.as_ref(),
             ..myth2
@@ -2357,6 +2367,15 @@ fn upload_landscape_changes(
     if shadows_changed {
         *ctx.moving_shadows = moving_shadows;
     }
+}
+
+fn should_rebuild_static_scenery(
+    scenery_hd_dirty: bool,
+    blocking: bool,
+    streamer_enabled: bool,
+    has_pending_scenery_hd: bool,
+) -> bool {
+    scenery_hd_dirty && (blocking || !streamer_enabled || !has_pending_scenery_hd)
 }
 
 #[cfg(test)]
@@ -2712,5 +2731,14 @@ mod tests {
             "contiguous flushed tiles coalesce into one horizontal strip"
         );
         assert_eq!(tiles.deferred_count, 0);
+    }
+
+    #[test]
+    fn static_scenery_rebuild_coalesces_until_pending_scenery_hd_completes() {
+        assert!(!should_rebuild_static_scenery(false, false, true, false));
+        assert!(!should_rebuild_static_scenery(true, false, true, true));
+        assert!(should_rebuild_static_scenery(true, false, true, false));
+        assert!(should_rebuild_static_scenery(true, true, true, true));
+        assert!(should_rebuild_static_scenery(true, false, false, true));
     }
 }

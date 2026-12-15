@@ -256,6 +256,7 @@ pub(crate) fn encode_world(
     };
     let scene = &draws.terrain_renderer.uniform_bind_group;
     let rule = passes.order(draws.water.is_some());
+    let gtao_active = draws.gtao.is_some_and(mandrake_render::GtaoPass::is_active);
     if let (Some(atlas), Some(queue)) = (draws.point_shadow_atlas, draws.queue) {
         if let Some(selected) = draws.point_shadows.filter(|s| !s.is_empty()) {
             atlas.render_myth2_tfl_with_bounds(
@@ -402,34 +403,76 @@ pub(crate) fn encode_world(
                 draws.landscape,
             );
         }
-        if !passes.skip.opaque {
-            draws.model_renderer.render_opaque_batch(
-                draws.device,
-                &mut pass,
-                scene,
-                draws.opaque_models,
-            );
+        match rule {
+            PassRule::Myth2 => {
+                if !passes.skip.opaque {
+                    draws.model_renderer.render_opaque_batch(
+                        draws.device,
+                        &mut pass,
+                        scene,
+                        draws.opaque_models,
+                    );
+                }
+                mark_pass(&mut pass, Mark::OpaqueModels);
+                if !passes.skip.opaque && water.is_none() {
+                    draws.terrain_renderer.render_terrain_dry(
+                        &mut pass,
+                        draws.terrain_mesh,
+                        draws.landscape,
+                    );
+                }
+                mark_pass(&mut pass, Mark::DryLandscape);
+            }
+            PassRule::Tfl => {
+                if !passes.skip.opaque && water.is_none() {
+                    draws.terrain_renderer.render_terrain_dry(
+                        &mut pass,
+                        draws.terrain_mesh,
+                        draws.landscape,
+                    );
+                }
+                mark_pass(&mut pass, Mark::DryLandscape);
+                if gtao_active {
+                    if !passes.skip.scene {
+                        draws.model_renderer.render_category2_depth(
+                            &mut pass,
+                            scene,
+                            draws.category2,
+                            draws.category2_draws,
+                        );
+                    }
+                    if !passes.skip.opaque {
+                        draws.model_renderer.render_tfl_opaque_triangles(
+                            draws.device,
+                            &mut pass,
+                            scene,
+                            draws.translucent,
+                            draws.translucent_draws,
+                            draws.opaque_models,
+                        );
+                    }
+                }
+                mark_pass(&mut pass, Mark::OpaqueModels);
+            }
         }
-        mark_pass(&mut pass, Mark::OpaqueModels);
-        if !passes.skip.opaque && water.is_none() {
-            draws.terrain_renderer.render_terrain_dry(
-                &mut pass,
-                draws.terrain_mesh,
-                draws.landscape,
-            );
-        }
-        mark_pass(&mut pass, Mark::DryLandscape);
     }
     if let Some(gtao) = draws.gtao
-        && gtao.is_active()
+        && gtao_active
     {
         gtao.encode(encoder, targets.color);
     }
     mark(encoder, Mark::Gtao);
     if !passes.skip.sprites {
-        encode_sprite_category(encoder, targets, draws, |pass| {
-            mark_pass(pass, Mark::SpriteOccluders);
-        });
+        encode_sprite_category(
+            encoder,
+            targets,
+            draws,
+            rule,
+            gtao_active && !passes.skip.opaque,
+            |pass| {
+                mark_pass(pass, Mark::SpriteOccluders);
+            },
+        );
         if let (Some(fire), Some(device)) = (draws.fire, draws.device) {
             fire.encode_batched(
                 device,
@@ -505,11 +548,14 @@ fn encode_sprite_category(
     encoder: &mut wgpu::CommandEncoder,
     targets: &WorldTargets<'_>,
     draws: &WorldDraws<'_>,
+    rule: PassRule,
+    tfl_opaque_pre_gtao: bool,
     after_occluders: impl FnOnce(&mut wgpu::RenderPass<'_>),
 ) {
     let (instances, translucent_batch) = (draws.billboards, draws.translucent);
     let scene_bind_group = &draws.terrain_renderer.uniform_bind_group;
     let models = draws.model_renderer;
+    let only_translucent_triangles = rule == PassRule::Tfl && tfl_opaque_pre_gtao;
     let steps = sprite_category_steps(instances, draws.sprite_order, translucent_batch.keys());
     let steps = match translucent_batch.view_proj() {
         Some(view_proj) => merge_sprite_steps(steps, instances, view_proj, |range| {
@@ -541,15 +587,34 @@ fn encode_sprite_category(
             timestamp_writes: None,
             multiview_mask: None,
         });
-        models.render_depth_only_batch(
-            draws.device,
-            &mut pass,
-            scene_bind_group,
-            draws.opaque_models,
-        );
-        draws
-            .terrain_renderer
-            .render_terrain_occluders(&mut pass, draws.terrain_mesh);
+        match rule {
+            PassRule::Myth2 => {
+                models.render_depth_only_batch(
+                    draws.device,
+                    &mut pass,
+                    scene_bind_group,
+                    draws.opaque_models,
+                );
+                draws
+                    .terrain_renderer
+                    .render_terrain_occluders(&mut pass, draws.terrain_mesh);
+            }
+            PassRule::Tfl => {
+                draws
+                    .terrain_renderer
+                    .render_terrain_occluders(&mut pass, draws.terrain_mesh);
+                if tfl_opaque_pre_gtao {
+                    models.render_tfl_opaque_keyed_depth(
+                        draws.device,
+                        &mut pass,
+                        scene_bind_group,
+                        translucent_batch,
+                        draws.translucent_draws,
+                        draws.opaque_models,
+                    );
+                }
+            }
+        }
         after_occluders(&mut pass);
     }
     if steps.is_empty() {
@@ -588,13 +653,14 @@ fn encode_sprite_category(
         match step {
             SpriteStep::Triangles(range) => {
                 billboard_pipeline_bound = false;
-                models.render_sprite_triangles(
+                models.render_sprite_triangles_filtered(
                     &mut pass,
                     scene_bind_group,
                     translucent_batch,
                     draws.translucent_draws,
                     range.clone(),
                     &mut triangle_state,
+                    only_translucent_triangles,
                 );
             }
             SpriteStep::Billboards(range) if !range.is_empty() => {
@@ -1249,6 +1315,281 @@ mod team_cache_tests {
                 - (1.0 + mandrake_render::point_shadow::POINT_SHADOW_GROUND_LIFT))
                 .abs()
                 < 1e-5
+        );
+    }
+
+    #[test]
+    fn tfl_pass_rule_encodes_opaque_models_before_gtao_contact_occlusion() {
+        fn block_on<F: core::future::Future>(f: F) -> F::Output {
+            let mut f = core::pin::pin!(f);
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            loop {
+                if let core::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+        }
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) =
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let (w, h) = (64u32, 64u32);
+        let config = mandrake_render::RenderPipelineConfig {
+            width: w,
+            height: h,
+            target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+        let terrain_renderer = TerrainRenderer::new(&device, &queue, &config);
+        let model_renderer = ModelRenderer::new(&device, &queue, &config);
+        let mut billboard_renderer = BillboardRenderer::new(
+            &device,
+            &queue,
+            &mandrake_render::RenderPipelineConfig {
+                target_format: wgpu::TextureFormat::Rgba8Unorm,
+                ..config.clone()
+            },
+        );
+        let mut atlas_builder = crate::sprite_manager::SpriteAtlasBuilder::default();
+        atlas_builder.push_unique_frame(
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 255, 255, 255])),
+            (0, 0),
+        );
+        let atlas = atlas_builder.build_atlas(
+            &device,
+            &queue,
+            &billboard_renderer.texture_bind_group_layout,
+        );
+
+        let floor_verts = [
+            mandrake_render::TerrainVertex::new([-6.0, 0.0, -6.0], [0.0, 0.0], 0),
+            mandrake_render::TerrainVertex::new([-6.0, 0.0, 6.0], [0.0, 1.0], 0),
+            mandrake_render::TerrainVertex::new([6.0, 0.0, 6.0], [1.0, 1.0], 0),
+            mandrake_render::TerrainVertex::new([6.0, 0.0, -6.0], [1.0, 0.0], 0),
+        ];
+        let floor_indices = [0u32, 1, 2, 0, 2, 3];
+        let terrain_mesh =
+            TerrainMesh::from_raw(&device, "Test Floor", &floor_verts, &floor_indices);
+
+        let wall_verts = vec![
+            mandrake_view::model::ModelVertex::new([-4.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0]),
+            mandrake_view::model::ModelVertex::new([4.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0]),
+            mandrake_view::model::ModelVertex::new([4.0, 4.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0]),
+            mandrake_view::model::ModelVertex::new([-4.0, 4.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0]),
+        ];
+        let wall_indices = vec![0u32, 1, 2, 0, 2, 3];
+        let white_img = image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 220, 220, 255]));
+        let wall_tex_bg =
+            model_renderer.create_texture_bind_group(&device, &queue, &white_img, Some("TFL Wall"));
+        let wall_mesh = ModelMesh::from_submeshes(
+            &device,
+            "TFL Wall",
+            &wall_verts,
+            &wall_indices,
+            vec![mandrake_render::ModelSubMesh {
+                index_offset: 0,
+                index_count: 6,
+                bitmap_index: Some(0),
+                texture_bind_group: Some(wall_tex_bg),
+                two_sided: true,
+                translucent: false,
+                category2: false,
+                material: Some(0),
+            }],
+        );
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let (_wall_ub, wall_bg) =
+            model_renderer.create_model_bind_group(&device, &identity, &[1.0, 1.0, 1.0, 1.0]);
+        let model_draws = [(&wall_bg, &wall_mesh)];
+
+        let mut tfl_sorted_batch = TranslucentBatch::new(&device);
+        tfl_sorted_batch.prepare(
+            &device,
+            &queue,
+            mandrake_view::model::TranslucentDrawList {
+                indices: wall_indices,
+                runs: vec![mandrake_view::model::TranslucentRun {
+                    instance: 0,
+                    submesh: 0,
+                    indices: 0..6,
+                }],
+                keys: vec![5.0, 5.0],
+                bounds: Vec::new(),
+                view_proj: None,
+            },
+        );
+        let empty_cat2 = TranslucentBatch::new(&device);
+        let empty_refl = ReflectionBatch::new(&device);
+        let billboard_buf = billboard_renderer.upload_instances(&device, &queue, &[]);
+        let sprite_order = SpritePassOrder::default();
+
+        let mut camera = mandrake_view::camera::Camera::new([0.0, 0.5, 0.2], 6.0, 0.0, 0.65);
+        camera.yaw = -core::f32::consts::FRAC_PI_2;
+        let uniforms =
+            mandrake_render::SceneUniforms::from_camera(&camera, 1.0).with_viewport(w, h);
+        terrain_renderer.update_uniforms(&queue, &uniforms);
+
+        let render_with_ao = |quality: mandrake_render::AoQuality| -> Vec<u8> {
+            let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Test TFL GTAO Color"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
+            });
+            let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+                ..Default::default()
+            });
+            let interface_view = color_tex.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(wgpu::TextureFormat::Rgba8Unorm),
+                ..Default::default()
+            });
+            let depth_view = create_depth_view(&device, w, h);
+
+            let mut gtao_slot = None;
+            mandrake_render::GtaoPass::prepare_slot(
+                &mut gtao_slot,
+                &device,
+                &queue,
+                &depth_view,
+                (w, h),
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+                &camera,
+                mandrake_render::GtaoConfig {
+                    quality,
+                    radius: 2.5,
+                    strength: 1.8,
+                    ..Default::default()
+                },
+            );
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Test TFL GTAO Encoder"),
+            });
+            encode_world(
+                &mut encoder,
+                &WorldTargets {
+                    color: &color_view,
+                    interface: &interface_view,
+                    depth: &depth_view,
+                    color_texture: Some(&color_tex),
+                },
+                &WorldDraws {
+                    terrain_renderer: &terrain_renderer,
+                    terrain_mesh: &terrain_mesh,
+                    landscape: None,
+                    model_renderer: &model_renderer,
+                    billboard_renderer: &billboard_renderer,
+                    atlases: SpriteAtlases {
+                        atlas: &atlas,
+                        team: None,
+                    },
+                    billboard_buf: &billboard_buf,
+                    billboards: &[],
+                    visible_billboard_count: 0,
+                    sun_shadow_billboard_range: 0..0,
+                    sprite_order: &sprite_order,
+                    category2: &empty_cat2,
+                    category2_draws: &[],
+                    reflections: &empty_refl,
+                    reflection_draws: &[],
+                    soft_edge: None,
+                    water: None,
+                    fire: None,
+                    gtao: gtao_slot.as_ref(),
+                    device: Some(&device),
+                    queue: Some(&queue),
+                    point_shadow_atlas: None,
+                    point_shadows: None,
+                    sun_shadow_map: None,
+                    sun_shadow: None,
+                    sun_shadow_models: &[],
+                    sun_shadow_model_bounds: None,
+                    shadow_models: &[],
+                    shadow_model_bounds: None,
+                    opaque_models: &model_draws,
+                    translucent: &tfl_sorted_batch,
+                    translucent_draws: &model_draws,
+                },
+                WorldPasses {
+                    rule: PassRule::Tfl,
+                    clear: wgpu::Color::BLACK,
+                    skip: PassSkips::default(),
+                },
+                None,
+            );
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Test Readback"),
+                size: u64::from(w * h * 4),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &color_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(core::iter::once(encoder.finish()));
+            let slice = readback.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let out = slice.get_mapped_range().expect("mapped readback").to_vec();
+            readback.unmap();
+            out
+        };
+
+        let off = render_with_ao(mandrake_render::AoQuality::Off);
+        let high = render_with_ao(mandrake_render::AoQuality::High);
+        let sum_off: u64 = off.as_chunks::<4>().0.iter().map(|p| u64::from(p[0])).sum();
+        let sum_high: u64 = high
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| u64::from(p[0]))
+            .sum();
+        assert!(
+            sum_high + 2500 < sum_off,
+            "expected TFL 3D wall + terrain crease to darken under GTAO High: off={sum_off}, high={sum_high}"
         );
     }
 }

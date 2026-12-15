@@ -469,7 +469,10 @@ impl M3GpuScene {
                         cp,
                         cs,
                     );
-                    if scene.txst_bind_group_cache.contains_key(&key) || !queued_txsts.insert(key) {
+                    if scene.txst_bind_group_cache.contains_key(&key)
+                        || scene.txst_bind_group_cache.is_in_flight(&key)
+                        || !queued_txsts.insert(key)
+                    {
                         continue;
                     }
                     let raw = raw_txsts
@@ -479,6 +482,7 @@ impl M3GpuScene {
                         })
                         .clone();
                     if let Some(txst_bytes) = raw {
+                        scene.txst_bind_group_cache.mark_in_flight(key);
                         scene.streamer.submit(
                             mandrake_render::upload_budget::UploadPriority::Normal,
                             crate::asset_stream::StreamDecodeJob::M3Txst(Box::new(
@@ -554,15 +558,7 @@ impl M3GpuScene {
                 collect_skmd(self, skmd_id, None, None);
             }
         }
-        for prgr in sim.data.prgr_defs.values() {
-            if let Some(lpgr_id) = prgr.local_group {
-                self.prewarm_lpgr_chain(&map.archive, lpgr_id);
-            }
-        }
-        self.dynamic_effects
-            .flush_atlas(device, queue, &self.billboard_renderer);
-        self.proj_sprites
-            .flush_atlas(device, queue, &self.billboard_renderer);
+        self.prewarm_sim_assets(map, sim, device, queue);
     }
 
     pub(in crate::m3) fn sync_shared_skmds_to_ragdolls(&self, ragdolls: &mut M3RagdollManager) {

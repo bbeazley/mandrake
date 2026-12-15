@@ -293,6 +293,7 @@ pub struct TxstBindGroupCache {
     txst_color_flags: HashMap<FourCC, (bool, bool)>,
     skmd_color_flags: HashMap<FourCC, (bool, bool)>,
     entries: HashMap<TxstBindGroupKey, Option<(wgpu::BindGroup, bool)>>,
+    in_flight: std::collections::HashSet<TxstBindGroupKey>,
     fallback: Option<(wgpu::BindGroup, bool)>,
 }
 
@@ -379,6 +380,21 @@ impl TxstBindGroupCache {
         self.entries.contains_key(key)
     }
 
+    pub fn mark_in_flight(&mut self, key: TxstBindGroupKey) -> bool {
+        if self.entries.contains_key(&key) {
+            return false;
+        }
+        self.in_flight.insert(key)
+    }
+
+    pub fn is_in_flight(&self, key: &TxstBindGroupKey) -> bool {
+        self.in_flight.contains(key)
+    }
+
+    pub fn get(&self, key: &TxstBindGroupKey) -> Option<&(wgpu::BindGroup, bool)> {
+        self.entries.get(key).and_then(Option::as_ref)
+    }
+
     pub fn insert_decoded(
         &mut self,
         key: TxstBindGroupKey,
@@ -387,6 +403,7 @@ impl TxstBindGroupCache {
         queue: &wgpu::Queue,
         renderer: &M3ModelRenderer,
     ) -> usize {
+        self.in_flight.remove(&key);
         if self.entries.contains_key(&key) {
             return 0;
         }
@@ -431,7 +448,7 @@ impl TxstBindGroupCache {
                 if let Some((bg, alpha)) = cached {
                     return (bg.clone(), *alpha);
                 }
-            } else {
+            } else if !self.in_flight.contains(&key) {
                 let decoded = decode_txst_part_with_mask(archive, id, key.1, key.2);
                 self.insert_decoded(key, decoded, device, queue, renderer);
                 if let Some(Some((bg, alpha))) = self.entries.get(&key) {
@@ -451,5 +468,113 @@ impl TxstBindGroupCache {
                 )
             })
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mandrake_tag::tfl::gor::GorTagHeader;
+
+    #[test]
+    fn in_flight_txst_skips_sync_decode_until_insert_decoded_completes() {
+        fn block_on<F: core::future::Future>(f: F) -> F::Output {
+            let mut f = core::pin::pin!(f);
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            loop {
+                if let core::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+        }
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) =
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let config = mandrake_render::RenderPipelineConfig {
+            width: 32,
+            height: 32,
+            target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+        let terrain = mandrake_render::TerrainRenderer::new(&device, &queue, &config);
+        let renderer =
+            M3ModelRenderer::new(&device, &queue, &terrain.uniform_bind_group_layout, &config);
+
+        let txst_id = FourCC::new(*b"txif");
+        let archive = TagArchive::from_tfl_tags(
+            "test",
+            vec![(
+                GorTagHeader {
+                    name: "txif".into(),
+                    name_bytes: [0; 32],
+                    group: FourCC::new(*b"txst"),
+                    id: txst_id,
+                    reserved: 0,
+                    version: 1,
+                    unknown_2c: 0,
+                    flags: 0,
+                    offset: 0,
+                    size: 4,
+                    user_data: 0,
+                },
+                vec![0; 4],
+            )],
+        );
+        let key: TxstBindGroupKey = (txst_id, None, None);
+        let mut cache = TxstBindGroupCache::default();
+        assert!(cache.mark_in_flight(key));
+        assert!(cache.is_in_flight(&key));
+
+        let (_fallback_bg, fallback_alpha) = cache.get_or_load(
+            &archive,
+            Some(txst_id),
+            None,
+            None,
+            &device,
+            &queue,
+            &renderer,
+        );
+        assert!(!fallback_alpha);
+        assert!(
+            !cache.contains_key(&key),
+            "in-flight key must not synchronously decode or cache None"
+        );
+        assert!(cache.is_in_flight(&key));
+
+        let uploaded = cache.insert_decoded(
+            key,
+            Some(DecodedTxstPart {
+                width: 1,
+                height: 1,
+                rgba: vec![255, 0, 0, 0],
+                material_mask: None,
+            }),
+            &device,
+            &queue,
+            &renderer,
+        );
+        assert_eq!(uploaded, 4);
+        assert!(!cache.is_in_flight(&key));
+        assert!(cache.contains_key(&key));
+        let (_ready_bg, ready_alpha) = cache.get_or_load(
+            &archive,
+            Some(txst_id),
+            None,
+            None,
+            &device,
+            &queue,
+            &renderer,
+        );
+        assert!(ready_alpha);
     }
 }

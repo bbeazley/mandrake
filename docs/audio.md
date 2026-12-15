@@ -5,37 +5,39 @@
 `crates/mandrake-audio` is a pure software mixer plus the original engine's sound manager. It has no
 device backend and depends on `mandrake-common`, `mandrake-math`, `mandrake-tag`, and `nanomp3` (for
 MP3 decoding). Its mixer entry point is `SharedAudio` (`output.rs`), which wraps an
-`Arc<Mutex<AudioEngine>>` together with the device sample rate. The audio callback calls
-`SharedAudio::fill_stereo(out)` to fetch interleaved stereo `f32` samples.
+`Arc<Mutex<SpatialAudioMixer>>` together with the device sample rate. The audio callback calls
+`SharedAudio::fill_stereo_unclamped(out)` (or `SharedAudio::fill_stereo(out)`) to fetch interleaved
+stereo `f32` samples in fixed pre-allocated chunks (`MIX_CHUNK_FRAMES = 1024`), with finished
+`Arc<SoundBuffer>`s retired to a pre-allocated ring and freed on the game thread outside the mixer
+mutex.
 
 `mandrake_audio::mp3` (`decode_mp3_file`, `decode_mp3_bytes`, `DecodedMp3`, `Mp3Stream`, and
 `SharedAudio::channel_queue_mp3`) decodes MP3 tracks for Myth III's `movies/*.mp3` music and
 narration.
 
-### Two models in one mixer (`mixer.rs`, `SpatialAudioMixer`)
+### Engine channels (`mixer.rs`, `SpatialAudioMixer`)
 
-1. **Engine channels**, the model the game uses. There are `ENGINE_CHANNEL_COUNT` (8) channels, and
-   each channel is a queue of `Arc<SoundBuffer>` played back to back:
-   - `SharedAudio::channel_queue` and `channel_queue_resampled` add buffers to a channel.
-   - `channel_set_gains` sets the channel's gains. A gain change ramps linearly across one mixed
-     block, so it doesn't click.
-   - `channel_stop` stops the channel, and `channel_status` returns an `EngineChannelStatus`:
-     `Idle`, `Playing` or `Queued`.
+There are `ENGINE_CHANNEL_COUNT` (8) engine hardware channels, and each channel is a gapless queue
+of `Arc<SoundBuffer>` played back to back:
+- `SharedAudio::channel_queue`, `channel_queue_resampled`, and `channel_queue_resampled_pitched` add
+  buffers to a channel.
+- `channel_set_gains` sets the channel's explicit stereo gains. A gain change ramps linearly across
+  one mixed chunk, so it doesn't click.
+- `channel_stop` stops the channel, and `channel_status` returns an `EngineChannelStatus`:
+  `Idle`, `Playing` or `Queued`.
 
-   The channel layout belongs to the sound manager in `mandrake_audio::sound_manager`:
-   - channels 0 to 4 play one-shots (`ONE_SHOT_CHANNEL_COUNT`);
-   - `AMBIENT_CHANNELS` are 5 and 6;
-   - `STEREO_CHANNEL` is 7 (music, narration, cutscene sound);
-   - each channel holds `CHANNEL_QUEUE_DEPTH` buffers.
+The channel layout belongs to the sound manager in `mandrake_audio::sound_manager`:
+- channels 0 to 4 play one-shots (`ONE_SHOT_CHANNEL_COUNT`);
+- `AMBIENT_CHANNELS` are 5 and 6;
+- `STEREO_CHANNEL` is 7 (music, narration, cutscene sound);
+- each channel holds `CHANNEL_QUEUE_DEPTH` buffers.
 
-   `SoundManager` (`SoundChannelBackend`, `SoundRules`) decides what plays where and at what volume.
-   The mixer carries that out.
-2. **The legacy spatial model**: `SoundChannel`, `SoundSource`, `Listener`,
-   `calculate_spatial_gains` with a linear falloff and constant-power pan, and `trigger_one_shot`.
-   Only `--debug-sound`, `SharedAudio::play_one_shot*` and the demo `WebClient` in `mandrake-web` use it.
-   Game code should not use it.
+`SoundManager` (`SoundChannelBackend`, `SoundRules`) decides what plays where and at what volume.
+The mixer carries that out.
 
-`mix` zero-fills the output, adds both models and then the reverb, and clamps the result to [-1, 1].
+`mix_unclamped` zero-fills the output, sums the active engine channels and reverb in fixed
+`MIX_CHUNK_FRAMES` chunks, and applies `master_volume`; `mix` (and `audio_out::apply_master_volume`)
+clamps to `[-1, 1]` after master volume scaling so lowering master volume preserves mix headroom.
 The mixer has no fixed sample rate: it runs at whatever rate `SharedAudio::new(device_rate, volume)`
 was given. Buffers must be at the device rate before they are queued. Use
 `resample_buffer`/`resample_buffer_with_pitch` (linear) or `channel_queue_resampled` to convert
@@ -52,16 +54,17 @@ engine's 3D device:
 - **Panning.** `device3d::pan_angles(azimuth, elevation)` interpolates bilinearly in a measured pan
   table (`pan_table.rs`), so it is a lookup, not a formula. This layer applies no distance
   attenuation, because distance gain comes from the sound manager's volumes.
-- **HRTF binaural mode (`hrtf.rs`).** Opt-in via `SharedAudio::set_hrtf(true)` (`--hrtf on` or
-  `--3d-sound hrtf`). For mono sources placed with `Place3d::At`, each channel passes through a
-  sample-rate-adaptive `ChannelHrtf` powered by measured MIT Media Lab KEMAR diffuse-field
-  equalized HRIRs (`crates/mandrake-audio/data/kemar_compact.bin`, 368 symmetric half-sphere
-  positions across `-40°..=+90°` elevation, 96 onset-aligned minimum-phase taps and measured ITD
-  at 44.1 kHz, resampled via windowed sinc into a shared `Arc<KemarTable>` across all eight mixer
-  channels). Per-channel FIR convolution uses zero-allocation block crossfading, fractional
-  contralateral ITD delay with per-sample exponential slew, front-center RMS parity matching
-  `FLAT_MONO_GAIN` / `unity_centre`, and RTS downward elevation compression (`0.45×` for negative
-  elevations) so Myth's high overhead camera preserves strong horizontal binaural cues.
+- **HRTF binaural mode (`hrtf/{mod,kemar,convolver}.rs`).** Opt-in via `SharedAudio::set_hrtf(true)`
+  (`--hrtf on` or `--3d-sound hrtf`). For mono sources placed with `Place3d::At`, each channel
+  passes through a sample-rate-adaptive `ChannelHrtf` powered by measured MIT Media Lab KEMAR
+  diffuse-field equalized HRIRs (`crates/mandrake-audio/data/kemar_compact.bin`, 368 symmetric
+  half-sphere positions across `-40°..=+90°` elevation, 96 onset-aligned minimum-phase taps and
+  measured ITD at 44.1 kHz, resampled via windowed sinc into a shared `Arc<KemarTable>` across all
+  eight mixer channels). Per-channel FIR convolution uses zero-allocation block crossfading,
+  fractional contralateral ITD delay with per-sample exponential slew, front-center RMS parity
+  matching `FLAT_MONO_GAIN` / `unity_centre`, lateral headroom scaling on `unity_centre` sources so
+  close-range lateral KEMAR pinna peaks do not clip, and RTS downward elevation compression (`0.45×`
+  for negative elevations) so Myth's high overhead camera preserves strong horizontal binaural cues.
   `Place3d::Flat` and stereo buffers bypass HRTF cleanly, `space.send` continues feeding the mono
   reverb input unchanged, and per-channel delay/filter state resets on stop or idle.
 - **Doppler.** `device3d::doppler` uses `SPEED_OF_SOUND` = 343.3 and caps the pitch at

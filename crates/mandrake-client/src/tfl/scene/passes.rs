@@ -1305,6 +1305,7 @@ impl TflScene {
             || {
                 let draws = models.draws();
                 WorldModels {
+                    opaque: draws.clone(),
                     category2: draws.clone(),
                     translucent: draws,
                     reflections: models.reflection_draws(),
@@ -1320,23 +1321,17 @@ impl TflScene {
             self.terrain_renderer
                 .attach_sun_shadow_map(device, &self.sun_shadow_map);
         }
-        if self.look.view.ao_config.is_enabled() {
-            let target_format = self.terrain_renderer.config.target_format;
-            let gtao = self
-                .gtao
-                .get_or_insert_with(|| mandrake_render::GtaoPass::new(device, target_format));
-            gtao.prepare(
-                device,
-                queue,
-                targets.depth,
-                size,
-                targets.color_texture.map(wgpu::Texture::format),
-                camera,
-                self.look.view.ao_config,
-            );
-        } else if let Some(gtao) = self.gtao.as_mut() {
-            gtao.release_targets();
-        }
+        mandrake_render::GtaoPass::prepare_slot(
+            &mut self.gtao,
+            device,
+            queue,
+            targets.depth,
+            size,
+            self.terrain_renderer.config.target_format,
+            targets.color_texture.map(wgpu::Texture::format),
+            camera,
+            self.look.view.ao_config,
+        );
         frame.encode(
             &WorldGpu {
                 terrain_renderer: &self.terrain_renderer,

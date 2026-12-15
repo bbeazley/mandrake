@@ -538,6 +538,14 @@ impl TflScene {
         self.run_streaming_step(device, queue, blocking);
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn drain_streaming_sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.streamer.is_idle() {
+            return;
+        }
+        self.run_streaming_step(device, queue, true);
+    }
+
     fn run_streaming_step(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, blocking: bool) {
         use crate::asset_stream::{StreamUploadOutcome, StreamUploadPayload};
 

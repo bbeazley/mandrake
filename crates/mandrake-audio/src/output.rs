@@ -109,6 +109,19 @@ impl SharedAudio {
         self.engine.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn with_engine<R>(&self, f: impl FnOnce(&mut SpatialAudioMixer) -> R) -> R {
+        let mut inline_retired: [Option<Arc<SoundBuffer>>; 16] = Default::default();
+        let mut overflow_retired: Vec<Arc<SoundBuffer>> = Vec::new();
+        let result = {
+            let mut engine = self.lock();
+            engine.drain_retired(&mut inline_retired, &mut overflow_retired);
+            f(&mut engine)
+        };
+        drop(inline_retired);
+        drop(overflow_retired);
+        result
+    }
+
     /// Device sample rate in Hz.
     pub fn device_rate(&self) -> u32 {
         self.device_rate
@@ -116,22 +129,26 @@ impl SharedAudio {
 
     /// Set master volume (clamped to be non-negative).
     pub fn set_master_volume(&self, volume: f32) {
-        self.lock().master_volume = volume.max(0.0);
+        self.with_engine(|engine| {
+            engine.master_volume = volume.max(0.0);
+        });
     }
 
     /// Current master volume.
     pub fn master_volume(&self) -> f32 {
-        self.lock().master_volume
+        self.with_engine(|engine| engine.master_volume)
     }
 
     /// Status of engine hardware channel `channel` (see [`EngineChannelStatus`]).
     pub fn channel_status(&self, channel: usize) -> EngineChannelStatus {
-        self.lock().engine_channel_status(channel)
+        self.with_engine(|engine| engine.engine_channel_status(channel))
     }
 
     /// Queue a buffer that is already at [`Self::device_rate`] on engine channel `channel`.
     pub fn channel_queue_resampled(&self, channel: usize, buffer: Arc<SoundBuffer>) {
-        self.lock().engine_channel_queue(channel, buffer);
+        self.with_engine(|engine| {
+            engine.engine_channel_queue(channel, buffer);
+        });
     }
 
     /// Queue a buffer that is already at [`Self::device_rate`] on engine channel `channel`,
@@ -142,8 +159,9 @@ impl SharedAudio {
         buffer: Arc<SoundBuffer>,
         pitch: f32,
     ) {
-        self.lock()
-            .engine_channel_queue_pitched(channel, buffer, pitch);
+        self.with_engine(|engine| {
+            engine.engine_channel_queue_pitched(channel, buffer, pitch);
+        });
     }
 
     /// Resample `buffer` (at `pitch` times its native rate) to the device rate and queue it on
@@ -161,38 +179,46 @@ impl SharedAudio {
 
     /// Set engine channel `channel`'s left/right gains (1.0 = unity).
     pub fn channel_set_gains(&self, channel: usize, left: f32, right: f32) {
-        self.lock().engine_channel_set_gains(channel, left, right);
+        self.with_engine(|engine| {
+            engine.engine_channel_set_gains(channel, left, right);
+        });
     }
 
     /// Put engine channel `channel` on the 3D device (see [`crate::device3d`]): the mixer pans,
     /// pitches and sends it from the 3D listener. [`Self::channel_set_gains`] takes it off.
     pub fn channel_set_space(&self, channel: usize, space: ChannelSpace) {
-        self.lock().engine_channel_set_space(channel, space);
+        self.with_engine(|engine| {
+            engine.engine_channel_set_space(channel, space);
+        });
     }
 
     /// Engine channel `channel`'s source on the 3D device, if it is on it.
     pub fn channel_space(&self, channel: usize) -> Option<ChannelSpace> {
-        self.lock().engine_channel_space(channel)
+        self.with_engine(|engine| engine.engine_channel_space(channel))
     }
 
     /// The preset of the reverb the device has, if any.
     pub fn reverb_preset(&self) -> Option<ReverbPreset> {
-        self.lock().reverb().map(|r| *r.preset())
+        self.with_engine(|engine| engine.reverb().map(|r| *r.preset()))
     }
 
     /// The 3D device's listener.
     pub fn set_listener_3d(&self, listener: Listener3d) {
-        self.lock().set_listener_3d(listener);
+        self.with_engine(|engine| {
+            engine.set_listener_3d(listener);
+        });
     }
 
     /// Enable or disable binaural HRTF processing on located 3D mono channels.
     pub fn set_hrtf(&self, enabled: bool) {
-        self.lock().set_hrtf(enabled);
+        self.with_engine(|engine| {
+            engine.set_hrtf(enabled);
+        });
     }
 
     /// Whether binaural HRTF processing is enabled.
     pub fn hrtf(&self) -> bool {
-        self.lock().hrtf()
+        self.with_engine(|engine| engine.hrtf())
     }
 
     /// The reverb the located channels on the 3D device feed, at the device rate; `None` for none.
@@ -202,48 +228,67 @@ impl SharedAudio {
 
     pub fn set_reverb_tracked(&self, preset: Option<&ReverbPreset>) -> u64 {
         let reverb = preset.map(|p| Reverb::new(*p, self.device_rate));
-        let mut engine = self.lock();
-        engine.set_reverb(reverb);
-        self.reverb_generation
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-            + 1
+        let (old_reverb, generation) = self.with_engine(|engine| {
+            let old = engine.replace_reverb(reverb);
+            let next_gen = self
+                .reverb_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            (old, next_gen)
+        });
+        drop(old_reverb);
+        generation
     }
 
     pub fn clear_reverb_if_generation(&self, generation: u64) {
-        let mut engine = self.lock();
-        if self
-            .reverb_generation
-            .load(std::sync::atomic::Ordering::Acquire)
-            == generation
-        {
-            engine.set_reverb(None);
-            self.reverb_generation
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        }
+        let old_reverb = self.with_engine(|engine| {
+            if self
+                .reverb_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                == generation
+            {
+                let old = engine.replace_reverb(None);
+                self.reverb_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                old
+            } else {
+                None
+            }
+        });
+        drop(old_reverb);
     }
 
     /// Stop engine channel `channel`.
     pub fn channel_stop(&self, channel: usize) {
-        self.lock().engine_channel_stop(channel);
+        let old_queue = self.with_engine(|engine| engine.take_channel_queue_and_stop(channel));
+        drop(old_queue);
     }
 
     /// Stops every engine channel with its queue. A map's sounds end with the map, or a looping
     /// ambient outlives it.
     pub fn stop_all(&self) {
-        self.lock().stop_all();
+        let old_queues = self.with_engine(|engine| engine.take_all_queues_and_stop());
+        drop(old_queues);
     }
 
     /// The engine channels that aren't idle.
     pub fn sounding_channel_count(&self) -> usize {
-        let engine = self.lock();
-        (0..ENGINE_CHANNEL_COUNT)
-            .filter(|&c| engine.engine_channel_status(c) != EngineChannelStatus::Idle)
-            .count()
+        self.with_engine(|engine| {
+            (0..ENGINE_CHANNEL_COUNT)
+                .filter(|&c| engine.engine_channel_status(c) != EngineChannelStatus::Idle)
+                .count()
+        })
     }
 
-    /// Fill an interleaved stereo f32 buffer. Called from the audio callback.
+    /// Fill an interleaved stereo f32 buffer clamped to `[-1.0, 1.0]`. Called from the audio callback.
     pub fn fill_stereo(&self, out: &mut [f32]) {
         self.lock().mix(out);
+    }
+
+    /// Fill an interleaved stereo f32 buffer without hard-clamping to `[-1.0, 1.0]` so downstream
+    /// output callbacks can apply live master volume before final device clamping.
+    pub fn fill_stereo_unclamped(&self, out: &mut [f32]) {
+        self.lock().mix_unclamped(out);
     }
 }
 
@@ -447,5 +492,25 @@ mod tests {
         assert!(rms_l > rms_r * 2.0, "rms_l={rms_l} rms_r={rms_r}");
         a.set_hrtf(false);
         assert!(!a.hrtf());
+    }
+
+    #[test]
+    fn shared_audio_retires_finished_buffers_on_game_thread_outside_callback() {
+        let a = SharedAudio::new(48_000, 1.0);
+        let buf = Arc::new(SoundBuffer::from_f32_mono(vec![0.25; 64], 48_000));
+        let weak = Arc::downgrade(&buf);
+        a.channel_set_gains(0, 1.0, 1.0);
+        a.channel_queue_resampled(0, buf);
+        let mut out = vec![0.0_f32; 256];
+        a.fill_stereo_unclamped(&mut out);
+        assert!(
+            weak.upgrade().is_some(),
+            "audio callback must defer PCM free to game thread"
+        );
+        assert_eq!(a.channel_status(0), EngineChannelStatus::Idle);
+        assert!(
+            weak.upgrade().is_none(),
+            "game-thread SharedAudio call must drain retired buffers"
+        );
     }
 }
