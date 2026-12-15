@@ -193,8 +193,9 @@ interactive window rendering (`app/render.rs`), headless single-frame screenshot
 When `--async-streaming` is disabled (`off`) or in `--headless` / screenshot runs, pending
 streaming decodes and GPU uploads are drained synchronously before rendering so headless captures
 always reflect every detail texture and HD sprite on frame 1. When enabled in interactive windows,
-background worker threads (`crates/mandrake-client/src/asset_stream.rs`, with chunked frame-stepped
-fallback on `wasm32`) decode `LandscapeDetail`, `d256` HD sprite collections, and Myth III
+background worker threads (`crates/mandrake-client/src/asset_stream/{mod,detail,hd_sprites,m3}.rs`,
+with chunked frame-stepped fallback on `wasm32`) decode `LandscapeDetail`, `d256` HD sprite
+collections, and Myth III
 `M3DetailTextures` / `TxstBindGroupCache` entries with generation-token cancellation on map transitions,
 while `BudgetedUploadQueue` bounds each interactive frame's GPU writes to `stream_budget_mb`
 (`0.5..=64.0 MiB`, default `4.0 MiB`) within the 4 ms frame budget without procedural placeholders.

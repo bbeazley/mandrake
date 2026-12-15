@@ -429,6 +429,40 @@ fn control_http_server_routes_create_readonly_head_list_healthz_and_errors() {
 }
 
 #[test]
+fn control_connection_stalled_headers_return_408_request_timeout() {
+    let (p0, p1) = free_port_pair();
+    let mgr =
+        RoomManager::new_without_background_reaper(test_config(2, p0, p1), FakeTcpBackend::new())
+            .unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_mgr = Arc::clone(&mgr);
+    let srv = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        control::handle_control_connection_with_timeout(
+            &srv_mgr,
+            &mut stream,
+            Duration::from_millis(50),
+        );
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    });
+
+    let mut client = TcpStream::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    client.write_all(b"GET /api/rooms").unwrap();
+    let mut resp = String::new();
+    client.read_to_string(&mut resp).unwrap();
+    assert!(
+        resp.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+        "{resp}"
+    );
+    assert!(resp.contains("\"error\":\"timeout\""), "{resp}");
+    srv.join().unwrap();
+}
+
+#[test]
 fn server_room_backend_propagates_room_code_and_public_host_to_invite_info() {
     let base = std::env::temp_dir().join(format!("m2-rooms-invite-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);

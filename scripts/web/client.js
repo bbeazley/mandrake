@@ -49,6 +49,16 @@ const ROOM_WORDS = [
   'berserk', 'heron', 'shade', 'mortar', 'gimble', 'willow', 'madrigal',
   'alric', 'firbolg', 'brethren', 'soulless', 'myrmidon',
 ];
+if (tfl && params.has('room')) {
+  const cleanQuery = new URLSearchParams(location.search);
+  cleanQuery.delete('room');
+  const qs = cleanQuery.toString();
+  globalThis.history?.replaceState?.(
+    null,
+    '',
+    location.pathname + (qs ? '?' + qs : '') + location.hash,
+  );
+}
 const rawRoom = tfl ? null : params.get('room');
 let room = rawRoom !== null && ROOM_RE.test(rawRoom)
   ? rawRoom.toLowerCase()

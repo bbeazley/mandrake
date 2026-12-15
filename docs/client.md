@@ -169,15 +169,17 @@ Then `render_frame` draws the world (see [rendering.md](rendering.md#the-clients
   missions and **Shift+Ctrl+click New Game** unlocks all missions including secret missions across
   Myth II, TFL, and Myth III.
 - **Not in the sim.** Some things are local only: chat (`console.rs`), the drop-down settings
-  console (`dev_console/`, toggled with **`F8`** or **`Shift+Backquote`** across Myth II, TFL,
-  and Myth III without colliding with plain `Backquote` `clear_selection`), the score table, the
+  console (`dev_console/`, toggled with **`Shift+Backquote` (`~`)** across Myth II, TFL, and Myth
+  III — plus **`F8`** to close or toggle when `F8` is not bound to `show_key_bindings` — without
+  colliding with plain `Backquote` `clear_selection`), the score table, the
   frame rate display, screenshots, fullscreen, the interface zoom (Ctrl +/-, persisted to
   `mandrake.toml` and synced with any existing `ui_scale`), and quitting (`quit`, default `Ctrl+Q`;
   Escape pauses, as in the original game).
 
 ## In-game settings console (`dev_console/`)
 
-Pressing **`F8`** or **`Shift+Backquote`** toggles a floating dark TUI settings console rendered
+Pressing **`Shift+Backquote` (`~`)** (or **`F8`** when `F8` is not bound to `show_key_bindings`)
+toggles a floating dark TUI settings console rendered
 below the top status bar through `OverlayRenderer` and the game's own `FontFamily`
 (`dev_console/{mod,cvar,commands,render}.rs`), shared across Myth II, The Fallen Lords, and Myth
 III (`app/dev_console_host.rs`, `tfl/dev_console_host.rs`, `m3/dev_console_host.rs`), with
@@ -258,11 +260,12 @@ The film format and replay rules are in [films.md](films.md) and [session.md](se
   (`mandrake_conf::myth2_net_prefs`), legacy `mandrake.toml` entries are migrated automatically,
   credentials are redacted from `Debug` output, and `net_profile.toml` is written atomically with
   `0600` permissions on Unix (`config_store::write_replacing_private`).
-- **Missing plugins, peer transfer & curated registry auto-fetch (`net_game_download.rs`, `plugin_fetch.rs`).**
+- **Missing plugins, peer transfer & curated registry auto-fetch (`net_game_download.rs`, `plugin_fetch/`).**
   Dedicated-server direct transfers use `net_game_download.rs` (disk staging natively, verified
-  in-memory `MemoryVfs` insertion via `web::insert_game_file` on `wasm32`) within `mandrake.toml`'s
+  in-memory `MemoryVfs` insertion into `/game/plugins/` via `web::insert_game_file` on `wasm32`) within `mandrake.toml`'s
   `[display]` limits. For multiplayer lobbies, Metaserver rooms, and Saved Films referencing plugins
-  not present in `plugins/`, `plugin_fetch.rs` queries direct peer hosts first via the `M2PT`
+  not present in `plugins/`, `plugin_fetch/{mod,http,resolve,install,wasm,console}.rs` queries direct
+  peer hosts first via the `M2PT`
   side-channel (when joining a Mandrake host or Metaserver game with `port != 0`) and falls back to
   the configured HTTPS registry manifest (and optional `<config_dir>/plugin-registry.toml` sidecar +
   file cache); browser builds query same-origin `/plugins/<8-hex>` and `/api/plugins/<8-hex>`. Both
@@ -359,12 +362,12 @@ kills and losses) on **stdout**. Everything else goes to stderr.
 | One map | `app/mod.rs` (`ClientApp`), `app/tick.rs`, `app/input.rs`, `app/orders.rs`, `app/camera.rs`, `app/render.rs`, `app/gpu.rs`, `app/recording.rs`, `app/save_game.rs`, `app/detach.rs`, `myth2_rig.rs` (`Myth2RenderRig`) |
 | Input | `controls.rs`, `controls_tfl.rs`, `local_input.rs`, `selection_input.rs`, `selection_rules.rs`, `picking.rs`, `attack_click.rs`, `game_speed.rs`, `key_bindings.rs` |
 | Camera | `camera_control.rs`, `start_camera.rs` |
-| What is drawn | `world_view.rs` (+ `world_view/myth2.rs`, `world_view/tfl.rs`, `world_view/pick.rs`), `world_assembly.rs`, `object_history.rs`, `unit_anim.rs`, `unit_billboards.rs`, `scenery.rs`, `scenery_billboards.rs`, `object_sprites.rs`, `projectile_local.rs`, `particles.rs`, `corpse.rs`, `effects.rs`, `fire_fx.rs`, `model_instances.rs`, `model_effects.rs`, `shadowgen.rs`, `sprite_manager.rs`, `sprite_interp.rs`, `asset_stream.rs`, `team_colours.rs`, `media.rs` (water drawing, not audio or video) |
+| What is drawn | `world_view.rs` (+ `world_view/myth2.rs`, `world_view/tfl.rs`, `world_view/pick.rs`), `world_assembly.rs`, `object_history.rs`, `unit_anim.rs`, `unit_billboards.rs`, `scenery.rs`, `scenery_billboards.rs`, `object_sprites.rs`, `projectile_local.rs`, `particles.rs`, `corpse.rs`, `effects.rs`, `fire_fx.rs`, `model_instances.rs`, `model_effects.rs`, `shadowgen.rs`, `sprite_manager.rs`, `sprite_interp.rs`, `asset_stream/` (`mod.rs`, `detail.rs`, `hd_sprites.rs`, `m3.rs`), `team_colours.rs`, `media.rs` (water drawing, not audio or video) |
 | Passes and looks | `render_passes.rs`, `region_view.rs`, `fog.rs`, `lighting.rs` (+ `lighting/projectiles.rs`, `lighting/tfl.rs`), `water_bed.rs`, `water_ripples_input.rs`, `ui_scale.rs`, `window_surface.rs`, `win_hdr.rs` |
 | Interface & replay HUD | `hud.rs`, `command_bar.rs`, `console.rs`, `dev_console/` (`mod.rs`, `cvar.rs`, `commands.rs`, `render.rs`), `minimap.rs`, `interface_setup.rs`, `interface_state.rs`, `carnage_report.rs`, `scores.rs`, `unit_info.rs`, `replay_hud/` (`mod.rs`, `host.rs`, `cache.rs`, `render.rs`, `stats.rs`) |
 | Sound and cutscenes | `audio_out.rs`, `map_sound.rs`, `app/sound.rs`, `app/menu_sound.rs`, `app/cutscene.rs`, `app/cutscene_hd.rs` |
 | Settings & presets | `conf.rs` (+ `conf/layered.rs`, `conf/presets.rs`), `settings.rs`, `interface_config.rs`, `fog_config.rs`, `water_config.rs`, `config_store.rs`, `config_watch.rs`, `user_dirs.rs`, `crash_report.rs` |
-| Network & metaserver | `net_game.rs`, `net_game_orders.rs`, `net_game_download.rs`, `net_game_save.rs`, `net_menu_common.rs`, `metaserver.rs`, `invite.rs`, `plugin_fetch.rs` |
+| Network & metaserver | `net_game.rs`, `net_game_orders.rs`, `net_game_download.rs`, `net_game_save.rs`, `net_menu_common.rs`, `metaserver.rs`, `invite.rs`, `plugin_fetch/` (`mod.rs`, `http.rs`, `resolve.rs`, `install.rs`, `wasm.rs`, `console.rs`) |
 | Tools | `headless_run.rs`, `headless.rs`, `headless_render.rs`, `headless_video.rs`, `video_capture.rs`, `screenshot.rs`, `film_report.rs`, `app/frame_budget.rs` |
 | The Fallen Lords | `tfl/` (`mod.rs`, `shell.rs`, `game_scene.rs`, `scene/*`, `input.rs`, `headless.rs`, `metaserver.rs`, `replay_theater.rs`), `tfl_live.rs`, `tfl_input.rs`, `tfl_hud.rs`, `tfl_menu.rs`, `tfl_sound.rs`, `tfl_models.rs`, `tfl_objects.rs`, `tfl_net.rs`, `tfl_net_menu.rs`, and the other `tfl_*.rs` files (see [tfl.md](tfl.md)) |
 | Myth III | `m3/` (`mod.rs`, `shell.rs`, `game_scene.rs`, `input.rs`, `headless.rs`, `scene.rs`, `scene/*`, `map.rs`, `skmd.rs`, `textures.rs`, `effects.rs`, `effects/*`, `enhanced_fire/*`, `ragdoll.rs`, `ragdoll/*`, `picking.rs`, `hud_sync.rs`, `recording.rs`, `net.rs`, `replay_theater.rs`), `m3_hud/` (`mod.rs`, `bitmaps.rs`, `gpu.rs`, `minimap.rs`, `strings.rs`), `m3_menu.rs`, `m3_menu_net.rs`, `m3_audio.rs` (see [myth3.md](myth3.md)) |

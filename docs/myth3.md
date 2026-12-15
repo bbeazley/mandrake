@@ -294,30 +294,44 @@ and `mandrake-ballistic`) while reusing `mandrake-render`'s `TerrainRenderer`, `
     reverb, plus `M3MenuSound` and MP3 decoding of `movies/*.mp3` via
     `mandrake_audio::decode_mp3_file`).
 
-## Map and tag editor (`mandrake-ballistic`)
+## Map, preset, and tag editor (`mandrake-ballistic`)
 
-`crates/mandrake-ballistic` is a standalone native `eframe`/`egui` + `wgpu` Myth III map and tag
-editor (`mandrake-ballistic [--m3-data DIR] [--plugin FILE.tag]`):
+`crates/mandrake-ballistic` is a standalone native `eframe`/`egui` + `wgpu` Myth III and Myth II
+map, preset, and tag editor (`mandrake-ballistic [--game myth3|myth2] [--m3-data DIR] [--m2-data DIR] [--plugin FILE.tag]`):
 
-- **Shared 3D renderer:** reuses `mandrake-m3-render` (`M3ModelRenderer`, `M3DetailRenderer`,
+- **Shared Myth III 3D renderer:** reuses `mandrake-m3-render` (`M3ModelRenderer`, `M3DetailRenderer`,
   `M3WaterRenderer`, `M3ShadowMapRenderer`, `skmd_assets`, `textures`) inside `viewport.rs` and
   `scene.rs` with live `GLLI` global lighting preview and 3D picking (`picking.rs`, `camera.rs`).
-- **Terrain, Colormap Painting & Lightmap Baking:** interactive terrain height, passability, and
-  texture editing (`mesh_edit.rs`, `mesh_editor.rs`, `mesh_header_editor.rs`), direct tile-based
+- **Myth III Terrain, Colormap Painting & Lightmap Baking:** interactive terrain height, passability,
+  and texture editing (`mesh_edit.rs`, `mesh_editor.rs`, `mesh_header_editor.rs`), direct tile-based
   **Colormap Painting** (`colormap_paint.rs`: `ColormapCanvas`, `ColormapBrushSettings`,
   `ColormapBrushMode`, `DirtyTilePatch`), and **GLLI Lightmap Baking** (`lightmap_bake.rs`:
   `GlliLightmapBaker`, `LightmapBakeOptions`, `BakedLightmap`, `collect_scenery_shadow_casters`,
   `collect_baked_local_lights`).
-- **Gameplay Tag Editors, Map Linter & Scripting:** dedicated **Gameplay Tag Editors**
+- **Myth III Gameplay Tag Editors, Map Linter & Scripting:** dedicated **Gameplay Tag Editors**
   (`gameplay_editors.rs`: `UnitEditorState`, `MonsterEditorState`, `ProjectileEditorState`,
   `ProjectileGroupEditorState`, `LpgrEditorState`, `SceneryEditorState` with coalesced
   `TagEditUndo`), **Map Linter** (`map_linter.rs`: `lint_mesh`, `LintReport`, `LintSeverity`,
-  `LintCategory`, `render_linter_panel`), marker & map-action editing (`map_script.rs`,
+  `LintCategory`, `render_linter_panel`), marker & map-action editing (`map_actions/`, `map_script.rs`,
   `overlays.rs`), asset & `txst` texture-stack editors (`tag_editors.rs`, `txst_editor.rs`), map
   image importers (`importers.rs`), and undo/redo (`undo.rs`).
+- **Myth II Studio & Preset Studio (`--game myth2`, `m2_studio/`, `app/m2_workspace/`, `m2_target.rs`):**
+  - `m2_studio/catalog.rs`: Myth II foundation/plugin catalog browser (`M2Catalog`) and lossless
+    monolithic `.tag` plugin builder (`M2PluginProject`, preserving `SBMonoHeader` metadata and
+    Mac Roman names).
+  - `m2_studio/tag_editor/{mod,model,ui}.rs`: lossless binary-preserving editors with undo/redo for
+    `mesh` (markers and rotations), `mons`, `unit`, `proj`, `obje`, and `scen` tags.
+  - `m2_studio/linter.rs`: Myth II map linter validating tag references and map-action marker IDs.
+  - `m2_studio/scene/{mod,assets,render}.rs`: live 3D Myth II viewport reusing `mandrake-render`
+    (`TerrainRenderer`, `ModelRenderer`, `BillboardRenderer` with camera-space depth sorting,
+    `SunShadowMap`, `WaterShading`, `GtaoPass`, `SceneUniforms`).
+  - `m2_studio/preset/{mod,launch,toml_io,toml_patch,validate}.rs` and
+    `app/m2_workspace/{mod,catalog_panel,central_panel,preset_panel}.rs`: WYSIWYG `*.preset.toml`
+    authoring with format-preserving sidecar patching, strict validator parity with
+    `mandrake --check-preset --strict`, and staged `mandrake --play` preview launching.
 - **Packaging & playtesting:** writes loose tags and builds distributable `.tag` plugins via
-  `mandrake_tag::m3::writer` (`project.rs`), and launches `mandrake --game myth3` directly for
-  playtesting (`launch.rs`, using `mandrake_common::desktop`).
+  `mandrake_tag::m3::writer` (`project.rs`) or `M2PluginProject`, and launches `mandrake` directly
+  for playtesting (`launch.rs` and `m2_studio/preset/launch.rs`, using `mandrake_common::desktop`).
 
 ## Verifying changes
 

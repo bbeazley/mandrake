@@ -210,11 +210,19 @@ fn resolve_control_client_ip(req: &Request, peer_ip: IpAddr) -> IpAddr {
 }
 
 fn handle_control_connection(manager: &RoomManager, stream: &mut TcpStream) {
+    handle_control_connection_with_timeout(manager, stream, CONTROL_IO_TIMEOUT);
+}
+
+pub(super) fn handle_control_connection_with_timeout(
+    manager: &RoomManager,
+    stream: &mut TcpStream,
+    io_timeout: Duration,
+) {
     let peer_ip = stream
         .peer_addr()
         .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |a| a.ip());
-    let _ = stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT));
-    let (head, _) = match read_head_within(stream, CONTROL_IO_TIMEOUT) {
+    let _ = stream.set_write_timeout(Some(io_timeout));
+    let (head, _) = match read_head_within(stream, io_timeout) {
         Ok(h) => h,
         Err(e) => {
             if let Some(io_err) = e.downcast_ref::<io::Error>()

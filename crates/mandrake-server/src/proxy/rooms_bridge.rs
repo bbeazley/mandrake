@@ -33,7 +33,13 @@ pub(crate) fn room_code_for_ws_request<'a>(
     query: &'a str,
 ) -> Option<&'a str> {
     config.rooms_control_url.as_ref()?;
-    if path_only != config.path && path_only != "/" {
+    let default_ws_alias = path_only == "/myth2-ws"
+        && config
+            .metaserver
+            .as_ref()
+            .is_none_or(|ms| ms.path != "/myth2-ws")
+        && !config.targets.contains_key("myth2-ws");
+    if path_only != config.path && path_only != "/" && !default_ws_alias {
         return None;
     }
     match extract_room_query(query) {

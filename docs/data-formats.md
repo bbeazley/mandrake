@@ -107,6 +107,28 @@ cancellation (`read_bounded_stream`, `StagingPartFile`, `stream_to_staging_file`
 case-insensitive destination filename lookup (`resolve_existing_ci_path`,
 `resolve_existing_ci_vfs_path`).
 
+### 1.7 `mandrake_common::invite_url`
+
+Strict parser and validator for shareable multiplayer invite deep links (`InviteTarget`:
+`mandrake://join/<host>[:<port>]/<room>` and `mandrake://tcp/<host>:<port>`, `parse_invite_url`),
+authority parsing and formatting (`parse_host_and_optional_port`, `format_authority`), room-code
+validation (`validate_room_code`, `^[a-zA-Z0-9_-]{3,24}$` normalized lowercase), and zero-dependency
+JSON response parsing for room-resolution endpoints (`RoomControlJson`, `parse_room_control_json`).
+
+### 1.8 Shared paths, world primitives, desktop helpers, and crash-report redaction
+
+- `data_dirs`, `user_dirs`, and `legacy_config`: cross-platform game-folder discovery (Myth II,
+  TFL, Myth III), portable vs OS configuration directory resolution, and one-time migration from the
+  legacy `myth2-sourceport` config folder.
+- `game_options`, `world` (`WorldPoint`, `ObjectPlace`, `ChannelObject`, client-only `LocalRandom`),
+  and `stop` (`Stop`): deterministic option bitflags and pure value types shared below the sims.
+- `desktop` (non-`wasm32`): OS file/folder/confirmation dialogs, `open_in_os`, atomic file replacement
+  (`write_replacing`), process launching (`LaunchCommand`, `run_mandrake_blocking`), and bounded
+  output capture (`BoundedTailBuffer`).
+- `report`: opt-in bug/crash report envelope, deterministic PII redaction (usernames, home paths, IP
+  addresses), SHA-256 (`Sha256`), and Proof-of-Work helpers shared by `mandrake-client`,
+  `mandrake-launcher`, `mandrake-web`, and `mandrake-reports`.
+
 ## 2. The monolithic tag archive
 
 A Myth II tag file (`tags/small install`, `plugins/Patch 1.2`, a map plugin) is one

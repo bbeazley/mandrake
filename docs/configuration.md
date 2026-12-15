@@ -45,7 +45,8 @@ it stands, so the player's comments and order survive: `[interface]` `control_ba
 `[display]` `ui_zoom` (Ctrl +/-, also keeping an existing `[display]` `ui_scale` value in sync so it
 does not override the new zoom on the next launch, without inserting `ui_scale` if absent),
 `[display]` `night_brightness` (`[` / `]` hotkeys), and any modified config-backed cvars persisted
-via the in-game settings console's `save` command (`F8` or `Shift+Backquote`; see
+via the in-game settings console's `save` command (`Shift+Backquote` (`~`), with `F8` also closing the
+console or toggling it when `F8` is not bound to `show_key_bindings`; see
 [client.md](client.md#in-game-settings-console-dev_console)). Multiplayer identity and metaserver settings
 (`[net]`, `[net.metaserver]`, `[net.tfl]`, `[net.tfl.metaserver]`, `[net.m3]`, `[net.m3.metaserver]`) are persisted separately in
 `net_profile.toml` beside the active config file (`settings::user_net_profile_path`) so switching
@@ -149,7 +150,7 @@ key bound twice.
 | `toggle_control_bar` | `Shift+F6` | show or hide the control bar; the 3D view takes its space |
 | `show_scores` | `F7` (held) | the score table while held |
 | `toggle_scores` | `Shift+F7` | keep the score table on or off |
-| `show_key_bindings` | `F8` (held) | every key binding while held (TFL 1.5's F8 list) |
+| `show_key_bindings` | `F8` (held) | every key binding while held (TFL 1.5's F8 list; when `F8` is unbound from this action, `F8` also toggles the in-game settings console alongside `Shift+Backquote`) |
 | `toggle_replay_hud` | `F10` | toggle the Film Theater replay HUD during film playback |
 | `darken_lighting` / `brighten_lighting` | `Left Brace` (`[`) / `Right Brace` (`]`) | adjust `[display] night_brightness` in 10% steps (`-50%` to `+100%`) |
 
@@ -457,6 +458,7 @@ write inside the game directory.
 | `[plugins]` `allowed_hosts` | Host allowlist for registry manifests, plugin downloads, and HTTP redirects (default `["tain.totalcodex.net", "github.com", "objects.githubusercontent.com", "raw.githubusercontent.com"]`) | none |
 | `[plugins]` `allow_peer_uploads` | `false` (default): opt-in toggle allowing a hosting Myth II lobby to offer and transfer active third-party `TYPE_PLUGIN` files to connecting Mandrake joiners over `M2PT` | `--allow-peer-plugin-uploads` (`on`/`off`) |
 | Invite & room CLI options | Direct invite deep-link and browser room entry (`mandrake_conf::invite_url`): `--open-url <mandrake://...>` (explicit confirmation before resolving over HTTPS and joining), `--room <CODE>` (browser `?room=CODE` launch) | `--open-url`, `--room` |
+| In-game settings console startup | Start with the drop-down settings console (`dev_console/`) already open (`Shift+Backquote` (`~`) toggles interactively; also drawn in `--headless --screenshot` captures) | `--console-open` |
 | `mandrake_conf::PRESET_KEYS` | All 22 `[display]` preset keys mapped to CLI flags (`ui_filter`, `ui_scale`, `resolution_scale`, `sprite_filter`, `sampling`, `lighting`, `night_brightness`, `fog`, `detail_shadows`, `water`, `water_maps`, `fire`, `ao`, `detail_textures`, `hd_sprites`, `async_streaming`, `stream_budget_mb`, `enhancement_packs`, `vsync`, `ten_bit`, `hdr`, `fps_cap`), plus `SOUND_PRESET_KEYS` and `M3_DISPLAY_PRESET_KEYS` | the flag of that name |
 | `[experimental]` `m3_maps_in_myth2` | Off-by-default experimental option (`false`) enabling Myth III multiplayer maps inside Myth II (Mandrake-to-Mandrake only) | `--experimental-m3-maps` |
 | `[net]` `name`, `team`, `address`, `port`, `icon`, `colors` | The player's network identity (and `[net.tfl]` for TFL, `[net.m3]` for Myth III): name and team (Latin-1, up to 31 bytes), last address and port, icon number, eight colour numbers. Stored in `net_profile.toml` (`settings::save_net_settings_to_profile`) | `--net-name` |
@@ -477,6 +479,43 @@ In the config folder, `progress.txt` holds the Myth II campaign progress
 holds Myth III campaign progress (imported once from Myth III's `preferences/game`, read-only), and
 TFL progress lives in its own file. On a first Myth II run with no `progress.txt`, progress is
 imported once from the original game's `preferences/game 2`, read-only. Plugin downloads go to
-`<config>/mandrake/downloads/`. `ballistic.toml` stores `mandrake-ballistic` workspace preferences under
-`[ballistic]` (`theme`, `editor_game` = `"myth3"` | `"myth2"`, `m2_target_mode`, `myth2_dir`;
-overridden per invocation by `--game`, `--m2-data`, `--m2-target`, `--theme`).
+`<config>/mandrake/downloads/`.
+
+---
+
+## Companion tool files (`launcher.toml` and `ballistic.toml`)
+
+### Pre-game launcher (`launcher.toml` and `mandrake-launcher` CLI)
+
+`mandrake-launcher` stores its own UI preferences and last-used game/preset state in
+`<config_dir>/launcher.toml` under `[launcher]` (`crates/mandrake-launcher/src/launcher_state.rs`,
+format-preservingly patched so comments and unknown keys survive):
+
+| Key | Default | Values / meaning | Flag that wins |
+|---|---|---|---|
+| `ui_scale` | `100` | Launcher UI scale in percent (`75..=200`). Accepts an integer (`75`–`200`), percentage string (`"75%"`–`"200%"`), or decimal factor (`0.75`–`2.0`), with header/Advanced presets (`75, 100, 125, 150, 175, 200`) and `Ctrl`+`+`/`=` / `Ctrl`+`-` / `Ctrl`+`0` shortcuts | `--scale` |
+| `theme` | `"system"` | Launcher color palette: `"system"`, `"light"`, or `"dark"` | `--theme` |
+| `game` | `"soulblighter"` | Active game tab: `"soulblighter"` (Myth II), `"tfl"`, or `"myth3"` | — |
+| `preset` | `"shipped:modernretro"` | Fallback selected preset (`"shipped:modernretro"`, `"shipped:original"`, or `"custom:<name>"`; bare `"modernretro"`, `"original"`, or `"<name>"` and legacy `last_preset` are also accepted on load) | — |
+| `myth2_preset`, `tfl_preset`, `myth3_preset` | unset | Optional per-game default presets (`"shipped:..."` or `"custom:<name>"`) overriding `preset` when switching games | — |
+| `extra_args` | `""` | Extra command-line flags appended when launching `mandrake` | — |
+| `report_url` | unset | Optional custom `mandrake-reports` HTTP(S) endpoint URL for opt-in bug/crash report submissions | — |
+| `check_updates_on_startup` | `true` | Check GitHub Releases silently on launcher startup (`false` disables automatic checks) | — |
+| `dismissed_update_tag` | unset | Optional release tag dismissed from the startup update banner | — |
+
+`mandrake-launcher` command-line options (`crates/mandrake-launcher/src/lib.rs`):
+
+- `--config-dir <DIR>`: use `<DIR>` as the configuration directory (housing `mandrake.toml`,
+  `launcher.toml`, `net_profile.toml`, and custom `mandrake.<name>.toml` presets).
+- `--scale <PCT>`: override the launcher UI scale for the session (`75%`–`200%`, `75`–`200`, or
+  `0.75`–`2.0`).
+- `--theme <system|light|dark>`: override the launcher theme for the session.
+- `--report-crash <PATH>`: open the launcher directly into the crash-report review modal for a
+  pending crash bundle written by `mandrake`.
+- `--capture-tabs <DIR>`: render diagnostic PNG snapshots of launcher tabs into `<DIR>` and exit.
+
+### Map, preset, and tag editor (`ballistic.toml`)
+
+`ballistic.toml` stores `mandrake-ballistic` workspace preferences under `[ballistic]` (`theme`,
+`editor_game` = `"myth3"` | `"myth2"`, `m2_target_mode`, `myth2_dir`; overridden per invocation by
+`--game`, `--m2-data`, `--m2-target`, `--theme`).

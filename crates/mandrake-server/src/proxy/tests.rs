@@ -1379,6 +1379,24 @@ fn room_api_join_page_and_ws_upgrade_route_strictly_to_loopback() {
     assert!(head_resp.ends_with("\r\n\r\n"), "{head_resp}");
     assert_eq!(mgr.list_rooms().active_rooms, 0);
 
+    let mut head_api_missing = TcpStream::connect(proxy_addr).unwrap();
+    head_api_missing
+        .write_all(b"HEAD /api/rooms/Dwarves42 HTTP/1.1\r\nHost: play.example.com\r\n\r\n")
+        .unwrap();
+    let mut head_api_missing_resp = String::new();
+    head_api_missing
+        .read_to_string(&mut head_api_missing_resp)
+        .unwrap();
+    assert!(
+        head_api_missing_resp.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "{head_api_missing_resp}"
+    );
+    assert!(
+        head_api_missing_resp.ends_with("\r\n\r\n"),
+        "{head_api_missing_resp}"
+    );
+    assert_eq!(mgr.list_rooms().active_rooms, 0);
+
     // 1. Public API GET /api/rooms/Dwarves42 creates room and returns ws_path + deep_link.
     let mut api = TcpStream::connect(proxy_addr).unwrap();
     api.write_all(b"GET /api/rooms/Dwarves42 HTTP/1.1\r\nHost: play.example.com\r\n\r\n")
@@ -1437,6 +1455,18 @@ fn room_api_join_page_and_ws_upgrade_route_strictly_to_loopback() {
     );
     assert!(head_ok_resp.ends_with("\r\n\r\n"), "{head_ok_resp}");
 
+    let mut head_api_ok = TcpStream::connect(proxy_addr).unwrap();
+    head_api_ok
+        .write_all(b"HEAD /api/rooms/dwarves42 HTTP/1.1\r\nHost: play.example.com\r\n\r\n")
+        .unwrap();
+    let mut head_api_ok_resp = String::new();
+    head_api_ok.read_to_string(&mut head_api_ok_resp).unwrap();
+    assert!(
+        head_api_ok_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{head_api_ok_resp}"
+    );
+    assert!(head_api_ok_resp.ends_with("\r\n\r\n"), "{head_api_ok_resp}");
+
     // 3. Another room when full -> 503 Server Full HTML on /join/other99.
     let mut full = TcpStream::connect(proxy_addr).unwrap();
     full.write_all(b"GET /join/other99 HTTP/1.1\r\nHost: play.example.com\r\n\r\n")
@@ -1463,6 +1493,32 @@ fn room_api_join_page_and_ws_upgrade_route_strictly_to_loopback() {
         read_first_ws_payload(proxy_addr, "/myth2-ws?room=dwarves42"),
         b"ROOM_OK"
     );
+    assert_eq!(
+        read_first_ws_payload(proxy_addr, "/?room=dwarves42"),
+        b"ROOM_OK"
+    );
+
+    let custom_path_cfg = ProxyConfig::parse(&format!(
+        "listen = \"127.0.0.1:0\"\npath = \"/ws\"\nrooms_control_url = \"http://{ctrl_addr}\"\n"
+    ))
+    .unwrap();
+    for ws_path in [
+        "/ws?room=dwarves42",
+        "/?room=dwarves42",
+        "/myth2-ws?room=dwarves42",
+    ] {
+        match answer_with_client(
+            &custom_path_cfg,
+            &ws_upgrade_request(ws_path),
+            0,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ) {
+            Answer::Upgrade { target, .. } => {
+                assert_eq!(target, format!("127.0.0.1:{p0}"), "{ws_path}");
+            }
+            other => panic!("expected upgrade for {ws_path}, got {other:?}"),
+        }
+    }
 
     // 5. Public listing /api/rooms is disabled (404) so active slugs are not enumerable.
     proxy_cfg.public_host = None;

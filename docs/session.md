@@ -145,7 +145,7 @@ front end that does not render the original font, and `Text::from_plain_utf8` go
 | `NetChatTo(ChatTo, Text)` | chat to one player or team | |
 | `ReloadPlugins` | rescan `<game>/plugins/` (and downloads), rebuild dialog/menu catalogs, and call `Session::refresh_plugins` | |
 | `ResolveMissingPlugins { source, explicit, plugins }` | match missing plugins against the curated registry (and host/room peer transfer index where applicable) | `GameEvent::PluginFetch(PluginFetchEvent::Resolved { .. })` |
-| `StartPluginFetch { source, items }` | download, verify, stage, and hot-mount the confirmed plugins | `PluginFetchEvent::Progress { .. }`, then `PluginFetchEvent::Done { .. }` |
+| `StartPluginFetch { source, items }` | download, verify, stage, and hot-mount the confirmed plugins | `GameEvent::PluginFetch(PluginFetchEvent::Progress { .. })`, then `GameEvent::PluginFetch(PluginFetchEvent::Done { .. })` |
 | `CancelPluginFetch` | abort any in-flight plugin resolution or download worker | |
 
 Events the client sends without a request: `FilmsListed`, `SavesListed` and `IntroFound` whenever
@@ -262,10 +262,11 @@ directory, `films::FOLDER`). The file format is in [films.md](films.md).
   reported missing; the button becomes Find Plugins (`Action::FindMissingPlugins`) when something
   is missing; Delete works with a film chosen; Rename not for the last recording. Starting a film
   with missing plugins (via `ViewFilm` or `FindMissingPlugins`) emits
-  `Request::ResolveMissingPlugins`, opens `PluginFetchModal` (requiring explicit confirmation before
-  downloading via `Request::StartPluginFetch`), and after `Session::refresh_plugins` hot-mounts the
-  newly installed archives and `GameEvent::PluginFetch(PluginFetchEvent::Done { .. })` arrives,
-  automatically plays the film.
+  `Request::ResolveMissingPlugins`, opens `PluginFetchModal` (requiring explicit confirmation via
+  `Action::ConfirmPluginFetch` before downloading via `Request::StartPluginFetch`, or aborting via
+  `Action::CancelPluginFetch`), and after `Session::refresh_plugins` hot-mounts the newly installed
+  archives and `GameEvent::PluginFetch(PluginFetchEvent::Done { .. })` arrives, automatically plays
+  the film.
 - **View Film** (`play_film`) starts a `GameStart` with `film: Some(path)` and the film's own mesh,
   difficulty and plugins. The game is entirely the film's. At its end the client sends `MapOver`
   and the session shows `FilmReport`, then the menu.

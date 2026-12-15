@@ -82,6 +82,7 @@ page when the game quits. Other `cfg(target_arch = "wasm32")` branches in the cl
 | `mandrake-web-audio.js` | `M2WebAudio.attach(client, {workletUrl})`: creates an `AudioContext`, gives its sample rate to the game, then pumps `mix_audio` every 10 ms in 128-frame blocks and keeps about 2048 frames queued in the worklet. It falls back to a `ScriptProcessorNode`. The context is resumed on the first pointer or key event. |
 | `mandrake-audio-worklet.js` | `"m2-mixer-output"` worklet: plays the posted blocks and reports what it consumed. All mixing happens in wasm on the main thread. |
 | `mandrake-net-ws.js` | `installNet()` sets `globalThis.m2Net` (`open`, `state`, `take`, `send`, `close`, `url`, `why`), enforcing same-origin WebSocket targets (`wss:` on https) on public origins while permitting cross-port localhost URLs during local development. Also exports `sanitizeMetaserverParam` and `sanitizeExtraArgs`. |
+| `mandrake-report.js` | `installReporter(...)`: opt-in redacted bug/crash report UI (`globalThis.m2Report`), Proof-of-Work solver, offline bundle download, and `mandrake-reports` submission hook. |
 
 The page itself is `scripts/web/client.html` and `scripts/web/client.js`. It is the landing page:
 a display preset, the player's name and colours, an optional **Private Room** row when multi-room
@@ -98,16 +99,16 @@ hidden. The page then:
 2. Calls `add_game_file('/game/' + path, bytes)` for each file.
 3. Starts audio, then calls `start_game(['--archive', '/game/tags/small install', ...preset])`.
 
-The presets are plain client options:
+The presets fetch the shipped `mandrake.original.toml` and `mandrake.modernretro.toml` templates,
+register them via `install_conf(name, text)`, and pass `['--conf', name]` to `start_game`:
 
-- **Original**: `--ui-filter nearest --sampling linear`.
-- **Retro-modern**: `--ui-filter lanczos2 --sprite-filter sharp --sampling software --lighting on
-  --fog on --ui-scale 200`, plus an interface file that hides the control bar.
+- **Original** (`mandrake.original.toml`): original OpenGL/software parity settings (`sampling = "linear"`, `ao = "off"`, etc.).
+- **Retro-modern** (`mandrake.modernretro.toml`): modernized filters, real-time lighting, height fog, GTAO (`ao = "low"`), and scaled UI.
 
-Both add `--water enhanced --water-maps 85tl`. The query string can override the defaults:
+The query string can override the defaults:
 `?play=MESH`, `?film=NAME`, `?menu`, `?room=CODE` (Myth II only: passes `--room CODE`, routing the
-multiplayer connection straight to `/myth2-ws?room=CODE`; ignored and cleared when switching to
-`?game=tfl`), `?metaserver=/metaserver-ws` (restricted to same-origin relative paths on public
+multiplayer connection straight to `/?room=CODE` or `/myth2-ws?room=CODE`; ignored and cleared from
+the URL when `?game=tfl` is loaded or selected), `?metaserver=/metaserver-ws` (restricted to same-origin relative paths on public
 origins), `?args=...` (extra command-line words; network-redirecting flags such as
 `--metaserver-host`, `--net-join`, and `--open-url` are permitted only on localhost dev origins),
 `?mute`, `?own`.
@@ -121,16 +122,17 @@ A browser can't open raw TCP sockets. Instead:
   `MAX_WS_WRITE_CHUNK = 16_384` bytes so large transfers stay well under proxy frame limits) as a
   `mandrake_net::transport::ByteStream`, polled once a frame, and hands it to
   `mandrake_net::endpoint::Endpoint::join_over_as`. When launched from `/join/<room>` (`/?room=<room>`
-  → `--room <room>`), `web_direct_server_for_room` targets `/myth2-ws?room=<room>` and automatically
-  enters the room lobby after loading. From there the protocol code is identical to native for both
-  Myth II and TFL.
+  → `--room <room>`), `web_direct_server_for_room` connects via WebSocket (`/?room=<room>` or
+  `/myth2-ws?room=<room>`) and automatically enters the room lobby after loading. From there the
+  protocol code is identical to native for both Myth II and TFL.
 - **Myth II and TFL metaserver client:** browsers connect to a metaserver through
   `mandrake-ws-proxy`'s allowlist-only metaserver bridge (`[metaserver]` in `proxy.toml`, default
   path `DEFAULT_WEB_METASERVER_PATH = "/metaserver-ws"`). `crates/mandrake-client/src/metaserver.rs`
   maps login, room, and game targets from `WebOrigin` (`web::site_origin`) into WebSocket URLs:
   - `web_bridge_login_url` → `<ws-origin>/metaserver-ws/login`
   - `web_bridge_room_url` → `<ws-origin>/metaserver-ws/room/<id>`
-  - `web_bridge_game_url` → `<ws-origin>/metaserver-ws/game/<id>`
+  - `web_bridge_game_url` → `<ws-origin>/metaserver-ws/game?target=<id>` (the proxy also accepts
+    `/metaserver-ws/game/<id>`)
 
   `Connecting::start_metaserver` / `start_metaserver_as` joins allowlisted metaserver games over
   the bridge via `Endpoint::join_over_metaserver_as` (no 2-byte UDP greeting, preserving the
@@ -155,8 +157,10 @@ in front of the container.
   cutscene path isn't compiled. A network join polls instead of blocking.
 - **Audio is mixed on the main thread** from a 10 ms timer, so a throttled background tab can
   stutter.
-- **Native-only features are off:** plugin downloads (`settings::download_settings` disables them),
-  the river-bed disk cache of the enhanced water, screenshots, and the HD cutscenes.
+- **Native-only features are off:** direct raw-TCP `M2PT` peer plugin transfers and cross-origin
+  external registry downloads (same-origin `/plugins/<8-hex>` & `/api/plugins/<8-hex>` and
+  dedicated-server `Ours::Downloads` work in `MemoryVfs`), the river-bed disk cache of the enhanced
+  water, native filesystem screenshots, and the AV1 HD cutscenes.
 - **Browser support:** a Chromium-family browser with WebGPU on a computer. The page checks for
   WebGPU, OPFS and a secure context first, and explains what's missing.
 - **Memory:** wasm32 has a 4 GB address space.

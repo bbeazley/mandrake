@@ -216,12 +216,13 @@ is placed after the players in the sim's player order.
 
 ### Films
 
-`<films_dir>/<NNN>-<unix seconds>.m2rec`, where NNN (three digits) is the game's number since the server
-started, as each peer records it: the new-game data with the server's player local, the last
+`<films_dir>/<NNN>-<unix seconds>.m2rec` in single-room mode (tag name `Server Game <n>`), or
+`<films_dir>/<room>-<NNN>-<unix seconds>.m2rec` in multi-room mode (tag name
+`Server Game <room> <n>`), where `NNN` (three digits) is the game's number since that server or room
+instance started, as each peer records it: the new-game data with the server's player local, the last
 game's veteran table, every stamped command received in order (NULLs excluded), and the end tick
-(the forced end's tick when the game was ended by one). The film's tag name is
-`Server Game <n>`. Any copy of the original game can replay it; it should hold the same commands
-at the same ticks as every player's own film ([films.md](films.md)).
+(the forced end's tick when the game was ended by one). Any copy of the original game can replay it;
+it should hold the same commands at the same ticks as every player's own film ([films.md](films.md)).
 
 ### Logging
 
@@ -302,12 +303,12 @@ mandrake-ws-proxy CONFIG.toml [--listen ADDR] [--rooms-control-url URL] [--publi
   - `/plugins/<checksum>` and `/api/plugins/<checksum>` route strictly through `RoomManager`'s
     active third-party plugin check when `[plugins] allow_downloads = true` (never falling through
     static `downloads_dir` scanning first).
-  - WebSocket upgrades on `<path>?room=<room>` or `/?room=<room>` (and bare `<path>` or `/`, which
-    default to room `"lobby"` unless `?game=<name>` selects a named `[targets]` entry) resolve
-    `<room>` via the local control API and connect the upstream TCP stream strictly to the room
-    listener's loopback family (`127.0.0.1:<assigned_port>` or `[::1]:<assigned_port>`, never to any
-    user-supplied or non-loopback host). Named target subpaths such as `<path>/tfl` still route
-    straight to `[targets]`.
+  - WebSocket upgrades on `<path>?room=<room>`, `/myth2-ws?room=<room>`, or `/?room=<room>` (and
+    bare `<path>` or `/`, which default to room `"lobby"` unless `?game=<name>` selects a named
+    `[targets]` entry) resolve `<room>` via the local control API and connect the upstream TCP
+    stream strictly to the room listener's loopback family (`127.0.0.1:<assigned_port>` or
+    `[::1]:<assigned_port>`, never to any user-supplied or non-loopback host). Named target subpaths
+    such as `<path>/tfl` still route straight to `[targets]`.
 - **Trusted reverse-proxy headers (`trusted_proxies` / `--trusted-proxies` / `M2_TRUSTED_PROXIES`)**:
   defaults to `["loopback"]` and accepts `"loopback"`, IP addresses, or IPv4/IPv6 CIDR blocks (such
   as a Docker bridge subnet). Only connections whose socket peer matches `trusted_proxies` have
@@ -319,8 +320,9 @@ mandrake-ws-proxy CONFIG.toml [--listen ADDR] [--rooms-control-url URL] [--publi
   - `/metaserver-ws/login` → `metaserver.login` (`RouteMode::RawTcp`, idle timeout
     `RAW_TCP_IDLE_TIMEOUT = 600 s`),
   - `/metaserver-ws/room/<id>` → `metaserver.rooms.<id>` (`RouteMode::RawTcp`),
-  - `/metaserver-ws/game/<id>` → `metaserver.games.<id>` (`RouteMode::GameNoGreeting`: relays the
-    metaserver game stream without a 2-byte UDP greeting while keeping ping answering).
+  - `/metaserver-ws/game?target=<id>` (and `/metaserver-ws/game/<id>`) → `metaserver.games.<id>`
+    (`RouteMode::GameNoGreeting`: relays the metaserver game stream without a 2-byte UDP greeting
+    while keeping ping answering).
   Any path or ID not present in the static allowlist returns 404.
 - **Each session** is one TCP connection (`TCP_NODELAY`, connect timeout
   `proxy::CONNECT_TIMEOUT`, 10 s, write timeout `SESSION_WRITE_TIMEOUT`, 30 s) to its target. Bytes

@@ -150,7 +150,7 @@ narration, and epilogue tracks decoded from `movies/*.mp3` via `decode_m3_mp3` /
 ### mandrake-smacker
 
 `crates/mandrake-smacker` is a pure-Rust decoder for Smacker video (SMK2 and SMK4) with zero
-workspace dependencies:
+runtime workspace dependencies (`mandrake-common` in `dev-dependencies` only):
 
 - `Smacker::open(&[u8])` opens a file, and `.header()` returns the `Header` (size, `frame_count`,
   `fps()`, `audio_tracks`).
@@ -165,7 +165,8 @@ workspace dependencies:
 ### mandrake-mov
 
 `crates/mandrake-mov` is a pure-Rust QuickTime `.mov` / ISO-BMFF cutscene decoder with zero
-workspace dependencies, used for Myth III and Myth II `.mov` cutscenes:
+runtime workspace dependencies (`mandrake-common` in `dev-dependencies` only), used for Myth III and
+Myth II `.mov` cutscenes:
 
 - `Mov::open(&[u8])` parses the container (`container::MovContainer`), exposing `MovHeader` (size,
   `frame_count`, `frame_micros`, `fps()`, `sample_rate`, `channels`) and `validate_codecs()`.

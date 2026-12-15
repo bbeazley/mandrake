@@ -194,11 +194,11 @@ fi
 
 SERVER_ARGS=()
 if [ -n "${M2_SERVER_ARGS:-}" ]; then
-  IFS=$' \t\n' read -r -a SERVER_ARGS <<<"${M2_SERVER_ARGS}"
+  IFS=$' \t\n' read -r -d '' -a SERVER_ARGS <<<"${M2_SERVER_ARGS}" || true
 fi
 TFL_SERVER_ARGS=()
 if [ -n "${M2_TFL_SERVER_ARGS:-}" ]; then
-  IFS=$' \t\n' read -r -a TFL_SERVER_ARGS <<<"${M2_TFL_SERVER_ARGS}"
+  IFS=$' \t\n' read -r -d '' -a TFL_SERVER_ARGS <<<"${M2_TFL_SERVER_ARGS}" || true
 fi
 
 echo "myth2-entrypoint: mandrake-server $SERVER_CONF ${SERVER_ARGS[*]}; mandrake-ws-proxy $PROXY_CONF"
