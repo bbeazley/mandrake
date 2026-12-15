@@ -1127,12 +1127,16 @@ impl M3RoomScreen {
             }
             RightTab::Room => {
                 nema.set_button_caption_if_changed(NEMA_ENTER_OR_JOIN, b"Join Game");
-                let can_join = sel_game.and_then(|id| room.game(id)).is_some_and(|g| {
-                    g.incompatible.is_none() && !g.is_closed && (!g.in_progress || g.allows_midgame)
-                });
+                let can_join = sel_game.is_some_and(|id| Self::can_join_game(room, id));
                 nema.set_enabled_if(NEMA_ENTER_OR_JOIN, can_join);
             }
         }
+    }
+
+    fn can_join_game(room: &MetaserverRoom, gid: u32) -> bool {
+        room.game(gid).is_some_and(|g| {
+            g.incompatible.is_none() && !g.is_closed && (!g.in_progress || g.allows_midgame)
+        })
     }
 
     pub fn frame(&mut self, room: &MetaserverRoom, frame: &mut MetaserverFrame<'_>) {
@@ -1230,6 +1234,7 @@ impl M3RoomScreen {
                 .control(GALI_LIST)
                 .and_then(|c| c.list())
                 .and_then(|l| l.selected_game_id())
+            && Self::can_join_game(room, gid)
         {
             frame
                 .out
@@ -1288,9 +1293,10 @@ impl M3RoomScreen {
                                 .out
                                 .metaserver_actions
                                 .push(MetaserverAction::SendChat(Text(typed)));
-                        } else if let Some(target_id) = self
-                            .selected_player_id(frame.stack)
-                            .filter(|&id| id != 0 && id != room.user_id)
+                        } else if self.active_tab == RoomTab::Players
+                            && let Some(target_id) = self
+                                .selected_player_id(frame.stack)
+                                .filter(|&id| id != 0 && id != room.user_id)
                         {
                             frame
                                 .out

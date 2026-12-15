@@ -55,6 +55,7 @@ struct LoopbackCaptured {
     recording_commands: Vec<u8>,
     recording_final_tick: Option<u32>,
     logged_out: bool,
+    wire_order: Vec<&'static str>,
 }
 
 struct LoopbackMetaserver {
@@ -487,8 +488,12 @@ fn handle_room_conn(
                 MetaserverPacket::GameData {
                     port, game_data, ..
                 } => {
-                    if let Ok(blob) = MetaserverGameBlob::read(&game_data) {
-                        captured.lock().unwrap().games_added.push(blob);
+                    {
+                        let mut cap = captured.lock().unwrap();
+                        cap.wire_order.push("game_data");
+                        if let Ok(blob) = MetaserverGameBlob::read(&game_data) {
+                            cap.games_added.push(blob);
+                        }
                     }
                     let gid = next_game_id;
                     next_game_id += 1;
@@ -500,6 +505,7 @@ fn handle_room_conn(
                                 host_ip: u32::from_be_bytes([127, 0, 0, 1]),
                                 port,
                                 verb: verb::ADD as u8,
+                                creating_player_id: 101,
                                 game_data_length: game_data.len() as u16,
                                 seconds_remaining: 900,
                                 ..GameAuxData::default()
@@ -510,55 +516,59 @@ fn handle_room_conn(
                     );
                 }
                 MetaserverPacket::RemoveGame => {
-                    captured.lock().unwrap().game_removed = true;
+                    let mut cap = captured.lock().unwrap();
+                    cap.wire_order.push("remove_game");
+                    cap.game_removed = true;
                 }
                 MetaserverPacket::ResetGame => {
-                    captured.lock().unwrap().reset_scoring = true;
+                    let mut cap = captured.lock().unwrap();
+                    cap.wire_order.push("reset_game");
+                    cap.reset_scoring = true;
                 }
                 MetaserverPacket::GamePlayerList {
                     game_id,
                     player_ids,
                 } => {
-                    captured
-                        .lock()
-                        .unwrap()
-                        .player_lists
-                        .push((game_id, player_ids));
+                    let mut cap = captured.lock().unwrap();
+                    cap.wire_order.push("player_list");
+                    cap.player_lists.push((game_id, player_ids));
                 }
                 MetaserverPacket::GamePlayerTeams(teams) => {
-                    captured.lock().unwrap().player_teams.push(teams);
+                    let mut cap = captured.lock().unwrap();
+                    cap.wire_order.push("player_teams");
+                    cap.player_teams.push(teams);
                 }
                 MetaserverPacket::StartGame {
                     time_limit_secs, ..
                 } => {
-                    captured
-                        .lock()
-                        .unwrap()
-                        .start_time_limits
-                        .push(time_limit_secs);
+                    let mut cap = captured.lock().unwrap();
+                    cap.wire_order.push("start_game");
+                    cap.start_time_limits.push(time_limit_secs);
                 }
                 MetaserverPacket::GameScore(score) => {
-                    captured.lock().unwrap().scores.push(*score);
+                    let mut cap = captured.lock().unwrap();
+                    cap.wire_order.push("game_score");
+                    cap.scores.push(*score);
                 }
                 MetaserverPacket::RecordingStreamHeader(chunk) => {
-                    captured
-                        .lock()
-                        .unwrap()
-                        .recording_header
-                        .extend_from_slice(&chunk);
+                    let mut cap = captured.lock().unwrap();
+                    cap.wire_order.push("recording_header");
+                    cap.recording_header.extend_from_slice(&chunk);
                 }
                 MetaserverPacket::RecordingStreamCommand(chunk) => {
-                    captured
-                        .lock()
-                        .unwrap()
-                        .recording_commands
-                        .extend_from_slice(&chunk);
+                    let mut cap = captured.lock().unwrap();
+                    cap.wire_order.push("recording_command");
+                    cap.recording_commands.extend_from_slice(&chunk);
                 }
                 MetaserverPacket::RecordingStreamEnd { final_tick } => {
-                    captured.lock().unwrap().recording_final_tick = Some(final_tick);
+                    let mut cap = captured.lock().unwrap();
+                    cap.wire_order.push("recording_end");
+                    cap.recording_final_tick = Some(final_tick);
                 }
                 MetaserverPacket::Logout => {
-                    captured.lock().unwrap().logged_out = true;
+                    let mut cap = captured.lock().unwrap();
+                    cap.wire_order.push("logout");
+                    cap.logged_out = true;
                     return Some(());
                 }
                 _ => {}
@@ -1385,4 +1395,444 @@ fn discover_metaserver_config_defaults_to_bagrada_and_preserves_plugin_selection
     assert_eq!(with_cli.active_endpoint(), ("127.0.0.1".to_owned(), 6400));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn myth2_host_midgame_quit_sends_tied_game_score_before_sync_game_remove_and_guards_duplicates() {
+    use mandrake_client::metaserver::{
+        MetaserverDrainState, dispatch_common_metaserver_request, report_myth2_metaserver_map_over,
+        update_metaserver_user_id,
+    };
+    use mandrake_session::metaserver::{
+        MetaserverAction, MetaserverConfig, MetaserverPlugin, MetaserverScreen,
+    };
+    use mandrake_session::net::{CODE_START, NetEvent, NetSettings, Networking};
+    use mandrake_session::{Action, Catalog, GameEvent, Progress, Screen, Session};
+
+    let foundation = 0x144a_14d3;
+    let server = LoopbackMetaserver::start_with_checksum("Connacht", "balor123", false, foundation);
+    let mut conn = MetaserverConnection::new();
+    let mut recording_stream = MetaserverRecordingStream::new();
+    let mut active_game_id = 0u32;
+    let mut user_id = 0u32;
+    let mut score_reported_for_match = false;
+
+    let mut session = Session::new(Catalog::default(), Progress::default());
+    let mut net_settings = NetSettings::default();
+    net_settings.set_name(&Text(b"Connacht".to_vec()));
+    net_settings.set_team(&Text(b"Heron Guard".to_vec()));
+    session.game_event(GameEvent::Net(NetEvent::Available(Box::new(Networking {
+        settings: net_settings,
+        plugins: Vec::new(),
+        foundation_checksum: foundation,
+        allow_downloads: false,
+        server: None,
+    }))));
+    let endpoint = format!("127.0.0.1:{}", server.login_addr.port());
+    session.set_metaserver_config(MetaserverConfig {
+        installed_plugins: vec![MetaserverPlugin::from_host_spec("Local", &endpoint)],
+        active_plugin: Some("Local".to_owned()),
+        default_host: "127.0.0.1".to_owned(),
+        default_port: server.login_addr.port(),
+        ..MetaserverConfig::default()
+    });
+    let _ = session.take_requests();
+    let _ = session.drain_metaserver_requests();
+
+    let drain = |session: &mut Session,
+                 conn: &mut MetaserverConnection,
+                 active_game_id: &mut u32,
+                 user_id: &mut u32,
+                 score_reported_for_match: &mut bool,
+                 recording_stream: &mut MetaserverRecordingStream| {
+        for req in session.drain_metaserver_requests() {
+            let _ = dispatch_common_metaserver_request(
+                MetaserverDrainState {
+                    conn,
+                    active_game_id,
+                    user_id,
+                    score_reported_for_match,
+                    recording_stream: Some(recording_stream),
+                    log_prefix: "test",
+                },
+                req,
+            );
+        }
+    };
+    let pump = |session: &mut Session,
+                conn: &mut MetaserverConnection,
+                active_game_id: &mut u32,
+                user_id: &mut u32,
+                score_reported_for_match: &mut bool,
+                recording_stream: &mut MetaserverRecordingStream| {
+        drain(
+            session,
+            conn,
+            active_game_id,
+            user_id,
+            score_reported_for_match,
+            recording_stream,
+        );
+        for ev in conn.poll() {
+            update_metaserver_user_id(user_id, &ev);
+            session.metaserver_event(ev);
+        }
+        drain(
+            session,
+            conn,
+            active_game_id,
+            user_id,
+            score_reported_for_match,
+            recording_stream,
+        );
+    };
+
+    session.act(Action::Multiplayer);
+    session.metaserver_action(MetaserverAction::Connect {
+        login: Text(b"Connacht".to_vec()),
+        password: Text(b"balor123".to_vec()),
+        guest: false,
+        save_password: false,
+        update_appearance: false,
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        pump(
+            &mut session,
+            &mut conn,
+            &mut active_game_id,
+            &mut user_id,
+            &mut score_reported_for_match,
+            &mut recording_stream,
+        );
+        if matches!(
+            session.metaserver_screen(),
+            Some(MetaserverScreen::Room(r)) if r.active_room_id == Some(0) && !r.games.is_empty()
+        ) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(user_id, 101);
+
+    let build_unfinished_two_team_sim = |tick: u32, initialized_rankings: bool| {
+        let mut sim = Simulation::new(0x1234);
+        sim.current_tick = tick;
+        sim.engine.game_type = 2;
+        sim.engine.game.end_code = 0;
+        sim.engine.players.players = vec![
+            Player {
+                flags: 1,
+                field_09: 0,
+                team: 0,
+                field_0b: 0,
+                id: 0,
+            },
+            Player {
+                flags: 1,
+                field_09: 0,
+                team: 1,
+                field_0b: 1,
+                id: 1,
+            },
+        ];
+        sim.engine.players.teams = vec![
+            Team {
+                flags: 0,
+                players: 1,
+                player: 0,
+            },
+            Team {
+                flags: 0,
+                players: 1,
+                player: 1,
+            },
+        ];
+        sim.engine.statistics =
+            mandrake_sim::statistics::Statistics::new_map(&sim.engine.players, &[]);
+        if initialized_rankings {
+            sim.engine.statistics.rebuilds = 1;
+            sim.engine.statistics.team_rankings = vec![
+                TeamRanking {
+                    team: 0,
+                    rank: 0,
+                    ..TeamRanking::default()
+                },
+                TeamRanking {
+                    team: 1,
+                    rank: 0,
+                    ..TeamRanking::default()
+                },
+            ];
+        }
+        sim
+    };
+
+    let desc = sample_game_description(b"Midgame Quit Match", foundation);
+    let mut p0 = PlayerData::read(&[0u8; mandrake_net::player_data::PLAYER_DATA_SIZE]).unwrap();
+    p0.net_id = 0;
+    p0.metaserver = 1;
+    p0.metaserver_id = 101;
+    let mut p1 = PlayerData::read(&[0u8; mandrake_net::player_data::PLAYER_DATA_SIZE]).unwrap();
+    p1.net_id = 1;
+    p1.ready = 1;
+    p1.metaserver = 1;
+    p1.metaserver_id = 202;
+    let ngd = new_game_data(&desc, &[p0, p1.clone()], 0).expect("new_game_data");
+
+    let start_hosted_match = |session: &mut Session,
+                              conn: &mut MetaserverConnection,
+                              active_game_id: &mut u32,
+                              user_id: &mut u32,
+                              score_reported_for_match: &mut bool,
+                              recording_stream: &mut MetaserverRecordingStream,
+                              name: &[u8],
+                              sim: &Simulation|
+     -> u32 {
+        session.metaserver_action(MetaserverAction::HostGame {
+            name: Text(name.to_vec()),
+            password: Text::default(),
+            port: 3453,
+            autohost: false,
+        });
+        let _ = session.take_requests();
+        session.game_event(GameEvent::Net(NetEvent::Listening));
+        let host_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < host_deadline {
+            pump(
+                session,
+                conn,
+                active_game_id,
+                user_id,
+                score_reported_for_match,
+                recording_stream,
+            );
+            let saw_gid = server
+                .captured
+                .lock()
+                .unwrap()
+                .games_added
+                .iter()
+                .any(|g| g.game_name == name);
+            if saw_gid {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..10 {
+            pump(
+                session,
+                conn,
+                active_game_id,
+                user_id,
+                score_reported_for_match,
+                recording_stream,
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        session.game_event(GameEvent::Net(NetEvent::Player(Box::new(p1.clone()))));
+        session.game_event(GameEvent::Net(NetEvent::Configuration(CODE_START)));
+        let _ = session.take_requests();
+        drain(
+            session,
+            conn,
+            active_game_id,
+            user_id,
+            score_reported_for_match,
+            recording_stream,
+        );
+        assert!(*active_game_id >= 500);
+        assert!(recording_stream.is_active());
+
+        *score_reported_for_match = false;
+        session.game_event(GameEvent::Loaded);
+        session.game_event(GameEvent::Net(NetEvent::AllSynced));
+        assert!(matches!(session.screen(), Screen::Playing { .. }));
+
+        let teams = metaserver_game_player_teams_from_sim(*active_game_id, sim, Some(&ngd));
+        session.metaserver_event(MetaserverSessionEvent::GamePlayerTeamsReady(teams));
+        for chunk in recording_stream.build_header_chunks(&ngd, &[], name) {
+            session.metaserver_event(MetaserverSessionEvent::RecordingHeaderChunk(chunk));
+        }
+        drain(
+            session,
+            conn,
+            active_game_id,
+            user_id,
+            score_reported_for_match,
+            recording_stream,
+        );
+        *active_game_id
+    };
+
+    let sim1 = build_unfinished_two_team_sim(0, false);
+    let gid1 = start_hosted_match(
+        &mut session,
+        &mut conn,
+        &mut active_game_id,
+        &mut user_id,
+        &mut score_reported_for_match,
+        &mut recording_stream,
+        b"Midgame Quit Match",
+        &sim1,
+    );
+    assert_eq!(gid1, 500);
+
+    session.act(Action::OpenPause);
+    assert!(report_myth2_metaserver_map_over(
+        &mut session,
+        &mut score_reported_for_match,
+        &mut recording_stream,
+        true,
+        active_game_id,
+        user_id,
+        &sim1,
+        Some(&ngd),
+    ));
+    assert!(score_reported_for_match);
+    assert!(!report_myth2_metaserver_map_over(
+        &mut session,
+        &mut score_reported_for_match,
+        &mut recording_stream,
+        true,
+        active_game_id,
+        user_id,
+        &sim1,
+        Some(&ngd),
+    ));
+    session.act(Action::QuitToMenu);
+    let _ = session.take_requests();
+    drain(
+        &mut session,
+        &mut conn,
+        &mut active_game_id,
+        &mut user_id,
+        &mut score_reported_for_match,
+        &mut recording_stream,
+    );
+    assert_eq!(active_game_id, 0);
+    assert!(
+        !score_reported_for_match,
+        "SyncGameRemove must reset score_reported_for_match for subsequent matches"
+    );
+
+    let wait1 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < wait1 {
+        let cap = server.captured.lock().unwrap();
+        if cap.game_removed && cap.scores.len() == 1 {
+            break;
+        }
+        drop(cap);
+        thread::sleep(Duration::from_millis(5));
+    }
+    {
+        let cap = server.captured.lock().unwrap();
+        assert_eq!(cap.scores.len(), 1);
+        let score = &cap.scores[0];
+        assert_eq!(score.game_id, 500);
+        assert_eq!(score.host_player_id, 101);
+        assert_eq!(score.team_count, 2);
+        assert_eq!(score.teams[0].place, 0);
+        assert_eq!(score.teams[1].place, 0);
+        assert!(score.is_tied(0));
+        let score_idx = cap
+            .wire_order
+            .iter()
+            .position(|&op| op == "game_score")
+            .expect("game_score wire packet");
+        let rec_end_idx = cap
+            .wire_order
+            .iter()
+            .position(|&op| op == "recording_end")
+            .expect("recording_end wire packet");
+        let remove_idx = cap
+            .wire_order
+            .iter()
+            .position(|&op| op == "remove_game")
+            .expect("remove_game wire packet");
+        assert!(
+            score_idx < remove_idx,
+            "GameScorePacket must precede SyncGameRemove on mid-game quit: {:?}",
+            cap.wire_order
+        );
+        assert!(
+            rec_end_idx < remove_idx,
+            "RecordingStreamEnd must precede SyncGameRemove on mid-game quit: {:?}",
+            cap.wire_order
+        );
+    }
+
+    let mut sim2 = build_unfinished_two_team_sim(600, true);
+    sim2.engine.statistics.team_rankings[1].rank = 1;
+    let gid2 = start_hosted_match(
+        &mut session,
+        &mut conn,
+        &mut active_game_id,
+        &mut user_id,
+        &mut score_reported_for_match,
+        &mut recording_stream,
+        b"Finished Match",
+        &sim2,
+    );
+    assert!(gid2 > gid1);
+    assert!(report_myth2_metaserver_map_over(
+        &mut session,
+        &mut score_reported_for_match,
+        &mut recording_stream,
+        true,
+        active_game_id,
+        user_id,
+        &sim2,
+        Some(&ngd),
+    ));
+    drain(
+        &mut session,
+        &mut conn,
+        &mut active_game_id,
+        &mut user_id,
+        &mut score_reported_for_match,
+        &mut recording_stream,
+    );
+    assert!(
+        !report_myth2_metaserver_map_over(
+            &mut session,
+            &mut score_reported_for_match,
+            &mut recording_stream,
+            true,
+            active_game_id,
+            user_id,
+            &sim2,
+            Some(&ngd),
+        ),
+        "quit after map_over must not send a second GameScorePacket"
+    );
+    session.act(Action::OpenPause);
+    session.act(Action::QuitToMenu);
+    session.metaserver_action(MetaserverAction::Disconnect);
+    drain(
+        &mut session,
+        &mut conn,
+        &mut active_game_id,
+        &mut user_id,
+        &mut score_reported_for_match,
+        &mut recording_stream,
+    );
+
+    let wait2 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < wait2 {
+        let cap = server.captured.lock().unwrap();
+        if cap.logged_out {
+            break;
+        }
+        drop(cap);
+        thread::sleep(Duration::from_millis(5));
+    }
+    {
+        let cap = server.captured.lock().unwrap();
+        assert_eq!(cap.scores.len(), 2);
+        assert_eq!(cap.scores[1].game_id, gid2);
+        assert!(!cap.scores[1].is_tied(0));
+    }
+
+    server.shutdown();
 }

@@ -355,12 +355,8 @@ impl M3Menus {
             MetaserverSettings::default()
         });
         let disk_metaserver_host_override = saved_metaserver.host_override.clone();
-        let cli_metaserver_host = args
-            .metaserver_host
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let cli_metaserver_host =
+            crate::metaserver::normalize_cli_host_override(args.metaserver_host.as_deref());
         let ms_config = crate::m3::metaserver::discover_m3_metaserver_config(
             &archive,
             saved_metaserver,
@@ -505,17 +501,7 @@ impl M3Menus {
         let mut combined = M3MenuStep::default();
         let incoming = self.metaserver.poll();
         for event in incoming {
-            match &event {
-                MetaserverSessionEvent::Wire(
-                    mandrake_net::metaserver::client::MetaserverEvent::LoggedIn { user_id, .. }
-                    | mandrake_net::metaserver::client::MetaserverEvent::RoomEntered {
-                        user_id, ..
-                    },
-                ) if *user_id != 0 => {
-                    self.metaserver_user_id = *user_id;
-                }
-                _ => {}
-            }
+            crate::metaserver::update_metaserver_user_id(&mut self.metaserver_user_id, &event);
             self.session.metaserver_event(event);
             combined.merge(self.pump_requests_with_game(game.as_deref_mut()));
         }
@@ -538,41 +524,53 @@ impl M3Menus {
     }
 
     pub fn drain_metaserver_requests(&mut self) {
+        use crate::metaserver::{
+            MetaserverDrainState, ShellMetaserverRequest, dispatch_common_metaserver_request,
+            resolve_metaserver_settings_for_disk_save,
+        };
         for _ in 0..8 {
             let requests = self.session.drain_metaserver_requests();
             if requests.is_empty() {
                 break;
             }
             for req in requests {
-                match req {
-                    MetaserverRequest::SwitchPlugin(_) => {}
-                    MetaserverRequest::SaveSettings(mut ms) => {
+                let special = dispatch_common_metaserver_request(
+                    MetaserverDrainState {
+                        conn: &mut self.metaserver,
+                        active_game_id: &mut self.active_metaserver_game_id,
+                        user_id: &mut self.metaserver_user_id,
+                        score_reported_for_match: &mut self.score_reported_for_match,
+                        recording_stream: None,
+                        log_prefix: "Myth III metaserver",
+                    },
+                    req,
+                );
+                match special {
+                    None | Some(ShellMetaserverRequest::SwitchPlugin(_)) => {}
+                    Some(ShellMetaserverRequest::SaveSettings(ms)) => {
                         self.metaserver_settings = ms.clone();
                         self.dialogs.set_metaserver_settings(Some(ms.clone()));
-                        if self.cli_metaserver_host.is_some()
-                            && ms.host_override == self.cli_metaserver_host
-                        {
-                            ms.host_override = self.disk_metaserver_host_override.clone();
-                        } else {
-                            self.disk_metaserver_host_override = ms.host_override.clone();
-                            self.cli_metaserver_host = None;
-                        }
+                        let to_save = resolve_metaserver_settings_for_disk_save(
+                            ms,
+                            &mut self.disk_metaserver_host_override,
+                            &mut self.cli_metaserver_host,
+                        );
                         if let Some(path) = &self.metaserver_settings_path {
                             let result = if crate::settings::user_net_profile_path().as_deref()
                                 == Some(path.as_path())
                             {
                                 crate::settings::save_user_m3_metaserver_settings(
-                                    &ms,
+                                    &to_save,
                                     Some(&self.game_dir),
                                 )
                             } else if crate::settings::is_net_profile_path(path) {
                                 crate::settings::save_m3_metaserver_settings_to_profile(
                                     path,
-                                    &ms,
+                                    &to_save,
                                     Some(&self.game_dir),
                                 )
                             } else {
-                                crate::settings::save_m3_metaserver_settings(path, &ms)
+                                crate::settings::save_m3_metaserver_settings(path, &to_save)
                             };
                             if let Err(err) = result {
                                 tracing::warn!(
@@ -581,75 +579,15 @@ impl M3Menus {
                             }
                         }
                     }
-                    MetaserverRequest::OpenUrl(url) => {
-                        if let Err(err) = crate::metaserver::open_url(&url) {
-                            tracing::warn!("Myth III metaserver: {err}");
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Some(ShellMetaserverRequest::ProxyConnect {
+                        host,
+                        port,
+                        allow_private,
+                    }) => {
+                        if !host.is_empty() && port != 0 {
+                            self.net.start_proxy_peer(host, port, allow_private);
                         }
-                    }
-                    MetaserverRequest::HostProxyConnect(proxy) => {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            let host = String::from_utf8_lossy(
-                                mandrake_net::player_data::until_nul(&proxy.host),
-                            )
-                            .trim()
-                            .to_owned();
-                            if !host.is_empty() && proxy.port != 0 {
-                                let allow_private = self.metaserver.allows_private_proxy_connect();
-                                self.net.start_proxy_peer(host, proxy.port, allow_private);
-                            }
-                        }
-                        #[cfg(target_arch = "wasm32")]
-                        let _ = proxy;
-                    }
-                    MetaserverRequest::ConfigureGameTransport { .. } => {}
-                    MetaserverRequest::SetRecordingStream(_)
-                    | MetaserverRequest::SendRecordingHeader(_)
-                    | MetaserverRequest::SendRecordingCommand(_)
-                    | MetaserverRequest::SendRecordingEnd { .. } => {}
-                    MetaserverRequest::SendStartGame {
-                        game_id,
-                        time_limit_secs,
-                    } => {
-                        if game_id != 0 {
-                            self.active_metaserver_game_id = game_id;
-                        }
-                        let _ = self
-                            .metaserver
-                            .send_request(MetaserverRequest::SendStartGame {
-                                game_id,
-                                time_limit_secs,
-                            });
-                    }
-                    MetaserverRequest::SendGamePlayerList {
-                        game_id,
-                        player_ids,
-                    } => {
-                        if game_id != 0 {
-                            self.active_metaserver_game_id = game_id;
-                        }
-                        let _ =
-                            self.metaserver
-                                .send_request(MetaserverRequest::SendGamePlayerList {
-                                    game_id,
-                                    player_ids,
-                                });
-                    }
-                    MetaserverRequest::SyncGameRemove => {
-                        self.active_metaserver_game_id = 0;
-                        self.score_reported_for_match = false;
-                        let _ = self
-                            .metaserver
-                            .send_request(MetaserverRequest::SyncGameRemove);
-                    }
-                    MetaserverRequest::Disconnect => {
-                        self.active_metaserver_game_id = 0;
-                        self.metaserver_user_id = 0;
-                        self.score_reported_for_match = false;
-                        let _ = self.metaserver.send_request(MetaserverRequest::Disconnect);
-                    }
-                    other => {
-                        let _ = self.metaserver.send_request(other);
                     }
                 }
             }
@@ -680,30 +618,33 @@ impl M3Menus {
         sim: &mandrake_m3_sim::M3Sim,
         net: &crate::m3::net::M3NetWindow,
     ) {
-        if self.score_reported_for_match {
-            return;
-        }
-        if self.session.active_game_is_metaserver() && net.play.is_host() {
-            self.score_reported_for_match = true;
-            let dropped = net.play.dropped_slots();
-            let score = crate::m3::metaserver::m3_game_score_from_sim(
-                self.active_metaserver_game_id,
-                self.metaserver_user_id,
-                sim,
-                &net.play.header,
-                &net.play.lobby_players,
-                &dropped,
-            );
-            self.session
-                .metaserver_event(MetaserverSessionEvent::GameScoringReport(Box::new(score)));
+        let game_id = self.active_metaserver_game_id;
+        let user_id = self.metaserver_user_id;
+        if crate::metaserver::report_metaserver_score_once(
+            &mut self.session,
+            &mut self.score_reported_for_match,
+            net.play.is_host(),
+            || {
+                let dropped = net.play.dropped_slots();
+                crate::m3::metaserver::m3_game_score_from_sim(
+                    game_id,
+                    user_id,
+                    sim,
+                    &net.play.header,
+                    &net.play.lobby_players,
+                    &dropped,
+                )
+            },
+        ) {
             self.drain_metaserver_requests();
         }
     }
 
     pub fn metaserver_action(&mut self, action: MetaserverAction) -> M3MenuStep {
-        if matches!(&action, MetaserverAction::SetHostOverride(_)) {
-            self.cli_metaserver_host = None;
-        }
+        crate::metaserver::note_metaserver_action_for_cli_override(
+            &action,
+            &mut self.cli_metaserver_host,
+        );
         self.session.metaserver_action(action);
         let step = self.pump_requests();
         self.drain_metaserver_requests();
@@ -1272,9 +1213,10 @@ impl M3Menus {
             }
         }
         for action in out.metaserver_actions {
-            if matches!(&action, MetaserverAction::SetHostOverride(_)) {
-                self.cli_metaserver_host = None;
-            }
+            crate::metaserver::note_metaserver_action_for_cli_override(
+                &action,
+                &mut self.cli_metaserver_host,
+            );
             self.session.metaserver_action(action);
             let step = self.pump_requests_with_game(game.as_deref_mut());
             self.drain_metaserver_requests();

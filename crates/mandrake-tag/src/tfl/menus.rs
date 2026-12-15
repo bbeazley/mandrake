@@ -132,9 +132,10 @@ pub struct TflStringList {
 impl TflStringList {
     pub fn from_tag(id: FourCC, version: u16, d: &[u8]) -> Result<Self, M2Error> {
         expect_max_version("stli", id, version, TFL_STRING_VERSION)?;
+        let end = d.iter().position(|&b| b == 0).unwrap_or(d.len());
         Ok(Self {
-            strings: d
-                .split(|&b| b == 0 || b == b'\n' || b == b'\r')
+            strings: d[..end]
+                .split(|&b| b == b'\n' || b == b'\r')
                 .filter(|s| !s.is_empty())
                 .map(<[u8]>::to_vec)
                 .collect(),
@@ -328,8 +329,15 @@ mod tests {
         assert_eq!(s.len(), 3);
         assert_eq!(s.get(1), b"Simple");
         assert_eq!(s.get(9), b"");
-        let v0 = TflStringList::from_tag(fc(b"zs00"), 0, b"~ Credits ~\0").unwrap();
+        let v0 =
+            TflStringList::from_tag(fc(b"zs00"), 0, b"~ Credits ~\0trailing\rignored").unwrap();
+        assert_eq!(v0.len(), 1);
         assert_eq!(v0.get(0), b"~ Credits ~");
+        let spaced = TflStringList::from_tag(fc(b"inms"), 1, b"first\r \rthird\0after").unwrap();
+        assert_eq!(
+            spaced.strings,
+            [b"first".to_vec(), b" ".to_vec(), b"third".to_vec()]
+        );
         assert!(TflStringList::from_tag(fc(b"indl"), 2, b"x").is_err());
         assert_eq!(
             tfl_ditl(b"OK\r\rCancel\r"),

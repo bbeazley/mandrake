@@ -2,21 +2,22 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use mandrake_common::FourCC;
+use mandrake_net::metaserver::client::MetaserverEvent;
 use mandrake_net::metaserver::wire::{DEFAULT_LOGIN_PORT, GamePlayerTeams, GameScorePacket};
 use mandrake_rec::writer::NewGameData;
-use mandrake_session::Text;
 use mandrake_session::metaserver::{
     DEFAULT_METASERVER_HOST, DEFAULT_SERVER_LABEL, MetaserverConfig, MetaserverPlugin,
-    MetaserverSettings, parse_host_port,
-};
-use mandrake_session::metaserver_scoring::{
-    GameScoreSnapshot, ScorePlayerSnapshot, ScoreTeamRankingSnapshot, build_game_player_teams,
-    build_game_score_packet,
+    MetaserverRequest, MetaserverSessionEvent, MetaserverSettings, parse_host_port,
 };
 pub use mandrake_session::metaserver_scoring::{
     MetaserverRecordingStream, RECORDING_COMMAND_CHUNK_SIZE, RECORDING_HEADER_CHUNK_SIZE,
     player_records_from_new_game,
 };
+use mandrake_session::metaserver_scoring::{
+    Myth2RawPlayer, Myth2RawPlayerRanking, Myth2RawTeam, Myth2RawTeamRanking, Myth2ScoreInput,
+    build_myth2_game_player_teams, build_myth2_game_score_packet,
+};
+use mandrake_session::{MetaserverAction, Session, Text};
 use mandrake_sim::Simulation;
 use mandrake_tag::TagLookup;
 use mandrake_tag::tag_files::{dialog_tag_files_with_metaserver, metaserver_plugins};
@@ -407,34 +408,28 @@ pub fn open_url(raw: &Text) -> Result<(), String> {
     }
 }
 
+fn myth2_raw_players_from_sim(sim: &Simulation) -> Vec<Myth2RawPlayer> {
+    sim.engine
+        .players
+        .players
+        .iter()
+        .map(|pl| Myth2RawPlayer {
+            id: pl.id,
+            team: pl.team,
+            active_team: pl.field_0b,
+            observer_flag: pl.field_09,
+            flags: pl.flags,
+        })
+        .collect()
+}
+
 pub fn metaserver_game_player_teams_from_sim(
     game_id: u32,
     sim: &Simulation,
     game: Option<&NewGameData>,
 ) -> GamePlayerTeams {
-    let players: Vec<ScorePlayerSnapshot> = sim
-        .engine
-        .players
-        .players
-        .iter()
-        .enumerate()
-        .map(|(idx, pl)| {
-            let team_index = if pl.field_0b >= 0 {
-                i16::from(pl.field_0b)
-            } else {
-                i16::from(pl.team)
-            };
-            ScorePlayerSnapshot {
-                sim_index: idx,
-                net_id: pl.id,
-                team_index,
-                is_observer: pl.field_09 != 0,
-                dropped: pl.flags & 4 != 0,
-                ..ScorePlayerSnapshot::default()
-            }
-        })
-        .collect();
-    build_game_player_teams(game_id, &players, game)
+    let players = myth2_raw_players_from_sim(sim);
+    build_myth2_game_player_teams(game_id, &players, game)
 }
 
 pub fn metaserver_game_score_from_sim(
@@ -443,66 +438,266 @@ pub fn metaserver_game_score_from_sim(
     game: Option<&NewGameData>,
     host_user_id: u32,
 ) -> GameScorePacket {
-    let mut snapshot = GameScoreSnapshot {
-        game_type: sim.engine.game_type,
-        coop_lost: sim.engine.game_options & mandrake_common::game_options::COOPERATIVE != 0
-            && sim.engine.game.end_code != 1,
-        elapsed_time: sim.current_tick as i32,
-        has_statistics: false,
-        team_rankings: Vec::new(),
-        players: Vec::new(),
-    };
-    if let Some(view) = sim.statistics() {
-        snapshot.has_statistics = true;
-        snapshot.team_rankings = view
-            .statistics
-            .team_rankings
-            .iter()
-            .map(|tr| {
-                let team = usize::try_from(tr.team)
-                    .ok()
-                    .and_then(|team_idx| view.players.teams.get(team_idx));
-                ScoreTeamRankingSnapshot {
+    let players = myth2_raw_players_from_sim(sim);
+    let view = sim.statistics();
+    let (rebuilds, teams, team_rankings, player_rankings) = match view.as_ref() {
+        Some(v) => (
+            v.statistics.rebuilds,
+            v.players
+                .teams
+                .iter()
+                .map(|t| Myth2RawTeam {
+                    flags: t.flags,
+                    players: t.players,
+                    captain_player: t.player,
+                })
+                .collect::<Vec<_>>(),
+            v.statistics
+                .team_rankings
+                .iter()
+                .map(|tr| Myth2RawTeamRanking {
                     team: tr.team,
                     rank: tr.rank,
-                    eliminated: team.is_some_and(|t| t.flags & 1 != 0),
-                    captain: team.and_then(|t| usize::try_from(t.player).ok()),
-                }
-            })
-            .collect();
-        snapshot.players = view
-            .players
-            .players
-            .iter()
-            .enumerate()
-            .map(|(idx, pl)| {
-                let ranking = view
-                    .statistics
-                    .player_rankings
-                    .iter()
-                    .find(|r| r.player == idx as i16)
-                    .copied()
-                    .unwrap_or_default();
-                let team_index = if pl.field_0b >= 0 {
-                    i16::from(pl.field_0b)
-                } else {
-                    i16::from(pl.team)
-                };
-                ScorePlayerSnapshot {
-                    sim_index: idx,
-                    net_id: pl.id,
-                    team_index,
-                    is_observer: pl.field_09 != 0,
-                    dropped: pl.flags & 4 != 0,
-                    units_killed: ranking.kills,
-                    units_lost: ranking.losses,
-                    damage_given: ranking.damage_dealt,
-                    damage_taken: ranking.damage_taken,
-                }
-            })
-            .collect();
+                })
+                .collect::<Vec<_>>(),
+            v.statistics
+                .player_rankings
+                .iter()
+                .map(|pr| Myth2RawPlayerRanking {
+                    player: pr.player,
+                    kills: pr.kills,
+                    losses: pr.losses,
+                    damage_dealt: pr.damage_dealt,
+                    damage_taken: pr.damage_taken,
+                })
+                .collect::<Vec<_>>(),
+        ),
+        None => (0, Vec::new(), Vec::new(), Vec::new()),
+    };
+    let input = Myth2ScoreInput {
+        game_type: sim.engine.game_type,
+        game_options: sim.engine.game_options,
+        end_code: sim.engine.game.end_code,
+        current_tick: sim.current_tick,
+        has_statistics: view.is_some(),
+        statistics_rebuilds: rebuilds,
+        players: &players,
+        teams: &teams,
+        team_rankings: &team_rankings,
+        player_rankings: &player_rankings,
+    };
+    build_myth2_game_score_packet(game_id, &input, game, host_user_id)
+}
+
+pub fn normalize_cli_host_override(cli_host: Option<&str>) -> Option<String> {
+    cli_host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+pub fn note_metaserver_action_for_cli_override(
+    action: &MetaserverAction,
+    cli_host_override: &mut Option<String>,
+) {
+    if matches!(action, MetaserverAction::SetHostOverride(_)) {
+        *cli_host_override = None;
     }
-    build_game_score_packet(game_id, &snapshot, game, host_user_id)
+}
+
+pub fn resolve_metaserver_settings_for_disk_save(
+    mut ms: MetaserverSettings,
+    disk_host_override: &mut Option<String>,
+    cli_host_override: &mut Option<String>,
+) -> MetaserverSettings {
+    if cli_host_override.is_some() && ms.host_override == *cli_host_override {
+        ms.host_override = disk_host_override.clone();
+    } else {
+        *disk_host_override = ms.host_override.clone();
+        *cli_host_override = None;
+    }
+    ms
+}
+
+pub fn update_metaserver_user_id(user_id_slot: &mut u32, event: &MetaserverSessionEvent) {
+    if let MetaserverSessionEvent::Wire(
+        MetaserverEvent::LoggedIn { user_id, .. } | MetaserverEvent::RoomEntered { user_id, .. },
+    ) = event
+        && *user_id != 0
+    {
+        *user_id_slot = *user_id;
+    }
+}
+
+pub fn report_metaserver_score_once(
+    session: &mut Session,
+    score_reported_for_match: &mut bool,
+    is_host: bool,
+    build_score: impl FnOnce() -> GameScorePacket,
+) -> bool {
+    if *score_reported_for_match || !is_host || !session.active_game_is_metaserver() {
+        return false;
+    }
+    *score_reported_for_match = true;
+    session.metaserver_event(MetaserverSessionEvent::GameScoringReport(Box::new(
+        build_score(),
+    )));
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn report_myth2_metaserver_map_over(
+    session: &mut Session,
+    score_reported_for_match: &mut bool,
+    recording_stream: &mut MetaserverRecordingStream,
+    is_host: bool,
+    game_id: u32,
+    user_id: u32,
+    sim: &Simulation,
+    game: Option<&NewGameData>,
+) -> bool {
+    if !report_metaserver_score_once(session, score_reported_for_match, is_host, || {
+        metaserver_game_score_from_sim(game_id, sim, game, user_id)
+    }) {
+        return false;
+    }
+    if recording_stream.is_active() {
+        let cmds = sim.recorded_commands.as_deref().unwrap_or_default();
+        let (final_chunks, ended_tick) = recording_stream.finish(cmds, sim.current_tick);
+        for chunk in final_chunks {
+            session.metaserver_event(MetaserverSessionEvent::RecordingCommandChunk(chunk));
+        }
+        if let Some(final_tick) = ended_tick {
+            session.metaserver_event(MetaserverSessionEvent::RecordingEnded { final_tick });
+        }
+    }
+    true
+}
+
+pub enum ShellMetaserverRequest {
+    SwitchPlugin(Option<String>),
+    SaveSettings(MetaserverSettings),
+    #[cfg(not(target_arch = "wasm32"))]
+    ProxyConnect {
+        host: String,
+        port: u16,
+        allow_private: bool,
+    },
+}
+
+pub struct MetaserverDrainState<'a> {
+    pub conn: &'a mut MetaserverConnection,
+    pub active_game_id: &'a mut u32,
+    pub user_id: &'a mut u32,
+    pub score_reported_for_match: &'a mut bool,
+    pub recording_stream: Option<&'a mut MetaserverRecordingStream>,
+    pub log_prefix: &'static str,
+}
+
+pub fn dispatch_common_metaserver_request(
+    state: MetaserverDrainState<'_>,
+    req: MetaserverRequest,
+) -> Option<ShellMetaserverRequest> {
+    match req {
+        MetaserverRequest::SwitchPlugin(chosen) => {
+            Some(ShellMetaserverRequest::SwitchPlugin(chosen))
+        }
+        MetaserverRequest::SaveSettings(ms) => Some(ShellMetaserverRequest::SaveSettings(ms)),
+        MetaserverRequest::OpenUrl(url) => {
+            if let Err(err) = open_url(&url) {
+                tracing::warn!("{}: {err}", state.log_prefix);
+            }
+            None
+        }
+        MetaserverRequest::HostProxyConnect(proxy) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let host =
+                    String::from_utf8_lossy(mandrake_net::player_data::until_nul(&proxy.host))
+                        .trim()
+                        .to_owned();
+                Some(ShellMetaserverRequest::ProxyConnect {
+                    host,
+                    port: proxy.port,
+                    allow_private: state.conn.allows_private_proxy_connect(),
+                })
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = proxy;
+                None
+            }
+        }
+        MetaserverRequest::ConfigureGameTransport { .. } => None,
+        MetaserverRequest::SetRecordingStream(enabled) => {
+            if let Some(stream) = state.recording_stream {
+                stream.set_active(enabled);
+                let _ = state
+                    .conn
+                    .send_request(MetaserverRequest::SetRecordingStream(enabled));
+            }
+            None
+        }
+        req @ (MetaserverRequest::SendRecordingHeader(_)
+        | MetaserverRequest::SendRecordingCommand(_)
+        | MetaserverRequest::SendRecordingEnd { .. }) => {
+            if state.recording_stream.is_some() {
+                let _ = state.conn.send_request(req);
+            }
+            None
+        }
+        MetaserverRequest::SendStartGame {
+            game_id,
+            time_limit_secs,
+        } => {
+            if game_id != 0 {
+                *state.active_game_id = game_id;
+            }
+            let _ = state.conn.send_request(MetaserverRequest::SendStartGame {
+                game_id,
+                time_limit_secs,
+            });
+            None
+        }
+        MetaserverRequest::SendGamePlayerList {
+            game_id,
+            player_ids,
+        } => {
+            if game_id != 0 {
+                *state.active_game_id = game_id;
+            }
+            let _ = state
+                .conn
+                .send_request(MetaserverRequest::SendGamePlayerList {
+                    game_id,
+                    player_ids,
+                });
+            None
+        }
+        MetaserverRequest::SyncGameRemove => {
+            *state.active_game_id = 0;
+            *state.score_reported_for_match = false;
+            if let Some(stream) = state.recording_stream {
+                stream.set_active(false);
+            }
+            let _ = state.conn.send_request(MetaserverRequest::SyncGameRemove);
+            None
+        }
+        MetaserverRequest::Disconnect => {
+            *state.active_game_id = 0;
+            *state.user_id = 0;
+            *state.score_reported_for_match = false;
+            if let Some(stream) = state.recording_stream {
+                stream.set_active(false);
+            }
+            let _ = state.conn.send_request(MetaserverRequest::Disconnect);
+            None
+        }
+        other => {
+            let _ = state.conn.send_request(other);
+            None
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2303,5 +2498,51 @@ mod tests {
             web_direct_server_for_room(Some("play.example.com"), "/myth2-ws", None),
             None
         );
+    }
+
+    #[test]
+    fn cli_host_override_preserves_disk_override_until_user_edits_host() {
+        assert_eq!(normalize_cli_host_override(Some("   ")), None);
+        assert_eq!(
+            normalize_cli_host_override(Some(" 127.0.0.1:6400 ")).as_deref(),
+            Some("127.0.0.1:6400")
+        );
+
+        let mut disk = Some("saved.example:6321".to_owned());
+        let mut cli = normalize_cli_host_override(Some("127.0.0.1:6400"));
+
+        let saved_with_cli = resolve_metaserver_settings_for_disk_save(
+            MetaserverSettings {
+                host_override: Some("127.0.0.1:6400".to_owned()),
+                ..MetaserverSettings::default()
+            },
+            &mut disk,
+            &mut cli,
+        );
+        assert_eq!(
+            saved_with_cli.host_override.as_deref(),
+            Some("saved.example:6321")
+        );
+        assert_eq!(cli.as_deref(), Some("127.0.0.1:6400"));
+
+        note_metaserver_action_for_cli_override(
+            &MetaserverAction::SetHostOverride(Some("custom.example:6322".to_owned())),
+            &mut cli,
+        );
+        assert!(cli.is_none());
+
+        let saved_after_edit = resolve_metaserver_settings_for_disk_save(
+            MetaserverSettings {
+                host_override: Some("custom.example:6322".to_owned()),
+                ..MetaserverSettings::default()
+            },
+            &mut disk,
+            &mut cli,
+        );
+        assert_eq!(
+            saved_after_edit.host_override.as_deref(),
+            Some("custom.example:6322")
+        );
+        assert_eq!(disk.as_deref(), Some("custom.example:6322"));
     }
 }

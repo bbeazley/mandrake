@@ -294,10 +294,14 @@ impl List {
     }
 
     pub fn set_flag(&mut self, flag: u16, on: bool) {
+        let prev = self.flags;
         if on {
             self.flags |= flag;
         } else {
             self.flags &= !flag;
+        }
+        if (prev ^ self.flags) & lf::ROW_STYLE != 0 {
+            self.recompute_row_heights();
         }
     }
 
@@ -592,6 +596,9 @@ impl List {
     }
 
     fn string_row_height(&self, text: &[u8]) -> i32 {
+        if self.flags & lf::ROW_STYLE == 0 {
+            return self.line_height;
+        }
         let Some(family) = &self.family else {
             return self.line_height;
         };
@@ -1457,15 +1464,17 @@ mod tests {
         let ascent = line_height - 2;
         let descent: i16 = 2;
         let mut data = Vec::new();
-        for v in [i16::from(b'A'), 8, 4, 4, 0, 4, 0, 0] {
-            data.extend_from_slice(&v.to_be_bytes());
+        for ch in *b" A" {
+            for v in [i16::from(ch), 8, 4, 4, 0, 4, 0, 0] {
+                data.extend_from_slice(&v.to_be_bytes());
+            }
+            data.extend(std::iter::repeat_n(0u8, 16));
         }
-        data.extend(std::iter::repeat_n(0u8, 16));
         let mut header = vec![0u8; 64];
         header[4..6].copy_from_slice(&ascent.to_be_bytes());
         header[6..8].copy_from_slice(&descent.to_be_bytes());
         header[8..10].copy_from_slice(&0i16.to_be_bytes());
-        header[0x0c..0x10].copy_from_slice(&1i32.to_be_bytes());
+        header[0x0c..0x10].copy_from_slice(&2i32.to_be_bytes());
         header[0x10..0x14].copy_from_slice(&64u32.to_be_bytes());
         header[0x14..0x18].copy_from_slice(&(data.len() as u32).to_be_bytes());
         header.extend_from_slice(&data);
@@ -1544,5 +1553,26 @@ mod tests {
         let mut chat = make_list(b"chat", Rect::new(0, 0, 300, 400));
         chat.set_font(Some(make_family(24)));
         assert_eq!(chat.line_height(), 26);
+    }
+
+    #[test]
+    fn string_rows_stay_single_line_unless_row_style_is_enabled() {
+        let mut strings = make_list(b"slst", Rect::new(0, 0, 200, 80));
+        strings.set_font(Some(make_family(30)));
+        assert_eq!(strings.line_height(), 30);
+
+        strings.add_row(b"AAAA AAAA AAAA AAAA", 10, true);
+        strings.add_row(b"AAAA AAAA AAAA AAAA", 20, true);
+        assert_eq!(strings.rows[0].height, 30);
+        assert_eq!(strings.rows[1].top, 30);
+        assert_eq!(strings.rows[1].height, 30);
+
+        strings.set_flag(lf::ROW_STYLE, true);
+        assert!(strings.rows[0].height > 30);
+        assert_eq!(strings.rows[1].top, strings.rows[0].height);
+
+        strings.set_flag(lf::ROW_STYLE, false);
+        assert_eq!(strings.rows[0].height, 30);
+        assert_eq!(strings.rows[1].top, 30);
     }
 }

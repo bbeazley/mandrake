@@ -515,11 +515,31 @@ impl Myth2Scene {
         let tick = self.app.as_ref().map(|app| app.sim.current_tick);
         let shift = host.modifiers.shift_key();
         let ctrl = host.modifiers.control_key();
-        let Some(menu) = self.menu.as_mut() else {
-            return;
+        let requests = {
+            let Self {
+                menu,
+                app,
+                recording_stream,
+                active_metaserver_game_id,
+                metaserver_user_id,
+                ..
+            } = self;
+            let Some(menu) = menu.as_mut() else {
+                return;
+            };
+            let size = logical.filter(|_| menu.over_the_game()).unwrap_or(window);
+            let game_id = *active_metaserver_game_id;
+            let user_id = *metaserver_user_id;
+            menu.step_with_quit_hook(size, shift, ctrl, tick, |menu| {
+                Self::queue_metaserver_map_over_events(
+                    menu,
+                    app.as_ref(),
+                    recording_stream,
+                    game_id,
+                    user_id,
+                );
+            })
         };
-        let size = logical.filter(|_| menu.over_the_game()).unwrap_or(window);
-        let requests = menu.step(size, shift, ctrl, tick);
         self.perform(host, requests, event_loop);
         self.net_step(host, event_loop);
         if host.window().is_none() {
@@ -710,6 +730,9 @@ impl Myth2Scene {
         for request in requests {
             match request {
                 Request::LoadGame(game) => {
+                    if let Some(menu) = self.menu.as_mut() {
+                        menu.score_reported_for_match = false;
+                    }
                     if game.reset_rankings {
                         host.args.carried_rankings.clear();
                         host.args.carried_initializers.clear();

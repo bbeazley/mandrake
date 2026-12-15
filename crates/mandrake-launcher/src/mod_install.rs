@@ -383,7 +383,6 @@ fn inspect_single_file(
             file_size,
             dirs,
             seen_targets,
-            false,
         )
     {
         return Ok(Some(item));
@@ -404,7 +403,6 @@ fn inspect_single_file(
             file_size,
             dirs,
             seen_targets,
-            true,
         ));
     };
 
@@ -610,25 +608,14 @@ fn inspect_tfl_gor_file(
     file_size: u64,
     dirs: GameInstallDirs<'_>,
     seen_targets: &mut HashSet<(Game, String)>,
-    require_external_plugin: bool,
 ) -> Option<StagedInstallItem> {
     let Ok(Some((gor_header, file_len))) = read_gor_header(file) else {
         return None;
     };
-    if require_external_plugin && !gor_header.is_valid_external_plugin(file_len) {
-        return None;
-    }
-    let Ok(Some((gor_header, tags))) = read_gor_directory(file) else {
-        return None;
-    };
-    if !gor_header.holds_its_data(&tags) {
-        return None;
-    }
-
     let display_name = if gor_header.name.is_empty() {
         file_name.to_owned()
     } else {
-        gor_header.name
+        gor_header.name.clone()
     };
 
     if is_tfl_stock_gor(file_name) {
@@ -648,6 +635,16 @@ fn inspect_tfl_gor_file(
             )),
             selected: false,
         });
+    }
+
+    if !gor_header.is_valid_external_plugin(file_len) {
+        return None;
+    }
+    let Ok(Some((gor_header, tags))) = read_gor_directory(file) else {
+        return None;
+    };
+    if !gor_header.holds_its_data(&tags) {
+        return None;
     }
 
     let target_dir = dirs.tfl.map(resolve_tfl_plugins_dir);
@@ -1635,5 +1632,64 @@ mod tests {
         );
         assert!(!tfl_dir.join("tags").exists());
         assert!(!tfl_dir.join("Tags").join("TAGS.GOR").exists());
+    }
+
+    #[test]
+    fn tfl_gor_staging_blocks_empty_stock_archive_and_rejects_invalid_external_plugins() {
+        let tmp = TempDir::new("tfl-invalid-gor");
+        let tfl_dir = tmp.0.join("tfl");
+        fs::create_dir_all(tfl_dir.join("tags")).unwrap();
+        let src_dir = tmp.0.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let build_empty_gor = |name: &str| {
+            let mut out = vec![0u8; GorHeader::DATA_START as usize];
+            out[0..2].copy_from_slice(&1u16.to_be_bytes());
+            out[2..4].copy_from_slice(&1u16.to_be_bytes());
+            let bytes = name.as_bytes();
+            let copy_len = bytes.len().min(31);
+            out[4..4 + copy_len].copy_from_slice(&bytes[..copy_len]);
+            out[0x28..0x2c].copy_from_slice(&GorHeader::DATA_START.to_be_bytes());
+            out[0x2c..0x2e].copy_from_slice(&0u16.to_be_bytes());
+            out[0x2e..0x30].copy_from_slice(&64u16.to_be_bytes());
+            out
+        };
+
+        let private_stock = src_dir.join("PRIVATE.GOR");
+        fs::write(&private_stock, build_empty_gor("private.gor")).unwrap();
+
+        let empty_non_stock = src_dir.join("empty_mod.gor");
+        fs::write(&empty_non_stock, build_empty_gor("empty_mod")).unwrap();
+
+        let mut bad_type_bytes = build_gor_bytes("bad_type");
+        bad_type_bytes[0..2].copy_from_slice(&2u16.to_be_bytes());
+        let bad_type = src_dir.join("bad_type.gor");
+        fs::write(&bad_type, bad_type_bytes).unwrap();
+
+        let mut trailing_bytes = build_gor_bytes("trailing");
+        trailing_bytes.push(0x99);
+        let trailing = src_dir.join("trailing.gor");
+        fs::write(&trailing, trailing_bytes).unwrap();
+
+        let dirs = GameInstallDirs {
+            myth2: None,
+            tfl: Some(&tfl_dir),
+            myth3: None,
+            mandrake_config: None,
+        };
+        let modal = InstallPreviewModal::inspect_sources(
+            &[private_stock, empty_non_stock, bad_type, trailing],
+            Game::Tfl,
+            dirs,
+        );
+        assert_eq!(modal.items.len(), 1);
+        assert_eq!(modal.items[0].file_name, "PRIVATE.GOR");
+        assert_eq!(modal.items[0].kind, ModInstallKind::ProtectedPatch);
+        assert!(matches!(
+            modal.items[0].status,
+            InstallItemStatus::Blocked(_)
+        ));
+        assert!(!modal.items[0].selected);
+        assert_eq!(modal.errors.len(), 3);
     }
 }

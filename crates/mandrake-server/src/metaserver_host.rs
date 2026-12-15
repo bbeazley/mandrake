@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,30 +9,30 @@ use std::time::{Duration, Instant};
 use mandrake_m3_sim::scoring::{M3PlayerRuntime, M3TeamRuntime, M3TeamScoreSnapshot};
 use mandrake_m3_sim::{M3GameOutcomeKind, M3Sim, TeamCombatStats};
 use mandrake_net::endpoint::Endpoint;
-use mandrake_net::game_description::{
-    FLAG_CLOSED, FLAG_IN_PROGRESS, GAME_NAME_MAX, GameDescription,
-};
+use mandrake_net::game_description::GameDescription;
 use mandrake_net::game_kind::GameKind;
 pub use mandrake_net::is_private_or_special_ip;
 use mandrake_net::metaserver::client::{
     ClientPhase, LoginConfig, MetaserverClient, MetaserverEvent,
 };
 use mandrake_net::metaserver::wire::{
-    GameListEntry, GamePlayerTeamEntry, GamePlayerTeams, GameScorePacket, GameScorePlayer,
-    HostProxyConnect, MetaserverGameBlob, MetaserverPlayerData, TeamResult, message_code,
-    player_mode, verb,
+    GameListEntry, GamePlayerTeams, GameScorePacket, HostProxyConnect, MetaserverGameBlob,
+    MetaserverPlayerData, message_code, player_mode, verb,
 };
-use mandrake_net::player_data::{
-    APPEARANCE_SIZE, Appearance, M3_PLAYER_VERSION, PlayerData, until_nul,
-};
+use mandrake_net::player_data::{APPEARANCE_SIZE, Appearance, PlayerData, until_nul};
 use mandrake_net::transport::{CONNECT_TIMEOUT, Connection};
 use mandrake_rec::CommandPacket;
 use mandrake_rec::header::MonsterInitializer;
 use mandrake_rec::m3::{M3PlayerInfo, M3RecordingHeader};
 use mandrake_rec::writer::NewGameData;
+use mandrake_session::metaserver::{
+    build_hosted_game_blob as session_build_hosted_game_blob, normalized_wire_game_name,
+};
 use mandrake_session::metaserver_scoring::{
-    GameScoreSnapshot, ScorePlayerSnapshot, ScoreTeamRankingSnapshot, build_game_player_teams,
-    build_game_score_packet, resolve_player_metaserver_id, score_metaserver_id,
+    M3GameScoreInput, M3ScorePlayerSnapshot, M3ScoreTeamRankingSnapshot, M3ScoreTeamSnapshot,
+    M3TeamCombatSnapshot, Myth2RawPlayer, Myth2RawPlayerRanking, Myth2RawTeam, Myth2RawTeamRanking,
+    Myth2ScoreInput, build_m3_game_player_teams, build_m3_game_score_packet,
+    build_myth2_game_player_teams, build_myth2_game_score_packet,
 };
 pub use mandrake_session::metaserver_scoring::{
     MetaserverRecordingStream, RECORDING_COMMAND_CHUNK_SIZE, RECORDING_HEADER_CHUNK_SIZE,
@@ -78,19 +78,22 @@ pub fn build_hosted_game_blob_for_kind(
     in_progress: bool,
     game_kind: GameKind,
 ) -> MetaserverGameBlob {
-    let mut blob =
-        MetaserverGameBlob::from_game_description_for_kind(description, room_id, game_kind);
-    if locked {
-        blob.flags |= FLAG_CLOSED;
-    } else {
-        blob.flags &= !FLAG_CLOSED;
-    }
-    if in_progress {
-        blob.flags |= FLAG_IN_PROGRESS;
-    } else {
-        blob.flags &= !FLAG_IN_PROGRESS;
-    }
-    blob
+    session_build_hosted_game_blob(description, room_id, game_kind, locked, in_progress)
+}
+
+fn myth2_raw_players_from_sim(sim: &Simulation) -> Vec<Myth2RawPlayer> {
+    sim.engine
+        .players
+        .players
+        .iter()
+        .map(|pl| Myth2RawPlayer {
+            id: pl.id,
+            team: pl.team,
+            active_team: pl.field_0b,
+            observer_flag: pl.field_09,
+            flags: pl.flags,
+        })
+        .collect()
 }
 
 pub fn game_player_teams_from_sim(
@@ -98,29 +101,8 @@ pub fn game_player_teams_from_sim(
     sim: &Simulation,
     game: Option<&NewGameData>,
 ) -> GamePlayerTeams {
-    let players: Vec<ScorePlayerSnapshot> = sim
-        .engine
-        .players
-        .players
-        .iter()
-        .enumerate()
-        .map(|(idx, pl)| {
-            let team_index = if pl.field_0b >= 0 {
-                i16::from(pl.field_0b)
-            } else {
-                i16::from(pl.team)
-            };
-            ScorePlayerSnapshot {
-                sim_index: idx,
-                net_id: pl.id,
-                team_index,
-                is_observer: pl.field_09 != 0,
-                dropped: pl.flags & 4 != 0,
-                ..ScorePlayerSnapshot::default()
-            }
-        })
-        .collect();
-    build_game_player_teams(game_id, &players, game)
+    let players = myth2_raw_players_from_sim(sim);
+    build_myth2_game_player_teams(game_id, &players, game)
 }
 
 pub fn game_score_from_sim(
@@ -129,106 +111,69 @@ pub fn game_score_from_sim(
     game: Option<&NewGameData>,
     host_user_id: u32,
 ) -> GameScorePacket {
-    let mut snapshot = GameScoreSnapshot {
-        game_type: sim.engine.game_type,
-        coop_lost: sim.engine.game_options & mandrake_common::game_options::COOPERATIVE != 0
-            && sim.engine.game.end_code != 1,
-        elapsed_time: sim.current_tick as i32,
-        has_statistics: false,
-        team_rankings: Vec::new(),
-        players: Vec::new(),
-    };
-    if let Some(view) = sim.statistics() {
-        snapshot.has_statistics = true;
-        snapshot.team_rankings = view
-            .statistics
-            .team_rankings
-            .iter()
-            .map(|tr| {
-                let team = usize::try_from(tr.team)
-                    .ok()
-                    .and_then(|team_idx| view.players.teams.get(team_idx));
-                ScoreTeamRankingSnapshot {
+    let players = myth2_raw_players_from_sim(sim);
+    let view = sim.statistics();
+    let (rebuilds, teams, team_rankings, player_rankings) = match view.as_ref() {
+        Some(v) => (
+            v.statistics.rebuilds,
+            v.players
+                .teams
+                .iter()
+                .map(|t| Myth2RawTeam {
+                    flags: t.flags,
+                    players: t.players,
+                    captain_player: t.player,
+                })
+                .collect::<Vec<_>>(),
+            v.statistics
+                .team_rankings
+                .iter()
+                .map(|tr| Myth2RawTeamRanking {
                     team: tr.team,
                     rank: tr.rank,
-                    eliminated: team.is_some_and(|t| t.flags & 1 != 0),
-                    captain: team.and_then(|t| usize::try_from(t.player).ok()),
-                }
-            })
-            .collect();
-        snapshot.players = view
-            .players
-            .players
-            .iter()
-            .enumerate()
-            .map(|(idx, pl)| {
-                let ranking = view
-                    .statistics
-                    .player_rankings
-                    .iter()
-                    .find(|r| r.player == idx as i16)
-                    .copied()
-                    .unwrap_or_default();
-                let team_index = if pl.field_0b >= 0 {
-                    i16::from(pl.field_0b)
-                } else {
-                    i16::from(pl.team)
-                };
-                ScorePlayerSnapshot {
-                    sim_index: idx,
-                    net_id: pl.id,
-                    team_index,
-                    is_observer: pl.field_09 != 0,
-                    dropped: pl.flags & 4 != 0,
-                    units_killed: ranking.kills,
-                    units_lost: ranking.losses,
-                    damage_given: ranking.damage_dealt,
-                    damage_taken: ranking.damage_taken,
-                }
-            })
-            .collect();
-    }
-    build_game_score_packet(game_id, &snapshot, game, host_user_id)
+                })
+                .collect::<Vec<_>>(),
+            v.statistics
+                .player_rankings
+                .iter()
+                .map(|pr| Myth2RawPlayerRanking {
+                    player: pr.player,
+                    kills: pr.kills,
+                    losses: pr.losses,
+                    damage_dealt: pr.damage_dealt,
+                    damage_taken: pr.damage_taken,
+                })
+                .collect::<Vec<_>>(),
+        ),
+        None => (0, Vec::new(), Vec::new(), Vec::new()),
+    };
+    let input = Myth2ScoreInput {
+        game_type: sim.engine.game_type,
+        game_options: sim.engine.game_options,
+        end_code: sim.engine.game.end_code,
+        current_tick: sim.current_tick,
+        has_statistics: view.is_some(),
+        statistics_rebuilds: rebuilds,
+        players: &players,
+        teams: &teams,
+        team_rankings: &team_rankings,
+        player_rankings: &player_rankings,
+    };
+    build_myth2_game_score_packet(game_id, &input, game, host_user_id)
 }
 
-struct M3ScorePlayer {
-    slot: usize,
-    net_id: i32,
-    team: i16,
-    is_observer: bool,
-    is_computer: bool,
-    dropped: bool,
-}
-
-fn m3_score_players(
-    runtime_players: &[M3PlayerRuntime],
-    header_players: &[M3PlayerInfo],
-) -> Vec<M3ScorePlayer> {
-    if !runtime_players.is_empty() {
-        runtime_players
-            .iter()
-            .map(|p| M3ScorePlayer {
-                slot: p.slot,
-                net_id: p.net_id,
-                team: p.team,
-                is_observer: p.is_observer,
-                is_computer: p.is_computer,
-                dropped: p.dropped,
-            })
-            .collect()
-    } else {
-        header_players
-            .iter()
-            .map(|p| M3ScorePlayer {
-                slot: p.slot,
-                net_id: p.net_id,
-                team: p.team,
-                is_observer: p.is_observer(),
-                is_computer: p.is_computer(),
-                dropped: false,
-            })
-            .collect()
-    }
+fn map_m3_runtime_players(runtime_players: &[M3PlayerRuntime]) -> Vec<M3ScorePlayerSnapshot> {
+    runtime_players
+        .iter()
+        .map(|p| M3ScorePlayerSnapshot {
+            slot: p.slot,
+            net_id: p.net_id,
+            team: p.team,
+            is_observer: p.is_observer,
+            is_computer: p.is_computer,
+            dropped: p.dropped,
+        })
+        .collect()
 }
 
 pub fn m3_game_player_teams_from_parts(
@@ -237,31 +182,8 @@ pub fn m3_game_player_teams_from_parts(
     header_players: &[M3PlayerInfo],
     lobby_players: &[PlayerData],
 ) -> GamePlayerTeams {
-    let players = m3_score_players(runtime_players, header_players);
-    let mut teams = Vec::new();
-    for pl in &players {
-        if pl.is_observer || pl.is_computer {
-            continue;
-        }
-        let meta_id = resolve_player_metaserver_id(pl.slot, pl.net_id, lobby_players);
-        let player_id = if meta_id > 0 {
-            meta_id as u32
-        } else if pl.net_id >= 0 {
-            pl.net_id as u32
-        } else {
-            continue;
-        };
-        teams.push(GamePlayerTeamEntry {
-            player_id,
-            team_index: pl.team,
-            unused: 0,
-        });
-    }
-    GamePlayerTeams {
-        game_id,
-        flags: 0,
-        teams,
-    }
+    let players = map_m3_runtime_players(runtime_players);
+    build_m3_game_player_teams(game_id, &players, header_players, lobby_players)
 }
 
 pub fn game_player_teams_from_m3_sim(
@@ -293,95 +215,56 @@ pub fn m3_game_score_from_parts(
     runtime_players: &[M3PlayerRuntime],
     header_players: &[M3PlayerInfo],
     lobby_players: &[PlayerData],
+    dropped_players: &[usize],
 ) -> GameScorePacket {
-    let coop = game_options & mandrake_common::game_options::COOPERATIVE != 0;
-    let mut packet = GameScorePacket {
-        game_id,
-        game_type: game_type.max(0) as u16,
-        game_version: u32::from(M3_PLAYER_VERSION),
-        time_limit: time_limit as i32,
-        elapsed_time: elapsed_tick as i32,
-        host_player_id: if host_user_id > 0 {
-            host_user_id as i32
-        } else {
-            -1
-        },
-        ..GameScorePacket::default()
-    };
-
-    let players = m3_score_players(runtime_players, header_players);
-
-    let teams: Vec<(i16, i16, bool)> = if !team_rankings.is_empty() {
-        team_rankings
-            .iter()
-            .map(|tr| (tr.team, tr.rank, tr.eliminated))
-            .collect()
-    } else if coop {
-        let lost = !coop_victory.unwrap_or(false);
-        let playing: BTreeSet<i16> = players
-            .iter()
-            .filter(|pl| !pl.is_observer && !pl.is_computer)
-            .map(|pl| pl.team)
-            .collect();
-        playing.into_iter().map(|team| (team, 0, lost)).collect()
-    } else {
-        occupied_teams
-            .iter()
-            .filter(|t| t.occupied)
-            .map(|t| (t.team, 0, t.eliminated))
-            .collect()
-    };
-
-    let mut score_players = Vec::new();
-    for pl in &players {
-        if pl.is_observer || pl.is_computer {
-            continue;
-        }
-        let stats = team_rankings
-            .iter()
-            .find(|tr| tr.team == pl.team)
-            .map(|tr| (tr.kills, tr.casualties, tr.damage_dealt, tr.damage_taken))
-            .or_else(|| {
-                team_stats
-                    .get(&pl.team)
-                    .map(|st| (st.kills, st.casualties, st.damage_dealt, st.damage_taken))
-            })
-            .unwrap_or((0, 0, 0, 0));
-        score_players.push(GameScorePlayer {
-            team_index: pl.team,
-            finished: u16::from(!pl.dropped),
-            time_played: elapsed_tick as i32,
-            units_killed: stats.0.min(i32::MAX as u32) as i32,
-            units_lost: stats.1.min(i32::MAX as u32) as i32,
-            damage_given: stats.2.min(i32::MAX as u32) as i32,
-            damage_taken: stats.3.min(i32::MAX as u32) as i32,
-            metaserver_id: score_metaserver_id(pl.slot, pl.net_id, lobby_players),
-        });
-    }
-    packet.player_count = score_players.len() as u16;
-    packet.players = score_players;
-    let captain_of = |team: i16| {
-        let slot = occupied_teams
-            .iter()
-            .find(|t| t.team == team)?
-            .captain_player;
-        let pl = players.iter().find(|p| i16::try_from(p.slot) == Ok(slot))?;
-        Some(score_metaserver_id(pl.slot, pl.net_id, lobby_players))
-    };
-    let results = teams
-        .into_iter()
-        .map(|(team, rank, eliminated)| TeamResult {
-            team,
-            rank,
-            eliminated,
-            captain: captain_of(team),
+    let rankings: Vec<M3ScoreTeamRankingSnapshot> = team_rankings
+        .iter()
+        .map(|tr| M3ScoreTeamRankingSnapshot {
+            team: tr.team,
+            rank: tr.rank,
+            eliminated: tr.eliminated,
+            kills: tr.kills,
+            casualties: tr.casualties,
+            damage_dealt: tr.damage_dealt,
+            damage_taken: tr.damage_taken,
         })
         .collect();
-    packet.set_teams(results);
-    if coop && coop_victory != Some(true) {
-        packet.set_coop_loss();
-    }
-    packet
+    let teams: Vec<M3ScoreTeamSnapshot> = occupied_teams
+        .iter()
+        .map(|t| M3ScoreTeamSnapshot {
+            team: t.team,
+            occupied: t.occupied,
+            eliminated: t.eliminated,
+            captain_player: t.captain_player,
+        })
+        .collect();
+    let stats: Vec<M3TeamCombatSnapshot> = team_stats
+        .iter()
+        .map(|(&team, st)| M3TeamCombatSnapshot {
+            team,
+            kills: st.kills,
+            casualties: st.casualties,
+            damage_dealt: st.damage_dealt,
+            damage_taken: st.damage_taken,
+        })
+        .collect();
+    let players = map_m3_runtime_players(runtime_players);
+    build_m3_game_score_packet(&M3GameScoreInput {
+        game_id,
+        game_type,
+        game_options,
+        time_limit,
+        elapsed_tick,
+        host_user_id,
+        team_rankings: &rankings,
+        occupied_teams: &teams,
+        team_stats: &stats,
+        coop_victory,
+        runtime_players: &players,
+        header_players,
+        lobby_players,
+        dropped_players,
+    })
 }
 
 pub fn game_score_from_m3_sim(
@@ -390,6 +273,17 @@ pub fn game_score_from_m3_sim(
     header: &M3RecordingHeader,
     lobby_players: &[PlayerData],
     host_user_id: u32,
+) -> GameScorePacket {
+    game_score_from_m3_sim_with_dropped(game_id, sim, header, lobby_players, host_user_id, &[])
+}
+
+pub fn game_score_from_m3_sim_with_dropped(
+    game_id: u32,
+    sim: &M3Sim,
+    header: &M3RecordingHeader,
+    lobby_players: &[PlayerData],
+    host_user_id: u32,
+    dropped_players: &[usize],
 ) -> GameScorePacket {
     let runtime_players = if sim.mp_state.enabled {
         sim.mp_state.players.as_slice()
@@ -414,6 +308,7 @@ pub fn game_score_from_m3_sim(
         runtime_players,
         &header.players,
         lobby_players,
+        dropped_players,
     )
 }
 
@@ -490,11 +385,6 @@ pub struct DedicatedMetaserver {
     recording_stream: MetaserverRecordingStream,
     pending_proxy_dials: Vec<PendingProxyDial>,
     active_proxy_dials: Arc<AtomicUsize>,
-}
-
-fn normalized_wire_game_name(raw: &[u8]) -> &[u8] {
-    let trimmed = until_nul(raw);
-    &trimmed[..trimmed.len().min(GAME_NAME_MAX - 1)]
 }
 
 impl DedicatedMetaserver {
@@ -841,6 +731,16 @@ impl DedicatedMetaserver {
         game: &M3RecordingHeader,
         lobby_players: &[PlayerData],
     ) {
+        self.on_m3_game_end_with_dropped(sim, game, lobby_players, &[]);
+    }
+
+    pub fn on_m3_game_end_with_dropped(
+        &mut self,
+        sim: &M3Sim,
+        game: &M3RecordingHeader,
+        lobby_players: &[PlayerData],
+        dropped_players: &[usize],
+    ) {
         let Some(active) = self.active_game.as_mut() else {
             return;
         };
@@ -848,12 +748,13 @@ impl DedicatedMetaserver {
             return;
         }
         active.score_sent = true;
-        let score = game_score_from_m3_sim(
+        let score = game_score_from_m3_sim_with_dropped(
             active.game_id,
             sim,
             game,
             lobby_players,
             self.user_id.unwrap_or(0),
+            dropped_players,
         );
         let now_ms = self.now_ms();
         let failed = match &mut self.conn {
@@ -1595,6 +1496,8 @@ fn dial_proxy_peer(host: &str, port: u16, allow_private: bool) -> io::Result<Con
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mandrake_net::game_description::{FLAG_CLOSED, FLAG_IN_PROGRESS};
+    use mandrake_net::metaserver::wire::GamePlayerTeamEntry;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
@@ -2252,6 +2155,7 @@ mod tests {
             &runtime,
             &[],
             &lobby,
+            &[],
         );
         assert_eq!(score.game_id, 42);
         assert_eq!(score.game_type, 13);
@@ -2301,6 +2205,7 @@ mod tests {
             &[],
             &header_players,
             &lobby,
+            &[],
         );
         assert_eq!(coop_score.team_count, 1);
         assert_eq!(coop_score.teams[0].place, 0);
@@ -2323,9 +2228,28 @@ mod tests {
                 &[],
                 &header_players,
                 &lobby,
+                &[],
             );
             assert_eq!(lost.teams[0].place, 1);
         }
+
+        let dropped_via_slot = m3_game_score_from_parts(
+            44,
+            0,
+            mandrake_common::game_options::COOPERATIVE,
+            0,
+            1_200,
+            999,
+            &[],
+            &[],
+            &stats,
+            Some(true),
+            &[],
+            &header_players,
+            &lobby,
+            &[0],
+        );
+        assert_eq!(dropped_via_slot.players[0].finished, 0);
     }
 
     #[test]

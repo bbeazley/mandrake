@@ -2,9 +2,6 @@ use crate::clock::Instant;
 
 #[cfg(not(target_arch = "wasm32"))]
 use mandrake_net::endpoint::{Endpoint, HostMode};
-use mandrake_net::metaserver::client::MetaserverEvent;
-#[cfg(not(target_arch = "wasm32"))]
-use mandrake_net::player_data::until_nul;
 use mandrake_session::metaserver::{MetaserverRequest, MetaserverSessionEvent};
 use mandrake_session::net::{NetEvent, NetRequest, Networking, Plugin};
 use mandrake_session::{GameEvent, Request, Text};
@@ -306,6 +303,9 @@ impl Myth2Scene {
                 self.pending_proxy_peers.clear();
                 self.recording_stream.set_active(false);
                 self.active_metaserver_game_id = 0;
+                if let Some(menu) = self.menu.as_mut() {
+                    menu.score_reported_for_match = false;
+                }
                 let net = match self.app.as_mut().and_then(|app| app.net.take()) {
                     Some(net) => Some(net),
                     None => self.pending_net.take(),
@@ -843,15 +843,7 @@ impl Myth2Scene {
     pub(super) fn metaserver_step(&mut self, shell: &mut ShellHost, event_loop: &ActiveEventLoop) {
         let incoming = self.metaserver.poll();
         for event in incoming {
-            match &event {
-                MetaserverSessionEvent::Wire(
-                    MetaserverEvent::LoggedIn { user_id, .. }
-                    | MetaserverEvent::RoomEntered { user_id, .. },
-                ) if *user_id != 0 => {
-                    self.metaserver_user_id = *user_id;
-                }
-                _ => {}
-            }
+            crate::metaserver::update_metaserver_user_id(&mut self.metaserver_user_id, &event);
             if let Some(menu) = self.menu.as_mut() {
                 let requests = menu.metaserver_event(event);
                 self.perform(shell, requests, event_loop);
@@ -892,6 +884,10 @@ impl Myth2Scene {
         shell: &mut ShellHost,
         event_loop: &ActiveEventLoop,
     ) {
+        use crate::metaserver::{
+            MetaserverDrainState, ShellMetaserverRequest, dispatch_common_metaserver_request,
+            normalize_cli_host_override, resolve_metaserver_settings_for_disk_save,
+        };
         for _ in 0..8 {
             let Some(requests) = self.menu.as_mut().map(|m| m.drain_metaserver_requests()) else {
                 break;
@@ -900,107 +896,69 @@ impl Myth2Scene {
                 break;
             }
             for req in requests {
-                match req {
-                    MetaserverRequest::SwitchPlugin(chosen) => {
+                let mut fallback_reported = false;
+                let score_reported = match self.menu.as_mut() {
+                    Some(menu) => &mut menu.score_reported_for_match,
+                    None => &mut fallback_reported,
+                };
+                let special = dispatch_common_metaserver_request(
+                    MetaserverDrainState {
+                        conn: &mut self.metaserver,
+                        active_game_id: &mut self.active_metaserver_game_id,
+                        user_id: &mut self.metaserver_user_id,
+                        score_reported_for_match: score_reported,
+                        recording_stream: Some(&mut self.recording_stream),
+                        log_prefix: "metaserver",
+                    },
+                    req,
+                );
+                match special {
+                    None => {}
+                    Some(ShellMetaserverRequest::SwitchPlugin(chosen)) => {
                         self.handle_metaserver_switch_plugin(shell, chosen, event_loop);
                     }
-                    MetaserverRequest::SaveSettings(mut ms) => {
-                        if shell.args.metaserver_host.is_some() {
-                            ms.host_override = self.disk_host_override.clone();
-                        } else {
-                            self.disk_host_override = ms.host_override.clone();
-                        }
+                    Some(ShellMetaserverRequest::SaveSettings(ms)) => {
+                        let mut fallback_cli =
+                            normalize_cli_host_override(shell.args.metaserver_host.as_deref());
+                        let cli_slot = match self.menu.as_mut() {
+                            Some(menu) => &mut menu.cli_metaserver_host,
+                            None => &mut fallback_cli,
+                        };
+                        let to_save = resolve_metaserver_settings_for_disk_save(
+                            ms,
+                            &mut self.disk_host_override,
+                            cli_slot,
+                        );
                         let game_dir = self.menu.as_ref().map(|m| m.game_dir());
                         if let Err(err) =
-                            crate::settings::save_user_metaserver_settings(&ms, game_dir)
+                            crate::settings::save_user_metaserver_settings(&to_save, game_dir)
                         {
                             warn!("settings: metaserver settings were not saved: {err}");
                         }
                     }
-                    MetaserverRequest::OpenUrl(url) => {
-                        if let Err(err) = crate::metaserver::open_url(&url) {
-                            warn!("metaserver: {err}");
-                        }
-                    }
-                    MetaserverRequest::HostProxyConnect(proxy) => {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            let host = String::from_utf8_lossy(until_nul(&proxy.host))
-                                .trim()
-                                .to_owned();
-                            if !self.can_accept_proxy_peer() {
-                                warn!(
-                                    "net: ignoring reverse-connect to {host}:{}: host lobby not accepting",
-                                    proxy.port
-                                );
-                            } else if !host.is_empty() && proxy.port != 0 {
-                                let allow_private = self.metaserver.allows_private_proxy_connect();
-                                match crate::net_game::PendingProxyPeer::start(
-                                    host,
-                                    proxy.port,
-                                    allow_private,
-                                    self.metaserver.proxy_dial_counter(),
-                                    crate::net_game::MAX_PENDING_PROXY_PEERS,
-                                    shell.net_waker.clone(),
-                                ) {
-                                    Ok(peer) => self.pending_proxy_peers.push(peer),
-                                    Err(err) => warn!("net: reverse-connect rejected: {err}"),
-                                }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Some(ShellMetaserverRequest::ProxyConnect {
+                        host,
+                        port,
+                        allow_private,
+                    }) => {
+                        if !self.can_accept_proxy_peer() {
+                            warn!(
+                                "net: ignoring reverse-connect to {host}:{port}: host lobby not accepting"
+                            );
+                        } else if !host.is_empty() && port != 0 {
+                            match crate::net_game::PendingProxyPeer::start(
+                                host,
+                                port,
+                                allow_private,
+                                self.metaserver.proxy_dial_counter(),
+                                crate::net_game::MAX_PENDING_PROXY_PEERS,
+                                shell.net_waker.clone(),
+                            ) {
+                                Ok(peer) => self.pending_proxy_peers.push(peer),
+                                Err(err) => warn!("net: reverse-connect rejected: {err}"),
                             }
                         }
-                        #[cfg(target_arch = "wasm32")]
-                        let _ = proxy;
-                    }
-                    MetaserverRequest::ConfigureGameTransport { .. } => {}
-                    MetaserverRequest::SetRecordingStream(enabled) => {
-                        self.recording_stream.set_active(enabled);
-                        let _ = self
-                            .metaserver
-                            .send_request(MetaserverRequest::SetRecordingStream(enabled));
-                    }
-                    MetaserverRequest::SendStartGame {
-                        game_id,
-                        time_limit_secs,
-                    } => {
-                        if game_id != 0 {
-                            self.active_metaserver_game_id = game_id;
-                        }
-                        let _ = self
-                            .metaserver
-                            .send_request(MetaserverRequest::SendStartGame {
-                                game_id,
-                                time_limit_secs,
-                            });
-                    }
-                    MetaserverRequest::SendGamePlayerList {
-                        game_id,
-                        player_ids,
-                    } => {
-                        if game_id != 0 {
-                            self.active_metaserver_game_id = game_id;
-                        }
-                        let _ =
-                            self.metaserver
-                                .send_request(MetaserverRequest::SendGamePlayerList {
-                                    game_id,
-                                    player_ids,
-                                });
-                    }
-                    MetaserverRequest::SyncGameRemove => {
-                        self.active_metaserver_game_id = 0;
-                        self.recording_stream.set_active(false);
-                        let _ = self
-                            .metaserver
-                            .send_request(MetaserverRequest::SyncGameRemove);
-                    }
-                    MetaserverRequest::Disconnect => {
-                        self.active_metaserver_game_id = 0;
-                        self.metaserver_user_id = 0;
-                        self.recording_stream.set_active(false);
-                        let _ = self.metaserver.send_request(MetaserverRequest::Disconnect);
-                    }
-                    other => {
-                        let _ = self.metaserver.send_request(other);
                     }
                 }
             }
@@ -1112,6 +1070,9 @@ impl Myth2Scene {
         shell: &mut ShellHost,
         event_loop: &ActiveEventLoop,
     ) {
+        if let Some(menu) = self.menu.as_mut() {
+            menu.score_reported_for_match = false;
+        }
         let is_meta_host = self
             .menu
             .as_ref()
@@ -1159,58 +1120,54 @@ impl Myth2Scene {
         self.drain_metaserver_requests(shell, event_loop);
     }
 
+    pub(super) fn queue_metaserver_map_over_events(
+        menu: &mut crate::app::shell_menu::Menu,
+        app: Option<&crate::app::ClientApp>,
+        recording_stream: &mut crate::metaserver::MetaserverRecordingStream,
+        game_id: u32,
+        user_id: u32,
+    ) -> bool {
+        let Some(app) = app else {
+            return false;
+        };
+        let is_host = app.net.as_ref().is_some_and(|n| n.is_host());
+        let game = app.net.as_ref().and_then(|n| n.game.as_ref());
+        let (session, score_reported) = menu.session_and_score_flag_mut();
+        let reported = crate::metaserver::report_myth2_metaserver_map_over(
+            session,
+            score_reported,
+            recording_stream,
+            is_host,
+            game_id,
+            user_id,
+            &app.sim,
+            game,
+        );
+        if reported {
+            menu.mark_front_end_dirty();
+        }
+        reported
+    }
+
     pub(super) fn on_metaserver_map_over(
         &mut self,
         shell: &mut ShellHost,
         event_loop: &ActiveEventLoop,
     ) {
-        let is_meta_host = self
-            .menu
-            .as_ref()
-            .is_some_and(|m| m.active_game_is_metaserver())
-            && self
-                .app
-                .as_ref()
-                .and_then(|a| a.net.as_ref())
-                .is_some_and(|n| n.is_host());
-        if !is_meta_host {
-            return;
-        }
-        let Some(app) = self.app.as_ref() else {
-            return;
-        };
-        let game = app.net.as_ref().and_then(|n| n.game.as_ref());
-        let score = crate::metaserver::metaserver_game_score_from_sim(
-            self.active_metaserver_game_id,
-            &app.sim,
-            game,
-            self.metaserver_user_id,
-        );
-        let (final_chunks, ended_tick) = if self.recording_stream.is_active() {
-            let cmds = app.sim.recorded_commands.as_deref().unwrap_or_default();
-            self.recording_stream.finish(cmds, app.sim.current_tick)
+        let reported = if let Some(menu) = self.menu.as_mut() {
+            Self::queue_metaserver_map_over_events(
+                menu,
+                self.app.as_ref(),
+                &mut self.recording_stream,
+                self.active_metaserver_game_id,
+                self.metaserver_user_id,
+            )
         } else {
-            (Vec::new(), None)
+            false
         };
-        if let Some(menu) = self.menu.as_mut() {
-            let reqs =
-                menu.metaserver_event(MetaserverSessionEvent::GameScoringReport(Box::new(score)));
-            self.perform(shell, reqs, event_loop);
+        if reported {
+            self.drain_metaserver_requests(shell, event_loop);
         }
-        for chunk in final_chunks {
-            if let Some(menu) = self.menu.as_mut() {
-                let reqs =
-                    menu.metaserver_event(MetaserverSessionEvent::RecordingCommandChunk(chunk));
-                self.perform(shell, reqs, event_loop);
-            }
-        }
-        if let Some(final_tick) = ended_tick
-            && let Some(menu) = self.menu.as_mut()
-        {
-            let reqs = menu.metaserver_event(MetaserverSessionEvent::RecordingEnded { final_tick });
-            self.perform(shell, reqs, event_loop);
-        }
-        self.drain_metaserver_requests(shell, event_loop);
     }
 
     pub(super) fn finish_metaserver_recording_on_drop(&mut self, app: &crate::app::ClientApp) {

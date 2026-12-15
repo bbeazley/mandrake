@@ -205,7 +205,7 @@ pub fn draw_player(
         font::draw_string(
             bitmap,
             under_rect,
-            TextClip::Rect(clip),
+            TextClip::Rect(clip_to(under_rect, clip)),
             art.family,
             font::STYLE_PLAIN,
             &row.right,
@@ -311,7 +311,13 @@ pub fn draw_player(
     } else {
         text_transparency
     };
-    let name_rect = padded_rect(Rect::new(bar.top, bar.left, bar.bottom, right_edge), pad);
+    let name_right = if !row.right_under_bar && !row.right.is_empty() {
+        let right_w = font::string_width(art.family, font::STYLE_PLAIN, &row.right, art.locale);
+        (right_edge - right_w - 6).max(bar.left)
+    } else {
+        right_edge
+    };
+    let name_rect = padded_rect(Rect::new(bar.top, bar.left, bar.bottom, name_right), pad);
     font::draw_string(
         bitmap,
         name_rect,
@@ -340,7 +346,7 @@ pub fn draw_player(
         font::draw_string(
             bitmap,
             right_rect,
-            TextClip::Rect(clip),
+            TextClip::Rect(clip_to(right_rect, clip)),
             art.family,
             font::STYLE_PLAIN,
             &row.right,
@@ -607,5 +613,66 @@ mod tests {
         let tip = (tag_w - 1) + (26 + 2) / 2;
         assert!(text_left > tip);
         assert_eq!(wrap_margin, text_left + (CHAT_WRAP_MARGIN - CHAT_TEXT_LEFT));
+    }
+
+    #[test]
+    fn draw_player_separates_name_from_right_label_and_clips_to_bar() {
+        let family = make_solid_font_family(16, 4);
+        let locale = TextLocale::from_stli_bytes(&[]);
+        let rect = Rect::new(0, 0, 32, 160);
+        let clip = rect;
+        let art = RowArt {
+            family: &family,
+            locale: &locale,
+            nepi: None,
+            name_padding: 4,
+        };
+        let bar_left = rect.left + 2 + ICON_WIDTH + 2;
+        let right_edge = rect.right - 2;
+        let is_white = |px: u32| (px & 0x00ff_ffff) == 0x00ff_ffff;
+
+        let row = PlayerRow {
+            id: 1,
+            name: b"AAAAAAAAAAAAAAAA".to_vec(),
+            right: b"BBBB".to_vec(),
+            colors: [[0x4000, 0, 0, 0], [0; 4]],
+            ..PlayerRow::default()
+        };
+        let mut bitmap = Bitmap32::new(160, 32, 0xff00_0000);
+        draw_player(&row, rect, clip, true, &art, &mut bitmap);
+
+        let right_w = font::string_width(&family, font::STYLE_PLAIN, &row.right, &locale);
+        let name_clip_right = (right_edge - right_w - 6 - 4).max(bar_left + 4);
+        let right_text_left = right_edge - 4 - family.base.margin() - right_w;
+        assert!(name_clip_right < right_text_left);
+        for y in 0..32 {
+            for x in name_clip_right..right_text_left {
+                assert!(
+                    !is_white(bitmap.get(x, y)),
+                    "name overlapped gap before right label at ({x}, {y})"
+                );
+            }
+        }
+
+        for under in [false, true] {
+            let overflow_row = PlayerRow {
+                id: 2,
+                name: Vec::new(),
+                right: b"BBBBBBBBBBBBBBBBBBBBBBBB".to_vec(),
+                right_under_bar: under,
+                colors: [[0x4000, 0, 0, 0], [0; 4]],
+                ..PlayerRow::default()
+            };
+            let mut overflow_bmp = Bitmap32::new(160, 32, 0xff00_0000);
+            draw_player(&overflow_row, rect, clip, true, &art, &mut overflow_bmp);
+            for y in 0..32 {
+                for x in 0..(bar_left + 4) {
+                    assert!(
+                        !is_white(overflow_bmp.get(x, y)),
+                        "right label (under={under}) overflowed left of padded bar at ({x}, {y})"
+                    );
+                }
+            }
+        }
     }
 }

@@ -653,6 +653,8 @@ pub(crate) struct Menu {
     pub(super) menu_console: crate::dev_console::DevConsole,
     console_renderer: crate::dev_console::DevConsoleRenderer,
     console_overlay: Option<mandrake_render::overlay::OverlayRenderer>,
+    pub(super) score_reported_for_match: bool,
+    pub(super) cli_metaserver_host: Option<String>,
 }
 
 impl Menu {
@@ -758,12 +760,15 @@ impl Menu {
         menu.script = args.session_script.iter().copied().collect();
         menu.tags = Some(tags);
         {
+            let cli_host =
+                crate::metaserver::normalize_cli_host_override(args.metaserver_host.as_deref());
             let ms_config = crate::metaserver::discover_metaserver_config(
                 &menu.game_dir,
                 saved_metaserver,
                 menu.metaserver_plugin.clone(),
-                args.metaserver_host.as_deref(),
+                cli_host.as_deref(),
             );
+            menu.cli_metaserver_host = cli_host;
             menu.session.set_metaserver_config(ms_config);
             menu.front_end
                 .set_metaserver_settings(menu.session.metaserver_settings().cloned());
@@ -824,6 +829,8 @@ impl Menu {
             menu_console: crate::dev_console::DevConsole::new(),
             console_renderer: crate::dev_console::DevConsoleRenderer::new(),
             console_overlay: None,
+            score_reported_for_match: false,
+            cli_metaserver_host: None,
         }
     }
 
@@ -980,6 +987,14 @@ impl Menu {
 
     pub(super) fn drain_metaserver_requests(&mut self) -> Vec<mandrake_session::MetaserverRequest> {
         self.session.drain_metaserver_requests()
+    }
+
+    pub(super) fn session_and_score_flag_mut(&mut self) -> (&mut Session, &mut bool) {
+        (&mut self.session, &mut self.score_reported_for_match)
+    }
+
+    pub(super) fn mark_front_end_dirty(&mut self) {
+        self.front_end_dirty = true;
     }
 
     pub(super) fn drain_clicked_urls(&mut self) -> Vec<mandrake_session::Text> {
@@ -1471,7 +1486,14 @@ impl Menu {
         }
     }
 
-    fn run_front_end(&mut self, size: (u32, u32), now_ms: u64, shift_held: bool, ctrl_held: bool) {
+    fn run_front_end(
+        &mut self,
+        size: (u32, u32),
+        now_ms: u64,
+        shift_held: bool,
+        ctrl_held: bool,
+        on_before_quit_to_menu: &mut impl FnMut(&mut Self),
+    ) {
         self.event_buf.clear();
         std::mem::swap(&mut self.events, &mut self.event_buf);
         let input = FrameInput {
@@ -1503,10 +1525,17 @@ impl Menu {
         self.event_buf.clear();
         for action in out.actions {
             log_menu_action(&action);
+            if action == Action::QuitToMenu {
+                on_before_quit_to_menu(self);
+            }
             self.session.act(action);
         }
         for action in out.metaserver_actions {
             log_metaserver_action(&action);
+            crate::metaserver::note_metaserver_action_for_cli_override(
+                &action,
+                &mut self.cli_metaserver_host,
+            );
             self.session.metaserver_action(action);
         }
         self.pending_clicked_urls.extend(out.clicked_urls);
@@ -1515,12 +1544,24 @@ impl Menu {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn step(
         &mut self,
         size: (u32, u32),
         shift_held: bool,
         ctrl_held: bool,
         tick: Option<u32>,
+    ) -> Vec<Request> {
+        self.step_with_quit_hook(size, shift_held, ctrl_held, tick, |_| {})
+    }
+
+    pub(super) fn step_with_quit_hook(
+        &mut self,
+        size: (u32, u32),
+        shift_held: bool,
+        ctrl_held: bool,
+        tick: Option<u32>,
+        mut on_before_quit_to_menu: impl FnMut(&mut Self),
     ) -> Vec<Request> {
         self.shift_held = shift_held;
         self.ctrl_held = ctrl_held;
@@ -1531,8 +1572,14 @@ impl Menu {
         if !matches!(self.session.screen(), Screen::Postgame(_)) {
             self.sound.end_ambient();
         }
-        self.run_front_end(size, now_ms, shift_held, ctrl_held);
-        self.run_script(tick);
+        self.run_front_end(
+            size,
+            now_ms,
+            shift_held,
+            ctrl_held,
+            &mut on_before_quit_to_menu,
+        );
+        self.run_script(tick, &mut on_before_quit_to_menu);
         if let Some(action) = answer_to_unbuilt_screen(&self.session.screen()) {
             info!("menu: {action:?}: this screen has no dialog yet");
             self.session.act(action);
@@ -1546,7 +1593,11 @@ impl Menu {
         film_requests
     }
 
-    fn run_script(&mut self, tick: Option<u32>) {
+    fn run_script(
+        &mut self,
+        tick: Option<u32>,
+        on_before_quit_to_menu: &mut impl FnMut(&mut Self),
+    ) {
         let Some(&step) = self.script.front() else {
             return;
         };
@@ -1582,6 +1633,9 @@ impl Menu {
         info!("--session-script: {step:?}");
         self.script.pop_front();
         for action in actions {
+            if *action == Action::QuitToMenu {
+                on_before_quit_to_menu(self);
+            }
             self.session.act(action.clone());
         }
         self.front_end_dirty = true;
@@ -1699,7 +1753,7 @@ impl Menu {
         }
         self.front_end_dirty = false;
         let now_ms = self.clock.elapsed().as_millis() as u64;
-        self.run_front_end(size, now_ms, self.shift_held, self.ctrl_held);
+        self.run_front_end(size, now_ms, self.shift_held, self.ctrl_held, &mut |_| {});
     }
     fn mark_frame_drawn(&mut self) {
         if self.front_end_on_briefing && self.cutscene.is_none() {
@@ -2782,5 +2836,177 @@ pub(crate) mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_with_quit_hook_reports_metaserver_score_before_quit_clears_active_game() {
+        use mandrake_net::metaserver::client::MetaserverEvent;
+        use mandrake_net::metaserver::wire::{
+            GameAuxData, GameListEntry, GameScorePacket, MetaserverGameBlob, MetaserverPlayerData,
+            PlayerAuxData, RoomInfo, verb,
+        };
+        use mandrake_session::metaserver::{
+            MetaserverAction, MetaserverConfig, MetaserverPlugin, MetaserverRequest,
+        };
+        use mandrake_session::net::{
+            CODE_START, NetEvent, NetSettings, Networking, host_description,
+        };
+
+        let setup_active_metaserver_match = || {
+            let (mut menu, seen) = menu();
+            let mut settings = NetSettings::default();
+            settings.set_name(&mandrake_session::Text(b"Alric".to_vec()));
+            settings.set_team(&mandrake_session::Text(b"Legion".to_vec()));
+            let _ = menu.game_event(GameEvent::Net(NetEvent::Available(Box::new(Networking {
+                settings,
+                plugins: Vec::new(),
+                foundation_checksum: 0x1234,
+                allow_downloads: false,
+                server: None,
+            }))));
+            menu.session.set_metaserver_config(MetaserverConfig {
+                installed_plugins: vec![MetaserverPlugin::from_host_spec(
+                    "Bagrada",
+                    "127.0.0.1:6321",
+                )],
+                active_plugin: Some("Bagrada".to_owned()),
+                default_host: "127.0.0.1".to_owned(),
+                default_port: 6321,
+                ..MetaserverConfig::default()
+            });
+            let _ = menu.drain_metaserver_requests();
+
+            menu.act(Action::Multiplayer);
+            menu.session.metaserver_action(MetaserverAction::Connect {
+                login: mandrake_session::Text(b"alric".to_vec()),
+                password: mandrake_session::Text(b"pw".to_vec()),
+                guest: false,
+                save_password: false,
+                update_appearance: false,
+            });
+            let _ = menu.drain_metaserver_requests();
+            menu.session
+                .metaserver_wire_event(MetaserverEvent::LoggedIn {
+                    user_id: 101,
+                    order_id: 0,
+                });
+            let pd = MetaserverPlayerData {
+                name: b"Alric".to_vec(),
+                team_name: b"Legion".to_vec(),
+                ..MetaserverPlayerData::default()
+            };
+            menu.session
+                .metaserver_wire_event(MetaserverEvent::CanonicalPlayerData {
+                    aux: PlayerAuxData {
+                        player_id: 101,
+                        ..PlayerAuxData::default()
+                    },
+                    data: pd.to_bytes(),
+                });
+            menu.session
+                .metaserver_wire_event(MetaserverEvent::RoomList(vec![RoomInfo {
+                    room_id: 1,
+                    port: 6322,
+                    ..RoomInfo::default()
+                }]));
+            let _ = menu.drain_metaserver_requests();
+            menu.session
+                .metaserver_wire_event(MetaserverEvent::RoomEntered {
+                    room_id: 1,
+                    user_id: 101,
+                    max_players_per_room: 50,
+                });
+            let _ = menu.drain_metaserver_requests();
+
+            menu.session.metaserver_action(MetaserverAction::HostGame {
+                name: mandrake_session::Text(b"Midgame Quit".to_vec()),
+                password: mandrake_session::Text::default(),
+                port: 3453,
+                autohost: false,
+            });
+            let _ = menu.session.take_requests();
+            let _ = menu.drain_metaserver_requests();
+            let _ = menu.game_event(GameEvent::Net(NetEvent::Listening));
+            let _ = menu.drain_metaserver_requests();
+
+            let mut desc = host_description(
+                &mandrake_session::Text(b"Midgame Quit".to_vec()),
+                &mandrake_session::Text::default(),
+                0x1234,
+            );
+            desc.parameters.field_28 = 1;
+            let blob = MetaserverGameBlob::from_game_description(&desc, 1);
+            let raw_data = blob.to_bytes();
+            menu.session
+                .metaserver_wire_event(MetaserverEvent::GameList(vec![GameListEntry {
+                    aux: GameAuxData {
+                        game_id: 777,
+                        port: 3453,
+                        verb: verb::ADD as u8,
+                        creating_player_id: 101,
+                        game_data_length: raw_data.len() as u16,
+                        ..GameAuxData::default()
+                    },
+                    raw_data,
+                }]));
+            let _ = menu.game_event(GameEvent::Net(NetEvent::Configuration(CODE_START)));
+            let _ = menu.drain_metaserver_requests();
+            let _ = menu.game_event(GameEvent::Loaded);
+            let _ = menu.game_event(GameEvent::Net(NetEvent::AllSynced));
+            assert!(menu.active_game_is_metaserver());
+            (menu, seen)
+        };
+
+        let (mut menu, seen) = setup_active_metaserver_match();
+        menu.act(Action::OpenPause);
+        seen.borrow_mut().answers.push(Action::QuitToMenu);
+        let reqs = menu.step_with_quit_hook((800, 600), false, false, Some(90), |m| {
+            let _ = crate::metaserver::report_metaserver_score_once(
+                &mut m.session,
+                &mut m.score_reported_for_match,
+                true,
+                || GameScorePacket {
+                    game_id: 777,
+                    ..GameScorePacket::default()
+                },
+            );
+        });
+        assert!(reqs.contains(&Request::DropGame));
+        assert!(!menu.active_game_is_metaserver());
+        let mreqs = menu.drain_metaserver_requests();
+        let score_pos = mreqs
+            .iter()
+            .position(|r| matches!(r, MetaserverRequest::SendGameScore(s) if s.game_id == 777))
+            .expect("SendGameScore queued");
+        let remove_pos = mreqs
+            .iter()
+            .position(|r| matches!(r, MetaserverRequest::SyncGameRemove))
+            .expect("SyncGameRemove queued");
+        assert!(score_pos < remove_pos);
+
+        let (mut scripted_menu, _seen2) = setup_active_metaserver_match();
+        scripted_menu.script = [ScriptStep::PauseQuit(10)].into_iter().collect();
+        let reqs = scripted_menu.step_with_quit_hook((800, 600), false, false, Some(10), |m| {
+            let _ = crate::metaserver::report_metaserver_score_once(
+                &mut m.session,
+                &mut m.score_reported_for_match,
+                true,
+                || GameScorePacket {
+                    game_id: 777,
+                    ..GameScorePacket::default()
+                },
+            );
+        });
+        assert!(reqs.contains(&Request::DropGame));
+        let mreqs = scripted_menu.drain_metaserver_requests();
+        let score_pos = mreqs
+            .iter()
+            .position(|r| matches!(r, MetaserverRequest::SendGameScore(s) if s.game_id == 777))
+            .expect("scripted SendGameScore queued");
+        let remove_pos = mreqs
+            .iter()
+            .position(|r| matches!(r, MetaserverRequest::SyncGameRemove))
+            .expect("scripted SyncGameRemove queued");
+        assert!(score_pos < remove_pos);
     }
 }

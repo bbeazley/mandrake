@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription, Plugin};
+use mandrake_net::game_description::{FLAG_PASSWORD, GAME_NAME_MAX, GameDescription, Plugin};
 use mandrake_net::game_kind::GameKind;
 pub use mandrake_net::metaserver::client::{LoginConfig, MetaserverEvent, RoomTarget};
 use mandrake_net::metaserver::crypto::{decode_saved_password, encode_saved_password};
@@ -2836,6 +2836,9 @@ impl MetaserverSession {
             .map(|r| r.info.resolve_host(&self.login_host))
             .unwrap_or_else(|| self.login_host.clone());
         let active_room_id = self.room.active_room_id.unwrap_or(0);
+        let host_user_id = (self.room.user_id != 0).then_some(self.room.user_id);
+        let expected_name = hosted_game_name.map(normalized_wire_game_name);
+        let mut fallback_game_id = None;
         for entry in entries {
             let game_id = entry.aux.game_id;
             match u16::from(entry.aux.verb) {
@@ -2844,11 +2847,22 @@ impl MetaserverSession {
                     if self.room.selected_game == Some(game_id) {
                         self.room.selected_game = None;
                     }
+                    if let Some(ctx) = &mut self.active_game
+                        && ctx.is_host
+                        && ctx.game_id != 0
+                        && ctx.game_id == game_id
+                    {
+                        ctx.game_id = 0;
+                    }
+                    if fallback_game_id == Some(game_id) {
+                        fallback_game_id = None;
+                    }
                 }
                 verb::ADD | verb::CHANGE => {
                     let Ok(blob) = entry.game_blob() else {
                         continue;
                     };
+                    let blob_kind = blob.game_kind();
                     let (description, blob_room_id) = blob.to_game_description();
                     let room_id = if blob_room_id != 0 {
                         blob_room_id
@@ -2859,9 +2873,19 @@ impl MetaserverSession {
                         && ctx.is_host
                         && ctx.game_id == 0
                         && entry.aux.port == ctx.port
-                        && hosted_game_name.is_some_and(|n| n == description.game_name.as_slice())
+                        && blob_kind == ctx.game_kind
+                        && expected_name
+                            .is_some_and(|n| n == normalized_wire_game_name(&description.game_name))
+                        && host_user_id.is_none_or(|uid| {
+                            entry.aux.creating_player_id == 0 || entry.aux.creating_player_id == uid
+                        })
                     {
-                        ctx.game_id = game_id;
+                        if host_user_id.is_none_or(|uid| entry.aux.creating_player_id == uid) {
+                            ctx.game_id = game_id;
+                            fallback_game_id = None;
+                        } else if fallback_game_id.is_none() {
+                            fallback_game_id = Some(game_id);
+                        }
                     }
                     let host_address = if entry.aux.host_ip != 0 && entry.aux.host_ip != u32::MAX {
                         let [a, b, c, d] = entry.aux.host_ip.to_be_bytes();
@@ -2902,6 +2926,13 @@ impl MetaserverSession {
                 }
                 _ => {}
             }
+        }
+        if let Some(ctx) = &mut self.active_game
+            && ctx.is_host
+            && ctx.game_id == 0
+            && let Some(id) = fallback_game_id
+        {
+            ctx.game_id = id;
         }
         self.room.games_rev = self.room.games_rev.wrapping_add(1);
     }
@@ -2954,7 +2985,12 @@ fn effective_rank_icon(aux: &PlayerAuxData) -> i16 {
     }
 }
 
-fn build_hosted_game_blob(
+pub fn normalized_wire_game_name(raw: &[u8]) -> &[u8] {
+    let trimmed = until_nul(raw);
+    &trimmed[..trimmed.len().min(GAME_NAME_MAX - 1)]
+}
+
+pub fn build_hosted_game_blob(
     description: &GameDescription,
     room_id: i16,
     game_kind: GameKind,

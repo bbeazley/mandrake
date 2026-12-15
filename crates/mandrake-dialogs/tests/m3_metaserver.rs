@@ -1989,3 +1989,333 @@ fn m3_metaserver_uses_scaled_fonts_and_player_padding() {
         .expect("categories list");
     assert_eq!(pi_list.line_height(), 15);
 }
+
+#[test]
+fn m3_room_single_line_lists_tab_scoped_whisper_and_double_click_join_gate() {
+    use mandrake_session::metaserver::GameIncompatibility;
+
+    let mut dialogs = M3Dialogs::with_resources(synthetic_m3_resources_with_fonts());
+    let dummy_player = NetPlayer::default();
+    let dummy_screen = Screen::Net(NetScreen::Player(&dummy_player));
+    let mut room = sample_room();
+    room.rooms[0].name = Text(
+        b"Ash Hall With An Extraordinarily Long Room Name That Must Never Wrap Into Multiple Lines"
+            .to_vec(),
+    );
+    room.rooms[1].name = Text(b"Bagrada Tournament Arena".to_vec());
+
+    let closed_desc = room.games[0].description.clone();
+    room.games.push(RoomGame {
+        game_id: 503,
+        host_ip: u32::from_be_bytes([127, 0, 0, 1]),
+        host_address: "127.0.0.1".to_string(),
+        port: 3455,
+        room_id: 0,
+        scoring: 0,
+        seconds_remaining: 300,
+        has_password: false,
+        in_progress: true,
+        allows_midgame: false,
+        is_closed: false,
+        incompatible: None,
+        description: closed_desc.clone(),
+    });
+    room.games.push(RoomGame {
+        game_id: 504,
+        host_ip: u32::from_be_bytes([127, 0, 0, 1]),
+        host_address: "127.0.0.1".to_string(),
+        port: 3456,
+        room_id: 0,
+        scoring: 0,
+        seconds_remaining: 0,
+        has_password: false,
+        in_progress: false,
+        allows_midgame: false,
+        is_closed: true,
+        incompatible: None,
+        description: closed_desc.clone(),
+    });
+    room.games.push(RoomGame {
+        game_id: 505,
+        host_ip: u32::from_be_bytes([127, 0, 0, 1]),
+        host_address: "127.0.0.1".to_string(),
+        port: 3457,
+        room_id: 0,
+        scoring: 0,
+        seconds_remaining: 0,
+        has_password: false,
+        in_progress: false,
+        allows_midgame: false,
+        is_closed: false,
+        incompatible: Some(GameIncompatibility::VersionMismatch(Text(
+            b"Different version.".to_vec(),
+        ))),
+        description: closed_desc,
+    });
+
+    let mut t = 50u64;
+    let ms = MetaserverScreen::Room(&room);
+    let _ = dialogs.frame_with_metaserver(&dummy_screen, Some(&ms), &frame_input(t, &[], false));
+
+    let list_row_point = |dialogs: &M3Dialogs, dlg_id: FourCC, item_id: i16, row: i32, lh: i32| {
+        let d = dialogs.stack().find(dlg_id).unwrap();
+        let b = d.bounds();
+        let r = d.control(item_id).unwrap().item.rect;
+        (b.left + r.left + 20, b.top + r.top + 4 + row * lh + lh / 2)
+    };
+
+    let (wx, wy) = center_of_control(&dialogs, LOTA, LOTA_TAB);
+    let _ = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        wx,
+        wy,
+        &mut t,
+        false,
+    );
+    let (rx, ry1) = list_row_point(&dialogs, ROLI, ROLI_LIST, 1, 30);
+    let _ = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        rx,
+        ry1,
+        &mut t,
+        false,
+    );
+    let roli = dialogs
+        .stack()
+        .find(ROLI)
+        .unwrap()
+        .control(ROLI_LIST)
+        .unwrap()
+        .list()
+        .unwrap();
+    assert_eq!(roli.selected(), Some(1));
+    assert_eq!(roli.selected_value(), Some(1));
+
+    let fp = FindPlayerModal {
+        query: Text(b"a".to_vec()),
+        searching: false,
+        results: vec![
+            SearchPlayerResult {
+                player_id: 202,
+                room_id: 0,
+                room_name: Text(
+                    b"An Extraordinarily Long Room Name That Exceeds Find Player List Width"
+                        .to_vec(),
+                ),
+                name: Text(b"LongPlayerNameOne".to_vec()),
+                team_name: Text(b"Wolf Clan".to_vec()),
+                rank_icon: 5,
+                order_id: 7,
+                flags: 0,
+                in_game: false,
+                colors: [0; 8],
+            },
+            SearchPlayerResult {
+                player_id: 303,
+                room_id: 1,
+                room_name: Text(b"Bagrada".to_vec()),
+                name: Text(b"Myrdred".to_vec()),
+                team_name: Text(b"Avatara".to_vec()),
+                rank_icon: 6,
+                order_id: 7,
+                flags: 0,
+                in_game: false,
+                colors: [0; 8],
+            },
+        ],
+        selected: Some(0),
+    };
+    let ms_fp = MetaserverScreen::FindPlayer(&room, &fp);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&dummy_screen, Some(&ms_fp), &frame_input(t, &[], false));
+    let (fx, fy1) = list_row_point(&dialogs, find_player::FIPL, find_player::RESULTS, 1, 15);
+    let fp_out = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms_fp),
+        fx,
+        fy1,
+        &mut t,
+        false,
+    );
+    assert!(
+        fp_out
+            .metaserver_actions
+            .contains(&MetaserverAction::SelectSearchResult(Some(1)))
+    );
+
+    room.selected_player = Some(202);
+    room.active_tab = RoomTab::Players;
+    let ms = MetaserverScreen::Room(&room);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&dummy_screen, Some(&ms), &frame_input(t, &[], false));
+    let (nx, ny) = center_of_control(&dialogs, NATA, NATA_TAB);
+    let _ = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        nx,
+        ny,
+        &mut t,
+        false,
+    );
+    let (px, py1) = list_row_point(&dialogs, PLLI, PLLI_LIST, 1, 36);
+    let _ = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms),
+        px,
+        py1,
+        &mut t,
+        false,
+    );
+
+    let send_chat_line = |dialogs: &mut M3Dialogs,
+                          ms: &MetaserverScreen<'_>,
+                          text: &str,
+                          t: &mut u64|
+     -> Vec<MetaserverAction> {
+        let (ex, ey) = center_of_control(dialogs, NEMA, NEMA_CHAT_EDIT);
+        let _ = step_click(dialogs, &dummy_screen, Some(ms), ex, ey, t, false);
+        let mut evs: Vec<UiEvent> = text.chars().map(UiEvent::Text).collect();
+        evs.push(UiEvent::Key {
+            key: UiKey::Return,
+            pressed: true,
+            repeat: false,
+            shift: false,
+            alt: false,
+        });
+        *t += 50;
+        let out1 =
+            dialogs.frame_with_metaserver(&dummy_screen, Some(ms), &frame_input(*t, &evs, false));
+        *t += 200;
+        let out2 =
+            dialogs.frame_with_metaserver(&dummy_screen, Some(ms), &frame_input(*t, &[], false));
+        out1.metaserver_actions
+            .into_iter()
+            .chain(out2.metaserver_actions)
+            .collect()
+    };
+
+    let actions_players = send_chat_line(&mut dialogs, &ms, "secret", &mut t);
+    assert!(actions_players.iter().any(|a| matches!(
+        a,
+        MetaserverAction::SendWhisper { target_id: 202, text } if text.0 == b"secret"
+    )));
+
+    room.active_tab = RoomTab::Buddies;
+    let ms_buddies = MetaserverScreen::Room(&room);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(
+        &dummy_screen,
+        Some(&ms_buddies),
+        &frame_input(t, &[], false),
+    );
+    let (bx, by0) = list_row_point(&dialogs, PBLI, PBLI_LIST, 0, 36);
+    let _ = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms_buddies),
+        bx,
+        by0,
+        &mut t,
+        false,
+    );
+    let actions_buddies = send_chat_line(&mut dialogs, &ms_buddies, "public buddy", &mut t);
+    assert!(
+        actions_buddies
+            .iter()
+            .any(|a| matches!(a, MetaserverAction::SendChat(txt) if txt.0 == b"public buddy"))
+    );
+    assert!(
+        !actions_buddies
+            .iter()
+            .any(|a| matches!(a, MetaserverAction::SendWhisper { .. }))
+    );
+
+    room.active_tab = RoomTab::Order;
+    let ms_order = MetaserverScreen::Room(&room);
+    t += 50;
+    let _ =
+        dialogs.frame_with_metaserver(&dummy_screen, Some(&ms_order), &frame_input(t, &[], false));
+    let (ox, oy0) = list_row_point(&dialogs, POLI, POLI_LIST, 0, 36);
+    let _ = step_click(
+        &mut dialogs,
+        &dummy_screen,
+        Some(&ms_order),
+        ox,
+        oy0,
+        &mut t,
+        false,
+    );
+    let actions_order = send_chat_line(&mut dialogs, &ms_order, "public order", &mut t);
+    assert!(
+        actions_order
+            .iter()
+            .any(|a| matches!(a, MetaserverAction::SendChat(txt) if txt.0 == b"public order"))
+    );
+    assert!(
+        !actions_order
+            .iter()
+            .any(|a| matches!(a, MetaserverAction::SendWhisper { .. }))
+    );
+
+    room.active_tab = RoomTab::Players;
+    let double_click_game_row = |dialogs: &mut M3Dialogs,
+                                 room_state: &MetaserverRoom,
+                                 row: i32,
+                                 t: &mut u64|
+     -> Vec<MetaserverAction> {
+        let ms_room = MetaserverScreen::Room(room_state);
+        let (gx, gy) = list_row_point(dialogs, GALI, GALI_LIST, row, 46);
+        let evs = click_at(gx, gy);
+        *t += 600;
+        let _ = dialogs.frame_with_metaserver(
+            &dummy_screen,
+            Some(&ms_room),
+            &frame_input(*t, &[], false),
+        );
+        *t += 50;
+        let out1 = dialogs.frame_with_metaserver(
+            &dummy_screen,
+            Some(&ms_room),
+            &frame_input(*t, &evs, false),
+        );
+        *t += 150;
+        let out_mid = dialogs.frame_with_metaserver(
+            &dummy_screen,
+            Some(&ms_room),
+            &frame_input(*t, &[], false),
+        );
+        *t += 50;
+        let out2 = dialogs.frame_with_metaserver(
+            &dummy_screen,
+            Some(&ms_room),
+            &frame_input(*t, &evs, false),
+        );
+        out1.metaserver_actions
+            .into_iter()
+            .chain(out_mid.metaserver_actions)
+            .chain(out2.metaserver_actions)
+            .collect()
+    };
+
+    for (blocked_row, blocked_gid) in [(2, 503), (3, 504), (4, 505)] {
+        room.selected_game = Some(blocked_gid);
+        let actions = double_click_game_row(&mut dialogs, &room, blocked_row, &mut t);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, MetaserverAction::JoinGame(_))),
+            "double-clicking unjoinable game {blocked_gid} must not emit JoinGame: {actions:?}"
+        );
+    }
+
+    room.selected_game = Some(501);
+    let join_actions = double_click_game_row(&mut dialogs, &room, 0, &mut t);
+    assert!(join_actions.contains(&MetaserverAction::JoinGame(501)));
+}

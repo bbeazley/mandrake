@@ -1951,3 +1951,88 @@ fn hosting_advertises_the_default_maps_name() {
     });
     assert_eq!(map_name.as_deref(), Some(b"Gimble in the Wabe".as_slice()));
 }
+
+#[test]
+fn apply_game_list_matches_31_byte_wire_name_and_prefers_creating_player_id() {
+    let foundation = 0xabcd;
+    let long_name = b"0123456789abcdef0123456789abcdeEXTRA_TRUNCATED";
+    let wire_prefix = &long_name[..31];
+
+    let entry_with_creator = |game_id: u32, creating_player_id: u32, desc: &GameDescription| {
+        let mut entry = make_game_entry(game_id, [10, 0, 0, 2], 3453, 2, desc, verb::ADD as u8);
+        entry.aux.creating_player_id = creating_player_id;
+        entry
+    };
+
+    let mut session = new_myth2_session(foundation, Vec::new());
+    login_to_room(&mut session, 101, 7, 2, 11);
+    session.metaserver_action(MetaserverAction::HostGame {
+        name: Text(long_name.to_vec()),
+        password: Text::default(),
+        port: 3453,
+        autohost: false,
+    });
+    let _ = session.take_requests();
+    let _ = session.drain_metaserver_requests();
+    session.game_event(GameEvent::Net(NetEvent::Listening));
+    let add_reqs = session.drain_metaserver_requests();
+    let advertised = add_reqs
+        .iter()
+        .find_map(|r| match r {
+            MetaserverRequest::SyncGameAdd { blob, .. } => Some(
+                MetaserverGameBlob::read(&blob.to_bytes())
+                    .unwrap()
+                    .game_name,
+            ),
+            _ => None,
+        })
+        .expect("SyncGameAdd");
+    assert_eq!(advertised.as_slice(), wire_prefix);
+
+    let mut wire_desc = host_description(&Text(wire_prefix.to_vec()), &Text::default(), foundation);
+    wire_desc.parameters.field_28 = 2;
+
+    session.metaserver_wire_event(MetaserverEvent::GameList(vec![
+        entry_with_creator(401, 999, &wire_desc),
+        entry_with_creator(402, 0, &wire_desc),
+        entry_with_creator(403, 101, &wire_desc),
+    ]));
+
+    session.game_event(GameEvent::Net(NetEvent::Configuration(CODE_START)));
+    let start_reqs = session.drain_metaserver_requests();
+    assert!(start_reqs.contains(&MetaserverRequest::SendGamePlayerList {
+        game_id: 403,
+        player_ids: vec![101],
+    }));
+    assert!(
+        start_reqs
+            .iter()
+            .any(|r| matches!(r, MetaserverRequest::SendStartGame { game_id: 403, .. }))
+    );
+
+    let mut fallback_session = new_myth2_session(foundation, Vec::new());
+    login_to_room(&mut fallback_session, 101, 7, 2, 11);
+    fallback_session.metaserver_action(MetaserverAction::HostGame {
+        name: Text(long_name.to_vec()),
+        password: Text::default(),
+        port: 3453,
+        autohost: false,
+    });
+    let _ = fallback_session.take_requests();
+    let _ = fallback_session.drain_metaserver_requests();
+    fallback_session.game_event(GameEvent::Net(NetEvent::Listening));
+    let _ = fallback_session.drain_metaserver_requests();
+
+    fallback_session.metaserver_wire_event(MetaserverEvent::GameList(vec![
+        entry_with_creator(401, 999, &wire_desc),
+        entry_with_creator(402, 0, &wire_desc),
+    ]));
+    fallback_session.game_event(GameEvent::Net(NetEvent::Configuration(CODE_START)));
+    let fallback_reqs = fallback_session.drain_metaserver_requests();
+    assert!(
+        fallback_reqs.contains(&MetaserverRequest::SendGamePlayerList {
+            game_id: 402,
+            player_ids: vec![101],
+        })
+    );
+}

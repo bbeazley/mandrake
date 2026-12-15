@@ -116,21 +116,12 @@ pub(super) fn interface_collection(archive: &mandrake_tag::TagArchive) -> FourCC
         .unwrap_or(stin)
 }
 
-fn report_metaserver_score_once(
-    session: &mut mandrake_session::Session,
-    score_reported_for_match: &mut bool,
-    is_host: bool,
-    build_score: impl FnOnce() -> mandrake_net::metaserver::wire::GameScorePacket,
-) -> bool {
-    if *score_reported_for_match || !is_host || !session.active_game_is_metaserver() {
-        return false;
-    }
-    *score_reported_for_match = true;
-    session.metaserver_event(mandrake_session::MetaserverSessionEvent::GameScoringReport(
-        Box::new(build_score()),
-    ));
-    true
-}
+use crate::metaserver::{
+    MetaserverDrainState, ShellMetaserverRequest, dispatch_common_metaserver_request,
+    normalize_cli_host_override, note_metaserver_action_for_cli_override,
+    report_metaserver_score_once, resolve_metaserver_settings_for_disk_save,
+    update_metaserver_user_id,
+};
 
 fn apply_tfl_quit_actions<C>(
     ctx: &mut C,
@@ -237,10 +228,11 @@ impl Menus {
                 mandrake_session::MetaserverSettings::default()
             });
         let disk_metaserver_host_override = saved_metaserver.host_override.clone();
+        let cli_metaserver_host = normalize_cli_host_override(args.metaserver_host.as_deref());
         let ms_config = super::metaserver::discover_tfl_metaserver_config(
             &archive,
             saved_metaserver,
-            args.metaserver_host.as_deref(),
+            cli_metaserver_host.as_deref(),
         );
         session.enable_metaserver(ms_config);
         let metaserver_settings = session.metaserver_settings().cloned().unwrap_or_default();
@@ -262,7 +254,7 @@ impl Menus {
             net_profile_path,
             Some(game_dir.to_path_buf()),
             wire_mode,
-            args.metaserver_host.clone(),
+            cli_metaserver_host.clone(),
         );
         Ok(Self {
             session,
@@ -293,7 +285,7 @@ impl Menus {
             score_reported_for_match: false,
             metaserver_settings,
             disk_metaserver_host_override,
-            cli_metaserver_host: args.metaserver_host.clone(),
+            cli_metaserver_host,
             game_dir: game_dir.to_path_buf(),
         })
     }
@@ -313,17 +305,7 @@ impl Menus {
         let mut launch = None;
         let incoming = self.metaserver.poll();
         for event in incoming {
-            match &event {
-                mandrake_session::MetaserverSessionEvent::Wire(
-                    mandrake_net::metaserver::client::MetaserverEvent::LoggedIn { user_id, .. }
-                    | mandrake_net::metaserver::client::MetaserverEvent::RoomEntered {
-                        user_id, ..
-                    },
-                ) if *user_id != 0 => {
-                    self.metaserver_user_id = *user_id;
-                }
-                _ => {}
-            }
+            update_metaserver_user_id(&mut self.metaserver_user_id, &event);
             self.session.metaserver_event(event);
             launch = self.pump(game.as_deref_mut()).or(launch);
         }
@@ -336,25 +318,35 @@ impl Menus {
     }
 
     pub(super) fn drain_metaserver_requests(&mut self) {
-        use mandrake_session::MetaserverRequest;
         for _ in 0..8 {
             let requests = self.session.drain_metaserver_requests();
             if requests.is_empty() {
                 break;
             }
             for req in requests {
-                match req {
-                    MetaserverRequest::SwitchPlugin(_) => {}
-                    MetaserverRequest::SaveSettings(mut ms) => {
+                let special = dispatch_common_metaserver_request(
+                    MetaserverDrainState {
+                        conn: &mut self.metaserver,
+                        active_game_id: &mut self.active_metaserver_game_id,
+                        user_id: &mut self.metaserver_user_id,
+                        score_reported_for_match: &mut self.score_reported_for_match,
+                        recording_stream: None,
+                        log_prefix: "TFL metaserver",
+                    },
+                    req,
+                );
+                match special {
+                    None | Some(ShellMetaserverRequest::SwitchPlugin(_)) => {}
+                    Some(ShellMetaserverRequest::SaveSettings(ms)) => {
                         self.metaserver_settings = ms.clone();
                         self.dialogs.set_metaserver_settings(Some(ms.clone()));
-                        if self.cli_metaserver_host.is_some() {
-                            ms.host_override = self.disk_metaserver_host_override.clone();
-                        } else {
-                            self.disk_metaserver_host_override = ms.host_override.clone();
-                        }
+                        let to_save = resolve_metaserver_settings_for_disk_save(
+                            ms,
+                            &mut self.disk_metaserver_host_override,
+                            &mut self.cli_metaserver_host,
+                        );
                         if let Err(err) = crate::settings::save_user_tfl_metaserver_settings(
-                            &ms,
+                            &to_save,
                             Some(&self.game_dir),
                         ) {
                             tracing::warn!(
@@ -362,75 +354,15 @@ impl Menus {
                             );
                         }
                     }
-                    MetaserverRequest::OpenUrl(url) => {
-                        if let Err(err) = crate::metaserver::open_url(&url) {
-                            tracing::warn!("TFL metaserver: {err}");
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Some(ShellMetaserverRequest::ProxyConnect {
+                        host,
+                        port,
+                        allow_private,
+                    }) => {
+                        if !host.is_empty() && port != 0 {
+                            self.net.start_proxy_peer(host, port, allow_private);
                         }
-                    }
-                    MetaserverRequest::HostProxyConnect(proxy) => {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            let host = String::from_utf8_lossy(
-                                mandrake_net::player_data::until_nul(&proxy.host),
-                            )
-                            .trim()
-                            .to_owned();
-                            if !host.is_empty() && proxy.port != 0 {
-                                let allow_private = self.metaserver.allows_private_proxy_connect();
-                                self.net.start_proxy_peer(host, proxy.port, allow_private);
-                            }
-                        }
-                        #[cfg(target_arch = "wasm32")]
-                        let _ = proxy;
-                    }
-                    MetaserverRequest::ConfigureGameTransport { .. } => {}
-                    MetaserverRequest::SetRecordingStream(_)
-                    | MetaserverRequest::SendRecordingHeader(_)
-                    | MetaserverRequest::SendRecordingCommand(_)
-                    | MetaserverRequest::SendRecordingEnd { .. } => {}
-                    MetaserverRequest::SendStartGame {
-                        game_id,
-                        time_limit_secs,
-                    } => {
-                        if game_id != 0 {
-                            self.active_metaserver_game_id = game_id;
-                        }
-                        let _ = self
-                            .metaserver
-                            .send_request(MetaserverRequest::SendStartGame {
-                                game_id,
-                                time_limit_secs,
-                            });
-                    }
-                    MetaserverRequest::SendGamePlayerList {
-                        game_id,
-                        player_ids,
-                    } => {
-                        if game_id != 0 {
-                            self.active_metaserver_game_id = game_id;
-                        }
-                        let _ =
-                            self.metaserver
-                                .send_request(MetaserverRequest::SendGamePlayerList {
-                                    game_id,
-                                    player_ids,
-                                });
-                    }
-                    MetaserverRequest::SyncGameRemove => {
-                        self.active_metaserver_game_id = 0;
-                        self.score_reported_for_match = false;
-                        let _ = self
-                            .metaserver
-                            .send_request(MetaserverRequest::SyncGameRemove);
-                    }
-                    MetaserverRequest::Disconnect => {
-                        self.active_metaserver_game_id = 0;
-                        self.metaserver_user_id = 0;
-                        self.score_reported_for_match = false;
-                        let _ = self.metaserver.send_request(MetaserverRequest::Disconnect);
-                    }
-                    other => {
-                        let _ = self.metaserver.send_request(other);
                     }
                 }
             }
@@ -604,6 +536,7 @@ impl Menus {
             }
         }
         for action in out.metaserver_actions {
+            note_metaserver_action_for_cli_override(&action, &mut self.cli_metaserver_host);
             self.session.metaserver_action(action);
             if let Some(launch) = self.pump(None) {
                 self.drain_metaserver_requests();
