@@ -9,12 +9,12 @@ use mandrake_net::metaserver::wire::{
 use mandrake_net::player_data::{M3_PLAYER_VERSION, PlayerData};
 use mandrake_rec::m3::{M3PlayerInfo, M3RecordingHeader};
 use mandrake_session::Text;
-use mandrake_session::metaserver::{MetaserverConfig, MetaserverSettings};
+use mandrake_session::metaserver::{DEFAULT_METASERVER_HOST, MetaserverConfig, MetaserverSettings};
 use mandrake_session::metaserver_scoring::{resolve_player_metaserver_id, score_metaserver_id};
 use mandrake_session::net::NetSettings;
 use mandrake_tag::TagArchive;
 
-use crate::metaserver::{INMS, extract_inms_room_names, parse_inms_host};
+use crate::metaserver::{INMS, extract_inms_room_names};
 
 pub fn read_m3_inms_strings(archive: &TagArchive) -> Vec<Vec<u8>> {
     mandrake_session::m3::m3_string_lines(archive, INMS)
@@ -29,8 +29,7 @@ pub fn discover_m3_metaserver_config(
         settings.host_override = Some(cli_host.to_owned());
     }
     let lines = read_m3_inms_strings(archive);
-    let (default_host, default_port) =
-        parse_inms_host(&lines).unwrap_or_else(|| (String::new(), DEFAULT_LOGIN_PORT));
+    let (default_host, default_port) = (DEFAULT_METASERVER_HOST.to_owned(), DEFAULT_LOGIN_PORT);
     let room_names = extract_inms_room_names(&lines);
     MetaserverConfig {
         settings,
@@ -343,13 +342,13 @@ mod tests {
     fn discover_m3_metaserver_config_reads_inms_and_applies_overrides() {
         let archive = synthetic_m3_inms_archive("balor.playmyth.net", &["Ash", "Bagrada"]);
         let base = discover_m3_metaserver_config(&archive, MetaserverSettings::default(), None);
-        assert_eq!(base.default_host, "balor.playmyth.net");
+        assert_eq!(base.default_host, DEFAULT_METASERVER_HOST);
         assert_eq!(base.default_port, DEFAULT_LOGIN_PORT);
         assert_eq!(base.room_names.get(&0), Some(&Text(b"Ash".to_vec())));
         assert_eq!(base.room_names.get(&1), Some(&Text(b"Bagrada".to_vec())));
         assert_eq!(
             base.active_endpoint(),
-            ("balor.playmyth.net".to_owned(), DEFAULT_LOGIN_PORT)
+            (DEFAULT_METASERVER_HOST.to_owned(), DEFAULT_LOGIN_PORT)
         );
 
         let saved = MetaserverSettings {

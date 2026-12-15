@@ -6,12 +6,12 @@ use mandrake_net::metaserver::wire::{
 };
 use mandrake_net::player_data::TFL_PLAYER_VERSION;
 use mandrake_rec::tfl::{TflFilmPlayer, TflNewGame};
-use mandrake_session::metaserver::{MetaserverConfig, MetaserverSettings};
+use mandrake_session::metaserver::{DEFAULT_METASERVER_HOST, MetaserverConfig, MetaserverSettings};
 use mandrake_tag::TagArchive;
 use mandrake_tfl_sim::TflSim;
 use mandrake_tfl_sim::statistics::Statistics;
 
-use crate::metaserver::{INMS, extract_inms_room_names, parse_inms_host};
+use crate::metaserver::{INMS, extract_inms_room_names};
 
 pub fn read_tfl_inms_strings(archive: &TagArchive) -> Vec<Vec<u8>> {
     mandrake_session::tfl::tfl_tag(archive, b"stli", INMS)
@@ -28,8 +28,7 @@ pub fn discover_tfl_metaserver_config(
         settings.host_override = Some(cli_host.to_owned());
     }
     let lines = read_tfl_inms_strings(archive);
-    let (default_host, default_port) =
-        parse_inms_host(&lines).unwrap_or_else(|| (String::new(), DEFAULT_LOGIN_PORT));
+    let (default_host, default_port) = (DEFAULT_METASERVER_HOST.to_owned(), DEFAULT_LOGIN_PORT);
     let room_names = extract_inms_room_names(&lines);
     MetaserverConfig {
         settings,

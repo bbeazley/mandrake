@@ -21,6 +21,7 @@ use crate::net::{
 use crate::text::Text;
 
 pub const DEFAULT_METASERVER_PLUGIN: &str = "bagrada metaserver";
+pub const DEFAULT_METASERVER_HOST: &str = "meta.bagrada.net";
 pub const DEFAULT_SERVER_LABEL: &str = "Default";
 pub const BUDDY_ORDER_REFRESH_INTERVAL_MS: u64 = 60_000;
 

@@ -25,9 +25,9 @@ use mandrake_net::metaserver::crypto::{
     AuthType, CHALLENGE_SALT_LEN, DhKeyPair, SESSION_KEY_LEN, password_challenge_response,
 };
 use mandrake_net::metaserver::wire::{
-    ChatPacket, FrameSplitter, GameAuxData, GameListEntry, GamePlayerTeams, GameScorePacket,
-    MetaserverGameBlob, MetaserverPacket, MetaserverPlayerData, PlayerAuxData, PlayerListEntry,
-    ROOM_TOKEN_LEN, RoomInfo, message_code, verb,
+    ChatPacket, DEFAULT_LOGIN_PORT, FrameSplitter, GameAuxData, GameListEntry, GamePlayerTeams,
+    GameScorePacket, MetaserverGameBlob, MetaserverPacket, MetaserverPlayerData, PlayerAuxData,
+    PlayerListEntry, ROOM_TOKEN_LEN, RoomInfo, message_code, verb,
 };
 use mandrake_net::player_data::{
     JoinRequest, PlayerData, TFL_BUILD_NUMBER, TFL_PLAYER_VERSION, until_nul,
@@ -35,8 +35,8 @@ use mandrake_net::player_data::{
 use mandrake_net::tfl::{NO_PLUGIN, TflWireMode};
 use mandrake_rec::tfl::TflFilmPlayer;
 use mandrake_session::metaserver::{
-    MetaserverAction, MetaserverRequest, MetaserverScreen, MetaserverSessionEvent,
-    MetaserverSettings,
+    DEFAULT_METASERVER_HOST, MetaserverAction, MetaserverRequest, MetaserverScreen,
+    MetaserverSessionEvent, MetaserverSettings,
 };
 use mandrake_session::net::{NetEvent, NetRequest, Networking};
 use mandrake_session::tfl::{TflGame, TflPrefs};
@@ -1099,4 +1099,55 @@ fn tfl_coop_score_treats_any_non_victory_as_loss() {
             "TFL non-co-op end_reason {end_reason} should keep first place"
         );
     }
+}
+
+#[test]
+fn discover_tfl_metaserver_config_defaults_to_bagrada_keeps_rooms_and_applies_overrides() {
+    let mut lines: Vec<String> = (0..39).map(|i| format!("line-{i}")).collect();
+    lines[11] = "myth.bungie.net".to_owned();
+    lines.push("Madrigal".to_owned());
+    lines.push("Covenant".to_owned());
+    let mut raw = Vec::new();
+    for line in lines {
+        raw.extend_from_slice(line.as_bytes());
+        raw.push(b'\r');
+    }
+    raw.push(0);
+    let header = GorTagHeader {
+        name: "inms".to_owned(),
+        name_bytes: [0; 32],
+        group: FourCC(*b"stli"),
+        id: FourCC(*b"inms"),
+        reserved: 0,
+        version: 1,
+        unknown_2c: 0,
+        flags: 0,
+        offset: 0,
+        size: raw.len() as u32,
+        user_data: 0,
+    };
+    let archive = TagArchive::from_tfl_tags("synthetic", vec![(header, raw)]);
+
+    let base = discover_tfl_metaserver_config(&archive, MetaserverSettings::default(), None);
+    assert_eq!(base.default_host, DEFAULT_METASERVER_HOST);
+    assert_eq!(base.default_port, DEFAULT_LOGIN_PORT);
+    assert_eq!(
+        base.active_endpoint(),
+        (DEFAULT_METASERVER_HOST.to_owned(), DEFAULT_LOGIN_PORT)
+    );
+    assert_eq!(base.room_names.get(&0), Some(&Text(b"Madrigal".to_vec())));
+    assert_eq!(base.room_names.get(&1), Some(&Text(b"Covenant".to_vec())));
+
+    let saved = MetaserverSettings {
+        host_override: Some("saved.tfl.test:6325".to_owned()),
+        ..MetaserverSettings::default()
+    };
+    let from_saved = discover_tfl_metaserver_config(&archive, saved.clone(), None);
+    assert_eq!(
+        from_saved.active_endpoint(),
+        ("saved.tfl.test".to_owned(), 6325)
+    );
+
+    let from_cli = discover_tfl_metaserver_config(&archive, saved, Some("127.0.0.1:6400"));
+    assert_eq!(from_cli.active_endpoint(), ("127.0.0.1".to_owned(), 6400));
 }

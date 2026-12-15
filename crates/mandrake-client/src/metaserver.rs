@@ -6,7 +6,8 @@ use mandrake_net::metaserver::wire::{DEFAULT_LOGIN_PORT, GamePlayerTeams, GameSc
 use mandrake_rec::writer::NewGameData;
 use mandrake_session::Text;
 use mandrake_session::metaserver::{
-    DEFAULT_SERVER_LABEL, MetaserverConfig, MetaserverPlugin, MetaserverSettings, parse_host_port,
+    DEFAULT_METASERVER_HOST, DEFAULT_SERVER_LABEL, MetaserverConfig, MetaserverPlugin,
+    MetaserverSettings, parse_host_port,
 };
 use mandrake_session::metaserver_scoring::{
     GameScoreSnapshot, ScorePlayerSnapshot, ScoreTeamRankingSnapshot, build_game_player_teams,
@@ -312,8 +313,12 @@ pub fn discover_metaserver_config(
     }
     let installed_plugins = discover_installed_plugins(game_dir);
     let lines = read_inms_strings(game_dir, active_plugin.as_deref());
-    let (default_host, default_port) =
-        parse_inms_host(&lines).unwrap_or_else(|| (String::new(), DEFAULT_LOGIN_PORT));
+    let (default_host, default_port) = if active_plugin.is_some() {
+        parse_inms_host(&lines)
+            .unwrap_or_else(|| (DEFAULT_METASERVER_HOST.to_owned(), DEFAULT_LOGIN_PORT))
+    } else {
+        (DEFAULT_METASERVER_HOST.to_owned(), DEFAULT_LOGIN_PORT)
+    };
     let room_names = extract_inms_room_names(&lines);
     MetaserverConfig {
         settings,

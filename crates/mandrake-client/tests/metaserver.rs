@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use mandrake_client::metaserver::{
     MetaserverConnection, MetaserverRecordingStream, RECORDING_HEADER_CHUNK_SIZE,
-    extract_inms_room_names, metaserver_game_player_teams_from_sim, metaserver_game_score_from_sim,
-    parse_inms_host, validate_http_url,
+    discover_metaserver_config, extract_inms_room_names, metaserver_game_player_teams_from_sim,
+    metaserver_game_score_from_sim, parse_inms_host, validate_http_url,
 };
 use mandrake_client::settings::{
     load_metaserver_settings, parse_metaserver_settings, save_metaserver_settings,
@@ -33,7 +33,9 @@ use mandrake_net::transport::Connection;
 use mandrake_rec::writer::{NewGameData, SoloNewGame, sync_command};
 use mandrake_rec::{CommandPacket, CommandType, Recording};
 use mandrake_session::Text;
-use mandrake_session::metaserver::{MetaserverRequest, MetaserverSessionEvent, MetaserverSettings};
+use mandrake_session::metaserver::{
+    DEFAULT_METASERVER_HOST, MetaserverRequest, MetaserverSessionEvent, MetaserverSettings,
+};
 use mandrake_sim::Simulation;
 use mandrake_sim::players::{Player, Team};
 use mandrake_sim::statistics::{PlayerRanking, TeamRanking};
@@ -1255,4 +1257,132 @@ fn myth2_coop_score_treats_any_non_victory_as_loss() {
             "non-co-op end_code {end_code} should keep first place"
         );
     }
+}
+
+#[test]
+fn discover_metaserver_config_defaults_to_bagrada_and_preserves_plugin_selection() {
+    use mandrake_tag::archive_writer::{MonolithTag, write_monolith};
+    use mandrake_tag::header::{SBMonoHeader, SBTagHeader, encode_c_string};
+    use mandrake_tag::tagset::TYPE_COMPONENT;
+
+    let build_inms_monolith = |file_type: i16, name: &str, host: &str, rooms: &[&str]| -> Vec<u8> {
+        let mut lines: Vec<String> = (0..39).map(|i| format!("line-{i}")).collect();
+        lines[11] = host.to_owned();
+        for room in rooms {
+            lines.push((*room).to_owned());
+        }
+        let mut raw = Vec::new();
+        for line in lines {
+            raw.extend_from_slice(line.as_bytes());
+            raw.push(b'\r');
+        }
+        raw.push(0);
+
+        let mono_header = SBMonoHeader {
+            r#type: file_type,
+            version: 0,
+            name: encode_c_string(name),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 0,
+            checksum: [0; 4],
+            flags: 0,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_DNG2,
+        };
+        let tag = MonolithTag {
+            header: SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: encode_c_string("inms"),
+                tag_type: FourCC::new(*b"stli"),
+                tag_id: FourCC::new(*b"inms"),
+                tag_data_offset: 0,
+                tag_data_size: 0,
+                user_data: 0,
+                version: 1,
+                destination: 0,
+                owner_index: 0,
+                signature: SBTagHeader::SIGNATURE,
+            },
+            data: raw,
+        };
+        write_monolith(&mono_header, &[], &[tag]).expect("write synthetic monolith")
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-m2-metaserver-defaults-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("tags")).expect("create tags dir");
+    std::fs::create_dir_all(dir.join("plugins")).expect("create plugins dir");
+
+    std::fs::write(
+        dir.join("tags/small install"),
+        build_inms_monolith(1, "small install", "bungie.net", &["Bungie Room", "Ranked"]),
+    )
+    .expect("write synthetic small install");
+
+    let no_plugin = discover_metaserver_config(&dir, MetaserverSettings::default(), None, None);
+    assert_eq!(no_plugin.default_host, DEFAULT_METASERVER_HOST);
+    assert_eq!(no_plugin.default_port, DEFAULT_LOGIN_PORT);
+    assert_eq!(
+        no_plugin.active_endpoint(),
+        (DEFAULT_METASERVER_HOST.to_owned(), DEFAULT_LOGIN_PORT)
+    );
+    assert_eq!(
+        no_plugin.room_names.get(&0),
+        Some(&Text(b"Bungie Room".to_vec()))
+    );
+    assert_eq!(
+        no_plugin.room_names.get(&1),
+        Some(&Text(b"Ranked".to_vec()))
+    );
+
+    std::fs::write(
+        dir.join("plugins/GateofStormsNet"),
+        build_inms_monolith(
+            TYPE_COMPONENT,
+            "GateofStormsNet",
+            "gateofstorms.net:6322",
+            &["GoS Lobby"],
+        ),
+    )
+    .expect("write synthetic metaserver plugin");
+
+    let with_plugin = discover_metaserver_config(
+        &dir,
+        MetaserverSettings::default(),
+        Some("GateofStormsNet".to_owned()),
+        None,
+    );
+    assert_eq!(
+        with_plugin.active_endpoint(),
+        ("gateofstorms.net".to_owned(), 6322)
+    );
+    assert_eq!(
+        with_plugin.room_names.get(&0),
+        Some(&Text(b"GoS Lobby".to_vec()))
+    );
+
+    let default_with_installed =
+        discover_metaserver_config(&dir, MetaserverSettings::default(), None, None);
+    assert_eq!(
+        default_with_installed.active_endpoint(),
+        (DEFAULT_METASERVER_HOST.to_owned(), DEFAULT_LOGIN_PORT)
+    );
+
+    let with_cli = discover_metaserver_config(
+        &dir,
+        MetaserverSettings::default(),
+        Some("GateofStormsNet".to_owned()),
+        Some("127.0.0.1:6400"),
+    );
+    assert_eq!(with_cli.active_endpoint(), ("127.0.0.1".to_owned(), 6400));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

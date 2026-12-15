@@ -550,8 +550,16 @@ impl LauncherApp {
         self.metaserver_host_saved = read_metaserver_host_overrides_from_dir(&self.config_dir);
         self.metaserver_host_myth2_input =
             self.metaserver_host_saved.myth2.clone().unwrap_or_default();
-        self.metaserver_host_tfl_input = self.metaserver_host_saved.tfl.clone().unwrap_or_default();
-        self.metaserver_host_m3_input = self.metaserver_host_saved.m3.clone().unwrap_or_default();
+        self.metaserver_host_tfl_input = self
+            .metaserver_host_saved
+            .tfl
+            .clone()
+            .unwrap_or_else(|| DEFAULT_METASERVER_HOST.to_owned());
+        self.metaserver_host_m3_input = self
+            .metaserver_host_saved
+            .m3
+            .clone()
+            .unwrap_or_else(|| DEFAULT_METASERVER_HOST.to_owned());
     }
 
     pub(super) fn on_metaserver_host_edited(&mut self, game: Game) {
@@ -562,6 +570,12 @@ impl LauncherApp {
         };
         let Ok(parsed) = validate_metaserver_host_override(raw) else {
             return;
+        };
+        let parsed = match game {
+            Game::Tfl | Game::Myth3 => {
+                parsed.filter(|host| !host.eq_ignore_ascii_case(DEFAULT_METASERVER_HOST))
+            }
+            Game::Myth2 => parsed,
         };
         let mut next = self.metaserver_host_saved.clone();
         match game {
@@ -584,8 +598,8 @@ impl LauncherApp {
     pub(super) fn clear_metaserver_host_override(&mut self, game: Game) {
         match game {
             Game::Myth2 => self.metaserver_host_myth2_input.clear(),
-            Game::Tfl => self.metaserver_host_tfl_input.clear(),
-            Game::Myth3 => self.metaserver_host_m3_input.clear(),
+            Game::Tfl => self.metaserver_host_tfl_input = DEFAULT_METASERVER_HOST.to_owned(),
+            Game::Myth3 => self.metaserver_host_m3_input = DEFAULT_METASERVER_HOST.to_owned(),
         }
         self.on_metaserver_host_edited(game);
     }

@@ -1739,3 +1739,87 @@ fn m3_direct_joining_does_not_open_lann_or_prefill_tcpip_ip() {
         .expect("LANN opened with saved TCP/IP address");
     assert_eq!(lann.edit_text_slice(LANN_IP_EDIT), b"198.51.100.9:3453");
 }
+
+#[test]
+fn playmyth_login_prefills_default_bagrada_host_without_spurious_override() {
+    use mandrake_session::metaserver::DEFAULT_METASERVER_HOST;
+
+    let mut dialogs = M3Dialogs::with_resources(synthetic_m3_resources());
+    dialogs.set_metaserver_settings(Some(MetaserverSettings {
+        host_override: None,
+        ..MetaserverSettings::default()
+    }));
+
+    let player = NetPlayer {
+        metaserver: true,
+        name: Text(b"Connacht".to_vec()),
+        team: Text(b"Heron Guard".to_vec()),
+        ..NetPlayer::default()
+    };
+    let screen = Screen::Net(NetScreen::Player(&player));
+    let mut t = 50u64;
+
+    let open_out = dialogs.frame_with_metaserver(&screen, None, &frame_input(t, &[], false));
+    assert!(
+        !open_out
+            .metaserver_actions
+            .iter()
+            .any(|a| matches!(a, MetaserverAction::SetHostOverride(_))),
+        "opening with default host must not emit SetHostOverride"
+    );
+
+    let game = dialogs.stack().find(GAME).expect("GAME opened");
+    assert_eq!(
+        game.edit_text_slice(GAME_SERVER_EDIT),
+        DEFAULT_METASERVER_HOST.as_bytes()
+    );
+
+    let (lx, ly) = center_of_control(&dialogs, GAME, GAME_LOGIN);
+    let login_out = step_click(&mut dialogs, &screen, None, lx, ly, &mut t, false);
+    assert!(
+        !login_out
+            .metaserver_actions
+            .iter()
+            .any(|a| matches!(a, MetaserverAction::SetHostOverride(_))),
+        "clicking Login with unmodified default host must not emit SetHostOverride"
+    );
+    assert!(
+        login_out
+            .metaserver_actions
+            .iter()
+            .any(|a| matches!(a, MetaserverAction::Connect { guest: true, .. }))
+    );
+
+    let (sx, sy) = center_of_control(&dialogs, GAME, GAME_SERVER_EDIT);
+    let _ = step_click(&mut dialogs, &screen, None, sx, sy, &mut t, false);
+    let custom_events: Vec<UiEvent> = "custom.test:6322".chars().map(UiEvent::Text).collect();
+    t += 50;
+    let edit_out =
+        dialogs.frame_with_metaserver(&screen, None, &frame_input(t, &custom_events, false));
+    assert!(edit_out.metaserver_actions.iter().any(|a| matches!(
+        a,
+        MetaserverAction::SetHostOverride(Some(h)) if h == "custom.test:6322"
+    )));
+
+    let (ax, ay) = center_of_control(&dialogs, GAME, GAME_ACCOUNT_EDIT);
+    let _ = step_click(&mut dialogs, &screen, None, ax, ay, &mut t, false);
+    let _ = step_click(&mut dialogs, &screen, None, sx, sy, &mut t, false);
+    let default_events: Vec<UiEvent> = "META.BAGRADA.NET".chars().map(UiEvent::Text).collect();
+    t += 50;
+    let reset_out =
+        dialogs.frame_with_metaserver(&screen, None, &frame_input(t, &default_events, false));
+    assert_eq!(
+        dialogs
+            .stack()
+            .find(GAME)
+            .expect("GAME still open")
+            .edit_text_slice(GAME_SERVER_EDIT),
+        b"META.BAGRADA.NET"
+    );
+    assert!(
+        reset_out
+            .metaserver_actions
+            .contains(&MetaserverAction::SetHostOverride(None)),
+        "editing back to default host must emit SetHostOverride(None)"
+    );
+}

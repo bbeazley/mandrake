@@ -371,23 +371,29 @@ impl LauncherApp {
                     .spacing([14.0, 8.0])
                     .min_col_width(130.0)
                     .show(ui, |ui| {
-                        for (game, label, hint, input) in [
+                        for (game, label, hint, button_label, has_saved, input) in [
                             (
                                 Game::Myth2,
                                 "Myth II:",
-                                "e.g. myserver.local:6321 (blank = active metaserver plugin)",
+                                "e.g. meta.bagrada.net (blank = active metaserver plugin, or meta.bagrada.net)",
+                                "Clear",
+                                self.metaserver_host_saved.myth2.is_some(),
                                 &mut self.metaserver_host_myth2_input,
                             ),
                             (
                                 Game::Tfl,
                                 "The Fallen Lords:",
-                                "e.g. myserver.local:6321 (blank = game default)",
+                                "e.g. meta.bagrada.net (default: meta.bagrada.net)",
+                                "Reset",
+                                self.metaserver_host_saved.tfl.is_some(),
                                 &mut self.metaserver_host_tfl_input,
                             ),
                             (
                                 Game::Myth3,
                                 "Myth III:",
-                                "e.g. myserver.local:6321 (blank = game default)",
+                                "e.g. meta.bagrada.net (default: meta.bagrada.net)",
+                                "Reset",
+                                self.metaserver_host_saved.m3.is_some(),
                                 &mut self.metaserver_host_m3_input,
                             ),
                         ] {
@@ -404,10 +410,19 @@ impl LauncherApp {
                                     if resp.changed() {
                                         edited_game = Some(game);
                                     }
+                                    let button_enabled = match game {
+                                        Game::Myth2 => !input.is_empty(),
+                                        Game::Tfl | Game::Myth3 => {
+                                            has_saved
+                                                || !input
+                                                    .trim()
+                                                    .eq_ignore_ascii_case(DEFAULT_METASERVER_HOST)
+                                        }
+                                    };
                                     if ui
                                         .add_enabled(
-                                            !input.is_empty(),
-                                            egui::Button::new("Clear")
+                                            button_enabled,
+                                            egui::Button::new(button_label)
                                                 .min_size(Vec2::new(56.0, 28.0)),
                                         )
                                         .clicked()

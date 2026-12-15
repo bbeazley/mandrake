@@ -22,6 +22,7 @@ use mandrake_conf::{
     SpriteFilterPref, TflSelectionPref, TflSoundRulesPref, TflStatusBarPref, UiFilterPref,
     UiScalePref, clamp_night_brightness, format_night_brightness_label, step_night_brightness,
 };
+use mandrake_session::metaserver::DEFAULT_METASERVER_HOST;
 use mandrake_tag::tfl::Game;
 
 use crate::controls::{
@@ -376,8 +377,14 @@ impl LauncherApp {
             M3InM2AssetStatus::inspect(&config_dir, folders.effective_dir(Game::Myth3));
         let metaserver_host_saved = read_metaserver_host_overrides_from_dir(&config_dir);
         let metaserver_host_myth2_input = metaserver_host_saved.myth2.clone().unwrap_or_default();
-        let metaserver_host_tfl_input = metaserver_host_saved.tfl.clone().unwrap_or_default();
-        let metaserver_host_m3_input = metaserver_host_saved.m3.clone().unwrap_or_default();
+        let metaserver_host_tfl_input = metaserver_host_saved
+            .tfl
+            .clone()
+            .unwrap_or_else(|| DEFAULT_METASERVER_HOST.to_owned());
+        let metaserver_host_m3_input = metaserver_host_saved
+            .m3
+            .clone()
+            .unwrap_or_else(|| DEFAULT_METASERVER_HOST.to_owned());
 
         Self {
             config_dir,
