@@ -14,7 +14,7 @@ use crate::tag_files::{
     TYPE_ADDON, TYPE_INTERFACE, TYPE_PATCH, TYPE_PLUGIN, collect_loose_tag_files, plugin_name,
 };
 use crate::tagset::{TFL_PLUGINS, TYPE_COMPONENT};
-use crate::tfl::gor::read_gor_directory;
+use crate::tfl::gor::{read_gor_directory, read_gor_header};
 
 const GROUP_DMAP: FourCC = FourCC(*b"dmap");
 const GROUP_DTEX: FourCC = FourCC(*b"dtex");
@@ -897,10 +897,46 @@ fn scan_tfl_enhancements_in_dir(
     }
 }
 
+fn resolve_ci_dir(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    parent: &Path,
+    name: &str,
+) -> Option<PathBuf> {
+    let direct = parent.join(name);
+    let direct_s = direct.to_string_lossy();
+    if vfs.exists(&direct_s) && !vfs.is_file(&direct_s) {
+        return Some(direct);
+    }
+    let mut matches: Vec<PathBuf> = vfs
+        .list_dir(&parent.to_string_lossy())
+        .into_iter()
+        .filter(|entry| !vfs.is_file(entry))
+        .map(PathBuf::from)
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
+fn is_os_metadata_file(path: &str) -> bool {
+    let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name == ".DS_Store"
+        || name.starts_with("._")
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+}
+
 pub fn scan_tfl_plugins(tfl_dir: &Path, myth2_dir: Option<&Path>) -> TflPluginCatalog {
     let vfs = mandrake_common::game_vfs();
-    let tags_dir = tfl_dir.join("tags");
+    let tags_dir = resolve_ci_dir(vfs, tfl_dir, "tags").unwrap_or_else(|| tfl_dir.join("tags"));
     let mut gor_files = Vec::new();
+    let mut seen_paths = HashSet::new();
 
     for entry in vfs.list_dir(&tags_dir.to_string_lossy()) {
         if !vfs.is_file(&entry) {
@@ -926,6 +962,9 @@ pub fn scan_tfl_plugins(tfl_dir: &Path, myth2_dir: Option<&Path>) -> TflPluginCa
         if !header.holds_its_data(&tags) {
             continue;
         }
+        if !seen_paths.insert(path.clone()) {
+            continue;
+        }
         let is_stock = TFL_STOCK_GOR_FILES
             .iter()
             .any(|stock| file_name.eq_ignore_ascii_case(stock));
@@ -938,6 +977,52 @@ pub fn scan_tfl_plugins(tfl_dir: &Path, myth2_dir: Option<&Path>) -> TflPluginCa
             is_stock,
         });
     }
+
+    if let Some(plugins_dir) = resolve_ci_dir(vfs, &tags_dir, "plugins") {
+        for entry in vfs.list_dir(&plugins_dir.to_string_lossy()) {
+            if !vfs.is_file(&entry) || is_os_metadata_file(&entry) {
+                continue;
+            }
+            let path = PathBuf::from(&entry);
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("part"))
+            {
+                continue;
+            }
+            let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            let Ok(mut reader) = vfs.open_reader(&entry) else {
+                continue;
+            };
+            let Ok(Some((header, file_size))) = read_gor_header(&mut reader) else {
+                continue;
+            };
+            if !header.is_valid_external_plugin(file_size) {
+                continue;
+            }
+            let Ok(Some((header, tags))) = read_gor_directory(&mut reader) else {
+                continue;
+            };
+            if !header.holds_its_data(&tags) {
+                continue;
+            }
+            if !seen_paths.insert(path.clone()) {
+                continue;
+            }
+            gor_files.push(TflGorEntry {
+                file_name,
+                path,
+                archive_name: header.name,
+                tag_count: tags.len(),
+                file_size,
+                is_stock: false,
+            });
+        }
+    }
+
     gor_files.sort_by(|a, b| {
         a.file_name
             .to_ascii_lowercase()
@@ -945,7 +1030,9 @@ pub fn scan_tfl_plugins(tfl_dir: &Path, myth2_dir: Option<&Path>) -> TflPluginCa
             .then_with(|| a.path.cmp(&b.path))
     });
 
-    let local_loose_file_count = collect_loose_tag_files(&tfl_dir.join("tags").join("Local")).len();
+    let local_dir =
+        resolve_ci_dir(vfs, &tags_dir, "Local").unwrap_or_else(|| tags_dir.join("Local"));
+    let local_loose_file_count = collect_loose_tag_files(&local_dir).len();
 
     let mut enhancement_packs = Vec::new();
     let mut seen = HashSet::new();
@@ -1652,6 +1739,62 @@ mod tests {
             .unwrap();
         assert_eq!(fallback.source, TflEnhancementSource::Myth2Fallback);
         assert_eq!(fallback.kind, Myth2PluginKind::EnhancementHdSprites);
+    }
+
+    #[test]
+    fn tfl_catalog_scans_tags_plugins_for_gor_and_extensionless_archives() {
+        let tmp = TempDir::new("tfl-plugins-subdir");
+        let tfl_dir = tmp.0.join("tfl");
+        let tags_dir = tfl_dir.join("Tags");
+        let plugins_dir = tags_dir.join("Plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+
+        write_gor(
+            &tags_dir.join("TAGS.GOR"),
+            "public.gor",
+            &[(b"mesh", b"01tl", b"data")],
+        );
+        write_gor(
+            &plugins_dir.join("Chimera.gor"),
+            "Chimera",
+            &[(b"mesh", b"ch01", b"a"), (b"mesh", b"ch02", b"b")],
+        );
+        write_gor(
+            &plugins_dir.join("Green Berets"),
+            "Green Berets",
+            &[(b"mesh", b"gb01", b"g")],
+        );
+        write_gor(
+            &plugins_dir.join("Download.part"),
+            "Partial",
+            &[(b"mesh", b"pt01", b"p")],
+        );
+        fs::write(plugins_dir.join(".DS_Store"), b"junk").unwrap();
+        fs::write(plugins_dir.join("README.txt"), b"not a gor").unwrap();
+
+        let catalog = scan_tfl_plugins(&tfl_dir, None);
+        let names: Vec<&str> = catalog
+            .gor_files
+            .iter()
+            .map(|g| g.file_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Chimera.gor", "Green Berets", "TAGS.GOR"]);
+
+        let chimera = &catalog.gor_files[0];
+        assert!(!chimera.is_stock);
+        assert_eq!(chimera.archive_name, "Chimera");
+        assert_eq!(chimera.tag_count, 2);
+        assert_eq!(chimera.path, plugins_dir.join("Chimera.gor"));
+
+        let gb = &catalog.gor_files[1];
+        assert!(!gb.is_stock);
+        assert_eq!(gb.archive_name, "Green Berets");
+        assert_eq!(gb.tag_count, 1);
+        assert_eq!(gb.path, plugins_dir.join("Green Berets"));
+
+        let stock = &catalog.gor_files[2];
+        assert!(stock.is_stock);
+        assert_eq!(stock.path, tags_dir.join("TAGS.GOR"));
     }
 
     #[test]

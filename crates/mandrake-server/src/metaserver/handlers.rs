@@ -576,12 +576,12 @@ fn handle_room_authenticated_packet(
             }
             true
         }
-        MetaserverPacket::StartGame { game_id, .. } => {
+        MetaserverPacket::StartGame { .. } => {
             let broadcast = {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.rooms.get_mut(&conn.room_id).and_then(|room| {
-                    let entry = find_host_game_mut(room, game_id, conn.user_id, conn.conn_id).map(
-                        |game| {
+                    let entry =
+                        find_host_game_mut(room, 0, conn.user_id, conn.conn_id).map(|game| {
                             if game.started_at.is_none() {
                                 game.started_at = Some(Instant::now());
                             }
@@ -591,8 +591,7 @@ fn handle_room_authenticated_packet(
                                 aux,
                                 raw_data: game.raw_data.clone(),
                             }
-                        },
-                    )?;
+                        })?;
                     let recipients = room.non_deaf_outboxes();
                     Some((recipients, MetaserverPacket::GameList(vec![entry])))
                 })
@@ -1020,11 +1019,6 @@ fn handle_game_data(
         let Some(room) = st.rooms.get_mut(&conn.room_id) else {
             return;
         };
-        let scoring = match room.config.room_type {
-            1 => 1,
-            2 => 2,
-            _ => 0,
-        };
 
         let prev = room.games.get(&game_id);
         let started_at = prev.and_then(|g| g.started_at);
@@ -1041,9 +1035,9 @@ fn handle_game_data(
             } else {
                 verb::CHANGE as u8
             },
-            scoring,
-            unused_0c: 0,
+            game_version: 0,
             seconds_remaining: 0,
+            creating_player_id: conn.user_id,
             game_data_length: game_data.len() as u16,
             unused_16: [0; 2],
             unused_18: [0; 8],

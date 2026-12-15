@@ -116,6 +116,36 @@ pub(super) fn interface_collection(archive: &mandrake_tag::TagArchive) -> FourCC
         .unwrap_or(stin)
 }
 
+fn report_metaserver_score_once(
+    session: &mut mandrake_session::Session,
+    score_reported_for_match: &mut bool,
+    is_host: bool,
+    build_score: impl FnOnce() -> mandrake_net::metaserver::wire::GameScorePacket,
+) -> bool {
+    if *score_reported_for_match || !is_host || !session.active_game_is_metaserver() {
+        return false;
+    }
+    *score_reported_for_match = true;
+    session.metaserver_event(mandrake_session::MetaserverSessionEvent::GameScoringReport(
+        Box::new(build_score()),
+    ));
+    true
+}
+
+fn apply_tfl_quit_actions<C>(
+    ctx: &mut C,
+    actions: impl IntoIterator<Item = mandrake_session::Action>,
+    mut on_quit_to_menu: impl FnMut(&mut C),
+    mut on_action: impl FnMut(&mut C, mandrake_session::Action),
+) {
+    for action in actions {
+        if action == mandrake_session::Action::QuitToMenu {
+            on_quit_to_menu(ctx);
+        }
+        on_action(ctx, action);
+    }
+}
+
 pub(super) struct Menus {
     pub(super) session: mandrake_session::Session,
     pub(super) progress: Option<ProgressFile>,
@@ -136,6 +166,7 @@ pub(super) struct Menus {
     pub(super) metaserver_waker_set: bool,
     pub(super) active_metaserver_game_id: u32,
     pub(super) metaserver_user_id: u32,
+    pub(super) score_reported_for_match: bool,
     pub(super) metaserver_settings: mandrake_session::MetaserverSettings,
     pub(super) disk_metaserver_host_override: Option<String>,
     pub(super) cli_metaserver_host: Option<String>,
@@ -259,6 +290,7 @@ impl Menus {
             metaserver_waker_set: false,
             active_metaserver_game_id: 0,
             metaserver_user_id: 0,
+            score_reported_for_match: false,
             metaserver_settings,
             disk_metaserver_host_override,
             cli_metaserver_host: args.metaserver_host.clone(),
@@ -356,13 +388,19 @@ impl Menus {
                     | MetaserverRequest::SendRecordingHeader(_)
                     | MetaserverRequest::SendRecordingCommand(_)
                     | MetaserverRequest::SendRecordingEnd { .. } => {}
-                    MetaserverRequest::SendStartGame { game_id } => {
+                    MetaserverRequest::SendStartGame {
+                        game_id,
+                        time_limit_secs,
+                    } => {
                         if game_id != 0 {
                             self.active_metaserver_game_id = game_id;
                         }
                         let _ = self
                             .metaserver
-                            .send_request(MetaserverRequest::SendStartGame { game_id });
+                            .send_request(MetaserverRequest::SendStartGame {
+                                game_id,
+                                time_limit_secs,
+                            });
                     }
                     MetaserverRequest::SendGamePlayerList {
                         game_id,
@@ -380,6 +418,7 @@ impl Menus {
                     }
                     MetaserverRequest::SyncGameRemove => {
                         self.active_metaserver_game_id = 0;
+                        self.score_reported_for_match = false;
                         let _ = self
                             .metaserver
                             .send_request(MetaserverRequest::SyncGameRemove);
@@ -387,6 +426,7 @@ impl Menus {
                     MetaserverRequest::Disconnect => {
                         self.active_metaserver_game_id = 0;
                         self.metaserver_user_id = 0;
+                        self.score_reported_for_match = false;
                         let _ = self.metaserver.send_request(MetaserverRequest::Disconnect);
                     }
                     other => {
@@ -394,6 +434,52 @@ impl Menus {
                     }
                 }
             }
+        }
+    }
+
+    pub(super) fn report_metaserver_game_started(
+        &mut self,
+        sim: Option<&mandrake_tfl_sim::TflSim>,
+        net: &crate::tfl_net::TflNetWindow,
+    ) {
+        self.score_reported_for_match = false;
+        if self.session.active_game_is_metaserver()
+            && net.play.endpoint.as_host().is_some()
+            && let Some(sim) = sim
+        {
+            let teams = super::metaserver::tfl_game_player_teams_from_sim(
+                self.active_metaserver_game_id,
+                sim,
+                Some(&net.play.new_game),
+            );
+            self.session.metaserver_event(
+                mandrake_session::MetaserverSessionEvent::GamePlayerTeamsReady(teams),
+            );
+            self.drain_metaserver_requests();
+        }
+    }
+
+    pub(super) fn report_metaserver_game_score(
+        &mut self,
+        sim: &mandrake_tfl_sim::TflSim,
+        net: &crate::tfl_net::TflNetWindow,
+    ) {
+        let game_id = self.active_metaserver_game_id;
+        let user_id = self.metaserver_user_id;
+        if report_metaserver_score_once(
+            &mut self.session,
+            &mut self.score_reported_for_match,
+            net.play.endpoint.as_host().is_some(),
+            || {
+                super::metaserver::tfl_game_score_from_sim(
+                    game_id,
+                    sim,
+                    Some(&net.play.new_game),
+                    user_id,
+                )
+            },
+        ) {
+            self.drain_metaserver_requests();
         }
     }
 
@@ -1174,20 +1260,8 @@ impl TflApp {
                     .session
                     .game_event(mandrake_session::GameEvent::Loaded);
                 menus.drain_metaserver_requests();
-                if menus.session.active_game_is_metaserver()
-                    && net.play.endpoint.as_host().is_some()
-                    && let Some(sim) = replay.as_ref().and_then(TflReplay::sim)
-                {
-                    let teams = super::metaserver::tfl_game_player_teams_from_sim(
-                        menus.active_metaserver_game_id,
-                        sim,
-                        Some(&net.play.new_game),
-                    );
-                    menus.session.metaserver_event(
-                        mandrake_session::MetaserverSessionEvent::GamePlayerTeamsReady(teams),
-                    );
-                    menus.drain_metaserver_requests();
-                }
+                menus
+                    .report_metaserver_game_started(replay.as_ref().and_then(TflReplay::sim), &net);
                 self.game = Some(GameView::new_with_tags(
                     &self.args,
                     &self.view,
@@ -1226,24 +1300,12 @@ impl TflApp {
             return;
         };
         let game = self.game.take();
-        if report.is_some()
-            && menus.session.active_game_is_metaserver()
-            && net.play.endpoint.as_host().is_some()
-            && let Some(sim) = game
-                .as_ref()
-                .and_then(|g| g.replay.as_ref())
-                .and_then(TflReplay::sim)
+        if let Some(sim) = game
+            .as_ref()
+            .and_then(|g| g.replay.as_ref())
+            .and_then(TflReplay::sim)
         {
-            let score = super::metaserver::tfl_game_score_from_sim(
-                menus.active_metaserver_game_id,
-                sim,
-                Some(&net.play.new_game),
-                menus.metaserver_user_id,
-            );
-            menus.session.metaserver_event(
-                mandrake_session::MetaserverSessionEvent::GameScoringReport(Box::new(score)),
-            );
-            menus.drain_metaserver_requests();
+            menus.report_metaserver_game_score(sim, &net);
         }
         menus.clear_held_input();
         menus.dialogs.reset();
@@ -1516,11 +1578,25 @@ impl TflApp {
             game.quit = Self::open_quit_dialog(&mut self.quit_cache, dir);
             println!("TFL network game: untr open");
         }
-        if let Some(quit) = game.quit.as_mut() {
+        let quit_actions = if let Some(quit) = game.quit.as_mut() {
             let events = std::mem::take(&mut game.quit_events);
-            for action in quit.frame(&menus.session, &events, now) {
-                menus.session.act(action);
-            }
+            quit.frame(&menus.session, &events, now)
+        } else {
+            Vec::new()
+        };
+        if !quit_actions.is_empty() {
+            let sim = game.replay.as_ref().and_then(TflReplay::sim);
+            let net = game.live.as_ref().and_then(|l| l.game.net());
+            apply_tfl_quit_actions(
+                menus,
+                quit_actions,
+                |menus| {
+                    if let (Some(sim), Some(net)) = (sim, net) {
+                        menus.report_metaserver_game_score(sim, net);
+                    }
+                },
+                |menus, action| menus.session.act(action),
+            );
         }
         let launch = match game.live.as_ref().and_then(|l| l.game.solo()) {
             Some(live) => {
@@ -2086,5 +2162,235 @@ mod startup_tests {
             .err()
             .expect("non-menu startup without map must error");
         assert!(err.to_string().contains("no map loaded"), "{err}");
+    }
+
+    fn tfl_hosted_playing_metaserver_session() -> mandrake_session::Session {
+        use mandrake_net::metaserver::client::MetaserverEvent;
+        use mandrake_net::metaserver::wire::{DEFAULT_LOGIN_PORT, RoomInfo};
+        use mandrake_net::tfl::NO_PLUGIN;
+        use mandrake_session::metaserver::{
+            MetaserverAction, MetaserverConfig, MetaserverSettings,
+        };
+        use mandrake_session::net::{CODE_START, NetEvent, NetSettings, Networking};
+        use mandrake_session::tfl::{TflGame, TflPrefs};
+        use mandrake_session::{Action, GameEvent, Screen, Session, Text};
+        use mandrake_tag::TagArchive;
+
+        let archive = TagArchive::from_tfl_tags("synthetic", Vec::new());
+        let game = TflGame::with(
+            std::path::Path::new("/nonexistent"),
+            archive,
+            TflPrefs::default(),
+            None,
+        );
+        let mut session = Session::new_tfl(game, None, [0x1122_3344, NO_PLUGIN]);
+        let mut net_settings = NetSettings::default();
+        net_settings.set_name(&Text(b"Alric".to_vec()));
+        net_settings.set_team(&Text(b"Legion".to_vec()));
+        session.game_event(GameEvent::Net(NetEvent::Available(Box::new(Networking {
+            settings: net_settings,
+            plugins: Vec::new(),
+            foundation_checksum: 0,
+            allow_downloads: false,
+            server: None,
+        }))));
+        session.enable_metaserver(MetaserverConfig {
+            settings: MetaserverSettings::default(),
+            installed_plugins: Vec::new(),
+            active_plugin: None,
+            default_host: "meta.invalid".to_owned(),
+            default_port: DEFAULT_LOGIN_PORT,
+            room_names: std::collections::BTreeMap::new(),
+        });
+        session.act(Action::Multiplayer);
+        session.metaserver_action(MetaserverAction::Connect {
+            login: Text(b"Alric".to_vec()),
+            password: Text(b"sword".to_vec()),
+            guest: false,
+            save_password: false,
+            update_appearance: false,
+        });
+        let _ = session.drain_metaserver_requests();
+        session.metaserver_wire_event(MetaserverEvent::LoggedIn {
+            user_id: 101,
+            order_id: 0,
+        });
+        session.metaserver_wire_event(MetaserverEvent::RoomList(vec![RoomInfo {
+            room_id: 1,
+            player_count: 1,
+            host_ip: 0,
+            port: 6322,
+            game_count: 0,
+            room_type: 1,
+            room_flags: 0,
+            unused: [0; 4],
+        }]));
+        let _ = session.drain_metaserver_requests();
+        session.metaserver_wire_event(MetaserverEvent::RoomEntered {
+            room_id: 1,
+            user_id: 101,
+            max_players_per_room: 64,
+        });
+        let _ = session.drain_metaserver_requests();
+
+        session.metaserver_action(MetaserverAction::HostGame {
+            name: Text(b"TFL Host Quit".to_vec()),
+            password: Text::default(),
+            port: 3453,
+            autohost: false,
+        });
+        let _ = session.take_requests();
+        let _ = session.drain_metaserver_requests();
+        session.game_event(GameEvent::Net(NetEvent::Listening));
+        let _ = session.drain_metaserver_requests();
+        session.game_event(GameEvent::Net(NetEvent::Configuration(CODE_START)));
+        let _ = session.drain_metaserver_requests();
+        session.game_event(GameEvent::Loaded);
+        session.game_event(GameEvent::Net(NetEvent::AllSynced));
+        let _ = session.drain_metaserver_requests();
+        assert!(matches!(
+            session.screen(),
+            Screen::Playing { overlay: None }
+        ));
+        session.act(Action::OpenPause);
+        assert!(matches!(
+            session.screen(),
+            Screen::Playing {
+                overlay: Some(mandrake_session::Overlay::Paused(_))
+            }
+        ));
+        session
+    }
+
+    #[test]
+    fn tfl_host_quit_reports_score_before_game_remove_and_deduplicates() {
+        use mandrake_net::metaserver::wire::GameScorePacket;
+        use mandrake_session::metaserver::{MetaserverRequest, MetaserverScreen};
+        use mandrake_session::{Action, Screen};
+
+        struct Harness {
+            session: mandrake_session::Session,
+            score_reported_for_match: bool,
+            emitted: Vec<MetaserverRequest>,
+        }
+
+        let mut h = Harness {
+            session: tfl_hosted_playing_metaserver_session(),
+            score_reported_for_match: false,
+            emitted: Vec::new(),
+        };
+
+        // Joiner path must not report a score.
+        assert!(!report_metaserver_score_once(
+            &mut h.session,
+            &mut h.score_reported_for_match,
+            false,
+            || GameScorePacket {
+                game_id: 700,
+                ..GameScorePacket::default()
+            },
+        ));
+        assert!(!h.score_reported_for_match);
+        assert!(h.session.drain_metaserver_requests().is_empty());
+
+        apply_tfl_quit_actions(
+            &mut h,
+            [Action::QuitToMenu],
+            |h| {
+                if report_metaserver_score_once(
+                    &mut h.session,
+                    &mut h.score_reported_for_match,
+                    true,
+                    || GameScorePacket {
+                        game_id: 700,
+                        ..GameScorePacket::default()
+                    },
+                ) {
+                    h.emitted.extend(h.session.drain_metaserver_requests());
+                }
+            },
+            |h, action| h.session.act(action),
+        );
+        h.emitted.extend(h.session.drain_metaserver_requests());
+
+        assert!(h.score_reported_for_match);
+        assert!(matches!(h.session.screen(), Screen::MainMenu(_)));
+        assert!(matches!(
+            h.session.metaserver_screen(),
+            Some(MetaserverScreen::Room(_))
+        ));
+        assert!(!h.session.active_game_is_metaserver());
+
+        let score_pos = h
+            .emitted
+            .iter()
+            .position(|r| matches!(r, MetaserverRequest::SendGameScore(s) if s.game_id == 700))
+            .expect("SendGameScore must be emitted on TFL host quit");
+        let remove_pos = h
+            .emitted
+            .iter()
+            .position(|r| matches!(r, MetaserverRequest::SyncGameRemove))
+            .expect("SyncGameRemove must be emitted on TFL host quit");
+        assert!(
+            score_pos < remove_pos,
+            "SendGameScore ({score_pos}) must precede SyncGameRemove ({remove_pos})"
+        );
+        assert_eq!(
+            h.emitted
+                .iter()
+                .filter(|r| matches!(r, MetaserverRequest::SendGameScore(_)))
+                .count(),
+            1
+        );
+
+        // Second report in the same match is suppressed even while active_game is still live,
+        // and resetting the flag on a new match allows reporting again.
+        let mut session = tfl_hosted_playing_metaserver_session();
+        let mut reported = false;
+        assert!(report_metaserver_score_once(
+            &mut session,
+            &mut reported,
+            true,
+            || GameScorePacket {
+                game_id: 701,
+                ..GameScorePacket::default()
+            },
+        ));
+        assert!(!report_metaserver_score_once(
+            &mut session,
+            &mut reported,
+            true,
+            || GameScorePacket {
+                game_id: 701,
+                ..GameScorePacket::default()
+            },
+        ));
+        let first_match = session.drain_metaserver_requests();
+        assert_eq!(
+            first_match
+                .iter()
+                .filter(|r| matches!(r, MetaserverRequest::SendGameScore(_)))
+                .count(),
+            1
+        );
+
+        reported = false;
+        assert!(report_metaserver_score_once(
+            &mut session,
+            &mut reported,
+            true,
+            || GameScorePacket {
+                game_id: 702,
+                ..GameScorePacket::default()
+            },
+        ));
+        let next_match = session.drain_metaserver_requests();
+        assert_eq!(
+            next_match
+                .iter()
+                .filter(|r| matches!(r, MetaserverRequest::SendGameScore(s) if s.game_id == 702))
+                .count(),
+            1
+        );
     }
 }

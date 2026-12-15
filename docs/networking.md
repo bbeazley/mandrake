@@ -230,7 +230,7 @@ message):
 | 0x22c | u32 | `foundation_checksum` (0 in a LAN game; only the metaserver path writes or checks it) |
 | 0x230 | u32 | `field_230` |
 | 0x234 | u32 | 0, not read back |
-| 0x238 | u16 | `flags` (`FLAG_PASSWORD`, bit 1: the game has a password) |
+| 0x238 | u16 | `flags`: in progress `FLAG_IN_PROGRESS` 1, has a password `FLAG_PASSWORD` 2, locked `FLAG_CLOSED` 0x10, can be joined in progress `FLAG_MIDGAME_ALLOWED` 0x20 |
 | 0x23a | u8 | `player_count` |
 | 0x23b | u8 | 0 |
 | 0x23c | | game name\0 (at most `GAME_NAME_MAX` 0x20 with NUL), map name\0 (at most `MAP_NAME_MAX` 0x40) |

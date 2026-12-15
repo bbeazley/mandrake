@@ -1739,3 +1739,253 @@ fn m3_direct_joining_does_not_open_lann_or_prefill_tcpip_ip() {
         .expect("LANN opened with saved TCP/IP address");
     assert_eq!(lann.edit_text_slice(LANN_IP_EDIT), b"198.51.100.9:3453");
 }
+
+#[test]
+fn playmyth_login_prefills_default_bagrada_host_without_spurious_override() {
+    use mandrake_session::metaserver::DEFAULT_METASERVER_HOST;
+
+    let mut dialogs = M3Dialogs::with_resources(synthetic_m3_resources());
+    dialogs.set_metaserver_settings(Some(MetaserverSettings {
+        host_override: None,
+        ..MetaserverSettings::default()
+    }));
+
+    let player = NetPlayer {
+        metaserver: true,
+        name: Text(b"Connacht".to_vec()),
+        team: Text(b"Heron Guard".to_vec()),
+        ..NetPlayer::default()
+    };
+    let screen = Screen::Net(NetScreen::Player(&player));
+    let mut t = 50u64;
+
+    let open_out = dialogs.frame_with_metaserver(&screen, None, &frame_input(t, &[], false));
+    assert!(
+        !open_out
+            .metaserver_actions
+            .iter()
+            .any(|a| matches!(a, MetaserverAction::SetHostOverride(_))),
+        "opening with default host must not emit SetHostOverride"
+    );
+
+    let game = dialogs.stack().find(GAME).expect("GAME opened");
+    assert_eq!(
+        game.edit_text_slice(GAME_SERVER_EDIT),
+        DEFAULT_METASERVER_HOST.as_bytes()
+    );
+
+    let (lx, ly) = center_of_control(&dialogs, GAME, GAME_LOGIN);
+    let login_out = step_click(&mut dialogs, &screen, None, lx, ly, &mut t, false);
+    assert!(
+        !login_out
+            .metaserver_actions
+            .iter()
+            .any(|a| matches!(a, MetaserverAction::SetHostOverride(_))),
+        "clicking Login with unmodified default host must not emit SetHostOverride"
+    );
+    assert!(
+        login_out
+            .metaserver_actions
+            .iter()
+            .any(|a| matches!(a, MetaserverAction::Connect { guest: true, .. }))
+    );
+
+    let (sx, sy) = center_of_control(&dialogs, GAME, GAME_SERVER_EDIT);
+    let _ = step_click(&mut dialogs, &screen, None, sx, sy, &mut t, false);
+    let custom_events: Vec<UiEvent> = "custom.test:6322".chars().map(UiEvent::Text).collect();
+    t += 50;
+    let edit_out =
+        dialogs.frame_with_metaserver(&screen, None, &frame_input(t, &custom_events, false));
+    assert!(edit_out.metaserver_actions.iter().any(|a| matches!(
+        a,
+        MetaserverAction::SetHostOverride(Some(h)) if h == "custom.test:6322"
+    )));
+
+    let (ax, ay) = center_of_control(&dialogs, GAME, GAME_ACCOUNT_EDIT);
+    let _ = step_click(&mut dialogs, &screen, None, ax, ay, &mut t, false);
+    let _ = step_click(&mut dialogs, &screen, None, sx, sy, &mut t, false);
+    let default_events: Vec<UiEvent> = "META.BAGRADA.NET".chars().map(UiEvent::Text).collect();
+    t += 50;
+    let reset_out =
+        dialogs.frame_with_metaserver(&screen, None, &frame_input(t, &default_events, false));
+    assert_eq!(
+        dialogs
+            .stack()
+            .find(GAME)
+            .expect("GAME still open")
+            .edit_text_slice(GAME_SERVER_EDIT),
+        b"META.BAGRADA.NET"
+    );
+    assert!(
+        reset_out
+            .metaserver_actions
+            .contains(&MetaserverAction::SetHostOverride(None)),
+        "editing back to default host must emit SetHostOverride(None)"
+    );
+}
+
+fn encode_synthetic_font(line_height: i16) -> Vec<u8> {
+    let ascent = line_height - 2;
+    let descent: i16 = 2;
+    let mut data = Vec::new();
+    for c in *b" Aa0*" {
+        for v in [i16::from(c), 8, 4, 4, 0, 4, 0, 0] {
+            data.extend_from_slice(&v.to_be_bytes());
+        }
+        data.extend(std::iter::repeat_n(0u8, 16));
+    }
+    let mut header = vec![0u8; 64];
+    header[4..6].copy_from_slice(&ascent.to_be_bytes());
+    header[6..8].copy_from_slice(&descent.to_be_bytes());
+    header[8..10].copy_from_slice(&0i16.to_be_bytes());
+    header[0x0c..0x10].copy_from_slice(&5i32.to_be_bytes());
+    header[0x10..0x14].copy_from_slice(&64u32.to_be_bytes());
+    header[0x14..0x18].copy_from_slice(&(data.len() as u32).to_be_bytes());
+    header.extend_from_slice(&data);
+    header
+}
+
+fn synthetic_m3_resources_with_fonts() -> Resources {
+    let base = synthetic_m3_resources();
+    let fonts: HashMap<FourCC, Vec<u8>> = [
+        (FourCC(*b"m3s1"), encode_synthetic_font(10)),
+        (FourCC(*b"m3s2"), encode_synthetic_font(12)),
+        (FourCC(*b"m3s3"), encode_synthetic_font(15)),
+        (FourCC(*b"m3s4"), encode_synthetic_font(19)),
+        (FourCC(*b"m3s5"), encode_synthetic_font(24)),
+        (FourCC(*b"m3s6"), encode_synthetic_font(30)),
+    ]
+    .into_iter()
+    .collect();
+    let dialogs: HashMap<FourCC, Vec<u8>> = [
+        DIBA,
+        NEMA,
+        ROTA,
+        BUTA,
+        ORTA,
+        LOTA,
+        NATA,
+        PLLI,
+        PBLI,
+        POLI,
+        ROLI,
+        GALI,
+        GEID,
+        YESN,
+        OKDI,
+        find_player::FIPL,
+        player_info::STAT,
+    ]
+    .into_iter()
+    .filter_map(|id| {
+        let def = base.dialog(id)?;
+        Some((id, encode_dialog(&def)))
+    })
+    .collect();
+    Resources::from_source(move |group, id| match &group.0 {
+        b"font" => fonts.get(&id).cloned(),
+        b"bina" => dialogs.get(&id).cloned(),
+        b"stli" if id == FourCC(*b"innn") => {
+            Some(b"Body Count\rSteal the Bacon\rCapture the Flag\r\0".to_vec())
+        }
+        b"stli" if id == FourCC(*b"inas") => {
+            Some(b"Total\rBody Count\rCapture the Flag\r\0".to_vec())
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn m3_metaserver_uses_scaled_fonts_and_player_padding() {
+    let mut dialogs = M3Dialogs::with_resources(synthetic_m3_resources_with_fonts());
+    let dummy_player = NetPlayer::default();
+    let dummy_screen = Screen::Net(NetScreen::Player(&dummy_player));
+    let room = sample_room();
+    let mut t = 50u64;
+
+    let ms = MetaserverScreen::Room(&room);
+    let _ = dialogs.frame_with_metaserver(&dummy_screen, Some(&ms), &frame_input(t, &[], false));
+
+    for (dlg_id, list_id) in [(PLLI, PLLI_LIST), (PBLI, PBLI_LIST), (POLI, POLI_LIST)] {
+        let list = dialogs
+            .stack()
+            .find(dlg_id)
+            .expect("left list panel")
+            .control(list_id)
+            .expect("list control")
+            .list()
+            .expect("List");
+        assert_eq!(list.player_name_padding(), 4);
+        assert_eq!(list.line_height(), 24 + 8 + 4);
+    }
+
+    let chat = dialogs
+        .stack()
+        .find(NEMA)
+        .expect("NEMA")
+        .control(NEMA_CHAT_LOG)
+        .expect("NEMA_CHAT_LOG")
+        .list()
+        .expect("chat list");
+    assert_eq!(chat.line_height(), 24 + 2);
+
+    let roli = dialogs
+        .stack()
+        .find(ROLI)
+        .expect("ROLI")
+        .control(ROLI_LIST)
+        .expect("ROLI_LIST")
+        .list()
+        .expect("room list");
+    assert_eq!(roli.line_height(), 30);
+
+    let gali = dialogs
+        .stack()
+        .find(GALI)
+        .expect("GALI")
+        .control(GALI_LIST)
+        .expect("GALI_LIST")
+        .list()
+        .expect("game list");
+    assert_eq!(gali.line_height(), 19 * 2 + 8);
+
+    let fp = FindPlayerModal::default();
+    let ms = MetaserverScreen::FindPlayer(&room, &fp);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&dummy_screen, Some(&ms), &frame_input(t, &[], false));
+    let fp_list = dialogs
+        .stack()
+        .find(find_player::FIPL)
+        .expect("FIPL")
+        .control(find_player::RESULTS)
+        .expect("RESULTS")
+        .list()
+        .expect("results list");
+    assert_eq!(fp_list.line_height(), 15);
+
+    let pi = PlayerInfoModal {
+        player_id: 101,
+        is_self: false,
+        loading: false,
+        info: None,
+        show_order_scores: false,
+        selected_category: 0,
+        city: Text::default(),
+        state: Text::default(),
+        country: Text::default(),
+        quote: Text::default(),
+        dirty: false,
+    };
+    let ms = MetaserverScreen::PlayerInfo(&room, &pi);
+    t += 50;
+    let _ = dialogs.frame_with_metaserver(&dummy_screen, Some(&ms), &frame_input(t, &[], false));
+    let pi_list = dialogs
+        .stack()
+        .find(player_info::STAT)
+        .expect("STAT")
+        .control(player_info::CATEGORIES)
+        .expect("CATEGORIES")
+        .list()
+        .expect("categories list");
+    assert_eq!(pi_list.line_height(), 15);
+}

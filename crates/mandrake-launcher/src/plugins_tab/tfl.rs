@@ -338,9 +338,14 @@ impl PluginsTabState {
                                                 palette.info_banner_text,
                                             );
                                         } else {
+                                            let badge = if is_in_tfl_plugins_dir(&gor.path) {
+                                                "Plugin"
+                                            } else {
+                                                "Custom"
+                                            };
                                             pill_badge(
                                                 ui,
-                                                "Custom",
+                                                badge,
                                                 palette.selected_badge_bg,
                                                 palette.selected_badge_border,
                                                 palette.selected_badge_text,
@@ -428,6 +433,13 @@ impl PluginsTabState {
             self.save_profiles(config_dir, notice);
         }
     }
+}
+
+fn is_in_tfl_plugins_dir(path: &Path) -> bool {
+    path.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("plugins"))
 }
 
 fn render_tfl_inspector(
@@ -528,6 +540,8 @@ fn render_tfl_inspector(
                     ui,
                     if gor.is_stock {
                         "Stock TFL Archive"
+                    } else if is_in_tfl_plugins_dir(&gor.path) {
+                        "TFL Plugin"
                     } else {
                         "Custom .gor Archive"
                     },

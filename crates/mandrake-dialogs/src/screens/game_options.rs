@@ -886,6 +886,7 @@ mod tests {
                 }],
             }],
             cooperative_mapsets: Vec::new(),
+            cooperative_all_mapsets: Vec::new(),
             difficulties: Vec::new(),
             details: None,
             saved_game: None,

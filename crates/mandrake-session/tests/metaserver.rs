@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use mandrake_common::FourCC;
 use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription, Plugin};
 use mandrake_net::metaserver::wire::{
     BUDDY_LIST_SLOTS, BuddyEntry, ChatPacket, DEFAULT_LOGIN_PORT, GameAuxData, GameListEntry,
@@ -8,6 +9,7 @@ use mandrake_net::metaserver::wire::{
     PlayerSearchEntry, RoomInfo, message_code, player_mode, verb,
 };
 use mandrake_net::player_data::{PlayerData, fixed};
+use mandrake_session::catalog::{Campaign, ListEntry};
 use mandrake_session::chat_commands::{self, DotCommand, VERSION_LINE};
 use mandrake_session::metaserver::{
     BUDDY_ORDER_REFRESH_INTERVAL_MS, ConnectStage, DEFAULT_METASERVER_PLUGIN, ErrorReturn,
@@ -21,6 +23,7 @@ use mandrake_session::net::{
     host_description,
 };
 use mandrake_session::report::PostgameReport;
+use mandrake_session::rules::ENTRY_LISTED;
 use mandrake_session::{
     Action, Catalog, GameEvent, Overlay, Progress, Request, Screen, Session, Text,
 };
@@ -46,7 +49,15 @@ fn sample_config() -> MetaserverConfig {
 }
 
 fn new_myth2_session(foundation_checksum: u32, plugins: Vec<Plugin>) -> Session {
-    let mut session = Session::new(Catalog::default(), Progress::default());
+    myth2_session_with_catalog(Catalog::default(), foundation_checksum, plugins)
+}
+
+fn myth2_session_with_catalog(
+    catalog: Catalog,
+    foundation_checksum: u32,
+    plugins: Vec<Plugin>,
+) -> Session {
+    let mut session = Session::new(catalog, Progress::default());
     let mut settings = NetSettings::default();
     settings.set_name(&Text(b"Alric".to_vec()));
     settings.set_team(&Text(b"Legion".to_vec()));
@@ -169,7 +180,6 @@ fn make_game_entry(
             host_ip: u32::from_be_bytes(host_ip),
             port,
             verb: verb_code,
-            scoring: 1,
             seconds_remaining: 600,
             game_data_length: raw_data.len() as u16,
             ..GameAuxData::default()
@@ -781,7 +791,10 @@ fn host_play_scoring_recording_stream_and_postgame_return_to_room() {
         game_id: 777,
         player_ids: vec![101, 202],
     }));
-    assert!(mreqs.contains(&MetaserverRequest::SendStartGame { game_id: 777 }));
+    assert!(mreqs.iter().any(|r| matches!(
+        r,
+        MetaserverRequest::SendStartGame { game_id: 777, time_limit_secs } if *time_limit_secs > 0
+    )));
     assert!(mreqs.contains(&MetaserverRequest::SetRecordingStream(true)));
     assert!(mreqs.iter().any(|r| matches!(
         r,
@@ -1904,4 +1917,37 @@ fn metaserver_join_does_not_overwrite_tcpip_address_for_myth2_or_tfl() {
     check(false, b"198.51.100.7:3453");
     check(true, b"");
     check(true, b"198.51.100.7:3453");
+}
+
+#[test]
+fn hosting_advertises_the_default_maps_name() {
+    let catalog = Catalog {
+        net_mapsets: vec![Campaign {
+            name: Text(b"Myth II: Soulblighter".to_vec()),
+            checksum: -1,
+            plugins: Vec::new(),
+            entries: vec![ListEntry {
+                mesh: FourCC(*b"85gi"),
+                name: Text(b"Gimble in the Wabe".to_vec()),
+                flags: ENTRY_LISTED | 0x0005,
+                order: 0,
+                extra_flags: 0,
+                plugin_checksum: -1,
+            }],
+        }],
+        ..Catalog::default()
+    };
+    let mut session = myth2_session_with_catalog(catalog, 0xabcd, Vec::new());
+    login_to_room(&mut session, 101, 0, 1, 9);
+    session.metaserver_action(MetaserverAction::HostGame {
+        name: Text(b"Test Match".to_vec()),
+        password: Text::default(),
+        port: 3453,
+        autohost: false,
+    });
+    let map_name = session.take_requests().into_iter().find_map(|r| match r {
+        Request::Net(NetRequest::Host { description, .. }) => Some(description.map_name),
+        _ => None,
+    });
+    assert_eq!(map_name.as_deref(), Some(b"Gimble in the Wabe".as_slice()));
 }

@@ -20,8 +20,8 @@ use mandrake_net::metaserver::wire::{
     GamePlayerTeamEntry, GamePlayerTeams, GameScorePacket, GameScorePlayer, GameScoreTeam,
     HEADER_SIZE, HostProxyConnect, LoginPacket, MAX_PACKET_SIZE, MetaserverGameBlob,
     MetaserverPacket, MetaserverPlayerData, MetaserverWireError, OrderMember, PROTOCOL_VERSION,
-    PlayerAuxData, PlayerInfoReply, PlayerListEntry, PlayerSearchEntry, RoomInfo, encode_frame,
-    kind, message_code, player_mode, verb,
+    PlayerAuxData, PlayerInfoReply, PlayerListEntry, PlayerSearchEntry, RoomInfo, TeamResult,
+    encode_frame, kind, message_code, player_mode, verb,
 };
 use mandrake_net::player_data::{
     Appearance, BUILD_NUMBER, GAMEPLAY_VERSION, JoinRequest, PlayerData, fixed,
@@ -280,9 +280,9 @@ fn every_metaserver_packet_round_trips_unencrypted_and_encrypted() {
         host_ip: 0x7f00_0001,
         port: 3453,
         verb: verb::ADD as u8,
-        scoring: 1,
-        unused_0c: 0,
+        game_version: 0,
         seconds_remaining: 600,
+        creating_player_id: 101,
         game_data_length: gb_raw.len() as u16,
         unused_16: [0; 2],
         unused_18: [0; 8],
@@ -316,8 +316,6 @@ fn every_metaserver_packet_round_trips_unencrypted_and_encrypted() {
     let mut score = GameScorePacket {
         game_id: 500,
         game_type: 2,
-        options_or_flags: 0x10,
-        coop_flag: 0,
         time_limit: 18000,
         elapsed_time: 5400,
         host_player_id: 101,
@@ -327,16 +325,16 @@ fn every_metaserver_packet_round_trips_unencrypted_and_encrypted() {
     };
     score.teams[0] = GameScoreTeam {
         place: 0,
-        place_tie: 0,
-        spectators_or_valid: 1,
+        captain_index: 0,
+        valid: 1,
         eliminated: 0,
-        team_score: 100,
+        time_of_elimination: 0,
     };
     score.players = vec![GameScorePlayer::default(); 16];
     score.players[0] = GameScorePlayer {
         team_index: 0,
-        dropped: 0,
-        player_id: 0,
+        finished: 1,
+        time_played: 6_000,
         units_killed: 12,
         units_lost: 3,
         damage_given: 450,
@@ -475,7 +473,7 @@ fn every_metaserver_packet_round_trips_unencrypted_and_encrypted() {
         MetaserverPacket::GameScore(Box::new(score)),
         MetaserverPacket::ResetGame,
         MetaserverPacket::StartGame {
-            game_id: 500,
+            time_limit_secs: 600,
             unused: [0; 8],
         },
         MetaserverPacket::VersionControl {
@@ -813,7 +811,7 @@ fn metaserver_client_full_login_room_chat_game_scoring_and_recording_flow() {
         },
         now,
     ));
-    assert!(client.send_start_game(700, now));
+    assert!(client.send_start_game(600, now));
 
     // Recording stream gated on recording_stream_enabled.
     assert!(!client.send_recording_header(b"hdr", now));
@@ -1099,7 +1097,23 @@ fn metaserver_client_guest_login_room_switch_and_deltas() {
         other => panic!("expected guest Login, got {other:?}"),
     }
 
-    // Guest login skips 0x0006 challenge and goes straight to version check -> LoginSuccessful.
+    // Some metaservers challenge guests as well and wait for an answer: it is an empty password.
+    client.receive(
+        &MetaserverPacket::PasswordChallenge {
+            auth_type: 0,
+            salt: [0; 16],
+        }
+        .encode(Some(&login_key))
+        .unwrap(),
+    );
+    client.poll(15);
+    login_split.push(&client.take_outgoing());
+    assert_eq!(
+        MetaserverPacket::decode_raw(&login_split.next_frame().unwrap().unwrap()).unwrap(),
+        MetaserverPacket::PasswordResponse(vec![0; 16])
+    );
+
+    // Others go straight to version check -> LoginSuccessful.
     client.receive(
         &MetaserverPacket::VersionCheckRequest
             .encode(Some(&login_key))
@@ -1252,9 +1266,9 @@ fn metaserver_client_guest_login_room_switch_and_deltas() {
             host_ip: u32::from_be_bytes([127, 0, 0, 1]),
             port: 3453,
             verb: verb::ADD as u8,
-            scoring: 1,
-            unused_0c: 0,
+            game_version: 0,
             seconds_remaining: 300,
+            creating_player_id: 101,
             game_data_length: gb_raw.len() as u16,
             unused_16: [0; 2],
             unused_18: [0; 8],
@@ -2326,4 +2340,140 @@ fn myth3_host_mode_and_join_as_with_greeting_roundtrip() {
     assert_eq!(join_ep.joiner().description_check(), Some(Ok(())));
     join_ep.leave();
     host_ep.leave();
+}
+
+/// Field offsets as the metaserver reads them (`bungie_net_game_standings`, after the game id).
+#[test]
+fn game_score_layout_matches_the_metaserver() {
+    let player = |team_index, finished, metaserver_id| GameScorePlayer {
+        team_index,
+        finished,
+        time_played: 900,
+        metaserver_id,
+        ..GameScorePlayer::default()
+    };
+    let mut score = GameScorePacket {
+        game_id: 7,
+        game_type: 4,
+        game_version: 0x889,
+        time_limit: 18_000,
+        elapsed_time: 900,
+        host_player_id: 101,
+        player_count: 3,
+        players: vec![player(5, 1, -1), player(5, 1, 202), player(0, 0, 101)],
+        ..GameScorePacket::default()
+    };
+    let result = |team, rank, captain| TeamResult {
+        team,
+        rank,
+        eliminated: team == 0,
+        captain,
+    };
+    // Team 3 has no players, and team 5's captain isn't signed in.
+    score.set_teams(vec![
+        result(0, 2, Some(101)),
+        result(3, 3, None),
+        result(5, 1, Some(-1)),
+    ]);
+
+    let mut b = Vec::new();
+    score.write(&mut b);
+    let i16_at = |at: usize| i16::from_be_bytes([b[at], b[at + 1]]);
+    let i32_at = |at: usize| i32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+    assert_eq!((i32_at(0), i16_at(4), i16_at(6)), (7, 0, 4));
+    assert_eq!((i32_at(8), i32_at(12), i32_at(16)), (0x889, 18_000, 900));
+    assert_eq!((i32_at(20), i16_at(24), i16_at(26)), (101, 3, 2));
+    // Teams: place, captain, valid, eliminated, packed from the first slot.
+    let team = |n: usize| {
+        let at = 28 + n * 12;
+        (i16_at(at), i16_at(at + 2), i16_at(at + 4), i16_at(at + 6))
+    };
+    assert_eq!(team(0), (0, 1, 1, 0));
+    assert_eq!(team(1), (1, 2, 1, 1));
+    assert_eq!(team(2), (0, 0, 0, 0));
+    // Players: team, finished, time played, ..., metaserver id.
+    let player_at = |n: usize| {
+        let at = 28 + 16 * 12 + n * 28;
+        (i16_at(at), i16_at(at + 2), i32_at(at + 4), i32_at(at + 24))
+    };
+    assert_eq!(player_at(0), (5, 1, 900, -1));
+    assert_eq!(player_at(2), (0, 0, 900, 101));
+
+    assert_eq!(score.team_result(5).unwrap().place, 0);
+    assert_eq!(score.team_result(0).unwrap().place, 1);
+    assert!(score.team_result(3).is_none());
+    score.set_coop_loss();
+    assert_eq!(score.teams[0].place, 1);
+}
+
+#[test]
+fn game_score_bounds_clamp_team_count_and_ignore_padded_players() {
+    use mandrake_net::metaserver::wire::{GAME_SCORE_MIN_PLAYERS, GAME_SCORE_TEAMS};
+
+    let mut oversized = GameScorePacket {
+        team_count: (GAME_SCORE_TEAMS as u16) + 10,
+        ..GameScorePacket::default()
+    };
+    oversized.teams[0] = GameScoreTeam {
+        place: 0,
+        valid: 1,
+        ..GameScoreTeam::default()
+    };
+    oversized.teams[GAME_SCORE_TEAMS - 1] = GameScoreTeam {
+        place: 3,
+        valid: 1,
+        ..GameScoreTeam::default()
+    };
+    oversized.set_coop_loss();
+    assert_eq!(oversized.teams[0].place, 1);
+    assert_eq!(oversized.teams[GAME_SCORE_TEAMS - 1].place, 3);
+
+    let mut max_teams = GameScorePacket {
+        team_count: u16::MAX,
+        ..GameScorePacket::default()
+    };
+    max_teams.set_coop_loss();
+    assert!(max_teams.teams.iter().all(|t| t.place == 1));
+
+    let mut wire_score = GameScorePacket {
+        player_count: 1,
+        team_count: 2,
+        players: vec![GameScorePlayer {
+            team_index: 2,
+            finished: 1,
+            metaserver_id: 101,
+            ..GameScorePlayer::default()
+        }],
+        ..GameScorePacket::default()
+    };
+    wire_score.teams[0] = GameScoreTeam {
+        place: 0,
+        captain_index: 0,
+        valid: 1,
+        ..GameScoreTeam::default()
+    };
+    wire_score.teams[1] = GameScoreTeam {
+        place: 1,
+        captain_index: 5,
+        valid: 1,
+        ..GameScoreTeam::default()
+    };
+
+    let mut encoded = Vec::new();
+    wire_score.write(&mut encoded);
+    let decoded = GameScorePacket::read(&encoded).unwrap();
+    assert_eq!(decoded.players.len(), GAME_SCORE_MIN_PLAYERS);
+    assert_eq!(decoded.player_count, 1);
+    assert_eq!(decoded.players[5].team_index, 0);
+    assert_eq!(decoded.team_result(2).unwrap().place, 0);
+    assert!(
+        decoded.team_result(0).is_none(),
+        "captain_index >= player_count must not match zero-padded trailing slots"
+    );
+
+    let mut short_players = decoded;
+    short_players.player_count = 64;
+    short_players.players.truncate(1);
+    assert_eq!(short_players.team_result(2).unwrap().place, 0);
+    assert!(short_players.team_result(0).is_none());
 }

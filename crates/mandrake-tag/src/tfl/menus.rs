@@ -17,6 +17,16 @@ fn expect_version(what: &str, id: FourCC, found: u16, expected: u16) -> Result<(
     }
 }
 
+fn expect_max_version(what: &str, id: FourCC, found: u16, max: u16) -> Result<(), M2Error> {
+    if found <= max {
+        Ok(())
+    } else {
+        Err(M2Error::TagParse(format!(
+            "TFL {what} '{id}': version {found}, the TFL 1.5 reader knows up to {max}"
+        )))
+    }
+}
+
 pub const TFL_DIALOG_TAG_VERSION: u16 = 0;
 pub const TFL_DIALOG_VERSION: u16 = 1;
 
@@ -121,7 +131,7 @@ pub struct TflStringList {
 
 impl TflStringList {
     pub fn from_tag(id: FourCC, version: u16, d: &[u8]) -> Result<Self, M2Error> {
-        expect_version("stli", id, version, TFL_STRING_VERSION)?;
+        expect_max_version("stli", id, version, TFL_STRING_VERSION)?;
         Ok(Self {
             strings: d
                 .split(|&b| b == 0 || b == b'\n' || b == b'\r')
@@ -149,7 +159,7 @@ impl TflStringList {
 }
 
 pub fn tfl_text(id: FourCC, version: u16, d: &[u8]) -> Result<Vec<u8>, M2Error> {
-    expect_version("text", id, version, TFL_STRING_VERSION)?;
+    expect_max_version("text", id, version, TFL_STRING_VERSION)?;
     let end = d.iter().position(|&b| b == 0).unwrap_or(d.len());
     Ok(d[..end].to_vec())
 }
@@ -318,6 +328,8 @@ mod tests {
         assert_eq!(s.len(), 3);
         assert_eq!(s.get(1), b"Simple");
         assert_eq!(s.get(9), b"");
+        let v0 = TflStringList::from_tag(fc(b"zs00"), 0, b"~ Credits ~\0").unwrap();
+        assert_eq!(v0.get(0), b"~ Credits ~");
         assert!(TflStringList::from_tag(fc(b"indl"), 2, b"x").is_err());
         assert_eq!(
             tfl_ditl(b"OK\r\rCancel\r"),
@@ -327,6 +339,11 @@ mod tests {
             tfl_text(fc(b"01cb"), 1, b"one\rtwo\0x").unwrap(),
             b"one\rtwo"
         );
+        assert_eq!(
+            tfl_text(fc(b"zs00"), 0, b"prologue\0x").unwrap(),
+            b"prologue"
+        );
+        assert!(tfl_text(fc(b"01cb"), 2, b"x").is_err());
     }
 
     #[test]

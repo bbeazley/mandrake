@@ -171,6 +171,7 @@ pub fn level_name(archive: &TagArchive, id: FourCC, header: &TflLevelHeader) -> 
     header
         .names
         .and_then(|n| tfl_string(archive, n, 0))
+        .map(|s| style_codes(&s))
         .unwrap_or_else(|| {
             archive
                 .find_tag_by_id(FourCC(*b"mesh"), id)
@@ -179,26 +180,69 @@ pub fn level_name(archive: &TagArchive, id: FourCC, header: &TflLevelHeader) -> 
         })
 }
 
+fn parse_level_order(name: &str) -> i16 {
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        i += 1;
+    }
+    let negative = match bytes.get(i) {
+        Some(b'-') => {
+            i += 1;
+            true
+        }
+        Some(b'+') => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    let mut value: i32 = 0;
+    while let Some(&b) = bytes.get(i) {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        value = value.wrapping_mul(10).wrapping_add(i32::from(b - b'0'));
+        i += 1;
+    }
+    if negative {
+        value = value.wrapping_neg();
+    }
+    value as i16
+}
+
+fn ordered_mesh_tags(archive: &TagArchive) -> Vec<&mandrake_tag::TagEntry> {
+    let mesh = FourCC(*b"mesh");
+    let mut seen = Vec::new();
+    let mut ordered = Vec::new();
+    for (index, entry) in archive
+        .list_tags()
+        .iter()
+        .filter(|e| e.tag_type == mesh)
+        .enumerate()
+    {
+        if seen.contains(&entry.tag_id) || UNLISTED_MESHES.contains(&entry.tag_id) {
+            continue;
+        }
+        seen.push(entry.tag_id);
+        ordered.push((
+            parse_level_order(&entry.name),
+            std::cmp::Reverse(index),
+            entry,
+        ));
+    }
+    ordered.sort_by_key(|&(order, rev_index, _)| (order, rev_index));
+    ordered.into_iter().map(|(_, _, entry)| entry).collect()
+}
+
 pub fn solo_levels(
     archive: &TagArchive,
     prefs: &TflPrefs,
     all_levels: bool,
     include_secret: bool,
 ) -> Vec<TflLevel> {
-    let mesh = FourCC(*b"mesh");
-    let mut seen = Vec::new();
     let mut out = Vec::new();
-    let mut meshes: Vec<_> = archive
-        .list_tags()
-        .iter()
-        .filter(|e| e.tag_type == mesh)
-        .collect();
-    meshes.sort_by_key(|e| e.name.to_lowercase());
-    for e in meshes {
-        if seen.contains(&e.tag_id) || UNLISTED_MESHES.contains(&e.tag_id) {
-            continue;
-        }
-        seen.push(e.tag_id);
+    for e in ordered_mesh_tags(archive) {
         let Some(header) = archive
             .read_tag_prefix(e, TflLevelHeader::HEADER_SIZE)
             .ok()
@@ -229,19 +273,9 @@ pub fn net_mapset_with_teams(
     archive: &TagArchive,
     name: &[u8],
 ) -> (crate::catalog::Campaign, Vec<crate::catalog::MaxTeams>) {
-    let mesh = FourCC(*b"mesh");
-    let mut tags: Vec<_> = archive
-        .list_tags()
-        .iter()
-        .filter(|e| e.tag_type == mesh)
-        .collect();
-    tags.sort_by_key(|e| e.name.to_lowercase());
     let mut entries: Vec<crate::catalog::ListEntry> = Vec::new();
     let mut max_teams: Vec<crate::catalog::MaxTeams> = Vec::new();
-    for e in tags {
-        if entries.iter().any(|l| l.mesh == e.tag_id) || UNLISTED_MESHES.contains(&e.tag_id) {
-            continue;
-        }
+    for e in ordered_mesh_tags(archive) {
         let Ok(data) = archive.read_tag_prefix(e, TflLevelHeader::HEADER_SIZE) else {
             continue;
         };
@@ -290,12 +324,16 @@ pub fn net_max_teams(archive: &TagArchive) -> Vec<crate::catalog::MaxTeams> {
     net_mapset_with_teams(archive, b"").1
 }
 
-pub fn coop_mapset(archive: &TagArchive, prefs: &TflPrefs) -> crate::net::NetMapset {
+pub fn coop_mapset(
+    archive: &TagArchive,
+    prefs: &TflPrefs,
+    all_levels: bool,
+) -> crate::net::NetMapset {
     crate::net::NetMapset {
         name: crate::Text(b"Myth: The Fallen Lords".to_vec()),
         plugin_names: Vec::new(),
         plugins: Vec::new(),
-        maps: solo_levels(archive, prefs, false, false)
+        maps: solo_levels(archive, prefs, all_levels, false)
             .into_iter()
             .enumerate()
             .map(|(i, level)| crate::net::NetMap {
@@ -371,10 +409,14 @@ impl TflPrologue {
             title: h
                 .names
                 .and_then(|n| tfl_string(archive, n, 0))
+                .map(|s| style_codes(&s))
                 .unwrap_or_default(),
             pictures,
             text,
-            caption: h.caption.and_then(|c| tfl_string(archive, c, 0)),
+            caption: h
+                .caption
+                .and_then(|c| tfl_string(archive, c, 0))
+                .map(|s| style_codes(&s)),
             music: h.music,
         })
     }
@@ -750,6 +792,185 @@ mod tests {
                 FourCC(*b"18al"),
             ]
         );
+    }
+
+    #[test]
+    fn tfl_level_ordering_uses_atoi_prefix_with_lifo_ties_and_style_codes() {
+        use mandrake_tag::header::encode_c_string;
+        use mandrake_tag::tfl::gor::GorTagHeader;
+
+        assert_eq!(parse_level_order("01 crows bridge"), 1);
+        assert_eq!(parse_level_order(" \t+51 desert"), 51);
+        assert_eq!(parse_level_order("-3 intro"), -3);
+        assert_eq!(parse_level_order("zm26 prologue"), 0);
+        assert_eq!(parse_level_order(""), 0);
+
+        let make_tag = |group: [u8; 4], id: [u8; 4], name: &str, version: u16, data: Vec<u8>| {
+            let hdr = GorTagHeader {
+                name: name.to_owned(),
+                name_bytes: encode_c_string(name),
+                group: FourCC(group),
+                id: FourCC(id),
+                reserved: 0,
+                version,
+                unknown_2c: 0,
+                flags: 0,
+                offset: 0,
+                size: data.len() as u32,
+                user_data: 0,
+            };
+            (hdr, data)
+        };
+        let make_mesh = |name: &str,
+                         id: [u8; 4],
+                         flags: u32,
+                         names_id: Option<[u8; 4]>,
+                         pictures: Option<[u8; 4]>,
+                         narration: Option<[u8; 4]>,
+                         caption: Option<[u8; 4]>| {
+            let mut data = vec![0xffu8; 0x110];
+            data[0x4c..0x50].copy_from_slice(&flags.to_be_bytes());
+            data[0x54..0x58].copy_from_slice(&4i32.to_be_bytes());
+            if let Some(n) = names_id {
+                data[0x8c..0x90].copy_from_slice(&n);
+            }
+            if let Some(p) = pictures {
+                data[0x94..0x98].copy_from_slice(&p);
+            }
+            if let Some(t) = narration {
+                data[0xb0..0xb4].copy_from_slice(&t);
+            }
+            if let Some(c) = caption {
+                data[0xfc..0x100].copy_from_slice(&c);
+            }
+            make_tag(*b"mesh", id, name, 7, data)
+        };
+
+        let base = TagArchive::from_tfl_tags(
+            "base",
+            vec![
+                make_mesh(
+                    "01 crows bridge",
+                    *b"ambu",
+                    LEVEL_SOLO,
+                    Some(*b"01st"),
+                    None,
+                    None,
+                    None,
+                ),
+                make_mesh(
+                    "02 willow creek",
+                    *b"02wc",
+                    LEVEL_SOLO,
+                    Some(*b"02st"),
+                    None,
+                    None,
+                    None,
+                ),
+                make_mesh("51 desert", *b"51de", 0x0001, None, None, None, None),
+                make_mesh("61 gimble", *b"61gi", 0x0001, None, None, None, None),
+                make_tag(*b"stli", *b"01st", "01", 1, b"Crow's Bridge\0".to_vec()),
+                make_tag(*b"stli", *b"02st", "02", 1, b"Willow Creek\0".to_vec()),
+            ],
+        );
+        let plugin = TagArchive::from_tfl_tags(
+            "plugin",
+            vec![
+                make_mesh(
+                    "zm00 credits",
+                    *b"zm00",
+                    LEVEL_SOLO,
+                    Some(*b"zs00"),
+                    None,
+                    None,
+                    None,
+                ),
+                make_mesh(
+                    "zm01 epilogue",
+                    *b"zm01",
+                    LEVEL_SOLO,
+                    Some(*b"zs01"),
+                    None,
+                    None,
+                    None,
+                ),
+                make_mesh(
+                    "zm25 strand",
+                    *b"zm25",
+                    LEVEL_SOLO,
+                    Some(*b"zs25"),
+                    None,
+                    None,
+                    None,
+                ),
+                make_mesh(
+                    "zm26 prologue",
+                    *b"zm26",
+                    LEVEL_SOLO,
+                    Some(*b"zs26"),
+                    Some(*b"zp26"),
+                    Some(*b"zt26"),
+                    Some(*b"zc26"),
+                ),
+                make_mesh("arena_a", *b"mpa0", 0x0003, None, None, None, None),
+                make_mesh("arena_b", *b"mpb0", 0x0003, None, None, None, None),
+                make_tag(
+                    *b"stli",
+                    *b"zs00",
+                    "zs00",
+                    0,
+                    b"\\i~ Credits ~\\p\0".to_vec(),
+                ),
+                make_tag(*b"stli", *b"zs01", "zs01", 0, b"\\i~ Epilogue ~\0".to_vec()),
+                make_tag(
+                    *b"stli",
+                    *b"zs25",
+                    "zs25",
+                    0,
+                    b"On the road to Strand\0".to_vec(),
+                ),
+                make_tag(*b"stli", *b"zs26", "zs26", 1, b"\\i~ Prologue ~\0".to_vec()),
+                make_tag(*b"stli", *b"zc26", "zc26", 0, b"\\iCaption\\p\0".to_vec()),
+                make_tag(*b"text", *b"zt26", "zt26", 0, b"\\iNarration\\p\0".to_vec()),
+                make_tag(*b".256", *b"zp26", "zp26", 4, vec![0; 16]),
+            ],
+        );
+        let archive = base.with_overrides(vec![plugin]);
+
+        let solo = solo_levels(&archive, &TflPrefs::default(), true, false);
+        let solo_summary: Vec<(FourCC, Vec<u8>)> =
+            solo.into_iter().map(|l| (l.id, l.name)).collect();
+        assert_eq!(
+            solo_summary,
+            [
+                (FourCC(*b"zm26"), b"|i~ Prologue ~".to_vec()),
+                (FourCC(*b"zm25"), b"On the road to Strand".to_vec()),
+                (FourCC(*b"zm01"), b"|i~ Epilogue ~".to_vec()),
+                (FourCC(*b"zm00"), b"|i~ Credits ~|p".to_vec()),
+                (FourCC(*b"ambu"), b"Crow's Bridge".to_vec()),
+                (FourCC(*b"02wc"), b"Willow Creek".to_vec()),
+            ]
+        );
+
+        let (net, _) = net_mapset_with_teams(&archive, b"TFL");
+        let net_ids: Vec<FourCC> = net.entries.iter().map(|e| e.mesh).collect();
+        assert_eq!(
+            net_ids,
+            [
+                FourCC(*b"mpb0"),
+                FourCC(*b"mpa0"),
+                FourCC(*b"51de"),
+                FourCC(*b"61gi"),
+            ]
+        );
+        let net_maps = crate::net::net_maps(&net.entries, LEVEL_NET_TYPES);
+        let net_map_ids: Vec<FourCC> = net_maps.iter().map(|m| m.mesh).collect();
+        assert_eq!(net_map_ids, net_ids);
+
+        let prologue = TflPrologue::of_level(&archive, FourCC(*b"zm26")).unwrap();
+        assert_eq!(prologue.title, b"|i~ Prologue ~");
+        assert_eq!(prologue.text, b"|iNarration|p");
+        assert_eq!(prologue.caption.as_deref(), Some(&b"|iCaption|p"[..]));
     }
 
     #[test]

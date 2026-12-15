@@ -6,7 +6,8 @@ use mandrake_net::metaserver::wire::{DEFAULT_LOGIN_PORT, GamePlayerTeams, GameSc
 use mandrake_rec::writer::NewGameData;
 use mandrake_session::Text;
 use mandrake_session::metaserver::{
-    DEFAULT_SERVER_LABEL, MetaserverConfig, MetaserverPlugin, MetaserverSettings, parse_host_port,
+    DEFAULT_METASERVER_HOST, DEFAULT_SERVER_LABEL, MetaserverConfig, MetaserverPlugin,
+    MetaserverSettings, parse_host_port,
 };
 use mandrake_session::metaserver_scoring::{
     GameScoreSnapshot, ScorePlayerSnapshot, ScoreTeamRankingSnapshot, build_game_player_teams,
@@ -323,8 +324,12 @@ pub fn discover_metaserver_config(
     }
     let installed_plugins = discover_installed_plugins(game_dir);
     let lines = read_inms_strings(game_dir, active_plugin.as_deref());
-    let (default_host, default_port) =
-        parse_inms_host(&lines).unwrap_or_else(|| (String::new(), DEFAULT_LOGIN_PORT));
+    let (default_host, default_port) = if active_plugin.is_some() {
+        parse_inms_host(&lines)
+            .unwrap_or_else(|| (DEFAULT_METASERVER_HOST.to_owned(), DEFAULT_LOGIN_PORT))
+    } else {
+        (DEFAULT_METASERVER_HOST.to_owned(), DEFAULT_LOGIN_PORT)
+    };
     let room_names = extract_inms_room_names(&lines);
     MetaserverConfig {
         settings,
@@ -440,7 +445,8 @@ pub fn metaserver_game_score_from_sim(
 ) -> GameScorePacket {
     let mut snapshot = GameScoreSnapshot {
         game_type: sim.engine.game_type,
-        game_options: sim.engine.game_options,
+        coop_lost: sim.engine.game_options & mandrake_common::game_options::COOPERATIVE != 0
+            && sim.engine.game.end_code != 1,
         elapsed_time: sim.current_tick as i32,
         has_statistics: false,
         team_rankings: Vec::new(),
@@ -453,15 +459,14 @@ pub fn metaserver_game_score_from_sim(
             .team_rankings
             .iter()
             .map(|tr| {
-                let eliminated = usize::try_from(tr.team)
+                let team = usize::try_from(tr.team)
                     .ok()
-                    .and_then(|team_idx| view.players.teams.get(team_idx))
-                    .is_some_and(|t| t.flags & 1 != 0);
+                    .and_then(|team_idx| view.players.teams.get(team_idx));
                 ScoreTeamRankingSnapshot {
                     team: tr.team,
                     rank: tr.rank,
-                    score: tr.score,
-                    eliminated,
+                    eliminated: team.is_some_and(|t| t.flags & 1 != 0),
+                    captain: team.and_then(|t| usize::try_from(t.player).ok()),
                 }
             })
             .collect();
@@ -575,7 +580,7 @@ mod native {
         },
         SendGamePlayerTeams(GamePlayerTeams),
         SendStartGame {
-            game_id: u32,
+            time_limit_secs: i32,
         },
         SendGameScore(Box<GameScorePacket>),
         SetRecordingStream(bool),
@@ -732,9 +737,9 @@ mod native {
                 MetaserverRequest::SendGamePlayerTeams(teams) => {
                     WorkerCommand::SendGamePlayerTeams(teams)
                 }
-                MetaserverRequest::SendStartGame { game_id } => {
-                    WorkerCommand::SendStartGame { game_id }
-                }
+                MetaserverRequest::SendStartGame {
+                    time_limit_secs, ..
+                } => WorkerCommand::SendStartGame { time_limit_secs },
                 MetaserverRequest::SendGameScore(score) => WorkerCommand::SendGameScore(score),
                 MetaserverRequest::SetRecordingStream(enabled) => {
                     WorkerCommand::SetRecordingStream(enabled)
@@ -1261,9 +1266,9 @@ mod native {
                     client.send_game_player_teams(teams, now_ms);
                 }
             }
-            WorkerCommand::SendStartGame { game_id } => {
+            WorkerCommand::SendStartGame { time_limit_secs } => {
                 if let Some(client) = st.client.as_mut() {
-                    client.send_start_game(game_id, now_ms);
+                    client.send_start_game(time_limit_secs, now_ms);
                 }
             }
             WorkerCommand::SendGameScore(score) => {
@@ -2108,9 +2113,11 @@ mod wasm {
                         self.flush_best_effort();
                     }
                 }
-                MetaserverRequest::SendStartGame { game_id } => {
+                MetaserverRequest::SendStartGame {
+                    time_limit_secs, ..
+                } => {
                     if let Some(client) = self.client.as_mut() {
-                        client.send_start_game(game_id, now_ms);
+                        client.send_start_game(time_limit_secs, now_ms);
                         self.flush_best_effort();
                     }
                 }

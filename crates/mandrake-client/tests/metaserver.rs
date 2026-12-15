@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use mandrake_client::metaserver::{
     MetaserverConnection, MetaserverRecordingStream, RECORDING_HEADER_CHUNK_SIZE,
-    extract_inms_room_names, metaserver_game_player_teams_from_sim, metaserver_game_score_from_sim,
-    parse_inms_host, validate_http_url,
+    discover_metaserver_config, extract_inms_room_names, metaserver_game_player_teams_from_sim,
+    metaserver_game_score_from_sim, parse_inms_host, validate_http_url,
 };
 use mandrake_client::settings::{
     load_metaserver_settings, parse_metaserver_settings, save_metaserver_settings,
@@ -33,7 +33,9 @@ use mandrake_net::transport::Connection;
 use mandrake_rec::writer::{NewGameData, SoloNewGame, sync_command};
 use mandrake_rec::{CommandPacket, CommandType, Recording};
 use mandrake_session::Text;
-use mandrake_session::metaserver::{MetaserverRequest, MetaserverSessionEvent, MetaserverSettings};
+use mandrake_session::metaserver::{
+    DEFAULT_METASERVER_HOST, MetaserverRequest, MetaserverSessionEvent, MetaserverSettings,
+};
 use mandrake_sim::Simulation;
 use mandrake_sim::players::{Player, Team};
 use mandrake_sim::statistics::{PlayerRanking, TeamRanking};
@@ -47,7 +49,7 @@ struct LoopbackCaptured {
     reset_scoring: bool,
     player_lists: Vec<(u32, Vec<u32>)>,
     player_teams: Vec<GamePlayerTeams>,
-    started_games: Vec<u32>,
+    start_time_limits: Vec<i32>,
     scores: Vec<GameScorePacket>,
     recording_header: Vec<u8>,
     recording_commands: Vec<u8>,
@@ -434,7 +436,6 @@ fn handle_room_conn(
                 host_ip: u32::from_be_bytes([127, 0, 0, 1]),
                 port: 3453,
                 verb: verb::ADD as u8,
-                scoring: 1,
                 game_data_length: sample_raw.len() as u16,
                 seconds_remaining: 900,
                 ..GameAuxData::default()
@@ -499,7 +500,6 @@ fn handle_room_conn(
                                 host_ip: u32::from_be_bytes([127, 0, 0, 1]),
                                 port,
                                 verb: verb::ADD as u8,
-                                scoring: 1,
                                 game_data_length: game_data.len() as u16,
                                 seconds_remaining: 900,
                                 ..GameAuxData::default()
@@ -528,8 +528,14 @@ fn handle_room_conn(
                 MetaserverPacket::GamePlayerTeams(teams) => {
                     captured.lock().unwrap().player_teams.push(teams);
                 }
-                MetaserverPacket::StartGame { game_id, .. } => {
-                    captured.lock().unwrap().started_games.push(game_id);
+                MetaserverPacket::StartGame {
+                    time_limit_secs, ..
+                } => {
+                    captured
+                        .lock()
+                        .unwrap()
+                        .start_time_limits
+                        .push(time_limit_secs);
                 }
                 MetaserverPacket::GameScore(score) => {
                     captured.lock().unwrap().scores.push(*score);
@@ -858,7 +864,10 @@ fn native_tcp_metaserver_connection_lifecycle_scoring_and_recording_stream() {
         game_id: 500,
         player_ids: vec![101, 202],
     });
-    conn.send_request(MetaserverRequest::SendStartGame { game_id: 500 });
+    conn.send_request(MetaserverRequest::SendStartGame {
+        game_id: 500,
+        time_limit_secs: 900,
+    });
 
     let mut sim = Simulation::new(0x1234);
     sim.current_tick = 1800;
@@ -958,17 +967,18 @@ fn native_tcp_metaserver_connection_lifecycle_scoring_and_recording_stream() {
     assert_eq!(score_pkt.host_player_id, 101);
     assert_eq!(score_pkt.team_count, 2);
     assert_eq!(score_pkt.teams[0].place, 0);
-    assert_eq!(score_pkt.teams[0].place_tie, 0);
+    assert_eq!(score_pkt.teams[0].captain_index, 0);
+    assert!(!score_pkt.is_tied(0));
     assert_eq!(score_pkt.teams[0].eliminated, 0);
-    assert_eq!(score_pkt.teams[0].team_score, 12);
     assert_eq!(score_pkt.teams[1].place, 1);
+    assert_eq!(score_pkt.teams[1].captain_index, 1);
     assert_eq!(score_pkt.teams[1].eliminated, 1);
     assert_eq!(score_pkt.player_count, 2);
     assert_eq!(score_pkt.players[0].metaserver_id, 101);
-    assert_eq!(score_pkt.players[0].dropped, 0);
+    assert_eq!(score_pkt.players[0].finished, 1);
     assert_eq!(score_pkt.players[0].units_killed, 15);
     assert_eq!(score_pkt.players[1].metaserver_id, 202);
-    assert_eq!(score_pkt.players[1].dropped, 1);
+    assert_eq!(score_pkt.players[1].finished, 0);
     assert_eq!(score_pkt.players[1].units_lost, 15);
 
     conn.send_request(MetaserverRequest::SendGamePlayerTeams(teams_pkt));
@@ -1039,7 +1049,7 @@ fn native_tcp_metaserver_connection_lifecycle_scoring_and_recording_stream() {
     assert!(cap.reset_scoring);
     assert!(cap.game_removed);
     assert_eq!(cap.player_lists, vec![(500, vec![101, 202])]);
-    assert_eq!(cap.started_games, vec![500]);
+    assert_eq!(cap.start_time_limits, vec![900]);
     assert_eq!(cap.player_teams.len(), 1);
     assert_eq!(cap.scores.len(), 1);
     assert_eq!(cap.recording_final_tick, Some(300));
@@ -1182,4 +1192,197 @@ fn metaserver_game_transport_no_greeting_and_reverse_connect() {
 
     joiner.leave();
     host.leave();
+}
+
+#[test]
+fn myth2_coop_score_treats_any_non_victory_as_loss() {
+    let mut desc = sample_game_description(b"Co-op Match", 0x144a_14d3);
+    desc.parameters.options = mandrake_common::game_options::COOPERATIVE;
+    let mut p0 = PlayerData::read(&[0u8; mandrake_net::player_data::PLAYER_DATA_SIZE]).unwrap();
+    p0.net_id = 0;
+    p0.metaserver = 1;
+    p0.metaserver_id = 101;
+    let ngd = new_game_data(&desc, &[p0], 0).expect("new_game_data");
+
+    let build_sim = |game_options: u32, end_code: i16| {
+        let mut sim = Simulation::new(0x1234);
+        sim.current_tick = 900;
+        sim.engine.game_type = 0;
+        sim.engine.game_options = game_options;
+        sim.engine.game.end_code = end_code;
+        sim.engine.players.players = vec![Player {
+            flags: 1,
+            field_09: 0,
+            team: 0,
+            field_0b: 0,
+            id: 0,
+        }];
+        sim.engine.players.teams = vec![Team {
+            flags: 0,
+            players: 1,
+            player: 0,
+        }];
+        sim.engine.statistics.team_rankings = vec![TeamRanking {
+            team: 0,
+            rank: 0,
+            score: 10,
+            ..Default::default()
+        }];
+        sim.engine.statistics.player_rankings = vec![PlayerRanking {
+            player: 0,
+            parent: -1,
+            kills: 5,
+            ..Default::default()
+        }];
+        sim
+    };
+
+    let coop = mandrake_common::game_options::COOPERATIVE;
+    let win = metaserver_game_score_from_sim(501, &build_sim(coop, 1), Some(&ngd), 101);
+    assert_eq!(win.team_count, 1);
+    assert_eq!(win.teams[0].place, 0);
+
+    for end_code in [0, 2, 3] {
+        let loss = metaserver_game_score_from_sim(501, &build_sim(coop, end_code), Some(&ngd), 101);
+        assert_eq!(
+            loss.teams[0].place, 1,
+            "co-op end_code {end_code} should place second"
+        );
+    }
+
+    for end_code in [0, 2, 3] {
+        let mp = metaserver_game_score_from_sim(502, &build_sim(0, end_code), Some(&ngd), 101);
+        assert_eq!(
+            mp.teams[0].place, 0,
+            "non-co-op end_code {end_code} should keep first place"
+        );
+    }
+}
+
+#[test]
+fn discover_metaserver_config_defaults_to_bagrada_and_preserves_plugin_selection() {
+    use mandrake_tag::archive_writer::{MonolithTag, write_monolith};
+    use mandrake_tag::header::{SBMonoHeader, SBTagHeader, encode_c_string};
+    use mandrake_tag::tagset::TYPE_COMPONENT;
+
+    let build_inms_monolith = |file_type: i16, name: &str, host: &str, rooms: &[&str]| -> Vec<u8> {
+        let mut lines: Vec<String> = (0..39).map(|i| format!("line-{i}")).collect();
+        lines[11] = host.to_owned();
+        for room in rooms {
+            lines.push((*room).to_owned());
+        }
+        let mut raw = Vec::new();
+        for line in lines {
+            raw.extend_from_slice(line.as_bytes());
+            raw.push(b'\r');
+        }
+        raw.push(0);
+
+        let mono_header = SBMonoHeader {
+            r#type: file_type,
+            version: 0,
+            name: encode_c_string(name),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 0,
+            checksum: [0; 4],
+            flags: 0,
+            size: 0,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_DNG2,
+        };
+        let tag = MonolithTag {
+            header: SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: encode_c_string("inms"),
+                tag_type: FourCC::new(*b"stli"),
+                tag_id: FourCC::new(*b"inms"),
+                tag_data_offset: 0,
+                tag_data_size: 0,
+                user_data: 0,
+                version: 1,
+                destination: 0,
+                owner_index: 0,
+                signature: SBTagHeader::SIGNATURE,
+            },
+            data: raw,
+        };
+        write_monolith(&mono_header, &[], &[tag]).expect("write synthetic monolith")
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-m2-metaserver-defaults-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("tags")).expect("create tags dir");
+    std::fs::create_dir_all(dir.join("plugins")).expect("create plugins dir");
+
+    std::fs::write(
+        dir.join("tags/small install"),
+        build_inms_monolith(1, "small install", "bungie.net", &["Bungie Room", "Ranked"]),
+    )
+    .expect("write synthetic small install");
+
+    let no_plugin = discover_metaserver_config(&dir, MetaserverSettings::default(), None, None);
+    assert_eq!(no_plugin.default_host, DEFAULT_METASERVER_HOST);
+    assert_eq!(no_plugin.default_port, DEFAULT_LOGIN_PORT);
+    assert_eq!(
+        no_plugin.active_endpoint(),
+        (DEFAULT_METASERVER_HOST.to_owned(), DEFAULT_LOGIN_PORT)
+    );
+    assert_eq!(
+        no_plugin.room_names.get(&0),
+        Some(&Text(b"Bungie Room".to_vec()))
+    );
+    assert_eq!(
+        no_plugin.room_names.get(&1),
+        Some(&Text(b"Ranked".to_vec()))
+    );
+
+    std::fs::write(
+        dir.join("plugins/GateofStormsNet"),
+        build_inms_monolith(
+            TYPE_COMPONENT,
+            "GateofStormsNet",
+            "gateofstorms.net:6322",
+            &["GoS Lobby"],
+        ),
+    )
+    .expect("write synthetic metaserver plugin");
+
+    let with_plugin = discover_metaserver_config(
+        &dir,
+        MetaserverSettings::default(),
+        Some("GateofStormsNet".to_owned()),
+        None,
+    );
+    assert_eq!(
+        with_plugin.active_endpoint(),
+        ("gateofstorms.net".to_owned(), 6322)
+    );
+    assert_eq!(
+        with_plugin.room_names.get(&0),
+        Some(&Text(b"GoS Lobby".to_vec()))
+    );
+
+    let default_with_installed =
+        discover_metaserver_config(&dir, MetaserverSettings::default(), None, None);
+    assert_eq!(
+        default_with_installed.active_endpoint(),
+        (DEFAULT_METASERVER_HOST.to_owned(), DEFAULT_LOGIN_PORT)
+    );
+
+    let with_cli = discover_metaserver_config(
+        &dir,
+        MetaserverSettings::default(),
+        Some("GateofStormsNet".to_owned()),
+        Some("127.0.0.1:6400"),
+    );
+    assert_eq!(with_cli.active_endpoint(), ("127.0.0.1".to_owned(), 6400));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -11,11 +11,12 @@ use mandrake_tag::font::text_flags;
 use mandrake_view::interface_bitmap::InterfaceArt;
 
 use super::modals::{
-    YESN, YESN_CANCEL, YESN_MESSAGE, YESN_OK, YesNoResult, close_if_top, open_yesno, poll_yesno,
+    YESN, YESN_CANCEL, YESN_MESSAGE, YESN_OK, YESN_TITLE, YesNoResult, close_if_top, open_yesno,
+    poll_yesno,
 };
 use super::net::{
-    OKDI, OKDI_MESSAGE, OKDI_OK, PROG_BAR, open_okdi, open_progress_modal, style_m3_button_seq,
-    style_m3_edit, update_progress_modal,
+    OKDI, OKDI_MESSAGE, OKDI_OK, OKDI_TITLE, PROG_BAR, open_okdi, open_progress_modal,
+    style_m3_button_seq, style_m3_edit, update_progress_modal,
 };
 use super::{
     DIBA, PARCHMENT_HEADER_INK, PARCHMENT_INK, PARCHMENT_SELECT_BG, TEXT_COLOR, open_panel,
@@ -324,7 +325,7 @@ impl M3PasswordModal {
         style_static_colored(
             &mut dialog,
             GEID_TITLE,
-            4,
+            5,
             PARCHMENT_HEADER_INK,
             Some(text_flags::CENTER | text_flags::COLOR_CODES),
             res,
@@ -332,7 +333,7 @@ impl M3PasswordModal {
         style_static_colored(
             &mut dialog,
             GEID_MESSAGE,
-            3,
+            5,
             PARCHMENT_INK,
             Some(
                 text_flags::CENTER
@@ -342,7 +343,7 @@ impl M3PasswordModal {
             ),
             res,
         );
-        style_m3_edit(&mut dialog, GEID_EDIT, 3, TEXT_COLOR, PASSWORD_MAX, res);
+        style_m3_edit(&mut dialog, GEID_EDIT, 5, TEXT_COLOR, PASSWORD_MAX, res);
         if let Some((item, edit)) = dialog.control_mut(GEID_EDIT).and_then(|c| c.edit_mut()) {
             edit.set_flag(item, edit_flags::NO_BOX, false);
             edit.set_flag(item, edit_flags::PASSWORD, true);
@@ -388,6 +389,22 @@ impl M3UrlPromptModal {
             if let Some(d) = stack.find_mut(YESN) {
                 d.set_button_caption(YESN_OK, b"Yes");
                 d.set_button_caption(YESN_CANCEL, b"No");
+                style_static_colored(
+                    d,
+                    YESN_TITLE,
+                    5,
+                    PARCHMENT_HEADER_INK,
+                    Some(text_flags::CENTER | text_flags::COLOR_CODES),
+                    res,
+                );
+                style_static_colored(
+                    d,
+                    YESN_MESSAGE,
+                    5,
+                    PARCHMENT_INK,
+                    Some(text_flags::CENTER | text_flags::WRAP | text_flags::COLOR_CODES),
+                    res,
+                );
             }
             return Some(Self {
                 dialog_id: YESN,
@@ -395,6 +412,26 @@ impl M3UrlPromptModal {
             });
         }
         let id = open_okdi(b"OPEN LINK", &text, res, stack)?;
+        if id == OKDI
+            && let Some(d) = stack.find_mut(OKDI)
+        {
+            style_static_colored(
+                d,
+                OKDI_TITLE,
+                5,
+                PARCHMENT_HEADER_INK,
+                Some(text_flags::CENTER | text_flags::COLOR_CODES),
+                res,
+            );
+            style_static_colored(
+                d,
+                OKDI_MESSAGE,
+                5,
+                PARCHMENT_INK,
+                Some(text_flags::CENTER | text_flags::WRAP | text_flags::COLOR_CODES),
+                res,
+            );
+        }
         Some(Self {
             dialog_id: id,
             shown: text,
@@ -473,7 +510,8 @@ fn build_left_list_panel(
         list.set_flag(list_flags::FRAME, false);
         list.set_flag(list_flags::FOCUS_RING, false);
         list.set_flag(list_flags::TILED_TRACK, false);
-        list.set_font(res.m3_font(2).cloned());
+        list.set_font(res.m3_font(4).cloned());
+        list.set_player_name_padding(4);
     }
     Some(dialog)
 }
@@ -558,9 +596,9 @@ impl M3RoomScreen {
             chat.set_flag(list_flags::FRAME, false);
             chat.set_flag(list_flags::FOCUS_RING, false);
             chat.set_flag(list_flags::TILED_TRACK, false);
-            chat.set_font(res.m3_font(2).cloned());
+            chat.set_font(res.m3_font(4).cloned());
         }
-        style_m3_edit(&mut nema, NEMA_CHAT_EDIT, 2, TEXT_COLOR, CHAT_MAX, res);
+        style_m3_edit(&mut nema, NEMA_CHAT_EDIT, 4, TEXT_COLOR, CHAT_MAX, res);
         nema.set_focus(NEMA_CHAT_EDIT);
         nema.set_default_item(NEMA_SEND);
         nema.set_cancel_item(NEMA_LEAVE);
@@ -679,7 +717,7 @@ impl M3RoomScreen {
                 list.set_flag(list_flags::FRAME, false);
                 list.set_flag(list_flags::FOCUS_RING, false);
                 list.set_flag(list_flags::TILED_TRACK, false);
-                list.set_font(res.m3_font(3).cloned());
+                list.set_font(res.m3_font(5).cloned());
                 list.set_row_colors(
                     TEXT_COLOR,
                     [0x8000, 0x7400, 0x5800],
@@ -695,7 +733,7 @@ impl M3RoomScreen {
                 list.set_flag(list_flags::FRAME, false);
                 list.set_flag(list_flags::FOCUS_RING, false);
                 list.set_flag(list_flags::TILED_TRACK, false);
-                list.set_font(res.m3_font(1).or_else(|| res.m3_font(2)).cloned());
+                list.set_font(res.m3_font(3).or_else(|| res.m3_font(4)).cloned());
             }
             gali.set_panel_visible(right_tab == RightTab::Room);
             stack.push(gali);
@@ -1376,6 +1414,7 @@ fn open_m3_find_player(
     if let Some(dialog) = stack.find_mut(find_player::FIPL)
         && let Some(list) = dialog.list_mut(find_player::RESULTS)
     {
+        list.set_font(res.m3_font(2).cloned());
         list.set_row_colors(
             TEXT_COLOR,
             [0x8000, 0x7400, 0x5800],
@@ -1394,6 +1433,7 @@ fn open_m3_player_info(
     let screen = player_info::PlayerInfoScreen::open_centered(data, res, stack)?;
     if let Some(dialog) = stack.find_mut(player_info::STAT) {
         if let Some(list) = dialog.list_mut(player_info::CATEGORIES) {
+            list.set_font(res.m3_font(2).cloned());
             list.set_row_colors(
                 TEXT_COLOR,
                 [0x8000, 0x7400, 0x5800],

@@ -1270,7 +1270,7 @@ host_override = \"initial-m3.example:6321\"
 
     let mut app = LauncherApp::new(dir.clone(), None, None, None);
     assert_eq!(app.metaserver_host_myth2_input, "initial.example:6321");
-    assert_eq!(app.metaserver_host_tfl_input, "");
+    assert_eq!(app.metaserver_host_tfl_input, DEFAULT_METASERVER_HOST);
     assert_eq!(app.metaserver_host_m3_input, "initial-m3.example:6321");
 
     app.metaserver_host_myth2_input = "myserver.local:".to_owned();
@@ -1331,7 +1331,7 @@ host_override = \"initial-m3.example:6321\"
     app.clear_metaserver_host_override(Game::Myth2);
     app.clear_metaserver_host_override(Game::Myth3);
     assert!(app.metaserver_host_myth2_input.is_empty());
-    assert!(app.metaserver_host_m3_input.is_empty());
+    assert_eq!(app.metaserver_host_m3_input, DEFAULT_METASERVER_HOST);
     assert!(app.error_notice.is_none());
     let after_clear = std::fs::read_to_string(&profile_path).expect("read after clear");
     assert_eq!(
@@ -1346,6 +1346,25 @@ host_override = \"initial-m3.example:6321\"
     assert!(after_clear.contains("name = \"WolfPlayer\""));
     assert!(after_clear.contains("password = \"feedface\""));
 
+    app.metaserver_host_tfl_input = "META.BAGRADA.NET".to_owned();
+    app.on_metaserver_host_edited(Game::Tfl);
+    let after_default_tfl = std::fs::read_to_string(&profile_path).expect("read after default tfl");
+    assert_eq!(read_metaserver_host_overrides(&after_default_tfl).tfl, None);
+
+    app.metaserver_host_tfl_input = "meta.bagrada.net:6322".to_owned();
+    app.on_metaserver_host_edited(Game::Tfl);
+    let after_port_tfl = std::fs::read_to_string(&profile_path).expect("read after custom port");
+    assert_eq!(
+        read_metaserver_host_overrides(&after_port_tfl)
+            .tfl
+            .as_deref(),
+        Some("meta.bagrada.net:6322")
+    );
+    app.clear_metaserver_host_override(Game::Tfl);
+    assert_eq!(app.metaserver_host_tfl_input, DEFAULT_METASERVER_HOST);
+    let after_reset_tfl = std::fs::read_to_string(&profile_path).expect("read after reset tfl");
+    assert_eq!(read_metaserver_host_overrides(&after_reset_tfl).tfl, None);
+
     std::fs::write(
         &profile_path,
         "[net.metaserver]\nhost_override = \"reloaded.example:6321\"\n[net.m3.metaserver]\nhost_override = \"reloaded-m3.example:6323\"\n",
@@ -1353,7 +1372,7 @@ host_override = \"initial-m3.example:6321\"
     .expect("overwrite externally");
     app.reload_metaserver_host_overrides();
     assert_eq!(app.metaserver_host_myth2_input, "reloaded.example:6321");
-    assert!(app.metaserver_host_tfl_input.is_empty());
+    assert_eq!(app.metaserver_host_tfl_input, DEFAULT_METASERVER_HOST);
     assert_eq!(app.metaserver_host_m3_input, "reloaded-m3.example:6323");
 
     let ctx = egui::Context::default();
@@ -1368,7 +1387,20 @@ host_override = \"initial-m3.example:6321\"
         collect_shape_texts(&clipped.shape, &mut texts);
     }
     assert!(texts.iter().any(|t| t == "Myth III:"));
+    assert!(texts.iter().any(|t| t == "Clear"));
+    assert!(texts.iter().any(|t| t == "Reset"));
     output.textures_delta.clear();
+
+    let fresh_dir = dir.join("fresh");
+    std::fs::create_dir_all(&fresh_dir).expect("create fresh dir");
+    let fresh_app = LauncherApp::new(fresh_dir, None, None, None);
+    assert!(fresh_app.metaserver_host_myth2_input.is_empty());
+    assert_eq!(fresh_app.metaserver_host_tfl_input, DEFAULT_METASERVER_HOST);
+    assert_eq!(fresh_app.metaserver_host_m3_input, DEFAULT_METASERVER_HOST);
+    assert_eq!(
+        fresh_app.metaserver_host_saved,
+        MetaserverHostOverrides::default()
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

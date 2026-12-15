@@ -689,6 +689,7 @@ pub struct GameOptions {
     pub password: Text,
     pub mapsets: Vec<NetMapset>,
     pub cooperative_mapsets: Vec<NetMapset>,
+    pub cooperative_all_mapsets: Vec<NetMapset>,
     pub difficulties: Vec<crate::screen::Difficulty>,
     pub details: Option<FilmDetails>,
     pub saved_game: Option<NetSavedGame>,
@@ -702,6 +703,7 @@ impl std::fmt::Debug for GameOptions {
             .field("password", &"<REDACTED>")
             .field("mapsets", &self.mapsets)
             .field("cooperative_mapsets", &self.cooperative_mapsets)
+            .field("cooperative_all_mapsets", &self.cooperative_all_mapsets)
             .field("difficulties", &self.difficulties)
             .field("details", &self.details)
             .field("saved_game", &self.saved_game)
@@ -1465,6 +1467,7 @@ mod m3_lobby_tests {
             password: Text(secret_bytes.to_vec()),
             mapsets: Vec::new(),
             cooperative_mapsets: Vec::new(),
+            cooperative_all_mapsets: Vec::new(),
             difficulties: Vec::new(),
             details: None,
             saved_game: None,

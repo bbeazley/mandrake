@@ -1,16 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use mandrake_net::metaserver::wire::{
-    DEFAULT_LOGIN_PORT, GAME_SCORE_TEAMS, GamePlayerTeamEntry, GamePlayerTeams, GameScorePacket,
-    GameScorePlayer, GameScoreTeam,
+    DEFAULT_LOGIN_PORT, GamePlayerTeamEntry, GamePlayerTeams, GameScorePacket, GameScorePlayer,
+    NO_METASERVER_ID, TeamResult,
 };
+use mandrake_net::player_data::TFL_PLAYER_VERSION;
 use mandrake_rec::tfl::{TflFilmPlayer, TflNewGame};
-use mandrake_session::metaserver::{MetaserverConfig, MetaserverSettings};
+use mandrake_session::metaserver::{DEFAULT_METASERVER_HOST, MetaserverConfig, MetaserverSettings};
 use mandrake_tag::TagArchive;
 use mandrake_tfl_sim::TflSim;
 use mandrake_tfl_sim::statistics::Statistics;
 
-use crate::metaserver::{INMS, extract_inms_room_names, parse_inms_host};
+use crate::metaserver::{INMS, extract_inms_room_names};
 
 pub fn read_tfl_inms_strings(archive: &TagArchive) -> Vec<Vec<u8>> {
     mandrake_session::tfl::tfl_tag(archive, b"stli", INMS)
@@ -27,8 +28,7 @@ pub fn discover_tfl_metaserver_config(
         settings.host_override = Some(cli_host.to_owned());
     }
     let lines = read_tfl_inms_strings(archive);
-    let (default_host, default_port) =
-        parse_inms_host(&lines).unwrap_or_else(|| (String::new(), DEFAULT_LOGIN_PORT));
+    let (default_host, default_port) = (DEFAULT_METASERVER_HOST.to_owned(), DEFAULT_LOGIN_PORT);
     let room_names = extract_inms_room_names(&lines);
     MetaserverConfig {
         settings,
@@ -96,6 +96,7 @@ pub fn tfl_game_score_from_parts(
     game_id: u32,
     game_type: i16,
     game_options: u32,
+    end_reason: i16,
     time_limit: u32,
     elapsed_tick: u32,
     host_user_id: u32,
@@ -104,12 +105,10 @@ pub fn tfl_game_score_from_parts(
     player_teams: &[i16],
     dropped_players: &[usize],
 ) -> GameScorePacket {
-    let coop_flag = u32::from((game_options & mandrake_common::game_options::COOPERATIVE) != 0);
     let mut packet = GameScorePacket {
         game_id,
         game_type: game_type.max(0) as u16,
-        options_or_flags: (game_options & 0xffff) as u16,
-        coop_flag,
+        game_version: u32::from(TFL_PLAYER_VERSION),
         time_limit: time_limit as i32,
         elapsed_time: elapsed_tick as i32,
         host_player_id: if host_user_id > 0 {
@@ -120,71 +119,23 @@ pub fn tfl_game_score_from_parts(
         ..GameScorePacket::default()
     };
 
-    // Normalize 1-based TFL ranks to 0-based metaserver places while preserving ties.
-    let min_rank = stats
-        .teams
-        .iter()
-        .filter(|tr| usize::try_from(tr.team).is_ok_and(|t| t < GAME_SCORE_TEAMS))
-        .map(|tr| tr.rank)
-        .min()
-        .unwrap_or(0);
-    let normalize_place = |rank: i16| {
-        if min_rank > 0 {
-            rank.saturating_sub(min_rank)
-        } else {
-            rank
-        }
+    let team_of = |idx: usize, pl: &TflFilmPlayer| {
+        player_teams
+            .get(idx)
+            .copied()
+            .filter(|&t| t >= 0)
+            .unwrap_or(pl.team)
     };
-
-    let mut rank_counts: BTreeMap<i16, usize> = BTreeMap::new();
-    for tr in &stats.teams {
-        if usize::try_from(tr.team).is_ok_and(|t| t < GAME_SCORE_TEAMS) {
-            *rank_counts.entry(normalize_place(tr.rank)).or_insert(0) += 1;
-        }
-    }
-
-    let mut team_count = 0u16;
-    for tr in &stats.teams {
-        let Ok(team_idx) = usize::try_from(tr.team) else {
-            continue;
-        };
-        if team_idx >= GAME_SCORE_TEAMS {
-            continue;
-        }
-        let place = normalize_place(tr.rank);
-        let place_tie = i16::from(rank_counts.get(&place).copied().unwrap_or(0) > 1);
-        let eliminated = u16::from(
-            stats
-                .team_data
-                .get(team_idx)
-                .is_some_and(|t| t.flags & 1 != 0),
-        );
-        packet.teams[team_idx] = GameScoreTeam {
-            place,
-            place_tie,
-            spectators_or_valid: 1,
-            eliminated,
-            team_score: tr.score,
-        };
-        team_count = team_count.saturating_add(1);
-    }
-    packet.team_count = team_count;
-
+    let score_id = |pl: &TflFilmPlayer| match pl.metaserver_id as i32 {
+        id if id > 0 => id,
+        _ => NO_METASERVER_ID,
+    };
     let dropped_set: BTreeSet<usize> = dropped_players.iter().copied().collect();
     let mut score_players = Vec::new();
     for (idx, pl) in players.iter().enumerate() {
         if pl.field_02 != 0 {
             continue;
         }
-        let raw_meta = pl.metaserver_id as i32;
-        let metaserver_id = if raw_meta > 0 { raw_meta } else { 0 };
-        let player_id = if metaserver_id > 0 {
-            metaserver_id as u32
-        } else if pl.net_id >= 0 {
-            pl.net_id as u32
-        } else {
-            0
-        };
         let ranking = stats
             .players
             .iter()
@@ -201,24 +152,44 @@ pub fn tfl_game_score_from_parts(
         } else {
             0
         };
-        let team_index = player_teams
-            .get(idx)
-            .copied()
-            .filter(|&t| t >= 0)
-            .unwrap_or(pl.team);
         score_players.push(GameScorePlayer {
-            team_index,
-            dropped: u16::from(dropped_set.contains(&idx) || (pl.flags & 4 != 0)),
-            player_id,
+            team_index: team_of(idx, pl),
+            finished: u16::from(!dropped_set.contains(&idx) && pl.flags & 4 == 0),
+            time_played: elapsed_tick as i32,
             units_killed: ranking.kills,
             units_lost: ranking.losses,
             damage_given: ranking.damage,
             damage_taken,
-            metaserver_id,
+            metaserver_id: score_id(pl),
         });
     }
     packet.player_count = score_players.len() as u16;
     packet.players = score_players;
+    let results = stats
+        .teams
+        .iter()
+        .map(|tr| TeamResult {
+            team: tr.team,
+            rank: tr.rank,
+            eliminated: usize::try_from(tr.team)
+                .ok()
+                .and_then(|team| stats.team_data.get(team))
+                .is_some_and(|t| t.flags & 1 != 0),
+            captain: players
+                .iter()
+                .enumerate()
+                .find(|(idx, pl)| {
+                    pl.field_02 == 0
+                        && team_of(*idx, pl) == tr.team
+                        && (pl.captain == -1 || pl.captain == pl.net_id)
+                })
+                .map(|(_, pl)| score_id(pl)),
+        })
+        .collect();
+    packet.set_teams(results);
+    if game_options & mandrake_common::game_options::COOPERATIVE != 0 && end_reason != 1 {
+        packet.set_coop_loss();
+    }
     packet
 }
 
@@ -241,6 +212,7 @@ pub fn tfl_game_score_from_sim(
         game_id,
         game_type,
         sim.game_options,
+        sim.map_actions.game.end_reason,
         time_limit,
         sim.tick,
         host_user_id,

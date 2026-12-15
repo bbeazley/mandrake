@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use mandrake_common::FourCC;
+use mandrake_session::metaserver::DEFAULT_METASERVER_HOST;
 use mandrake_session::net::{DEFAULT_PORT, JoinFailure, NetNotice, NetPlayer, NetScreen};
 use mandrake_session::{Action, MetaserverAction, MetaserverSettings, Screen, Text};
 use mandrake_tag::Rect;
@@ -503,7 +504,9 @@ impl LoginState {
             server_host: settings
                 .host_override
                 .as_deref()
-                .unwrap_or("")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_METASERVER_HOST)
                 .as_bytes()
                 .to_vec(),
         }
@@ -525,7 +528,11 @@ impl LoginState {
     fn normalized_host_override(&self) -> Option<String> {
         let text = String::from_utf8_lossy(&self.server_host);
         let trimmed = text.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_METASERVER_HOST) {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
     }
 }
 

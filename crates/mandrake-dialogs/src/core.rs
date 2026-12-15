@@ -995,6 +995,10 @@ impl DialogStack {
         self.shift_held = shift;
     }
 
+    pub const fn shift_held(&self) -> bool {
+        self.shift_held
+    }
+
     pub fn event(&mut self, event: &UiEvent, hits: &mut Vec<Hit>) {
         let pointer = &mut self.pointer;
         let mut press = false;

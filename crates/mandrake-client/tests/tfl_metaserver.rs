@@ -25,9 +25,9 @@ use mandrake_net::metaserver::crypto::{
     AuthType, CHALLENGE_SALT_LEN, DhKeyPair, SESSION_KEY_LEN, password_challenge_response,
 };
 use mandrake_net::metaserver::wire::{
-    ChatPacket, FrameSplitter, GameAuxData, GameListEntry, GamePlayerTeams, GameScorePacket,
-    MetaserverGameBlob, MetaserverPacket, MetaserverPlayerData, PlayerAuxData, PlayerListEntry,
-    ROOM_TOKEN_LEN, RoomInfo, message_code, verb,
+    ChatPacket, DEFAULT_LOGIN_PORT, FrameSplitter, GameAuxData, GameListEntry, GamePlayerTeams,
+    GameScorePacket, MetaserverGameBlob, MetaserverPacket, MetaserverPlayerData, PlayerAuxData,
+    PlayerListEntry, ROOM_TOKEN_LEN, RoomInfo, message_code, verb,
 };
 use mandrake_net::player_data::{
     JoinRequest, PlayerData, TFL_BUILD_NUMBER, TFL_PLAYER_VERSION, until_nul,
@@ -35,8 +35,8 @@ use mandrake_net::player_data::{
 use mandrake_net::tfl::{NO_PLUGIN, TflWireMode};
 use mandrake_rec::tfl::TflFilmPlayer;
 use mandrake_session::metaserver::{
-    MetaserverAction, MetaserverRequest, MetaserverScreen, MetaserverSessionEvent,
-    MetaserverSettings,
+    DEFAULT_METASERVER_HOST, MetaserverAction, MetaserverRequest, MetaserverScreen,
+    MetaserverSessionEvent, MetaserverSettings,
 };
 use mandrake_session::net::{NetEvent, NetRequest, Networking};
 use mandrake_session::tfl::{TflGame, TflPrefs};
@@ -55,7 +55,7 @@ struct TflLoopbackCaptured {
     game_removed: bool,
     player_lists: Vec<(u32, Vec<u32>)>,
     player_teams: Vec<GamePlayerTeams>,
-    started_games: Vec<u32>,
+    start_time_limits: Vec<i32>,
     scores: Vec<GameScorePacket>,
     recording_packets: usize,
     logged_out: bool,
@@ -436,7 +436,6 @@ fn handle_room_conn(
                             host_ip: u32::from_be_bytes([127, 0, 0, 1]),
                             port,
                             verb: verb::ADD as u8,
-                            scoring: 1,
                             game_data_length: game_data.len() as u16,
                             seconds_remaining: 1800,
                             ..GameAuxData::default()
@@ -465,8 +464,14 @@ fn handle_room_conn(
                 MetaserverPacket::GamePlayerTeams(teams) => {
                     captured.lock().unwrap().player_teams.push(teams);
                 }
-                MetaserverPacket::StartGame { game_id, .. } => {
-                    captured.lock().unwrap().started_games.push(game_id);
+                MetaserverPacket::StartGame {
+                    time_limit_secs, ..
+                } => {
+                    captured
+                        .lock()
+                        .unwrap()
+                        .start_time_limits
+                        .push(time_limit_secs);
                 }
                 MetaserverPacket::GameScore(score) => {
                     captured.lock().unwrap().scores.push(*score);
@@ -669,11 +674,17 @@ fn tfl_session_end_to_end_metaserver_login_room_chat_host_join_score_and_return(
                 | MetaserverRequest::ConfigureGameTransport { .. }
                 | MetaserverRequest::OpenUrl(_)
                 | MetaserverRequest::HostProxyConnect(_) => {}
-                MetaserverRequest::SendStartGame { game_id } => {
+                MetaserverRequest::SendStartGame {
+                    game_id,
+                    time_limit_secs,
+                } => {
                     if game_id != 0 {
                         *active_game_id = game_id;
                     }
-                    let _ = conn.send_request(MetaserverRequest::SendStartGame { game_id });
+                    let _ = conn.send_request(MetaserverRequest::SendStartGame {
+                        game_id,
+                        time_limit_secs,
+                    });
                 }
                 MetaserverRequest::SendGamePlayerList {
                     game_id,
@@ -942,6 +953,7 @@ fn tfl_session_end_to_end_metaserver_login_room_chat_host_join_score_and_return(
         700,
         0,
         0,
+        0,
         18_000,
         3000,
         active_user_id,
@@ -1013,4 +1025,129 @@ fn tfl_session_end_to_end_metaserver_login_room_chat_host_join_score_and_return(
     }
 
     server.shutdown();
+}
+
+#[test]
+fn tfl_coop_score_treats_any_non_victory_as_loss() {
+    use mandrake_tfl_sim::statistics::TeamRanking;
+
+    let players = vec![TflFilmPlayer {
+        slot: 0,
+        name: "Alric".to_owned(),
+        team_name: "Legion".to_owned(),
+        primary: [0; 4],
+        secondary: [0; 4],
+        team: 0,
+        field_02: 0,
+        flags: 0,
+        captain: -1,
+        net_id: 0,
+        field_0a: 0,
+        metaserver_id: 101,
+        field_10: [0; 8],
+        appearance_00: 0,
+        appearance_02: 0,
+    }];
+    let mut stats = Statistics::default();
+    stats.teams.push(TeamRanking {
+        team: 0,
+        rank: 0,
+        ..TeamRanking::default()
+    });
+
+    let coop = mandrake_common::game_options::COOPERATIVE;
+    let win = tfl_game_score_from_parts(701, 0, coop, 1, 0, 1200, 101, &stats, &players, &[0], &[]);
+    assert_eq!(win.team_count, 1);
+    assert_eq!(win.teams[0].place, 0);
+
+    for end_reason in [0, 2, 3] {
+        let loss = tfl_game_score_from_parts(
+            701,
+            0,
+            coop,
+            end_reason,
+            0,
+            1200,
+            101,
+            &stats,
+            &players,
+            &[0],
+            &[],
+        );
+        assert_eq!(
+            loss.teams[0].place, 1,
+            "TFL co-op end_reason {end_reason} should place second"
+        );
+    }
+
+    for end_reason in [0, 2, 3] {
+        let mp = tfl_game_score_from_parts(
+            702,
+            0,
+            0,
+            end_reason,
+            18_000,
+            1200,
+            101,
+            &stats,
+            &players,
+            &[0],
+            &[],
+        );
+        assert_eq!(
+            mp.teams[0].place, 0,
+            "TFL non-co-op end_reason {end_reason} should keep first place"
+        );
+    }
+}
+
+#[test]
+fn discover_tfl_metaserver_config_defaults_to_bagrada_keeps_rooms_and_applies_overrides() {
+    let mut lines: Vec<String> = (0..39).map(|i| format!("line-{i}")).collect();
+    lines[11] = "myth.bungie.net".to_owned();
+    lines.push("Madrigal".to_owned());
+    lines.push("Covenant".to_owned());
+    let mut raw = Vec::new();
+    for line in lines {
+        raw.extend_from_slice(line.as_bytes());
+        raw.push(b'\r');
+    }
+    raw.push(0);
+    let header = GorTagHeader {
+        name: "inms".to_owned(),
+        name_bytes: [0; 32],
+        group: FourCC(*b"stli"),
+        id: FourCC(*b"inms"),
+        reserved: 0,
+        version: 1,
+        unknown_2c: 0,
+        flags: 0,
+        offset: 0,
+        size: raw.len() as u32,
+        user_data: 0,
+    };
+    let archive = TagArchive::from_tfl_tags("synthetic", vec![(header, raw)]);
+
+    let base = discover_tfl_metaserver_config(&archive, MetaserverSettings::default(), None);
+    assert_eq!(base.default_host, DEFAULT_METASERVER_HOST);
+    assert_eq!(base.default_port, DEFAULT_LOGIN_PORT);
+    assert_eq!(
+        base.active_endpoint(),
+        (DEFAULT_METASERVER_HOST.to_owned(), DEFAULT_LOGIN_PORT)
+    );
+    assert_eq!(base.room_names.get(&0), Some(&Text(b"Madrigal".to_vec())));
+    assert_eq!(base.room_names.get(&1), Some(&Text(b"Covenant".to_vec())));
+
+    let saved = MetaserverSettings {
+        host_override: Some("saved.tfl.test:6325".to_owned()),
+        ..MetaserverSettings::default()
+    };
+    let from_saved = discover_tfl_metaserver_config(&archive, saved.clone(), None);
+    assert_eq!(
+        from_saved.active_endpoint(),
+        ("saved.tfl.test".to_owned(), 6325)
+    );
+
+    let from_cli = discover_tfl_metaserver_config(&archive, saved, Some("127.0.0.1:6400"));
+    assert_eq!(from_cli.active_endpoint(), ("127.0.0.1".to_owned(), 6400));
 }
