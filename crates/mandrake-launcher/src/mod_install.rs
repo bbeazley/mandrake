@@ -574,26 +574,34 @@ fn inspect_single_file(
 }
 
 fn resolve_ci_child_dir(parent: &Path, name: &str) -> PathBuf {
-    let direct = parent.join(name);
-    if direct.is_dir() {
-        return direct;
-    }
+    // Scan read_dir instead of checking parent.join(name) directly so
+    // case-insensitive filesystems preserve the existing on-disk casing.
     let Ok(entries) = fs::read_dir(parent) else {
-        return direct;
+        return parent.join(name);
     };
-    let mut matches: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_dir()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
-        })
-        .collect();
+    let mut matches = Vec::new();
+    for entry in entries.flatten() {
+        let entry_name = entry.file_name();
+        let Some(entry_str) = entry_name.to_str() else {
+            continue;
+        };
+        if !entry_str.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if entry_str == name {
+            return path;
+        }
+        matches.push(path);
+    }
     matches.sort();
-    matches.into_iter().next().unwrap_or(direct)
+    matches
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| parent.join(name))
 }
 
 fn resolve_tfl_plugins_dir(tfl_dir: &Path) -> PathBuf {
@@ -1633,7 +1641,43 @@ mod tests {
             fs::read(existing_plugins.join("Chimera.gor")).unwrap(),
             gor_bytes
         );
-        assert!(!tfl_dir.join("tags").exists());
+        let tfl_children: Vec<String> = fs::read_dir(&tfl_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(tfl_children, vec!["Tags"]);
         assert!(!tfl_dir.join("Tags").join("TAGS.GOR").exists());
+    }
+
+    #[test]
+    fn resolve_ci_child_dir_preserves_on_disk_casing_and_prefers_exact_match() {
+        let tmp = TempDir::new("resolve-ci-child");
+
+        let missing_parent = tmp.0.join("missing");
+        assert_eq!(
+            resolve_ci_child_dir(&missing_parent, "tags"),
+            missing_parent.join("tags")
+        );
+
+        let empty_parent = tmp.0.join("empty");
+        fs::create_dir_all(&empty_parent).unwrap();
+        assert_eq!(
+            resolve_ci_child_dir(&empty_parent, "tags"),
+            empty_parent.join("tags")
+        );
+
+        let mixed_parent = tmp.0.join("mixed");
+        let mixed_child = mixed_parent.join("Tags");
+        fs::create_dir_all(&mixed_child).unwrap();
+        assert_eq!(resolve_ci_child_dir(&mixed_parent, "tags"), mixed_child);
+
+        let both_parent = tmp.0.join("both");
+        let upper = both_parent.join("Tags");
+        let lower = both_parent.join("tags");
+        fs::create_dir_all(&upper).unwrap();
+        if fs::create_dir(&lower).is_ok() {
+            assert_eq!(resolve_ci_child_dir(&both_parent, "tags"), lower);
+        }
     }
 }
