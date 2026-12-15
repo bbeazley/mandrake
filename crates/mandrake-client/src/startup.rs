@@ -342,13 +342,29 @@ fn load_local_formation_definition(
     explicit_names: &[String],
     choice: &mandrake_conf::AddonChoice,
 ) -> Option<mandrake_sim::formations::FormationDefinition> {
-    let (name, data) = crate::map_load::find_addon_tag(
-        archive_path,
-        explicit_names,
-        choice,
-        FourCC::new(*b"form"),
-        FourCC::new(*b"info"),
-    )?;
+    let form = FourCC::new(*b"form");
+    let info = FourCC::new(*b"info");
+    if matches!(choice, mandrake_conf::AddonChoice::Auto)
+        && let Some(game_dir) = archive_path.parent().and_then(Path::parent)
+        && let Some((name, data)) =
+            mandrake_tag::tag_files::find_local_loose_tag(game_dir, "formations", form, info)
+    {
+        return match mandrake_sim::formations::FormationDefinition::from_tag(&data) {
+            Some(def) => {
+                info!("Loaded custom formation definition from local/formations '{name}'");
+                Some(def)
+            }
+            None => {
+                warn!(
+                    "Ignoring formation tag in local/formations '{name}': expected at least 40 bytes, got {}",
+                    data.len()
+                );
+                None
+            }
+        };
+    }
+    let (name, data) =
+        crate::map_load::find_addon_tag(archive_path, explicit_names, choice, form, info)?;
     match mandrake_sim::formations::FormationDefinition::from_tag(&data) {
         Some(def) => {
             info!("Loaded custom formation definition from add-on '{name}'");
@@ -1213,6 +1229,121 @@ mod tests {
                 &mandrake_conf::AddonChoice::Named("Asmo's Competitive Formations".to_owned()),
             ),
             Some(loaded)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_local_formation_definition_prefers_local_folder_and_respects_choice() {
+        use mandrake_tag::header::{SBMonoHeader, SBTagHeader, encode_c_string};
+        let root = std::env::temp_dir().join(format!("m2-local-dir-form-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tags_dir = root.join("tags");
+        let plugins_dir = root.join("plugins");
+        let local_form_dir = root.join("Local/Formations");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::create_dir_all(&local_form_dir).unwrap();
+        let archive = tags_dir.join("small install");
+        std::fs::write(&archive, []).unwrap();
+
+        let plugin_bytes: [u8; 40] = [
+            0x00, 0x1e, 0x01, 0x33, 0x00, 0x08, 0x02, 0x66, 0x00, 0x08, 0x04, 0x00, 0x00, 0x1e,
+            0x06, 0x00, 0x01, 0x00, 0x04, 0x00, 0x01, 0x80, 0x06, 0x00, 0x01, 0x9a, 0x40, 0x00,
+            0x80, 0x00, 0x03, 0x00, 0x01, 0xcd, 0x01, 0xcd, 0x01, 0x9a, 0x00, 0x00,
+        ];
+        let mut local_bytes = plugin_bytes;
+        local_bytes[0..2].copy_from_slice(&0x0024u16.to_be_bytes());
+
+        let tag_offset = (SBMonoHeader::SIZE + SBTagHeader::SIZE) as u32;
+        let total_size = tag_offset + plugin_bytes.len() as u32;
+        let mono = SBMonoHeader {
+            r#type: mandrake_tag::tag_files::TYPE_ADDON,
+            version: 100,
+            name: encode_c_string::<32>("Plugin Formations"),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 1,
+            checksum: [0x11, 0x22, 0x33, 0x44],
+            flags: 0,
+            size: total_size,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_DNG2,
+        };
+        let plugin_tag = SBTagHeader {
+            identifier: 0,
+            flags: 0,
+            tag_type_idx: 0,
+            name: encode_c_string::<32>("internal formations"),
+            tag_type: FourCC::new(*b"form"),
+            tag_id: FourCC::new(*b"info"),
+            tag_data_offset: tag_offset as i32,
+            tag_data_size: plugin_bytes.len() as i32,
+            user_data: u32::MAX,
+            version: 1,
+            destination: 0,
+            owner_index: -1,
+            signature: SBTagHeader::SIGNATURE,
+        };
+        let mut addon_raw = Vec::with_capacity(total_size as usize);
+        mono.write(&mut addon_raw).unwrap();
+        plugin_tag.write(&mut addon_raw).unwrap();
+        addon_raw.extend_from_slice(&plugin_bytes);
+        std::fs::write(plugins_dir.join("Plugin Formations"), addon_raw).unwrap();
+
+        let write_loose = |file: &str, payload: &[u8]| {
+            let tag = SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: encode_c_string::<32>("internal formations"),
+                tag_type: FourCC::new(*b"form"),
+                tag_id: FourCC::new(*b"info"),
+                tag_data_offset: SBTagHeader::SIZE as i32,
+                tag_data_size: payload.len() as i32,
+                user_data: u32::MAX,
+                version: 1,
+                destination: 0,
+                owner_index: -1,
+                signature: SBTagHeader::SIGNATURE,
+            };
+            let mut raw = Vec::with_capacity(SBTagHeader::SIZE + payload.len());
+            tag.write(&mut raw).unwrap();
+            raw.extend_from_slice(payload);
+            std::fs::write(local_form_dir.join(file), raw).unwrap();
+        };
+
+        std::fs::write(local_form_dir.join("notes.txt"), b"stray file").unwrap();
+        write_loose("custom", &local_bytes);
+
+        let expected_local =
+            mandrake_sim::formations::FormationDefinition::from_tag(&local_bytes).unwrap();
+        let expected_plugin =
+            mandrake_sim::formations::FormationDefinition::from_tag(&plugin_bytes).unwrap();
+
+        assert_eq!(
+            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto),
+            Some(expected_local)
+        );
+        assert_eq!(
+            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Stock),
+            None
+        );
+        assert_eq!(
+            load_local_formation_definition(
+                &archive,
+                &[],
+                &mandrake_conf::AddonChoice::Named("Plugin Formations".to_owned()),
+            ),
+            Some(expected_plugin)
+        );
+
+        write_loose("custom", &[0u8; 12]);
+        assert_eq!(
+            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto),
+            None
         );
 
         let _ = std::fs::remove_dir_all(&root);

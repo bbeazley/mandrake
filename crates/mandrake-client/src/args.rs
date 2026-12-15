@@ -1059,8 +1059,9 @@ pub struct Args {
         value_name = "AUTO|STOCK|NAME",
         default_value = "auto",
         value_parser = parse_addon_choice,
-        help = "Type-6 formation add-on selector: auto (default, highest-version add-on), \
-                stock (disable type-6 formation add-ons), or a specific add-on plugin name"
+        help = "Custom formation selector: auto (default, local/formations/ then highest-version \
+                type-6 add-on), stock (disable custom formations), or a specific type-6 add-on \
+                plugin name"
     )]
     pub(crate) formation_addon: mandrake_conf::AddonChoice,
 

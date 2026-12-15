@@ -364,6 +364,73 @@ pub fn find_addon_tag(
     None
 }
 
+fn is_local_ignored_file(path: &str) -> bool {
+    if is_os_metadata_file(path) {
+        return true;
+    }
+    let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.starts_with('.') || name == "Icon\r"
+}
+
+pub fn find_local_loose_tag(
+    game_dir: &Path,
+    group_folder: &str,
+    group: mandrake_common::FourCC,
+    id: mandrake_common::FourCC,
+) -> Option<(String, Vec<u8>)> {
+    find_local_loose_tag_in_vfs(
+        mandrake_common::game_vfs(),
+        game_dir,
+        group_folder,
+        group,
+        id,
+    )
+}
+
+pub fn find_local_loose_tag_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    game_dir: &Path,
+    group_folder: &str,
+    group: mandrake_common::FourCC,
+    id: mandrake_common::FourCC,
+) -> Option<(String, Vec<u8>)> {
+    let local_dir = resolve_child_dir(vfs, game_dir, "local")?;
+    let group_dir = resolve_child_dir(vfs, &local_dir, group_folder)?;
+    let mut files: Vec<String> = vfs
+        .list_dir(&group_dir.to_string_lossy())
+        .into_iter()
+        .filter(|entry| vfs.is_file(entry) && !is_local_ignored_file(entry))
+        .collect();
+    files.sort();
+    for entry in files.into_iter().rev() {
+        let Ok(raw) = vfs.read_file(&entry) else {
+            continue;
+        };
+        if raw.len() < crate::header::SBTagHeader::SIZE {
+            continue;
+        }
+        let mut cursor = std::io::Cursor::new(&raw[..crate::header::SBTagHeader::SIZE]);
+        let Ok(header) = crate::header::SBTagHeader::read(&mut cursor) else {
+            continue;
+        };
+        if header.signature != crate::header::SBTagHeader::SIGNATURE
+            || header.tag_data_offset != crate::header::SBTagHeader::SIZE as i32
+            || header.owner_index != -1
+            || header.tag_type_idx != 0
+            || !(-1..=4).contains(&header.destination)
+            || header.tag_type != group
+            || header.tag_id != id
+        {
+            continue;
+        }
+        let name = plugin_name(Path::new(&entry)).unwrap_or_default();
+        return Some((name, raw[crate::header::SBTagHeader::SIZE..].to_vec()));
+    }
+    None
+}
+
 pub fn engine_interface_tag_files(game_dir: &Path, plugins: &[&str]) -> EngineTagFiles {
     engine_tag_files(game_dir, plugins).with_international(game_dir)
 }
@@ -1448,6 +1515,90 @@ mod order_tests {
             Some(("Modern Camera Addon".to_owned(), obpc_data.to_vec()))
         );
         assert_eq!(find_addon_tag(&dir, fc(b"mesh"), fc(b"00tm")), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn write_loose_tag(
+        path: &Path,
+        name: &str,
+        group: [u8; 4],
+        id: [u8; 4],
+        owner_index: i8,
+        payload: &[u8],
+    ) {
+        let tag = crate::header::SBTagHeader {
+            identifier: 0,
+            flags: 0,
+            tag_type_idx: 0,
+            name: crate::header::encode_c_string::<32>(name),
+            tag_type: mandrake_common::FourCC::new(group),
+            tag_id: mandrake_common::FourCC::new(id),
+            tag_data_offset: crate::header::SBTagHeader::SIZE as i32,
+            tag_data_size: 0,
+            user_data: u32::MAX,
+            version: 1,
+            destination: 0,
+            owner_index,
+            signature: crate::header::SBTagHeader::SIGNATURE,
+        };
+        let mut bytes = Vec::with_capacity(crate::header::SBTagHeader::SIZE + payload.len());
+        tag.write(&mut bytes).unwrap();
+        bytes.extend_from_slice(payload);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn find_local_loose_tag_reads_case_insensitive_folder_and_skips_stray_files() {
+        let dir = std::env::temp_dir().join(format!("mandrake-local-form-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let form_dir = dir.join("Local/Formations");
+        std::fs::create_dir_all(&form_dir).unwrap();
+
+        let fc = |s: &[u8; 4]| mandrake_common::FourCC::new(*s);
+        assert_eq!(
+            find_local_loose_tag(&dir, "formations", fc(b"form"), fc(b"info")),
+            None
+        );
+
+        std::fs::write(form_dir.join("readme.txt"), b"not a tag").unwrap();
+        std::fs::write(form_dir.join("short"), [0u8; 16]).unwrap();
+        std::fs::write(form_dir.join(".DS_Store"), b"junk").unwrap();
+        std::fs::write(form_dir.join("Thumbs.db"), b"junk").unwrap();
+        write_loose_tag(
+            &form_dir.join("wrong_owner"),
+            "wrong_owner",
+            *b"form",
+            *b"info",
+            0,
+            &[0x99u8; 40],
+        );
+        write_loose_tag(
+            &form_dir.join("other_id"),
+            "other_id",
+            *b"form",
+            *b"othr",
+            -1,
+            &[0x88u8; 40],
+        );
+        assert_eq!(
+            find_local_loose_tag(&dir, "formations", fc(b"form"), fc(b"info")),
+            None
+        );
+
+        let payload = [0x3cu8; 40];
+        write_loose_tag(
+            &form_dir.join("custom formations"),
+            "internal formations",
+            *b"form",
+            *b"info",
+            -1,
+            &payload,
+        );
+        assert_eq!(
+            find_local_loose_tag(&dir, "formations", fc(b"form"), fc(b"info")),
+            Some(("custom formations".to_owned(), payload.to_vec()))
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
