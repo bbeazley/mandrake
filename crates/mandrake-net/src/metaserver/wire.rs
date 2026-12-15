@@ -1385,17 +1385,20 @@ impl GameScorePacket {
 
     /// Marks a lost co-op game: its only team places second.
     pub fn set_coop_loss(&mut self) {
-        for team in &mut self.teams[..usize::from(self.team_count)] {
+        let team_count = usize::from(self.team_count).min(GAME_SCORE_TEAMS);
+        for team in &mut self.teams[..team_count] {
             team.place = team.place.max(1);
         }
     }
 
     /// The result of the team that `team_index` (as used in `players`) refers to.
     pub fn team_result(&self, team_index: i16) -> Option<&GameScoreTeam> {
+        let active_players =
+            &self.players[..usize::from(self.player_count).min(self.players.len())];
         self.valid_teams().find(|t| {
             usize::try_from(t.captain_index)
                 .ok()
-                .and_then(|i| self.players.get(i))
+                .and_then(|i| active_players.get(i))
                 .is_some_and(|captain| captain.team_index == team_index)
         })
     }

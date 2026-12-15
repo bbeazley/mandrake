@@ -2405,3 +2405,75 @@ fn game_score_layout_matches_the_metaserver() {
     score.set_coop_loss();
     assert_eq!(score.teams[0].place, 1);
 }
+
+#[test]
+fn game_score_bounds_clamp_team_count_and_ignore_padded_players() {
+    use mandrake_net::metaserver::wire::{GAME_SCORE_MIN_PLAYERS, GAME_SCORE_TEAMS};
+
+    let mut oversized = GameScorePacket {
+        team_count: (GAME_SCORE_TEAMS as u16) + 10,
+        ..GameScorePacket::default()
+    };
+    oversized.teams[0] = GameScoreTeam {
+        place: 0,
+        valid: 1,
+        ..GameScoreTeam::default()
+    };
+    oversized.teams[GAME_SCORE_TEAMS - 1] = GameScoreTeam {
+        place: 3,
+        valid: 1,
+        ..GameScoreTeam::default()
+    };
+    oversized.set_coop_loss();
+    assert_eq!(oversized.teams[0].place, 1);
+    assert_eq!(oversized.teams[GAME_SCORE_TEAMS - 1].place, 3);
+
+    let mut max_teams = GameScorePacket {
+        team_count: u16::MAX,
+        ..GameScorePacket::default()
+    };
+    max_teams.set_coop_loss();
+    assert!(max_teams.teams.iter().all(|t| t.place == 1));
+
+    let mut wire_score = GameScorePacket {
+        player_count: 1,
+        team_count: 2,
+        players: vec![GameScorePlayer {
+            team_index: 2,
+            finished: 1,
+            metaserver_id: 101,
+            ..GameScorePlayer::default()
+        }],
+        ..GameScorePacket::default()
+    };
+    wire_score.teams[0] = GameScoreTeam {
+        place: 0,
+        captain_index: 0,
+        valid: 1,
+        ..GameScoreTeam::default()
+    };
+    wire_score.teams[1] = GameScoreTeam {
+        place: 1,
+        captain_index: 5,
+        valid: 1,
+        ..GameScoreTeam::default()
+    };
+
+    let mut encoded = Vec::new();
+    wire_score.write(&mut encoded);
+    let decoded = GameScorePacket::read(&encoded).unwrap();
+    assert_eq!(decoded.players.len(), GAME_SCORE_MIN_PLAYERS);
+    assert_eq!(decoded.player_count, 1);
+    assert_eq!(decoded.players[5].team_index, 0);
+    assert_eq!(decoded.team_result(2).unwrap().place, 0);
+    assert!(
+        decoded.team_result(0).is_none(),
+        "captain_index >= player_count must not match zero-padded trailing slots"
+    );
+
+    let mut short_players = decoded;
+    short_players.player_count = 64;
+    short_players.players.truncate(1);
+    assert_eq!(short_players.team_result(2).unwrap().place, 0);
+    assert!(short_players.team_result(0).is_none());
+}

@@ -430,7 +430,7 @@ pub fn metaserver_game_score_from_sim(
     let mut snapshot = GameScoreSnapshot {
         game_type: sim.engine.game_type,
         coop_lost: sim.engine.game_options & mandrake_common::game_options::COOPERATIVE != 0
-            && sim.engine.game.end_code == 2,
+            && sim.engine.game.end_code != 1,
         elapsed_time: sim.current_tick as i32,
         has_statistics: false,
         team_rankings: Vec::new(),

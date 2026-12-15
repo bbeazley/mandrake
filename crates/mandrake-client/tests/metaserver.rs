@@ -1191,3 +1191,68 @@ fn metaserver_game_transport_no_greeting_and_reverse_connect() {
     joiner.leave();
     host.leave();
 }
+
+#[test]
+fn myth2_coop_score_treats_any_non_victory_as_loss() {
+    let mut desc = sample_game_description(b"Co-op Match", 0x144a_14d3);
+    desc.parameters.options = mandrake_common::game_options::COOPERATIVE;
+    let mut p0 = PlayerData::read(&[0u8; mandrake_net::player_data::PLAYER_DATA_SIZE]).unwrap();
+    p0.net_id = 0;
+    p0.metaserver = 1;
+    p0.metaserver_id = 101;
+    let ngd = new_game_data(&desc, &[p0], 0).expect("new_game_data");
+
+    let build_sim = |game_options: u32, end_code: i16| {
+        let mut sim = Simulation::new(0x1234);
+        sim.current_tick = 900;
+        sim.engine.game_type = 0;
+        sim.engine.game_options = game_options;
+        sim.engine.game.end_code = end_code;
+        sim.engine.players.players = vec![Player {
+            flags: 1,
+            field_09: 0,
+            team: 0,
+            field_0b: 0,
+            id: 0,
+        }];
+        sim.engine.players.teams = vec![Team {
+            flags: 0,
+            players: 1,
+            player: 0,
+        }];
+        sim.engine.statistics.team_rankings = vec![TeamRanking {
+            team: 0,
+            rank: 0,
+            score: 10,
+            ..Default::default()
+        }];
+        sim.engine.statistics.player_rankings = vec![PlayerRanking {
+            player: 0,
+            parent: -1,
+            kills: 5,
+            ..Default::default()
+        }];
+        sim
+    };
+
+    let coop = mandrake_common::game_options::COOPERATIVE;
+    let win = metaserver_game_score_from_sim(501, &build_sim(coop, 1), Some(&ngd), 101);
+    assert_eq!(win.team_count, 1);
+    assert_eq!(win.teams[0].place, 0);
+
+    for end_code in [0, 2, 3] {
+        let loss = metaserver_game_score_from_sim(501, &build_sim(coop, end_code), Some(&ngd), 101);
+        assert_eq!(
+            loss.teams[0].place, 1,
+            "co-op end_code {end_code} should place second"
+        );
+    }
+
+    for end_code in [0, 2, 3] {
+        let mp = metaserver_game_score_from_sim(502, &build_sim(0, end_code), Some(&ngd), 101);
+        assert_eq!(
+            mp.teams[0].place, 0,
+            "non-co-op end_code {end_code} should keep first place"
+        );
+    }
+}

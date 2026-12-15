@@ -130,7 +130,7 @@ pub fn game_score_from_sim(
     let mut snapshot = GameScoreSnapshot {
         game_type: sim.engine.game_type,
         coop_lost: sim.engine.game_options & mandrake_common::game_options::COOPERATIVE != 0
-            && sim.engine.game.end_code == 2,
+            && sim.engine.game.end_code != 1,
         elapsed_time: sim.current_tick as i32,
         has_statistics: false,
         team_rankings: Vec::new(),
@@ -2192,6 +2192,87 @@ mod tests {
                 &lobby,
             );
             assert_eq!(lost.teams[0].place, 1);
+        }
+    }
+
+    #[test]
+    fn myth2_coop_score_from_sim_treats_non_victory_as_loss() {
+        use mandrake_net::game_description::{
+            GameDescription, GameParameters, PARAMETERS_SIZE, PluginList, new_game_data,
+        };
+        use mandrake_sim::players::{Player, Team};
+        use mandrake_sim::statistics::{PlayerRanking, TeamRanking};
+
+        let mut params = GameParameters::read(&[0; PARAMETERS_SIZE]);
+        params.options = mandrake_common::game_options::COOPERATIVE;
+        let desc = GameDescription {
+            parameters: params,
+            plugins: PluginList::default(),
+            foundation_checksum: 0,
+            field_230: 0,
+            flags: 0,
+            player_count: 1,
+            game_name: b"Co-op".to_vec(),
+            map_name: b"Willow Creek".to_vec(),
+        };
+        let mut p0 = PlayerData::new(b"Alric", b"Light", [0; 8]);
+        p0.net_id = 0;
+        p0.metaserver = 1;
+        p0.metaserver_id = 101;
+        let ngd = new_game_data(&desc, &[p0], 0).expect("new_game_data");
+
+        let build_sim = |game_options: u32, end_code: i16| {
+            let mut sim = Simulation::new(0x1234);
+            sim.current_tick = 900;
+            sim.engine.game_type = 0;
+            sim.engine.game_options = game_options;
+            sim.engine.game.end_code = end_code;
+            sim.engine.players.players = vec![Player {
+                flags: 1,
+                field_09: 0,
+                team: 0,
+                field_0b: 0,
+                id: 0,
+            }];
+            sim.engine.players.teams = vec![Team {
+                flags: 0,
+                players: 1,
+                player: 0,
+            }];
+            sim.engine.statistics.team_rankings = vec![TeamRanking {
+                team: 0,
+                rank: 0,
+                score: 10,
+                ..Default::default()
+            }];
+            sim.engine.statistics.player_rankings = vec![PlayerRanking {
+                player: 0,
+                parent: -1,
+                kills: 5,
+                ..Default::default()
+            }];
+            sim
+        };
+
+        let coop = mandrake_common::game_options::COOPERATIVE;
+        let win = game_score_from_sim(901, &build_sim(coop, 1), Some(&ngd), 999);
+        assert_eq!(win.team_count, 1);
+        assert_eq!(win.teams[0].place, 0);
+
+        for end_code in [0, 2, 3] {
+            let loss = game_score_from_sim(901, &build_sim(coop, end_code), Some(&ngd), 999);
+            assert_eq!(
+                loss.teams[0].place, 1,
+                "dedicated co-op end_code {end_code} should place second"
+            );
+        }
+
+        for end_code in [0, 2, 3] {
+            let mp = game_score_from_sim(902, &build_sim(0, end_code), Some(&ngd), 999);
+            assert_eq!(
+                mp.teams[0].place, 0,
+                "dedicated non-co-op end_code {end_code} should keep first place"
+            );
         }
     }
 }

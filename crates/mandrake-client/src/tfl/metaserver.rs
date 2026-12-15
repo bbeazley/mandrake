@@ -96,6 +96,8 @@ pub fn tfl_game_player_teams_from_sim(
 pub fn tfl_game_score_from_parts(
     game_id: u32,
     game_type: i16,
+    game_options: u32,
+    end_reason: i16,
     time_limit: u32,
     elapsed_tick: u32,
     host_user_id: u32,
@@ -186,6 +188,9 @@ pub fn tfl_game_score_from_parts(
         })
         .collect();
     packet.set_teams(results);
+    if game_options & mandrake_common::game_options::COOPERATIVE != 0 && end_reason != 1 {
+        packet.set_coop_loss();
+    }
     packet
 }
 
@@ -204,9 +209,11 @@ pub fn tfl_game_score_from_sim(
         .map(|t| t.player_teams)
         .unwrap_or_default();
     let dropped = sim.dropped_players();
-    let mut packet = tfl_game_score_from_parts(
+    tfl_game_score_from_parts(
         game_id,
         game_type,
+        sim.game_options,
+        sim.map_actions.game.end_reason,
         time_limit,
         sim.tick,
         host_user_id,
@@ -214,11 +221,5 @@ pub fn tfl_game_score_from_sim(
         players,
         &sim_teams,
         &dropped,
-    );
-    if sim.game_options & mandrake_common::game_options::COOPERATIVE != 0
-        && sim.map_actions.game.end_reason == 2
-    {
-        packet.set_coop_loss();
-    }
-    packet
+    )
 }

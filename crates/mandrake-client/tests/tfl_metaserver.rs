@@ -952,6 +952,8 @@ fn tfl_session_end_to_end_metaserver_login_room_chat_host_join_score_and_return(
     let score = tfl_game_score_from_parts(
         700,
         0,
+        0,
+        0,
         18_000,
         3000,
         active_user_id,
@@ -1023,4 +1025,78 @@ fn tfl_session_end_to_end_metaserver_login_room_chat_host_join_score_and_return(
     }
 
     server.shutdown();
+}
+
+#[test]
+fn tfl_coop_score_treats_any_non_victory_as_loss() {
+    use mandrake_tfl_sim::statistics::TeamRanking;
+
+    let players = vec![TflFilmPlayer {
+        slot: 0,
+        name: "Alric".to_owned(),
+        team_name: "Legion".to_owned(),
+        primary: [0; 4],
+        secondary: [0; 4],
+        team: 0,
+        field_02: 0,
+        flags: 0,
+        captain: -1,
+        net_id: 0,
+        field_0a: 0,
+        metaserver_id: 101,
+        field_10: [0; 8],
+        appearance_00: 0,
+        appearance_02: 0,
+    }];
+    let mut stats = Statistics::default();
+    stats.teams.push(TeamRanking {
+        team: 0,
+        rank: 0,
+        ..TeamRanking::default()
+    });
+
+    let coop = mandrake_common::game_options::COOPERATIVE;
+    let win = tfl_game_score_from_parts(701, 0, coop, 1, 0, 1200, 101, &stats, &players, &[0], &[]);
+    assert_eq!(win.team_count, 1);
+    assert_eq!(win.teams[0].place, 0);
+
+    for end_reason in [0, 2, 3] {
+        let loss = tfl_game_score_from_parts(
+            701,
+            0,
+            coop,
+            end_reason,
+            0,
+            1200,
+            101,
+            &stats,
+            &players,
+            &[0],
+            &[],
+        );
+        assert_eq!(
+            loss.teams[0].place, 1,
+            "TFL co-op end_reason {end_reason} should place second"
+        );
+    }
+
+    for end_reason in [0, 2, 3] {
+        let mp = tfl_game_score_from_parts(
+            702,
+            0,
+            0,
+            end_reason,
+            18_000,
+            1200,
+            101,
+            &stats,
+            &players,
+            &[0],
+            &[],
+        );
+        assert_eq!(
+            mp.teams[0].place, 0,
+            "TFL non-co-op end_reason {end_reason} should keep first place"
+        );
+    }
 }
