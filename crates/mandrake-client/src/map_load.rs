@@ -163,12 +163,17 @@ pub(crate) fn open_archive_role_with_metaserver(
     archive_path: &Path,
     plugins: &[&str],
     metaserver: Option<&str>,
+    include_local: bool,
 ) -> anyhow::Result<(TagArchive, Vec<String>)> {
     let vfs = mandrake_common::game_vfs();
     let base = TagArchive::open(vfs, &path.to_string_lossy())
         .map_err(|e| anyhow::anyhow!("Failed to open tag archive '{:?}': {}", path, e))?;
-    let (files, missing) =
-        scenery::open_override_tag_files_with_metaserver(archive_path, plugins, metaserver);
+    let (files, missing) = scenery::open_override_tag_files_with_metaserver(
+        archive_path,
+        plugins,
+        metaserver,
+        include_local,
+    );
     Ok((base.with_overrides(files), missing))
 }
 
@@ -179,7 +184,14 @@ pub(crate) fn load_mesh_and_texture(
     query: &MeshQuery,
     plugins: &[&str],
 ) -> anyhow::Result<LoadedMap> {
-    load_mesh_and_texture_with_metaserver(archive_path, textures_archive_path, query, plugins, None)
+    load_mesh_and_texture_with_metaserver(
+        archive_path,
+        textures_archive_path,
+        query,
+        plugins,
+        None,
+        false,
+    )
 }
 
 pub(crate) fn load_mesh_and_texture_with_metaserver(
@@ -188,9 +200,15 @@ pub(crate) fn load_mesh_and_texture_with_metaserver(
     query: &MeshQuery,
     plugins: &[&str],
     metaserver: Option<&str>,
+    include_local: bool,
 ) -> anyhow::Result<LoadedMap> {
-    let (archive, missing_plugins) =
-        open_archive_role_with_metaserver(archive_path, archive_path, plugins, metaserver)?;
+    let (archive, missing_plugins) = open_archive_role_with_metaserver(
+        archive_path,
+        archive_path,
+        plugins,
+        metaserver,
+        include_local,
+    )?;
     if !missing_plugins.is_empty() {
         warn!(
             "The game names plugins that are not installed: {}",
@@ -205,7 +223,7 @@ pub(crate) fn load_mesh_and_texture_with_metaserver(
             .filter(|p| crate::game_files::exists(p))
     });
     let large_archive = candidate_path.as_deref().and_then(|p| {
-        open_archive_role_with_metaserver(p, archive_path, plugins, metaserver)
+        open_archive_role_with_metaserver(p, archive_path, plugins, metaserver, include_local)
             .ok()
             .map(|(a, _)| a)
     });

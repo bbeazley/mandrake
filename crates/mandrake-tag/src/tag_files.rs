@@ -374,6 +374,76 @@ fn is_local_ignored_file(path: &str) -> bool {
     name.starts_with('.') || name == "Icon\r"
 }
 
+fn parse_m2_loose_tag(raw: &[u8]) -> Option<(crate::header::SBTagHeader, Vec<u8>)> {
+    if raw.len() < crate::header::SBTagHeader::SIZE {
+        return None;
+    }
+    let mut cursor = std::io::Cursor::new(&raw[..crate::header::SBTagHeader::SIZE]);
+    let header = crate::header::SBTagHeader::read(&mut cursor).ok()?;
+    if header.signature != crate::header::SBTagHeader::SIGNATURE
+        || header.tag_data_offset != crate::header::SBTagHeader::SIZE as i32
+        || header.owner_index != -1
+        || header.tag_type_idx != 0
+        || !(-1..=4).contains(&header.destination)
+    {
+        return None;
+    }
+    Some((header, raw[crate::header::SBTagHeader::SIZE..].to_vec()))
+}
+
+pub fn m2_local_loose_tag_count(game_dir: &Path) -> usize {
+    m2_local_loose_tag_count_in_vfs(mandrake_common::game_vfs(), game_dir)
+}
+
+pub fn m2_local_loose_tag_count_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    game_dir: &Path,
+) -> usize {
+    resolve_child_dir(vfs, game_dir, "local")
+        .map(|dir| {
+            collect_loose_tag_files_in_vfs(vfs, &dir)
+                .into_iter()
+                .filter(|f| !is_local_ignored_file(f))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+pub fn m2_local_archive(game_dir: &Path) -> Result<crate::TagArchive, mandrake_common::M2Error> {
+    m2_local_archive_in_vfs(mandrake_common::game_vfs(), game_dir)
+}
+
+pub fn m2_local_archive_in_vfs(
+    vfs: &dyn mandrake_common::VirtualFileSystem,
+    game_dir: &Path,
+) -> Result<crate::TagArchive, mandrake_common::M2Error> {
+    let files: Vec<String> = resolve_child_dir(vfs, game_dir, "local")
+        .map(|dir| {
+            collect_loose_tag_files_in_vfs(vfs, &dir)
+                .into_iter()
+                .filter(|f| !is_local_ignored_file(f))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut tags = Vec::with_capacity(files.len());
+    for file in &files {
+        let raw = match vfs.read_file(file) {
+            Ok(raw) => raw,
+            Err(e) => {
+                eprintln!("warning: skipping unreadable loose tag '{file}': {e}");
+                continue;
+            }
+        };
+        match parse_m2_loose_tag(&raw) {
+            Some((header, data)) => tags.push(crate::archive_writer::MonolithTag { header, data }),
+            None => {
+                eprintln!("warning: skipping non-tag file in local directory '{file}'");
+            }
+        }
+    }
+    crate::TagArchive::from_monolith_tags("local", tags)
+}
+
 pub fn find_local_loose_tag(
     game_dir: &Path,
     group_folder: &str,
@@ -408,25 +478,14 @@ pub fn find_local_loose_tag_in_vfs(
         let Ok(raw) = vfs.read_file(&entry) else {
             continue;
         };
-        if raw.len() < crate::header::SBTagHeader::SIZE {
-            continue;
-        }
-        let mut cursor = std::io::Cursor::new(&raw[..crate::header::SBTagHeader::SIZE]);
-        let Ok(header) = crate::header::SBTagHeader::read(&mut cursor) else {
+        let Some((header, data)) = parse_m2_loose_tag(&raw) else {
             continue;
         };
-        if header.signature != crate::header::SBTagHeader::SIGNATURE
-            || header.tag_data_offset != crate::header::SBTagHeader::SIZE as i32
-            || header.owner_index != -1
-            || header.tag_type_idx != 0
-            || !(-1..=4).contains(&header.destination)
-            || header.tag_type != group
-            || header.tag_id != id
-        {
+        if header.tag_type != group || header.tag_id != id {
             continue;
         }
         let name = plugin_name(Path::new(&entry)).unwrap_or_default();
-        return Some((name, raw[crate::header::SBTagHeader::SIZE..].to_vec()));
+        return Some((name, data));
     }
     None
 }
@@ -1601,5 +1660,73 @@ mod order_tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn m2_local_archive_in_vfs_reads_loose_tags_and_skips_stray_files() {
+        let vfs = mandrake_common::MemoryVfs::new();
+        let game_dir = Path::new("/myth2");
+
+        let empty = m2_local_archive_in_vfs(&vfs, game_dir).expect("missing local/ is empty");
+        assert_eq!(empty.tag_count(), 0);
+        assert_eq!(m2_local_loose_tag_count_in_vfs(&vfs, game_dir), 0);
+
+        let make_tag = |name: &str, group: [u8; 4], id: [u8; 4], owner: i8, payload: &[u8]| {
+            let tag = crate::header::SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: crate::header::encode_c_string::<32>(name),
+                tag_type: mandrake_common::FourCC::new(group),
+                tag_id: mandrake_common::FourCC::new(id),
+                tag_data_offset: crate::header::SBTagHeader::SIZE as i32,
+                tag_data_size: payload.len() as i32,
+                user_data: u32::MAX,
+                version: 1,
+                destination: 0,
+                owner_index: owner,
+                signature: crate::header::SBTagHeader::SIGNATURE,
+            };
+            let mut bytes = Vec::with_capacity(crate::header::SBTagHeader::SIZE + payload.len());
+            tag.write(&mut bytes).unwrap();
+            bytes.extend_from_slice(payload);
+            bytes
+        };
+
+        vfs.insert(
+            "/myth2/Local/meshes/my mesh",
+            make_tag("my mesh", *b"mesh", *b"m001", -1, b"mesh-payload"),
+        );
+        vfs.insert(
+            "/myth2/Local/monsters/my dwarf",
+            make_tag("my dwarf", *b"mons", *b"dwrf", -1, b"dwarf-payload"),
+        );
+        vfs.insert("/myth2/Local/meshes/readme.txt", b"not a tag".to_vec());
+        vfs.insert("/myth2/Local/meshes/.DS_Store", b"junk".to_vec());
+        vfs.insert("/myth2/Local/meshes/Thumbs.db", b"junk".to_vec());
+        vfs.insert(
+            "/myth2/Local/meshes/bad_owner",
+            make_tag("bad_owner", *b"mesh", *b"bad1", 0, b"nope"),
+        );
+        vfs.insert(
+            "/myth2/Local/__MACOSX/ignored",
+            make_tag("ignored", *b"text", *b"ign1", -1, b"nope"),
+        );
+
+        let archive = m2_local_archive_in_vfs(&vfs, game_dir).expect("open local archive");
+        assert_eq!(archive.tag_count(), 2);
+
+        let fc = |s: &[u8; 4]| mandrake_common::FourCC::new(*s);
+        let mesh = archive
+            .find_tag_by_id(fc(b"mesh"), fc(b"m001"))
+            .expect("loose mesh present");
+        assert_eq!(archive.get_tag_data(mesh).unwrap(), b"mesh-payload");
+
+        let mons = archive
+            .find_tag_by_id(fc(b"mons"), fc(b"dwrf"))
+            .expect("loose monster present");
+        assert_eq!(archive.get_tag_data(mons).unwrap(), b"dwarf-payload");
+        assert!(archive.find_tag_by_id(fc(b"mesh"), fc(b"bad1")).is_none());
+        assert!(archive.find_tag_by_id(fc(b"text"), fc(b"ign1")).is_none());
     }
 }

@@ -371,9 +371,17 @@ pub struct Args {
 
     #[arg(
         long,
-        help = "With --game myth3: load loose tag overrides from the Myth III local/ folder \
-                on top of base archives, ffPatch.tag, and --plugin archives. Ignored when \
-                replaying a film"
+        help = "Disable loading loose tag overrides from the local/ folder in single-player \
+                (Myth II and Myth III). Loose local/ overrides are always disabled in multiplayer \
+                and film replays"
+    )]
+    pub(crate) no_local: bool,
+
+    #[arg(
+        long,
+        hide = true,
+        help = "Deprecated no-op: loose local/ overrides are enabled by default in single-player \
+                (use --no-local to disable)"
     )]
     pub(crate) m3_local: bool,
 
@@ -1782,6 +1790,10 @@ pub(crate) fn records_direct_game(a: &Args) -> bool {
 }
 
 impl Args {
+    pub(crate) fn include_local(&self) -> bool {
+        !self.no_local
+    }
+
     pub(crate) fn tfl_sprite_cache_cli_requested(&self) -> bool {
         self.tfl_sprite_cache_status
             || self.build_tfl_sprite_cache
@@ -2530,10 +2542,16 @@ mod sound_flag_tests {
     }
 
     #[test]
-    fn m3_local_flag_defaults_false_and_parses_with_plugins() {
+    fn no_local_and_legacy_m3_local_flags_parse() {
         let def = parse(&["--game", "myth3"]).unwrap();
+        assert!(!def.no_local);
+        assert!(def.include_local());
         assert!(!def.m3_local);
         assert!(def.plugin.is_empty());
+
+        let disabled = parse(&["--game", "myth3", "--no-local"]).unwrap();
+        assert!(disabled.no_local);
+        assert!(!disabled.include_local());
 
         let with = parse(&[
             "--game",
@@ -2548,8 +2566,12 @@ mod sound_flag_tests {
         ])
         .unwrap();
         assert!(with.m3_local);
+        assert!(with.include_local());
         assert_eq!(with.plugin, ["my_mod", "extra.tag"]);
         assert_eq!(with.mesh.as_deref(), Some("cstm"));
+
+        let both = parse(&["--game", "myth3", "--m3-local", "--no-local"]).unwrap();
+        assert!(!both.include_local());
     }
 
     #[test]
@@ -2624,6 +2646,7 @@ mod sound_flag_tests {
             camera_addon: AddonChoice::Stock,
             metaserver: Some("GateofStormsNet".to_owned()),
             disabled_plugins: vec!["Plugin One, v1".to_owned(), "Plugin Two".to_owned()],
+            local_overrides: false,
         };
         let profile_args = profile.cli_args();
         let argv: Vec<&str> = std::iter::once("mandrake")
@@ -2650,6 +2673,8 @@ mod sound_flag_tests {
         assert_eq!(parsed.camera_addon, AddonChoice::Stock);
         assert_eq!(parsed.metaserver_plugin.as_deref(), Some("GateofStormsNet"));
         assert_eq!(parsed.disabled_plugins, ["Plugin One, v1", "Plugin Two"]);
+        assert!(parsed.no_local);
+        assert!(!parsed.include_local());
 
         let tfl_none = TflPluginProfile {
             external_plugin: None,

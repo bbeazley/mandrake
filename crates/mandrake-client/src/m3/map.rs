@@ -163,6 +163,8 @@ pub(super) fn load_m3_map_with_options(
     plugins: &[String],
     include_local: bool,
 ) -> anyhow::Result<M3Map> {
+    let has_local_tags = include_local
+        && mandrake_tag::m3::m3_local_archive(game_dir).is_ok_and(|a| a.tag_count() > 0);
     let loaded_film = if let Some(f) = film {
         let path = resolve_m3_film(f, game_dir);
         let bytes = mandrake_common::game_vfs()
@@ -175,7 +177,7 @@ pub(super) fn load_m3_map_with_options(
             rec.header.name, rec.header.mesh_tag_id, rec.header.end_tick
         );
         Some(rec)
-    } else if mesh_arg.is_none() && plugins.is_empty() && !include_local {
+    } else if mesh_arg.is_none() && plugins.is_empty() && !has_local_tags {
         let default_rec = game_dir.join("recordings").join("Last Recording");
         mandrake_common::game_vfs()
             .read_file(&default_rec.to_string_lossy())
@@ -976,13 +978,36 @@ mod tests {
             cli.replay.as_deref(),
             cli.mesh.as_deref(),
             &cli.plugin,
-            cli.m3_local,
+            cli.include_local(),
         )
         .expect("load synthetic plugin mesh by id");
         assert_eq!(map_by_id.mesh.mesh.mesh_id, FourCC::new(*b"cstm"));
         assert_eq!(map_by_id.mesh_name, "90 custom");
         assert_eq!(
             tag_data(&map_by_id.archive, b"text", FourCC::new(*b"note")).as_deref(),
+            Some(b"local override".as_slice())
+        );
+
+        let cli_no_local = Args::parse_from([
+            "mandrake",
+            "--game",
+            "myth3",
+            "--plugin",
+            "customarena",
+            "--mesh",
+            "cstm",
+            "--no-local",
+        ]);
+        let map_no_local = load_m3_map_with_options(
+            &dir,
+            cli_no_local.replay.as_deref(),
+            cli_no_local.mesh.as_deref(),
+            &cli_no_local.plugin,
+            cli_no_local.include_local(),
+        )
+        .expect("load synthetic plugin mesh with --no-local");
+        assert_eq!(
+            tag_data(&map_no_local.archive, b"text", FourCC::new(*b"note")).as_deref(),
             Some(b"plugin".as_slice())
         );
 

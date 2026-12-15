@@ -50,8 +50,13 @@ the client finds:
 - `cutscenes/`;
 - `preferences/`.
 
-`--plugin NAME` loads an installed Myth II or Myth III plugin (repeatable); `--m3-local` overlays
-loose Myth III tags from `local/`. Type-6 enhancement packs (detail textures, HD sprites) are
+`--plugin NAME` loads an installed Myth II or Myth III plugin (repeatable). Loose tag files under
+`local/` overlay on top of base archives, patches, and active plugins by default in single-player
+(Myth II and Myth III); pass `--no-local` to disable `local/` overrides in single-player. General
+`local/` overrides are always disabled in multiplayer games and film replays to preserve
+determinism (in Myth II, `local/formations/` is still read in live multiplayer unless `--no-local`
+or `--formation-addon stock` is passed, since formation definitions are broadcast on tick 1). Type-6
+enhancement packs (detail textures, HD sprites) are
 auto-discovered and ranked against active plugins (`map_load::enhancement_packs_for_plugins`) so
 conflicting detail texture packs resolve cleanly, or pinned explicitly with `--enhancement-packs` /
 `[display] enhancement_packs`. A film names its own plugins. All game-file reads go through

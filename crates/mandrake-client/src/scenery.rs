@@ -185,10 +185,25 @@ fn log_movement(sim: &Simulation, load: &mandrake_sim::MovementLoad) {
     }
 }
 
+fn push_m2_local_archive(opened: &mut Vec<TagArchive>, game_dir: &Path) {
+    match mandrake_tag::m2_local_archive(game_dir) {
+        Ok(local) if local.tag_count() > 0 => {
+            info!(
+                "Loaded {} loose tag override(s) from Myth II local/",
+                local.tag_count()
+            );
+            opened.push(local);
+        }
+        Ok(_) => {}
+        Err(e) => warn!("Failed to load Myth II local/ overrides: {e}"),
+    }
+}
+
 pub(crate) fn open_engine_tag_files(
     archive_path: &Path,
     plugins: &[&str],
     metaserver: Option<&str>,
+    include_local: bool,
 ) -> Vec<TagArchive> {
     let vfs = mandrake_common::game_vfs();
     let Some(game_dir) = archive_path.parent().and_then(Path::parent) else {
@@ -201,17 +216,22 @@ pub(crate) fn open_engine_tag_files(
             files.missing_patches, files.missing_plugins
         );
     }
-    files
+    let mut opened: Vec<TagArchive> = files
         .paths
         .iter()
         .filter_map(|p| TagArchive::open(vfs, &p.to_string_lossy()).ok())
-        .collect()
+        .collect();
+    if include_local {
+        push_m2_local_archive(&mut opened, game_dir);
+    }
+    opened
 }
 
 pub fn open_override_tag_files_with_metaserver(
     archive_path: &Path,
     plugins: &[&str],
     metaserver: Option<&str>,
+    include_local: bool,
 ) -> (Vec<TagArchive>, Vec<String>) {
     let vfs = mandrake_common::game_vfs();
     let Some(game_dir) = archive_path.parent().and_then(Path::parent) else {
@@ -219,12 +239,15 @@ pub fn open_override_tag_files_with_metaserver(
     };
     let files = mandrake_tag::engine_tag_files_with_metaserver(game_dir, plugins, metaserver);
     let foundation = game_dir.join("tags");
-    let opened = files
+    let mut opened: Vec<TagArchive> = files
         .paths
         .iter()
         .filter(|p| !p.starts_with(&foundation))
         .filter_map(|p| TagArchive::open(vfs, &p.to_string_lossy()).ok())
         .collect();
+    if include_local {
+        push_m2_local_archive(&mut opened, game_dir);
+    }
     (opened, files.missing_plugins)
 }
 
@@ -238,6 +261,7 @@ pub fn client_game_with_metaserver(
     client_mesh: &MeshTag,
     start: GameStart<'_>,
     spawn_units: bool,
+    include_local: bool,
 ) -> ClientGame {
     client_game_on_with_metaserver(
         start_simulation(&start),
@@ -249,6 +273,7 @@ pub fn client_game_with_metaserver(
         client_mesh,
         start.params,
         spawn_units,
+        include_local,
     )
 }
 
@@ -274,6 +299,7 @@ pub fn client_game_on_with_metaserver(
     client_mesh: &MeshTag,
     params: GameParameters,
     spawn_units: bool,
+    include_local: bool,
 ) -> ClientGame {
     client_game_on_with_mesh_override(
         sim,
@@ -286,6 +312,7 @@ pub fn client_game_on_with_metaserver(
         None,
         params,
         spawn_units,
+        include_local,
     )
 }
 
@@ -301,8 +328,9 @@ pub fn client_game_on_with_mesh_override(
     mesh_override: Option<&[u8]>,
     params: GameParameters,
     spawn_units: bool,
+    include_local: bool,
 ) -> ClientGame {
-    let opened = open_engine_tag_files(archive_path, plugins, metaserver);
+    let opened = open_engine_tag_files(archive_path, plugins, metaserver, include_local);
     let mut engine_load_seed = None;
     let mut scenery = SceneryObjects::default();
     let mut monsters = None;

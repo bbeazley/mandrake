@@ -341,10 +341,12 @@ fn load_local_formation_definition(
     archive_path: &Path,
     explicit_names: &[String],
     choice: &mandrake_conf::AddonChoice,
+    allow_local: bool,
 ) -> Option<mandrake_sim::formations::FormationDefinition> {
     let form = FourCC::new(*b"form");
     let info = FourCC::new(*b"info");
-    if matches!(choice, mandrake_conf::AddonChoice::Auto)
+    if allow_local
+        && matches!(choice, mandrake_conf::AddonChoice::Auto)
         && let Some(game_dir) = archive_path.parent().and_then(Path::parent)
         && let Some((name, data)) =
             mandrake_tag::tag_files::find_local_loose_tag(game_dir, "formations", form, info)
@@ -530,6 +532,7 @@ fn start_level_of(
     check_cancelled(progress)?;
     MODEL_ARCHIVES.get_or_init(|| open_model_archives(&args.archive));
     let metaserver = args.metaserver_plugin.as_deref();
+    let include_local = args.include_local() && replay_recording.is_none() && network.is_none();
     let (
         LoadedMap {
             mesh_tag,
@@ -548,6 +551,7 @@ fn start_level_of(
             &args.archive,
             &film_plugins,
             metaserver,
+            include_local,
         );
         let archive = TagArchive::open(vfs, &args.archive.to_string_lossy())
             .map_err(|e| anyhow::anyhow!("Myth II archive {}: {e}", args.archive.display()))?
@@ -607,6 +611,7 @@ fn start_level_of(
             &mesh_query,
             &film_plugins,
             metaserver,
+            include_local,
         )?;
         (loaded, None)
     };
@@ -718,6 +723,7 @@ fn start_level_of(
                 mesh_override,
                 film_params.unwrap_or(GameParameters::COMMAND_LINE),
                 !args.no_units,
+                false,
             )
         } else if args.play.is_some() {
             let (sim, params) = solo_simulation(args, mesh_tag.mesh_id.0, veterans)?;
@@ -732,6 +738,7 @@ fn start_level_of(
                 mesh_override,
                 params,
                 !args.no_units,
+                include_local,
             )
         } else if mesh_override.is_some() {
             let sim = match film_bytes.as_deref().map(Simulation::from_film) {
@@ -755,6 +762,7 @@ fn start_level_of(
                 mesh_override,
                 film_params.unwrap_or(GameParameters::COMMAND_LINE),
                 !args.no_units,
+                include_local,
             )
         } else {
             scenery::client_game_with_metaserver(
@@ -770,6 +778,7 @@ fn start_level_of(
                     params: film_params.unwrap_or(GameParameters::COMMAND_LINE),
                 },
                 !args.no_units,
+                include_local,
             )
         }
     };
@@ -787,6 +796,7 @@ fn start_level_of(
             &args.archive,
             &explicit_addon_names,
             &args.formation_addon,
+            args.include_local(),
         );
     }
     info!(
@@ -1191,7 +1201,7 @@ mod tests {
         };
 
         assert_eq!(
-            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto),
+            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto, true),
             None
         );
 
@@ -1202,7 +1212,7 @@ mod tests {
         ];
         write_form_addon("Asmo's Competitive Formations", 100, &asmo_bytes);
         let loaded =
-            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto)
+            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto, true)
                 .expect("asmo formation loaded");
         assert_eq!(
             loaded,
@@ -1213,13 +1223,18 @@ mod tests {
             mandrake_sim::formations::FormationDefinition::STATIC_DEFAULT
         );
         assert_eq!(
-            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Stock),
+            load_local_formation_definition(
+                &archive,
+                &[],
+                &mandrake_conf::AddonChoice::Stock,
+                true,
+            ),
             None
         );
 
         write_form_addon("Broken Formation Addon", 200, &[0u8; 12]);
         assert_eq!(
-            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto),
+            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto, true),
             None
         );
         assert_eq!(
@@ -1227,6 +1242,7 @@ mod tests {
                 &archive,
                 &[],
                 &mandrake_conf::AddonChoice::Named("Asmo's Competitive Formations".to_owned()),
+                true,
             ),
             Some(loaded)
         );
@@ -1324,11 +1340,25 @@ mod tests {
             mandrake_sim::formations::FormationDefinition::from_tag(&plugin_bytes).unwrap();
 
         assert_eq!(
-            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto),
+            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto, true),
             Some(expected_local)
         );
         assert_eq!(
-            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Stock),
+            load_local_formation_definition(
+                &archive,
+                &[],
+                &mandrake_conf::AddonChoice::Auto,
+                false,
+            ),
+            Some(expected_plugin)
+        );
+        assert_eq!(
+            load_local_formation_definition(
+                &archive,
+                &[],
+                &mandrake_conf::AddonChoice::Stock,
+                true,
+            ),
             None
         );
         assert_eq!(
@@ -1336,14 +1366,162 @@ mod tests {
                 &archive,
                 &[],
                 &mandrake_conf::AddonChoice::Named("Plugin Formations".to_owned()),
+                true,
             ),
             Some(expected_plugin)
         );
 
         write_loose("custom", &[0u8; 12]);
         assert_eq!(
-            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto),
+            load_local_formation_definition(&archive, &[], &mandrake_conf::AddonChoice::Auto, true),
             None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn myth2_local_archive_overrides_foundation_and_plugins_when_enabled() {
+        use mandrake_tag::archive_writer::{MonolithTag, write_monolith};
+        use mandrake_tag::header::{SBMonoHeader, SBTagHeader, encode_c_string};
+        let root = std::env::temp_dir().join(format!("m2-local-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tags_dir = root.join("tags");
+        let plugins_dir = root.join("plugins");
+        let local_text_dir = root.join("local/text");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::create_dir_all(&local_text_dir).unwrap();
+
+        let make_mono_tag = |name: &str, group: [u8; 4], id: [u8; 4], payload: &[u8]| MonolithTag {
+            header: SBTagHeader {
+                identifier: 0,
+                flags: 0,
+                tag_type_idx: 0,
+                name: encode_c_string::<32>(name),
+                tag_type: FourCC::new(group),
+                tag_id: FourCC::new(id),
+                tag_data_offset: 0,
+                tag_data_size: payload.len() as i32,
+                user_data: u32::MAX,
+                version: 1,
+                destination: 0,
+                owner_index: -1,
+                signature: SBTagHeader::SIGNATURE,
+            },
+            data: payload.to_vec(),
+        };
+
+        let base_bytes = write_monolith(
+            &SBMonoHeader {
+                r#type: 3,
+                version: 0,
+                name: encode_c_string::<32>("small install"),
+                description: [0; 64],
+                entry_tag_count: 0,
+                tag_list_count: 1,
+                checksum: [1, 2, 3, 4],
+                flags: 0,
+                size: 0,
+                header_checksum: [0; 4],
+                padding: [0; 4],
+                signature: SBMonoHeader::SIG_MTH2,
+            },
+            &[],
+            &[make_mono_tag("note", *b"text", *b"note", b"foundation")],
+        )
+        .unwrap();
+        let archive_path = tags_dir.join("small install");
+        std::fs::write(&archive_path, base_bytes).unwrap();
+
+        let plugin_bytes = write_monolith(
+            &SBMonoHeader {
+                r#type: mandrake_tag::tag_files::TYPE_PLUGIN,
+                version: 1,
+                name: encode_c_string::<32>("TestMod"),
+                description: [0; 64],
+                entry_tag_count: 0,
+                tag_list_count: 1,
+                checksum: [5, 6, 7, 8],
+                flags: 0,
+                size: 0,
+                header_checksum: [0; 4],
+                padding: [0; 4],
+                signature: SBMonoHeader::SIG_DNG2,
+            },
+            &[],
+            &[make_mono_tag("note", *b"text", *b"note", b"plugin")],
+        )
+        .unwrap();
+        std::fs::write(plugins_dir.join("TestMod"), plugin_bytes).unwrap();
+
+        let loose_payload = b"local override";
+        let loose_hdr = SBTagHeader {
+            identifier: 0,
+            flags: 0,
+            tag_type_idx: 0,
+            name: encode_c_string::<32>("note"),
+            tag_type: FourCC::new(*b"text"),
+            tag_id: FourCC::new(*b"note"),
+            tag_data_offset: SBTagHeader::SIZE as i32,
+            tag_data_size: loose_payload.len() as i32,
+            user_data: u32::MAX,
+            version: 1,
+            destination: 0,
+            owner_index: -1,
+            signature: SBTagHeader::SIGNATURE,
+        };
+        let mut loose_bytes = Vec::new();
+        loose_hdr.write(&mut loose_bytes).unwrap();
+        loose_bytes.extend_from_slice(loose_payload);
+        std::fs::write(local_text_dir.join("note"), loose_bytes).unwrap();
+
+        let (sp_archive, _) = crate::map_load::open_archive_role_with_metaserver(
+            &archive_path,
+            &archive_path,
+            &["TestMod"],
+            None,
+            true,
+        )
+        .unwrap();
+        let sp_entry = sp_archive
+            .find_tag_by_id(FourCC::new(*b"text"), FourCC::new(*b"note"))
+            .unwrap();
+        assert_eq!(
+            sp_archive.get_tag_data(sp_entry).unwrap(),
+            b"local override"
+        );
+
+        let (mp_or_replay_archive, _) = crate::map_load::open_archive_role_with_metaserver(
+            &archive_path,
+            &archive_path,
+            &["TestMod"],
+            None,
+            false,
+        )
+        .unwrap();
+        let mp_entry = mp_or_replay_archive
+            .find_tag_by_id(FourCC::new(*b"text"), FourCC::new(*b"note"))
+            .unwrap();
+        assert_eq!(
+            mp_or_replay_archive.get_tag_data(mp_entry).unwrap(),
+            b"plugin"
+        );
+
+        let sp_engine = scenery::open_engine_tag_files(&archive_path, &["TestMod"], None, true);
+        let sp_refs: Vec<&TagArchive> = sp_engine.iter().collect();
+        let sp_lookup = scenery::tag_lookup(&sp_refs);
+        assert_eq!(
+            sp_lookup(*b"text", FourCC::new(*b"note")).as_deref(),
+            Some(b"local override".as_slice())
+        );
+
+        let mp_engine = scenery::open_engine_tag_files(&archive_path, &["TestMod"], None, false);
+        let mp_refs: Vec<&TagArchive> = mp_engine.iter().collect();
+        let mp_lookup = scenery::tag_lookup(&mp_refs);
+        assert_eq!(
+            mp_lookup(*b"text", FourCC::new(*b"note")).as_deref(),
+            Some(b"plugin".as_slice())
         );
 
         let _ = std::fs::remove_dir_all(&root);

@@ -49,7 +49,7 @@ impl PluginsTabState {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         let local_label = format!(
-                            "Load loose overrides from local/ (--m3-local, {} files)",
+                            "Load loose overrides from local/ ({} files)",
                             catalog.local_loose_tag_count
                         );
                         if ui

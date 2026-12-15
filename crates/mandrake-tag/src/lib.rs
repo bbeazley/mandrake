@@ -93,7 +93,8 @@ pub use tag_files::{
     EngineTagFiles, TagLookup, dialog_tag_files, dialog_tag_files_with_metaserver,
     engine_interface_tag_files, engine_interface_tag_files_with_options,
     engine_interface_tag_files_with_plugin, engine_tag_files, engine_tag_files_with_metaserver,
-    interface_plugins, metaserver_plugins, open_tfl_tags, tfl_tag_files,
+    interface_plugins, m2_local_archive, m2_local_archive_in_vfs, m2_local_loose_tag_count,
+    metaserver_plugins, open_tfl_tags, tfl_tag_files,
 };
 pub use tfl::Game;
 pub use unit::{
