@@ -770,6 +770,18 @@ impl ClientApp {
         );
     }
 
+    fn toggle_status_bar(&mut self) {
+        let Some(shown) = self
+            .hud
+            .as_mut()
+            .map(|hud| toggle_status_bar(hud, &VIEW_BARS))
+        else {
+            return;
+        };
+        crate::interface_config::remember_status_bar(shown);
+        info!("Status bar {}", if shown { "shown" } else { "hidden" });
+    }
+
     fn toggle_control_bar(&mut self) {
         let Some(shown) = self
             .hud
@@ -903,6 +915,7 @@ impl ClientApp {
                 }
             }
             ControlAction::Quicksave => {}
+            ControlAction::ToggleStatusBar => self.toggle_status_bar(),
             ControlAction::ToggleControlBar => self.toggle_control_bar(),
             ControlAction::ToggleScores => self.scores.toggle(),
             ControlAction::ToggleReplayHud => self.toggle_replay_hud(),
@@ -2174,6 +2187,12 @@ impl ClientApp {
         ));
         false
     }
+}
+
+pub(crate) fn toggle_status_bar(hud: &mut hud::Hud, bars: &ViewBars) -> bool {
+    let shown = hud.toggle_status_bar();
+    bars.set_status_bar(shown);
+    shown
 }
 
 pub(crate) fn toggle_control_bar(hud: &mut hud::Hud, bars: &ViewBars) -> Option<bool> {

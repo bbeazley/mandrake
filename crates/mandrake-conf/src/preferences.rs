@@ -383,6 +383,7 @@ pub struct PreferencesState {
     pub reverb: ReverbPref,
     pub tfl_sound_rules: TflSoundRulesPref,
 
+    pub status_bar_visible: bool,
     pub control_bar: bool,
     pub menu_art: MenuArtPref,
     pub cutscene_filter: CutsceneFilterPref,
@@ -514,6 +515,7 @@ pub fn shipped_base_preferences() -> PreferencesState {
         sound_3d: SOUND_3D_DEFAULT,
         reverb: ReverbPref::Auto,
         tfl_sound_rules: TflSoundRulesPref::Myth2,
+        status_bar_visible: true,
         control_bar: true,
         menu_art: MenuArtPref::Art800x600,
         cutscene_filter: CutsceneFilterPref::Fsr1,
@@ -892,6 +894,9 @@ pub fn read_preferences(text: &str) -> Result<PreferencesState, String> {
         if let Some(v) = iface.get("fullscreen").and_then(|i| i.as_bool()) {
             prefs.fullscreen = v;
         }
+        if let Some(v) = iface.get("status_bar_visible").and_then(|i| i.as_bool()) {
+            prefs.status_bar_visible = v;
+        }
         if let Some(v) = iface.get("control_bar").and_then(|i| i.as_bool()) {
             prefs.control_bar = v;
         }
@@ -1141,6 +1146,7 @@ pub fn write_preferences(text: &str, prefs: &PreferencesState) -> Result<String,
     };
     let interface_values = [
         ("fullscreen", Value::from(prefs.fullscreen)),
+        ("status_bar_visible", Value::from(prefs.status_bar_visible)),
         ("control_bar", Value::from(prefs.control_bar)),
         ("menu_art", Value::from(menu_art_str)),
         ("cutscene_filter", Value::from(cutscene_filter_str)),

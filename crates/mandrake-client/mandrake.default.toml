@@ -177,6 +177,12 @@
 # --screenshot and --frame-budget always keep a window.
 fullscreen = true
 
+# Whether the status bar shows at the top of the screen. With false, the 3D view takes its space.
+# F6 (toggle_status_bar in the controls) shows or hides it while the game runs, and at quit saves
+# status_bar_visible to the file in use, keeping the file's other lines; a headless run saves
+# nothing.
+status_bar_visible = true
+
 # Whether the control bar shows at the bottom of the screen. With false, the 3D view takes its
 # space and the keys for the bar's actions still work, as in Myth II with the bar turned off.
 # Shift+F6 (toggle_control_bar in the controls) shows or hides it while the game runs, and at quit
@@ -320,6 +326,10 @@ toggle_fullscreen = "Alt+F11"
 # "Quicksave 1" to "Quicksave 5" in turn, the oldest replaced once all five are there. Alt+F12 stays
 # the screenshot's.
 quicksave = ["F5", "F12"]
+
+# Myth II's fixed key too: F6 without Shift shows or hides the status bar at the top, and the 3D
+# view takes or gives back its strip at once.
+toggle_status_bar = "F6"
 
 # Myth II's fixed key too: F6 with Shift, in a game. Shows or hides the control bar, and the 3D view
 # takes or gives back its strip at once; a film has none. The bar keeps its state for the rest of
@@ -1497,6 +1507,7 @@ screenshot = ["F13", "Alt+F12"]
 toggle_fps_display = ["Forward Delete"]
 toggle_fullscreen = "Alt+F11"
 quicksave = ["F5", "F12"]
+toggle_status_bar = "F6"
 toggle_control_bar = "Shift+F6"
 show_scores = "F7"        # held
 toggle_scores = "Shift+F7"

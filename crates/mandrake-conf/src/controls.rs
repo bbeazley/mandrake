@@ -474,6 +474,7 @@ control_actions! {
     ToggleFpsDisplay => ("toggle_fps_display", None, "Toggle FPS Display", GameAndClient);
     ToggleFullscreen => ("toggle_fullscreen", None, "Toggle Fullscreen", GameAndClient);
     Quicksave => ("quicksave", None, "Quicksave", GameAndClient);
+    ToggleStatusBar => ("toggle_status_bar", None, "Toggle Status Bar", GameAndClient);
     ToggleControlBar => ("toggle_control_bar", None, "Toggle Control Bar", GameAndClient);
     ShowScores => ("show_scores", None, "Show Scores (Held)", GameAndClient);
     ToggleScores => ("toggle_scores", None, "Toggle Scores", GameAndClient);

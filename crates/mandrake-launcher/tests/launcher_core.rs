@@ -247,6 +247,7 @@ fullscreen = true
         sound_3d: false,
         reverb: ReverbPref::On,
         tfl_sound_rules: TflSoundRulesPref::Tfl,
+        status_bar_visible: true,
         control_bar: true,
         menu_art: MenuArtPref::Stock,
         cutscene_filter: CutsceneFilterPref::Linear,

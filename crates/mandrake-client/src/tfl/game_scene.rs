@@ -549,6 +549,7 @@ impl GameView {
                 let mut hud = TflHud::new(archive, setup);
                 let interface = crate::interface_config::load(args.conf.as_deref(), false);
                 hud.set_status_bar(interface.status_bar);
+                hud.set_status_bar_shown(interface.status_bar_visible);
                 hud.set_translucent_bars(view.translucent_bars);
                 hud
             });

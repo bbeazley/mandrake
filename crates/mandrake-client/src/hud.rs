@@ -628,6 +628,7 @@ pub struct Hud {
     speed_popup_fade: Option<(u16, u16)>,
     pub fps: FpsDisplay,
     key_rows: Option<Vec<crate::key_bindings::KeyBindingRow>>,
+    status_bar_shown: bool,
     control_bar_shown: bool,
     control_bar_inventory: bool,
     control_bar_before_inventory: bool,
@@ -696,6 +697,7 @@ impl Hud {
             speed_popup_fade: None,
             fps: FpsDisplay::default(),
             key_rows: None,
+            status_bar_shown: true,
             control_bar_shown: true,
             control_bar_inventory: false,
             control_bar_before_inventory: true,
@@ -997,7 +999,11 @@ impl Hud {
 
     pub fn view_frame(&self) -> Rect {
         Rect::new(
-            self.status.rect.bottom + self.view_drop,
+            (if self.status_bar_shown {
+                self.status.rect.bottom
+            } else {
+                self.status.rect.top
+            }) + self.view_drop,
             self.status.rect.left,
             if self.control_bar_shown {
                 self.control.rect.top
@@ -1153,6 +1159,24 @@ impl Hud {
                 self.apply_control_bar_mode();
             }
         }
+    }
+
+    pub fn status_bar_shown(&self) -> bool {
+        self.status_bar_shown
+    }
+
+    pub fn set_status_bar_shown(&mut self, shown: bool) {
+        self.status_bar_shown = shown;
+        if !shown && matches!(self.tracking, Some((BarId::Status, _))) {
+            self.tracking = None;
+        }
+        self.status_revision += 1;
+    }
+
+    pub fn toggle_status_bar(&mut self) -> bool {
+        let shown = !self.status_bar_shown;
+        self.set_status_bar_shown(shown);
+        shown
     }
 
     pub fn set_control_bar_shown(&mut self, shown: bool) {
@@ -1419,7 +1443,10 @@ impl Hud {
     pub fn bar_at(&self, x: i32, y: i32) -> Option<BarId> {
         [BarId::Status, BarId::Control]
             .into_iter()
-            .filter(|&b| b != BarId::Control || self.control_bar_shown)
+            .filter(|&b| match b {
+                BarId::Status => self.status_bar_shown,
+                BarId::Control => self.control_bar_shown,
+            })
             .find(|&b| self.bar(b).rect.contains(x, y))
     }
 
@@ -1767,7 +1794,9 @@ impl HudImages {
             (BarId::Status, &mut self.status),
             (BarId::Control, &mut self.control),
         ] {
-            if id == BarId::Control && !hud.control_bar_shown {
+            if (id == BarId::Status && !hud.status_bar_shown)
+                || (id == BarId::Control && !hud.control_bar_shown)
+            {
                 slot.clear();
                 continue;
             }
@@ -2318,5 +2347,104 @@ mod tests {
             ),
             b"|bGonen\xd5s Bridge|p King\xd5s Hill |i(Heroic)|p"
         );
+    }
+
+    fn synthetic_hud(width: u32, height: u32) -> Hud {
+        let empty_art = || Art {
+            raw: Vec::new(),
+            coll: mandrake_tag::CollectionTag {
+                bitmap_count: 0,
+                pixels_to_world: 0,
+                palette: Vec::new(),
+                frames: Vec::new(),
+                sequences: Vec::new(),
+                shadow_descriptors: Vec::new(),
+                color_table: Vec::new(),
+                hue_changes: Vec::new(),
+                sequence_instance_flags: Vec::new(),
+                sequence_missing_bitmaps: Vec::new(),
+            },
+            bitmaps: Vec::new(),
+        };
+        let font_tag = mandrake_tag::font::FontTag::from_bytes(
+            &[0u8; mandrake_tag::font::FONT_DEFINITION_SIZE],
+        )
+        .expect("empty font tag");
+        let status_dialog = DialogDefinition {
+            version: 0,
+            rect: Rect::new(0, 0, 64, 640),
+            items: vec![mandrake_tag::dialog::DialogItem {
+                kind: FourCC(*b"butt"),
+                id: status_item::PAUSE,
+                field_04: -1,
+                fields_08: [0; 4],
+                rect: Rect::new(0, 544, 64, 594),
+                name: Vec::new(),
+            }],
+        };
+        let control_dialog = DialogDefinition {
+            version: 0,
+            rect: Rect::new(0, 0, 32, 640),
+            items: Vec::new(),
+        };
+        let tags = HudTags {
+            status_dialog,
+            control_dialog,
+            control_captions: Vec::new(),
+            status_art: empty_art(),
+            control_art: empty_art(),
+            family: FontFamily::from_font(FourCC(*b"test"), font_tag),
+            locale: TextLocale::from_stli_bytes(&[]),
+            difficulty_names: None,
+            experience_art: None,
+            prompts: None,
+            fps_family: None,
+            chat_captions: None,
+            alliance_strings: Vec::new(),
+            key_names: crate::key_bindings::KeyNames::default(),
+            dialog_art: None,
+            status_caption_color: [0; 3],
+            tags: TagLookup::empty(),
+        };
+        let setup = HudSetup {
+            title: Vec::new(),
+            mesh_flags: 0,
+            network_game: false,
+            game_options: 0,
+        };
+        Hud::new(tags, setup, width, height)
+    }
+
+    #[test]
+    fn toggle_status_bar_updates_view_frame_hit_testing_and_tracking() {
+        let mut hud = synthetic_hud(1024, 768);
+        assert!(hud.status_bar_shown());
+        assert_eq!(hud.view_frame(), Rect::new(64, 0, 736, 1024));
+        assert_eq!(hud.bar_at(100, 32), Some(BarId::Status));
+        assert_eq!(hud.bar_at(100, 750), Some(BarId::Control));
+
+        // Start tracking a press on the status bar pause button (shifted right by 1024 - 640 = 384).
+        assert!(hud.press(940, 32));
+        assert!(hud.tracking());
+
+        let rev_before = hud.bar_revision(BarId::Status);
+        assert!(!hud.toggle_status_bar());
+        assert!(!hud.status_bar_shown());
+        assert!(!hud.tracking());
+        assert!(hud.bar_revision(BarId::Status) > rev_before);
+        assert_eq!(hud.view_frame(), Rect::new(0, 0, 736, 1024));
+        assert_eq!(hud.bar_at(100, 32), None);
+        assert!(!hud.press(940, 32));
+        assert_eq!(hud.bar_at(100, 750), Some(BarId::Control));
+
+        // Respects view_drop even when status bar is hidden.
+        hud.set_view_drop(12);
+        assert_eq!(hud.view_frame(), Rect::new(12, 0, 736, 1024));
+
+        // Toggling back on restores status bar rect and hit-testing.
+        assert!(hud.toggle_status_bar());
+        assert!(hud.status_bar_shown());
+        assert_eq!(hud.view_frame(), Rect::new(76, 0, 736, 1024));
+        assert_eq!(hud.bar_at(100, 32), Some(BarId::Status));
     }
 }

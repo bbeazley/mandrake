@@ -521,6 +521,13 @@ pub(super) fn press_now(game: &mut GameView, action: ControlAction, shift: bool)
         ControlAction::ToggleReplayHud => {
             game.toggle_replay_hud();
         }
+        ControlAction::ToggleStatusBar => {
+            if let Some(hud) = game.hud.as_mut() {
+                let shown = hud.toggle_status_bar();
+                crate::interface_config::remember_status_bar(shown);
+                info!("Status bar {}", if shown { "shown" } else { "hidden" });
+            }
+        }
         ControlAction::ToggleFpsDisplay => {
             if let Some(hud) = game.hud.as_mut() {
                 hud.fps.toggle();

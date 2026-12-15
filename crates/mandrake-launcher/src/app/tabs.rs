@@ -1166,6 +1166,18 @@ impl LauncherApp {
                     .spacing([20.0, 8.0])
                     .min_col_width(165.0)
                     .show(ui, |ui| {
+                        ui.label("Status Bar");
+                        if ui
+                            .checkbox(
+                                &mut self.prefs.status_bar_visible,
+                                "Show top status bar in game",
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
+
                         ui.label("Control Bar");
                         if ui
                             .checkbox(

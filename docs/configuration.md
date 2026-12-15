@@ -143,6 +143,7 @@ key bound twice.
 | `toggle_fps_display` | `Forward Delete`, `Shift+Delete` | frame-rate display at the top right |
 | `toggle_fullscreen` | `Alt+F11` | switch between borderless fullscreen and a window for this run |
 | `quicksave` | `F5`, `F12` | write "Quicksave 1".."Quicksave 5" in turn, in a game that can be saved |
+| `toggle_status_bar` | `F6` | show or hide the top status bar; the 3D view takes its space |
 | `toggle_control_bar` | `Shift+F6` | show or hide the control bar; the 3D view takes its space |
 | `show_scores` | `F7` (held) | the score table while held |
 | `toggle_scores` | `Shift+F7` | keep the score table on or off |
@@ -196,6 +197,7 @@ Module `interface_config.rs`, type `InterfaceConfig`.
 | Key | Default | Meaning |
 |---|---|---|
 | `fullscreen` | `true` | Open borderless fullscreen on the current monitor (on macOS, simple fullscreen with the Dock and the menu bar hidden, not auto-hidden, so the screen edges scroll). The display mode doesn't change. `false` opens a `--width` x `--height` window. `Alt+F11` toggles for one run. Headless runs, `--screenshot` and `--frame-budget` always use a window. |
+| `status_bar_visible` | `true` | Show the status bar at the top. With `false` the 3D view takes the strip. `F6` toggles it. At quit the client writes this key back to the settings file in use (`interface_config::save_at_exit`) and keeps the file's other lines. A headless run writes nothing. |
 | `control_bar` | `true` | Show the control bar at the bottom. With `false` the 3D view takes the strip and the bar's keys still work. `Shift+F6` toggles it. At quit the client writes this key back to the settings file in use (`interface_config::save_at_exit`) and keeps the file's other lines. A headless run writes nothing. |
 | `menu_filter` | `"sharp"` | How the menus and pregame screens are scaled up to the window: `"sharp"` or `"lanczos2"`. `--ui-filter` wins. |
 | `lanczos_sharpen` | `0.4` | Sharpening of the `lanczos2` filter, 0 (none) to 1. |

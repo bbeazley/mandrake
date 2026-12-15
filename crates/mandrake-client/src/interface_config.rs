@@ -109,6 +109,7 @@ impl SelectionChoice {
 #[derive(Clone, Debug, PartialEq)]
 pub struct InterfaceConfig {
     pub fullscreen: bool,
+    pub status_bar_visible: bool,
     pub control_bar: bool,
     pub film: bool,
     pub menu_filter: MenuFilter,
@@ -167,6 +168,7 @@ impl InterfaceConfig {
     pub fn defaults() -> Self {
         let mut config = Self {
             fullscreen: false,
+            status_bar_visible: true,
             control_bar: true,
             film: false,
             menu_filter: MenuFilter::Sharp,
@@ -222,6 +224,10 @@ fn parse_over(config: &mut InterfaceConfig, text: &str, source: &str) -> Vec<Dia
             "fullscreen" => match item.as_bool() {
                 Some(value) => config.fullscreen = value,
                 None => report(at, "`fullscreen` must be true or false".to_owned()),
+            },
+            "status_bar_visible" => match item.as_bool() {
+                Some(value) => config.status_bar_visible = value,
+                None => report(at, "`status_bar_visible` must be true or false".to_owned()),
             },
             "control_bar" => match item.as_bool() {
                 Some(value) => config.control_bar = value,
@@ -295,7 +301,7 @@ fn parse_over(config: &mut InterfaceConfig, text: &str, source: &str) -> Vec<Dia
             _ => report(
                 at,
                 format!(
-                    "unknown key `{key}` (expected fullscreen, control_bar, menu_filter, lanczos_sharpen, menu_art, cutscene_filter, cutscene_hd, fsr_sharpness, status_bar or selection)"
+                    "unknown key `{key}` (expected fullscreen, status_bar_visible, control_bar, menu_filter, lanczos_sharpen, menu_art, cutscene_filter, cutscene_hd, fsr_sharpness, status_bar or selection)"
                 ),
             ),
         }
@@ -312,10 +318,25 @@ fn load_native(path: Option<PathBuf>) -> (InterfaceConfig, Option<PathBuf>, Vec<
     )
 }
 
+static TOGGLED_STATUS_BAR: AtomicU8 = AtomicU8::new(0);
 static TOGGLED_CONTROL_BAR: AtomicU8 = AtomicU8::new(0);
+
+pub fn remember_status_bar(shown: bool) {
+    TOGGLED_STATUS_BAR.store(if shown { 2 } else { 1 }, Ordering::Relaxed);
+}
 
 pub fn remember_control_bar(shown: bool) {
     TOGGLED_CONTROL_BAR.store(if shown { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+fn with_toggled_status_bar(config: InterfaceConfig, toggled: u8) -> InterfaceConfig {
+    match toggled {
+        1 | 2 => InterfaceConfig {
+            status_bar_visible: toggled == 2,
+            ..config
+        },
+        _ => config,
+    }
 }
 
 fn with_toggled_control_bar(config: InterfaceConfig, toggled: u8) -> InterfaceConfig {
@@ -328,27 +349,52 @@ fn with_toggled_control_bar(config: InterfaceConfig, toggled: u8) -> InterfaceCo
     }
 }
 
-fn write_control_bar(path: &Path, shown: bool) -> Result<(), String> {
-    crate::conf::set_values(path, &["interface"], &[("control_bar", shown.into())])
+fn write_bar_states(
+    path: &Path,
+    status: Option<bool>,
+    control: Option<bool>,
+) -> Result<(), String> {
+    let mut values = Vec::new();
+    if let Some(shown) = status {
+        values.push(("status_bar_visible", shown.into()));
+    }
+    if let Some(shown) = control {
+        values.push(("control_bar", shown.into()));
+    }
+    crate::conf::set_values(path, &["interface"], &values)
 }
 
 pub fn save_at_exit(headless: bool) {
-    let toggled = TOGGLED_CONTROL_BAR.load(Ordering::Relaxed);
-    if toggled == 0 || headless {
+    let status = TOGGLED_STATUS_BAR.load(Ordering::Relaxed);
+    let control = TOGGLED_CONTROL_BAR.load(Ordering::Relaxed);
+    if (status == 0 && control == 0) || headless {
         return;
     }
     let Some(path) = crate::conf::in_use() else {
-        eprintln!("interface: no user config directory; the control bar's state is not saved");
+        eprintln!("interface: no user config directory; the HUD bar state is not saved");
         return;
     };
-    match write_control_bar(&path, toggled == 2) {
-        Ok(()) => tracing::info!(
-            "Interface: control_bar = {} saved to {}",
-            toggled == 2,
-            path.display()
-        ),
+    let status_val = (status != 0).then_some(status == 2);
+    let control_val = (control != 0).then_some(control == 2);
+    match write_bar_states(&path, status_val, control_val) {
+        Ok(()) => {
+            if let Some(shown) = status_val {
+                tracing::info!(
+                    "Interface: status_bar_visible = {} saved to {}",
+                    shown,
+                    path.display()
+                );
+            }
+            if let Some(shown) = control_val {
+                tracing::info!(
+                    "Interface: control_bar = {} saved to {}",
+                    shown,
+                    path.display()
+                );
+            }
+        }
         Err(e) => eprintln!(
-            "interface: {}: cannot save control_bar: {e}",
+            "interface: {}: cannot save HUD bar state: {e}",
             path.display()
         ),
     }
@@ -356,6 +402,7 @@ pub fn save_at_exit(headless: bool) {
 
 pub fn load(conf: Option<&Path>, headless: bool) -> InterfaceConfig {
     let (config, path, diagnostics) = load_native(crate::conf::to_read(conf, headless));
+    let config = with_toggled_status_bar(config, TOGGLED_STATUS_BAR.load(Ordering::Relaxed));
     let config = with_toggled_control_bar(config, TOGGLED_CONTROL_BAR.load(Ordering::Relaxed));
     for d in &diagnostics {
         eprintln!("interface: {d}");
@@ -393,6 +440,26 @@ mod tests {
     }
 
     #[test]
+    fn the_toggled_status_bar_outlasts_the_game() {
+        let shown = InterfaceConfig::defaults();
+        assert!(shown.status_bar_visible);
+        assert!(shown.clone().for_game(true).status_bar_visible);
+        assert_eq!(with_toggled_status_bar(shown.clone(), 0), shown);
+        assert!(!with_toggled_status_bar(shown.clone(), 1).status_bar_visible);
+        let hidden = InterfaceConfig {
+            status_bar_visible: false,
+            ..shown
+        };
+        assert!(with_toggled_status_bar(hidden.clone(), 2).status_bar_visible);
+        assert!(!hidden.for_game(true).status_bar_visible);
+
+        let (parsed, diags) =
+            InterfaceConfig::with_override("status_bar_visible = false\n", "user");
+        assert!(diags.is_empty(), "{diags:?}");
+        assert!(!parsed.status_bar_visible);
+    }
+
+    #[test]
     fn the_toggled_control_bar_outlasts_the_game() {
         let shown = InterfaceConfig::defaults();
         assert_eq!(with_toggled_control_bar(shown.clone(), 0), shown);
@@ -413,6 +480,7 @@ mod tests {
     fn the_shipped_file_shows_the_bar() {
         let mut config = InterfaceConfig {
             fullscreen: false,
+            status_bar_visible: false,
             control_bar: false,
             film: false,
             menu_filter: MenuFilter::Lanczos2,
@@ -428,6 +496,7 @@ mod tests {
         assert_eq!(config.status_bar, StatusBar::Original);
         assert_eq!(config.selection, SelectionChoice::Myth2);
         assert!(config.fullscreen);
+        assert!(config.status_bar_visible);
         assert!(config.control_bar);
         assert_eq!(config.menu_filter, MenuFilter::Sharp);
         assert_eq!(config.lanczos_sharpen, 0.4);

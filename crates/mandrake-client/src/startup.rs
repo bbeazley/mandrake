@@ -613,6 +613,7 @@ fn start_level_of(
                 metaserver,
             )
         },
+        interface.status_bar_visible,
         interface.control_bar,
     );
     let opened_packs: Vec<std::sync::Arc<TagArchive>> = if want_detail || want_hd_sprites {
