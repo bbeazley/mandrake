@@ -53,5 +53,5 @@ COPY docker/server.toml docker/tfl-server.toml docker/proxy.toml docker/proxy-si
 COPY docker/entrypoint.sh /usr/local/bin/myth2-entrypoint
 ENV NO_COLOR=1
 USER 1000:1000
-EXPOSE 3453/tcp 3454/tcp 8080/tcp
+EXPOSE 3453/tcp 3454/tcp 3460-3467/tcp 8080/tcp
 ENTRYPOINT ["/usr/local/bin/myth2-entrypoint"]

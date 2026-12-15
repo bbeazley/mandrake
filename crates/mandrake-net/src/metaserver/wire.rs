@@ -6,7 +6,8 @@ use crate::game_description::{
 };
 use crate::game_kind::{GameKind, M3_GAMEPLAY_VERSION};
 use crate::metaserver::crypto::{
-    CHALLENGE_SALT_LEN, CryptoError, SESSION_KEY_LEN, decode_payload, encode_payload,
+    CHALLENGE_SALT_LEN, CIPHER_OVERHEAD, CryptoError, SESSION_KEY_LEN, decode_payload,
+    encode_payload,
 };
 use crate::player_data::{
     Appearance, BUILD_NUMBER, GAMEPLAY_VERSION, M3_BUILD_NUMBER, M3_PLAYER_VERSION,
@@ -1349,12 +1350,14 @@ impl GameScorePacket {
         self.teams = Default::default();
         let mut count = 0;
         let mut best_rank = 0;
+        let active_players =
+            &self.players[..usize::from(self.player_count).min(self.players.len())];
         for result in results {
             if count == GAME_SCORE_TEAMS {
                 break;
             }
             let members = || {
-                self.players
+                active_players
                     .iter()
                     .enumerate()
                     .filter(|(_, p)| p.team_index == result.team)
@@ -1477,13 +1480,13 @@ impl GameScorePacket {
         for t in &self.teams {
             t.write(out);
         }
-        let target_slots = self
-            .players
-            .len()
-            .max(usize::from(self.player_count))
-            .max(GAME_SCORE_MIN_PLAYERS);
+        let max_players =
+            (MAX_PACKET_SIZE - HEADER_SIZE - CIPHER_OVERHEAD - Self::FIXED_HEADER_AND_TEAMS)
+                / GameScorePlayer::SIZE;
+        let written_players = self.players.len().min(max_players);
+        let target_slots = written_players.max(GAME_SCORE_MIN_PLAYERS);
         for i in 0..target_slots {
-            if let Some(p) = self.players.get(i) {
+            if let Some(p) = self.players.get(i).filter(|_| i < written_players) {
                 p.write(out);
             } else {
                 GameScorePlayer::default().write(out);

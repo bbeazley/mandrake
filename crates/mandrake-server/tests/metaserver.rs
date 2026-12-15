@@ -2433,3 +2433,39 @@ fn myth3_metaserver_login_chat_gameinfo_join_reverse_connect_scoring_and_isolati
 
     server.shutdown();
 }
+
+#[test]
+fn start_game_honors_time_limit_secs_and_negative_blob_time_limit_clamps_to_zero() {
+    let server = MetaserverHandle::start(test_config(sample_accounts(), None)).unwrap();
+    let addr = server.login_addr();
+
+    let mut host = TcpMetaClient::connect_login(addr, login_cfg(addr, "Alric", "sword", false));
+    host.complete_login();
+    host.enter_room(1);
+
+    let mut observer =
+        TcpMetaClient::connect_login(addr, login_cfg(addr, "Shiver", "frost", false));
+    observer.complete_login();
+    observer.enter_room(1);
+
+    let mut desc = sample_game_description(b"Timed Match", b"Willow Creek");
+    desc.parameters.time_limit = -900;
+    let blob = MetaserverGameBlob::from_game_description(&desc, 1);
+    assert!(host.client.add_game(3453, 0, &blob, host.now_ms));
+    host.flush_outgoing();
+    observer.wait_for(|_, c| c.games().len() == 1);
+    let initial = observer.client.games().values().next().unwrap();
+    assert_eq!(initial.aux.seconds_remaining, 0);
+
+    assert!(host.client.send_start_game(600, host.now_ms));
+    host.flush_outgoing();
+    observer.wait_for(|_, c| c.games().values().any(|g| g.aux.seconds_remaining > 0));
+    let started = observer.client.games().values().next().unwrap();
+    assert!(
+        (595..=600).contains(&started.aux.seconds_remaining),
+        "StartGame time_limit_secs must populate live seconds_remaining, got {}",
+        started.aux.seconds_remaining
+    );
+
+    server.shutdown();
+}

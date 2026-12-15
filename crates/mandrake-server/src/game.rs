@@ -783,7 +783,7 @@ impl Server {
                             info!("lobby: Autohost: {text}");
                             host.chat_as(autohost::NAME, text.as_bytes());
                         }
-                        if let Some(url) = &self.config.download_url {
+                        if let Some(url) = self.config.effective_download_url() {
                             host.send_ours(from, Ours::Downloads(url.as_bytes().to_vec()));
                         }
                     }
@@ -2129,5 +2129,73 @@ mod tests {
         signal.stop.store(true, Ordering::Release);
         alric.leave();
         assert!(handle.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn lobby_suppresses_default_downloads_hint_unless_enabled_or_custom_url() {
+        fn collect_downloads(config_toml: &str) -> Vec<Vec<u8>> {
+            let signal = Arc::new(RoomSignal::default());
+            let mut server = test_server(None, Arc::clone(&signal));
+            server.config = Config::parse(config_toml, Path::new("/")).unwrap();
+            server.config.plugins.allow_peer_uploads = false;
+            let handle = std::thread::spawn(move || {
+                server.host_one(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    Some(Duration::from_secs(5)),
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !signal.ready.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let addr = SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                signal.bound_port.load(Ordering::Acquire),
+            ));
+            let clock = Instant::now();
+            let mut joiner = Endpoint::join(addr, test_join_request(b"Alric"), 0).unwrap();
+            let mut downloads = Vec::new();
+            let mut owned_at: Option<Instant> = None;
+            let wait_deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < wait_deadline {
+                for ev in joiner.poll(clock.elapsed().as_millis() as u64) {
+                    match ev {
+                        Event::Owner => {
+                            owned_at.get_or_insert_with(Instant::now);
+                        }
+                        Event::Downloads(url) => downloads.push(url),
+                        _ => {}
+                    }
+                }
+                if owned_at.is_some_and(|t| {
+                    !downloads.is_empty() || t.elapsed() >= Duration::from_millis(80)
+                }) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            signal.stop.store(true, Ordering::Release);
+            joiner.leave();
+            assert!(handle.join().unwrap().is_ok());
+            downloads
+        }
+
+        assert!(
+            collect_downloads("data_dir = \".\"\n[game]\nmap = \"85gi\"\n").is_empty(),
+            "default allow_downloads=false must not advertise DEFAULT_DOWNLOAD_URL"
+        );
+        assert_eq!(
+            collect_downloads(
+                "data_dir = \".\"\n[game]\nmap = \"85gi\"\n[plugins]\nallow_downloads = true\n"
+            ),
+            vec![crate::config::DEFAULT_DOWNLOAD_URL.as_bytes().to_vec()]
+        );
+        assert_eq!(
+            collect_downloads(
+                "data_dir = \".\"\ndownload_url = \"https://cdn.example.com/plugins/\"\n[game]\nmap = \"85gi\"\n"
+            ),
+            vec![b"https://cdn.example.com/plugins/".to_vec()]
+        );
     }
 }

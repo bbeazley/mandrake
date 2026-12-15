@@ -599,23 +599,30 @@ everything.
 
 Mandrake hosts and servers can optionally share custom plugins directly with connecting joiners on
 the **same listening TCP port** without altering a single byte of Myth II 1.8.5's TCP handshake or
-lobby packets:
+lobby packets. The implementation lives under `plugin_transfer::{wire, demux, host, client}`:
 
-- **Demultiplexing on accept (`partition_accepted_streams`):** Incoming TCP connections are briefly
-  peeked (`MSG_PEEK`) before entering Myth II's `Joiner` / `Host` lobby splitter. Connections
+- **Demultiplexing on accept (`demux::partition_accepted_streams`):** Incoming TCP connections are
+  briefly peeked (`MSG_PEEK`) before entering Myth II's `Joiner` / `Host` lobby splitter. Connections
   whose leading bytes do not match the 4-byte ASCII magic `M2PT` (or that do not complete it
   within `M2PT_PEEK_GRACE = 80 ms`) pass immediately into the untouched Myth II greeting/lobby
   stream. Original 1.8.5 clients never start with `M2PT` and see zero protocol difference; when a
   joiner queries an original 1.8.5 host with `M2PT`, the non-`M2PT` reply or close is handled
   gracefully (`PeerTransferError::UnsupportedHost`) without disturbing the lobby.
-- **Protocol v1 framing:** `M2PT` connections carry a 1-byte version (`M2PT_VERSION = 1`) and 1-byte
-  opcode/status (`Query { checksums }` -> `Offer { plugins }`, `Fetch { checksum }` -> `FileData`
-  followed by raw bytes, or structured `Error`).
-- **Opt-in & security guards:** Peer uploads default to **off** (`PeerPluginServerConfig`:
-  `allow_peer_uploads = false`), advertise only active third-party `TYPE_PLUGIN` files in the
-  current lobby (never stock foundations, patch archives, interfaces, or unlisted files), bound
-  concurrent handlers/transfers (`M2PT_MAX_CONCURRENT_HANDLERS = 8`, default 2 concurrent uploads)
-  and rate/size caps, and verify SHA-256 + monolith header checksums end-to-end.
+- **Protocol v1 framing (`wire`):** `M2PT` connections carry a 1-byte version (`M2PT_VERSION = 1`)
+  and 1-byte opcode/status (`Query { checksums }` -> `Offer { plugins }`, `Fetch { checksum }` ->
+  `FileData` followed by raw bytes, or structured `Error`).
+- **Timeouts & cancellation (`client::fetch_peer_plugin_to_writer`):** Fetch connections enforce
+  the caller's header timeout (`M2PT_HEADER_TIMEOUT = 5 s` by default) while reading the response
+  header, then switch to `500 ms` socket read polling (`M2PT_BODY_POLL_TIMEOUT`) bounded by a
+  `30 s` zero-progress deadline (`M2PT_TRANSFER_IDLE_TIMEOUT`) so user cancellation exits within
+  `<= 500 ms`.
+- **Opt-in & security guards (`host`):** Peer uploads default to **off** (`PeerPluginServerConfig`:
+  `allow_peer_uploads = false`) and disabled hosts reject `M2PT` connections immediately before
+  blocking on request header reads. Enabled hosts advertise only active third-party `TYPE_PLUGIN`
+  files in the current lobby (never stock foundations, patch archives, interfaces, or unlisted
+  files), bound concurrent handlers/transfers (`M2PT_MAX_CONCURRENT_HANDLERS = 8`, default 2
+  concurrent uploads), rate/size caps, and cached SHA-256 entries (`HostPluginHashCache`, capped at
+  `M2PT_MAX_HASH_CACHE_ENTRIES = 512`), and verify SHA-256 + monolith header checksums end-to-end.
 
 ## LAN game list (`mandrake_net::lan`)
 
@@ -721,6 +728,7 @@ cargo test -p mandrake-net --test wire         # greeting, chat +13, ping/pong b
 cargo test -p mandrake-net --test host         # Host state machines (stamping, heartbeat, ping, barriers,
                                          # drops, teams, chat, owner and hardening, LAN on loopback)
 cargo test -p mandrake-net --test joiner       # Joiner rules (5 s timeout, denial, pong, horizon, barriers)
+cargo test -p mandrake-net --test plugin_transfer # M2PT same-port demux, opt-in guards, timeouts, hash cache cap
 cargo test -p mandrake-net --test tfl          # TFL marker, codes, heartbeat, player-byte mapping
 cargo clippy -p mandrake-net --all-targets -- -D warnings
 ```

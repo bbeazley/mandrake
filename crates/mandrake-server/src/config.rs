@@ -72,6 +72,7 @@ pub struct Config {
     pub films_dir: PathBuf,
     pub work_dir: PathBuf,
     pub download_url: Option<String>,
+    download_url_explicit: bool,
     pub experimental_m3_maps: bool,
     pub myth3_data: Option<PathBuf>,
     pub m3_maps_dir: PathBuf,
@@ -101,61 +102,92 @@ impl Default for ServerPluginsConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ParsedPluginsTable {
+    pub allow_downloads: Option<bool>,
+    pub allow_peer_uploads: Option<bool>,
+    pub max_download_mb: Option<u64>,
+    pub offered_plugins: Option<Vec<String>>,
+}
+
+pub(crate) fn parse_plugins_table(
+    t: &dyn toml_edit::TableLike,
+    allow_peer_uploads_key: bool,
+) -> anyhow::Result<ParsedPluginsTable> {
+    let mut keys = TableKeys::new(t);
+    let allow_downloads = match keys.get("allow_downloads") {
+        None => None,
+        Some(item) => Some(
+            item.as_bool()
+                .ok_or_else(|| anyhow!("[plugins] allow_downloads: not true or false"))?,
+        ),
+    };
+    let allow_peer_uploads = if allow_peer_uploads_key {
+        match keys.get("allow_peer_uploads") {
+            None => None,
+            Some(item) => Some(
+                item.as_bool()
+                    .ok_or_else(|| anyhow!("[plugins] allow_peer_uploads: not true or false"))?,
+            ),
+        }
+    } else {
+        None
+    };
+    let max_download_mb = match integer(keys.get("max_download_mb"), "[plugins] max_download_mb")? {
+        None => None,
+        Some(mb) => {
+            ensure!(
+                (1..=MAX_SERVER_DOWNLOAD_MB as i64).contains(&mb),
+                "[plugins] max_download_mb {mb}: must be 1..={MAX_SERVER_DOWNLOAD_MB}"
+            );
+            Some(mb as u64)
+        }
+    };
+    let offered_plugins = match keys.get("offered_plugins") {
+        None => None,
+        Some(item) => {
+            let arr = item
+                .as_array()
+                .ok_or_else(|| anyhow!("[plugins] offered_plugins: not an array"))?;
+            let mut names = Vec::with_capacity(arr.len());
+            for v in arr.iter() {
+                let raw = v
+                    .as_str()
+                    .ok_or_else(|| anyhow!("[plugins] offered_plugins: not a string"))?;
+                ensure!(
+                    !raw.bytes().any(|b| b < 0x20 || b == 0x7f),
+                    "[plugins] offered_plugins {raw:?}: contains control characters"
+                );
+                let clean = mandrake_common::plugin_registry::sanitize_peer_plugin_filename(raw)
+                    .map_err(|e| anyhow!("[plugins] offered_plugins {raw:?}: {e}"))?;
+                names.push(clean);
+            }
+            Some(names)
+        }
+    };
+    keys.finish("[plugins]")?;
+    Ok(ParsedPluginsTable {
+        allow_downloads,
+        allow_peer_uploads,
+        max_download_mb,
+        offered_plugins,
+    })
+}
+
 impl ServerPluginsConfig {
     pub fn max_download_bytes(&self) -> u64 {
         self.max_download_mb << 20
     }
 
     fn parse(t: &dyn toml_edit::TableLike) -> anyhow::Result<Self> {
-        let mut keys = TableKeys::new(t);
-        let allow_downloads = match keys.get("allow_downloads") {
-            None => false,
-            Some(item) => item
-                .as_bool()
-                .ok_or_else(|| anyhow!("[plugins] allow_downloads: not true or false"))?,
-        };
-        let allow_peer_uploads = match keys.get("allow_peer_uploads") {
-            None => false,
-            Some(item) => item
-                .as_bool()
-                .ok_or_else(|| anyhow!("[plugins] allow_peer_uploads: not true or false"))?,
-        };
-        let max_download_mb =
-            match integer(keys.get("max_download_mb"), "[plugins] max_download_mb")? {
-                None => DEFAULT_SERVER_MAX_DOWNLOAD_MB,
-                Some(mb) => {
-                    ensure!(
-                        (1..=MAX_SERVER_DOWNLOAD_MB as i64).contains(&mb),
-                        "[plugins] max_download_mb {mb}: must be 1..={MAX_SERVER_DOWNLOAD_MB}"
-                    );
-                    mb as u64
-                }
-            };
-        let offered_plugins = match keys.get("offered_plugins") {
-            None => None,
-            Some(item) => {
-                let arr = item
-                    .as_array()
-                    .ok_or_else(|| anyhow!("[plugins] offered_plugins: not an array"))?;
-                let mut names = Vec::with_capacity(arr.len());
-                for v in arr.iter() {
-                    let raw = v
-                        .as_str()
-                        .ok_or_else(|| anyhow!("[plugins] offered_plugins: not a string"))?;
-                    let clean =
-                        mandrake_common::plugin_registry::sanitize_peer_plugin_filename(raw)
-                            .map_err(|e| anyhow!("[plugins] offered_plugins {raw:?}: {e}"))?;
-                    names.push(clean);
-                }
-                Some(names)
-            }
-        };
-        keys.finish("[plugins]")?;
+        let parsed = parse_plugins_table(t, true)?;
         Ok(Self {
-            allow_downloads,
-            allow_peer_uploads,
-            max_download_mb,
-            offered_plugins,
+            allow_downloads: parsed.allow_downloads.unwrap_or(false),
+            allow_peer_uploads: parsed.allow_peer_uploads.unwrap_or(false),
+            max_download_mb: parsed
+                .max_download_mb
+                .unwrap_or(DEFAULT_SERVER_MAX_DOWNLOAD_MB),
+            offered_plugins: parsed.offered_plugins,
         })
     }
 }
@@ -466,7 +498,9 @@ impl Config {
             None => DEFAULT_PORT,
             Some(p) => u16::try_from(p).map_err(|_| anyhow!("port {p}"))?,
         };
-        let download_url = match string(root.get("download_url"), "download_url")? {
+        let raw_download_url = string(root.get("download_url"), "download_url")?;
+        let download_url_explicit = raw_download_url.is_some();
+        let download_url = match raw_download_url {
             None => Some(DEFAULT_DOWNLOAD_URL.to_string()),
             Some(u) if u.is_empty() => None,
             Some(u) => {
@@ -572,6 +606,7 @@ impl Config {
             tfl_data_words_explicit: has_tfl_words,
             data_dir,
             download_url,
+            download_url_explicit,
             experimental_m3_maps,
             myth3_data,
             m3_maps_dir,
@@ -586,6 +621,29 @@ impl Config {
             rooms,
             plugins,
         })
+    }
+
+    pub fn effective_download_url(&self) -> Option<&str> {
+        let url = self.download_url.as_deref()?;
+        if self.plugins.allow_downloads
+            || (self.download_url_explicit
+                && url != DEFAULT_DOWNLOAD_URL
+                && !self.is_own_public_plugins_url(url))
+        {
+            Some(url)
+        } else {
+            None
+        }
+    }
+
+    fn is_own_public_plugins_url(&self, url: &str) -> bool {
+        let Some(host) = self.rooms.public_host.as_deref() else {
+            return false;
+        };
+        url.eq_ignore_ascii_case(&format!("https://{host}/plugins/"))
+            || url.eq_ignore_ascii_case(&format!("http://{host}/plugins/"))
+            || url.eq_ignore_ascii_case(&format!("https://{host}/api/plugins/"))
+            || url.eq_ignore_ascii_case(&format!("http://{host}/api/plugins/"))
     }
 
     pub fn resolve_tfl_plugin(
@@ -1350,5 +1408,47 @@ mod tests {
         ] {
             assert!(Config::parse(bad, base).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn effective_download_url_requires_allow_downloads_or_custom_external_url() {
+        let base = Path::new(".");
+        let default_off = Config::parse("data_dir = \"d\"\n", base).unwrap();
+        assert_eq!(default_off.effective_download_url(), None);
+
+        let explicit_default_off = Config::parse(
+            "data_dir = \"d\"\ndownload_url = \"http://{host}:8080/plugins/\"\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(explicit_default_off.effective_download_url(), None);
+
+        let self_public_host_off = Config::parse(
+            "data_dir = \"d\"\ndownload_url = \"https://play.example.com/plugins/\"\n\
+             [rooms]\nenabled = true\npublic_host = \"play.example.com\"\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(self_public_host_off.effective_download_url(), None);
+
+        let default_on = Config::parse(
+            "data_dir = \"d\"\n[plugins]\nallow_downloads = true\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            default_on.effective_download_url(),
+            Some(DEFAULT_DOWNLOAD_URL)
+        );
+
+        let external_cdn = Config::parse(
+            "data_dir = \"d\"\ndownload_url = \"https://cdn.example.com/myth-plugins/\"\n",
+            base,
+        )
+        .unwrap();
+        assert_eq!(
+            external_cdn.effective_download_url(),
+            Some("https://cdn.example.com/myth-plugins/")
+        );
     }
 }

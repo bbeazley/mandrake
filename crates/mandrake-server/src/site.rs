@@ -27,7 +27,7 @@ pub struct SiteConfig {
 
 impl SiteConfig {
     pub fn allows_plugin_downloads(&self) -> bool {
-        self.allow_downloads != Some(false)
+        self.allow_downloads == Some(true)
             && (self.downloads_dir.is_some()
                 || (self.experimental_m3_maps && self.m3_maps_dir.is_some()))
     }
@@ -81,26 +81,7 @@ pub fn content_type(path: &Path) -> &'static str {
     }
 }
 
-fn percent_decode(s: &str) -> Option<String> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            let pair = b.get(i + 1..i + 3)?;
-            if !pair.iter().all(u8::is_ascii_hexdigit) {
-                return None;
-            }
-            let hex = std::str::from_utf8(pair).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
+use crate::http::percent_decode;
 
 fn segment(s: &str) -> Option<String> {
     let s = percent_decode(s)?;
@@ -1103,8 +1084,10 @@ pub fn plugin_download_reply(path: PathBuf, range: Option<&str>, max_bytes: u64)
     let name_header = path
         .file_name()
         .and_then(|s| s.to_str())
-        .filter(|s| mandrake_common::plugin_registry::sanitize_peer_plugin_filename(s).is_ok())
-        .map(|s| format!("X-Plugin-Name: {s}\r\n"))
+        .filter(|raw| !raw.bytes().any(|b| b < 0x20 || b == 0x7f))
+        .and_then(|s| mandrake_common::plugin_registry::sanitize_peer_plugin_filename(s).ok())
+        .filter(|clean| clean.is_ascii() && !clean.bytes().any(|b| b < 0x20 || b == 0x7f))
+        .map(|clean| format!("X-Plugin-Name: {clean}\r\n"))
         .unwrap_or_default();
     match byte_range(range, size) {
         Ok(None) => Reply::Part {
@@ -1318,6 +1301,7 @@ pub fn render_join_page(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
 <title>Myth II — Room {room_esc}</title>
 <style>
   :root {{
@@ -1464,6 +1448,7 @@ pub fn render_join_error_page(title: &str, message: &str) -> String {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
 <title>{title_esc}</title>
 <style>
   :root {{
@@ -1763,6 +1748,8 @@ mod tests {
         plugin(&dir.join("Wanted"), 0x1234_abcd, b"0123456789");
         plugin(&dir.join("Other"), 0x0bad_f00d, b"x");
         c.downloads_dir = Some(dir.clone());
+        assert_eq!(answer(&c, "/plugins/1234abcd", None, None), None);
+        c.allow_downloads = Some(true);
         let whole = answer(&c, "/plugins/1234abcd", None, None).unwrap();
         assert_eq!(whole.status(), "200");
         assert!(
@@ -1856,6 +1843,8 @@ mod tests {
         fs::write(dir.join("Renamed Patch"), disguised_hdr).unwrap();
 
         c.downloads_dir = Some(dir);
+        assert_eq!(answer(&c, "/api/plugins/1234abcd", None, None), None);
+        c.allow_downloads = Some(true);
         let api_ok = answer(&c, "/api/plugins/1234abcd", None, None).unwrap();
         assert_eq!(api_ok.status(), "200");
         assert!(header(&api_ok, "X-Plugin-Sha256: ").is_some());
@@ -1900,6 +1889,7 @@ mod tests {
         std::os::unix::fs::symlink(base.join("missing"), base.join("plugins/broken")).unwrap();
         plugin(&base.join("plugins/Good"), 0xfeed_beef, b"ok");
         c.downloads_dir = Some(base.join("plugins"));
+        c.allow_downloads = Some(true);
         let list = game_list(&c);
         assert!(list.contains("\"tags/small install\""), "{list}");
         assert!(list.contains("\"plugins/Patch 1.2\""), "{list}");
@@ -1956,6 +1946,8 @@ mod tests {
         let p = dir.join("Pack");
         plugin(&p, 0x1122_3344, b"first");
         c.downloads_dir = Some(dir.clone());
+        assert_eq!(offered_plugin(&c, 0x1122_3344), None);
+        c.allow_downloads = Some(true);
         assert_eq!(offered_plugin(&c, 0x1122_3344), Some(p.clone()));
         assert_eq!(offered_plugin(&c, 0x1122_3344), Some(p.clone()));
         plugin(&p, 0x5566_7788, b"second-longer");
@@ -2204,6 +2196,7 @@ mod tests {
         }
 
         let plugin_url = format!("/plugins/{virtual_checksum:08x}");
+        c.allow_downloads = Some(true);
         assert_eq!(
             answer(&c, &plugin_url, None, None).unwrap().status(),
             "404",
@@ -2372,6 +2365,7 @@ mod tests {
         c.experimental_m3_maps = true;
         c.m3_maps_dir = Some(m3_maps.clone());
         c.downloads_dir = Some(downloads.clone());
+        c.allow_downloads = Some(true);
 
         let threads = 8;
         let barrier = Arc::new(Barrier::new(threads));
@@ -2523,6 +2517,7 @@ mod tests {
         c.experimental_m3_maps = true;
         c.m3_maps_dir = Some(m3_maps);
         c.downloads_dir = Some(downloads);
+        c.allow_downloads = Some(true);
 
         assert_eq!(offered_plugin(&c, ok_maps_cksum), Some(ok_maps_path));
         assert_eq!(offered_plugin(&c, ok_dl_cksum), Some(ok_dl_path));
@@ -2555,6 +2550,7 @@ mod tests {
             "mandrake://join/example.com/dwarves42",
             "example.com:3453",
         );
+        assert!(html.contains("<meta name=\"robots\" content=\"noindex, nofollow\">"));
         assert!(html.contains("Room dwarves42"));
         assert!(html.contains("Play in Browser (WebGPU)"));
         assert!(html.contains("href=\"/?room=dwarves42\""));
@@ -2564,7 +2560,44 @@ mod tests {
         assert!(html.contains("&lt;tag&gt;"));
 
         let err = render_join_error_page("Server Full", "All <rooms> busy");
+        assert!(err.contains("<meta name=\"robots\" content=\"noindex, nofollow\">"));
         assert!(err.contains("Server Full"));
         assert!(err.contains("All &lt;rooms&gt; busy"));
+    }
+
+    #[test]
+    fn plugin_download_reply_rejects_crlf_and_non_ascii_plugin_name_headers() {
+        let (_, base) = site("plugin-name-header");
+        let dir = base.join("plugins");
+        fs::create_dir_all(&dir).unwrap();
+
+        let ascii_file = dir.join("  Clean Map  ");
+        plugin(&ascii_file, 0x1111_2222, b"ok");
+        let rep = plugin_download_reply(ascii_file, None, 1024 * 1024);
+        assert_eq!(
+            header(&rep, "X-Plugin-Name: ").as_deref(),
+            Some("Clean Map")
+        );
+
+        let unicode_file = dir.join("Café Arena");
+        plugin(&unicode_file, 0x3333_4444, b"ok");
+        let rep_unicode = plugin_download_reply(unicode_file, None, 1024 * 1024);
+        assert_eq!(rep_unicode.status(), "200");
+        assert_eq!(header(&rep_unicode, "X-Plugin-Name: "), None);
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            let crlf_name = OsString::from_vec(b"Evil\r\nX-Injected: pwned".to_vec());
+            let crlf_file = dir.join(crlf_name);
+            if fs::write(&crlf_file, b"payload").is_ok() {
+                let rep_crlf = plugin_download_reply(crlf_file, None, 1024 * 1024);
+                assert_eq!(header(&rep_crlf, "X-Plugin-Name: "), None);
+                assert_eq!(header(&rep_crlf, "X-Injected: "), None);
+            }
+        }
+
+        fs::remove_dir_all(base).unwrap();
     }
 }

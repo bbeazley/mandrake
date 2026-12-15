@@ -1,6 +1,7 @@
 pub mod autohost;
 pub mod config;
 pub mod game;
+pub mod http;
 pub mod m3_game;
 mod match_loop;
 pub mod metaserver;

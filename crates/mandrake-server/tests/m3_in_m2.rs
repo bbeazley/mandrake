@@ -146,10 +146,22 @@ fn m3_in_m2_downloads_safety_and_disabled_server_refusal() {
         .find(|m| m.plugin.name.contains("Private Pack"))
         .expect("private pack indexed locally");
 
-    // Server download site with experimental_m3_maps = true.
+    let site_default = SiteConfig {
+        downloads_dir: Some(downloads_dir.clone()),
+        m3_maps_dir: Some(m3_maps_dir.clone()),
+        experimental_m3_maps: true,
+        ..SiteConfig::default()
+    };
+    assert_eq!(
+        offered_plugin(&site_default, redist_entry.plugin.checksum),
+        None
+    );
+
+    // Server download site with experimental_m3_maps = true and explicit allow_downloads = Some(true).
     let site_on = SiteConfig {
         downloads_dir: Some(downloads_dir.clone()),
         m3_maps_dir: Some(m3_maps_dir.clone()),
+        allow_downloads: Some(true),
         experimental_m3_maps: true,
         ..SiteConfig::default()
     };
@@ -199,6 +211,7 @@ fn m3_in_m2_downloads_safety_and_disabled_server_refusal() {
     let site_off = SiteConfig {
         downloads_dir: Some(downloads_dir),
         m3_maps_dir: Some(m3_maps_dir),
+        allow_downloads: Some(true),
         experimental_m3_maps: false,
         ..SiteConfig::default()
     };

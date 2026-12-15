@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use mandrake_m3_sim::scoring::{M3PlayerRuntime, M3TeamRuntime, M3TeamScoreSnapshot};
 use mandrake_m3_sim::{M3GameOutcomeKind, M3Sim, TeamCombatStats};
 use mandrake_net::endpoint::Endpoint;
-use mandrake_net::game_description::{FLAG_CLOSED, FLAG_IN_PROGRESS, GameDescription};
+use mandrake_net::game_description::{
+    FLAG_CLOSED, FLAG_IN_PROGRESS, GAME_NAME_MAX, GameDescription,
+};
 use mandrake_net::game_kind::GameKind;
 pub use mandrake_net::is_private_or_special_ip;
 use mandrake_net::metaserver::client::{
@@ -488,6 +490,11 @@ pub struct DedicatedMetaserver {
     recording_stream: MetaserverRecordingStream,
     pending_proxy_dials: Vec<PendingProxyDial>,
     active_proxy_dials: Arc<AtomicUsize>,
+}
+
+fn normalized_wire_game_name(raw: &[u8]) -> &[u8] {
+    let trimmed = until_nul(raw);
+    &trimmed[..trimmed.len().min(GAME_NAME_MAX - 1)]
 }
 
 impl DedicatedMetaserver {
@@ -1197,31 +1204,60 @@ impl DedicatedMetaserver {
         let Some(active) = self.active_game.as_mut() else {
             return;
         };
+        let host_user_id = self.user_id.filter(|&id| id != 0);
+        let expected_name = normalized_wire_game_name(&active.description.game_name);
+        let mut fallback_id = None;
         for entry in entries {
             match u16::from(entry.aux.verb) {
                 verb::ADD | verb::CHANGE => {
                     if active.game_id != 0 || entry.aux.port != active.port {
                         continue;
                     }
+                    if let Some(uid) = host_user_id
+                        && entry.aux.creating_player_id != 0
+                        && entry.aux.creating_player_id != uid
+                    {
+                        continue;
+                    }
                     let Ok(blob) = entry.game_blob() else {
                         continue;
                     };
                     if blob.game_kind() == self.game_kind
-                        && blob.game_name == active.description.game_name
+                        && normalized_wire_game_name(&blob.game_name) == expected_name
                     {
-                        active.game_id = entry.aux.game_id;
-                        debug!(
-                            "metaserver: learned own game_id {} for \"{}\"",
-                            active.game_id,
-                            String::from_utf8_lossy(&active.description.game_name)
-                        );
+                        if host_user_id.is_none_or(|uid| entry.aux.creating_player_id == uid) {
+                            active.game_id = entry.aux.game_id;
+                            fallback_id = None;
+                            debug!(
+                                "metaserver: learned own game_id {} for \"{}\"",
+                                active.game_id,
+                                String::from_utf8_lossy(&active.description.game_name)
+                            );
+                        } else if fallback_id.is_none() {
+                            fallback_id = Some(entry.aux.game_id);
+                        }
                     }
                 }
-                verb::DELETE if active.game_id == entry.aux.game_id => {
-                    active.game_id = 0;
+                verb::DELETE => {
+                    if active.game_id != 0 && active.game_id == entry.aux.game_id {
+                        active.game_id = 0;
+                    }
+                    if fallback_id == Some(entry.aux.game_id) {
+                        fallback_id = None;
+                    }
                 }
                 _ => {}
             }
+        }
+        if active.game_id == 0
+            && let Some(id) = fallback_id
+        {
+            active.game_id = id;
+            debug!(
+                "metaserver: learned own game_id {} for \"{}\"",
+                active.game_id,
+                String::from_utf8_lossy(&active.description.game_name)
+            );
         }
     }
 
@@ -1784,6 +1820,103 @@ mod tests {
 
         host.update_game_id_from_list(&[make_entry(303, verb::ADD)]);
         assert_eq!(host.game_id(), Some(303));
+    }
+
+    #[test]
+    fn update_game_id_from_list_truncates_long_names_and_prefers_creating_player_id() {
+        use mandrake_net::game_description::{GameParameters, PARAMETERS_SIZE, PluginList};
+        use mandrake_net::metaserver::wire::GameAuxData;
+
+        let mut params = GameParameters::read(&[0; PARAMETERS_SIZE]);
+        params.max_players = 4;
+        let long_name = b"Dedicated Tournament Match With Name Longer Than 31 Bytes".to_vec();
+        let desc = GameDescription {
+            parameters: params,
+            plugins: PluginList::default(),
+            foundation_checksum: 0,
+            field_230: 0,
+            flags: 0,
+            player_count: 1,
+            game_name: long_name,
+            map_name: b"Map".to_vec(),
+        };
+        let blob = build_hosted_game_blob(&desc, 0, false, false);
+        let raw_data = blob.to_bytes();
+        assert_eq!(
+            MetaserverGameBlob::read(&raw_data).unwrap().game_name.len(),
+            31
+        );
+
+        let make_entry = |game_id: u32, creating_player_id: u32| GameListEntry {
+            aux: GameAuxData {
+                game_id,
+                host_ip: u32::from(Ipv4Addr::LOCALHOST),
+                port: 3453,
+                verb: verb::ADD as u8,
+                game_version: 0,
+                seconds_remaining: 0,
+                creating_player_id,
+                game_data_length: raw_data.len() as u16,
+                unused_16: [0; 2],
+                unused_18: [0; 8],
+            },
+            raw_data: raw_data.clone(),
+        };
+
+        let mut host = DedicatedMetaserver {
+            config: MetaserverHostConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 6321,
+                login: String::new(),
+                password: String::new(),
+                room_id: 0,
+                advertised_port: None,
+                allow_private_proxy_connect: false,
+            },
+            game_kind: GameKind::Myth2,
+            server_name: "Test".to_owned(),
+            epoch: Instant::now(),
+            initial_backoff: INITIAL_RECONNECT_BACKOFF,
+            max_backoff: MAX_RECONNECT_BACKOFF,
+            current_backoff: INITIAL_RECONNECT_BACKOFF,
+            conn: ConnState::Idle {
+                next_attempt: Instant::now() + Duration::from_secs(60),
+                in_backoff: false,
+            },
+            user_id: Some(777),
+            room_flags: 0,
+            active_game: Some(ActiveGame {
+                port: 3453,
+                description: desc,
+                locked: false,
+                in_progress: false,
+                game_id: 0,
+                player_metaserver_ids: Vec::new(),
+                player_teams: None,
+                score_sent: false,
+            }),
+            recording_stream: MetaserverRecordingStream::new(),
+            pending_proxy_dials: Vec::new(),
+            active_proxy_dials: Arc::new(AtomicUsize::new(0)),
+        };
+
+        host.update_game_id_from_list(&[make_entry(111, 888)]);
+        assert_eq!(
+            host.game_id(),
+            None,
+            "entry created by a different player_id must not bind"
+        );
+
+        host.update_game_id_from_list(&[
+            make_entry(111, 888),
+            make_entry(222, 0),
+            make_entry(333, 777),
+        ]);
+        assert_eq!(
+            host.game_id(),
+            Some(333),
+            "exact creating_player_id match must win over creator=0 fallback"
+        );
     }
 
     #[test]

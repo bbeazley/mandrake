@@ -2471,9 +2471,49 @@ fn game_score_bounds_clamp_team_count_and_ignore_padded_players() {
         "captain_index >= player_count must not match zero-padded trailing slots"
     );
 
-    let mut short_players = decoded;
+    let mut short_players = decoded.clone();
     short_players.player_count = 64;
     short_players.players.truncate(1);
     assert_eq!(short_players.team_result(2).unwrap().place, 0);
     assert!(short_players.team_result(0).is_none());
+
+    let mut repacked = decoded;
+    repacked.set_teams(vec![
+        TeamResult {
+            team: 0,
+            rank: 0,
+            eliminated: false,
+            captain: None,
+        },
+        TeamResult {
+            team: 2,
+            rank: 1,
+            eliminated: false,
+            captain: Some(101),
+        },
+    ]);
+    assert_eq!(
+        repacked.team_count, 1,
+        "set_teams must ignore trailing zero-padded team_index=0 slots past player_count"
+    );
+    assert!(repacked.team_result(0).is_none());
+    assert_eq!(repacked.team_result(2).unwrap().place, 0);
+
+    let inflated_count = GameScorePacket {
+        player_count: u16::MAX,
+        players: vec![GameScorePlayer {
+            team_index: 1,
+            finished: 1,
+            metaserver_id: 101,
+            ..GameScorePlayer::default()
+        }],
+        ..GameScorePacket::default()
+    };
+    let mut bounded_raw = Vec::new();
+    inflated_count.write(&mut bounded_raw);
+    assert_eq!(
+        bounded_raw.len(),
+        GameScorePacket::FIXED_HEADER_AND_TEAMS + GAME_SCORE_MIN_PLAYERS * GameScorePlayer::SIZE
+    );
+    assert!(encode_frame(kind::GAME_SCORE, &bounded_raw, None).is_ok());
 }

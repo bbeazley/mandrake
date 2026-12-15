@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use mandrake_common::FourCC;
 use mandrake_common::game_options::HOST_OBSERVER;
-use mandrake_common::{FourCC, NativeVfs};
 use mandrake_m3_in_m2::M3MapsetCatalog;
 use mandrake_net::endpoint::Host;
 use mandrake_net::game_description::{FLAG_PASSWORD, GameDescription};
@@ -155,7 +155,9 @@ impl Owner {
                     info!(
                         "lobby: the owner's description: \"{}\", map {:?}, type {}, time limit {}, \
                          at most {} players",
-                        String::from_utf8_lossy(&d.game_name),
+                        mandrake_rec::mac_roman::decode(mandrake_net::player_data::until_nul(
+                            &d.game_name
+                        )),
                         String::from_utf8_lossy(&d.parameters.mesh),
                         d.parameters.game_type,
                         d.parameters.time_limit,
@@ -249,7 +251,7 @@ pub(crate) fn check_description_with_name_and_m3(
     let names: Vec<String> = plugins
         .0
         .iter()
-        .map(|p| String::from_utf8_lossy(&p.name).into_owned())
+        .map(|p| mandrake_rec::mac_roman::decode(mandrake_net::player_data::until_nul(&p.name)))
         .collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let files = engine_tag_files(game_dir, &refs);
@@ -259,11 +261,14 @@ pub(crate) fn check_description_with_name_and_m3(
             files.missing_plugins
         ));
     }
-    let vfs = NativeVfs::new(".");
     let archives: Vec<Option<TagArchive>> = files
         .paths
         .iter()
-        .map(|p| TagArchive::open(&vfs, &p.to_string_lossy()).ok())
+        .map(|p| {
+            std::fs::File::open(p)
+                .ok()
+                .and_then(|f| TagArchive::from_reader(Box::new(f)).ok())
+        })
         .collect();
     let plugin_archives = &archives[archives.len() - plugins.0.len()..];
     let other: Vec<String> = plugins
@@ -532,5 +537,82 @@ mod tests {
             1,
             "nothing sent: Alpha keeps its own"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_description_decodes_mac_roman_plugin_names() {
+        use mandrake_net::game_description::{GameParameters, PARAMETERS_SIZE, Plugin, PluginList};
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "mandrake-owner-macroman-{}-{stamp}",
+            std::process::id()
+        ));
+        let downloads = base.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+
+        struct DownloadsReset(Option<std::path::PathBuf>);
+        impl Drop for DownloadsReset {
+            fn drop(&mut self) {
+                mandrake_tag::tag_files::set_downloads_dir(self.0.take());
+            }
+        }
+        let _reset = DownloadsReset(mandrake_tag::tag_files::downloads_dir());
+        mandrake_tag::tag_files::set_downloads_dir(Some(downloads.clone()));
+
+        let plugin_name = "Café Arena";
+        let mac_roman_name = mandrake_rec::mac_roman::encode(plugin_name);
+        assert_ne!(
+            mac_roman_name.as_slice(),
+            plugin_name.as_bytes(),
+            "test fixture must exercise non-ASCII MacRoman bytes"
+        );
+        let checksum: u32 = 0x55aa_1234;
+        let mut archive = vec![0u8; 128 + 64];
+        archive[0x00..0x02].copy_from_slice(&1i16.to_be_bytes());
+        archive[0x66..0x68].copy_from_slice(&1u16.to_be_bytes());
+        archive[0x68..0x6c].copy_from_slice(&checksum.to_be_bytes());
+        archive[0x70..0x74].copy_from_slice(&192u32.to_be_bytes());
+        archive[0x7c..0x80].copy_from_slice(b"mth2");
+        let entry = &mut archive[128..192];
+        entry[0x04..0x0e].copy_from_slice(b"Cafe Mesh\0");
+        entry[0x24..0x28].copy_from_slice(b"mesh");
+        entry[0x28..0x2c].copy_from_slice(b"cafe");
+        entry[0x2c..0x30].copy_from_slice(&192i32.to_be_bytes());
+        entry[0x3c..0x40].copy_from_slice(b"mth2");
+        let disk_name = OsString::from_vec(mac_roman_name.clone());
+        std::fs::write(downloads.join(disk_name), &archive).unwrap();
+
+        let mut params = GameParameters::read(&[0; PARAMETERS_SIZE]);
+        params.mesh = *b"cafe";
+        params.max_players = 4;
+        params.version = u32::from(mandrake_net::player_data::GAMEPLAY_VERSION);
+        params.plugin_count = 1;
+        let desc = GameDescription {
+            parameters: params,
+            plugins: PluginList(vec![Plugin {
+                checksum,
+                name: mac_roman_name,
+                url: Vec::new(),
+            }]),
+            foundation_checksum: 0,
+            field_230: 0,
+            flags: 0,
+            player_count: 1,
+            game_name: b"Match".to_vec(),
+            map_name: b"Cafe Mesh".to_vec(),
+        };
+
+        let map_name = check_description_with_name(&base, &desc).unwrap();
+        assert_eq!(map_name, b"Cafe Mesh");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

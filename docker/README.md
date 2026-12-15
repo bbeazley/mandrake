@@ -29,9 +29,11 @@ carries those tags itself.
 ```bash
 MYTH2_DATA=/path/to/myth2-demo/Myth II Demo
 MYTH2_PLUGINS=/path/to/myth2-demo/Myth II Demo/plugins
-M2_SITE_DATA=1                # serve the demo's tags and plugins to browsers
+M2_SITE_DATA=1                # serve the demo's tags and plugins to browsers (also enables /plugins/<checksum>)
+# M2_ALLOW_PLUGIN_DOWNLOADS=1 # enable /plugins/<checksum> for active lobby plugins without M2_SITE_DATA=1
 M2_WEB_BIND=127.0.0.1         # the TLS front runs on this host; 0.0.0.0 to reach it from the LAN
 M2_WEB_PORT=8080              # the page's port on the host
+# M2_TRUSTED_PROXIES=loopback,172.16.0.0/12 # trusted reverse-proxy IPs/CIDRs for X-Forwarded-* headers
 # Optional on-demand multi-room hosting (share https://<host>/join/<room>;
 # bare /myth2-ws from the homepage defaults to the "lobby" room; 3460..=3467 avoids TFL on 3454):
 # M2_ROOMS_ENABLED=1
@@ -84,8 +86,12 @@ pass WebSockets through. Then
 `https://<hostname>/` plays, and the main menu's Multiplayer joins this container's game over
 `wss://<hostname>/myth2-ws`.
 
-Native clients (ours, and the original engine's) join on 3453/tcp, the only port to forward on the router; they must
-run on the demo's data too.
+Native clients (ours, and the original engine's) join on `3453/tcp` in single-room mode (or on the
+assigned room port in `3460-3467/tcp` when `M2_ROOMS_ENABLED=1`, published by `docker/compose.yaml`);
+forward the corresponding TCP port(s) on the router, and ensure native clients run on the demo's
+data too. When `M2_PUBLIC_HOST` is a non-loopback hostname, the generated server config rewrites
+`download_url` to `https://<M2_PUBLIC_HOST>/plugins/` so native clients download active custom
+plugins over HTTPS instead of port 8080.
 
 ## 6. Update or stop
 
@@ -173,6 +179,8 @@ Create an env file (for example `docker/.env.m3-demo`):
 COMPOSE_PROJECT_NAME=myth2-m3-demo
 M2_PORT=3455
 M2_TFL_PORT=3456
+M2_ROOMS_PORT_START=3470
+M2_ROOMS_PORT_END=3477
 M2_WEB_BIND=127.0.0.1
 M2_WEB_PORT=8083
 MYTH2_DATA=/path/to/m3-demo-data/myth2

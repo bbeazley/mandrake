@@ -3,11 +3,12 @@ use std::path::PathBuf;
 
 use anyhow::{anyhow, bail};
 use mandrake_server::proxy::{
-    self, ProxyConfig, validate_loopback_control_url, validate_public_authority,
+    self, ProxyConfig, parse_trusted_proxies_csv, validate_loopback_control_url,
+    validate_public_authority,
 };
 use tracing::info;
 
-const USAGE: &str = "usage: mandrake-ws-proxy CONFIG.toml [--listen ADDR] [--rooms-control-url URL] [--public-host HOST]";
+const USAGE: &str = "usage: mandrake-ws-proxy CONFIG.toml [--listen ADDR] [--rooms-control-url URL] [--public-host HOST] [--trusted-proxies LIST]";
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -21,6 +22,7 @@ fn main() -> anyhow::Result<()> {
     let mut listen: Option<String> = None;
     let mut rooms_control_url: Option<String> = None;
     let mut public_host: Option<String> = None;
+    let mut trusted_proxies: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -33,6 +35,12 @@ fn main() -> anyhow::Result<()> {
             }
             "--public-host" => {
                 public_host = Some(args.next().ok_or_else(|| anyhow!("--public-host HOST"))?)
+            }
+            "--trusted-proxies" => {
+                trusted_proxies = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow!("--trusted-proxies LIST"))?,
+                )
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -57,6 +65,12 @@ fn main() -> anyhow::Result<()> {
         .filter(|s| !s.trim().is_empty())
     {
         config.public_host = Some(validate_public_authority(&host)?);
+    }
+    if let Some(raw_proxies) = trusted_proxies
+        .or_else(|| std::env::var("M2_TRUSTED_PROXIES").ok())
+        .filter(|s| !s.trim().is_empty())
+    {
+        config.trusted_proxies = parse_trusted_proxies_csv(&raw_proxies)?;
     }
     let listener =
         TcpListener::bind(&config.listen).map_err(|e| anyhow!("listen {}: {e}", config.listen))?;

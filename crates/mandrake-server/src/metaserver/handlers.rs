@@ -576,12 +576,15 @@ fn handle_room_authenticated_packet(
             }
             true
         }
-        MetaserverPacket::StartGame { .. } => {
+        MetaserverPacket::StartGame {
+            time_limit_secs, ..
+        } => {
             let broadcast = {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.rooms.get_mut(&conn.room_id).and_then(|room| {
                     let entry =
                         find_host_game_mut(room, 0, conn.user_id, conn.conn_id).map(|game| {
+                            game.time_limit_secs = time_limit_secs.max(0);
                             if game.started_at.is_none() {
                                 game.started_at = Some(Instant::now());
                             }
@@ -1014,7 +1017,7 @@ fn handle_game_data(
 
         let time_limit_secs = MetaserverGameBlob::read(&game_data)
             .ok()
-            .map_or(0, |b| b.parameters.time_limit / TICKS_PER_SECOND);
+            .map_or(0, |b| b.parameters.time_limit.max(0) / TICKS_PER_SECOND);
 
         let Some(room) = st.rooms.get_mut(&conn.room_id) else {
             return;

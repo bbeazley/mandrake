@@ -21,7 +21,12 @@ const {
   compute_report_signature, detect_recording_game,
 } = await import(codeUrl('./pkg/mandrake_web.js'));
 const { M2WebAudio } = await import(codeUrl('./js/mandrake-web-audio.js'));
-const { installNet } = await import(codeUrl('./js/mandrake-net-ws.js'));
+const {
+  ROOM_CODE_RE: ROOM_RE,
+  installNet,
+  sanitizeExtraArgs,
+  sanitizeMetaserverParam,
+} = await import(codeUrl('./js/mandrake-net-ws.js'));
 
 const DIRS = ['tags', 'plugins', 'recordings', 'preferences', 'm3_maps'];
 const OS_JUNK_FILES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
@@ -35,20 +40,26 @@ const film = params.get('film') ?? 'salvation_vic_new';
 const play = params.get('play');
 const mesh = params.get('mesh');
 let menu = params.has('menu');
-const metaserver = params.has('metaserver')
-  ? (params.get('metaserver').trim() || '/metaserver-ws')
-  : null;
-const ROOM_RE = /^[a-zA-Z0-9_-]{3,24}$/;
+const metaserverCheck = sanitizeMetaserverParam(
+  params.has('metaserver') ? params.get('metaserver') : null,
+);
+const metaserver = metaserverCheck.value;
 const ROOM_WORDS = [
   'dwarf', 'thrall', 'wight', 'ghol', 'fetch', 'warlock', 'trow', 'maul',
   'berserk', 'heron', 'shade', 'mortar', 'gimble', 'willow', 'madrigal',
   'alric', 'firbolg', 'brethren', 'soulless', 'myrmidon',
 ];
-const rawRoom = params.get('room');
+const rawRoom = tfl ? null : params.get('room');
 let room = rawRoom !== null && ROOM_RE.test(rawRoom)
   ? rawRoom.toLowerCase()
   : null;
-const extra = (params.get('args') ?? '').split(' ').filter(Boolean);
+const extraCheck = sanitizeExtraArgs(
+  (params.get('args') ?? '').split(' ').filter(Boolean),
+  location,
+  tfl,
+);
+const extra = extraCheck.words;
+const urlPolicyError = metaserverCheck.error || extraCheck.error;
 const devGame = params.has('dev-game');
 const SERVED = tfl
   ? { list: '/game/tfl/list', url: '/game/tfl/', opfs: 'served-tfl', ownOpfs: 'game-tfl', vfs: '/tfl/' }
@@ -735,7 +746,12 @@ function showGames(choices, tflServed) {
       readChoices(choices);
       saveChoices(choices);
       const q = new URLSearchParams(location.search);
-      if (r.value === 'tfl') q.set('game', 'tfl'); else q.delete('game');
+      if (r.value === 'tfl') {
+        q.set('game', 'tfl');
+        q.delete('room');
+      } else {
+        q.delete('game');
+      }
       const s = q.toString();
       location.replace(location.pathname + (s ? '?' + s : ''));
     };
@@ -860,7 +876,9 @@ try {
     !autoplay && !tfl ? fetchRoomsEnabled() : Promise.resolve(false),
   ]);
   const m3MapsServed = !tfl && Array.isArray(list) && list.some((e) => e.path.startsWith('m3_maps/'));
-  if (rawRoom !== null && !room) {
+  if (urlPolicyError) {
+    showError(new Error(urlPolicyError));
+  } else if (rawRoom !== null && !room) {
     showError(new Error('Invalid room code in URL (expected 3..24 letters, digits, _ or -).'));
   } else if (room) {
     $('room-note').hidden = false;
@@ -887,7 +905,7 @@ try {
     location.reload();
   };
 
-  if (autoplay) {
+  if (autoplay && !urlPolicyError) {
     if (list && !play && !mesh && !params.has('film')) menu = true;
     if (devGame) status('dev game');
     if (!source) throw new Error('no game data: open the page without ?autoplay to choose a folder');
