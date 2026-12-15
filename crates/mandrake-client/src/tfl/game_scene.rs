@@ -1734,6 +1734,43 @@ impl GameScene for TflApp {
     }
 }
 
+impl TflApp {
+    pub(super) fn confined_cursor_on_leave(&self, is_fullscreen: bool) -> Option<(f64, f64)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.sprite_gen.is_some() {
+            return None;
+        }
+        if !is_fullscreen
+            || !self.controls.options.confine_cursor
+            || !self.focused
+            || self.dev_console.is_open()
+            || !self.game.as_ref().is_some_and(|g| !g.modal())
+        {
+            return None;
+        }
+        let (mx, my) = self.mouse?;
+        crate::app::input::confined_cursor_target((mx as f32, my as f32), self.size)
+    }
+
+    fn keep_cursor_in_window(&mut self) -> bool {
+        let Some(window) = self.window.clone() else {
+            return false;
+        };
+        let is_fullscreen = crate::app::shell::is_window_fullscreen(&window);
+        let Some((x, y)) = self.confined_cursor_on_leave(is_fullscreen) else {
+            return false;
+        };
+        if window
+            .set_cursor_position(winit::dpi::PhysicalPosition::new(x, y))
+            .is_err()
+        {
+            return false;
+        }
+        self.mouse = Some((x.floor() as i32, y.floor() as i32));
+        true
+    }
+}
+
 impl FrameScene for TflApp {
     fn title(&self) -> String {
         self.window_title()
@@ -1767,8 +1804,23 @@ impl FrameScene for TflApp {
                     }
                 }
             }
-            WindowEvent::CursorLeft { .. } => self.mouse = None,
-            WindowEvent::Focused(false) => self.mouse = None,
+            WindowEvent::CursorLeft { .. } => {
+                if self.keep_cursor_in_window() {
+                    return;
+                }
+                self.mouse = None;
+                if let Some(theater) = self.game.as_mut().and_then(|g| g.replay_theater.as_mut()) {
+                    theater.state.hovered_tick = None;
+                    theater.state.cursor_pos = None;
+                }
+            }
+            WindowEvent::Focused(true) => {
+                self.focused = true;
+            }
+            WindowEvent::Focused(false) => {
+                self.focused = false;
+                self.mouse = None;
+            }
             _ => {}
         }
         #[cfg(not(target_arch = "wasm32"))]

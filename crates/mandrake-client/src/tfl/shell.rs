@@ -240,15 +240,17 @@ impl Menus {
             tracing::warn!("settings: TFL net profile was not loaded: {err}");
             crate::settings::net_defaults()
         });
+        let initial_game_name = crate::metaserver::default_metaserver_game_name(&net_settings);
         let mut dialogs = TflDialogs::with_shared_archive(std::sync::Arc::clone(&archive));
         dialogs.set_metaserver_settings(Some(metaserver_settings.clone()));
         dialogs.set_metaserver_host_port(net_settings.port);
+        dialogs.set_metaserver_game_name(initial_game_name.clone());
         let wire_mode = if args.tfl_15_wire {
             mandrake_net::tfl::TflWireMode::Stock15
         } else {
             mandrake_net::tfl::TflWireMode::Mandrake
         };
-        let net = crate::tfl_net::menu::TflMenuNet::new_with_options(
+        let mut net = crate::tfl_net::menu::TflMenuNet::new_with_options(
             std::sync::Arc::clone(&archive),
             true,
             net_profile_path,
@@ -256,6 +258,7 @@ impl Menus {
             wire_mode,
             cli_metaserver_host.clone(),
         );
+        net.set_host_defaults(net_settings.port, initial_game_name);
         Ok(Self {
             session,
             progress,
@@ -515,6 +518,8 @@ impl Menus {
             return Some(launch);
         }
         self.dialogs.set_metaserver_host_port(self.net.host_port());
+        self.dialogs
+            .set_metaserver_game_name(self.net.host_game_name().clone());
         let now_ms = self.now_ms();
         self.sound.update(now_ms);
         let input = MenuInput {
@@ -616,6 +621,7 @@ pub(crate) struct TflApp {
     pub(super) cursor: Option<SoftwareCursor>,
     pub(super) system_arrow: bool,
     pub(super) window: Option<std::sync::Arc<winit::window::Window>>,
+    pub(super) focused: bool,
     pub(super) mouse: Option<(i32, i32)>,
     pub(super) ui: Option<UiScale>,
     pub(super) game: Option<GameView>,
@@ -764,6 +770,7 @@ impl TflApp {
             audio: setup.audio,
             system_arrow,
             window: None,
+            focused: true,
             cursor: cursor.map(SoftwareCursor::new),
             mouse: None,
             ui: None,
@@ -2327,5 +2334,303 @@ mod startup_tests {
                 .count(),
             1
         );
+    }
+
+    fn synthetic_tfl_gor_bytes(
+        name: &str,
+        checksum: u32,
+        tags: &[(&[u8; 4], &[u8; 4], &[u8])],
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; mandrake_tag::tfl::GorHeader::DATA_START as usize];
+        let mut dir = Vec::new();
+        for (group, id, data) in tags {
+            let mut e = [0u8; mandrake_tag::tfl::GorTagHeader::SIZE];
+            e[..4].copy_from_slice(&id[..]);
+            e[0x20..0x24].copy_from_slice(&group[..]);
+            e[0x24..0x28].copy_from_slice(&id[..]);
+            e[0x2a..0x2c].copy_from_slice(&1u16.to_be_bytes());
+            e[0x30..0x34].copy_from_slice(&(out.len() as u32).to_be_bytes());
+            e[0x34..0x38].copy_from_slice(&(data.len() as u32).to_be_bytes());
+            e[0x3c..0x40].copy_from_slice(b"myth");
+            out.extend_from_slice(data);
+            dir.extend_from_slice(&e);
+        }
+        let dir_off = out.len() as u32;
+        out[0..2].copy_from_slice(&1u16.to_be_bytes());
+        out[2..4].copy_from_slice(&1u16.to_be_bytes());
+        let name_bytes = name.as_bytes();
+        let copy_len = name_bytes.len().min(31);
+        out[4..4 + copy_len].copy_from_slice(&name_bytes[..copy_len]);
+        out[0x24..0x28].copy_from_slice(&checksum.to_be_bytes());
+        out[0x28..0x2c].copy_from_slice(&dir_off.to_be_bytes());
+        out[0x2c..0x2e].copy_from_slice(&(tags.len() as u16).to_be_bytes());
+        out[0x2e..0x30]
+            .copy_from_slice(&(mandrake_tag::tfl::GorTagHeader::SIZE as u16).to_be_bytes());
+        out.extend_from_slice(&dir);
+        out
+    }
+
+    fn synthetic_tfl_map(archive: mandrake_tag::TagArchive) -> TflMap {
+        let tfl_mesh = mandrake_tag::tfl::TflMesh {
+            landscape_tag: FourCC(*b"00tm"),
+            media_tag: None,
+            submesh_w: 4,
+            submesh_h: 4,
+            cell_width: 64,
+            cell_height: 64,
+            cells: Vec::new(),
+            palettes: Vec::new(),
+            markers: Vec::new(),
+            ambient_sound_tag: None,
+            map_action_count: 0,
+            string_list_tag: None,
+            postgame_tag: None,
+            pregame_tag: None,
+            overhead_tag: None,
+            next_mesh_tag: None,
+        };
+        let mesh = mandrake_tag::MeshTag {
+            mesh_id: FourCC(*b"00tm"),
+            landscape_tag: FourCC(*b"00tm"),
+            media_tag: FourCC(*b"00tm"),
+            submesh_w: 4,
+            submesh_h: 4,
+            cell_width: 64,
+            cell_height: 64,
+            total_cells: 0,
+            mesh_offset: 0,
+            mesh_size: 0,
+            cells: Vec::new(),
+            palette_count: 0,
+            palette_offset: 0,
+            marker_count: 0,
+            marker_offset: 0,
+            palettes: Vec::new(),
+            markers: Vec::new(),
+            string_list_tag: None,
+            overhead_tag: None,
+            pregame_story_tag: None,
+            postgame_tag: None,
+            next_mesh_id: None,
+            landscape_shading: Default::default(),
+            reverb: None,
+        };
+        TflMap {
+            tfl_mesh,
+            mesh,
+            mesh_name: "Test TFL Map".to_owned(),
+            texture: None,
+            archive,
+            film: None,
+            film_bytes: None,
+            active_plugin: None,
+        }
+    }
+
+    #[test]
+    fn tfl_plugins_reports_mounted_external_gor_and_addon_checksums() {
+        use crate::dev_console::{DevConsoleHost, PluginInfo};
+
+        let vfs = mandrake_common::MemoryVfs::new();
+        vfs.insert(
+            "tfl/tags/ARTSOUND.GOR",
+            synthetic_tfl_gor_bytes("artsound.gor", 0x1111_0001, &[(b"soun", b"0801", b"pcm")]),
+        );
+        vfs.insert(
+            "tfl/tags/TAGS.GOR",
+            synthetic_tfl_gor_bytes("tags.gor", 0x1111_0002, &[(b"mesh", b"00tm", b"cells")]),
+        );
+        vfs.insert(
+            "tfl/tags/PRIVATE.GOR",
+            synthetic_tfl_gor_bytes("private.gor", 0x1111_0003, &[(b"stli", b"inmn", b"ok\0")]),
+        );
+        vfs.insert(
+            "tfl/tags/plugins/bagrada_tfl.gor",
+            synthetic_tfl_gor_bytes(
+                "Bagrada TFL",
+                0x89ab_cdef,
+                &[(b"mesh", b"00tm", b"plugin cells")],
+            ),
+        );
+
+        let addon_header = mandrake_tag::SBMonoHeader {
+            r#type: mandrake_tag::tag_files::TYPE_ADDON,
+            version: 1,
+            name: mandrake_tag::encode_c_string("TFL HD Sprites"),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 0,
+            checksum: 0x4242_1337u32.to_be_bytes(),
+            flags: 0,
+            size: mandrake_tag::SBMonoHeader::SIZE as u32,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: mandrake_tag::SBMonoHeader::SIG_MTH2,
+        };
+        let addon_bytes = mandrake_tag::write_monolith(&addon_header, &[], &[]).unwrap();
+        vfs.insert("tfl/plugins/tfl_hd_pack", addon_bytes);
+
+        let stock_archive = mandrake_tag::tag_files::open_tfl_tags_with_plugin_in_vfs(
+            &vfs,
+            std::path::Path::new("tfl"),
+            None,
+        )
+        .unwrap();
+        let plugin_archive = mandrake_tag::tag_files::open_tfl_tags_with_plugin_in_vfs(
+            &vfs,
+            std::path::Path::new("tfl"),
+            Some(std::path::Path::new("tfl/tags/plugins/bagrada_tfl.gor")),
+        )
+        .unwrap();
+        let addon_archive =
+            mandrake_tag::TagArchive::open(&vfs, "tfl/plugins/tfl_hd_pack").unwrap();
+
+        let args = Args::parse_from([
+            "mandrake",
+            "--game",
+            "tfl",
+            "--mesh",
+            "00tm",
+            "--tfl-data",
+            "/nonexistent",
+            "--plugin",
+            "MissingCliPlugin",
+        ]);
+        let setup_for = |a: &Args| SceneSetup {
+            audio: None,
+            view: ViewSettings::of(a),
+            menu_filter: InterfaceFilter::Nearest,
+            cutscene_filter: InterfaceFilter::Nearest,
+        };
+
+        let stock_app = TflApp::new(
+            &args,
+            setup_for(&args),
+            synthetic_tfl_map(stock_archive),
+            None,
+            Controls::default(),
+        )
+        .unwrap();
+        assert!(stock_app.plugins().is_empty());
+
+        let mounted_archive = plugin_archive.with_overrides(vec![addon_archive]);
+        let plugin_app = TflApp::new(
+            &args,
+            setup_for(&args),
+            synthetic_tfl_map(mounted_archive),
+            None,
+            Controls::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            plugin_app.plugins(),
+            vec![
+                PluginInfo {
+                    name: "Bagrada TFL".to_owned(),
+                    checksum: 0x89ab_cdef,
+                },
+                PluginInfo {
+                    name: "TFL HD Sprites".to_owned(),
+                    checksum: 0x4242_1337,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn tfl_confined_cursor_on_leave_gates_fullscreen_focus_console_and_menus() {
+        use crate::app::game_scene::FrameScene;
+
+        let args = Args::parse_from([
+            "mandrake",
+            "--game",
+            "tfl",
+            "--mesh",
+            "00tm",
+            "--tfl-data",
+            "/nonexistent",
+        ]);
+        let setup = SceneSetup {
+            audio: None,
+            view: ViewSettings::of(&args),
+            menu_filter: InterfaceFilter::Nearest,
+            cutscene_filter: InterfaceFilter::Nearest,
+        };
+        let mut controls = Controls::default();
+        controls.options.confine_cursor = true;
+        let mut app = TflApp::new(
+            &args,
+            setup,
+            synthetic_tfl_map(mandrake_tag::TagArchive::from_tfl_tags("test", Vec::new())),
+            None,
+            controls,
+        )
+        .unwrap();
+        app.size = (1920, 1080);
+        app.mouse = Some((1918, 240));
+
+        assert_eq!(app.confined_cursor_on_leave(true), Some((1919.0, 240.0)));
+        assert_eq!(app.confined_cursor_on_leave(false), None);
+
+        app.controls.options.confine_cursor = false;
+        assert_eq!(app.confined_cursor_on_leave(true), None);
+        app.controls.options.confine_cursor = true;
+
+        app.window_event(&WindowEvent::Focused(false), (1920, 1080));
+        app.mouse = Some((1918, 240));
+        assert_eq!(app.confined_cursor_on_leave(true), None);
+        app.window_event(&WindowEvent::Focused(true), (1920, 1080));
+        assert_eq!(app.confined_cursor_on_leave(true), Some((1919.0, 240.0)));
+
+        app.dev_console.open();
+        assert_eq!(app.confined_cursor_on_leave(true), None);
+        app.dev_console.close();
+
+        let saved_game = app.game.take();
+        assert_eq!(app.confined_cursor_on_leave(true), None);
+        app.game = saved_game;
+        assert_eq!(app.confined_cursor_on_leave(true), Some((1919.0, 240.0)));
+    }
+
+    #[test]
+    fn tfl_net_menu_tracks_metaserver_game_name_on_player_save() {
+        use mandrake_session::net::NetSettings;
+        use mandrake_session::{Request, Text};
+
+        assert_eq!(
+            crate::metaserver::default_metaserver_game_name(&NetSettings::default()),
+            Text::default()
+        );
+
+        let archive =
+            std::sync::Arc::new(mandrake_tag::TagArchive::from_tfl_tags("test", Vec::new()));
+        let mut net = crate::tfl_net::menu::TflMenuNet::new_with_options(
+            archive,
+            true,
+            None,
+            None,
+            mandrake_net::tfl::TflWireMode::Mandrake,
+            None,
+        );
+        let mut initial = NetSettings {
+            port: 3453,
+            ..NetSettings::default()
+        };
+        initial.set_name(&Text(b"Alric".to_vec()));
+        net.set_host_defaults(
+            initial.port,
+            crate::metaserver::default_metaserver_game_name(&initial),
+        );
+        assert_eq!(net.host_port(), 3453);
+        assert_eq!(net.host_game_name(), &Text(b"Alric's Game".to_vec()));
+
+        let mut updated = NetSettings {
+            port: 3459,
+            ..NetSettings::default()
+        };
+        updated.set_name(&Text(b"Rabican".to_vec()));
+        let _ = net.perform(Request::SaveNetPlayer(updated), None, true);
+        assert_eq!(net.host_port(), 3459);
+        assert_eq!(net.host_game_name(), &Text(b"Rabican's Game".to_vec()));
     }
 }

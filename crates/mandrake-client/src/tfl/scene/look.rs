@@ -401,8 +401,12 @@ impl TflLook {
             std::sync::Arc::clone(&crate::lighting::projectiles::DEFAULT_PROJECTILE_LIGHTING_CONFIG)
         };
         let point_shadows = tfl_point_shadows_enabled(args, extras, headless);
+        let mut effective_view = view.clone();
+        if headless {
+            effective_view.async_streaming = false;
+        }
         Self {
-            view: view.clone(),
+            view: effective_view,
             fog,
             lighting,
             projectile_lighting,

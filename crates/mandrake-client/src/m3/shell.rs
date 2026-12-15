@@ -50,6 +50,7 @@ pub(super) struct M3ShellApp {
     pub(super) pending_snapshot: bool,
     pub(super) pending_saves: Vec<crate::m3_menu::M3SaveRequest>,
     pub(super) window: Option<std::sync::Arc<winit::window::Window>>,
+    pub(super) focused: bool,
     pub(super) os_cursor_hidden: bool,
     pub(super) saved_ao_config: Option<mandrake_render::GtaoConfig>,
     pub(super) saved_sound_config: Option<(bool, crate::args::ReverbMode)>,
@@ -94,6 +95,7 @@ impl M3ShellApp {
             pending_snapshot: false,
             pending_saves: Vec::new(),
             window: None,
+            focused: true,
             os_cursor_hidden: false,
             saved_ao_config: None,
             saved_sound_config: None,
@@ -117,6 +119,7 @@ impl M3ShellApp {
 
     fn apply_saved_console_state(&self, app: &mut M3WindowApp) {
         app.window = self.window.clone();
+        app.focused = self.focused;
         if let Some(ao) = self.saved_ao_config {
             app.ao_config = ao;
         }
@@ -685,31 +688,68 @@ impl FrameScene for M3ShellApp {
 
     fn window_event(&mut self, event: &WindowEvent, size: (u32, u32)) {
         self.size = size;
-        let show_os_cursor = self.dev_console_open();
-        match event {
-            WindowEvent::CursorEntered { .. } => {
-                self.set_os_cursor_visible(show_os_cursor);
+        if let WindowEvent::Focused(focused) = event {
+            self.focused = *focused;
+            if let M3Mode::Game(app) | M3Mode::NetGame(app) | M3Mode::Restoring { app, .. } =
+                &mut self.mode
+            {
+                app.focused = *focused;
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                self.set_os_cursor_visible(show_os_cursor);
-                self.menus
-                    .record_cursor(position.x.floor() as i32, position.y.floor() as i32);
-            }
-            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => {
-                self.set_os_cursor_visible(true);
-                self.menus.clear_cursor();
-            }
-            _ => {}
         }
         if matches!(self.mode, M3Mode::Menu | M3Mode::Restoring { .. }) || self.menus.has_overlay()
         {
+            match event {
+                WindowEvent::CursorEntered { .. } => {
+                    self.set_os_cursor_visible(false);
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.set_os_cursor_visible(false);
+                    self.menus
+                        .record_cursor(position.x.floor() as i32, position.y.floor() as i32);
+                }
+                WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => {
+                    self.set_os_cursor_visible(true);
+                    self.menus.clear_cursor();
+                }
+                _ => {}
+            }
             self.menus.on_window_event(event);
             return;
         }
         if let M3Mode::Game(app) | M3Mode::NetGame(app) = &mut self.mode {
+            app.suppress_hud_cursor = false;
             app.window_event(event, size);
+            let confined_mouse = app.mouse;
             self.apply_pending_overlay();
-            self.set_os_cursor_visible(self.dev_console_open());
+            let show_os_cursor = self.dev_console_open();
+            match event {
+                WindowEvent::CursorEntered { .. } => {
+                    self.set_os_cursor_visible(show_os_cursor);
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.set_os_cursor_visible(show_os_cursor);
+                    self.menus
+                        .record_cursor(position.x.floor() as i32, position.y.floor() as i32);
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    if let Some((x, y)) = confined_mouse {
+                        self.set_os_cursor_visible(show_os_cursor);
+                        self.menus.record_cursor(x.floor() as i32, y.floor() as i32);
+                    } else {
+                        self.set_os_cursor_visible(true);
+                        self.menus.clear_cursor();
+                    }
+                }
+                WindowEvent::Focused(false) => {
+                    self.set_os_cursor_visible(true);
+                    self.menus.clear_cursor();
+                }
+                _ => {
+                    if confined_mouse.is_some() {
+                        self.set_os_cursor_visible(show_os_cursor);
+                    }
+                }
+            }
         }
     }
 

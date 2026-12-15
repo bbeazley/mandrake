@@ -196,6 +196,9 @@ impl Myth2Scene {
                 self.last_net_settings = Some(settings.clone());
                 if let Some(menu) = self.menu.as_mut() {
                     menu.set_metaserver_host_port(settings.port);
+                    menu.set_metaserver_game_name(crate::metaserver::default_metaserver_game_name(
+                        &settings,
+                    ));
                 }
                 let game_dir = self.menu.as_ref().map(|m| m.game_dir());
                 if let Err(e) = crate::settings::save_user_net_settings(&settings, game_dir) {
@@ -751,6 +754,9 @@ impl Myth2Scene {
                 settings.address = Text(crate::web::site_address().into_bytes());
             }
             menu.set_metaserver_host_port(settings.port);
+            menu.set_metaserver_game_name(crate::metaserver::default_metaserver_game_name(
+                &settings,
+            ));
             self.last_net_settings = Some(settings.clone());
             self.foundation_checksum = crate::metaserver::compute_foundation_checksum(
                 &game_dir,
@@ -987,6 +993,12 @@ impl Myth2Scene {
             crate::settings::load_user_net_settings(Some(&game_dir))
                 .unwrap_or_else(|_| crate::settings::net_defaults())
         });
+        if let Some(menu) = self.menu.as_mut() {
+            menu.set_metaserver_host_port(settings.port);
+            menu.set_metaserver_game_name(crate::metaserver::default_metaserver_game_name(
+                &settings,
+            ));
+        }
         let available = Networking {
             settings,
             plugins: installed_plugins(&game_dir),

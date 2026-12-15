@@ -93,6 +93,8 @@ pub(crate) trait WindowFrontEnd: FrontEnd + DrawInterface {
 
     fn set_metaserver_host_port(&mut self, _port: u16) {}
 
+    fn set_metaserver_game_name(&mut self, _name: mandrake_session::Text) {}
+
     fn reload_metaserver_tags(
         &mut self,
         _game_dir: &Path,
@@ -263,6 +265,10 @@ impl WindowFrontEnd for DialogsWindow {
 
     fn set_metaserver_host_port(&mut self, port: u16) {
         self.dialogs.set_metaserver_host_port(port);
+    }
+
+    fn set_metaserver_game_name(&mut self, name: mandrake_session::Text) {
+        self.dialogs.set_metaserver_game_name(name);
     }
 
     fn reload_metaserver_tags(
@@ -772,6 +778,16 @@ impl Menu {
             menu.session.set_metaserver_config(ms_config);
             menu.front_end
                 .set_metaserver_settings(menu.session.metaserver_settings().cloned());
+            let initial_net =
+                settings::load_user_net_settings_with_persist(Some(&menu.game_dir), persist)
+                    .unwrap_or_else(|err| {
+                        warn!("settings: net profile was not loaded: {err}");
+                        settings::net_defaults()
+                    });
+            menu.set_metaserver_host_port(initial_net.port);
+            menu.set_metaserver_game_name(crate::metaserver::default_metaserver_game_name(
+                &initial_net,
+            ));
         }
         menu.after_session();
         if let (true, Some(save)) = (args.session, &args.replay)
@@ -967,6 +983,10 @@ impl Menu {
 
     pub(super) fn set_metaserver_host_port(&mut self, port: u16) {
         self.front_end.set_metaserver_host_port(port);
+    }
+
+    pub(super) fn set_metaserver_game_name(&mut self, name: mandrake_session::Text) {
+        self.front_end.set_metaserver_game_name(name);
     }
 
     pub(super) fn metaserver_event(
@@ -1898,6 +1918,8 @@ pub(crate) mod tests {
         events: Vec<UiEvent>,
         answers: Vec<Action>,
         calls: Vec<FrontEndCall>,
+        metaserver_host_port: Option<u16>,
+        metaserver_game_name: Option<mandrake_session::Text>,
     }
     struct Fake(Rc<RefCell<Seen>>);
     impl FrontEnd for Fake {
@@ -1927,7 +1949,15 @@ pub(crate) mod tests {
             self.0.borrow_mut().calls.push(FrontEndCall::Draw);
         }
     }
-    impl WindowFrontEnd for Fake {}
+    impl WindowFrontEnd for Fake {
+        fn set_metaserver_host_port(&mut self, port: u16) {
+            self.0.borrow_mut().metaserver_host_port = Some(port);
+        }
+
+        fn set_metaserver_game_name(&mut self, name: mandrake_session::Text) {
+            self.0.borrow_mut().metaserver_game_name = Some(name);
+        }
+    }
 
     fn menu() -> (Menu, Rc<RefCell<Seen>>) {
         let seen = Rc::new(RefCell::new(Seen::default()));
@@ -3008,5 +3038,43 @@ pub(crate) mod tests {
             .position(|r| matches!(r, MetaserverRequest::SyncGameRemove))
             .expect("scripted SyncGameRemove queued");
         assert!(score_pos < remove_pos);
+    }
+
+    #[test]
+    fn myth2_menu_seeds_and_updates_metaserver_game_name_from_net_settings() {
+        use mandrake_session::net::NetSettings;
+
+        let (mut m, seen) = menu();
+        let unset = NetSettings::default();
+        m.set_metaserver_host_port(unset.port);
+        m.set_metaserver_game_name(crate::metaserver::default_metaserver_game_name(&unset));
+        assert_eq!(
+            seen.borrow().metaserver_host_port,
+            Some(mandrake_session::net::DEFAULT_PORT)
+        );
+        assert_eq!(
+            seen.borrow().metaserver_game_name,
+            Some(mandrake_session::Text::default())
+        );
+
+        let mut player = NetSettings {
+            port: 3461,
+            ..NetSettings::default()
+        };
+        player.set_name(&mandrake_session::Text(b"Connacht".to_vec()));
+        m.set_metaserver_host_port(player.port);
+        m.set_metaserver_game_name(crate::metaserver::default_metaserver_game_name(&player));
+        assert_eq!(seen.borrow().metaserver_host_port, Some(3461));
+        assert_eq!(
+            seen.borrow().metaserver_game_name,
+            Some(mandrake_session::Text(b"Connacht's Game".to_vec()))
+        );
+
+        let mut long_player = NetSettings::default();
+        long_player.set_name(&mandrake_session::Text(
+            b"CommanderOfTheWesternLegion1234".to_vec(),
+        ));
+        let truncated = crate::metaserver::default_metaserver_game_name(&long_player);
+        assert_eq!(truncated.0.len(), 31);
     }
 }

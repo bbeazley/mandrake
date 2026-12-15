@@ -48,6 +48,17 @@ impl WebOrigin {
     }
 }
 
+pub fn default_metaserver_game_name(net: &mandrake_session::net::NetSettings) -> Text {
+    let name = net.name_text().to_plain_utf8();
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Text::default();
+    }
+    let mut bytes = mandrake_common::mac_roman::encode(&format!("{trimmed}'s Game"));
+    bytes.truncate(31);
+    Text(bytes)
+}
+
 pub fn web_direct_server(metaserver_host: Option<&str>, site_address: &str) -> Option<Text> {
     if metaserver_host.is_some_and(|h| !h.trim().is_empty()) {
         return None;

@@ -445,7 +445,7 @@ impl TflScene {
             caches: TflSceneCaches::default(),
             scratch: TflPrepareScratch::default(),
             streamer: crate::asset_stream::AssetStreamer::new(
-                true,
+                false,
                 crate::args::DEFAULT_STREAM_BUDGET_MB,
             ),
             pending_detail: None,
@@ -505,7 +505,10 @@ impl TflScene {
     }
 
     pub(crate) fn enqueue_deferred_detail(&mut self, device: &wgpu::Device, map: &TflMap) {
-        if self.look.detail.is_some() || !self.look.view.detail_textures {
+        if self.look.detail.is_some()
+            || !self.look.view.detail_textures
+            || !self.look.view.async_streaming
+        {
             return;
         }
         let packs = std::mem::take(&mut self.look.deferred_detail_packs);

@@ -89,6 +89,7 @@ pub(crate) struct TflMenuNet {
     bridge_base: Option<String>,
     waker: Option<mandrake_net::transport::Waker>,
     host_port: u16,
+    host_game_name: mandrake_session::Text,
     clock: Instant,
     held: HeldEndpoint<TflNetWindow>,
     sync_counter: i32,
@@ -149,6 +150,7 @@ impl TflMenuNet {
             bridge_base: None,
             waker: None,
             host_port: mandrake_session::net::DEFAULT_PORT,
+            host_game_name: mandrake_session::Text::default(),
             clock: Instant::now(),
             held: HeldEndpoint::None,
             sync_counter: 0,
@@ -177,6 +179,19 @@ impl TflMenuNet {
 
     pub(crate) fn host_port(&self) -> u16 {
         self.host_port
+    }
+
+    pub(crate) fn host_game_name(&self) -> &mandrake_session::Text {
+        &self.host_game_name
+    }
+
+    pub(crate) fn set_host_defaults(&mut self, port: u16, game_name: mandrake_session::Text) {
+        self.host_port = port;
+        self.host_game_name = game_name;
+    }
+
+    pub(crate) fn active_archive(&self) -> &std::sync::Arc<mandrake_tag::TagArchive> {
+        &self.archive
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -279,6 +294,7 @@ impl TflMenuNet {
             }
             .unwrap_or_else(crate::settings::net_defaults);
             self.host_port = settings.port;
+            self.host_game_name = crate::metaserver::default_metaserver_game_name(&settings);
             info!(
                 "TFL net: networking offered, the player {:?} from [net.tfl]",
                 settings.name.to_plain_utf8()
@@ -369,6 +385,7 @@ impl TflMenuNet {
         let request = match request {
             Request::SaveNetPlayer(settings) => {
                 self.host_port = settings.port;
+                self.host_game_name = crate::metaserver::default_metaserver_game_name(&settings);
                 if let Some(path) = &self.settings_path {
                     let result = if crate::settings::user_net_profile_path().as_deref()
                         == Some(path.as_path())

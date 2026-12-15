@@ -985,3 +985,77 @@ fn tfl_poll_reloads_aligns_water_sun_unless_explicit() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn tfl_headless_look_disables_async_streaming_and_spawns_zero_workers() {
+    let archive = mandrake_tag::TagArchive::from_tfl_tags("test", Vec::new());
+    let tfl_mesh = mandrake_tag::tfl::TflMesh {
+        landscape_tag: mandrake_common::FourCC(*b"00tm"),
+        media_tag: None,
+        submesh_w: 4,
+        submesh_h: 4,
+        cell_width: 64,
+        cell_height: 64,
+        cells: Vec::new(),
+        palettes: Vec::new(),
+        markers: Vec::new(),
+        ambient_sound_tag: None,
+        map_action_count: 0,
+        string_list_tag: None,
+        postgame_tag: None,
+        pregame_tag: None,
+        overhead_tag: None,
+        next_mesh_tag: None,
+    };
+    let mesh = mandrake_tag::MeshTag {
+        mesh_id: mandrake_common::FourCC(*b"00tm"),
+        landscape_tag: mandrake_common::FourCC(*b"00tm"),
+        media_tag: mandrake_common::FourCC(*b"00tm"),
+        submesh_w: 4,
+        submesh_h: 4,
+        cell_width: 64,
+        cell_height: 64,
+        total_cells: 0,
+        mesh_offset: 0,
+        mesh_size: 0,
+        cells: Vec::new(),
+        palette_count: 0,
+        palette_offset: 0,
+        marker_count: 0,
+        marker_offset: 0,
+        palettes: Vec::new(),
+        markers: Vec::new(),
+        string_list_tag: None,
+        overhead_tag: None,
+        pregame_story_tag: None,
+        postgame_tag: None,
+        next_mesh_id: None,
+        landscape_shading: Default::default(),
+        reverb: None,
+    };
+    let map = crate::tfl_map::TflMap {
+        tfl_mesh,
+        mesh,
+        mesh_name: "test".to_owned(),
+        texture: None,
+        archive,
+        film: None,
+        film_bytes: None,
+        active_plugin: None,
+    };
+
+    let args =
+        crate::args::Args::parse_from(["mandrake", "--game", "tfl", "--async-streaming", "on"]);
+    let view = crate::app::view_settings::ViewSettings::of(&args);
+    assert!(view.async_streaming);
+
+    let headless_look = TflLook::new(&args, &map, &view, true);
+    assert!(!headless_look.view.async_streaming);
+
+    let streamer = crate::asset_stream::AssetStreamer::new(
+        headless_look.view.async_streaming,
+        headless_look.view.stream_budget_mb,
+    );
+    assert!(!streamer.is_enabled());
+    assert_eq!(streamer.spawned_worker_count(), 0);
+}

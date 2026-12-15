@@ -104,6 +104,33 @@ impl M3WindowApp {
     }
 }
 
+fn m3_plugin_name_matches(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    fn stem(s: &str) -> &str {
+        let p = std::path::Path::new(s);
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tag"))
+        {
+            p.file_stem().and_then(|st| st.to_str()).unwrap_or(s)
+        } else {
+            s
+        }
+    }
+    stem(a).eq_ignore_ascii_case(stem(b))
+}
+
+fn is_m3_stock_or_patch_name(name: &str) -> bool {
+    if m3_plugin_name_matches(name, mandrake_tag::m3::M3_PATCH_ARCHIVE) {
+        return true;
+    }
+    mandrake_tag::m3::M3_BASE_ARCHIVES
+        .iter()
+        .any(|base| m3_plugin_name_matches(name, base))
+}
+
 impl DevConsoleHost for M3WindowApp {
     fn apply_cvar(&mut self, name: &str, value: &CvarValue) -> Result<Option<String>, String> {
         {
@@ -259,14 +286,124 @@ impl DevConsoleHost for M3WindowApp {
     }
 
     fn plugins(&self) -> Vec<PluginInfo> {
-        self.args
-            .plugin
-            .iter()
-            .map(|name| PluginInfo {
-                name: name.clone(),
-                checksum: 0,
+        let session_plugins = self
+            .net
+            .as_ref()
+            .map(|n| n.play.header.active_plugins.as_slice())
+            .or_else(|| {
+                self.map
+                    .film
+                    .as_ref()
+                    .map(|f| f.header.active_plugins.as_slice())
             })
-            .collect()
+            .or_else(|| {
+                self.sim
+                    .as_ref()
+                    .map(|s| s.data.film.header.active_plugins.as_slice())
+            })
+            .unwrap_or(&[]);
+
+        let mut mounted: Vec<(PluginInfo, Option<String>)> = Vec::new();
+        for layer in self.map.archive.layers() {
+            if layer.format() != mandrake_tag::ArchiveFormat::Myth2Monolith {
+                continue;
+            }
+            let header = layer.header();
+            if header.r#type != mandrake_tag::tag_files::TYPE_PLUGIN {
+                continue;
+            }
+            let file_name = layer
+                .path()
+                .and_then(|p| std::path::Path::new(p).file_name())
+                .and_then(|n| n.to_str());
+            if file_name.is_some_and(is_m3_stock_or_patch_name) {
+                continue;
+            }
+            let hdr_name = header.name_as_str();
+            let hdr_trimmed = hdr_name.trim();
+            if !hdr_trimmed.is_empty() && is_m3_stock_or_patch_name(hdr_trimmed) {
+                continue;
+            }
+            let name = if !hdr_trimmed.is_empty() {
+                hdr_trimmed.to_owned()
+            } else if let Some(fname) = file_name {
+                fname.to_owned()
+            } else {
+                continue;
+            };
+            let raw_cs = u32::from_be_bytes(header.checksum);
+            let mut checksum = if raw_cs == u32::MAX { 0 } else { raw_cs };
+            if checksum == 0
+                && let Some(sp) = session_plugins.iter().find(|sp| {
+                    sp.checksum != 0
+                        && sp.checksum != u32::MAX
+                        && (m3_plugin_name_matches(&sp.name, &name)
+                            || file_name.is_some_and(|fn_| m3_plugin_name_matches(&sp.name, fn_)))
+                })
+            {
+                checksum = sp.checksum;
+            }
+            let already = mounted.iter().any(|(existing, existing_file)| {
+                (checksum != 0 && existing.checksum == checksum)
+                    || m3_plugin_name_matches(&existing.name, &name)
+                    || match (existing_file.as_deref(), file_name) {
+                        (Some(a), Some(b)) => m3_plugin_name_matches(a, b),
+                        _ => false,
+                    }
+            });
+            if !already {
+                mounted.push((PluginInfo { name, checksum }, file_name.map(str::to_owned)));
+            }
+        }
+
+        let mut installed_cache: Option<Vec<mandrake_tag::m3::M3PluginInfo>> = None;
+        for sp in session_plugins {
+            let sp_cs = if sp.checksum == u32::MAX {
+                0
+            } else {
+                sp.checksum
+            };
+            let already = mounted.iter().any(|(existing, existing_file)| {
+                (sp_cs != 0 && existing.checksum == sp_cs)
+                    || m3_plugin_name_matches(&existing.name, &sp.name)
+                    || existing_file
+                        .as_deref()
+                        .is_some_and(|fn_| m3_plugin_name_matches(fn_, &sp.name))
+            });
+            if already {
+                continue;
+            }
+            let checksum = if sp_cs != 0 {
+                sp_cs
+            } else {
+                let list = installed_cache.get_or_insert_with(|| {
+                    let mut v = mandrake_tag::m3::m3_installed_plugins(&self.map.game_dir);
+                    if let Some(bal) = mandrake_tag::m3::m3_ballistic_plugin(&self.map.game_dir) {
+                        v.push(bal);
+                    }
+                    v
+                });
+                list.iter()
+                    .find(|p| {
+                        p.matches_name(&sp.name)
+                            || m3_plugin_name_matches(p.header.name_as_str().trim(), &sp.name)
+                    })
+                    .map(|p| {
+                        let c = u32::from_be_bytes(p.header.checksum);
+                        if c == u32::MAX { 0 } else { c }
+                    })
+                    .unwrap_or(0)
+            };
+            mounted.push((
+                PluginInfo {
+                    name: sp.name.clone(),
+                    checksum,
+                },
+                None,
+            ));
+        }
+
+        mounted.into_iter().map(|(info, _)| info).collect()
     }
 
     fn sync_status(&self) -> SyncHealth {

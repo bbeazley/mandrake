@@ -310,6 +310,7 @@ pub(super) struct M3WindowApp {
     pub(super) hud_state: M3HudState,
     pub(super) hud_units_cache: M3HudUnitsSyncCache,
     pub(super) window: Option<std::sync::Arc<winit::window::Window>>,
+    pub(super) focused: bool,
     pub(super) has_custom_cursor: bool,
     pub(super) os_cursor_hidden: bool,
     pub(super) suppress_hud_cursor: bool,
@@ -541,6 +542,7 @@ impl M3WindowApp {
             hud_state,
             hud_units_cache: M3HudUnitsSyncCache::default(),
             window: None,
+            focused: true,
             has_custom_cursor,
             os_cursor_hidden: false,
             suppress_hud_cursor: false,
@@ -755,6 +757,7 @@ impl M3WindowApp {
             hud_state,
             hud_units_cache: M3HudUnitsSyncCache::default(),
             window: None,
+            focused: true,
             has_custom_cursor,
             os_cursor_hidden: false,
             suppress_hud_cursor: false,
@@ -1805,6 +1808,40 @@ impl M3WindowApp {
         }
     }
 
+    pub(super) fn confined_cursor_on_leave(&self, is_fullscreen: bool) -> Option<(f64, f64)> {
+        if !is_fullscreen
+            || !self.controls.options.confine_cursor
+            || !self.focused
+            || self.dev_console.is_open()
+            || self.suppress_hud_cursor
+            || self.pending_menu_overlay.is_some()
+        {
+            return None;
+        }
+        let pos = self.mouse?;
+        crate::app::input::confined_cursor_target(pos, self.size)
+    }
+
+    pub(super) fn keep_cursor_in_window(&mut self) -> bool {
+        let Some(window) = self.window.clone() else {
+            return false;
+        };
+        let is_fullscreen = crate::app::shell::is_window_fullscreen(&window);
+        let Some((x, y)) = self.confined_cursor_on_leave(is_fullscreen) else {
+            return false;
+        };
+        if window
+            .set_cursor_position(winit::dpi::PhysicalPosition::new(x, y))
+            .is_err()
+        {
+            return false;
+        }
+        self.mouse = Some((x as f32, y as f32));
+        self.mouse_input.cursor = (x.floor() as i32, y.floor() as i32);
+        self.set_os_cursor_visible(false);
+        true
+    }
+
     pub(super) fn active_cursor_kind(&self) -> M3CursorKind {
         if self.middle_drag_last.is_some()
             || matches!(self.right_orbit_drag, Some(M3RightOrbitDrag::Active { .. }))
@@ -2056,12 +2093,20 @@ impl FrameScene for M3WindowApp {
                 }
             },
             WindowEvent::CursorLeft { .. } => {
+                if self.keep_cursor_in_window() {
+                    return;
+                }
                 self.set_os_cursor_visible(true);
                 self.mouse = None;
                 self.middle_drag_last = None;
                 self.right_orbit_drag = None;
+                let _ = self.replay_hud_on_left_up();
+            }
+            WindowEvent::Focused(true) => {
+                self.focused = true;
             }
             WindowEvent::Focused(false) => {
+                self.focused = false;
                 self.set_os_cursor_visible(true);
                 self.mouse = None;
                 self.middle_drag_last = None;

@@ -215,6 +215,143 @@ impl TflApp {
     }
 }
 
+fn tfl_plugin_name_matches(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    fn stem(s: &str) -> &str {
+        let p = std::path::Path::new(s);
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gor") || e.eq_ignore_ascii_case("tag"))
+        {
+            p.file_stem().and_then(|st| st.to_str()).unwrap_or(s)
+        } else {
+            s
+        }
+    }
+    stem(a).eq_ignore_ascii_case(stem(b))
+}
+
+fn push_unique_tfl_plugin(out: &mut Vec<PluginInfo>, candidate: PluginInfo) {
+    if candidate.name.trim().is_empty() {
+        return;
+    }
+    let already = out.iter().any(|existing| {
+        (candidate.checksum != 0 && existing.checksum == candidate.checksum)
+            || tfl_plugin_name_matches(&existing.name, &candidate.name)
+    });
+    if !already {
+        out.push(candidate);
+    }
+}
+
+fn read_vfs_plugin_header(path: &std::path::Path) -> Option<(String, String, u32)> {
+    let vfs = mandrake_common::game_vfs();
+    let path_str = path.to_string_lossy();
+    if !vfs.is_file(&path_str) {
+        return None;
+    }
+    let file_name = path.file_name()?.to_str()?.to_owned();
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".toml")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".json")
+        || lower.ends_with(".md")
+        || lower.ends_with(".part")
+    {
+        return None;
+    }
+    let mut reader = vfs.open_reader(&path_str).ok()?;
+    if let Ok(header) = mandrake_tag::SBMonoHeader::read(&mut reader)
+        && (header.signature == mandrake_tag::SBMonoHeader::SIG_DNG2
+            || header.signature == mandrake_tag::SBMonoHeader::SIG_MTH2)
+        && matches!(
+            header.r#type,
+            mandrake_tag::tag_files::TYPE_PLUGIN | mandrake_tag::tag_files::TYPE_ADDON
+        )
+    {
+        let raw_cs = u32::from_be_bytes(header.checksum);
+        let checksum = if raw_cs == u32::MAX { 0 } else { raw_cs };
+        let hdr_name = header.name_as_str().trim().to_owned();
+        return Some((file_name, hdr_name, checksum));
+    }
+    let _ = std::io::Seek::seek(&mut reader, std::io::SeekFrom::Start(0));
+    if let Ok(Some((gor, file_len))) = mandrake_tag::tfl::read_gor_header(&mut reader)
+        && !mandrake_tag::TFL_STOCK_GOR_FILES
+            .iter()
+            .any(|s| file_name.eq_ignore_ascii_case(s))
+        && gor.is_valid_external_plugin(file_len)
+    {
+        return Some((file_name, gor.name.trim().to_owned(), gor.checksum));
+    }
+    None
+}
+
+fn collect_tfl_archive_plugins(archive: &mandrake_tag::TagArchive, out: &mut Vec<PluginInfo>) {
+    for (layer_idx, layer) in archive.layers().enumerate() {
+        let file_name = layer
+            .path()
+            .and_then(|p| std::path::Path::new(p).file_name())
+            .and_then(|n| n.to_str());
+        let header = layer.header();
+        let hdr_name = header.name_as_str();
+        let hdr_trimmed = hdr_name.trim();
+        match layer.format() {
+            mandrake_tag::ArchiveFormat::TflGor => {
+                if let Some(fname) = file_name {
+                    if mandrake_tag::TFL_STOCK_GOR_FILES
+                        .iter()
+                        .any(|s| fname.eq_ignore_ascii_case(s))
+                    {
+                        continue;
+                    }
+                } else if (layer_idx == 0
+                    && (hdr_trimmed.is_empty() || hdr_trimmed.eq_ignore_ascii_case("public.gor")))
+                    || mandrake_tag::TFL_STOCK_GOR_FILES
+                        .iter()
+                        .any(|s| hdr_trimmed.eq_ignore_ascii_case(s))
+                {
+                    continue;
+                }
+                let name = if !hdr_trimmed.is_empty() {
+                    hdr_trimmed.to_owned()
+                } else if let Some(fname) = file_name {
+                    std::path::Path::new(fname)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(fname)
+                        .to_owned()
+                } else {
+                    continue;
+                };
+                let checksum = u32::from_be_bytes(header.checksum);
+                push_unique_tfl_plugin(out, PluginInfo { name, checksum });
+            }
+            mandrake_tag::ArchiveFormat::Myth2Monolith => {
+                if !matches!(
+                    header.r#type,
+                    mandrake_tag::tag_files::TYPE_PLUGIN | mandrake_tag::tag_files::TYPE_ADDON
+                ) {
+                    continue;
+                }
+                let name = if !hdr_trimmed.is_empty() {
+                    hdr_trimmed.to_owned()
+                } else if let Some(fname) = file_name {
+                    fname.to_owned()
+                } else {
+                    continue;
+                };
+                let raw_cs = u32::from_be_bytes(header.checksum);
+                let checksum = if raw_cs == u32::MAX { 0 } else { raw_cs };
+                push_unique_tfl_plugin(out, PluginInfo { name, checksum });
+            }
+            mandrake_tag::ArchiveFormat::TflLoose => {}
+        }
+    }
+}
+
 impl DevConsoleHost for TflApp {
     fn apply_cvar(&mut self, name: &str, value: &CvarValue) -> Result<Option<String>, String> {
         {
@@ -514,14 +651,76 @@ impl DevConsoleHost for TflApp {
     }
 
     fn plugins(&self) -> Vec<PluginInfo> {
-        self.args
-            .plugin
-            .iter()
-            .map(|name| PluginInfo {
-                name: name.clone(),
-                checksum: 0,
-            })
-            .collect()
+        let mut out = Vec::new();
+        let active_archive = self
+            .game
+            .as_ref()
+            .map(|g| &g.map.archive)
+            .or_else(|| self.menus.as_ref().map(|m| m.net.active_archive().as_ref()))
+            .or(self.tfl_tags.as_deref());
+        if let Some(archive) = active_archive {
+            collect_tfl_archive_plugins(archive, &mut out);
+        }
+        if let Some(ap) = self
+            .game
+            .as_ref()
+            .and_then(|g| g.map.active_plugin.as_ref())
+        {
+            push_unique_tfl_plugin(
+                &mut out,
+                PluginInfo {
+                    name: ap.name.clone(),
+                    checksum: ap.checksum.unwrap_or(0),
+                },
+            );
+        }
+        if !self.args.plugin.is_empty() {
+            let vfs = mandrake_common::game_vfs();
+            let mut dirs = Vec::new();
+            if let Some(tfl_dir) = crate::tfl_game::chosen_game(&self.args).1 {
+                dirs.push(tfl_dir.join("plugins"));
+                dirs.push(tfl_dir.join("tags").join("plugins"));
+            }
+            if let Some(m2_dir) = self.args.archive.parent().and_then(std::path::Path::parent) {
+                let m2_plugins = m2_dir.join("plugins");
+                if !dirs.contains(&m2_plugins) {
+                    dirs.push(m2_plugins);
+                }
+            }
+            let mut scanned = Vec::new();
+            for dir in dirs {
+                let mut entries = vfs.list_dir(&dir.to_string_lossy());
+                entries.sort();
+                for entry in entries {
+                    if let Some(info) = read_vfs_plugin_header(std::path::Path::new(&entry)) {
+                        scanned.push(info);
+                    }
+                }
+            }
+            for requested in &self.args.plugin {
+                if let Some((file_name, hdr_name, checksum)) =
+                    scanned.iter().find(|(file_name, hdr_name, _)| {
+                        tfl_plugin_name_matches(file_name, requested)
+                            || (!hdr_name.is_empty()
+                                && tfl_plugin_name_matches(hdr_name, requested))
+                    })
+                {
+                    let name = if !hdr_name.is_empty() {
+                        hdr_name.clone()
+                    } else {
+                        file_name.clone()
+                    };
+                    push_unique_tfl_plugin(
+                        &mut out,
+                        PluginInfo {
+                            name,
+                            checksum: *checksum,
+                        },
+                    );
+                }
+            }
+        }
+        out
     }
 
     fn sync_status(&self) -> SyncHealth {

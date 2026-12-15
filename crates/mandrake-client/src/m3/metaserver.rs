@@ -42,14 +42,7 @@ pub fn discover_m3_metaserver_config(
 }
 
 pub fn default_m3_game_name(net: &NetSettings) -> Text {
-    let name = net.name.to_plain_utf8();
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Text::default();
-    }
-    let mut bytes = mandrake_common::mac_roman::encode(&format!("{trimmed}'s Game"));
-    bytes.truncate(31);
-    Text(bytes)
+    crate::metaserver::default_metaserver_game_name(net)
 }
 
 fn map_m3_runtime_players(runtime_players: &[M3PlayerRuntime]) -> Vec<M3ScorePlayerSnapshot> {
