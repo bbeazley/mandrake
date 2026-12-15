@@ -310,7 +310,7 @@ impl RoomPopup {
                         cell,
                         cell_trans,
                     );
-                    has_baked_art = raw_id < frames;
+                    has_baked_art = true;
                 }
             }
         } else {
@@ -751,5 +751,161 @@ mod tests {
             },
         ));
         assert_eq!(popup.selected_room_id(), Some(10));
+    }
+
+    fn synthetic_font() -> Arc<FontFamily> {
+        use mandrake_tag::font::{FONT_DEFINITION_SIZE, FontTag};
+
+        let mut data = Vec::new();
+        let chars: &[u8] = b"Room 0123456789";
+        for &c in chars {
+            let (adv, w, h): (i16, i16, i16) = if c == b' ' { (4, 0, 0) } else { (6, 4, 6) };
+            for v in [i16::from(c), adv, w, h, 0, h, 0, 0] {
+                data.extend_from_slice(&v.to_be_bytes());
+            }
+            let n = (w * h) as usize;
+            data.extend(std::iter::repeat_n(0u8, n));
+            if n & 1 == 1 {
+                data.push(0);
+            }
+        }
+        let mut raw = vec![0u8; FONT_DEFINITION_SIZE];
+        raw[4..6].copy_from_slice(&8i16.to_be_bytes());
+        raw[6..8].copy_from_slice(&2i16.to_be_bytes());
+        raw[0x0c..0x10].copy_from_slice(&(chars.len() as u32).to_be_bytes());
+        raw[0x10..0x14].copy_from_slice(&(FONT_DEFINITION_SIZE as u32).to_be_bytes());
+        raw[0x14..0x18].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        raw[0x18..0x28].fill(0xff);
+        raw.extend(data);
+        Arc::new(FontFamily::from_font(
+            FourCC(*b"test"),
+            FontTag::from_bytes(&raw).unwrap(),
+        ))
+    }
+
+    fn synthetic_inrg_art(frame_count: usize, width: i32, height: i32) -> Arc<InterfaceArt> {
+        use mandrake_tag::{CollectionSequence, CollectionTag, SequenceBounds};
+        use mandrake_view::interface_bitmap::StoredBitmap;
+
+        let h = CollectionTag::HEADER_SIZE;
+        let inst_off: i32 = 0x300;
+        let seq_off: i32 = 0x100;
+        let mut raw = vec![0u8; h + inst_off as usize + frame_count * 0x40];
+        raw[0x60..0x64].copy_from_slice(&(frame_count as i32).to_be_bytes());
+        raw[0x70..0x74].copy_from_slice(&(frame_count as i32).to_be_bytes());
+        raw[0x74..0x78].copy_from_slice(&inst_off.to_be_bytes());
+        raw[0x80..0x84].copy_from_slice(&1i32.to_be_bytes());
+        raw[0x84..0x88].copy_from_slice(&0i32.to_be_bytes());
+        raw[h + 0x40..h + 0x44].copy_from_slice(&seq_off.to_be_bytes());
+        let seq = h + seq_off as usize;
+        raw[seq + 0x08..seq + 0x0a].copy_from_slice(&1i16.to_be_bytes());
+        raw[seq + 0x0a..seq + 0x0c].copy_from_slice(&(frame_count as i16).to_be_bytes());
+        let stride = 2 + 0x2e;
+        for f in 0..frame_count {
+            let slot = f as i16;
+            let o = seq + 0x6e + f * stride;
+            raw[o..o + 2].copy_from_slice(&slot.to_be_bytes());
+            let base = h + inst_off as usize + f * 0x40;
+            raw[base + 0x1c..base + 0x1e].copy_from_slice(&slot.to_be_bytes());
+        }
+
+        let palette = vec![
+            [0x00, 0x00, 0x00, 0xff],
+            [0x20, 0x40, 0x80, 0xff],
+            [0x20, 0x80, 0x40, 0xff],
+        ];
+        let bitmaps = (0..frame_count)
+            .map(|f| {
+                let idx = ((f % 2) + 1) as u8;
+                Some(StoredBitmap {
+                    width,
+                    height,
+                    pixels: vec![Some((idx, 0)); (width * height) as usize],
+                    eight_bit: true,
+                })
+            })
+            .collect();
+        let coll = CollectionTag {
+            bitmap_count: frame_count,
+            pixels_to_world: 0,
+            palette,
+            frames: Vec::new(),
+            sequences: vec![CollectionSequence {
+                index: 0,
+                name: String::new(),
+                flags: 0,
+                pixels_to_world: 0,
+                num_views: 1,
+                frames_per_view: frame_count as u16,
+                ticks_per_frame: 1,
+                key_frame: 0,
+                loop_frame: 0,
+                bitmap_indices: (0..frame_count).collect(),
+                shadow_indices: Vec::new(),
+                bounds: SequenceBounds::default(),
+            }],
+            shadow_descriptors: Vec::new(),
+            color_table: Vec::new(),
+            hue_changes: Vec::new(),
+            sequence_instance_flags: Vec::new(),
+            sequence_missing_bitmaps: Vec::new(),
+        };
+        Arc::new(InterfaceArt { raw, coll, bitmaps })
+    }
+
+    #[test]
+    fn wrapped_room_id_does_not_overlay_fallback_name_on_baked_banner() {
+        let res = Resources::from_source(|_, _| None);
+        let ctx = DrawContext {
+            res: &res,
+            now_tick: 0,
+            focused: false,
+        };
+        let family = synthetic_font();
+        let art = synthetic_inrg_art(2, 218, 33);
+        let item = make_item();
+
+        let render = |art: Option<Arc<InterfaceArt>>, room_id: i16| -> Bitmap32 {
+            let mut item = item.clone();
+            let mut popup = RoomPopup {
+                baie: None,
+                art,
+                family: Some(Arc::clone(&family)),
+                rooms: Vec::new(),
+                selected_room_id: None,
+                hot: None,
+                open: false,
+                closed: item.rect,
+                open_rect: item.rect,
+                cell: (218, 33),
+                columns: 1,
+                rows: 1,
+            };
+            let entry = RoomPopupEntry {
+                room_id,
+                name: format!("Room {room_id}").into_bytes(),
+                player_count: 12,
+                max_players: 100,
+                game_count: 3,
+                room_type: 0,
+                room_flags: 0,
+                is_full: false,
+                is_locked: false,
+                available: true,
+            };
+            popup.set_rooms(&mut item, vec![entry], Some(room_id));
+            let mut bmp = Bitmap32::new(260, 64, 0xff00_0000);
+            popup.draw(&item, &ctx, &mut bmp);
+            bmp
+        };
+
+        let in_range = render(Some(Arc::clone(&art)), 0);
+        let wrapped = render(Some(Arc::clone(&art)), 2);
+        assert_eq!(in_range.pixels, wrapped.pixels);
+        assert_eq!(wrapped.get(40, 25), 0xff20_4080);
+
+        let no_art = render(None, 2);
+        let name_area_white = (22..44).any(|y| (36..120).any(|x| no_art.get(x, y) == 0xffff_ffff));
+        assert!(name_area_white);
     }
 }
