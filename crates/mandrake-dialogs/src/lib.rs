@@ -388,13 +388,20 @@ impl EngineDialogs {
             self.open = None;
             self.kind = None;
         }
-        screens::plugin_fetch::pop_if_open(&mut self.plugin_fetch, &mut self.stack);
+        let preserved_fetch =
+            screens::plugin_fetch::detach_if_open(&mut self.plugin_fetch, &mut self.stack);
         if self
             .metaserver
             .ensure_open(metaserver, &mut self.res, &mut self.stack)
         {
             self.host.mark_dirty(true, true);
             self.last_full_art = None;
+        } else {
+            screens::plugin_fetch::reattach(
+                &mut self.plugin_fetch,
+                preserved_fetch,
+                &mut self.stack,
+            );
         }
         if screens::plugin_fetch::sync_open(
             &mut self.plugin_fetch,

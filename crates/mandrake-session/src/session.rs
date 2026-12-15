@@ -259,20 +259,21 @@ impl Session {
         if self.m3_in_m2_enabled {
             catalog.replace_m3_mapsets(self.m3_in_m2_catalog.as_ref());
         }
-        self.catalog = catalog;
-        if matches!(self.state, State::MainMenu) {
-            self.main_menu.music = self.catalog.menu_music.clone();
-        }
-        self.refreshed_installed_plugins = installed.clone();
-        self.net_plugins_refreshed(installed);
-        if let State::NewGame(current) = &self.state {
+        let previous_new_game = if let State::NewGame(current) = &self.state {
             let previous_checksum = self
                 .catalog
                 .campaigns
                 .get(current.campaign)
                 .map(|c| c.checksum);
-            let previous_level = current.level;
-            let difficulty = current.difficulty;
+            Some((previous_checksum, current.level, current.difficulty))
+        } else {
+            None
+        };
+        self.catalog = catalog;
+        self.main_menu.music = self.catalog.menu_music.clone();
+        self.refreshed_installed_plugins = installed.clone();
+        self.net_plugins_refreshed(installed);
+        if let Some((previous_checksum, previous_level, difficulty)) = previous_new_game {
             let mut next = self.new_game_dialog(false, false);
             if let Some(checksum) = previous_checksum
                 && let Some(idx) = self
@@ -310,6 +311,7 @@ impl Session {
             self.catalog.replace_m3_mapsets(None);
             self.m3_in_m2_catalog = None;
         }
+        self.refresh_open_game_options_mapsets();
         self.recompute_metaserver_compatibility();
     }
 
@@ -1982,7 +1984,9 @@ impl Session {
             if let Some(c) = self.catalog.campaigns.iter().find(|c| {
                 c.checksum != -1
                     && (c.plugins.iter().any(|p| p.eq_ignore_ascii_case(name))
-                        || c.name.0.eq_ignore_ascii_case(name.as_bytes()))
+                        || c.name
+                            .0
+                            .eq_ignore_ascii_case(&mandrake_rec::mac_roman::encode(name)))
             }) && self.catalog.level_of_campaign(mesh, c.checksum).is_some()
             {
                 return c.checksum;
@@ -2018,7 +2022,6 @@ impl Session {
         let installed = self.effective_installed_plugins();
         let mut missing = crate::plugin_fetch::missing_film_plugins(&film.game.plugins, &installed);
         if missing.is_empty() && film.game.plugins_missing {
-            // Fall back to listing film plugins if tag lookup reported missing due to mismatched mesh/name.
             for p in &film.game.plugins {
                 let encoded = mandrake_rec::mac_roman::encode(&p.name);
                 if !crate::net::is_built_in_plugin_name(p.checksum as u32, &encoded)
@@ -2090,7 +2093,9 @@ impl Session {
                     .first()
                     .map(|i| i.plugin_name.clone())
                     .unwrap_or_default();
-                let total_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
+                let total_bytes: u64 = items
+                    .iter()
+                    .fold(0u64, |acc, i| acc.saturating_add(i.size_bytes));
                 let message = format_downloading_message(&first_name, 0, total_bytes);
                 self.plugin_fetch = Some(PluginFetchModal::Downloading {
                     source: source.clone(),

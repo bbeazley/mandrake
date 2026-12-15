@@ -43,7 +43,7 @@ fn fraction_256(done: u64, total: u64) -> i16 {
     if total == 0 {
         return 0;
     }
-    ((done.min(total) * 256) / total) as i16
+    ((u128::from(done.min(total)) * 256) / u128::from(total)) as i16
 }
 
 fn modal_fields(modal: &PluginFetchModal) -> (FetchKind, Vec<u8>, i16) {
@@ -68,6 +68,29 @@ pub fn pop_if_open(overlay: &mut Option<PluginFetchOverlay>, stack: &mut DialogS
         stack.pop();
     }
     true
+}
+
+pub fn detach_if_open(
+    overlay: &mut Option<PluginFetchOverlay>,
+    stack: &mut DialogStack,
+) -> Option<(PluginFetchOverlay, Dialog)> {
+    let active = overlay.take()?;
+    if stack.top().is_some_and(|d| d.id == active.kind.dialog_id()) {
+        stack.pop().map(|dialog| (active, dialog))
+    } else {
+        None
+    }
+}
+
+pub fn reattach(
+    overlay: &mut Option<PluginFetchOverlay>,
+    saved: Option<(PluginFetchOverlay, Dialog)>,
+    stack: &mut DialogStack,
+) {
+    if let Some((active, dialog)) = saved {
+        stack.push(dialog);
+        *overlay = Some(active);
+    }
 }
 
 fn open_dialog(

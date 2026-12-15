@@ -895,6 +895,9 @@ impl Menu {
 
     pub(super) fn refresh_m3_in_m2_catalog(&mut self, explicit_m3_dir: Option<&Path>) {
         if !self.m3_in_m2_enabled {
+            self.m3_preview_cache.borrow_mut().clear();
+            self.m3_in_m2_catalog = None;
+            self.session.set_m3_in_m2(false, None);
             return;
         }
         let Some(mandrake_dir) = self.mandrake_m3_dir.as_deref() else {
@@ -993,7 +996,7 @@ impl Menu {
         Ok(())
     }
 
-    pub(super) fn refresh_plugins(&mut self, args: &Args) -> usize {
+    pub(super) fn refresh_plugins(&mut self, args: &Args) -> Vec<mandrake_session::net::Plugin> {
         self.disabled_plugins = args.disabled_plugins.clone();
         self.m3_in_m2_enabled = args.experimental_m3_maps_enabled();
         self.mandrake_m3_dir = settings::mandrake_m3_dir_for_conf(args.conf.as_deref());
@@ -1019,12 +1022,11 @@ impl Menu {
         )
         .into_async();
         let installed = crate::app::shell_net::installed_plugins(&self.game_dir);
-        let count = installed.len();
-        self.session.refresh_plugins(catalog, installed);
+        self.session.refresh_plugins(catalog, installed.clone());
         self.list_films();
         self.list_saves();
         self.front_end_dirty = true;
-        count
+        installed
     }
 
     pub(super) fn last_recording_name(&self) -> Vec<u8> {
@@ -2643,7 +2645,7 @@ pub(crate) mod tests {
         ])
         .unwrap();
         args.archive = dir.join("tags/small install");
-        let count = menu.refresh_plugins(&args);
+        let count = menu.refresh_plugins(&args).len();
         assert_eq!(count, 1);
 
         let Screen::Films(films_after) = menu.session.screen() else {

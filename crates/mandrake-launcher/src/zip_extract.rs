@@ -228,10 +228,33 @@ mod tests {
     #[test]
     fn rejects_zip_bomb_ratio_and_size_and_entry_limits() {
         let zeros = vec![0u8; 128 * 1024];
+        let ratio_limits = ZipLimits {
+            ratio_threshold_bytes: 64 * 1024,
+            ..ZipLimits::default()
+        };
+        let mixed_doc_and_mod = build_zip(&[
+            ZipSpecEntry::deflated("readme_banner.bmp", &zeros),
+            ZipSpecEntry::stored("plugin.tag", b"valid monolith payload"),
+        ]);
+        let mut mixed_reader =
+            ZipArchiveReader::from_reader_with_limits(Cursor::new(mixed_doc_and_mod), ratio_limits)
+                .expect("high-ratio non-extracted entry must not fail central directory parse");
+        assert_eq!(
+            mixed_reader.extract_to_vec(1).unwrap(),
+            b"valid monolith payload"
+        );
+        assert!(matches!(
+            mixed_reader.extract_to_vec(0),
+            Err(ZipError::SuspiciousRatio { .. })
+        ));
+
         let bomb = build_zip(&[ZipSpecEntry::deflated("bomb.bin", &zeros)]);
-        let err = ZipArchiveReader::from_reader(Cursor::new(bomb))
-            .err()
-            .expect("high ratio must be rejected");
+        let mut bomb_reader =
+            ZipArchiveReader::from_reader_with_limits(Cursor::new(bomb), ratio_limits)
+                .expect("central directory parse succeeds before extraction");
+        let err = bomb_reader
+            .extract_to_vec(0)
+            .expect_err("high ratio must be rejected during extraction");
         assert!(matches!(err, ZipError::SuspiciousRatio { .. }));
 
         let small_limits = ZipLimits {

@@ -112,7 +112,7 @@ impl PluginDownload {
         let name = self
             .plugins
             .get(self.progress.index)
-            .map(|p| String::from_utf8_lossy(&p.name).into_owned())
+            .map(|p| mandrake_rec::mac_roman::decode(until_nul(&p.name)))
             .unwrap_or_default();
         let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
         let mut line = format!(
@@ -127,7 +127,7 @@ impl PluginDownload {
                 mb(self.progress.total)
             ));
         }
-        Text(line.into_bytes())
+        Text(mandrake_rec::mac_roman::encode(&line))
     }
 
     pub fn fraction(&self) -> i16 {
@@ -904,9 +904,10 @@ pub fn missing_plugins(description: &GameDescription, installed: &[Plugin]) -> V
         .iter()
         .filter(|p| !built_in(p))
         .filter(|p| {
-            !installed
-                .iter()
-                .any(|i| i.checksum == p.checksum && i.name.eq_ignore_ascii_case(&p.name))
+            let wanted = until_nul(&p.name);
+            !installed.iter().any(|i| {
+                i.checksum == p.checksum && until_nul(&i.name).eq_ignore_ascii_case(wanted)
+            })
         })
         .cloned()
         .collect()
@@ -965,9 +966,10 @@ pub fn invalid_game_text(description: &GameDescription, installed: &[Plugin]) ->
     }
     let mut out = Vec::new();
     for p in description.plugins.0.iter().filter(|p| !built_in(p)) {
+        let wanted = until_nul(&p.name);
         let have = installed
             .iter()
-            .any(|i| i.checksum == p.checksum && i.name.eq_ignore_ascii_case(&p.name));
+            .any(|i| i.checksum == p.checksum && until_nul(&i.name).eq_ignore_ascii_case(wanted));
         if have {
             continue;
         }
@@ -1041,7 +1043,7 @@ pub fn game_plugins(description: &GameDescription) -> Vec<String> {
         .0
         .iter()
         .filter(|p| !built_in(p))
-        .map(|p| String::from_utf8_lossy(until_nul(&p.name)).into_owned())
+        .map(|p| mandrake_rec::mac_roman::decode(until_nul(&p.name)))
         .collect()
 }
 

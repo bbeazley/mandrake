@@ -514,3 +514,140 @@ fn refresh_plugins_updates_active_new_game_catalog() {
             .any(|c| c.to_plain_utf8() == "Fresh Plugin")
     );
 }
+
+#[test]
+fn refresh_plugins_preserves_selected_campaign_checksum_and_updates_menu_music() {
+    let mut s = Session::new(catalog(), Progress::default());
+    s.act(Action::NewGame {
+        all_levels: true,
+        include_secret: false,
+    });
+    s.act(Action::ChooseCampaign {
+        index: 1,
+        all_levels: true,
+        include_secret: false,
+    });
+    let Screen::NewGame(before) = s.screen() else {
+        panic!("expected NewGame");
+    };
+    assert_eq!(before.campaign, 1);
+
+    let mut updated = catalog();
+    let mesh = FourCC(*b"ins1");
+    updated.campaigns.insert(
+        1,
+        Campaign {
+            name: text("Inserted Before"),
+            checksum: 55,
+            plugins: vec!["Inserted Before".to_owned()],
+            entries: vec![ListEntry {
+                mesh,
+                name: text("Inserted Level"),
+                flags: ENTRY_SOLO | ENTRY_LISTED,
+                order: 1,
+                extra_flags: 0,
+                plugin_checksum: 55,
+            }],
+        },
+    );
+    updated.levels.push(Level {
+        plugin_checksum: 55,
+        ..Level::new(mesh)
+    });
+    updated.menu_music.push(mandrake_session::MenuTrack {
+        tag: FourCC(*b"newm"),
+        weight: 10,
+    });
+
+    s.refresh_plugins(
+        updated,
+        vec![
+            Plugin {
+                checksum: 55,
+                name: b"Inserted Before".to_vec(),
+                url: Vec::new(),
+            },
+            Plugin {
+                checksum: 77,
+                name: b"A plugin".to_vec(),
+                url: Vec::new(),
+            },
+        ],
+    );
+
+    let Screen::NewGame(after) = s.screen() else {
+        panic!("expected NewGame");
+    };
+    assert_eq!(
+        after.campaign, 2,
+        "selected campaign should track previous checksum 77 to index 2"
+    );
+
+    s.act(Action::Cancel);
+    let Screen::MainMenu(menu) = s.screen() else {
+        panic!("expected MainMenu");
+    };
+    assert!(menu.music.iter().any(|m| m.tag == FourCC(*b"newm")));
+}
+
+#[test]
+fn mac_roman_plugin_names_and_saturating_download_totals_do_not_corrupt_or_overflow() {
+    let mazzarin = "Mazzarin\u{2019}s Demise";
+    let mac_bytes = mandrake_rec::mac_roman::encode(mazzarin);
+    assert_ne!(mac_bytes, mazzarin.as_bytes());
+
+    let mut desc = host_description(&text("Host"), &text("Game"), 0);
+    desc.plugins = PluginList(vec![WirePlugin {
+        checksum: 0xDEAD_BEEF,
+        name: mac_bytes.clone(),
+        url: Vec::new(),
+    }]);
+
+    let listed = mandrake_session::net::game_plugins(&desc);
+    assert_eq!(listed, vec![mazzarin.to_owned()]);
+
+    let mut padded = mac_bytes.clone();
+    padded.push(0);
+    padded.push(0xFF);
+    let installed = vec![Plugin {
+        checksum: 0xDEAD_BEEF,
+        name: padded,
+        url: Vec::new(),
+    }];
+    assert!(mandrake_session::net::missing_plugins(&desc, &installed).is_empty());
+
+    let dl = mandrake_session::net::PluginDownload {
+        plugins: vec![Plugin {
+            checksum: 0xDEAD_BEEF,
+            name: mac_bytes,
+            url: Vec::new(),
+        }],
+        progress: mandrake_session::net::DownloadProgress {
+            index: 0,
+            received: 512,
+            total: 1024,
+        },
+    };
+    assert!(dl.text().to_plain_utf8().contains(mazzarin));
+
+    assert!(!mandrake_session::plugin_fetch::format_bytes(u64::MAX).is_empty());
+
+    let mut s = Session::new(catalog(), Progress::default());
+    s.set_plugin_auto_fetch(true);
+    let mut item_a = confirm_item("Huge A", 1);
+    item_a.size_bytes = u64::MAX - 10;
+    let mut item_b = confirm_item("Huge B", 2);
+    item_b.size_bytes = 100;
+    s.game_event(GameEvent::PluginFetch(PluginFetchEvent::Resolved {
+        source: PluginFetchSource::NetLobby,
+        explicit: true,
+        items: vec![item_a, item_b],
+        unavailable: Vec::new(),
+        error: None,
+    }));
+    s.act(Action::ConfirmPluginFetch);
+    let Some(PluginFetchModal::Downloading { total_bytes, .. }) = s.plugin_fetch_modal() else {
+        panic!("expected Downloading modal");
+    };
+    assert_eq!(*total_bytes, u64::MAX);
+}

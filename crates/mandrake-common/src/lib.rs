@@ -19,6 +19,7 @@ pub mod game_options;
 pub mod invite_url;
 pub mod legacy_config;
 pub mod mac_roman;
+pub mod plugin_fetch_io;
 pub mod plugin_registry;
 pub mod report;
 pub mod stop;

@@ -1494,7 +1494,14 @@ pub fn plugin_registry_sidecar_path(conf: Option<&Path>) -> Option<PathBuf> {
     let dir = conf
         .and_then(mandrake_common::user_dirs::config_dir_from_conf_path)
         .or_else(crate::user_dirs::config_dir)?;
-    Some(dir.join("plugin_registry.json"))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Some(mandrake_common::plugin_fetch_io::resolve_plugin_registry_sidecar(&dir))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Some(dir.join(mandrake_common::plugin_fetch_io::PLUGIN_REGISTRY_SIDECAR_NAMES[0]))
+    }
 }
 
 #[cfg(test)]

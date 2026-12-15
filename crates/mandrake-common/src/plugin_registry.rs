@@ -204,8 +204,14 @@ impl PluginRegistryManifest {
                 });
             }
             if let Some(filename) = entry.filename.as_mut() {
+                if filename.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err(RegistryError::InvalidEntry {
+                        index,
+                        reason: format!("unsafe filename `{filename}`"),
+                    });
+                }
                 let trimmed = filename.trim().to_owned();
-                if !is_safe_plugin_filename(&trimmed) {
+                if !is_safe_plugin_filename(&trimmed) || is_protected_stock_archive_name(&trimmed) {
                     return Err(RegistryError::InvalidEntry {
                         index,
                         reason: format!("unsafe filename `{trimmed}`"),
@@ -320,6 +326,9 @@ pub fn is_protected_stock_archive_name(name: &str) -> bool {
 }
 
 pub fn sanitize_peer_plugin_filename(name: &str) -> Result<String, RegistryError> {
+    if name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(RegistryError::UnsafeFilename(name.to_owned()));
+    }
     let trimmed = name.trim();
     if trimmed.is_empty()
         || trimmed.len() > MAX_PEER_PLUGIN_NAME_LEN
@@ -354,25 +363,75 @@ pub fn is_safe_plugin_filename(name: &str) -> bool {
         && !is_windows_reserved_name(name)
 }
 
+pub fn percent_decode_str(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 pub fn target_filename_for_raw_entry(entry: &PluginRegistryEntry) -> Result<String, RegistryError> {
     if let Some(filename) = entry.filename.as_deref() {
-        if !is_safe_plugin_filename(filename) {
+        if filename.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(RegistryError::UnsafeFilename(filename.to_owned()));
         }
-        return Ok(filename.to_owned());
+        let trimmed = filename.trim();
+        if !is_safe_plugin_filename(trimmed) || is_protected_stock_archive_name(trimmed) {
+            return Err(RegistryError::UnsafeFilename(filename.to_owned()));
+        }
+        return Ok(trimmed.to_owned());
     }
     if let Ok(parsed) = parse_http_url(&entry.url) {
         let path_only = parsed.path_and_query.split(['?', '#']).next().unwrap_or("");
         if let Some(base) = path_only.rsplit('/').next().filter(|s| !s.is_empty())
-            && is_safe_plugin_filename(base)
+            && let Some(decoded) = percent_decode_str(base)
+            && is_safe_plugin_filename(&decoded)
         {
-            return Ok(base.to_owned());
+            if is_protected_stock_archive_name(&decoded) {
+                return Err(RegistryError::UnsafeFilename(decoded));
+            }
+            return Ok(decoded);
         }
     }
-    if is_safe_plugin_filename(&entry.name) {
+    if is_safe_plugin_filename(&entry.name) && !is_protected_stock_archive_name(&entry.name) {
         return Ok(entry.name.clone());
     }
     Err(RegistryError::UnsafeFilename(entry.name.clone()))
+}
+
+pub fn target_filename_for_entry(
+    entry: &PluginRegistryEntry,
+) -> Result<Option<String>, RegistryError> {
+    match entry.archive_kind {
+        ArchiveKind::Raw => target_filename_for_raw_entry(entry).map(Some),
+        ArchiveKind::Zip => match entry.filename.as_deref() {
+            Some(filename) => {
+                if filename.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err(RegistryError::UnsafeFilename(filename.to_owned()));
+                }
+                let trimmed = filename.trim();
+                if !is_safe_plugin_filename(trimmed) || is_protected_stock_archive_name(trimmed) {
+                    return Err(RegistryError::UnsafeFilename(filename.to_owned()));
+                }
+                Ok(Some(trimmed.to_owned()))
+            }
+            None => Ok(None),
+        },
+    }
 }
 
 pub fn parse_http_url(raw: &str) -> Result<ParsedUrl, RegistryError> {
@@ -569,6 +628,98 @@ pub fn validate_resolved_addrs<'a>(
     Ok(())
 }
 
+pub fn is_loopback_or_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped.is_loopback() || mapped.is_private();
+            }
+            let is_ula = (v6.segments()[0] & 0xfe00) == 0xfc00;
+            v6.is_loopback() || is_ula
+        }
+    }
+}
+
+pub fn is_link_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(mapped) => mapped.is_link_local(),
+            None => (v6.segments()[0] & 0xffc0) == 0xfe80,
+        },
+    }
+}
+
+pub fn is_allowed_download_ip(ip: IpAddr, allow_local_lan: bool, allow_link_local: bool) -> bool {
+    if !is_disallowed_ssrf_ip(ip) {
+        return true;
+    }
+    if allow_local_lan && is_loopback_or_lan_ip(ip) {
+        return true;
+    }
+    if allow_link_local && is_link_local_ip(ip) {
+        return true;
+    }
+    false
+}
+
+pub fn validate_server_download_url(
+    url: &str,
+    allow_local_lan: bool,
+    allow_link_local: bool,
+) -> Result<ParsedUrl, RegistryError> {
+    let parsed = parse_http_url(url)?;
+    if is_loopback_host(&parsed.host) && !allow_local_lan {
+        return Err(RegistryError::SsrfBlocked(parsed.host));
+    }
+    if let Ok(ip) = parsed.host.parse::<IpAddr>()
+        && !is_allowed_download_ip(ip, allow_local_lan, allow_link_local)
+    {
+        return Err(RegistryError::SsrfBlocked(ip.to_string()));
+    }
+    Ok(parsed)
+}
+
+pub fn validate_resolved_download_addrs<'a>(
+    addrs: impl IntoIterator<Item = &'a SocketAddr>,
+    allow_local_lan: bool,
+    allow_link_local: bool,
+) -> Result<(), RegistryError> {
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        let ip = addr.ip();
+        if !is_allowed_download_ip(ip, allow_local_lan, allow_link_local) {
+            return Err(RegistryError::SsrfBlocked(ip.to_string()));
+        }
+    }
+    if !saw_any {
+        return Err(RegistryError::InvalidUrl(
+            "hostname did not resolve to any address".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn is_plausible_server_downloads_base(raw: &[u8]) -> bool {
+    if raw.is_empty() || raw.len() > 1024 {
+        return false;
+    }
+    let Ok(s) = std::str::from_utf8(raw) else {
+        return false;
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        return true;
+    }
+    let expanded = trimmed.replace("{host}", "example.com");
+    parse_http_url(&expanded).is_ok()
+}
+
 pub fn resolve_redirect_url(current: &ParsedUrl, location: &str) -> Result<String, RegistryError> {
     let location = location.trim();
     if location.is_empty() || location.bytes().any(|b| b <= 0x20 || b == 0x7f) {
@@ -752,5 +903,104 @@ mod tests {
             validate_fetch_url(&redir, &allowed, false),
             Err(RegistryError::InsecureScheme(_))
         ));
+    }
+
+    #[test]
+    fn percent_decoded_raw_filenames_and_zip_optional_filenames_and_control_char_rejection() {
+        let raw_percent = PluginRegistryEntry {
+            name: "Mazzarin's Demise VI".to_owned(),
+            checksum: 0x1234_5678,
+            sha256: "a".repeat(64),
+            size_bytes: 1024,
+            url: "https://tain.totalcodex.net/files/Mazzarin%27s%20Demise%20VI".to_owned(),
+            archive_kind: ArchiveKind::Raw,
+            filename: None,
+            description: None,
+        };
+        assert_eq!(
+            target_filename_for_raw_entry(&raw_percent).unwrap(),
+            "Mazzarin's Demise VI"
+        );
+        assert_eq!(
+            target_filename_for_entry(&raw_percent).unwrap(),
+            Some("Mazzarin's Demise VI".to_owned())
+        );
+
+        let raw_traversal_url = PluginRegistryEntry {
+            name: "../evil".to_owned(),
+            url: "https://tain.totalcodex.net/files/..%2Fevil".to_owned(),
+            ..raw_percent.clone()
+        };
+        assert!(target_filename_for_raw_entry(&raw_traversal_url).is_err());
+
+        let raw_protected_url = PluginRegistryEntry {
+            name: "Safe Fallback".to_owned(),
+            url: "https://tain.totalcodex.net/files/Patch%201.5".to_owned(),
+            ..raw_percent.clone()
+        };
+        assert!(target_filename_for_raw_entry(&raw_protected_url).is_err());
+
+        let zip_without_filename = PluginRegistryEntry {
+            url: "https://tain.totalcodex.net/files/mazz6_bundle.zip".to_owned(),
+            archive_kind: ArchiveKind::Zip,
+            filename: None,
+            ..raw_percent.clone()
+        };
+        assert_eq!(
+            target_filename_for_entry(&zip_without_filename).unwrap(),
+            None
+        );
+
+        let zip_with_filename = PluginRegistryEntry {
+            filename: Some("Mazzarin's Demise VI".to_owned()),
+            ..zip_without_filename
+        };
+        assert_eq!(
+            target_filename_for_entry(&zip_with_filename).unwrap(),
+            Some("Mazzarin's Demise VI".to_owned())
+        );
+
+        assert!(sanitize_peer_plugin_filename("Mod\r\n").is_err());
+        assert!(sanitize_peer_plugin_filename("\nMod").is_err());
+        assert!(sanitize_peer_plugin_filename("Mod\tName").is_err());
+        assert!(sanitize_peer_plugin_filename("Mod\x7f").is_err());
+        assert_eq!(
+            sanitize_peer_plugin_filename("  Mazzarin's Demise  ").unwrap(),
+            "Mazzarin's Demise"
+        );
+    }
+
+    #[test]
+    fn server_download_ssrf_guard_blocks_local_from_public_peer_and_allows_lan_peer() {
+        assert!(matches!(
+            validate_server_download_url("http://127.0.0.1:8080/plugins/12345678", false, false),
+            Err(RegistryError::SsrfBlocked(_))
+        ));
+        assert!(matches!(
+            validate_server_download_url("http://localhost:8080/plugins/12345678", false, false),
+            Err(RegistryError::SsrfBlocked(_))
+        ));
+        assert!(matches!(
+            validate_server_download_url("http://192.168.1.50:8080/plugins/12345678", false, false),
+            Err(RegistryError::SsrfBlocked(_))
+        ));
+        assert!(
+            validate_server_download_url("http://127.0.0.1:8080/plugins/12345678", true, false)
+                .is_ok()
+        );
+        assert!(
+            validate_server_download_url("http://192.168.1.50:8080/plugins/12345678", true, false)
+                .is_ok()
+        );
+        assert!(matches!(
+            validate_server_download_url("http://169.254.169.254/latest/meta-data", true, false),
+            Err(RegistryError::SsrfBlocked(_))
+        ));
+        assert!(is_plausible_server_downloads_base(
+            b"http://{host}:8080/plugins/"
+        ));
+        assert!(is_plausible_server_downloads_base(b"/plugins/"));
+        assert!(!is_plausible_server_downloads_base(b"file:///etc/passwd"));
+        assert!(!is_plausible_server_downloads_base(b"//evil.example/p/"));
     }
 }

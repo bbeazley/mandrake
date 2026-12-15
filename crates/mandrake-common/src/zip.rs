@@ -28,7 +28,7 @@ pub const DEFAULT_MAX_ENTRIES: usize = 256;
 pub const DEFAULT_MAX_CENTRAL_DIR_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
-pub const DEFAULT_RATIO_GUARD_THRESHOLD_BYTES: u64 = 64 * 1024;
+pub const DEFAULT_RATIO_GUARD_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_EXPANSION_RATIO: u64 = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,8 +376,6 @@ impl<R: Read + Seek> ZipArchiveReader<R> {
                 });
             }
 
-            check_expansion_ratio(&normalized_path, compressed_size, uncompressed_size, limits)?;
-
             if local_header_offset >= cd_offset {
                 return Err(ZipError::InvalidArchive(format!(
                     "local file header offset for `{normalized_path}` is out of bounds"
@@ -438,6 +436,12 @@ impl<R: Read + Seek> ZipArchiveReader<R> {
         entry: &ZipEntryInfo,
         writer: &mut W,
     ) -> Result<u64, ZipError> {
+        check_expansion_ratio(
+            &entry.normalized_path,
+            entry.compressed_size,
+            entry.uncompressed_size,
+            self.limits,
+        )?;
         self.reader
             .seek(SeekFrom::Start(entry.local_header_offset))?;
         let mut lh = [0u8; LOCAL_HEADER_MIN_SIZE];

@@ -344,6 +344,7 @@ pub fn open(
         description,
         cooperative: false,
         mapset: 0,
+        shown_mapsets: Vec::new(),
         game_types: res.string_list(GAME_TYPE_NAMES).to_vec(),
         details: None,
         sent: options.description.clone(),
@@ -438,6 +439,7 @@ struct Open {
     description: GameDescription,
     cooperative: bool,
     mapset: usize,
+    shown_mapsets: Vec<NetMapset>,
     game_types: Vec<Vec<u8>>,
     details: Option<mandrake_session::FilmDetails>,
     sent: GameDescription,
@@ -464,6 +466,7 @@ impl Open {
     fn fill_mapsets(&mut self, dialog: &mut Dialog, options: &GameOptions, res: &mut Resources) {
         self.cooperative = self.description.parameters.options & game_options::COOPERATIVE != 0;
         let mapsets = self.mapsets(options);
+        self.shown_mapsets = mapsets.to_vec();
         self.mapset = mapset_of(mapsets, &self.description);
         if let Some(list) = list_of(dialog, MAPSETS) {
             list.clear();
@@ -745,6 +748,12 @@ impl OpenScreen for Open {
         let Some(dialog) = frame.stack.find_mut(NGP) else {
             return;
         };
+        if self.mapsets(options) != self.shown_mapsets.as_slice() {
+            self.fill_mapsets(dialog, options, frame.res);
+            self.cooperative_enables(dialog, options);
+            self.game_types(dialog, options);
+            self.build(dialog, options);
+        }
         if options.saved_game != self.saved_game {
             let loaded = options.saved_game.is_some();
             self.saved_game = options.saved_game.clone();
@@ -896,6 +905,7 @@ mod tests {
             description: description.clone(),
             cooperative: false,
             mapset: 0,
+            shown_mapsets: Vec::new(),
             game_types: Vec::new(),
             details: None,
             sent: description,

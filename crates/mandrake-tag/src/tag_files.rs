@@ -16,28 +16,60 @@ pub fn downloads_dir() -> Option<PathBuf> {
         .clone()
 }
 
-fn downloaded_plugin_heads() -> Vec<TagFileHead> {
-    let Some(dir) = downloads_dir() else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut out: Vec<TagFileHead> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file() && p.extension().is_none_or(|e| e != "part"))
+fn is_skipped_download_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("part") || e.eq_ignore_ascii_case("etag"))
+}
+
+fn downloaded_plugin_heads_in(dir: &Path) -> Vec<TagFileHead> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut out: Vec<TagFileHead> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && !is_skipped_download_ext(p))
+            .filter_map(|path| {
+                let name = plugin_name(&path)?;
+                let mut file = std::fs::File::open(&path).ok()?;
+                let h = SBMonoHeader::read(&mut file).ok()?;
+                ((h.signature == SBMonoHeader::SIG_DNG2 || h.signature == SBMonoHeader::SIG_MTH2)
+                    && h.r#type == TYPE_PLUGIN
+                    && u32::from_be_bytes(h.checksum) != u32::MAX)
+                    .then_some(TagFileHead {
+                        path,
+                        name,
+                        header: h,
+                    })
+            })
+            .collect();
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        return out;
+    }
+
+    let mut out: Vec<TagFileHead> = list_dir(dir)
+        .into_iter()
+        .filter(|p| is_file(p) && !is_skipped_download_ext(p))
         .filter_map(|path| {
             let name = plugin_name(&path)?;
-            let mut f = std::fs::File::open(&path).ok()?;
-            let header = SBMonoHeader::read(&mut f).ok()?;
-            (header.r#type == TYPE_PLUGIN
-                && (header.signature == SBMonoHeader::SIG_DNG2
-                    || header.signature == SBMonoHeader::SIG_MTH2))
-                .then_some(TagFileHead { path, name, header })
+            let h = header(&path)?;
+            (h.r#type == TYPE_PLUGIN && u32::from_be_bytes(h.checksum) != u32::MAX).then_some(
+                TagFileHead {
+                    path,
+                    name,
+                    header: h,
+                },
+            )
         })
         .collect();
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
+}
+
+fn downloaded_plugin_heads() -> Vec<TagFileHead> {
+    let Some(dir) = downloads_dir() else {
+        return Vec::new();
+    };
+    downloaded_plugin_heads_in(&dir)
 }
 
 pub fn downloaded_plugins() -> Vec<PathBuf> {
@@ -114,12 +146,12 @@ fn list_dir(dir: &Path) -> Vec<PathBuf> {
 const PLUGIN_NAME_MAX: usize = 0x1f;
 
 pub fn plugin_name(path: &Path) -> Option<String> {
-    let name = path.file_name()?.as_encoded_bytes();
-    let name = &name[..name.len().min(PLUGIN_NAME_MAX)];
-    Some(match std::str::from_utf8(name) {
-        Ok(ascii) if ascii.is_ascii() => ascii.to_owned(),
-        _ => mandrake_common::mac_roman::decode(name),
-    })
+    let raw = path.file_name()?.as_encoded_bytes();
+    if let Ok(utf8) = std::str::from_utf8(raw) {
+        return Some(utf8.chars().take(PLUGIN_NAME_MAX).collect());
+    }
+    let name = &raw[..raw.len().min(PLUGIN_NAME_MAX)];
+    Some(mandrake_common::mac_roman::decode(name))
 }
 
 fn header(path: &Path) -> Option<SBMonoHeader> {
@@ -1234,5 +1266,45 @@ mod order_tests {
         assert_eq!(find_addon_tag(&dir, fc(b"mesh"), fc(b"00tm")), None);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plugin_name_preserves_utf8_and_downloaded_plugin_heads_skips_part_and_etag() {
+        let utf8_path = Path::new("plugins/Mazzarin\u{2019}s Demise");
+        assert_eq!(
+            plugin_name(utf8_path).as_deref(),
+            Some("Mazzarin\u{2019}s Demise")
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("mandrake-tag-dl-heads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mono = SBMonoHeader {
+            r#type: TYPE_PLUGIN,
+            version: 1,
+            name: crate::header::encode_c_string::<32>("Downloaded Mod"),
+            description: [0; 64],
+            entry_tag_count: 0,
+            tag_list_count: 0,
+            checksum: 0x1357_9BDFu32.to_be_bytes(),
+            flags: 0,
+            size: SBMonoHeader::SIZE as u32,
+            header_checksum: [0; 4],
+            padding: [0; 4],
+            signature: SBMonoHeader::SIG_MTH2,
+        };
+        let mut bytes = Vec::new();
+        mono.write(&mut bytes).unwrap();
+        std::fs::write(dir.join("Mazzarin\u{2019}s Demise"), &bytes).unwrap();
+        std::fs::write(dir.join("Mazzarin\u{2019}s Demise.part"), &bytes).unwrap();
+        std::fs::write(dir.join("Mazzarin\u{2019}s Demise.part.etag"), b"\"etag\"").unwrap();
+
+        let heads = super::downloaded_plugin_heads_in(&dir);
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0].name, "Mazzarin\u{2019}s Demise");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

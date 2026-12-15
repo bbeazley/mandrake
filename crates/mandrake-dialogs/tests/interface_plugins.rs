@@ -2,14 +2,19 @@ use std::path::Path;
 
 use mandrake_common::FourCC;
 use mandrake_dialogs::canvas::CanvasFit;
+use mandrake_dialogs::controls::Behaviour;
 use mandrake_dialogs::screens::{
-    game_options, lobby, metaserver as ms_screens, net_postgame, plugins_missing, restoring,
+    game_options, lobby, metaserver as ms_screens, net_postgame, new_game, plugins_missing,
+    restoring,
 };
 use mandrake_dialogs::{EngineDialogs, InterfacePicture};
-use mandrake_session::net::{BackLog, Lobby, LobbyScreen, NetPostgame, Plugin, host_description};
+use mandrake_session::metaserver::{MetaserverRoom, MetaserverScreen};
+use mandrake_session::net::{
+    BackLog, GameOptions, Lobby, LobbyScreen, NetMapset, NetPostgame, Plugin, host_description,
+};
 use mandrake_session::plugin_fetch::{PluginFetchConfirmItem, PluginFetchModal, PluginFetchSource};
 use mandrake_session::{
-    Action, FrameInput, FrontEnd, NetScreen, PostgameReport, Screen, Text, UiEvent, UiKey,
+    Action, FrameInput, FrontEnd, NetScreen, NewGame, PostgameReport, Screen, Text, UiEvent, UiKey,
 };
 use mandrake_tag::header::{SBMonoHeader, SBTagHeader, encode_c_string};
 use mandrake_tag::tag_files::TYPE_INTERFACE;
@@ -163,8 +168,36 @@ fn synthetic_front_end(tag: &str, imm6_size: (i16, i16)) -> (EngineDialogs, std:
             ),
             (
                 FourCC(*b"bina"),
-                game_options::NGP,
+                ms_screens::MEDI,
                 encode_bina(800, 600, &[]),
+            ),
+            (
+                FourCC(*b"bina"),
+                new_game::NEW_GAME,
+                encode_bina(
+                    800,
+                    600,
+                    &[(
+                        FourCC(*b"list"),
+                        new_game::CAMPAIGNS,
+                        [40, 20, 120, 200],
+                        "Campaigns",
+                    )],
+                ),
+            ),
+            (
+                FourCC(*b"bina"),
+                game_options::NGP,
+                encode_bina(
+                    800,
+                    600,
+                    &[(
+                        FourCC(*b"list"),
+                        game_options::MAPSETS,
+                        [40, 20, 120, 200],
+                        "Mapsets",
+                    )],
+                ),
             ),
             (
                 FourCC(*b"bina"),
@@ -595,6 +628,325 @@ fn plugins_missing_find_button_and_plugin_fetch_modals_fire_actions() {
         },
     );
     assert!(esc_out.actions.contains(&Action::DismissPluginFetchNotice));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn metaserver_plugin_fetch_overlay_preserves_mouse_and_keyboard_state_across_240fps_frames() {
+    let (mut fe, dir) = synthetic_front_end("ms-fetch-240fps", (800, 600));
+    let room = MetaserverRoom {
+        connected: true,
+        active_room_id: Some(1),
+        ..MetaserverRoom::default()
+    };
+    let ms_screen = MetaserverScreen::Room(&room);
+    let confirm = PluginFetchModal::Confirm {
+        source: PluginFetchSource::MetaserverRoom { game_id: 7 },
+        items: vec![PluginFetchConfirmItem {
+            plugin_name: "Room Mod".to_owned(),
+            plugin_checksum: 0x1122_3344,
+            source_url: "https://tain.totalcodex.net/room.plug".to_owned(),
+            sha256: "b".repeat(64),
+            size_bytes: 4096,
+            archive_kind: mandrake_common::plugin_registry::ArchiveKind::Raw,
+            checksum_mismatch_warning: None,
+            target_filename: "Room Mod.plug".to_owned(),
+        }],
+        unavailable: Vec::new(),
+        message: Text(b"Download Room Mod?".to_vec()),
+    };
+
+    let mut now_ms = 0u64;
+    fe.frame_metaserver_with_fetch(
+        &ms_screen,
+        Some(&confirm),
+        &FrameInput {
+            now_ms,
+            size: (800, 600),
+            events: &[],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        },
+    );
+
+    let dialog = fe
+        .stack()
+        .find(ms_screens::url_prompt::MEUD)
+        .expect("MEUD open");
+    let bounds = dialog.bounds();
+    let yes_rect = dialog
+        .control(ms_screens::url_prompt::YES)
+        .expect("YES button")
+        .item
+        .rect
+        .offset(bounds.left, bounds.top);
+    let yes_x = (yes_rect.left + yes_rect.right) / 2;
+    let yes_y = (yes_rect.top + yes_rect.bottom) / 2;
+
+    now_ms += 4;
+    let down_out = fe.frame_metaserver_with_fetch(
+        &ms_screen,
+        Some(&confirm),
+        &FrameInput {
+            now_ms,
+            size: (800, 600),
+            events: &[
+                UiEvent::PointerMoved { x: yes_x, y: yes_y },
+                UiEvent::Button {
+                    left: true,
+                    pressed: true,
+                },
+            ],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        },
+    );
+    assert!(down_out.actions.is_empty());
+
+    for _ in 0..4 {
+        now_ms += 4;
+        let mid_out = fe.frame_metaserver_with_fetch(
+            &ms_screen,
+            Some(&confirm),
+            &FrameInput {
+                now_ms,
+                size: (800, 600),
+                events: &[],
+                sound_busy: false,
+                shift_held: false,
+                ctrl_held: false,
+            },
+        );
+        assert!(mid_out.actions.is_empty());
+    }
+
+    now_ms += 4;
+    let mut click_actions = fe
+        .frame_metaserver_with_fetch(
+            &ms_screen,
+            Some(&confirm),
+            &FrameInput {
+                now_ms,
+                size: (800, 600),
+                events: &[UiEvent::Button {
+                    left: true,
+                    pressed: false,
+                }],
+                sound_busy: false,
+                shift_held: false,
+                ctrl_held: false,
+            },
+        )
+        .actions;
+    for _ in 0..16 {
+        now_ms += 4;
+        click_actions.extend(
+            fe.frame_metaserver_with_fetch(
+                &ms_screen,
+                Some(&confirm),
+                &FrameInput {
+                    now_ms,
+                    size: (800, 600),
+                    events: &[],
+                    sound_busy: false,
+                    shift_held: false,
+                    ctrl_held: false,
+                },
+            )
+            .actions,
+        );
+    }
+    assert!(
+        click_actions.contains(&Action::ConfirmPluginFetch),
+        "multi-frame mouse click at 240 fps over MetaserverRoom should fire ConfirmPluginFetch, got {click_actions:?}"
+    );
+
+    now_ms += 4;
+    let mut enter_actions = fe
+        .frame_metaserver_with_fetch(
+            &ms_screen,
+            Some(&confirm),
+            &FrameInput {
+                now_ms,
+                size: (800, 600),
+                events: &[UiEvent::Key {
+                    key: UiKey::Return,
+                    pressed: true,
+                    repeat: false,
+                    shift: false,
+                    alt: false,
+                }],
+                sound_busy: false,
+                shift_held: false,
+                ctrl_held: false,
+            },
+        )
+        .actions;
+    for _ in 0..32 {
+        now_ms += 4;
+        enter_actions.extend(
+            fe.frame_metaserver_with_fetch(
+                &ms_screen,
+                Some(&confirm),
+                &FrameInput {
+                    now_ms,
+                    size: (800, 600),
+                    events: &[],
+                    sound_busy: false,
+                    shift_held: false,
+                    ctrl_held: false,
+                },
+            )
+            .actions,
+        );
+    }
+    assert!(
+        enter_actions.contains(&Action::ConfirmPluginFetch),
+        "3-tick Enter press across 240 fps frames should fire ConfirmPluginFetch, got {enter_actions:?}"
+    );
+
+    now_ms += 4;
+    let mut esc_actions = fe
+        .frame_metaserver_with_fetch(
+            &ms_screen,
+            Some(&confirm),
+            &FrameInput {
+                now_ms,
+                size: (800, 600),
+                events: &[UiEvent::Key {
+                    key: UiKey::Escape,
+                    pressed: true,
+                    repeat: false,
+                    shift: false,
+                    alt: false,
+                }],
+                sound_busy: false,
+                shift_held: false,
+                ctrl_held: false,
+            },
+        )
+        .actions;
+    for _ in 0..32 {
+        now_ms += 4;
+        esc_actions.extend(
+            fe.frame_metaserver_with_fetch(
+                &ms_screen,
+                Some(&confirm),
+                &FrameInput {
+                    now_ms,
+                    size: (800, 600),
+                    events: &[],
+                    sound_busy: false,
+                    shift_held: false,
+                    ctrl_held: false,
+                },
+            )
+            .actions,
+        );
+    }
+    assert!(
+        esc_actions.contains(&Action::CancelPluginFetch),
+        "3-tick Escape press across 240 fps frames should fire CancelPluginFetch, got {esc_actions:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_new_game_and_game_options_repopulate_lists_when_catalog_changes() {
+    let (mut fe, dir) = synthetic_front_end("repopulate-lists", (800, 600));
+    let list_rows = |fe: &EngineDialogs, dialog_id: FourCC, control_id: i16| -> usize {
+        let dialog = fe.stack().find(dialog_id).expect("dialog open");
+        let ctrl = dialog.control(control_id).expect("list control");
+        let Behaviour::List(list) = &ctrl.behaviour else {
+            panic!("expected List control");
+        };
+        list.row_count()
+    };
+
+    let mut ng = NewGame {
+        campaigns: vec![Text(b"Myth II: Soulblighter".to_vec())],
+        no_menu: true,
+        ..NewGame::default()
+    };
+    fe.frame(
+        &Screen::NewGame(&ng),
+        &FrameInput {
+            now_ms: 0,
+            size: (800, 600),
+            events: &[],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        },
+    );
+    assert_eq!(list_rows(&fe, new_game::NEW_GAME, new_game::CAMPAIGNS), 1);
+
+    ng.campaigns.push(Text(b"Chimera".to_vec()));
+    fe.frame(
+        &Screen::NewGame(&ng),
+        &FrameInput {
+            now_ms: 34,
+            size: (800, 600),
+            events: &[],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        },
+    );
+    assert_eq!(list_rows(&fe, new_game::NEW_GAME, new_game::CAMPAIGNS), 2);
+
+    let mapset_one = NetMapset {
+        name: Text(b"Standard Maps".to_vec()),
+        plugin_names: Vec::new(),
+        plugins: Vec::new(),
+        maps: Vec::new(),
+    };
+    let mut opts = GameOptions {
+        description: host_description(&Text(b"Host".to_vec()), &Text(b"Game".to_vec()), 0),
+        password: Text::default(),
+        mapsets: vec![mapset_one],
+        cooperative_mapsets: Vec::new(),
+        cooperative_all_mapsets: Vec::new(),
+        difficulties: Vec::new(),
+        details: None,
+        saved_game: None,
+        picker: None,
+    };
+    fe.frame(
+        &Screen::Net(NetScreen::GameOptions(&opts)),
+        &FrameInput {
+            now_ms: 68,
+            size: (800, 600),
+            events: &[],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        },
+    );
+    assert_eq!(list_rows(&fe, game_options::NGP, game_options::MAPSETS), 1);
+
+    opts.mapsets.push(NetMapset {
+        name: Text(b"Fresh Mapset".to_vec()),
+        plugin_names: vec!["Fresh Mapset".to_owned()],
+        plugins: Vec::new(),
+        maps: Vec::new(),
+    });
+    fe.frame(
+        &Screen::Net(NetScreen::GameOptions(&opts)),
+        &FrameInput {
+            now_ms: 102,
+            size: (800, 600),
+            events: &[],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        },
+    );
+    assert_eq!(list_rows(&fe, game_options::NGP, game_options::MAPSETS), 2);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

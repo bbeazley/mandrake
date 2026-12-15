@@ -1,14 +1,20 @@
 use std::fs;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use egui::{CornerRadius, Margin, RichText, Stroke, Vec2};
+use mandrake_common::plugin_fetch_io::{
+    FetchUrlPolicy, HttpResponseHead, StagingPartFile, fetch_manifest_with_sidecar_and_cache,
+    http_get_with_validated_redirects, plugin_registry_cache_path_in_dir, read_bounded_stream,
+    read_cached_manifest_if_fresh, resolve_plugin_registry_sidecar, stream_to_staging_file,
+};
 use mandrake_common::plugin_registry::{
     DEFAULT_PLUGIN_MAX_DOWNLOAD_BYTES, MAX_REGISTRY_MANIFEST_BYTES, PluginRegistryEntry,
-    PluginRegistryManifest, resolve_redirect_url, target_filename_for_raw_entry,
-    validate_fetch_url, validate_resolved_addrs,
+    PluginRegistryManifest, is_protected_stock_archive_name, target_filename_for_entry,
+    validate_resolved_addrs,
 };
 use mandrake_conf::plugin_settings::{
     PluginsSettings, parse_plugin_registry_manifest, read_plugins_settings_file,
@@ -23,51 +29,8 @@ use super::{PluginsTabNotice, PluginsTabState};
 use crate::format_bytes;
 use crate::theme::LauncherPalette;
 
-const MAX_REDIRECTS: usize = 5;
-
-#[derive(Clone, Debug)]
-pub(super) struct LauncherFetchPolicy {
-    pub(super) allowed_hosts: Vec<String>,
-    #[cfg(test)]
-    pub(super) allow_insecure_loopback_http: bool,
-}
-
-impl LauncherFetchPolicy {
-    pub(super) fn production(allowed_hosts: Vec<String>) -> Self {
-        Self {
-            allowed_hosts,
-            #[cfg(test)]
-            allow_insecure_loopback_http: false,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn for_loopback_tests(allowed_hosts: Vec<String>) -> Self {
-        Self {
-            allowed_hosts,
-            allow_insecure_loopback_http: true,
-        }
-    }
-
-    fn allow_insecure_loopback(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.allow_insecure_loopback_http
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
-    }
-
-    pub(super) fn validate_url(
-        &self,
-        url: &str,
-    ) -> Result<mandrake_common::plugin_registry::ParsedUrl, String> {
-        validate_fetch_url(url, &self.allowed_hosts, self.allow_insecure_loopback())
-            .map_err(|e| e.to_string())
-    }
-}
+const EMPTY_LAUNCHER_REGISTRY_ERR: &str =
+    "Enter a curated plugin registry URL or place plugin-registry.toml in your config folder.";
 
 #[derive(Debug)]
 struct SsrfSafeResolver {
@@ -94,8 +57,8 @@ impl ureq::unversioned::resolver::Resolver for SsrfSafeResolver {
     }
 }
 
-fn build_agent(policy: &LauncherFetchPolicy, body_timeout_secs: u64) -> ureq::Agent {
-    let allow_insecure = policy.allow_insecure_loopback();
+fn build_agent(policy: &FetchUrlPolicy, body_timeout_secs: u64) -> ureq::Agent {
+    let allow_insecure = policy.allow_insecure_loopback_http;
     let config = ureq::Agent::config_builder()
         .https_only(!allow_insecure)
         .http_status_as_error(false)
@@ -119,102 +82,45 @@ fn build_agent(policy: &LauncherFetchPolicy, body_timeout_secs: u64) -> ureq::Ag
 fn http_get_with_redirects(
     agent: &ureq::Agent,
     initial_url: &str,
-    policy: &LauncherFetchPolicy,
+    policy: &FetchUrlPolicy,
 ) -> Result<ureq::http::Response<ureq::Body>, String> {
-    let mut current_url = initial_url.trim().to_owned();
-    for hop in 0..=MAX_REDIRECTS {
-        let parsed = policy.validate_url(&current_url)?;
-        let resp = agent
-            .get(&current_url)
-            .call()
-            .map_err(|e| format!("HTTP request failed for {current_url}: {e}"))?;
-        let status = resp.status().as_u16();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            if hop == MAX_REDIRECTS {
-                return Err(format!(
-                    "too many redirects (limit {MAX_REDIRECTS}) starting from {initial_url}"
-                ));
-            }
-            let location = resp
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| format!("redirect HTTP {status} missing Location header"))?;
-            let next_url = resolve_redirect_url(&parsed, location).map_err(|e| e.to_string())?;
-            policy.validate_url(&next_url)?;
-            current_url = next_url;
-            continue;
-        }
-        if status != 200 {
-            return Err(format!("server returned HTTP {status} for {current_url}"));
-        }
-        return Ok(resp);
-    }
-    Err(format!("too many redirects from {initial_url}"))
+    let (_final_url, _head, resp) =
+        http_get_with_validated_redirects(initial_url, policy, |url| {
+            let resp = agent
+                .get(url)
+                .call()
+                .map_err(|e| format!("HTTP request failed for {url}: {e}"))?;
+            let head = HttpResponseHead {
+                status: resp.status().as_u16(),
+                location: resp
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+                content_length: resp
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok()),
+            };
+            Ok((head, resp))
+        })?;
+    Ok(resp)
 }
 
-fn read_bounded(
-    mut resp: ureq::http::Response<ureq::Body>,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    if let Some(len) = resp
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        && len > max_bytes as u64
-    {
-        return Err(format!(
-            "manifest response Content-Length {len} exceeds {max_bytes} bytes"
-        ));
-    }
-    let mut reader = resp.body_mut().as_reader();
-    let mut out = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("failed reading response body: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > max_bytes {
-            return Err(format!("manifest response exceeded {max_bytes} bytes"));
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-    Ok(out)
+fn is_rejected_patch_or_stock_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    is_protected_stock_archive_name(trimmed)
+        || mandrake_tag::tag_files::REQUIRED_PATCHES
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(trimmed))
 }
 
-pub(super) fn fetch_registry_manifest_with_policy(
-    registry_url: &str,
-    policy: &LauncherFetchPolicy,
-) -> Result<PluginRegistryManifest, String> {
-    let trimmed = registry_url.trim();
-    if trimmed.is_empty() {
-        return Err("Enter a plugin registry URL first.".to_owned());
-    }
-    let agent = build_agent(policy, 20);
-    let resp = http_get_with_redirects(&agent, trimmed, policy)?;
-    let bytes = read_bounded(resp, MAX_REGISTRY_MANIFEST_BYTES)?;
-    parse_plugin_registry_manifest(&bytes)
-}
-
-struct PartFileGuard(PathBuf);
-
-impl Drop for PartFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-pub(super) fn download_and_install_entry_with_policy(
-    game_dir: &Path,
+fn validate_entry_before_download(
     entry: &PluginRegistryEntry,
     max_bytes: u64,
-    policy: &LauncherFetchPolicy,
-    on_progress: &mut dyn FnMut(u64, u64),
-) -> Result<Vec<VerifiedPluginInstall>, String> {
+    policy: &FetchUrlPolicy,
+) -> Result<Option<String>, String> {
     policy.validate_url(&entry.url)?;
     if entry.size_bytes > max_bytes {
         return Err(format!(
@@ -224,21 +130,72 @@ pub(super) fn download_and_install_entry_with_policy(
             format_bytes(max_bytes)
         ));
     }
-    let target_filename = target_filename_for_raw_entry(entry).map_err(|e| e.to_string())?;
-    let plugins_dir = game_dir.join("plugins");
-    fs::create_dir_all(&plugins_dir).map_err(|e| format!("{}: {e}", plugins_dir.display()))?;
+    let target_opt = target_filename_for_entry(entry).map_err(|e| e.to_string())?;
+    if is_rejected_patch_or_stock_name(&entry.name) {
+        return Err(format!(
+            "refused protected stock or patch archive `{}`",
+            entry.name
+        ));
+    }
+    if let Some(target) = &target_opt
+        && is_rejected_patch_or_stock_name(target)
+    {
+        return Err(format!(
+            "refused protected stock or patch archive `{target}`"
+        ));
+    }
+    Ok(target_opt)
+}
 
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let pid = std::process::id();
-    let (guard, mut part_file) = loop {
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let p = plugins_dir.join(format!(".launcher-fetch-{pid}-{seq}.part"));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
-            Ok(f) => break (PartFileGuard(p), f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("{}: {e}", p.display())),
-        }
-    };
+pub(super) fn fetch_registry_manifest_with_policy(
+    registry_url: &str,
+    config_dir: Option<&Path>,
+    policy: &FetchUrlPolicy,
+    force_refresh: bool,
+) -> Result<PluginRegistryManifest, String> {
+    let trimmed = registry_url.trim();
+    let cache_path = config_dir
+        .filter(|_| !trimmed.is_empty())
+        .map(|dir| plugin_registry_cache_path_in_dir(dir, trimmed));
+    let sidecar_path = config_dir.map(resolve_plugin_registry_sidecar);
+    fetch_manifest_with_sidecar_and_cache(
+        trimmed,
+        cache_path.as_deref(),
+        sidecar_path.as_deref(),
+        policy,
+        force_refresh,
+        EMPTY_LAUNCHER_REGISTRY_ERR,
+        parse_plugin_registry_manifest,
+        |url| {
+            let agent = build_agent(policy, 20);
+            let mut resp = http_get_with_redirects(&agent, url, policy)?;
+            let content_length = resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let mut reader = resp.body_mut().as_reader();
+            read_bounded_stream(
+                &mut reader,
+                content_length,
+                MAX_REGISTRY_MANIFEST_BYTES as u64,
+                None,
+            )
+        },
+    )
+}
+
+pub(super) fn download_and_install_entry_with_policy(
+    game_dir: &Path,
+    entry: &PluginRegistryEntry,
+    max_bytes: u64,
+    policy: &FetchUrlPolicy,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<Vec<VerifiedPluginInstall>, String> {
+    let target_opt = validate_entry_before_download(entry, max_bytes, policy)?;
+    let plugins_dir = game_dir.join("plugins");
+    let (part_guard, part_file) = StagingPartFile::create(&plugins_dir, "launcher-fetch")?;
 
     let agent = build_agent(policy, 300);
     let mut resp = http_get_with_redirects(&agent, &entry.url, policy)?;
@@ -247,66 +204,31 @@ pub(super) fn download_and_install_entry_with_policy(
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
-    if let Some(len) = content_len
-        && len > max_bytes
-    {
-        return Err(format!(
-            "{}: Content-Length {} exceeds cap {}",
-            entry.name,
-            format_bytes(len),
-            format_bytes(max_bytes)
-        ));
-    }
-    let total_expected = if entry.size_bytes > 0 {
-        entry.size_bytes
-    } else {
-        content_len.unwrap_or(0)
-    };
-    on_progress(0, total_expected);
-
     let mut reader = resp.body_mut().as_reader();
-    let mut buf = [0u8; 32 * 1024];
-    let mut downloaded = 0u64;
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("failed downloading {}: {e}", entry.name))?;
-        if n == 0 {
-            break;
-        }
-        downloaded = downloaded.saturating_add(n as u64);
-        if downloaded > max_bytes {
-            return Err(format!(
-                "{}: download exceeds cap {}",
-                entry.name,
-                format_bytes(max_bytes)
-            ));
-        }
-        part_file
-            .write_all(&buf[..n])
-            .map_err(|e| format!("failed writing staging file: {e}"))?;
-        on_progress(downloaded, total_expected.max(downloaded));
-    }
-    part_file
-        .sync_all()
-        .map_err(|e| format!("failed flushing staging file: {e}"))?;
-    drop(part_file);
+    stream_to_staging_file(
+        &mut reader,
+        part_file,
+        &entry.name,
+        content_len,
+        entry.size_bytes,
+        max_bytes,
+        cancel,
+        on_progress,
+    )?;
 
-    if entry.size_bytes > 0 && downloaded != entry.size_bytes {
-        return Err(format!(
-            "{}: downloaded {downloaded} bytes, manifest expected {}",
-            entry.name, entry.size_bytes
-        ));
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err("cancelled".to_owned());
     }
 
     let expected_checksum = (entry.checksum != 0).then_some(entry.checksum);
+    let target_filename = target_opt.as_deref().unwrap_or("");
     let (installed, _) = install_staged_myth2_download(
-        &guard.0,
+        part_guard.path(),
         &plugins_dir,
         entry.archive_kind,
         &entry.sha256,
         expected_checksum,
-        &target_filename,
+        target_filename,
         max_bytes,
     )?;
     Ok(installed)
@@ -324,6 +246,7 @@ pub(super) struct PluginRegistryUiState {
     pub(super) expanded: bool,
     pub(super) fetch_rx: Option<Receiver<Result<PluginRegistryManifest, String>>>,
     pub(super) download_rx: Option<Receiver<RegistryInstallEvent>>,
+    pub(super) download_cancel: Option<Arc<AtomicBool>>,
     pub(super) downloading_name: Option<String>,
     pub(super) progress_bytes: (u64, u64),
 }
@@ -332,13 +255,25 @@ impl PluginRegistryUiState {
     pub(super) fn load(config_dir: &Path) -> Self {
         let settings = read_plugins_settings_file(&config_dir.join("mandrake.toml"));
         let url_input = settings.registry_url.clone();
+        let initial_manifest = if settings.registry_url.trim().is_empty() {
+            let sidecar = resolve_plugin_registry_sidecar(config_dir);
+            sidecar
+                .is_file()
+                .then(|| fs::read(&sidecar).ok())
+                .flatten()
+                .and_then(|bytes| parse_plugin_registry_manifest(&bytes).ok())
+        } else {
+            let cache = plugin_registry_cache_path_in_dir(config_dir, &settings.registry_url);
+            read_cached_manifest_if_fresh(&cache, parse_plugin_registry_manifest)
+        };
         Self {
             settings,
             registry_url_input: url_input,
-            manifest: None,
+            manifest: initial_manifest,
             expanded: false,
             fetch_rx: None,
             download_rx: None,
+            download_cancel: None,
             downloading_name: None,
             progress_bytes: (0, 0),
         }
@@ -355,26 +290,32 @@ impl PluginRegistryUiState {
 
     pub(super) fn start_manifest_fetch(
         &mut self,
+        config_dir: &Path,
+        force_refresh: bool,
         ctx: Option<&egui::Context>,
         notice: &mut PluginsTabNotice,
     ) {
         let url = self.registry_url_input.trim().to_owned();
-        if url.is_empty() {
-            notice.error =
-                Some("Enter a curated plugin registry URL before refreshing.".to_owned());
+        let sidecar = resolve_plugin_registry_sidecar(config_dir);
+        if url.is_empty() && !sidecar.is_file() {
+            notice.error = Some(EMPTY_LAUNCHER_REGISTRY_ERR.to_owned());
             return;
         }
-        let policy = LauncherFetchPolicy::production(self.settings.allowed_hosts.clone());
-        if let Err(err) = policy.validate_url(&url) {
+        let policy = FetchUrlPolicy::production(self.settings.allowed_hosts.clone());
+        if !url.is_empty()
+            && let Err(err) = policy.validate_url(&url)
+        {
             notice.error = Some(err);
             return;
         }
         self.settings.registry_url = url.clone();
+        let cfg_dir = config_dir.to_path_buf();
         let (tx, rx) = mpsc::channel();
         self.fetch_rx = Some(rx);
         let repaint = ctx.cloned();
         std::thread::spawn(move || {
-            let res = fetch_registry_manifest_with_policy(&url, &policy);
+            let res =
+                fetch_registry_manifest_with_policy(&url, Some(&cfg_dir), &policy, force_refresh);
             let _ = tx.send(res);
             if let Some(c) = repaint {
                 c.request_repaint();
@@ -392,13 +333,17 @@ impl PluginRegistryUiState {
         if self.download_rx.is_some() {
             return;
         }
-        let policy = LauncherFetchPolicy::production(self.settings.allowed_hosts.clone());
-        if let Err(err) = policy.validate_url(&entry.url) {
+        let policy = FetchUrlPolicy::production(self.settings.allowed_hosts.clone());
+        if let Err(err) =
+            validate_entry_before_download(&entry, DEFAULT_PLUGIN_MAX_DOWNLOAD_BYTES, &policy)
+        {
             notice.error = Some(err);
             return;
         }
         self.downloading_name = Some(entry.name.clone());
         self.progress_bytes = (0, entry.size_bytes);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.download_cancel = Some(Arc::clone(&cancel));
         let (tx, rx) = mpsc::channel();
         self.download_rx = Some(rx);
         let dir = game_dir.to_path_buf();
@@ -415,6 +360,7 @@ impl PluginRegistryUiState {
                 &entry,
                 DEFAULT_PLUGIN_MAX_DOWNLOAD_BYTES,
                 &policy,
+                Some(cancel.as_ref()),
                 &mut progress,
             );
             let _ = tx.send(RegistryInstallEvent::Done(res));
@@ -422,6 +368,17 @@ impl PluginRegistryUiState {
                 c.request_repaint();
             }
         });
+    }
+
+    pub(super) fn cancel_download(&mut self, notice: &mut PluginsTabNotice) {
+        if let Some(cancel) = self.download_cancel.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        if self.download_rx.take().is_some() {
+            self.downloading_name = None;
+            self.progress_bytes = (0, 0);
+            notice.status = Some("Cancelled plugin download.".to_owned());
+        }
     }
 
     pub(super) fn poll(&mut self, ctx: &egui::Context, notice: &mut PluginsTabNotice) -> bool {
@@ -457,6 +414,7 @@ impl PluginRegistryUiState {
                     }
                     Ok(RegistryInstallEvent::Done(Ok(installed))) => {
                         self.download_rx = None;
+                        self.download_cancel = None;
                         self.downloading_name = None;
                         self.progress_bytes = (0, 0);
                         catalog_changed = true;
@@ -474,9 +432,14 @@ impl PluginRegistryUiState {
                     }
                     Ok(RegistryInstallEvent::Done(Err(err))) => {
                         self.download_rx = None;
+                        self.download_cancel = None;
                         self.downloading_name = None;
                         self.progress_bytes = (0, 0);
-                        notice.error = Some(err);
+                        if err == "cancelled" {
+                            notice.status = Some("Cancelled plugin download.".to_owned());
+                        } else {
+                            notice.error = Some(err);
+                        }
                         break;
                     }
                     Err(TryRecvError::Empty) => {
@@ -485,6 +448,7 @@ impl PluginRegistryUiState {
                     }
                     Err(TryRecvError::Disconnected) => {
                         self.download_rx = None;
+                        self.download_cancel = None;
                         self.downloading_name = None;
                         self.progress_bytes = (0, 0);
                         notice.error =
@@ -517,6 +481,7 @@ impl PluginsTabState {
             .corner_radius(CornerRadius::same(8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let mut cancel_clicked = false;
                 ui.horizontal_wrapped(|ui| {
                     let mut auto_fetch = self.registry.settings.auto_fetch;
                     if ui
@@ -583,8 +548,14 @@ impl PluginsTabState {
                             format!("Downloading {name} ({})", format_bytes(done))
                         };
                         ui.label(RichText::new(label).small().color(palette.accent_text));
+                        if ui.small_button("Cancel").clicked() {
+                            cancel_clicked = true;
+                        }
                     }
                 });
+                if cancel_clicked {
+                    self.registry.cancel_download(notice);
+                }
 
                 if self.registry.expanded {
                     ui.add_space(6.0);
@@ -598,14 +569,16 @@ impl PluginsTabState {
                         let resp = ui.add_sized(
                             Vec2::new((ui.available_width() - 210.0).max(180.0), 22.0),
                             egui::TextEdit::singleline(&mut self.registry.registry_url_input)
-                                .hint_text("https://.../registry.json"),
+                                .hint_text(
+                                    "https://.../registry.json (or empty for plugin-registry.toml)",
+                                ),
                         );
                         let enter_save =
                             resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         if ui.button("Save").clicked() || enter_save {
                             let url = self.registry.registry_url_input.trim().to_owned();
                             if !url.is_empty()
-                                && let Err(err) = LauncherFetchPolicy::production(
+                                && let Err(err) = FetchUrlPolicy::production(
                                     self.registry.settings.allowed_hosts.clone(),
                                 )
                                 .validate_url(&url)
@@ -629,7 +602,8 @@ impl PluginsTabState {
                         {
                             self.registry.save(config_dir, notice);
                             let ctx = ui.ctx().clone();
-                            self.registry.start_manifest_fetch(Some(&ctx), notice);
+                            self.registry
+                                .start_manifest_fetch(config_dir, true, Some(&ctx), notice);
                         }
                         if busy {
                             ui.spinner();
@@ -744,9 +718,10 @@ mod tests {
     use mandrake_common::FourCC;
     use mandrake_common::plugin_registry::ArchiveKind;
     use mandrake_common::report::{Sha256, hex_encode};
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
 
     fn synthetic_myth2_plugin(name: &str, checksum: u32) -> Vec<u8> {
         let header = mandrake_tag::SBMonoHeader {
@@ -782,6 +757,81 @@ mod tests {
             data: b"hello".to_vec(),
         };
         mandrake_tag::write_monolith(&header, &[], &[tag]).expect("write monolith")
+    }
+
+    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let local_offset = out.len() as u32;
+            let crc = crc32_ieee(data);
+            let name_bytes = name.as_bytes();
+            let size = data.len() as u32;
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        hex_encode(&h.finalize())
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -855,9 +905,7 @@ mod tests {
         fs::create_dir_all(game_dir.join("plugins")).unwrap();
 
         let plug_bytes = synthetic_myth2_plugin("Launcher Demo", 0xCAFE_1234);
-        let mut h = Sha256::new();
-        h.update(&plug_bytes);
-        let sha = hex_encode(&h.finalize());
+        let sha = sha256_hex(&plug_bytes);
 
         let (base, handle) = spawn_http_routes(vec![
             MockHttpRoute {
@@ -870,7 +918,7 @@ mod tests {
                         "checksum": "0xcafe1234",
                         "sha256": sha,
                         "size_bytes": plug_bytes.len(),
-                        "url": "",
+                        "url": "https://github.com/org/repo/Launcher_Demo.plug",
                         "archive_kind": "raw",
                         "filename": "Launcher Demo.plug"
                     }]
@@ -901,7 +949,28 @@ mod tests {
             format!("{base}/registry.json")
         );
 
-        let policy = LauncherFetchPolicy::for_loopback_tests(vec!["127.0.0.1".to_owned()]);
+        let policy = FetchUrlPolicy::for_loopback_tests(vec!["127.0.0.1".to_owned()]);
+        let manifest = fetch_registry_manifest_with_policy(
+            &reloaded.settings.registry_url,
+            Some(&cfg_dir),
+            &policy,
+            true,
+        )
+        .expect("fetch manifest");
+        assert_eq!(manifest.entries.len(), 1);
+        assert!(
+            plugin_registry_cache_path_in_dir(&cfg_dir, &reloaded.settings.registry_url).is_file()
+        );
+
+        let cached = fetch_registry_manifest_with_policy(
+            &reloaded.settings.registry_url,
+            Some(&cfg_dir),
+            &policy,
+            false,
+        )
+        .expect("cached manifest");
+        assert_eq!(cached, manifest);
+
         let entry = PluginRegistryEntry {
             name: "Launcher Demo".to_owned(),
             checksum: 0xCAFE_1234,
@@ -918,12 +987,186 @@ mod tests {
             &entry,
             1024 * 1024,
             &policy,
+            None,
             &mut |_, _| progress_seen = true,
         )
         .expect("verified install");
         assert!(progress_seen);
         assert_eq!(installed.len(), 1);
         assert!(game_dir.join("plugins/Launcher Demo.plug").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_priority_prefers_toml_and_falls_back_to_json_in_launcher() {
+        let dir = temp_dir("sidecar");
+        let cfg_dir = dir.join("cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+
+        let json_manifest = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "entries": [{
+                "name": "Json Sidecar Mod",
+                "checksum": "0x11112222",
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "size_bytes": 128,
+                "url": "https://github.com/org/repo/json.plug",
+                "archive_kind": "raw",
+                "filename": "Json Sidecar Mod"
+            }]
+        }))
+        .unwrap();
+        fs::write(cfg_dir.join("plugin-registry.json"), &json_manifest).unwrap();
+
+        let state_json = PluginRegistryUiState::load(&cfg_dir);
+        assert_eq!(
+            state_json.manifest.as_ref().unwrap().entries[0].name,
+            "Json Sidecar Mod"
+        );
+
+        let toml_manifest = r#"
+schema_version = 1
+
+[[entries]]
+name = "Toml Sidecar Mod"
+checksum = 0x33334444
+sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+size_bytes = 256
+url = "https://github.com/org/repo/toml.plug"
+archive_kind = "raw"
+filename = "Toml Sidecar Mod"
+"#;
+        fs::write(cfg_dir.join("plugin-registry.toml"), toml_manifest).unwrap();
+
+        let state_toml = PluginRegistryUiState::load(&cfg_dir);
+        assert_eq!(
+            state_toml.manifest.as_ref().unwrap().entries[0].name,
+            "Toml Sidecar Mod"
+        );
+
+        let policy = FetchUrlPolicy::production(vec!["github.com".to_owned()]);
+        let fetched =
+            fetch_registry_manifest_with_policy("", Some(&cfg_dir), &policy, true).expect("toml");
+        assert_eq!(fetched.entries[0].name, "Toml Sidecar Mod");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_entry_without_explicit_filename_preserves_member_monolith_name() {
+        let dir = temp_dir("zip-member-name");
+        let game_dir = dir.join("game");
+        fs::create_dir_all(game_dir.join("plugins")).unwrap();
+
+        let plug_bytes = synthetic_myth2_plugin("Chimera Campaign", 0xABCD_4321);
+        let zip_bytes = build_stored_zip(&[
+            ("ReadMe.txt", b"notes"),
+            ("plugins/Chimera Campaign", &plug_bytes),
+        ]);
+        let zip_sha = sha256_hex(&zip_bytes);
+
+        let (base, _handle) = spawn_http_routes(vec![MockHttpRoute {
+            path: "/chimera_bundle.zip".to_owned(),
+            status: 200,
+            body: zip_bytes.clone(),
+            headers: Vec::new(),
+        }]);
+
+        let policy = FetchUrlPolicy::for_loopback_tests(vec!["127.0.0.1".to_owned()]);
+        let entry = PluginRegistryEntry {
+            name: "Chimera Campaign".to_owned(),
+            checksum: 0xABCD_4321,
+            sha256: zip_sha,
+            size_bytes: zip_bytes.len() as u64,
+            url: format!("{base}/chimera_bundle.zip"),
+            archive_kind: ArchiveKind::Zip,
+            filename: None,
+            description: None,
+        };
+        let installed = download_and_install_entry_with_policy(
+            &game_dir,
+            &entry,
+            1024 * 1024,
+            &policy,
+            None,
+            &mut |_, _| {},
+        )
+        .expect("zip install");
+        assert_eq!(installed.len(), 1);
+        assert!(game_dir.join("plugins/Chimera Campaign").is_file());
+        assert!(!game_dir.join("plugins/chimera_bundle.zip").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_required_patches_before_download_and_supports_cancellation() {
+        let dir = temp_dir("patch-and-cancel");
+        let game_dir = dir.join("game");
+        fs::create_dir_all(game_dir.join("plugins")).unwrap();
+
+        let policy = FetchUrlPolicy::for_loopback_tests(vec!["127.0.0.1".to_owned()]);
+        let patch_entry = PluginRegistryEntry {
+            name: "Patch 1.5 Unity".to_owned(),
+            checksum: 0x1234_5678,
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            size_bytes: 512,
+            url: "http://127.0.0.1:9/never_contacted.plug".to_owned(),
+            archive_kind: ArchiveKind::Raw,
+            filename: Some("SafeName.plug".to_owned()),
+            description: None,
+        };
+        let err = download_and_install_entry_with_policy(
+            &game_dir,
+            &patch_entry,
+            1024 * 1024,
+            &policy,
+            None,
+            &mut |_, _| {},
+        )
+        .expect_err("required patch must be rejected before HTTP connect");
+        assert!(err.contains("protected stock or patch archive"));
+
+        let plug_bytes = synthetic_myth2_plugin("Cancellable Mod", 0x9988_7766);
+        let sha = sha256_hex(&plug_bytes);
+        let (base, _handle) = spawn_http_routes(vec![MockHttpRoute {
+            path: "/cancellable.plug".to_owned(),
+            status: 200,
+            body: plug_bytes.clone(),
+            headers: Vec::new(),
+        }]);
+        let cancel = AtomicBool::new(true);
+        let entry = PluginRegistryEntry {
+            name: "Cancellable Mod".to_owned(),
+            checksum: 0x9988_7766,
+            sha256: sha,
+            size_bytes: plug_bytes.len() as u64,
+            url: format!("{base}/cancellable.plug"),
+            archive_kind: ArchiveKind::Raw,
+            filename: Some("Cancellable Mod".to_owned()),
+            description: None,
+        };
+        let cancel_err = download_and_install_entry_with_policy(
+            &game_dir,
+            &entry,
+            1024 * 1024,
+            &policy,
+            Some(&cancel),
+            &mut |_, _| {},
+        )
+        .expect_err("pre-cancelled download should abort");
+        assert_eq!(cancel_err, "cancelled");
+        assert!(!game_dir.join("plugins/Cancellable Mod").exists());
+
+        let remaining: Vec<_> = fs::read_dir(game_dir.join("plugins"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "staging .part file must be cleaned up"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

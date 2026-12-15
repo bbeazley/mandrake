@@ -10,6 +10,8 @@ use crate::m3::plugins::{
     M3_BALLISTIC_PLUGIN, M3_PATCH_ARCHIVE, m3_entry_tag_display_name, resolve_local_dir,
 };
 use crate::mesh_links::{PLUGIN_FLAG_NAMES_REQUIRED, REQUIRED_PLUGINS};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::tag_files::REQUIRED_PATCHES;
 use crate::tag_files::{
     TYPE_ADDON, TYPE_INTERFACE, TYPE_PATCH, TYPE_PLUGIN, collect_loose_tag_files, plugin_name,
 };
@@ -183,6 +185,127 @@ pub struct VerifiedMyth2Plugin {
     pub file_size: u64,
 }
 
+#[derive(Clone)]
+struct SharedArchiveBytes(std::sync::Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedArchiveBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+struct PrefixSizeReader {
+    prefix: Vec<u8>,
+    file_size: u64,
+    pos: u64,
+}
+
+impl std::io::Read for PrefixSizeReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.file_size || buf.is_empty() {
+            return Ok(0);
+        }
+        let prefix_len = self.prefix.len() as u64;
+        if self.pos >= prefix_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "archive directory read exceeded header bounds",
+            ));
+        }
+        let avail = (prefix_len - self.pos).min(buf.len() as u64) as usize;
+        let start = self.pos as usize;
+        buf[..avail].copy_from_slice(&self.prefix[start..start + avail]);
+        self.pos += avail as u64;
+        Ok(avail)
+    }
+}
+
+impl std::io::Seek for PrefixSizeReader {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let next = match pos {
+            SeekFrom::Start(n) => i128::from(n),
+            SeekFrom::End(off) => i128::from(self.file_size) + i128::from(off),
+            SeekFrom::Current(off) => i128::from(self.pos) + i128::from(off),
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid seek to negative position",
+            ));
+        }
+        self.pos = u64::try_from(next).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek position overflow")
+        })?;
+        Ok(self.pos)
+    }
+}
+
+pub fn verify_myth2_plugin_shared(
+    bytes: std::sync::Arc<Vec<u8>>,
+    target_filename: &str,
+    expected_checksum: Option<u32>,
+    max_bytes: u64,
+) -> Result<VerifiedMyth2Plugin, String> {
+    let cursor = std::io::Cursor::new(SharedArchiveBytes(bytes));
+    verify_myth2_plugin_reader(
+        Box::new(cursor),
+        target_filename,
+        expected_checksum,
+        max_bytes,
+    )
+}
+
+pub fn verify_myth2_plugin_slice(
+    bytes: &[u8],
+    target_filename: &str,
+    expected_checksum: Option<u32>,
+    max_bytes: u64,
+) -> Result<VerifiedMyth2Plugin, String> {
+    if mandrake_common::plugin_registry::is_protected_stock_archive_name(target_filename) {
+        return Err(format!(
+            "refused protected stock or patch name `{target_filename}`"
+        ));
+    }
+    let file_size = bytes.len() as u64;
+    if file_size > max_bytes {
+        return Err(format!("{file_size} bytes exceeds limit of {max_bytes}"));
+    }
+    let mut header_cursor = std::io::Cursor::new(bytes);
+    let header = SBMonoHeader::read(&mut header_cursor)
+        .map_err(|e| format!("invalid Myth II plugin archive: {e}"))?;
+    if !has_monolith_signature(&header) {
+        return Err(format!(
+            "invalid Myth II archive signature '{}'",
+            header.signature
+        ));
+    }
+    if u64::from(header.size) != file_size {
+        return Err(format!(
+            "archive size mismatch: file is {file_size} bytes but header claims {}",
+            header.size
+        ));
+    }
+    let dir_end = SBMonoHeader::SIZE
+        .saturating_add(usize::from(header.entry_tag_count).saturating_mul(SBEntryTag::SIZE))
+        .saturating_add(
+            usize::from(header.tag_list_count).saturating_mul(crate::header::SBTagHeader::SIZE),
+        );
+    if dir_end > bytes.len() {
+        return Err("invalid Myth II plugin archive: truncated directory".to_owned());
+    }
+    let reader = PrefixSizeReader {
+        prefix: bytes[..dir_end].to_vec(),
+        file_size,
+        pos: 0,
+    };
+    verify_myth2_plugin_reader(
+        Box::new(reader),
+        target_filename,
+        expected_checksum,
+        max_bytes,
+    )
+}
+
 pub fn verify_myth2_plugin_reader(
     reader: Box<dyn mandrake_common::SeekableRead + Send>,
     target_filename: &str,
@@ -290,7 +413,7 @@ pub struct VerifiedPluginInstall {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn sha256_file_hex_bounded(path: &Path, max_bytes: u64) -> Result<(u64, String), String> {
+pub fn sha256_file_hex_bounded(path: &Path, max_bytes: u64) -> Result<(u64, String), String> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let meta_len = file
@@ -458,6 +581,15 @@ pub fn install_staged_myth2_download(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn is_protected_or_required_patch_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    mandrake_common::plugin_registry::is_protected_stock_archive_name(trimmed)
+        || REQUIRED_PATCHES
+            .iter()
+            .any(|patch| patch.eq_ignore_ascii_case(trimmed))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 pub fn install_staged_myth2_download_with_options(
     staged_path: &Path,
@@ -469,19 +601,38 @@ pub fn install_staged_myth2_download_with_options(
     max_bytes: u64,
     allow_overwrite: bool,
 ) -> Result<(Vec<VerifiedPluginInstall>, String), String> {
-    use mandrake_common::plugin_registry::{
-        ArchiveKind, is_protected_stock_archive_name, is_safe_plugin_filename,
-    };
+    use mandrake_common::plugin_fetch_io::resolve_existing_ci_path;
+    use mandrake_common::plugin_registry::{ArchiveKind, is_safe_plugin_filename};
     use mandrake_common::zip::{ZipArchiveReader, ZipLimits};
 
-    if !is_safe_plugin_filename(target_filename) {
-        return Err(format!("unsafe target plugin filename `{target_filename}`"));
-    }
-    if is_protected_stock_archive_name(target_filename) {
-        return Err(format!(
-            "refused protected stock or patch name `{target_filename}`"
-        ));
-    }
+    let explicit_target = match archive_kind {
+        ArchiveKind::Raw => {
+            if !is_safe_plugin_filename(target_filename) {
+                return Err(format!("unsafe target plugin filename `{target_filename}`"));
+            }
+            if is_protected_or_required_patch_name(target_filename) {
+                return Err(format!(
+                    "refused protected stock or patch name `{target_filename}`"
+                ));
+            }
+            Some(target_filename)
+        }
+        ArchiveKind::Zip => {
+            if target_filename.is_empty() {
+                None
+            } else {
+                if !is_safe_plugin_filename(target_filename) {
+                    return Err(format!("unsafe target plugin filename `{target_filename}`"));
+                }
+                if is_protected_or_required_patch_name(target_filename) {
+                    return Err(format!(
+                        "refused protected stock or patch name `{target_filename}`"
+                    ));
+                }
+                Some(target_filename)
+            }
+        }
+    };
 
     let (_, actual_sha256) = sha256_file_hex_bounded(staged_path, max_bytes)?;
     if !actual_sha256.eq_ignore_ascii_case(expected_sha256.trim()) {
@@ -494,16 +645,33 @@ pub fn install_staged_myth2_download_with_options(
     let mut cleanup = StagingCleanup(Vec::new());
     match archive_kind {
         ArchiveKind::Raw => {
+            let raw_target = explicit_target.expect("raw archive requires target_filename");
             let file = std::fs::File::open(staged_path)
                 .map_err(|e| format!("{}: {e}", staged_path.display()))?;
             let verified = verify_myth2_plugin_reader(
                 Box::new(file),
-                target_filename,
+                raw_target,
                 expected_checksum,
                 max_bytes,
             )?;
-            let dst_path = plugins_dir.join(target_filename);
+            let dst_path = resolve_existing_ci_path(plugins_dir, raw_target);
             if !allow_overwrite && dst_path.exists() {
+                if let Ok(existing_file) = std::fs::File::open(&dst_path)
+                    && let Ok(existing) = verify_myth2_plugin_reader(
+                        Box::new(existing_file),
+                        raw_target,
+                        None,
+                        max_bytes,
+                    )
+                    && existing.checksum != verified.checksum
+                {
+                    return Err(format!(
+                        "refused to overwrite existing plugin `{}` (installed checksum 0x{:08x} differs from 0x{:08x})",
+                        dst_path.display(),
+                        existing.checksum,
+                        verified.checksum
+                    ));
+                }
                 return Err(format!(
                     "refused to overwrite existing plugin `{}`",
                     dst_path.display()
@@ -546,7 +714,7 @@ pub fn install_staged_myth2_download_with_options(
                     .unwrap_or("")
                     .to_owned();
                 if !is_safe_plugin_filename(&base_name)
-                    || is_protected_stock_archive_name(&base_name)
+                    || is_protected_or_required_patch_name(&base_name)
                 {
                     continue;
                 }
@@ -593,21 +761,67 @@ pub fn install_staged_myth2_download_with_options(
                 .filter(|&c| c != 0)
                 .and_then(|exp| candidates.iter().position(|(_, _, v)| v.checksum == exp));
             let single_candidate = candidates.len() == 1;
-            let mut installed = Vec::with_capacity(candidates.len());
+            let mut planned: Vec<(PathBuf, PathBuf, VerifiedMyth2Plugin, bool)> =
+                Vec::with_capacity(candidates.len());
+            let mut seen_targets: HashSet<String> = HashSet::new();
+
             for (i, (tmp_path, base_name, verified)) in candidates.into_iter().enumerate() {
-                let final_name =
-                    if Some(i) == primary_idx || (primary_idx.is_none() && single_candidate) {
-                        target_filename.to_owned()
-                    } else {
-                        base_name
-                    };
-                if is_protected_stock_archive_name(&final_name) {
+                let final_name = match explicit_target {
+                    Some(override_name)
+                        if Some(i) == primary_idx
+                            || (primary_idx.is_none() && single_candidate) =>
+                    {
+                        override_name.to_owned()
+                    }
+                    _ => base_name,
+                };
+                if !is_safe_plugin_filename(&final_name)
+                    || is_protected_or_required_patch_name(&final_name)
+                {
                     return Err(format!(
                         "refused protected stock or patch name `{final_name}`"
                     ));
                 }
-                let dst_path = plugins_dir.join(&final_name);
-                install_staged_target(&tmp_path, &dst_path, allow_overwrite)?;
+                if !seen_targets.insert(final_name.to_ascii_lowercase()) {
+                    return Err(format!(
+                        "ZIP archive contains duplicate plugin filename `{final_name}`"
+                    ));
+                }
+                let dst_path = resolve_existing_ci_path(plugins_dir, &final_name);
+                let mut skip_existing_identical = false;
+                if !allow_overwrite && dst_path.exists() {
+                    let same_checksum = !single_candidate
+                        && std::fs::File::open(&dst_path)
+                            .ok()
+                            .and_then(|f| {
+                                verify_myth2_plugin_reader(
+                                    Box::new(f),
+                                    &final_name,
+                                    None,
+                                    max_bytes,
+                                )
+                                .ok()
+                            })
+                            .is_some_and(|existing| existing.checksum == verified.checksum);
+                    if same_checksum {
+                        skip_existing_identical = true;
+                    } else {
+                        return Err(format!(
+                            "refused to overwrite existing plugin `{}`",
+                            dst_path.display()
+                        ));
+                    }
+                }
+                planned.push((tmp_path, dst_path, verified, skip_existing_identical));
+            }
+
+            let mut installed = Vec::with_capacity(planned.len());
+            for (tmp_path, dst_path, verified, skip_existing_identical) in planned {
+                if skip_existing_identical {
+                    let _ = std::fs::remove_file(&tmp_path);
+                } else {
+                    install_staged_target(&tmp_path, &dst_path, allow_overwrite)?;
+                }
                 installed.push(VerifiedPluginInstall {
                     verified,
                     installed_path: dst_path,
@@ -783,7 +997,11 @@ pub fn scan_myth2_plugins(game_dir: &Path, downloads_dir: Option<&Path>) -> Vec<
             .into_iter()
             .filter(|p| vfs.is_file(p))
             .map(PathBuf::from)
-            .filter(|p| p.extension().is_none_or(|e| e != "part"))
+            .filter(|p| {
+                p.extension().and_then(|e| e.to_str()).is_none_or(|e| {
+                    !e.eq_ignore_ascii_case("part") && !e.eq_ignore_ascii_case("etag")
+                })
+            })
             .collect();
         dl_paths.sort();
 
@@ -1949,9 +2167,175 @@ mod tests {
         let catalog_satisfied = scan_myth2_plugins(&tmp.0, None);
         let jinn_satisfied = catalog_satisfied
             .iter()
+            .find(|p| p.plugin_name == "JINN Tagset v.1")
+            .unwrap();
+        assert!(jinn_satisfied.missing_dependencies.is_empty());
+        let jinn_mappack = catalog_satisfied
+            .iter()
             .find(|p| p.plugin_name == "JINN Mappack v.1")
             .unwrap();
-        assert_eq!(jinn_satisfied.required_plugins, vec!["JINN Tagset v.1"]);
-        assert!(jinn_satisfied.missing_dependencies.is_empty());
+        assert_eq!(jinn_mappack.required_plugins, vec!["JINN Tagset v.1"]);
+        assert!(jinn_mappack.missing_dependencies.is_empty());
+    }
+
+    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let local_offset = out.len() as u32;
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            crc = !crc;
+            let name_bytes = name.as_bytes();
+            let size = data.len() as u32;
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn staged_install_preserves_zip_member_name_handles_ci_collisions_and_shared_verify() {
+        let tmp = TempDir::new("staged-install-hardening");
+        let plugins_dir = tmp.0.join("plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+
+        let mono_path = tmp.0.join("src_chimera");
+        write_monolith(
+            &mono_path,
+            &TestMonolith {
+                header_name: "Chimera",
+                checksum: 0xABCD_0001,
+                tags: &[(b"unit", b"u001", b"payload")],
+                ..Default::default()
+            },
+        );
+        let mono_bytes = fs::read(&mono_path).unwrap();
+
+        let shared = std::sync::Arc::new(mono_bytes.clone());
+        let v_shared =
+            verify_myth2_plugin_shared(shared, "Chimera", Some(0xABCD_0001), 1024 * 1024)
+                .expect("shared verify");
+        let v_slice =
+            verify_myth2_plugin_slice(&mono_bytes, "Chimera", Some(0xABCD_0001), 1024 * 1024)
+                .expect("slice verify");
+        assert_eq!(v_shared, v_slice);
+
+        let zip_bytes = build_stored_zip(&[("nested/Chimera", &mono_bytes)]);
+        let staged_zip = tmp.0.join("bundle.part");
+        fs::write(&staged_zip, &zip_bytes).unwrap();
+        let (_, zip_sha) = sha256_file_hex_bounded(&staged_zip, 1024 * 1024).unwrap();
+
+        let (installed, _) = install_staged_myth2_download_with_options(
+            &staged_zip,
+            &plugins_dir,
+            mandrake_common::plugin_registry::ArchiveKind::Zip,
+            &zip_sha,
+            Some(0xABCD_0001),
+            "",
+            1024 * 1024,
+            false,
+        )
+        .expect("zip install without override filename");
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].installed_path, plugins_dir.join("Chimera"));
+        assert!(plugins_dir.join("Chimera").is_file());
+
+        let mismatch_src = tmp.0.join("src_chimera_v2");
+        write_monolith(
+            &mismatch_src,
+            &TestMonolith {
+                header_name: "Chimera",
+                checksum: 0xABCD_0002,
+                tags: &[(b"unit", b"u001", b"payload2")],
+                ..Default::default()
+            },
+        );
+        let (_, mismatch_sha) = sha256_file_hex_bounded(&mismatch_src, 1024 * 1024).unwrap();
+        let err = install_staged_myth2_download_with_options(
+            &mismatch_src,
+            &plugins_dir,
+            mandrake_common::plugin_registry::ArchiveKind::Raw,
+            &mismatch_sha,
+            Some(0xABCD_0002),
+            "chimera",
+            1024 * 1024,
+            false,
+        )
+        .expect_err(
+            "case-colliding different checksum must not overwrite when allow_overwrite=false",
+        );
+        assert!(err.contains("refused to overwrite existing plugin"));
+
+        let (overwritten, _) = install_staged_myth2_download_with_options(
+            &mismatch_src,
+            &plugins_dir,
+            mandrake_common::plugin_registry::ArchiveKind::Raw,
+            &mismatch_sha,
+            Some(0xABCD_0002),
+            "chimera",
+            1024 * 1024,
+            true,
+        )
+        .expect("explicit overwrite reuses existing casing");
+        assert_eq!(overwritten[0].installed_path, plugins_dir.join("Chimera"));
+        let files: Vec<_> = fs::read_dir(&plugins_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(
+            files.len(),
+            1,
+            "must not leave duplicate Chimera and chimera"
+        );
     }
 }

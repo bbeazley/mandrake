@@ -1364,17 +1364,23 @@ impl Session {
                 }
             }
             State::Net(NetState::GameOptions(_)) => {
-                let (mapsets, cooperative_mapsets, cooperative_all_mapsets) =
-                    self.build_options_mapsets();
-                if let State::Net(NetState::GameOptions(o)) = &mut self.state {
-                    o.mapsets = mapsets;
-                    o.cooperative_mapsets = cooperative_mapsets;
-                    o.cooperative_all_mapsets = cooperative_all_mapsets;
-                }
+                self.refresh_open_game_options_mapsets();
             }
             _ => {}
         }
         self.recompute_metaserver_compatibility();
+    }
+
+    pub(super) fn refresh_open_game_options_mapsets(&mut self) {
+        if matches!(self.state, State::Net(NetState::GameOptions(_))) {
+            let (mapsets, cooperative_mapsets, cooperative_all_mapsets) =
+                self.build_options_mapsets();
+            if let State::Net(NetState::GameOptions(o)) = &mut self.state {
+                o.mapsets = mapsets;
+                o.cooperative_mapsets = cooperative_mapsets;
+                o.cooperative_all_mapsets = cooperative_all_mapsets;
+            }
+        }
     }
 
     pub(super) fn finish_net_lobby_fetch(&mut self) {
@@ -1465,12 +1471,27 @@ impl Session {
 
     fn missing_or_download(&mut self, missing: Vec<Plugin>) {
         let allowed = self.networking.as_ref().is_some_and(|n| n.allow_downloads);
-        let url = match &mut self.net {
-            Some(net) if allowed && net.download_tried != missing => {
-                net.download_url.clone().inspect(|_| {
-                    net.download_tried = missing.clone();
+        let has_unsafe_target = missing.iter().any(|p| {
+            p.checksum == 0
+                || p.checksum == u32::MAX
+                || (!crate::m3_in_m2::is_m3_virtual_net_plugin(p) && {
+                    let decoded = mandrake_rec::mac_roman::decode(
+                        mandrake_net::player_data::until_nul(&p.name),
+                    );
+                    mandrake_common::plugin_registry::sanitize_peer_plugin_filename(&decoded)
+                        .is_err()
                 })
-            }
+        });
+        let url = match &mut self.net {
+            Some(net) if allowed && !has_unsafe_target && net.download_tried != missing => net
+                .download_url
+                .clone()
+                .filter(|u| {
+                    mandrake_common::plugin_registry::is_plausible_server_downloads_base(&u.0)
+                })
+                .inspect(|_| {
+                    net.download_tried = missing.clone();
+                }),
             _ => None,
         };
         match url {

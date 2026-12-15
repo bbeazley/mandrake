@@ -33,14 +33,14 @@ pub(super) fn installed_plugins(game_dir: &std::path::Path) -> Vec<Plugin> {
         .into_iter()
         .map(|p| Plugin {
             checksum: p.checksum,
-            name: p.name.into_bytes(),
-            url: p.url.into_bytes(),
+            name: mandrake_common::mac_roman::encode(&p.name),
+            url: mandrake_common::mac_roman::encode(&p.url),
         })
         .collect()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn sync_host_peer_plugins_with(
+pub(crate) fn sync_host_peer_plugins_with(
     args: &crate::args::Args,
     game_dir: &std::path::Path,
     peer_hash_cache: &mandrake_net::plugin_transfer::HostPluginHashCache,
@@ -510,21 +510,20 @@ impl Myth2Scene {
             Request::Net(NetRequest::DownloadPlugins { url, plugins }) => {
                 let settings = crate::settings::download_settings();
                 let m3_ctx = self.menu.as_ref().and_then(|m| m.m3_download_context());
-                let all_m3 = !plugins.is_empty()
-                    && plugins
-                        .iter()
-                        .all(mandrake_session::m3_in_m2::is_m3_virtual_net_plugin);
-                let dir = mandrake_tag::tag_files::downloads_dir()
-                    .or_else(|| {
+                #[cfg(target_arch = "wasm32")]
+                let dir = self.menu.as_ref().map(|m| m.game_dir().join("plugins"));
+                #[cfg(not(target_arch = "wasm32"))]
+                let dir = {
+                    let all_m3 = !plugins.is_empty()
+                        && plugins
+                            .iter()
+                            .all(mandrake_session::m3_in_m2::is_m3_virtual_net_plugin);
+                    mandrake_tag::tag_files::downloads_dir().or_else(|| {
                         all_m3
                             .then(|| m3_ctx.as_ref().map(|c| c.m3_maps_dir.clone()))
                             .flatten()
                     })
-                    .or_else(|| {
-                        cfg!(target_arch = "wasm32")
-                            .then(|| self.menu.as_ref().map(|m| m.game_dir().join("plugins")))
-                            .flatten()
-                    });
+                };
                 match (self.pending_net.as_mut(), dir) {
                     (Some(net), Some(dir)) => {
                         let base = String::from_utf8_lossy(&url.0).into_owned();
@@ -534,14 +533,20 @@ impl Myth2Scene {
                             net.joined_host,
                             dir.display()
                         );
-                        net.download = Some(crate::net_game::download::Download::start_with_m3(
-                            &base,
-                            &net.joined_host,
-                            plugins,
-                            dir,
-                            settings.max_bytes,
-                            m3_ctx,
-                        ));
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let peer_addr = net.peer_addr;
+                        #[cfg(target_arch = "wasm32")]
+                        let peer_addr = None;
+                        net.download =
+                            Some(crate::net_game::download::Download::start_with_m3_and_peer(
+                                &base,
+                                &net.joined_host,
+                                peer_addr,
+                                plugins,
+                                dir,
+                                settings.max_bytes,
+                                m3_ctx,
+                            ));
                     }
                     _ => {
                         warn!("download: no game or no downloads folder");
@@ -562,8 +567,7 @@ impl Myth2Scene {
             Request::Net(NetRequest::ReloadPlugins) => {
                 if let Some(menu) = self.menu.as_mut() {
                     info!("Reloading plugins from disk...");
-                    menu.refresh_plugins(&shell.args);
-                    let plugins = installed_plugins(menu.game_dir());
+                    let plugins = menu.refresh_plugins(&shell.args);
                     self.net_events(shell, vec![NetEvent::Plugins(plugins)], event_loop);
                 }
             }
@@ -591,11 +595,24 @@ impl Myth2Scene {
                     } => {
                         #[cfg(not(target_arch = "wasm32"))]
                         {
+                            let allow_private = self.metaserver.allows_private_proxy_connect();
                             self.menu
                                 .as_ref()
                                 .and_then(|m| m.metaserver_game_host_port(*game_id))
+                                .filter(|(host, _)| {
+                                    host.trim()
+                                        .parse::<std::net::IpAddr>()
+                                        .ok()
+                                        .is_none_or(|ip| {
+                                            crate::net_game::proxy_target_allowed(ip, allow_private)
+                                        })
+                                })
                                 .map(|(host, port)| {
-                                    crate::plugin_fetch::PeerQueryTarget::HostPort { host, port }
+                                    crate::plugin_fetch::PeerQueryTarget::HostPort {
+                                        host,
+                                        port,
+                                        allow_private,
+                                    }
                                 })
                         }
                         #[cfg(target_arch = "wasm32")]
@@ -700,6 +717,7 @@ impl Myth2Scene {
             let game_dir = menu.game_dir().to_path_buf();
             let active_ms_plugin = menu.metaserver_plugin().map(str::to_owned);
             let downloads = crate::settings::download_settings();
+            #[cfg(not(target_arch = "wasm32"))]
             if downloads.allow {
                 mandrake_tag::tag_files::set_downloads_dir(crate::settings::downloads_dir());
             }
@@ -1222,11 +1240,12 @@ impl Myth2Scene {
                 Err(e) => warn!("download: failed: {e}"),
             }
             if let Some(menu) = self.menu.as_mut() {
-                menu.refresh_plugins(args);
-                events.push(NetEvent::Plugins(installed_plugins(menu.game_dir())));
+                let plugins = menu.refresh_plugins(args);
+                events.push(NetEvent::Plugins(plugins));
             }
             events.push(NetEvent::DownloadDone(
-                done.err().map(|e| Text(e.into_bytes())),
+                done.err()
+                    .map(|e| Text(mandrake_common::mac_roman::encode(&e))),
             ));
         }
         events
@@ -1443,7 +1462,9 @@ impl crate::dev_console::DevConsoleHost for MenuConsoleHost<'_> {
         installed_plugins(self.menu.game_dir())
             .into_iter()
             .map(|p| crate::dev_console::PluginInfo {
-                name: String::from_utf8_lossy(&p.name).into_owned(),
+                name: mandrake_common::mac_roman::decode(mandrake_net::player_data::until_nul(
+                    &p.name,
+                )),
                 checksum: p.checksum,
             })
             .collect()
@@ -1470,7 +1491,7 @@ impl crate::dev_console::DevConsoleHost for MenuConsoleHost<'_> {
     }
 
     fn reload_plugins(&mut self) -> Result<String, String> {
-        let count = self.menu.refresh_plugins(&self.shell.args);
+        let count = self.menu.refresh_plugins(&self.shell.args).len();
         Ok(format!(
             "reloaded plugins from plugins/ ({count} installed plugins)"
         ))

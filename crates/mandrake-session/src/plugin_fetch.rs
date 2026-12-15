@@ -131,11 +131,12 @@ pub fn missing_film_plugins(
 }
 
 pub fn format_bytes(bytes: u64) -> String {
+    let b = u128::from(bytes);
     if bytes >= 1024 * 1024 {
-        let tenths = (bytes * 10 + 512 * 1024) / (1024 * 1024);
+        let tenths = (b * 10 + 512 * 1024) / (1024 * 1024);
         format!("{}.{} MB", tenths / 10, tenths % 10)
     } else if bytes >= 1024 {
-        let tenths = (bytes * 10 + 512) / 1024;
+        let tenths = (b * 10 + 512) / 1024;
         format!("{}.{} KB", tenths / 10, tenths % 10)
     } else {
         format!("{bytes} B")

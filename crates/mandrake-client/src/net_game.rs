@@ -1327,12 +1327,15 @@ pub(crate) fn join_lobby_for_game(
                         missing.len(),
                         missing
                             .iter()
-                            .map(|p| String::from_utf8_lossy(&p.name).into_owned())
+                            .map(|p| mandrake_common::mac_roman::decode(
+                                mandrake_net::player_data::until_nul(&p.name)
+                            ))
                             .collect::<Vec<_>>()
                     );
-                    download = Some(download::Download::start_with_m3(
+                    download = Some(download::Download::start_with_m3_and_peer(
                         url,
                         download::host_of(address),
+                        endpoint.peer_addr(),
                         missing,
                         dir,
                         downloads.max_bytes,
@@ -1655,6 +1658,19 @@ pub(crate) fn host_lobby_with_mode(
     let clock = Instant::now();
     let mut endpoint = Endpoint::host_with_mode(port, options, mode, 0)
         .map_err(|e| anyhow::anyhow!("net: listening on port {port}: {e}"))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if kind == GameKind::Myth2
+        && let Some(game_dir) = args.archive.parent().and_then(std::path::Path::parent)
+    {
+        let peer_hash_cache = mandrake_net::plugin_transfer::HostPluginHashCache::default();
+        crate::app::shell_net::sync_host_peer_plugins_with(
+            args,
+            game_dir,
+            &peer_hash_cache,
+            &endpoint,
+            None,
+        );
+    }
     endpoint.set_internal_messages(internal_strings(&args.archive));
     info!("net: listening on {:?}", endpoint.listen_addr());
     prepare(&mut endpoint)?;
@@ -1747,14 +1763,14 @@ fn missing_plugins(
         .0
         .iter()
         .filter(|p| !mandrake_session::m3_in_m2::is_m3_virtual_net_plugin(p))
-        .map(|p| String::from_utf8_lossy(&p.name).into_owned())
+        .map(|p| mandrake_common::mac_roman::decode(mandrake_net::player_data::until_nul(&p.name)))
         .collect();
     let mut installed: Vec<_> = crate::app::recording::plugin_infos(game_dir, &names)
         .into_iter()
         .map(|p| mandrake_net::game_description::Plugin {
             checksum: p.checksum,
-            name: p.name.into_bytes(),
-            url: p.url.into_bytes(),
+            name: mandrake_common::mac_roman::encode(&p.name),
+            url: mandrake_common::mac_roman::encode(&p.url),
         })
         .collect();
     if let Some(cat) = m3_catalog {
