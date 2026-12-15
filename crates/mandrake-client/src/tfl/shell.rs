@@ -287,10 +287,16 @@ impl Menus {
                 mandrake_session::MetaserverSettings::default()
             });
         let disk_metaserver_host_override = saved_metaserver.host_override.clone();
-        let ms_config = super::metaserver::discover_tfl_metaserver_config(
+        let ms_config = super::metaserver::discover_tfl_metaserver_config_in_dir(
+            game_dir,
             &archive,
             saved_metaserver,
+            args.metaserver_plugin.as_deref(),
             args.metaserver_host.as_deref(),
+        );
+        let room_art = super::metaserver::read_tfl_metaserver_room_art(
+            game_dir,
+            ms_config.active_plugin.as_deref(),
         );
         session.enable_metaserver(ms_config);
         let metaserver_settings = session.metaserver_settings().cloned().unwrap_or_default();
@@ -299,6 +305,7 @@ impl Menus {
             crate::settings::net_defaults()
         });
         let mut dialogs = TflDialogs::with_shared_archive(std::sync::Arc::clone(&archive));
+        dialogs.set_metaserver_room_art(room_art);
         dialogs.set_metaserver_settings(Some(metaserver_settings.clone()));
         dialogs.set_metaserver_host_port(net_settings.port);
         let wire_mode = if args.tfl_15_wire {
