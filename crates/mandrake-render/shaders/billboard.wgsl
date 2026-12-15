@@ -870,7 +870,7 @@ fn shade_sprite(in: VertexOutput) -> vec4<f32> {
             let sun_dir = sun_shadow.sun_dir_intensity.xyz;
             let sun_intensity = sun_shadow.sun_dir_intensity.w;
             let sun_color = sun_shadow.sun_color_shadow.rgb;
-            let sun_shadow_strength = sun_shadow.sun_color_shadow.w * 0.85;
+            let sun_shadow_strength = sun_shadow.sun_color_shadow.w * 0.52;
             let vis = billboard_sun_visibility(in, sun_dir);
             let ambient_luma = dot(scene.ambient_tint.rgb, vec3<f32>(0.299, 0.587, 0.114));
             let sun_term = sun_color * (sun_intensity * 0.75 * vis);

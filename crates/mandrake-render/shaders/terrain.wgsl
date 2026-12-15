@@ -324,7 +324,7 @@ fn eval_terrain_lighting(world_pos: vec3<f32>, normal: vec3<f32>) -> TerrainLigh
         let n = select(-normal, normal, normal.y >= 0.0);
         let ndotl_raw = dot(n, sun_dir);
         let ndotl = clamp((sun_dir.y + 0.55) / 1.55, 0.0, 1.0);
-        let vis = sun_shadow_visibility_biased(world_pos, n * 0.08 + sun_dir * 0.08, ndotl_raw);
+        let vis = sun_shadow_visibility_biased(world_pos, n * 0.012 + sun_dir * 0.045, ndotl_raw);
         let ambient_luma = dot(scene.ambient_tint.rgb, vec3<f32>(0.299, 0.587, 0.114));
         out.night_shadow_tint = sun_sky_shadow_tint(sun_shadow_strength, vis, ambient_luma, true);
         out.day_shadow_tint = sun_sky_shadow_tint(sun_shadow_strength, vis, ambient_luma, false);

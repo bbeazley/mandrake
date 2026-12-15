@@ -1091,7 +1091,8 @@ fn tfl_baked_shadow_attenuation_scales_darken_and_preserves_lighten_across_live_
     };
 
     let full_scale = crate::scenery_billboards::DEFAULT_BAKED_SHADOW_SCALE_256;
-    let sun_scale = crate::scenery_billboards::baked_shadow_scale_for_sun(Some(0.75));
+    let sun_scale = crate::scenery_billboards::baked_shadow_scale_for_sun(Some(0.32));
+    assert_eq!(sun_scale, 41);
     assert!(sun_scale < full_scale);
 
     let full_fb = apply_scale(None, full_scale);

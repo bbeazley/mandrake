@@ -21,9 +21,9 @@ pub const SUN_SHADOW_BASE_BIAS: f32 = 0.0005;
 pub const SUN_SHADOW_SLOPE_BIAS: f32 = 0.0012;
 pub const SUN_SHADOW_PCF_RADIUS_TEXELS: f32 = 1.35;
 pub const DEFAULT_SUN_SOFTNESS: f32 = 1.0;
-pub const SUN_PCSS_PENUMBRA_PER_UNIT: f32 = 0.05;
-pub const SUN_PCSS_MAX_WORLD_RADIUS: f32 = 0.75;
-pub const SUN_PCSS_MAX_RADIUS_TEXELS: f32 = 18.0;
+pub const SUN_PCSS_PENUMBRA_PER_UNIT: f32 = 0.085;
+pub const SUN_PCSS_MAX_WORLD_RADIUS: f32 = 1.35;
+pub const SUN_PCSS_MAX_RADIUS_TEXELS: f32 = 42.0;
 const SUN_SHADOW_MAX_FOCUS_DIST: f32 = 32.0;
 const SUN_SHADOW_MAX_GROUND_DIST: f32 = 48.0;
 const SUN_SHADOW_MIN_HALF_X: f32 = 14.0;
@@ -499,7 +499,8 @@ impl SunShadowFrustum {
         };
         let min_half = self.half_x.min(self.half_y);
         let max_world_rad = SUN_PCSS_MAX_WORLD_RADIUS * softness.max(0.25);
-        let max_uv_cap = (SUN_PCSS_MAX_RADIUS_TEXELS * texel) * (min_half / self.half_x);
+        let max_texels = (16.0 + 10.0 * softness).min(SUN_PCSS_MAX_RADIUS_TEXELS);
+        let max_uv_cap = (max_texels * texel) * (min_half / self.half_x);
         let max_penumbra_u = if softness > 0.0 {
             (max_world_rad / (2.0 * self.half_x))
                 .min(max_uv_cap)
@@ -1945,12 +1946,25 @@ mod tests {
         );
 
         let texel = 1.0 / 4096.0;
-        let max_texels_u = u2.pcf_params[3] / texel;
-        let max_texels_v = (u2.pcf_params[3] * (u2.pcf_params[1] / u2.pcf_params[0])) / texel;
+        let max_texels_1_v = (u1.pcf_params[3] * (u1.pcf_params[1] / u1.pcf_params[0])) / texel;
+        assert!(
+            (max_texels_1_v - 26.0).abs() < 1e-3,
+            "softness=1.0 must scale max texel cap to 26.0: got {max_texels_1_v}"
+        );
+        let max_texels_2_v = (u2.pcf_params[3] * (u2.pcf_params[1] / u2.pcf_params[0])) / texel;
+        assert!(
+            (max_texels_2_v - 36.0).abs() < 1e-3,
+            "softness=2.0 must scale max texel cap to 36.0: got {max_texels_2_v}"
+        );
+        let cfg3 = mk_cfg(3.0, 24.0, 14.0);
+        let f3 = SunShadowFrustum::build_with_map_size(&cfg3, 4096);
+        let u3 = f3.uniforms(&cfg3);
+        let max_texels_u = u3.pcf_params[3] / texel;
+        let max_texels_v = (u3.pcf_params[3] * (u3.pcf_params[1] / u3.pcf_params[0])) / texel;
         assert!(
             max_texels_u <= SUN_PCSS_MAX_RADIUS_TEXELS + 1e-4
-                && max_texels_v <= SUN_PCSS_MAX_RADIUS_TEXELS + 1e-4,
-            "max penumbra UV radius must respect texel cap on both axes: u={max_texels_u} v={max_texels_v}"
+                && (max_texels_v - SUN_PCSS_MAX_RADIUS_TEXELS).abs() < 1e-3,
+            "max penumbra UV radius must clamp at SUN_PCSS_MAX_RADIUS_TEXELS: u={max_texels_u} v={max_texels_v}"
         );
     }
 
@@ -2172,6 +2186,224 @@ mod tests {
         assert!(
             far_soft_penumbra > near_soft_penumbra + 6,
             "PCSS must contact-harden near the caster base: near={near_soft_penumbra} far={far_soft_penumbra}"
+        );
+    }
+
+    #[test]
+    fn gpu_model_vertical_facade_warms_without_boosting_horizontal_deck_and_preserves_headroom() {
+        fn block_on<F: core::future::Future>(f: F) -> F::Output {
+            let mut f = core::pin::pin!(f);
+            let waker = core::task::Waker::noop();
+            let mut cx = core::task::Context::from_waker(waker);
+            loop {
+                match f.as_mut().poll(&mut cx) {
+                    core::task::Poll::Ready(v) => return v,
+                    core::task::Poll::Pending => std::thread::yield_now(),
+                }
+            }
+        }
+
+        let instance = wgpu::Instance::default();
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+
+        let size = (64u32, 64u32);
+        let config = crate::RenderPipelineConfig {
+            width: size.0,
+            height: size.1,
+            target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+        let mut terrain_renderer = crate::TerrainRenderer::new(&device, &queue, &config);
+        let model_renderer = crate::ModelRenderer::new(&device, &queue, &config);
+        let billboard_renderer = crate::BillboardRenderer::new(&device, &queue, &config);
+        let terrain_mesh = TerrainMesh::create_grid(&device, 8, 8, 1.0, |_, _| -10.0);
+        let solid_img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255]));
+        let atlas = crate::create_atlas_from_images(
+            &device,
+            &queue,
+            &billboard_renderer.texture_bind_group_layout,
+            &[solid_img],
+        );
+        let empty_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Empty Billboards"),
+            size: core::mem::size_of::<BillboardInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        });
+
+        let view = mandrake_view::camera::Mat4::look_at_rh(
+            [0.0, 0.0, 6.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        );
+        let proj =
+            mandrake_view::camera::Mat4::perspective_rh_zo(45.0f32.to_radians(), 1.0, 0.5, 50.0);
+        let vp = proj.mul_mat4(&view);
+
+        let scene_uniforms = crate::SceneUniforms {
+            view_proj: vp.to_cols_array_2d(),
+            camera_pos: [0.0, 0.0, 6.0, 1.0],
+            ..Default::default()
+        }
+        .with_lighting([0.72, 0.76, 0.86], true, &[]);
+        terrain_renderer.update_uniforms(&queue, &scene_uniforms);
+
+        let sun_map = SunShadowMap::new(&device);
+        terrain_renderer.attach_sun_shadow_map(&device, &sun_map);
+
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Model Facade Test Depth"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let (_model_buf, model_bg) = model_renderer.create_model_bind_group(
+            &device,
+            &crate::ModelUniforms::default().model_matrix,
+            &[1.0, 1.0, 1.0, 1.0],
+        );
+
+        let sun_dir = normalize3([0.0, 0.50, 0.8660254], [0.0, 1.0, 0.0]);
+        let sun_cfg = SunShadowConfig {
+            sun_dir,
+            sun_color: [1.0, 0.88, 0.68],
+            sun_intensity: 0.60,
+            sun_shadow_strength: 0.45,
+            sun_softness: 1.0,
+            focus: [0.0, 0.0, 0.0],
+            half_x: 16.0,
+            half_y: 16.0,
+            cam_right_xz: [1.0, 0.0],
+        };
+
+        let render_quad = |normal: [f32; 3], albedo_u8: u8| -> [f32; 3] {
+            let verts = [
+                mandrake_view::model::ModelVertex::new([-2.0, -2.0, 0.0], normal, [0.0, 1.0]),
+                mandrake_view::model::ModelVertex::new([2.0, -2.0, 0.0], normal, [1.0, 1.0]),
+                mandrake_view::model::ModelVertex::new([2.0, 2.0, 0.0], normal, [1.0, 0.0]),
+                mandrake_view::model::ModelVertex::new([-2.0, 2.0, 0.0], normal, [0.0, 0.0]),
+            ];
+            let mesh =
+                ModelMesh::from_raw(&device, "facade_test_quad", &verts, &[0, 1, 2, 0, 2, 3]);
+            let tex_img = image::RgbaImage::from_pixel(
+                4,
+                4,
+                image::Rgba([albedo_u8, albedo_u8, albedo_u8, 255]),
+            );
+            let tex_bg =
+                model_renderer.create_texture_bind_group(&device, &queue, &tex_img, Some("albedo"));
+            let target =
+                crate::interface_scale::OffscreenTarget::new(&device, config.target_format, size);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            sun_map.render_myth2_tfl_with_bounds(
+                Some(&device),
+                &queue,
+                &mut encoder,
+                &sun_cfg,
+                &terrain_mesh,
+                &[],
+                None,
+                &billboard_renderer,
+                &atlas,
+                None,
+                0,
+                &empty_buf,
+                &[],
+                0..0,
+            );
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Model Facade Pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        depth_slice: None,
+                        view: &target.view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+                model_renderer.render(
+                    &mut pass,
+                    &terrain_renderer.uniform_bind_group,
+                    Some(&tex_bg),
+                    Some(&model_bg),
+                    &mesh,
+                );
+            }
+            queue.submit(Some(encoder.finish()));
+            let px = target.read(&device, &queue);
+            let idx = (((size.1 / 2) * size.0 + (size.0 / 2)) * 4) as usize;
+            [
+                f32::from(px[idx]) / 255.0,
+                f32::from(px[idx + 1]) / 255.0,
+                f32::from(px[idx + 2]) / 255.0,
+            ]
+        };
+
+        let lit_vertical = render_quad([0.0, 0.0, 1.0], 68);
+        let lit_horizontal_deck = render_quad([0.0, 1.0, 0.0], 68);
+        assert!(
+            lit_vertical[0] > lit_horizontal_deck[0] + 0.14,
+            "sun-facing vertical facade must receive warm broadside sun boost over horizontal deck: facade={lit_vertical:?} deck={lit_horizontal_deck:?}"
+        );
+        assert!(
+            lit_vertical[0] > lit_vertical[2],
+            "sun-facing vertical facade must warm toward sunlight hue: {lit_vertical:?}"
+        );
+
+        let bright_whitewash = render_quad([0.0, 0.0, 1.0], 215);
+        assert!(
+            bright_whitewash[0] < 0.99 && bright_whitewash[1] < 0.99,
+            "albedo headroom and shoulder compression must prevent bright facade blow-out: {bright_whitewash:?}"
+        );
+
+        let shaded_roof = render_quad([0.0, 0.92, -0.39], 80);
+        let shaded_wall = render_quad([0.0, 0.0, -1.0], 80);
+        assert!(
+            shaded_roof[2] > shaded_wall[2],
+            "upward-facing roof must receive stronger zenith sky-dome blue fill than shaded vertical wall: roof={shaded_roof:?} wall={shaded_wall:?}"
         );
     }
 }

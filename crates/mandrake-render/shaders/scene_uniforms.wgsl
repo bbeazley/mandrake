@@ -184,6 +184,7 @@ fn sun_shadow_visibility_biased(
         compare_depth,
     );
     var has_blocker = center_vis < 0.999;
+    var has_lit = center_vis > 0.001;
     var best_uv = uv;
     var best_vis = center_vis;
     var best_score = select(10.0, center_vis, has_blocker);
@@ -199,6 +200,9 @@ fn sun_shadow_visibility_biased(
             sample_uv,
             compare_depth,
         );
+        if (tap_vis > 0.001) {
+            has_lit = true;
+        }
         if (tap_vis < 0.999) {
             has_blocker = true;
             let score = tap_vis + 0.08 * r;
@@ -212,6 +216,9 @@ fn sun_shadow_visibility_biased(
 
     if (!has_blocker) {
         return 1.0;
+    }
+    if (!has_lit) {
+        return mix(1.0, 0.0, edge_fade);
     }
 
     var filter_radius = contact_radius;
@@ -242,20 +249,22 @@ fn sun_shadow_visibility_biased(
     }
 
     var pcf_sum = 0.0;
-    for (var j = 0u; j < 16u; j = j + 1u) {
-        let u_tap = (f32(j) + 0.5) * (1.0 / 16.0);
+    var w_sum = 0.0;
+    for (var j = 0u; j < 24u; j = j + 1u) {
+        let u_tap = (f32(j) + 0.5) * (1.0 / 24.0);
         let r_tap = sqrt(u_tap);
         let theta_tap = f32(j) * SUN_VOGEL_GOLDEN_ANGLE + hash_angle;
         let tap_offset = vec2<f32>(cos(theta_tap), sin(theta_tap)) * (r_tap * filter_radius);
-        let w_tap = 1.0 - 0.35 * u_tap;
+        let w_tap = exp(-1.5 * u_tap);
         pcf_sum += w_tap * textureSampleCompareLevel(
             t_sun_shadow_map,
             s_point_shadow_cmp,
             clamp(uv + tap_offset, uv_min, uv_max),
             compare_depth,
         );
+        w_sum += w_tap;
     }
-    let vis = pcf_sum * (1.0 / 13.2);
+    let vis = pcf_sum / max(w_sum, 1.0e-5);
     return mix(1.0, vis, edge_fade);
 }
 

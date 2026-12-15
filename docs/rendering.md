@@ -246,12 +246,13 @@ preset sidecars, or `mandrake.toml`) or forced with `--lighting-darkness` /
   orthographic shadow map (`SUN_SHADOW_MAP_SIZE = 4096` native, `2048` wasm32, clamped by
   `clamped_sun_shadow_map_size`) whose frustum (`SunShadowFrustum`, `SunShadowBounds`) fits the
   visible camera ground region while extending along the sun direction so off-screen casters remain
-  stable. Terrain, models, and sprites filter shadows with contact-hardening PCSS (8-tap Golden-Angle
-  Vogel blocker search + 16-tap Vogel PCF scaled by world blocker distance, or fast 9-tap contact PCF
-  when `sun_softness = 0.0`), Rayleigh sky-tinted shadow fill (`sun_sky_shadow_tint`), gentle
-  daylight highlight compression, subtle sky/ground-bounce fill on shaded 3D model faces, and
-  automatic attenuation of duplicate baked `OverlayMode::Darken` sprite drop-shadows in both Myth II
-  and TFL.
+  stable. Terrain, models, and sprites filter shadows with contact-hardening PCSS (9-tap Golden-Angle
+  Vogel blocker/umbra search with early-outs for both open sunlit terrain and deep interior umbra +
+  24-tap Gaussian-tapered Vogel PCF scaled by world blocker distance, or fast 9-tap contact PCF when
+  `sun_softness = 0.0`), Rayleigh sky-tinted shadow fill (`sun_sky_shadow_tint`), gentle daylight
+  highlight compression, broadside sun irradiance + two-lobe zenith sky-dome and warm ground-bounce
+  fill on 3D architectural models, and smoothstep contact-AO attenuation of duplicate baked
+  `OverlayMode::Darken` sprite drop-shadows in both Myth II and TFL.
 - **Night Brightness (`lighting::apply_night_brightness`):** live ambient brightness adjustment
   (`-50%` to `+100%`, `[` / `]` hotkeys, `--night-brightness`, or launcher Display tab controls) that
   brightens or darkens night-map ambient light while keeping dynamic point lights and cast shadows

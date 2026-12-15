@@ -127,14 +127,17 @@ fn scenery_instance_from(
 }
 
 pub(crate) const DEFAULT_BAKED_SHADOW_SCALE_256: u16 = 256;
-pub(crate) const SUN_BAKED_SHADOW_ATTENUATION: f32 = 0.72;
+pub(crate) const SUN_BAKED_SHADOW_MAX_ATTENUATION: f32 = 0.84;
+pub(crate) const SUN_BAKED_SHADOW_FULL_AT_STRENGTH: f32 = 0.32;
 
 pub(crate) fn baked_shadow_scale_for_sun(sun_shadow_strength: Option<f32>) -> u16 {
     let s = sun_shadow_strength
         .filter(|v| v.is_finite())
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
-    ((1.0 - SUN_BAKED_SHADOW_ATTENUATION * s) * 256.0)
+    let t = (s / SUN_BAKED_SHADOW_FULL_AT_STRENGTH).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    ((1.0 - SUN_BAKED_SHADOW_MAX_ATTENUATION * smooth) * 256.0)
         .round()
         .clamp(0.0, 256.0) as u16
 }
@@ -603,10 +606,12 @@ mod tests {
         assert_eq!(baked_shadow_scale_for_sun(None), 256);
         assert_eq!(baked_shadow_scale_for_sun(Some(0.0)), 256);
         assert_eq!(baked_shadow_scale_for_sun(Some(f32::NAN)), 256);
-        let half = baked_shadow_scale_for_sun(Some(0.5));
+        let mid = baked_shadow_scale_for_sun(Some(0.16));
+        let daylight = baked_shadow_scale_for_sun(Some(0.32));
         let full = baked_shadow_scale_for_sun(Some(1.0));
-        assert_eq!(half, 164);
-        assert_eq!(full, 72);
+        assert_eq!(mid, 148);
+        assert_eq!(daylight, 41);
+        assert_eq!(full, 41);
         assert_eq!(baked_shadow_scale_for_sun(Some(2.0)), full);
 
         let darken_sprite = ShadowSprite {
@@ -632,7 +637,7 @@ mod tests {
             darken.overlay_scaled(full).intensity,
             ((0x8000u32 * u32::from(full)) >> 8) as u16
         );
-        assert!(darken.overlay_scaled(full).intensity < darken.overlay_scaled(half).intensity);
+        assert!(darken.overlay_scaled(full).intensity < darken.overlay_scaled(mid).intensity);
         assert_eq!(lighten.overlay_scaled(full).intensity, 0x8000);
         assert_eq!(lighten.overlay_scaled(0).intensity, 0x8000);
     }
