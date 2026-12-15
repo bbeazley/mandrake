@@ -1300,6 +1300,8 @@ impl TflScene {
         let cells = self.cells;
         let cell_flags = &self.cell_flags;
         let sun = self.look.lighting.as_ref().and_then(|l| l.sun);
+        let baked_shadow_scale =
+            crate::scenery_billboards::baked_shadow_scale_for_sun(sun.map(|s| s.shadow_strength));
         let precomputed_sun_bounds = self
             .prepared_sun_bounds
             .as_ref()
@@ -1331,6 +1333,7 @@ impl TflScene {
                         size,
                         pending_static,
                         pending_dynamic,
+                        baked_shadow_scale,
                     );
                 }
             },

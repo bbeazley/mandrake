@@ -2319,6 +2319,7 @@ sun_azimuth = -134.3
 sun_color = [1.0, 0.56, 0.24]
 sun_intensity = 0.65
 sun_shadow_strength = 0.60
+sun_softness = 1.40
 "#;
         let res = validate_preset_text(valid, "mdl-sunset.toml", true);
         assert!(
@@ -2335,6 +2336,7 @@ sun_shadow_strength = 0.60
         assert_eq!(layer.sun_color, Some([1.0, 0.56, 0.24]));
         assert_eq!(layer.sun_intensity, Some(0.65));
         assert_eq!(layer.sun_shadow_strength, Some(0.60));
+        assert_eq!(layer.sun_softness, Some(1.40));
 
         let invalid = r#"
 schema_version = 1
@@ -2349,10 +2351,11 @@ sun_azimuth = -400.0
 sun_color = [1.0, 2.0, 0.0]
 sun_intensity = -0.1
 sun_shadow_strength = 1.5
+sun_softness = -0.25
 "#;
         let bad = validate_preset_text(invalid, "bad-sun.toml", true);
         assert!(!bad.is_ok(true));
-        assert_eq!(bad.error_count(), 5, "got {:?}", bad.diagnostics);
+        assert_eq!(bad.error_count(), 6, "got {:?}", bad.diagnostics);
     }
 
     #[test]

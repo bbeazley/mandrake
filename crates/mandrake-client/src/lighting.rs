@@ -214,6 +214,7 @@ pub const DEFAULT_LIGHT_INTENSITY: f32 = 1.125;
 pub const DEFAULT_SUN_ELEVATION: f32 = 25.0;
 pub const DEFAULT_SUN_AZIMUTH: f32 = -134.3;
 pub const DEFAULT_SUN_COLOR: [f32; 3] = [1.0, 0.85, 0.65];
+pub const DEFAULT_SUN_SOFTNESS: f32 = mandrake_render::DEFAULT_SUN_SOFTNESS;
 
 pub const MAX_ACTIVE_LIGHTS: usize = mandrake_render::MAX_LIGHTS;
 
@@ -224,6 +225,7 @@ pub struct DirectionalSun {
     pub color: [f32; 3],
     pub intensity: f32,
     pub shadow_strength: f32,
+    pub softness: f32,
 }
 
 impl DirectionalSun {
@@ -240,6 +242,7 @@ impl DirectionalSun {
             sun_color: self.color,
             sun_intensity: self.intensity,
             sun_shadow_strength: self.shadow_strength,
+            sun_softness: self.softness,
             focus: bounds.focus,
             half_x: bounds.half_x,
             half_y: bounds.half_y,
@@ -258,6 +261,7 @@ pub struct LightingLayer {
     pub sun_color: Option<[f32; 3]>,
     pub sun_intensity: Option<f32>,
     pub sun_shadow_strength: Option<f32>,
+    pub sun_softness: Option<f32>,
 }
 
 impl Layer for LightingLayer {
@@ -310,8 +314,14 @@ impl Layer for LightingLayer {
             allowed: |v| (0.0..=1.0).contains(&v),
             range: "from 0 to 1",
         },
+        Field::Number {
+            key: "sun_softness",
+            slot: |l| &mut l.sun_softness,
+            allowed: |v| (0.0..=3.0).contains(&v),
+            range: "from 0 to 3",
+        },
     ];
-    const EXPECTED: [&'static str; 2] = ["darkness, ambient_color, light_intensity, sun_elevation, sun_azimuth, sun_color, sun_intensity, or sun_shadow_strength";
+    const EXPECTED: [&'static str; 2] = ["darkness, ambient_color, light_intensity, sun_elevation, sun_azimuth, sun_color, sun_intensity, sun_shadow_strength, or sun_softness";
         2];
     const LOWERCASE_TAGS: bool = true;
 }
@@ -669,21 +679,22 @@ impl LightingReload {
             new.set_night_brightness(night_brightness);
             let describe = |l: &MapLighting| match (l.enabled, l.sun) {
                 (true, Some(s)) => format!(
-                    "ambient {:?}, light intensity {}, sun elev {:.1} az {:.1} int {:.2} shadow {:.2}",
+                    "ambient {:?}, light intensity {}, sun elev {:.1} az {:.1} int {:.2} shadow {:.2} soft {:.2}",
                     l.ambient_tint,
                     l.light_intensity,
                     s.elevation,
                     s.azimuth,
                     s.intensity,
-                    s.shadow_strength
+                    s.shadow_strength,
+                    s.softness
                 ),
                 (true, None) => format!(
                     "ambient {:?}, light intensity {}",
                     l.ambient_tint, l.light_intensity
                 ),
                 (false, Some(s)) => format!(
-                    "daytime sun elev {:.1} az {:.1} int {:.2} shadow {:.2}",
-                    s.elevation, s.azimuth, s.intensity, s.shadow_strength
+                    "daytime sun elev {:.1} az {:.1} int {:.2} shadow {:.2} soft {:.2}",
+                    s.elevation, s.azimuth, s.intensity, s.shadow_strength, s.softness
                 ),
                 (false, None) => "unlit".to_owned(),
             };
@@ -752,6 +763,7 @@ pub(crate) fn flag_layer(args: &crate::args::Args) -> LightingLayer {
         darkness: args.lighting_darkness,
         ambient_color: args.lighting_ambient_color,
         light_intensity: args.lighting_light_intensity,
+        sun_softness: args.lighting_sun_softness,
         ..Default::default()
     }
 }
@@ -789,12 +801,17 @@ pub(crate) fn resolve_lighting_in(
     let layer = config.resolve_layer_in(game, mesh_name, flags);
     let sun_intensity = layer.sun_intensity.unwrap_or(0.0);
     let sun_shadow_strength = layer.sun_shadow_strength.unwrap_or(0.0);
+    let sun_softness = layer
+        .sun_softness
+        .unwrap_or(DEFAULT_SUN_SOFTNESS)
+        .clamp(0.0, 3.0);
     let sun = (sun_intensity > 0.0 || sun_shadow_strength > 0.0).then(|| DirectionalSun {
         elevation: layer.sun_elevation.unwrap_or(DEFAULT_SUN_ELEVATION),
         azimuth: layer.sun_azimuth.unwrap_or(DEFAULT_SUN_AZIMUTH),
         color: layer.sun_color.unwrap_or(DEFAULT_SUN_COLOR),
         intensity: sun_intensity,
         shadow_strength: sun_shadow_strength,
+        softness: sun_softness,
     });
 
     if !has_config && !has_cli_override {
@@ -2570,6 +2587,7 @@ sun_azimuth = -134.3
 sun_color = [1.0, 0.56, 0.24]
 sun_intensity = 0.65
 sun_shadow_strength = 0.60
+sun_softness = 1.75
 
 [map.days]
 darkness = 0.0
@@ -2593,10 +2611,17 @@ sun_shadow_strength = 0.0
         assert_eq!(sun.color, [1.0, 0.56, 0.24]);
         assert_eq!(sun.intensity, 0.65);
         assert_eq!(sun.shadow_strength, 0.60);
+        assert_eq!(sun.softness, 1.75);
         assert_eq!(
             sun.direction(),
             mandrake_view::water::light_from_angles(14.0, -134.3)
         );
+        let cli_override = LightingLayer {
+            sun_softness: Some(0.0),
+            ..Default::default()
+        };
+        let lots_sharp = resolve_lighting(Lighting::On, &cfg, &cli_override, "lots");
+        assert_eq!(lots_sharp.sun.expect("sun").softness, 0.0);
 
         let lots_off = resolve_lighting(Lighting::Off, &cfg, &LightingLayer::default(), "lots");
         assert!(!lots_off.enabled);
@@ -2614,6 +2639,7 @@ sun_shadow_strength = 0.0
         assert_eq!(day_sun.color, DEFAULT_SUN_COLOR);
         assert_eq!(day_sun.intensity, 0.0);
         assert_eq!(day_sun.shadow_strength, 0.50);
+        assert_eq!(day_sun.softness, DEFAULT_SUN_SOFTNESS);
 
         let idle = resolve_lighting(Lighting::On, &cfg, &LightingLayer::default(), "idle");
         assert!(idle.enabled);
@@ -2626,9 +2652,10 @@ sun_azimuth = 400.0
 sun_color = [1.5, 0.0, 0.0]
 sun_intensity = 4.0
 sun_shadow_strength = 1.2
+sun_softness = 3.5
 "#;
         let (_, bad_diags) = LightingConfig::with_override(bad_toml, "bad_sun.toml");
-        assert_eq!(bad_diags.len(), 5, "got {bad_diags:?}");
+        assert_eq!(bad_diags.len(), 6, "got {bad_diags:?}");
     }
 
     #[test]

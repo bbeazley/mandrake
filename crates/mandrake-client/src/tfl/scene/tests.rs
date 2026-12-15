@@ -492,7 +492,13 @@ fn tfl_ground_static_dynamic_and_stain_upload_matches_whole_reference() {
         &mut diff_scratch,
         &mut dirty,
     );
-    static_grid.ensure(&static_shadows, tex_w, tex_h, true);
+    static_grid.ensure(
+        &static_shadows,
+        tex_w,
+        tex_h,
+        crate::scenery_billboards::DEFAULT_BAKED_SHADOW_SCALE_256,
+        true,
+    );
     upload.clear();
     texels.rebuild_regions_with_static(
         &mut dirty,
@@ -984,4 +990,131 @@ fn tfl_poll_reloads_aligns_water_sun_unless_explicit() {
     assert_eq!(look.water.unwrap().light_direction, Some(explicit_dir));
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tfl_baked_shadow_attenuation_scales_darken_and_preserves_lighten_across_live_toggles() {
+    let (tex_w, tex_h) = (128u32, 128u32);
+    let mut palette16 = [[0u16; 3]; 256];
+    for (i, c) in palette16.iter_mut().take(64).enumerate() {
+        let v = (i as u16 + 1) * 900;
+        *c = [v, v, v];
+    }
+    let tex = mandrake_tag::collection::TerrainTexture {
+        width: tex_w,
+        height: tex_h,
+        color_count: 64,
+        palette16,
+        color_index: vec![24u8; (tex_w * tex_h) as usize],
+        shadow_map: vec![160u8; (tex_w * tex_h) as usize],
+        blood_remap: None,
+    };
+    let mut texels = super::tfl_landscape_texels(&tex);
+    texels.prepare_stains();
+    let mut framebuffer = texels.rgba_tracking(&[]);
+
+    let make_shadow = |wx: i32, wy: i32, val: u8, lighten: bool| {
+        let sprite = crate::unit_anim::ShadowSprite {
+            width: 8,
+            height: 8,
+            offset_x: 0,
+            offset_y: 0,
+            flags: u32::from(lighten),
+            pixels: vec![val; 64].into(),
+        };
+        ObjectShadow::at((wx, wy), 0x8000, &sprite)
+    };
+    let static_shadows = [
+        make_shadow(24 * 64, 24 * 64, 180, false),
+        make_shadow(64 * 64, 24 * 64, 150, true),
+    ];
+    let dynamic_shadows = [make_shadow(24 * 64, 64 * 64, 160, false)];
+
+    let mut static_grid = crate::myth2_rig::StaticShadowGridCache::default();
+    let mut diff_scratch = mandrake_view::landscape::OverlayDiffScratch::default();
+    let mut upload = crate::myth2_rig::LandscapeUpload::default();
+
+    let mut apply_scale = |prev_scale: Option<u16>, next_scale: u16| -> Vec<u8> {
+        let mut dirty = Vec::new();
+        let old_s: Vec<ShadeOverlay<'_>> = match prev_scale {
+            Some(ps) => static_shadows
+                .iter()
+                .map(|s| s.overlay_scaled(ps))
+                .collect(),
+            None => Vec::new(),
+        };
+        let new_s: Vec<ShadeOverlay<'_>> = static_shadows
+            .iter()
+            .map(|s| s.overlay_scaled(next_scale))
+            .collect();
+        mandrake_view::landscape::changed_overlay_rects_into(
+            &old_s,
+            &new_s,
+            tex_w,
+            tex_h,
+            &mut diff_scratch,
+            &mut dirty,
+        );
+        let old_d: Vec<ShadeOverlay<'_>> = match prev_scale {
+            Some(ps) => dynamic_shadows
+                .iter()
+                .map(|s| s.overlay_scaled(ps))
+                .collect(),
+            None => Vec::new(),
+        };
+        let new_d: Vec<ShadeOverlay<'_>> = dynamic_shadows
+            .iter()
+            .map(|s| s.overlay_scaled(next_scale))
+            .collect();
+        mandrake_view::landscape::changed_overlay_rects_into(
+            &old_d,
+            &new_d,
+            tex_w,
+            tex_h,
+            &mut diff_scratch,
+            &mut dirty,
+        );
+        static_grid.ensure(&static_shadows, tex_w, tex_h, next_scale, false);
+        upload.clear();
+        texels.rebuild_regions_with_static(
+            &mut dirty,
+            &static_grid.grid,
+            |i| static_shadows[i].overlay_scaled(next_scale),
+            &new_d,
+            |rect, write_rgba| upload.add_with(rect, |dst, padded| write_rgba(dst, padded)),
+        );
+        upload.apply_to_rgba(&mut framebuffer, tex_w);
+
+        let all: Vec<ShadeOverlay<'_>> = new_s.into_iter().chain(new_d).collect();
+        assert_eq!(framebuffer, texels.rgba(&all));
+        framebuffer.clone()
+    };
+
+    let full_scale = crate::scenery_billboards::DEFAULT_BAKED_SHADOW_SCALE_256;
+    let sun_scale = crate::scenery_billboards::baked_shadow_scale_for_sun(Some(0.75));
+    assert!(sun_scale < full_scale);
+
+    let full_fb = apply_scale(None, full_scale);
+    let sun_fb = apply_scale(Some(full_scale), sun_scale);
+
+    let px_luma = |rgba: &[u8], x: u32, y: u32| -> u32 {
+        let i = ((y * tex_w + x) * 4) as usize;
+        u32::from(rgba[i]) + u32::from(rgba[i + 1]) + u32::from(rgba[i + 2])
+    };
+    assert!(
+        px_luma(&sun_fb, 24, 24) > px_luma(&full_fb, 24, 24),
+        "static Darken drop-shadow must be lighter when sun shadows are active"
+    );
+    assert!(
+        px_luma(&sun_fb, 24, 64) > px_luma(&full_fb, 24, 64),
+        "dynamic Darken drop-shadow must be lighter when sun shadows are active"
+    );
+    assert_eq!(
+        px_luma(&sun_fb, 64, 24),
+        px_luma(&full_fb, 64, 24),
+        "Lighten glow overlay must stay unattenuated"
+    );
+
+    let restored_fb = apply_scale(Some(sun_scale), full_scale);
+    assert_eq!(restored_fb, full_fb);
 }

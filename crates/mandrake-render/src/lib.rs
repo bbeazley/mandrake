@@ -61,7 +61,8 @@ pub use reflection_edge::ReflectionEdge;
 pub use scene_scale::{SceneScaleTarget, is_native_scale, scaled_dimensions};
 pub use screen_fade::ScreenFade;
 pub use sun_shadow::{
-    SUN_SHADOW_BASE_BIAS, SUN_SHADOW_HALF_EXTENT, SUN_SHADOW_MAP_SIZE,
+    DEFAULT_SUN_SOFTNESS, SUN_PCSS_MAX_RADIUS_TEXELS, SUN_PCSS_MAX_WORLD_RADIUS,
+    SUN_PCSS_PENUMBRA_PER_UNIT, SUN_SHADOW_BASE_BIAS, SUN_SHADOW_HALF_EXTENT, SUN_SHADOW_MAP_SIZE,
     SUN_SHADOW_PCF_RADIUS_TEXELS, SUN_SHADOW_SLOPE_BIAS, SunShadowBounds, SunShadowConfig,
     SunShadowFrustum, SunShadowMap, SunShadowUniforms, camera_horizontal_right_xz,
     clamped_sun_shadow_map_size, is_sun_shadow_caster_billboard, sun_shadow_bounds_for_camera,

@@ -113,6 +113,7 @@ pub(crate) fn render_headless_frame(
                 resolution_scale,
                 reflection_soft_edge,
                 fire_enhanced,
+                sun_shadow_strength: lighting.sun.map(|s| s.shadow_strength),
                 water: water_settings,
                 terrain_texture: texture,
                 landscape_detail: detail,

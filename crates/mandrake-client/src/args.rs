@@ -965,6 +965,14 @@ pub struct Args {
 
     #[arg(
         long,
+        value_name = "FACTOR",
+        value_parser = parse_sun_softness,
+        help = "With --lighting on: directional sun shadow penumbra softness (0 to 3, default 1; 0 for fixed contact PCF)"
+    )]
+    pub(crate) lighting_sun_softness: Option<f32>,
+
+    #[arg(
+        long,
         allow_hyphen_values = true,
         value_name = "PCT",
         value_parser = parse_night_brightness,
@@ -1655,6 +1663,13 @@ fn parse_fog_softness(text: &str) -> Result<f32, String> {
     }
 }
 
+fn parse_sun_softness(text: &str) -> Result<f32, String> {
+    match text.trim().parse::<f32>() {
+        Ok(v) if (0.0..=3.0).contains(&v) => Ok(v),
+        _ => Err("a number from 0 to 3".to_owned()),
+    }
+}
+
 pub(crate) fn parse_night_brightness(text: &str) -> Result<i16, String> {
     mandrake_conf::parse_night_brightness_str(text).ok_or_else(|| {
         format!(
@@ -2287,6 +2302,7 @@ mod fog_tests {
         assert_eq!(a.lighting_darkness, None);
         assert_eq!(a.lighting_ambient_color, None);
         assert_eq!(a.lighting_light_intensity, None);
+        assert_eq!(a.lighting_sun_softness, None);
 
         let a = Args::try_parse_from([
             "mandrake",
@@ -2298,13 +2314,20 @@ mod fog_tests {
             "0.25,0.32,0.45",
             "--lighting-light-intensity",
             "0.85",
+            "--lighting-sun-softness",
+            "1.5",
         ])
         .unwrap();
         assert_eq!(a.lighting, Some(Lighting::On));
         assert_eq!(a.lighting_darkness, Some(0.2));
         assert_eq!(a.lighting_ambient_color, Some([0.25, 0.32, 0.45]));
         assert_eq!(a.lighting_light_intensity, Some(0.85));
+        assert_eq!(a.lighting_sun_softness, Some(1.5));
         assert_eq!(a.night_brightness, None);
+        assert!(Args::try_parse_from(["mandrake", "--lighting-sun-softness", "0"]).is_ok());
+        assert!(Args::try_parse_from(["mandrake", "--lighting-sun-softness", "3.0"]).is_ok());
+        assert!(Args::try_parse_from(["mandrake", "--lighting-sun-softness", "3.5"]).is_err());
+        assert!(Args::try_parse_from(["mandrake", "--lighting-sun-softness", "-0.1"]).is_err());
 
         for (raw, expected) in [
             ("-50", -50),

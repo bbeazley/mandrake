@@ -620,7 +620,8 @@ light_intensity = 0.65
 # sun_azimuth = -135.0
 # sun_color = [1.0, 0.92, 0.78]
 # sun_intensity = 0.65
-# sun_shadow_strength = 0.50"
+# sun_shadow_strength = 0.50
+# sun_softness = 1.0"
             .to_owned(),
         PerMapBlockKind::Water => "\
 color_mode = \"map\"

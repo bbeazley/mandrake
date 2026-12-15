@@ -188,12 +188,12 @@ fn terrain_apply_night_sun(
     base: vec3<f32>,
     light_sum: vec3<f32>,
     neg_sum: vec3<f32>,
-    shadow_factor: f32,
+    shadow_tint: vec3<f32>,
     sun_term: vec3<f32>,
 ) -> vec3<f32> {
-    let total_light = light_sum + sun_term;
-    let compressed = total_light / (vec3<f32>(1.0) + total_light * 0.22);
-    var out = base * (scene.ambient_tint.rgb * shadow_factor + compressed);
+    let light_compressed = light_sum / (vec3<f32>(1.0) + light_sum * 0.22);
+    let sun_compressed = sun_term / (vec3<f32>(1.0) + sun_term * 0.55);
+    var out = base * (scene.ambient_tint.rgb * shadow_tint + light_compressed + sun_compressed);
     if (any(neg_sum > vec3<f32>(0.0))) {
         out = out * exp(-neg_sum * 1.2);
     }
@@ -215,14 +215,14 @@ fn terrain_apply_day_sun(
     base: vec3<f32>,
     bounce: vec3<f32>,
     neg_sum: vec3<f32>,
-    shadow_factor: f32,
+    shadow_tint: vec3<f32>,
     sun_term: vec3<f32>,
 ) -> vec3<f32> {
     let luma = dot(base, vec3<f32>(0.299, 0.587, 0.114));
     let albedo_response = base * 0.85 + vec3<f32>(luma * 0.15);
     let added = bounce * albedo_response + base * sun_term;
     var out = clamp(
-        base * shadow_factor + added / (vec3<f32>(1.0) + added * 0.65),
+        base * shadow_tint + added / (vec3<f32>(1.0) + added * 0.65),
         vec3<f32>(0.0),
         vec3<f32>(1.0),
     );
@@ -253,7 +253,8 @@ struct TerrainLighting {
     bounce: vec3<f32>,
     day_neg: vec3<f32>,
     sun_term: vec3<f32>,
-    shadow_factor: f32,
+    night_shadow_tint: vec3<f32>,
+    day_shadow_tint: vec3<f32>,
     ambient_blend: f32,
     need_day: bool,
     sun_enabled: bool,
@@ -271,7 +272,8 @@ fn eval_terrain_lighting(world_pos: vec3<f32>, normal: vec3<f32>) -> TerrainLigh
     out.bounce = vec3<f32>(0.0);
     out.day_neg = vec3<f32>(0.0);
     out.sun_term = vec3<f32>(0.0);
-    out.shadow_factor = 1.0;
+    out.night_shadow_tint = vec3<f32>(1.0);
+    out.day_shadow_tint = vec3<f32>(1.0);
     out.ambient_blend = ambient_blend;
     out.need_day = need_day;
     out.sun_enabled = sun_enabled;
@@ -323,7 +325,9 @@ fn eval_terrain_lighting(world_pos: vec3<f32>, normal: vec3<f32>) -> TerrainLigh
         let ndotl_raw = dot(n, sun_dir);
         let ndotl = clamp((sun_dir.y + 0.55) / 1.55, 0.0, 1.0);
         let vis = sun_shadow_visibility_biased(world_pos, n * 0.08 + sun_dir * 0.08, ndotl_raw);
-        out.shadow_factor = mix(1.0 - sun_shadow_strength, 1.0, vis);
+        let ambient_luma = dot(scene.ambient_tint.rgb, vec3<f32>(0.299, 0.587, 0.114));
+        out.night_shadow_tint = sun_sky_shadow_tint(sun_shadow_strength, vis, ambient_luma, true);
+        out.day_shadow_tint = sun_sky_shadow_tint(sun_shadow_strength, vis, ambient_luma, false);
         out.sun_term = sun_color * (sun_intensity * ndotl * vis);
     }
     return out;
@@ -343,7 +347,7 @@ fn apply_terrain_lighting_and_fog(
                     color,
                     lighting.light_sum,
                     lighting.night_neg,
-                    lighting.shadow_factor,
+                    lighting.night_shadow_tint,
                     lighting.sun_term,
                 );
             } else if (lighting.ambient_blend > 0.0) {
@@ -351,14 +355,14 @@ fn apply_terrain_lighting_and_fog(
                     color,
                     lighting.light_sum,
                     lighting.night_neg,
-                    lighting.shadow_factor,
+                    lighting.night_shadow_tint,
                     lighting.sun_term,
                 );
                 let day_lit = terrain_apply_day_sun(
                     color,
                     lighting.bounce,
                     lighting.day_neg,
-                    lighting.shadow_factor,
+                    lighting.day_shadow_tint,
                     lighting.sun_term,
                 );
                 color = mix(day_lit, night_lit, lighting.ambient_blend);
@@ -367,7 +371,7 @@ fn apply_terrain_lighting_and_fog(
                     color,
                     lighting.bounce,
                     lighting.day_neg,
-                    lighting.shadow_factor,
+                    lighting.day_shadow_tint,
                     lighting.sun_term,
                 );
             }

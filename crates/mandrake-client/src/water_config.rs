@@ -554,6 +554,7 @@ mod tests {
             color: [1.0, 0.56, 0.24],
             intensity: 0.65,
             shadow_strength: 0.60,
+            softness: crate::lighting::DEFAULT_SUN_SOFTNESS,
         };
         let mut s = WaterSettings::default();
         align_with_sun(&mut s, None);

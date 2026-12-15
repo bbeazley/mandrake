@@ -258,6 +258,7 @@ preset sidecar, or `mandrake.toml`) stays unlit unless `--lighting-darkness` or
 | `sun_color` | `[r, g, b]` directional sunlight tint (`0.0..=1.0`, default `[1.0, 0.85, 0.65]`) | — |
 | `sun_intensity` | Directional sunlight boost on lit surfaces (`0.0..=3.0`, default `0.0`) | — |
 | `sun_shadow_strength` | Cast orthographic sun shadow darkening (`0.0..=1.0`, default `0.0`; sun pass stays inactive unless `sun_intensity > 0` or `sun_shadow_strength > 0`) | — |
+| `sun_softness` | Contact-hardening PCSS penumbra softness (`0.0..=3.0`, default `1.0`; `0.0` uses fixed-radius contact PCF) | `--lighting-sun-softness` |
 
 Shipped per-map tables: Myth II `cr01` (Salvation), `19it` (The Summoner), `20sc` (A Murder of
 Crows), `11an` (Through the Ermine), `85tl`/`85tn` (Tarn), and `sg10` (Culture Shock); TFL `03di`

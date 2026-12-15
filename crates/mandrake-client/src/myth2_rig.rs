@@ -15,8 +15,9 @@ use crate::render_passes::{PassRule, WorldPasses, WorldTargets};
 use crate::scenery;
 use crate::scenery_billboards::{
     ObjectShadow, ReflectionRipple, SceneryPart, SceneryView, apply_reflection_ripples,
-    generate_connector_billboards, generate_scenery_billboards_with_fire,
-    generate_scenery_billboards_with_options,
+    baked_shadow_scale_for_sun, generate_connector_billboards,
+    generate_scenery_billboards_with_fire, generate_scenery_billboards_with_options,
+    scale_darken_overlay,
 };
 use crate::sprite_manager::ClientSpriteManager;
 use crate::ui_scale::{Sampling, UiFilter};
@@ -225,6 +226,7 @@ pub(crate) struct RigBuildSpec<'a> {
     pub(crate) resolution_scale: f32,
     pub(crate) reflection_soft_edge: bool,
     pub(crate) fire_enhanced: bool,
+    pub(crate) sun_shadow_strength: Option<f32>,
     pub(crate) water: Option<&'a mandrake_view::water::WaterSettings>,
     pub(crate) terrain_texture: Option<&'a TerrainTexture>,
     pub(crate) landscape_detail: Option<&'a mandrake_render::detail::LandscapeDetail>,
@@ -306,6 +308,7 @@ pub(crate) struct Myth2RenderRig {
     pub(crate) static_shadows: Vec<ObjectShadow>,
     pub(crate) static_lights: Vec<mandrake_render::PointLight>,
     pub(crate) moving_shadows: Vec<ObjectShadow>,
+    pub(crate) baked_shadow_scale_256: u16,
     pub(crate) landscape_edits_applied: usize,
     pub(crate) stain_random: LocalRandom,
     pub(crate) scene_scale: Option<mandrake_render::SceneScaleTarget>,
@@ -764,6 +767,7 @@ pub(crate) struct StaticShadowGridCache {
     ptr: usize,
     len: usize,
     map_size: (u32, u32),
+    darken_scale_256: u16,
     pub(crate) valid: bool,
 }
 
@@ -773,6 +777,7 @@ impl StaticShadowGridCache {
         static_shadows: &[ObjectShadow],
         map_w: u32,
         map_h: u32,
+        darken_scale_256: u16,
         force_rebuild: bool,
     ) {
         let ptr = static_shadows.as_ptr() as usize;
@@ -782,15 +787,19 @@ impl StaticShadowGridCache {
             || self.ptr != ptr
             || self.len != len
             || self.map_size != (map_w, map_h)
+            || self.darken_scale_256 != darken_scale_256
         {
             self.grid.build(
-                static_shadows.iter().map(ObjectShadow::overlay),
+                static_shadows
+                    .iter()
+                    .map(|s| s.overlay_scaled(darken_scale_256)),
                 map_w,
                 map_h,
             );
             self.ptr = ptr;
             self.len = len;
             self.map_size = (map_w, map_h);
+            self.darken_scale_256 = darken_scale_256;
             self.valid = true;
         }
     }
@@ -1012,6 +1021,7 @@ impl Myth2RenderRig {
             scenery_animator.count()
         );
 
+        let baked_shadow_scale_256 = baked_shadow_scale_for_sun(spec.sun_shadow_strength);
         let (scenery_billboards, scenery_ripples, static_shadows, static_lights, landscape) =
             if let Some(ticks) = single_frame_ticks {
                 for _ in 0..ticks {
@@ -1041,8 +1051,12 @@ impl Myth2RenderRig {
                     texels.prepare_stains();
                     let overlays: Vec<ShadeOverlay<'_>> = static_shadows
                         .iter()
-                        .map(ObjectShadow::overlay)
-                        .chain(animating_shadow_overlays(&model_instances))
+                        .map(|s| s.overlay_scaled(baked_shadow_scale_256))
+                        .chain(
+                            animating_shadow_overlays(&model_instances)
+                                .into_iter()
+                                .map(|o| scale_darken_overlay(o, baked_shadow_scale_256)),
+                        )
                         .collect();
                     let rgba = texels.rgba_tracking(&overlays);
                     if let Some(water) = water.as_mut() {
@@ -1120,6 +1134,7 @@ impl Myth2RenderRig {
             static_shadows,
             static_lights,
             moving_shadows: Vec::new(),
+            baked_shadow_scale_256,
             landscape_edits_applied: 0,
             stain_random: LocalRandom::new(0),
             scene_scale,
@@ -1534,6 +1549,9 @@ impl Myth2RenderRig {
         let landscape_edits_applied = &mut self.landscape_edits_applied;
         let stain_random = &mut self.stain_random;
         let moving_shadows = &mut self.moving_shadows;
+        let baked_shadow_scale_256 = &mut self.baked_shadow_scale_256;
+        let next_baked_shadow_scale =
+            baked_shadow_scale_for_sun(frame.lighting.sun.map(|s| s.shadow_strength));
         let water = &mut self.water;
         let fire = &mut self.fire;
         let m3_gpu = &mut self.m3_gpu;
@@ -1660,9 +1678,11 @@ impl Myth2RenderRig {
                                     landscape_edits_applied,
                                     stain_random,
                                     moving_shadows,
+                                    baked_shadow_scale_256,
                                 },
                                 edits,
                                 new_shadows,
+                                next_baked_shadow_scale,
                                 encoder,
                             );
                         }
@@ -1671,6 +1691,7 @@ impl Myth2RenderRig {
                             water_settings,
                             edits,
                         } => {
+                            *baked_shadow_scale_256 = next_baked_shadow_scale;
                             let bed = repainted_water_bed(
                                 texture,
                                 water.as_ref(),
@@ -1709,8 +1730,12 @@ impl Myth2RenderRig {
                                 }
                                 let overlays: Vec<ShadeOverlay<'_>> = new_shadows
                                     .iter()
-                                    .map(ObjectShadow::overlay)
-                                    .chain(animating_shadow_overlays(model_instances))
+                                    .map(|s| s.overlay_scaled(next_baked_shadow_scale))
+                                    .chain(
+                                        animating_shadow_overlays(model_instances).into_iter().map(
+                                            |o| scale_darken_overlay(o, next_baked_shadow_scale),
+                                        ),
+                                    )
                                     .collect();
                                 let rgba = texels.rgba(&overlays);
                                 if let Some(water) = water.as_mut() {
@@ -1882,11 +1907,16 @@ impl Myth2RenderRig {
             let tex = bed.as_ref().unwrap_or(original);
             let mut texels = LandscapeTexels::new(tex, &mesh_tag.landscape_shading);
             texels.prepare_stains();
+            let scale = self.baked_shadow_scale_256;
             let overlays: Vec<ShadeOverlay<'_>> = self
                 .static_shadows
                 .iter()
-                .map(ObjectShadow::overlay)
-                .chain(animating_shadow_overlays(&self.model_instances))
+                .map(|s| s.overlay_scaled(scale))
+                .chain(
+                    animating_shadow_overlays(&self.model_instances)
+                        .into_iter()
+                        .map(|o| scale_darken_overlay(o, scale)),
+                )
                 .collect();
             let rgba = texels.rgba_tracking(&overlays);
             if let Some(water) = self.water.as_mut() {
@@ -1969,22 +1999,61 @@ struct LandscapeChangeContext<'a> {
     landscape_edits_applied: &'a mut usize,
     stain_random: &'a mut LocalRandom,
     moving_shadows: &'a mut Vec<ObjectShadow>,
+    baked_shadow_scale_256: &'a mut u16,
 }
 
-pub(crate) fn shadows_equal(a: &[ObjectShadow], b: &[ObjectShadow]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.overlay() == y.overlay())
+pub(crate) fn shadows_equal_scaled(
+    a: &[ObjectShadow],
+    scale_a: u16,
+    b: &[ObjectShadow],
+    scale_b: u16,
+) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.overlay_scaled(scale_a) == y.overlay_scaled(scale_b))
 }
 
 fn upload_landscape_changes(
     ctx: LandscapeChangeContext<'_>,
     landscape_edits: &[corpse::LandscapeEdit],
     moving_shadows: Vec<ObjectShadow>,
+    next_baked_shadow_scale: u16,
     encoder: &mut wgpu::CommandEncoder,
 ) {
-    let shadows_changed = !shadows_equal(ctx.moving_shadows, &moving_shadows);
+    let prev_scale = *ctx.baked_shadow_scale_256;
+    let scale_changed = prev_scale != next_baked_shadow_scale;
+    *ctx.baked_shadow_scale_256 = next_baked_shadow_scale;
+    let shadows_changed = scale_changed
+        || !shadows_equal_scaled(
+            ctx.moving_shadows,
+            prev_scale,
+            &moving_shadows,
+            next_baked_shadow_scale,
+        );
     if let Some((texels, texture)) = ctx.landscape {
         let mut dirty = std::mem::take(ctx.scenery_shadow_rects);
-        if !dirty.is_empty() {
+        if scale_changed {
+            ctx.static_shadow_grid.valid = false;
+            let old_static: Vec<ShadeOverlay<'_>> = ctx
+                .static_shadows
+                .iter()
+                .map(|s| s.overlay_scaled(prev_scale))
+                .collect();
+            let new_static: Vec<ShadeOverlay<'_>> = ctx
+                .static_shadows
+                .iter()
+                .map(|s| s.overlay_scaled(next_baked_shadow_scale))
+                .collect();
+            changed_overlay_rects_into(
+                &old_static,
+                &new_static,
+                texels.width,
+                texels.height,
+                ctx.overlay_diff_scratch,
+                &mut dirty,
+            );
+        } else if !dirty.is_empty() {
             ctx.static_shadow_grid.valid = false;
         }
         for edit in &landscape_edits[*ctx.landscape_edits_applied..] {
@@ -2000,10 +2069,12 @@ fn upload_landscape_changes(
             let shown: Vec<ShadeOverlay<'_>> = ctx
                 .moving_shadows
                 .iter()
-                .map(ObjectShadow::overlay)
+                .map(|s| s.overlay_scaled(prev_scale))
                 .collect();
-            let moving: Vec<ShadeOverlay<'_>> =
-                moving_shadows.iter().map(ObjectShadow::overlay).collect();
+            let moving: Vec<ShadeOverlay<'_>> = moving_shadows
+                .iter()
+                .map(|s| s.overlay_scaled(next_baked_shadow_scale))
+                .collect();
             changed_overlay_rects_into(
                 &shown,
                 &moving,
@@ -2024,16 +2095,29 @@ fn upload_landscape_changes(
         ctx.deferred_tiles
             .filter_dirty(&mut dirty, ctx.camera, ctx.scene_size);
         if !dirty.is_empty() {
-            ctx.static_shadow_grid
-                .ensure(ctx.static_shadows, texels.width, texels.height, false);
-            let mut dynamic_overlays = moving
-                .unwrap_or_else(|| moving_shadows.iter().map(ObjectShadow::overlay).collect());
-            dynamic_overlays.extend(animating_shadow_overlays(ctx.model_instances));
+            ctx.static_shadow_grid.ensure(
+                ctx.static_shadows,
+                texels.width,
+                texels.height,
+                next_baked_shadow_scale,
+                false,
+            );
+            let mut dynamic_overlays = moving.unwrap_or_else(|| {
+                moving_shadows
+                    .iter()
+                    .map(|s| s.overlay_scaled(next_baked_shadow_scale))
+                    .collect()
+            });
+            dynamic_overlays.extend(
+                animating_shadow_overlays(ctx.model_instances)
+                    .into_iter()
+                    .map(|o| scale_darken_overlay(o, next_baked_shadow_scale)),
+            );
             ctx.landscape_upload.clear();
             texels.rebuild_regions_with_static(
                 &mut dirty,
                 &ctx.static_shadow_grid.grid,
-                |i| ctx.static_shadows[i].overlay(),
+                |i| ctx.static_shadows[i].overlay_scaled(next_baked_shadow_scale),
                 &dynamic_overlays,
                 |rect, write_rgba| {
                     ctx.landscape_upload

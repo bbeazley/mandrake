@@ -353,6 +353,7 @@ impl TflScene {
                 texture,
                 static_shadows: Vec::new(),
                 dynamic_shadows: Vec::new(),
+                baked_shadow_scale_256: crate::scenery_billboards::DEFAULT_BAKED_SHADOW_SCALE_256,
                 static_grid: crate::myth2_rig::StaticShadowGridCache::default(),
                 overlay_diff_scratch: mandrake_view::landscape::OverlayDiffScratch::default(),
                 upload: crate::myth2_rig::LandscapeUpload::default(),
