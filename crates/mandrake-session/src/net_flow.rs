@@ -535,7 +535,13 @@ impl Session {
         true
     }
 
-    fn build_options_mapsets(&self) -> (Vec<crate::net::NetMapset>, Vec<crate::net::NetMapset>) {
+    fn build_options_mapsets(
+        &self,
+    ) -> (
+        Vec<crate::net::NetMapset>,
+        Vec<crate::net::NetMapset>,
+        Vec<crate::net::NetMapset>,
+    ) {
         let installed = self.effective_installed_plugins();
         let mut mapsets = net_mapsets(
             &self.catalog.net_mapsets,
@@ -558,17 +564,24 @@ impl Session {
                 }
             }
         }
-        let cooperative_mapsets = match (self.tfl.as_deref(), self.m3.as_deref()) {
-            (Some(tfl), _) => vec![crate::tfl::coop_mapset(&tfl.archive, &tfl.prefs)],
-            (_, Some(m3)) => vec![m3.coop_mapset()],
-            (None, None) => net_mapsets(
-                &self.catalog.campaigns,
-                &installed,
-                crate::rules::ENTRY_SOLO,
-                &self.catalog.net_max_teams,
-            ),
-        };
-        (mapsets, cooperative_mapsets)
+        let (cooperative_mapsets, cooperative_all_mapsets) =
+            match (self.tfl.as_deref(), self.m3.as_deref()) {
+                (Some(tfl), _) => (
+                    vec![crate::tfl::coop_mapset(&tfl.archive, &tfl.prefs, false)],
+                    vec![crate::tfl::coop_mapset(&tfl.archive, &tfl.prefs, true)],
+                ),
+                (_, Some(m3)) => (vec![m3.coop_mapset()], Vec::new()),
+                (None, None) => (
+                    net_mapsets(
+                        &self.catalog.campaigns,
+                        &installed,
+                        crate::rules::ENTRY_SOLO,
+                        &self.catalog.net_max_teams,
+                    ),
+                    Vec::new(),
+                ),
+            };
+        (mapsets, cooperative_mapsets, cooperative_all_mapsets)
     }
 
     fn net_push(&mut self, request: NetRequest) {
@@ -835,10 +848,12 @@ impl Session {
             }
             Action::SelectTflPlugin(checksum) if self.game_kind == GameKind::Tfl => {
                 if self.switch_tfl_plugin(checksum) {
-                    let (mapsets, cooperative_mapsets) = self.build_options_mapsets();
+                    let (mapsets, cooperative_mapsets, cooperative_all_mapsets) =
+                        self.build_options_mapsets();
                     if let State::Net(NetState::GameOptions(o)) = &mut self.state {
                         o.mapsets = mapsets;
                         o.cooperative_mapsets = cooperative_mapsets;
+                        o.cooperative_all_mapsets = cooperative_all_mapsets;
                         o.description.field_230 = checksum;
                         let solo =
                             o.description.parameters.options & game_options::COOPERATIVE != 0;
@@ -850,9 +865,12 @@ impl Session {
                             o.mapsets.first().map_or(&[][..], |m| m.maps.as_slice())
                         };
                         let current = FourCC(o.description.parameters.mesh);
-                        if !maps.iter().any(|m| m.mesh == current)
-                            && let Some(first) = maps.first()
-                        {
+                        let valid_current = maps.iter().any(|m| m.mesh == current)
+                            || (solo
+                                && o.cooperative_all_mapsets
+                                    .first()
+                                    .is_some_and(|m| m.maps.iter().any(|map| map.mesh == current)));
+                        if !valid_current && let Some(first) = maps.first() {
                             o.description.parameters.mesh = first.mesh.0;
                             o.description.map_name = first.name.0.clone();
                         }
@@ -1019,12 +1037,14 @@ impl Session {
                 let password = net.password.clone();
                 let details = lobby.details.clone();
                 let saved_game = net.saved_game.clone();
-                let (mapsets, cooperative_mapsets) = self.build_options_mapsets();
+                let (mapsets, cooperative_mapsets, cooperative_all_mapsets) =
+                    self.build_options_mapsets();
                 let options = GameOptions {
                     description,
                     password,
                     mapsets,
                     cooperative_mapsets,
+                    cooperative_all_mapsets,
                     difficulties: self.catalog.difficulties.clone(),
                     details,
                     saved_game,
@@ -1150,7 +1170,7 @@ impl Session {
                     .as_ref()
                     .map_or(0, |n| n.foundation_checksum);
                 let mut description = host_description(name, password, foundation);
-                let (mapsets, _) = self.build_options_mapsets();
+                let (mapsets, _, _) = self.build_options_mapsets();
                 if let Some(map) = mapsets
                     .iter()
                     .flat_map(|m| &m.maps)

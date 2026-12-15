@@ -131,6 +131,7 @@ pub(super) struct Open {
     sent_password: Vec<u8>,
     details: Option<mandrake_session::FilmDetails>,
     single_player: bool,
+    all_solo_levels: bool,
     shown_plugin: u32,
     shown_maps: Vec<NetMap>,
 }
@@ -212,12 +213,25 @@ impl Open {
                 list.add_row(&d.name.0, i as i32, true);
             }
         }
+        let single_player_checked = description.parameters.options & OPTION_SINGLE_PLAYER != 0;
+        let current_mesh = FourCC(description.parameters.mesh);
+        let in_visited = options
+            .cooperative_mapsets
+            .first()
+            .is_some_and(|m| m.maps.iter().any(|map| map.mesh == current_mesh));
+        let in_all = options
+            .cooperative_all_mapsets
+            .first()
+            .is_some_and(|m| m.maps.iter().any(|map| map.mesh == current_mesh));
+        let all_solo_levels =
+            stack.shift_held() || (single_player_checked && !in_visited && in_all);
         let mut open = Self {
             last_game: description.parameters.options & OPTION_LAST_GAME,
             sent: options.description.clone(),
             sent_password: options.password.0.clone(),
             details: None,
             single_player: false,
+            all_solo_levels,
             shown_plugin: description.field_230,
             shown_maps: Vec::new(),
             description,
@@ -233,7 +247,11 @@ impl Open {
 
     fn maps<'a>(&self, options: &'a GameOptions) -> &'a [NetMap] {
         let mapsets = if self.single_player {
-            &options.cooperative_mapsets
+            if self.all_solo_levels && !options.cooperative_all_mapsets.is_empty() {
+                &options.cooperative_all_mapsets
+            } else {
+                &options.cooperative_mapsets
+            }
         } else {
             &options.mapsets
         };
@@ -292,7 +310,7 @@ impl Open {
         let planning = checked(dialog, PLANNING);
         set_enabled(dialog, PLANNING_TIME, planning);
         update_teams_enables(dialog);
-        self.single_player_enables(dialog, options, res);
+        self.single_player_enables(dialog, options, res, self.all_solo_levels);
     }
 
     fn fill_maps(&mut self, dialog: &mut Dialog, options: &GameOptions) {
@@ -366,6 +384,7 @@ impl Open {
         dialog: &mut Dialog,
         options: &GameOptions,
         res: &mut Resources,
+        shift_held: bool,
     ) {
         let solo = checked(dialog, SINGLE_PLAYER);
         set_enabled(dialog, PLANNING, !solo);
@@ -374,8 +393,10 @@ impl Open {
         set_enabled(dialog, TIME_LIMIT_CAPTION, !solo);
         set_enabled(dialog, TIME_LIMIT, !solo);
         update_teams_enables(dialog);
-        if solo != self.single_player {
+        let next_all = solo && shift_held;
+        if solo != self.single_player || next_all != self.all_solo_levels {
             self.single_player = solo;
+            self.all_solo_levels = next_all;
             self.fill_maps(dialog, options);
         }
         self.game_types(dialog, options, res, None);
@@ -443,7 +464,14 @@ impl Open {
         super::lobby::show_details(dialog, GAME, self.details.clone(), res);
     }
 
-    fn hit(&mut self, item: i16, dialog: &mut Dialog, options: &GameOptions, res: &mut Resources) {
+    fn hit(
+        &mut self,
+        item: i16,
+        dialog: &mut Dialog,
+        options: &GameOptions,
+        res: &mut Resources,
+        shift_held: bool,
+    ) {
         match item {
             NAME => {
                 let ok = valid_name(&edit_text(dialog, NAME));
@@ -451,7 +479,7 @@ impl Open {
             }
             TEAMS | TEAMS_MAXIMUM => update_teams_enables(dialog),
             MAPS => self.game_types(dialog, options, res, None),
-            SINGLE_PLAYER => self.single_player_enables(dialog, options, res),
+            SINGLE_PLAYER => self.single_player_enables(dialog, options, res, shift_held),
             PLANNING => {
                 self.game_types(dialog, options, res, None);
                 let on = checked(dialog, PLANNING);
@@ -468,6 +496,7 @@ impl Open {
             .filter(|h| h.dialog == NEPD)
             .map(|h| h.item)
             .collect();
+        let shift_held = frame.input.shift_held;
         let Some(dialog) = frame.stack.find_mut(NEPD) else {
             return;
         };
@@ -506,6 +535,10 @@ impl Open {
                     break;
                 }
                 PLUGINS => {
+                    let prev_all = self.all_solo_levels;
+                    if shift_held {
+                        self.all_solo_levels = true;
+                    }
                     if let Some(row) = selected(dialog, PLUGINS)
                         && let Ok(index) = usize::try_from(row)
                         && let Some(plugin) = options.tfl_plugins().get(index)
@@ -513,10 +546,14 @@ impl Open {
                     {
                         self.description.field_230 = plugin.checksum;
                         switched_plugin = Some(plugin.checksum);
+                    } else if self.single_player && self.all_solo_levels != prev_all {
+                        self.fill_maps(dialog, options);
+                        self.game_types(dialog, options, frame.res, None);
+                        self.build(dialog, options);
                     }
                 }
                 item => {
-                    self.hit(item, dialog, options, frame.res);
+                    self.hit(item, dialog, options, frame.res, shift_held);
                     self.build(dialog, options);
                 }
             }
@@ -705,6 +742,7 @@ mod tests {
                 maps,
             }],
             cooperative_mapsets: Vec::new(),
+            cooperative_all_mapsets: Vec::new(),
             difficulties: vec![mandrake_session::Difficulty {
                 name: Text(b"Normal".to_vec()),
                 description: Text::default(),
@@ -843,5 +881,271 @@ mod tests {
         assert_eq!(updated.field_230, 0xaaaa_1111);
         assert_eq!(updated.parameters.mesh, *b"m001");
         assert_eq!(updated.parameters.game_type, 1);
+    }
+
+    fn coop_net_map(id: &[u8; 4], name: &[u8], order: i16) -> NetMap {
+        NetMap {
+            mesh: FourCC(*id),
+            name: Text(name.to_vec()),
+            flags: 0x10_0000,
+            order,
+            max_teams: 0,
+        }
+    }
+
+    fn mapset_of(maps: Vec<NetMap>) -> mandrake_session::net::NetMapset {
+        mandrake_session::net::NetMapset {
+            name: Text(b"Myth: The Fallen Lords".to_vec()),
+            plugin_names: Vec::new(),
+            plugins: Vec::new(),
+            maps,
+        }
+    }
+
+    #[test]
+    fn nepd_shift_unlocks_all_solo_levels_on_single_player_toggle() {
+        use crate::core::Hit;
+        use mandrake_session::{FrameInput, FrameOutput};
+
+        let mut res = test_resources();
+        let mut stack = DialogStack::tfl();
+        let mut options = sample_tfl_options(
+            Vec::new(),
+            vec![NetMap {
+                mesh: FourCC(*b"58cm"),
+                name: Text(b"For Carnage Apply Within".to_vec()),
+                flags: 0x1,
+                order: 0,
+                max_teams: 8,
+            }],
+            0x22cb_50e1,
+        );
+        options.cooperative_mapsets =
+            vec![mapset_of(vec![coop_net_map(b"01cr", b"Crow's Bridge", 0)])];
+        options.cooperative_all_mapsets = vec![mapset_of(vec![
+            coop_net_map(b"01cr", b"Crow's Bridge", 0),
+            coop_net_map(b"02wa", b"Willow Creek", 1),
+            coop_net_map(b"pl01", b"Plugin Solo", 2),
+        ])];
+
+        let mut open = Open::push(&options, &mut res, &mut stack).expect("nepd opens");
+        let click_sp = |open: &mut Open,
+                        stack: &mut DialogStack,
+                        res: &mut Resources,
+                        checked_val: bool,
+                        shift_held: bool| {
+            stack.set_shift_held(shift_held);
+            stack
+                .find_mut(NEPD)
+                .unwrap()
+                .set_checked(SINGLE_PLAYER, checked_val);
+            let input = FrameInput {
+                now_ms: 100,
+                size: (640, 480),
+                events: &[],
+                sound_busy: false,
+                shift_held,
+                ctrl_held: false,
+            };
+            let mut out = FrameOutput::default();
+            let hits = [Hit {
+                dialog: NEPD,
+                item: SINGLE_PLAYER,
+            }];
+            let mut frame = ScreenFrame {
+                res,
+                stack,
+                input: &input,
+                now_tick: 1,
+                ticks: 1,
+                hits: &hits,
+                out: &mut out,
+            };
+            open.frame(&options, &mut frame);
+        };
+
+        click_sp(&mut open, &mut stack, &mut res, true, false);
+        assert_eq!(
+            stack
+                .find(NEPD)
+                .unwrap()
+                .control(MAPS)
+                .and_then(|c| c.list())
+                .unwrap()
+                .row_count(),
+            1
+        );
+
+        click_sp(&mut open, &mut stack, &mut res, false, false);
+        click_sp(&mut open, &mut stack, &mut res, true, true);
+        assert_eq!(
+            stack
+                .find(NEPD)
+                .unwrap()
+                .control(MAPS)
+                .and_then(|c| c.list())
+                .unwrap()
+                .row_count(),
+            3
+        );
+
+        click_sp(&mut open, &mut stack, &mut res, false, false);
+        click_sp(&mut open, &mut stack, &mut res, true, false);
+        assert_eq!(
+            stack
+                .find(NEPD)
+                .unwrap()
+                .control(MAPS)
+                .and_then(|c| c.list())
+                .unwrap()
+                .row_count(),
+            1
+        );
+    }
+
+    #[test]
+    fn nepd_reopen_with_shift_or_unvisited_coop_map_preserves_all_solo_levels() {
+        let mut res = test_resources();
+        let mut options = sample_tfl_options(Vec::new(), Vec::new(), 0x22cb_50e1);
+        options.cooperative_mapsets =
+            vec![mapset_of(vec![coop_net_map(b"01cr", b"Crow's Bridge", 0)])];
+        options.cooperative_all_mapsets = vec![mapset_of(vec![
+            coop_net_map(b"01cr", b"Crow's Bridge", 0),
+            coop_net_map(b"02wa", b"Willow Creek", 1),
+            coop_net_map(b"pl01", b"Plugin Solo", 2),
+        ])];
+        options.description.parameters.options = OPTION_SINGLE_PLAYER;
+        options.description.parameters.mesh = *b"01cr";
+
+        let mut stack_shift = DialogStack::tfl();
+        stack_shift.set_shift_held(true);
+        let _open = Open::push(&options, &mut res, &mut stack_shift).expect("nepd opens");
+        assert_eq!(
+            stack_shift
+                .find(NEPD)
+                .unwrap()
+                .control(MAPS)
+                .and_then(|c| c.list())
+                .unwrap()
+                .row_count(),
+            3
+        );
+
+        options.description.parameters.mesh = *b"pl01";
+        let mut stack_unvisited = DialogStack::tfl();
+        let _open = Open::push(&options, &mut res, &mut stack_unvisited).expect("nepd opens");
+        let dialog = stack_unvisited.find(NEPD).unwrap();
+        let list = dialog.control(MAPS).and_then(|c| c.list()).unwrap();
+        assert_eq!(list.row_count(), 3);
+        assert_eq!(dialog.selected_list_value(MAPS), Some(2));
+    }
+
+    #[test]
+    fn nepd_switching_plugins_with_shift_unlocks_all_solo_levels() {
+        use crate::core::Hit;
+        use mandrake_session::{FrameInput, FrameOutput};
+
+        let mut res = test_resources();
+        let mut stack = DialogStack::tfl();
+        let plugins = vec![
+            mandrake_session::net::Plugin {
+                checksum: 0x22cb_50e1,
+                name: b"|iNone".to_vec(),
+                url: Vec::new(),
+            },
+            mandrake_session::net::Plugin {
+                checksum: 0xaaaa_1111,
+                name: b"Alpha Solo Mod".to_vec(),
+                url: Vec::new(),
+            },
+        ];
+        let mut options = sample_tfl_options(plugins, Vec::new(), 0x22cb_50e1);
+        options.cooperative_mapsets =
+            vec![mapset_of(vec![coop_net_map(b"01cr", b"Crow's Bridge", 0)])];
+        options.cooperative_all_mapsets = vec![mapset_of(vec![
+            coop_net_map(b"01cr", b"Crow's Bridge", 0),
+            coop_net_map(b"02wa", b"Willow Creek", 1),
+        ])];
+        options.description.parameters.options = OPTION_SINGLE_PLAYER;
+        options.description.parameters.mesh = *b"01cr";
+
+        let mut open = Open::push(&options, &mut res, &mut stack).expect("nepd opens");
+        assert_eq!(
+            stack
+                .find(NEPD)
+                .unwrap()
+                .control(MAPS)
+                .and_then(|c| c.list())
+                .unwrap()
+                .row_count(),
+            1
+        );
+
+        stack.set_shift_held(true);
+        stack
+            .find_mut(NEPD)
+            .unwrap()
+            .list_mut(PLUGINS)
+            .unwrap()
+            .select(1);
+        let shift_input = FrameInput {
+            now_ms: 100,
+            size: (640, 480),
+            events: &[],
+            sound_busy: false,
+            shift_held: true,
+            ctrl_held: false,
+        };
+        let mut out = FrameOutput::default();
+        let hits = [Hit {
+            dialog: NEPD,
+            item: PLUGINS,
+        }];
+        {
+            let mut frame = ScreenFrame {
+                res: &mut res,
+                stack: &mut stack,
+                input: &shift_input,
+                now_tick: 2,
+                ticks: 1,
+                hits: &hits,
+                out: &mut out,
+            };
+            open.frame(&options, &mut frame);
+        }
+        assert_eq!(out.actions, [Action::SelectTflPlugin(0xaaaa_1111)]);
+
+        options.description.field_230 = 0xaaaa_1111;
+        options.cooperative_mapsets =
+            vec![mapset_of(vec![coop_net_map(b"01cr", b"Crow's Bridge", 0)])];
+        options.cooperative_all_mapsets = vec![mapset_of(vec![
+            coop_net_map(b"01cr", b"Crow's Bridge", 0),
+            coop_net_map(b"pl01", b"Alpha Mission", 1),
+        ])];
+        stack.set_shift_held(false);
+        let plain_input = FrameInput {
+            now_ms: 133,
+            size: (640, 480),
+            events: &[],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        };
+        let mut out = FrameOutput::default();
+        {
+            let mut frame = ScreenFrame {
+                res: &mut res,
+                stack: &mut stack,
+                input: &plain_input,
+                now_tick: 3,
+                ticks: 1,
+                hits: &[],
+                out: &mut out,
+            };
+            open.frame(&options, &mut frame);
+        }
+        let dialog = stack.find(NEPD).unwrap();
+        let list = dialog.control(MAPS).and_then(|c| c.list()).unwrap();
+        assert_eq!(list.row_count(), 2);
     }
 }

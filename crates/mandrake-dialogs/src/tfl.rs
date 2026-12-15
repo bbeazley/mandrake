@@ -432,6 +432,7 @@ impl TflDialogs {
             _ => return out,
         };
         let session_settings = session.metaserver_settings();
+        self.stack.set_shift_held(input.shift);
         self.stack.place((CANVAS.0 as i32, CANVAS.1 as i32));
         if self.shown != Some(want) {
             self.open(tfl, &screen, session_settings, &mut out);
@@ -440,7 +441,6 @@ impl TflDialogs {
             self.stack.place((CANVAS.0 as i32, CANVAS.1 as i32));
         }
         let mut hits = Vec::new();
-        self.stack.set_shift_held(input.shift);
         for event in input.events {
             self.stack.event(event, &mut hits);
         }

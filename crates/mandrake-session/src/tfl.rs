@@ -290,12 +290,16 @@ pub fn net_max_teams(archive: &TagArchive) -> Vec<crate::catalog::MaxTeams> {
     net_mapset_with_teams(archive, b"").1
 }
 
-pub fn coop_mapset(archive: &TagArchive, prefs: &TflPrefs) -> crate::net::NetMapset {
+pub fn coop_mapset(
+    archive: &TagArchive,
+    prefs: &TflPrefs,
+    all_levels: bool,
+) -> crate::net::NetMapset {
     crate::net::NetMapset {
         name: crate::Text(b"Myth: The Fallen Lords".to_vec()),
         plugin_names: Vec::new(),
         plugins: Vec::new(),
-        maps: solo_levels(archive, prefs, false, false)
+        maps: solo_levels(archive, prefs, all_levels, false)
             .into_iter()
             .enumerate()
             .map(|(i, level)| crate::net::NetMap {

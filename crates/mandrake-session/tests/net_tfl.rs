@@ -676,3 +676,192 @@ fn tfl_session_reloads_maps_when_switching_real_synthetic_gor_plugin() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn tfl_coop_mapsets_expose_visited_and_all_solo_levels_across_plugin_switch() {
+    use mandrake_session::tfl::{LEVEL_SOLO, TflGame, TflPrefs, coop_mapset};
+    use mandrake_tag::tfl::gor::{GorHeader, GorTagHeader};
+
+    type GorTagSpec<'a> = ([u8; 4], [u8; 4], &'a str, &'a [u8]);
+
+    fn build_gor(name: &str, checksum: u32, gor_type: u16, tags: &[GorTagSpec<'_>]) -> Vec<u8> {
+        let mut out = vec![0u8; GorHeader::DATA_START as usize];
+        let mut dir = Vec::new();
+        for &(group, id, tag_name, payload) in tags {
+            let mut entry = [0u8; GorTagHeader::SIZE];
+            let nb = tag_name.as_bytes();
+            let nlen = nb.len().min(31);
+            entry[..nlen].copy_from_slice(&nb[..nlen]);
+            entry[0x20..0x24].copy_from_slice(&group);
+            entry[0x24..0x28].copy_from_slice(&id);
+            entry[0x2a..0x2c].copy_from_slice(&1u16.to_be_bytes());
+            entry[0x30..0x34].copy_from_slice(&(out.len() as u32).to_be_bytes());
+            entry[0x34..0x38].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+            entry[0x3c..0x40].copy_from_slice(&GorTagHeader::SIGNATURE.0);
+            out.extend_from_slice(payload);
+            dir.extend_from_slice(&entry);
+        }
+        let dir_off = out.len() as u32;
+        out[0..2].copy_from_slice(&gor_type.to_be_bytes());
+        out[2..4].copy_from_slice(&1u16.to_be_bytes());
+        let nb = name.as_bytes();
+        let nlen = nb.len().min(31);
+        out[4..4 + nlen].copy_from_slice(&nb[..nlen]);
+        out[0x24..0x28].copy_from_slice(&checksum.to_be_bytes());
+        out[0x28..0x2c].copy_from_slice(&dir_off.to_be_bytes());
+        out[0x2c..0x2e].copy_from_slice(&(tags.len() as u16).to_be_bytes());
+        out[0x2e..0x30].copy_from_slice(&(GorTagHeader::SIZE as u16).to_be_bytes());
+        out.extend_from_slice(&dir);
+        out
+    }
+
+    fn mesh_payload(flags: u32) -> Vec<u8> {
+        let mut d = vec![0u8; 0x110];
+        d[0x4c..0x50].copy_from_slice(&flags.to_be_bytes());
+        d
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "mandrake_tfl_coop_all_levels_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let tags_dir = tmp.join("tags");
+    let plugins_dir = tags_dir.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let solo_mesh = mesh_payload(LEVEL_SOLO);
+    std::fs::write(
+        tags_dir.join("ARTSOUND.GOR"),
+        build_gor(
+            "ARTSOUND",
+            0x1111_0000,
+            0,
+            &[(*b"soun", *b"s001", "snd", &[1, 2, 3, 4])],
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        tags_dir.join("TAGS.GOR"),
+        build_gor(
+            "TAGS",
+            0x0000_2222,
+            0,
+            &[
+                (*b"mesh", *b"ambu", "01 crow's bridge", &solo_mesh),
+                (*b"mesh", *b"02wa", "02 willow creek", &solo_mesh),
+            ],
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        tags_dir.join("PRIVATE.GOR"),
+        build_gor(
+            "PRIVATE",
+            0x22cb_50e1,
+            0,
+            &[(*b"text", *b"t001", "priv", b"hi")],
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        plugins_dir.join("solo_mod"),
+        build_gor(
+            "Solo Campaign",
+            0xabcd_9999,
+            1,
+            &[(*b"mesh", *b"pl01", "03 plugin solo", &solo_mesh)],
+        ),
+    )
+    .unwrap();
+
+    let checksums = mandrake_tag::tag_files::tfl_data_checksums(&tmp, None).unwrap();
+    let game = TflGame::new(&tmp, None).unwrap();
+    let visited_only = coop_mapset(&game.archive, &TflPrefs::default(), false);
+    let all_solo = coop_mapset(&game.archive, &TflPrefs::default(), true);
+    assert_eq!(
+        visited_only.maps.iter().map(|m| m.mesh).collect::<Vec<_>>(),
+        vec![FourCC(*b"ambu")]
+    );
+    assert_eq!(
+        all_solo.maps.iter().map(|m| m.mesh).collect::<Vec<_>>(),
+        vec![FourCC(*b"ambu"), FourCC(*b"02wa")]
+    );
+
+    let mut session = Session::new_tfl(game, Some(Progress::default()), checksums);
+    session.game_event(GameEvent::Net(NetEvent::Available(Box::new(Networking {
+        settings: settings("Host"),
+        plugins: Vec::new(),
+        foundation_checksum: 0,
+        allow_downloads: false,
+        server: None,
+    }))));
+    session.act(Action::Multiplayer);
+    session.act(Action::Ok);
+    session.act(Action::HostGame {
+        name: text("Coop"),
+        password: text(""),
+        port: 3453,
+    });
+    session.game_event(GameEvent::Net(NetEvent::Listening));
+    session.act(Action::OpenOptions);
+
+    let Screen::Net(NetScreen::GameOptions(o)) = session.screen() else {
+        panic!("expected GameOptions");
+    };
+    assert_eq!(
+        o.cooperative_mapsets[0]
+            .maps
+            .iter()
+            .map(|m| m.mesh)
+            .collect::<Vec<_>>(),
+        vec![FourCC(*b"ambu")]
+    );
+    assert_eq!(
+        o.cooperative_all_mapsets[0]
+            .maps
+            .iter()
+            .map(|m| m.mesh)
+            .collect::<Vec<_>>(),
+        vec![FourCC(*b"ambu"), FourCC(*b"02wa")]
+    );
+
+    session.act(Action::SelectTflPlugin(0xabcd_9999));
+    let Screen::Net(NetScreen::GameOptions(o)) = session.screen() else {
+        panic!("expected GameOptions");
+    };
+    assert_eq!(
+        o.cooperative_mapsets[0]
+            .maps
+            .iter()
+            .map(|m| m.mesh)
+            .collect::<Vec<_>>(),
+        vec![FourCC(*b"ambu")]
+    );
+    assert_eq!(
+        o.cooperative_all_mapsets[0]
+            .maps
+            .iter()
+            .map(|m| m.mesh)
+            .collect::<Vec<_>>(),
+        vec![FourCC(*b"ambu"), FourCC(*b"02wa"), FourCC(*b"pl01")]
+    );
+
+    session.act(Action::SelectTflPlugin(0x22cb_50e1));
+    let Screen::Net(NetScreen::GameOptions(o)) = session.screen() else {
+        panic!("expected GameOptions");
+    };
+    assert_eq!(
+        o.cooperative_all_mapsets[0]
+            .maps
+            .iter()
+            .map(|m| m.mesh)
+            .collect::<Vec<_>>(),
+        vec![FourCC(*b"ambu"), FourCC(*b"02wa")]
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
