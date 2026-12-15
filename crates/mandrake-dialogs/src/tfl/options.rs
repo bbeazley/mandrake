@@ -132,6 +132,7 @@ pub(super) struct Open {
     details: Option<mandrake_session::FilmDetails>,
     single_player: bool,
     all_solo_levels: bool,
+    opened_with_shift: bool,
     shown_plugin: u32,
     shown_maps: Vec<NetMap>,
 }
@@ -223,8 +224,8 @@ impl Open {
             .cooperative_all_mapsets
             .first()
             .is_some_and(|m| m.maps.iter().any(|map| map.mesh == current_mesh));
-        let all_solo_levels =
-            stack.shift_held() || (single_player_checked && !in_visited && in_all);
+        let opened_with_shift = stack.shift_held();
+        let all_solo_levels = opened_with_shift || (single_player_checked && !in_visited && in_all);
         let mut open = Self {
             last_game: description.parameters.options & OPTION_LAST_GAME,
             sent: options.description.clone(),
@@ -232,6 +233,7 @@ impl Open {
             details: None,
             single_player: false,
             all_solo_levels,
+            opened_with_shift,
             shown_plugin: description.field_230,
             shown_maps: Vec::new(),
             description,
@@ -393,7 +395,11 @@ impl Open {
         set_enabled(dialog, TIME_LIMIT_CAPTION, !solo);
         set_enabled(dialog, TIME_LIMIT, !solo);
         update_teams_enables(dialog);
-        let next_all = solo && shift_held;
+        let next_all = if solo {
+            shift_held || self.opened_with_shift || (!self.single_player && self.all_solo_levels)
+        } else {
+            self.opened_with_shift
+        };
         if solo != self.single_player || next_all != self.all_solo_levels {
             self.single_player = solo;
             self.all_solo_levels = next_all;
@@ -500,9 +506,12 @@ impl Open {
         let Some(dialog) = frame.stack.find_mut(NEPD) else {
             return;
         };
-        let refreshed = self.maps(options) != self.shown_maps.as_slice()
-            || options.description.field_230 != self.shown_plugin;
+        let plugin_changed = options.description.field_230 != self.shown_plugin;
+        let refreshed = self.maps(options) != self.shown_maps.as_slice() || plugin_changed;
         if refreshed {
+            if plugin_changed {
+                self.details = None;
+            }
             self.shown_plugin = options.description.field_230;
             self.description.field_230 = options.description.field_230;
             if let Some(index) = options
@@ -1147,5 +1156,156 @@ mod tests {
         let dialog = stack.find(NEPD).unwrap();
         let list = dialog.control(MAPS).and_then(|c| c.list()).unwrap();
         assert_eq!(list.row_count(), 2);
+    }
+
+    #[test]
+    fn nepd_open_with_shift_preserves_unlock_until_single_player_is_checked() {
+        use crate::core::Hit;
+        use mandrake_session::{FrameInput, FrameOutput};
+
+        let mut res = test_resources();
+        let mut stack = DialogStack::tfl();
+        stack.set_shift_held(true);
+        let mut options = sample_tfl_options(
+            Vec::new(),
+            vec![NetMap {
+                mesh: FourCC(*b"58cm"),
+                name: Text(b"For Carnage Apply Within".to_vec()),
+                flags: 0x1,
+                order: 0,
+                max_teams: 8,
+            }],
+            0x22cb_50e1,
+        );
+        options.cooperative_mapsets =
+            vec![mapset_of(vec![coop_net_map(b"ambu", b"Crow's Bridge", 0)])];
+        options.cooperative_all_mapsets = vec![mapset_of(vec![
+            coop_net_map(b"zm26", b"|i~ Prologue ~", 0),
+            coop_net_map(b"zm25", b"On the road to Strand", 1),
+            coop_net_map(b"ambu", b"Crow's Bridge", 2),
+        ])];
+
+        let mut open = Open::push(&options, &mut res, &mut stack).expect("nepd opens");
+        stack.set_shift_held(false);
+        stack
+            .find_mut(NEPD)
+            .unwrap()
+            .set_checked(SINGLE_PLAYER, true);
+        let input = FrameInput {
+            now_ms: 100,
+            size: (640, 480),
+            events: &[],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        };
+        let mut out = FrameOutput::default();
+        let hits = [Hit {
+            dialog: NEPD,
+            item: SINGLE_PLAYER,
+        }];
+        {
+            let mut frame = ScreenFrame {
+                res: &mut res,
+                stack: &mut stack,
+                input: &input,
+                now_tick: 1,
+                ticks: 1,
+                hits: &hits,
+                out: &mut out,
+            };
+            open.frame(&options, &mut frame);
+        }
+        let dialog = stack.find(NEPD).unwrap();
+        let list = dialog.control(MAPS).and_then(|c| c.list()).unwrap();
+        assert_eq!(list.row_count(), 3);
+        assert_eq!(dialog.selected_list_value(MAPS), Some(0));
+    }
+
+    #[test]
+    fn nepd_plugin_switch_invalidates_cached_details() {
+        use mandrake_session::{FilmDetails, FrameInput, FrameOutput};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let art_reads = Arc::new(AtomicUsize::new(0));
+        let make_res = |counter: Arc<AtomicUsize>| {
+            let nepd_bytes = encode_nepd_def(&synthetic_nepd_def());
+            let innn_bytes = b"Body Count\rSteal the Bacon\rLast Man on the Hill\0".to_vec();
+            Resources::from_source(move |group, id| {
+                if group == FourCC(*b"bina") && id == NEPD {
+                    Some(nepd_bytes.clone())
+                } else if group == FourCC(*b"stli") && id == INNN {
+                    Some(innn_bytes.clone())
+                } else if group == FourCC(*b".256") && id == FourCC(*b"zp00") {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    None
+                } else {
+                    None
+                }
+            })
+        };
+
+        let mut res = make_res(Arc::clone(&art_reads));
+        let mut stack = DialogStack::tfl();
+        let plugins = vec![
+            mandrake_session::net::Plugin {
+                checksum: 0x22cb_50e1,
+                name: b"|iNone".to_vec(),
+                url: Vec::new(),
+            },
+            mandrake_session::net::Plugin {
+                checksum: 0xaaaa_1111,
+                name: b"Alpha Mod".to_vec(),
+                url: Vec::new(),
+            },
+        ];
+        let mut options = sample_tfl_options(
+            plugins,
+            vec![NetMap {
+                mesh: FourCC(*b"58cm"),
+                name: Text(b"For Carnage Apply Within".to_vec()),
+                flags: 0x1,
+                order: 0,
+                max_teams: 8,
+            }],
+            0x22cb_50e1,
+        );
+        let details = FilmDetails {
+            name: Text(b"TFL Game".to_vec()),
+            game: mandrake_session::films::FilmGame {
+                mesh: FourCC(*b"58cm"),
+                art: Some(FourCC(*b"zp00")),
+                ..Default::default()
+            },
+        };
+        options.details = Some(details);
+        let mut open = Open::push(&options, &mut res, &mut stack).expect("nepd opens");
+        assert_eq!(art_reads.load(Ordering::Relaxed), 1);
+
+        let mut refreshed_res = make_res(Arc::clone(&art_reads));
+        options.description.field_230 = 0xaaaa_1111;
+        let input = FrameInput {
+            now_ms: 100,
+            size: (640, 480),
+            events: &[],
+            sound_busy: false,
+            shift_held: false,
+            ctrl_held: false,
+        };
+        let mut out = FrameOutput::default();
+        {
+            let mut frame = ScreenFrame {
+                res: &mut refreshed_res,
+                stack: &mut stack,
+                input: &input,
+                now_tick: 2,
+                ticks: 1,
+                hits: &[],
+                out: &mut out,
+            };
+            open.frame(&options, &mut frame);
+        }
+        assert_eq!(art_reads.load(Ordering::Relaxed), 2);
     }
 }

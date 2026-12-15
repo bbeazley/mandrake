@@ -207,6 +207,7 @@ pub(super) struct Open {
     rows: LobbyRowsCache,
     chat_lines: u64,
     details: Option<mandrake_session::FilmDetails>,
+    shown_plugin: u32,
 }
 
 fn update_boot_enabled(dialog: &mut Dialog, lobby: &Lobby) {
@@ -216,12 +217,13 @@ fn update_boot_enabled(dialog: &mut Dialog, lobby: &Lobby) {
 }
 
 impl Open {
-    pub(super) fn new(_lobby: &Lobby, res: &mut Resources) -> Self {
+    pub(super) fn new(lobby: &Lobby, res: &mut Resources) -> Self {
         Self {
             nepi: res.art(NEPI),
             rows: LobbyRowsCache::default(),
             chat_lines: 0,
             details: None,
+            shown_plugin: lobby.description.field_230,
         }
     }
 
@@ -251,6 +253,11 @@ impl Open {
             }
         }
         self.chat_lines = lobby.chat.added();
+        if lobby.description.field_230 != self.shown_plugin {
+            self.shown_plugin = lobby.description.field_230;
+            self.nepi = res.art(NEPI);
+            self.details = None;
+        }
         if lobby.details != self.details {
             self.details = lobby.details.clone();
             show_game_details(dialog, GAME, self.details.clone(), res);
