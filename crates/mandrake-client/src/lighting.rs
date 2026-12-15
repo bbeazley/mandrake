@@ -513,6 +513,7 @@ impl MapLighting {
 #[derive(Debug)]
 pub(crate) struct LightingReload {
     watch: crate::config_watch::FileWatch,
+    preset_watch: crate::conf::presets::PresetWatch,
     game: Game,
     mode: Lighting,
     flags: LightingLayer,
@@ -542,8 +543,14 @@ impl LightingReload {
             .or_else(crate::user_dirs::config_dir);
         let last_file_night_brightness =
             crate::settings::load_night_brightness(&path).ok().flatten();
+        let preset_watch = crate::conf::presets::PresetWatch::new(
+            Game::Myth2,
+            plugins_dir.as_deref(),
+            config_dir.as_deref(),
+        );
         Some(Self {
             watch: crate::config_watch::FileWatch::new(path)?,
+            preset_watch,
             game: Game::Myth2,
             mode: args.lighting.unwrap_or_default(),
             flags: flag_layer(args),
@@ -576,8 +583,14 @@ impl LightingReload {
             .or_else(crate::user_dirs::config_dir);
         let last_file_night_brightness =
             crate::settings::load_night_brightness(&path).ok().flatten();
+        let preset_watch = crate::conf::presets::PresetWatch::new(
+            Game::Tfl,
+            Some(&plugins_dir),
+            config_dir.as_deref(),
+        );
         Some(Self {
             watch: crate::config_watch::FileWatch::new(path)?,
+            preset_watch,
             game: Game::Tfl,
             mode: Lighting::On,
             flags: flag_layer(args),
@@ -601,16 +614,24 @@ impl LightingReload {
         lighting: &mut MapLighting,
         projectile_lighting: &mut std::sync::Arc<ProjectileLightingConfig>,
     ) -> bool {
-        let Some(read) = self.watch.poll() else {
+        let conf_read = self.watch.poll();
+        let preset_changed = self.preset_watch.poll();
+        if conf_read.is_none() && preset_changed.is_none() {
             return false;
-        };
-        let source = self.watch.path().display().to_string();
-        let text = match read {
-            Ok(text) => text,
-            Err(e) => {
-                eprintln!("lighting: {source}: {e}; keeping the last values");
+        }
+        let conf_source = self.watch.path().display().to_string();
+        let (source, text) = match (conf_read, preset_changed) {
+            (Some(Ok(text)), _) => (conf_source, text),
+            (Some(Err(e)), None) => {
+                eprintln!("lighting: {conf_source}: {e}; keeping the last values");
                 return false;
             }
+            (Some(Err(_)), Some(sidecar)) => (sidecar.display().to_string(), String::new()),
+            (None, Some(sidecar)) => (
+                sidecar.display().to_string(),
+                std::fs::read_to_string(self.watch.path()).unwrap_or_default(),
+            ),
+            (None, None) => return false,
         };
         let file_night_brightness = crate::settings::parse_night_brightness(&text)
             .ok()

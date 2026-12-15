@@ -164,6 +164,37 @@ pub fn tfl_text(id: FourCC, version: u16, d: &[u8]) -> Result<Vec<u8>, M2Error> 
     Ok(d[..end].to_vec())
 }
 
+pub fn pack_tfl_text_tag(text_mac_roman: &[u8]) -> Vec<u8> {
+    let end = text_mac_roman
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(text_mac_roman.len());
+    let slice = &text_mac_roman[..end];
+    let mut out = Vec::with_capacity(slice.len());
+    let mut i = 0;
+    while i < slice.len() {
+        match slice[i] {
+            b'\r' => {
+                out.push(b'\r');
+                if slice.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'\n' => {
+                out.push(b'\r');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 pub fn tfl_ditl(d: &[u8]) -> Vec<Vec<u8>> {
     let end = d.iter().position(|&b| b == 0).unwrap_or(d.len());
     d[..end]
@@ -344,6 +375,12 @@ mod tests {
             b"prologue"
         );
         assert!(tfl_text(fc(b"01cb"), 2, b"x").is_err());
+        let packed = pack_tfl_text_tag(b"alpha\r\nbeta\ngamma\rdelta\0ignored");
+        assert_eq!(packed, b"alpha\rbeta\rgamma\rdelta");
+        assert_eq!(
+            tfl_text(fc(b"01cb"), 1, &packed).unwrap(),
+            b"alpha\rbeta\rgamma\rdelta"
+        );
     }
 
     #[test]

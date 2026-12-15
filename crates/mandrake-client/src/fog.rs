@@ -216,6 +216,7 @@ impl MapFog {
 #[derive(Debug)]
 pub(crate) struct FogReload {
     watch: crate::config_watch::FileWatch,
+    preset_watch: crate::conf::presets::PresetWatch,
     game: fog_config::Game,
     flags: FogLayer,
     map: MapInfo,
@@ -268,8 +269,14 @@ impl FogReload {
             &active_plugins,
         );
         let settings = resolve_height(game, Fog::On, &config, &flags, &map, clock).map(|(_, s)| s);
+        let preset_watch = crate::conf::presets::PresetWatch::new(
+            game,
+            plugins_dir.as_deref(),
+            config_dir.as_deref(),
+        );
         Some(Self {
             watch: crate::config_watch::FileWatch::new(path)?,
+            preset_watch,
             game,
             flags,
             map,
@@ -282,16 +289,24 @@ impl FogReload {
     }
 
     pub(crate) fn poll(&mut self, fog: &mut MapFog) -> bool {
-        let Some(read) = self.watch.poll() else {
+        let conf_read = self.watch.poll();
+        let preset_changed = self.preset_watch.poll();
+        if conf_read.is_none() && preset_changed.is_none() {
             return false;
-        };
-        let source = self.watch.path().display().to_string();
-        let text = match read {
-            Ok(text) => text,
-            Err(e) => {
-                eprintln!("fog: {source}: {e}; keeping the last values");
+        }
+        let conf_source = self.watch.path().display().to_string();
+        let (source, text) = match (conf_read, preset_changed) {
+            (Some(Ok(text)), _) => (conf_source, text),
+            (Some(Err(e)), None) => {
+                eprintln!("fog: {conf_source}: {e}; keeping the last values");
                 return false;
             }
+            (Some(Err(_)), Some(sidecar)) => (sidecar.display().to_string(), String::new()),
+            (None, Some(sidecar)) => (
+                sidecar.display().to_string(),
+                std::fs::read_to_string(self.watch.path()).unwrap_or_default(),
+            ),
+            (None, None) => return false,
         };
         let presets = discover_presets(
             self.game,

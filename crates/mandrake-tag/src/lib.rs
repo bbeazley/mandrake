@@ -42,8 +42,10 @@ pub use archive::{ArchiveFormat, ArchiveSource, TagArchive, TagEntry};
 pub use archive_writer::{MonolithTag, write_monolith};
 pub use collection::{
     BITMAP_FLAG_RAW_COLOR_TABLE, BitmapFrame, CollectionSequence, CollectionTag, CorePermutations,
-    HueChange, LandscapeShadingTable, SequenceBounds, SequenceWorldBounds, ShadowDescriptor,
-    TerrainTexture, displayed_views, hsv_to_rgb, mirror_view, rgb_to_hsv, view_for_relative_angle,
+    HueChange, LandscapeShadingTable, OVERHEAD_MAX_OPAQUE_COLORS, SequenceBounds,
+    SequenceWorldBounds, ShadowDescriptor, TerrainTexture, displayed_views,
+    export_overhead_dot256_rgba, hsv_to_rgb, mirror_view, quantize_albedo_to_palette,
+    replace_overhead_dot256_rgba, rgb_to_hsv, view_for_relative_angle,
 };
 pub use connector::{ConnectorTag, MeshConnector, MeshConnectorList};
 pub use crc::{myth_crc32, myth_crc32_update};

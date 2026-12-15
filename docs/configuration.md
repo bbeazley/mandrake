@@ -64,7 +64,9 @@ tables remain supported). Sidecars are discovered from:
 
 1. `<config_dir>/presets/synced/*.toml` (community presets synced by `mandrake-launcher`),
 2. plugin-bundled sidecars (`plugins/<plugin>.preset.toml`, `plugins/<plugin>.lighting.toml`,
-   `plugins/presets/*.toml`, `plugins/lighting/*.toml`), and
+   `plugins/presets/*.toml`, `plugins/lighting/*.toml`, plus `<tfl_dir>/tags/plugins/` and its
+   `presets/` and `lighting/` subdirectories for TFL `.gor` plugins, watched live alongside
+   `mandrake.toml`), and
 3. user local sidecars (`<config_dir>/presets/*.toml`, `<config_dir>/lighting/*.toml`),
 
 layered between shipped defaults and the user's `mandrake.toml` (with CLI flags winning over all

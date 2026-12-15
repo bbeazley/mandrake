@@ -63,7 +63,9 @@ The code expects a TFL 1.5 install: the retail data (the 1.2 CD's `.gor` archive
   and layers a selected plugin via `tfl_tag_files_with_plugin` / `open_tfl_tags_with_plugin` (or
   matches one by checksum via `find_tfl_external_plugin_by_checksum`). `tfl_data_checksums` computes
   the install's two data words (base tag-archive checksum + active plugin checksum) for films and
-  multiplayer.
+  multiplayer. Bundled `*.preset.toml` and `*.lighting.toml` sidecars (and `presets/*.toml` /
+  `lighting/*.toml`) in `<tfl dir>/tags/plugins/` are discovered and live-watched automatically by
+  `mandrake-client` (`conf/presets.rs`).
 - The install is treated as **read-only**. The client writes its own TFL films to
   `<config dir>/tfl/RECO` (`our_films_dir` in `tfl_live.rs`), and Saved Films lists those before
   the install's. Campaign progress goes to `mandrake_session::tfl::TFL_PROGRESS_FILE` in the config
@@ -119,7 +121,10 @@ Each directory entry, and the start of each loose tag file, is the 64-byte `myth
 
 `mandrake_tag::TagArchive` opens a `.gor` the same way it opens a monolith
 (`mandrake_tag::archive::ArchiveFormat::TflGor`; loose tags are `ArchiveFormat::TflLoose`), so every
-lookup (`find_tag_by_id`, `get_tag_data`) works for either game.
+lookup (`find_tag_by_id`, `get_tag_data`) works for either game. `mandrake_tag::tfl::write_gor`
+(`GorTagEntry`) packs `.gor` archives starting payloads at `0x80` with a trailing 64-byte `myth`
+directory, and `tools/m2-tag-dump` exposes round-trip CLI authoring commands (`export-tfl-landscape`,
+`import-tfl-landscape`, `export-tfl-overhead`, `import-tfl-overhead`, `patch-tfl-mesh`, `pack-gor`).
 
 ### Tag definitions (`mandrake_tag::tfl::defs`)
 
