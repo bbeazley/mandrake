@@ -9,7 +9,7 @@ use mandrake_view::interface_bitmap::{
 use super::list::fill_rect;
 
 const WHITE: RgbColor = [0xffff; 3];
-const ICON_HEIGHT: i32 = 0x11;
+pub(super) const ICON_HEIGHT: i32 = 0x11;
 const ICON_WIDTH: i32 = 0x16;
 const TEAM_INDENT: i32 = 8;
 const ICON_SEQUENCE: i32 = 0;
@@ -60,6 +60,37 @@ pub struct RowArt<'a> {
     pub family: &'a FontFamily,
     pub locale: &'a TextLocale,
     pub nepi: Option<&'a Arc<InterfaceArt>>,
+    pub name_padding: i32,
+}
+
+fn padded_rect(r: Rect, pad: i32) -> Rect {
+    if pad <= 0 {
+        return r;
+    }
+    let top = r.top + pad;
+    let left = r.left + pad;
+    Rect::new(
+        top,
+        left,
+        (r.bottom - pad).max(top),
+        (r.right - pad).max(left),
+    )
+}
+
+fn chat_layout(family: &FontFamily) -> (i32, i32, i32) {
+    let lh = family.font(font::STYLE_PLAIN).line_height();
+    if lh <= 16 {
+        return (TAG_WIDTH, CHAT_TEXT_LEFT, CHAT_WRAP_MARGIN);
+    }
+    let tag_width = (TAG_WIDTH * lh + 7) / 15;
+    let tip_offset = (tag_width - 1) + (lh + 2) / 2;
+    let text_left = tip_offset + 6;
+    let wrap_margin = text_left + (CHAT_WRAP_MARGIN - CHAT_TEXT_LEFT);
+    (tag_width, text_left, wrap_margin)
+}
+
+pub fn chat_wrap_margin(family: &FontFamily) -> i32 {
+    chat_layout(family).2
 }
 
 fn clip_to(r: Rect, clip: Rect) -> Rect {
@@ -96,19 +127,22 @@ pub fn draw_player(
     art: &RowArt<'_>,
     bitmap: &mut Bitmap32,
 ) {
-    let area = Rect::new(
-        rect.top + 2,
-        rect.left + 2,
-        rect.top + 2 + ICON_HEIGHT,
-        rect.right - 2,
-    );
+    let area_bottom = (rect.bottom - 2).max(rect.top + 2 + ICON_HEIGHT);
+    let area = Rect::new(rect.top + 2, rect.left + 2, area_bottom, rect.right - 2);
+    let pad = art.name_padding.max(0);
     if row.heading {
         let c = row.colors[0];
         fill_rect(bitmap, [c[0], c[1], c[2]], clip_to(area, clip), 0x4000);
+        let heading_rect = padded_rect(area, pad);
+        let heading_clip = if pad > 0 {
+            clip_to(heading_rect, clip)
+        } else {
+            clip
+        };
         font::draw_string(
             bitmap,
-            area,
-            TextClip::Rect(clip),
+            heading_rect,
+            TextClip::Rect(heading_clip),
             art.family,
             font::STYLE_ITALIC,
             &row.name,
@@ -120,10 +154,11 @@ pub fn draw_player(
         return;
     }
     let indent = if row.in_team { TEAM_INDENT } else { 0 };
+    let icon_top = area.top + (area.height() - ICON_HEIGHT) / 2;
     let icon = Rect::new(
-        area.top,
+        icon_top,
         area.left + indent,
-        area.top + ICON_HEIGHT,
+        icon_top + ICON_HEIGHT,
         area.left + indent + ICON_WIDTH,
     );
     let bar = Rect::new(area.top, icon.right + 2, area.bottom, area.right);
@@ -166,7 +201,7 @@ pub fn draw_player(
         right_edge = (x - 2).min(right_edge).max(bar.left);
     }
     if row.right_under_bar && !row.right.is_empty() {
-        let under_rect = Rect::new(bar.top, bar.left, bar.bottom, right_edge);
+        let under_rect = padded_rect(Rect::new(bar.top, bar.left, bar.bottom, right_edge), pad);
         font::draw_string(
             bitmap,
             under_rect,
@@ -192,13 +227,21 @@ pub fn draw_player(
         bar_transparency,
     );
     if row.is_admin_watermark {
-        for i in 0..3 {
-            let pen = (if i == 1 { 20 } else { 0 }, i * 10 - 3);
+        let bar_clip = clip_to(bar, clip);
+        let lh = art.family.font(font::STYLE_PLAIN).line_height();
+        let step = if lh <= ICON_HEIGHT { 10 } else { lh.max(10) };
+        let count = if lh <= ICON_HEIGHT {
+            3
+        } else {
+            ((bar.height() + step - 1) / step).clamp(1, 3)
+        };
+        for i in 0..count {
+            let pen = (if i == 1 { 20 } else { 0 }, i * step - 3);
             font::draw_string_at(
                 bitmap,
                 pen,
                 bar,
-                TextClip::Rect(clip),
+                TextClip::Rect(bar_clip),
                 art.family,
                 font::STYLE_PLAIN,
                 ADMIN_WATERMARK_TEXT,
@@ -268,7 +311,7 @@ pub fn draw_player(
     } else {
         text_transparency
     };
-    let name_rect = Rect::new(bar.top, bar.left, bar.bottom, right_edge);
+    let name_rect = padded_rect(Rect::new(bar.top, bar.left, bar.bottom, right_edge), pad);
     font::draw_string(
         bitmap,
         name_rect,
@@ -293,7 +336,7 @@ pub fn draw_player(
         );
     }
     if !row.right_under_bar && !row.right.is_empty() {
-        let right_rect = Rect::new(bar.top, bar.left, bar.bottom, right_edge);
+        let right_rect = padded_rect(Rect::new(bar.top, bar.left, bar.bottom, right_edge), pad);
         font::draw_string(
             bitmap,
             right_rect,
@@ -309,11 +352,11 @@ pub fn draw_player(
     }
 }
 
-fn fill_tag(bitmap: &mut Bitmap32, r: Rect, color: RgbColor, clip: Rect) {
+fn fill_tag(bitmap: &mut Bitmap32, r: Rect, tag_width: i32, color: RgbColor, clip: Rect) {
     let (top, bottom, left) = (r.top, r.bottom, r.left);
-    let box_right = left + TAG_WIDTH;
+    let box_right = left + tag_width;
     let mid = (top + bottom) / 2;
-    let tip = left + 0x59 + (bottom - top) / 2;
+    let tip = left + (tag_width - 1) + (bottom - top) / 2;
     for y in top..bottom {
         let right = if y < mid - 1 {
             let span = (mid - 1 - top).max(1);
@@ -360,12 +403,19 @@ pub fn draw_chat(row: &ChatRow, rect: Rect, clip: Rect, art: &RowArt<'_>, bitmap
         );
         return;
     }
-    fill_tag(bitmap, r, row.color, clip_to(r, clip));
-    let name = Rect::new(r.top, r.left, r.bottom, r.left + TAG_WIDTH);
+    let (tag_width, text_left, _) = chat_layout(art.family);
+    fill_tag(bitmap, r, tag_width, row.color, clip_to(r, clip));
+    let name_inset = if tag_width > TAG_WIDTH { 4 } else { 0 };
+    let name = Rect::new(r.top, r.left + name_inset, r.bottom, r.left + tag_width);
+    let name_clip = if tag_width > TAG_WIDTH {
+        clip_to(name, clip)
+    } else {
+        clip_to(r, clip)
+    };
     font::draw_string(
         bitmap,
         name,
-        TextClip::Rect(clip_to(r, clip)),
+        TextClip::Rect(name_clip),
         art.family,
         font::STYLE_PLAIN,
         &row.name,
@@ -374,7 +424,7 @@ pub fn draw_chat(row: &ChatRow, rect: Rect, clip: Rect, art: &RowArt<'_>, bitmap
         0,
         art.locale,
     );
-    let text = Rect::new(r.top, r.left + CHAT_TEXT_LEFT, r.bottom, r.right);
+    let text = Rect::new(r.top, r.left + text_left, r.bottom, r.right);
     font::draw_string(
         bitmap,
         text,
@@ -455,5 +505,107 @@ mod tests {
         assert_eq!(x, 200 - 14 - 2);
         assert_eq!(y, 10 + 17 / 2 - 7);
         assert!(x > (bar.left + bar.right) / 2);
+    }
+
+    fn make_solid_font_family(ascent: i16, descent: i16) -> FontFamily {
+        let mut data = Vec::new();
+        let glyph_h = (ascent + descent).max(4);
+        for c in *b"ABC" {
+            for v in [i16::from(c), 8, 6, glyph_h, 0, ascent, 0, 0] {
+                data.extend_from_slice(&v.to_be_bytes());
+            }
+            let n = (6 * glyph_h) as usize;
+            data.extend(std::iter::repeat_n(0x00u8, n));
+            if n & 1 == 1 {
+                data.push(0);
+            }
+        }
+        let mut header = vec![0u8; 64];
+        header[4..6].copy_from_slice(&ascent.to_be_bytes());
+        header[6..8].copy_from_slice(&descent.to_be_bytes());
+        header[8..10].copy_from_slice(&0i16.to_be_bytes());
+        header[0x0c..0x10].copy_from_slice(&3i32.to_be_bytes());
+        header[0x10..0x14].copy_from_slice(&64u32.to_be_bytes());
+        header[0x14..0x18].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        header.extend_from_slice(&data);
+        let base = font::FontTag::from_bytes(&header).expect("synthetic font");
+        FontFamily {
+            id: mandrake_common::FourCC(*b"test"),
+            base,
+            styles: [None, None, None, None],
+        }
+    }
+
+    #[test]
+    fn draw_player_insets_name_by_name_padding() {
+        let family = make_solid_font_family(16, 4);
+        let locale = TextLocale::from_stli_bytes(&[]);
+        let row = PlayerRow {
+            id: 1,
+            name: b"ABC".to_vec(),
+            colors: [[0x8000, 0, 0, 0], [0; 4]],
+            ..PlayerRow::default()
+        };
+        let rect = Rect::new(0, 0, 32, 160);
+        let clip = rect;
+        let art = RowArt {
+            family: &family,
+            locale: &locale,
+            nepi: None,
+            name_padding: 4,
+        };
+        let mut bitmap = Bitmap32::new(160, 32, 0xff00_0000);
+        draw_player(&row, rect, clip, true, &art, &mut bitmap);
+
+        let bar_left = rect.left + 2 + ICON_WIDTH + 2;
+        let bar_top = rect.top + 2;
+        let bar_bottom = rect.bottom - 2;
+        let is_white = |px: u32| (px & 0x00ff_ffff) == 0x00ff_ffff;
+
+        for y in bar_top..bar_bottom {
+            for x in bar_left..bar_left + 4 {
+                assert!(
+                    !is_white(bitmap.get(x, y)),
+                    "found name pixel inside left 4px padding at ({x}, {y})"
+                );
+            }
+        }
+        for y in bar_top..bar_top + 4 {
+            for x in bar_left..rect.right - 2 {
+                assert!(
+                    !is_white(bitmap.get(x, y)),
+                    "found name pixel inside top 4px padding at ({x}, {y})"
+                );
+            }
+        }
+        for y in bar_bottom - 4..bar_bottom {
+            for x in bar_left..rect.right - 2 {
+                assert!(
+                    !is_white(bitmap.get(x, y)),
+                    "found name pixel inside bottom 4px padding at ({x}, {y})"
+                );
+            }
+        }
+        let has_white_inside = (bar_top + 4..bar_bottom - 4)
+            .any(|y| (bar_left + 4..rect.right - 6).any(|x| is_white(bitmap.get(x, y))));
+        assert!(
+            has_white_inside,
+            "expected player name pixels inside padded region"
+        );
+    }
+
+    #[test]
+    fn chat_layout_preserves_default_and_scales_for_large_fonts() {
+        let small = make_solid_font_family(10, 3);
+        assert_eq!(
+            chat_layout(&small),
+            (TAG_WIDTH, CHAT_TEXT_LEFT, CHAT_WRAP_MARGIN)
+        );
+        let large = make_solid_font_family(20, 6);
+        let (tag_w, text_left, wrap_margin) = chat_layout(&large);
+        assert!(tag_w > TAG_WIDTH);
+        let tip = (tag_w - 1) + (26 + 2) / 2;
+        assert!(text_left > tip);
+        assert_eq!(wrap_margin, text_left + (CHAT_WRAP_MARGIN - CHAT_TEXT_LEFT));
     }
 }
