@@ -73,6 +73,8 @@ pub use sun_shadow::{
     clamped_sun_shadow_map_size, is_sun_shadow_caster_billboard, sun_shadow_bounds_for_camera,
     sun_shadow_bounds_for_camera_with_height, sun_shadow_focus,
 };
+#[doc(hidden)]
+pub use tracing;
 pub use uniforms::{MAX_LIGHTS, PointLight, SceneUniforms, TextureSampling};
 pub use upload_budget::{
     BudgetedUploadQueue, DEFAULT_MAX_UPLOAD_MS_PER_FRAME, DEFAULT_MAX_UPLOADS_PER_FRAME,

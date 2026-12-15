@@ -14,7 +14,6 @@ use mandrake_tag::projectile::ProjectileDefinition;
 use mandrake_tag::scenery::SceneryTag;
 use mandrake_tag::unit::UnitTag;
 use mandrake_tag::{GeometryTag, ModelTag};
-use mandrake_view::billboard::BillboardInstance;
 use mandrake_view::landscape::LandscapeTexels;
 use mandrake_view::media::{MediaSurface, MediaWobble};
 use mandrake_view::water::light_from_angles;
@@ -447,7 +446,7 @@ pub(super) fn build_markers_and_assets(
             &images,
             &offsets,
         );
-        let mut instances = Vec::with_capacity(pending_sprites.len());
+        let mut base_instances = Vec::with_capacity(pending_sprites.len());
         for (slot, pos, invisible) in pending_sprites {
             if let Some(mut inst) =
                 atlas.create_instance_with_world_size(slot, pos, world_sizes[slot], false)
@@ -455,15 +454,17 @@ pub(super) fn build_markers_and_assets(
                 if invisible {
                     inst.tint = [0.75, 0.85, 1.0, 0.55];
                 }
-                instances.push(inst);
+                base_instances.push(inst);
             }
         }
-        let shard_runs = group_atlas_shard_runs(&instances);
-        let instance_buffer = BillboardRenderer::create_instance_buffer(device, &instances);
-        Some(SpriteBillboards {
+        (!base_instances.is_empty()).then(|| SpriteBillboards {
             atlas,
-            instance_buffer,
-            shard_runs,
+            sorted_instances: Vec::with_capacity(base_instances.len()),
+            base_instances,
+            sort_scratch: Default::default(),
+            sort_order: Default::default(),
+            last_sort_view: None,
+            instance_buffer: None,
         })
     } else {
         None
@@ -496,21 +497,4 @@ fn resolve_core_collection(
         return FourCC([core_bytes[0], core_bytes[1], core_bytes[2], core_bytes[3]]);
     }
     core_or_coll
-}
-
-fn group_atlas_shard_runs(instances: &[BillboardInstance]) -> Vec<(u32, std::ops::Range<u32>)> {
-    let mut runs: Vec<(u32, std::ops::Range<u32>)> = Vec::new();
-    for (idx, inst) in instances.iter().enumerate() {
-        let shard = inst.atlas_shard();
-        let i = idx as u32;
-        if let Some((last_shard, last_range)) = runs.last_mut()
-            && *last_shard == shard
-            && last_range.end == i
-        {
-            last_range.end = i + 1;
-        } else {
-            runs.push((shard, i..i + 1));
-        }
-    }
-    runs
 }

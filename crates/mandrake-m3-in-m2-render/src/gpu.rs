@@ -7,8 +7,7 @@ use mandrake_m3_in_m2::M3InM2Map;
 use mandrake_m3_render::tree_sway::{SkmdSwayMesh, TreeSwayInstance};
 use mandrake_m3_render::{
     M3DetailRenderer, M3GpuStaticPart, M3InstanceBuffer, M3InstancedBatch, M3ModelRenderer,
-    M3ModelUniforms, M3WaterRenderer, decode_txst_material_mask, decode_txst_part_rgba,
-    load_m3_mesh_envmap_rgba,
+    M3ModelUniforms, M3WaterRenderer, TxstBindGroupCache, load_m3_mesh_envmap_rgba,
 };
 use mandrake_render::vertex::VertexLayout;
 use mandrake_render::{
@@ -592,6 +591,7 @@ fn load_scenery_skmd(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &M3ModelRenderer,
+    txst_cache: &mut TxstBindGroupCache,
 ) -> Option<CachedScenerySkmd> {
     let raw = tag_data(archive, b"skmd", skmd_id)?;
     let skmd = SkmdTag::from_bytes(&raw).ok()?;
@@ -614,30 +614,19 @@ fn load_scenery_skmd(
         let Some(prepared) = PreparedSkmdPart::from_part(part) else {
             continue;
         };
+        let Some((tex_bg, alpha_tested)) = txst_cache.get_or_load(
+            archive,
+            part.texture_stack,
+            None,
+            None,
+            device,
+            queue,
+            renderer,
+        ) else {
+            continue;
+        };
         let (verts, _bones) = prepared.skin_frame_with_bones(skan.as_ref(), default_anim, 0);
         let local_vertical_height = part_vertical_height(&verts);
-        let (tex_bg, alpha_tested) = part
-            .texture_stack
-            .and_then(|id| {
-                let (w, h, rgba) = decode_txst_part_rgba(archive, id, None, None)?;
-                let mask = decode_txst_material_mask(archive, id);
-                let mask_ref = mask
-                    .as_ref()
-                    .map(|(mw, mh, mrgba)| (*mw, *mh, mrgba.as_slice()));
-                Some(renderer.create_texture_bind_group_with_mask_and_alpha(
-                    device, queue, w, h, &rgba, mask_ref,
-                ))
-            })
-            .unwrap_or_else(|| {
-                renderer.create_texture_bind_group_with_mask_and_alpha(
-                    device,
-                    queue,
-                    1,
-                    1,
-                    &[200, 200, 200, 255],
-                    None,
-                )
-            });
         let gpu = renderer.upload_static_part_with_alpha(
             device,
             prepared.indices(),
@@ -832,6 +821,7 @@ impl M3InM2Gpu {
 
         let mut skmd_indices: HashMap<FourCC, Option<usize>> = HashMap::new();
         let mut skmd_cache: Vec<CachedScenerySkmd> = Vec::new();
+        let mut txst_cache = TxstBindGroupCache::default();
         let mut scen_info: HashMap<FourCC, Option<(FourCC, f32, i16)>> = HashMap::new();
         let mut placed_scenery: Vec<PlacedSceneryModel> = Vec::new();
 
@@ -870,8 +860,14 @@ impl M3InM2Gpu {
             };
 
             let Some(skmd_idx) = *skmd_indices.entry(skmd_id).or_insert_with(|| {
-                let loaded =
-                    load_scenery_skmd(&map.m3_archive, skmd_id, device, queue, &m3_model_renderer)?;
+                let loaded = load_scenery_skmd(
+                    &map.m3_archive,
+                    skmd_id,
+                    device,
+                    queue,
+                    &m3_model_renderer,
+                    &mut txst_cache,
+                )?;
                 let idx = skmd_cache.len();
                 skmd_cache.push(loaded);
                 Some(idx)
@@ -1941,5 +1937,190 @@ mod tests {
         let guard = slot.lock().unwrap();
         assert_eq!(guard.as_ptr(), orig_ptr);
         assert_eq!(guard.capacity(), orig_cap);
+    }
+
+    #[test]
+    fn scenery_skmd_loader_skips_untextured_missing_txst_parts_and_keeps_textured_parts() {
+        use mandrake_tag::m3::{SkmdBone, SkmdPart, TxstFormat, TxstStack, TxstTexture};
+        use mandrake_tag::tfl::gor::GorTagHeader;
+
+        fn block_on<F: core::future::Future>(f: F) -> F::Output {
+            let mut f = core::pin::pin!(f);
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            loop {
+                if let core::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+        }
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) =
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let config = RenderPipelineConfig {
+            width: 32,
+            height: 32,
+            target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+        let terrain = TerrainRenderer::new(&device, &queue, &config);
+        let renderer =
+            M3ModelRenderer::new(&device, &queue, &terrain.uniform_bind_group_layout, &config);
+
+        let make_part = |txst_id: Option<FourCC>| -> Vec<u8> {
+            let bone_count = 1usize;
+            let max_v = 3usize;
+            let tri_cnt = 1usize;
+            let qv_cnt = 4usize;
+            let wref_cnt = max_v * 2;
+            let uv_off = (SkmdPart::HEADER_SIZE + bone_count * SkmdBone::SIZE + 15) & !15;
+            let lod_off = (uv_off + max_v * 8 + 15) & !15;
+            let tris_off = lod_off + 0x24;
+            let wpb_off = tris_off + tri_cnt * 6;
+            let ec_off = wpb_off + bone_count * 2 - max_v * 2;
+            let mvt_off = ec_off + max_v * 2;
+            let wref_off = mvt_off + tri_cnt * 2;
+            let vwc_off = wref_off + wref_cnt * 2;
+            let qv_off = (vwc_off + max_v + 15) & !15;
+            let total_len = qv_off + qv_cnt * 16;
+
+            let mut raw = vec![0u8; total_len];
+            raw[0..4].copy_from_slice(b"part");
+            if let Some(id) = txst_id {
+                raw[0x20..0x24].copy_from_slice(&id.0);
+            } else {
+                raw[0x20..0x24].fill(0xff);
+            }
+            raw[0x24..0x26].copy_from_slice(&(qv_cnt as u16).to_be_bytes());
+            raw[0x26..0x28].copy_from_slice(&(max_v as u16).to_be_bytes());
+            raw[0x28..0x2a].copy_from_slice(&(max_v as u16).to_be_bytes());
+            raw[0x2a..0x2c].copy_from_slice(&1u16.to_be_bytes());
+            raw[0x2c..0x2e].copy_from_slice(&(bone_count as u16).to_be_bytes());
+            raw[0x34..0x38].copy_from_slice(&1.0f32.to_be_bytes());
+
+            let bone_base = SkmdPart::HEADER_SIZE;
+            raw[bone_base..bone_base + 4].copy_from_slice(b"root");
+            raw[bone_base + 68..bone_base + 70].copy_from_slice(&(-1i16).to_be_bytes());
+            raw[bone_base + 0x54..bone_base + 0x58].copy_from_slice(&1.0f32.to_be_bytes());
+            raw[bone_base + 0x74..bone_base + 0x78].fill(0xff);
+
+            let desc = SkmdPart::GROUP_TABLE_OFFSET;
+            raw[desc..desc + 2].copy_from_slice(&(max_v as u16).to_be_bytes());
+            raw[desc + 2..desc + 4].copy_from_slice(&(max_v as u16).to_be_bytes());
+            raw[desc + 4..desc + 8].copy_from_slice(&(lod_off as u32).to_le_bytes());
+            raw[desc + 8..desc + 12].copy_from_slice(&((total_len - lod_off) as u32).to_be_bytes());
+
+            raw[lod_off..lod_off + 2].copy_from_slice(&(qv_cnt as u16).to_be_bytes());
+            raw[lod_off + 4..lod_off + 6].copy_from_slice(&(tri_cnt as u16).to_be_bytes());
+            raw[lod_off + 6..lod_off + 8].copy_from_slice(&(wref_cnt as u16).to_be_bytes());
+            raw[tris_off..tris_off + 2].copy_from_slice(&0u16.to_be_bytes());
+            raw[tris_off + 2..tris_off + 4].copy_from_slice(&1u16.to_be_bytes());
+            raw[tris_off + 4..tris_off + 6].copy_from_slice(&2u16.to_be_bytes());
+            raw[wpb_off..wpb_off + 2].copy_from_slice(&(qv_cnt as u16).to_be_bytes());
+            for v in 0..max_v {
+                raw[vwc_off + v] = 1;
+                let base = wref_off + v * 4;
+                raw[base..base + 2].copy_from_slice(&(v as u16).to_be_bytes());
+                raw[base + 2..base + 4].copy_from_slice(&3u16.to_be_bytes());
+            }
+            let qvs = [
+                [0.0f32, 0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0, 1.0],
+                [0.0, 0.0, -1.0, 0.0],
+            ];
+            for (i, qv) in qvs.iter().enumerate() {
+                let base = qv_off + i * 16;
+                for (j, &val) in qv.iter().enumerate() {
+                    raw[base + j * 4..base + j * 4 + 4].copy_from_slice(&val.to_be_bytes());
+                }
+            }
+            raw
+        };
+        let make_skmd = |part_txsts: &[Option<FourCC>]| -> Vec<u8> {
+            let mut raw = vec![0u8; SkmdTag::HEADER_SIZE];
+            raw[0..4].fill(0xff);
+            raw[8..10].copy_from_slice(&(part_txsts.len() as u16).to_be_bytes());
+            for (i, &txst) in part_txsts.iter().enumerate() {
+                let part_bytes = make_part(txst);
+                let off = raw.len();
+                let sz = part_bytes.len();
+                let desc = 0x0c + i * 16;
+                raw[desc..desc + 4].copy_from_slice(&(off as u32).to_be_bytes());
+                raw[desc + 4..desc + 8].copy_from_slice(&(sz as u32).to_be_bytes());
+                raw[desc + 8..desc + 12].copy_from_slice(&1u32.to_be_bytes());
+                raw.extend_from_slice(&part_bytes);
+            }
+            raw
+        };
+
+        let ok_txst = FourCC::new(*b"txok");
+        let missing_txst = FourCC::new(*b"txms");
+        let skmd_none = FourCC::new(*b"skno");
+        let skmd_mix = FourCC::new(*b"skmx");
+        let txst_bytes = TxstTag {
+            stacks: vec![TxstStack {
+                flags: 0,
+                textures: vec![TxstTexture {
+                    format: TxstFormat::RawRgba32,
+                    flags: 0,
+                    width: 2,
+                    height: 2,
+                    metadata: [0; 3],
+                    data: vec![
+                        70, 180, 90, 255, 70, 180, 90, 255, 70, 180, 90, 255, 70, 180, 90, 255,
+                    ],
+                }],
+            }],
+        }
+        .to_bytes()
+        .expect("txst bytes");
+        let skmd_none_bytes = make_skmd(&[None, Some(missing_txst)]);
+        let skmd_mix_bytes = make_skmd(&[Some(missing_txst), Some(ok_txst)]);
+        let make_hdr = |group: [u8; 4], id: FourCC, size: usize| GorTagHeader {
+            name: id.as_str().into(),
+            name_bytes: [0; 32],
+            group: FourCC::new(group),
+            id,
+            reserved: 0,
+            version: 1,
+            unknown_2c: 0,
+            flags: 0,
+            offset: 0,
+            size: size as u32,
+            user_data: 0,
+        };
+        let archive = TagArchive::from_tfl_tags(
+            "test",
+            vec![
+                (make_hdr(*b"txst", ok_txst, txst_bytes.len()), txst_bytes),
+                (
+                    make_hdr(*b"skmd", skmd_none, skmd_none_bytes.len()),
+                    skmd_none_bytes,
+                ),
+                (
+                    make_hdr(*b"skmd", skmd_mix, skmd_mix_bytes.len()),
+                    skmd_mix_bytes,
+                ),
+            ],
+        );
+
+        let mut cache = TxstBindGroupCache::default();
+        assert!(
+            load_scenery_skmd(&archive, skmd_none, &device, &queue, &renderer, &mut cache)
+                .is_none()
+        );
+        let loaded = load_scenery_skmd(&archive, skmd_mix, &device, &queue, &renderer, &mut cache)
+            .expect("textured part loads");
+        assert_eq!(loaded.parts.len(), 1);
     }
 }

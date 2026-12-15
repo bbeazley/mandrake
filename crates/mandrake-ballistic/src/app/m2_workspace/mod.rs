@@ -441,6 +441,12 @@ impl BallisticApp {
                 self.m2_studio.plugin_revision,
                 &self.m2_studio.preset,
             );
+            let marker_len = self.viewport.m2_scene().map(|s| s.mesh().markers.len());
+            let valid_sel = self
+                .m2_studio
+                .selected_marker
+                .filter(|&idx| marker_len.is_none_or(|len| idx < len));
+            self.select_m2_marker(valid_sel);
             self.refresh_m2_lint();
         }
         self.error_banner = None;

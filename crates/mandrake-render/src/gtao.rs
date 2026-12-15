@@ -739,6 +739,24 @@ mod tests {
             )
             .validate(&resolved)
             .unwrap_or_else(|e| panic!("{name} WGSL post-override validation failed: {e:?}"));
+
+            if name == "gtao_apply.wgsl" {
+                let mut srgb_overrides = naga::back::PipelineConstants::default();
+                srgb_overrides.insert("SCENE_ENCODE_SRGB".to_owned(), 1.0);
+                let (resolved_srgb, _) = naga::back::pipeline_constants::process_overrides(
+                    &module,
+                    &info,
+                    None,
+                    &srgb_overrides,
+                )
+                .unwrap_or_else(|e| panic!("{name} SRGB override processing failed: {e:?}"));
+                naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::empty(),
+                )
+                .validate(&resolved_srgb)
+                .unwrap_or_else(|e| panic!("{name} SRGB post-override validation failed: {e:?}"));
+            }
         }
     }
 

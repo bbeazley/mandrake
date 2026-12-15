@@ -434,19 +434,23 @@ impl M2Catalog {
                 continue;
             }
             let id = tag.header.tag_id;
-            let (disp, internal) = entry_names.get(&id).cloned().unwrap_or_else(|| {
-                let n = tag.header.name_as_str().into_owned();
-                (n.clone(), n)
-            });
+            let header_name = tag.header.name_as_str().into_owned();
+            let (disp, internal) = entry_names
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| (header_name.clone(), header_name.clone()));
+            let display_name = if !disp.is_empty() {
+                disp
+            } else if !header_name.is_empty() {
+                header_name
+            } else {
+                mandrake_common::mac_roman::decode(&id.0)
+            };
             by_id.insert(
                 id,
                 M2MapEntry {
                     id,
-                    display_name: if disp.is_empty() {
-                        mandrake_common::mac_roman::decode(&id.0)
-                    } else {
-                        disp
-                    },
+                    display_name,
                     internal_name: internal,
                     origin_label: M2TagOrigin::Project.short_label().to_owned(),
                     is_project_override: true,

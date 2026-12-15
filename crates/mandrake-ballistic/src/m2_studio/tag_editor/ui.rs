@@ -233,7 +233,7 @@ pub fn render_m2_tag_editor_ui(
                 .spacing([10.0, 6.0])
                 .show(ui, |ui| {
                     fourcc_row(ui, "Monster Tag (mons)", &mut u.monster_tag_id);
-                    fourcc_row(ui, "Collection Ref (core)", &mut u.collection_ref_tag);
+                    fourcc_row(ui, "Collection Reference (core)", &mut u.collection_ref_tag);
                 });
         }
         M2TagEditorKind::Projectile(p) => {
@@ -241,7 +241,7 @@ pub fn render_m2_tag_editor_ui(
                 .num_columns(2)
                 .spacing([10.0, 6.0])
                 .show(ui, |ui| {
-                    opt_fourcc_row(ui, "Collection Ref (core)", &mut p.collection);
+                    opt_fourcc_row(ui, "Collection Reference (core)", &mut p.collection);
                     opt_fourcc_row(ui, "Detonation Group (prgr)", &mut p.detonation_group);
                     opt_fourcc_row(ui, "Object Tag (obje)", &mut p.object);
                     ui.label("Speed / Delta");

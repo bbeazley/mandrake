@@ -2057,3 +2057,167 @@ intensity = 0.9
     assert_eq!(decoded.height, 16);
     assert_eq!(decoded.rgba.len(), 16 * 16 * 4);
 }
+
+#[test]
+fn viewport_billboards_depth_sort_per_camera_and_project_only_titles_resolve() {
+    let custom_id = FourCC(*b"p999");
+    let mut headless_app = BallisticApp::new_with_wgpu(None, None, None);
+    headless_app.set_config_dir(None);
+    assert!(headless_app.m2_studio().catalog.is_none());
+    let standalone_mesh = make_mesh_monolith_tag(
+        custom_id.0,
+        "Header Fallback Title",
+        make_synthetic_m2_mesh_bytes(Some(CLEAN_ACTION_SCRIPT)),
+    );
+    headless_app
+        .m2_studio_mut()
+        .plugin_project
+        .upsert_tag(standalone_mesh.header, standalone_mesh.data);
+    headless_app.m2_studio_mut().plugin_project.entry_tags = vec![make_m2_entry_tag(
+        custom_id,
+        "Internal",
+        "Standalone Project Title",
+        1,
+    )];
+    assert_eq!(
+        headless_app.resolved_m2_map_title(custom_id),
+        "Standalone Project Title"
+    );
+
+    let Some((device, queue)) = headless_device_queue() else {
+        return;
+    };
+    let tmp = TempDir::new("billboard_depth_sort");
+    let cat = build_synthetic_m2_dir(tmp.path(), &[]);
+    let mut proj = M2PluginProject::new_empty();
+
+    let red_coll = make_monolith_tag(
+        *b".256",
+        *b"sp01",
+        "Red Sprite",
+        make_synthetic_sprite_dot256([240, 20, 20]),
+    );
+    let blue_coll = make_monolith_tag(
+        *b".256",
+        *b"sp02",
+        "Blue Sprite",
+        make_synthetic_sprite_dot256([20, 40, 240]),
+    );
+    let mut blue_scen_bytes = make_synthetic_scen_bytes();
+    blue_scen_bytes[0x04..0x08].copy_from_slice(b"sp02");
+    let blue_scen = make_monolith_tag(*b"scen", *b"sc01", "Blue Scenery", blue_scen_bytes);
+    proj.upsert_tag(red_coll.header, red_coll.data);
+    proj.upsert_tag(blue_coll.header, blue_coll.data);
+    proj.upsert_tag(blue_scen.header, blue_scen.data);
+
+    let mut raw_mesh = make_synthetic_m2_mesh_bytes(Some(CLEAN_ACTION_SCRIPT));
+    let mkr_off =
+        MeshTag::HEADER_SIZE + u32::from_be_bytes(raw_mesh[56..60].try_into().unwrap()) as usize;
+    let m0 = mkr_off;
+    let m1 = mkr_off + MarkerEntry::SIZE;
+    let m2 = mkr_off + 2 * MarkerEntry::SIZE;
+    let center_xy: i32 = 16 * 512;
+    raw_mesh[m0 + 12..m0 + 16].copy_from_slice(&center_xy.to_be_bytes());
+    raw_mesh[m0 + 16..m0 + 20].copy_from_slice(&(center_xy - 160).to_be_bytes());
+    raw_mesh[m1 + 12..m1 + 16].copy_from_slice(&center_xy.to_be_bytes());
+    raw_mesh[m1 + 16..m1 + 20].copy_from_slice(&(center_xy + 160).to_be_bytes());
+    raw_mesh[m2..m2 + 4].copy_from_slice(&0x0001u32.to_be_bytes());
+
+    let sort_mesh = make_mesh_monolith_tag(*b"srtm", "Billboard Sort Map", raw_mesh);
+    proj.upsert_tag(sort_mesh.header, sort_mesh.data);
+
+    let mut preset = M2PresetState::new_for_map(FourCC(*b"srtm"), "Test");
+    preset.water_enabled = false;
+    preset.fog_mode = M2PresetFogMode::Off;
+    preset.lighting_enabled = false;
+    preset.dynamic_point_lights = false;
+
+    let mut scene = M2ViewportScene::build(
+        &device,
+        &queue,
+        Some(&cat),
+        &proj,
+        FourCC(*b"srtm"),
+        &preset,
+    )
+    .expect("build billboard sort scene");
+
+    let p_red = scene.marker_world_pos(0).expect("red marker pos");
+    let p_blue = scene.marker_world_pos(1).expect("blue marker pos");
+    assert_ne!(p_red, p_blue);
+
+    let (w, h) = (128u32, 128u32);
+    let target = OffscreenTarget::new(&device, w, h);
+    let opts = ViewportDisplayOptions {
+        show_water: false,
+        show_colormap: false,
+        ..Default::default()
+    };
+    let mid = [
+        (p_red[0] + p_blue[0]) * 0.5,
+        (p_red[1] + p_blue[1]) * 0.5 + 0.45,
+        (p_red[2] + p_blue[2]) * 0.5,
+    ];
+
+    let mut render_at_yaw = |yaw: f32| -> (Vec<[f32; 3]>, [u8; 4]) {
+        let mut cam = EditorCamera::for_mesh(scene.mesh());
+        cam.target = mid;
+        cam.distance = 3.0;
+        cam.pitch = 0.12;
+        cam.yaw = yaw;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        scene.render_frame(
+            &device,
+            &queue,
+            &mut encoder,
+            &target.color_srgb,
+            &target.color_unorm,
+            &target.depth,
+            (w, h),
+            &cam,
+            &opts,
+            0.0,
+        );
+        queue.submit([encoder.finish()]);
+        let order = scene.sprite_draw_positions();
+        let rgba = target
+            .readback_rgba(&device, &queue)
+            .expect("readback billboard frame");
+        let idx = ((h / 2) * w + (w / 2)) as usize * 4;
+        (
+            order,
+            [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]],
+        )
+    };
+
+    let (order_front, px_front) = render_at_yaw(0.0);
+    let (order_back, px_back) = render_at_yaw(std::f32::consts::PI);
+
+    assert_eq!(order_front.len(), 2);
+    assert_eq!(order_back.len(), 2);
+    assert_eq!(
+        order_front[0], order_back[1],
+        "back-to-front draw order must reverse when viewing from opposite side"
+    );
+    assert_eq!(order_front[1], order_back[0]);
+
+    if order_front[1] == p_red {
+        assert!(
+            px_front[0] > px_front[2].saturating_add(80),
+            "expected red billboard in front at yaw=0, got center pixel {px_front:?}"
+        );
+        assert!(
+            px_back[2] > px_back[0].saturating_add(80),
+            "expected blue billboard in front at yaw=PI, got center pixel {px_back:?}"
+        );
+    } else {
+        assert!(
+            px_front[2] > px_front[0].saturating_add(80),
+            "expected blue billboard in front at yaw=0, got center pixel {px_front:?}"
+        );
+        assert!(
+            px_back[0] > px_back[2].saturating_add(80),
+            "expected red billboard in front at yaw=PI, got center pixel {px_back:?}"
+        );
+    }
+}

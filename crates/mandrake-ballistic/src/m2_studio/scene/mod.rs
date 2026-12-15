@@ -1,7 +1,7 @@
 mod assets;
 mod render;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use anyhow::{Context, Result};
 use mandrake_common::FourCC;
@@ -13,6 +13,7 @@ use mandrake_render::{
 };
 use mandrake_tag::mesh::{MarkerEntry, MarkerPaletteEntry, MeshTag};
 use mandrake_tag::model_hit::model_world_matrix;
+use mandrake_view::billboard::{BillboardInstance, SpritePassOrder, SpritePassScratch};
 use mandrake_view::landscape::LandscapeTexels;
 use mandrake_view::media::MediaSurface;
 use mandrake_view::rotation::port_model_matrix;
@@ -88,8 +89,12 @@ pub(super) struct PlacedModelDraw {
 
 pub(super) struct SpriteBillboards {
     pub(super) atlas: TextureAtlas,
-    pub(super) instance_buffer: wgpu::Buffer,
-    pub(super) shard_runs: Vec<(u32, std::ops::Range<u32>)>,
+    pub(super) base_instances: Vec<BillboardInstance>,
+    pub(super) sorted_instances: Vec<BillboardInstance>,
+    pub(super) sort_scratch: SpritePassScratch,
+    pub(super) sort_order: SpritePassOrder,
+    pub(super) last_sort_view: Option<([f32; 3], [f32; 3])>,
+    pub(super) instance_buffer: Option<wgpu::Buffer>,
 }
 
 pub struct M2ViewportScene {
@@ -367,38 +372,24 @@ impl M2ViewportScene {
         }
     }
 
-    pub fn update_markers(&mut self, mesh: &MeshTag) {
-        self.mesh.markers = mesh.markers.clone();
-        self.mesh.palettes = mesh.palettes.clone();
-        let mut by_idx = HashMap::new();
-        for pm in &self.placed_markers {
-            by_idx.insert(
-                pm.marker_index,
-                (pm.model_idx, pm.has_sprite, pm.local_bounds),
-            );
+    pub fn sprite_draw_positions(&self) -> Vec<[f32; 3]> {
+        let Some(sprites) = &self.sprites else {
+            return Vec::new();
+        };
+        if sprites.last_sort_view.is_some() {
+            let start = sprites.sort_order.sorted.start as usize;
+            let end = (sprites.sort_order.sorted.end as usize).min(sprites.sorted_instances.len());
+            sprites.sorted_instances[start..end]
+                .iter()
+                .map(|inst| inst.position)
+                .collect()
+        } else {
+            sprites
+                .base_instances
+                .iter()
+                .map(|inst| inst.position)
+                .collect()
         }
-        self.placed_markers.clear();
-        for (idx, marker) in mesh.markers.iter().enumerate() {
-            let world_pos = m2_marker_world_pos(mesh, marker);
-            let model_matrix = marker_model_matrix(marker, world_pos);
-            let palette_tag = mesh.palette_for_marker(marker).map(|p| p.tag_id);
-            let (model_idx, has_sprite, local_bounds) =
-                by_idx.get(&idx).copied().unwrap_or((None, false, None));
-            self.placed_markers.push(PlacedM2Marker {
-                marker_index: idx,
-                marker_id: marker.marker_id,
-                marker_type: marker.marker_type,
-                difficulty_flags: marker.difficulty_flags,
-                invisible: (marker.flags & MARKER_FLAG_INVISIBLE) != 0,
-                world_pos,
-                model_matrix,
-                palette_tag,
-                local_bounds,
-                model_idx,
-                has_sprite,
-            });
-        }
-        self.cached_marker_mode = None;
     }
 
     pub fn update_selection_overlay(

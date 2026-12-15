@@ -294,7 +294,9 @@ pub struct TxstBindGroupCache {
     skmd_color_flags: HashMap<FourCC, (bool, bool)>,
     entries: HashMap<TxstBindGroupKey, Option<(wgpu::BindGroup, bool)>>,
     in_flight: std::collections::HashSet<TxstBindGroupKey>,
-    fallback: Option<(wgpu::BindGroup, bool)>,
+    in_flight_cutout: Option<(wgpu::BindGroup, bool)>,
+    warned_missing_txst: std::collections::HashSet<FourCC>,
+    warned_none_txst: bool,
 }
 
 impl TxstBindGroupCache {
@@ -407,6 +409,12 @@ impl TxstBindGroupCache {
         if self.entries.contains_key(&key) {
             return 0;
         }
+        if decoded.is_none() && self.warned_missing_txst.insert(key.0) {
+            mandrake_render::tracing::warn!(
+                txst = %key.0,
+                "skipping Myth III skmd part with missing or unreadable txst"
+            );
+        }
         let mut uploaded_bytes = 0usize;
         let loaded = decoded.map(|part| {
             uploaded_bytes = part.rgba.len()
@@ -441,33 +449,39 @@ impl TxstBindGroupCache {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         renderer: &M3ModelRenderer,
-    ) -> (wgpu::BindGroup, bool) {
-        if let Some(id) = txst_id {
-            let key = self.canonical_txst_key(archive, id, primary_color, secondary_color);
-            if let Some(cached) = self.entries.get(&key) {
-                if let Some((bg, alpha)) = cached {
-                    return (bg.clone(), *alpha);
-                }
-            } else if !self.in_flight.contains(&key) {
-                let decoded = decode_txst_part_with_mask(archive, id, key.1, key.2);
-                self.insert_decoded(key, decoded, device, queue, renderer);
-                if let Some(Some((bg, alpha))) = self.entries.get(&key) {
-                    return (bg.clone(), *alpha);
-                }
+    ) -> Option<(wgpu::BindGroup, bool)> {
+        let Some(id) = txst_id else {
+            if !self.warned_none_txst {
+                self.warned_none_txst = true;
+                mandrake_render::tracing::warn!(
+                    "skipping untextured Myth III skmd part with no txst reference"
+                );
             }
+            return None;
+        };
+        let key = self.canonical_txst_key(archive, id, primary_color, secondary_color);
+        if let Some(cached) = self.entries.get(&key) {
+            return cached.clone();
         }
-        self.fallback
-            .get_or_insert_with(|| {
-                renderer.create_texture_bind_group_with_mask_and_alpha(
-                    device,
-                    queue,
-                    1,
-                    1,
-                    &[200, 200, 200, 255],
-                    None,
-                )
-            })
-            .clone()
+        if self.in_flight.contains(&key) {
+            return Some(
+                self.in_flight_cutout
+                    .get_or_insert_with(|| {
+                        renderer.create_texture_bind_group_with_mask_and_alpha(
+                            device,
+                            queue,
+                            1,
+                            1,
+                            &[0, 0, 0, 0],
+                            None,
+                        )
+                    })
+                    .clone(),
+            );
+        }
+        let decoded = decode_txst_part_with_mask(archive, id, key.1, key.2);
+        self.insert_decoded(key, decoded, device, queue, renderer);
+        self.entries.get(&key).and_then(Option::as_ref).cloned()
     }
 }
 
@@ -535,16 +549,18 @@ mod tests {
         assert!(cache.mark_in_flight(key));
         assert!(cache.is_in_flight(&key));
 
-        let (_fallback_bg, fallback_alpha) = cache.get_or_load(
-            &archive,
-            Some(txst_id),
-            None,
-            None,
-            &device,
-            &queue,
-            &renderer,
-        );
-        assert!(!fallback_alpha);
+        let (_in_flight_bg, in_flight_alpha) = cache
+            .get_or_load(
+                &archive,
+                Some(txst_id),
+                None,
+                None,
+                &device,
+                &queue,
+                &renderer,
+            )
+            .expect("in-flight key binds transparent cutout until streaming completes");
+        assert!(in_flight_alpha);
         assert!(
             !cache.contains_key(&key),
             "in-flight key must not synchronously decode or cache None"
@@ -566,15 +582,141 @@ mod tests {
         assert_eq!(uploaded, 4);
         assert!(!cache.is_in_flight(&key));
         assert!(cache.contains_key(&key));
-        let (_ready_bg, ready_alpha) = cache.get_or_load(
-            &archive,
-            Some(txst_id),
-            None,
-            None,
-            &device,
-            &queue,
-            &renderer,
-        );
+        let (_ready_bg, ready_alpha) = cache
+            .get_or_load(
+                &archive,
+                Some(txst_id),
+                None,
+                None,
+                &device,
+                &queue,
+                &renderer,
+            )
+            .expect("decoded txst resolves bind group");
         assert!(ready_alpha);
+    }
+
+    #[test]
+    fn missing_or_corrupt_txst_returns_none_and_caches_failure() {
+        fn block_on<F: core::future::Future>(f: F) -> F::Output {
+            let mut f = core::pin::pin!(f);
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            loop {
+                if let core::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+        }
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) =
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let config = mandrake_render::RenderPipelineConfig {
+            width: 32,
+            height: 32,
+            target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        };
+        let terrain = mandrake_render::TerrainRenderer::new(&device, &queue, &config);
+        let renderer =
+            M3ModelRenderer::new(&device, &queue, &terrain.uniform_bind_group_layout, &config);
+
+        let corrupt_id = FourCC::new(*b"badx");
+        let missing_id = FourCC::new(*b"miss");
+        let valid_id = FourCC::new(*b"good");
+        let valid_bytes = TxstTag {
+            stacks: vec![mandrake_tag::m3::TxstStack {
+                flags: 0,
+                textures: vec![mandrake_tag::m3::TxstTexture {
+                    format: TxstFormat::RawRgba32,
+                    flags: 0,
+                    width: 2,
+                    height: 2,
+                    metadata: [0; 3],
+                    data: vec![
+                        180, 90, 40, 255, 180, 90, 40, 255, 180, 90, 40, 255, 180, 90, 40, 255,
+                    ],
+                }],
+            }],
+        }
+        .to_bytes()
+        .expect("serialize valid txst");
+        let make_hdr = |id: FourCC, size: u32| GorTagHeader {
+            name: id.as_str().into(),
+            name_bytes: [0; 32],
+            group: FourCC::new(*b"txst"),
+            id,
+            reserved: 0,
+            version: 1,
+            unknown_2c: 0,
+            flags: 0,
+            offset: 0,
+            size,
+            user_data: 0,
+        };
+        let archive = TagArchive::from_tfl_tags(
+            "test",
+            vec![
+                (make_hdr(corrupt_id, 4), vec![0xff; 4]),
+                (make_hdr(valid_id, valid_bytes.len() as u32), valid_bytes),
+            ],
+        );
+
+        let mut cache = TxstBindGroupCache::default();
+        assert!(
+            cache
+                .get_or_load(&archive, None, None, None, &device, &queue, &renderer)
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_or_load(
+                    &archive,
+                    Some(missing_id),
+                    None,
+                    None,
+                    &device,
+                    &queue,
+                    &renderer,
+                )
+                .is_none()
+        );
+        assert!(cache.contains_key(&(missing_id, None, None)));
+        assert!(
+            cache
+                .get_or_load(
+                    &archive,
+                    Some(corrupt_id),
+                    None,
+                    None,
+                    &device,
+                    &queue,
+                    &renderer,
+                )
+                .is_none()
+        );
+        assert!(cache.contains_key(&(corrupt_id, None, None)));
+
+        let (_bg, alpha_tested) = cache
+            .get_or_load(
+                &archive,
+                Some(valid_id),
+                None,
+                None,
+                &device,
+                &queue,
+                &renderer,
+            )
+            .expect("valid txst loads");
+        assert!(!alpha_tested);
     }
 }

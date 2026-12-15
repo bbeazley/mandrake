@@ -3,6 +3,7 @@ use mandrake_render::{
     PointLight, SceneUniforms, SunShadowConfig, TextureSampling, sun_shadow_bounds_for_camera,
 };
 use mandrake_tag::mesh::MeshFog;
+use mandrake_view::billboard::order_for_sprite_pass_into;
 use mandrake_view::water::light_from_angles;
 
 use crate::camera::EditorCamera;
@@ -461,7 +462,42 @@ impl M2ViewportScene {
             self.gtao.release_targets();
         }
 
-        let has_sprites = show_models && self.sprites.is_some();
+        let prepared_sprites = if show_models
+            && let Some(sprites) = self.sprites.as_mut()
+            && !sprites.base_instances.is_empty()
+        {
+            let eye = camera.eye_position();
+            let forward = camera.view_axes().2;
+            if sprites.last_sort_view != Some((eye, forward)) || sprites.instance_buffer.is_none() {
+                sprites.sorted_instances.clear();
+                sprites
+                    .sorted_instances
+                    .extend_from_slice(&sprites.base_instances);
+                order_for_sprite_pass_into(
+                    &mut sprites.sorted_instances,
+                    eye,
+                    forward,
+                    &mut sprites.sort_scratch,
+                    &mut sprites.sort_order,
+                );
+                let buf = self.billboard_renderer.upload_instances(
+                    device,
+                    queue,
+                    &sprites.sorted_instances,
+                );
+                sprites.instance_buffer = Some(buf);
+                sprites.last_sort_view = Some((eye, forward));
+            }
+            sprites
+                .instance_buffer
+                .clone()
+                .map(|buf| (buf, sprites.sort_order.sorted.clone()))
+        } else {
+            None
+        };
+        let has_sprites = prepared_sprites
+            .as_ref()
+            .is_some_and(|(_, range)| !range.is_empty());
         let has_overlays = has_sprites
             || options.show_terrain_type
             || options.show_render_grid
@@ -495,14 +531,41 @@ impl M2ViewportScene {
                 multiview_mask: None,
             });
 
-            if has_sprites && let Some(sprites) = &self.sprites {
-                for (shard, range) in &sprites.shard_runs {
+            if let (Some(sprites), Some((sprite_buf, sprite_range))) =
+                (self.sprites.as_ref(), prepared_sprites.as_ref())
+                && !sprite_range.is_empty()
+            {
+                if sprites.atlas.shard_count() <= 1 {
                     self.billboard_renderer.render_range(
                         &mut pass,
                         Some(&self.terrain_renderer.uniform_bind_group),
-                        Some(sprites.atlas.shard_bind_group(*shard)),
-                        &sprites.instance_buffer,
-                        range.clone(),
+                        Some(sprites.atlas.shard_bind_group(0)),
+                        sprite_buf,
+                        sprite_range.clone(),
+                    );
+                } else {
+                    let mut bound = false;
+                    mandrake_render::billboard::for_each_multi_shard_chunk(
+                        &sprites.sorted_instances,
+                        sprite_range.clone(),
+                        false,
+                        0,
+                        |_| true,
+                        |keys, range| {
+                            self.billboard_renderer.render_multi_range(
+                                device,
+                                &mut pass,
+                                (!bound).then_some(&self.terrain_renderer.uniform_bind_group),
+                                &sprites.atlas,
+                                None,
+                                keys,
+                                sprite_buf,
+                                range,
+                                false,
+                                !bound,
+                            );
+                            bound = true;
+                        },
                     );
                 }
             }
