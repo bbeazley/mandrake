@@ -169,6 +169,29 @@ pub fn detail_block_word(
     block_word(mesh, lod, col, row)
 }
 
+pub fn detail_block_word_filtered(
+    col: u32,
+    row: u32,
+    cell_filter: impl Fn(u32, u32) -> (bool, bool),
+) -> u16 {
+    let mut word = LOD_EDGE_SUBDIVIDED_MASK;
+    for (dc, dr, drawn_bit, media_bits) in [
+        (0, 0, 0x0010, 0x8100),
+        (1, 0, 0x0020, 0x0600),
+        (1, 1, 0x0040, 0x1800),
+        (0, 1, 0x0080, 0x6000),
+    ] {
+        let (drawn, media) = cell_filter(col + dc, row + dr);
+        if drawn {
+            word |= drawn_bit;
+            if media {
+                word |= media_bits;
+            }
+        }
+    }
+    word
+}
+
 fn block_word(mesh: &mandrake_tag::MeshTag, lod: Option<&MeshLod>, col: u32, row: u32) -> u16 {
     lod.and_then(|l| l.word((col / 2) as usize, (row / 2) as usize))
         .unwrap_or_else(|| {
@@ -484,6 +507,10 @@ pub struct TerrainMesh {
     slots: Option<ripple::BlockSlots>,
     detail_vertices: Vec<crate::detail::DetailVertex>,
     vertex_sources: Option<Vec<VertexSource>>,
+    cpu_drawn_indices: Option<Vec<u32>>,
+    grid_positions: Option<Vec<[f32; 3]>>,
+    grid_dependents: Option<Vec<Vec<u32>>>,
+    moved_entries_scratch: Vec<u32>,
     media_time: Option<i32>,
 }
 
@@ -1000,6 +1027,10 @@ impl TerrainMesh {
             slots: None,
             detail_vertices: Vec::new(),
             vertex_sources: None,
+            cpu_drawn_indices: None,
+            grid_positions: None,
+            grid_dependents: None,
+            moved_entries_scratch: Vec::new(),
             media_time: None,
         }
     }
@@ -1142,7 +1173,132 @@ impl TerrainMesh {
         self.shadow_chunks = chunks;
     }
 
+    fn init_detail_grid_tracking(
+        &mut self,
+        mesh: &mandrake_tag::MeshTag,
+        cell_size: f32,
+        mesh_flags: u32,
+        live_entries: usize,
+    ) {
+        let Some(sources) = self.vertex_sources.as_ref() else {
+            return;
+        };
+        let grid = grid_vertices(mesh, cell_size, mesh_flags);
+        let positions: Vec<[f32; 3]> = grid.iter().map(|v| v.position).collect();
+        let mut dependents: Vec<Vec<u32>> = vec![Vec::new(); positions.len()];
+        for (e, &source) in sources.iter().take(live_entries).enumerate() {
+            let e = e as u32;
+            match source {
+                VertexSource::Grid(g) => {
+                    if let Some(list) = dependents.get_mut(g as usize) {
+                        list.push(e);
+                    }
+                }
+                VertexSource::Mean(a, b) => {
+                    if let Some(list) = dependents.get_mut(a as usize) {
+                        list.push(e);
+                    }
+                    if b != a
+                        && let Some(list) = dependents.get_mut(b as usize)
+                    {
+                        list.push(e);
+                    }
+                }
+            }
+        }
+        self.grid_positions = Some(positions);
+        self.grid_dependents = Some(dependents);
+    }
+
+    fn move_detail_vertices_inner(
+        &mut self,
+        queue: &wgpu::Queue,
+        moved: &[(u32, [f32; 3])],
+        expand_shadows: bool,
+    ) {
+        self.moved_entries_scratch.clear();
+        let (Some(sources), Some(grid_pos), Some(dependents)) = (
+            self.vertex_sources.as_ref(),
+            self.grid_positions.as_mut(),
+            self.grid_dependents.as_ref(),
+        ) else {
+            return;
+        };
+        for &(g, p) in moved {
+            let Some(slot) = grid_pos.get_mut(g as usize) else {
+                continue;
+            };
+            *slot = p;
+            if let Some(deps) = dependents.get(g as usize) {
+                self.moved_entries_scratch.extend_from_slice(deps);
+            }
+        }
+        if self.moved_entries_scratch.is_empty() {
+            return;
+        }
+        self.moved_entries_scratch.sort_unstable();
+        self.moved_entries_scratch.dedup();
+
+        let mut run: Option<(u32, u32)> = None;
+        let write =
+            |vertex_buffer: &wgpu::Buffer, vertices: &[TerrainVertex], (a, b): (u32, u32)| {
+                queue.write_buffer(
+                    vertex_buffer,
+                    u64::from(a) * std::mem::size_of::<TerrainVertex>() as u64,
+                    bytemuck::cast_slice(&vertices[a as usize..b as usize]),
+                );
+            };
+        for &e in &self.moved_entries_scratch {
+            let new_pos = match sources.get(e as usize).copied() {
+                Some(VertexSource::Grid(g)) => {
+                    let Some(&pos) = grid_pos.get(g as usize) else {
+                        continue;
+                    };
+                    pos
+                }
+                Some(VertexSource::Mean(a, b)) => {
+                    let (Some(&pa), Some(&pb)) =
+                        (grid_pos.get(a as usize), grid_pos.get(b as usize))
+                    else {
+                        continue;
+                    };
+                    [
+                        (pa[0] + pb[0]) * 0.5,
+                        (pa[1] + pb[1]) * 0.5,
+                        (pa[2] + pb[2]) * 0.5,
+                    ]
+                }
+                None => continue,
+            };
+            let Some(v) = self.vertices.get_mut(e as usize) else {
+                continue;
+            };
+            if expand_shadows {
+                let old = v.position;
+                v.position = new_pos;
+                expand_shadow_chunk_for_move(&mut self.shadow_chunks, old, new_pos);
+            } else {
+                v.position = new_pos;
+            }
+            run = match run {
+                Some((a, b)) if e - b <= MEDIA_WRITE_GAP => Some((a, e + 1)),
+                Some(r) => {
+                    write(&self.vertex_buffer, &self.vertices, r);
+                    Some((e, e + 1))
+                }
+                None => Some((e, e + 1)),
+            };
+        }
+        if let Some(r) = run {
+            write(&self.vertex_buffer, &self.vertices, r);
+        }
+    }
+
     pub fn move_vertices(&mut self, queue: &wgpu::Queue, moved: &[(u32, [f32; 3])]) {
+        if self.vertex_sources.is_some() {
+            self.move_detail_vertices_inner(queue, moved, false);
+            return;
+        }
         let mut run: Option<(u32, u32)> = None;
         let write = |vertices: &[TerrainVertex], (a, b): (u32, u32)| {
             queue.write_buffer(
@@ -1174,48 +1330,47 @@ impl TerrainMesh {
         if moved.is_empty() {
             return;
         }
-        if !self.shadow_chunks.is_empty() {
-            for &(i, p) in moved {
-                let Some(old) = self.vertices.get(i as usize).map(|v| v.position) else {
-                    continue;
-                };
-                if !p.iter().all(|v| v.is_finite()) {
-                    continue;
-                }
-                let lo = p[1] - 1.0;
-                let hi = p[1] + 1.0;
-                for chunk in &mut self.shadow_chunks {
-                    let hit_old = old[0] >= chunk.min_x
-                        && old[0] <= chunk.max_x
-                        && old[2] >= chunk.min_z
-                        && old[2] <= chunk.max_z;
-                    let hit_new = p[0] >= chunk.min_x
-                        && p[0] <= chunk.max_x
-                        && p[2] >= chunk.min_z
-                        && p[2] <= chunk.max_z;
-                    if hit_old || hit_new {
-                        chunk.min_y = chunk.min_y.min(lo);
-                        chunk.max_y = chunk.max_y.max(hi);
-                        if hit_old {
-                            chunk.min_x = chunk.min_x.min(p[0]);
-                            chunk.max_x = chunk.max_x.max(p[0]);
-                            chunk.min_z = chunk.min_z.min(p[2]);
-                            chunk.max_z = chunk.max_z.max(p[2]);
-                        }
-                    }
+        if self.vertex_sources.is_some() {
+            self.move_detail_vertices_inner(queue, moved, true);
+        } else {
+            if !self.shadow_chunks.is_empty() {
+                for &(i, p) in moved {
+                    let Some(old) = self.vertices.get(i as usize).map(|v| v.position) else {
+                        continue;
+                    };
+                    expand_shadow_chunk_for_move(&mut self.shadow_chunks, old, p);
                 }
             }
+            self.move_vertices(queue, moved);
+            self.moved_entries_scratch.clear();
+            self.moved_entries_scratch
+                .extend(moved.iter().map(|&(i, _)| i));
+            self.moved_entries_scratch.sort_unstable();
+            self.moved_entries_scratch.dedup();
         }
-        self.move_vertices(queue, moved);
-        let mut changed: Vec<u32> = moved.iter().map(|&(i, _)| i).collect();
-        changed.sort_unstable();
+        if self.moved_entries_scratch.is_empty() {
+            return;
+        }
+        let live_occ = (self.num_occluder_vertices / 3) as usize;
+        let changed = &self.moved_entries_scratch;
         let triangles: Vec<u32> = self
             .occluder_indices
             .as_chunks::<3>()
             .0
             .iter()
+            .take(live_occ)
             .enumerate()
-            .filter(|(_, t)| t.iter().any(|i| changed.binary_search(i).is_ok()))
+            .filter(|&(k, t)| {
+                self.occluder_depth
+                    .get(k)
+                    .is_none_or(|d| !d.0.is_empty())
+                    && (t.iter().any(|i| changed.binary_search(i).is_ok())
+                        || self.occluder_depth.get(k).is_some_and(|d| {
+                            d.0.iter().any(
+                                |p| matches!(p, DepthPoint::Vertex(i) if changed.binary_search(i).is_ok()),
+                            )
+                        }))
+            })
             .map(|(k, _)| k as u32)
             .collect();
         move_occluder_triangles(
@@ -1258,6 +1413,11 @@ impl TerrainMesh {
         self.slots
             .as_ref()
             .map(|s| &s.indices[..(self.num_indices as usize).min(s.indices.len())])
+            .or_else(|| {
+                self.cpu_drawn_indices
+                    .as_ref()
+                    .map(|idx| &idx[..(self.num_indices as usize).min(idx.len())])
+            })
     }
 
     pub fn lowered_vertices(&self, mesh: &mandrake_tag::MeshTag) -> Vec<TerrainVertex> {
@@ -1760,6 +1920,7 @@ impl TerrainMesh {
             .collect();
         sources.resize(vertices.len(), VertexSource::Grid(0));
         terrain.vertex_sources = Some(sources);
+        terrain.init_detail_grid_tracking(mesh, cell_size, mesh_flags, n as usize);
         let mut attributes = detail.vertices(&geometry);
         attributes.resize(vertices.len(), bytemuck::Zeroable::zeroed());
         terrain.detail_buffer = Some(device.create_buffer_init(
@@ -1786,6 +1947,100 @@ impl TerrainMesh {
         };
         terrain.install_slots(lod, indices, Some(state));
         terrain
+    }
+
+    pub fn from_tfl_detailed(
+        device: &wgpu::Device,
+        mesh: &mandrake_tag::MeshTag,
+        cell_size: f32,
+        detail: &crate::detail::LandscapeDetail,
+        cell_filter: impl Fn(u32, u32) -> (bool, bool),
+    ) -> Self {
+        let geometry = crate::detail::detail_landscape_geometry_filtered(
+            mesh,
+            cell_size,
+            0,
+            &detail.table,
+            cell_filter,
+        );
+        let n = geometry.vertices.len() as u32;
+        let indices: Vec<u32> = (0..n).collect();
+        let num_media_indices = geometry.num_media_triangles * 3;
+        let occluder_indices = indices[num_media_indices as usize..].to_vec();
+        let occluder_depth = detail_occluder_depth(mesh, &geometry);
+        let mut terrain = Self::from_raw_with_occluder_depth(
+            device,
+            "TFL Landscape (detail)",
+            &geometry.vertices,
+            &indices,
+            &occluder_indices,
+            occluder_depth,
+        );
+        terrain.num_indices = n;
+        terrain.num_occluder_vertices = occluder_indices.len() as u32;
+        terrain.num_media_indices = num_media_indices;
+        terrain.cell_size = cell_size;
+        (terrain.half_w, terrain.half_d) = cols_half(mesh, cell_size);
+        let vw = u32::from(mesh.cell_width) + 1;
+        let sources: Vec<VertexSource> = geometry
+            .corners
+            .iter()
+            .map(|c| match c.averaged {
+                Some([a, b]) => VertexSource::Mean(a.1 * vw + a.0, b.1 * vw + b.0),
+                None => VertexSource::Grid(c.row * vw + c.col),
+            })
+            .collect();
+        terrain.vertex_sources = Some(sources);
+        terrain.init_detail_grid_tracking(mesh, cell_size, 0, n as usize);
+        terrain.cpu_drawn_indices = Some(indices.clone());
+        let attributes = detail.vertices(&geometry);
+        let empty_detail = [<crate::detail::DetailVertex as bytemuck::Zeroable>::zeroed(); 1];
+        terrain.detail_buffer = Some(device.create_buffer_init(
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("TFL Terrain Detail Buffer"),
+                contents: bytemuck::cast_slice(if attributes.is_empty() {
+                    &empty_detail
+                } else {
+                    &attributes[..]
+                }),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            },
+        ));
+        terrain.detail_vertices = attributes;
+        terrain.init_shadow_chunks(device, &indices, indices.len());
+        terrain
+    }
+}
+
+fn expand_shadow_chunk_for_move(
+    shadow_chunks: &mut [TerrainSpatialChunk],
+    old: [f32; 3],
+    p: [f32; 3],
+) {
+    if shadow_chunks.is_empty() || !p.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let lo = p[1] - 1.0;
+    let hi = p[1] + 1.0;
+    for chunk in shadow_chunks {
+        let hit_old = old[0] >= chunk.min_x
+            && old[0] <= chunk.max_x
+            && old[2] >= chunk.min_z
+            && old[2] <= chunk.max_z;
+        let hit_new = p[0] >= chunk.min_x
+            && p[0] <= chunk.max_x
+            && p[2] >= chunk.min_z
+            && p[2] <= chunk.max_z;
+        if hit_old || hit_new {
+            chunk.min_y = chunk.min_y.min(lo);
+            chunk.max_y = chunk.max_y.max(hi);
+            if hit_old {
+                chunk.min_x = chunk.min_x.min(p[0]);
+                chunk.max_x = chunk.max_x.max(p[0]);
+                chunk.min_z = chunk.min_z.min(p[2]);
+                chunk.max_z = chunk.max_z.max(p[2]);
+            }
+        }
     }
 }
 
@@ -3344,5 +3599,120 @@ mod tests {
             .height_range_in_xz(dropped_v[0], dropped_v[0], dropped_v[2], dropped_v[2])
             .expect("dropped range");
         assert!(d_lo <= -12.0, "d_lo={d_lo}");
+    }
+
+    #[test]
+    fn detailed_terrain_move_vertices_updates_grid_and_mean_corners_and_occluders() {
+        let Some((device, queue)) = test_gpu() else {
+            return;
+        };
+        let (mesh, lod) = synthetic_water_mesh(8, 8);
+        let detail = empty_landscape_detail(8, 8);
+        let mut terrain = TerrainMesh::from_mesh_tag_detailed(
+            &device,
+            &mesh,
+            1.0,
+            None,
+            Some(&lod),
+            Some(&detail),
+        );
+        let sources = terrain
+            .vertex_sources
+            .as_ref()
+            .expect("detailed vertex sources")
+            .clone();
+        let live_n = terrain.num_indices as usize;
+
+        let mean_entry = (0..live_n)
+            .find_map(|e| match sources[e] {
+                VertexSource::Mean(a, b) => Some((e, a, b)),
+                VertexSource::Grid(_) => None,
+            })
+            .expect("LOD mesh with unsubdivided blocks should contain Mean corners");
+        let (_, target_grid, partner_grid) = mean_entry;
+        assert!(
+            sources[..live_n].contains(&VertexSource::Grid(target_grid)),
+            "target grid vertex must also have direct Grid corners"
+        );
+
+        let partner_pos = terrain.grid_positions.as_ref().unwrap()[partner_grid as usize];
+        let orig_pos = terrain.grid_positions.as_ref().unwrap()[target_grid as usize];
+        let moved_pos = [orig_pos[0] - 0.25, 19.5, orig_pos[2] + 0.25];
+        terrain.move_ground_vertices(&queue, &[(target_grid, moved_pos)]);
+
+        for (e, &src) in sources[..live_n].iter().enumerate() {
+            match src {
+                VertexSource::Grid(g) if g == target_grid => {
+                    assert_eq!(terrain.vertices[e].position, moved_pos);
+                }
+                VertexSource::Mean(a, b) if a == target_grid && b == partner_grid => {
+                    let expected = [
+                        (moved_pos[0] + partner_pos[0]) * 0.5,
+                        (moved_pos[1] + partner_pos[1]) * 0.5,
+                        (moved_pos[2] + partner_pos[2]) * 0.5,
+                    ];
+                    assert_eq!(terrain.vertices[e].position, expected);
+                }
+                VertexSource::Mean(a, b) if b == target_grid && a == partner_grid => {
+                    let expected = [
+                        (partner_pos[0] + moved_pos[0]) * 0.5,
+                        (partner_pos[1] + moved_pos[1]) * 0.5,
+                        (partner_pos[2] + moved_pos[2]) * 0.5,
+                    ];
+                    assert_eq!(terrain.vertices[e].position, expected);
+                }
+                _ => {}
+            }
+        }
+
+        let gpu_bytes = readback_vertex_buffer(&device, &queue, &terrain);
+        let cpu_bytes: &[u8] = bytemuck::cast_slice(terrain.cpu_buffers().0);
+        assert_eq!(gpu_bytes, cpu_bytes);
+
+        let (lo, hi) = terrain
+            .height_range_in_xz(moved_pos[0], moved_pos[0], moved_pos[2], moved_pos[2])
+            .expect("shadow chunk range after move_ground_vertices");
+        assert!(hi >= 19.5 && lo <= 0.0, "lo={lo} hi={hi}");
+
+        let mut tfl_mesh = mesh.clone();
+        tfl_mesh.submesh_w = 1;
+        tfl_mesh.submesh_h = 1;
+        tfl_mesh.cell_width = 16;
+        tfl_mesh.cell_height = 16;
+        tfl_mesh.total_cells = 16 * 16;
+        tfl_mesh.cells = vec![mandrake_tag::mesh::Myth2Cell::default(); 16 * 16];
+        let tfl_detail = empty_landscape_detail(16, 16);
+        let mut tfl_terrain =
+            TerrainMesh::from_tfl_detailed(&device, &tfl_mesh, 2.0, &tfl_detail, |c, r| {
+                (!(c == 0 && r == 0), c == 1 && r == 0)
+            });
+        assert!(tfl_terrain.detail_buffer.is_some());
+        assert!(!tfl_terrain.is_plain_grid());
+        assert_eq!(tfl_terrain.num_media_indices, 6);
+        assert_eq!(tfl_terrain.num_indices, (16 * 16 - 1) * 6);
+        assert_eq!(
+            tfl_terrain.num_occluder_vertices,
+            tfl_terrain.num_indices - tfl_terrain.num_media_indices
+        );
+        assert_eq!(
+            tfl_terrain.drawn_indices().map(<[u32]>::len),
+            Some(tfl_terrain.num_indices as usize)
+        );
+
+        let wave_grid = 2u32 * 17 + 2;
+        let wave_pos = [11.75, 0.5, -12.25];
+        tfl_terrain.move_vertices(&queue, &[(wave_grid, wave_pos)]);
+        let tfl_sources = tfl_terrain.vertex_sources.as_ref().unwrap();
+        let mut hit_count = 0usize;
+        for (e, &src) in tfl_sources.iter().enumerate() {
+            if src == VertexSource::Grid(wave_grid) {
+                assert_eq!(tfl_terrain.vertices[e].position, wave_pos);
+                hit_count += 1;
+            }
+        }
+        assert!(hit_count > 0);
+        let tfl_gpu = readback_vertex_buffer(&device, &queue, &tfl_terrain);
+        let tfl_cpu: &[u8] = bytemuck::cast_slice(tfl_terrain.cpu_buffers().0);
+        assert_eq!(tfl_gpu, tfl_cpu);
     }
 }

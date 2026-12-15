@@ -272,6 +272,7 @@ pub(crate) struct TflScene {
     point_shadow_atlas: mandrake_render::PointLightShadowAtlas,
     sun_shadow_map: mandrake_render::SunShadowMap,
     detail_applied: bool,
+    applied_detail: Option<usize>,
     water: Option<crate::tfl_water::TflWater>,
     water_followed: bool,
     water_time: FrameTime,
@@ -322,7 +323,7 @@ impl TflScene {
         let cells = replay
             .and_then(TflReplay::cells)
             .unwrap_or(&map.tfl_mesh.cells);
-        let terrain_mesh = crate::tfl_landscape::tfl_terrain_mesh(device, map, cells);
+        let terrain_mesh = crate::tfl_landscape::tfl_terrain_mesh(device, map, cells, None);
         let waves = crate::tfl_landscape::TflWaves::new(map, cells);
         let mut models = TflModels::load(device, &model_renderer, map, reflection_tint);
         models.prepare(
@@ -419,6 +420,7 @@ impl TflScene {
             point_shadow_atlas,
             sun_shadow_map,
             detail_applied: false,
+            applied_detail: None,
             water: None,
             water_followed: false,
             water_time: FrameTime::whole(0),

@@ -197,12 +197,21 @@ impl DetailVertex {
         (col, row): (u32, u32),
         entry_layer: impl Fn(u8) -> Option<(u32, [f32; 2])>,
     ) -> Self {
+        Self::new_scaled(word, v, [col as f32, row as f32], entry_layer)
+    }
+
+    pub fn new_scaled(
+        word: u32,
+        v: usize,
+        [col, row]: [f32; 2],
+        entry_layer: impl Fn(u8) -> Option<(u32, [f32; 2])>,
+    ) -> Self {
         let mut out = Self::zeroed_vertex();
         for l in 0..layer_count(word) {
             let Some((layer, [sx, sy])) = entry_layer(layer_entry(word, l)) else {
                 continue;
             };
-            out.coords[l] = [-(col as f32) * sx, row as f32 * sy];
+            out.coords[l] = [-col * sx, row * sy];
             out.layers |= (layer & 0xff) << (8 * l);
             out.weights[l] = if layer_weight(word, l, v) { 255 } else { 0 };
         }
@@ -214,13 +223,27 @@ impl DetailVertex {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DetailGeometry {
     pub vertices: Vec<crate::vertex::TerrainVertex>,
     pub corners: Vec<DetailCorner>,
     pub words: Vec<u32>,
     pub num_media_triangles: u32,
     pub depth: Vec<Vec<DepthPoint>>,
+    pub coord_scale: [f32; 2],
+}
+
+impl Default for DetailGeometry {
+    fn default() -> Self {
+        Self {
+            vertices: Vec::new(),
+            corners: Vec::new(),
+            words: Vec::new(),
+            num_media_triangles: 0,
+            depth: Vec::new(),
+            coord_scale: [1.0, 1.0],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -244,7 +267,41 @@ pub fn detail_landscape_geometry(
     lod: Option<&mandrake_tag::mesh::MeshLod>,
     table: &DetailLayerTable,
 ) -> DetailGeometry {
+    detail_landscape_geometry_with_words(mesh, cell_size, mesh_flags, table, |col, row| {
+        crate::mesh::detail_block_word(mesh, lod, col, row)
+    })
+}
+
+pub fn detail_landscape_geometry_filtered(
+    mesh: &mandrake_tag::MeshTag,
+    cell_size: f32,
+    mesh_flags: u32,
+    table: &DetailLayerTable,
+    cell_filter: impl Fn(u32, u32) -> (bool, bool),
+) -> DetailGeometry {
+    detail_landscape_geometry_with_words(mesh, cell_size, mesh_flags, table, |col, row| {
+        crate::mesh::detail_block_word_filtered(col, row, &cell_filter)
+    })
+}
+
+fn detail_landscape_geometry_with_words(
+    mesh: &mandrake_tag::MeshTag,
+    cell_size: f32,
+    mesh_flags: u32,
+    table: &DetailLayerTable,
+    block_word: impl Fn(u32, u32) -> u16,
+) -> DetailGeometry {
     let (cols, rows) = (u32::from(mesh.cell_width), u32::from(mesh.cell_height));
+    let sx = if cols > 0 && mesh.submesh_w > 0 {
+        (f32::from(mesh.submesh_w) * 32.0) / cols as f32
+    } else {
+        1.0
+    };
+    let sy = if rows > 0 && mesh.submesh_h > 0 {
+        (f32::from(mesh.submesh_h) * 32.0) / rows as f32
+    } else {
+        1.0
+    };
     let vw = cols + 1;
     let mut grid = crate::mesh::grid_vertices(mesh, cell_size, mesh_flags);
     let mut averaged: Vec<Option<[(u32, u32); 2]>> = vec![None; grid.len()];
@@ -254,7 +311,7 @@ pub fn detail_landscape_geometry(
     for by in 0..rows / 2 {
         for bx in 0..cols / 2 {
             let (col, row) = (2 * bx, 2 * by);
-            let word = crate::mesh::detail_block_word(mesh, lod, col, row);
+            let word = block_word(col, row);
             let halves = crate::mesh::detail_block_halves(word);
             let read: Vec<[DepthPoint; 3]> = halves
                 .iter()
@@ -322,6 +379,7 @@ pub fn detail_landscape_geometry(
     }
     let mut out = DetailGeometry {
         num_media_triangles: media.len() as u32,
+        coord_scale: [sx, sy],
         ..Default::default()
     };
     for h in media.into_iter().chain(dry) {
@@ -440,11 +498,19 @@ impl LandscapeDetail {
 
     pub fn vertices(&self, geometry: &DetailGeometry) -> Vec<DetailVertex> {
         let layer = |e: u8| self.entry_layers.get(e as usize).copied().flatten();
+        let [kx, ky] = geometry.coord_scale;
         geometry
             .corners
             .iter()
             .enumerate()
-            .map(|(i, c)| DetailVertex::new(geometry.words[i / 3], c.v, (c.col, c.row), layer))
+            .map(|(i, c)| {
+                DetailVertex::new_scaled(
+                    geometry.words[i / 3],
+                    c.v,
+                    [c.col as f32 * kx, c.row as f32 * ky],
+                    layer,
+                )
+            })
             .collect()
     }
 
@@ -756,5 +822,104 @@ mod tests {
         let (mips, bytes) = estimated_rgba8_mip_array_bytes(4, 4, 2);
         assert_eq!(mips, 3);
         assert_eq!(bytes, ((16 + 4 + 1) * 4) * 2);
+    }
+
+    #[test]
+    fn tfl_16_cell_submesh_scales_detail_uvs_2x_and_filters_cells() {
+        let id = mandrake_common::FourCC::new(*b"dirt");
+        let mut cleared = [0u8; 64];
+        cleared[..4].copy_from_slice(&[0xff; 4]);
+        let mut entries = vec![DetailMapEntry::from_bytes(&cleared); DETAIL_MAP_ENTRY_COUNT];
+        let mut entry_raw = cleared;
+        entry_raw[..4].copy_from_slice(&id.0);
+        entry_raw[4] = 3;
+        entries[1] = DetailMapEntry::from_bytes(&entry_raw);
+
+        let make_detail = |w: u32, h: u32| {
+            let dmap = DetailMap {
+                width: w,
+                height: h,
+                header: [w as i32, h as i32, 0, 0, 0, 0, 0x100, 0],
+                cell_entries: vec![1; (w * h) as usize],
+                triangle_entries: vec![0; (w * h * 2) as usize],
+                entries: entries.clone(),
+            };
+            LandscapeDetail::new(&dmap, |_| {
+                Some(Pix0r1Image {
+                    width: 64,
+                    height: 64,
+                    primary: 0,
+                    rgb: vec![128; 64 * 64 * 3],
+                    bits_read: 0,
+                })
+            })
+            .expect("detail")
+        };
+
+        let make_mesh = |submesh_w: u16, submesh_h: u16, cell_width: u16, cell_height: u16| {
+            let total_cells = u32::from(cell_width) * u32::from(cell_height);
+            mandrake_tag::MeshTag {
+                mesh_id: id,
+                landscape_tag: id,
+                media_tag: id,
+                submesh_w,
+                submesh_h,
+                cell_width,
+                cell_height,
+                total_cells,
+                mesh_offset: 0,
+                mesh_size: 0,
+                cells: vec![mandrake_tag::mesh::Myth2Cell::default(); total_cells as usize],
+                palette_count: 0,
+                palette_offset: 0,
+                marker_count: 0,
+                marker_offset: 0,
+                palettes: Vec::new(),
+                markers: Vec::new(),
+                string_list_tag: None,
+                overhead_tag: None,
+                pregame_story_tag: None,
+                postgame_tag: None,
+                next_mesh_id: None,
+                landscape_shading: Default::default(),
+                reverb: None,
+            }
+        };
+
+        let m2_mesh = make_mesh(1, 1, 32, 32);
+        let m2_detail = make_detail(32, 32);
+        let m2_geom = detail_landscape_geometry(&m2_mesh, 1.0, 0, None, &m2_detail.table);
+        assert_eq!(m2_geom.coord_scale, [1.0, 1.0]);
+        let m2_verts = m2_detail.vertices(&m2_geom);
+        let m2_far = m2_geom
+            .corners
+            .iter()
+            .zip(&m2_verts)
+            .find(|(c, _)| (c.col, c.row) == (32, 32))
+            .expect("Myth II (32, 32) submesh corner")
+            .1;
+
+        let tfl_mesh = make_mesh(1, 1, 16, 16);
+        let tfl_detail = make_detail(16, 16);
+        let tfl_geom =
+            detail_landscape_geometry_filtered(&tfl_mesh, 2.0, 0, &tfl_detail.table, |c, r| {
+                let drawn = !(c == 0 && r == 0);
+                let first_pass = c == 1 && r == 0;
+                (drawn, first_pass)
+            });
+        assert_eq!(tfl_geom.coord_scale, [2.0, 2.0]);
+        assert_eq!(tfl_geom.num_media_triangles, 2);
+        assert_eq!(tfl_geom.vertices.len(), (16 * 16 - 1) * 2 * 3);
+
+        let tfl_verts = tfl_detail.vertices(&tfl_geom);
+        let tfl_far = tfl_geom
+            .corners
+            .iter()
+            .zip(&tfl_verts)
+            .find(|(c, _)| (c.col, c.row) == (16, 16))
+            .expect("TFL (16, 16) submesh corner")
+            .1;
+        assert_eq!(tfl_far.coords[0], m2_far.coords[0]);
+        assert_eq!(tfl_far.coords[0], [-2.0, 2.0]);
     }
 }

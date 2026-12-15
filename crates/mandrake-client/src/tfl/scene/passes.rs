@@ -183,6 +183,37 @@ fn merge_sorted_shadows(
 }
 
 impl TflScene {
+    pub(super) fn follow_detail(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        map: &TflMap,
+    ) {
+        if !std::mem::replace(&mut self.detail_applied, true) {
+            self.terrain_renderer
+                .set_detail(device, queue, self.look.detail.as_deref());
+        }
+        let next_detail = self
+            .look
+            .detail
+            .as_ref()
+            .map(|d| std::sync::Arc::as_ptr(d) as usize);
+        if self.applied_detail != next_detail {
+            self.terrain_mesh = crate::tfl_landscape::tfl_terrain_mesh(
+                device,
+                map,
+                &self.cell_flags,
+                self.look.detail.as_deref(),
+            );
+            self.applied_detail = next_detail;
+            if let Some(w) = self.waves.as_mut() {
+                w.invalidate();
+            }
+            self.water_followed = false;
+            self.prepared_sun_bounds = None;
+        }
+    }
+
     pub(super) fn follow_water(
         &mut self,
         device: &wgpu::Device,
@@ -202,6 +233,7 @@ impl TflScene {
                 },
                 map,
                 &self.cell_flags,
+                &self.terrain_mesh,
                 settings,
                 self.ground.as_ref().map(|g| &g.stains.texels),
             )
@@ -308,7 +340,7 @@ impl TflScene {
             w.set_ground(&changed);
         }
         if let Some(w) = self.water.as_mut() {
-            w.follow_ground(device, queue, &self.cell_flags);
+            w.follow_ground(device, queue, &self.cell_flags, &self.terrain_mesh);
         }
         if let Some(g) = self.ground.as_mut() {
             let vw = self.cells.0 + 1;
@@ -338,6 +370,7 @@ impl TflScene {
         let eye = self.eye_world(camera);
         let time = replay.map_or(0, TflReplay::tick);
         let frame_time = replay.map_or(FrameTime::whole(0), |r| r.time_at(fraction));
+        self.follow_detail(device, queue, map);
         self.follow_water(device, queue, map);
         self.follow_ground(device, queue, replay);
         self.water_time = frame_time;

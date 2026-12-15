@@ -539,17 +539,30 @@ pub(crate) fn load_landscape_detail(
                 continue;
             }
         };
-        if !map.matches_mesh(mesh.submesh_w, mesh.submesh_h) {
+        if !map.matches_mesh_cells(
+            mesh.submesh_w,
+            mesh.submesh_h,
+            mesh.cell_width,
+            mesh.cell_height,
+        ) {
+            let expected_w = if mesh.cell_width > 0 {
+                u32::from(mesh.cell_width)
+            } else {
+                u32::from(mesh.submesh_w) * 32
+            };
+            let expected_h = if mesh.cell_height > 0 {
+                u32::from(mesh.cell_height)
+            } else {
+                u32::from(mesh.submesh_h) * 32
+            };
             warnings.push(format!(
                 "Warning: Detail map not applied because its dimensions do not match mesh \
-                 (dmap {id} {}x{}, mesh {}x{} cells)",
-                map.width,
-                map.height,
-                mesh.submesh_w as u32 * 32,
-                mesh.submesh_h as u32 * 32
+                 (dmap {id} {}x{}, mesh {expected_w}x{expected_h} cells)",
+                map.width, map.height
             ));
             continue;
         }
+        let map = map.resampled_to_cells(mesh.cell_width, mesh.cell_height);
         let mut dtex_errors = Vec::new();
         let detail = mandrake_render::detail::LandscapeDetail::new(&map, |tex| {
             let data = read_tag(archive, dtex_group, tex).or_else(|| {
@@ -832,6 +845,42 @@ mod tests {
         assert!(
             load_landscape_detail(&[&corrupt, &wrong_size, &missing_tex], &mesh).is_none(),
             "returns None when every candidate dmap fails"
+        );
+    }
+
+    #[test]
+    fn load_landscape_detail_resamples_32_cell_dmap_for_16_cell_tfl_mesh() {
+        let landscape = FourCC::new(*b"01tf");
+        let dirt = FourCC::new(*b"dirt");
+        let mut tfl_mesh = test_mesh(landscape, 2, 1);
+        tfl_mesh.cell_width = 32;
+        tfl_mesh.cell_height = 16;
+        tfl_mesh.total_cells = 32 * 16;
+
+        let megapack = make_archive(
+            "megapack-tfl",
+            vec![
+                (*b"dmap", landscape, make_dmap_bytes(64, 32, &[dirt])),
+                (*b"dtex", dirt, make_dtex_bytes(4, 4)),
+            ],
+        );
+        let detail = load_landscape_detail(&[&megapack], &tfl_mesh)
+            .expect("64x32 dmap should fit 32x16 TFL mesh");
+        assert_eq!((detail.table.width, detail.table.height), (32, 16));
+        assert_eq!(detail.textures.len(), 1);
+
+        let native_tfl_pack = make_archive(
+            "native-tfl",
+            vec![
+                (*b"dmap", landscape, make_dmap_bytes(32, 16, &[dirt])),
+                (*b"dtex", dirt, make_dtex_bytes(4, 4)),
+            ],
+        );
+        let native_detail = load_landscape_detail(&[&native_tfl_pack], &tfl_mesh)
+            .expect("native 32x16 dmap should also load on 32x16 TFL mesh");
+        assert_eq!(
+            (native_detail.table.width, native_detail.table.height),
+            (32, 16)
         );
     }
 
