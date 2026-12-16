@@ -8,7 +8,8 @@ use crate::action::{Action, GameEvent, GameStart, LevelStart, Request};
 use crate::catalog::ENTRY_NET_MASK;
 use crate::metaserver::{
     MetaserverAction, MetaserverConfig, MetaserverEvent, MetaserverRequest, MetaserverScreen,
-    MetaserverSession, MetaserverSessionEvent, MetaserverSettings, SessionBridge,
+    MetaserverSession, MetaserverSessionEvent, MetaserverSettings, MetaserverStartupTarget,
+    SessionBridge,
 };
 use crate::net::{
     CODE_MIDGAME, CODE_START, ChatLine, ChatTo, FLAG_PASSWORD, FORCED_RESTART, GAME_OVER,
@@ -227,15 +228,41 @@ impl Session {
         if let Some(ms) = &mut self.metaserver {
             ms.update_config(config);
             ms.set_auto_fetch_plugins(self.plugin_auto_fetch);
+            if let Some(target) = self.pending_metaserver_startup_target.take() {
+                ms.set_startup_target(Some(target));
+            }
         } else {
             let mut ms = MetaserverSession::new(config);
             ms.set_auto_fetch_plugins(self.plugin_auto_fetch);
+            if let Some(target) = self.pending_metaserver_startup_target.take() {
+                ms.set_startup_target(Some(target));
+            }
             self.metaserver = Some(ms);
         }
         let available = self.metaserver_available();
         if let State::Net(NetState::Player(p) | NetState::Protocol(_, p)) = &mut self.state {
             p.metaserver = available;
         }
+    }
+
+    pub fn set_metaserver_startup_target(&mut self, target: Option<MetaserverStartupTarget>) {
+        if let Some(ms) = &mut self.metaserver {
+            ms.set_startup_target(target);
+            self.pending_metaserver_startup_target = None;
+        } else {
+            self.pending_metaserver_startup_target = target;
+        }
+    }
+
+    pub fn metaserver_startup_target(&self) -> Option<&MetaserverStartupTarget> {
+        self.metaserver
+            .as_ref()
+            .and_then(MetaserverSession::startup_target)
+            .or(self.pending_metaserver_startup_target.as_ref())
+    }
+
+    pub fn metaserver_config(&self) -> Option<&MetaserverConfig> {
+        self.metaserver.as_ref().map(MetaserverSession::config)
     }
 
     pub fn enable_metaserver(&mut self, config: MetaserverConfig) {
@@ -476,6 +503,7 @@ impl Session {
     }
 
     fn keep_net_player(&mut self, p: &NetPlayer) {
+        self.set_metaserver_startup_target(None);
         let settings = self.net_settings_mut();
         settings.set_name(&p.name);
         settings.set_team(&p.team);
@@ -823,7 +851,10 @@ impl Session {
                 let player = p.clone();
                 self.state = State::Net(NetState::Player(player));
             }
-            (NetState::Player(_), Action::Cancel) => self.state = State::MainMenu,
+            (NetState::Player(_), Action::Cancel) => {
+                self.set_metaserver_startup_target(None);
+                self.state = State::MainMenu;
+            }
             (NetState::Player(p), Action::Ok) if tfl => {
                 let p = p.clone();
                 self.keep_net_player(&p);
@@ -832,7 +863,10 @@ impl Session {
                 let p = p.clone();
                 self.keep_net_player(&p);
             }
-            (NetState::Protocol(..), Action::Cancel) => self.state = State::MainMenu,
+            (NetState::Protocol(..), Action::Cancel) => {
+                self.set_metaserver_startup_target(None);
+                self.state = State::MainMenu;
+            }
             (state, action) => {
                 tracing::debug!(?action, screen = name(state), "session: ignored");
             }

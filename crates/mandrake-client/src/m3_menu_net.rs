@@ -88,6 +88,8 @@ pub struct M3MenuNet {
     active_proxy_dials: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     cli_metaserver_host: Option<String>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    metaserver_startup_requested: bool,
     #[cfg(target_arch = "wasm32")]
     bridge_base: Option<String>,
     host_port: u16,
@@ -133,6 +135,7 @@ impl M3MenuNet {
             #[cfg(not(target_arch = "wasm32"))]
             active_proxy_dials: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             cli_metaserver_host,
+            metaserver_startup_requested: false,
             #[cfg(target_arch = "wasm32")]
             bridge_base: None,
             host_port: mandrake_session::net::DEFAULT_PORT,
@@ -157,6 +160,10 @@ impl M3MenuNet {
 
     pub fn host_port(&self) -> u16 {
         self.host_port
+    }
+
+    pub fn set_metaserver_startup_requested(&mut self, requested: bool) {
+        self.metaserver_startup_requested = requested;
     }
 
     pub fn foundation_checksum(&self) -> u32 {
@@ -276,10 +283,14 @@ impl M3MenuNet {
                 foundation_checksum: self.foundation_checksum,
                 allow_downloads: false,
                 #[cfg(target_arch = "wasm32")]
-                server: m3_web_direct_server(
-                    self.cli_metaserver_host.as_deref(),
-                    &crate::web::site_address(),
-                ),
+                server: if self.metaserver_startup_requested {
+                    None
+                } else {
+                    m3_web_direct_server(
+                        self.cli_metaserver_host.as_deref(),
+                        &crate::web::site_address(),
+                    )
+                },
                 #[cfg(not(target_arch = "wasm32"))]
                 server: None,
             })));

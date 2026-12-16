@@ -184,6 +184,7 @@ pub(super) struct Menus {
     pub(super) metaserver_settings: mandrake_session::MetaserverSettings,
     pub(super) disk_metaserver_host_override: Option<String>,
     pub(super) cli_metaserver_host: Option<String>,
+    pub(super) pending_metaserver_startup: Option<Option<mandrake_session::MetaserverAction>>,
     pub(super) game_dir: std::path::PathBuf,
 }
 
@@ -200,6 +201,22 @@ impl Menus {
         args: &Args,
         audio: Option<AudioLink>,
         tfl_tags: Option<std::sync::Arc<mandrake_tag::TagArchive>>,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_net_profile(
+            game_dir,
+            args,
+            audio,
+            tfl_tags,
+            crate::settings::user_net_profile_path(),
+        )
+    }
+
+    pub(super) fn new_with_net_profile(
+        game_dir: &std::path::Path,
+        args: &Args,
+        audio: Option<AudioLink>,
+        tfl_tags: Option<std::sync::Arc<mandrake_tag::TagArchive>>,
+        net_profile_path: Option<std::path::PathBuf>,
     ) -> anyhow::Result<Self> {
         let base_archive = match tfl_tags {
             Some(tags) => tags,
@@ -271,12 +288,17 @@ impl Menus {
         }
         tfl_menu::list_saves(&mut session, tfl_live::save::saves_dir().as_deref());
         let pending = tfl_menu::take_launch(&mut session, progress.as_ref());
-        let net_profile_path = crate::settings::user_net_profile_path();
-        let saved_metaserver =
-            crate::settings::load_user_tfl_metaserver_settings().unwrap_or_else(|err| {
-                tracing::warn!("settings: TFL metaserver settings were not loaded: {err}");
-                mandrake_session::MetaserverSettings::default()
-            });
+        let saved_metaserver = match net_profile_path.as_deref() {
+            Some(p) if crate::settings::user_net_profile_path().as_deref() == Some(p) => {
+                crate::settings::load_user_tfl_metaserver_settings()
+            }
+            Some(p) => crate::settings::load_tfl_metaserver_settings(p),
+            None => Ok(mandrake_session::MetaserverSettings::default()),
+        }
+        .unwrap_or_else(|err| {
+            tracing::warn!("settings: TFL metaserver settings were not loaded: {err}");
+            mandrake_session::MetaserverSettings::default()
+        });
         let disk_metaserver_host_override = saved_metaserver.host_override.clone();
         let cli_metaserver_host = normalize_cli_host_override(args.metaserver_host.as_deref());
         let ms_config = super::metaserver::discover_tfl_metaserver_config_in_dir(
@@ -292,10 +314,14 @@ impl Menus {
         );
         session.enable_metaserver(ms_config);
         let metaserver_settings = session.metaserver_settings().cloned().unwrap_or_default();
-        let net_settings = crate::settings::load_user_tfl_net_settings().unwrap_or_else(|err| {
-            tracing::warn!("settings: TFL net profile was not loaded: {err}");
-            crate::settings::net_defaults()
-        });
+        let net_settings = match net_profile_path.as_deref() {
+            Some(p) if crate::settings::user_net_profile_path().as_deref() == Some(p) => {
+                crate::settings::load_user_tfl_net_settings().ok()
+            }
+            Some(p) => crate::settings::load_tfl_net_settings(p).ok(),
+            None => None,
+        }
+        .unwrap_or_else(crate::settings::net_defaults);
         let initial_game_name = crate::metaserver::default_metaserver_game_name(&net_settings);
         let mut dialogs = TflDialogs::with_shared_archive(std::sync::Arc::clone(&archive));
         dialogs.set_metaserver_room_art(room_art);
@@ -310,15 +336,51 @@ impl Menus {
         let mut net = crate::tfl_net::menu::TflMenuNet::new_with_options(
             std::sync::Arc::clone(&archive),
             true,
-            net_profile_path,
+            net_profile_path.clone(),
             Some(game_dir.to_path_buf()),
             wire_mode,
             cli_metaserver_host.clone(),
         );
-        net.set_host_defaults(net_settings.port, initial_game_name);
+        net.set_host_defaults(net_settings.port, initial_game_name.clone());
+        net.set_metaserver_startup_requested(args.metaserver_startup_requested());
         if !std::sync::Arc::ptr_eq(&archive, &base_archive) {
             net.set_base_archive(base_archive);
         }
+        let shared_m2 = if args.metaserver_startup_requested()
+            && metaserver_settings.login.0.is_empty()
+            && !args.metaserver_guest
+        {
+            let m2_dir =
+                Some(mandrake_common::data_dirs::myth2_dir()).filter(|d| d.join("tags").is_dir());
+            let persist =
+                crate::conf::persist_imported_profile(args.conf.as_deref(), args.is_headless());
+            let loaded = match net_profile_path.as_deref() {
+                Some(p) if crate::settings::user_net_profile_path().as_deref() == Some(p) => {
+                    crate::settings::load_user_metaserver_settings_with_persist(
+                        m2_dir.as_deref(),
+                        persist,
+                    )
+                    .ok()
+                }
+                Some(p) => crate::settings::load_metaserver_settings(p).ok(),
+                None => None,
+            };
+            loaded.map(|ms| {
+                let host =
+                    crate::metaserver::resolve_shared_m2_metaserver_host(&ms, m2_dir.as_deref());
+                (ms, host)
+            })
+        } else {
+            None
+        };
+        let pending_metaserver_startup = Self::prepare_metaserver_startup(
+            args,
+            &mut session,
+            &metaserver_settings,
+            initial_game_name,
+            net_settings.port,
+            shared_m2.as_ref().map(|(ms, h)| (ms, h.as_str())),
+        );
         Ok(Self {
             session,
             progress,
@@ -349,8 +411,38 @@ impl Menus {
             metaserver_settings,
             disk_metaserver_host_override,
             cli_metaserver_host,
+            pending_metaserver_startup,
             game_dir: game_dir.to_path_buf(),
         })
+    }
+
+    pub(super) fn prepare_metaserver_startup(
+        args: &Args,
+        session: &mut mandrake_session::Session,
+        metaserver_settings: &mandrake_session::MetaserverSettings,
+        default_game_name: mandrake_session::Text,
+        default_port: u16,
+        shared_m2_ms: Option<(&mandrake_session::MetaserverSettings, &str)>,
+    ) -> Option<Option<mandrake_session::MetaserverAction>> {
+        if !args.metaserver_startup_requested() {
+            return None;
+        }
+        let target = crate::metaserver::build_metaserver_startup_target(
+            args,
+            default_game_name,
+            default_port,
+        );
+        session.set_metaserver_startup_target(target);
+        let active_host = session
+            .metaserver_config()
+            .map(|c| c.active_endpoint().0)
+            .unwrap_or_default();
+        Some(crate::metaserver::resolve_startup_connect_action(
+            args,
+            metaserver_settings,
+            &active_host,
+            shared_m2_ms,
+        ))
     }
 
     pub(super) fn ensure_waker(&mut self, waker: mandrake_net::transport::Waker) {
@@ -570,6 +662,13 @@ impl Menus {
             return self.movie_frame(*movie);
         }
         self.net.step(&mut self.session);
+        if let Some(connect_action) = self.pending_metaserver_startup.take() {
+            self.session.act(mandrake_session::Action::Multiplayer);
+            if let Some(action) = connect_action {
+                self.session.metaserver_action(action);
+            }
+            self.drain_metaserver_requests();
+        }
         if let Some(launch) = self.pump(None) {
             self.drain_metaserver_requests();
             return Some(launch);
@@ -2948,6 +3047,130 @@ mod startup_tests {
             described_after_stock.as_slice(),
             [NetEvent::GameDescribed(g)] if g.map_name.is_none()
         ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tfl_menus_metaserver_startup_arms_target_and_uses_shared_m2_fallback() {
+        use mandrake_session::metaserver::{MetaserverStartupAction, MetaserverStartupTarget};
+        use mandrake_session::{MetaserverScreen, MetaserverSettings, NetScreen, Screen, Text};
+        use mandrake_tag::tfl::gor::{GorHeader, GorTagHeader};
+
+        fn minimal_gor(name: &str, checksum: u32) -> Vec<u8> {
+            let mut out = vec![0u8; GorHeader::DATA_START as usize];
+            let mut entry = [0u8; GorTagHeader::SIZE];
+            entry[0..3].copy_from_slice(b"tag");
+            entry[0x20..0x24].copy_from_slice(b"text");
+            entry[0x24..0x28].copy_from_slice(b"t001");
+            entry[0x2a..0x2c].copy_from_slice(&1u16.to_be_bytes());
+            entry[0x30..0x34].copy_from_slice(&(out.len() as u32).to_be_bytes());
+            entry[0x34..0x38].copy_from_slice(&2u32.to_be_bytes());
+            entry[0x3c..0x40].copy_from_slice(&GorTagHeader::SIGNATURE.0);
+            out.extend_from_slice(b"hi");
+            let dir_off = out.len() as u32;
+            out[2..4].copy_from_slice(&1u16.to_be_bytes());
+            let nb = name.as_bytes();
+            out[4..4 + nb.len().min(31)].copy_from_slice(&nb[..nb.len().min(31)]);
+            out[0x24..0x28].copy_from_slice(&checksum.to_be_bytes());
+            out[0x28..0x2c].copy_from_slice(&dir_off.to_be_bytes());
+            out[0x2c..0x2e].copy_from_slice(&1u16.to_be_bytes());
+            out[0x2e..0x30].copy_from_slice(&(GorTagHeader::SIZE as u16).to_be_bytes());
+            out.extend_from_slice(&entry);
+            out
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mandrake_tfl_ms_startup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let tags_dir = tmp.join("tags");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        for (file, csum) in [
+            ("ARTSOUND.GOR", 0x1111_0000),
+            ("TAGS.GOR", 0x0000_2222),
+            ("PRIVATE.GOR", 0x22cb_50e1),
+        ] {
+            std::fs::write(tags_dir.join(file), minimal_gor(file, csum)).unwrap();
+        }
+
+        let profile_path = tmp.join("net_profile.toml");
+        let empty_args = Args::parse_from([
+            "mandrake",
+            "--game",
+            "tfl",
+            "--tfl-data",
+            &tmp.to_string_lossy(),
+            "--metaserver-room",
+            "2",
+            "--metaserver-join-host",
+            "88",
+        ]);
+        let mut unauth_menus =
+            Menus::new_with_net_profile(&tmp, &empty_args, None, None, Some(profile_path.clone()))
+                .expect("open TFL menus without saved credentials");
+        assert_eq!(
+            unauth_menus.session.metaserver_startup_target(),
+            Some(&MetaserverStartupTarget {
+                room_id: Some(2),
+                action: MetaserverStartupAction::JoinGame {
+                    host_user_id: Some(88),
+                    game_name: None,
+                },
+            })
+        );
+        let _ = unauth_menus.frame();
+        assert!(matches!(
+            unauth_menus.session.screen(),
+            Screen::Net(NetScreen::Player(_))
+        ));
+        assert!(unauth_menus.session.metaserver_screen().is_none());
+        assert!(!profile_path.exists());
+
+        let mut shared_m2 = MetaserverSettings {
+            login: Text(b"Balin".to_vec()),
+            save_password: true,
+            host_override: Some("127.0.0.1:1".to_owned()),
+            ..MetaserverSettings::default()
+        };
+        shared_m2.set_password_plaintext(b"secretpw");
+        crate::settings::save_metaserver_settings(&profile_path, &shared_m2).unwrap();
+        let before_disk = std::fs::read_to_string(&profile_path).unwrap();
+
+        let fallback_args = Args::parse_from([
+            "mandrake",
+            "--game",
+            "tfl",
+            "--tfl-data",
+            &tmp.to_string_lossy(),
+            "--metaserver-host",
+            "127.0.0.1:1",
+            "--metaserver-room",
+            "3",
+            "--metaserver-host-game",
+        ]);
+        let mut auto_menus = Menus::new_with_net_profile(
+            &tmp,
+            &fallback_args,
+            None,
+            None,
+            Some(profile_path.clone()),
+        )
+        .expect("open TFL menus with shared Myth II metaserver profile");
+        let _ = auto_menus.frame();
+        assert!(matches!(
+            auto_menus.session.metaserver_screen(),
+            Some(MetaserverScreen::Connecting(_) | MetaserverScreen::Error(_, _))
+        ));
+        let after_disk = std::fs::read_to_string(&profile_path).unwrap();
+        assert_eq!(
+            before_disk, after_disk,
+            "transient shared-credential auto-connect must not modify net_profile.toml"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -85,6 +85,8 @@ pub(crate) struct TflMenuNet {
     active_proxy_dials: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     cli_metaserver_host: Option<String>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    metaserver_startup_requested: bool,
     #[cfg(target_arch = "wasm32")]
     bridge_base: Option<String>,
     waker: Option<mandrake_net::transport::Waker>,
@@ -146,6 +148,7 @@ impl TflMenuNet {
             #[cfg(not(target_arch = "wasm32"))]
             active_proxy_dials: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             cli_metaserver_host,
+            metaserver_startup_requested: false,
             #[cfg(target_arch = "wasm32")]
             bridge_base: None,
             waker: None,
@@ -192,6 +195,10 @@ impl TflMenuNet {
     pub(crate) fn set_host_defaults(&mut self, port: u16, game_name: mandrake_session::Text) {
         self.host_port = port;
         self.host_game_name = game_name;
+    }
+
+    pub(crate) fn set_metaserver_startup_requested(&mut self, requested: bool) {
+        self.metaserver_startup_requested = requested;
     }
 
     pub(crate) fn active_archive(&self) -> &std::sync::Arc<mandrake_tag::TagArchive> {
@@ -309,10 +316,14 @@ impl TflMenuNet {
                 foundation_checksum: 0,
                 allow_downloads: false,
                 #[cfg(target_arch = "wasm32")]
-                server: tfl_web_direct_server(
-                    self.cli_metaserver_host.as_deref(),
-                    &crate::web::site_address(),
-                ),
+                server: if self.metaserver_startup_requested {
+                    None
+                } else {
+                    tfl_web_direct_server(
+                        self.cli_metaserver_host.as_deref(),
+                        &crate::web::site_address(),
+                    )
+                },
                 #[cfg(not(target_arch = "wasm32"))]
                 server: None,
             })));

@@ -15,8 +15,9 @@ use mandrake_session::metaserver::{
     BUDDY_ORDER_REFRESH_INTERVAL_MS, ConnectStage, DEFAULT_METASERVER_PLUGIN, ErrorReturn,
     GAME_FLAG_CLOSED, GAME_FLAG_IN_PROGRESS, GameIncompatibility, MetaserverAction,
     MetaserverConfig, MetaserverEvent, MetaserverPlugin, MetaserverRequest, MetaserverScreen,
-    MetaserverSessionEvent, MetaserverSettings, PLAYER_FLAG_ADMIN, PLAYER_FLAG_GUEST,
-    PLAYER_FLAG_SPECIAL_RANK, ROOM_TYPE_RANKED, RoomChatKind, RoomTab, SPECIAL_MAX_RANK,
+    MetaserverSessionEvent, MetaserverSettings, MetaserverStartupAction, MetaserverStartupTarget,
+    PLAYER_FLAG_ADMIN, PLAYER_FLAG_GUEST, PLAYER_FLAG_SPECIAL_RANK, ROOM_FLAG_LOCKED,
+    ROOM_TYPE_RANKED, RoomChatKind, RoomTab, SPECIAL_MAX_RANK, STARTUP_JOIN_WAIT_MS,
 };
 use mandrake_session::net::{
     BackLog, CODE_START, HOST_ID, Lobby, NetEvent, NetRequest, NetScreen, NetSettings, Networking,
@@ -2035,4 +2036,502 @@ fn apply_game_list_matches_31_byte_wire_name_and_prefers_creating_player_id() {
             player_ids: vec![101],
         })
     );
+}
+
+#[test]
+fn startup_target_enter_room_selects_requested_room_and_connect_transient_preserves_settings() {
+    let mut session = new_myth2_session(0xabcd, Vec::new());
+    let mut cfg = sample_config();
+    cfg.settings.login = Text(b"Alric".to_vec());
+    cfg.settings.save_password = true;
+    cfg.settings.set_password_plaintext(b"saved-secret");
+    cfg.settings.last_room = Some(1);
+    let original_settings = cfg.settings.clone();
+    session.set_metaserver_config(cfg);
+    session.set_metaserver_startup_target(Some(MetaserverStartupTarget {
+        room_id: Some(2),
+        action: MetaserverStartupAction::EnterRoomOnly,
+    }));
+
+    session.act(Action::Multiplayer);
+    session.metaserver_action(MetaserverAction::ConnectTransient {
+        login: Text::default(),
+        password: Text::default(),
+        guest: true,
+        update_appearance: false,
+    });
+
+    let login_reqs = session.drain_metaserver_requests();
+    assert!(
+        !login_reqs
+            .iter()
+            .any(|r| matches!(r, MetaserverRequest::SaveSettings(_))),
+        "ConnectTransient must not emit SaveSettings: {login_reqs:?}"
+    );
+    assert!(
+        login_reqs
+            .iter()
+            .any(|r| matches!(r, MetaserverRequest::ConnectLogin { config, .. } if config.guest))
+    );
+    assert_eq!(session.metaserver_settings(), Some(&original_settings));
+
+    session.metaserver_wire_event(MetaserverEvent::LoggedIn {
+        user_id: 500,
+        order_id: 0,
+    });
+    session.metaserver_wire_event(MetaserverEvent::RoomList(sample_rooms()));
+    let room_reqs = session.drain_metaserver_requests();
+    assert!(
+        room_reqs
+            .iter()
+            .any(|r| matches!(r, MetaserverRequest::ConnectRoom(t) if t.room_id == 2)),
+        "startup room_id must win over last_room: {room_reqs:?}"
+    );
+
+    session.metaserver_wire_event(MetaserverEvent::RoomEntered {
+        room_id: 2,
+        user_id: 500,
+        max_players_per_room: 50,
+    });
+    let entered_reqs = session.drain_metaserver_requests();
+    assert!(
+        !entered_reqs
+            .iter()
+            .any(|r| matches!(r, MetaserverRequest::SaveSettings(_))),
+        "startup room entry via ConnectTransient must not overwrite saved last_room"
+    );
+    assert_eq!(session.metaserver_settings(), Some(&original_settings));
+    assert!(session.metaserver_startup_target().is_none());
+    assert!(matches!(
+        session.metaserver_screen(),
+        Some(MetaserverScreen::Room(r)) if r.active_room_id == Some(2) && r.is_guest
+    ));
+}
+
+#[test]
+fn startup_target_missing_locked_or_full_room_falls_back_to_working_room_with_notice() {
+    let run_case = |target_room: i16, rooms: Vec<RoomInfo>, simulate_server_room_full: bool| {
+        let mut session = new_myth2_session(0xabcd, Vec::new());
+        session.set_metaserver_startup_target(Some(MetaserverStartupTarget {
+            room_id: Some(target_room),
+            action: MetaserverStartupAction::HostGame {
+                name: Text(b"Should Not Host In Fallback".to_vec()),
+                password: Text::default(),
+                port: 3453,
+                autohost: false,
+            },
+        }));
+        session.act(Action::Multiplayer);
+        session.metaserver_action(MetaserverAction::ConnectTransient {
+            login: Text::default(),
+            password: Text::default(),
+            guest: true,
+            update_appearance: false,
+        });
+        let _ = session.drain_metaserver_requests();
+        session.metaserver_wire_event(MetaserverEvent::LoggedIn {
+            user_id: 501,
+            order_id: 0,
+        });
+        session.metaserver_wire_event(MetaserverEvent::RoomList(rooms));
+        if simulate_server_room_full {
+            let initial_reqs = session.drain_metaserver_requests();
+            assert!(initial_reqs.iter().any(
+                |r| matches!(r, MetaserverRequest::ConnectRoom(t) if t.room_id == target_room)
+            ));
+            session.metaserver_wire_event(MetaserverEvent::ServerMessage {
+                code: message_code::ROOM_FULL,
+                text: Vec::new(),
+            });
+        }
+        let fallback_reqs = session.drain_metaserver_requests();
+        assert!(
+            fallback_reqs
+                .iter()
+                .any(|r| matches!(r, MetaserverRequest::ConnectRoom(t) if t.room_id == 1)),
+            "expected fallback ConnectRoom(1), got {fallback_reqs:?}"
+        );
+        session.metaserver_wire_event(MetaserverEvent::RoomEntered {
+            room_id: 1,
+            user_id: 501,
+            max_players_per_room: 50,
+        });
+        assert!(
+            session.take_requests().is_empty(),
+            "must not auto-host in fallback room when target room failed"
+        );
+        assert!(session.metaserver_startup_target().is_none());
+        let Some(MetaserverScreen::Error(Some(room), err)) = session.metaserver_screen() else {
+            panic!(
+                "expected room-level error over fallback room, got {:?}",
+                session.metaserver_screen()
+            );
+        };
+        assert_eq!(room.active_room_id, Some(1));
+        assert_eq!(err.return_to, ErrorReturn::Room);
+        let msg = err.message.to_plain_utf8();
+        session.metaserver_action(MetaserverAction::DismissError);
+        assert!(matches!(
+            session.metaserver_screen(),
+            Some(MetaserverScreen::Room(r)) if r.active_room_id == Some(1)
+        ));
+        msg
+    };
+
+    let missing_msg = run_case(99, sample_rooms(), false);
+    assert!(missing_msg.contains("99") && missing_msg.contains("unavailable"));
+
+    let mut locked_rooms = sample_rooms();
+    locked_rooms[1].room_flags |= ROOM_FLAG_LOCKED;
+    let locked_msg = run_case(2, locked_rooms, false);
+    assert!(locked_msg.contains("2") && locked_msg.contains("locked"));
+
+    let full_msg = run_case(2, sample_rooms(), true);
+    assert!(full_msg.contains("2") && full_msg.contains("full"));
+}
+
+#[test]
+fn startup_target_survives_bad_auth_retry_and_clears_on_cancel() {
+    let foundation = 0xabcd;
+    let mut session = new_myth2_session(foundation, Vec::new());
+    let target = MetaserverStartupTarget {
+        room_id: Some(2),
+        action: MetaserverStartupAction::JoinGame {
+            host_user_id: Some(777),
+            game_name: Some(Text(b"Target Match".to_vec())),
+        },
+    };
+    session.set_metaserver_startup_target(Some(target.clone()));
+
+    session.act(Action::Multiplayer);
+    session.metaserver_action(MetaserverAction::ConnectTransient {
+        login: Text(b"alric".to_vec()),
+        password: Text(b"wrong".to_vec()),
+        guest: false,
+        update_appearance: false,
+    });
+    let _ = session.drain_metaserver_requests();
+
+    session.metaserver_wire_event(MetaserverEvent::ServerMessage {
+        code: message_code::BAD_AUTH,
+        text: Vec::new(),
+    });
+    let _ = session.drain_metaserver_requests();
+    assert_eq!(session.metaserver_startup_target(), Some(&target));
+
+    session.metaserver_action(MetaserverAction::DismissError);
+    assert!(matches!(
+        session.screen(),
+        Screen::Net(NetScreen::Player(_))
+    ));
+    assert_eq!(session.metaserver_startup_target(), Some(&target));
+
+    session.metaserver_action(MetaserverAction::Connect {
+        login: Text(b"alric".to_vec()),
+        password: Text(b"correct".to_vec()),
+        guest: false,
+        save_password: true,
+        update_appearance: true,
+    });
+    let _ = session.drain_metaserver_requests();
+    session.metaserver_wire_event(MetaserverEvent::LoggedIn {
+        user_id: 101,
+        order_id: 0,
+    });
+    session.metaserver_wire_event(MetaserverEvent::RoomList(sample_rooms()));
+    let room_reqs = session.drain_metaserver_requests();
+    assert!(
+        room_reqs
+            .iter()
+            .any(|r| matches!(r, MetaserverRequest::ConnectRoom(t) if t.room_id == 2))
+    );
+    session.metaserver_wire_event(MetaserverEvent::RoomEntered {
+        room_id: 2,
+        user_id: 101,
+        max_players_per_room: 50,
+    });
+    let _ = session.drain_metaserver_requests();
+
+    let mut desc = host_description(
+        &Text(b"Renamed By Host".to_vec()),
+        &Text::default(),
+        foundation,
+    );
+    desc.parameters.field_28 = 2;
+    let mut entry = make_game_entry(88, [198, 51, 100, 9], 3453, 2, &desc, verb::ADD as u8);
+    entry.aux.creating_player_id = 777;
+    session.metaserver_wire_event(MetaserverEvent::GameList(vec![entry]));
+
+    assert!(session.metaserver_startup_target().is_none());
+    assert!(matches!(
+        session.screen(),
+        Screen::Net(NetScreen::Joining(j))
+            if j.direct && j.address == Text(b"198.51.100.9:3453".to_vec())
+    ));
+
+    let mut cancel_session = new_myth2_session(foundation, Vec::new());
+    cancel_session.set_metaserver_startup_target(Some(target));
+    cancel_session.act(Action::Multiplayer);
+    cancel_session.metaserver_action(MetaserverAction::ConnectTransient {
+        login: Text::default(),
+        password: Text::default(),
+        guest: true,
+        update_appearance: false,
+    });
+    cancel_session.metaserver_action(MetaserverAction::Cancel);
+    assert!(cancel_session.metaserver_startup_target().is_none());
+    assert!(matches!(cancel_session.screen(), Screen::MainMenu(_)));
+}
+
+#[test]
+fn startup_target_host_game_launches_host_on_room_entered() {
+    let mut session = new_myth2_session(0xabcd, Vec::new());
+    session.set_metaserver_startup_target(Some(MetaserverStartupTarget {
+        room_id: Some(2),
+        action: MetaserverStartupAction::HostGame {
+            name: Text(b"Direct Bagrada Host".to_vec()),
+            password: Text(b"secret".to_vec()),
+            port: 3455,
+            autohost: false,
+        },
+    }));
+
+    session.act(Action::Multiplayer);
+    session.metaserver_action(MetaserverAction::ConnectTransient {
+        login: Text::default(),
+        password: Text::default(),
+        guest: true,
+        update_appearance: false,
+    });
+    let _ = session.drain_metaserver_requests();
+    session.metaserver_wire_event(MetaserverEvent::LoggedIn {
+        user_id: 202,
+        order_id: 0,
+    });
+    session.metaserver_wire_event(MetaserverEvent::RoomList(sample_rooms()));
+    let _ = session.drain_metaserver_requests();
+    session.metaserver_wire_event(MetaserverEvent::RoomEntered {
+        room_id: 2,
+        user_id: 202,
+        max_players_per_room: 50,
+    });
+
+    assert!(session.metaserver_startup_target().is_none());
+    assert!(session.active_game_is_metaserver());
+    let ms_reqs = session.drain_metaserver_requests();
+    assert!(
+        ms_reqs.contains(&MetaserverRequest::ConfigureGameTransport {
+            on_metaserver: true,
+            use_greeting: false,
+            autohost: false,
+        })
+    );
+    let net_reqs = session.take_requests();
+    assert!(net_reqs.iter().any(|r| matches!(
+        r,
+        Request::Net(NetRequest::Host { port: 3455, password, description, .. })
+            if password.0 == b"secret"
+                && description.parameters.field_28 == 2
+                && description.game_name.starts_with(b"Direct Bagrada Host")
+    )));
+}
+
+#[test]
+fn startup_target_join_name_fallback_password_prompt_and_timeout() {
+    let foundation = 0xabcd;
+
+    let mut fallback_session = new_myth2_session(foundation, Vec::new());
+    fallback_session.set_metaserver_startup_target(Some(MetaserverStartupTarget {
+        room_id: Some(1),
+        action: MetaserverStartupAction::JoinGame {
+            host_user_id: Some(777),
+            game_name: Some(Text(b"Bagrada FFA".to_vec())),
+        },
+    }));
+    login_to_room(&mut fallback_session, 101, 0, 1, 5);
+
+    let stranger_desc =
+        host_description(&Text(b"Bagrada FFA".to_vec()), &Text::default(), foundation);
+    let mut stranger_entry = make_game_entry(
+        10,
+        [198, 51, 100, 10],
+        3453,
+        1,
+        &stranger_desc,
+        verb::ADD as u8,
+    );
+    stranger_entry.aux.creating_player_id = 888;
+    fallback_session.metaserver_wire_event(MetaserverEvent::GameList(vec![stranger_entry]));
+    assert!(
+        fallback_session.metaserver_startup_target().is_some(),
+        "must not fall back by name to a known different host user_id"
+    );
+
+    let legacy_desc =
+        host_description(&Text(b"bagrada ffa".to_vec()), &Text::default(), foundation);
+    let mut legacy_entry = make_game_entry(
+        11,
+        [198, 51, 100, 11],
+        3454,
+        1,
+        &legacy_desc,
+        verb::ADD as u8,
+    );
+    legacy_entry.aux.creating_player_id = 0;
+    fallback_session.metaserver_wire_event(MetaserverEvent::GameList(vec![legacy_entry]));
+    assert!(fallback_session.metaserver_startup_target().is_none());
+    assert!(matches!(
+        fallback_session.screen(),
+        Screen::Net(NetScreen::Joining(j))
+            if j.direct && j.address == Text(b"198.51.100.11:3454".to_vec())
+    ));
+
+    let mut pw_session = new_myth2_session(foundation, Vec::new());
+    pw_session.set_metaserver_startup_target(Some(MetaserverStartupTarget {
+        room_id: Some(1),
+        action: MetaserverStartupAction::JoinGame {
+            host_user_id: None,
+            game_name: Some(Text(b"Private Scrim".to_vec())),
+        },
+    }));
+    login_to_room(&mut pw_session, 101, 0, 1, 5);
+    let mut pw_desc = host_description(
+        &Text(b"Private Scrim".to_vec()),
+        &Text(b"hunter2".to_vec()),
+        foundation,
+    );
+    pw_desc.flags |= FLAG_PASSWORD;
+    let pw_entry = make_game_entry(20, [198, 51, 100, 20], 3453, 1, &pw_desc, verb::ADD as u8);
+    pw_session.metaserver_wire_event(MetaserverEvent::GameList(vec![pw_entry]));
+    assert!(matches!(
+        pw_session.metaserver_screen(),
+        Some(MetaserverScreen::PasswordPrompt(_, prompt)) if prompt.game_id == 20
+    ));
+
+    let mut timeout_session = new_myth2_session(foundation, Vec::new());
+    timeout_session.set_metaserver_startup_target(Some(MetaserverStartupTarget {
+        room_id: Some(1),
+        action: MetaserverStartupAction::JoinGame {
+            host_user_id: Some(999),
+            game_name: Some(Text(b"Gone Match".to_vec())),
+        },
+    }));
+    login_to_room(&mut timeout_session, 101, 0, 1, 5);
+    timeout_session.metaserver_action(MetaserverAction::Tick { now_ms: 500 });
+    timeout_session.metaserver_wire_event(MetaserverEvent::GameList(Vec::new()));
+    timeout_session.metaserver_action(MetaserverAction::Tick {
+        now_ms: 500 + STARTUP_JOIN_WAIT_MS - 1,
+    });
+    assert!(timeout_session.metaserver_startup_target().is_some());
+    timeout_session.metaserver_action(MetaserverAction::Tick {
+        now_ms: 500 + STARTUP_JOIN_WAIT_MS,
+    });
+    assert!(timeout_session.metaserver_startup_target().is_none());
+    assert!(matches!(
+        timeout_session.metaserver_screen(),
+        Some(MetaserverScreen::Error(Some(_), err))
+            if err.return_to == ErrorReturn::Room
+                && err.message == Text(b"The requested game is no longer listed in this room.".to_vec())
+    ));
+}
+
+#[test]
+fn startup_target_join_supports_myth2_plugin_fetch_and_tfl_external_gor() {
+    let foundation = 0xabcd;
+    let mut m2_session = new_myth2_session(foundation, Vec::new());
+    m2_session.set_plugin_auto_fetch(true);
+    m2_session.set_metaserver_startup_target(Some(MetaserverStartupTarget {
+        room_id: Some(1),
+        action: MetaserverStartupAction::JoinGame {
+            host_user_id: Some(333),
+            game_name: None,
+        },
+    }));
+    login_to_room(&mut m2_session, 101, 0, 1, 5);
+    let mut mod_desc = host_description(
+        &Text(b"Modded Match".to_vec()),
+        &Text::default(),
+        foundation,
+    );
+    mod_desc.plugins.0.push(Plugin {
+        checksum: 0x5566_7788,
+        name: b"Desert Mod".to_vec(),
+        url: Vec::new(),
+    });
+    mod_desc.parameters.plugin_count = mod_desc.plugins.0.len() as u16;
+    let mut mod_entry =
+        make_game_entry(31, [198, 51, 100, 31], 3453, 1, &mod_desc, verb::ADD as u8);
+    mod_entry.aux.creating_player_id = 333;
+    m2_session.metaserver_wire_event(MetaserverEvent::GameList(vec![mod_entry]));
+    let reqs = m2_session.take_requests();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::ResolveMissingPlugins {
+            source: mandrake_session::PluginFetchSource::MetaserverRoom { game_id: 31 },
+            explicit: true,
+            ..
+        }
+    )));
+
+    let tfl_base = [0x1111_2222, 0x3333_4444];
+    let gor_checksum = 0x9999_aaaa;
+    let mut tfl_session = Session::new(Catalog::default(), Progress::default());
+    tfl_session.set_tfl(tfl_base);
+    tfl_session.set_tfl_external_plugins(vec![mandrake_session::net::TflExternalPlugin {
+        name: "FallenMod".to_owned(),
+        path: std::path::PathBuf::from("tags/plugins/FallenMod.gor"),
+        checksum: gor_checksum,
+        tag_count: 1,
+    }]);
+    let mut settings = NetSettings::default();
+    settings.set_name(&Text(b"Balin".to_vec()));
+    settings.set_team(&Text(b"Nine".to_vec()));
+    tfl_session.game_event(GameEvent::Net(NetEvent::Available(Box::new(Networking {
+        settings,
+        plugins: Vec::new(),
+        foundation_checksum: 0,
+        allow_downloads: false,
+        server: None,
+    }))));
+    tfl_session.set_metaserver_config(sample_config());
+    tfl_session.set_metaserver_startup_target(Some(MetaserverStartupTarget {
+        room_id: Some(1),
+        action: MetaserverStartupAction::JoinGame {
+            host_user_id: Some(444),
+            game_name: None,
+        },
+    }));
+    let _ = tfl_session.take_requests();
+    let _ = tfl_session.drain_metaserver_requests();
+    login_to_room(&mut tfl_session, 102, 0, 1, 3);
+    let tfl_desc = mandrake_session::net::tfl_host_description(
+        &Text(b"TFL Mod Game".to_vec()),
+        &Text::default(),
+        [tfl_base[0], gor_checksum],
+    );
+    let tfl_blob = MetaserverGameBlob::from_game_description_for_kind(
+        &tfl_desc,
+        1,
+        mandrake_net::game_kind::GameKind::Tfl,
+    );
+    let tfl_raw = tfl_blob.to_bytes();
+    let tfl_entry = GameListEntry {
+        aux: GameAuxData {
+            game_id: 41,
+            creating_player_id: 444,
+            host_ip: u32::from_be_bytes([198, 51, 100, 41]),
+            port: 3453,
+            verb: verb::ADD as u8,
+            seconds_remaining: 600,
+            game_data_length: tfl_raw.len() as u16,
+            ..GameAuxData::default()
+        },
+        raw_data: tfl_raw,
+    };
+    tfl_session.metaserver_wire_event(MetaserverEvent::GameList(vec![tfl_entry]));
+    assert!(matches!(
+        tfl_session.screen(),
+        Screen::Net(NetScreen::Joining(j))
+            if j.direct && j.address == Text(b"198.51.100.41:3453".to_vec())
+    ));
 }

@@ -30,7 +30,7 @@ pub use mandrake_rec::saved_game::Snapshot;
 pub use metaserver::{
     MetaserverAction, MetaserverConfig, MetaserverEvent, MetaserverPlugin, MetaserverRequest,
     MetaserverRoom, MetaserverScreen, MetaserverSession, MetaserverSessionEvent,
-    MetaserverSettings,
+    MetaserverSettings, MetaserverStartupAction, MetaserverStartupTarget,
 };
 pub use net::{NetEvent, NetRequest, NetScreen};
 pub use plugin_fetch::{

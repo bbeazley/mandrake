@@ -6,8 +6,9 @@ use mandrake_net::metaserver::client::MetaserverEvent;
 use mandrake_net::metaserver::wire::{DEFAULT_LOGIN_PORT, GamePlayerTeams, GameScorePacket};
 use mandrake_rec::writer::NewGameData;
 use mandrake_session::metaserver::{
-    DEFAULT_METASERVER_HOST, DEFAULT_SERVER_LABEL, MetaserverConfig, MetaserverPlugin,
-    MetaserverRequest, MetaserverSessionEvent, MetaserverSettings, parse_host_port,
+    DEFAULT_METASERVER_HOST, DEFAULT_METASERVER_PLUGIN, DEFAULT_SERVER_LABEL, MetaserverConfig,
+    MetaserverPlugin, MetaserverRequest, MetaserverSessionEvent, MetaserverSettings,
+    MetaserverStartupAction, MetaserverStartupTarget, parse_host_port,
 };
 pub use mandrake_session::metaserver_scoring::{
     MetaserverRecordingStream, RECORDING_COMMAND_CHUNK_SIZE, RECORDING_HEADER_CHUNK_SIZE,
@@ -505,6 +506,135 @@ pub fn normalize_cli_host_override(cli_host: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+pub fn build_metaserver_startup_target(
+    args: &crate::args::Args,
+    default_game_name: Text,
+    default_port: u16,
+) -> Option<MetaserverStartupTarget> {
+    if !args.metaserver_startup_requested() {
+        return None;
+    }
+    let action = if args.metaserver_host_game {
+        let name = if default_game_name.0.is_empty() {
+            Text(b"Metaserver Game".to_vec())
+        } else {
+            default_game_name
+        };
+        let password = args
+            .net_password
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map_or_else(Text::default, |s| {
+                Text(mandrake_common::mac_roman::encode(s))
+            });
+        let port = if default_port == 0 {
+            mandrake_session::net::DEFAULT_PORT
+        } else {
+            default_port
+        };
+        MetaserverStartupAction::HostGame {
+            name,
+            password,
+            port,
+            autohost: false,
+        }
+    } else if args.metaserver_join_host.is_some() || args.metaserver_join_game.is_some() {
+        let game_name = args
+            .metaserver_join_game
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| Text(mandrake_common::mac_roman::encode(s)));
+        MetaserverStartupAction::JoinGame {
+            host_user_id: args.metaserver_join_host,
+            game_name,
+        }
+    } else {
+        MetaserverStartupAction::EnterRoomOnly
+    };
+    Some(MetaserverStartupTarget {
+        room_id: args.metaserver_room,
+        action,
+    })
+}
+
+pub fn resolve_shared_m2_metaserver_host(
+    m2_ms: &MetaserverSettings,
+    m2_game_dir: Option<&Path>,
+) -> String {
+    if let Some(ref spec) = m2_ms.host_override {
+        let trimmed = spec.trim();
+        if !trimmed.is_empty() {
+            return parse_host_port(trimmed, DEFAULT_LOGIN_PORT).0;
+        }
+    }
+    let plugin = m2_ms.plugin.trim();
+    if plugin.is_empty() || plugin.eq_ignore_ascii_case(DEFAULT_SERVER_LABEL) {
+        return DEFAULT_METASERVER_HOST.to_owned();
+    }
+    if let Some(dir) = m2_game_dir
+        && let Some((host, _)) = parse_inms_host(&read_inms_strings(dir, Some(plugin)))
+    {
+        return host;
+    }
+    if plugin.eq_ignore_ascii_case(DEFAULT_METASERVER_PLUGIN) {
+        return DEFAULT_METASERVER_HOST.to_owned();
+    }
+    String::new()
+}
+
+pub fn resolve_startup_connect_action(
+    args: &crate::args::Args,
+    active_ms: &MetaserverSettings,
+    active_host: &str,
+    shared_m2_ms: Option<(&MetaserverSettings, &str)>,
+) -> Option<MetaserverAction> {
+    if !args.metaserver_startup_requested() {
+        return None;
+    }
+    if args.metaserver_guest {
+        return Some(MetaserverAction::ConnectTransient {
+            login: Text::default(),
+            password: Text::default(),
+            guest: true,
+            update_appearance: false,
+        });
+    }
+    if !active_ms.login.0.is_empty()
+        && active_ms.save_password
+        && !active_ms.encoded_password.is_empty()
+    {
+        let pw = active_ms.password_plaintext();
+        if !pw.is_empty() {
+            return Some(MetaserverAction::ConnectTransient {
+                login: active_ms.login.clone(),
+                password: Text(pw),
+                guest: false,
+                update_appearance: active_ms.update_appearance,
+            });
+        }
+    }
+    if active_ms.login.0.is_empty()
+        && let Some((m2_ms, m2_host)) = shared_m2_ms
+        && !m2_ms.login.0.is_empty()
+        && m2_ms.save_password
+        && !m2_ms.encoded_password.is_empty()
+        && !active_host.trim().is_empty()
+        && active_host.trim().eq_ignore_ascii_case(m2_host.trim())
+    {
+        let pw = m2_ms.password_plaintext();
+        if !pw.is_empty() {
+            return Some(MetaserverAction::ConnectTransient {
+                login: m2_ms.login.clone(),
+                password: Text(pw),
+                guest: false,
+                update_appearance: active_ms.update_appearance,
+            });
+        }
+    }
+    None
 }
 
 pub fn note_metaserver_action_for_cli_override(
@@ -2590,5 +2720,180 @@ mod tests {
             Some("custom.example:6322")
         );
         assert_eq!(disk.as_deref(), Some("custom.example:6322"));
+    }
+
+    #[test]
+    fn metaserver_startup_helpers_build_targets_and_resolve_credentials() {
+        use crate::args::Args;
+        use clap::Parser;
+
+        let bare = Args::try_parse_from(["mandrake"]).unwrap();
+        assert_eq!(
+            build_metaserver_startup_target(&bare, Text(b"Alric's Game".to_vec()), 3453),
+            None
+        );
+        assert_eq!(
+            resolve_startup_connect_action(
+                &bare,
+                &MetaserverSettings::default(),
+                DEFAULT_METASERVER_HOST,
+                None,
+            ),
+            None
+        );
+
+        let room_only = Args::try_parse_from(["mandrake", "--metaserver-room", "4"]).unwrap();
+        assert_eq!(
+            build_metaserver_startup_target(&room_only, Text(b"Alric's Game".to_vec()), 3453),
+            Some(MetaserverStartupTarget {
+                room_id: Some(4),
+                action: MetaserverStartupAction::EnterRoomOnly,
+            })
+        );
+
+        let host_args = Args::try_parse_from([
+            "mandrake",
+            "--metaserver-room",
+            "2",
+            "--metaserver-host-game",
+            "--net-password",
+            "scrim",
+        ])
+        .unwrap();
+        assert_eq!(
+            build_metaserver_startup_target(&host_args, Text::default(), 0),
+            Some(MetaserverStartupTarget {
+                room_id: Some(2),
+                action: MetaserverStartupAction::HostGame {
+                    name: Text(b"Metaserver Game".to_vec()),
+                    password: Text(b"scrim".to_vec()),
+                    port: mandrake_session::net::DEFAULT_PORT,
+                    autohost: false,
+                },
+            })
+        );
+
+        let join_args = Args::try_parse_from([
+            "mandrake",
+            "--metaserver-room",
+            "1",
+            "--metaserver-join-host",
+            "77",
+            "--metaserver-join-game",
+            "Autumn Cup",
+        ])
+        .unwrap();
+        assert_eq!(
+            build_metaserver_startup_target(&join_args, Text(b"Alric's Game".to_vec()), 3453),
+            Some(MetaserverStartupTarget {
+                room_id: Some(1),
+                action: MetaserverStartupAction::JoinGame {
+                    host_user_id: Some(77),
+                    game_name: Some(Text(b"Autumn Cup".to_vec())),
+                },
+            })
+        );
+
+        let mut saved = MetaserverSettings {
+            login: Text(b"Alric".to_vec()),
+            save_password: true,
+            update_appearance: true,
+            ..MetaserverSettings::default()
+        };
+        saved.set_password_plaintext(b"secret123");
+
+        assert_eq!(
+            resolve_startup_connect_action(&room_only, &saved, DEFAULT_METASERVER_HOST, None),
+            Some(MetaserverAction::ConnectTransient {
+                login: Text(b"Alric".to_vec()),
+                password: Text(b"secret123".to_vec()),
+                guest: false,
+                update_appearance: true,
+            })
+        );
+
+        let guest_args =
+            Args::try_parse_from(["mandrake", "--metaserver-room", "4", "--metaserver-guest"])
+                .unwrap();
+        assert_eq!(
+            resolve_startup_connect_action(&guest_args, &saved, DEFAULT_METASERVER_HOST, None),
+            Some(MetaserverAction::ConnectTransient {
+                login: Text::default(),
+                password: Text::default(),
+                guest: true,
+                update_appearance: false,
+            })
+        );
+
+        let empty_sub = MetaserverSettings {
+            update_appearance: false,
+            ..MetaserverSettings::default()
+        };
+        assert_eq!(
+            resolve_startup_connect_action(
+                &room_only,
+                &empty_sub,
+                "META.BAGRADA.NET",
+                Some((&saved, DEFAULT_METASERVER_HOST)),
+            ),
+            Some(MetaserverAction::ConnectTransient {
+                login: Text(b"Alric".to_vec()),
+                password: Text(b"secret123".to_vec()),
+                guest: false,
+                update_appearance: false,
+            })
+        );
+
+        assert_eq!(
+            resolve_startup_connect_action(
+                &room_only,
+                &empty_sub,
+                DEFAULT_METASERVER_HOST,
+                Some((&saved, "gos.example")),
+            ),
+            None,
+            "must not reuse shared Myth II credentials against a different metaserver host"
+        );
+
+        let non_empty_unsaved = MetaserverSettings {
+            login: Text(b"SubAccount".to_vec()),
+            save_password: false,
+            ..MetaserverSettings::default()
+        };
+        assert_eq!(
+            resolve_startup_connect_action(
+                &room_only,
+                &non_empty_unsaved,
+                DEFAULT_METASERVER_HOST,
+                Some((&saved, DEFAULT_METASERVER_HOST)),
+            ),
+            None,
+            "must not overwrite an explicit sub-game login that has no saved password"
+        );
+
+        assert_eq!(
+            resolve_shared_m2_metaserver_host(&MetaserverSettings::default(), None),
+            DEFAULT_METASERVER_HOST
+        );
+        assert_eq!(
+            resolve_shared_m2_metaserver_host(
+                &MetaserverSettings {
+                    host_override: Some("custom.example:6322".to_owned()),
+                    ..MetaserverSettings::default()
+                },
+                None,
+            ),
+            "custom.example"
+        );
+        assert_eq!(
+            resolve_shared_m2_metaserver_host(
+                &MetaserverSettings {
+                    plugin: "GateofStormsNet".to_owned(),
+                    ..MetaserverSettings::default()
+                },
+                None,
+            ),
+            ""
+        );
     }
 }

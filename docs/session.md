@@ -38,7 +38,7 @@ never depend on `mandrake-sim`, `wgpu` or a windowing crate; keep it that way.
 | `mandrake_session::net` | multiplayer screen data and rules, `NetRequest`, `NetEvent`, `NetGameStart` |
 | `mandrake_session::plugin_fetch` | missing-plugin resolution and confirmation modal state (`PluginFetchModal`, `PluginFetchSource`, `PluginFetchConfirmItem`, `PluginFetchEvent`, `MissingPluginSpec`, `format_bytes`) |
 | `mandrake_session::m3_in_m2` | Myth III multiplayer mapsets mounted inside Myth II lobbies (`M3InM2NetCatalog`, `Session::set_m3_in_m2`) |
-| `mandrake_session::metaserver` | metaserver session state machine (`MetaserverSession`, `MetaserverScreen`, `MetaserverAction`, `MetaserverRequest`, `MetaserverSessionEvent`, `MetaserverSettings`, `MetaserverConfig`, `check_game_compatibility_with_tfl`) |
+| `mandrake_session::metaserver` | metaserver session state machine (`MetaserverSession`, `MetaserverScreen`, `MetaserverAction`, `MetaserverRequest`, `MetaserverSessionEvent`, `MetaserverSettings`, `MetaserverConfig`, `MetaserverStartupTarget`, `MetaserverStartupAction`, `check_game_compatibility_with_tfl`) |
 | `mandrake_session::metaserver_scoring` | shared metaserver scoring and chunked recording-upload builders (`GameScoreSnapshot`, `build_game_player_teams`, `build_game_score_packet`, `MetaserverRecordingStream`) reused across Myth II, TFL, and `mandrake-server` |
 | `session::net_flow` (private, `src/net_flow.rs`) | the multiplayer state transitions, part of `Session` |
 | `mandrake_session::net_game` | `NetLoop`: one network game's loop on an endpoint, shared by client and server |
@@ -356,18 +356,28 @@ Net(Lobby): Ready, Options (host: GameOptions), team buttons, Kick, Lock, chat, 
 
 ### Metaserver session and shared scoring (`metaserver.rs`, `metaserver_scoring.rs`)
 
-`mandrake_session::metaserver::MetaserverSession` models the Myth II and TFL metaserver screens
-with no sockets or GPU:
+`mandrake_session::metaserver::MetaserverSession` models the Myth II, TFL, and Myth III metaserver
+screens with no sockets or GPU:
 
 - **Screens (`MetaserverScreen`)**: server/plugin selector (`ServerSelect`, supporting type-7
   metaserver plugins such as `DEFAULT_METASERVER_PLUGIN = "bagrada metaserver"` and custom host
   overrides), connection progress (`MetaserverConnecting`, `ConnectStage`), error notice
   (`MetaserverError`), main room lobby (`MetaserverRoom` with `RoomTab`, `RoomEntry`, `RoomPlayer`,
-  `RoomGame`, `RoomChatLine`, and game compatibility checks via `check_game_compatibility` /
-  `check_game_compatibility_with_tfl`, refreshed cleanly on `Session::refresh_plugins` — joining a
-  `GameIncompatibility::MissingPlugins` Myth II game resolves via the plugin fetch flow and resumes
-  joining once confirmed, downloaded, and hot-mounted), plus modal prompts (`GamePasswordPrompt`,
-  `FindPlayerModal`, `PlayerInfoModal`, `UrlPromptModal`).
+  `RoomGame` including `creating_player_id`, `RoomChatLine`, and game compatibility checks via
+  `check_game_compatibility` / `check_game_compatibility_with_tfl`, refreshed cleanly on
+  `Session::refresh_plugins` — joining a `GameIncompatibility::MissingPlugins` Myth II game
+  resolves via the plugin fetch flow and resumes joining once confirmed, downloaded, and
+  hot-mounted), plus modal prompts (`GamePasswordPrompt`, `FindPlayerModal`, `PlayerInfoModal`,
+  `UrlPromptModal`).
+- **Startup targets & transient login**: `Session::set_metaserver_startup_target` arms an optional
+  `MetaserverStartupTarget` (`room_id` plus `MetaserverStartupAction`: `EnterRoomOnly`,
+  `JoinGame { host_user_id, game_name }`, or `HostGame`) that selects the requested room first
+  (falling back to an open default room with an `ErrorReturn::Room` notice if unavailable, locked,
+  or full), survives authentication retries on `NetPlayer`, launches hosting on `RoomEntered`, or
+  auto-joins a matching `GameList` entry by `creating_player_id` or normalized `game_name` (timing
+  out cleanly after `STARTUP_JOIN_WAIT_MS = 3_000` if no longer listed).
+  `MetaserverAction::ConnectTransient` logs in without mutating saved `MetaserverSettings` or
+  overwriting `last_room`.
 - **Requests & events**: the session emits `MetaserverRequest`s (connect login/room, join/host
   game, send chat, search players, query info, refresh buddies/order every
   `BUDDY_ORDER_REFRESH_INTERVAL_MS = 60_000`) and consumes `MetaserverSessionEvent`s produced by

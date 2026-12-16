@@ -768,11 +768,15 @@ impl Myth2Scene {
                 foundation_checksum: self.foundation_checksum,
                 allow_downloads: downloads.allow,
                 #[cfg(target_arch = "wasm32")]
-                server: crate::metaserver::web_direct_server_for_room(
-                    shell.args.metaserver_host.as_deref(),
-                    &crate::web::site_address(),
-                    shell.args.room.as_deref(),
-                ),
+                server: if shell.args.metaserver_startup_requested() {
+                    None
+                } else {
+                    crate::metaserver::web_direct_server_for_room(
+                        shell.args.metaserver_host.as_deref(),
+                        &crate::web::site_address(),
+                        shell.args.room.as_deref(),
+                    )
+                },
                 #[cfg(not(target_arch = "wasm32"))]
                 server: None,
             };
@@ -795,6 +799,39 @@ impl Myth2Scene {
                     password: Text::default(),
                 });
                 self.perform(shell, reqs, event_loop);
+            } else if shell.args.metaserver_startup_requested() {
+                let default_net = self
+                    .last_net_settings
+                    .clone()
+                    .unwrap_or_else(crate::settings::net_defaults);
+                let default_name = crate::metaserver::default_metaserver_game_name(&default_net);
+                let default_port = default_net.port;
+                let target = crate::metaserver::build_metaserver_startup_target(
+                    &shell.args,
+                    default_name,
+                    default_port,
+                );
+                let connect_action = self.menu.as_mut().and_then(|menu| {
+                    menu.set_metaserver_startup_target(target);
+                    let active_ms = menu.metaserver_settings().cloned().unwrap_or_default();
+                    let active_host = menu.metaserver_active_host();
+                    crate::metaserver::resolve_startup_connect_action(
+                        &shell.args,
+                        &active_ms,
+                        &active_host,
+                        None,
+                    )
+                });
+                if let Some(menu) = self.menu.as_mut() {
+                    let reqs = menu.act(mandrake_session::Action::Multiplayer);
+                    self.perform(shell, reqs, event_loop);
+                }
+                if let Some(action) = connect_action
+                    && let Some(menu) = self.menu.as_mut()
+                {
+                    let reqs = menu.metaserver_action(action);
+                    self.perform(shell, reqs, event_loop);
+                }
             }
         }
         if let Some(answer) = self.connecting.as_mut().and_then(|c| c.poll()) {

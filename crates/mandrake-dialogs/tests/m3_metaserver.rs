@@ -863,6 +863,7 @@ fn sample_room() -> MetaserverRoom {
         games: vec![
             RoomGame {
                 game_id: 501,
+                creating_player_id: 101,
                 host_ip: u32::from_be_bytes([127, 0, 0, 1]),
                 host_address: "127.0.0.1".to_string(),
                 port: 3453,
@@ -878,6 +879,7 @@ fn sample_room() -> MetaserverRoom {
             },
             RoomGame {
                 game_id: 502,
+                creating_player_id: 202,
                 host_ip: u32::from_be_bytes([127, 0, 0, 1]),
                 host_address: "127.0.0.1".to_string(),
                 port: 3454,
@@ -2173,6 +2175,7 @@ fn m3_room_single_line_lists_tab_scoped_whisper_and_double_click_join_gate() {
     let closed_desc = room.games[0].description.clone();
     room.games.push(RoomGame {
         game_id: 503,
+        creating_player_id: 0,
         host_ip: u32::from_be_bytes([127, 0, 0, 1]),
         host_address: "127.0.0.1".to_string(),
         port: 3455,
@@ -2188,6 +2191,7 @@ fn m3_room_single_line_lists_tab_scoped_whisper_and_double_click_join_gate() {
     });
     room.games.push(RoomGame {
         game_id: 504,
+        creating_player_id: 0,
         host_ip: u32::from_be_bytes([127, 0, 0, 1]),
         host_address: "127.0.0.1".to_string(),
         port: 3456,
@@ -2203,6 +2207,7 @@ fn m3_room_single_line_lists_tab_scoped_whisper_and_double_click_join_gate() {
     });
     room.games.push(RoomGame {
         game_id: 505,
+        creating_player_id: 0,
         host_ip: u32::from_be_bytes([127, 0, 0, 1]),
         host_address: "127.0.0.1".to_string(),
         port: 3457,

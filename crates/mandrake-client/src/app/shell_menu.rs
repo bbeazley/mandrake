@@ -360,6 +360,13 @@ fn log_metaserver_action(action: &mandrake_session::MetaserverAction) {
         } => debug!(
             "menu: metaserver Connect {{ guest: {guest}, save_password: {save_password}, update_appearance: {update_appearance}, .. }}"
         ),
+        MetaserverAction::ConnectTransient {
+            guest,
+            update_appearance,
+            ..
+        } => debug!(
+            "menu: metaserver ConnectTransient {{ guest: {guest}, update_appearance: {update_appearance}, .. }}"
+        ),
         MetaserverAction::HostGame { port, autohost, .. } => {
             debug!("menu: metaserver HostGame {{ port: {port}, autohost: {autohost}, .. }}")
         }
@@ -763,7 +770,12 @@ impl Menu {
         menu.seed = seed;
         menu.disabled_plugins = args.disabled_plugins.clone();
         menu.progress_path = path.filter(|_| can_save);
-        menu.script = args.session_script.iter().copied().collect();
+        menu.script = args
+            .session_script
+            .iter()
+            .copied()
+            .filter(|s| !args.metaserver_startup_requested() || *s != ScriptStep::Intro)
+            .collect();
         menu.tags = Some(tags);
         {
             let cli_host =
@@ -987,6 +999,34 @@ impl Menu {
 
     pub(super) fn set_metaserver_game_name(&mut self, name: mandrake_session::Text) {
         self.front_end.set_metaserver_game_name(name);
+    }
+
+    pub(super) fn set_metaserver_startup_target(
+        &mut self,
+        target: Option<mandrake_session::MetaserverStartupTarget>,
+    ) {
+        self.session.set_metaserver_startup_target(target);
+    }
+
+    pub(super) fn metaserver_settings(&self) -> Option<&mandrake_session::MetaserverSettings> {
+        self.session.metaserver_settings()
+    }
+
+    pub(super) fn metaserver_active_host(&self) -> String {
+        self.session
+            .metaserver_config()
+            .map(|c| c.active_endpoint().0)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn metaserver_action(
+        &mut self,
+        action: mandrake_session::MetaserverAction,
+    ) -> Vec<Request> {
+        self.front_end_dirty = true;
+        self.session.metaserver_action(action);
+        self.after_session();
+        self.session.take_requests()
     }
 
     pub(super) fn metaserver_event(
@@ -3076,5 +3116,88 @@ pub(crate) mod tests {
         ));
         let truncated = crate::metaserver::default_metaserver_game_name(&long_player);
         assert_eq!(truncated.0.len(), 31);
+    }
+
+    #[test]
+    fn myth2_menu_metaserver_startup_arms_target_and_auto_connects_transiently() {
+        use clap::Parser;
+        use mandrake_session::metaserver::{
+            MetaserverConfig, MetaserverRequest, MetaserverScreen, MetaserverSettings,
+            MetaserverStartupAction, MetaserverStartupTarget,
+        };
+        use mandrake_session::net::{NetEvent, NetSettings, Networking};
+
+        let args = Args::try_parse_from([
+            "mandrake",
+            "--metaserver-room",
+            "2",
+            "--metaserver-join-host",
+            "42",
+            "--metaserver-guest",
+        ])
+        .unwrap();
+
+        let (mut m, _seen) = menu();
+        let mut saved_ms = MetaserverSettings {
+            login: mandrake_session::Text(b"Alric".to_vec()),
+            save_password: true,
+            last_room: Some(1),
+            ..MetaserverSettings::default()
+        };
+        saved_ms.set_password_plaintext(b"keep-me");
+        let original_ms = saved_ms.clone();
+        m.session.set_metaserver_config(MetaserverConfig {
+            settings: saved_ms,
+            default_host: "meta.bagrada.net".to_owned(),
+            ..MetaserverConfig::default()
+        });
+        let _ = m.game_event(GameEvent::Net(NetEvent::Available(Box::new(Networking {
+            settings: NetSettings::default(),
+            plugins: Vec::new(),
+            foundation_checksum: 0xabcd,
+            allow_downloads: false,
+            server: None,
+        }))));
+
+        let target = crate::metaserver::build_metaserver_startup_target(
+            &args,
+            mandrake_session::Text(b"Alric's Game".to_vec()),
+            3453,
+        );
+        m.set_metaserver_startup_target(target);
+        let active_ms = m.metaserver_settings().cloned().unwrap_or_default();
+        let active_host = m.metaserver_active_host();
+        let connect_action = crate::metaserver::resolve_startup_connect_action(
+            &args,
+            &active_ms,
+            &active_host,
+            None,
+        );
+        let _ = m.act(Action::Multiplayer);
+        if let Some(action) = connect_action {
+            let _ = m.metaserver_action(action);
+        }
+
+        assert_eq!(
+            m.session.metaserver_startup_target(),
+            Some(&MetaserverStartupTarget {
+                room_id: Some(2),
+                action: MetaserverStartupAction::JoinGame {
+                    host_user_id: Some(42),
+                    game_name: None,
+                },
+            })
+        );
+        assert!(matches!(
+            m.session.metaserver_screen(),
+            Some(MetaserverScreen::Connecting(_))
+        ));
+        let reqs = m.drain_metaserver_requests();
+        assert!(
+            !reqs
+                .iter()
+                .any(|r| matches!(r, MetaserverRequest::SaveSettings(_)))
+        );
+        assert_eq!(m.metaserver_settings(), Some(&original_ms));
     }
 }

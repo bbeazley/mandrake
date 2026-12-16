@@ -255,10 +255,17 @@ The film format and replay rules are in [films.md](films.md) and [session.md](se
 
 - **From the menus.** The session's `NetRequest`s go to an `mandrake_net::endpoint::Endpoint`, which is a
   joiner or a host, polled once per frame. Metaserver requests drive
-  `mandrake_net::metaserver::client::MetaserverClient` (for Myth II in `metaserver.rs` and TFL in
-  `tfl/metaserver.rs`), supporting type-7 server plugins (`--metaserver-plugin`), custom login hosts
-  or WebSocket bridge URLs (`--metaserver-host`), reverse-connect proxy peers with
-  `is_private_or_special_ip` SSRF filtering, scoring, and chunked film uploads.
+  `mandrake_net::metaserver::client::MetaserverClient` (for Myth II in `metaserver.rs`, TFL in
+  `tfl/metaserver.rs`, and Myth III in `m3/metaserver.rs`), supporting type-7 server plugins
+  (`--metaserver-plugin`), custom login hosts or WebSocket bridge URLs (`--metaserver-host`),
+  direct startup room/join/host launch flags (`--metaserver-room <ROOM_ID>`,
+  `--metaserver-join-host <USER_ID>`, `--metaserver-join-game <NAME>`, `--metaserver-host-game`,
+  and `--metaserver-guest`, resolved via `build_metaserver_startup_target` and
+  `resolve_startup_connect_action` across Myth II, TFL, and Myth III using transient guest or saved
+  credentials — falling back to `[net.metaserver]` for TFL and Myth III when targeting the same
+  host, or opening the login screen with the startup target armed when a password is needed),
+  reverse-connect proxy peers with `is_private_or_special_ip` SSRF filtering, scoring, and chunked
+  film uploads.
 - **Direct & `mandrake://` invite links (`invite.rs`).** `--net-host PORT` with `--net-map`,
   `--net-game-type`, `--net-time-limit`, `--net-players`, `--net-coop` and `--net-password` hosts a
   game. `--net-join HOST:PORT` joins one. `--open-url mandrake://...` parses and validates invite

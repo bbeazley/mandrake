@@ -215,6 +215,37 @@ fn parse_non_empty_name(text: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+fn parse_metaserver_room(text: &str) -> Result<i16, String> {
+    let room: i16 = text.trim().parse().map_err(|_| {
+        format!(
+            "invalid metaserver room id '{text}': expected 0..={}",
+            i16::MAX
+        )
+    })?;
+    if room < 0 {
+        return Err(format!("metaserver room id must be >= 0 (got {room})"));
+    }
+    Ok(room)
+}
+
+fn parse_metaserver_join_host(text: &str) -> Result<u32, String> {
+    let id: u32 = text.trim().parse().map_err(|_| {
+        format!("invalid metaserver host user id '{text}': expected positive integer")
+    })?;
+    if id == 0 {
+        return Err("metaserver host user id must be > 0".to_owned());
+    }
+    Ok(id)
+}
+
+fn parse_metaserver_game_name(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("expected a non-empty game name".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn parse_room_code(text: &str) -> Result<String, String> {
     mandrake_conf::validate_room_code(text.trim()).map_err(|e| e.to_string())
 }
@@ -1204,6 +1235,161 @@ pub struct Args {
     pub(crate) metaserver_host: Option<String>,
 
     #[arg(
+        long = "metaserver-room",
+        value_name = "ROOM_ID",
+        allow_hyphen_values = true,
+        value_parser = parse_metaserver_room,
+        conflicts_with_all = [
+            "replay",
+            "play",
+            "mesh",
+            "m3_map",
+            "net_host",
+            "net_join",
+            "room",
+            "open_url",
+            "headless",
+            "write_default_conf",
+            "check_preset",
+            "import_m3_mp_assets",
+            "export_menu_music",
+            "screenshot",
+            "capture_video",
+            "film_report",
+            "unit_draw_log",
+            "tfl_sprite_cache_status",
+            "build_tfl_sprite_cache",
+            "rebuild_tfl_sprite_cache",
+            "clear_tfl_sprite_cache",
+        ],
+        help = "Connect to the metaserver and enter room ROOM_ID (>= 0) on startup"
+    )]
+    pub(crate) metaserver_room: Option<i16>,
+
+    #[arg(
+        long = "metaserver-join-host",
+        value_name = "USER_ID",
+        allow_hyphen_values = true,
+        value_parser = parse_metaserver_join_host,
+        conflicts_with_all = [
+            "replay",
+            "play",
+            "mesh",
+            "m3_map",
+            "net_host",
+            "net_join",
+            "room",
+            "open_url",
+            "headless",
+            "write_default_conf",
+            "check_preset",
+            "import_m3_mp_assets",
+            "export_menu_music",
+            "screenshot",
+            "capture_video",
+            "film_report",
+            "unit_draw_log",
+            "tfl_sprite_cache_status",
+            "build_tfl_sprite_cache",
+            "rebuild_tfl_sprite_cache",
+            "clear_tfl_sprite_cache",
+        ],
+        help = "Connect to the metaserver and join the game hosted by user ID USER_ID (> 0) on startup"
+    )]
+    pub(crate) metaserver_join_host: Option<u32>,
+
+    #[arg(
+        long = "metaserver-join-game",
+        value_name = "NAME",
+        value_parser = parse_metaserver_game_name,
+        conflicts_with_all = [
+            "replay",
+            "play",
+            "mesh",
+            "m3_map",
+            "net_host",
+            "net_join",
+            "room",
+            "open_url",
+            "headless",
+            "write_default_conf",
+            "check_preset",
+            "import_m3_mp_assets",
+            "export_menu_music",
+            "screenshot",
+            "capture_video",
+            "film_report",
+            "unit_draw_log",
+            "tfl_sprite_cache_status",
+            "build_tfl_sprite_cache",
+            "rebuild_tfl_sprite_cache",
+            "clear_tfl_sprite_cache",
+        ],
+        help = "Connect to the metaserver and join the game named NAME on startup (or fallback name alongside --metaserver-join-host)"
+    )]
+    pub(crate) metaserver_join_game: Option<String>,
+
+    #[arg(
+        long = "metaserver-host-game",
+        conflicts_with_all = [
+            "metaserver_join_host",
+            "metaserver_join_game",
+            "replay",
+            "play",
+            "mesh",
+            "m3_map",
+            "net_host",
+            "net_join",
+            "room",
+            "open_url",
+            "headless",
+            "write_default_conf",
+            "check_preset",
+            "import_m3_mp_assets",
+            "export_menu_music",
+            "screenshot",
+            "capture_video",
+            "film_report",
+            "unit_draw_log",
+            "tfl_sprite_cache_status",
+            "build_tfl_sprite_cache",
+            "rebuild_tfl_sprite_cache",
+            "clear_tfl_sprite_cache",
+        ],
+        help = "Connect to the metaserver and host a new game lobby once the startup room is entered"
+    )]
+    pub(crate) metaserver_host_game: bool,
+
+    #[arg(
+        long = "metaserver-guest",
+        conflicts_with_all = [
+            "replay",
+            "play",
+            "mesh",
+            "m3_map",
+            "net_host",
+            "net_join",
+            "room",
+            "open_url",
+            "headless",
+            "write_default_conf",
+            "check_preset",
+            "import_m3_mp_assets",
+            "export_menu_music",
+            "screenshot",
+            "capture_video",
+            "film_report",
+            "unit_draw_log",
+            "tfl_sprite_cache_status",
+            "build_tfl_sprite_cache",
+            "rebuild_tfl_sprite_cache",
+            "clear_tfl_sprite_cache",
+        ],
+        help = "Connect to the metaserver as a guest on startup without modifying saved credentials"
+    )]
+    pub(crate) metaserver_guest: bool,
+
+    #[arg(
         long,
         value_name = "CODE",
         value_parser = parse_room_code,
@@ -2049,6 +2235,34 @@ impl Args {
 
     pub fn metaserver_host(&self) -> Option<&str> {
         self.metaserver_host.as_deref()
+    }
+
+    pub fn metaserver_startup_requested(&self) -> bool {
+        self.metaserver_room.is_some()
+            || self.metaserver_join_host.is_some()
+            || self.metaserver_join_game.is_some()
+            || self.metaserver_host_game
+            || self.metaserver_guest
+    }
+
+    pub fn metaserver_room(&self) -> Option<i16> {
+        self.metaserver_room
+    }
+
+    pub fn metaserver_join_host(&self) -> Option<u32> {
+        self.metaserver_join_host
+    }
+
+    pub fn metaserver_join_game(&self) -> Option<&str> {
+        self.metaserver_join_game.as_deref()
+    }
+
+    pub fn metaserver_host_game(&self) -> bool {
+        self.metaserver_host_game
+    }
+
+    pub fn metaserver_guest(&self) -> bool {
+        self.metaserver_guest
     }
 
     pub(crate) fn fire_enhanced_enabled(&self) -> bool {
@@ -3144,5 +3358,92 @@ mod sound_flag_tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn metaserver_startup_cli_flags_parse_validate_and_enforce_conflicts() {
+        let def = parse(&[]).unwrap();
+        assert!(!def.metaserver_startup_requested());
+        assert_eq!(def.metaserver_room(), None);
+        assert_eq!(def.metaserver_join_host(), None);
+        assert_eq!(def.metaserver_join_game(), None);
+        assert!(!def.metaserver_host_game());
+        assert!(!def.metaserver_guest());
+
+        let room0 = parse(&["--metaserver-room", "0"]).unwrap();
+        assert!(room0.metaserver_startup_requested());
+        assert_eq!(room0.metaserver_room(), Some(0));
+        assert!(wants_menu(&room0));
+
+        let combined_join = parse(&[
+            "--metaserver-room",
+            "12",
+            "--metaserver-join-host",
+            "4242",
+            "--metaserver-join-game",
+            "  Bagrada FFA  ",
+            "--metaserver-guest",
+        ])
+        .unwrap();
+        assert!(combined_join.metaserver_startup_requested());
+        assert_eq!(combined_join.metaserver_room(), Some(12));
+        assert_eq!(combined_join.metaserver_join_host(), Some(4242));
+        assert_eq!(combined_join.metaserver_join_game(), Some("Bagrada FFA"));
+        assert!(combined_join.metaserver_guest());
+        assert!(!combined_join.metaserver_host_game());
+        assert!(wants_menu(&combined_join));
+
+        let host_in_room = parse(&["--metaserver-room", "3", "--metaserver-host-game"]).unwrap();
+        assert!(host_in_room.metaserver_startup_requested());
+        assert_eq!(host_in_room.metaserver_room(), Some(3));
+        assert!(host_in_room.metaserver_host_game());
+        assert!(wants_menu(&host_in_room));
+
+        for bad in [
+            &["--metaserver-room", "-1"][..],
+            &["--metaserver-room=-1"],
+            &["--metaserver-room", "40000"],
+            &["--metaserver-room", "abc"],
+            &["--metaserver-join-host", "0"],
+            &["--metaserver-join-host", "-5"],
+            &["--metaserver-join-host", "abc"],
+            &["--metaserver-join-game", ""],
+            &["--metaserver-join-game", "   "],
+            &["--metaserver-host-game", "--metaserver-join-host", "42"],
+            &["--metaserver-host-game", "--metaserver-join-game", "FFA"],
+        ] {
+            assert!(parse(bad).is_err(), "expected error for {bad:?}");
+        }
+
+        for startup_flag in [
+            &["--metaserver-room", "1"][..],
+            &["--metaserver-join-host", "7"],
+            &["--metaserver-join-game", "Match"],
+            &["--metaserver-host-game"],
+            &["--metaserver-guest"],
+        ] {
+            for conflicting in [
+                &["--replay", "a.m2rec"][..],
+                &["--play", "cr01"],
+                &["--mesh", "00tm"],
+                &["--m3-map", "dorf"],
+                &["--net-host", "3453"],
+                &["--net-join", "127.0.0.1:3453"],
+                &["--room", "Dwarves42"],
+                &["--open-url", "mandrake://join/play.example.com/abc"],
+                &["--headless"],
+                &["--write-default-conf", "out.toml"],
+                &["--check-preset", "a.toml"],
+                &["--import-m3-mp-assets", "/tmp/src"],
+                &["--export-menu-music", "out.wav"],
+                &["--screenshot", "out.png"],
+                &["--film-report", "out.draws"],
+                &["--unit-draw-log", "out.log"],
+                &["--tfl-sprite-cache-status"],
+            ] {
+                let argv = [startup_flag, conflicting].concat();
+                assert!(parse(&argv).is_err(), "expected conflict for {argv:?}");
+            }
+        }
     }
 }

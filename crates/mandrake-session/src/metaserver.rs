@@ -24,6 +24,7 @@ pub const DEFAULT_METASERVER_PLUGIN: &str = "bagrada metaserver";
 pub const DEFAULT_METASERVER_HOST: &str = "meta.bagrada.net";
 pub const DEFAULT_SERVER_LABEL: &str = "Default";
 pub const BUDDY_ORDER_REFRESH_INTERVAL_MS: u64 = 60_000;
+pub const STARTUP_JOIN_WAIT_MS: u64 = 3_000;
 
 pub const SPECIAL_MAX_RANK: i16 = 800;
 
@@ -324,6 +325,7 @@ impl GameIncompatibility {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomGame {
     pub game_id: u32,
+    pub creating_player_id: u32,
     pub host_ip: u32,
     pub host_address: String,
     pub port: u16,
@@ -336,6 +338,55 @@ pub struct RoomGame {
     pub allows_midgame: bool,
     pub is_closed: bool,
     pub incompatible: Option<GameIncompatibility>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum MetaserverStartupAction {
+    EnterRoomOnly,
+    JoinGame {
+        host_user_id: Option<u32>,
+        game_name: Option<Text>,
+    },
+    HostGame {
+        name: Text,
+        password: Text,
+        port: u16,
+        autohost: bool,
+    },
+}
+
+impl std::fmt::Debug for MetaserverStartupAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EnterRoomOnly => f.write_str("EnterRoomOnly"),
+            Self::JoinGame {
+                host_user_id,
+                game_name,
+            } => f
+                .debug_struct("JoinGame")
+                .field("host_user_id", host_user_id)
+                .field("game_name", game_name)
+                .finish(),
+            Self::HostGame {
+                name,
+                password: _,
+                port,
+                autohost,
+            } => f
+                .debug_struct("HostGame")
+                .field("name", name)
+                .field("password", &"<REDACTED>")
+                .field("port", port)
+                .field("autohost", autohost)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaserverStartupTarget {
+    pub room_id: Option<i16>,
+    pub action: MetaserverStartupAction,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -546,6 +597,12 @@ pub enum MetaserverAction {
         save_password: bool,
         update_appearance: bool,
     },
+    ConnectTransient {
+        login: Text,
+        password: Text,
+        guest: bool,
+        update_appearance: bool,
+    },
     Cancel,
     DismissError,
     Disconnect,
@@ -628,6 +685,18 @@ impl std::fmt::Debug for MetaserverAction {
                 .field("password", &"<REDACTED>")
                 .field("guest", guest)
                 .field("save_password", save_password)
+                .field("update_appearance", update_appearance)
+                .finish(),
+            Self::ConnectTransient {
+                login,
+                password: _,
+                guest,
+                update_appearance,
+            } => f
+                .debug_struct("ConnectTransient")
+                .field("login", login)
+                .field("password", &"<REDACTED>")
+                .field("guest", guest)
                 .field("update_appearance", update_appearance)
                 .finish(),
             Self::Cancel => f.write_str("Cancel"),
@@ -1056,6 +1125,12 @@ pub struct MetaserverSession {
     active_game: Option<MetaserverGameContext>,
     pending_join: Option<PendingMetaserverJoin>,
     pending_select_player: Option<u32>,
+    startup_target: Option<MetaserverStartupTarget>,
+    startup_join_waiting_room: Option<i16>,
+    startup_join_wait_started_ms: Option<u64>,
+    pending_room_entry_error: Option<MetaserverError>,
+    transient_connect: bool,
+    preserve_last_room_once: bool,
     connection_lost_in_game: bool,
     last_tab_refresh_ms: u64,
     requests: Vec<MetaserverRequest>,
@@ -1074,11 +1149,35 @@ impl MetaserverSession {
             active_game: None,
             pending_join: None,
             pending_select_player: None,
+            startup_target: None,
+            startup_join_waiting_room: None,
+            startup_join_wait_started_ms: None,
+            pending_room_entry_error: None,
+            transient_connect: false,
+            preserve_last_room_once: false,
             connection_lost_in_game: false,
             last_tab_refresh_ms: 0,
             requests: Vec::new(),
             auto_fetch_plugins: false,
         }
+    }
+
+    pub fn set_startup_target(&mut self, target: Option<MetaserverStartupTarget>) {
+        self.startup_target = target;
+        self.startup_join_waiting_room = None;
+        self.startup_join_wait_started_ms = None;
+        self.pending_room_entry_error = None;
+    }
+
+    pub fn startup_target(&self) -> Option<&MetaserverStartupTarget> {
+        self.startup_target.as_ref()
+    }
+
+    fn clear_startup_target(&mut self) {
+        self.startup_target = None;
+        self.startup_join_waiting_room = None;
+        self.startup_join_wait_started_ms = None;
+        self.pending_room_entry_error = None;
     }
 
     pub fn set_auto_fetch_plugins(&mut self, enabled: bool) {
@@ -1257,6 +1356,25 @@ impl MetaserverSession {
                     save_password,
                     update_appearance,
                     appearance,
+                    true,
+                );
+                SessionBridge::None
+            }
+            MetaserverAction::ConnectTransient {
+                login,
+                password,
+                guest,
+                update_appearance,
+            } if on_net_player => {
+                self.begin_connect(
+                    game_kind,
+                    login,
+                    password,
+                    guest,
+                    false,
+                    update_appearance,
+                    appearance,
+                    false,
                 );
                 SessionBridge::None
             }
@@ -1265,6 +1383,7 @@ impl MetaserverSession {
             MetaserverAction::Disconnect => self.handle_disconnect(),
             MetaserverAction::SwitchRoom(room_id) => {
                 if matches!(self.ui, MetaserverUi::Room) {
+                    self.clear_startup_target();
                     self.switch_room(room_id);
                 }
                 SessionBridge::None
@@ -1288,7 +1407,12 @@ impl MetaserverSession {
                 }
                 SessionBridge::None
             }
-            MetaserverAction::RefreshTab { now_ms } | MetaserverAction::Tick { now_ms } => {
+            MetaserverAction::RefreshTab { now_ms } => {
+                self.maybe_refresh_tab(now_ms);
+                SessionBridge::None
+            }
+            MetaserverAction::Tick { now_ms } => {
+                self.maybe_check_startup_join_timeout(now_ms);
                 self.maybe_refresh_tab(now_ms);
                 SessionBridge::None
             }
@@ -1346,6 +1470,7 @@ impl MetaserverSession {
                     && self.room.pending_room_id.is_none()
                     && let Some(room_id) = self.room.active_room_id
                 {
+                    self.clear_startup_target();
                     return self.begin_host(game_kind, name, password, port, room_id, autohost);
                 }
                 SessionBridge::None
@@ -1354,12 +1479,14 @@ impl MetaserverSession {
                 if matches!(self.ui, MetaserverUi::Room)
                     && let Some(game_id) = self.room.selected_game
                 {
+                    self.clear_startup_target();
                     return self.attempt_join_game(game_kind, game_id);
                 }
                 SessionBridge::None
             }
             MetaserverAction::JoinGame(game_id) => {
                 if matches!(self.ui, MetaserverUi::Room) {
+                    self.clear_startup_target();
                     self.room.selected_game = Some(game_id);
                     return self.attempt_join_game(game_kind, game_id);
                 }
@@ -1539,12 +1666,17 @@ impl MetaserverSession {
             MetaserverSessionEvent::TransportError { message, fatal } => {
                 self.pending_join = None;
                 self.room.pending_room_id = None;
+                self.startup_join_waiting_room = None;
+                self.startup_join_wait_started_ms = None;
+                self.pending_room_entry_error = None;
+                self.preserve_last_room_once = false;
                 if self.active_game.is_some() {
                     self.room.connected = false;
                     self.connection_lost_in_game = true;
                     return SessionBridge::NotifyLobbyDisconnected;
                 }
                 let return_to = if fatal {
+                    self.clear_startup_target();
                     self.room.connected = false;
                     ErrorReturn::MainMenu
                 } else {
@@ -1874,23 +2006,31 @@ impl MetaserverSession {
         save_password: bool,
         update_appearance: bool,
         appearance: &Appearance,
+        persist_settings: bool,
     ) {
         let effective_guest = guest || login.0.is_empty();
-        self.config.settings.login = if effective_guest {
-            Text::default()
-        } else {
-            login.clone()
-        };
-        self.config.settings.save_password = save_password;
-        self.config.settings.update_appearance = update_appearance;
-        if save_password && !effective_guest {
-            self.config.settings.set_password_plaintext(&password.0);
-        } else {
-            self.config.settings.clear_password();
+        self.transient_connect = !persist_settings;
+        self.preserve_last_room_once = false;
+        self.startup_join_waiting_room = None;
+        self.startup_join_wait_started_ms = None;
+        self.pending_room_entry_error = None;
+        if persist_settings {
+            self.config.settings.login = if effective_guest {
+                Text::default()
+            } else {
+                login.clone()
+            };
+            self.config.settings.save_password = save_password;
+            self.config.settings.update_appearance = update_appearance;
+            if save_password && !effective_guest {
+                self.config.settings.set_password_plaintext(&password.0);
+            } else {
+                self.config.settings.clear_password();
+            }
+            self.requests.push(MetaserverRequest::SaveSettings(
+                self.config.settings.clone(),
+            ));
         }
-        self.requests.push(MetaserverRequest::SaveSettings(
-            self.config.settings.clone(),
-        ));
 
         let (host, port) = self.config.active_endpoint();
         self.login_host = host.clone();
@@ -1944,6 +2084,9 @@ impl MetaserverSession {
             MetaserverUi::Connecting(_) => {
                 self.pending_join = None;
                 self.pending_select_player = None;
+                self.clear_startup_target();
+                self.transient_connect = false;
+                self.preserve_last_room_once = false;
                 self.room.connected = false;
                 self.requests.push(MetaserverRequest::Disconnect);
                 self.ui = MetaserverUi::Hidden;
@@ -2001,6 +2144,9 @@ impl MetaserverSession {
     fn handle_disconnect(&mut self) -> SessionBridge {
         self.pending_join = None;
         self.pending_select_player = None;
+        self.clear_startup_target();
+        self.transient_connect = false;
+        self.preserve_last_room_once = false;
         self.active_game = None;
         self.connection_lost_in_game = false;
         self.room.connected = false;
@@ -2093,6 +2239,66 @@ impl MetaserverSession {
             }
             _ => {}
         }
+    }
+
+    fn maybe_check_startup_join_timeout(&mut self, now_ms: u64) {
+        if !self.room.connected
+            || !matches!(self.ui, MetaserverUi::Room)
+            || self.room.pending_room_id.is_some()
+            || self.startup_join_waiting_room.is_none()
+            || self.startup_join_waiting_room != self.room.active_room_id
+            || !matches!(
+                self.startup_target,
+                Some(MetaserverStartupTarget {
+                    action: MetaserverStartupAction::JoinGame { .. },
+                    ..
+                })
+            )
+        {
+            return;
+        }
+        let started = *self.startup_join_wait_started_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(started) >= STARTUP_JOIN_WAIT_MS {
+            self.clear_startup_target();
+            self.ui = MetaserverUi::Error(MetaserverError {
+                message: Text(b"The requested game is no longer listed in this room.".to_vec()),
+                code: None,
+                return_to: ErrorReturn::Room,
+            });
+        }
+    }
+
+    fn try_fulfill_startup_join(&mut self, game_kind: GameKind) -> SessionBridge {
+        if !self.room.connected
+            || !matches!(self.ui, MetaserverUi::Room)
+            || self.room.pending_room_id.is_some()
+            || self.startup_join_waiting_room.is_none()
+            || self.startup_join_waiting_room != self.room.active_room_id
+        {
+            return SessionBridge::None;
+        }
+        let matched = match &self.startup_target {
+            Some(MetaserverStartupTarget {
+                action:
+                    MetaserverStartupAction::JoinGame {
+                        host_user_id,
+                        game_name,
+                    },
+                ..
+            }) => find_startup_join_game(
+                &self.room.games,
+                game_kind,
+                *host_user_id,
+                game_name.as_ref(),
+            ),
+            _ => None,
+        };
+        let Some(game_id) = matched else {
+            return SessionBridge::None;
+        };
+        self.clear_startup_target();
+        self.room.selected_game = Some(game_id);
+        self.attempt_join_game(game_kind, game_id)
     }
 
     fn maybe_refresh_tab(&mut self, now_ms: u64) {
@@ -2404,11 +2610,18 @@ impl MetaserverSession {
                         self.requests.push(MetaserverRequest::ConnectRoom(target));
                     } else {
                         self.requests.push(MetaserverRequest::Disconnect);
-                        self.ui = MetaserverUi::Error(MetaserverError {
-                            message: Text(b"No rooms available on metaserver.".to_vec()),
-                            code: None,
-                            return_to: ErrorReturn::NetPlayer,
-                        });
+                        let err = self.pending_room_entry_error.take().map_or_else(
+                            || MetaserverError {
+                                message: Text(b"No rooms available on metaserver.".to_vec()),
+                                code: None,
+                                return_to: ErrorReturn::NetPlayer,
+                            },
+                            |mut err| {
+                                err.return_to = ErrorReturn::NetPlayer;
+                                err
+                            },
+                        );
+                        self.ui = MetaserverUi::Error(err);
                     }
                 }
             }
@@ -2427,12 +2640,20 @@ impl MetaserverSession {
                 self.room.active_room_id = Some(room_id);
                 self.room.pending_room_id = None;
                 self.room.connected = true;
-                self.config.settings.last_room = Some(room_id);
-                self.requests.push(MetaserverRequest::SaveSettings(
-                    self.config.settings.clone(),
-                ));
+                let skip_last_room_save =
+                    std::mem::take(&mut self.preserve_last_room_once) || self.transient_connect;
+                if !skip_last_room_save {
+                    self.config.settings.last_room = Some(room_id);
+                    self.requests.push(MetaserverRequest::SaveSettings(
+                        self.config.settings.clone(),
+                    ));
+                }
                 self.refresh_room_full_flags();
                 self.room.rooms_rev = self.room.rooms_rev.wrapping_add(1);
+                if let Some(err) = self.pending_room_entry_error.take() {
+                    self.ui = MetaserverUi::Error(err);
+                    return SessionBridge::None;
+                }
                 self.ui = MetaserverUi::Room;
                 if let Some(pending) = self.pending_join.take()
                     && pending.target_room_id == room_id
@@ -2445,6 +2666,39 @@ impl MetaserverSession {
                         pending.target_room_id,
                         pending.password,
                     );
+                }
+                if let Some(target) = self.startup_target.as_ref()
+                    && target.room_id.is_none_or(|rid| rid == room_id)
+                {
+                    match &target.action {
+                        MetaserverStartupAction::EnterRoomOnly => {
+                            self.clear_startup_target();
+                        }
+                        MetaserverStartupAction::HostGame { .. } => {
+                            let Some(MetaserverStartupTarget {
+                                action:
+                                    MetaserverStartupAction::HostGame {
+                                        name,
+                                        password,
+                                        port,
+                                        autohost,
+                                    },
+                                ..
+                            }) = self.clear_and_take_startup_target()
+                            else {
+                                unreachable!();
+                            };
+                            return self
+                                .begin_host(game_kind, name, password, port, room_id, autohost);
+                        }
+                        MetaserverStartupAction::JoinGame { .. } => {
+                            self.startup_join_waiting_room = Some(room_id);
+                            self.startup_join_wait_started_ms = None;
+                            if !self.room.games.is_empty() {
+                                return self.try_fulfill_startup_join(game_kind);
+                            }
+                        }
+                    }
                 }
             }
             MetaserverEvent::Motd(motd) => {
@@ -2473,6 +2727,7 @@ impl MetaserverSession {
                     tfl_external_plugins,
                     hosted_game_name,
                 );
+                return self.try_fulfill_startup_join(game_kind);
             }
             MetaserverEvent::RoomChat(chat) => {
                 if !self.room.is_gagged(chat.sender_id) {
@@ -2598,6 +2853,7 @@ impl MetaserverSession {
                 let message = Text(format!("Metaserver protocol error: {err}").into_bytes());
                 self.pending_join = None;
                 self.room.pending_room_id = None;
+                self.clear_startup_target();
                 if self.active_game.is_some() {
                     self.room.connected = false;
                     self.connection_lost_in_game = true;
@@ -2623,6 +2879,7 @@ impl MetaserverSession {
                     self.ui,
                     MetaserverUi::Hidden | MetaserverUi::Error(_) | MetaserverUi::ServerSelect(_)
                 ) {
+                    self.clear_startup_target();
                     self.ui = MetaserverUi::Error(MetaserverError {
                         message: Text(DISCONNECTED_NOTICE.to_vec()),
                         code: None,
@@ -2659,6 +2916,10 @@ impl MetaserverSession {
             | message_code::GUEST_NOT_ALLOWED
             | message_code::GUEST_NAME_TAKEN => {
                 self.pending_join = None;
+                self.startup_join_waiting_room = None;
+                self.startup_join_wait_started_ms = None;
+                self.pending_room_entry_error = None;
+                self.preserve_last_room_once = false;
                 self.room.connected = false;
                 self.requests.push(MetaserverRequest::Disconnect);
                 self.ui = MetaserverUi::Error(MetaserverError {
@@ -2670,6 +2931,49 @@ impl MetaserverSession {
             message_code::ROOM_FULL => {
                 self.pending_join = None;
                 self.room.pending_room_id = None;
+                if !self.room.connected
+                    && let Some(target_room_id) =
+                        self.startup_target.as_ref().and_then(|t| t.room_id)
+                    && matches!(
+                        self.ui,
+                        MetaserverUi::Connecting(MetaserverConnecting {
+                            stage: ConnectStage::EnteringRoom { room_id },
+                            ..
+                        }) if room_id == target_room_id
+                    )
+                {
+                    if let Some(entry) = self
+                        .room
+                        .rooms
+                        .iter_mut()
+                        .find(|r| r.info.room_id == target_room_id)
+                    {
+                        entry.is_full = true;
+                    }
+                    self.clear_startup_target();
+                    if let Some(fallback) = self.pick_fallback_room_excluding(Some(target_room_id))
+                    {
+                        self.pending_room_entry_error = Some(MetaserverError {
+                            message: Text(
+                                format!("Requested metaserver room {target_room_id} is full.")
+                                    .into_bytes(),
+                            ),
+                            code: Some(code),
+                            return_to: ErrorReturn::Room,
+                        });
+                        self.preserve_last_room_once = true;
+                        self.ui = MetaserverUi::Connecting(MetaserverConnecting {
+                            stage: ConnectStage::EnteringRoom {
+                                room_id: fallback.room_id,
+                            },
+                            message: Text(b"Entering room...".to_vec()),
+                            host: fallback.host.clone(),
+                            port: fallback.port,
+                        });
+                        self.requests.push(MetaserverRequest::ConnectRoom(fallback));
+                        return SessionBridge::None;
+                    }
+                }
                 let return_to = if self.room.connected {
                     self.room.rooms_rev = self.room.rooms_rev.wrapping_add(1);
                     ErrorReturn::Room
@@ -2740,7 +3044,91 @@ impl MetaserverSession {
         self.room.rooms_rev = self.room.rooms_rev.wrapping_add(1);
     }
 
-    fn pick_initial_room(&self, rooms: &[RoomInfo]) -> Option<RoomTarget> {
+    fn clear_and_take_startup_target(&mut self) -> Option<MetaserverStartupTarget> {
+        self.startup_join_waiting_room = None;
+        self.startup_join_wait_started_ms = None;
+        self.pending_room_entry_error = None;
+        self.startup_target.take()
+    }
+
+    fn room_target_of(&self, info: &RoomInfo) -> RoomTarget {
+        RoomTarget {
+            room_id: info.room_id,
+            host: info.resolve_host(&self.login_host),
+            port: info.port,
+            room_type: info.room_type,
+            room_flags: info.room_flags,
+        }
+    }
+
+    fn pick_fallback_room_excluding(&self, excluded_room_id: Option<i16>) -> Option<RoomTarget> {
+        let usable =
+            |r: &&RoomEntry| excluded_room_id != Some(r.info.room_id) && !r.is_locked && !r.is_full;
+        let chosen = self
+            .config
+            .settings
+            .last_room
+            .and_then(|last| {
+                self.room
+                    .rooms
+                    .iter()
+                    .find(|r| r.info.room_id == last && usable(r))
+            })
+            .or_else(|| self.room.rooms.iter().find(usable))?;
+        Some(self.room_target_of(&chosen.info))
+    }
+
+    fn pick_initial_room(&mut self, rooms: &[RoomInfo]) -> Option<RoomTarget> {
+        if let Some(target_room_id) = self.startup_target.as_ref().and_then(|t| t.room_id) {
+            let entry = self
+                .room
+                .rooms
+                .iter()
+                .find(|r| r.info.room_id == target_room_id);
+            if let Some(entry) = entry
+                && !entry.is_locked
+                && !entry.is_full
+            {
+                let target = self.room_target_of(&entry.info);
+                self.preserve_last_room_once = true;
+                return Some(target);
+            }
+            let err = match entry {
+                None => MetaserverError {
+                    message: Text(
+                        format!("Requested metaserver room {target_room_id} is unavailable.")
+                            .into_bytes(),
+                    ),
+                    code: None,
+                    return_to: ErrorReturn::Room,
+                },
+                Some(e) if e.is_locked => MetaserverError {
+                    message: Text(
+                        format!("Requested metaserver room {target_room_id} is locked.")
+                            .into_bytes(),
+                    ),
+                    code: None,
+                    return_to: ErrorReturn::Room,
+                },
+                Some(_) => MetaserverError {
+                    message: Text(
+                        format!("Requested metaserver room {target_room_id} is full.").into_bytes(),
+                    ),
+                    code: Some(message_code::ROOM_FULL),
+                    return_to: ErrorReturn::Room,
+                },
+            };
+            self.clear_startup_target();
+            if let Some(fallback) = self.pick_fallback_room_excluding(Some(target_room_id)) {
+                self.pending_room_entry_error = Some(err);
+                self.preserve_last_room_once = true;
+                return Some(fallback);
+            }
+            if !rooms.is_empty() {
+                self.pending_room_entry_error = Some(err);
+            }
+            return None;
+        }
         let chosen = self
             .config
             .settings
@@ -2752,13 +3140,7 @@ impl MetaserverSession {
             })
             .or_else(|| rooms.iter().find(|r| r.room_flags & ROOM_FLAG_LOCKED == 0))
             .or_else(|| rooms.first())?;
-        Some(RoomTarget {
-            room_id: chosen.room_id,
-            host: chosen.resolve_host(&self.login_host),
-            port: chosen.port,
-            room_type: chosen.room_type,
-            room_flags: chosen.room_flags,
-        })
+        Some(self.room_target_of(chosen))
     }
 
     fn apply_player_list(&mut self, entries: &[PlayerListEntry]) {
@@ -2903,6 +3285,7 @@ impl MetaserverSession {
                     );
                     let game = RoomGame {
                         game_id,
+                        creating_player_id: entry.aux.creating_player_id,
                         host_ip: entry.aux.host_ip,
                         host_address,
                         port: entry.aux.port,
@@ -2988,6 +3371,42 @@ fn effective_rank_icon(aux: &PlayerAuxData) -> i16 {
 pub fn normalized_wire_game_name(raw: &[u8]) -> &[u8] {
     let trimmed = until_nul(raw);
     &trimmed[..trimmed.len().min(GAME_NAME_MAX - 1)]
+}
+
+fn find_startup_join_game(
+    games: &[RoomGame],
+    game_kind: GameKind,
+    host_user_id: Option<u32>,
+    game_name: Option<&Text>,
+) -> Option<u32> {
+    let target_uid = host_user_id.filter(|&id| id != 0);
+    if let Some(uid) = target_uid
+        && let Some(game) = games
+            .iter()
+            .find(|g| g.creating_player_id == uid && GameKind::of(&g.description) == game_kind)
+            .or_else(|| games.iter().find(|g| g.creating_player_id == uid))
+    {
+        return Some(game.game_id);
+    }
+    if let Some(target_name) = game_name {
+        let wanted = normalized_wire_game_name(&target_name.0);
+        if !wanted.is_empty() {
+            let allow_any_creator = target_uid.is_none();
+            let matches_name = |g: &&RoomGame| {
+                (allow_any_creator || g.creating_player_id == 0)
+                    && normalized_wire_game_name(&g.description.game_name)
+                        .eq_ignore_ascii_case(wanted)
+            };
+            if let Some(game) = games
+                .iter()
+                .find(|g| matches_name(g) && GameKind::of(&g.description) == game_kind)
+                .or_else(|| games.iter().find(matches_name))
+            {
+                return Some(game.game_id);
+            }
+        }
+    }
+    None
 }
 
 pub fn build_hosted_game_blob(
@@ -3154,6 +3573,22 @@ mod debug_redaction_tests {
             update_appearance: false,
         };
         assert_redacted(&format!("{connect:?}"), secret_bytes, secret);
+
+        let connect_transient = MetaserverAction::ConnectTransient {
+            login: Text(b"Alric".to_vec()),
+            password: Text(secret_bytes.to_vec()),
+            guest: false,
+            update_appearance: false,
+        };
+        assert_redacted(&format!("{connect_transient:?}"), secret_bytes, secret);
+
+        let startup_host = MetaserverStartupAction::HostGame {
+            name: Text(b"Game".to_vec()),
+            password: Text(secret_bytes.to_vec()),
+            port: 3453,
+            autohost: false,
+        };
+        assert_redacted(&format!("{startup_host:?}"), secret_bytes, secret);
 
         let host_game = MetaserverAction::HostGame {
             name: Text(b"Game".to_vec()),
