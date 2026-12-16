@@ -164,6 +164,8 @@ Then `render_frame` draws the world (see [rendering.md](rendering.md#the-clients
   - a drag becomes a band selection;
   - a right drag is a facing gesture.
 
+  Setting `modern_mouse_controls = true` under `[controls.options]` (or `[tfl.controls.options]`, also available in the launcher's Controls tab) switches to modern RTS mouse controls across Myth II, TFL, and Myth III: left click/drag selects and band-selects units (double left-click floods same-type units; left click also confirms explicit Attack Ground / Special Ability targeting), while right click moves/attacks/picks up (double right-click focus-fires) and right drag sets facing. In Myth III, right-dragging with no commandable units selected still orbits the camera.
+
   `picking.rs` and `mandrake_render::mesh_pick::pick_ground` find the unit or ground under the cursor.
   `attack_click.rs`, `move_marker.rs` and `selection_rules.rs` handle attack clicks, the move
   markers and who may be selected. **Shift+drag** on the overhead minimap dynamically resizes it

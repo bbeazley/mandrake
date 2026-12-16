@@ -648,6 +648,7 @@ pub struct ControlOptions {
     pub tilde_ignores_inventory: bool,
     pub system_keyboard_layout: bool,
     pub alternate_unit_selection: bool,
+    pub modern_mouse_controls: bool,
 }
 
 impl Default for ControlOptions {
@@ -679,6 +680,7 @@ impl ControlOptions {
             tilde_ignores_inventory: false,
             system_keyboard_layout: true,
             alternate_unit_selection: false,
+            modern_mouse_controls: false,
         }
     }
 
@@ -697,6 +699,7 @@ impl ControlOptions {
             "tilde_ignores_inventory" => &mut self.tilde_ignores_inventory,
             "system_keyboard_layout" => &mut self.system_keyboard_layout,
             "alternate_unit_selection" => &mut self.alternate_unit_selection,
+            "modern_mouse_controls" => &mut self.modern_mouse_controls,
             _ => return None,
         })
     }
@@ -738,7 +741,7 @@ impl ControlOptions {
         })
     }
 
-    pub fn toml_entries(&self) -> [(&'static str, Value); 17] {
+    pub fn toml_entries(&self) -> [(&'static str, Value); 18] {
         [
             ("right_click", Value::from(self.right_click.as_str())),
             ("mouse_wheel", Value::from(self.mouse_wheel.as_str())),
@@ -789,6 +792,10 @@ impl ControlOptions {
             (
                 "alternate_unit_selection",
                 Value::from(self.alternate_unit_selection),
+            ),
+            (
+                "modern_mouse_controls",
+                Value::from(self.modern_mouse_controls),
             ),
         ]
     }
@@ -1495,7 +1502,9 @@ sampling = \"software\"
             ],
         );
         set.myth2.options.reverse_axis = true;
+        set.myth2.options.modern_mouse_controls = true;
         set.tfl.options.right_click = RightClick::GestureMove;
+        set.tfl.options.modern_mouse_controls = true;
         set.tfl.unbind(ControlAction::GuardUnits);
 
         let written = write_controls_set(initial, &set).expect("write controls set");

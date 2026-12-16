@@ -372,6 +372,7 @@ right_click_through_ui = false
 tilde_ignores_inventory = false
 system_keyboard_layout = true
 alternate_unit_selection = false
+modern_mouse_controls = false       # left click/drag selects; right click moves/attacks, right drag sets facing
 
 # ---------------------------------------------------------------------------------------------
 # [fog]: the height fog (--fog on). Read again when the file changes, with the game running.
@@ -1534,3 +1535,4 @@ right_click_through_ui = false
 tilde_ignores_inventory = false
 system_keyboard_layout = true
 alternate_unit_selection = false
+modern_mouse_controls = false       # left click/drag selects; right click moves/attacks, right drag sets facing

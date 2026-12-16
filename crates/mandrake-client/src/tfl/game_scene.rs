@@ -935,6 +935,7 @@ impl TflApp {
                     Self::sync_common_mouse(&mut live.mouse, &self.controls, &self.keys);
                     let options = &self.controls.options;
                     live.selection.alternate_recall = options.alternate_preset_recall;
+                    live.selection.machine.modern_mouse_controls = options.modern_mouse_controls;
                     live.selection.machine.left_drag_bands = options.left_click_doesnt_gesture;
                     live.selection.machine.alternate_unit_selection =
                         options.alternate_unit_selection;

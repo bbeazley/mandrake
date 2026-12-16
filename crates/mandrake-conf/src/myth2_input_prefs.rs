@@ -280,6 +280,7 @@ pub fn parse_myth2_input_prefs(bytes: &[u8]) -> Result<Myth2InputPrefs, String> 
             tilde_ignores_inventory: input_flags & INPUT_FLAG_TILDE_IGNORES_INVENTORY != 0,
             system_keyboard_layout,
             alternate_unit_selection: input_flags & INPUT_FLAG_ALT_UNIT_SELECTION != 0,
+            modern_mouse_controls: false,
         };
 
         let mut bindings: BTreeMap<ControlAction, Vec<Binding>> = BTreeMap::new();

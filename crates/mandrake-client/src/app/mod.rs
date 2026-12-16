@@ -336,6 +336,8 @@ impl ClientApp {
         let mut observer = ObserverController::from_camera(&camera);
         observer.constants = observer_constants;
         let right_click = right_click_mode(controls.options.right_click);
+        let mut selection_machine = selection_input::SelectionMachine::new(right_click);
+        selection_machine.modern_mouse_controls = controls.options.modern_mouse_controls;
         let mut unit_animator = UnitAnimator::with_engine_idle(engine_idle);
         unit_animator.seed_motions(unit_anim::unit_motions(&sim, None));
         let replay_theater = replay
@@ -407,7 +409,7 @@ impl ClientApp {
             observer,
             freecam: camera::FreecamState::default(),
             cursor_in_window: false,
-            selection_machine: selection_input::SelectionMachine::new(right_click),
+            selection_machine,
             selection_actions: selection_input::ActionBuilder::default(),
             pressed_since_poll: (false, false),
             pending_presses: Vec::new(),

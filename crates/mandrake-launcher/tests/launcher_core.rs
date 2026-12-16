@@ -576,6 +576,7 @@ opacity = 0.35
     set.myth2.options.tilde_ignores_inventory = true;
     set.myth2.options.system_keyboard_layout = false;
     set.myth2.options.alternate_unit_selection = true;
+    set.myth2.options.modern_mouse_controls = true;
 
     set.tfl.set_bindings(
         ControlAction::GuardUnits,
@@ -584,6 +585,7 @@ opacity = 0.35
     set.tfl.unbind(ControlAction::OverheadMap);
     set.tfl.options.right_click = RightClickOption::GestureMove;
     set.tfl.options.reverse_axis = true;
+    set.tfl.options.modern_mouse_controls = true;
 
     let patched = write_controls_set(original, &set).expect("write controls set");
 
