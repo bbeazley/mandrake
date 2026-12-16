@@ -67,6 +67,23 @@ pub(super) fn resolve_tfl_enhancement_packs(
     }
 }
 
+pub(super) fn tfl_hd_sprite_packs(args: &Args) -> Vec<std::sync::Arc<mandrake_tag::TagArchive>> {
+    let vfs = mandrake_common::game_vfs();
+    let tfl_dir = args
+        .tfl_data
+        .clone()
+        .unwrap_or_else(crate::tfl_map::default_tfl_dir);
+    let selection = args.enhancement_pack_selection();
+    resolve_tfl_enhancement_packs(&tfl_dir, &args.archive, &args.plugin, &selection)
+        .iter()
+        .filter_map(|(_, p)| {
+            mandrake_tag::TagArchive::open(vfs, &p.to_string_lossy())
+                .ok()
+                .map(std::sync::Arc::new)
+        })
+        .collect()
+}
+
 pub(super) fn tfl_landscape_detail(
     args: &Args,
     map: &TflMap,
@@ -231,6 +248,7 @@ pub(crate) struct TflLook {
     pub(super) fog_reload: Option<crate::fog::FogReload>,
     pub(super) lighting_reload: Option<crate::lighting::LightingReload>,
     pub(super) detail: Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>>,
+    pub(super) hd_sprite_packs: Vec<std::sync::Arc<mandrake_tag::TagArchive>>,
     pub(super) water: Option<mandrake_view::water::WaterSettings>,
     pub(super) water_explicit_light: bool,
     pub(super) fog_seconds_override: Option<f32>,
@@ -348,6 +366,11 @@ impl TflLook {
             .detail_textures
             .then(|| tfl_landscape_detail(args, map))
             .flatten();
+        let hd_sprite_packs = if view.hd_sprites {
+            tfl_hd_sprite_packs(args)
+        } else {
+            Vec::new()
+        };
         let mesh_id = map.mesh.mesh_id.as_str();
         let mut water_explicit_light = false;
         let water = view
@@ -395,6 +418,7 @@ impl TflLook {
             fog_reload,
             lighting_reload,
             detail,
+            hd_sprite_packs,
             water,
             water_explicit_light,
             fog_seconds_override: None,
@@ -500,6 +524,7 @@ impl TflLook {
             fog_reload: None,
             lighting_reload: None,
             detail: None,
+            hd_sprite_packs: Vec::new(),
             water: None,
             water_explicit_light: false,
             fog_seconds_override: None,

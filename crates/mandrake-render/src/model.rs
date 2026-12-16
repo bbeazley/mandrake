@@ -5,7 +5,9 @@ use crate::camera::Mat4;
 use crate::pipeline::RenderPipelineConfig;
 use crate::vertex::VertexLayout;
 use bytemuck::{Pod, Zeroable};
-use mandrake_tag::{GeometryTag, ModelPermutation, collection::CollectionTag};
+use mandrake_tag::{
+    BoundDetailCollection, GeometryTag, ModelPermutation, collection::CollectionTag,
+};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use wgpu::util::DeviceExt;
@@ -574,6 +576,31 @@ impl ModelMesh {
         permutation: Option<&ModelPermutation>,
         uploaded: &mut std::collections::HashMap<usize, wgpu::BindGroup>,
     ) -> Self {
+        Self::from_geometry_with_collection_cached_detail(
+            device,
+            queue,
+            renderer,
+            label,
+            geom,
+            collection,
+            None,
+            permutation,
+            uploaded,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_geometry_with_collection_cached_detail(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &ModelRenderer,
+        label: &str,
+        geom: &GeometryTag,
+        collection: &CollectionTag,
+        detail: Option<&BoundDetailCollection>,
+        permutation: Option<&ModelPermutation>,
+        uploaded: &mut std::collections::HashMap<usize, wgpu::BindGroup>,
+    ) -> Self {
         let animated = geom.has_animated_materials(collection, permutation);
         let grouping = if animated {
             ModelSubmeshes::ByMaterial
@@ -597,8 +624,7 @@ impl ModelMesh {
             if let Some(bg) = uploaded.get(&b_idx) {
                 return Some(bg.clone());
             }
-            let frame = collection.frame(b_idx)?;
-            let rgba_img = frame_to_rgba_image(frame, collection.palette());
+            let rgba_img = decode_model_bitmap(collection, detail, b_idx)?;
             let bg_label = format!("{} Material Bitmap #{}", label, b_idx);
             let bg = renderer.create_texture_bind_group(device, queue, &rgba_img, Some(&bg_label));
             uploaded.insert(b_idx, bg.clone());
@@ -707,6 +733,22 @@ impl ModelMesh {
         render_pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         render_pass.draw_indexed(0..self.num_indices, 0, 0..1);
     }
+}
+
+pub fn decode_model_bitmap(
+    collection: &CollectionTag,
+    detail: Option<&BoundDetailCollection>,
+    b_idx: usize,
+) -> Option<image::RgbaImage> {
+    if let Some(bound) = detail
+        && let Some(db) = bound.decode_for_bitmap(b_idx, &collection.hue_changes, None)
+        && let Some(img) =
+            image::RgbaImage::from_raw(u32::from(db.width), u32::from(db.height), db.rgba)
+    {
+        return Some(img);
+    }
+    let frame = collection.frame(b_idx)?;
+    Some(frame_to_rgba_image(frame, collection.palette()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2642,5 +2684,86 @@ mod tests {
 
         assert_eq!(verts[1].position, [0.0, 0.0, 1.0]);
         assert_eq!(verts[0].normal, [0.0, 1.0, 0.0]);
+    }
+
+    fn synthetic_collection_256(bitmaps: &[(i16, i16, &[u8])]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x140];
+        let bcount = bitmaps.len() as i32;
+        let refs_size = (bitmaps.len() * 0x80) as i32;
+        buf[0x60..0x64].copy_from_slice(&bcount.to_be_bytes());
+        buf[0x64..0x68].copy_from_slice(&0i32.to_be_bytes());
+        buf[0x68..0x6c].copy_from_slice(&refs_size.to_be_bytes());
+
+        let mut data_block = Vec::new();
+        let base_data_off = bitmaps.len() * 0x80;
+        for &(w, h, pixels) in bitmaps {
+            let boff = (base_data_off + data_block.len()) as i32;
+            let bsize = (0x34 + pixels.len()) as i32;
+            let orig_dims = ((w as u32) << 16) | (h as u32);
+
+            let mut bref = vec![0u8; 0x80];
+            bref[0x40..0x44].copy_from_slice(&boff.to_be_bytes());
+            bref[0x44..0x48].copy_from_slice(&bsize.to_be_bytes());
+            bref[0x4c..0x50].copy_from_slice(&orig_dims.to_be_bytes());
+            buf.extend_from_slice(&bref);
+
+            let mut bm = vec![0u8; 0x34];
+            bm[0x00..0x02].copy_from_slice(&w.to_be_bytes());
+            bm[0x02..0x04].copy_from_slice(&h.to_be_bytes());
+            bm[0x06..0x08].copy_from_slice(&0x0020u16.to_be_bytes());
+            data_block.extend_from_slice(&bm);
+            data_block.extend_from_slice(pixels);
+        }
+        buf.extend_from_slice(&data_block);
+        buf
+    }
+
+    fn synthetic_d256(orig_crc: u32, orig_dims: u32, w: i16, h: i16, rgb: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x40];
+        buf[0x08..0x0c].copy_from_slice(&1i32.to_be_bytes());
+        buf[0x0c..0x10].copy_from_slice(&0i32.to_be_bytes());
+        buf[0x10..0x14].copy_from_slice(&0x80i32.to_be_bytes());
+
+        let bmp_off = 0x80u32;
+        let bmp_size = (0x34 + rgb.len()) as u32;
+        let mut bref = vec![0u8; 0x80];
+        bref[0x40..0x44].copy_from_slice(&bmp_off.to_be_bytes());
+        bref[0x44..0x48].copy_from_slice(&bmp_size.to_be_bytes());
+        bref[0x54..0x58].copy_from_slice(&orig_crc.to_be_bytes());
+        bref[0x64..0x68].copy_from_slice(&orig_dims.to_be_bytes());
+        buf.extend_from_slice(&bref);
+
+        let mut bm = vec![0u8; 0x34];
+        bm[0x00..0x02].copy_from_slice(&w.to_be_bytes());
+        bm[0x02..0x04].copy_from_slice(&h.to_be_bytes());
+        bm[0x06..0x08].copy_from_slice(&0x4020u16.to_be_bytes());
+        bm[0x10..0x12].copy_from_slice(&3u16.to_be_bytes());
+        buf.extend_from_slice(&bm);
+        buf.extend_from_slice(rgb);
+        buf
+    }
+
+    #[test]
+    fn decode_model_bitmap_prefers_d256_and_falls_back_to_collection() {
+        let coll_bytes = synthetic_collection_256(&[(1, 1, &[1]), (1, 1, &[2])]);
+        let coll = CollectionTag::from_bytes(&coll_bytes).unwrap();
+        let ids = mandrake_tag::detail_collection::collection_bitmap_identities(&coll_bytes);
+        let (orig_crc, orig_dims) = ids[0];
+
+        let hd_rgb = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        let d256_bytes = synthetic_d256(orig_crc, orig_dims, 2, 2, &hd_rgb);
+        let detail = mandrake_tag::DetailCollection::from_bytes(&d256_bytes).unwrap();
+        let bound = BoundDetailCollection::bind_many(&[detail], &coll, &coll_bytes).unwrap();
+
+        let base = decode_model_bitmap(&coll, None, 0).unwrap();
+        assert_eq!(base.dimensions(), (1, 1));
+
+        let hd = decode_model_bitmap(&coll, Some(&bound), 0).unwrap();
+        assert_eq!(hd.dimensions(), (2, 2));
+        assert_eq!(hd.get_pixel(0, 0).0, [10, 20, 30, 255]);
+        assert_eq!(hd.get_pixel(1, 1).0, [100, 110, 120, 255]);
+
+        let fallback = decode_model_bitmap(&coll, Some(&bound), 1).unwrap();
+        assert_eq!(fallback.dimensions(), (1, 1));
     }
 }

@@ -483,6 +483,18 @@ impl TflScene {
     }
 
     pub(crate) fn set_look(&mut self, look: TflLook) {
+        let hd_changed = self.look.view.hd_sprites != look.view.hd_sprites
+            || self.look.hd_sprite_packs.len() != look.hd_sprite_packs.len()
+            || !self
+                .look
+                .hd_sprite_packs
+                .iter()
+                .zip(&look.hd_sprite_packs)
+                .all(|(a, b)| std::sync::Arc::ptr_eq(a, b));
+        if hd_changed {
+            self.models
+                .set_hd_sprites(look.view.hd_sprites, &look.hd_sprite_packs);
+        }
         self.look = look;
         self.prepared = None;
         self.detail_applied = false;

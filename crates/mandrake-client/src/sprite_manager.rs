@@ -1174,7 +1174,7 @@ fn apply_hd_size_ratios(frames: &mut [FrameVisual], ratios: &BTreeMap<usize, [f3
     }
 }
 
-fn find_detail_collection(
+pub(crate) fn find_detail_collection(
     small_archive: &TagArchive,
     large_archive: Option<&TagArchive>,
     hd_sprite_packs: &[Arc<TagArchive>],

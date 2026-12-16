@@ -5,8 +5,8 @@ use crate::map_load::build_terrain_mesh;
 use crate::media;
 use crate::model_instances::{
     ModelInstance, ModelMeshKey, animating_shadow_overlays, attach_model_media,
-    changed_animating_shadow_rects, follow_sim_model_animations, load_model_instances,
-    tick_model_animations,
+    changed_animating_shadow_rects, follow_sim_model_animations,
+    load_model_instances_with_hd_sprites, tick_model_animations,
 };
 use crate::object_bounds;
 use crate::particles::ParticleField;
@@ -872,13 +872,15 @@ impl Myth2RenderRig {
         let translucent_batch = TranslucentBatch::new(&device);
         let category2_batch = TranslucentBatch::new(&device);
         let reflection_batch = mandrake_render::ReflectionBatch::new(&device);
-        let (mut model_meshes, mut model_instances) = load_model_instances(
+        let (mut model_meshes, mut model_instances) = load_model_instances_with_hd_sprites(
             &device,
             &queue,
             &model_renderer,
             spec.archive,
             spec.large_archive,
             spec.mesh_tag,
+            spec.hd_sprites,
+            spec.hd_sprite_packs,
         );
         if let Some(progress) = spec.progress {
             progress.set_fraction(36);
