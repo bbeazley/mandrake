@@ -34,6 +34,7 @@ impl PluginsTabState {
         ui: &mut egui::Ui,
         config_dir: &Path,
         folders: &GlobalGameFolders,
+        ballistic_disabled_reason: Option<&str>,
         notice: &mut PluginsTabNotice,
     ) {
         let palette = LauncherPalette::for_ui(ui);
@@ -427,6 +428,7 @@ impl PluginsTabState {
                     inner_h,
                     selected_info,
                     preset_info.as_ref(),
+                    ballistic_disabled_reason,
                     &mut quick_assign,
                     notice,
                 );
@@ -685,6 +687,7 @@ fn render_myth2_inspector(
     height: f32,
     selected: Option<&Myth2PluginInfo>,
     preset_info: Option<&LocalPresetInfo>,
+    ballistic_disabled_reason: Option<&str>,
     quick_assign: &mut Option<Myth2QuickAssign>,
     notice: &mut PluginsTabNotice,
 ) {
@@ -849,6 +852,20 @@ fn render_myth2_inspector(
                             Some(Myth2QuickAssign::Metaserver(info.plugin_name.clone()));
                     }
                     _ => {}
+                }
+                let ballistic_resp = ui
+                    .add_enabled(
+                        ballistic_disabled_reason.is_none(),
+                        egui::Button::new("Open in Ballistic"),
+                    )
+                    .on_hover_text(
+                        "Open this Myth II plugin in Mandrake Ballistic Studio (tags, maps, and 3D preset studio)",
+                    );
+                if let Some(reason) = ballistic_disabled_reason {
+                    ballistic_resp.clone().on_disabled_hover_text(reason);
+                }
+                if ballistic_resp.clicked() {
+                    notice.open_in_ballistic = Some((Game::Myth2, info.path.clone()));
                 }
                 if let Some(parent) = info.path.parent()
                     && ui.button("Open Folder").clicked()

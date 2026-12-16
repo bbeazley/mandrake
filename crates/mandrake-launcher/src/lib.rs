@@ -2,6 +2,7 @@ pub mod app;
 pub mod bug_report;
 pub mod controls;
 pub mod folders;
+pub mod invite_join;
 pub mod launch;
 pub mod launcher_state;
 pub mod m3_in_m2;

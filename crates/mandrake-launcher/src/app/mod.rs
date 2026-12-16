@@ -8,6 +8,7 @@ mod tabs;
 #[cfg(test)]
 mod tests;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -35,9 +36,11 @@ use crate::controls::{
     format_binding_list, is_egui_modifier_key, load_myth2_input_prefs_file,
 };
 use crate::folders::{FolderValidation, GlobalGameFolders, game_label, game_short_label};
+use crate::invite_join::{parse_launcher_invite_input, resolve_invite_target};
 use crate::launch::{
-    LaunchOutcome, LaunchSpec, build_launch_command, resolve_mandrake_binary,
-    run_mandrake_from_launcher, split_extra_args,
+    BallisticLaunchSpec, LaunchOutcome, LaunchSpec, build_ballistic_command, build_launch_command,
+    build_replay_session_args, default_recordings_start_dir, resolve_ballistic_binary,
+    resolve_mandrake_binary, run_mandrake_from_launcher, spawn_detached_command, split_extra_args,
 };
 use crate::launcher_state::{
     LAUNCHER_SCALE_DEFAULT_PCT, LAUNCHER_SCALE_MAX_PCT, LAUNCHER_SCALE_MIN_PCT,
@@ -151,6 +154,11 @@ enum ModalDialog {
         parsed: Result<Myth2InputPrefs, String>,
         selected_set: usize,
     },
+    JoinInvite {
+        input: String,
+        direct_game: Game,
+        error: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,6 +271,7 @@ struct ActiveLaunchContext {
 pub struct LauncherApp {
     config_dir: PathBuf,
     mandrake_bin: PathBuf,
+    ballistic_bin: Option<PathBuf>,
     folders: GlobalGameFolders,
     folder_inputs: [String; 3],
     store: PresetStore,
@@ -317,6 +326,8 @@ pub struct LauncherApp {
     controls_import_picker_rx: Option<Receiver<Option<PathBuf>>>,
     m3_import_picker_rx: Option<Receiver<Option<PathBuf>>>,
     m3_import_rx: Option<Receiver<Result<mandrake_m3_in_m2::ImportReport, String>>>,
+    film_replay_picker_rx: Option<Receiver<(Game, Option<PathBuf>)>>,
+    invite_resolve_rx: Option<Receiver<Result<String, String>>>,
     banner_save_rx: Option<Receiver<Option<Result<PathBuf, String>>>>,
     update_rx: Option<Receiver<UpdateWorkerEvent>>,
 
@@ -339,6 +350,7 @@ impl LauncherApp {
         scale_override: Option<u16>,
     ) -> Self {
         let mandrake_bin = resolve_mandrake_binary();
+        let ballistic_bin = resolve_ballistic_binary();
         let folders = GlobalGameFolders::load(&config_dir);
         let store = PresetStore::discover(config_dir.clone());
         let mut state = LauncherState::load(&config_dir);
@@ -396,6 +408,7 @@ impl LauncherApp {
         Self {
             config_dir,
             mandrake_bin,
+            ballistic_bin,
             folders,
             folder_inputs,
             store,
@@ -444,6 +457,8 @@ impl LauncherApp {
             controls_import_picker_rx: None,
             m3_import_picker_rx: None,
             m3_import_rx: None,
+            film_replay_picker_rx: None,
+            invite_resolve_rx: None,
             banner_save_rx: None,
             update_rx: None,
             capture: capture_dir.map(CaptureScript::new),
@@ -547,11 +562,13 @@ impl eframe::App for LauncherApp {
                     .show(ui, |ui| match self.active_tab {
                         LauncherTab::GamesAndFolders => self.render_games_tab(ui),
                         LauncherTab::Plugins => {
-                            let notice = self.plugins_tab.render_tab(
+                            let ballistic_err = self.can_launch_ballistic(self.state.game).err();
+                            let notice = self.plugins_tab.render_tab_with_ballistic(
                                 ui,
                                 self.state.game,
                                 &self.config_dir,
                                 &self.folders,
+                                ballistic_err.as_deref(),
                             );
                             self.apply_plugins_notice(notice);
                         }

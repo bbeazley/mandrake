@@ -101,6 +101,7 @@ fn launch_preview_reflects_saved_plugin_profiles_for_each_game() {
         conf_path: Path::new("/cfg/mandrake.toml"),
         plugin_args: &tfl_plugin_args,
         extra_args: "",
+        session_args: &[],
         experimental_m3_maps: false,
         myth3_dir: None,
     })
@@ -2061,6 +2062,342 @@ fn save_and_play_footer_and_clone_modal_save_custom_preset_and_launch() {
         assert!(!app.shipped_modified);
         assert_eq!(app.state.preset, PresetId::Custom("QuickPlay".to_owned()));
         assert!(app.error_notice.is_some());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ballistic_entry_points_and_plugin_notice_forward_data_dirs_theme_and_plugin() {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-ballistic-ui-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let m2_dir = dir.join("myth2");
+    let m3_dir = dir.join("myth3");
+
+    let mut dng2 = vec![0u8; 128];
+    dng2[0..2].copy_from_slice(&2u16.to_be_bytes());
+    dng2[124..128].copy_from_slice(b"dng2");
+
+    std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
+    std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+    std::fs::create_dir_all(m3_dir.join("tags")).expect("create m3 tags");
+    std::fs::write(m3_dir.join("tags/small.tag"), &dng2).expect("write m3 tag");
+
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+    let mut app = LauncherApp::new(dir.clone(), None, Some(LauncherTheme::Dark), None);
+    app.apply_active_theme(&ctx);
+    app.ballistic_bin = None;
+    assert!(app.can_launch_ballistic(Game::Myth2).is_err());
+    assert!(app.can_launch_ballistic(Game::Myth3).is_err());
+    assert!(app.can_launch_ballistic(Game::Tfl).is_err());
+
+    app.folders
+        .set_dir(&dir, Game::Myth2, &m2_dir)
+        .expect("set m2 dir");
+    app.folders
+        .set_dir(&dir, Game::Myth3, &m3_dir)
+        .expect("set m3 dir");
+    assert!(
+        app.can_launch_ballistic(Game::Myth2)
+            .unwrap_err()
+            .contains("mandrake-ballistic")
+    );
+
+    let mut games_texts = Vec::new();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            app.render_games_tab(ui);
+        });
+    });
+    for clipped in &out.shapes {
+        collect_shape_texts(&clipped.shape, &mut games_texts);
+    }
+    out.textures_delta.clear();
+    assert!(
+        games_texts
+            .iter()
+            .any(|t| t.contains("Open Ballistic Studio")),
+        "Games & Folders missing Open Ballistic Studio: {games_texts:?}"
+    );
+    assert!(
+        games_texts
+            .iter()
+            .any(|t| t.contains("Open Ballistic Editor")),
+        "Games & Folders missing Open Ballistic Editor: {games_texts:?}"
+    );
+
+    let mut per_map_texts = Vec::new();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            app.render_per_map_tab(ui);
+        });
+    });
+    for clipped in &out.shapes {
+        collect_shape_texts(&clipped.shape, &mut per_map_texts);
+    }
+    out.textures_delta.clear();
+    assert!(
+        per_map_texts
+            .iter()
+            .any(|t| t.contains("Open Ballistic Preset Studio")),
+        "Per-Map Options missing Open Ballistic Preset Studio: {per_map_texts:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let args_log = dir.join("ballistic-args.log");
+        let fake_ballistic = dir.join("fake-ballistic.sh");
+        std::fs::write(
+            &fake_ballistic,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                args_log.display()
+            ),
+        )
+        .expect("write fake ballistic script");
+        std::fs::set_permissions(&fake_ballistic, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ballistic");
+
+        app.ballistic_bin = Some(fake_ballistic);
+        assert!(app.can_launch_ballistic(Game::Myth2).is_ok());
+        assert!(app.can_launch_ballistic(Game::Myth3).is_ok());
+
+        let sample_plugin = m2_dir.join("plugins").join("SampleMapset");
+        let mut notice = crate::plugins_tab::PluginsTabNotice {
+            status: None,
+            error: None,
+            catalog_changed: false,
+            open_in_ballistic: Some((Game::Myth2, sample_plugin.clone())),
+        };
+        app.apply_plugins_notice(std::mem::replace(
+            &mut notice,
+            crate::plugins_tab::PluginsTabNotice {
+                status: None,
+                error: None,
+                catalog_changed: false,
+                open_in_ballistic: None,
+            },
+        ));
+        assert!(app.error_notice.is_none());
+        assert!(
+            app.status_notice
+                .as_deref()
+                .is_some_and(|s| s.contains("SampleMapset") && s.contains("Ballistic Studio"))
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !args_log.is_file() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let logged: Vec<String> = std::fs::read_to_string(&args_log)
+            .expect("read logged ballistic args")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            logged,
+            vec![
+                "--game".to_owned(),
+                "myth2".to_owned(),
+                "--m2-data".to_owned(),
+                m2_dir.to_string_lossy().into_owned(),
+                "--m3-data".to_owned(),
+                m3_dir.to_string_lossy().into_owned(),
+                "--theme".to_owned(),
+                "dark".to_owned(),
+                "--plugin".to_owned(),
+                sample_plugin.to_string_lossy().into_owned(),
+            ]
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn join_invite_modal_and_replay_film_quick_launch_leave_extra_args_untouched() {
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-quick-launch-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let m2_dir = dir.join("myth2");
+    let tfl_dir = dir.join("tfl");
+
+    let mut dng2 = vec![0u8; 128];
+    dng2[0..2].copy_from_slice(&2u16.to_be_bytes());
+    dng2[124..128].copy_from_slice(b"dng2");
+
+    let mut gor = vec![0u8; 0x80];
+    gor[0x00..0x02].copy_from_slice(&1u16.to_be_bytes());
+    gor[0x02..0x04].copy_from_slice(&1u16.to_be_bytes());
+    gor[0x28..0x2c].copy_from_slice(&0x80u32.to_be_bytes());
+    gor[0x2c..0x2e].copy_from_slice(&1u16.to_be_bytes());
+    gor[0x2e..0x30].copy_from_slice(&64u16.to_be_bytes());
+    let mut tag_hdr = vec![0u8; 64];
+    tag_hdr[0x20..0x24].copy_from_slice(b"mesh");
+    tag_hdr[0x24..0x28].copy_from_slice(b"00tm");
+    tag_hdr[0x30..0x34].copy_from_slice(&0x80u32.to_be_bytes());
+    tag_hdr[0x3c..0x40].copy_from_slice(b"myth");
+    gor.extend_from_slice(&tag_hdr);
+
+    std::fs::create_dir_all(m2_dir.join("tags")).expect("create m2 tags");
+    std::fs::create_dir_all(m2_dir.join("recordings")).expect("create m2 recordings");
+    std::fs::write(m2_dir.join("tags/small install"), &dng2).expect("write m2 tag");
+    std::fs::create_dir_all(tfl_dir.join("tags/Local/RECO")).expect("create tfl reco");
+    std::fs::write(tfl_dir.join("tags/TAGS.GOR"), &gor).expect("write tfl tag");
+
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+    let mut app = LauncherApp::new(dir.clone(), None, Some(LauncherTheme::Dark), None);
+    app.apply_active_theme(&ctx);
+    app.folders
+        .set_dir(&dir, Game::Myth2, &m2_dir)
+        .expect("set m2 dir");
+    app.folders
+        .set_dir(&dir, Game::Tfl, &tfl_dir)
+        .expect("set tfl dir");
+    app.state.extra_args = "--vsync on".to_owned();
+    app.save_launcher_state();
+
+    for width in [980.0_f32, 640.0_f32, 460.0_f32] {
+        app.modal = Some(ModalDialog::JoinInvite {
+            input: "https://play.example.com/join/dwarves42".to_owned(),
+            direct_game: Game::Tfl,
+            error: None,
+        });
+        let mut last_output = None;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(width, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::Panel::bottom("quick_launch_footer").show(ui, |ui| {
+                    app.render_footer(ui);
+                });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.render_advanced_tab(ui);
+                });
+                let inner_ctx = ui.ctx().clone();
+                app.render_modals(&inner_ctx);
+            });
+            output.textures_delta.clear();
+            last_output = Some(output);
+        }
+        let output = last_output.expect("rendered frame");
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            assert!(
+                clipped.clip_rect.right() <= width + 1.0,
+                "footer or Join Invite modal overflowed width {width}: {:?}",
+                clipped.clip_rect
+            );
+            collect_shape_texts(&clipped.shape, &mut texts);
+        }
+        for expected in [
+            "Join Invite...",
+            "Replay Film...",
+            "Report a Bug",
+            "Join Multiplayer Invite",
+            "Confirm Connection Target",
+            "play.example.com",
+            "dwarves42",
+            "Confirm & Join",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "missing `{expected}` at width {width}: {texts:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        app.mandrake_bin = PathBuf::from("true");
+        app.select_game(Game::Tfl);
+        app.open_join_invite_modal();
+        app.complete_invite_join(&ctx, Game::Myth2, "play.example.com:3456");
+        assert!(app.modal.is_none());
+        assert_eq!(app.state.game, Game::Myth2);
+        assert_eq!(app.state.extra_args, "--vsync on");
+        assert_eq!(LauncherState::load(&dir).extra_args, "--vsync on");
+        let join_cli = app
+            .active_launch
+            .as_ref()
+            .expect("active launch recorded")
+            .cli_args
+            .clone();
+        assert!(
+            join_cli
+                .windows(2)
+                .any(|w| w == ["--net-join", "play.example.com:3456"]),
+            "expected --net-join in {join_cli:?}"
+        );
+        if let Some(rx) = app.running_rx.take() {
+            let outcome = rx.recv().expect("receive join completion");
+            assert!(outcome.success);
+        }
+        app.active_launch = None;
+
+        let film_in_recordings = m2_dir.join("recordings").join("Last Recording");
+        std::fs::write(&film_in_recordings, b"stub").expect("write stub film");
+        app.launch_replay_film(&ctx, Game::Myth2, &film_in_recordings);
+        assert_eq!(app.state.extra_args, "--vsync on");
+        assert_eq!(LauncherState::load(&dir).extra_args, "--vsync on");
+        let replay_cli = app
+            .active_launch
+            .as_ref()
+            .expect("active replay launch")
+            .cli_args
+            .clone();
+        assert!(
+            replay_cli.windows(3).any(|w| {
+                w[0] == "--replay"
+                    && w[1] == film_in_recordings.to_string_lossy()
+                    && w[2] == "--session"
+            }),
+            "expected --replay <path> --session in {replay_cli:?}"
+        );
+        if let Some(rx) = app.running_rx.take() {
+            let outcome = rx.recv().expect("receive replay completion");
+            assert!(outcome.success);
+        }
+        app.active_launch = None;
+
+        let tfl_film = tfl_dir.join("tags/Local/RECO/LAST RECORDING");
+        std::fs::write(&tfl_film, b"stub").expect("write stub tfl film");
+        app.launch_replay_film(&ctx, Game::Tfl, &tfl_film);
+        assert_eq!(app.state.game, Game::Tfl);
+        assert_eq!(app.state.extra_args, "--vsync on");
+        let tfl_replay_cli = app
+            .active_launch
+            .as_ref()
+            .expect("active tfl replay launch")
+            .cli_args
+            .clone();
+        assert!(
+            tfl_replay_cli
+                .windows(2)
+                .any(|w| w[0] == "--replay" && w[1] == tfl_film.to_string_lossy()),
+            "expected --replay <path> in {tfl_replay_cli:?}"
+        );
+        assert!(
+            !tfl_replay_cli.iter().any(|a| a == "--session"),
+            "TFL replay must not pass --session: {tfl_replay_cli:?}"
+        );
+        if let Some(rx) = app.running_rx.take() {
+            let outcome = rx.recv().expect("receive tfl replay completion");
+            assert!(outcome.success);
+        }
     }
 
     let _ = std::fs::remove_dir_all(&dir);

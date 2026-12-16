@@ -103,7 +103,8 @@ and `world` types (including the presentation `LocalRandom`), `game_options`, Ma
 (`mac_roman`), the game-folder file system `VirtualFileSystem` with `NativeVfs` (disk) and `MemoryVfs`
 (the browser; accessed via `game_vfs()` / `set_game_vfs()`), data/user folder discovery (`data_dirs`,
 `user_dirs`, `legacy_config`), native desktop helpers (`desktop`: OS file/folder/message dialogs,
-`open_in_os`, atomic `write_replacing`, `LaunchCommand`, `run_mandrake_blocking`, `BoundedTailBuffer`),
+`open_in_os`, atomic `write_replacing`, `LaunchCommand`, `run_mandrake_blocking`,
+`spawn_detached_command`, `resolve_ballistic_binary`, `BoundedTailBuffer`),
 the versioned curated plugin registry schema, stock-archive filename guards, HTTPS/allowlist/SSRF
 validators, and shared sidecar/cache/redirect/staging helpers (`plugin_registry`,
 `plugin_fetch_io`), bounded ZIP extraction with traversal/symlink/bomb checks (`zip`:
@@ -295,7 +296,10 @@ plugins/profiles/installers (`plugins_tab/`, `mod_install`), syncing community p
 inspecting active sidecars (`presets_sync`), managing the TFL sprite interpolation cache
 (`tfl_sprite_cache`), checking and installing SHA-256 verified GitHub Releases updates (`updater`),
 reviewing and submitting opt-in bug/crash reports (`bug_report`, dev-depends on `mandrake-reports`
-for end-to-end tests), registering per-user `mandrake://` invite URI handlers (`uri_register`), and launching `mandrake`.
+for end-to-end tests), registering per-user `mandrake://` invite URI handlers (`uri_register`),
+opening `mandrake-ballistic` (Myth II Studio / Preset Studio & Myth III Editor), and launching
+`mandrake` (including one-off `Join Invite...` multiplayer invite resolution and `Replay Film...`
+saved-film quick-launching without modifying persistent `extra_args`).
 
 **mandrake-ballistic**: the native `eframe`/`egui` + `wgpu` Myth III and Myth II map, preset, and tag
 editor (`mandrake-ballistic` binary, `--game myth2|myth3`). Shares `mandrake-m3-render` for its Myth III

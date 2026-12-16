@@ -511,7 +511,7 @@ format-preservingly patched so comments and unknown keys survive):
 | `game` | `"soulblighter"` | Active game tab: `"soulblighter"` (Myth II), `"tfl"`, or `"myth3"` | — |
 | `preset` | `"shipped:modernretro"` | Fallback selected preset (`"shipped:modernretro"`, `"shipped:original"`, or `"custom:<name>"`; bare `"modernretro"`, `"original"`, or `"<name>"` and legacy `last_preset` are also accepted on load) | — |
 | `myth2_preset`, `tfl_preset`, `myth3_preset` | unset | Optional per-game default presets (`"shipped:..."` or `"custom:<name>"`) overriding `preset` when switching games | — |
-| `extra_args` | `""` | Extra command-line flags appended when launching `mandrake` | — |
+| `extra_args` | `""` | Extra command-line flags appended when launching `mandrake` (one-off `Join Invite...` `--net-join` and `Replay Film...` `--replay` quick-launches append temporary session flags without modifying `extra_args`) | — |
 | `report_url` | unset | Optional custom `mandrake-reports` HTTP(S) endpoint URL for opt-in bug/crash report submissions | — |
 | `check_updates_on_startup` | `true` | Check GitHub Releases silently on launcher startup (`false` disables automatic checks) | — |
 | `dismissed_update_tag` | unset | Optional release tag dismissed from the startup update banner | — |
@@ -526,6 +526,15 @@ format-preservingly patched so comments and unknown keys survive):
 - `--report-crash <PATH>`: open the launcher directly into the crash-report review modal for a
   pending crash bundle written by `mandrake`.
 - `--capture-tabs <DIR>`: render diagnostic PNG snapshots of launcher tabs into `<DIR>` and exit.
+
+`mandrake-launcher` also discovers `mandrake-ballistic` (`MANDRAKE_BALLISTIC_BIN`, beside
+`mandrake-launcher`, inside `Mandrake Ballistic.app` / `Mandrake.app` on macOS, or on `PATH`) so
+Myth II Studio / Preset Studio and Myth III Editor can be opened from Games & Folders, Per-Map
+Options, or the Plugins inspector (forwarding `--game`, `--m2-data`, `--m3-data`, `--theme`, and
+optional `--plugin`). Its footer and Advanced tab also provide one-off `Join Invite...`
+(`mandrake://join/...`, `mandrake://tcp/...`, `https://<host>/join/<room>`, `https://<host>/?room=<room>`,
+or direct `<host>:<port>`, with explicit confirmation and SSRF-safe HTTPS `/api/rooms/<room>`
+resolution) and `Replay Film...` quick-launching without altering `extra_args`.
 
 ### Map, preset, and tag editor (`ballistic.toml`)
 

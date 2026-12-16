@@ -343,42 +343,43 @@ impl LauncherApp {
             conf_path: &conf_path,
             plugin_args: &plugin_args,
             extra_args: &self.state.extra_args,
+            session_args: &[],
             experimental_m3_maps: self.experimental_m3_maps,
             myth3_dir: self.folders.effective_dir(Game::Myth3),
         })?;
         Ok(cmd.display_command())
     }
 
-    pub(super) fn can_play_ignoring_shipped_modified(&self) -> Result<(), String> {
+    pub(super) fn can_play_game_ignoring_shipped_modified(&self, game: Game) -> Result<(), String> {
         if self.running_rx.is_some() {
             return Err("Mandrake is already running".to_owned());
         }
         if self.is_update_installing() {
             return Err("Wait for the Mandrake update to finish before launching.".to_owned());
         }
-        if self.state.game == Game::Tfl && self.tfl_sprite_cache.is_busy() {
+        if game == Game::Tfl && self.tfl_sprite_cache.is_busy() {
             return Err(
                 "Wait for the TFL sprite cache operation to finish or cancel it first.".to_owned(),
             );
         }
-        if self.state.game == Game::Myth2 && self.m3_import_rx.is_some() {
+        if game == Game::Myth2 && self.m3_import_rx.is_some() {
             return Err(
                 "Wait for the Myth III MP asset import to finish before launching Myth II."
                     .to_owned(),
             );
         }
-        match self.folders.validation(self.state.game) {
+        match self.folders.validation(game) {
             FolderValidation::Valid { .. } => {}
             FolderValidation::Unconfigured => {
                 return Err(format!(
                     "Configure your {} data folder in Games & Folders before playing.",
-                    game_label(self.state.game)
+                    game_label(game)
                 ));
             }
             FolderValidation::Invalid { hint } => {
                 return Err(format!(
                     "{} folder is invalid ({hint}). Fix it in Games & Folders before playing.",
-                    game_short_label(self.state.game)
+                    game_short_label(game)
                 ));
             }
         }
@@ -392,53 +393,23 @@ impl LauncherApp {
         Ok(())
     }
 
-    pub(super) fn can_play(&self) -> Result<(), String> {
-        if self.running_rx.is_some() {
-            return Err("Mandrake is already running".to_owned());
-        }
-        if self.is_update_installing() {
-            return Err("Wait for the Mandrake update to finish before launching.".to_owned());
-        }
-        if self.state.game == Game::Tfl && self.tfl_sprite_cache.is_busy() {
-            return Err(
-                "Wait for the TFL sprite cache operation to finish or cancel it first.".to_owned(),
-            );
-        }
-        if self.state.game == Game::Myth2 && self.m3_import_rx.is_some() {
-            return Err(
-                "Wait for the Myth III MP asset import to finish before launching Myth II."
-                    .to_owned(),
-            );
-        }
-        match self.folders.validation(self.state.game) {
-            FolderValidation::Valid { .. } => {}
-            FolderValidation::Unconfigured => {
-                return Err(format!(
-                    "Configure your {} data folder in Games & Folders before playing.",
-                    game_label(self.state.game)
-                ));
-            }
-            FolderValidation::Invalid { hint } => {
-                return Err(format!(
-                    "{} folder is invalid ({hint}). Fix it in Games & Folders before playing.",
-                    game_short_label(self.state.game)
-                ));
-            }
-        }
+    pub(super) fn can_play_ignoring_shipped_modified(&self) -> Result<(), String> {
+        self.can_play_game_ignoring_shipped_modified(self.state.game)
+    }
+
+    pub(super) fn can_play_game(&self, game: Game) -> Result<(), String> {
+        self.can_play_game_ignoring_shipped_modified(game)?;
         if self.shipped_modified {
             return Err(
                 "Shipped preset has unsaved edits. Save as a custom preset or discard changes first."
                     .to_owned(),
             );
         }
-        if self.state.preset.custom_name().is_some()
-            && self.per_map_is_dirty()
-            && self.per_map_validation.is_err()
-        {
-            return Err("Fix the TOML error in Per-Map Options before launching.".to_owned());
-        }
-        split_extra_args(&self.state.extra_args)?;
         Ok(())
+    }
+
+    pub(super) fn can_play(&self) -> Result<(), String> {
+        self.can_play_game(self.state.game)
     }
 
     pub(super) fn submit_clone_preset_modal(
@@ -482,6 +453,14 @@ impl LauncherApp {
     }
 
     pub(super) fn trigger_play(&mut self, ctx: &egui::Context) {
+        self.trigger_play_with_session_args(ctx, &[]);
+    }
+
+    pub(super) fn trigger_play_with_session_args(
+        &mut self,
+        ctx: &egui::Context,
+        session_args: &[OsString],
+    ) {
         if let Err(reason) = self.can_play() {
             self.error_notice = Some(reason);
             return;
@@ -510,6 +489,7 @@ impl LauncherApp {
             conf_path: &conf_path,
             plugin_args: &plugin_args,
             extra_args: &self.state.extra_args,
+            session_args,
             experimental_m3_maps: self.experimental_m3_maps,
             myth3_dir: self.folders.effective_dir(Game::Myth3),
         }) {
@@ -548,6 +528,216 @@ impl LauncherApp {
         });
 
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    pub(super) fn refresh_ballistic_binary(&mut self) {
+        self.ballistic_bin = resolve_ballistic_binary();
+    }
+
+    pub(super) fn valid_game_dir(&self, game: Game) -> Option<&Path> {
+        self.folders
+            .validation(game)
+            .is_valid()
+            .then(|| self.folders.effective_dir(game))
+            .flatten()
+    }
+
+    pub(super) fn can_launch_ballistic(&self, game: Game) -> Result<&Path, String> {
+        if game == Game::Tfl {
+            return Err(
+                "Mandrake Ballistic supports Myth II Studio and Myth III Editor.".to_owned(),
+            );
+        }
+        if self.is_update_installing() {
+            return Err(
+                "Wait for the Mandrake update to finish before opening Ballistic.".to_owned(),
+            );
+        }
+        let Some(bin) = self.ballistic_bin.as_deref() else {
+            return Err(
+                "mandrake-ballistic was not found alongside mandrake-launcher or on PATH."
+                    .to_owned(),
+            );
+        };
+        match self.folders.validation(game) {
+            FolderValidation::Valid { .. } => Ok(bin),
+            FolderValidation::Unconfigured => Err(format!(
+                "Configure your {} data folder in Games & Folders before opening Ballistic.",
+                game_label(game)
+            )),
+            FolderValidation::Invalid { hint } => Err(format!(
+                "{} folder is invalid ({hint}). Fix it in Games & Folders first.",
+                game_short_label(game)
+            )),
+        }
+    }
+
+    pub(super) fn launch_ballistic(&mut self, game: Game, plugin_path: Option<&Path>) {
+        let binary = match self.can_launch_ballistic(game) {
+            Ok(bin) => bin.to_path_buf(),
+            Err(reason) => {
+                self.error_notice = Some(reason);
+                return;
+            }
+        };
+        let cmd = match build_ballistic_command(&BallisticLaunchSpec {
+            binary: &binary,
+            game,
+            myth2_dir: self.valid_game_dir(Game::Myth2),
+            myth3_dir: self.valid_game_dir(Game::Myth3),
+            theme: self.active_theme,
+            plugin_path,
+        }) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                self.error_notice = Some(err);
+                return;
+            }
+        };
+        match spawn_detached_command(&cmd) {
+            Ok(()) => {
+                self.error_notice = None;
+                let mode_label = match game {
+                    Game::Myth2 => "Ballistic Studio (Myth II)",
+                    Game::Myth3 => "Ballistic Editor (Myth III)",
+                    Game::Tfl => "Mandrake Ballistic",
+                };
+                self.status_notice = Some(match plugin_path.and_then(|p| p.file_name()) {
+                    Some(name) => format!("Opened `{}` in {mode_label}.", name.to_string_lossy()),
+                    None => format!("Opened {mode_label}."),
+                });
+            }
+            Err(err) => {
+                self.error_notice = Some(err);
+            }
+        }
+    }
+
+    pub(super) fn trigger_replay_film_browse(&mut self, ctx: &egui::Context) {
+        if self.film_replay_picker_rx.is_some() {
+            return;
+        }
+        if let Err(reason) = self.can_play() {
+            self.error_notice = Some(reason);
+            return;
+        }
+        let game = self.state.game;
+        let Some(game_dir) = self.folders.effective_dir(game) else {
+            return;
+        };
+        let start_dir = default_recordings_start_dir(game, game_dir, &self.config_dir);
+        let prompt = format!("Select {} Saved Film to Replay:", game_short_label(game));
+        let (tx, rx) = mpsc::channel();
+        self.film_replay_picker_rx = Some(rx);
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let picked = pick_open_files(&prompt, Some(&start_dir), "Saved Films", &[])
+                .into_iter()
+                .next();
+            let _ = tx.send((game, picked));
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn launch_replay_film(&mut self, ctx: &egui::Context, game: Game, film_path: &Path) {
+        if let Err(reason) = self.can_play_game(game) {
+            self.error_notice = Some(reason);
+            return;
+        }
+        if self.state.game != game {
+            if self.state.preset.custom_name().is_some()
+                && self.per_map_is_dirty()
+                && !self.save_per_map_edits()
+            {
+                return;
+            }
+            self.select_game(game);
+        }
+        let Some(game_dir) = self.folders.effective_dir(game) else {
+            return;
+        };
+        let session_args = build_replay_session_args(game, game_dir, film_path);
+        self.trigger_play_with_session_args(ctx, &session_args);
+    }
+
+    pub(super) fn open_join_invite_modal(&mut self) {
+        self.invite_resolve_rx = None;
+        self.modal = Some(ModalDialog::JoinInvite {
+            input: String::new(),
+            direct_game: self.state.game,
+            error: None,
+        });
+    }
+
+    pub(super) fn set_join_invite_error(&mut self, msg: String) {
+        if let Some(ModalDialog::JoinInvite { error, .. }) = self.modal.as_mut() {
+            *error = Some(msg);
+        } else {
+            self.error_notice = Some(msg);
+        }
+    }
+
+    pub(super) fn start_invite_join(
+        &mut self,
+        ctx: &egui::Context,
+        target: mandrake_conf::InviteTarget,
+        direct_game: Game,
+    ) {
+        let target_game = match &target {
+            mandrake_conf::InviteTarget::Room { .. } => Game::Myth2,
+            mandrake_conf::InviteTarget::DirectTcp { .. } => direct_game,
+        };
+        if let Err(reason) = self.can_play_game(target_game) {
+            self.set_join_invite_error(reason);
+            return;
+        }
+        match target {
+            mandrake_conf::InviteTarget::DirectTcp { host, port } => {
+                let addr = mandrake_conf::format_host_port(&host, port);
+                self.complete_invite_join(ctx, direct_game, &addr);
+            }
+            room_target @ mandrake_conf::InviteTarget::Room { .. } => {
+                if self.invite_resolve_rx.is_some() {
+                    return;
+                }
+                if let Some(ModalDialog::JoinInvite { error, .. }) = self.modal.as_mut() {
+                    *error = None;
+                }
+                let (tx, rx) = mpsc::channel();
+                self.invite_resolve_rx = Some(rx);
+                let repaint_ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let res = resolve_invite_target(&room_target, false);
+                    let _ = tx.send(res);
+                    repaint_ctx.request_repaint();
+                });
+            }
+        }
+    }
+
+    pub(super) fn complete_invite_join(
+        &mut self,
+        ctx: &egui::Context,
+        target_game: Game,
+        resolved_addr: &str,
+    ) {
+        if let Err(reason) = self.can_play_game(target_game) {
+            self.set_join_invite_error(reason);
+            return;
+        }
+        if self.state.game != target_game {
+            if self.state.preset.custom_name().is_some()
+                && self.per_map_is_dirty()
+                && !self.save_per_map_edits()
+            {
+                return;
+            }
+            self.select_game(target_game);
+        }
+        self.invite_resolve_rx = None;
+        self.modal = None;
+        let session_args = [OsString::from("--net-join"), OsString::from(resolved_addr)];
+        self.trigger_play_with_session_args(ctx, &session_args);
     }
 
     pub(super) fn trigger_folder_browse(&mut self, ctx: &egui::Context, game: Game) {
@@ -752,6 +942,9 @@ impl LauncherApp {
         if notice.catalog_changed {
             self.interface_plugins_cache = (None, Vec::new());
             self.map_catalog.clear();
+        }
+        if let Some((game, plugin_path)) = notice.open_in_ballistic {
+            self.launch_ballistic(game, Some(&plugin_path));
         }
     }
 
@@ -1194,6 +1387,7 @@ impl LauncherApp {
     }
 
     pub(super) fn reload_after_game_exit(&mut self) {
+        self.refresh_ballistic_binary();
         self.store.refresh();
         self.plugins_tab.invalidate_caches();
         self.plugins_tab.reload_registry_settings(&self.config_dir);
@@ -1371,6 +1565,41 @@ impl LauncherApp {
                     self.m3_import_rx = None;
                     self.error_notice =
                         Some("Myth III MP asset import worker stopped unexpectedly.".to_owned());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.film_replay_picker_rx {
+            match rx.try_recv() {
+                Ok((game, picked)) => {
+                    self.film_replay_picker_rx = None;
+                    if let Some(film_path) = picked {
+                        self.launch_replay_film(ctx, game, &film_path);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.film_replay_picker_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.invite_resolve_rx {
+            match rx.try_recv() {
+                Ok(Ok(resolved_addr)) => {
+                    self.invite_resolve_rx = None;
+                    self.complete_invite_join(ctx, Game::Myth2, &resolved_addr);
+                }
+                Ok(Err(err)) => {
+                    self.invite_resolve_rx = None;
+                    self.set_join_invite_error(err);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.invite_resolve_rx = None;
+                    self.set_join_invite_error(
+                        "Invite resolution worker stopped unexpectedly.".to_owned(),
+                    );
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }

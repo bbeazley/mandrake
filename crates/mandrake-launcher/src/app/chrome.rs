@@ -633,7 +633,8 @@ impl LauncherApp {
         let palette = LauncherPalette::for_ui(ui);
         ui.add_space(2.0);
         let showing_save_and_play = self.shipped_modified && self.running_rx.is_none();
-        let compact = ui.available_width() < if showing_save_and_play { 590.0 } else { 520.0 };
+        let right_reserve = if showing_save_and_play { 390.0 } else { 525.0 };
+        let compact = ui.available_width() < right_reserve + 185.0;
         let render_status_labels = |this: &Self, ui: &mut egui::Ui| {
             let preset_display = if this.shipped_modified {
                 format!("{} (Modified)", this.state.preset.display_name())
@@ -687,17 +688,17 @@ impl LauncherApp {
                     (palette.selected_badge_bg, palette.selected_badge_text)
                 };
                 let save_play_min = if compact_btns {
-                    Vec2::new(126.0, 34.0)
+                    Vec2::new(122.0, 34.0)
                 } else {
                     Vec2::new(148.0, 36.0)
                 };
                 let discard_min = if compact_btns {
-                    Vec2::new(64.0, 34.0)
+                    Vec2::new(62.0, 34.0)
                 } else {
                     Vec2::new(72.0, 36.0)
                 };
                 let report_min = if compact_btns {
-                    Vec2::new(98.0, 34.0)
+                    Vec2::new(94.0, 34.0)
                 } else {
                     Vec2::new(112.0, 36.0)
                 };
@@ -759,18 +760,28 @@ impl LauncherApp {
                 (palette.play_disabled_bg, palette.play_disabled_text)
             };
             let play_min = if compact_btns {
-                Vec2::new(142.0, 34.0)
+                Vec2::new(126.0, 34.0)
             } else {
-                Vec2::new(165.0, 36.0)
+                Vec2::new(150.0, 36.0)
+            };
+            let join_min = if compact_btns {
+                Vec2::new(86.0, 34.0)
+            } else {
+                Vec2::new(96.0, 36.0)
+            };
+            let replay_min = if compact_btns {
+                Vec2::new(88.0, 34.0)
+            } else {
+                Vec2::new(98.0, 36.0)
             };
             let report_min = if compact_btns {
-                Vec2::new(104.0, 34.0)
+                Vec2::new(94.0, 34.0)
             } else {
-                Vec2::new(112.0, 36.0)
+                Vec2::new(104.0, 36.0)
             };
             let btn = egui::Button::new(
                 RichText::new(btn_label)
-                    .size(15.0)
+                    .size(if compact_btns { 14.0 } else { 15.0 })
                     .strong()
                     .color(text_color),
             )
@@ -786,7 +797,50 @@ impl LauncherApp {
                 this.trigger_play(&ctx);
             }
 
-            ui.add_space(6.0);
+            let join_disabled_reason = if this.running_rx.is_some() {
+                Some("Mandrake is already running.")
+            } else if this.is_update_installing() {
+                Some("Wait for the Mandrake update to finish before launching.")
+            } else {
+                None
+            };
+            let join_resp = ui
+                .add_enabled(
+                    join_disabled_reason.is_none(),
+                    egui::Button::new("Join Invite...").min_size(join_min),
+                )
+                .on_hover_text(
+                    "Paste a mandrake://, https://.../join/<room>, or host:port multiplayer invite to confirm and join",
+                );
+            if let Some(reason) = join_disabled_reason {
+                join_resp.clone().on_disabled_hover_text(reason);
+            }
+            if join_resp.clicked() {
+                this.open_join_invite_modal();
+            }
+
+            let replay_enabled = play_check.is_ok() && this.film_replay_picker_rx.is_none();
+            let replay_resp = ui
+                .add_enabled(
+                    replay_enabled,
+                    egui::Button::new("Replay Film...").min_size(replay_min),
+                )
+                .on_hover_text(format!(
+                    "Pick a saved {} film recording to replay directly",
+                    game_short_label(this.state.game)
+                ));
+            if let Err(reason) = &play_check {
+                replay_resp.clone().on_disabled_hover_text(reason);
+            } else if this.film_replay_picker_rx.is_some() {
+                replay_resp
+                    .clone()
+                    .on_disabled_hover_text("Saved film file picker is already open.");
+            }
+            if replay_resp.clicked() {
+                let ctx = ui.ctx().clone();
+                this.trigger_replay_film_browse(&ctx);
+            }
+
             if ui
                 .add(egui::Button::new("Report a Bug").min_size(report_min))
                 .on_hover_text("Review and send a diagnostic bug report or save an offline bundle")
@@ -800,11 +854,13 @@ impl LauncherApp {
         if compact {
             render_status_labels(self, ui);
             ui.add_space(4.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                render_action_buttons(self, ui, true);
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.horizontal_wrapped(|ui| {
+                    render_action_buttons(self, ui, true);
+                });
             });
         } else {
-            let right_reserve = if showing_save_and_play { 390.0 } else { 315.0 };
             ui.horizontal(|ui| {
                 let left_width = (ui.available_width() - right_reserve).max(160.0);
                 ui.allocate_ui_with_layout(
@@ -816,6 +872,7 @@ impl LauncherApp {
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     render_action_buttons(self, ui, false);
                 });
             });

@@ -214,6 +214,22 @@ impl LauncherApp {
         ui.add_space(8.0);
 
         ui.horizontal_wrapped(|ui| {
+            let ballistic_m2_check = self.can_launch_ballistic(Game::Myth2).map(|_| ());
+            let studio_resp = ui
+                .add_enabled(
+                    ballistic_m2_check.is_ok(),
+                    egui::Button::new("Open Ballistic Preset Studio"),
+                )
+                .on_hover_text(
+                    "Open Mandrake Ballistic in Myth II Studio mode for live 3D WYSIWYG editing of [lighting], [fog], and [water] *.preset.toml files",
+                );
+            if let Err(reason) = &ballistic_m2_check {
+                studio_resp.clone().on_disabled_hover_text(reason);
+            }
+            if studio_resp.clicked() {
+                self.launch_ballistic(Game::Myth2, None);
+            }
+
             if ui.button("View Shipped Defaults...").clicked() {
                 self.modal = Some(ModalDialog::ShippedPerMapDefaults);
             }
@@ -487,6 +503,16 @@ impl LauncherApp {
                 }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
+                    let can_open_join = self.running_rx.is_none() && !self.is_update_installing();
+                    if ui
+                        .add_enabled(can_open_join, egui::Button::new("Join Invite..."))
+                        .on_hover_text(
+                            "Paste a mandrake://, https://.../join/<room>, or host:port multiplayer invite to confirm and join",
+                        )
+                        .clicked()
+                    {
+                        self.open_join_invite_modal();
+                    }
                     if ui.button("Register mandrake:// Invite Links").clicked() {
                         match crate::uri_register::register_mandrake_uri_scheme(&self.mandrake_bin)
                         {
@@ -646,6 +672,16 @@ impl LauncherApp {
                         .small()
                         .color(palette.secondary_text),
                 );
+                let ballistic_display = self.ballistic_bin.as_ref().map_or_else(
+                    || "(not found alongside launcher or on PATH)".to_owned(),
+                    |p| p.display().to_string(),
+                );
+                ui.label(
+                    RichText::new(format!("Ballistic binary: {ballistic_display}"))
+                        .monospace()
+                        .small()
+                        .color(palette.secondary_text),
+                );
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Open Config Folder").clicked() {
@@ -668,6 +704,7 @@ impl LauncherApp {
                         }
                     }
                     if ui.button("Refresh Presets").clicked() {
+                        self.refresh_ballistic_binary();
                         self.store.refresh();
                         self.folders = GlobalGameFolders::load(&self.config_dir);
                         self.map_catalog.clear();

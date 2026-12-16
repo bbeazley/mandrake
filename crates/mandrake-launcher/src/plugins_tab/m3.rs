@@ -29,6 +29,7 @@ impl PluginsTabState {
         ui: &mut egui::Ui,
         config_dir: &Path,
         folders: &GlobalGameFolders,
+        ballistic_disabled_reason: Option<&str>,
         notice: &mut PluginsTabNotice,
     ) {
         let palette = LauncherPalette::for_ui(ui);
@@ -324,7 +325,14 @@ impl PluginsTabState {
                 }
             },
             |ui, inner_h| {
-                render_m3_inspector(ui, inner_h, &selected_snapshot, catalog, notice);
+                render_m3_inspector(
+                    ui,
+                    inner_h,
+                    &selected_snapshot,
+                    catalog,
+                    ballistic_disabled_reason,
+                    notice,
+                );
             },
         );
         self.selected = next_selected;
@@ -365,6 +373,7 @@ fn render_m3_inspector(
     height: f32,
     selected: &Option<SelectedItem>,
     catalog: &M3PluginCatalog,
+    ballistic_disabled_reason: Option<&str>,
     notice: &mut PluginsTabNotice,
 ) {
     let palette = LauncherPalette::for_ui(ui);
@@ -479,14 +488,29 @@ fn render_m3_inspector(
                     }
                 }
 
-                if let Some(parent) = entry.path.parent() {
-                    ui.add_space(10.0);
-                    if ui.button("Open Folder").clicked()
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    let ballistic_resp = ui
+                        .add_enabled(
+                            ballistic_disabled_reason.is_none(),
+                            egui::Button::new("Open in Ballistic"),
+                        )
+                        .on_hover_text(
+                            "Open this Myth III .tag plugin in Mandrake Ballistic Editor",
+                        );
+                    if let Some(reason) = ballistic_disabled_reason {
+                        ballistic_resp.clone().on_disabled_hover_text(reason);
+                    }
+                    if ballistic_resp.clicked() {
+                        notice.open_in_ballistic = Some((Game::Myth3, entry.path.clone()));
+                    }
+                    if let Some(parent) = entry.path.parent()
+                        && ui.button("Open Folder").clicked()
                         && let Err(err) = open_in_os(parent)
                     {
                         notice.error = Some(err);
                     }
-                }
+                });
             }
             _ => render_empty_inspector(ui, &palette),
         });

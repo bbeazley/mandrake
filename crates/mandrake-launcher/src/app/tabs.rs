@@ -11,6 +11,7 @@ impl LauncherApp {
                 .color(palette.secondary_text),
             );
             if ui.button("Rescan Folders").clicked() {
+                self.refresh_ballistic_binary();
                 self.folders.refresh_auto_detect();
                 self.interface_plugins_cache = (None, Vec::new());
                 self.tfl_sprite_cache.invalidate();
@@ -30,10 +31,12 @@ impl LauncherApp {
             let is_selected = self.state.game == game;
             let current_default = self.resolved_default_preset(game);
             let custom_names = self.store.custom_names().to_vec();
+            let ballistic_check = self.can_launch_ballistic(game).map(Path::to_path_buf);
             let mut apply_now = false;
             let mut browse_now = false;
             let mut clear_now = false;
             let mut chosen_default: Option<PresetId> = None;
+            let mut open_ballistic = false;
             let mut start_tfl_cache_build = false;
             let mut cancel_tfl_cache = false;
             let mut switch_to_display = false;
@@ -226,6 +229,35 @@ impl LauncherApp {
                                 {
                                     inner_interacted = true;
                                 }
+
+                                if let Some((btn_label, hover_tip)) = match game {
+                                    Game::Myth2 => Some((
+                                        "Open Ballistic Studio",
+                                        "Open Mandrake Ballistic in Myth II Studio mode (map browser, tag editors, and 3D WYSIWYG preset studio)",
+                                    )),
+                                    Game::Myth3 => Some((
+                                        "Open Ballistic Editor",
+                                        "Open Mandrake Ballistic in Myth III Editor mode (3D terrain, markers, map actions, and .tag plugins)",
+                                    )),
+                                    Game::Tfl => None,
+                                } {
+                                    ui.add_space(4.0);
+                                    let resp = ui
+                                        .add_enabled(
+                                            ballistic_check.is_ok(),
+                                            egui::Button::new(btn_label),
+                                        )
+                                        .on_hover_text(hover_tip);
+                                    if let Err(reason) = &ballistic_check {
+                                        resp.clone().on_disabled_hover_text(reason);
+                                    }
+                                    if resp.clicked() {
+                                        open_ballistic = true;
+                                        inner_interacted = true;
+                                    } else if resp.hovered() {
+                                        inner_interacted = true;
+                                    }
+                                }
                             });
 
                             if game == Game::Tfl
@@ -347,6 +379,9 @@ impl LauncherApp {
             }
             if switch_to_display {
                 self.active_tab = LauncherTab::Display;
+            }
+            if open_ballistic {
+                self.launch_ballistic(game, None);
             }
             ui.add_space(6.0);
         }

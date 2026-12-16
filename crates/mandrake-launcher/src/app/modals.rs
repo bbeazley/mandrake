@@ -532,6 +532,333 @@ impl LauncherApp {
                     });
                 }
             }
+            ModalDialog::JoinInvite {
+                mut input,
+                mut direct_game,
+                mut error,
+            } => {
+                let mut open = true;
+                let mut confirm_clicked = false;
+                let mut cancel_resolve = false;
+                let resolving = self.invite_resolve_rx.is_some();
+                let trimmed_empty = input.trim().is_empty();
+                let parsed = (!trimmed_empty).then(|| parse_launcher_invite_input(&input));
+
+                let modal_w = (ctx.content_rect().width() - 24.0).clamp(200.0, 520.0);
+                egui::Window::new("Join Multiplayer Invite")
+                    .collapsible(false)
+                    .resizable(false)
+                    .min_width(modal_w)
+                    .max_width(modal_w)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        let palette = LauncherPalette::for_ui(ui);
+                        ui.label("Paste an invite link or server address:");
+                        let input_w = ui.available_width().max(140.0);
+                        let resp = ui.add_enabled(
+                            !resolving,
+                            egui::TextEdit::singleline(&mut input)
+                                .desired_width(input_w)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text(
+                                    "mandrake://join/host/room, https://host/join/room, or host:port",
+                                ),
+                        );
+                        if resp.changed() {
+                            error = None;
+                        }
+
+                        ui.add_space(6.0);
+                        match &parsed {
+                            None => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Accepts mandrake://join/<host>/<room>, https://<host>/join/<room>, mandrake://tcp/<host>:<port>, or direct <host>:<port>.",
+                                        )
+                                        .small()
+                                        .color(palette.muted_text),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            Some(Err(parse_err)) => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(parse_err)
+                                            .small()
+                                            .color(palette.status_error_text),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            Some(Ok(target)) => {
+                                egui::Frame::group(ui.style())
+                                    .fill(palette.card_bg)
+                                    .stroke(Stroke::new(1.0, palette.card_border))
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new("Confirm Connection Target")
+                                                .small()
+                                                .strong()
+                                                .color(palette.heading_text),
+                                        );
+                                        ui.add_space(4.0);
+                                        match target {
+                                            mandrake_conf::InviteTarget::Room {
+                                                host,
+                                                http_port,
+                                                room,
+                                                ..
+                                            } => {
+                                                let authority =
+                                                    mandrake_conf::format_authority(host, *http_port);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new("Server:")
+                                                            .small()
+                                                            .strong()
+                                                            .color(palette.secondary_text),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(&authority)
+                                                            .small()
+                                                            .monospace()
+                                                            .color(palette.body_text),
+                                                    );
+                                                });
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new("Room:")
+                                                            .small()
+                                                            .strong()
+                                                            .color(palette.secondary_text),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(room)
+                                                            .small()
+                                                            .monospace()
+                                                            .color(palette.body_text),
+                                                    );
+                                                });
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new("Game:")
+                                                            .small()
+                                                            .strong()
+                                                            .color(palette.secondary_text),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(game_label(Game::Myth2))
+                                                            .small()
+                                                            .strong()
+                                                            .color(palette.body_text),
+                                                    );
+                                                });
+                                                ui.add_space(4.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(
+                                                            "Joining a multi-room link launches Myth II and queries the room server over HTTPS.",
+                                                        )
+                                                        .small()
+                                                        .color(palette.info_banner_text),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                            mandrake_conf::InviteTarget::DirectTcp {
+                                                host,
+                                                port,
+                                            } => {
+                                                let addr = mandrake_conf::format_host_port(host, *port);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new("Server (TCP):")
+                                                            .small()
+                                                            .strong()
+                                                            .color(palette.secondary_text),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(&addr)
+                                                            .small()
+                                                            .monospace()
+                                                            .color(palette.body_text),
+                                                    );
+                                                });
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new("Game:")
+                                                            .small()
+                                                            .strong()
+                                                            .color(palette.secondary_text),
+                                                    );
+                                                    ui.add_enabled_ui(!resolving, |ui| {
+                                                        for candidate in ALL_GAMES {
+                                                            let selected = direct_game == candidate;
+                                                            if ui
+                                                                .selectable_label(
+                                                                    selected,
+                                                                    RichText::new(game_short_label(
+                                                                        candidate,
+                                                                    ))
+                                                                    .small(),
+                                                                )
+                                                                .clicked()
+                                                                && !selected
+                                                            {
+                                                                direct_game = candidate;
+                                                                error = None;
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                                ui.add_space(4.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "Launches {} and connects directly to {addr}.",
+                                                            game_label(direct_game)
+                                                        ))
+                                                        .small()
+                                                        .color(palette.secondary_text),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                        }
+                                    });
+
+                                let live_ready = match target {
+                                    mandrake_conf::InviteTarget::Room { .. } => {
+                                        self.can_play_game(Game::Myth2)
+                                    }
+                                    mandrake_conf::InviteTarget::DirectTcp { .. } => {
+                                        self.can_play_game(direct_game)
+                                    }
+                                };
+                                if let Err(reason) = &live_ready {
+                                    ui.add_space(6.0);
+                                    egui::Frame::group(ui.style())
+                                        .fill(palette.warn_banner_bg)
+                                        .stroke(Stroke::new(1.0, palette.warn_banner_border))
+                                        .inner_margin(Margin::same(8))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(reason)
+                                                        .small()
+                                                        .color(palette.warn_banner_text),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                }
+                            }
+                        }
+
+                        if let Some(err_msg) = &error {
+                            ui.add_space(6.0);
+                            egui::Frame::group(ui.style())
+                                .fill(palette.error_banner_bg)
+                                .stroke(Stroke::new(1.0, palette.error_banner_border))
+                                .inner_margin(Margin::same(8))
+                                .corner_radius(CornerRadius::same(6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(err_msg)
+                                                .small()
+                                                .color(palette.error_banner_text),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        }
+
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if resolving {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Resolving room over HTTPS...")
+                                        .small()
+                                        .color(palette.secondary_text),
+                                );
+                                if ui.button("Cancel").clicked() {
+                                    cancel_resolve = true;
+                                }
+                            } else {
+                                let ready_check = parsed.as_ref().and_then(|res| match res {
+                                    Ok(mandrake_conf::InviteTarget::Room { .. }) => {
+                                        Some(self.can_play_game(Game::Myth2))
+                                    }
+                                    Ok(mandrake_conf::InviteTarget::DirectTcp { .. }) => {
+                                        Some(self.can_play_game(direct_game))
+                                    }
+                                    Err(_) => None,
+                                });
+                                let can_confirm = matches!(&parsed, Some(Ok(_)))
+                                    && ready_check.as_ref().is_some_and(Result::is_ok);
+                                let (fill, text_color) = if can_confirm {
+                                    (palette.play_enabled_bg, palette.play_enabled_text)
+                                } else {
+                                    (palette.play_disabled_bg, palette.play_disabled_text)
+                                };
+                                let confirm_resp = ui.add_enabled(
+                                    can_confirm,
+                                    egui::Button::new(
+                                        RichText::new("Confirm & Join").strong().color(text_color),
+                                    )
+                                    .fill(fill),
+                                );
+                                if let Some(Err(reason)) = &ready_check {
+                                    confirm_resp.clone().on_disabled_hover_text(reason);
+                                }
+                                if confirm_resp.clicked() {
+                                    confirm_clicked = true;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    open = false;
+                                }
+                            }
+                        });
+                    });
+
+                if cancel_resolve {
+                    self.invite_resolve_rx = None;
+                    self.modal = Some(ModalDialog::JoinInvite {
+                        input,
+                        direct_game,
+                        error,
+                    });
+                } else if confirm_clicked {
+                    let reparsed = parse_launcher_invite_input(&input).ok();
+                    self.modal = Some(ModalDialog::JoinInvite {
+                        input,
+                        direct_game,
+                        error,
+                    });
+                    if let Some(target) = reparsed {
+                        self.start_invite_join(ctx, target, direct_game);
+                    }
+                } else if !open {
+                    self.invite_resolve_rx = None;
+                    self.modal = None;
+                } else {
+                    self.modal = Some(ModalDialog::JoinInvite {
+                        input,
+                        direct_game,
+                        error,
+                    });
+                }
+            }
         }
     }
 

@@ -169,6 +169,7 @@ pub struct PluginsTabNotice {
     pub status: Option<String>,
     pub error: Option<String>,
     pub catalog_changed: bool,
+    pub open_in_ballistic: Option<(Game, PathBuf)>,
 }
 
 impl PluginsTabNotice {
@@ -177,6 +178,7 @@ impl PluginsTabNotice {
             status: None,
             error: None,
             catalog_changed: false,
+            open_in_ballistic: None,
         }
     }
 }
@@ -885,6 +887,17 @@ impl PluginsTabState {
         config_dir: &Path,
         folders: &GlobalGameFolders,
     ) -> PluginsTabNotice {
+        self.render_tab_with_ballistic(ui, game, config_dir, folders, None)
+    }
+
+    pub fn render_tab_with_ballistic(
+        &mut self,
+        ui: &mut egui::Ui,
+        game: Game,
+        config_dir: &Path,
+        folders: &GlobalGameFolders,
+        ballistic_disabled_reason: Option<&str>,
+    ) -> PluginsTabNotice {
         let mut notice = PluginsTabNotice::none();
         let palette = LauncherPalette::for_ui(ui);
 
@@ -929,9 +942,21 @@ impl PluginsTabState {
         ui.add_space(8.0);
 
         match game {
-            Game::Myth2 => self.render_myth2_view(ui, config_dir, folders, &mut notice),
+            Game::Myth2 => self.render_myth2_view(
+                ui,
+                config_dir,
+                folders,
+                ballistic_disabled_reason,
+                &mut notice,
+            ),
             Game::Tfl => self.render_tfl_view(ui, config_dir, folders, &mut notice),
-            Game::Myth3 => self.render_m3_view(ui, config_dir, folders, &mut notice),
+            Game::Myth3 => self.render_m3_view(
+                ui,
+                config_dir,
+                folders,
+                ballistic_disabled_reason,
+                &mut notice,
+            ),
         }
 
         notice
@@ -1692,6 +1717,222 @@ mod tests {
         let alpha_title = find_text_rect(&out, "Alpha Campaign").center();
         let _ = click_point(&ctx, alpha_title, &mut tab, Game::Myth2, &cfg_dir, &folders);
         assert_eq!(tab.selected, Some(SelectedItem::Myth2(alpha_path)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn myth2_and_myth3_inspectors_emit_open_in_ballistic_notice_when_clicked() {
+        use mandrake_tag::plugin_catalog::{M3PluginCatalogEntry, PluginSource};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mandrake-plugins-ballistic-click-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_dir = dir.join("cfg");
+        let m2_dir = dir.join("myth2");
+        let m3_dir = dir.join("myth3");
+        std::fs::create_dir_all(m2_dir.join("plugins")).unwrap();
+        std::fs::create_dir_all(m3_dir.join("plugins")).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        let (mut tab, err) = PluginsTabState::load(&cfg_dir);
+        assert!(err.is_none());
+
+        let m2_plugin_path = m2_dir.join("plugins").join("Alpha Campaign");
+        tab.myth2_cache = Some(Myth2Cache {
+            game_dir: m2_dir.clone(),
+            config_dir: cfg_dir.clone(),
+            local_loose_tag_count: 0,
+            plugins: Arc::from(vec![Myth2PluginInfo {
+                file_name: "Alpha Campaign".to_owned(),
+                plugin_name: "Alpha Campaign".to_owned(),
+                path: m2_plugin_path.clone(),
+                source: PluginSource::Installed,
+                kind: Myth2PluginKind::MapsetOrCampaign,
+                header_type: 2,
+                version: 1,
+                checksum: 0x1234_5678,
+                file_size: 4096,
+                map_count: 1,
+                entry_names: vec!["01 Mission".to_owned()],
+                required_plugins: Vec::new(),
+                missing_dependencies: Vec::new(),
+            }]),
+        });
+
+        let m3_plugin_path = m3_dir.join("plugins").join("wolfpack.tag");
+        tab.m3_cache = Some(M3Cache {
+            m3_dir: m3_dir.clone(),
+            catalog: Arc::new(M3PluginCatalog {
+                has_ff_patch: true,
+                plugins: vec![M3PluginCatalogEntry {
+                    file_name: "wolfpack.tag".to_owned(),
+                    stem: "wolfpack".to_owned(),
+                    path: m3_plugin_path.clone(),
+                    header_name: "Wolf Pack".to_owned(),
+                    version: 1,
+                    checksum: 0x1234_5678,
+                    file_size: 8192,
+                    map_count: 1,
+                    map_names: vec!["Wolf Valley".to_owned()],
+                }],
+                ..M3PluginCatalog::default()
+            }),
+        });
+
+        let mut folders = GlobalGameFolders::default();
+        folders.detected_myth2 = Some(m2_dir);
+        folders.detected_myth3 = Some(m3_dir);
+
+        let ctx = egui::Context::default();
+        let run_with_notice = |ctx: &egui::Context,
+                               events: Vec<egui::Event>,
+                               tab: &mut PluginsTabState,
+                               game: Game,
+                               disabled: Option<&str>|
+         -> (egui::FullOutput, PluginsTabNotice) {
+            let mut captured = PluginsTabNotice::none();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(980.0, 640.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    captured =
+                        tab.render_tab_with_ballistic(ui, game, &cfg_dir, &folders, disabled);
+                });
+            });
+            output.textures_delta.clear();
+            (output, captured)
+        };
+
+        let _ = run_with_notice(&ctx, Vec::new(), &mut tab, Game::Myth2, None);
+        let (out, _) = run_with_notice(&ctx, Vec::new(), &mut tab, Game::Myth2, None);
+        let m2_btn_pos = find_text_rect(&out, "Open in Ballistic").center();
+
+        let _ = run_with_notice(
+            &ctx,
+            Vec::new(),
+            &mut tab,
+            Game::Myth2,
+            Some("missing binary"),
+        );
+        let _ = run_with_notice(
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(m2_btn_pos),
+                egui::Event::PointerButton {
+                    pos: m2_btn_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut tab,
+            Game::Myth2,
+            Some("missing binary"),
+        );
+        let (_, disabled_notice) = run_with_notice(
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(m2_btn_pos),
+                egui::Event::PointerButton {
+                    pos: m2_btn_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut tab,
+            Game::Myth2,
+            Some("missing binary"),
+        );
+        assert!(disabled_notice.open_in_ballistic.is_none());
+
+        let (enabled_out, _) = run_with_notice(&ctx, Vec::new(), &mut tab, Game::Myth2, None);
+        let m2_btn_pos = find_text_rect(&enabled_out, "Open in Ballistic").center();
+        let _ = run_with_notice(
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(m2_btn_pos),
+                egui::Event::PointerButton {
+                    pos: m2_btn_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut tab,
+            Game::Myth2,
+            None,
+        );
+        let (_, m2_notice) = run_with_notice(
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(m2_btn_pos),
+                egui::Event::PointerButton {
+                    pos: m2_btn_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut tab,
+            Game::Myth2,
+            None,
+        );
+        assert_eq!(
+            m2_notice.open_in_ballistic,
+            Some((Game::Myth2, m2_plugin_path))
+        );
+
+        tab.on_game_changed();
+        let _ = run_with_notice(&ctx, Vec::new(), &mut tab, Game::Myth3, None);
+        let (m3_out, _) = run_with_notice(&ctx, Vec::new(), &mut tab, Game::Myth3, None);
+        let m3_btn_pos = find_text_rect(&m3_out, "Open in Ballistic").center();
+        let _ = run_with_notice(
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(m3_btn_pos),
+                egui::Event::PointerButton {
+                    pos: m3_btn_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut tab,
+            Game::Myth3,
+            None,
+        );
+        let (_, m3_notice) = run_with_notice(
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(m3_btn_pos),
+                egui::Event::PointerButton {
+                    pos: m3_btn_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut tab,
+            Game::Myth3,
+            None,
+        );
+        assert_eq!(
+            m3_notice.open_in_ballistic,
+            Some((Game::Myth3, m3_plugin_path))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
