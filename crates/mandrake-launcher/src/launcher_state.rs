@@ -2,6 +2,10 @@ use std::path::Path;
 
 use mandrake_tag::tfl::Game;
 
+use crate::bagrada_api::{
+    DEFAULT_BAGRADA_API_TITLE, DEFAULT_BAGRADA_RANK_SERVER_BASE, normalize_rank_server_base_url,
+    normalize_title_slug,
+};
 use crate::folders::game_cli_name;
 use crate::presets::PresetId;
 use crate::theme::LauncherTheme;
@@ -75,6 +79,9 @@ pub struct LauncherState {
     pub report_url: Option<String>,
     pub check_updates_on_startup: bool,
     pub dismissed_update_tag: Option<String>,
+    pub bagrada_api_base: String,
+    pub bagrada_api_title: String,
+    pub bagrada_last_instance: Option<i32>,
 }
 
 impl Default for LauncherState {
@@ -91,6 +98,9 @@ impl Default for LauncherState {
             report_url: None,
             check_updates_on_startup: true,
             dismissed_update_tag: None,
+            bagrada_api_base: DEFAULT_BAGRADA_RANK_SERVER_BASE.to_owned(),
+            bagrada_api_title: DEFAULT_BAGRADA_API_TITLE.to_owned(),
+            bagrada_last_instance: None,
         }
     }
 }
@@ -173,6 +183,24 @@ impl LauncherState {
             if !trimmed.is_empty() {
                 state.dismissed_update_tag = Some(trimmed.to_owned());
             }
+        }
+        if let Some(base) = table.get("bagrada_api_base").and_then(|i| i.as_str())
+            && let Ok((clean, _)) = normalize_rank_server_base_url(base)
+        {
+            state.bagrada_api_base = clean;
+        }
+        if let Some(slug) = table.get("bagrada_api_title").and_then(|i| i.as_str())
+            && let Ok(valid) = normalize_title_slug(slug)
+        {
+            state.bagrada_api_title = valid;
+        }
+        if let Some(inst) = table
+            .get("bagrada_last_instance")
+            .and_then(|i| i.as_integer())
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|&n| n > 0)
+        {
+            state.bagrada_last_instance = Some(inst);
         }
         state
     }
@@ -283,6 +311,25 @@ impl LauncherState {
                 remove_keys.push(key);
             }
         }
+        let title_slug = normalize_title_slug(&self.bagrada_api_title)
+            .unwrap_or_else(|_| DEFAULT_BAGRADA_API_TITLE.to_owned());
+        set_pairs.push(("bagrada_api_title", Value::from(title_slug)));
+
+        let clean_base = normalize_rank_server_base_url(&self.bagrada_api_base)
+            .map(|(b, _)| b)
+            .unwrap_or_else(|_| DEFAULT_BAGRADA_RANK_SERVER_BASE.to_owned());
+        if clean_base.eq_ignore_ascii_case(DEFAULT_BAGRADA_RANK_SERVER_BASE) {
+            remove_keys.push("bagrada_api_base");
+        } else {
+            set_pairs.push(("bagrada_api_base", Value::from(clean_base)));
+        }
+
+        if let Some(inst) = self.bagrada_last_instance.filter(|&n| n > 0) {
+            set_pairs.push(("bagrada_last_instance", Value::from(i64::from(inst))));
+        } else {
+            remove_keys.push("bagrada_last_instance");
+        }
+
         set_file_values(&path, &["launcher"], &set_pairs)?;
         if !remove_keys.is_empty() {
             remove_file_keys(&path, &["launcher"], &remove_keys)?;

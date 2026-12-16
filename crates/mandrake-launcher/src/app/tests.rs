@@ -2402,3 +2402,312 @@ fn join_invite_modal_and_replay_film_quick_launch_leave_extra_args_untouched() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bagrada_tab_renders_states_and_launches_across_titles_while_preserving_companion_session() {
+    use crate::bagrada_api::{
+        ApprovedTitle, BagradaEvent, LinkStart, RoomListing, RoomMember, StatusInstance,
+        StatusRoom, WelcomeRoom, build_metaserver_join_args, save_device_key,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "mandrake-launcher-bagrada-tab-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let m2_dir = dir.join("myth2");
+    let tfl_dir = dir.join("tfl");
+    let m3_dir = dir.join("myth3");
+
+    let mut dng2 = vec![0u8; 128];
+    dng2[0..2].copy_from_slice(&2u16.to_be_bytes());
+    dng2[124..128].copy_from_slice(b"dng2");
+
+    let mut gor = vec![0u8; 0x80];
+    gor[0x00..0x02].copy_from_slice(&1u16.to_be_bytes());
+    gor[0x02..0x04].copy_from_slice(&1u16.to_be_bytes());
+    gor[0x28..0x2c].copy_from_slice(&0x80u32.to_be_bytes());
+    gor[0x2c..0x2e].copy_from_slice(&1u16.to_be_bytes());
+    gor[0x2e..0x30].copy_from_slice(&64u16.to_be_bytes());
+    let mut tag_hdr = vec![0u8; 64];
+    tag_hdr[0x20..0x24].copy_from_slice(b"mesh");
+    tag_hdr[0x24..0x28].copy_from_slice(b"00tm");
+    tag_hdr[0x30..0x34].copy_from_slice(&0x80u32.to_be_bytes());
+    tag_hdr[0x3c..0x40].copy_from_slice(b"myth");
+    gor.extend_from_slice(&tag_hdr);
+
+    std::fs::create_dir_all(m2_dir.join("tags")).unwrap();
+    std::fs::write(m2_dir.join("tags/small install"), &dng2).unwrap();
+    std::fs::create_dir_all(tfl_dir.join("tags")).unwrap();
+    std::fs::write(tfl_dir.join("tags/TAGS.GOR"), &gor).unwrap();
+    std::fs::create_dir_all(m3_dir.join("tags")).unwrap();
+    std::fs::write(m3_dir.join("tags/small.tag"), &dng2).unwrap();
+
+    let ctx = egui::Context::default();
+    LauncherApp::configure_style(&ctx);
+    let mut app = LauncherApp::new(dir.clone(), None, Some(LauncherTheme::Dark), None);
+    app.folders.set_dir(&dir, Game::Myth2, &m2_dir).unwrap();
+    app.folders.set_dir(&dir, Game::Tfl, &tfl_dir).unwrap();
+    app.folders.set_dir(&dir, Game::Myth3, &m3_dir).unwrap();
+    app.state.extra_args = "--vsync on".to_owned();
+    app.active_tab = LauncherTab::Bagrada;
+
+    app.apply_bagrada_event(BagradaEvent::StatusUpdated {
+        instances: vec![StatusInstance {
+            instance_id: 3,
+            api_url: Some("wss://bagrada.net/rooms/3/api".to_owned()),
+            host: Some("meta.bagrada.net".to_owned()),
+            port: Some(6603),
+            rooms: vec![StatusRoom {
+                room_id: 40,
+                room_name: Some("Covenant".to_owned()),
+                active: true,
+                player_count: 2,
+                game_count: 1,
+                room_type: 1,
+                requires_films: true,
+                lobby_players: vec![serde_json::json!({"name": "Rabican", "game": "myth2"})],
+                games: vec![serde_json::json!({
+                    "name": "Preview FFA",
+                    "map": "Gimble in the Wabe",
+                    "mode": "Body Count",
+                    "title": "myth2",
+                    "host": 55,
+                    "players": 2,
+                    "max_players": 8
+                })],
+                ..Default::default()
+            }],
+        }],
+        titles: Some(vec![ApprovedTitle {
+            slug: "mandrake".to_owned(),
+            name: "Mandrake".to_owned(),
+            tag: "MDK".to_owned(),
+            website: "https://github.com/bbeazley/mandrake".to_owned(),
+            description: "Myth port".to_owned(),
+        }]),
+    });
+    assert_eq!(app.bagrada.selected_instance_id, Some(3));
+    assert_eq!(app.bagrada.selected_room_id(), Some(40));
+
+    app.apply_bagrada_event(BagradaEvent::LinkStarted {
+        title: "mandrake".to_owned(),
+        prompt: LinkStart {
+            device_code: "hidden_dc".to_owned(),
+            user_code: "ABCD-EFGH".to_owned(),
+            verify_url: "https://bagrada.net/link?code=ABCD-EFGH".to_owned(),
+            expires_in: 600,
+            interval: 3,
+        },
+    });
+
+    for theme in [LauncherTheme::Dark, LauncherTheme::Light] {
+        app.select_theme(&ctx, theme);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(980.0, 820.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.render_bagrada_tab(ui);
+            });
+        });
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_shape_texts(&clipped.shape, &mut texts);
+        }
+        for expected in [
+            "Room 40 (Covenant)",
+            "Ranked",
+            "Films",
+            "ABCD-EFGH",
+            "Preview FFA",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "missing `{expected}` in linking/preview render: {texts:?}"
+            );
+        }
+    }
+
+    save_device_key(&dir, "mandrake", "dk_test_1").unwrap();
+    app.apply_bagrada_event(BagradaEvent::LinkSucceeded {
+        title: "mandrake".to_owned(),
+        user_id: 7,
+        device_id: 1,
+    });
+    assert!(app.bagrada.has_linked_key);
+
+    app.apply_bagrada_event(BagradaEvent::Connected {
+        instance_id: 3,
+        room: WelcomeRoom {
+            instance_id: 3,
+            room_id: 40,
+            max_members: 200,
+        },
+        you: RoomMember {
+            user_id: 7,
+            name: "Alric".to_owned(),
+            team: String::new(),
+            game: "mandrake".to_owned(),
+            tag: "MDK".to_owned(),
+            primary_color: 0x3366cc,
+            secondary_color: 0,
+            in_game: false,
+            system: false,
+        },
+        companion: true,
+    });
+    app.apply_bagrada_event(BagradaEvent::RoomSnapshot {
+        members: vec![
+            RoomMember {
+                user_id: 12,
+                name: "Dani".to_owned(),
+                team: "Order".to_owned(),
+                game: "tfl".to_owned(),
+                tag: "TFL".to_owned(),
+                primary_color: 0xcc3333,
+                secondary_color: 0,
+                in_game: false,
+                system: false,
+            },
+            RoomMember {
+                user_id: 99,
+                name: "Connacht".to_owned(),
+                team: String::new(),
+                game: "myth3".to_owned(),
+                tag: "M3".to_owned(),
+                primary_color: 0x33aa55,
+                secondary_color: 0,
+                in_game: true,
+                system: false,
+            },
+        ],
+        listings: vec![
+            RoomListing {
+                host: 12,
+                title: "tfl".to_owned(),
+                name: "TFL Bagrada Co-op".to_owned(),
+                map: "Across the Gjol".to_owned(),
+                mode: "Co-op".to_owned(),
+                players: 2,
+                max_players: 4,
+                in_progress: false,
+                joinable: true,
+                ..Default::default()
+            },
+            RoomListing {
+                host: 99,
+                title: "myth3".to_owned(),
+                name: "Wolf Age Clash".to_owned(),
+                map: "River of Blood".to_owned(),
+                mode: "Body Count".to_owned(),
+                players: 4,
+                max_players: 8,
+                in_progress: false,
+                joinable: true,
+                ..Default::default()
+            },
+        ],
+    });
+    app.apply_bagrada_event(BagradaEvent::ChatReceived {
+        from: 12,
+        name: "Dani".to_owned(),
+        text: "hosting TFL now!".to_owned(),
+    });
+    app.apply_bagrada_event(BagradaEvent::WhisperReceived {
+        from: 99,
+        name: "Connacht".to_owned(),
+        text: "myth 3 next?".to_owned(),
+    });
+    app.bagrada.selected_member_id = Some(12);
+    app.bagrada.whisper_mode = true;
+
+    for width in [980.0_f32, 640.0_f32] {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(width, 960.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    app.render_bagrada_tab(ui);
+                });
+            });
+        });
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            assert!(
+                clipped.clip_rect.right() <= width + 1.0,
+                "Bagrada tab overflowed width {width}: {:?}",
+                clipped.clip_rect
+            );
+            collect_shape_texts(&clipped.shape, &mut texts);
+        }
+        for expected in [
+            "Companion mode (following active Myth client)",
+            "TFL Bagrada Co-op",
+            "Wolf Age Clash",
+            "hosting TFL now!",
+            "[whisper from Connacht]:",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "missing `{expected}` at width {width}: {texts:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        app.mandrake_bin = PathBuf::from("true");
+        app.select_game(Game::Myth2);
+        let tfl_join_args = build_metaserver_join_args(40, Some(12), Some("TFL Bagrada Co-op"));
+        app.launch_bagrada_metaserver_game(&ctx, Game::Tfl, &tfl_join_args);
+        assert_eq!(app.state.game, Game::Tfl);
+        assert_eq!(app.state.extra_args, "--vsync on");
+        assert!(
+            app.bagrada.is_connected(),
+            "Bagrada room connection must remain active in companion mode during game launch"
+        );
+        let cli_args = app
+            .active_launch
+            .as_ref()
+            .expect("active TFL metaserver launch")
+            .cli_args
+            .clone();
+        assert!(
+            cli_args.windows(6).any(|w| w
+                == [
+                    "--metaserver-room",
+                    "40",
+                    "--metaserver-join-host",
+                    "12",
+                    "--metaserver-join-game",
+                    "TFL Bagrada Co-op"
+                ]),
+            "expected metaserver join flags in {cli_args:?}"
+        );
+        if let Some(rx) = app.running_rx.take() {
+            let outcome = rx.recv().expect("receive TFL completion");
+            assert!(outcome.success);
+        }
+        app.active_launch = None;
+    }
+
+    app.apply_bagrada_event(BagradaEvent::KeyRevoked {
+        title: "mandrake".to_owned(),
+        message: "Device key was revoked".to_owned(),
+    });
+    assert!(!app.bagrada.is_connected());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

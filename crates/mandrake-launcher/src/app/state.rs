@@ -1620,6 +1620,7 @@ impl LauncherApp {
             self.tfl_sprite_cache
                 .poll(&self.mandrake_bin, tfl_dir.as_deref(), Some(ctx));
         self.apply_tfl_cache_notice(cache_notice);
+        self.poll_bagrada_events();
         self.poll_update_events();
         self.poll_report_modal_tasks(ctx);
     }

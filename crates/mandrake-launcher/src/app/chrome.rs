@@ -434,6 +434,10 @@ impl LauncherApp {
                                     Some(&ctx),
                                 );
                             }
+                            if tab == LauncherTab::Bagrada {
+                                let ctx = ui.ctx().clone();
+                                self.ensure_bagrada_initial_refresh(&ctx);
+                            }
                         }
                         self.active_tab = tab;
                     }

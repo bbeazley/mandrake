@@ -296,7 +296,9 @@ plugins/profiles/installers (`plugins_tab/`, `mod_install`), syncing community p
 inspecting active sidecars (`presets_sync`), managing the TFL sprite interpolation cache
 (`tfl_sprite_cache`), checking and installing SHA-256 verified GitHub Releases updates (`updater`),
 reviewing and submitting opt-in bug/crash reports (`bug_report`, dev-depends on `mandrake-reports`
-for end-to-end tests), registering per-user `mandrake://` invite URI handlers (`uri_register`),
+for end-to-end tests), registering per-user `mandrake://` invite URI handlers (`uri_register`), browsing live Bagrada
+Metaserver API v1 multi-title rooms, device-code account linking, room chat/whispers, and companion-mode
+direct Myth II / TFL / Myth III room & game launching (`bagrada_api/`, `app/bagrada_tab.rs`),
 opening `mandrake-ballistic` (Myth II Studio / Preset Studio & Myth III Editor), and launching
 `mandrake` (including one-off `Join Invite...` multiplayer invite resolution and `Replay Film...`
 saved-film quick-launching without modifying persistent `extra_args`).

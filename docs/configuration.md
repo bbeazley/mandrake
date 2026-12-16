@@ -515,6 +515,9 @@ format-preservingly patched so comments and unknown keys survive):
 | `report_url` | unset | Optional custom `mandrake-reports` HTTP(S) endpoint URL for opt-in bug/crash report submissions | — |
 | `check_updates_on_startup` | `true` | Check GitHub Releases silently on launcher startup (`false` disables automatic checks) | — |
 | `dismissed_update_tag` | unset | Optional release tag dismissed from the startup update banner | — |
+| `bagrada_api_title` | `"mandrake"` | Bagrada Metaserver API v1 title slug (`^[a-z0-9][a-z0-9_-]{0,31}$`) used for device-code linking and room chat (`<config_dir>/bagrada_keys/<slug>.key`, written atomically with mode `0600` on Unix) | — |
+| `bagrada_api_base` | unset (`"https://bagrada.net/rank-server"`) | Optional custom HTTPS Bagrada rank-server base URL override (omitted from `launcher.toml` when equal to the default) | — |
+| `bagrada_last_instance` | unset | Last selected Bagrada room server `instance_id` in the Bagrada tab | — |
 
 `mandrake-launcher` command-line options (`crates/mandrake-launcher/src/lib.rs`):
 
@@ -531,7 +534,10 @@ format-preservingly patched so comments and unknown keys survive):
 `mandrake-launcher`, inside `Mandrake Ballistic.app` / `Mandrake.app` on macOS, or on `PATH`) so
 Myth II Studio / Preset Studio and Myth III Editor can be opened from Games & Folders, Per-Map
 Options, or the Plugins inspector (forwarding `--game`, `--m2-data`, `--m3-data`, `--theme`, and
-optional `--plugin`). Its footer and Advanced tab also provide one-off `Join Invite...`
+optional `--plugin`). Its Bagrada tab (`bagrada_api/`) provides a live multi-title Bagrada
+Metaserver API v1 lobby for browsing rooms, linking an account via device code, chatting/whispering,
+and launching straight into Myth II, TFL, or Myth III rooms and hosted games while staying
+connected in companion mode, and its footer and Advanced tab also provide one-off `Join Invite...`
 (`mandrake://join/...`, `mandrake://tcp/...`, `https://<host>/join/<room>`, `https://<host>/?room=<room>`,
 or direct `<host>:<port>`, with explicit confirmation and SSRF-safe HTTPS `/api/rooms/<room>`
 resolution) and `Replay Film...` quick-launching without altering `extra_args`.

@@ -1,4 +1,5 @@
 mod advanced_tabs;
+mod bagrada_tab;
 mod chrome;
 mod controls_tab;
 mod modals;
@@ -84,11 +85,12 @@ pub enum LauncherTab {
     Interface,
     Controls,
     PerMapOptions,
+    Bagrada,
     Advanced,
 }
 
 impl LauncherTab {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::GamesAndFolders,
         Self::Plugins,
         Self::Display,
@@ -96,6 +98,7 @@ impl LauncherTab {
         Self::Interface,
         Self::Controls,
         Self::PerMapOptions,
+        Self::Bagrada,
         Self::Advanced,
     ];
 
@@ -108,6 +111,7 @@ impl LauncherTab {
             Self::Interface => "Interface",
             Self::Controls => "Controls",
             Self::PerMapOptions => "Per-Map Options",
+            Self::Bagrada => "Bagrada",
             Self::Advanced => "Advanced",
         }
     }
@@ -121,7 +125,8 @@ impl LauncherTab {
             Self::Interface => "05_interface.png",
             Self::Controls => "06_controls.png",
             Self::PerMapOptions => "07_per_map.png",
-            Self::Advanced => "08_advanced.png",
+            Self::Bagrada => "08_bagrada.png",
+            Self::Advanced => "09_advanced.png",
         }
     }
 }
@@ -301,6 +306,7 @@ pub struct LauncherApp {
     per_map_add_notice: Option<(bool, String)>,
 
     plugins_tab: PluginsTabState,
+    bagrada: bagrada_tab::BagradaTabState,
     tfl_sprite_cache: TflSpriteCacheManager,
     experimental_m3_maps: bool,
     m3_in_m2_status: M3InM2AssetStatus,
@@ -390,6 +396,12 @@ impl LauncherApp {
         let controls_profile = ControlsProfile::for_game(state.game);
         let per_map_game = PerMapGame::for_game(state.game);
         let (plugins_tab, plugins_load_err) = PluginsTabState::load(&config_dir);
+        let bagrada = bagrada_tab::BagradaTabState::new(
+            &config_dir,
+            &state.bagrada_api_base,
+            &state.bagrada_api_title,
+            state.bagrada_last_instance,
+        );
         let experimental_m3_maps = read_experimental_m3_maps(&config_dir);
         let m3_in_m2_status =
             M3InM2AssetStatus::inspect(&config_dir, folders.effective_dir(Game::Myth3));
@@ -435,6 +447,7 @@ impl LauncherApp {
             per_map_search: String::new(),
             per_map_add_notice: None,
             plugins_tab,
+            bagrada,
             tfl_sprite_cache: TflSpriteCacheManager::new(),
             experimental_m3_maps,
             m3_in_m2_status,
@@ -577,6 +590,7 @@ impl eframe::App for LauncherApp {
                         LauncherTab::Interface => self.render_interface_tab(ui),
                         LauncherTab::Controls => self.render_controls_tab(ui),
                         LauncherTab::PerMapOptions => self.render_per_map_tab(ui),
+                        LauncherTab::Bagrada => self.render_bagrada_tab(ui),
                         LauncherTab::Advanced => self.render_advanced_tab(ui),
                     });
             });

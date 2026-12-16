@@ -1,4 +1,5 @@
 pub mod app;
+pub mod bagrada_api;
 pub mod bug_report;
 pub mod controls;
 pub mod folders;
