@@ -133,6 +133,24 @@ fn fs_surface_under(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(water_out(body) * alpha + water_out(sheen), alpha);
 }
 
+fn surface_sheen_with_fog(
+    in: WaterVertexOutput,
+    normal: vec4<f32>,
+    v: vec3<f32>,
+    shore: f32,
+    footprint: f32,
+    fog: f32,
+) -> vec3<f32> {
+    let n = normal.xyz;
+    let h = normalize(water.light.xyz + v);
+    let shininess = water.light_color.w / (1.0 + water.light_color.w * normal.w);
+    let lobe = pow(clamp(dot(n, h), 0.0, 1.0), shininess);
+    let smooth_part = lobe * (shininess + 8.0) / (water.light_color.w + 8.0);
+    let spec = water.light_color.rgb * water.light.w * shore * fog
+        * (smooth_part + 4.0 * water.glint.x * glint_points(in.world_pos, footprint, lobe));
+    return srgb_to_linear(clamp(spec, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
 fn surface_sheen(
     in: WaterVertexOutput,
     normal: vec4<f32>,
@@ -140,17 +158,47 @@ fn surface_sheen(
     shore: f32,
     footprint: f32,
 ) -> vec3<f32> {
-    let n = normal.xyz;
-    let h = normalize(water.light.xyz + v);
-    let shininess = water.light_color.w / (1.0 + water.light_color.w * normal.w);
-    let lobe = pow(clamp(dot(n, h), 0.0, 1.0), shininess);
-    let smooth_part = lobe * (shininess + 8.0) / (water.light_color.w + 8.0);
-    var spec = water.light_color.rgb * water.light.w * shore
-        * (smooth_part + 4.0 * water.glint.x * glint_points(in.world_pos, footprint, lobe));
+    var fog = 1.0;
     if (scene.fog.a != 0.0 || scene.fog_height.x != 0.0) {
-        spec *= height_fog_factor(in.clip_position, in.world_pos);
+        fog = height_fog_factor(in.clip_position, in.world_pos);
     }
-    return srgb_to_linear(clamp(spec, vec3<f32>(0.0), vec3<f32>(1.0)));
+    return surface_sheen_with_fog(in, normal, v, shore, footprint, fog);
+}
+
+fn sky_reflection(normal: vec3<f32>, v: vec3<f32>, fog: f32) -> vec3<f32> {
+    let r = reflect(-v, normal);
+    let up = pow(clamp(r.y, 0.0, 1.0), 0.65);
+    let ambient = mix(vec3<f32>(1.0), scene.ambient_tint.rgb, clamp(scene.ambient_tint.a, 0.0, 1.0));
+    let zenith = vec3<f32>(0.24, 0.36, 0.52) * ambient;
+    let horizon = vec3<f32>(0.62, 0.68, 0.74)
+        * mix(vec3<f32>(1.0), water.light_color.rgb, 0.45)
+        * ambient;
+    var sky_srgb = mix(horizon, zenith, up);
+    if (water.light.w > 0.0) {
+        let sun_scatter = pow(max(dot(r, water.light.xyz), 0.0), 6.0) * (1.0 - 0.5 * up);
+        sky_srgb += water.light_color.rgb * ambient * (0.28 * sun_scatter);
+    }
+    if (scene.fog.a != 0.0 || scene.fog_height.x != 0.0) {
+        sky_srgb = mix(scene.fog.rgb, sky_srgb, fog);
+    }
+    return srgb_to_linear(clamp(sky_srgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
+fn shore_swash_lip(depth: f32, wave_height: f32, fog: f32) -> vec3<f32> {
+    let swash_amount = water.reflection_extra.z;
+    if (swash_amount <= 0.0 || depth <= 0.002 || depth >= 0.045) {
+        return vec3<f32>(0.0);
+    }
+    let band = smoothstep(0.002, 0.012, depth) * (1.0 - smoothstep(0.018, 0.045, depth));
+    let wave_crest = smoothstep(-0.005, 0.025, wave_height);
+    let strength = band * (0.25 + 0.75 * wave_crest) * clamp(swash_amount, 0.0, 1.5) * 0.14;
+    let ambient = mix(vec3<f32>(1.0), scene.ambient_tint.rgb, clamp(scene.ambient_tint.a, 0.0, 1.0));
+    let lip_srgb = vec3<f32>(0.88, 0.90, 0.87)
+        * mix(vec3<f32>(1.0), water.light_color.rgb, 0.35)
+        * ambient
+        * strength
+        * fog;
+    return srgb_to_linear(clamp(lip_srgb, vec3<f32>(0.0), vec3<f32>(1.0)));
 }
 
 const GLINT_CELL: f32 = 0.4;
@@ -230,11 +278,22 @@ fn fs_surface(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     let layer = reflected(in, normal);
     let still = in.level.x - min_depth() - smooth_floor(cr);
     let shore = smoothstep(0.0, max(water.wobble.w, 1.0e-4), max(still, 0.0));
-    let sheen = water_out(surface_sheen(in, normal, v, shore, footprint));
+    var fog = 1.0;
+    if (scene.fog.a != 0.0 || scene.fog_height.x != 0.0) {
+        fog = height_fog_factor(in.clip_position, in.world_pos);
+    }
     let depth = shore_depth_with_waves(cr, still, sample.turns, sample.wave_height);
+    let sheen = water_out(
+        surface_sheen_with_fog(in, normal, v, shore, footprint, fog)
+            + shore_swash_lip(depth, sample.wave_height, fog),
+    );
+    let sky_out = water_out(sky_reflection(normal.xyz, v, fog));
+    let sky_share = (1.0 - clamp(layer.a, 0.0, 1.0)) * shore;
+    let refl_rgb = layer.rgb + sky_out * sky_share;
+    let refl_a = clamp(layer.a + sky_share, 0.0, 1.0);
     let wetted = smoothstep(0.0, 0.01, depth);
     let cover = sample.cover * wetted;
-    return vec4<f32>(layer.rgb * keep + sheen, layer.a * keep) * cover;
+    return vec4<f32>(refl_rgb * keep + sheen, refl_a * keep) * cover;
 }
 
 @fragment
