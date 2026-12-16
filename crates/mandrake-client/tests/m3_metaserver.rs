@@ -358,9 +358,15 @@ fn m3_client_end_to_end_against_local_metaserver_login_rooms_chat_host_join_prox
         );
         host.step_headless((1600, 1200));
         joiner.step_headless((1600, 1200));
-        if matches!(host.session().metaserver_screen(), Some(MetaserverScreen::Room(r)) if r.display_room_id() == Some(0) && r.rooms.len() >= 2)
-            && matches!(joiner.session().metaserver_screen(), Some(MetaserverScreen::Room(r)) if r.display_room_id() == Some(0))
-        {
+        if matches!(
+            host.session().metaserver_screen(),
+            Some(MetaserverScreen::Room(r))
+                if r.active_room_id == Some(0) && r.pending_room_id.is_none() && r.rooms.len() >= 2
+        ) && matches!(
+            joiner.session().metaserver_screen(),
+            Some(MetaserverScreen::Room(r))
+                if r.active_room_id == Some(0) && r.pending_room_id.is_none()
+        ) {
             break;
         }
         thread::sleep(Duration::from_millis(5));
@@ -394,9 +400,19 @@ fn m3_client_end_to_end_against_local_metaserver_login_rooms_chat_host_join_prox
         );
         host.step_headless((1600, 1200));
         joiner.step_headless((1600, 1200));
-        if matches!(host.session().metaserver_screen(), Some(MetaserverScreen::Room(r)) if r.display_room_id() == Some(1))
-            && matches!(joiner.session().metaserver_screen(), Some(MetaserverScreen::Room(r)) if r.display_room_id() == Some(1) && r.players.len() >= 2)
-        {
+        if matches!(
+            host.session().metaserver_screen(),
+            Some(MetaserverScreen::Room(r))
+                if r.active_room_id == Some(1)
+                    && r.pending_room_id.is_none()
+                    && r.players.len() >= 2
+        ) && matches!(
+            joiner.session().metaserver_screen(),
+            Some(MetaserverScreen::Room(r))
+                if r.active_room_id == Some(1)
+                    && r.pending_room_id.is_none()
+                    && r.players.len() >= 2
+        ) {
             break;
         }
         thread::sleep(Duration::from_millis(5));

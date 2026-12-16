@@ -539,12 +539,9 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn check_description_decodes_mac_roman_plugin_names() {
         use mandrake_net::game_description::{GameParameters, PARAMETERS_SIZE, Plugin, PluginList};
-        use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt;
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let stamp = SystemTime::now()
@@ -587,8 +584,8 @@ mod tests {
         entry[0x28..0x2c].copy_from_slice(b"cafe");
         entry[0x2c..0x30].copy_from_slice(&192i32.to_be_bytes());
         entry[0x3c..0x40].copy_from_slice(b"mth2");
-        let disk_name = OsString::from_vec(mac_roman_name.clone());
-        std::fs::write(downloads.join(disk_name), &archive).unwrap();
+        let utf8_path = downloads.join(plugin_name);
+        std::fs::write(&utf8_path, &archive).unwrap();
 
         let mut params = GameParameters::read(&[0; PARAMETERS_SIZE]);
         params.mesh = *b"cafe";
@@ -612,6 +609,25 @@ mod tests {
 
         let map_name = check_description_with_name(&base, &desc).unwrap();
         assert_eq!(map_name, b"Cafe Mesh");
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+
+            std::fs::remove_file(&utf8_path).unwrap();
+            let raw_path = downloads.join(OsString::from_vec(desc.plugins.0[0].name.clone()));
+            match std::fs::write(&raw_path, &archive) {
+                Ok(()) => {
+                    let raw_map_name = check_description_with_name(&base, &desc).unwrap();
+                    assert_eq!(raw_map_name, b"Cafe Mesh");
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::InvalidInput
+                        || matches!(err.raw_os_error(), Some(22 | 84 | 92)) => {}
+                Err(err) => panic!("failed writing raw MacRoman plugin filename: {err}"),
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

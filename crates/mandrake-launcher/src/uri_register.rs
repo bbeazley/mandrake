@@ -31,6 +31,7 @@ pub fn linux_desktop_entry_path(
     Some(base.join("applications").join(DESKTOP_ENTRY_FILENAME))
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
 fn current_linux_desktop_entry_path() -> Option<PathBuf> {
     let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);

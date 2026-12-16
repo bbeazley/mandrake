@@ -225,7 +225,7 @@ fn os_confirm_dialog(title: &str, message: &str, allow_stdin: bool) -> Result<bo
     #[cfg(target_os = "windows")]
     {
         let _ = allow_stdin;
-        return Ok(windows_confirm_dialog(title, message));
+        Ok(windows_confirm_dialog(title, message))
     }
 
     #[cfg(target_os = "macos")]
@@ -308,33 +308,36 @@ fn os_confirm_dialog(title: &str, message: &str, allow_stdin: bool) -> Result<bo
         }
     }
 
-    if allow_stdin {
-        use std::io::{BufRead, Write};
-        let mut stderr = std::io::stderr();
-        let _ = writeln!(stderr, "\n{title}\n{message}");
-        let _ = write!(stderr, "Proceed and connect? [y/N]: ");
-        let _ = stderr.flush();
-        let mut line = String::new();
-        if std::io::stdin().lock().read_line(&mut line).is_ok() {
-            let ans = line.trim();
-            return Ok(ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes"));
-        }
-        return Ok(false);
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(target_os = "windows"))]
     {
-        let _ = std::process::Command::new("notify-send")
-            .args([
-                "Mandrake Invite Link",
-                "Install zenity or kdialog to confirm mandrake:// invite links, or run mandrake --open-url from a terminal.",
-            ])
-            .status();
+        if allow_stdin {
+            use std::io::{BufRead, Write};
+            let mut stderr = std::io::stderr();
+            let _ = writeln!(stderr, "\n{title}\n{message}");
+            let _ = write!(stderr, "Proceed and connect? [y/N]: ");
+            let _ = stderr.flush();
+            let mut line = String::new();
+            if std::io::stdin().lock().read_line(&mut line).is_ok() {
+                let ans = line.trim();
+                return Ok(ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes"));
+            }
+            return Ok(false);
+        }
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = std::process::Command::new("notify-send")
+                .args([
+                    "Mandrake Invite Link",
+                    "Install zenity or kdialog to confirm mandrake:// invite links, or run mandrake --open-url from a terminal.",
+                ])
+                .status();
+        }
+        Err(
+            "cannot display confirmation dialog for mandrake:// invite link (install zenity or kdialog, or run from an interactive terminal)"
+                .to_owned(),
+        )
     }
-    Err(
-        "cannot display confirmation dialog for mandrake:// invite link (install zenity or kdialog, or run from an interactive terminal)"
-            .to_owned(),
-    )
 }
 
 #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]

@@ -1059,6 +1059,43 @@ mod native {
             }
         }
 
+        fn flush_and_close_gracefully(&mut self) {
+            let Some(mut stream) = self.stream.take() else {
+                return;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            if let Some(client) = self.client.as_mut() {
+                loop {
+                    let pending = client.peek_outgoing();
+                    if pending.is_empty() {
+                        break;
+                    }
+                    match stream.write(pending) {
+                        Ok(0) => break,
+                        Ok(n) => client.consume_outgoing(n),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Write);
+            // Drain buffered unread server bytes briefly before closing so Windows
+            // Winsock does not emit a TCP RST that discards preceding final frames.
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+            let mut scratch = [0u8; 1024];
+            let mut drained = 0usize;
+            while drained < 16 * 1024 {
+                match stream.read(&mut scratch) {
+                    Ok(0) => break,
+                    Ok(n) => drained += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+
         fn cancel_pending_connect(&mut self) {
             if let Some(pending) = self.pending_connect.take() {
                 pending.cancel.store(true, Ordering::Release);
@@ -1301,8 +1338,7 @@ mod native {
                 if let Some(client) = st.client.as_mut() {
                     client.logout(now_ms);
                 }
-                st.flush_best_effort();
-                st.close_stream();
+                st.flush_and_close_gracefully();
                 st.client = None;
                 return false;
             }
@@ -1312,8 +1348,7 @@ mod native {
                 if let Some(client) = st.client.as_mut() {
                     client.logout(now_ms);
                 }
-                st.flush_best_effort();
-                st.close_stream();
+                st.flush_and_close_gracefully();
                 st.client = None;
             }
             WorkerCommand::ConnectLogin { host, port, config } => {
