@@ -60,20 +60,21 @@ pub fn resolve_existing_ci_vfs_path(
     } else {
         format!("{dir_clean}/{file_name}")
     };
-    if vfs.is_file(&exact) {
-        return exact;
+    let mut matches: Vec<String> = Vec::new();
+    for entry in vfs.list_dir(dir_clean) {
+        if !vfs.is_file(&entry) {
+            continue;
+        }
+        let Some(base) = entry.rsplit(['/', '\\']).next() else {
+            continue;
+        };
+        if base == file_name {
+            return entry;
+        }
+        if base.eq_ignore_ascii_case(file_name) {
+            matches.push(entry);
+        }
     }
-    let mut matches: Vec<String> = vfs
-        .list_dir(dir_clean)
-        .into_iter()
-        .filter(|entry| vfs.is_file(entry))
-        .filter(|entry| {
-            entry
-                .rsplit(['/', '\\'])
-                .next()
-                .is_some_and(|base| base.eq_ignore_ascii_case(file_name))
-        })
-        .collect();
     matches.sort();
     matches.into_iter().next().unwrap_or(exact)
 }
@@ -81,22 +82,20 @@ pub fn resolve_existing_ci_vfs_path(
 #[cfg(not(target_arch = "wasm32"))]
 pub fn resolve_existing_ci_path(dir: &Path, file_name: &str) -> PathBuf {
     let exact = dir.join(file_name);
-    if exact.exists() {
-        return exact;
-    }
     let Ok(entries) = fs::read_dir(dir) else {
         return exact;
     };
-    let mut matches: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let os_name = e.file_name();
-            let candidate = os_name.to_string_lossy();
-            candidate
-                .eq_ignore_ascii_case(file_name)
-                .then(|| dir.join(os_name))
-        })
-        .collect();
+    let target = std::ffi::OsStr::new(file_name);
+    let mut matches: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let os_name = entry.file_name();
+        if os_name == target {
+            return dir.join(os_name);
+        }
+        if os_name.to_string_lossy().eq_ignore_ascii_case(file_name) {
+            matches.push(dir.join(os_name));
+        }
+    }
     matches.sort();
     matches.into_iter().next().unwrap_or(exact)
 }
@@ -382,6 +381,52 @@ mod tests {
 
     #[test]
     fn vfs_case_insensitive_lookup_reuses_existing_casing() {
+        struct CaseInsensitiveFileVfs {
+            files: Vec<String>,
+            list_enabled: bool,
+        }
+
+        impl VirtualFileSystem for CaseInsensitiveFileVfs {
+            fn read_file(&self, path: &str) -> Result<Vec<u8>, crate::M2Error> {
+                Err(crate::M2Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    path,
+                )))
+            }
+
+            fn open_reader(
+                &self,
+                path: &str,
+            ) -> Result<Box<dyn crate::SeekableRead + Send>, crate::M2Error> {
+                Err(crate::M2Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    path,
+                )))
+            }
+
+            fn exists(&self, path: &str) -> bool {
+                self.is_file(path)
+            }
+
+            fn is_file(&self, path: &str) -> bool {
+                self.files.iter().any(|f| f.eq_ignore_ascii_case(path))
+            }
+
+            fn list_dir(&self, dir: &str) -> Vec<String> {
+                if !self.list_enabled {
+                    return Vec::new();
+                }
+                let prefix = format!("{}/", dir.trim_end_matches('/'));
+                self.files
+                    .iter()
+                    .filter(|f| {
+                        f.len() > prefix.len() && f[..prefix.len()].eq_ignore_ascii_case(&prefix)
+                    })
+                    .cloned()
+                    .collect()
+            }
+        }
+
         let vfs = MemoryVfs::new();
         vfs.insert("/game/plugins/chimera", b"old".to_vec());
         assert_eq!(
@@ -392,6 +437,85 @@ mod tests {
             resolve_existing_ci_vfs_path(&vfs, "/game/plugins", "NewMod"),
             "/game/plugins/NewMod"
         );
+
+        vfs.insert("/game/plugins/Chimera", b"upper".to_vec());
+        assert_eq!(
+            resolve_existing_ci_vfs_path(&vfs, "/game/plugins", "chimera"),
+            "/game/plugins/chimera"
+        );
+        assert_eq!(
+            resolve_existing_ci_vfs_path(&vfs, "/game/plugins", "Chimera"),
+            "/game/plugins/Chimera"
+        );
+        assert_eq!(
+            resolve_existing_ci_vfs_path(&vfs, "/game/plugins", "CHIMERA"),
+            "/game/plugins/Chimera"
+        );
+
+        let ci_vfs = CaseInsensitiveFileVfs {
+            files: vec!["/game/plugins/Chimera".to_owned()],
+            list_enabled: true,
+        };
+        assert!(ci_vfs.is_file("/game/plugins/chimera"));
+        assert_eq!(
+            resolve_existing_ci_vfs_path(&ci_vfs, "/game/plugins", "chimera"),
+            "/game/plugins/Chimera"
+        );
+
+        let no_list_ci_vfs = CaseInsensitiveFileVfs {
+            files: vec!["/game/plugins/Chimera".to_owned()],
+            list_enabled: false,
+        };
+        assert_eq!(
+            resolve_existing_ci_vfs_path(&no_list_ci_vfs, "/game/plugins", "chimera"),
+            "/game/plugins/chimera"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn disk_case_insensitive_lookup_preserves_on_disk_casing_and_prefers_exact() {
+        let dir =
+            std::env::temp_dir().join(format!("mandrake-common-ci-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(dir.join("Chimera"), b"v1").unwrap();
+        assert_eq!(
+            resolve_existing_ci_path(&dir, "chimera"),
+            dir.join("Chimera")
+        );
+        assert_eq!(
+            resolve_existing_ci_path(&dir, "CHIMERA"),
+            dir.join("Chimera")
+        );
+        assert_eq!(
+            resolve_existing_ci_path(&dir, "Chimera"),
+            dir.join("Chimera")
+        );
+        assert_eq!(resolve_existing_ci_path(&dir, "NewMod"), dir.join("NewMod"));
+        assert_eq!(
+            resolve_existing_ci_path(&dir.join("missing"), "NewMod"),
+            dir.join("missing").join("NewMod")
+        );
+
+        fs::write(dir.join("chimera"), b"v2").unwrap();
+        if fs::read_dir(&dir).unwrap().count() == 2 {
+            assert_eq!(
+                resolve_existing_ci_path(&dir, "chimera"),
+                dir.join("chimera")
+            );
+            assert_eq!(
+                resolve_existing_ci_path(&dir, "Chimera"),
+                dir.join("Chimera")
+            );
+            assert_eq!(
+                resolve_existing_ci_path(&dir, "CHIMERA"),
+                dir.join("Chimera")
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

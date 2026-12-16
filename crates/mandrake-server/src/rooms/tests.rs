@@ -471,7 +471,7 @@ fn server_room_backend_propagates_room_code_and_public_host_to_invite_info() {
 
     let with_host = Config::parse(
         &format!(
-            "data_dir = \"{}\"\nfilms_dir = \"{}\"\n[game]\nmap = \"85gi\"\n[rooms]\nenabled = true\npublic_host = \"play.example.com\"\n",
+            "data_dir = {:?}\nfilms_dir = {:?}\n[game]\nmap = \"85gi\"\n[rooms]\nenabled = true\npublic_host = \"play.example.com\"\n",
             base.display(),
             films.display(),
         ),
@@ -489,7 +489,7 @@ fn server_room_backend_propagates_room_code_and_public_host_to_invite_info() {
 
     let without_host = Config::parse(
         &format!(
-            "data_dir = \"{}\"\nfilms_dir = \"{}\"\n[game]\nmap = \"85gi\"\n[rooms]\nenabled = true\n",
+            "data_dir = {:?}\nfilms_dir = {:?}\n[game]\nmap = \"85gi\"\n[rooms]\nenabled = true\n",
             base.display(),
             films.display(),
         ),
@@ -504,6 +504,18 @@ fn server_room_backend_propagates_room_code_and_public_host_to_invite_info() {
             public_host: None,
         }
     );
+
+    let win_base = std::path::Path::new(r"C:\Users\runner\AppData\Local\Temp\m2-rooms");
+    let win_films = std::path::Path::new(r"C:\Users\runner\AppData\Local\Temp\m2-rooms\films");
+    Config::parse(
+        &format!(
+            "data_dir = {:?}\nfilms_dir = {:?}\n[game]\nmap = \"85gi\"\n[rooms]\nenabled = true\n",
+            win_base.display(),
+            win_films.display(),
+        ),
+        std::path::Path::new("/"),
+    )
+    .unwrap();
 
     let _ = std::fs::remove_dir_all(&base);
 }
