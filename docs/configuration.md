@@ -175,6 +175,7 @@ These are the dialog's pop-ups and check boxes (`ControlOptions`).
 | `top_corners_rotate_camera` | `false` | the top corners rotate the camera |
 | `bottom_corners_orbit_camera` | `false` | the bottom corners orbit the camera |
 | `left_click_doesnt_gesture` | `false` | a left drag never becomes a facing gesture |
+| `modern_mouse_controls` | `false` | modern RTS mouse controls: left click/drag selects and band-selects units (and confirms explicit Attack Ground / Special Ability targeting), right click moves or attacks, and right drag sets facing; overrides `right_click` and `left_click_doesnt_gesture` |
 | `tfl_mouse_actions` | `false` | The Fallen Lords' mouse behaviour |
 | `alternate_preset_recall` | `false` | the original game's alternate group-recall behaviour |
 | `reverse_axis`, `use_control_bar_inventory`, `right_click_through_ui`, `tilde_ignores_inventory`, `system_keyboard_layout` (`true`), `alternate_unit_selection` | `false` unless noted | read and kept, but **no client code acts on them yet** |

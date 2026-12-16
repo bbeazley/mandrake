@@ -222,19 +222,43 @@ impl LauncherApp {
             Some(options_table_label),
             |ui| {
                 let opts = &mut self.controls.profile_mut(active_profile).options;
+                changed |= ui
+                    .checkbox(
+                        &mut opts.modern_mouse_controls,
+                        RichText::new("Modern mouse controls").strong(),
+                    )
+                    .on_hover_text(
+                        "modern_mouse_controls: left click/drag selects and band-selects units; \
+                         right click moves/attacks, right drag sets facing. Overrides Right Click \
+                         and Left click doesn't gesture.",
+                    )
+                    .changed();
+                ui.label(
+                    RichText::new(
+                        "Left click/drag selects; right click moves/attacks, right drag sets facing.",
+                    )
+                    .small()
+                    .color(palette.secondary_text),
+                );
+                ui.add_space(6.0);
+                let modern_mouse = opts.modern_mouse_controls;
                 egui::Grid::new(("controls_options_dropdowns", active_profile))
                     .num_columns(4)
                     .spacing([14.0, 8.0])
                     .show(ui, |ui| {
                         ui.label("Right Click");
-                        changed |= enum_combo_width(
-                            ui,
-                            "ctrl_right_click",
-                            185.0,
-                            &mut opts.right_click,
-                            RightClickOption::ALL,
-                            RightClickOption::label,
-                        );
+                        ui.add_enabled_ui(!modern_mouse, |ui| {
+                            changed |= enum_combo_width(
+                                ui,
+                                "ctrl_right_click",
+                                185.0,
+                                &mut opts.right_click,
+                                RightClickOption::ALL,
+                                RightClickOption::label,
+                            );
+                        })
+                        .response
+                        .on_disabled_hover_text("Overridden by Modern mouse controls");
                         ui.label("Mouse Wheel");
                         changed |= enum_combo_width(
                             ui,
@@ -278,11 +302,15 @@ impl LauncherApp {
                             .on_hover_text("enable_mouse_movement")
                             .changed();
                         changed |= ui
-                            .checkbox(
-                                &mut opts.left_click_doesnt_gesture,
-                                "Left click doesn't gesture",
+                            .add_enabled(
+                                !modern_mouse,
+                                egui::Checkbox::new(
+                                    &mut opts.left_click_doesnt_gesture,
+                                    "Left click doesn't gesture",
+                                ),
                             )
                             .on_hover_text("left_click_doesnt_gesture")
+                            .on_disabled_hover_text("Overridden by Modern mouse controls")
                             .changed();
                         changed |= ui
                             .checkbox(&mut opts.right_click_through_ui, "Right click through UI")

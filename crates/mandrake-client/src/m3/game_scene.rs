@@ -451,6 +451,7 @@ impl M3WindowApp {
             args.reverb_mode(),
         );
         let mut selection_machine = SelectionMachine::default();
+        selection_machine.modern_mouse_controls = controls.options.modern_mouse_controls;
         selection_machine.left_drag_bands = controls.options.left_click_doesnt_gesture;
         selection_machine.right_click =
             crate::app::input::right_click_mode(controls.options.right_click);
@@ -665,6 +666,7 @@ impl M3WindowApp {
             args.reverb_mode(),
         );
         let mut selection_machine = SelectionMachine::default();
+        selection_machine.modern_mouse_controls = controls.options.modern_mouse_controls;
         selection_machine.left_drag_bands = controls.options.left_click_doesnt_gesture;
         selection_machine.right_click =
             crate::app::input::right_click_mode(controls.options.right_click);

@@ -495,6 +495,7 @@ impl ClientApp {
         self.interface.targets.update(action.elapsed);
         self.interface.order_hide.update(action.elapsed);
         let replay = self.sim.engine.mode == 0;
+        self.selection_machine.modern_mouse_controls = self.controls.options.modern_mouse_controls;
         let step = self.selection_machine.attack_ground_right_press(
             &action,
             &self.selected_unit_ids,

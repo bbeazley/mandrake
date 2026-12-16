@@ -977,6 +977,10 @@ impl WaterShading {
     pub fn has_ripples(&self) -> bool {
         self.ripples.is_some()
     }
+
+    pub fn lowered_vertex_buffer(&self) -> Option<&wgpu::Buffer> {
+        self.lowered.as_ref()
+    }
 }
 
 fn media_flags_hash(mesh: &mandrake_tag::MeshTag, mesh_flags: u32) -> u64 {

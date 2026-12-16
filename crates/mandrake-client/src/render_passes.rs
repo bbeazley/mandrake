@@ -257,14 +257,18 @@ pub(crate) fn encode_world(
     let scene = &draws.terrain_renderer.uniform_bind_group;
     let rule = passes.order(draws.water.is_some());
     let gtao_active = draws.gtao.is_some_and(mandrake_render::GtaoPass::is_active);
+    let shadow_terrain_vertices = draws
+        .water
+        .and_then(mandrake_render::water::WaterShading::lowered_vertex_buffer);
     if let (Some(atlas), Some(queue)) = (draws.point_shadow_atlas, draws.queue) {
         if let Some(selected) = draws.point_shadows.filter(|s| !s.is_empty()) {
-            atlas.render_myth2_tfl_with_bounds(
+            atlas.render_myth2_tfl_with_terrain_vertices(
                 draws.device,
                 queue,
                 encoder,
                 selected,
                 draws.terrain_mesh,
+                shadow_terrain_vertices,
                 draws.shadow_models,
                 draws.shadow_model_bounds,
                 draws.billboard_renderer,
@@ -284,12 +288,13 @@ pub(crate) fn encode_world(
             .sun_shadow
             .filter(mandrake_render::SunShadowConfig::is_active)
         {
-            sun_map.render_myth2_tfl_with_bounds(
+            sun_map.render_myth2_tfl_with_terrain_vertices(
                 draws.device,
                 queue,
                 encoder,
                 &sun_cfg,
                 draws.terrain_mesh,
+                shadow_terrain_vertices,
                 draws.sun_shadow_models,
                 draws.sun_shadow_model_bounds,
                 draws.billboard_renderer,

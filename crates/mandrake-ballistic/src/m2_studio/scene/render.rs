@@ -247,12 +247,15 @@ impl M2ViewportScene {
         }
 
         if let Some(sun_cfg) = self.sun_shadow_config(&camera, aspect) {
-            self.sun_shadow_map.render_myth2_tfl_with_bounds(
+            self.sun_shadow_map.render_myth2_tfl_with_terrain_vertices(
                 Some(device),
                 queue,
                 encoder,
                 &sun_cfg,
                 &self.terrain_mesh,
+                self.water
+                    .as_ref()
+                    .and_then(mandrake_render::water::WaterShading::lowered_vertex_buffer),
                 &opaque_draws,
                 Some(&opaque_bounds),
                 &self.billboard_renderer,

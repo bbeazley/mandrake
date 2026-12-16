@@ -1194,6 +1194,44 @@ impl PointLightShadowAtlas {
         billboards: &[BillboardInstance],
         billboard_range: core::ops::Range<u32>,
     ) {
+        self.render_myth2_tfl_with_terrain_vertices(
+            device,
+            queue,
+            encoder,
+            selected,
+            terrain_mesh,
+            None,
+            opaque_models,
+            opaque_model_bounds,
+            billboard_renderer,
+            atlas,
+            team_atlas,
+            team_flag,
+            billboard_buf,
+            billboards,
+            billboard_range,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_myth2_tfl_with_terrain_vertices<'a>(
+        &'a self,
+        device: Option<&wgpu::Device>,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        selected: &SelectedPointShadows,
+        terrain_mesh: &'a TerrainMesh,
+        terrain_vertices: Option<&'a wgpu::Buffer>,
+        opaque_models: &[(&'a wgpu::BindGroup, &'a ModelMesh)],
+        opaque_model_bounds: Option<&[([f32; 3], f32)]>,
+        billboard_renderer: &'a BillboardRenderer,
+        atlas: &'a TextureAtlas,
+        team_atlas: Option<&'a TextureAtlas>,
+        team_flag: u32,
+        billboard_buf: &'a wgpu::Buffer,
+        billboards: &[BillboardInstance],
+        billboard_range: core::ops::Range<u32>,
+    ) {
         if selected.count == 0 {
             self.upload_disabled(queue);
             return;
@@ -1287,8 +1325,9 @@ impl PointLightShadowAtlas {
         let mut pass = self.begin_atlas_pass(encoder);
 
         if terrain_mesh.num_indices > 0 {
+            let terrain_vb = terrain_vertices.unwrap_or(&terrain_mesh.vertex_buffer);
             pass.set_pipeline(&pipelines.terrain_pipeline);
-            pass.set_vertex_buffer(0, terrain_mesh.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(0, terrain_vb.slice(..));
             self.draw_terrain_shadow_chunks(&mut pass, selected, terrain_mesh);
         }
 
