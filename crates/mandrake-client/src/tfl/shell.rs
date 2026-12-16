@@ -923,6 +923,7 @@ impl TflApp {
                 replay,
                 self.tfl_tags.clone(),
             ));
+            self.sync_tfl_map_console_cvars();
         }
         let Some(view) = self.game.as_mut() else {
             tracing::error!("TFL network game: no map to play it on");
@@ -1275,6 +1276,7 @@ impl TflApp {
                             &mut menus.session,
                             tfl_live::save::saves_dir().as_deref(),
                         );
+                        self.sync_tfl_map_console_cvars();
                         self.keys = HeldKeys::default();
                         self.last_tick = Instant::now();
                         return;
@@ -1300,6 +1302,7 @@ impl TflApp {
                     replay,
                     active_tags,
                 ));
+                self.sync_tfl_map_console_cvars();
                 self.keys = HeldKeys::default();
                 self.last_tick = Instant::now();
             }
@@ -1351,6 +1354,7 @@ impl TflApp {
                     replay,
                     active_tags,
                 ));
+                self.sync_tfl_map_console_cvars();
                 self.start_network_game(net);
             }
             Err(e) => {
@@ -1869,6 +1873,7 @@ impl TflApp {
                 replay,
                 self.tfl_tags.clone(),
             ));
+            self.sync_tfl_map_console_cvars();
         }
         self.last_tick = Instant::now();
     }

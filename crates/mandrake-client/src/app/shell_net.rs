@@ -1585,6 +1585,7 @@ impl crate::dev_console::DevConsoleHost for MenuConsoleHost<'_> {
             | "lighting.sun_elevation"
             | "lighting.sun_intensity"
             | "lighting.sun_shadow_strength"
+            | "lighting.sun_softness"
             | "fog.density"
             | "fog.height" => Ok(Some(
                 "per-map tuning cvar (load a map to preview live)".to_owned(),

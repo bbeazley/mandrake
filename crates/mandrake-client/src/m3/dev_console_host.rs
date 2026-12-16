@@ -143,7 +143,10 @@ impl DevConsoleHost for M3WindowApp {
             };
             if let Some(res) = common.try_apply(name, value) {
                 let note = res?;
-                if matches!(
+                if name == "camera.modern_mouse" {
+                    self.selection_machine.modern_mouse_controls =
+                        self.controls.options.modern_mouse_controls;
+                } else if matches!(
                     name,
                     "render.ao" | "render.ao_radius" | "render.ao_strength"
                 ) && let Some(scene) = self.scene.as_mut()
@@ -245,6 +248,7 @@ impl DevConsoleHost for M3WindowApp {
             | "lighting.sun_elevation"
             | "lighting.sun_intensity"
             | "lighting.sun_shadow_strength"
+            | "lighting.sun_softness"
             | "fog.density"
             | "fog.height" => {
                 return Ok(Some("Myth II / TFL setting (no-op in Myth III)".to_owned()));

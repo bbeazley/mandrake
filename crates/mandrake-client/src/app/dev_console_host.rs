@@ -11,7 +11,7 @@ pub(crate) use crate::dev_console::host_common::{
     gameplay_console_key_action, parse_reverb_cvar, parse_sampling_cvar, parse_sprite_filter_cvar,
     parse_water_mode_cvar, plugin_peer_uploads_file_command, plugin_registry_file_command,
     sampling_to_cvar, sprite_filter_to_cvar, sync_ao_cvars, sync_audio_cvars, sync_camera_cvars,
-    sync_stream_cvars, water_mode_to_cvar,
+    sync_stream_cvars, sync_sun_cvars_initial, sync_sun_cvars_live, water_mode_to_cvar,
 };
 use crate::dev_console::{
     ConsoleStats, ConsoleStreamStats, CvarValue, DevConsoleAction, DevConsoleHost, PluginInfo,
@@ -56,10 +56,6 @@ impl ClientApp {
             "render.lighting",
             CvarValue::Bool(self.lighting.enabled || self.lighting.point_shadows),
         );
-        r.sync_initial(
-            "render.sun_shadows",
-            CvarValue::Bool(self.lighting.sun.is_some()),
-        );
         r.sync_initial("render.fog", CvarValue::Bool(self.fog.is_enabled()));
         r.sync_initial(
             "render.water",
@@ -84,21 +80,7 @@ impl ClientApp {
             "render.resolution_scale",
             CvarValue::Float(self.resolution_scale),
         );
-        let sun = self.lighting.sun.unwrap_or(DirectionalSun {
-            elevation: DEFAULT_SUN_ELEVATION,
-            azimuth: DEFAULT_SUN_AZIMUTH,
-            color: DEFAULT_SUN_COLOR,
-            intensity: 0.0,
-            shadow_strength: 0.0,
-            softness: mandrake_render::DEFAULT_SUN_SOFTNESS,
-        });
-        r.sync_initial("lighting.sun_azimuth", CvarValue::Float(sun.azimuth));
-        r.sync_initial("lighting.sun_elevation", CvarValue::Float(sun.elevation));
-        r.sync_initial("lighting.sun_intensity", CvarValue::Float(sun.intensity));
-        r.sync_initial(
-            "lighting.sun_shadow_strength",
-            CvarValue::Float(sun.shadow_strength),
-        );
+        sync_sun_cvars_initial(r, self.lighting.sun);
         r.sync_initial("fog.density", CvarValue::Float(self.fog.density()));
         r.sync_initial("fog.height", CvarValue::Float(self.fog.height_base()));
 
@@ -146,6 +128,7 @@ impl ClientApp {
         let mut console = std::mem::take(&mut self.dev_console);
         console.execute(line, self);
         self.dev_console = console;
+        sync_sun_cvars_live(&mut self.dev_console.registry, self.lighting.sun, false);
     }
 
     fn sync_water_sun_light(&mut self) {
@@ -191,7 +174,10 @@ impl DevConsoleHost for ClientApp {
             };
             if let Some(res) = common.try_apply(name, value) {
                 let note = res?;
-                if matches!(
+                if name == "camera.modern_mouse" {
+                    self.selection_machine.modern_mouse_controls =
+                        self.controls.options.modern_mouse_controls;
+                } else if matches!(
                     name,
                     "render.ao" | "render.ao_radius" | "render.ao_strength"
                 ) && let Some(gpu) = self.gpu_state.as_mut()
@@ -333,6 +319,14 @@ impl DevConsoleHost for ClientApp {
                     .as_float()
                     .ok_or_else(|| "expected number".to_owned())?;
                 self.ensure_sun_mut().shadow_strength = strength;
+                self.sync_water_sun_light();
+                return Ok(None);
+            }
+            "lighting.sun_softness" => {
+                let softness = value
+                    .as_float()
+                    .ok_or_else(|| "expected number".to_owned())?;
+                self.ensure_sun_mut().softness = softness;
                 self.sync_water_sun_light();
                 return Ok(None);
             }

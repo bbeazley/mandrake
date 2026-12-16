@@ -440,6 +440,13 @@ impl CvarRegistry {
             bounds: CvarBounds::FloatRange { min: 0.0, max: 1.0 },
             toml_key: None,
         });
+        r.register(CvarMeta {
+            name: "lighting.sun_softness",
+            description: "Contact-hardening PCSS sun shadow penumbra softness (0 = fixed PCF)",
+            default: CvarValue::Float(mandrake_render::DEFAULT_SUN_SOFTNESS),
+            bounds: CvarBounds::FloatRange { min: 0.0, max: 3.0 },
+            toml_key: None,
+        });
 
         r.register(CvarMeta {
             name: "fog.density",
@@ -515,6 +522,16 @@ impl CvarRegistry {
             bounds: CvarBounds::EnumChoices(MOUSE_WHEEL_CHOICES),
             toml_key: Some(CvarTomlKey::direct(&["controls", "options"], "mouse_wheel")),
         });
+        r.register(CvarMeta {
+            name: "camera.modern_mouse",
+            description: "Modern mouse controls (left-click select, right-click move/attack)",
+            default: CvarValue::Bool(false),
+            bounds: CvarBounds::None,
+            toml_key: Some(CvarTomlKey::direct(
+                &["controls", "options"],
+                "modern_mouse_controls",
+            )),
+        });
 
         r.register(CvarMeta {
             name: "stream.enabled",
@@ -542,6 +559,7 @@ impl CvarRegistry {
             "camera.edge_scroll",
             "camera.confine_cursor",
             "camera.mouse_wheel",
+            "camera.modern_mouse",
         ] {
             if let Some(entry) = self.entries.get_mut(name)
                 && let Some(toml_key) = entry.meta.toml_key.as_mut()

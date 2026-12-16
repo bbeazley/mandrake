@@ -149,14 +149,20 @@ impl ClientApp {
                 &mut self.lighting,
                 self.fire_state.projectile_lighting_mut(),
             );
-            if self.lighting.sun != prev_sun
-                && !self.water_explicit_light
-                && let Some(settings) = self.water.as_mut()
-            {
-                settings.light_direction = None;
-                crate::water_config::align_with_sun(settings, self.lighting.sun);
-                if let Some(water) = gpu.rig.water.as_mut() {
-                    water.set_light_direction(&gpu.rig.queue, settings.light_direction);
+            if self.lighting.sun != prev_sun {
+                crate::dev_console::host_common::sync_sun_cvars_live(
+                    &mut self.dev_console.registry,
+                    self.lighting.sun,
+                    true,
+                );
+                if !self.water_explicit_light
+                    && let Some(settings) = self.water.as_mut()
+                {
+                    settings.light_direction = None;
+                    crate::water_config::align_with_sun(settings, self.lighting.sun);
+                    if let Some(water) = gpu.rig.water.as_mut() {
+                        water.set_light_direction(&gpu.rig.queue, settings.light_direction);
+                    }
                 }
             }
         }

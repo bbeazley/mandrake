@@ -89,6 +89,7 @@ pub fn format_preset_dump(data: &PresetDumpData) -> String {
                 "sun_shadow_strength = {:.3}\n",
                 sun.shadow_strength
             ));
+            out.push_str(&format!("sun_softness = {:.3}\n", sun.softness));
         }
     }
 

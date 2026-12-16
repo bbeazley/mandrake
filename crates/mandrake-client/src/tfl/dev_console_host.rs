@@ -8,7 +8,7 @@ use crate::dev_console::host_common::{
     gameplay_console_key_action, parse_reverb_cvar, parse_sampling_cvar, parse_sprite_filter_cvar,
     parse_water_mode_cvar, plugin_peer_uploads_file_command, plugin_registry_file_command,
     sampling_to_cvar, sprite_filter_to_cvar, sync_ao_cvars, sync_audio_cvars, sync_camera_cvars,
-    sync_stream_cvars, water_mode_to_cvar,
+    sync_stream_cvars, sync_sun_cvars_initial, sync_sun_cvars_live, water_mode_to_cvar,
 };
 use crate::dev_console::{
     ConsoleStats, ConsoleStreamStats, CvarValue, DevConsoleAction, DevConsoleHost, PluginInfo,
@@ -87,6 +87,26 @@ impl TflApp {
         );
         sync_camera_cvars(r, &self.controls.options);
         sync_stream_cvars(r, self.view.async_streaming, self.view.stream_budget_mb);
+        self.sync_tfl_map_console_cvars();
+    }
+
+    pub(super) fn sync_tfl_map_console_cvars(&mut self) {
+        let tfl_sun = self
+            .tfl_look()
+            .and_then(|l| l.lighting.as_ref())
+            .and_then(|l| l.sun);
+        sync_sun_cvars_initial(&mut self.dev_console.registry, tfl_sun);
+    }
+
+    pub(super) fn sync_tfl_sun_live(&mut self) {
+        if self.tfl_look().is_none() {
+            return;
+        }
+        let tfl_sun = self
+            .tfl_look()
+            .and_then(|l| l.lighting.as_ref())
+            .and_then(|l| l.sun);
+        sync_sun_cvars_live(&mut self.dev_console.registry, tfl_sun, false);
     }
 
     pub(super) fn clear_console_mouse_buttons(&mut self) {
@@ -162,6 +182,7 @@ impl TflApp {
                 let mut console = std::mem::take(&mut self.dev_console);
                 console.execute(&line, self);
                 self.dev_console = console;
+                self.sync_tfl_sun_live();
                 true
             }
         }
@@ -365,7 +386,12 @@ impl DevConsoleHost for TflApp {
             };
             if let Some(res) = common.try_apply(name, value) {
                 let note = res?;
-                if name == "render.resolution_scale" {
+                if name == "camera.modern_mouse" {
+                    let modern = self.controls.options.modern_mouse_controls;
+                    if let Some(live) = self.game.as_mut().and_then(|g| g.live.as_mut()) {
+                        live.selection.machine.modern_mouse_controls = modern;
+                    }
+                } else if name == "render.resolution_scale" {
                     let scale = self.view.resolution_scale;
                     if let Some(look) = self.tfl_look_mut() {
                         look.view.resolution_scale = scale;
@@ -520,6 +546,15 @@ impl DevConsoleHost for TflApp {
                     .ok_or_else(|| "expected number".to_owned())?;
                 if let Some(sun) = self.ensure_tfl_sun_mut() {
                     sun.shadow_strength = v;
+                }
+                return Ok(None);
+            }
+            "lighting.sun_softness" => {
+                let v = value
+                    .as_float()
+                    .ok_or_else(|| "expected number".to_owned())?;
+                if let Some(sun) = self.ensure_tfl_sun_mut() {
+                    sun.softness = v;
                 }
                 return Ok(None);
             }

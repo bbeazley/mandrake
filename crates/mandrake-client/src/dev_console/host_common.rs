@@ -11,6 +11,9 @@ use crate::dev_console::{
     CvarRegistry, CvarValue, DevConsole, DevConsoleAction, DevConsoleKeyEvent,
     f8_bound_to_show_key_bindings,
 };
+use crate::lighting::{
+    DEFAULT_SUN_AZIMUTH, DEFAULT_SUN_COLOR, DEFAULT_SUN_ELEVATION, DirectionalSun,
+};
 use crate::ui_scale::{Sampling, UiFilter};
 
 pub(crate) fn sampling_to_cvar(s: Sampling) -> &'static str {
@@ -202,6 +205,63 @@ pub(crate) fn sync_camera_cvars(r: &mut CvarRegistry, options: &ControlOptions) 
             crate::dev_console::cvar::MOUSE_WHEEL_CHOICES,
         ),
     );
+    r.sync_initial(
+        "camera.modern_mouse",
+        CvarValue::Bool(options.modern_mouse_controls),
+    );
+}
+
+pub(crate) fn sync_sun_cvars_initial(r: &mut CvarRegistry, active_sun: Option<DirectionalSun>) {
+    let sun = active_sun.unwrap_or(DirectionalSun {
+        elevation: DEFAULT_SUN_ELEVATION,
+        azimuth: DEFAULT_SUN_AZIMUTH,
+        color: DEFAULT_SUN_COLOR,
+        intensity: 0.0,
+        shadow_strength: 0.0,
+        softness: mandrake_render::DEFAULT_SUN_SOFTNESS,
+    });
+    r.sync_initial("render.sun_shadows", CvarValue::Bool(active_sun.is_some()));
+    r.sync_initial("lighting.sun_azimuth", CvarValue::Float(sun.azimuth));
+    r.sync_initial("lighting.sun_elevation", CvarValue::Float(sun.elevation));
+    r.sync_initial("lighting.sun_intensity", CvarValue::Float(sun.intensity));
+    r.sync_initial(
+        "lighting.sun_shadow_strength",
+        CvarValue::Float(sun.shadow_strength),
+    );
+    r.sync_initial("lighting.sun_softness", CvarValue::Float(sun.softness));
+}
+
+pub(crate) fn sync_sun_cvars_live(
+    r: &mut CvarRegistry,
+    active_sun: Option<DirectionalSun>,
+    clear_when_disabled: bool,
+) {
+    r.sync_live("render.sun_shadows", CvarValue::Bool(active_sun.is_some()));
+    if let Some(sun) = active_sun {
+        r.sync_live("lighting.sun_azimuth", CvarValue::Float(sun.azimuth));
+        r.sync_live("lighting.sun_elevation", CvarValue::Float(sun.elevation));
+        r.sync_live("lighting.sun_intensity", CvarValue::Float(sun.intensity));
+        r.sync_live(
+            "lighting.sun_shadow_strength",
+            CvarValue::Float(sun.shadow_strength),
+        );
+        r.sync_live("lighting.sun_softness", CvarValue::Float(sun.softness));
+    } else if clear_when_disabled {
+        r.sync_live(
+            "lighting.sun_azimuth",
+            CvarValue::Float(DEFAULT_SUN_AZIMUTH),
+        );
+        r.sync_live(
+            "lighting.sun_elevation",
+            CvarValue::Float(DEFAULT_SUN_ELEVATION),
+        );
+        r.sync_live("lighting.sun_intensity", CvarValue::Float(0.0));
+        r.sync_live("lighting.sun_shadow_strength", CvarValue::Float(0.0));
+        r.sync_live(
+            "lighting.sun_softness",
+            CvarValue::Float(mandrake_render::DEFAULT_SUN_SOFTNESS),
+        );
+    }
 }
 
 pub(crate) fn apply_ao_cvar(
@@ -354,6 +414,13 @@ impl CommonConsoleContext<'_> {
                     None
                 })),
                 None => Some(Err("expected string".to_owned())),
+            },
+            "camera.modern_mouse" => match value.as_bool() {
+                Some(on) => {
+                    self.control_options.modern_mouse_controls = on;
+                    Some(Ok(None))
+                }
+                None => Some(Err("expected bool".to_owned())),
             },
             _ => None,
         }

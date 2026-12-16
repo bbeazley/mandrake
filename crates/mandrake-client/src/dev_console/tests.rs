@@ -584,6 +584,8 @@ fn preset_dump_and_save_toml_patch_roundtrip() {
     assert!(snippet.contains("[lighting.map.cr01]"));
     assert!(snippet.contains("sun_elevation = 30.00"));
     assert!(snippet.contains("sun_azimuth = -120.00"));
+    assert!(snippet.contains("sun_shadow_strength = 0.500"));
+    assert!(snippet.contains("sun_softness = 1.000"));
     assert!(snippet.contains("[fog.map.cr01]"));
     assert!(snippet.contains("[water.map.cr01]"));
 
@@ -1313,4 +1315,249 @@ fn preset_dump_quotes_special_mesh_id_validates_in_per_map_and_handles_m3_and_me
         "{}",
         menu_msg.text
     );
+}
+
+#[test]
+fn sun_softness_cvar_bounds_completion_and_preset_dump_formatting() {
+    let mut console = DevConsole::new();
+    let mut host = MockHost::default();
+
+    assert_eq!(
+        console.registry.value("lighting.sun_softness"),
+        Some(&CvarValue::Float(mandrake_render::DEFAULT_SUN_SOFTNESS))
+    );
+    assert!(
+        console
+            .registry
+            .get("lighting.sun_softness")
+            .unwrap()
+            .meta
+            .toml_key
+            .is_none()
+    );
+
+    console.open();
+    console.set_input_for_test("lighting.sun_so");
+    complete_input(&mut console);
+    assert_eq!(console.input_text(), "lighting.sun_softness ");
+
+    console.execute("lighting.sun_softness 0.0", &mut host);
+    assert_eq!(
+        console.registry.value("lighting.sun_softness"),
+        Some(&CvarValue::Float(0.0))
+    );
+    assert_eq!(
+        host.applied.last(),
+        Some(&("lighting.sun_softness".to_owned(), CvarValue::Float(0.0)))
+    );
+
+    console.execute("lighting.sun_softness 1.75", &mut host);
+    assert_eq!(
+        console.registry.value("lighting.sun_softness"),
+        Some(&CvarValue::Float(1.75))
+    );
+
+    console.execute("lighting.sun_softness 3.0", &mut host);
+    assert_eq!(
+        console.registry.value("lighting.sun_softness"),
+        Some(&CvarValue::Float(3.0))
+    );
+
+    console.execute("lighting.sun_softness -0.1", &mut host);
+    assert_eq!(
+        console.entries().back().unwrap().severity,
+        ConsoleSeverity::Error
+    );
+    assert_eq!(
+        console.registry.value("lighting.sun_softness"),
+        Some(&CvarValue::Float(3.0))
+    );
+
+    console.execute("lighting.sun_softness 3.1", &mut host);
+    assert_eq!(
+        console.entries().back().unwrap().severity,
+        ConsoleSeverity::Error
+    );
+    assert_eq!(
+        console.registry.value("lighting.sun_softness"),
+        Some(&CvarValue::Float(3.0))
+    );
+
+    let (patched, keys) = console
+        .registry
+        .patch_toml_text("[display]\nsampling = \"sharp\"\n")
+        .unwrap();
+    assert!(keys.is_empty());
+    assert_eq!(patched, "[display]\nsampling = \"sharp\"\n");
+
+    let mut data = host.preset_dump_data();
+    data.game = Game::Tfl;
+    data.mesh_id = "03di".to_owned();
+    data.lighting
+        .as_mut()
+        .unwrap()
+        .sun
+        .as_mut()
+        .unwrap()
+        .softness = 1.75;
+    let snippet = commands::format_preset_dump(&data);
+    assert!(snippet.contains("[lighting.tfl.map.03di]\n"), "{snippet}");
+    assert!(
+        snippet.contains("sun_shadow_strength = 0.500\nsun_softness = 1.750\n"),
+        "{snippet}"
+    );
+    mandrake_conf::validate_per_map_toml(&snippet)
+        .expect("preset.dump sun_softness must validate in per-map TOML");
+
+    let custom_sun = crate::lighting::DirectionalSun {
+        elevation: 18.0,
+        azimuth: -90.0,
+        color: [1.0, 0.9, 0.7],
+        intensity: 0.8,
+        shadow_strength: 0.65,
+        softness: 2.25,
+    };
+    host_common::sync_sun_cvars_initial(&mut console.registry, Some(custom_sun));
+    assert_eq!(
+        console.registry.value("render.sun_shadows"),
+        Some(&CvarValue::Bool(true))
+    );
+    assert_eq!(
+        console.registry.value("lighting.sun_softness"),
+        Some(&CvarValue::Float(2.25))
+    );
+    assert!(
+        !console
+            .registry
+            .get("lighting.sun_softness")
+            .unwrap()
+            .modified
+    );
+
+    let mut reloaded_sun = custom_sun;
+    reloaded_sun.softness = 0.45;
+    host_common::sync_sun_cvars_live(&mut console.registry, Some(reloaded_sun), true);
+    assert_eq!(
+        console.registry.value("lighting.sun_softness"),
+        Some(&CvarValue::Float(0.45))
+    );
+    host_common::sync_sun_cvars_live(&mut console.registry, None, true);
+    assert_eq!(
+        console.registry.value("render.sun_shadows"),
+        Some(&CvarValue::Bool(false))
+    );
+    assert_eq!(
+        console.registry.value("lighting.sun_softness"),
+        Some(&CvarValue::Float(mandrake_render::DEFAULT_SUN_SOFTNESS))
+    );
+}
+
+#[test]
+fn modern_mouse_cvar_live_apply_sync_and_myth2_tfl_toml_persistence() {
+    use super::host_common::{CommonConsoleContext, sync_camera_cvars};
+    use crate::controls::ControlOptions;
+
+    let mut console = DevConsole::new();
+    let mut host = MockHost::default();
+
+    assert_eq!(
+        console.registry.value("camera.modern_mouse"),
+        Some(&CvarValue::Bool(false))
+    );
+
+    let mut initial_opts = ControlOptions {
+        modern_mouse_controls: true,
+        ..ControlOptions::default()
+    };
+    sync_camera_cvars(&mut console.registry, &initial_opts);
+    assert_eq!(
+        console.registry.value("camera.modern_mouse"),
+        Some(&CvarValue::Bool(true))
+    );
+    assert!(
+        !console
+            .registry
+            .get("camera.modern_mouse")
+            .unwrap()
+            .modified
+    );
+
+    let mut fps_cap_override = None;
+    let mut resolution_scale = 1.0_f32;
+    let mut ao_config = mandrake_render::GtaoConfig::default();
+    {
+        let mut ctx = CommonConsoleContext {
+            fps_cap_override: &mut fps_cap_override,
+            resolution_scale: &mut resolution_scale,
+            ao_config: &mut ao_config,
+            audio_link: None,
+            control_options: &mut initial_opts,
+        };
+        assert_eq!(
+            ctx.try_apply("camera.modern_mouse", &CvarValue::Bool(false)),
+            Some(Ok(None))
+        );
+    }
+    assert!(!initial_opts.modern_mouse_controls);
+
+    sync_camera_cvars(&mut console.registry, &ControlOptions::default());
+    console.open();
+    console.set_input_for_test("camera.mo");
+    complete_input(&mut console);
+    let completions = &console.entries().back().unwrap().text;
+    assert!(completions.contains("camera.modern_mouse"));
+    assert!(completions.contains("camera.mouse_wheel"));
+
+    console.set_input_for_test("camera.mod");
+    complete_input(&mut console);
+    assert_eq!(console.input_text(), "camera.modern_mouse ");
+
+    console.execute("toggle camera.modern_mouse", &mut host);
+    assert_eq!(
+        console.registry.value("camera.modern_mouse"),
+        Some(&CvarValue::Bool(true))
+    );
+    assert_eq!(
+        host.applied.last(),
+        Some(&("camera.modern_mouse".to_owned(), CvarValue::Bool(true)))
+    );
+
+    let base_toml = "[controls.options]\nmodern_mouse_controls = false\n\n[tfl.controls.options]\nmodern_mouse_controls = false\n";
+    let (myth2_patched, myth2_keys) = console.registry.patch_toml_text(base_toml).unwrap();
+    assert_eq!(
+        myth2_keys,
+        vec!["[controls.options].modern_mouse_controls = true".to_owned()]
+    );
+    assert!(
+        myth2_patched.contains("[controls.options]\nmodern_mouse_controls = true\n"),
+        "{myth2_patched}"
+    );
+    assert!(
+        myth2_patched.contains("[tfl.controls.options]\nmodern_mouse_controls = false\n"),
+        "{myth2_patched}"
+    );
+
+    console
+        .registry
+        .set_controls_options_table(&["tfl", "controls", "options"]);
+    let (tfl_patched, tfl_keys) = console.registry.patch_toml_text(base_toml).unwrap();
+    assert_eq!(
+        tfl_keys,
+        vec!["[tfl.controls.options].modern_mouse_controls = true".to_owned()]
+    );
+    assert!(
+        tfl_patched.contains("[controls.options]\nmodern_mouse_controls = false\n"),
+        "{tfl_patched}"
+    );
+    assert!(
+        tfl_patched.contains("[tfl.controls.options]\nmodern_mouse_controls = true\n"),
+        "{tfl_patched}"
+    );
+
+    let shipped = include_str!("../../mandrake.default.toml");
+    let tfl_section = shipped
+        .split("[tfl.controls.options]")
+        .nth(1)
+        .expect("tfl.controls.options table in mandrake.default.toml");
+    assert!(tfl_section.contains("\nconfine_cursor = true"));
 }

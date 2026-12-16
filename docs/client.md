@@ -164,7 +164,7 @@ Then `render_frame` draws the world (see [rendering.md](rendering.md#the-clients
   - a drag becomes a band selection;
   - a right drag is a facing gesture.
 
-  Setting `modern_mouse_controls = true` under `[controls.options]` (or `[tfl.controls.options]`, also available in the launcher's Controls tab) switches to modern RTS mouse controls across Myth II, TFL, and Myth III: left click/drag selects and band-selects units (double left-click floods same-type units; left click also confirms explicit Attack Ground / Special Ability targeting), while right click moves/attacks/picks up (double right-click focus-fires) and right drag sets facing. In Myth III, right-dragging with no commandable units selected still orbits the camera.
+  Setting `modern_mouse_controls = true` under `[controls.options]` (or `[tfl.controls.options]`, also available in the launcher's Controls tab and live via `camera.modern_mouse` in the settings console) switches to modern RTS mouse controls across Myth II, TFL, and Myth III: left click/drag selects and band-selects units (double left-click floods same-type units; left click also confirms explicit Attack Ground / Special Ability targeting), while right click moves/attacks/picks up (double right-click focus-fires) and right drag sets facing. In Myth III, right-dragging with no commandable units selected still orbits the camera.
 
   `picking.rs` and `mandrake_render::mesh_pick::pick_ground` find the unit or ground under the cursor.
   `attack_click.rs`, `move_marker.rs` and `selection_rules.rs` handle attack clicks, the move
@@ -211,6 +211,14 @@ is strictly client-side and never mutates simulation state, RNG, or stamped comm
   The console also attaches to the front-end menu scene (`Menu` / `Myth2Scene`).
   Live streaming controls (`stream.enabled`, `stream.budget_mb`) toggle async streaming and adjust
   the per-frame GPU upload budget at runtime across Myth II, TFL, and Myth III.
+- **Built-in cvars:** `display.*` (`night_brightness`, `ui_zoom`, `fps_cap`, `frame_budget`),
+  `render.*` (`sampling`, `sprites`, `lighting`, `sun_shadows`, `fog`, `water`, `fire`, `ao`,
+  `ao_radius`, `ao_strength`, `resolution_scale`), `lighting.*` (`sun_azimuth`, `sun_elevation`,
+  `sun_intensity`, `sun_shadow_strength`, `sun_softness` for contact-hardening PCSS sun shadow
+  penumbra softness in `0.0..=3.0`, also emitted by `preset.dump`), `fog.*` (`density`, `height`),
+  `audio.*` (`volume`, `sound_3d`, `hrtf`, `reverb`), `camera.*` (`edge_scroll`, `confine_cursor`,
+  `mouse_wheel`, `modern_mouse` persisted to `[controls.options]` / `[tfl.controls.options]`
+  `modern_mouse_controls`), and `stream.*` (`enabled`, `budget_mb`).
 - **Startup flag:** `--console-open` opens the console on launch (and draws it in headless
   screenshots).
 
