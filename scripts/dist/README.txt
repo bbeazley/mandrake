@@ -31,9 +31,10 @@ Quick Start
    check for and install new Mandrake releases automatically via the Update
    button or startup notification.
 
-   To open the Myth III map and tag editor (Mandrake Ballistic), launch
-   mandrake-ballistic.exe (Windows), Mandrake Ballistic.app (macOS), or
-   ./mandrake-ballistic (Linux).
+   To open Mandrake Ballistic — the Myth II 3D viewport, live Preset Studio &
+   tag editor and Myth III 3D map & tag editor — click Ballistic Studio in
+   mandrake-launcher, or launch mandrake-ballistic.exe (Windows),
+   Mandrake Ballistic.app (macOS), or ./mandrake-ballistic (Linux).
 
 First-Launch Warnings (Unsigned Builds)
 ---------------------------------------
@@ -54,6 +55,8 @@ Mandrake is fully portable:
   executables (or beside Mandrake.app on macOS).
 - On first run, Modern-Retro defaults are used (smooth visuals, Lanczos-2 UI,
   TFL smoothing).
+- Press ~ (Shift+Backquote) in-game to open the floating settings console for
+  live visual, audio, control, and preset tuning (and to save changes).
 - Caches (such as TFL sprite interpolation) are stored in cache/ beside
   mandrake.
 - To launch mandrake directly with the classic 1.8.5 / TFL 1.5 look:
@@ -69,9 +72,10 @@ folder, or launch mandrake directly with:
 (On macOS, direct CLI flags go to Mandrake.app/Contents/MacOS/mandrake.)
 On first TFL launch, Mandrake downloads the MIT-licensed RIFE v4.6 weights
 once and builds the sprite interpolation cache automatically.
-To edit Myth III maps and tags or package plugins, launch mandrake-ballistic
-(mandrake-ballistic.exe on Windows, Mandrake Ballistic.app on macOS, or
-./mandrake-ballistic on Linux).
+To author Myth II visual presets and tags or edit Myth III 3D maps, tags, and
+plugins, open Mandrake Ballistic from mandrake-launcher or run
+mandrake-ballistic directly (mandrake-ballistic.exe on Windows,
+Mandrake Ballistic.app on macOS, or ./mandrake-ballistic on Linux).
 
 Steam Deck (Gaming Mode)
 ------------------------
