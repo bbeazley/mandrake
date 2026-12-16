@@ -13,16 +13,16 @@ fn under_water(in: WaterVertexOutput) -> bool {
 
 const WATER_EPSILON: f32 = 0.0078125;
 
-fn bed_color(
-    in: WaterVertexOutput,
-    footprint: f32,
-    terrain_normal: vec3<f32>,
-    uv_dx: vec2<f32>,
-    uv_dy: vec2<f32>,
-    affine_uv: vec2<f32>,
-    affine_dx: vec2<f32>,
-    affine_dy: vec2<f32>,
-) -> vec3<f32> {
+struct BedGeometry {
+    shore: f32,
+    depth: f32,
+    mu: f32,
+    path: f32,
+    surface_point: vec3<f32>,
+    shift: vec2<f32>,
+};
+
+fn bed_geometry(in: WaterVertexOutput, footprint: f32) -> BedGeometry {
     let drawn_depth = in.level.x - min_depth() - in.world_pos.y;
     var shore = drawn_depth;
     if (drawn_depth < SHORE_BAND) {
@@ -39,36 +39,36 @@ fn bed_color(
     let path = depth / mu;
     let surface_point = in.world_pos - ray * path;
     let shift = refraction_shift(in, ray, surface_point, depth, footprint);
-    let texel = landscape_color_grad(
-        in.clip_position,
-        in.uv + shift,
-        uv_dx,
-        uv_dy,
-        affine_uv + shift,
-        affine_dx,
-        affine_dy,
-    );
-    let blurred = blurred_bed(in.uv + shift, path * water.reflection_extra.y * water.grid.z);
+    return BedGeometry(shore, depth, mu, path, surface_point, shift);
+}
+
+fn bed_shade(
+    in: WaterVertexOutput,
+    g: BedGeometry,
+    terrain_normal: vec3<f32>,
+    texel: vec3<f32>,
+) -> vec3<f32> {
+    let blurred = blurred_bed(in.uv + g.shift, g.path * water.reflection_extra.y * water.grid.z);
     let bed = mix(texel, blurred.rgb, blurred.a);
     var wet = 1.0;
-    if (shore < 0.01 || in.level.y <= 0.999) {
-        wet = shore_wetness(in, select(-1.0, shore, in.level.y > 0.999));
+    if (g.shore < 0.01 || in.level.y <= 0.999) {
+        wet = shore_wetness(in, select(-1.0, g.shore, in.level.y > 0.999));
     }
     let wet_bed_linear = srgb_to_linear(bed) * (1.0 - water.wet.y * wet);
     var color: vec3<f32>;
     if (water.extinction.w > 0.5) {
-        color = physical_bed_linear(wet_bed_linear, surface_point, path, mu);
+        color = physical_bed_linear(wet_bed_linear, g.surface_point, g.path, g.mu);
     } else {
-        color = tuned_bed(scene_encode_srgb(wet_bed_linear), surface_point, path, depth);
+        color = tuned_bed(scene_encode_srgb(wet_bed_linear), g.surface_point, g.path, g.depth);
     }
     let lighting = eval_terrain_lighting(in.world_pos, terrain_normal);
     let under = apply_terrain_lighting_and_fog(
         color,
         in.clip_position,
-        surface_point,
+        g.surface_point,
         lighting,
     ).rgb;
-    let water_share = smoothstep(0.0, 0.01, depth);
+    let water_share = smoothstep(0.0, 0.01, g.depth);
     if (water_share >= 1.0) {
         return under;
     }
@@ -79,6 +79,81 @@ fn bed_color(
         wet,
     );
     return mix(flats, under, water_share);
+}
+
+fn bed_color(
+    in: WaterVertexOutput,
+    footprint: f32,
+    terrain_normal: vec3<f32>,
+    uv_dx: vec2<f32>,
+    uv_dy: vec2<f32>,
+    affine_uv: vec2<f32>,
+    affine_dx: vec2<f32>,
+    affine_dy: vec2<f32>,
+) -> vec3<f32> {
+    let g = bed_geometry(in, footprint);
+    let texel = landscape_color_grad(
+        in.clip_position,
+        in.uv + g.shift,
+        uv_dx,
+        uv_dy,
+        affine_uv + g.shift,
+        affine_dx,
+        affine_dy,
+    );
+    return bed_shade(in, g, terrain_normal, texel);
+}
+
+fn detail_as_water_vertex(in: WaterDetailVertexOutput) -> WaterVertexOutput {
+    var out: WaterVertexOutput;
+    out.clip_position = in.clip_position;
+    out.uv = in.uv;
+    out.affine = in.affine;
+    out.world_pos = in.world_pos;
+    out.level = in.level;
+    return out;
+}
+
+fn water_detail_factor(
+    coord0: vec2<f32>,
+    coord1: vec2<f32>,
+    coord2: vec2<f32>,
+    c0_dx: vec2<f32>,
+    c0_dy: vec2<f32>,
+    c1_dx: vec2<f32>,
+    c1_dy: vec2<f32>,
+    c2_dx: vec2<f32>,
+    c2_dy: vec2<f32>,
+    layers: u32,
+    weights: vec3<f32>,
+    uv_dx: vec2<f32>,
+    uv_dy: vec2<f32>,
+    shift: vec2<f32>,
+) -> vec3<f32> {
+    var screen_shift = vec2<f32>(0.0);
+    if (any(shift != vec2<f32>(0.0))) {
+        let det = uv_dx.x * uv_dy.y - uv_dy.x * uv_dx.y;
+        if (abs(det) > 1.0e-10) {
+            screen_shift = vec2<f32>(
+                (shift.x * uv_dy.y - uv_dy.x * shift.y) / det,
+                (uv_dx.x * shift.y - shift.x * uv_dx.y) / det,
+            );
+        }
+    }
+    var factor = vec3<f32>(1.0);
+    if (weights.x > 0.0) {
+        let c0 = coord0 + c0_dx * screen_shift.x + c0_dy * screen_shift.y;
+        factor += detail_term(c0, c0_dx, c0_dy, layers & 0xffu) * weights.x;
+    }
+    if (weights.y > 0.0) {
+        let c1 = coord1 + c1_dx * screen_shift.x + c1_dy * screen_shift.y;
+        factor += detail_term(c1, c1_dx, c1_dy, (layers >> 8u) & 0xffu) * weights.y;
+    }
+    if (weights.z > 0.0) {
+        let c2 = coord2 + c2_dx * screen_shift.x + c2_dy * screen_shift.y;
+        factor += detail_term(c2, c2_dx, c2_dy, (layers >> 16u) & 0xffu) * weights.z;
+    }
+    return factor;
 }
 
 fn shore_wetness(in: WaterVertexOutput, depth: f32) -> f32 {
@@ -222,6 +297,53 @@ fn fs_bed_media(in: WaterVertexOutput) -> @location(0) vec4<f32> {
 }
 
 @fragment
+fn fs_bed_media_detail(in: WaterDetailVertexOutput) -> @location(0) vec4<f32> {
+    let base = detail_as_water_vertex(in);
+    let normal = terrain_surface_normal(dpdx(in.world_pos), dpdy(in.world_pos));
+    let uv_dx = dpdx(in.uv);
+    let uv_dy = dpdy(in.uv);
+    let affine_uv = in.affine.xy / in.affine.z;
+    let affine_dx = dpdx(affine_uv);
+    let affine_dy = dpdy(affine_uv);
+    let c0_dx = dpdx(in.coord0);
+    let c0_dy = dpdy(in.coord0);
+    let c1_dx = dpdx(in.coord1);
+    let c1_dy = dpdy(in.coord1);
+    let c2_dx = dpdx(in.coord2);
+    let c2_dy = dpdy(in.coord2);
+    if (under_water(base)) {
+        return vec4<f32>(0.0);
+    }
+    let texel = landscape_color_grad(
+        in.clip_position,
+        in.uv,
+        uv_dx,
+        uv_dy,
+        affine_uv,
+        affine_dx,
+        affine_dy,
+    );
+    let factor = water_detail_factor(
+        in.coord0,
+        in.coord1,
+        in.coord2,
+        c0_dx,
+        c0_dy,
+        c1_dx,
+        c1_dy,
+        c2_dx,
+        c2_dy,
+        in.layers,
+        in.weights,
+        uv_dx,
+        uv_dy,
+        vec2<f32>(0.0),
+    );
+    let c = lit_and_fogged_with_normal(texel * factor, in.clip_position, in.world_pos, normal).rgb;
+    return scene_out(vec4<f32>(c, 1.0));
+}
+
+@fragment
 fn fs_bed_dry(in: WaterVertexOutput) -> @location(0) vec4<f32> {
     if (!under_water(in)) {
         discard;
@@ -261,6 +383,57 @@ fn fs_bed_under(in: WaterVertexOutput) -> @location(0) vec4<f32> {
         affine_dy,
     );
     return vec4<f32>(water_dithered(over_submerged(in, c), in.clip_position.xy), 1.0);
+}
+
+@fragment
+fn fs_bed_under_detail(in: WaterDetailVertexOutput) -> @location(0) vec4<f32> {
+    let base = detail_as_water_vertex(in);
+    let world_dx = dpdx(in.world_pos);
+    let world_dy = dpdy(in.world_pos);
+    let uv_dx = dpdx(in.uv);
+    let uv_dy = dpdy(in.uv);
+    let affine_uv = in.affine.xy / in.affine.z;
+    let affine_dx = dpdx(affine_uv);
+    let affine_dy = dpdy(affine_uv);
+    let c0_dx = dpdx(in.coord0);
+    let c0_dy = dpdy(in.coord0);
+    let c1_dx = dpdx(in.coord1);
+    let c1_dy = dpdy(in.coord1);
+    let c2_dx = dpdx(in.coord2);
+    let c2_dy = dpdy(in.coord2);
+    if (!under_water(base)) {
+        discard;
+    }
+    let footprint = max(length(world_dx), length(world_dy));
+    let terrain_normal = terrain_surface_normal(world_dx, world_dy);
+    let g = bed_geometry(base, footprint);
+    let texel = landscape_color_grad(
+        in.clip_position,
+        in.uv + g.shift,
+        uv_dx,
+        uv_dy,
+        affine_uv + g.shift,
+        affine_dx,
+        affine_dy,
+    );
+    let factor = water_detail_factor(
+        in.coord0,
+        in.coord1,
+        in.coord2,
+        c0_dx,
+        c0_dy,
+        c1_dx,
+        c1_dy,
+        c2_dx,
+        c2_dy,
+        in.layers,
+        in.weights,
+        uv_dx,
+        uv_dy,
+        g.shift,
+    );
+    let c = bed_shade(base, g, terrain_normal, texel * factor);
+    return vec4<f32>(water_dithered(over_submerged(base, c), in.clip_position.xy), 1.0);
 }
 
 override WATER_DITHER_LEVELS: f32 = 255.0;

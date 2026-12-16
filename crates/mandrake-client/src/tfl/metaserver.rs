@@ -1,22 +1,132 @@
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
+use mandrake_common::FourCC;
 use mandrake_net::metaserver::wire::{
     DEFAULT_LOGIN_PORT, GamePlayerTeamEntry, GamePlayerTeams, GameScorePacket, GameScorePlayer,
     NO_METASERVER_ID, TeamResult,
 };
 use mandrake_net::player_data::TFL_PLAYER_VERSION;
 use mandrake_rec::tfl::{TflFilmPlayer, TflNewGame};
-use mandrake_session::metaserver::{DEFAULT_METASERVER_HOST, MetaserverConfig, MetaserverSettings};
-use mandrake_tag::TagArchive;
+use mandrake_session::metaserver::{
+    DEFAULT_METASERVER_HOST, MetaserverConfig, MetaserverPlugin, MetaserverSettings,
+};
+use mandrake_tag::header::SBMonoHeader;
+use mandrake_tag::tag_files::{metaserver_plugins, plugin_name};
+use mandrake_tag::tagset::TYPE_COMPONENT;
+use mandrake_tag::{TagArchive, TagLookup};
 use mandrake_tfl_sim::TflSim;
 use mandrake_tfl_sim::statistics::Statistics;
 
-use crate::metaserver::{INMS, extract_inms_room_names};
+use crate::metaserver::{INMS, extract_inms_room_names, parse_inms_host, resolve_startup_plugin};
+
+const INRG: FourCC = FourCC(*b"inrg");
 
 pub fn read_tfl_inms_strings(archive: &TagArchive) -> Vec<Vec<u8>> {
     mandrake_session::tfl::tfl_tag(archive, b"stli", INMS)
         .map(|(_, data)| crate::unit_info::string_list(&data))
         .unwrap_or_default()
+}
+
+fn find_tfl_metaserver_plugin_path(game_dir: &Path, name: &str) -> Option<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let vfs = mandrake_common::game_vfs();
+    let plugins_dir = game_dir.join("plugins");
+    let mut entries: Vec<PathBuf> = vfs
+        .list_dir(&plugins_dir.to_string_lossy())
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| vfs.is_file(&p.to_string_lossy()))
+        .collect();
+    entries.sort();
+    let is_component = |path: &Path| -> bool {
+        let Ok(mut file) = vfs.open_reader(&path.to_string_lossy()) else {
+            return false;
+        };
+        let Ok(h) = SBMonoHeader::read(&mut file) else {
+            return false;
+        };
+        (h.signature == SBMonoHeader::SIG_DNG2 || h.signature == SBMonoHeader::SIG_MTH2)
+            && h.r#type == TYPE_COMPONENT
+            && u32::from_be_bytes(h.checksum) != u32::MAX
+    };
+    if let Some(exact) = entries
+        .iter()
+        .find(|p| plugin_name(p).as_deref() == Some(trimmed) && is_component(p))
+    {
+        return Some(exact.clone());
+    }
+    entries.into_iter().find(|p| {
+        plugin_name(p).is_some_and(|n| n.eq_ignore_ascii_case(trimmed)) && is_component(p)
+    })
+}
+
+fn read_tfl_plugin_inms_strings(game_dir: &Path, metaserver_plugin: &str) -> Vec<Vec<u8>> {
+    let Some(path) = find_tfl_metaserver_plugin_path(game_dir, metaserver_plugin) else {
+        return Vec::new();
+    };
+    let lookup = TagLookup::open_paths(&[path]);
+    lookup
+        .get(FourCC(*b"stli"), INMS)
+        .map(|raw| crate::unit_info::string_list(&raw))
+        .unwrap_or_default()
+}
+
+pub fn discover_tfl_installed_plugins(game_dir: &Path) -> Vec<MetaserverPlugin> {
+    metaserver_plugins(game_dir)
+        .into_iter()
+        .map(|name| {
+            let lines = read_tfl_plugin_inms_strings(game_dir, &name);
+            let (host, port) =
+                parse_inms_host(&lines).unwrap_or_else(|| (String::new(), DEFAULT_LOGIN_PORT));
+            MetaserverPlugin { name, host, port }
+        })
+        .collect()
+}
+
+pub fn read_tfl_metaserver_room_art(
+    game_dir: &Path,
+    metaserver_plugin: Option<&str>,
+) -> Option<Vec<u8>> {
+    let name = metaserver_plugin.map(str::trim).filter(|s| !s.is_empty())?;
+    let path = find_tfl_metaserver_plugin_path(game_dir, name)?;
+    let lookup = TagLookup::open_paths(&[path]);
+    lookup.get(FourCC(*b".256"), INRG)
+}
+
+pub fn discover_tfl_metaserver_config_in_dir(
+    game_dir: &Path,
+    archive: &TagArchive,
+    mut settings: MetaserverSettings,
+    cli_plugin: Option<&str>,
+    cli_host_override: Option<&str>,
+) -> MetaserverConfig {
+    if let Some(cli_host) = cli_host_override.map(str::trim).filter(|s| !s.is_empty()) {
+        settings.host_override = Some(cli_host.to_owned());
+    }
+    let installed_plugins = discover_tfl_installed_plugins(game_dir);
+    let active_plugin = resolve_startup_plugin(game_dir, cli_plugin, &settings);
+    let plugin_room_names = active_plugin
+        .as_deref()
+        .map(|name| extract_inms_room_names(&read_tfl_plugin_inms_strings(game_dir, name)))
+        .unwrap_or_default();
+    let room_names = if !plugin_room_names.is_empty() {
+        plugin_room_names
+    } else {
+        extract_inms_room_names(&read_tfl_inms_strings(archive))
+    };
+    let (default_host, default_port) = (DEFAULT_METASERVER_HOST.to_owned(), DEFAULT_LOGIN_PORT);
+    MetaserverConfig {
+        settings,
+        installed_plugins,
+        active_plugin,
+        default_host,
+        default_port,
+        room_names,
+    }
 }
 
 pub fn discover_tfl_metaserver_config(

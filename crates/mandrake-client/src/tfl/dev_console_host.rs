@@ -196,6 +196,7 @@ impl TflApp {
                 color: DEFAULT_SUN_COLOR,
                 intensity: 0.6,
                 shadow_strength: 0.5,
+                softness: mandrake_render::DEFAULT_SUN_SOFTNESS,
             }));
         }
         lighting.sun.as_mut()

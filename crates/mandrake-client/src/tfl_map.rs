@@ -53,6 +53,7 @@ pub(crate) fn with_game_colours(mut header: TflFilmHeader) -> TflFilmHeader {
     header
 }
 
+#[allow(dead_code)]
 pub(crate) fn load_tfl_map(
     game_dir: &Path,
     film: Option<&Path>,

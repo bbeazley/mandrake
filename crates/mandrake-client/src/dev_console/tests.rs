@@ -81,6 +81,7 @@ impl DevConsoleHost for MockHost {
                     color: [1.0, 0.85, 0.65],
                     intensity: 0.75,
                     shadow_strength: 0.5,
+                    softness: mandrake_render::DEFAULT_SUN_SOFTNESS,
                 }),
             }),
             fog: Some(crate::fog_config::FogSettings {

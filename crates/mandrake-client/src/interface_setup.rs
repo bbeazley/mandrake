@@ -90,6 +90,7 @@ pub(crate) fn load_hud_with_metaserver_and_title(
             .and_then(mandrake_tag::mesh_links::MeshLinks::from_header)
             .is_some_and(|l| l.alternate.is_some()),
     );
+    hud.set_status_bar_shown(interface.status_bar_visible);
     hud.set_control_bar_shown(interface.control_bar);
     hud.set_control_bar_fixed(interface.film);
     if let (world, Some(seed)) = (&sim.engine, map_load_seed) {

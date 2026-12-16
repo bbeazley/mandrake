@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.99.1-slim-trixie AS build
-ARG WASM_BINDGEN=0.2.129
+FROM rust:1.100.1-slim-trixie AS build
+ARG WASM_BINDGEN=0.2.130
 RUN apt-get update \
  && apt-get install -y --no-install-recommends binaryen brotli \
  && rm -rf /var/lib/apt/lists/* \

@@ -165,8 +165,8 @@ pub fn build_test_command(spec: &TestLaunchSpec) -> LaunchCommand {
         args.push(OsString::from("--plugin"));
         args.push(OsString::from(plugin));
     }
-    if spec.include_local {
-        args.push(OsString::from("--m3-local"));
+    if !spec.include_local {
+        args.push(OsString::from("--no-local"));
     }
     if let Some(mesh_id) = spec.mesh_id {
         args.push(OsString::from("--mesh"));
@@ -234,4 +234,39 @@ pub fn prepare_plugin_for_launch(
         plugin_name: Some(PREVIEW_PLUGIN_FILENAME.to_owned()),
         temp_file: Some(temp_path),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_test_command_emits_no_local_only_when_disabled() {
+        let base = TestLaunchSpec {
+            binary: PathBuf::from("/usr/bin/mandrake"),
+            game_dir: PathBuf::from("/games/myth3"),
+            plugin_name: Some("MyPlugin.tag".to_owned()),
+            mesh_id: Some(FourCC::new(*b"m001")),
+            include_local: true,
+        };
+        let with_local = build_test_command(&base);
+        let args_with: Vec<String> = with_local
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args_with.iter().any(|a| a == "--no-local"));
+        assert!(!args_with.iter().any(|a| a == "--m3-local"));
+
+        let without_local = build_test_command(&TestLaunchSpec {
+            include_local: false,
+            ..base
+        });
+        let args_without: Vec<String> = without_local
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_without.iter().any(|a| a == "--no-local"));
+    }
 }

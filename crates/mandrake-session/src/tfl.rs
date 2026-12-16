@@ -241,6 +241,16 @@ pub fn solo_levels(
     all_levels: bool,
     include_secret: bool,
 ) -> Vec<TflLevel> {
+    solo_levels_with_first(archive, prefs, None, all_levels, include_secret)
+}
+
+pub(crate) fn solo_levels_with_first(
+    archive: &TagArchive,
+    prefs: &TflPrefs,
+    extra_first: Option<FourCC>,
+    all_levels: bool,
+    include_secret: bool,
+) -> Vec<TflLevel> {
     let mut out = Vec::new();
     for e in ordered_mesh_tags(archive) {
         let Some(header) = archive
@@ -250,7 +260,10 @@ pub fn solo_levels(
         else {
             continue;
         };
-        let open = all_levels || e.tag_id == TFL_FIRST_LEVEL || prefs.visited(e.tag_id);
+        let open = all_levels
+            || e.tag_id == TFL_FIRST_LEVEL
+            || extra_first == Some(e.tag_id)
+            || prefs.visited(e.tag_id);
         let secret_solo = all_levels
             && include_secret
             && header.flags != 0
@@ -265,6 +278,49 @@ pub fn solo_levels(
         }
     }
     out
+}
+
+fn plugin_mesh_ids(path: &Path) -> Option<Vec<FourCC>> {
+    let mut reader = mandrake_common::game_vfs()
+        .open_reader(&path.to_string_lossy())
+        .ok()?;
+    let (_, tags) = mandrake_tag::tfl::gor::read_gor_directory(&mut reader).ok()??;
+    let mesh = FourCC(*b"mesh");
+    Some(
+        tags.into_iter()
+            .filter(|t| t.group == mesh)
+            .map(|t| t.id)
+            .collect(),
+    )
+}
+
+fn first_plugin_solo_level(
+    archive: &TagArchive,
+    base_archive: Option<&TagArchive>,
+    plugin_path: &Path,
+) -> Option<FourCC> {
+    let plugin_meshes = plugin_mesh_ids(plugin_path);
+    let mesh = FourCC(*b"mesh");
+    for e in ordered_mesh_tags(archive) {
+        let Some(header) = archive
+            .read_tag_prefix(e, TflLevelHeader::HEADER_SIZE)
+            .ok()
+            .and_then(|d| TflLevelHeader::from_mesh(&d))
+        else {
+            continue;
+        };
+        if header.flags & LEVEL_SOLO == 0 || header.flags & LEVEL_HIDDEN != 0 {
+            continue;
+        }
+        let from_plugin = match plugin_meshes.as_deref() {
+            Some(ids) => ids.contains(&e.tag_id),
+            None => base_archive.is_some_and(|base| base.find_tag_by_id(mesh, e.tag_id).is_none()),
+        };
+        if from_plugin {
+            return Some(e.tag_id);
+        }
+    }
+    None
 }
 
 pub const LEVEL_NET_TYPES: u32 = 0xffff;
@@ -462,6 +518,8 @@ pub struct TflGame {
     base_archive: Option<Arc<TagArchive>>,
     pub external_plugins: Vec<mandrake_tag::tag_files::TflExternalPlugin>,
     pub active_plugin: Option<mandrake_tag::tag_files::TflExternalPlugin>,
+    active_plugin_first_solo: Option<FourCC>,
+    pub(crate) default_plugin_checksum: Option<u32>,
     pub prefs: TflPrefs,
     pub our_films: Option<PathBuf>,
     pub(crate) carry: Option<Box<dyn LevelCarry>>,
@@ -516,6 +574,8 @@ impl TflGame {
             base_archive: None,
             external_plugins,
             active_plugin: None,
+            active_plugin_first_solo: None,
+            default_plugin_checksum: None,
             prefs,
             our_films,
             carry: None,
@@ -529,12 +589,17 @@ impl TflGame {
         self.active_plugin.as_ref().map(|p| p.path.as_path())
     }
 
+    pub fn active_plugin_first_solo(&self) -> Option<FourCC> {
+        self.active_plugin_first_solo
+    }
+
     pub fn switch_plugin(&mut self, checksum: u32, private_checksum: u32) -> Result<bool, String> {
         if checksum == private_checksum || checksum == mandrake_net::tfl::NO_PLUGIN {
             if self.active_plugin.take().is_some() {
                 if let Some(base) = self.base_archive.take() {
                     self.archive = base;
                 }
+                self.active_plugin_first_solo = None;
                 return Ok(true);
             }
             return Ok(false);
@@ -562,6 +627,8 @@ impl TflGame {
         if self.base_archive.is_none() {
             self.base_archive = Some(Arc::clone(&self.archive));
         }
+        self.active_plugin_first_solo =
+            first_plugin_solo_level(&archive, self.base_archive.as_deref(), &plugin.path);
         self.archive = Arc::new(archive);
         self.active_plugin = Some(plugin);
         Ok(true)

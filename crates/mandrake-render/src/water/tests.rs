@@ -30,6 +30,39 @@ fn water_shader_parses_and_validates() {
 }
 
 #[test]
+fn water_detail_entry_points_match_group2_bindings() {
+    let module = naga::front::wgsl::parse_str(WaterShading::SHADER_SRC)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(WaterShading::SHADER_SRC)));
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&module)
+    .expect("water.wgsl validates");
+
+    let uses_group2 = |name: &str| -> bool {
+        let (ep_idx, _) = module
+            .entry_points
+            .iter()
+            .enumerate()
+            .find(|(_, ep)| ep.name == name)
+            .unwrap_or_else(|| panic!("missing entry point {name}"));
+        let ep_info = info.get_entry_point(ep_idx);
+        module.global_variables.iter().any(|(handle, var)| {
+            !ep_info[handle].is_empty() && var.binding.as_ref().is_some_and(|b| b.group == 2)
+        })
+    };
+
+    assert!(!uses_group2("vs_bed"));
+    assert!(!uses_group2("vs_bed_detail"));
+    assert!(!uses_group2("fs_bed_media"));
+    assert!(!uses_group2("fs_bed_dry"));
+    assert!(!uses_group2("fs_bed_under"));
+    assert!(uses_group2("fs_bed_media_detail"));
+    assert!(uses_group2("fs_bed_under_detail"));
+}
+
+#[test]
 fn phase_steps_wrap_to_the_nearest_alias() {
     assert_eq!(wrapped_step(0x179 * 10), 3770.0);
     assert_eq!(wrapped_step(0x8000), -32768.0);

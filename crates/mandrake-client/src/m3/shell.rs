@@ -266,7 +266,7 @@ impl M3ShellApp {
             &self.game_dir,
             level,
             &self.args.plugin,
-            self.args.m3_local,
+            self.args.include_local(),
         ) {
             Ok(map) => {
                 let mut args = self.args.clone();
@@ -1091,7 +1091,7 @@ pub(crate) fn run_m3(args: &Args, game_dir: &Path) -> anyhow::Result<()> {
         args.replay.as_deref(),
         args.mesh.as_deref().or(args.play.as_deref()),
         &args.plugin,
-        args.m3_local,
+        args.include_local(),
     )?;
     if args.is_headless() {
         run_m3_headless(args, &map)

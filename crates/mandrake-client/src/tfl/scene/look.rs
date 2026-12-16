@@ -67,6 +67,10 @@ pub(super) fn resolve_tfl_enhancement_packs(
     }
 }
 
+pub(super) fn tfl_hd_sprite_packs(args: &Args) -> Vec<std::sync::Arc<mandrake_tag::TagArchive>> {
+    open_tfl_detail_packs(args)
+}
+
 fn open_tfl_detail_packs(args: &Args) -> Vec<std::sync::Arc<mandrake_tag::TagArchive>> {
     let vfs = mandrake_common::game_vfs();
     let tfl_dir = args
@@ -242,6 +246,7 @@ pub(crate) struct TflLook {
     pub(super) lighting_reload: Option<crate::lighting::LightingReload>,
     pub(super) detail: Option<std::sync::Arc<mandrake_render::detail::LandscapeDetail>>,
     pub(super) deferred_detail_packs: Vec<std::sync::Arc<mandrake_tag::TagArchive>>,
+    pub(super) hd_sprite_packs: Vec<std::sync::Arc<mandrake_tag::TagArchive>>,
     pub(in crate::tfl) water: Option<mandrake_view::water::WaterSettings>,
     pub(super) water_explicit_light: bool,
     pub(super) fog_seconds_override: Option<f32>,
@@ -363,6 +368,15 @@ impl TflLook {
         } else {
             (None, Vec::new())
         };
+        let hd_sprite_packs = if view.hd_sprites {
+            if defer_detail {
+                deferred_detail_packs.clone()
+            } else {
+                tfl_hd_sprite_packs(args)
+            }
+        } else {
+            Vec::new()
+        };
         let mesh_id = map.mesh.mesh_id.as_str();
         let mut water_explicit_light = false;
         let water = view
@@ -415,6 +429,7 @@ impl TflLook {
             lighting_reload,
             detail,
             deferred_detail_packs,
+            hd_sprite_packs,
             water,
             water_explicit_light,
             fog_seconds_override: None,
@@ -522,6 +537,7 @@ impl TflLook {
             lighting_reload: None,
             detail: None,
             deferred_detail_packs: Vec::new(),
+            hd_sprite_packs: Vec::new(),
             water: None,
             water_explicit_light: false,
             fog_seconds_override: None,

@@ -42,9 +42,10 @@ impl PluginsTabState {
             self.ensure_myth2_catalog(m2_dir.as_deref(), config_dir, ui.ctx());
         let preset_index = self.ensure_preset_index(config_dir, folders, ui.ctx());
         let plugins: &[Myth2PluginInfo] = plugins_arc.as_deref().unwrap_or(&[]);
+        let local_loose_tag_count = self.myth2_local_loose_tag_count(m2_dir.as_deref(), config_dir);
 
         let mut profile_dirty = false;
-        self.render_myth2_quick_selectors(ui, plugins, &mut profile_dirty);
+        self.render_myth2_quick_selectors(ui, plugins, local_loose_tag_count, &mut profile_dirty);
         ui.add_space(6.0);
 
         self.render_myth2_registry_panel(ui, config_dir, m2_dir.as_deref(), plugins, notice);
@@ -471,6 +472,7 @@ impl PluginsTabState {
         &mut self,
         ui: &mut egui::Ui,
         plugins: &[Myth2PluginInfo],
+        local_loose_tag_count: usize,
         dirty: &mut bool,
     ) {
         let palette = LauncherPalette::for_ui(ui);
@@ -661,6 +663,16 @@ impl PluginsTabState {
                         &mut profile.camera_addon,
                         &camera_plugins,
                     ) {
+                        *dirty = true;
+                    }
+
+                    ui.separator();
+                    let local_label =
+                        format!("Load loose overrides from local/ ({local_loose_tag_count} files)");
+                    if ui
+                        .checkbox(&mut profile.local_overrides, local_label)
+                        .changed()
+                    {
                         *dirty = true;
                     }
                 });

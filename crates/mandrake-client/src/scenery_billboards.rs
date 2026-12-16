@@ -126,6 +126,32 @@ fn scenery_instance_from(
     Some((sprite, shadow, is_lighten, object))
 }
 
+pub(crate) const DEFAULT_BAKED_SHADOW_SCALE_256: u16 = 256;
+pub(crate) const SUN_BAKED_SHADOW_MAX_ATTENUATION: f32 = 0.84;
+pub(crate) const SUN_BAKED_SHADOW_FULL_AT_STRENGTH: f32 = 0.32;
+
+pub(crate) fn baked_shadow_scale_for_sun(sun_shadow_strength: Option<f32>) -> u16 {
+    let s = sun_shadow_strength
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let t = (s / SUN_BAKED_SHADOW_FULL_AT_STRENGTH).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    ((1.0 - SUN_BAKED_SHADOW_MAX_ATTENUATION * smooth) * 256.0)
+        .round()
+        .clamp(0.0, 256.0) as u16
+}
+
+pub(crate) fn scale_darken_overlay(
+    mut ov: ShadeOverlay<'_>,
+    darken_scale_256: u16,
+) -> ShadeOverlay<'_> {
+    if ov.mode == OverlayMode::Darken && darken_scale_256 < DEFAULT_BAKED_SHADOW_SCALE_256 {
+        ov.intensity = ((u32::from(ov.intensity) * u32::from(darken_scale_256)) >> 8) as u16;
+    }
+    ov
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ObjectShadow {
     x: i32,
@@ -153,6 +179,10 @@ impl ObjectShadow {
             intensity: self.intensity,
             mode: OverlayMode::from_descriptor_flags(self.shadow.flags),
         }
+    }
+
+    pub(crate) fn overlay_scaled(&self, darken_scale_256: u16) -> ShadeOverlay<'_> {
+        scale_darken_overlay(self.overlay(), darken_scale_256)
     }
 }
 
@@ -569,5 +599,46 @@ mod tests {
         let placed = ObjectShadow::at((12_345, 67_890), 0x8000, &shadow);
         assert_ne!((placed.x, placed.y), (12_345, 67_890));
         assert_eq!(placed.origin(), (12_345, 67_890));
+    }
+
+    #[test]
+    fn baked_shadow_scale_attenuates_darken_and_preserves_lighten() {
+        assert_eq!(baked_shadow_scale_for_sun(None), 256);
+        assert_eq!(baked_shadow_scale_for_sun(Some(0.0)), 256);
+        assert_eq!(baked_shadow_scale_for_sun(Some(f32::NAN)), 256);
+        let mid = baked_shadow_scale_for_sun(Some(0.16));
+        let daylight = baked_shadow_scale_for_sun(Some(0.32));
+        let full = baked_shadow_scale_for_sun(Some(1.0));
+        assert_eq!(mid, 148);
+        assert_eq!(daylight, 41);
+        assert_eq!(full, 41);
+        assert_eq!(baked_shadow_scale_for_sun(Some(2.0)), full);
+
+        let darken_sprite = ShadowSprite {
+            flags: 0,
+            offset_x: 0,
+            offset_y: 0,
+            width: 8,
+            height: 8,
+            pixels: Arc::from([128u8; 64]),
+        };
+        let lighten_sprite = ShadowSprite {
+            flags: 1,
+            ..darken_sprite.clone()
+        };
+        let darken = ObjectShadow::at((0, 0), 0x8000, &darken_sprite);
+        let lighten = ObjectShadow::at((0, 0), 0x8000, &lighten_sprite);
+
+        assert_eq!(darken.overlay().mode, OverlayMode::Darken);
+        assert_eq!(lighten.overlay().mode, OverlayMode::Lighten);
+
+        assert_eq!(darken.overlay_scaled(256).intensity, 0x8000);
+        assert_eq!(
+            darken.overlay_scaled(full).intensity,
+            ((0x8000u32 * u32::from(full)) >> 8) as u16
+        );
+        assert!(darken.overlay_scaled(full).intensity < darken.overlay_scaled(mid).intensity);
+        assert_eq!(lighten.overlay_scaled(full).intensity, 0x8000);
+        assert_eq!(lighten.overlay_scaled(0).intensity, 0x8000);
     }
 }

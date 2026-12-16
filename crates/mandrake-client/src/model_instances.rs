@@ -9,8 +9,8 @@ use mandrake_sim::Simulation;
 use mandrake_tag::collection::CollectionTag;
 use mandrake_tag::model_anim::ModelAnimationShadowMaps;
 use mandrake_tag::{
-    GeometryTag, MarkerEntry, MeshTag, ModelAnimationPlayback, ModelAnimationTag, ModelTag,
-    TagArchive,
+    BoundDetailCollection, GeometryTag, MarkerEntry, MeshTag, ModelAnimationPlayback,
+    ModelAnimationTag, ModelTag, TagArchive,
 };
 use mandrake_view::landscape::{OverlayMode, PixelRect, ShadeOverlay};
 use mandrake_view::{
@@ -139,15 +139,29 @@ impl ModelBuild {
         collection: Option<&CollectionTag>,
         uploaded: &mut HashMap<usize, wgpu::BindGroup>,
     ) -> ModelMesh {
+        self.mesh_cached_detail(device, queue, renderer, collection, None, uploaded)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mesh_cached_detail(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &ModelRenderer,
+        collection: Option<&CollectionTag>,
+        detail: Option<&BoundDetailCollection>,
+        uploaded: &mut HashMap<usize, wgpu::BindGroup>,
+    ) -> ModelMesh {
         let label = format!("{}#{}", self.key.geometry, self.key.permutation);
         match collection {
-            Some(c) => ModelMesh::from_geometry_with_collection_cached(
+            Some(c) => ModelMesh::from_geometry_with_collection_cached_detail(
                 device,
                 queue,
                 renderer,
                 &label,
                 &self.geom,
                 c,
+                detail,
                 self.permutation(),
                 uploaded,
             ),
@@ -1074,6 +1088,29 @@ pub(crate) fn load_model_instances(
     large_archive: Option<&TagArchive>,
     mesh_tag: &MeshTag,
 ) -> (BTreeMap<ModelMeshKey, ModelMesh>, Vec<ModelInstance>) {
+    load_model_instances_with_hd_sprites(
+        device,
+        queue,
+        renderer,
+        small_archive,
+        large_archive,
+        mesh_tag,
+        false,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_model_instances_with_hd_sprites(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &ModelRenderer,
+    small_archive: &TagArchive,
+    large_archive: Option<&TagArchive>,
+    mesh_tag: &MeshTag,
+    hd_sprites: bool,
+    hd_sprite_packs: &[std::sync::Arc<TagArchive>],
+) -> (BTreeMap<ModelMeshKey, ModelMesh>, Vec<ModelInstance>) {
     let mut meshes = BTreeMap::new();
     let mut instances = Vec::new();
     let source = ModelTagSource {
@@ -1081,6 +1118,8 @@ pub(crate) fn load_model_instances(
         large: large_archive,
     };
     let mut coll_cache: BTreeMap<FourCC, Option<CollectionTag>> = BTreeMap::new();
+    let mut detail_cache: BTreeMap<FourCC, Option<std::sync::Arc<BoundDetailCollection>>> =
+        BTreeMap::new();
     let mut tex_cache: BTreeMap<FourCC, HashMap<usize, wgpu::BindGroup>> = BTreeMap::new();
     let find_tag = |group: &[u8; 4], id: FourCC| source.find(group, id);
     let mut cores: BTreeMap<ModelMeshKey, FourCC> = BTreeMap::new();
@@ -1099,8 +1138,27 @@ pub(crate) fn load_model_instances(
             .entry(built.tex_tag)
             .or_insert_with(|| source.collection(built.tex_tag))
             .clone();
+        let detail = if hd_sprites {
+            coll.as_ref().and_then(|c| {
+                detail_cache
+                    .entry(built.tex_tag)
+                    .or_insert_with(|| {
+                        crate::sprite_manager::find_detail_collection(
+                            small_archive,
+                            large_archive,
+                            hd_sprite_packs,
+                            built.tex_tag,
+                            c,
+                        )
+                    })
+                    .as_deref()
+            })
+        } else {
+            None
+        };
         let uploaded = tex_cache.entry(built.tex_tag).or_default();
-        let mesh = built.mesh_cached(device, queue, renderer, coll.as_ref(), uploaded);
+        let mesh =
+            built.mesh_cached_detail(device, queue, renderer, coll.as_ref(), detail, uploaded);
         info!(
             "Loaded textured 3D polygonal model '{}' (mode '{}', permutation {}, tex: '{}', {} vertices, {} surfaces, {} submeshes)",
             key.geometry,

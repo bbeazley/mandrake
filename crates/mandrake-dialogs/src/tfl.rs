@@ -166,6 +166,7 @@ const TRADE_STRINGS: FourCC = FourCC(*b"inut");
 const RESTORING_STRINGS: FourCC = FourCC(*b"in05");
 const METASERVER_STRINGS: FourCC = FourCC(*b"inms");
 const NET_STRINGS: FourCC = FourCC(*b"inmn");
+const METASERVER_ROOM_ART: FourCC = FourCC(*b"inrg");
 
 pub const MAIN: FourCC = FourCC(*b"main");
 pub const NEGA: FourCC = FourCC(*b"nega");
@@ -235,6 +236,7 @@ pub struct MenuOutput {
 
 pub struct TflDialogs {
     archive: Arc<TagArchive>,
+    inrg_override: Option<Arc<[u8]>>,
     res: Resources,
     stack: DialogStack,
     shown: Option<Shown>,
@@ -257,9 +259,10 @@ impl TflDialogs {
     }
 
     pub fn with_shared_archive(archive: Arc<TagArchive>) -> Self {
-        let res = Self::resources_for(Arc::clone(&archive));
+        let res = Self::resources_for(Arc::clone(&archive), None);
         Self {
             archive,
+            inrg_override: None,
             res,
             stack: DialogStack::tfl(),
             shown: None,
@@ -277,8 +280,16 @@ impl TflDialogs {
         }
     }
 
-    fn resources_for(archive: Arc<TagArchive>) -> Resources {
-        let mut res = Resources::from_source(move |group, id| tag_data(&archive, &group.0, id));
+    fn resources_for(archive: Arc<TagArchive>, inrg_override: Option<Arc<[u8]>>) -> Resources {
+        let mut res = Resources::from_source(move |group, id| {
+            if group == FourCC(*b".256")
+                && id == METASERVER_ROOM_ART
+                && let Some(bytes) = inrg_override.as_ref()
+            {
+                return Some(bytes.to_vec());
+            }
+            tag_data(&archive, &group.0, id)
+        });
         res.set_edit_ring(EDIT_RING);
         res
     }
@@ -288,9 +299,19 @@ impl TflDialogs {
             return false;
         }
         self.archive = Arc::clone(archive);
-        self.res = Self::resources_for(Arc::clone(&self.archive));
+        self.res = Self::resources_for(Arc::clone(&self.archive), self.inrg_override.clone());
         self.host.mark_dirty(true, true);
         true
+    }
+
+    pub fn set_metaserver_room_art(&mut self, inrg: Option<Vec<u8>>) {
+        let next: Option<Arc<[u8]>> = inrg.map(Arc::from);
+        if self.inrg_override.as_deref() == next.as_deref() {
+            return;
+        }
+        self.inrg_override = next;
+        self.res = Self::resources_for(Arc::clone(&self.archive), self.inrg_override.clone());
+        self.host.mark_dirty(true, true);
     }
 
     pub fn set_metaserver_settings(&mut self, settings: Option<MetaserverSettings>) {
@@ -1488,5 +1509,142 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn set_metaserver_room_art_overrides_only_inrg_and_survives_sync_archive() {
+        use mandrake_tag::tfl::GorTagHeader;
+
+        let make_tag = |group: [u8; 4], id: [u8; 4], data: &[u8]| {
+            (
+                GorTagHeader {
+                    name: String::new(),
+                    name_bytes: [0; 32],
+                    group: FourCC(group),
+                    id: FourCC(id),
+                    reserved: 0,
+                    version: 1,
+                    unknown_2c: 0,
+                    flags: 0,
+                    offset: 0,
+                    size: data.len() as u32,
+                    user_data: 0,
+                },
+                data.to_vec(),
+            )
+        };
+
+        let archive_a = Arc::new(TagArchive::from_tfl_tags(
+            "tfl-a",
+            vec![
+                make_tag(*b".256", *b"inrg", b"STOCK_INRG"),
+                make_tag(*b".256", *b"megr", b"STOCK_MEGR"),
+                make_tag(*b".256", *b"nepi", b"STOCK_NEPI"),
+                make_tag(*b"bina", *b"medi", b"STOCK_MEDI"),
+                make_tag(*b"bina", *b"ne#1", b"STOCK_NE#1"),
+                make_tag(*b"bina", *b"nesp", b"STOCK_NESP"),
+                make_tag(*b"stli", *b"inms", b"STOCK_INMS\0"),
+                make_tag(*b"stli", *b"inmn", b"STOCK_INMN\0"),
+            ],
+        ));
+        let archive_b = Arc::new(TagArchive::from_tfl_tags(
+            "tfl-b",
+            vec![
+                make_tag(*b".256", *b"inrg", b"OTHER_INRG"),
+                make_tag(*b"bina", *b"medi", b"OTHER_MEDI"),
+            ],
+        ));
+
+        let mut dialogs = TflDialogs::with_shared_archive(Arc::clone(&archive_a));
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b".256"), FourCC(*b"inrg"))
+                .as_deref(),
+            Some(&b"STOCK_INRG"[..])
+        );
+
+        dialogs.set_metaserver_room_art(Some(b"PLUGIN_INRG".to_vec()));
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b".256"), FourCC(*b"inrg"))
+                .as_deref(),
+            Some(&b"PLUGIN_INRG"[..])
+        );
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b".256"), FourCC(*b"megr"))
+                .as_deref(),
+            Some(&b"STOCK_MEGR"[..])
+        );
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b".256"), FourCC(*b"nepi"))
+                .as_deref(),
+            Some(&b"STOCK_NEPI"[..])
+        );
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b"bina"), FourCC(*b"medi"))
+                .as_deref(),
+            Some(&b"STOCK_MEDI"[..])
+        );
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b"bina"), FourCC(*b"ne#1"))
+                .as_deref(),
+            Some(&b"STOCK_NE#1"[..])
+        );
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b"bina"), FourCC(*b"nesp"))
+                .as_deref(),
+            Some(&b"STOCK_NESP"[..])
+        );
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b"stli"), FourCC(*b"inms"))
+                .as_deref(),
+            Some(&b"STOCK_INMS\0"[..])
+        );
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b"stli"), FourCC(*b"inmn"))
+                .as_deref(),
+            Some(&b"STOCK_INMN\0"[..])
+        );
+
+        assert!(dialogs.sync_archive(&archive_b));
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b".256"), FourCC(*b"inrg"))
+                .as_deref(),
+            Some(&b"PLUGIN_INRG"[..])
+        );
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b"bina"), FourCC(*b"medi"))
+                .as_deref(),
+            Some(&b"OTHER_MEDI"[..])
+        );
+
+        dialogs.set_metaserver_room_art(None);
+        assert_eq!(
+            dialogs
+                .res
+                .tag(FourCC(*b".256"), FourCC(*b"inrg"))
+                .as_deref(),
+            Some(&b"OTHER_INRG"[..])
+        );
     }
 }

@@ -13,7 +13,7 @@ use crate::audio_out::AudioLink;
 use crate::controls::{Controls, HeldKeys};
 use crate::tfl_game::TflReplay;
 use crate::tfl_map::TflMap;
-use crate::tfl_map::load_tfl_map;
+use crate::tfl_map::load_tfl_map_with_plugin;
 use crate::ui_scale::{UiFilter, UiScale};
 use mandrake_common::FourCC;
 #[cfg(not(target_arch = "wasm32"))]
@@ -44,19 +44,42 @@ pub(crate) fn opens_menus(args: &Args) -> bool {
 
 pub(super) const NETWORK_GAME_MODE: i16 = 1;
 
+fn resolve_cli_tfl_plugin(
+    game_dir: &std::path::Path,
+    args: &Args,
+) -> Option<mandrake_tag::tfl::TflExternalPlugin> {
+    let name = args.tfl_plugin.as_deref()?;
+    let found = mandrake_tag::tfl::find_tfl_external_plugin_by_name(game_dir, name);
+    if found.is_none() {
+        tracing::warn!(
+            plugin = name,
+            dir = %game_dir.display(),
+            "TFL: --tfl-plugin not found in tags/plugins; continuing with stock tags"
+        );
+    }
+    found
+}
+
 pub(crate) fn run_tfl(args: &Args, game_dir: &std::path::Path) -> anyhow::Result<()> {
     if args.capture_spec().is_none() && args.screenshot.is_none() && opens_menus(args) {
         return run_window(args, None, None, None);
     }
-    let map = load_tfl_map(game_dir, args.replay.as_deref(), args.mesh.as_deref())?;
+    let plugin = resolve_cli_tfl_plugin(game_dir, args);
+    let plugin_path = plugin.as_ref().map(|p| p.path.as_path());
+    let map = load_tfl_map_with_plugin(
+        game_dir,
+        args.replay.as_deref(),
+        args.mesh.as_deref(),
+        plugin_path,
+    )?;
     if let Some(spec) = args.capture_spec() {
-        return super::headless::capture_tfl_video(&map, game_dir, args, &spec);
+        return super::headless::capture_tfl_video(&map, game_dir, args, &spec, plugin_path);
     }
     let Some(out) = args.screenshot.as_deref() else {
-        let replay = TflReplay::new(game_dir, &map);
+        let replay = TflReplay::new_as_with_plugin(game_dir, &map, 0, plugin_path);
         return run_tfl_window(args, map, replay);
     };
-    super::headless::run_tfl_headless(args, game_dir, &map, out)
+    super::headless::run_tfl_headless(args, game_dir, &map, out, plugin_path)
 }
 
 pub(crate) fn run_tfl_window(
@@ -178,7 +201,7 @@ impl Menus {
         audio: Option<AudioLink>,
         tfl_tags: Option<std::sync::Arc<mandrake_tag::TagArchive>>,
     ) -> anyhow::Result<Self> {
-        let archive = match tfl_tags {
+        let base_archive = match tfl_tags {
             Some(tags) => tags,
             None => std::sync::Arc::new(
                 mandrake_tag::tag_files::open_tfl_tags(game_dir)
@@ -187,10 +210,37 @@ impl Menus {
         };
         let (mut session, progress) = tfl_menu::open_session_with_archive(
             game_dir,
-            std::sync::Arc::clone(&archive),
+            std::sync::Arc::clone(&base_archive),
             tfl_live::our_films_dir(),
             crate::user_dirs::config_file(tfl_menu::TFL_PROGRESS_FILE),
         );
+        if let Some(plugin) = resolve_cli_tfl_plugin(game_dir, args) {
+            if !session
+                .tfl_external_plugins()
+                .iter()
+                .any(|p| p.checksum == plugin.checksum)
+            {
+                let mut plugins = session.tfl_external_plugins().to_vec();
+                plugins.push(plugin.clone());
+                session.set_tfl_external_plugins(plugins);
+            }
+            if session.select_tfl_plugin(plugin.checksum) {
+                info!(
+                    "TFL: activated external plugin '{}' ({:08x})",
+                    plugin.name, plugin.checksum
+                );
+            } else {
+                tracing::warn!(
+                    plugin = %plugin.name,
+                    checksum = format_args!("{:08x}", plugin.checksum),
+                    "TFL: failed to activate --tfl-plugin; continuing with stock tags"
+                );
+            }
+        }
+        let archive = session
+            .tfl()
+            .map(|t| std::sync::Arc::clone(&t.archive))
+            .unwrap_or_else(|| std::sync::Arc::clone(&base_archive));
         println!(
             "TFL menus: the main menu (the splash and the intro aren't shown: TFL 1.5 goes \
              straight to the main menu on this install)"
@@ -229,10 +279,16 @@ impl Menus {
             });
         let disk_metaserver_host_override = saved_metaserver.host_override.clone();
         let cli_metaserver_host = normalize_cli_host_override(args.metaserver_host.as_deref());
-        let ms_config = super::metaserver::discover_tfl_metaserver_config(
+        let ms_config = super::metaserver::discover_tfl_metaserver_config_in_dir(
+            game_dir,
             &archive,
             saved_metaserver,
+            args.metaserver_plugin.as_deref(),
             cli_metaserver_host.as_deref(),
+        );
+        let room_art = super::metaserver::read_tfl_metaserver_room_art(
+            game_dir,
+            ms_config.active_plugin.as_deref(),
         );
         session.enable_metaserver(ms_config);
         let metaserver_settings = session.metaserver_settings().cloned().unwrap_or_default();
@@ -242,6 +298,7 @@ impl Menus {
         });
         let initial_game_name = crate::metaserver::default_metaserver_game_name(&net_settings);
         let mut dialogs = TflDialogs::with_shared_archive(std::sync::Arc::clone(&archive));
+        dialogs.set_metaserver_room_art(room_art);
         dialogs.set_metaserver_settings(Some(metaserver_settings.clone()));
         dialogs.set_metaserver_host_port(net_settings.port);
         dialogs.set_metaserver_game_name(initial_game_name.clone());
@@ -259,6 +316,9 @@ impl Menus {
             cli_metaserver_host.clone(),
         );
         net.set_host_defaults(net_settings.port, initial_game_name);
+        if !std::sync::Arc::ptr_eq(&archive, &base_archive) {
+            net.set_base_archive(base_archive);
+        }
         Ok(Self {
             session,
             progress,
@@ -606,6 +666,18 @@ impl QuitDialogCache {
     fn new(tags: Option<std::sync::Arc<mandrake_tag::TagArchive>>) -> Self {
         Self { dialog: None, tags }
     }
+
+    pub(super) fn sync_tags(&mut self, tags: std::sync::Arc<mandrake_tag::TagArchive>) {
+        if self
+            .tags
+            .as_ref()
+            .is_some_and(|existing| std::sync::Arc::ptr_eq(existing, &tags))
+        {
+            return;
+        }
+        self.dialog = None;
+        self.tags = Some(tags);
+    }
 }
 
 pub(crate) struct TflApp {
@@ -692,14 +764,32 @@ impl TflApp {
     ) -> anyhow::Result<Self> {
         let map: Option<TflMap> = map.into();
         let game_dir = crate::tfl_game::chosen_game(args).1;
-        let tfl_tags = game_dir
+        let base_tfl_tags = game_dir
             .as_deref()
             .and_then(|dir| mandrake_tag::tag_files::open_tfl_tags(dir).ok())
             .map(std::sync::Arc::new);
+        let direct_tfl_tags = if opens_menus(args) {
+            base_tfl_tags.clone()
+        } else {
+            game_dir
+                .as_deref()
+                .and_then(|dir| {
+                    let plugin = resolve_cli_tfl_plugin(dir, args);
+                    mandrake_tag::tag_files::open_tfl_tags_with_plugin(
+                        dir,
+                        plugin.as_ref().map(|p| p.path.as_path()),
+                    )
+                    .ok()
+                })
+                .map(std::sync::Arc::new)
+                .or_else(|| base_tfl_tags.clone())
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let sprite_gen_init = if !cfg!(test)
-            && let (Some(archive), Some(cache_dir)) =
-                (tfl_tags.clone(), crate::sprite_interp::cache_dir("tfl"))
+            && let (Some(archive), Some(cache_dir)) = (
+                base_tfl_tags.clone(),
+                crate::sprite_interp::cache_dir("tfl"),
+            )
             && sprite_cache_overlay_needed(
                 &archive,
                 &cache_dir,
@@ -723,7 +813,7 @@ impl TflApp {
                     dir,
                     args,
                     setup.audio.clone(),
-                    tfl_tags.clone(),
+                    base_tfl_tags.clone(),
                 )?),
                 None,
                 None,
@@ -740,11 +830,16 @@ impl TflApp {
                     &setup.view,
                     map,
                     replay,
-                    tfl_tags.clone(),
+                    direct_tfl_tags.clone(),
                 )),
                 None,
             )
         };
+        let tfl_tags = menus
+            .as_ref()
+            .and_then(|m| m.session.tfl())
+            .map(|t| std::sync::Arc::clone(&t.archive))
+            .or(direct_tfl_tags);
         #[cfg(not(target_arch = "wasm32"))]
         let sprite_gen = sprite_gen_init.map(|(archive, cache_dir)| SpriteCacheOverlay {
             phase: SpriteCachePhase::Prompt {
@@ -1067,6 +1162,21 @@ impl TflApp {
         let Some(dir) = menus.session.tfl().map(|t| t.game_dir.clone()) else {
             return;
         };
+        let active_plugin = menus
+            .session
+            .tfl()
+            .and_then(|t| t.active_plugin.clone())
+            .or_else(|| resolve_cli_tfl_plugin(&dir, &self.args));
+        let plugin_path = active_plugin.as_ref().map(|p| p.path.as_path());
+        let plugin_checksum = active_plugin.as_ref().map(|p| p.checksum);
+        let active_tags = menus
+            .session
+            .tfl()
+            .map(|t| std::sync::Arc::clone(&t.archive))
+            .or_else(|| self.tfl_tags.clone());
+        if let Some(tags) = active_tags.as_ref() {
+            self.quit_cache.sync_tags(std::sync::Arc::clone(tags));
+        }
         let loaded = match &launch {
             TflLaunch::Quit => {
                 println!("TFL menus: Quit");
@@ -1078,7 +1188,13 @@ impl TflApp {
                 let started = match &launch {
                     TflLaunch::Level { level, difficulty } => {
                         println!("TFL menus: level {level} at difficulty {difficulty}");
-                        load_tfl_map(&dir, None, Some(level.as_str().trim_end())).map(|mut map| {
+                        load_tfl_map_with_plugin(
+                            &dir,
+                            None,
+                            Some(level.as_str().trim_end()),
+                            plugin_path,
+                        )
+                        .map(|mut map| {
                             let mut game = tfl_live::film::SoloGame::now(*level, *difficulty);
                             let script = tfl_live::LiveScript::from_env(*level);
                             if let Some(s) = &script {
@@ -1086,8 +1202,14 @@ impl TflApp {
                                 game.difficulty = s.difficulty;
                             }
                             let carry = tfl_menu::carry(&menus.session);
-                            let (mut live, replay) =
-                                tfl_live::TflLive::start_with(&dir, &mut map, game, &carry);
+                            let (mut live, replay) = tfl_live::TflLive::start_with_plugin(
+                                &dir,
+                                &mut map,
+                                game,
+                                &carry,
+                                plugin_path,
+                                plugin_checksum,
+                            );
                             if let Some(s) = script {
                                 live.follow(s);
                             }
@@ -1102,11 +1224,21 @@ impl TflApp {
                             .and_then(|saved| saved.game().map(|g| (saved, g)))
                             .ok_or_else(|| anyhow::anyhow!("{} isn't a TFL save", path.display()))
                             .and_then(|(saved, game)| {
-                                let mut map =
-                                    load_tfl_map(&dir, None, Some(game.mesh.as_str().trim_end()))?;
+                                let mut map = load_tfl_map_with_plugin(
+                                    &dir,
+                                    None,
+                                    Some(game.mesh.as_str().trim_end()),
+                                    plugin_path,
+                                )?;
                                 let (live, replay, end) =
-                                    tfl_live::TflLive::begin_restore(&dir, &mut map, &saved)
-                                        .map_err(anyhow::Error::msg)?;
+                                    tfl_live::TflLive::begin_restore_with_plugin(
+                                        &dir,
+                                        &mut map,
+                                        &saved,
+                                        plugin_path,
+                                        plugin_checksum,
+                                    )
+                                    .map_err(anyhow::Error::msg)?;
                                 Ok((map, live, replay, Some((saved.carry(), end))))
                             })
                     }
@@ -1126,7 +1258,7 @@ impl TflApp {
                             &self.view,
                             map,
                             replay,
-                            self.tfl_tags.clone(),
+                            active_tags.clone(),
                         );
                         view.live = Some(Live::start(
                             &view,
@@ -1152,8 +1284,8 @@ impl TflApp {
             }
             TflLaunch::Film(path) => {
                 println!("TFL menus: replaying {}", path.display());
-                load_tfl_map(&dir, Some(path), None).map(|m| {
-                    let replay = TflReplay::new(&dir, &m);
+                load_tfl_map_with_plugin(&dir, Some(path), None, plugin_path).map(|m| {
+                    let replay = TflReplay::new_as_with_plugin(&dir, &m, 0, plugin_path);
                     (m, replay)
                 })
             }
@@ -1166,7 +1298,7 @@ impl TflApp {
                     &self.view,
                     map,
                     replay,
-                    self.tfl_tags.clone(),
+                    active_tags,
                 ));
                 self.keys = HeldKeys::default();
                 self.last_tick = Instant::now();
@@ -1204,12 +1336,20 @@ impl TflApp {
                 menus.drain_metaserver_requests();
                 menus
                     .report_metaserver_game_started(replay.as_ref().and_then(TflReplay::sim), &net);
+                let active_tags = menus
+                    .session
+                    .tfl()
+                    .map(|t| std::sync::Arc::clone(&t.archive))
+                    .or_else(|| self.tfl_tags.clone());
+                if let Some(tags) = active_tags.as_ref() {
+                    self.quit_cache.sync_tags(std::sync::Arc::clone(tags));
+                }
                 self.game = Some(GameView::new_with_tags(
                     &self.args,
                     &self.view,
                     map,
                     replay,
-                    self.tfl_tags.clone(),
+                    active_tags,
                 ));
                 self.start_network_game(net);
             }
@@ -2632,5 +2772,178 @@ mod startup_tests {
         let _ = net.perform(Request::SaveNetPlayer(updated), None, true);
         assert_eq!(net.host_port(), 3459);
         assert_eq!(net.host_game_name(), &Text(b"Rabican's Game".to_vec()));
+    }
+
+    #[test]
+    fn tfl_menus_startup_activates_cli_tfl_plugin_and_restores_stock_on_switch() {
+        use mandrake_session::net::{NetEvent, NetRequest};
+        use mandrake_session::tfl::LEVEL_SOLO;
+        use mandrake_session::{Action, Request, Screen};
+        use mandrake_tag::tfl::gor::{GorHeader, GorTagHeader};
+
+        type GorTagSpec<'a> = ([u8; 4], [u8; 4], &'a str, u16, &'a [u8]);
+
+        fn build_gor(name: &str, checksum: u32, gor_type: u16, tags: &[GorTagSpec<'_>]) -> Vec<u8> {
+            let mut out = vec![0u8; GorHeader::DATA_START as usize];
+            let mut dir = Vec::new();
+            for &(group, id, tag_name, version, payload) in tags {
+                let mut entry = [0u8; GorTagHeader::SIZE];
+                let nb = tag_name.as_bytes();
+                let nlen = nb.len().min(31);
+                entry[..nlen].copy_from_slice(&nb[..nlen]);
+                entry[0x20..0x24].copy_from_slice(&group);
+                entry[0x24..0x28].copy_from_slice(&id);
+                entry[0x2a..0x2c].copy_from_slice(&version.to_be_bytes());
+                entry[0x30..0x34].copy_from_slice(&(out.len() as u32).to_be_bytes());
+                entry[0x34..0x38].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+                entry[0x3c..0x40].copy_from_slice(&GorTagHeader::SIGNATURE.0);
+                out.extend_from_slice(payload);
+                dir.extend_from_slice(&entry);
+            }
+            let dir_off = out.len() as u32;
+            out[0..2].copy_from_slice(&gor_type.to_be_bytes());
+            out[2..4].copy_from_slice(&1u16.to_be_bytes());
+            let nb = name.as_bytes();
+            let nlen = nb.len().min(31);
+            out[4..4 + nlen].copy_from_slice(&nb[..nlen]);
+            out[0x24..0x28].copy_from_slice(&checksum.to_be_bytes());
+            out[0x28..0x2c].copy_from_slice(&dir_off.to_be_bytes());
+            out[0x2c..0x2e].copy_from_slice(&(tags.len() as u16).to_be_bytes());
+            out[0x2e..0x30].copy_from_slice(&(GorTagHeader::SIZE as u16).to_be_bytes());
+            out.extend_from_slice(&dir);
+            out
+        }
+
+        fn mesh_payload(flags: u32, names: &[u8; 4]) -> Vec<u8> {
+            let mut d = vec![0u8; 0x110];
+            d[0x4c..0x50].copy_from_slice(&flags.to_be_bytes());
+            d[0x8c..0x90].copy_from_slice(names);
+            d
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mandrake_tfl_menus_cli_plugin_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let tags_dir = tmp.join("tags");
+        let plugins_dir = tags_dir.join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        let private_checksum = 0x22cb_50e1;
+        let plugin_checksum = 0xcafe_babe;
+        let stock_mesh = mesh_payload(LEVEL_SOLO, b"st01");
+        let plugin_mesh = mesh_payload(LEVEL_SOLO, b"pl01");
+
+        std::fs::write(
+            tags_dir.join("ARTSOUND.GOR"),
+            build_gor(
+                "ARTSOUND",
+                0x1111_0000,
+                0,
+                &[(*b"soun", *b"s001", "snd", 1, &[1, 2, 3, 4])],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            tags_dir.join("TAGS.GOR"),
+            build_gor(
+                "TAGS",
+                0x0000_2222,
+                0,
+                &[
+                    (*b"mesh", *b"ambu", "01 crow's bridge", 7, &stock_mesh),
+                    (*b"stli", *b"st01", "st01", 1, b"Crow's Bridge\0"),
+                ],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            tags_dir.join("PRIVATE.GOR"),
+            build_gor(
+                "PRIVATE",
+                private_checksum,
+                0,
+                &[(*b"text", *b"t001", "priv", 1, b"hi")],
+            ),
+        )
+        .unwrap();
+        let plugin_path = plugins_dir.join("FallenCampaign.gor");
+        std::fs::write(
+            &plugin_path,
+            build_gor(
+                "Fallen Campaign",
+                plugin_checksum,
+                1,
+                &[
+                    (*b"mesh", *b"zm01", "zm01 Prologue", 7, &plugin_mesh),
+                    (*b"stli", *b"pl01", "pl01", 1, b"~ Prologue ~\0"),
+                ],
+            ),
+        )
+        .unwrap();
+
+        let args = Args::parse_from([
+            "mandrake",
+            "--game",
+            "tfl",
+            "--tfl-data",
+            &tmp.to_string_lossy(),
+            "--tfl-plugin",
+            "FallenCampaign.gor",
+        ]);
+        let mut menus = Menus::new(&tmp, &args, None, None).expect("open TFL menus with plugin");
+
+        assert_eq!(menus.session.tfl_data()[1], plugin_checksum);
+        assert_eq!(
+            menus.session.tfl().unwrap().active_plugin_path(),
+            Some(plugin_path.as_path())
+        );
+
+        menus.session.act(Action::NewGame {
+            all_levels: false,
+            include_secret: false,
+        });
+        let Screen::NewGame(ng) = menus.session.screen() else {
+            panic!("expected NewGame");
+        };
+        assert!(ng.levels.iter().any(|l| l.mesh == FourCC(*b"zm01")));
+        assert_eq!(ng.level, Some(FourCC(*b"zm01")));
+
+        let described = menus.net.perform(
+            Request::DescribeNetGame(Box::new(mandrake_session::films::FilmGame {
+                mesh: FourCC(*b"zm01"),
+                ..Default::default()
+            })),
+            None,
+            false,
+        );
+        assert!(matches!(
+            described.as_slice(),
+            [NetEvent::GameDescribed(g)] if g.map_name.as_ref().is_some_and(|n| n.0 == b"~ Prologue ~")
+        ));
+
+        menus.net.perform(
+            Request::Net(NetRequest::SwitchTflPlugin(private_checksum)),
+            None,
+            false,
+        );
+        let described_after_stock = menus.net.perform(
+            Request::DescribeNetGame(Box::new(mandrake_session::films::FilmGame {
+                mesh: FourCC(*b"zm01"),
+                ..Default::default()
+            })),
+            None,
+            false,
+        );
+        assert!(matches!(
+            described_after_stock.as_slice(),
+            [NetEvent::GameDescribed(g)] if g.map_name.is_none()
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

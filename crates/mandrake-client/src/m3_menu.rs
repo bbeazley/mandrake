@@ -333,7 +333,7 @@ impl M3Menus {
             );
         }
         let archive = Arc::new(
-            mandrake_tag::m3::open_m3_tag_files(game_dir, &tag_files, args.m3_local)
+            mandrake_tag::m3::open_m3_tag_files(game_dir, &tag_files, args.include_local())
                 .map_err(|e| anyhow::anyhow!("Myth III tags in {}: {e}", game_dir.display()))?,
         );
         let (mut session, progress) = open_session_with_archive(
@@ -2436,7 +2436,7 @@ mod tests {
             "--archive",
             m2_dir.to_str().unwrap(),
         ]);
-        args.m3_local = false;
+        args.no_local = true;
 
         write_sound_prefs(&m2_dir, NO_MENU_MUSIC);
         write_sound_prefs(&m3_dir, 0);

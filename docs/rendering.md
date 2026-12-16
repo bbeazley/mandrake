@@ -55,7 +55,7 @@ landscape-coplanar model polygons. Category 4 is reflections of sprites and mode
 | `BillboardRenderer`, `TextureAtlas` | `billboard.rs` | Instanced sprite quads from one atlas (`upload_instances`, `render_range`, `render_reflections`, `render_interface_range`), plus `replace_frames_from_cell` for incremental HD atlas upgrades across shards without disturbing earlier shards |
 | `FireShading`, `FireUniforms`, `FireEmber`, `FireDistortion` | `fire.rs` | Opt-in HDR fire and explosion enhancement pipeline (`--fire enhanced`): `Rgba16Float` fire buffer, soft depth feathering, embers/colored sparks, heat-haze shimmer, refractive shockwave ripples, 4-level color-preserving Dual-Kawase bloom, and filmic composite |
 | `PointLightShadowAtlas`, `PointShadowPipelines`, `PointLightShadowUniforms` | `point_shadow.rs` | Shared 4-face point-light shadow atlas (`POINT_SHADOW_FACE_SIZE = 256`, up to `MAX_SHADOWED_POINT_LIGHTS = 6` lights) casting real-time shadows from terrain, models, and alpha-tested billboards |
-| `SunShadowMap`, `SunShadowFrustum`, `SunShadowConfig`, `SunShadowBounds`, `SunShadowUniforms` | `sun_shadow.rs` | Camera-fitted orthographic directional sun shadow map (`SUN_SHADOW_MAP_SIZE = 4096` native / `2048` wasm32, clamped to device limits) with 9-tap PCF filtering and off-screen caster stability |
+| `SunShadowMap`, `SunShadowFrustum`, `SunShadowConfig`, `SunShadowBounds`, `SunShadowUniforms` | `sun_shadow.rs` | Camera-fitted orthographic directional sun shadow map (`SUN_SHADOW_MAP_SIZE = 4096` native / `2048` wasm32, clamped to device limits) with contact-hardening PCSS soft shadows (`sun_softness`) and off-screen caster stability |
 | `GtaoPass`, `GtaoConfig`, `GtaoUniforms`, `AoQuality` | `gtao.rs` | Half-resolution depth-only Ground-Truth Ambient Occlusion (`--ao off|low|high`, unified via `GtaoPass::prepare_slot`) with cross-bilateral depth-aware blur and multiplicative scene composite (`Off` allocates zero GPU targets) |
 | `OverlayRenderer` | `overlay.rs` | HUD and dialog bitmaps (`OverlayImage`, `OverlayLayer`) |
 | `InterfaceScaler` | `interface_scale.rs` | Draws the interface into a logical-size layer and scales it to the window (`composite`, `composite_content`, `composite_into`). Holds the FSR1 and Lanczos-2 passes |
@@ -263,12 +263,18 @@ preset sidecars, or `mandrake.toml`) or forced with `--lighting-darkness` /
   skip masks (`BILLBOARD_SHADOW_SKIP_MASK`). Myth III shares the same atlas architecture via
   `mandrake_m3_render::point_shadow::M3PointShadowRenderer`.
 - **Directional sun lighting & cast shadows (`mandrake_render::sun_shadow`, `lighting::DirectionalSun`):**
-  per-map or preset `sun_elevation`, `sun_azimuth`, `sun_color`, `sun_intensity`, and
-  `sun_shadow_strength` activate `SunShadowMap` — a high-resolution orthographic shadow map
-  (`SUN_SHADOW_MAP_SIZE = 4096` native, `2048` wasm32, clamped by `clamped_sun_shadow_map_size`)
-  whose frustum (`SunShadowFrustum`, `SunShadowBounds`) fits the visible camera ground region while
-  extending along the sun direction so off-screen casters remain stable. Terrain, models, and
-  sprites sample it with 9-tap PCF (`SUN_SHADOW_PCF_RADIUS_TEXELS`).
+  per-map or preset `sun_elevation`, `sun_azimuth`, `sun_color`, `sun_intensity`,
+  `sun_shadow_strength`, and `sun_softness` activate `SunShadowMap` — a high-resolution
+  orthographic shadow map (`SUN_SHADOW_MAP_SIZE = 4096` native, `2048` wasm32, clamped by
+  `clamped_sun_shadow_map_size`) whose frustum (`SunShadowFrustum`, `SunShadowBounds`) fits the
+  visible camera ground region while extending along the sun direction so off-screen casters remain
+  stable. Terrain, models, and sprites filter shadows with contact-hardening PCSS (9-tap Golden-Angle
+  Vogel blocker/umbra search with early-outs for both open sunlit terrain and deep interior umbra +
+  24-tap Gaussian-tapered Vogel PCF scaled by world blocker distance, or fast 9-tap contact PCF when
+  `sun_softness = 0.0`), Rayleigh sky-tinted shadow fill (`sun_sky_shadow_tint`), gentle daylight
+  highlight compression, broadside sun irradiance + two-lobe zenith sky-dome and warm ground-bounce
+  fill on 3D architectural models, and smoothstep contact-AO attenuation of duplicate baked
+  `OverlayMode::Darken` sprite drop-shadows in both Myth II and TFL.
 - **Night Brightness (`lighting::apply_night_brightness`):** live ambient brightness adjustment
   (`-50%` to `+100%`, `[` / `]` hotkeys, `--night-brightness`, or launcher Display tab controls) that
   brightens or darkens night-map ambient light while keeping dynamic point lights and cast shadows

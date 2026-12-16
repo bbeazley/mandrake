@@ -15,7 +15,9 @@ use mandrake_client::settings::{
     with_metaserver_settings, with_tfl_metaserver_settings,
 };
 use mandrake_client::tfl::metaserver::{
-    discover_tfl_metaserver_config, tfl_game_player_teams_from_parts, tfl_game_score_from_parts,
+    discover_tfl_installed_plugins, discover_tfl_metaserver_config,
+    discover_tfl_metaserver_config_in_dir, read_tfl_metaserver_room_art,
+    tfl_game_player_teams_from_parts, tfl_game_score_from_parts,
 };
 use mandrake_common::FourCC;
 use mandrake_net::endpoint::{Endpoint, Event, HostEvent, HostMode, HostOptions};
@@ -1150,4 +1152,205 @@ fn discover_tfl_metaserver_config_defaults_to_bagrada_keeps_rooms_and_applies_ov
 
     let from_cli = discover_tfl_metaserver_config(&archive, saved, Some("127.0.0.1:6400"));
     assert_eq!(from_cli.active_endpoint(), ("127.0.0.1".to_owned(), 6400));
+}
+
+fn write_component_monolith(
+    path: &std::path::Path,
+    name: &str,
+    tags: &[([u8; 4], [u8; 4], &[u8])],
+) {
+    use mandrake_tag::header::{SBMonoHeader, SBTagHeader, encode_c_string};
+    use mandrake_tag::tagset::TYPE_COMPONENT;
+
+    let mut data_offset = (SBMonoHeader::SIZE + SBTagHeader::SIZE * tags.len()) as u32;
+    let mut headers = Vec::with_capacity(tags.len());
+    let mut payloads = Vec::new();
+    for (idx, (group, id, payload)) in tags.iter().enumerate() {
+        headers.push(SBTagHeader {
+            identifier: idx as i16,
+            flags: 0,
+            tag_type_idx: 0,
+            name: encode_c_string::<32>("tag"),
+            tag_type: FourCC(*group),
+            tag_id: FourCC(*id),
+            tag_data_offset: data_offset as i32,
+            tag_data_size: payload.len() as i32,
+            user_data: u32::MAX,
+            version: 1,
+            destination: 0,
+            owner_index: -1,
+            signature: SBTagHeader::SIGNATURE,
+        });
+        data_offset += payload.len() as u32;
+        payloads.extend_from_slice(payload);
+    }
+    let mono = SBMonoHeader {
+        r#type: TYPE_COMPONENT,
+        version: 1,
+        name: encode_c_string::<32>(name),
+        description: [0; 64],
+        entry_tag_count: 0,
+        tag_list_count: tags.len() as u16,
+        checksum: [0x11, 0x22, 0x33, 0x44],
+        flags: 0,
+        size: data_offset,
+        header_checksum: [0; 4],
+        padding: [0; 4],
+        signature: SBMonoHeader::SIG_MTH2,
+    };
+    let mut bytes = Vec::with_capacity(data_offset as usize);
+    mono.write(&mut bytes).unwrap();
+    for h in headers {
+        h.write(&mut bytes).unwrap();
+    }
+    bytes.extend_from_slice(&payloads);
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn encode_stli_lines(lines: &[&str]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for line in lines {
+        raw.extend_from_slice(line.as_bytes());
+        raw.push(b'\r');
+    }
+    raw.push(0);
+    raw
+}
+
+#[test]
+fn tfl_metaserver_plugin_discovery_room_names_and_inrg_art() {
+    let dir = temp_dir("plugin_discovery");
+    let plugins_dir = dir.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let mut archive_lines: Vec<String> = (0..39).map(|i| format!("tfl-{i}")).collect();
+    archive_lines[11] = "myth.bungie.net".to_owned();
+    archive_lines.push("TflArchiveRoom0".to_owned());
+    let archive_line_refs: Vec<&str> = archive_lines.iter().map(String::as_str).collect();
+    let archive_inms = encode_stli_lines(&archive_line_refs);
+    let archive = TagArchive::from_tfl_tags(
+        "synthetic-tfl",
+        vec![(
+            GorTagHeader {
+                name: "inms".to_owned(),
+                name_bytes: [0; 32],
+                group: FourCC(*b"stli"),
+                id: FourCC(*b"inms"),
+                reserved: 0,
+                version: 1,
+                unknown_2c: 0,
+                flags: 0,
+                offset: 0,
+                size: archive_inms.len() as u32,
+                user_data: 0,
+            },
+            archive_inms,
+        )],
+    );
+
+    let mut plugin_lines: Vec<String> = (0..39).map(|i| format!("plug-{i}")).collect();
+    plugin_lines[11] = "meta.example.test:6329".to_owned();
+    plugin_lines.push("PluginRoom0".to_owned());
+    plugin_lines.push("PluginRoom1".to_owned());
+    let plugin_line_refs: Vec<&str> = plugin_lines.iter().map(String::as_str).collect();
+    let plugin_inms = encode_stli_lines(&plugin_line_refs);
+    let plugin_inrg = b"SYNTHETIC_PLUGIN_INRG";
+    let dummy_medi = b"DUMMY_M2_MEDI_SHOULD_NOT_LOAD";
+
+    write_component_monolith(
+        &plugins_dir.join("GateOfStorms"),
+        "GateOfStorms",
+        &[
+            (*b"stli", *b"inms", &plugin_inms),
+            (*b".256", *b"inrg", plugin_inrg),
+            (*b"bina", *b"medi", dummy_medi),
+        ],
+    );
+
+    let mut minimal_lines: Vec<String> = (0..12).map(|i| format!("min-{i}")).collect();
+    minimal_lines[11] = "minimal.example.test".to_owned();
+    let minimal_refs: Vec<&str> = minimal_lines.iter().map(String::as_str).collect();
+    let minimal_inms = encode_stli_lines(&minimal_refs);
+    write_component_monolith(
+        &plugins_dir.join("MinimalMeta"),
+        "MinimalMeta",
+        &[(*b"stli", *b"inms", &minimal_inms)],
+    );
+
+    let installed = discover_tfl_installed_plugins(&dir);
+    assert_eq!(installed.len(), 2);
+    assert_eq!(installed[0].name, "GateOfStorms");
+    assert_eq!(installed[0].host, "meta.example.test");
+    assert_eq!(installed[0].port, 6329);
+    assert_eq!(installed[1].name, "MinimalMeta");
+    assert_eq!(installed[1].host, "minimal.example.test");
+    assert_eq!(installed[1].port, DEFAULT_LOGIN_PORT);
+
+    let settings = MetaserverSettings {
+        plugin: "gateofstorms".to_owned(),
+        ..MetaserverSettings::default()
+    };
+    let config = discover_tfl_metaserver_config_in_dir(&dir, &archive, settings, None, None);
+    assert_eq!(config.active_plugin.as_deref(), Some("GateOfStorms"));
+    assert_eq!(config.default_host, DEFAULT_METASERVER_HOST);
+    assert_eq!(config.default_port, DEFAULT_LOGIN_PORT);
+    assert_eq!(
+        config.active_endpoint(),
+        ("meta.example.test".to_owned(), 6329)
+    );
+    assert_eq!(
+        config.room_names.get(&0),
+        Some(&Text(b"PluginRoom0".to_vec()))
+    );
+    assert_eq!(
+        config.room_names.get(&1),
+        Some(&Text(b"PluginRoom1".to_vec()))
+    );
+
+    let art = read_tfl_metaserver_room_art(&dir, config.active_plugin.as_deref());
+    assert_eq!(art.as_deref(), Some(&plugin_inrg[..]));
+    assert_eq!(
+        read_tfl_metaserver_room_art(&dir, Some("gateofstorms")).as_deref(),
+        Some(&plugin_inrg[..])
+    );
+    assert_eq!(read_tfl_metaserver_room_art(&dir, None), None);
+    assert_eq!(
+        read_tfl_metaserver_room_art(&dir, Some("MinimalMeta")),
+        None
+    );
+
+    let overridden = discover_tfl_metaserver_config_in_dir(
+        &dir,
+        &archive,
+        MetaserverSettings::default(),
+        Some("GateOfStorms"),
+        Some("override.example.test:6401"),
+    );
+    assert_eq!(overridden.active_plugin.as_deref(), Some("GateOfStorms"));
+    assert_eq!(
+        overridden.active_endpoint(),
+        ("override.example.test".to_owned(), 6401)
+    );
+
+    let fallback_rooms = discover_tfl_metaserver_config_in_dir(
+        &dir,
+        &archive,
+        MetaserverSettings::default(),
+        Some("MinimalMeta"),
+        None,
+    );
+    assert_eq!(fallback_rooms.active_plugin.as_deref(), Some("MinimalMeta"));
+    assert_eq!(
+        fallback_rooms.active_endpoint(),
+        ("minimal.example.test".to_owned(), DEFAULT_LOGIN_PORT)
+    );
+    assert_eq!(
+        fallback_rooms.room_names.get(&0),
+        Some(&Text(b"TflArchiveRoom0".to_vec()))
+    );
+
+    let mut dialogs = mandrake_dialogs::tfl::TflDialogs::with_shared_archive(Arc::new(archive));
+    dialogs.set_metaserver_room_art(art);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

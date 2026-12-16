@@ -128,10 +128,12 @@ the tag types:
 `tags/` and `plugins/` (`engine_tag_files`, `TagLookup`, `scan_myth2_plugins`) and verify/stage-install
 downloaded Myth II plugin archives (`verify_myth2_plugin_reader`, `install_staged_myth2_download`,
 `install_staged_myth2_download_with_options`, rejecting protected stock/patch archives).
-`mandrake_tag::tfl` reads The Fallen Lords' data, and `mandrake_tag::m3` reads and writes Myth III's
-`dng2` tag archives, runtime plugins (`m3::plugins`), loose `local/` tags, tag/plugin writers
-(`m3::writer`), skeletal models (`skmd`), skeletal animations (`skan`), texture stacks (`txst`),
-sprite sheets (`spri`), ground sprites (`grsp`), JPEGs (`jpeg`), and lighting tags (`glli`/`loli`/`meef`).
+`mandrake_tag::tfl` reads and writes The Fallen Lords' `.gor` archives, `text` tags, dual-plane
+landscape `.256` textures, overhead `.256` bitmaps, and version 7 `mesh` patches, and
+`mandrake_tag::m3` reads and writes Myth III's `dng2` tag archives, runtime plugins (`m3::plugins`),
+loose `local/` tags, tag/plugin writers (`m3::writer`), skeletal models (`skmd`), skeletal animations
+(`skan`), texture stacks (`txst`), sprite sheets (`spri`), ground sprites (`grsp`), JPEGs (`jpeg`),
+and lighting tags (`glli`/`loli`/`meef`).
 
 **mandrake-conf**: pure-Rust shared configuration crate used by `mandrake-client` and
 `mandrake-launcher`. Holds the compiled-in shipped templates (`DEFAULT_CONF_TOML`,
@@ -335,10 +337,12 @@ Docker setup in `docker/`. See [server.md](server.md).
 per-IP/global rate limits and storage quotas, and writes reports atomically with mode `0600`.
 Isolated Docker setup in `docker/reports/`.
 
-**tools/m2-tag-dump**: a command-line inspector for tag archives. It lists tags (`--info`, `-t`,
-`-n`) and extracts tags (`-e`, `dump-raw`). Its subcommands inspect a tag type or write a report:
-`inspect-mesh`, `inspect-unit`, `inspect-coll`, `export-obj`, `media-report`, `lighting-report`,
-`map-actions`, and others. `--help` lists them.
+**tools/m2-tag-dump**: a command-line inspector and authoring tool for tag archives. It lists tags
+(`--info`, `-t`, `-n`), extracts tags (`-e`, `dump-raw`), inspects tag types or writes reports
+(`inspect-mesh` for both Myth II v11 and TFL v7 meshes, `inspect-unit`, `inspect-coll`, `export-obj`,
+`media-report`, `lighting-report`, `map-actions`), and supports TFL `.gor` / `.256` / v7 `mesh`
+round-trip authoring (`export-tfl-landscape`, `import-tfl-landscape`, `export-tfl-overhead`,
+`import-tfl-overhead`, `patch-tfl-mesh`, `pack-gor`). `--help` lists all subcommands.
 
 **tools/m2-rec-dump**: prints a film as JSON, `m2-rec-dump FILM > film.json`. The output holds the
 header, a command summary, and the commands by tick.

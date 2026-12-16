@@ -1160,7 +1160,7 @@ impl M3WindowApp {
                 ControlAction::OverheadMap => {
                     self.apply_hud_action(M3HudAction::ToggleOverheadMap);
                 }
-                ControlAction::ToggleControlBar => {
+                ControlAction::ToggleStatusBar | ControlAction::ToggleControlBar => {
                     self.apply_hud_action(M3HudAction::ToggleStatusBar);
                 }
                 ControlAction::ToggleFpsDisplay => {

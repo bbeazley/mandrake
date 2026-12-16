@@ -677,12 +677,12 @@ fn billboard_apply_night_sun(
     base_rgb: vec3<f32>,
     light_sum: vec3<f32>,
     neg_sum: vec3<f32>,
-    shadow_factor: f32,
+    shadow_tint: vec3<f32>,
     sun_term: vec3<f32>,
 ) -> vec3<f32> {
     let total_light = light_sum + sun_term;
     let compressed = total_light / (vec3<f32>(1.0) + total_light * 0.78);
-    var lit_color = base_rgb * (scene.ambient_tint.rgb * shadow_factor + compressed);
+    var lit_color = base_rgb * (scene.ambient_tint.rgb * shadow_tint + compressed);
     if (any(neg_sum > vec3<f32>(0.0))) {
         lit_color = lit_color * exp(-neg_sum * 1.2);
     }
@@ -694,7 +694,7 @@ fn billboard_apply_day_sun(
     in: VertexOutput,
     bounce: vec3<f32>,
     neg_sum: vec3<f32>,
-    shadow_factor: f32,
+    shadow_tint: vec3<f32>,
     sun_term: vec3<f32>,
 ) -> vec3<f32> {
     let straight = color.rgb / max(color.a, 1.0e-4);
@@ -707,7 +707,7 @@ fn billboard_apply_day_sun(
         let under_weight = smoothstep(0.15, 0.90, v_bottom);
         let under_glow = bounce * (0.16 + 0.84 * under_weight) * 1.05 + straight * sun_term;
         var lit_straight = clamp(
-            straight * shadow_factor + under_glow / (vec3<f32>(1.0) + under_glow * 0.58),
+            straight * shadow_tint + under_glow / (vec3<f32>(1.0) + under_glow * 0.58),
             vec3<f32>(0.0),
             vec3<f32>(1.0),
         );
@@ -720,7 +720,7 @@ fn billboard_apply_day_sun(
     let albedo_response = straight * 0.85 + vec3<f32>(luma * 0.15);
     let added = bounce * albedo_response * 0.92 + straight * sun_term;
     var lit_straight = clamp(
-        straight * shadow_factor + added / (vec3<f32>(1.0) + added * 0.65),
+        straight * shadow_tint + added / (vec3<f32>(1.0) + added * 0.65),
         vec3<f32>(0.0),
         vec3<f32>(1.0),
     );
@@ -870,22 +870,26 @@ fn shade_sprite(in: VertexOutput) -> vec4<f32> {
             let sun_dir = sun_shadow.sun_dir_intensity.xyz;
             let sun_intensity = sun_shadow.sun_dir_intensity.w;
             let sun_color = sun_shadow.sun_color_shadow.rgb;
-            let sun_shadow_strength = sun_shadow.sun_color_shadow.w;
+            let sun_shadow_strength = sun_shadow.sun_color_shadow.w * 0.52;
             let vis = billboard_sun_visibility(in, sun_dir);
-            let shadow_factor = mix(1.0 - sun_shadow_strength * 0.85, 1.0, vis);
+            let ambient_luma = dot(scene.ambient_tint.rgb, vec3<f32>(0.299, 0.587, 0.114));
             let sun_term = sun_color * (sun_intensity * 0.75 * vis);
             if (ambient_blend >= 1.0) {
+                let shadow_tint = sun_sky_shadow_tint(sun_shadow_strength, vis, ambient_luma, true);
                 color = vec4<f32>(
-                    billboard_apply_night_sun(color.rgb, light_sum, night_neg, shadow_factor, sun_term),
+                    billboard_apply_night_sun(color.rgb, light_sum, night_neg, shadow_tint, sun_term),
                     color.a,
                 );
             } else if (ambient_blend > 0.0) {
-                let night_lit = billboard_apply_night_sun(color.rgb, light_sum, night_neg, shadow_factor, sun_term);
-                let day_lit = billboard_apply_day_sun(color, in, bounce, day_neg, shadow_factor, sun_term);
+                let night_tint = sun_sky_shadow_tint(sun_shadow_strength, vis, ambient_luma, true);
+                let day_tint = sun_sky_shadow_tint(sun_shadow_strength, vis, ambient_luma, false);
+                let night_lit = billboard_apply_night_sun(color.rgb, light_sum, night_neg, night_tint, sun_term);
+                let day_lit = billboard_apply_day_sun(color, in, bounce, day_neg, day_tint, sun_term);
                 color = vec4<f32>(mix(day_lit, night_lit, ambient_blend), color.a);
             } else {
+                let shadow_tint = sun_sky_shadow_tint(sun_shadow_strength, vis, ambient_luma, false);
                 color = vec4<f32>(
-                    billboard_apply_day_sun(color, in, bounce, day_neg, shadow_factor, sun_term),
+                    billboard_apply_day_sun(color, in, bounce, day_neg, shadow_tint, sun_term),
                     color.a,
                 );
             }

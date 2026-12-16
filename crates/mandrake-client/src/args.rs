@@ -340,6 +340,15 @@ pub struct Args {
 
     #[arg(
         long,
+        value_name = "NAME",
+        value_parser = parse_non_empty_name,
+        help = "With --game tfl: activate a TFL external plugin from tags/plugins/ (by filename, \
+                stem, header name, or path) at startup for Single Player and default Multiplayer"
+    )]
+    pub(crate) tfl_plugin: Option<String>,
+
+    #[arg(
+        long,
         help = "With --game tfl: emit stock TFL 1.5 wire descriptions (version 0 instead of the \
                 TFL5 marker) for interoperability with stock TFL 1.5 peers"
     )]
@@ -437,9 +446,17 @@ pub struct Args {
 
     #[arg(
         long,
-        help = "With --game myth3: load loose tag overrides from the Myth III local/ folder \
-                on top of base archives, ffPatch.tag, and --plugin archives. Ignored when \
-                replaying a film"
+        help = "Disable loading loose tag overrides from the local/ folder in single-player \
+                (Myth II and Myth III). Loose local/ overrides are always disabled in multiplayer \
+                and film replays"
+    )]
+    pub(crate) no_local: bool,
+
+    #[arg(
+        long,
+        hide = true,
+        help = "Deprecated no-op: loose local/ overrides are enabled by default in single-player \
+                (use --no-local to disable)"
     )]
     pub(crate) m3_local: bool,
 
@@ -1034,6 +1051,14 @@ pub struct Args {
 
     #[arg(
         long,
+        value_name = "FACTOR",
+        value_parser = parse_sun_softness,
+        help = "With --lighting on: directional sun shadow penumbra softness (0 to 3, default 1; 0 for fixed contact PCF)"
+    )]
+    pub(crate) lighting_sun_softness: Option<f32>,
+
+    #[arg(
+        long,
         allow_hyphen_values = true,
         value_name = "PCT",
         value_parser = parse_night_brightness,
@@ -1145,8 +1170,9 @@ pub struct Args {
         value_name = "AUTO|STOCK|NAME",
         default_value = "auto",
         value_parser = parse_addon_choice,
-        help = "Type-6 formation add-on selector: auto (default, highest-version add-on), \
-                stock (disable type-6 formation add-ons), or a specific add-on plugin name"
+        help = "Custom formation selector: auto (default, local/formations/ then highest-version \
+                type-6 add-on), stock (disable custom formations), or a specific type-6 add-on \
+                plugin name"
     )]
     pub(crate) formation_addon: mandrake_conf::AddonChoice,
 
@@ -1839,6 +1865,13 @@ fn parse_fog_softness(text: &str) -> Result<f32, String> {
     }
 }
 
+fn parse_sun_softness(text: &str) -> Result<f32, String> {
+    match text.trim().parse::<f32>() {
+        Ok(v) if (0.0..=3.0).contains(&v) => Ok(v),
+        _ => Err("a number from 0 to 3".to_owned()),
+    }
+}
+
 pub(crate) fn parse_night_brightness(text: &str) -> Result<i16, String> {
     mandrake_conf::parse_night_brightness_str(text).ok_or_else(|| {
         format!(
@@ -1950,6 +1983,10 @@ pub(crate) fn records_direct_game(a: &Args) -> bool {
 }
 
 impl Args {
+    pub(crate) fn include_local(&self) -> bool {
+        !self.no_local
+    }
+
     pub(crate) fn tfl_sprite_cache_cli_requested(&self) -> bool {
         self.tfl_sprite_cache_status
             || self.build_tfl_sprite_cache
@@ -2501,6 +2538,7 @@ mod fog_tests {
         assert_eq!(a.lighting_darkness, None);
         assert_eq!(a.lighting_ambient_color, None);
         assert_eq!(a.lighting_light_intensity, None);
+        assert_eq!(a.lighting_sun_softness, None);
 
         let a = Args::try_parse_from([
             "mandrake",
@@ -2512,13 +2550,20 @@ mod fog_tests {
             "0.25,0.32,0.45",
             "--lighting-light-intensity",
             "0.85",
+            "--lighting-sun-softness",
+            "1.5",
         ])
         .unwrap();
         assert_eq!(a.lighting, Some(Lighting::On));
         assert_eq!(a.lighting_darkness, Some(0.2));
         assert_eq!(a.lighting_ambient_color, Some([0.25, 0.32, 0.45]));
         assert_eq!(a.lighting_light_intensity, Some(0.85));
+        assert_eq!(a.lighting_sun_softness, Some(1.5));
         assert_eq!(a.night_brightness, None);
+        assert!(Args::try_parse_from(["mandrake", "--lighting-sun-softness", "0"]).is_ok());
+        assert!(Args::try_parse_from(["mandrake", "--lighting-sun-softness", "3.0"]).is_ok());
+        assert!(Args::try_parse_from(["mandrake", "--lighting-sun-softness", "3.5"]).is_err());
+        assert!(Args::try_parse_from(["mandrake", "--lighting-sun-softness", "-0.1"]).is_err());
 
         for (raw, expected) in [
             ("-50", -50),
@@ -2767,10 +2812,16 @@ mod sound_flag_tests {
     }
 
     #[test]
-    fn m3_local_flag_defaults_false_and_parses_with_plugins() {
+    fn no_local_and_legacy_m3_local_flags_parse() {
         let def = parse(&["--game", "myth3"]).unwrap();
+        assert!(!def.no_local);
+        assert!(def.include_local());
         assert!(!def.m3_local);
         assert!(def.plugin.is_empty());
+
+        let disabled = parse(&["--game", "myth3", "--no-local"]).unwrap();
+        assert!(disabled.no_local);
+        assert!(!disabled.include_local());
 
         let with = parse(&[
             "--game",
@@ -2785,8 +2836,12 @@ mod sound_flag_tests {
         ])
         .unwrap();
         assert!(with.m3_local);
+        assert!(with.include_local());
         assert_eq!(with.plugin, ["my_mod", "extra.tag"]);
         assert_eq!(with.mesh.as_deref(), Some("cstm"));
+
+        let both = parse(&["--game", "myth3", "--m3-local", "--no-local"]).unwrap();
+        assert!(!both.include_local());
     }
 
     #[test]
@@ -2861,6 +2916,7 @@ mod sound_flag_tests {
             camera_addon: AddonChoice::Stock,
             metaserver: Some("GateofStormsNet".to_owned()),
             disabled_plugins: vec!["Plugin One, v1".to_owned(), "Plugin Two".to_owned()],
+            local_overrides: false,
         };
         let profile_args = profile.cli_args();
         let argv: Vec<&str> = std::iter::once("mandrake")
@@ -2887,8 +2943,11 @@ mod sound_flag_tests {
         assert_eq!(parsed.camera_addon, AddonChoice::Stock);
         assert_eq!(parsed.metaserver_plugin.as_deref(), Some("GateofStormsNet"));
         assert_eq!(parsed.disabled_plugins, ["Plugin One, v1", "Plugin Two"]);
+        assert!(parsed.no_local);
+        assert!(!parsed.include_local());
 
         let tfl_none = TflPluginProfile {
+            external_plugin: None,
             enhancement_mode: EnhancementMode::None,
             enhancement_packs: vec!["Ignored".to_owned()],
         };
@@ -2897,14 +2956,36 @@ mod sound_flag_tests {
             .chain(tfl_args.iter().map(String::as_str))
             .collect();
         let parsed_tfl = Args::try_parse_from(tfl_argv).unwrap();
+        assert_eq!(parsed_tfl.tfl_plugin, None);
         assert_eq!(
             parsed_tfl.enhancement_pack_selection(),
             EnhancementPackSelection::None
         );
 
+        let tfl_with_plugin = TflPluginProfile {
+            external_plugin: Some("Fallen Campaign.gor".to_owned()),
+            enhancement_mode: EnhancementMode::Custom,
+            enhancement_packs: vec!["TFL Detail".to_owned()],
+        };
+        let tfl_plugin_args = tfl_with_plugin.cli_args();
+        let tfl_plugin_argv: Vec<&str> = std::iter::once("mandrake")
+            .chain(tfl_plugin_args.iter().map(String::as_str))
+            .collect();
+        let parsed_tfl_plugin = Args::try_parse_from(tfl_plugin_argv).unwrap();
+        assert_eq!(
+            parsed_tfl_plugin.tfl_plugin.as_deref(),
+            Some("Fallen Campaign.gor")
+        );
+        assert_eq!(
+            parsed_tfl_plugin.enhancement_pack_selection(),
+            EnhancementPackSelection::Explicit(vec!["TFL Detail".to_owned()])
+        );
+
         assert!(parse(&["--formation-addon", ""]).is_err());
         assert!(parse(&["--camera-addon", "   "]).is_err());
         assert!(parse(&["--metaserver-plugin", ""]).is_err());
+        assert!(parse(&["--tfl-plugin", ""]).is_err());
+        assert!(parse(&["--tfl-plugin", "   "]).is_err());
     }
 
     #[test]

@@ -1120,24 +1120,29 @@ fn resolve_ci_dir(
     parent: &Path,
     name: &str,
 ) -> Option<PathBuf> {
+    // Scan list_dir before probing parent.join(name) so case-insensitive
+    // filesystems preserve the existing on-disk directory casing.
+    let mut matches = Vec::new();
+    for entry in vfs.list_dir(&parent.to_string_lossy()) {
+        let path = PathBuf::from(&entry);
+        let Some(entry_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !entry_name.eq_ignore_ascii_case(name) || vfs.is_file(&entry) {
+            continue;
+        }
+        if entry_name == name {
+            return Some(path);
+        }
+        matches.push(path);
+    }
+    matches.sort();
+    if let Some(found) = matches.into_iter().next() {
+        return Some(found);
+    }
     let direct = parent.join(name);
     let direct_s = direct.to_string_lossy();
-    if vfs.exists(&direct_s) && !vfs.is_file(&direct_s) {
-        return Some(direct);
-    }
-    let mut matches: Vec<PathBuf> = vfs
-        .list_dir(&parent.to_string_lossy())
-        .into_iter()
-        .filter(|entry| !vfs.is_file(entry))
-        .map(PathBuf::from)
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
-        })
-        .collect();
-    matches.sort();
-    matches.into_iter().next()
+    (vfs.exists(&direct_s) && !vfs.is_file(&direct_s)).then_some(direct)
 }
 
 fn is_os_metadata_file(path: &str) -> bool {
@@ -2336,6 +2341,127 @@ mod tests {
             files.len(),
             1,
             "must not leave duplicate Chimera and chimera"
+        );
+    }
+
+    struct CaseInsensitiveVfs {
+        dirs: Vec<String>,
+        files: Vec<String>,
+        list_enabled: bool,
+    }
+
+    impl CaseInsensitiveVfs {
+        fn norm(path: &str) -> String {
+            path.replace('\\', "/").trim_end_matches('/').to_owned()
+        }
+
+        fn has_dir(&self, path: &str) -> bool {
+            let key = Self::norm(path);
+            self.dirs
+                .iter()
+                .any(|d| Self::norm(d).eq_ignore_ascii_case(&key))
+        }
+
+        fn has_file(&self, path: &str) -> bool {
+            let key = Self::norm(path);
+            self.files
+                .iter()
+                .any(|f| Self::norm(f).eq_ignore_ascii_case(&key))
+        }
+    }
+
+    impl mandrake_common::VirtualFileSystem for CaseInsensitiveVfs {
+        fn read_file(&self, path: &str) -> Result<Vec<u8>, mandrake_common::M2Error> {
+            Err(mandrake_common::M2Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                path,
+            )))
+        }
+
+        fn open_reader(
+            &self,
+            path: &str,
+        ) -> Result<Box<dyn mandrake_common::SeekableRead + Send>, mandrake_common::M2Error>
+        {
+            Err(mandrake_common::M2Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                path,
+            )))
+        }
+
+        fn exists(&self, path: &str) -> bool {
+            self.has_dir(path) || self.has_file(path)
+        }
+
+        fn is_file(&self, path: &str) -> bool {
+            self.has_file(path)
+        }
+
+        fn list_dir(&self, dir: &str) -> Vec<String> {
+            if !self.list_enabled {
+                return Vec::new();
+            }
+            let prefix = format!("{}/", Self::norm(dir));
+            self.dirs
+                .iter()
+                .chain(self.files.iter())
+                .filter_map(|entry| {
+                    let entry_norm = Self::norm(entry);
+                    if entry_norm.len() <= prefix.len()
+                        || !entry_norm[..prefix.len()].eq_ignore_ascii_case(&prefix)
+                    {
+                        return None;
+                    }
+                    let rest = &entry_norm[prefix.len()..];
+                    if rest.contains('/') {
+                        return None;
+                    }
+                    Some(Path::new(dir).join(rest).to_string_lossy().into_owned())
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn resolve_ci_dir_preserves_on_disk_casing_on_case_insensitive_vfs() {
+        let vfs = CaseInsensitiveVfs {
+            dirs: vec![
+                "tfl/Tags".into(),
+                "tfl/Tags/Plugins".into(),
+                "both/Tags".into(),
+                "both/tags".into(),
+                "multi/Tags".into(),
+                "multi/TAGS".into(),
+            ],
+            files: vec!["onlyfile/tags".into()],
+            list_enabled: true,
+        };
+
+        assert!(mandrake_common::VirtualFileSystem::exists(&vfs, "tfl/tags"));
+        let tags_dir = resolve_ci_dir(&vfs, Path::new("tfl"), "tags").unwrap();
+        assert_eq!(tags_dir, Path::new("tfl").join("Tags"));
+        let plugins_dir = resolve_ci_dir(&vfs, &tags_dir, "plugins").unwrap();
+        assert_eq!(plugins_dir, Path::new("tfl").join("Tags").join("Plugins"));
+
+        assert_eq!(
+            resolve_ci_dir(&vfs, Path::new("both"), "tags"),
+            Some(Path::new("both").join("tags"))
+        );
+        assert_eq!(
+            resolve_ci_dir(&vfs, Path::new("multi"), "tags"),
+            Some(Path::new("multi").join("TAGS"))
+        );
+        assert_eq!(resolve_ci_dir(&vfs, Path::new("onlyfile"), "tags"), None);
+        assert_eq!(resolve_ci_dir(&vfs, Path::new("missing"), "tags"), None);
+
+        let no_list_vfs = CaseInsensitiveVfs {
+            dirs: vec!["tfl/tags".into()],
+            files: Vec::new(),
+            list_enabled: false,
+        };
+        assert_eq!(
+            resolve_ci_dir(&no_list_vfs, Path::new("tfl"), "tags"),
+            Some(Path::new("tfl").join("tags"))
         );
     }
 }

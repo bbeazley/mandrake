@@ -1657,6 +1657,172 @@ fn render_real_m3_metaserver_screens() {
 }
 
 #[test]
+#[ignore]
+fn render_real_m3_lobby_screen() {
+    use mandrake_common::game_options;
+    use mandrake_net::player_data::{Appearance, PlayerData, fixed};
+    use mandrake_session::films::FilmGame;
+    use mandrake_session::net::{BackLog, ChatKind, ChatLine, HOST_ID, Lobby, LobbyScreen};
+    use mandrake_session::{FilmDetails, FrontEnd};
+
+    let data_dir = PathBuf::from(std::env::var("MYTH3_DATA_DIR").expect("MYTH3_DATA_DIR"));
+    let out_dir = PathBuf::from(std::env::var("M3_VISUAL_OUT_DIR").expect("M3_VISUAL_OUT_DIR"));
+    let filename = std::env::var("M3_LOBBY_PNG_NAME").unwrap_or_else(|_| "lobby.png".to_string());
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let archive = mandrake_tag::m3::open_m3_tags(&data_dir).expect("open_m3_tags");
+    let mut dialogs = M3Dialogs::new(archive);
+
+    let make_player =
+        |net_id: i32, team: i32, ready: u32, name: &[u8], team_name: &[u8], colors: [u16; 8]| {
+            PlayerData {
+                field_00: 0,
+                field_02: 0,
+                flags: 0,
+                field_06: 0,
+                team,
+                net_id,
+                ready,
+                team_locked: 0,
+                metaserver_id: 0,
+                metaserver: 0,
+                field_1d: 0,
+                version: 0,
+                build: 0,
+                field_22: [0; 6],
+                appearance: Appearance {
+                    field_00: 0,
+                    rank: 0,
+                    name: fixed(name),
+                    team_name: fixed(team_name),
+                    colors,
+                },
+            }
+        };
+
+    let mut desc = GameDescription::read(&[0u8; 0x23e]).unwrap();
+    desc.parameters.version = M3_GAMEPLAY_VERSION;
+    desc.parameters.max_players = 8;
+    desc.parameters.time_limit = 15 * 1800;
+    desc.parameters.options = game_options::TEAMS
+        | game_options::VETERANS
+        | game_options::DEATHMATCH
+        | game_options::UNIT_TRADING
+        | game_options::ANTI_CLUMP;
+
+    let mut chat = BackLog::default();
+    chat.push(ChatLine::notice(b"Welcome to the Myth III Network Lobby!"));
+    chat.push(ChatLine::said(
+        Text(b"Connacht".to_vec()),
+        Text(b"Everyone ready for Body Count on Pepper Heights?".to_vec()),
+    ));
+    chat.push(ChatLine {
+        kind: ChatKind::Team,
+        name: Text(b"Damas".to_vec()),
+        text: Text(b"Let's take the high ground early.".to_vec()),
+    });
+    chat.push(ChatLine::said(
+        Text(b"Myrdred".to_vec()),
+        Text(b"Ready up, let's roll!".to_vec()),
+    ));
+
+    let details = FilmDetails {
+        name: Text(b"Wolf Age Brawl - Championship Finals".to_vec()),
+        game: FilmGame {
+            mode: 0,
+            game_type: 0,
+            options: game_options::TEAMS
+                | game_options::VETERANS
+                | game_options::HOST_OBSERVER
+                | game_options::DEATHMATCH
+                | game_options::UNIT_TRADING
+                | game_options::ANTI_CLUMP,
+            time_limit: 15 * 1800,
+            mesh: FourCC(*b"LM00"),
+            difficulty: 4,
+            captain: 1,
+            planning_time: 90 * 30,
+            flags: 0,
+            build_number: 0,
+            version_id: 0,
+            plugins: Vec::new(),
+            gameplay_version: M3_GAMEPLAY_VERSION as i16,
+            version_of_id: 0,
+            map_name: Some(Text(b"Pepper Heights".to_vec())),
+            map_subtitle: None,
+            players: Vec::new(),
+            date: Text::default(),
+            plugins_missing: false,
+            plugins_present: true,
+            art: Some(FourCC(*b"LM00")),
+            art_plugins: Vec::new(),
+            starting_locations: 4,
+            preview_rgba: None,
+            plugin_notice: None,
+        },
+    };
+
+    let lobby = Lobby {
+        host: true,
+        owner: true,
+        local_id: HOST_ID,
+        players: vec![
+            make_player(
+                HOST_ID,
+                HOST_ID,
+                1,
+                b"Connacht",
+                b"Heron Guard",
+                [0xc000, 0x2000, 0x2000, 0, 0xe000, 0xc000, 0x4000, 0],
+            ),
+            make_player(
+                1,
+                HOST_ID,
+                1,
+                b"Damas",
+                b"Heron Guard",
+                [0x2000, 0x5000, 0xc000, 0, 0xd000, 0xd000, 0xd000, 0],
+            ),
+            make_player(
+                2,
+                2,
+                0,
+                b"Myrdred",
+                b"Dark Legion",
+                [0x2000, 0x8000, 0x2000, 0, 0xe000, 0xe000, 0x2000, 0],
+            ),
+            make_player(
+                3,
+                -1,
+                1,
+                b"Ravanna",
+                b"Lone Wolf",
+                [0x8000, 0x2000, 0x8000, 0, 0xe000, 0xb000, 0x2000, 0],
+            ),
+        ],
+        description: desc,
+        chat,
+        locked: false,
+        can_start: true,
+        host_controls: true,
+        details: Some(details),
+    };
+    let replies = BackLog::default();
+    let latencies = [(HOST_ID, 0u16), (1, 34), (2, 78), (3, 125)];
+    let screen = Screen::Net(NetScreen::Lobby(LobbyScreen {
+        lobby: &lobby,
+        latencies: &latencies,
+        replies: &replies,
+        show_ping: true,
+    }));
+
+    let _ = dialogs.frame(&screen, &frame_input(50, &[], false));
+    let typed: Vec<UiEvent> = "gl hf everyone!".chars().map(UiEvent::Text).collect();
+    let _ = dialogs.frame(&screen, &frame_input(100, &typed, false));
+    write_bitmap_png(dialogs.canvas(), &out_dir.join(filename));
+}
+
+#[test]
 fn m3_direct_joining_does_not_open_lann_or_prefill_tcpip_ip() {
     use mandrake_session::MainMenu;
     use mandrake_session::net::{JoinFailed, JoinFailure, Joining};
@@ -2318,4 +2484,237 @@ fn m3_room_single_line_lists_tab_scoped_whisper_and_double_click_join_gate() {
     room.selected_game = Some(501);
     let join_actions = double_click_game_row(&mut dialogs, &room, 0, &mut t);
     assert!(join_actions.contains(&MetaserverAction::JoinGame(501)));
+}
+
+fn encode_rendered_synthetic_font(line_height: i16) -> Vec<u8> {
+    let ascent = line_height - 2;
+    let descent: i16 = 2;
+    let glyph_w = line_height;
+    let glyph_h: i16 = 4;
+    let pixel_count = (glyph_w * glyph_h) as usize;
+    let mut data = Vec::new();
+    for c in *b" Aa0*" {
+        for v in [i16::from(c), glyph_w, glyph_w, glyph_h, 0, glyph_h, 0, 0] {
+            data.extend_from_slice(&v.to_be_bytes());
+        }
+        data.extend(std::iter::repeat_n(0x00u8, pixel_count));
+        if pixel_count & 1 != 0 {
+            data.push(0);
+        }
+    }
+    let mut header = vec![0u8; 64];
+    header[4..6].copy_from_slice(&ascent.to_be_bytes());
+    header[6..8].copy_from_slice(&descent.to_be_bytes());
+    header[8..10].copy_from_slice(&0i16.to_be_bytes());
+    header[0x0c..0x10].copy_from_slice(&5i32.to_be_bytes());
+    header[0x10..0x14].copy_from_slice(&64u32.to_be_bytes());
+    header[0x14..0x18].copy_from_slice(&(data.len() as u32).to_be_bytes());
+    header.extend_from_slice(&data);
+    header
+}
+
+#[test]
+fn m3_lobby_uses_scaled_fonts_and_player_padding() {
+    use mandrake_dialogs::m3::lobby::{GASA, GASA_GAME};
+    use mandrake_session::films::FilmGame;
+    use mandrake_session::net::{BackLog, HOST_ID, Lobby, LobbyScreen};
+    use mandrake_session::{FilmDetails, FrontEnd};
+
+    let base = synthetic_m3_resources();
+    let fonts: HashMap<FourCC, Vec<u8>> = [
+        (FourCC(*b"m3s1"), encode_rendered_synthetic_font(10)),
+        (FourCC(*b"m3s2"), encode_rendered_synthetic_font(12)),
+        (FourCC(*b"m3s3"), encode_rendered_synthetic_font(15)),
+        (FourCC(*b"m3s4"), encode_rendered_synthetic_font(19)),
+        (FourCC(*b"m3s5"), encode_rendered_synthetic_font(24)),
+        (FourCC(*b"m3s6"), encode_rendered_synthetic_font(30)),
+    ]
+    .into_iter()
+    .collect();
+    let mut dialogs_map: HashMap<FourCC, Vec<u8>> = [DIBA, NEMA, PLLI]
+        .into_iter()
+        .filter_map(|id| {
+            let def = base.dialog(id)?;
+            Some((id, encode_dialog(&def)))
+        })
+        .collect();
+    dialogs_map.insert(
+        GASA,
+        encode_dialog(&DialogDefinition {
+            version: 1,
+            rect: Rect::new(81, 641, 651, 1562),
+            items: vec![make_item(
+                b"game",
+                GASA_GAME,
+                Rect::new(0, 0, 570, 921),
+                b"",
+            )],
+        }),
+    );
+
+    let res = Resources::from_source(move |group, id| match &group.0 {
+        b"font" => fonts.get(&id).cloned(),
+        b"bina" => dialogs_map.get(&id).cloned(),
+        b"stli" if id == FourCC(*b"ingo") => Some(b"0\r1\r%s\r%s\r\0".to_vec()),
+        b"stli" if id == FourCC(*b"innn") => {
+            Some(b"Body Count\rSteal the Bacon\rCapture the Flag\r\0".to_vec())
+        }
+        _ => None,
+    });
+
+    let mut dialogs = M3Dialogs::with_resources(res);
+    let desc = GameDescription::read(&[0u8; 0x23e]).unwrap();
+    let details = FilmDetails {
+        name: Text(b"A".to_vec()),
+        game: FilmGame {
+            mode: 0,
+            game_type: 13,
+            options: 0,
+            time_limit: 0,
+            mesh: FourCC(*b"LM00"),
+            difficulty: 2,
+            captain: -1,
+            planning_time: 0,
+            flags: 0,
+            build_number: 0,
+            version_id: 0,
+            plugins: Vec::new(),
+            gameplay_version: M3_GAMEPLAY_VERSION as i16,
+            version_of_id: 0,
+            map_name: Some(Text(b"A".to_vec())),
+            map_subtitle: None,
+            players: Vec::new(),
+            date: Text::default(),
+            plugins_missing: false,
+            plugins_present: true,
+            art: None,
+            art_plugins: Vec::new(),
+            starting_locations: 2,
+            preview_rgba: None,
+            plugin_notice: None,
+        },
+    };
+    let lobby = Lobby {
+        host: true,
+        owner: true,
+        local_id: HOST_ID,
+        players: Vec::new(),
+        description: desc,
+        chat: BackLog::default(),
+        locked: false,
+        can_start: true,
+        host_controls: true,
+        details: Some(details),
+    };
+    let replies = BackLog::default();
+    let screen = Screen::Net(NetScreen::Lobby(LobbyScreen {
+        lobby: &lobby,
+        latencies: &[],
+        replies: &replies,
+        show_ping: true,
+    }));
+
+    let _ = dialogs.frame(&screen, &frame_input(50, &[], false));
+    let _ = dialogs.frame(&screen, &frame_input(100, &[UiEvent::Text('A')], false));
+
+    let plli_list = dialogs
+        .stack()
+        .find(PLLI)
+        .expect("PLLI")
+        .control(PLLI_LIST)
+        .expect("PLLI_LIST")
+        .list()
+        .expect("player list");
+    assert_eq!(plli_list.player_name_padding(), 4);
+    assert_eq!(plli_list.line_height(), 24 + 8 + 4);
+
+    let chat_log = dialogs
+        .stack()
+        .find(NEMA)
+        .expect("NEMA")
+        .control(NEMA_CHAT_LOG)
+        .expect("NEMA_CHAT_LOG")
+        .list()
+        .expect("chat log");
+    assert_eq!(chat_log.line_height(), 24 + 2);
+
+    let canvas = dialogs.canvas();
+    let nema = dialogs.stack().find(NEMA).expect("NEMA");
+    let edit_rect = nema
+        .control(NEMA_CHAT_EDIT)
+        .expect("NEMA_CHAT_EDIT")
+        .item
+        .rect;
+    let edit_bounds = Rect::new(
+        nema.bounds().top + edit_rect.top,
+        nema.bounds().left + edit_rect.left,
+        nema.bounds().top + edit_rect.bottom,
+        nema.bounds().left + edit_rect.right,
+    );
+    let text_rgb = (u32::from(m3::TEXT_COLOR[0] >> 8) << 16)
+        | (u32::from(m3::TEXT_COLOR[1] >> 8) << 8)
+        | u32::from(m3::TEXT_COLOR[2] >> 8);
+    let mut edit_min_x = i32::MAX;
+    let mut edit_max_x = i32::MIN;
+    for y in edit_bounds.top..edit_bounds.bottom {
+        for x in edit_bounds.left..edit_bounds.right {
+            let px = canvas.pixels[(y * canvas.width + x) as usize] & 0x00ff_ffff;
+            if px == text_rgb {
+                edit_min_x = edit_min_x.min(x);
+                edit_max_x = edit_max_x.max(x);
+            }
+        }
+    }
+    assert_eq!(
+        edit_max_x - edit_min_x + 1,
+        24,
+        "NEMA_CHAT_EDIT should render using slot 4 (24px) font"
+    );
+
+    let gasa = dialogs.stack().find(GASA).expect("GASA");
+    let game_rect = gasa.control(GASA_GAME).expect("GASA_GAME").item.rect;
+    let game_bounds = Rect::new(
+        gasa.bounds().top + game_rect.top,
+        gasa.bounds().left + game_rect.left,
+        gasa.bounds().top + game_rect.bottom,
+        gasa.bounds().left + game_rect.right,
+    );
+    let mut white_rows = Vec::new();
+    let mut game_min_x = i32::MAX;
+    let mut game_max_x = i32::MIN;
+    for y in game_bounds.top..game_bounds.bottom {
+        let mut row_has_white = false;
+        for x in game_bounds.left..game_bounds.right {
+            let px = canvas.pixels[(y * canvas.width + x) as usize] & 0x00ff_ffff;
+            if px == 0x00ff_ffff {
+                row_has_white = true;
+                game_min_x = game_min_x.min(x);
+                game_max_x = game_max_x.max(x);
+            }
+        }
+        if row_has_white {
+            white_rows.push(y);
+        }
+    }
+    assert_eq!(
+        game_max_x - game_min_x + 1,
+        24,
+        "GASA_GAME should render using slot 4 (24px) font"
+    );
+    let line_starts: Vec<i32> = white_rows
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(i, y)| i == 0 || y != white_rows[i - 1] + 1)
+        .map(|(_, y)| y)
+        .collect();
+    assert!(
+        line_starts.len() >= 2,
+        "expected at least 2 rendered lines in GASA_GAME, got {line_starts:?}"
+    );
+    assert_eq!(
+        line_starts[1] - line_starts[0],
+        24,
+        "GASA_GAME line pitch should match slot 4 (24px) font"
+    );
 }

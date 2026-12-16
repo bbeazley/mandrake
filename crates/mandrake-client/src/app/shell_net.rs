@@ -1383,7 +1383,13 @@ impl Myth2Scene {
                     })
                     .collect(),
                 counts: rows.iter().map(|r| r.placed).collect(),
-                top: app.hud.as_ref().map_or(0, |h| h.status.rect.bottom),
+                top: app.hud.as_ref().map_or(0, |h| {
+                    if h.status_bar_shown() {
+                        h.status.rect.bottom
+                    } else {
+                        h.status.rect.top
+                    }
+                }),
             };
             info!(
                 "net: untr opens at tick {} (local time {}): {:?}",

@@ -90,6 +90,7 @@ impl ClientApp {
             color: DEFAULT_SUN_COLOR,
             intensity: 0.0,
             shadow_strength: 0.0,
+            softness: mandrake_render::DEFAULT_SUN_SOFTNESS,
         });
         r.sync_initial("lighting.sun_azimuth", CvarValue::Float(sun.azimuth));
         r.sync_initial("lighting.sun_elevation", CvarValue::Float(sun.elevation));
@@ -170,6 +171,7 @@ impl ClientApp {
                 color: DEFAULT_SUN_COLOR,
                 intensity: 0.6,
                 shadow_strength: 0.5,
+                softness: mandrake_render::DEFAULT_SUN_SOFTNESS,
             });
             self.lighting.sun = Some(sun);
         }

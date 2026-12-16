@@ -74,6 +74,19 @@ struct WaterVertexOutput {
     @location(3) level: vec2<f32>,
 };
 
+struct WaterDetailVertexOutput {
+    @invariant @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) affine: vec3<f32>,
+    @location(2) world_pos: vec3<f32>,
+    @location(3) level: vec2<f32>,
+    @location(4) coord0: vec2<f32>,
+    @location(5) coord1: vec2<f32>,
+    @location(6) coord2: vec2<f32>,
+    @location(7) @interpolate(flat) layers: u32,
+    @location(8) weights: vec3<f32>,
+};
+
 fn vertex_grid(uv: vec2<f32>) -> vec2<f32> {
     let dims = vec2<f32>(textureDimensions(t_floor)) - vec2<f32>(1.0);
     return round(uv * dims * 2.0) * 0.5;
@@ -105,6 +118,23 @@ fn water_vertex(position: vec3<f32>, uv: vec2<f32>, info: vec4<f32>) -> WaterVer
 @vertex
 fn vs_bed(in: VertexInput) -> WaterVertexOutput {
     return water_vertex(in.position, in.uv, grid_info(vertex_grid(in.uv)));
+}
+
+@vertex
+fn vs_bed_detail(in: DetailVertexInput) -> WaterDetailVertexOutput {
+    let base = water_vertex(in.position, in.uv, grid_info(vertex_grid(in.uv)));
+    var out: WaterDetailVertexOutput;
+    out.clip_position = base.clip_position;
+    out.uv = base.uv;
+    out.affine = base.affine;
+    out.world_pos = base.world_pos;
+    out.level = base.level;
+    out.coord0 = in.coord0;
+    out.coord1 = in.coord1;
+    out.coord2 = in.coord2;
+    out.layers = in.layers;
+    out.weights = in.weights.xyz;
+    return out;
 }
 
 @vertex

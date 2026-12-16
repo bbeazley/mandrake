@@ -185,6 +185,7 @@ struct Myth2Cache {
     game_dir: PathBuf,
     config_dir: PathBuf,
     plugins: Arc<[Myth2PluginInfo]>,
+    local_loose_tag_count: usize,
 }
 
 struct TflCache {
@@ -202,7 +203,7 @@ struct PendingMyth2Scan {
     generation: u64,
     game_dir: PathBuf,
     config_dir: PathBuf,
-    rx: Receiver<Vec<Myth2PluginInfo>>,
+    rx: Receiver<(Vec<Myth2PluginInfo>, usize)>,
 }
 
 struct PendingTflScan {
@@ -351,13 +352,14 @@ impl PluginsTabState {
 
         if let Some(scan) = &self.myth2_scan {
             match scan.rx.try_recv() {
-                Ok(scanned) => {
+                Ok((scanned, local_loose_tag_count)) => {
                     let scan = self.myth2_scan.take().expect("myth2_scan present");
                     if scan.generation == self.scan_gen {
                         self.myth2_cache = Some(Myth2Cache {
                             game_dir: scan.game_dir,
                             config_dir: scan.config_dir,
                             plugins: Arc::from(scanned),
+                            local_loose_tag_count,
                         });
                     }
                 }
@@ -612,7 +614,8 @@ impl PluginsTabState {
                 let dl_dir = scan_cfg.join("downloads");
                 let downloads = dl_dir.is_dir().then_some(dl_dir);
                 let scanned = scan_myth2_plugins(&scan_dir, downloads.as_deref());
-                let _ = tx.send(scanned);
+                let local_count = mandrake_tag::m2_local_loose_tag_count(&scan_dir);
+                let _ = tx.send((scanned, local_count));
                 repaint_ctx.request_repaint();
             });
             self.myth2_scan = Some(PendingMyth2Scan {
@@ -623,6 +626,20 @@ impl PluginsTabState {
             });
         }
         (None, true)
+    }
+
+    pub(super) fn myth2_local_loose_tag_count(
+        &self,
+        game_dir: Option<&Path>,
+        config_dir: &Path,
+    ) -> usize {
+        let Some(dir) = game_dir else {
+            return 0;
+        };
+        self.myth2_cache
+            .as_ref()
+            .filter(|c| c.game_dir == dir && c.config_dir == config_dir)
+            .map_or(0, |c| c.local_loose_tag_count)
     }
 
     pub(super) fn ensure_tfl_catalog(
@@ -1565,6 +1582,7 @@ mod tests {
         tab.myth2_cache = Some(Myth2Cache {
             game_dir: m2_dir.clone(),
             config_dir: cfg_dir.clone(),
+            local_loose_tag_count: 0,
             plugins: Arc::from(vec![
                 make_info(
                     "Alpha Campaign",

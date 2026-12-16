@@ -215,6 +215,66 @@ pub(crate) fn tfl_plugins_dir(args: &crate::args::Args) -> PathBuf {
         .join("plugins")
 }
 
+fn resolve_ci_subdir(base: &Path, name: &str) -> PathBuf {
+    let exact = base.join(name);
+    if exact.is_dir() {
+        return exact;
+    }
+    if let Ok(entries) = std::fs::read_dir(base) {
+        let mut matches: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_dir())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(name))
+            })
+            .map(|e| e.path())
+            .collect();
+        matches.sort();
+        if let Some(found) = matches.into_iter().next() {
+            return found;
+        }
+    }
+    exact
+}
+
+pub(crate) fn plugin_sidecar_dirs(active_game: Game, plugins_dir: Option<&Path>) -> Vec<PathBuf> {
+    let Some(dir) = plugins_dir else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_unique = |candidate: PathBuf| {
+        let key = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if seen.insert(key) {
+            dirs.push(candidate);
+        }
+    };
+
+    if dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("plugins"))
+        && let Some(parent) = dir.parent()
+    {
+        let parent_is_tags = parent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("tags"));
+        if !parent_is_tags {
+            let tags_dir = resolve_ci_subdir(parent, "tags");
+            let tags_plugins = resolve_ci_subdir(&tags_dir, "plugins");
+            if active_game == Game::Tfl || tags_plugins.is_dir() {
+                push_unique(tags_plugins);
+            }
+        }
+    }
+
+    push_unique(dir.to_path_buf());
+    dirs
+}
+
 pub(crate) fn sidecar_config_dir(
     conf: Option<&Path>,
     used_path: Option<&Path>,
@@ -368,17 +428,8 @@ pub(crate) fn resolve_active_plugins_with_hints(
         return Vec::new();
     }
     let mut scanned = Vec::new();
-    if let Some(dir) = plugins_dir {
-        scan_plugin_headers(dir, &mut scanned);
-        if dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("plugins"))
-            && let Some(tfl_tags_plugins) = dir.parent().map(|p| p.join("tags").join("plugins"))
-            && tfl_tags_plugins.is_dir()
-        {
-            scan_plugin_headers(&tfl_tags_plugins, &mut scanned);
-        }
+    for sidecar_dir in plugin_sidecar_dirs(Game::Tfl, plugins_dir) {
+        scan_plugin_headers(&sidecar_dir, &mut scanned);
     }
     names
         .iter()
@@ -455,19 +506,29 @@ pub(crate) fn discover_presets(
 ) -> PluginPresets {
     let mut presets = PluginPresets::default();
     let mut loaded_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let sidecar_dirs = plugin_sidecar_dirs(active_game, plugins_dir);
+
+    let mut scanned_headers = Vec::new();
+    if !active_plugins.is_empty() {
+        for dir in &sidecar_dirs {
+            scan_plugin_headers(dir, &mut scanned_headers);
+        }
+    }
+    let effective_active = expand_active_plugins(active_plugins, &scanned_headers);
 
     if let Some(dir) = config_dir {
+        let presets_dir = resolve_ci_subdir(dir, "presets");
         scan_preset_subdir(
             active_game,
-            &dir.join("presets").join("synced"),
-            active_plugins,
+            &resolve_ci_subdir(&presets_dir, "synced"),
+            &effective_active,
             true,
             &mut loaded_paths,
             &mut presets,
         );
     }
 
-    if let Some(dir) = plugins_dir {
+    for dir in &sidecar_dirs {
         if let Ok(entries) = std::fs::read_dir(dir) {
             let mut files: Vec<(String, PathBuf)> = entries
                 .filter_map(Result::ok)
@@ -482,22 +543,16 @@ pub(crate) fn discover_presets(
             files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
             for active in active_plugins {
-                let mut stems = vec![active.name.trim().to_ascii_lowercase()];
-                if let Some(stem) = non_numeric_stem(&active.name) {
-                    let stem_lower = stem.to_ascii_lowercase();
-                    if !stems.contains(&stem_lower) {
-                        stems.push(stem_lower);
-                    }
-                }
+                let stems = candidate_stems_for_active(active, &scanned_headers);
                 for ext in [".lighting.toml", ".preset.toml"] {
                     for stem in &stems {
                         let cand = format!("{stem}{ext}");
                         for (lower, path) in &files {
-                            if *lower == cand && loaded_paths.insert(path.clone()) {
+                            if *lower == cand && mark_loaded_path(&mut loaded_paths, path) {
                                 load_preset_path(
                                     active_game,
                                     path,
-                                    active_plugins,
+                                    &effective_active,
                                     false,
                                     &mut presets,
                                 );
@@ -510,16 +565,16 @@ pub(crate) fn discover_presets(
 
         scan_preset_subdir(
             active_game,
-            &dir.join("lighting"),
-            active_plugins,
+            &resolve_ci_subdir(dir, "lighting"),
+            &effective_active,
             false,
             &mut loaded_paths,
             &mut presets,
         );
         scan_preset_subdir(
             active_game,
-            &dir.join("presets"),
-            active_plugins,
+            &resolve_ci_subdir(dir, "presets"),
+            &effective_active,
             false,
             &mut loaded_paths,
             &mut presets,
@@ -529,16 +584,16 @@ pub(crate) fn discover_presets(
     if let Some(dir) = config_dir {
         scan_preset_subdir(
             active_game,
-            &dir.join("lighting"),
-            active_plugins,
+            &resolve_ci_subdir(dir, "lighting"),
+            &effective_active,
             false,
             &mut loaded_paths,
             &mut presets,
         );
         scan_preset_subdir(
             active_game,
-            &dir.join("presets"),
-            active_plugins,
+            &resolve_ci_subdir(dir, "presets"),
+            &effective_active,
             false,
             &mut loaded_paths,
             &mut presets,
@@ -546,6 +601,85 @@ pub(crate) fn discover_presets(
     }
 
     presets
+}
+
+fn push_stem_variants(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !out.contains(&lower) {
+        out.push(lower);
+    }
+    if let Some(stem) = non_numeric_stem(trimmed) {
+        let stem_lower = stem.to_ascii_lowercase();
+        if !out.contains(&stem_lower) {
+            out.push(stem_lower);
+        }
+    }
+}
+
+fn header_matches_active(
+    file_name: &str,
+    header_name: &str,
+    checksum: Option<u32>,
+    active: &ActivePlugin,
+) -> bool {
+    (checksum.is_some() && checksum == active.checksum)
+        || plugin_name_matches(file_name, &active.name)
+        || (!header_name.is_empty() && plugin_name_matches(header_name, &active.name))
+}
+
+fn candidate_stems_for_active(
+    active: &ActivePlugin,
+    scanned_headers: &[(String, String, Option<u32>)],
+) -> Vec<String> {
+    let mut stems = Vec::new();
+    push_stem_variants(&mut stems, &active.name);
+    for (file_name, header_name, checksum) in scanned_headers {
+        if header_matches_active(file_name, header_name, *checksum, active) {
+            push_stem_variants(&mut stems, file_name);
+            push_stem_variants(&mut stems, header_name);
+        }
+    }
+    stems
+}
+
+fn expand_active_plugins(
+    active_plugins: &[ActivePlugin],
+    scanned_headers: &[(String, String, Option<u32>)],
+) -> Vec<ActivePlugin> {
+    if active_plugins.is_empty() {
+        return Vec::new();
+    }
+    let mut out = active_plugins.to_vec();
+    for active in active_plugins {
+        for (file_name, header_name, checksum) in scanned_headers {
+            if header_matches_active(file_name, header_name, *checksum, active) {
+                let resolved_ck = active.checksum.or(*checksum);
+                for alias in [
+                    file_name.as_str(),
+                    header_name.as_str(),
+                    active.name.as_str(),
+                ] {
+                    let trimmed = alias.trim();
+                    if !trimmed.is_empty() {
+                        let candidate = ActivePlugin::new(trimmed.to_owned(), resolved_ck);
+                        if !out.contains(&candidate) {
+                            out.push(candidate);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn mark_loaded_path(loaded_paths: &mut BTreeSet<PathBuf>, path: &Path) -> bool {
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    loaded_paths.insert(key)
 }
 
 fn scan_preset_subdir(
@@ -570,9 +704,151 @@ fn scan_preset_subdir(
         .collect();
     files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     for (_, path) in files {
-        if loaded_paths.insert(path.clone()) {
+        if mark_loaded_path(loaded_paths, &path) {
             load_preset_path(active_game, &path, active_plugins, require_scope, presets);
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type PresetSnapshot = BTreeMap<PathBuf, (std::time::SystemTime, u64)>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_watched_dir(dir: &Path, root_sidecar_only: bool, out: &mut PresetSnapshot) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        let matches = if root_sidecar_only {
+            lower.ends_with(".preset.toml") || lower.ends_with(".lighting.toml")
+        } else {
+            lower.ends_with(".toml")
+        };
+        if !matches {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let key = std::fs::canonicalize(&path).unwrap_or(path);
+        out.insert(key, (modified, meta.len()));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn snapshot_preset_files(
+    active_game: Game,
+    plugins_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> PresetSnapshot {
+    let mut out = PresetSnapshot::new();
+    if let Some(dir) = config_dir {
+        let presets_dir = resolve_ci_subdir(dir, "presets");
+        collect_watched_dir(&resolve_ci_subdir(&presets_dir, "synced"), false, &mut out);
+        collect_watched_dir(&resolve_ci_subdir(dir, "lighting"), false, &mut out);
+        collect_watched_dir(&presets_dir, false, &mut out);
+    }
+    for dir in plugin_sidecar_dirs(active_game, plugins_dir) {
+        collect_watched_dir(&dir, true, &mut out);
+        collect_watched_dir(&resolve_ci_subdir(&dir, "lighting"), false, &mut out);
+        collect_watched_dir(&resolve_ci_subdir(&dir, "presets"), false, &mut out);
+    }
+    out
+}
+
+#[derive(Debug)]
+pub(crate) struct PresetWatch {
+    #[cfg(not(target_arch = "wasm32"))]
+    active_game: Game,
+    #[cfg(not(target_arch = "wasm32"))]
+    plugins_dir: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    config_dir: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    seen: PresetSnapshot,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending: Option<PresetSnapshot>,
+    #[cfg(not(target_arch = "wasm32"))]
+    next: std::time::Instant,
+}
+
+impl PresetWatch {
+    pub(crate) fn new(
+        active_game: Game,
+        plugins_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (active_game, plugins_dir, config_dir);
+            Self {}
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let seen = snapshot_preset_files(active_game, plugins_dir, config_dir);
+            Self {
+                active_game,
+                plugins_dir: plugins_dir.map(Path::to_path_buf),
+                config_dir: config_dir.map(Path::to_path_buf),
+                seen,
+                pending: None,
+                next: std::time::Instant::now() + crate::config_watch::INTERVAL,
+            }
+        }
+    }
+
+    pub(crate) fn poll(&mut self) -> Option<PathBuf> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.poll_at(std::time::Instant::now())
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn poll_at(&mut self, now: std::time::Instant) -> Option<PathBuf> {
+        if now < self.next {
+            return None;
+        }
+        self.next = now + crate::config_watch::INTERVAL;
+        let current = snapshot_preset_files(
+            self.active_game,
+            self.plugins_dir.as_deref(),
+            self.config_dir.as_deref(),
+        );
+        if current == self.seen {
+            self.pending = None;
+            return None;
+        }
+        if self.pending.as_ref() != Some(&current) {
+            self.pending = Some(current);
+            return None;
+        }
+        let changed = current
+            .iter()
+            .find(|(path, stamp)| self.seen.get(*path) != Some(*stamp))
+            .map(|(path, _)| path.clone())
+            .or_else(|| {
+                self.seen
+                    .keys()
+                    .find(|path| !current.contains_key(*path))
+                    .cloned()
+            });
+        self.pending = None;
+        self.seen = current;
+        changed
     }
 }
 
@@ -2043,6 +2319,7 @@ sun_azimuth = -134.3
 sun_color = [1.0, 0.56, 0.24]
 sun_intensity = 0.65
 sun_shadow_strength = 0.60
+sun_softness = 1.40
 "#;
         let res = validate_preset_text(valid, "mdl-sunset.toml", true);
         assert!(
@@ -2059,6 +2336,7 @@ sun_shadow_strength = 0.60
         assert_eq!(layer.sun_color, Some([1.0, 0.56, 0.24]));
         assert_eq!(layer.sun_intensity, Some(0.65));
         assert_eq!(layer.sun_shadow_strength, Some(0.60));
+        assert_eq!(layer.sun_softness, Some(1.40));
 
         let invalid = r#"
 schema_version = 1
@@ -2073,10 +2351,11 @@ sun_azimuth = -400.0
 sun_color = [1.0, 2.0, 0.0]
 sun_intensity = -0.1
 sun_shadow_strength = 1.5
+sun_softness = -0.25
 "#;
         let bad = validate_preset_text(invalid, "bad-sun.toml", true);
         assert!(!bad.is_ok(true));
-        assert_eq!(bad.error_count(), 5, "got {:?}", bad.diagnostics);
+        assert_eq!(bad.error_count(), 6, "got {:?}", bad.diagnostics);
     }
 
     #[test]
@@ -2144,5 +2423,269 @@ darkness = 0.7
             "{:?}",
             res2.diagnostics
         );
+    }
+
+    #[test]
+    fn tfl_tags_plugins_sidecars_discover_all_locations_and_match_gor_headers() {
+        let root = unique_tmp("tfl-tags-plugins");
+        let plugins_dir = root.join("plugins");
+        let tags_plugins = root.join("tags").join("plugins");
+        let tp_presets = tags_plugins.join("presets");
+        let tp_lighting = tags_plugins.join("lighting");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::create_dir_all(&tp_presets).unwrap();
+        std::fs::create_dir_all(&tp_lighting).unwrap();
+
+        let gor_bytes = mandrake_tag::tfl::gor::write_gor(
+            "Northern Valley 1.1",
+            0,
+            Some(0x1357_2468),
+            &[mandrake_tag::tfl::gor::GorTagEntry::new(
+                "intro",
+                FourCC(*b"text"),
+                FourCC(*b"nv01"),
+                1,
+                b"Hello\r".to_vec(),
+            )],
+        )
+        .unwrap();
+        let gor_path = tags_plugins.join("north_valley.gor");
+        std::fs::write(&gor_path, &gor_bytes).unwrap();
+
+        std::fs::write(
+            tags_plugins.join("north_valley.preset.toml"),
+            r#"
+schema_version = 1
+plugin = "north_valley"
+game = "tfl"
+
+[meta]
+author = "Tester"
+
+[lighting.tfl.map.nv01]
+darkness = 0.72
+light_intensity = 1.25
+
+[water.tfl.map.nv01]
+color_mode = "color"
+water_color = [0.12, 0.28, 0.34]
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            tags_plugins.join("Northern Valley 1.1.lighting.toml"),
+            r#"
+[tfl.map.nv02]
+darkness = 0.64
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            tp_presets.join("scoped_by_checksum.toml"),
+            r#"
+schema_version = 1
+checksums = ["0x13572468"]
+game = "tfl"
+
+[meta]
+author = "Tester"
+
+[fog.tfl.map.nv01]
+opacity = 0.45
+color = [0.3, 0.4, 0.5]
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            tp_lighting.join("shared_tfl.toml"),
+            r#"
+[lighting.tfl.map.nv03]
+darkness = 0.55
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            tags_plugins.join("other_campaign.preset.toml"),
+            r#"
+[lighting.tfl.map.nv99]
+darkness = 0.90
+"#,
+        )
+        .unwrap();
+
+        let active_from_gor = vec![active_plugin_from_path(&gor_path).unwrap()];
+        assert_eq!(active_from_gor[0].name, "Northern Valley 1.1");
+        assert_eq!(active_from_gor[0].checksum, Some(0x1357_2468));
+
+        let discovered = discover_presets(Game::Tfl, Some(&plugins_dir), None, &active_from_gor);
+        assert!(
+            discovered.diagnostics.is_empty(),
+            "{:?}",
+            discovered.diagnostics
+        );
+
+        let lighting_maps: BTreeMap<String, f32> = discovered
+            .lighting
+            .iter()
+            .flat_map(|f| f.maps.iter())
+            .filter_map(|(k, v)| v.darkness.map(|d| (k.clone(), d)))
+            .collect();
+        assert_eq!(lighting_maps.get("tfl.nv01"), Some(&0.72));
+        assert_eq!(lighting_maps.get("tfl.nv02"), Some(&0.64));
+        assert_eq!(lighting_maps.get("tfl.nv03"), Some(&0.55));
+        assert!(!lighting_maps.contains_key("tfl.nv99"));
+
+        let fog_opacity = discovered
+            .fog
+            .iter()
+            .find_map(|f| f.maps.get("tfl.nv01").and_then(|l| l.opacity));
+        assert_eq!(fog_opacity, Some(0.45));
+        assert_eq!(discovered.water.len(), 1);
+
+        let resolved_by_stem =
+            resolve_active_plugins(&["north_valley".to_owned()], Some(&plugins_dir));
+        assert_eq!(resolved_by_stem[0].checksum, Some(0x1357_2468));
+        let discovered_by_stem =
+            discover_presets(Game::Tfl, Some(&plugins_dir), None, &resolved_by_stem);
+        assert_eq!(discovered_by_stem.lighting.len(), discovered.lighting.len());
+        assert_eq!(discovered_by_stem.fog.len(), discovered.fog.len());
+
+        let same_dir_discovered =
+            discover_presets(Game::Tfl, Some(&tags_plugins), None, &active_from_gor);
+        assert_eq!(
+            same_dir_discovered.lighting.len(),
+            discovered.lighting.len()
+        );
+
+        std::fs::write(
+            plugins_dir.join("north_valley.preset.toml"),
+            r#"
+[lighting.tfl.map.nv01]
+darkness = 0.81
+"#,
+        )
+        .unwrap();
+        let layered = discover_presets(Game::Tfl, Some(&plugins_dir), None, &active_from_gor);
+        assert_eq!(
+            layered
+                .lighting
+                .last()
+                .and_then(|f| f.maps.get("tfl.nv01"))
+                .and_then(|l| l.darkness),
+            Some(0.81)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn preset_watch_detects_settled_edits_in_tfl_tags_plugins_and_ignores_gor_binaries() {
+        let root = unique_tmp("tfl-preset-watch");
+        let plugins_dir = root.join("plugins");
+        let tags_plugins = root.join("tags").join("plugins");
+        let tp_presets = tags_plugins.join("presets");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::create_dir_all(&tp_presets).unwrap();
+
+        let sidecar = tags_plugins.join("valley.preset.toml");
+        std::fs::write(&sidecar, "[lighting.tfl.map.nv01]\ndarkness = 0.60\n").unwrap();
+
+        let mut watch = PresetWatch::new(Game::Tfl, Some(&plugins_dir), None);
+        let t = std::cell::Cell::new(std::time::Instant::now());
+        let step = |watch: &mut PresetWatch| {
+            t.set(t.get() + crate::config_watch::INTERVAL);
+            watch.poll_at(t.get())
+        };
+
+        assert_eq!(step(&mut watch), None);
+
+        std::fs::write(tags_plugins.join("valley.gor"), b"not-a-toml-sidecar").unwrap();
+        assert_eq!(step(&mut watch), None);
+        assert_eq!(step(&mut watch), None);
+
+        std::fs::write(
+            &sidecar,
+            "[lighting.tfl.map.nv01]\ndarkness = 0.78\nlight_intensity = 1.4\n",
+        )
+        .unwrap();
+        let f = std::fs::File::options()
+            .append(true)
+            .open(&sidecar)
+            .unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(step(&mut watch), None);
+        let changed = step(&mut watch).expect("settled sidecar change");
+        assert_eq!(
+            changed.file_name().and_then(|s| s.to_str()),
+            Some("valley.preset.toml")
+        );
+        assert_eq!(step(&mut watch), None);
+
+        let extra = tp_presets.join("tune.toml");
+        std::fs::write(&extra, "[fog.tfl.map.nv01]\nopacity = 0.35\n").unwrap();
+        assert_eq!(step(&mut watch), None);
+        let added = step(&mut watch).expect("new preset in tags/plugins/presets");
+        assert_eq!(
+            added.file_name().and_then(|s| s.to_str()),
+            Some("tune.toml")
+        );
+
+        let conf_path = root.join("mandrake.toml");
+        std::fs::write(&conf_path, "[lighting]\n").unwrap();
+        let conf_str = conf_path.display().to_string();
+        let tfl_str = root.display().to_string();
+        let args = <crate::args::Args as clap::Parser>::try_parse_from([
+            "mandrake",
+            "--tfl-data",
+            &tfl_str,
+            "--conf",
+            &conf_str,
+        ])
+        .unwrap();
+        let active = vec![ActivePlugin::from_name("valley")];
+        let initial_presets = discover_presets(Game::Tfl, Some(&plugins_dir), None, &active);
+        let initial_cfg = crate::lighting::LightingConfig::defaults()
+            .with_sidecars(initial_presets.lighting.clone());
+        let mut lighting = crate::lighting::resolve_lighting_in(
+            Game::Tfl,
+            crate::args::Lighting::On,
+            &initial_cfg,
+            &LightingLayer::default(),
+            "nv01",
+        );
+        assert!(lighting.enabled);
+        let initial_tint = lighting.ambient_tint;
+
+        let mut reload = crate::lighting::LightingReload::for_tfl_with_active_plugins(
+            &args,
+            "nv01",
+            plugins_dir.clone(),
+            active,
+        )
+        .unwrap();
+        std::fs::write(
+            &sidecar,
+            "[lighting.tfl.map.nv01]\ndarkness = 0.30\nambient_color = [0.9, 0.8, 0.7]\n",
+        )
+        .unwrap();
+        let f2 = std::fs::File::options()
+            .append(true)
+            .open(&sidecar)
+            .unwrap();
+        f2.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+            .unwrap();
+        for _ in 0..3 {
+            std::thread::sleep(crate::config_watch::INTERVAL);
+            reload.poll(&mut lighting);
+        }
+        assert_ne!(lighting.ambient_tint, initial_tint);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

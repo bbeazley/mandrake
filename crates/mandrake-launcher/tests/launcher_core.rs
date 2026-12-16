@@ -249,6 +249,7 @@ fullscreen = true
         hrtf: true,
         reverb: ReverbPref::On,
         tfl_sound_rules: TflSoundRulesPref::Tfl,
+        status_bar_visible: true,
         control_bar: true,
         menu_art: MenuArtPref::Stock,
         cutscene_filter: CutsceneFilterPref::Linear,
@@ -875,6 +876,7 @@ fn per_map_block_generation_shipped_vs_generic_and_duplicate_guard() {
     assert!(generic_light.contains("# sun_color = "));
     assert!(generic_light.contains("# sun_intensity = "));
     assert!(generic_light.contains("# sun_shadow_strength = "));
+    assert!(generic_light.contains("# sun_softness = "));
     assert!(validate_per_map_toml(&generic_light).is_ok());
 
     let generic_m2_water =

@@ -273,6 +273,7 @@ pub(crate) struct TflScene {
     point_shadow_atlas: mandrake_render::PointLightShadowAtlas,
     sun_shadow_map: mandrake_render::SunShadowMap,
     detail_applied: bool,
+    applied_detail: Option<usize>,
     water: Option<crate::tfl_water::TflWater>,
     water_followed: bool,
     water_time: FrameTime,
@@ -332,7 +333,7 @@ impl TflScene {
         let cells = replay
             .and_then(TflReplay::cells)
             .unwrap_or(&map.tfl_mesh.cells);
-        let terrain_mesh = crate::tfl_landscape::tfl_terrain_mesh(device, map, cells);
+        let terrain_mesh = crate::tfl_landscape::tfl_terrain_mesh(device, map, cells, None);
         let waves = crate::tfl_landscape::TflWaves::new(map, cells);
         let mut models = TflModels::load(device, &model_renderer, map, reflection_tint);
         models.prepare(
@@ -362,6 +363,7 @@ impl TflScene {
                 texture,
                 static_shadows: Vec::new(),
                 dynamic_shadows: Vec::new(),
+                baked_shadow_scale_256: crate::scenery_billboards::DEFAULT_BAKED_SHADOW_SCALE_256,
                 static_grid: crate::myth2_rig::StaticShadowGridCache::default(),
                 overlay_diff_scratch: mandrake_view::landscape::OverlayDiffScratch::default(),
                 upload: crate::myth2_rig::LandscapeUpload::default(),
@@ -430,6 +432,7 @@ impl TflScene {
             point_shadow_atlas,
             sun_shadow_map,
             detail_applied: false,
+            applied_detail: None,
             water: None,
             water_followed: false,
             water_time: FrameTime::whole(0),
@@ -498,6 +501,18 @@ impl TflScene {
     pub(crate) fn set_look(&mut self, look: TflLook) {
         self.streamer.set_enabled(look.view.async_streaming);
         self.streamer.set_budget_mb(look.view.stream_budget_mb);
+        let hd_changed = self.look.view.hd_sprites != look.view.hd_sprites
+            || self.look.hd_sprite_packs.len() != look.hd_sprite_packs.len()
+            || !self
+                .look
+                .hd_sprite_packs
+                .iter()
+                .zip(&look.hd_sprite_packs)
+                .all(|(a, b)| std::sync::Arc::ptr_eq(a, b));
+        if hd_changed {
+            self.models
+                .set_hd_sprites(look.view.hd_sprites, &look.hd_sprite_packs);
+        }
         self.look = look;
         self.prepared = None;
         self.detail_applied = false;

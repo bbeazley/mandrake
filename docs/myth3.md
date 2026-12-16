@@ -63,7 +63,8 @@ The code expects a Myth III 1.3.1 install (retail data plus the FlyingFlip patch
     `m3_installed_plugins` and `M3PluginInfo`) layer above `ffPatch.tag` through
     `m3_tag_files_with_plugins` and `open_m3_tags_with_plugins` (`TagArchive::with_overrides`,
     where later files override earlier ones per `(group, id)`).
-  - With `--m3-local` (ignored when replaying a film), loose tag files under `<myth3 dir>/local/`
+  - By default in single-player (disabled in multiplayer games and film replays, or with
+    `--no-local`), loose tag files under `<myth3 dir>/local/`
     (`read_loose_m3_tag`, `m3_local_archive`) overlay on top of base archives, `ffPatch.tag`, and
     selected plugins.
   - `m3_entry_tags` and `m3_entry_tag_display_name` surface plugin map entries for menus and tools.

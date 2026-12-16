@@ -463,6 +463,7 @@ pub(crate) fn run_myth2_video_capture(
                 reflection_soft_edge: view.reflection_soft_edge,
                 fire_enhanced,
                 ao_config: view.ao_config(),
+                sun_shadow_strength: lighting.sun.map(|s| s.shadow_strength),
                 water: water_settings.as_ref(),
                 terrain_texture: terrain_texture.as_ref(),
                 landscape_detail: landscape_detail.as_deref(),

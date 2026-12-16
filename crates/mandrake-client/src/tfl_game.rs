@@ -173,10 +173,12 @@ impl FrameTime {
 }
 
 impl TflReplay {
+    #[allow(dead_code)]
     pub(crate) fn new(game_dir: &Path, map: &TflMap) -> Option<Self> {
         Self::new_as(game_dir, map, 0)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn new_as(game_dir: &Path, map: &TflMap, game_mode: i16) -> Option<Self> {
         Self::new_as_with_plugin(game_dir, map, game_mode, None)
     }
